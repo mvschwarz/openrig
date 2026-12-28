@@ -1,6 +1,6 @@
 import type { Context } from "hono";
 import { networkInterfaces } from "node:os";
-import { getSelfHostId } from "../domain/hosts/fanout-contract.js";
+import { getSelfHostId, isThisMachine } from "../domain/hosts/fanout-contract.js";
 import type Database from "better-sqlite3";
 
 /**
@@ -44,7 +44,7 @@ export const ORIGIN_UNKNOWN_HEADER = "x-openrig-origin-unknown";
  * self-host id whenever its loopback locality probe is slow or fails (client.ts identityHeaders), so a
  * loaded daemon saw `member@rig@<selfHostId>` and every strict actor compare (claim, unclaim, handoff…)
  * refused the seat's own work. A trailing `@<selfHostId>` names this host, so it resolves to the local
- * canonical seat. A FOREIGN host qualifier is a genuine cross-host origin and is preserved verbatim; an
+ * canonical seat; so does a trailing location an account names this computer by on one of its networks. A FOREIGN host qualifier is a genuine cross-host origin and is preserved verbatim; an
  * unqualified name, a pre-boot (null) self id, or a shape that is not member@rig@host is unchanged.
  * Case-sensitive, matching resolvesToLocalHost.
  *
@@ -53,14 +53,13 @@ export const ORIGIN_UNKNOWN_HEADER = "x-openrig-origin-unknown";
  * Send, capture and transcript apply it to the seat they reach too, through localSeatAddress below.
  */
 export function canonicalSenderSession(session: string, selfId: string | null = getSelfHostId()): string {
-  if (!selfId) return session;
   const parts = session.split("@");
-  if (parts.length !== 3 || parts.some(p => !p) || parts[2] !== selfId) return session;
+  if (parts.length !== 3 || parts.some(p => !p) || !isThisMachine(parts[2], selfId)) return session;
   return `${parts[0]}@${parts[1]}`;
 }
 
 /** The seat an address names on this machine, for send, capture and transcript.
- *  `x@rig@L` with L this machine's id is `x@rig`, and so is `x@rig@L@N` when N is also a network this machine is
+ *  `x@rig@L` with L this machine's id (or a location this computer has on its networks) is `x@rig`, and so is `x@rig@L@N` when N is also a network this machine is
  *  connected to, as an active binding records it. A sender that hasn't learned this machine's id sends the address
  *  whole with --host. Any other address is kept as typed, with today's outcome: another location, or a network this
  *  machine isn't on. */

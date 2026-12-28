@@ -139,6 +139,7 @@ import { SeatIdentityStore, SelfHostIdentityStore } from "./domain/seat-identity
 import { DaemonLifecycleStore } from "./domain/daemon-lifecycle-store.js";
 import { createHash, randomUUID } from "node:crypto";
 import { setSelfHostId, setSelfHostIdSource } from "./domain/hosts/fanout-contract.js";
+import { publishNetworkLocations } from "./domain/network/network-installations.js";
 import { UpCommandRouter } from "./domain/up-command-router.js";
 import { RigTeardownOrchestrator } from "./domain/rig-teardown.js";
 import { ResumeMetadataRefresher } from "./domain/resume-metadata-refresher.js";
@@ -441,6 +442,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // Slice 14 §2c — derived from the SAME candidate the reconcile just used, so the two can never
   // disagree, and computed here rather than per request (see fanout-contract).
   setSelfHostIdSource(deriveSelfHostIdSource(selfHost.hostId, hostNameCandidate));
+  // The locations accounts name this computer by on its networks, which address checks read beside the id.
+  publishNetworkLocations(db);
 
   // P7 — the daemon's LIFECYCLE record (distinct from the 059 identity record).
   // A new boot mints a fresh epoch, stamps started_at, and clears any prior run's

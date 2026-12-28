@@ -425,6 +425,18 @@ describe("cross-host target resolution — the 0.8.2 address steps", () => {
     }
   });
 
+  // An account may name this computer's location on its network (`orch-lead@acme@mac-mini`): an address there, typed on this
+  // same computer, is this computer's seat, as one at its id is. Red before: refused as a machine this one doesn't know.
+  it("a location an account names this computer by routes home, as its own id does; another location is still refused", async () => {
+    const here = () => vi.fn(async (): Promise<CrossHostNetworkView> => ({ ok: true, bindings: [{ state: "active", networkId: NET }], locations: ["mac-mini"] }));
+    const home = { ok: true, target: "orch-lead@acme", sugarHost: undefined, localHost: true, hint: undefined };
+    expect(await resolve("orch-lead@acme@mac-mini", here())).toEqual(home);
+    expect(await resolve(`orch-lead@acme@mac-mini@${NET}`, here())).toEqual(home);
+    expect(await resolve("orch-lead@acme@mac-studio", here())).toEqual({ ok: false, error: NETWORK_WORDS("orch-lead@acme@mac-studio") });
+    // --host stays the explicit choice: the address goes to that host as typed.
+    expect(await resolve("orch-lead@acme@mac-mini", here(), "studio")).toMatchObject({ ok: true, target: "orch-lead@acme@mac-mini", sugarHost: undefined });
+  });
+
   it("reads the network view at most once per target", async () => {
     const network = activeOnNet();
     await resolve(`orch-lead@acme@box-c@${NET}`, network);
@@ -438,6 +450,12 @@ describe("loadCrossHostNetworkView — what the daemon says about this machine's
   it("reads each binding's state and network id from GET /api/network/bindings", async () => {
     const c = client(async () => ({ status: 200, data: { bindings: [{ state: "active", networkId: "net7f3a9c", hubSeat: "x" }, { state: "revoked" }] } }));
     expect(await loadCrossHostNetworkView(c)).toEqual({ ok: true, bindings: [{ state: "active", networkId: "net7f3a9c" }, { state: "revoked", networkId: null }] });
+  });
+
+  it("reads the locations accounts name this computer by from the same answer's enrollments, once each", async () => {
+    const c = client(async () => ({ status: 200, data: { bindings: [{ state: "active", networkId: "net7f3a9c" }],
+      installations: [{ id: "neti-1", location: "mac-mini" }, { id: "neti-2", location: null }, { id: "neti-3", location: "mac-mini" }, { id: "neti-4" }] } }));
+    expect(await loadCrossHostNetworkView(c)).toEqual({ ok: true, bindings: [{ state: "active", networkId: "net7f3a9c" }], locations: ["mac-mini"] });
   });
 
   it("an error answer, an answer without the list, or no answer at all is unreadable, never an empty list", async () => {

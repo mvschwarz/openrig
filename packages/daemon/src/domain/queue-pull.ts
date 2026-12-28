@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import type Database from "better-sqlite3";
 import { QueueRepositoryError, type QueueCreateInput, type QueueItem, type QueueRepository } from "./queue-repository.js";
-import { getSelfHostId } from "./hosts/fanout-contract.js";
+import { getSelfHostId, isThisMachine } from "./hosts/fanout-contract.js";
 import { erasedIdKind, erasedStagedCreateMessage } from "./queue-erased-id.js";
 import { QueueTransitionLog, REPLY_LINKED_NOTE_ACTOR, REPLY_LINKED_NOTE_PREFIX } from "./queue-transition-log.js";
 
@@ -147,10 +147,10 @@ export function awaitingStagedPullsOf(db: Database.Database, members: ReadonlySe
   }
   const seat = (session: string): string => {
     const parts = session.split("@");
-    return parts.length === 3 && selfHostId !== null && parts[2] === selfHostId ? `${parts[0]}@${parts[1]}` : session;
+    return parts.length === 3 && isThisMachine(parts[2], selfHostId) ? `${parts[0]}@${parts[1]}` : session;
   };
-  // A member may be named bare or with this host's id: both spellings are one seat here. Another host's members stay
-  // as named.
+  // A member may be named bare, with this host's id, or at a location this computer has on its networks: each spelling
+  // is one seat here. Another host's members stay as named.
   const seats = new Set([...members].map(seat));
   const sentBy = (row: { source_session: string }) => seats.has(seat(row.source_session));
   return {

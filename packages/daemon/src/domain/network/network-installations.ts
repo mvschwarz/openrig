@@ -2,7 +2,8 @@
 // file. Enrolling trades a one-time code from the account page for this installation's key. Connecting a seat lists the
 // installation's participants with the account, each by its own session name (`local`, `pod-seat@rig`) and, once it has
 // one, the connection the hub issued it. The account answers each participant's address on the network
-// (`<local>@<this machine's id>`), its connection, a bearer for a newly listed one, the network, and the MCP front the
+// (`<local>@<location>`, where the location is the one the account names this computer by, or else this machine's id),
+// its connection, a bearer for a newly listed one, the network, and the MCP front the
 // binding then reaches. A participant the installation stops listing is revoked there.
 //
 // The account replaces the whole list on every change, so changes to one installation's list, and a replaced enrollment,
@@ -15,6 +16,7 @@ import { dirname, join } from "node:path";
 import { displayLine, displayText } from "../text-cut.js";
 import { resolveRigRepresentativeNodeId } from "../queue-owner.js";
 import { NetworkBindingError, readPrivateToken, writePrivateToken, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
+import { setNetworkLocations } from "../hosts/fanout-contract.js";
 
 /** The account's network an enrollment belongs to: its id (the key), its handle (the network's address) and its label
  *  (the person's renamable name for it). Null until an answer from the account names it. */
@@ -36,6 +38,9 @@ export interface NetworkInstallation {
   /** The person's choice about sharing this machine's fleet inventory with this network: "on", "off", or null for no
    *  choice, which shares it only on a network they own (fleet-inventory.ts). */
   inventorySharing: "on" | "off" | null;
+  /** The location the account names this computer by on this network, the last part of each seat's address there; null
+   *  when it names none, and the addresses are at this machine's id. */
+  location: string | null;
 }
 
 /** An enroll's answer. A replaced enrollment names the bindings it ended, whose names the old installation may still list,
@@ -48,6 +53,7 @@ interface Row {
   id: string; site: string; installation_id: string; name: string | null; allow_http: number; created_at: string;
   network_id: string | null; network_handle: string | null; network_label: string | null; ended_at: string | null; account_unenroll: string | null;
   inventory_sharing: string | null;
+  location: string | null;
 }
 
 const project = (row: Row): NetworkInstallation => ({
@@ -56,7 +62,26 @@ const project = (row: Row): NetworkInstallation => ({
   endedAt: row.ended_at,
   accountUnenroll: row.account_unenroll === "confirmed" || row.account_unenroll === "unconfirmed" ? row.account_unenroll : null,
   inventorySharing: row.inventory_sharing === "on" || row.inventory_sharing === "off" ? row.inventory_sharing : null,
+  location: row.location ?? null,
 });
+
+/** The locations accounts name this computer by on its networks: each active enrollment's, once, in enrollment order.
+ *  A database from before locations has none. */
+export function enrolledLocations(db: Database.Database): string[] {
+  try {
+    const rows = db.prepare("SELECT location FROM network_installations WHERE ended_at IS NULL AND location IS NOT NULL ORDER BY created_at, id")
+      .all() as Array<{ location: string }>;
+    return [...new Set(rows.map((row) => row.location))];
+  } catch {
+    return [];
+  }
+}
+
+/** Hand this computer's network locations to the address checks (fanout-contract.ts isThisMachine): at boot, and after
+ *  every change to an enrollment's location or to which enrollments are active. */
+export function publishNetworkLocations(db: Database.Database): void {
+  setNetworkLocations(enrolledLocations(db));
+}
 
 /** An enrollment as a person reads it: the network's label and handle, or that it isn't known yet. */
 export function networkName(installation: Pick<NetworkInstallation, "network">): string {
@@ -81,8 +106,9 @@ const NETWORK_LOCAL = /^[a-z0-9]+-[a-z0-9]+@[A-Za-z0-9_-]+$/;
 const NETWORK_LOCAL_MAX = 128;
 const POD_OR_MEMBER = /^[a-z0-9]+$/;
 const NETWORK_RIG = /^[A-Za-z0-9_-]+$/;
-/** This machine's location on a network is its own id: a registry id of at most 64 characters (a network constraint,
- *  not a cap on every registry id), and none of the names OpenRig keeps for itself. */
+/** A location on a network: this machine's own id, or the location an account names this computer by. A registry id of
+ *  at most 64 characters (a network constraint, not a cap on every registry id), and none of the names OpenRig keeps for
+ *  itself. */
 const NETWORK_LOCATION = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const RESERVED_LOCATIONS = new Set(["kernel", "host", "local", "external", "localhost"]);
 
@@ -133,19 +159,29 @@ export function networkLocalOf(db: Database.Database, nodeId: string, bound = fa
 }
 
 /** Why `--hub --as <address>` can't bind this seat, or null: the address the hub assigned must be the seat's own name (its
- *  parts 1 and 2, from Core's records, under the network's rule) at this machine's id (part 3), byte for byte, as the
- *  account path checks the address it's answered. */
+ *  parts 1 and 2, from Core's records, under the network's rule) at this computer's location on the network (part 3):
+ *  this machine's id, or a location an account names this computer by. Byte for byte, as the account path checks the
+ *  address it's answered. */
 export function directAddressProblem(db: Database.Database, nodeId: string, hubSeat: unknown, selfHostId: string | null): string | null {
   const named = networkLocalOf(db, nodeId);
   if (!named.ok) return named.message;
-  if (!selfHostId) return "This daemon hasn't resolved its host id yet. Try again once it's fully up.";
-  const location = networkLocationProblem(selfHostId);
-  if (location) return location;
-  const expected = `${named.local}@${selfHostId}`;
   const given = typeof hubSeat === "string" ? hubSeat.trim() : "";
-  if (given === expected) return null;
-  if (!given) return `No address was given. A seat joins as its own name at this machine's id, ${expected}: connect with --as ${expected}.`;
-  return `'${given}' isn't this seat's address on the network: a seat joins as its own name at this machine's id, ${expected}. Connect with --as ${expected}, the address the hub must have assigned it.`;
+  // The account may name this computer's location on a network: a seat's address there is as much its own.
+  const enrolled = enrolledLocations(db);
+  if (enrolled.some((location) => given === `${named.local}@${location}`)) return null;
+  if (enrolled.length === 0) {
+    if (!selfHostId) return "This daemon hasn't resolved its host id yet. Try again once it's fully up.";
+    const location = networkLocationProblem(selfHostId);
+    if (location) return location;
+  }
+  const own = selfHostId && networkLocationProblem(selfHostId) === null ? [selfHostId] : [];
+  const expected = [...new Set([...own, ...enrolled])].map((location) => `${named.local}@${location}`);
+  if (expected.includes(given)) return null;
+  const which = expected.length === 1 ? expected[0]! : `one of ${expected.join(", ")}`;
+  const as = expected.length === 1 ? `--as ${expected[0]}` : "--as and the one of these the hub assigned it";
+  if (!given) return `No address was given. A seat joins as its own name at this computer's location on the network, ${which}: connect with ${as}.`;
+  return `'${given}' isn't this seat's address on the network: a seat joins as its own name at this computer's location on the network, ${which}. `
+    + (expected.length === 1 ? `Connect with ${as}, the address the hub must have assigned it.` : `Connect with ${as}.`);
 }
 
 /** What in a pod or member breaks the lowercase-letters-and-digits rule, in words. */
@@ -253,8 +289,9 @@ type AnsweredParticipant =
   | { kind: "held"; local?: undefined; held: string; connection: string | null; previous: string | null }
   | { kind: "unreadable"; local?: undefined; connection?: undefined; previous?: undefined };
 
-/** What the account answers for the installation's participant list. */
-interface Identities { participants: AnsweredParticipant[]; mcp: string; network: EnrolledNetwork }
+/** What the account answers for the installation's participant list, and the location its addresses were checked at
+ *  (`answeredLocation`). */
+interface Identities { participants: AnsweredParticipant[]; mcp: string; network: EnrolledNetwork; location: string }
 
 /** A participant as it's sent. A seat whose name keeps the network's rule goes by its own name (`local`), and one whose
  *  name breaks it is `held` (the words why), with no name: either way with its connection once the hub has issued one,
@@ -422,7 +459,7 @@ export class NetworkInstallationStore {
           const known = this.list().find((i) => i.site === site && i.installationId === next.installation.id);
           if (known) {
             // The choice goes with the enrollment the person named; a renewal of another one keeps that one's choice.
-            const kept = this.keepRetry(known, next.key, next.network, known.id === current.id && input.share);
+            const kept = this.keepRetry(known, next.key, next.network, next.location, known.id === current.id && input.share);
             if (known.id === current.id) return kept;
             throw new RenewedElsewhere(
               `The account renewed ${networkName(known)} (${known.id}); its new key is kept here. ${networkName(current)} (${current.id}) wasn't replaced. Use a code for the network you want to replace.`, known.id);
@@ -443,29 +480,32 @@ export class NetworkInstallationStore {
       // The account's same-code retry answers with the installation this daemon already holds: its new key takes the place
       // of the one here, so a key the account just gave is never thrown away.
       const known = this.list().find((i) => i.site === site && i.installationId === next.installation.id);
-      if (known) return this.keepRetry(known, next.key, next.network, input.share);
+      if (known) return this.keepRetry(known, next.key, next.network, next.location, input.share);
       const id = this.opts.newId?.() ?? `neti-${randomBytes(10).toString("hex")}`;
       const cleanup = writePrivateToken(networkInstallationKeyFile(this.home, id), next.key);
       try {
-        this.db.prepare("INSERT INTO network_installations (id, site, installation_id, name, allow_http, created_at, inventory_sharing) VALUES (?, ?, ?, ?, ?, ?, ?)")
-          .run(id, site, next.installation.id, next.installation.name, allowHttp, (this.opts.now?.() ?? new Date()).toISOString(), input.share ? "on" : null);
+        this.db.prepare("INSERT INTO network_installations (id, site, installation_id, name, allow_http, created_at, inventory_sharing, location) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+          .run(id, site, next.installation.id, next.installation.name, allowHttp, (this.opts.now?.() ?? new Date()).toISOString(), input.share ? "on" : null, next.location);
       } catch (error) {
         cleanup();
         throw error;
       }
       this.recordNetwork(id, next.network);
+      if (next.location) publishNetworkLocations(this.db);
       return this.get(id);
     });
   }
 
-  /** Keep a same-installation retry's accepted key, without ending bindings or a different selected enrollment. */
-  private keepRetry(installation: NetworkInstallation, key: string, network: EnrolledNetwork | null, share = false): NetworkInstallation {
+  /** Keep a same-installation retry's accepted key, without ending bindings or a different selected enrollment. A location
+   *  the answer names is kept too; an answer without one leaves the enrollment's as it is. */
+  private keepRetry(installation: NetworkInstallation, key: string, network: EnrolledNetwork | null, location: string | null, share = false): NetworkInstallation {
     const file = networkInstallationKeyFile(this.home, installation.id);
     const staged = `${file}.next`;
     rmSync(staged, { force: true });
     writePrivateToken(staged, key);
     renameSync(staged, file);
     if (share) this.db.prepare("UPDATE network_installations SET inventory_sharing = 'on' WHERE id = ?").run(installation.id);
+    if (location && location !== installation.location) this.storeLocation(installation.id, location);
     this.recordNetwork(installation.id, network);
     return this.get(installation.id);
   }
@@ -523,8 +563,9 @@ export class NetworkInstallationStore {
     throw new NetworkBindingError("network_selection_needed", `${lead} Name the network with ${how}: ${choices(among)}.`, 409);
   }
 
-  /** The code, with this daemon's host id, for an account installation and its key. */
-  private async exchange(site: string, code: string, instance: string, until: number): Promise<{ installation: { id: string; name: string | null }; key: string; network: EnrolledNetwork | null }> {
+  /** The code, with this daemon's host id, for an account installation and its key, and the location the account names
+   *  this computer by on its network when it names one (`installation.location`). */
+  private async exchange(site: string, code: string, instance: string, until: number): Promise<{ installation: { id: string; name: string | null }; key: string; network: EnrolledNetwork | null; location: string | null }> {
     let answer;
     try {
       // The machine's name is display only: the account keys the installation on `instance`. Without a name, none is sent.
@@ -551,12 +592,12 @@ export class NetworkInstallationStore {
       }
       throw new NetworkBindingError("account_unavailable", `The account couldn't answer (${answer.status}). If the code is still current, try again with it; otherwise get a new one.`, 503);
     }
-    const body = (answer.body ?? {}) as { installation?: { id?: unknown; name?: unknown }; key?: unknown };
+    const body = (answer.body ?? {}) as { installation?: { id?: unknown; name?: unknown; location?: unknown }; key?: unknown };
     if (typeof body.installation?.id !== "string" || typeof body.key !== "string" || !body.key || /\s/.test(body.key)) {
       throw new NetworkBindingError("account_unexpected", "The account's answer to the enroll had no installation or key.", 502);
     }
     return { installation: { id: body.installation.id, name: typeof body.installation.name === "string" ? body.installation.name : null }, key: body.key,
-      network: answeredNetwork(answer.body) };
+      network: answeredNetwork(answer.body), location: this.readLocation(body.installation.location, `the enroll at ${site}`) };
   }
 
   /** The new key goes in beside the old one and takes its place, then the row and the old installation's active bindings
@@ -567,7 +608,7 @@ export class NetworkInstallationStore {
    *  end the old installation, which drops its names there (best effort: a lost or refused key doesn't undo the replace).
    *  The ended bindings are returned with whether that was confirmed, and any cleanup that didn't finish. */
   private async replace(bindings: NetworkBindingStore, old: NetworkInstallation,
-    nextEnroll: { installation: { id: string; name: string | null }; key: string; network: EnrolledNetwork | null }, allowHttp: number, instance: string, until: number, share: boolean): Promise<EnrollResult> {
+    nextEnroll: { installation: { id: string; name: string | null }; key: string; network: EnrolledNetwork | null; location: string | null }, allowHttp: number, instance: string, until: number, share: boolean): Promise<EnrollResult> {
     const next = nextEnroll.installation;
     const key = nextEnroll.key;
     // The new installation's network, unless another active enrollment here holds it; otherwise it's learned later.
@@ -590,10 +631,12 @@ export class NetworkInstallationStore {
         // The sharing choice was made for the old network: it stays only when the new code is known to be for the same one.
         // --share-inventory sets it on in this same write.
         const sameNetwork = !!old.network && !!nextEnroll.network && old.network.id === nextEnroll.network.id;
-        this.db.prepare("UPDATE network_installations SET installation_id = ?, name = ?, allow_http = ?, network_id = ?, network_handle = ?, network_label = ?, inventory_sharing = CASE WHEN ? THEN 'on' WHEN ? THEN inventory_sharing ELSE NULL END WHERE id = ?")
-          .run(next.id, next.name, allowHttp, network?.id ?? null, network?.handle ?? null, network?.label ?? null, share ? 1 : 0, sameNetwork ? 1 : 0, old.id);
+        // The location is the new installation's: the one its enroll named, or none until its account names one.
+        this.db.prepare("UPDATE network_installations SET installation_id = ?, name = ?, allow_http = ?, network_id = ?, network_handle = ?, network_label = ?, inventory_sharing = CASE WHEN ? THEN 'on' WHEN ? THEN inventory_sharing ELSE NULL END, location = ? WHERE id = ?")
+          .run(next.id, next.name, allowHttp, network?.id ?? null, network?.handle ?? null, network?.label ?? null, share ? 1 : 0, sameNetwork ? 1 : 0, nextEnroll.location, old.id);
         bindings.markDisconnected(ending.map((b) => b.id), REPLACED_REASON);
       })();
+      publishNetworkLocations(this.db);
     } catch (error) {
       // Putting a key back or removing the staged one can fail too (a full or read-only disk). Then say where each key
       // is, from the moves that finished, and say the new key is held nowhere only when that's established.
@@ -690,8 +733,9 @@ export class NetworkInstallationStore {
 
   /** Connect a seat as itself: its own name (`networkLocalOf`) is listed with the account, and the binding then reaches
    *  the account's MCP front with the new bearer, as the address, connection and network the account answered. There's
-   *  no other name to choose: a seat's network address is its own name at this machine's id, the name a cross-host send
-   *  reaches it by too. The seat, its name and this machine's id are checked first, so a refusal here sends nothing. An
+   *  no other name to choose: a seat's network address is its own name at this computer's location on the network (the
+   *  one the account names it by, or else this machine's id), the name a cross-host send reaches it by too. The seat, its
+   *  name and that location are checked first, so a refusal here sends nothing. An
    *  answer that lists the seat without a bearer had an earlier answer lost: it's dropped and listed again for a fresh one. */
   async connect(bindings: NetworkBindingStore, input: { session: unknown; network?: unknown }): Promise<NetworkBinding> {
     // One deadline with the account covers the whole connect, waiting for a turn included: a connect whose enrollment
@@ -700,7 +744,7 @@ export class NetworkInstallationStore {
     for (;;) {
       const installation = this.choose(bindings, input.session, input.network);
       this.joinable(bindings.freeSeat(input.session).nodeId);
-      this.location();
+      this.location(installation);
       const until = (deadline ??= this.deadline());
       const made = await inListTurn(installation.id, async () => {
         // In this installation's turn: checked again, with the enrollment as it is now (a replace may have run while this
@@ -710,7 +754,7 @@ export class NetworkInstallationStore {
         if (current.endedAt) return null;
         const { nodeId } = bindings.freeSeat(input.session);
         const local = this.joinable(nodeId);
-        const location = this.location();
+        this.location(current);
         const already = this.listParticipants(bindings, current).find((p) => p.local === local);
         // Its binding waits for its owner's Reconnect: the list goes again, and an answer with a new key for its connection
         // brings the same binding back (applyAnswer). No second participant is made for it.
@@ -735,12 +779,13 @@ export class NetworkInstallationStore {
           if (entry?.kind === "listed" && !entry.bearer) throw new NetworkBindingError("account_unexpected", `The account listed ${local} without a bearer, twice.`, 502);
         }
         if (!entry) throw new NetworkBindingError("account_unexpected", `The account's answer didn't list ${local}, so no binding was made.`, 502);
-        if (entry.kind === "refused") throw new NetworkBindingError(entry.refused === "address_taken" ? "address_taken" : "participant_refused", `${refusedWords(entry, location)} No binding was made.`, 409);
+        // The answer's own location: an account that names this computer's location answers it with the list.
+        if (entry.kind === "refused") throw new NetworkBindingError(entry.refused === "address_taken" ? "address_taken" : "participant_refused", `${refusedWords(entry, answer.location)} No binding was made.`, 409);
         if (entry.kind === "held") throw new NetworkBindingError("account_unexpected", `The account held ${local}, which this machine sent by a name that keeps the network's rule. No binding was made.`, 502);
         if (entry.kind !== "listed") throw new NetworkBindingError("account_unexpected", `The account's answer for ${local} couldn't be read, so no binding was made.`, 502);
         const listed = entry;
         try {
-          const problem = listedProblem(listed, local, location);
+          const problem = listedProblem(listed, local, answer.location);
           if (problem) throw new NetworkBindingError("account_unexpected", problem, 502);
           return bindings.create({ session: input.session, hubUrl: answer.mcp, hubSeat: listed.hubSeat, connection: listed.connection, network: answer.network.id,
             token: listed.bearer, allowHttp: current.allowHttp, installation: { id: current.id, name: local, account: current.installationId } });
@@ -793,12 +838,48 @@ export class NetworkInstallationStore {
     return named.local;
   }
 
-  /** This machine's location on the network, its own id, or a refusal in words that sends nothing. */
-  private location(): string {
+  /** This computer's location on an enrollment's network: the one its account named, else this machine's own id, or a
+   *  refusal in words that sends nothing. */
+  private location(installation: NetworkInstallation): string {
+    if (installation.location) return installation.location;
     const instance = this.instance();
     const problem = networkLocationProblem(instance);
     if (problem) throw new NetworkBindingError("location_not_allowed", problem, 409);
     return instance;
+  }
+
+  /** A location an account answered, when it's one a network takes; null for none. One that isn't (a reserved word, or
+   *  not a location's shape) is said in the log and ignored, and the enrollment goes on at this machine's id. */
+  private readLocation(said: unknown, where: string): string | null {
+    if (said === undefined || said === null) return null;
+    if (typeof said === "string" && networkLocationProblem(said) === null) return said;
+    const shown = typeof said === "string" ? JSON.stringify(said.slice(0, 80)) : `a ${typeof said}`;
+    this.opts.log?.(`network: ${where} named ${shown} as this computer's location on the network, which isn't a location a network takes, so it was ignored.`);
+    return null;
+  }
+
+  /** The location an identities answer's addresses are at, kept with the enrollment in the same step, so the answer and
+   *  the checks here use one location. An account that names this computer's location answers it as `location` (the
+   *  list says it may, with `locations: 1`). An answer without one is an account that names none: the addresses are at
+   *  this machine's id, as before, and a location kept from an earlier answer goes. One this version can't take is
+   *  ignored and logged, leaving what's kept as it is, and the addresses are checked at this machine's id. */
+  private answeredLocation(installation: NetworkInstallation, raw: unknown, instance: string): string {
+    const said = (raw as { location?: unknown } | null)?.location;
+    const location = this.readLocation(said, `the account's answer for ${installation.id}`);
+    // What's kept now, read afresh: an earlier list in this same turn may have changed it.
+    const kept = this.get(installation.id).location;
+    if (location) {
+      if (location !== kept) this.storeLocation(installation.id, location);
+      return location;
+    }
+    if ((said === undefined || said === null) && kept !== null) this.storeLocation(installation.id, null);
+    return instance;
+  }
+
+  /** Keep an enrollment's location, and hand this computer's locations to the address checks. */
+  private storeLocation(id: string, location: string | null): void {
+    this.db.prepare("UPDATE network_installations SET location = ? WHERE id = ?").run(location, id);
+    publishNetworkLocations(this.db);
   }
 
   /** After a binding made through the account ended here, the account stops listing its name, which revokes it there.
@@ -976,6 +1057,8 @@ export class NetworkInstallationStore {
       // never an active one without its key. The account's answer is recorded with it.
       this.db.prepare("UPDATE network_installations SET ended_at = ?, account_unenroll = ? WHERE id = ?")
         .run((this.opts.now?.() ?? new Date()).toISOString(), account, current.id);
+      // Its location, if its account named one, isn't this computer's any more.
+      publishNetworkLocations(this.db);
       try {
         rmSync(dirname(file), { recursive: true, force: true });
       } catch (error) {
@@ -1104,9 +1187,10 @@ export class NetworkInstallationStore {
   }
 
   /** Send this installation's whole participant list (`listParticipants`, and the seat being connected, which has no
-   *  connection yet), as `{instance, host, hostLabel, participants: [{local, connection?}], leads, runtimes?}`: `host` is
-   *  this machine's id, the address's location, `hostLabel` its name for display only, and `runtimes` each listed seat's
-   *  runtime by its name, when any is known (runtimesFor). The answer is what this account
+   *  connection yet), as `{instance, host, locations, hostLabel, participants: [{local, connection?}], leads, runtimes?}`:
+   *  `host` is this machine's id, `locations: 1` says the account may name this computer's location on its network
+   *  instead (its answer's `location`, answeredLocation), `hostLabel` is its name for display only, and `runtimes` each
+   *  listed seat's runtime by its name, when any is known (runtimesFor). The answer is what this account
    *  installation now lists. Each listed seat's binding is brought up to date from it (`applyAnswer`), and a binding that
    *  ended while listed under it, missing from it, is confirmed dropped. A name listed under an earlier installation is
    *  never confirmed here. */
@@ -1132,7 +1216,7 @@ export class NetworkInstallationStore {
       const runtimes = this.runtimesFor(sent);
       runtimesText = JSON.stringify(runtimes);
       const idOf = (p: Listed) => (p.connection ? { connection: p.connection } : p.previous ? { previous: p.previous } : {});
-      return this.call(installation.site, "PUT", "/api/connector/identities", key, { instance, host: instance, ...(hostLabel ? { hostLabel } : {}),
+      return this.call(installation.site, "PUT", "/api/connector/identities", key, { instance, host: instance, locations: 1, ...(hostLabel ? { hostLabel } : {}),
         participants: sent.map((p) => (p.local ? { local: p.local, ...idOf(p) } : { held: "name_rule", ...idOf(p) })), leads,
         ...(runtimesText !== "{}" ? { runtimes } : {}) }, until);
     };
@@ -1173,6 +1257,8 @@ export class NetworkInstallationStore {
       throw new NetworkBindingError("account_unavailable", `The account couldn't answer (${answer.status}). Try again.`, 503);
     }
     const body = readIdentities(answer.body);
+    // Kept before any binding is brought up to date, and checked against: the location this answer's addresses are at.
+    const location = this.answeredLocation(installation, answer.body, instance);
     // A held participant is still listed there: only one the answer doesn't have at all is dropped.
     const listedConnections = new Set(body.participants.flatMap((p) => ((p.kind === "listed" || p.kind === "held") && p.connection ? [p.connection] : [])));
     const listedLocals = new Set(body.participants.flatMap((p) => (p.kind === "listed" ? [p.local] : [])));
@@ -1183,14 +1269,14 @@ export class NetworkInstallationStore {
       }
     }
     this.recordNetwork(installation.id, body.network);
-    this.applyAnswer(bindings, sent, body, instance);
+    this.applyAnswer(bindings, sent, body, location);
     // The account has this list's runtimes now: a refresh sends them again only once they change. A list it took doesn't
     // say it takes runtimes on their own, so a bad_names hour for this account installation still holds.
     const held = runtimesSent.get(installation.id);
     const hold = held?.unsupported === true && held.account === installation.installationId
       ? { retryAt: held.retryAt, refused: held.refused, unsupported: true } : {};
     runtimesSent.set(installation.id, { account: installation.installationId, runtimes: runtimesText, ...hold });
-    return body;
+    return { ...body, location };
   }
 
   /** Each listed seat's binding as the account answered it, written in place, so the binding keeps its id, receipts and
@@ -1202,9 +1288,9 @@ export class NetworkInstallationStore {
    *  and the seat connects again. An answer with no key keeps the key the binding holds. One that says the account has the
    *  seat disconnected (its owner holds it there) ends the binding here and keeps it listed, waiting for its owner's
    *  Reconnect; an answer with a new key for the binding's own connection gives the same binding that key, active again.
-   *  An answer that can't be stored (an address that isn't the seat's own name at this machine's id, a missing or different
+   *  An answer that can't be stored (an address that isn't the seat's own name at this computer's location, a missing or different
    *  connection) changes nothing and is recorded on the binding in words; never stored, never taken on trust. */
-  private applyAnswer(bindings: NetworkBindingStore, sent: Listed[], answer: Identities, location: string): void {
+  private applyAnswer(bindings: NetworkBindingStore, sent: Listed[], answer: Omit<Identities, "location">, location: string): void {
     for (const participant of sent) {
       if (!participant.bindingId) continue;
       const binding = bindings.get(participant.bindingId);
@@ -1273,7 +1359,7 @@ export class NetworkInstallationStore {
       // participant revived by the account after a plain drop, on its connection with a new key: the old key is dead there,
       // so the same binding takes the connection and the key, and is active on them.
       if (participant.previous !== null && !participant.connection && entry.bearer) {
-        // The address is checked first, as for every listed answer: one that isn't the seat's own name at this machine's id
+        // The address is checked first, as for every listed answer: one that isn't the seat's own name at this computer's location
         // changes nothing (no key, connection or address stored), and is said on the binding.
         const wrong = listedProblem(entry, local, location);
         if (wrong) { this.note(bindings, binding, wrong); continue; }
@@ -1380,7 +1466,7 @@ export class NetworkInstallationStore {
 /** The account's identities answer, read as OpenRig 0.8.2 takes it: each participant by its own name (`local`), listed or
  *  refused, the MCP front and the network. An answer of the earlier shape (participants by `name`, or no `network`) is
  *  refused in words naming what's missing, never read another way. */
-function readIdentities(raw: unknown): Identities {
+function readIdentities(raw: unknown): Omit<Identities, "location"> {
   const body = (raw ?? {}) as { participants?: unknown; mcp?: unknown };
   if (!Array.isArray(body.participants) || typeof body.mcp !== "string" || !body.mcp) {
     throw new NetworkBindingError("account_unexpected", "The account's answer had no participants or MCP front.", 502);
@@ -1409,15 +1495,16 @@ function readIdentities(raw: unknown): Identities {
   return { participants, mcp: body.mcp, network };
 }
 
-/** What's wrong with a listed participant's answer for the seat sent as `local` from this machine (`location`), or null:
- *  its connection must be there, and its address must be exactly `<local>@<location>`, the seat's own name at this
- *  machine's id, compared byte for byte. `bearer`: whether a new participant's bearer must be there too. */
+/** What's wrong with a listed participant's answer for the seat sent as `local` from this computer, at its `location` on
+ *  the network, or null: its connection must be there, and its address must be exactly `<local>@<location>`, the seat's
+ *  own name at this computer's location, compared byte for byte. `bearer`: whether a new participant's bearer must be
+ *  there too. */
 function listedProblem(entry: Extract<AnsweredParticipant, { kind: "listed" }>, local: string, location: string, bearer = true):
   string | null {
   const expected = `${local}@${location}`;
   if (!entry.connection) return `The account listed ${local} without its connection (connection), which this version of OpenRig matches its work by. Nothing was stored.`;
   if (!entry.hubSeat) return `The account listed ${local} without its address on the network (hubSeat). Nothing was stored.`;
-  if (entry.hubSeat !== expected) return `The account answered the address ${entry.hubSeat} for ${local}, but this seat's address is ${expected}: its own name at this machine's id. Nothing was stored.`;
+  if (entry.hubSeat !== expected) return `The account answered the address ${entry.hubSeat} for ${local}, but this seat's address is ${expected}: its own name at this computer's location on the network. Nothing was stored.`;
   if (bearer && !entry.bearer) return `The account listed ${local} without a bearer.`;
   return null;
 }
@@ -1430,7 +1517,7 @@ function refusedWords(entry: Extract<AnsweredParticipant, { kind: "refused" }>, 
   // The account's own sentence, without its closing stop: one is added after what follows it.
   const said = entry.message?.replace(/[.!\s]+$/, "") || null;
   if (entry.refused === "address_taken") {
-    return `The network refused ${seat}: ${said ?? `the address ${address} is already taken there`}${holder}. Another machine on this network has this machine's id (${location}), so their seats would share addresses.`;
+    return `The network refused ${seat}: ${said ?? `the address ${address} is already taken there`}${holder}. Another computer on this network has this computer's location (${location}), so their seats would share addresses.`;
   }
   return `The network refused ${seat} (${entry.refused})${said ? `: ${said}` : ""}${holder}.`;
 }

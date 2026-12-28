@@ -325,15 +325,15 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
         }
         for (const problem of replaced?.problems ?? []) lines.push(`Replaced, with cleanup left over: ${problem}`);
         lines.push(sharingLine(i as unknown as Installation));
-        lines.push("Connect a seat with rig network connect <seat>: it joins as its own name at this machine's id.");
+        lines.push("Connect a seat with rig network connect <seat>: it joins as its own name at this computer's location on the network.");
         return lines.join("\n");
       });
     });
 
   cmd.command("connect")
     .description("Connect a local seat to its network: through the enrolled account, as its own name, or with a hub URL and token file. With --binding, carry a held seat's binding to it")
-    .argument("<seat>", "The local seat to connect (its name, pod-seat@rig). Its address on the network is that name at this machine's id, pod-seat@rig@location")
-    .option("--as <address>", "With --hub only: the seat's address the hub assigned, pod-seat@rig@location, where the location is this machine's id")
+    .argument("<seat>", "The local seat to connect (its name, pod-seat@rig). Its address on the network is that name at this computer's location on the network, pod-seat@rig@location")
+    .option("--as <address>", "With --hub only: the seat's address the hub assigned, pod-seat@rig@location, at this computer's location on the network")
     .option("--hub <url>", "The hub's MCP URL, to connect without the account (with --token-file and --as)")
     .option("--token-file <path>", "A file holding the participant's token (with --hub)")
     .option("--allow-http", "Accept a plain-http hub for this binding: its token and work cross the network unencrypted")
@@ -378,12 +378,12 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
         return;
       }
       if (!opts.hub && opts.as !== undefined) {
-        console.error(`Through the account, a seat joins the network as its own name, so there's no name to give: run rig network connect ${seat} without --as. Its address is its name at this machine's id.`);
+        console.error(`Through the account, a seat joins the network as its own name, so there's no name to give: run rig network connect ${seat} without --as. Its address is its name at this computer's location on the network.`);
         process.exitCode = 1;
         return;
       }
       if (opts.hub && !opts.as) {
-        console.error("With --hub, give --as <address>: the seat's address the hub assigned, pod-seat@rig@location, where the location is this machine's id.");
+        console.error("With --hub, give --as <address>: the seat's address the hub assigned, pod-seat@rig@location, at this computer's location on the network.");
         process.exitCode = 1;
         return;
       }

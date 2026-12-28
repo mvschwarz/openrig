@@ -608,6 +608,19 @@ describe("agent network increment A: OAuth-connected assistants work with each o
     expect(row(successorOf(qitemId))).toMatchObject({ destinationSession: "scout@team-b" });
   });
 
+  // An account may name this computer's location on its network (`scout@team-b@mac-mini`): a room seat's address there is
+  // this machine's seat too, as at this machine's id. Red before: it read as another machine, out of the connection's reach.
+  it("a member reaches a room seat by its address at a location an account names this computer by, and no other location", async () => {
+    twoNetworks();
+    db.prepare("INSERT INTO network_installations (id, site, installation_id, name, allow_http, created_at, location) VALUES (?, ?, ?, ?, 0, ?, ?)")
+      .run("neti-0123456789abcdef0123", "https://account.example/", "inst-1", "lab", "2026-12-14T00:00:00.000Z", "mac-mini");
+    answers.set(M.key, memberAnswer(`helper@${RIG}`, "con_helper"));
+    const m = await connect((await listen()).url, M);
+    const byLocation = createdId(await m("rig_queue_create", { destination: "scout@team-b@mac-mini", body: "the room's scout, at this computer's location" }));
+    expect(row(byLocation)).toMatchObject({ sourceSession: `helper@${RIG}`, destinationSession: "scout@team-b" });
+    expect(await m("rig_queue_create", { destination: "scout@team-b@mac-studio", body: "not through this connection" })).toMatchObject(refusedHere);
+  });
+
   it("a member's team is its room: each rig's room seats only, its lead only when in the room; whoami and capture stay in the room", async () => {
     twoNetworks();
     seat("team-c", "solo");

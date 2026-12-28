@@ -13,7 +13,11 @@ import { loadHostBindings, describeBindingConflict, type HostBindingsFile } from
  * added only to leave a network. A 3-part target `X@Y@L` resolves in this
  * order (CLI edge ONLY — the daemon never sees a 3-part session string):
  *   1. `L` is this daemon's own self-host id: this machine (the suffix is
- *      stripped, no cross-host route).
+ *      stripped, no cross-host route). So is a location an account names
+ *      this computer by on one of its networks (the daemon's enrollments
+ *      say it, in the network view), checked once steps 2 and 3 match
+ *      nothing and there's no --host, so a target that names a registered
+ *      host, or goes to an explicit one, never waits on that read.
  *   2. `L` equals a registry entry's KNOWN MACHINE ID — its declared `hostId`,
  *      then a learned binding's — across the whole registry: that host. One
  *      machine listed twice (an ssh and an http entry, say) is the entry whose
@@ -101,17 +105,19 @@ export interface CrossHostNetworkBinding {
   networkId: string | null;
 }
 
-/** What the daemon says about this machine's network bindings, or why it couldn't be read. */
+/** What the daemon says about this machine's network bindings, and the locations accounts name this computer by on its
+ *  networks (each active enrollment's, when its account names one), or why it couldn't be read. */
 export type CrossHostNetworkView =
-  | { ok: true; bindings: readonly CrossHostNetworkBinding[] }
+  | { ok: true; bindings: readonly CrossHostNetworkBinding[]; locations?: readonly string[] }
   | { ok: false; error: string };
 
 export type CrossHostNetworkLoader = () => Promise<CrossHostNetworkView>;
 
-/** Read this machine's network bindings from its daemon. Only a 200 with a `bindings` list counts as read. */
+/** Read this machine's network bindings, and its locations on its networks, from its daemon. Only a 200 with a
+ *  `bindings` list counts as read. */
 export async function loadCrossHostNetworkView(client: Pick<DaemonClient, "get">): Promise<CrossHostNetworkView> {
   try {
-    const res = await client.get<{ bindings?: unknown; error?: unknown }>("/api/network/bindings");
+    const res = await client.get<{ bindings?: unknown; installations?: unknown; error?: unknown }>("/api/network/bindings");
     if (res.status >= 400) {
       const why = typeof res.data?.error === "string" && res.data.error.length > 0 ? `: ${res.data.error}` : "";
       return { ok: false, error: `the daemon answered HTTP ${res.status}${why}` };
@@ -124,7 +130,13 @@ export async function loadCrossHostNetworkView(client: Pick<DaemonClient, "get">
         state: typeof b["state"] === "string" ? b["state"] : "",
         networkId: typeof b["networkId"] === "string" && b["networkId"].length > 0 ? b["networkId"] : null,
       }));
-    return { ok: true, bindings };
+    // The same answer lists the active enrollments, each with the location its account names this computer by, if any.
+    const enrollments = Array.isArray(res.data?.installations) ? res.data.installations : [];
+    const locations = [...new Set(enrollments.flatMap((i) => {
+      const location = i !== null && typeof i === "object" ? (i as Record<string, unknown>)["location"] : undefined;
+      return typeof location === "string" && location.length > 0 ? [location] : [];
+    }))];
+    return { ok: true, bindings, ...(locations.length > 0 ? { locations } : {}) };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
@@ -265,7 +277,8 @@ export async function resolveCrossHostTarget(
   // resolvesToLocalHost's self-id branch). A NON-self suffix is NOT matched here
   // and goes on to the registry steps below. C1 fail-open: when selfHostId is
   // absent (daemon down / pre-reconcile / unknown), this branch is skipped.
-  if (typeof selfHostId === "string" && selfHostId.length > 0 && suffix === selfHostId) {
+  /** The location is this computer: the suffix is stripped, with no cross-host route (a local send). */
+  const thisComputer = async (): Promise<CrossHostTargetResolution | CrossHostTargetConflict> => {
     const refusal = await networkPartRefusal?.();
     if (refusal) return refusal;
     if (explicitHost !== undefined && explicitHost !== suffix) {
@@ -276,7 +289,8 @@ export async function resolveCrossHostTarget(
     }
     // Routes home: strip the self-suffix, no cross-host sugarHost (local send).
     return { ok: true, target: base, sugarHost: undefined, localHost: true, hint: undefined, ...noticed() };
-  }
+  };
+  if (typeof selfHostId === "string" && selfHostId.length > 0 && suffix === selfHostId) return thisComputer();
 
   const loader = registryLoader ?? loadHostRegistry;
   const registry = loader();
@@ -340,6 +354,8 @@ export async function resolveCrossHostTarget(
   // Without one, whether this machine is on a network decides.
   if (explicitHost !== undefined) return { ok: true, target: rawTarget, sugarHost: undefined, hint: unregisteredHint, ...noticed() };
   const known = await network();
+  // A location an account names this computer by on one of its networks is this computer, as its own id is.
+  if (known.ok && known.locations?.includes(suffix)) return thisComputer();
   if (!known.ok) {
     // These verbs never reach the network, so a view that can't be read refuses nothing: today's pass-through and hint, said.
     unread ??= networkUnreadNotice(known.error, `whether '${suffix}' is a machine on your network`);
