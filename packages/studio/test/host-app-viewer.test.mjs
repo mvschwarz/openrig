@@ -7,7 +7,12 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { createHost, PERSON_HEADER } from "../server/host.mjs";
 
-const people = (list) => async (u) => String(u).includes("/api/gateway/connections") ? Response.json({ humans: list }) : new Response("{}", { status: 404 });
+let peopleReads = 0;
+const people = (list) => async (u) => {
+  if (!String(u).includes("/api/gateway/connections")) return new Response("{}", { status: 404 });
+  peopleReads++;
+  return list === "hang" ? new Promise(() => {}) : Response.json({ humans: list });
+};
 
 async function host(t, humans, extra = {}) {
   const seen = [];
@@ -31,7 +36,8 @@ test("Core's only person is named on every request to the SDK, whatever the brow
   assert.deepEqual(await h.get("/api/context", { [PERSON_HEADER]: "someone-else" }), { url: "/api/context", person: "owner" }, "a browser's copy never passes");
   // The "Viewing as" pick is a view of someone else's queue, never who is looking.
   assert.deepEqual(await h.get("/api/context", { cookie: "studio_person=sam" }), { url: "/api/context", person: "owner" });
-  assert.deepEqual(await h.get("/surfaces/observatory.html"), { url: "/surfaces/observatory.html", person: "owner" }, "an app's page too, not only its API reads");
+  // An app's page and its assets never read who's looking (only its API reads do), so they never wait on the people read for it.
+  assert.deepEqual(await h.get("/surfaces/observatory.html"), { url: "/surfaces/observatory.html", person: null });
 });
 
 test("the configured person stands for this port's owner; several people and none configured names no one", async (t) => {
@@ -45,4 +51,25 @@ test("the configured person stands for this port's owner; several people and non
 test("an id that isn't plain ASCII is sent percent-encoded (header values are bytes)", async (t) => {
   const h = await host(t, [{ entityId: "renée", displayName: "Renée" }]);
   assert.equal((await h.get("/api/context")).person, "ren%C3%A9e");
+});
+
+test("an app's request never waits on Core's people read: a hung read sends it on at once, naming no one yet; a configured person reads nothing", async (t) => {
+  const hung = await host(t, "hang");
+  const t0 = Date.now();
+  assert.deepEqual(await hung.get("/api/context"), { url: "/api/context", person: null });
+  assert.ok(Date.now() - t0 < 1000, `waited ${Date.now() - t0} ms on the people read`);
+  peopleReads = 0;
+  const configured = await host(t, "hang", { person: "sam" });
+  const t1 = Date.now();
+  assert.equal((await configured.get("/api/context")).person, "sam");
+  assert.ok(Date.now() - t1 < 1000, `waited ${Date.now() - t1} ms`);
+  assert.equal(peopleReads, 0, "a configured person needs no people read");
+});
+
+test("once the people read has answered, later requests use what it said without asking again", async (t) => {
+  const h = await host(t, [{ entityId: "owner", displayName: "jdoe" }]);
+  assert.equal((await h.get("/api/context")).person, "owner");
+  const before = peopleReads;
+  for (let i = 0; i < 5; i++) await h.get("/api/context");
+  assert.ok(peopleReads - before <= 1, `${peopleReads - before} people reads for five app requests`);
 });

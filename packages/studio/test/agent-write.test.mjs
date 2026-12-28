@@ -12,10 +12,11 @@ const KEY = "k-0123456789abcdef0123456789abcdef";
 const SEAT = "dev-impl@team";
 
 async function host(t, { daemonKey = KEY, live = [SEAT], apps = [{ id: "quickstart", frame: "/surfaces/quickstart.html" }], cut = false, huge = false } = {}) {
-  const seen = [];
+  const seen = [], persons = [];
   const sdk = http.createServer((req, res) => {
     let body = ""; req.on("data", (c) => { body += c; }); req.on("end", () => {
       seen.push({ method: req.method, url: req.url, origin: req.headers.origin, body: body ? JSON.parse(body) : null });
+      persons.push(req.headers["x-openrig-person"] ?? null);
       // cut: the runtime sends its 200 headers, then the connection drops before the body is done.
       if (cut) { res.writeHead(200, { "content-type": "application/json", "content-length": "100" }); res.write('{"ok":'); setTimeout(() => res.destroy(), 20); return; }
       // huge: an answer longer than Studio carries back (1 MB), sent in pieces with no length given.
@@ -41,7 +42,7 @@ async function host(t, { daemonKey = KEY, live = [SEAT], apps = [{ id: "quicksta
     const r = await fetch(`http://127.0.0.1:${cfg.port}${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
     return { status: r.status, body: await r.json().catch(() => null) };
   };
-  return { send, seen, cfg };
+  return { send, seen, persons, cfg };
 }
 
 test("the key compare: the same secret matches; another, an empty one or none never does", () => {
@@ -123,4 +124,16 @@ test("a browser page's own app calls are unchanged: an agent claim on that path 
   const r = await fetch(`http://127.0.0.1:${h.cfg.port}/api/drive`, { method: "POST", headers: { "content-type": "application/json", "x-openrig-session": SEAT }, body: "{}" });
   assert.equal(r.status, 403, "no Origin: the page's rule");
   assert.deepEqual(h.seen, []);
+});
+
+test("an agent's focus keeps its seat: the seat goes as the identity header, so the apps runtime's verified attribution names it", async (t) => {
+  // Core starts the apps runtime with x-openrig-person as its identity header; a verified header wins over the body's `by`, and with none
+  // the runtime records no one. So an agent's own write carries its checked seat there too (percent-encoded: a seat has an "@").
+  const h = await host(t);
+  for (const verb of ["focus", "drive", "annotations"]) {
+    await h.send(`/api/studio/agent-write/quickstart/${verb}`, { body: verb === "annotations" ? { scope: "s", records: [] } : { selection: "row-3" } });
+    assert.equal(h.persons.at(-1), encodeURIComponent(SEAT), verb);
+  }
+  await h.send("/api/studio/agent-write/quickstart/focus?since=0", { method: "GET" });
+  assert.equal(h.persons.at(-1), encodeURIComponent(SEAT), "a read names the seat too");
 });
