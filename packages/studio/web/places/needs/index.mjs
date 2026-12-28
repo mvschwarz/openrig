@@ -789,9 +789,14 @@ function actionCard(i, r, data, named = null) {
     w.includes(" · ") ? html`<span title=${partyAddress(from)}>${w}</span>` : w}${!closed && isNew(i) ? html` <span class="nd-new">${NWORDS.newWord}</span>` : nothing}</span></div><b class="ttl"><span>${i.title ?? ""}</span></b>${
     closed ? (typeof i.closedLine === "string" && i.closedLine ? html`<p class="sub" data-closed-line>${i.closedLine}</p>` : nothing) : text ? html`<p class="sub" data-action-text>${text}</p>` : nothing}</div><span class="qa">${go}${later}</span></div></article>`;
 }
+/** Whether an item is drawn by the action card: a usable action (a non-empty href and label) on an item with nothing to answer, by what the
+ *  item is (no questions, no decision, no decision revision), never by whether it can still be answered, so a closed question keeps its
+ *  recorded answer. Anything else, a malformed action included, is drawn as on any card. @param {any} i */
+export const isActionCard = (i) => typeof i?.action?.href === "string" && i.action.href.trim() !== "" && typeof i.action.label === "string" && i.action.label.trim() !== ""
+  && !(i.ask?.questions?.length) && i.ask?.intent !== "decision" && !i.revision;
 function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = null, evidenceHtml = "") {
   if (i.recovery) return recoveryCard(i);
-  if (i.action) return actionCard(i, r, data, named);
+  if (isActionCard(i)) return actionCard(i, r, data, named);
   const open = r.open === keyOf(i);
   const n = notes.get(keyOf(i));
   const qsList = i.ask?.questions ?? null;

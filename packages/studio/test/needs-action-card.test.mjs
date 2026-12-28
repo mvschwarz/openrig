@@ -2,7 +2,7 @@
 // connect a chat. It reads from that agent, with its words, its one action and Later, and nothing to answer or refuse (no answer box, Done,
 // Ask or Decline). Once closed, History shows its closing words (i.closedLine), never "an answer was recorded".
 import test from 'node:test'; import assert from 'node:assert/strict';
-import needsPlace from '../web/places/needs/index.mjs';
+import needsPlace, { isActionCard } from '../web/places/needs/index.mjs';
 import { fakeEl } from './browser/tpl-string.mjs';
 
 const ADVISOR = 'advisor-lead@kernel@studio-box';
@@ -58,4 +58,24 @@ test("a page of the site outside Studio loads whole (target _self), so the shell
 test('an external action opens in a new tab, marked ↗', async () => {
   const c = cardHtml(await draw([card({ action: { label: 'Open Claude', href: 'https://claude.ai', external: true } })]));
   assert.match(c, /data-card-action href="https:\/\/claude\.ai" target="_blank" rel="noopener">Open Claude ↗<\/a>/);
+});
+
+test("an item with questions keeps its answer controls even when it carries an action: the action card is for nothing to answer", async () => {
+  const q = card({ ask: { questions: [{ id: "q1", question: "Ship it?", options: [{ id: "y", label: "Ship" }, { id: "n", label: "Wait" }] }] } });
+  assert.equal(isActionCard(q), false);
+  const html = await draw([q]);
+  assert.doesNotMatch(html, /data-action-card=/, "drawn as a question card");
+  assert.match(html, /Ship it\?|data-pick=|data-answer-open=/, "its answer controls are there");
+  assert.equal(isActionCard(card({ ask: { intent: "decision", questions: [] } })), false, "a decision isn't an action card");
+  assert.equal(isActionCard(card({ revision: "r1" })), false, "a decision revision isn't either");
+});
+
+test("a malformed action counts as no action: the item draws exactly as an ordinary card", async () => {
+  for (const action of [{ label: "Go" }, { href: "", label: "Go" }, { href: "/x", label: "  " }, { href: 7, label: "Go" }, "nope"]) {
+    const it = card({ action });
+    assert.equal(isActionCard(it), false, JSON.stringify(action));
+    const html = await draw([it]);
+    assert.doesNotMatch(html, /data-action-card=/, JSON.stringify(action));
+  }
+  assert.equal(isActionCard(card()), true, "a usable action with nothing to answer is still the action card");
 });
