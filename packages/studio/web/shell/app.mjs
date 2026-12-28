@@ -479,7 +479,9 @@ document.addEventListener("click", (e) => {
   if (t.tagName === "A" && t.dataset.place && t.getAttribute("slot") === "tools" && parse().place.id === t.dataset.place) { e.preventDefault(); toggleSidebar(t); return; }
   // A link whose own handler already took the click (a document card opening its reading in the drawer, peekDoc) isn't followed as well
   // (the card opened the drawer and then the page went to Files, so the drawer came up empty and the sidebar reloaded).
-  if (t.tagName === "A" && !e.defaultPrevented) {
+  // A chooser entry that opens another network (data-network-link) is a whole page of its own: the browser goes there, never this page's
+  // in-place route, so the host serves that network.
+  if (t.tagName === "A" && !e.defaultPrevented && t.dataset.networkLink === undefined) {
     const h = t.getAttribute("href") ?? "";
     if (h.startsWith("/") && !h.startsWith("//") && !h.startsWith("/api/") && !h.startsWith("/.openrig/") && !t.target && !e.metaKey && !e.ctrlKey && !e.shiftKey && e.button === 0) { e.preventDefault(); go(h); }
   }

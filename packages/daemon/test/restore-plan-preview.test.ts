@@ -198,7 +198,8 @@ describe("FR-6 restore-plan token state", () => {
     expect(p.nodes[0]!.tokenState).toBe("present");
     expect(p.nodes[0]!.provenance).toBe("adoption");
     expect(p.nodes[0]!.lastVerified).toBe(FRESH);
-    expect(p.nodes[0]!.runtimePrompt).toMatch(/Claude session picker/);
+    // Claude is resumed by its conversation's id, so no session list is forecast for it.
+    expect(p.nodes[0]!.runtimePrompt).toBeUndefined();
   });
 
   // THE survival-critical case (§2.4): a present token whose last probe returned
