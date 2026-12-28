@@ -10,6 +10,7 @@ import { startPiRecoveryServer, type RunnerRecoveryReply } from "../src/adapters
 import type { PiRunnerState } from "../src/adapters/pi-runner-protocol.js";
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
+import { CLAUDE_MCP_SERVER_PROMPT, CLAUDE_MCP_SERVER_PROMPT_NUMBERED, MINE_PROMPT_REASON } from "./fixtures/claude-mcp-server-prompt.js";
 import { isEffectivelyRunning } from "../src/domain/ps-projection.js";
 import { TerminalAdapter } from "../src/adapters/terminal-adapter.js";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
@@ -872,6 +873,41 @@ describe("RestoreOrchestrator", () => {
       expect(result.launched?.[0]?.status).toBe("resumed");
       expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["a-newer-row"]));
       expect(vi.mocked(claude.resume).mock.calls.flat()).not.toContain("worker-conversation");
+    });
+
+    // rig launch <rig> --seats a,b names its seats as the one-seat launch does: each resumes what a one-seat launch of it would,
+    // its current conversation, not the older one the automatic snapshot recorded.
+    it("a --seats launch resumes each named seat's current conversation, as the one-seat launch does", async () => {
+      const { original, lead, fresh } = freshOccupantWithoutId();
+      sessionRegistry.updateStatus(fresh.id, "exited");
+      const newer = sessionRegistry.registerSession(lead.id, "r99-newer");
+      sessionRegistry.updateResumeToken(newer.id, "claude_id", "a-newer-row");
+      sessionRegistry.updateStatus(newer.id, "exited");
+      const claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "a-newer-row") })
+        .launchNodeSubset(original.rigId, ["lead"], { namedSeats: true });
+      expect(result.launched?.[0]?.status).toBe("resumed");
+      expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["a-newer-row"]));
+    });
+
+    // The case behind the one-seat-per-command advice: the snapshot's occupant has its own conversation id, and the seat has run
+    // a newer conversation since. A --seats launch resumes the newer one, as the one-seat launch does, never the older one.
+    it("a --seats launch over a snapshot older than the seat's current conversation resumes the current one", async () => {
+      const original = seedRigAndSnapshot({ nodes: [
+        { logicalId: "lead", role: "lead", runtime: "claude-code" },
+        { logicalId: "worker", role: "worker", runtime: "claude-code" },
+      ], edges: [], resumeType: "claude_id", resumeToken: "older-conversation" });
+      const lead = original.data.nodes.find(node => node.logicalId === "lead")!;
+      db.prepare("UPDATE sessions SET status = 'exited' WHERE node_id = ?").run(lead.id);
+      const current = sessionRegistry.registerSession(lead.id, "r99-current");
+      sessionRegistry.updateResumeToken(current.id, "claude_id", "current-conversation");
+      sessionRegistry.updateStatus(current.id, "exited");
+      const claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "current-conversation") })
+        .launchNodeSubset(original.rigId, ["lead"], { namedSeats: true });
+      expect(vi.mocked(claude.resume).mock.calls.flat()).not.toContain("older-conversation");
+      expect(result.launched?.[0]?.status).toBe("resumed");
+      expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["current-conversation"]));
     });
 
     it("never replaces an id the snapshot saved, even after the session's record changes", async () => {
@@ -4291,7 +4327,7 @@ describe("RestoreOrchestrator", () => {
     });
 
   it.each(["exact", "requested-codex-type", "requested-legacy-type", "wrong-token", "foreign-process", "replaced-pane", "replaced-process",
-    "chooser", "login", "login-footer", "trust", "mcp", "error", "missing-token",
+    "chooser", "login", "login-footer", "trust", "mcp", "mcp-single", "mcp-single-numbered", "error", "missing-token",
     "hook-token", "hook-equal", "operator-token", "operator-equal", "hook-wrong-type", "hook-late", "hook-join", "hook-join-equal",
     "join-native-loss", "join-native-loss-hook",
     "join-native-loss-exited", "join-native-loss-foreign", "join-native-loss-replacement",
@@ -4322,7 +4358,9 @@ describe("RestoreOrchestrator", () => {
         error: "No conversation found",
       };
       // A current refusal blocks; the persistent not-logged-in footer under the input box does not (#1405).
-      const screen = `${gates[mode] ?? "Restored conversation"}\n❯\u00a0\n  ⏵⏵ bypass permissions on (shift+tab to cycle)`
+      // Claude's prompt for one new project MCP server is drawn in place of its input box: it is the screen's last thing.
+      const singleMcp: Record<string, string> = { "mcp-single": CLAUDE_MCP_SERVER_PROMPT, "mcp-single-numbered": CLAUDE_MCP_SERVER_PROMPT_NUMBERED };
+      const screen = singleMcp[mode] ?? `${gates[mode] ?? "Restored conversation"}\n❯\u00a0\n  ⏵⏵ bypass permissions on (shift+tab to cycle)`
         + (mode === "login-footer" ? "\n                                   Not logged in · Run /login" : "");
       let launched = false, samples = 0;
       const protectedSource = mode.startsWith("hook-") ? "hook" : mode.startsWith("operator-") ? "operator" : null;
@@ -4435,8 +4473,15 @@ describe("RestoreOrchestrator", () => {
         // Attempted lineage, not readiness: a gate Claude draws after starting (the resume chooser, workspace trust, project
         // MCP approval, or its login refusal as the resumed conversation's latest reply) keeps the launch for a person, with
         // its resume token.
-        else if (mode === "chooser" || mode === "trust" || mode === "mcp" || mode === "login") expect(latest.resumeToken).toBe(token);
+        else if (mode === "chooser" || mode === "trust" || mode === "mcp" || mode.startsWith("mcp-single") || mode === "login") expect(latest.resumeToken).toBe(token);
         else expect(latest.resumeToken).toBeNull();
+        // A restart at the prompt for one project MCP server waits for its person, and says which server: never a resumed,
+        // ready (idle) seat, a timeout or a failed resume. Nothing is typed into the prompt (sendKeys below: the launch's Enter).
+        if (mode.startsWith("mcp-single")) {
+          expect({ status: outcome.status, startup: latest.startupStatus }).toEqual({ status: "attention_required", startup: "attention_required" });
+          expect(outcome.error).toContain(MINE_PROMPT_REASON);
+          expect(outcome.error).not.toMatch(/timed out|resume failed/);
+        }
         // A seat resumed to its login refusal waits for its person to sign in: never a failed resume.
         if (mode === "login") {
           expect({ status: outcome.status, startup: latest.startupStatus }).toEqual({ status: "attention_required", startup: "attention_required" });
@@ -4744,6 +4789,8 @@ describe("RestoreOrchestrator", () => {
     // A fresh seat launch refuses without a saved startup context, so the rollback offers none.
     expect(node0.error ?? "").not.toContain("--fresh");
     if (status === "awaiting-decision") expect(node0.error).toContain("This seat has no saved startup context, and no command records one for it yet, so no fresh start is offered here. Restore the original session manually.");
+    // And `rig up` / `rig start` don't offer it one either: the seat says it has no startup context, as an unresumable seat with none does.
+    if (status === "awaiting-decision") expect(node0.noStartupContext).toBe(true);
     expect(node0.restoreGaps).toEqual(["startup_context: no saved startup context; restore tried the saved conversation without replaying a saved startup plan."]);
     expect(result.result.warnings).toContain("Restore: dev.moved: no saved startup context, so restore tries its saved conversation without replaying a saved startup plan.");
     expect([...(node0.restoreGaps ?? []), ...result.result.warnings].filter((line) => line.includes("startup context"))
@@ -4864,11 +4911,85 @@ describe("RestoreOrchestrator", () => {
       const node0 = result.result.nodes[0]!;
       expect(node0).toMatchObject({ status: "awaiting-decision", stage: "resume_rolled_back" });
       expect(node0.error).toContain("the runtime reported fresh continuity");
+      // It has no saved startup context, so nothing offers it a fresh start.
+      expect(node0.noStartupContext).toBe(true);
       expect(notice).toHaveBeenCalledWith(expect.objectContaining({
         seats: [{ nodeId: node0.nodeId, logicalId: "dev.moved", cause: node0.error, rolledBack: true }],
       }));
       expect(result.result.rigResult).toBe("partially_restored");
     } finally { start.mockRestore(); }
+  });
+
+  // The same seat whose Claude fork couldn't be reopened is rolled back too, and has no startup context to start fresh from either.
+  it("a seat with no saved startup context whose Claude fork can't be reopened isn't offered a fresh start", async () => {
+    const token = "00000000-0000-4000-8000-0000000f0c4a";
+    const { snap, adapter } = seatWithoutStartupContext("claude-code", token);
+    const { StartupOrchestrator } = await import("../src/domain/startup-orchestrator.js");
+    const start = vi.spyOn(StartupOrchestrator.prototype, "startNode").mockResolvedValue({ ok: false, startupStatus: "failed",
+      errors: ["The saved Claude fork can't be reopened."], warnings: [], missingConversation: true, claudeForkUnavailable: true } as never);
+    try {
+      const result = await createOrchestrator({ listProcesses: nativeLineage("claude-code", token) }).restore(snap.id, { adapters: { "claude-code": adapter } });
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      const node0 = result.result.nodes[0]!;
+      expect(node0).toMatchObject({ status: "awaiting-decision", stage: "resume_rolled_back" });
+      expect(node0.error).toContain("The saved Claude fork can't be reopened.");
+      expect(node0.noStartupContext).toBe(true);
+    } finally { start.mockRestore(); }
+  });
+
+  // The fork's rollback says why no fresh start is offered, as the other two no-context rollbacks do, after the fork's own message.
+  it("a no-context seat's fork rollback says why no fresh start is offered, after the fork's own message", async () => {
+    const token = "00000000-0000-4000-8000-0000000f0c4b";
+    const { snap, adapter } = seatWithoutStartupContext("claude-code", token);
+    const { StartupOrchestrator } = await import("../src/domain/startup-orchestrator.js");
+    const start = vi.spyOn(StartupOrchestrator.prototype, "startNode").mockResolvedValue({ ok: false, startupStatus: "failed",
+      errors: ["The saved Claude fork can't be reopened."], warnings: [], missingConversation: true, claudeForkUnavailable: true } as never);
+    try {
+      const result = await createOrchestrator({ listProcesses: nativeLineage("claude-code", token) }).restore(snap.id, { adapters: { "claude-code": adapter } });
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.result.nodes[0]!.error).toBe("The saved Claude fork can't be reopened. This seat has no saved startup context, and no command records one for it yet, so no fresh start is offered here.");
+    } finally { start.mockRestore(); }
+  });
+
+  // Whether a fresh start is offered is read from the seat's live saved context, as the fresh launch reads it: a context saved after the
+  // snapshot makes that start good, so the seat is offered one again, with the ordinary words, and isn't marked as having none.
+  it("a context saved after the snapshot: a failed context-free resume offers the fresh start again and isn't marked", async () => {
+    const token = "00000000-0000-4000-8000-0000000f0c4c";
+    const { node, snap, adapter } = seatWithoutStartupContext("claude-code", token);
+    db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, ?, ?, ?)")
+      .run(node.id, "[]", "[]", "[]", "claude-code");
+    adapter.launchHarness.mockResolvedValueOnce({ ok: false as const, error: "Claude resume failed: no conversation found for the requested session", recovery: "retry_fresh", missingConversation: true as const } as never);
+    const result = await createOrchestrator({ listProcesses: nativeLineage("claude-code", token) }).restore(snap.id, { adapters: { "claude-code": adapter } });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const node0 = result.result.nodes[0]!;
+    expect(node0.status).toBe("awaiting-decision");
+    expect(node0.noStartupContext).toBeUndefined();
+    expect(node0.error).not.toContain("no fresh start is offered here");
+    expect(node0.error).toContain("--fresh");
+  });
+
+  // A seat recreated after the snapshot runs under a new node id, the one its launch registers; its context, saved under that id, makes the
+  // fresh start good too, so it isn't marked as having none.
+  it("a seat recreated after the snapshot, with a context saved under its new node id, isn't marked as having none", async () => {
+    const token = "00000000-0000-4000-8000-0000000f0c4d";
+    const { node, snap, adapter } = seatWithoutStartupContext("claude-code", token);
+    const podId = (db.prepare("SELECT pod_id FROM nodes WHERE id = ?").get(node.id) as { pod_id: string }).pod_id;
+    db.prepare("DELETE FROM nodes WHERE id = ?").run(node.id);
+    const live = rigRepo.addNode(snap.rigId, "dev.moved", { runtime: "claude-code", podId });
+    expect(live.id).not.toBe(node.id);
+    db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, ?, ?, ?)")
+      .run(live.id, "[]", "[]", "[]", "claude-code");
+    adapter.launchHarness.mockResolvedValueOnce({ ok: false as const, error: "Claude resume failed: no conversation found for the requested session", recovery: "retry_fresh", missingConversation: true as const } as never);
+    const result = await createOrchestrator({ listProcesses: nativeLineage("claude-code", token) }).restore(snap.id, { adapters: { "claude-code": adapter } });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const node0 = result.result.nodes[0]!;
+    expect(node0.status).toBe("awaiting-decision");
+    expect(node0.noStartupContext).toBeUndefined();
+    expect(node0.error).not.toContain("no fresh start is offered here");
   });
 
   it("a full restore reports a recreated seat's current session to its owner", async () => {

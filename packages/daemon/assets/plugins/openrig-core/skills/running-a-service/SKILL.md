@@ -144,9 +144,14 @@ More on reminders: the reference page `keeping-a-watch.md`, "Recurring reminders
 package's `daemon/docs/reference/` folder.
 
 ## What Studio's Work shows today
-Work lists the service under its project, with its open items, what's stuck and what needs the person. It doesn't show a
-schedule. Say where the schedule lives instead: "It runs at 9:00 <zone> on weekdays; that schedule is in the service's
-runbook and its reminder, not in Work." Don't promise a Work version that shows it.
+Work lists the service under its project, with its open items, what's stuck and what needs the person. The service's page also
+shows its schedule: each standing duty, how often it comes, when its next reminder is due and whether it's on schedule, late or
+stopped, then how much the service handled in the last day and how much waits on the person. Work reads that from the reminder
+whose watchdog id is written in the duty's line under `## Standing duties` in the service's `SPEC.md` (the clock's steps above say to write it there), so a duty
+whose line doesn't name its reminder shows no clock. Write the id on the duty's own line, for example
+`- Daily backup check, 9:00 <zone> on weekdays (watchdog 01J…)`, and change it whenever you re-start the clock.
+Work shows when the next reminder comes, which is when the run is due; the weekday skip lives in the runbook, so on a weekend
+the reminder still shows as due.
 
 OpenRig's built-in web UI (not Studio) fills a mission's Queue tab from its slices, so a service with no areas shows
 "NO QITEMS" there even when rows tagged to it are open. Don't read that as no open work:

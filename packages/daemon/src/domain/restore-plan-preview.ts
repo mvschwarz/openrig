@@ -147,7 +147,8 @@ export function tokenStateFor(
  *  seat would attempt a resume (has a token). */
 function runtimePromptFor(runtime: string | null, tokenState: ResumeTokenState): string | undefined {
   if (tokenState === "missing") return undefined;
-  if (runtime === "claude-code") return "expect the Claude session picker (full-session resume)";
+  // Claude is resumed by its conversation's id, so no session list is forecast. If Claude still shows its resume chooser,
+  // the resume check reports the seat as needing a person (native-resume-probe.ts).
   if (runtime === "codex") return "expect a Codex auth/update check before resume";
   return undefined;
 }
@@ -399,13 +400,14 @@ export function buildRestorePlanPreview(
       && sessionRows.some(row => row.nodeId === savedNodeId && row.stoppedCurrent === "kept-down");
     const stoppedKeptDown = !poolKeptDown && !attached && !freshRequested && (!!stoppedBeforeStart?.has(node.id) || stoppedAfterStart);
     const keptDown = poolKeptDown || stoppedKeptDown;
+    const restoreCommand = stoppedAfterStart && stoppedKeptDown ? `rig launch ${rig.rig.id} ${node.id}` : undefined;
     const { intendedAction, reason } = poolKeptDown
       ? { intendedAction: "kept-down" as const, reason: "drained pool agent, not started" }
       : attached
       ? { intendedAction: "leave-attached" as const, reason: leftAttachedReason(node.binding?.externalSessionName ?? node.logicalId) }
       : stoppedKeptDown
       ? { intendedAction: "kept-down" as const, reason: stoppedAfterStart
-        ? stoppedSnapshotReason(node.logicalId, rig.rig.name) : stoppedBeforeStartReason(node.logicalId, rig.rig.name) }
+        ? stoppedSnapshotReason(node.logicalId, rig.rig.name, restoreCommand) : stoppedBeforeStartReason(node.logicalId, rig.rig.name) }
       : runtimeError
       ? { intendedAction: "awaiting-decision" as const, reason: runtimeError }
       : intendedActionFor(resolution.kind === "resolved" ? resolution.session : null,
@@ -423,7 +425,7 @@ export function buildRestorePlanPreview(
       hasHistory: sessionRows.some((row) => row.nodeId === savedNodeId),
       intendedAction,
       ...(reason ? { reason } : {}),
-      ...(stoppedAfterStart && stoppedKeptDown ? { restoreCommand: `rig launch ${rig.rig.name} ${node.logicalId}` } : {}),
+      ...(restoreCommand ? { restoreCommand } : {}),
       tokenState,
       ...(provenance ? { provenance } : {}),
       ...(lastVerified ? { lastVerified } : {}),
