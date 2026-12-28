@@ -183,7 +183,13 @@ describe("pointSeatRigLinks: a home's seat rig links follow the daemon's CLI", (
 
   it.each([
     ["pointed back at the CLI its folder is named for (a rollback)", (f: ReturnType<typeof fixture>) => f.oldCli],
-    ["pointed at a third CLI (a later upgrade)", (f: ReturnType<typeof fixture>) => path.join(f.root, "third", "bin.js")],
+    ["pointed at a third CLI (a later upgrade)", (f: ReturnType<typeof fixture>) => {
+      // A CLI entry that can run, since links are pointed only at one.
+      const third = path.join(f.root, "third", "bin.js");
+      mkdirSync(path.dirname(third), { recursive: true });
+      writeFileSync(third, "#!/usr/bin/env node\n", { mode: 0o755 });
+      return third;
+    }],
   ] as const)("keeps a link it pointed before as its own when %s fails, so the next start points it", (_kind, target) => {
     const f = fixture();
     const folder = f.launchFolder(f.oldCli);
