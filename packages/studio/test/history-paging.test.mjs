@@ -194,7 +194,7 @@ test("the page: Show earlier messages above the earlier session and the paired t
   assert.match(fold, /got = r\.messages; olderFrom = Number\.isSafeInteger\(r\.olderFrom\) \? r\.olderFrom : undefined; gen = typeof r\.generation === "string" \? r\.generation : "";/);
   assert.match(fold, /olderPage\(\(page\) => api\.earlier\(prev\.id, \{ signal \}, page\), \{ before: olderFrom, \.\.\.\(gen \? \{ generation: gen \} : \{\}\) \}\)/);
   assert.match(fold, /const box = earlierEl\.querySelector\("\[data-earlier-msgs\]"\), fromEnd = box \? box\.scrollHeight - box\.scrollTop : 0;\s*got = \[\.\.\.\(p\.messages \?\? \[\]\), \.\.\.\(got \?\? \[\]\)\]; olderFrom = p\.olderFrom; paint\(\);\s*if \(box\) box\.scrollTop = box\.scrollHeight - fromEnd;/, "prepended, the reader stays put");
-  assert.match(fold, /<div class="v2a-earlier-msgs" data-earlier-msgs>\$\{olderBar\(\)\}\$\{got\.map\(row\)\}<\/div>/, "the button sits above its messages");
+  assert.match(fold, /<div class="v2a-earlier-msgs" data-earlier-msgs>\$\{olderBar\(\)\}\$\{unsureGot \? [^\n]*?: nothing\}\$\{got\.map\(row\)\}<\/div>/, "the button sits above its messages (an unconfirmed page between, said so)");
   assert.match(fold, /if \(!p\.ok\) \{ \[olderErr, olderRetry\] = olderWords\(p\); paint\(\); return; \}/);
   // The paired thread: its read's olderFrom keeps the pages above in step; they draw above the window; Send matching keeps to the window.
   const draw = src.slice(src.indexOf("const draw = async ({ local = false } = {}) => {"), src.indexOf("const send = async (text, fromBox, again = null) => {"));
@@ -203,30 +203,30 @@ test("the page: Show earlier messages above the earlier session and the paired t
   assert.match(draw, /shown = messages;/, "send matching sees only the newest window");
   assert.match(draw, /const keys = messageKeys\(view\);/);
   // Each loaded page draws into its own block, the newest window into one more; a block renders only when its signature changes.
-  assert.match(draw, /if \(sig !== k\.sig\) \{ drawBlock\(k\.el, parts\[i\]\); k\.sig = sig; \}/);
+  assert.match(draw, /if \(sig !== k\.sig\) \{ drawBlock\(k\.el, parts\[i\], !!p\.unconfirmed\); k\.sig = sig; \}/);
   assert.match(draw, /if \(nsig !== newestSig\) \{ drawBlock\(f\.newest, parts\[ends\.length\]\); newestSig = nsig; \}/);
-  assert.match(draw, /render\(olderBar\(\), f\.earlier\); render\(hello, f\.hello\); render\(laterBar\(\), f\.later\);/);
+  assert.match(draw, /render\(olderBar\(\), f\.earlier\); render\(hello, f\.hello\);\n\s+render\(html`\$\{laterBar\(\)\}\$\{paging && older\.unsure \? html`<p class="sub" role="note" data-history-unsure>\$\{SESSION_WORDS\.unsureGap\}<\/p>` : nothing\}`, f\.later\);/);
   // The reader's place: the row at the top goes back where it was after a draw that changed what's above it.
   assert.match(draw, /const anchor = atEnd \? null : visibleAnchor\(\);/);
   assert.match(draw, /else if \(anchor\?\.el\.isConnected\) scroll\.scrollTop \+= anchor\.el\.getBoundingClientRect\(\)\.top - scroll\.getBoundingClientRect\(\)\.top - anchor\.at;/);
   const more = src.slice(src.indexOf("const olderMore = async () => {"), src.indexOf("const laterMore = async () => {"));
   assert.match(more, /const p = [^\n]*\(w \? await gapPages\(readOlder, next\.page\) : await olderPage\(readOlder, next\.page\)\);/, "a page let go above is read again with its own window; else a new page back");
   assert.match(more, /if \(epoch !== older\.epoch \|\| \(w \? older\.above\.at\(-1\) !== w : older\.from !== before\)\) \{ draw\(\{ local: true \}\); return; \}/, "a press that no longer fits is dropped");
-  assert.match(more, /keepCapped\(capPages\(\[page, \.\.\.older\.pages\], \{ end: "bottom", reader: 0 \}\)\);/, "past the cap, the bottom pages go");
+  assert.match(more, /keepCapped\(capPages\(\[page, \.\.\.dropUnsure\("top"\)\], \{ end: "bottom", reader: 0 \}\)\);/, "past the cap, the bottom pages go");
   const later = src.slice(src.indexOf("const laterMore = async () => {"), src.indexOf("const olderBar = () =>"));
   assert.match(later, /const p = next\.forward \? await Promise\.resolve\(api\.later\?\.\(next\.page, \{ signal \}\)\)[^\n]*\n\s*: await gapPages\(readOlder, /, "an exact window read again; an open one read forward");
   assert.match(later, /if \(!p\.ok\) \{ older\.laterErr = SESSION_WORDS\.laterCant; draw\(\{ local: true \}\); return; \}/);
   assert.match(later, /const to = next\.forward && Number\.isSafeInteger\(p\.laterFrom\) && p\.laterFrom > w\.from && p\.laterFrom < w\.to \? p\.laterFrom : w\.to;\s*older\.below = to < w\.to \? \[\{ \.\.\.w, from: to \}, \.\.\.older\.below\.slice\(1\)\] : older\.below\.slice\(1\);/, "an open window keeps what's left of it, open");
-  assert.match(later, /keepCapped\(capPages\(\[\.\.\.older\.pages, mint\(w\.from, to, p\.messages \?\? \[\]\)\], \{ end: "top", reader: older\.pages\.length \}\)\);/, "past the cap, the top pages go");
+  assert.match(later, /const kept = dropUnsure\("bottom"\);\n\s+keepCapped\(capPages\(\[\.\.\.kept, mint\(w\.from, to, p\.messages \?\? \[\]\)\], \{ end: "top", reader: kept\.length \}\)\);/, "past the cap, the top pages go");
   // What the newest window leaves behind as it moves on is read again, stopped at frontier, and joins the pages above (or the windows let
   // go below them): no hole.
   const sync = src.slice(src.indexOf("const olderSync = ("), src.indexOf("const olderMore = async () => {"));
   assert.match(sync, /const gap = await gapPages\(\(page\) => api\.older\?\.\(page, \{ signal \}\), \{ before: target, after: stop, \.\.\.\(gen \? \{ generation: gen \} : \{\}\) \}\);/, "the gap is read whole by gapPages, or not used");
-  assert.match(sync, /if \(!gap\.ok \|\| older\.frontier !== stop\) olderReset\(target, gen\);\s*else \{\s*Object\.assign\(older, addGap\(older, gap\.pages \?\? \[\], mint, older\.reading\)\); older\.frontier = target; older\.v\+\+;/);
+  assert.match(sync, /else if \(!gap\.ok \|\| older\.frontier !== stop\) olderReset\(target, gen\);\s*else \{\s*Object\.assign\(older, addGap\(older, gap\.pages \?\? \[\], mint, older\.reading\)\); older\.frontier = target; older\.unsure = false; older\.v\+\+;/);
   // A newest window that moves on again while a gap is read is kept and synced once that gap lands, so nothing between them is left as a hole.
   assert.match(sync, /if \(older\.filling\) \{ older\.next = r; return; \}/, "kept while a gap is read");
   // Taken before a reset could clear it, and synced whether the gap was read or not (a failed gap read kept it too).
-  assert.match(sync, /const again = older\.next; older\.next = null;\s*\/\/[^\n]*\n\s*if \(!gap\.ok \|\| older\.frontier !== stop\) olderReset\(target, gen\);[\s\S]{0,600}?if \(again\) olderSync\(again\);/, "synced when it lands, even after a failed gap read");
+  assert.match(sync, /const again = older\.next; older\.next = null;\s*(?:\/\/[^\n]*\n\s*)+if \(gap\.unconfirmed && older\.frontier === stop\)[^\n]*\n\s*(?:\/\/[^\n]*\n\s*)+else if \(!gap\.ok \|\| older\.frontier !== stop\) olderReset\(target, gen\);[\s\S]{0,600}?if \(again\) olderSync\(again\);/, "synced when it lands, even after a failed gap read");
   assert.match(sync, /if \(epoch !== older\.epoch\) \{ older\.next = null; if \(!signal\.aborted\) void draw\(\{ local: true \}\); return; \}/, "dropped when the paging started again (and the page redraws)");
   // Nothing folds or continues across the unread stretch that pages let go below the loaded run leave before the newest window.
   assert.match(draw, /const gap = older\.below\.length && loaded\.length \? loaded\.length : 0, gapAt = gap \? view\[gap\] : null;\s*const entries = foldThread\(view, keys, gap\);/);
@@ -380,9 +380,10 @@ test("a first read cut by a slow link names the machine and says it's trying aga
 });
 
 // A provider that ignores the place asked for (an older one after a rollback, with a paging tab still open) sends its newest messages with no
-// paging token. Taken as the asked window they'd show twice and close a stretch still unread: a paged read needs the provider's token back,
-// the one it named, or it's refused as a read that failed. A valid final page (no olderFrom) still passes.
-test("a page back or forward that can't confirm its window is refused, on every route; a final page with its token passes", async (t) => {
+// paging token. Taken as the asked window they'd show twice and close a stretch still unread, so they're never that window: they come back
+// marked unconfirmed, with no place to read on from (the page shows them, says so, and keeps the stretch unread). Another record's token is
+// refused, as a read that failed. A valid final page (no olderFrom) still passes.
+test("a page back or forward with no token comes back unconfirmed with no place to read on; another record's is refused; on every route", async (t) => {
   forgetPairedSessions?.();
   let gen = null;   // null: the provider sends no token; a string: that token
   const { get } = await serve(t, () => [200, { windowed: true, ...(gen ? { generation: gen } : {}), messages: [{ id: "n1", from: "agent", text: "newest" }] }]);
@@ -392,7 +393,7 @@ test("a page back or forward that can't confirm its window is refused, on every 
     `/api/studio/agents/${L}/conversation?forward=200&forwardUntil=900&generation=${T}`, `/api/studio/agents/${L}/earlier?session=01OLD&forward=200&generation=${T}`];
   for (const route of routes) {
     gen = null; let r = await get(route);
-    assert.deepEqual([r.status, r.body.ok, r.body.error, "messages" in r.body], [200, false, "window_unconfirmed", false], `${route}: no token`);
+    assert.deepEqual([r.status, r.body.ok, r.body.unconfirmed, r.body.messages?.[0]?.text, "olderFrom" in r.body, "laterFrom" in r.body, "generation" in r.body], [200, true, true, "newest", false, false, false], `${route}: no token`);
     gen = "fedcba9876543210"; r = await get(route);
     assert.deepEqual([r.body.ok, r.body.error], [false, "window_unconfirmed"], `${route}: another record's token`);
     gen = T; r = await get(route);
@@ -459,4 +460,25 @@ test("Back and opening a hit wait for a pending gap fill as for a press, and the
   assert.match(src, /if \(!older\.loaded \|\| older\.busy \|\| older\.filling\) \{ waitingHit = hit;/);
   assert.match(src, /if \(waitingHit && !older\.filling\) \{ const h = waitingHit;/);
   assert.match(src, /if \(waitingHit && older\.loaded && !older\.busy && !older\.filling\) \{ const h = waitingHit;/);
+});
+
+// O2 (fail open): a page an older reader sends without its token is shown, marked, with no place further back; a gap it answers stays unread.
+test("olderPage shows an unconfirmed page as it came with no place further back; gapPages never fills a gap with one, and hands its messages back", async () => {
+  const unsure = { ok: true, unconfirmed: true, messages: [{ id: "n1", from: "agent", text: "newest" }] };
+  assert.deepEqual(await olderPage(async () => unsure, { before: 5000, generation: "0123456789abcdef" }), { ok: true, unconfirmed: true, messages: unsure.messages });
+  const g = await gapPages(async () => unsure, { before: 5000, after: 4000, generation: "0123456789abcdef" });
+  assert.deepEqual([g.ok, g.unconfirmed, g.messages.length, g.shown?.[0]?.text, "pages" in g], [false, true, 0, "newest", false]);
+  // After two confirmed pages, an unconfirmed one still fills nothing: the whole gap stays unread.
+  let n = 0; const mixed = async (pg) => (++n < 3 ? { ok: true, messages: [{ id: `m${n}`, from: "agent", text: `m${n}` }], olderFrom: pg.before - 100, generation: "0123456789abcdef" } : unsure);
+  assert.deepEqual([(await gapPages(mixed, { before: 5000, after: 1000 })).ok, n], [false, 3]);
+});
+
+test("the page keeps an unconfirmed page at an edge only, never lets it go as a window, and never drops kept pages for a read with no token", () => {
+  const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /older\.above = \[\.\.\.older\.above, \.\.\.c\.top\.filter\(real\)\.map\(windowOf\)\]; older\.below = \[\.\.\.c\.bottom\.filter\(real\)\.map\(windowOf\), \.\.\.older\.below\];/, "let go above and below: only real windows");
+  assert.match(src, /if \(!gen && older\.gen && \(older\.pages\.length \|\| older\.above\.length \|\| older\.below\.length\)\) \{ if \(!older\.unsure\) \{ older\.unsure = true; older\.v\+\+; \} return; \}\n\s+const step = syncStep/, "no token: kept, said, never reset");
+  assert.match(src, /if \(gap\.unconfirmed && older\.frontier === stop\) \{ older\.unsure = true; older\.v\+\+; \}\n(?:\s*\/\/[^\n]*\n)*\s+else if \(!gap\.ok \|\| older\.frontier !== stop\) olderReset\(target, gen\);/, "a gap answered unconfirmed stays unread; the pages stay");
+  assert.match(src, /if \(p\.unconfirmed\) \{ const rest = dropUnsure\("top"\); older\.pages = \[mintUnsure\(w \? w\.to : [^\n]+\), \.\.\.rest\]; older\.v\+\+; await draw\(\{ local: true \}\); return; \}/, "Show earlier: shown at the top, from unchanged");
+  assert.match(src, /if \(p\.unconfirmed\) \{ const rest = dropUnsure\("bottom"\); older\.pages = \[\.\.\.rest, mintUnsure\(w\.from, [^\n]+\)\]; older\.v\+\+; await draw\(\{ local: true \}\); return; \}/, "Show later: shown at the bottom, the windows below unchanged");
+  assert.match(src, /keepCapped\(capPages\(\[page, \.\.\.dropUnsure\("top"\)\]/, "a real page read at the top replaces the unconfirmed one there");
 });

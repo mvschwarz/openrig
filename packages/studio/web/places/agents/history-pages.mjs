@@ -10,7 +10,7 @@ export const HISTORY_CAP = 2000;
 /** What the newest window leaves behind joins the last page (or the last dropped window) while that stays within this many messages. */
 export const PAGE_MESSAGES = 200;
 
-/** @typedef {{ id: number, from: number, to: number, messages: any[], v: number }} Page */
+/** @typedef {{ id: number, from: number, to: number, messages: any[], v: number, unconfirmed?: boolean }} Page */
 /** @typedef {{ from: number, to: number, n: number, open?: boolean }} Window */
 // An open window is a stretch below the loaded run that was never read (a search hit opened in place: everything between it and the newest
 // window). It is read forward, a page at a time (forwardPage), never back; what's left of it stays open below the page that was read.

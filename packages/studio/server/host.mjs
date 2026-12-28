@@ -1960,13 +1960,19 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
    *  as the asked window they'd show twice and close a stretch still unread. A valid final page needs no olderFrom. @param {any} asked @param {any} c */
   const confirmsPage = (asked, c) => !asked || (asked.before === undefined && asked.forward === undefined)
     || (typeof c?.generation === "string" && /^[0-9a-f]{16}$/.test(c.generation) && (asked.generation === undefined || asked.generation === c.generation));
-  /** A paged answer that can't confirm its window: refused, as a read that failed (the page offers Try again; a newer provider answers it). */
+  /** A paged answer naming ANOTHER record (its token isn't the one asked with): refused, as a read that failed; the page's next full read
+   *  starts its paging again on the new record. */
   const UNCONFIRMED_PAGE = Object.freeze({ ok: false, error: "window_unconfirmed", why: "The conversation couldn't be read." });
+  /** A paged answer with no token at all (an older provider, which ignores the place asked): its messages are shown, marked unconfirmed, with
+   *  no place to read on from, so the page never counts the stretch it asked for as read (fail open: the history stays usable, honestly).
+   *  @param {any} c */
+  const noToken = (c) => !(typeof c?.generation === "string" && /^[0-9a-f]{16}$/.test(c.generation));
+  const unconfirmedPage = (/** @type {any[]} */ messages) => ({ ok: true, unconfirmed: true, messages });
   const earlierAnswer = (code, c, asked = null) => (code === 200 && c?.gone ? { ok: false, gone: true } : code === 200 && c?.supported === false ? { ok: false, supported: false }
     // Core's own code (its read and its host read-through keep it: session_not_for_node, record_gone, record_unreadable, ...), so the
     // page can tell a definite refusal from one worth a Try again. Only a short known-shaped word, never free text.
     : code !== 200 ? { ok: false, why: c?.reason ?? "This agent's earlier session couldn't be read.", ...codeOf(c) }
-    : !confirmsPage(asked, c) ? { ...UNCONFIRMED_PAGE }
+    : !confirmsPage(asked, c) ? (noToken(c) ? unconfirmedPage(chatMessages(c.messages)) : { ...UNCONFIRMED_PAGE })
     : { ok: true, windowed: c.windowed === true, ...windowFacts(c), messages: chatMessages(c.messages) });
   /** olderFrom: where a record read goes further back (a page back reads the window ending there, with the answer's generation token).
    *  Only a whole offset and a 16-hex token pass. An older conversation provider sends neither, and the page then offers no page back. @param {any} c */
@@ -2021,7 +2027,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   /** A page forward's answer: its messages, and where the next page forward begins (none: it reached the newest window). */
   const forwardAnswer = (/** @type {number} */ code, /** @type {any} */ c, /** @type {any} */ labels = null, /** @type {any} */ asked = null) => (code !== 200
     ? { ok: false, why: c?.reason ?? "The conversation couldn't be read.", ...codeOf(c) }
-    : !confirmsPage(asked, c) ? { ...UNCONFIRMED_PAGE }
+    : !confirmsPage(asked, c) ? (noToken(c) ? unconfirmedPage(chatMessages(c.messages, labels)) : { ...UNCONFIRMED_PAGE })
     : { ok: true, ...windowFacts(c), messages: chatMessages(c.messages, labels), ...(Number.isSafeInteger(c.laterFrom) && c.laterFrom >= 0 ? { laterFrom: c.laterFrom } : {}) });
   const pairedSeat = async (id, seat) => {
     const mp = await placeFor("machines");
@@ -3659,7 +3665,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           if (look) return json(res, 200, searchAnswer(code, c));
           if (fwd) return json(res, 200, forwardAnswer(code, c, await labelsFor(await viewerKey(req)), back));
           if (back.before !== undefined) return json(res, 200, code !== 200 ? { ok: false, why: c?.reason ?? "The conversation couldn't be read.", ...codeOf(c) }
-            : !confirmsPage(back, c) ? { ...UNCONFIRMED_PAGE }
+            : !confirmsPage(back, c) ? (noToken(c) ? unconfirmedPage(chatMessages(c.messages, await labelsFor(await viewerKey(req)))) : { ...UNCONFIRMED_PAGE })
             : { ok: true, ...windowFacts(c), messages: chatMessages(c.messages, await labelsFor(await viewerKey(req))) });
           // box-chat's can't-confirm answer carries terminal:true: its reason is the whole sentence, and the page offers the
           // agent's Terminal.

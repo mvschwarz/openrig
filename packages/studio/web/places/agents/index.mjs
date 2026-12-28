@@ -760,6 +760,9 @@ export const SESSION_WORDS = Object.freeze({
   olderSlowLink: "Couldn't read further back on this machine: the link was too slow for that read.", olderCantOpen: "These earlier messages can't be opened here.",
   // Below pages read back, when the ones between them and the newest messages were let go to keep the page light: read again on request.
   later: "Show later messages", laterReading: "Reading later messages…", laterCant: "Couldn't read the later messages just now.",
+  // A page this machine's conversation reader sent without saying where it belongs (an older reader): shown, never counted as read.
+  unsure: "These messages may not be in order, and some history here may be missing: this machine's conversation reader couldn't say where they belong.",
+  unsureGap: "Some history may be missing here: this machine's conversation reader couldn't say where its newest messages begin.",
 });
 /** Only name a terminal the person can actually open from this agent's page. */
 export const skippedMessageWords = (terminal) => "One message here is too long to show in Studio." + (terminal ? " Open this agent's terminal to read it." : "");
@@ -787,12 +790,14 @@ export const olderWords = (r) => (typeof r?.error === "string" && EARLIER_FOR_GO
 export const OLDER_READS = 8;
 /** One page back: the window ending at page.before (and any empty ones before it, up to OLDER_READS). read(page) answers as the earlier
  *  routes do. -> { ok: true, messages, olderFrom? } or { ok: false, error?, gone? }. @param {(page: any) => Promise<any>} read @param {any} page
- *  @returns {Promise<{ ok: boolean, messages?: any[], olderFrom?: number, error?: string, gone?: boolean }>} */
-export async function olderPage(read, page) {
+ *  @returns {Promise<{ ok: boolean, messages?: any[], olderFrom?: number, error?: string, gone?: boolean, unconfirmed?: boolean }>} */
+export async function olderPage(read, page) {   // -> also unconfirmed: true (see below)
   let got = /** @type {any[]} */ ([]), r = null, before = page.before;
   for (let n = 0; n < OLDER_READS; n++) {
     r = await Promise.resolve(read({ ...page, before })).catch(() => null);
     if (r?.ok !== true || !Array.isArray(r.messages)) return { ok: false, ...(typeof r?.error === "string" ? { error: r.error } : {}), ...(r?.gone === true ? { gone: true } : {}) };
+    // Not said where it belongs (an older reader): shown as it came, with no place further back, so the stretch asked for stays unread.
+    if (r.unconfirmed === true) return { ok: true, unconfirmed: true, messages: r.messages };
     got = [...r.messages, ...got];
     if (got.length || !Number.isSafeInteger(r.olderFrom)) break;
     before = r.olderFrom;
@@ -808,13 +813,15 @@ export const GAP_PAGES = 64;
  *  be read again exactly: from is its olderFrom (after, or 0, for the last one read), to the before it was read with. A failed read's
  *  code (error, gone) comes back with it.
  *  @param {(page: any) => Promise<any>} read @param {{ before: number, after?: number, generation?: string }} page
- *  @returns {Promise<{ ok: boolean, messages: any[], pages?: { from: number, to: number, messages: any[] }[], error?: string, gone?: boolean }>} */
+ *  @returns {Promise<{ ok: boolean, messages: any[], pages?: { from: number, to: number, messages: any[] }[], error?: string, gone?: boolean, unconfirmed?: boolean, shown?: any[] }>} */
 export async function gapPages(read, page) {
   let got = /** @type {any[]} */ ([]), before = page.before;
   const pages = /** @type {{ from: number, to: number, messages: any[] }[]} */ ([]);
   for (let n = 0; n < GAP_PAGES; n++) {
     const r = await Promise.resolve(read({ ...page, before })).catch(() => null);
     if (r?.ok !== true || !Array.isArray(r.messages)) return { ok: false, messages: [], ...(typeof r?.error === "string" ? { error: r.error } : {}), ...(r?.gone === true ? { gone: true } : {}) };
+    // A page not said where it belongs (an older reader): the gap isn't read (never filled), and what came back is offered to be shown.
+    if (r.unconfirmed === true) return { ok: false, messages: [], unconfirmed: true, shown: r.messages };
     got = [...r.messages, ...got];
     if (!Number.isSafeInteger(r.olderFrom)) { pages.unshift({ from: page.after ?? 0, to: before, messages: r.messages }); return { ok: true, messages: got, pages }; }
     if (r.olderFrom >= before || (page.after !== undefined && r.olderFrom <= page.after)) return { ok: false, messages: [] };
@@ -1191,10 +1198,21 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   const paging = v2 && typeof api.older === "function";
   let pageIds = 0;
   const mint = (/** @type {number} */ from, /** @type {number} */ to, /** @type {any[]} */ messages) => ({ id: ++pageIds, from, to, messages, v: 0 });
+  // A page an older reader sent without saying where it belongs: shown at an edge of the loaded run (one at each at most), as wide as
+  // nothing (from = to = the place asked), so the stretch it was asked for stays to be read; replaced by the next page read at that edge.
+  const mintUnsure = (/** @type {number} */ at, /** @type {any[]} */ messages) => ({ ...mint(at, at, messages), unconfirmed: true });
+  /** The loaded run without its unconfirmed page at that edge (forgotten), before a page joins there. @param {"top" | "bottom"} edge */
+  const dropUnsure = (edge) => {
+    const p = edge === "top" ? older.pages[0] : older.pages.at(-1);
+    if (!p?.unconfirmed) return older.pages;
+    const rest = edge === "top" ? older.pages.slice(1) : older.pages.slice(0, -1); older.pages = rest; forget([p]); return rest;
+  };
   const older = { pages: /** @type {HistoryPage[]} */ ([]), above: /** @type {HistoryWindow[]} */ ([]), below: /** @type {HistoryWindow[]} */ ([]),
     from: /** @type {number | undefined} */ (undefined), frontier: /** @type {number | undefined} */ (undefined), gen: "",
     busy: /** @type {"" | "earlier" | "later"} */ (""), reading: /** @type {HistoryWindow | null} */ (null),
-    err: "", retry: false, laterErr: "", filling: false, next: /** @type {any} */ (null), epoch: 0, v: 0, loaded: false };
+    err: "", retry: false, laterErr: "", filling: false, next: /** @type {any} */ (null), epoch: 0, v: 0, loaded: false,
+    // unsure: the reader couldn't say where its newest window begins (no token), so what lies between the loaded run and it may be missing.
+    unsure: false };
   // Markdown kept for messages no longer loaded goes with them (an earlier session's own, mdKeep, stays).
   const forget = (/** @type {HistoryPage[]} */ gone, /** @type {any[]} */ newest = shown) => {
     if (!gone.length) return;
@@ -1207,12 +1225,14 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     const gone = older.pages;
     // A new record (the agent started a new conversation): a search made in the old one, its hits and the place Back returns to, end here.
     if (gen !== older.gen && older.gen) searchEnded();
-    Object.assign(older, { pages: [], above: [], below: [], from, frontier: from, gen, err: "", retry: false, laterErr: "", reading: null, next: null, epoch: older.epoch + 1, v: older.v + 1 });
+    Object.assign(older, { pages: [], above: [], below: [], from, frontier: from, gen, err: "", retry: false, laterErr: "", reading: null, next: null, epoch: older.epoch + 1, v: older.v + 1, unsure: false });
     forget(gone, newest);
   };
   /** Pages past the cap, let go: only their windows stay, above or below the loaded run. @param {ReturnType<typeof capPages>} c */
   const keepCapped = (c) => {
-    older.pages = c.pages; older.above = [...older.above, ...c.top.map(windowOf)]; older.below = [...c.bottom.map(windowOf), ...older.below];
+    // An unconfirmed page let go is only dropped: it was never a window of the record, and the place it was asked for is still to read.
+    const real = (/** @type {any} */ p) => !p.unconfirmed;
+    older.pages = c.pages; older.above = [...older.above, ...c.top.filter(real).map(windowOf)]; older.below = [...c.bottom.filter(real).map(windowOf), ...older.below];
     forget([...c.top, ...c.bottom]);
   };
   /** After each read of the current conversation: its olderFrom and generation against what the page holds above it. @param {any} r */
@@ -1228,7 +1248,12 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   };
   const olderSyncStep = (/** @type {any} */ r) => {
     const from = Number.isSafeInteger(r.olderFrom) ? r.olderFrom : undefined, gen = typeof r.generation === "string" ? r.generation : "";
+    // A read with no token while pages are held (an older reader now answers): it can't say whether this is the same record or where its
+    // window begins, so nothing is dropped and nothing counts as read; the page says the history there may be incomplete. A read with a
+    // token again picks up from where the paging stood (a different token is a new record: reset below).
+    if (!gen && older.gen && (older.pages.length || older.above.length || older.below.length)) { if (!older.unsure) { older.unsure = true; older.v++; } return; }
     const step = syncStep(older, { from, gen, firstId: r.messages?.[0]?.id });
+    if (step.kind === "none" && older.unsure) { older.unsure = false; older.v++; }
     if (step.kind === "reset") { olderReset(from, gen, r.messages ?? []); return; }
     if (step.kind === "trim") { older.pages = step.pages; older.below = step.below; older.frontier = from; older.epoch++; older.v++; return; }
     if (step.kind === "none") return;
@@ -1248,10 +1273,12 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
       // A newest window that moved on again while this gap was read (queued in older.next): taken now, before a reset below could clear it,
       // and synced after, so the stretch between the two windows is read too, whether this gap was read or not.
       const again = older.next; older.next = null;
+      // A gap an older reader answered without saying where (unconfirmed): kept unread, and said as possibly incomplete; the pages stay.
+      if (gap.unconfirmed && older.frontier === stop) { older.unsure = true; older.v++; }
       // A gap that can't be read is never left as a silent hole: the paging starts again from the newest window.
-      if (!gap.ok || older.frontier !== stop) olderReset(target, gen);
+      else if (!gap.ok || older.frontier !== stop) olderReset(target, gen);
       else {
-        Object.assign(older, addGap(older, gap.pages ?? [], mint, older.reading)); older.frontier = target; older.v++;
+        Object.assign(older, addGap(older, gap.pages ?? [], mint, older.reading)); older.frontier = target; older.unsure = false; older.v++;
         // Past the cap, the pages farthest from the reader go; a press in flight does that itself when it lands.
         if (!older.busy) keepCapped(capPages(older.pages, { reader: readerAt() }));
       }
@@ -1268,14 +1295,16 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     const next = paging && !older.busy ? earlierRead(older) : null; if (!next) return;
     const epoch = older.epoch, w = next.window, before = older.from;
     older.busy = "earlier"; older.reading = w; older.err = ""; older.v++; draw({ local: true });
-    const p = /** @type {{ ok: boolean, messages?: any[], olderFrom?: number, error?: string, gone?: boolean }} */ (w ? await gapPages(readOlder, next.page) : await olderPage(readOlder, next.page));
+    const p = /** @type {{ ok: boolean, messages?: any[], olderFrom?: number, error?: string, gone?: boolean, unconfirmed?: boolean }} */ (w ? await gapPages(readOlder, next.page) : await olderPage(readOlder, next.page));
     if (signal.aborted) return;
     older.busy = ""; older.reading = null; older.v++;
     if (epoch !== older.epoch || (w ? older.above.at(-1) !== w : older.from !== before)) { draw({ local: true }); return; }
+    // Not said where it belongs: shown at the top, from and the windows above unchanged (the next press asks the same place again).
+    if (p.unconfirmed) { const rest = dropUnsure("top"); older.pages = [mintUnsure(w ? w.to : /** @type {number} */ (before), (/** @type {any} */ (p).shown ?? p.messages) ?? []), ...rest]; older.v++; await draw({ local: true }); return; }
     if (!p.ok) { [older.err, older.retry] = olderWords(p); draw({ local: true }); return; }
     const page = w ? mint(w.from, w.to, p.messages ?? []) : mint(p.olderFrom ?? 0, /** @type {number} */ (before), p.messages ?? []);
     if (w) older.above = older.above.slice(0, -1); else older.from = p.olderFrom;
-    keepCapped(capPages([page, ...older.pages], { end: "bottom", reader: 0 }));
+    keepCapped(capPages([page, ...dropUnsure("top")], { end: "bottom", reader: 0 }));
     await draw({ local: true });
   };
   // Show later messages: the page let go nearest below the loaded run, read again exactly (its own window), joins its end. Past the cap,
@@ -1290,10 +1319,13 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     if (signal.aborted) return;
     older.busy = ""; older.reading = null; older.v++;
     if (epoch !== older.epoch || older.below[0] !== w) { draw({ local: true }); return; }
+    // Not said where it belongs: shown at the bottom, the windows below unchanged (the next press reads the same window again).
+    if (p.unconfirmed) { const rest = dropUnsure("bottom"); older.pages = [...rest, mintUnsure(w.from, (p.shown ?? p.messages) ?? [])]; older.v++; await draw({ local: true }); return; }
     if (!p.ok) { older.laterErr = SESSION_WORDS.laterCant; draw({ local: true }); return; }
     const to = next.forward && Number.isSafeInteger(p.laterFrom) && p.laterFrom > w.from && p.laterFrom < w.to ? p.laterFrom : w.to;
     older.below = to < w.to ? [{ ...w, from: to }, ...older.below.slice(1)] : older.below.slice(1);
-    keepCapped(capPages([...older.pages, mint(w.from, to, p.messages ?? [])], { end: "top", reader: older.pages.length }));
+    const kept = dropUnsure("bottom");
+    keepCapped(capPages([...kept, mint(w.from, to, p.messages ?? [])], { end: "top", reader: kept.length }));
     await draw({ local: true });
   };
   // Search in this conversation: nothing runs until the person searches. Each search is one bounded scan of the record (newest first);
@@ -1523,7 +1555,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     const prev = s.earlier[0], line = boundaryWords(a.name, s.current, whenWords(s.current?.startedAt)), until = prev.endedAtDerived === true ? "" : whenWords(prev.endedAt ?? s.current?.startedAt);
     /** @type {any[] | null} */ let got = null; let open = false, err = "", retry = false;
     // A long session comes a window at a time: olderFrom is where it goes further back (with the generation the first window named).
-    /** @type {number | undefined} */ let olderFrom; let gen = "", olderBusy = false, olderErr = "", olderRetry = false;
+    /** @type {number | undefined} */ let olderFrom; let gen = "", olderBusy = false, olderErr = "", olderRetry = false; let unsureGot = /** @type {any[] | null} */ (null);
     // The bubble's body is the markdown cache (body()), which draw() fills only for the current thread: these are filled before they paint.
     const renderAll = async (/** @type {any[]} */ list) => {
       for (const m of list) {
@@ -1575,6 +1607,9 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
       if (signal.aborted) return;
       olderBusy = false;
       if (!p.ok) { [olderErr, olderRetry] = olderWords(p); paint(); return; }
+      // Not said where it belongs: shown above, said so, and olderFrom unchanged (the next press asks the same place; it replaces these).
+      if (p.unconfirmed) { unsureGot = p.messages ?? []; paint(); return; }
+      unsureGot = null;
       const box = earlierEl.querySelector("[data-earlier-msgs]"), fromEnd = box ? box.scrollHeight - box.scrollTop : 0;
       got = [...(p.messages ?? []), ...(got ?? [])]; olderFrom = p.olderFrom; paint();
       if (box) box.scrollTop = box.scrollHeight - fromEnd;
@@ -1588,7 +1623,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     const paint = () => render(html`<div class="v2a-earlier-h" data-earlier><span class="sub">${SESSION_WORDS.earlier(until)}</span> <button class="or-link" type="button" data-earlier-toggle aria-expanded=${open ? "true" : "false"} aria-label=${open ? SESSION_WORDS.hideEarlier : SESSION_WORDS.showEarlier} @click=${toggle}>${open ? SESSION_WORDS.hide : SESSION_WORDS.show}</button></div>${
       note && !open ? html`<p class="sub" role="status" data-earlier-said>${note}</p>` : nothing}${
       !open ? nothing : err ? html`<p class="sub" role="status" data-earlier-cant>${err}${retry ? html` <button class="or-link" type="button" @click=${load}>${SESSION_WORDS.again}</button>` : nothing}</p>`
-        : got ? html`<div class="v2a-earlier-msgs" data-earlier-msgs>${olderBar()}${got.map(row)}</div>` : trusted(waiting(`Reading ${a.name}'s earlier conversation…`))}${
+        : got ? html`<div class="v2a-earlier-msgs" data-earlier-msgs>${olderBar()}${unsureGot ? html`<p class="sub" role="note" data-page-unsure>${SESSION_WORDS.unsure}</p>${unsureGot.map(row)}` : nothing}${got.map(row)}</div>` : trusted(waiting(`Reading ${a.name}'s earlier conversation…`))}${
       line ? html`<p class="v2a-day v2a-boundary" role="separator" data-session-boundary>${line}</p>` : nothing}${
       again && !shown.some((m) => m?.from === "me") ? html`<p class="sub" role="status" data-ask-again>${ASK_AGAIN.why(a.name)} <button class="or-link" type="button" @click=${askAgain}>${ASK_AGAIN.go(a.name)}</button></p>` : nothing}`, earlierEl);
     paint(); findAgain();
@@ -1689,7 +1724,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     }).join("|");
     const f = framed();
     const anchor = atEnd ? null : visibleAnchor();
-    const drawBlock = (/** @type {HTMLElement} */ el, /** @type {any[]} */ items) => render(html`${repeat(items, (e) => e.key, entry)}`, el);
+    const drawBlock = (/** @type {HTMLElement} */ el, /** @type {any[]} */ items, unsure = false) => render(html`${unsure ? html`<p class="sub" role="note" data-page-unsure>${SESSION_WORDS.unsure}</p>` : nothing}${repeat(items, (e) => e.key, entry)}`, el);
     const live = new Set(older.pages.map((p) => p.id));
     for (const [id, k] of blocks) if (!live.has(id)) { k.el.remove(); blocks.delete(id); }
     older.pages.forEach((p, i) => {
@@ -1697,11 +1732,12 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
       if (!k) { const el = document.createElement("div"); el.style.display = "contents"; el.setAttribute("data-page", ""); k = { el, sig: "" }; blocks.set(p.id, k); }
       if (f.pages.children[i] !== k.el) f.pages.insertBefore(k.el, f.pages.children[i] ?? null);
       const sig = `${today}|${p.v}|${sigOf(parts[i])}`;
-      if (sig !== k.sig) { drawBlock(k.el, parts[i]); k.sig = sig; }
+      if (sig !== k.sig) { drawBlock(k.el, parts[i], !!p.unconfirmed); k.sig = sig; }
     });
     const nsig = `${today}|${JSON.stringify(messages)}|${sigOf(parts[ends.length])}`;
     if (nsig !== newestSig) { drawBlock(f.newest, parts[ends.length]); newestSig = nsig; }
-    render(olderBar(), f.earlier); render(hello, f.hello); render(laterBar(), f.later);
+    render(olderBar(), f.earlier); render(hello, f.hello);
+    render(html`${laterBar()}${paging && older.unsure ? html`<p class="sub" role="note" data-history-unsure>${SESSION_WORDS.unsureGap}</p>` : nothing}`, f.later);
     // The search bar's Back is drawn disabled while a read is in flight, and a press's end redraws only the thread: drawn during that read,
     // Back stayed disabled after it, so Back did nothing (seen under load in the paging harness). Redrawn once stale.
     if (searchBusy !== (!!older.busy || !!older.filling)) renderSearch();

@@ -5,7 +5,7 @@
 import { conversation, _forgetConversations } from "/web/places/agents/index.mjs";
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-const until = async (f) => { for (let n = 0; n < 300; n++) { if (f()) return; await wait(20); } throw Error("browser condition timed out"); };
+const until = async (f) => { for (let n = 0; n < 300; n++) { if (f()) return; await wait(20); } throw Error("browser condition timed out: " + String(f).slice(0, 90)); };
 const m = (i) => ({ id: "qa-" + i, from: i % 2 ? "agent" : "me", text: `History message ${i}: — 🐢 ${"words ".repeat(30)}`, at: "2026-12-19T10:00:00.000Z" });
 const GEN = "0123456789abcdef";
 let readGen = GEN;   // the record's generation the newest read says (a new conversation: another one)
@@ -294,6 +294,30 @@ window.harness = { run: async () => {
   check("in a short conversation a hit is marked in place, by its first part", document.querySelector(".v2a-hit")?.getAttribute("data-mid") === "qa-3:0" && !!document.querySelector(".v2a-hit mark[data-hit]") && !document.querySelector("[data-search-waiting]"), document.querySelector(".v2a-hit")?.getAttribute("data-mid"));
   api.read = read2;
   delete api.search; delete api.later;
+  // Fail open (an older reader after a rollback): a page back answered without its token shows what came back, says the history there may be
+  // incomplete, and keeps Show earlier at the same place; the next real page replaces it. A newest read with no token keeps every loaded page.
+  {
+    mode = "paging"; start = 100; end = 120; single = false; fail = false; olderDelay = 0;
+    // The page takes its api when it opens, so the older reader is switched by a flag the fake reads.
+    const older1 = api.older, asked = []; let unsure = false;
+    api.older = async (p) => (unsure ? (asked.push(p.before), { ok: true, unconfirmed: true, messages: [m(118), m(119)] }) : older1(p));
+    await open(); await until(() => numbers().length === 20);
+    document.querySelector("[data-older-show]").click(); await until(() => numbers().length === 30);
+    unsure = true;
+    document.querySelector("[data-older-show]").click(); await until(() => document.querySelector("[data-page-unsure]"));
+    check("unconfirmed: what came back shows at the top, said as possibly incomplete, and Show earlier stays", numbers().slice(0, 2).join() === "118,119" && numbers().length === 32 && !!document.querySelector("[data-older-show]") && /may be missing/.test(document.querySelector("[data-page-unsure]").textContent), numbers().slice(0, 4).join());
+    document.querySelector("[data-older-show]").click(); await wait(200);
+    check("unconfirmed: the next press asks the same place again and replaces it, never stacks", asked.length === 2 && asked[0] === asked[1] && asked[0] === 9000 && document.querySelectorAll("[data-page-unsure]").length === 1 && numbers().length === 32, `${asked} ${numbers().length}`);
+    unsure = false; document.querySelector("[data-older-show]").click(); await until(() => !document.querySelector("[data-page-unsure]"));
+    const ns2 = numbers();
+    check("unconfirmed: a real page there replaces it, and the history runs on with no hole", ns2.length === 40 && ns2.every((v, i) => v === 80 + i), ns2.slice(0, 4).join());
+    // The newest read answers with no token (an older reader): the loaded pages stay, and the gap is said, never read as filled.
+    mode = "old"; let r5 = reads; await until(() => reads > r5); await wait(80);
+    check("a newest read with no token keeps every loaded page and says history may be missing", numbers().length === 40 && !!document.querySelector("[data-history-unsure]"), `${numbers().length} ${!!document.querySelector("[data-history-unsure]")}`);
+    mode = "paging"; r5 = reads; await until(() => reads > r5); await wait(80);
+    check("a read with its token again picks up where it stood, and the line goes", numbers().length === 40 && !document.querySelector("[data-history-unsure]"), `${numbers().length}`);
+    api.older = older1;
+  }
   ctrl.abort();
   return out;
 } };

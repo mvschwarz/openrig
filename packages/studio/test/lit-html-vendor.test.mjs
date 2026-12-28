@@ -32,5 +32,5 @@ test("the conversation draws through lit-html: no innerHTML writes and no hand e
   assert.doesNotMatch(conv, /\besc\(/);
   // Keyed rows, one render per block (each loaded page and the newest window: the entries with day lines and asks, threadFlow; a run of
   // OpenRig notices is one entry).
-  assert.match(conv, /const drawBlock = \(\/\*\* @type \{HTMLElement\} \*\/ el, \/\*\* @type \{any\[\]\} \*\/ items\) => render\(html`\$\{repeat\(items, \(e\) => e\.key, entry\)\}`, el\);/);
+  assert.match(conv, /const drawBlock = \(\/\*\* @type \{HTMLElement\} \*\/ el, \/\*\* @type \{any\[\]\} \*\/ items, unsure = false\) => render\(html`\$\{unsure \? html`<p class="sub" role="note" data-page-unsure>\$\{SESSION_WORDS\.unsure\}<\/p>` : nothing\}\$\{repeat\(items, \(e\) => e\.key, entry\)\}`, el\);/);
 });
