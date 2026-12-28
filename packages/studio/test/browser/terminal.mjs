@@ -1,27 +1,33 @@
 // One agent's Terminal tab as a person meets it, against a fake ctx and a fake terminal socket. The agent's pane size comes
 // from the host's terminal info (or is unknown), the bytes are scripted, and the box size is set per scenario. run() is the gate's check
 // list (e2e/specs/harnesses.spec.mjs); open() draws one scenario for the screenshot spec (e2e/specs/terminal.spec.mjs).
-import place from "/web/places/agents/index.mjs";
+import place, { frameFor } from "/web/places/agents/index.mjs";
 import { FONT_MIN, FONT_READABLE } from "/web/places/agents/term-fit.mjs";
 
 const ID = "builder@team";
 const H = { geometry: { cols: 132, rows: 40 }, size: null, herdr: null, team: null, stream: [], sent: [], openAll: { ok: true, opened: 2, absent: 0 }, posts: [] };
 const store = new Map();
-const ctx = {
-  workspace: "harness", lead: "lead@team", went: [],
-  has: (cap) => cap !== "network" && !(cap === "onMachinePage" && !globalThis.harnessOnMachinePage),
-  href: (t) => (t.agent ? `/agents/${encodeURIComponent(t.agent)}${t.tab ? `?tab=${t.tab}` : ""}` : "/"),
-  go: (to) => ctx.went.push(to), refreshSidebar: async () => {}, live: () => {},
-  store: { get: (k, d) => (store.has(k) ? store.get(k) : d), set: (k, v) => store.set(k, v) },
-  api: async (path, o = {}) => {
-    if (path === "/api/studio/terminal/open-all" && o.method === "POST") { H.posts.push(path); return H.openAll; }
-    if (path === "/api/studio/agents") return { ok: true, canSend: true, agents: [{ id: ID, name: "builder", rig: "team", app: "claude-code", state: "running", pod: "dev",
-      capabilities: { conversation: true, terminal: true, work: true } }] };
-    if (path === `/api/studio/agents/${encodeURIComponent(ID)}/terminal`) return { watch: true, type: true, ws: "/fake-terminal-ws", session: ID, text: "", geometry: H.geometry, herdr: H.herdr };
-    if (path === `/api/studio/agents/${encodeURIComponent(ID)}/terminal-size`) return { geometry: H.size ?? H.geometry };
-    if (path === "/api/studio/place") return { team: H.team };
-    return { ok: true, items: [] };
-  },
+// A fresh ctx per scenario: herdrWhere (agent-page.mjs) keeps its Herdr read per ctx for a minute, and each opening must see
+// the scenario's own answer, not the opening before it.
+const makeCtx = () => {
+  const ctx = {
+    workspace: "harness", lead: "lead@team", went: [],
+    has: (cap) => cap !== "network" && !(cap === "onMachinePage" && !globalThis.harnessOnMachinePage),
+    href: (t) => (t.agent ? `/agents/${encodeURIComponent(t.agent)}${t.tab ? `?tab=${t.tab}` : ""}` : "/"),
+    go: (to) => ctx.went.push(to), refreshSidebar: async () => {}, live: () => {},
+    store: { get: (k, d) => (store.has(k) ? store.get(k) : d), set: (k, v) => store.set(k, v) },
+    api: async (path, o = {}) => {
+      if (path === "/api/studio/terminal/open-all" && o.method === "POST") { H.posts.push(path); return H.openAll; }
+      if (path === "/api/studio/terminal/herdr") return { herdr: H.herdr };   // the button's data source, its own endpoint
+      if (path === "/api/studio/agents") return { ok: true, canSend: true, agents: [{ id: ID, name: "builder", rig: "team", app: "claude-code", state: "running", pod: "dev",
+        capabilities: { conversation: true, terminal: true, work: true } }] };
+      if (path === `/api/studio/agents/${encodeURIComponent(ID)}/terminal`) return { watch: true, type: true, ws: "/fake-terminal-ws", session: ID, text: "", geometry: H.geometry };
+      if (path === `/api/studio/agents/${encodeURIComponent(ID)}/terminal-size`) return { geometry: H.size ?? H.geometry };
+      if (path === "/api/studio/place") return { team: H.team };
+      return { ok: true, items: [] };
+    },
+  };
+  return ctx;
 };
 // The terminal socket: opens at once and delivers the scripted bytes, as Core's broker does (a seed, then output). It fires open as a
 // browser's WebSocket does, so the tab reaches its live state (term-socket.mjs sets "open" on it) and says "Watching", not "Connecting".
@@ -46,7 +52,7 @@ async function open({ geometry = { cols: 132, rows: 40 }, width = 1100, height =
   Object.assign(H, { geometry, size: null, herdr, team, stream, sent: [] });
   main().style.width = `${width}px`; main().style.height = `${height}px`;
   ctrl = new AbortController();
-  await place.main(main(), { agent: ID, tab: "term" }, ctx, ctrl.signal);
+  await place.main(main(), { agent: ID, tab: "term" }, makeCtx(), ctrl.signal);
   await until(() => rows().length > 0 && (stream.length === 0 || rows().some((r) => r.textContent.trim())));
   // xterm paints on its next frame, and the font fit settles after the ResizeObserver's first call. A fixed 120 ms wait was too short on a
   // busy machine (the whole-suite gate runs harnesses side by side): wait until the font and the last row's place hold for three samples.
@@ -144,11 +150,16 @@ window.harness.run = async () => {
   }
   check("an inline app's prompt near the top of a tall pane (Claude Code after a resize) stays in view in a short box", lost.length === 0, lost.join("; "));
   // 8. Open all terminals: only where Herdr can be carried and the apps runtime has it.
-  await open({ herdr: "forwarded", team: "/team/" }); await until(() => main().querySelector('a[href="/team/"]'), 2000);
-  const a = main().querySelector('a[href="/team/"]');
+  // 8. Open all terminals: only where Herdr can be carried and the apps runtime has it. The agent page's header draws its own
+  // rig-in-Herdr link from the same read, so the tab's link is told apart by its place in the terminal bar.
+  const barLink = () => main().querySelector('.v2a-termbar a[href="/team/"]');
+  await open({ herdr: "forwarded", team: "/team/" }); await until(barLink, 2000);
+  const a = barLink();
   check("'Open all terminals' opens /team/ in a new tab", a && a.textContent.includes("Open all terminals") && a.target === "_blank" && a.rel.includes("noopener"), a?.outerHTML ?? "none");
-  await open({ herdr: "not-yet", team: "/team/" }); await until(() => main().textContent.includes("Side-by-side terminals"), 2000);
-  check("where it can't be carried yet, a plain line and no link", main().textContent.includes("Side-by-side terminals aren't available on this machine yet.") && !main().querySelector('a[href="/team/"]'));
+  // The offer follows /api/studio/terminal/herdr (the Agents page's own read), never the terminal info route (#5241): a later
+  // opening whose read says no Herdr offers nothing.
+  await open({ herdr: null, team: "/team/" }); await sleep(200);
+  check("an opening whose own read says no Herdr offers nothing", !main().querySelector('a[href="/team/"]') && !main().textContent.includes("Side-by-side"));
   await open({ herdr: "forwarded", team: null }); await sleep(200);
   check("no Herdr on the machine: nothing offered", !main().querySelector('a[href="/team/"]') && !main().textContent.includes("Side-by-side"));
   // 9. The owner's own computer a button that asks Core to open Herdr here, and its result lines.
@@ -167,6 +178,21 @@ window.harness.run = async () => {
   await open({ herdr: "desktop" }); await until(herdrButton, 2000); H.openAll = { ok: false, why: "Herdr has no window open yet" };
   check("a plain reason is said as it is", (await clickAndRead()) === "Herdr didn't open: Herdr has no window open yet.");
   H.openAll = { ok: true, opened: 2, absent: 0 };
+  // 10. Type: F6 is the keyboard's way out, and the footer names it. The keys agents use still reach the agent and keep the focus.
+  const LEAVE = "F6 leaves the terminal.", footer = () => main().querySelector(".bigterm .in").innerText;
+  const press = (key, keyCode, more = {}) => main().querySelector(".xterm-helper-textarea").dispatchEvent(new KeyboardEvent("keydown", { key, keyCode, bubbles: true, cancelable: true, ...more }));
+  const inTerminal = () => !!document.activeElement?.closest(".xterm");
+  await open(); check("Watch: the footer doesn't offer F6", !footer().includes(LEAVE), footer());
+  store.set("termMode", "type"); await open();
+  check("Type: the footer says F6 leaves the terminal", footer().includes(LEAVE), footer());
+  await until(inTerminal, 2000); H.sent = [];
+  press("Tab", 9); press("Tab", 9, { shiftKey: true }); press("Escape", 27); press("]", 221, { ctrlKey: true });
+  check("Type: Tab, Shift+Tab, Esc and Ctrl+] go to the agent, and the focus stays", inTerminal() &&
+    H.sent.join() === ["\t", "\x1b[Z", "\x1b", "\x1d"].map((d) => JSON.stringify(frameFor(d))).join(), H.sent.join());
+  H.sent = []; press("F6", 117);
+  check("Type: F6 moves the focus to the Type button, and nothing goes to the agent", document.activeElement === main().querySelector('[data-wm="type"]') && H.sent.length === 0,
+    `${document.activeElement?.outerHTML.slice(0, 80)} sent ${H.sent.join()}`);
+  store.delete("termMode");
   ctrl?.abort(); main().replaceChildren();
   return out;
 };

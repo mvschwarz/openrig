@@ -1014,3 +1014,52 @@ it("connect --binding carries a held seat's binding to the named seat through th
   ]);
   expect(printed(out, err)).not.toContain("bear-renamed");
 });
+
+// #5015: a connection refusal written for the person is printed in the daemon's own words, without the code after them. --json keeps
+// the code, the exit code is unchanged, and every other refusal keeps its code after the words.
+it("shows a seat that's already connected in its own words, without the code, and keeps the code in JSON and on other refusals", async () => {
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  const refused = async (args: string[], json: boolean) => {
+    process.exitCode = undefined;
+    await cli({ "/tok": "tok-abc" }).parseAsync(["node", "rig", "network", "connect", ...args, ...(json ? ["--json"] : [])]);
+    expect(process.exitCode).toBe(1);
+    return String(err.mock.calls.at(-1)?.[0]);
+  };
+  await cli().parseAsync(["node", "rig", "network", "enroll", CODE, ...SITE]);
+  await cli().parseAsync(["node", "rig", "network", "connect", SEAT]);
+  expect(process.exitCode).toBeUndefined();
+  // Through the account, and with a hub URL and token.
+  for (const args of [[SEAT], [SEAT, "--hub", "https://hub.example/mcp", "--as", OWN, "--token-file", "/tok"]]) {
+    expect(await refused(args, false)).toMatch(/^dev-impl@lab is already connected \(netb-[0-9a-f]{20}\)\. Disconnect it first\.$/);
+    expect(JSON.parse(await refused(args, true))).toEqual({ error: "seat_already_connected",
+      message: expect.stringMatching(/^dev-impl@lab is already connected \(netb-[0-9a-f]{20}\)\. Disconnect it first\.$/) });
+  }
+  // Other refusals keep their code after the words.
+  expect(await refused(["nobody@lab"], false)).toBe("No local seat is named 'nobody@lab'. (seat_not_found)");
+});
+
+it("shows a participant that's already connected here in its own words, without the code, and keeps the code in JSON", async () => {
+  // An account that answers every seat with the same connection: the second seat's binding would be the first one's participant.
+  app = routesWith(null, async (url, init) => {
+    const reply = await accountFetch(url, init);
+    if (new URL(url).pathname !== "/api/connector/identities") return reply;
+    const answer = await reply.json() as { participants: Array<Record<string, unknown>> };
+    return { status: 200, json: async () => ({ ...answer, participants: answer.participants.map((p) => ({ ...p, connection: "con_shared" })) }) };
+  });
+  devSeat("qa", "s2");
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "enroll", CODE, ...SITE]);
+  await cli().parseAsync(["node", "rig", "network", "connect", SEAT]);
+  expect(process.exitCode).toBeUndefined();
+  const words = /^dev-qa@lab@host-a at https:\/\/account\.example\/mcp is already connected here as dev-impl@lab@host-a \(netb-[0-9a-f]{20}\), the same participant: the hub gave both the connection con_shared\. Disconnect netb-[0-9a-f]{20} first\.$/;
+  for (const json of [false, true]) {
+    process.exitCode = undefined;
+    await cli().parseAsync(["node", "rig", "network", "connect", "dev-qa@lab", ...(json ? ["--json"] : [])]);
+    expect(process.exitCode).toBe(1);
+    const output = String(err.mock.calls.at(-1)?.[0]);
+    if (json) expect(JSON.parse(output)).toEqual({ error: "participant_already_connected", message: expect.stringMatching(words) });
+    else expect(output).toMatch(words);
+  }
+});

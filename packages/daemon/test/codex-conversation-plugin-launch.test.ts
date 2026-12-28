@@ -126,7 +126,7 @@ describe("a managed Codex launch leaves the conversation plugin out", () => {
     const { codex, sent, fsOps } = adapter({ "/codex-home/config.toml": NAMED });
     const result = await codex.launchHarness(binding(), { name: "dev-qa@test-rig" });
     expect(result.ok).toBe(true);
-    expect(sent()[0]).toContain(`'-c' 'check_for_update_on_startup=false'${OFF} -c 'allow_login_shell=false'`);
+    expect(sent()[0]).toContain(`'-c' 'check_for_update_on_startup=false'${OFF} -c 'approvals_reviewer="user"' -c 'allow_login_shell=false'`);
     expect(sent()[0]).not.toContain("openrig-core@openrig");
     expect(fsOps._store["/codex-home/config.toml"]).toBe(NAMED);
     expect(result.ok && result.warnings).toBeFalsy();

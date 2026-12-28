@@ -96,7 +96,11 @@ export class StartupController {
       this.state.connection = "up";
       this.state.rigs = rigs.sort((a, b) => Number(b.name === "kernel") - Number(a.name === "kernel") || a.name.localeCompare(b.name));
       if (this.state.rig && this.state.rigs.some((r) => r.id === this.state.rig!.rigId)) await this.readRig(this.state.rig.rigId);
-      else { this.state.page = "rigs"; this.state.selected = 0; }
+      else {
+        this.state.rig = undefined;
+        this.state.page = "rigs";
+        this.state.selected = 0;
+      }
       this.state.notice = "Daemon connected. Choose what to bring back.";
       // Connected users can inspect work regardless of the rigs' lifecycle states.
       // Setup and recovery remain deliberate choices through Start and return.

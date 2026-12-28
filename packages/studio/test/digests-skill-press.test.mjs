@@ -23,14 +23,17 @@ const draft = (o = {}) => ({ kind: "post", id: "app-team", date: DAY, team: "app
 const page = (h, body = "<article data-story><h2>Story</h2><p>Words.</p></article>") =>
   `<!doctype html><html><head><meta charset="utf-8"><title>${h.title}</title><style>body{font:16px serif}</style></head><body>\n<script type="application/openrig-press+json">${JSON.stringify(h)}</script>\n${body}\n</body></html>\n`;
 
-test("a link goes where a reader can open it: https as is, a hosted change as its compare, a Needs you ref, a Studio path; anything else stays words", { skip }, () => {
+test("a link goes where a reader can open it: https as is, a change as its page in Studio (hosted or local), a Needs you ref, a Studio path; anything else stays words", { skip }, () => {
   assert.equal(hrefOf({ target: "https://github.com/demo/app/pull/7" }), "https://github.com/demo/app/pull/7");
-  assert.equal(hrefOf({ target: `github.com/demo/app@${BASE}..${REV}` }), `https://github.com/demo/app/compare/${BASE}...${REV}`);
+  assert.equal(hrefOf({ target: `github.com/demo/app@${BASE}..${REV}` }), `/work/change/github.com/demo/app@${BASE}..${REV}`, "the Change page offers the forge's own page");
   assert.equal(hrefOf({ target: "ND-0141" }, press), "/needs?ref=ND-0141"); assert.equal(hrefOf({ target: "ND-0141" }), null, "only Studio's own rule makes a Needs you ref");
   assert.equal(hrefOf({ target: "https://x.example/a b(c)" }), "https://x.example/a%20b%28c%29", "a ) or a space can't break the link");
   assert.equal(hrefOf({ target: "/home/2030-01-14/posts/checkout" }), "/home/2030-01-14/posts/checkout");
   assert.equal(hrefOf({ target: "decision-20300113-0900-checkout-provider" }), null, "a decision id has no address a reader opens");
-  assert.equal(hrefOf({ target: `app@${BASE}..${REV}` }), null, "a local repo has no address");
+  assert.equal(hrefOf({ target: `app@${BASE}..${REV}` }), `/work/change/app@${BASE}..${REV}`, "a local repo's change opens in Studio too");
+  assert.equal(hrefOf({ target: `app@${REV}` }), `/work/change/app@${REV}`);
+  assert.equal(hrefOf({ target: "app@nothex" }), null);
+  assert.equal(hrefOf({ target: `github.example.org/team/app@${BASE}..${REV}` }), `https://github.example.org/team/app/compare/${BASE}...${REV}`, "another forge host keeps its own compare page");
   assert.equal(hrefOf({ target: "//evil.example/x" }), null);
   assert.equal(linkWords("Merged [the change](mention:1) per [the call](mention:2).", [{ target: "https://x.example/c" }, { target: "decision-20300113-0900-x" }]),
     "Merged [the change](https://x.example/c) per the call.");
@@ -42,7 +45,7 @@ test("a finished post renders as Markdown with only the Press fields, and Studio
   const got = press.parsePiece(`${DAY}/posts/app-team.md`, text, null);
   assert.equal(got.ok, true, JSON.stringify(got.reasons));
   assert.deepEqual([got.piece.kind, got.piece.author, got.piece.title, got.piece.summary, got.piece.workstream], ["post", "builder@demo", 'Checkout is "live"', "The app team shipped checkout.", "launch"]);
-  assert.match(got.piece.body, new RegExp(`\\[the change\\]\\(https://github.com/demo/app/compare/${BASE}\\.\\.\\.${REV}\\)`));
+  assert.match(got.piece.body, new RegExp(`\\[the change\\]\\(/work/change/github\\.com/demo/app@${BASE}\\.\\.${REV}\\)`));
   assert.doesNotMatch(text, /facts|rules|notes|mention:/, "the draft's notes and mention markers never reach the file");
   // Two workstreams: the post lists both (its first the main one), so each one's journal finds it.
   const two = draft({ lines: [...draft().lines, { who: "checker@demo", workstream: "billing", what: "Checked receipts.", links: [] }] });
@@ -218,11 +221,13 @@ test("the band follows the owner's time zone across a daylight change", () => {
   assert.equal(band("2030-01-15", "America/Los_Angeles").from, band("2030-01-14", "America/Los_Angeles").to);
 });
 
-test("a front page written by hand later in its day (--through-now) covers from the same start up to then; never less than the 24 hours", () => {
+test("a front page written by hand at another time (--through-now) covers from the same start up to then, and its band says where it ends", () => {
   const at = Date.parse("2030-01-15T21:10:42Z");   // 13:10 in Los Angeles
   const b = band("2030-01-15", "America/Los_Angeles", at);
   assert.deepEqual([b.from, b.to, b.words], ["2030-01-14T15:00:00.000Z", "2030-01-15T21:10:00.000Z", "SINCE YESTERDAY MORNING · 30 hours · Mon 07:00 to Tue 13:10"]);
-  assert.deepEqual(band("2030-01-15", "America/Los_Angeles", Date.parse("2030-01-15T10:00:00Z")), band("2030-01-15", "America/Los_Angeles"), "before the cutoff: the usual band");
+  // Before the cutoff (02:00 in Los Angeles) the page told 19 hours: its band says so, never a cutoff its reads didn't reach.
+  const night = band("2030-01-15", "America/Los_Angeles", Date.parse("2030-01-15T10:00:00Z"));
+  assert.deepEqual([night.from, night.to, night.words], ["2030-01-14T15:00:00.000Z", "2030-01-15T10:00:00.000Z", "SINCE YESTERDAY MORNING · 19 hours · Mon 07:00 to Tue 02:00"]);
   assert.deepEqual(band("2030-01-15", "America/Los_Angeles", null), band("2030-01-15", "America/Los_Angeles"));
 });
 
@@ -296,19 +301,21 @@ const ITEMS = { items: [
   { id: "d", title: "Later", layer: "later", open: true, reference: { ref: "GEN-0002" }, from: { kind: "agent", address: "builder@demo" } },
   { id: "e", title: "No ref yet", layer: "current", open: true, reference: null, from: { kind: "agent", address: "builder@demo" } }] };
 
-test("open Needs you items become refs to link; a team's own asks become its post's waiting lines; the front page lists them all", { skip }, () => {
+test("open Needs you items become links to their cards; a team's own asks become its post's waiting lines; the front page lists them all", { skip }, () => {
   const needs = needsOf(ITEMS, press);
-  assert.deepEqual(needs.map((n) => n.ref), ["PAY-0007", "GEN-0003"], "only open, current items with a ref");
-  assert.deepEqual(needs[0], { ref: "PAY-0007", title: "Can gift cards be refunded?", workstream: "payments", asked: null, from: "builder@demo", link: "/needs?ref=PAY-0007" });
+  // Every open, current card: by its ref, and one Studio hasn't numbered yet by its own key (it's still waiting on the person).
+  assert.deepEqual(needs.map((n) => [n.ref, n.link]), [["PAY-0007", "/needs?ref=PAY-0007"], ["GEN-0003", "/needs?ref=GEN-0003"], [null, "/needs?open=e"]]);
+  assert.deepEqual(needs[0], { ref: "PAY-0007", key: "a", title: "Can gift cards be refunded?", workstream: "payments", asked: null, from: "builder@demo", link: "/needs?ref=PAY-0007" });
   const w = waitingLines(needs, ["builder@demo", "checker@demo"], new Date(`${DAY}T06:00:00Z`));
-  assert.equal(w.length, 1); assert.deepEqual(w[0].links, [{ kind: "need", target: "PAY-0007", text: "Can gift cards be refunded?" }]);
+  assert.equal(w.length, 2); assert.deepEqual(w[0].links, [{ kind: "need", target: "PAY-0007", text: "Can gift cards be refunded?" }]);
+  assert.deepEqual(w[1].links, [{ kind: "need", target: "/needs?open=e", text: "No ref yet" }], "an unnumbered card links by its key");
   // Written into a post, the line's marked words link to that card.
   const text = renderPost(draft({ lines: [{ ...w[0], what: "Payments needs [one call from Dana](mention:1): whether gift cards can be refunded." }] }), { press });
   const got = press.parsePiece(`${DAY}/posts/app-team.md`, text, null);
   assert.equal(got.ok, true, JSON.stringify(got.reasons)); assert.deepEqual(got.piece.needs, ["PAY-0007"]);
   assert.match(got.piece.body, /\[one call from Dana\]\(\/needs\?ref=PAY-0007\)/);
   const fp = draftFrontPage(tmp(), { date: DAY, author: "top@demo", timeZone: "UTC", open: needs }, press);
-  assert.deepEqual(fp.needs.map((n) => [n.ref, n.title]), [["PAY-0007", "Can gift cards be refunded?"], ["GEN-0003", "Which supplier?"]]);
+  assert.deepEqual(fp.needs.map((n) => [n.ref, n.title, n.link]), [["PAY-0007", "Can gift cards be refunded?", "/needs?ref=PAY-0007"], ["GEN-0003", "Which supplier?", "/needs?ref=GEN-0003"], [undefined, "No ref yet", "/needs?open=e"]]);
 });
 
 test("Studio is read over 127.0.0.1 with its own port as Host when there's no local socket", async () => {
@@ -322,17 +329,40 @@ test("Studio is read over 127.0.0.1 with its own port as Host when there's no lo
   } finally { srv.close(); }
 });
 
+test("Studio is read on its own port, never first through the default socket another Studio on this machine may hold", async (t) => {
+  // Two Studios for one user: this one (its config names a port and no socket) and another listening on the default socket path. Reading
+  // the default socket first answered with the other Studio's Needs you: empty while this person's questions waited.
+  const home = fs.mkdtempSync(path.join("/tmp", "pr-")), old = process.env.HOME;
+  t.after(() => { process.env.HOME = old; fs.rmSync(home, { recursive: true, force: true }); });
+  process.env.HOME = home; fs.mkdirSync(path.join(home, ".studio-ui"));
+  const other = http.createServer((req, res) => res.end(JSON.stringify({ items: [] })));
+  await new Promise((r) => other.listen(path.join(home, ".studio-ui", "local.sock"), r));
+  const mine = http.createServer((req, res) => res.end(JSON.stringify(ITEMS)));
+  await new Promise((r) => mine.listen(0, "127.0.0.1", r));
+  t.after(() => { other.close(); mine.close(); });
+  const port = mine.address().port;
+  assert.equal((await studioGet("/api/places/needs/items?layer=current", { port })).items.length, 5, "its own port");
+  assert.equal((await readNeeds(press ?? { NEED_REF: /^[A-Z]{2,4}-\d{1,6}$/ }, { port })).needs.length, 3);
+  // The default socket is the way in only when the port can't be reached at all.
+  const closed = http.createServer(); await new Promise((r) => closed.listen(0, "127.0.0.1", r)); const gone = closed.address().port; await new Promise((r) => closed.close(r));
+  assert.deepEqual(await studioGet("/x", { port: gone }), { items: [] });
+  // A socket the config names is this Studio's own, and is used first.
+  const named = path.join(home, "mine.sock"), own = http.createServer((req, res) => res.end(JSON.stringify({ own: true })));
+  await new Promise((r) => own.listen(named, r)); t.after(() => own.close());
+  assert.deepEqual(await studioGet("/x", { port, socket: named }), { own: true });
+});
+
 test("Studio's 'not known' answer is never read as 'nothing waits on a person'", { skip }, () => {
   const r = needsResult({ known: false, why: "Several people use this Studio; choose who you are.", chooseWho: true }, press);
   assert.deepEqual(r.needs, []); assert.match(r.why, /couldn't say what's waiting on people: Several people/);
-  assert.deepEqual(needsResult(ITEMS, press).needs.map((n) => n.ref), ["PAY-0007", "GEN-0003"]); assert.equal(needsResult(ITEMS, press).why, undefined);
+  assert.deepEqual(needsResult(ITEMS, press).needs.map((n) => n.ref), ["PAY-0007", "GEN-0003", null]); assert.equal(needsResult(ITEMS, press).why, undefined);
 });
 
 // Needs you is one team-wide read: one GET, every open item, whoever it's routed to.
 test("one read of the team's whole Needs you, never a per-person loop; a 'not known' answer is said, never read as nothing waiting", { skip }, async () => {
   const seen = [];
   const r = await readNeeds(press, { port: 1, get: async (p, o) => { seen.push([p, o?.cookie ?? null]); return ITEMS; } });
-  assert.deepEqual(r.needs.map((n) => n.ref), ["PAY-0007", "GEN-0003"]); assert.equal(r.why, undefined);
+  assert.deepEqual(r.needs.map((n) => n.ref), ["PAY-0007", "GEN-0003", null]); assert.equal(r.why, undefined);
   assert.deepEqual(seen, [["/api/places/needs/items?layer=current", null]], "one read, no person picked, no people list");
   const older = await readNeeds(press, { port: 1, get: async () => ({ known: false, why: "Choose who you're viewing as.", chooseWho: true }) });
   assert.deepEqual(older.needs, []); assert.match(older.why, /couldn't say what's waiting on people/, "an older Studio that still asks who's viewing: said, not nothing");
@@ -514,6 +544,21 @@ test("studioPost writes as this machine's own page (Origin, JSON) and hands back
   assert.deepEqual(seen, { origin: `http://127.0.0.1:${port}`, type: "application/json", body: { id: "payments" } });
 });
 
+
+// A write whose socket accepted it but didn't answer in time may already have been made: it isn't sent again by the port. A read is.
+test("studioPost never resends a write that timed out on the named socket; studioGet falls back to the port", async (t) => {
+  const home = tmp(), named = path.join(home, "slow.sock"), hits = [];
+  const slow = http.createServer(() => { /* accepts, never answers */ });
+  await new Promise((r) => slow.listen(named, r));
+  const viaPort = http.createServer((req, res) => { hits.push(req.method); res.end(JSON.stringify({ ok: true })); });
+  await new Promise((r) => viaPort.listen(0, "127.0.0.1", r));
+  t.after(() => { slow.closeAllConnections?.(); slow.close(); viaPort.close(); });
+  const port = viaPort.address().port;
+  await assert.rejects(studioPost("/api/places/needs/workstreams", { id: "payments" }, { port, socket: named, timeoutMs: 200 }));
+  assert.deepEqual(hits, [], "the write isn't sent a second time by the port");
+  assert.deepEqual(await studioGet("/x", { port, socket: named, timeoutMs: 200 }), { ok: true }, "a read is safe to repeat");
+  assert.deepEqual(hits, ["GET"]);
+});
 
 test("a post's sections: only for the workstreams its header lists (12), the rest with Other work; one workstream plus Other work is split too", { skip: multiStudio }, () => {
   const many = Array.from({ length: 13 }, (_, i) => ({ who: "a@yard", workstream: `ws-${i + 1}`, what: `Did ${i + 1}.` }));

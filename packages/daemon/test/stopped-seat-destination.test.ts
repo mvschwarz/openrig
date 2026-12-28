@@ -242,6 +242,6 @@ describe("a stopped seat is waiting, not a bad address", () => {
     await create("missing@team");
     await sweep();
     expect(findings()).toHaveLength(1);
-    expect(findings()[0]!.body).toContain("Fix the address");
+    expect(findings()[0]!.body).toContain("Otherwise fix the address");
   });
 });

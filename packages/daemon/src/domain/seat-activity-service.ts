@@ -576,7 +576,9 @@ export class SeatActivityService {
     this.pollIntervalMs = intervalMs;
     this.samplingAuthorityWindowMs = Math.max(SAMPLING_AUTHORITY_WINDOW_MS, intervalMs * 3);
     this.timer = setInterval(() => {
-      void this.pollAllRunningTmuxSeats(db);
+      void this.pollAllRunningTmuxSeats(db).catch((error) => {
+        console.error("[seat-activity] poll failed", error);
+      });
     }, intervalMs);
     if (this.timer && typeof this.timer === "object" && "unref" in this.timer) {
       (this.timer as NodeJS.Timeout).unref();

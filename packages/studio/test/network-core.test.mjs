@@ -56,6 +56,40 @@ function fakeCore({ bindings = [binding()], team = TEAM, rows = [], post = null,
   return { state, calls, deps: { get, post: postFn, lead: LEAD_LOCAL, ownSeats: () => [LEAD_HUB], secret: Buffer.alloc(32, 7), log: () => {} } };
 }
 
+test("this machine's own seat listed under another address (its location named after binding) is still its own, by its connection, and listed once", async () => {
+  // The binding holds the address it was bound with; the hub lists the same connection under the newer one (pod-seat@rig@<named location>).
+  const MOVED = `${LEAD_LOCAL}@north-box`;
+  const team = { ...TEAM, seats: [entry(MOVED, "workshop-lead", { connection: "con_lead" }), entry(ANSWERER, "qa-answerer", { connection: "con_answerer" })] };
+  const c = fakeCore({ team });
+  const before = await createCoreNetwork({}, c.deps).agents();
+  assert.deepEqual(before.agents.map((a) => a.address), [MOVED, ANSWERER], "by address alone, the machine's own seat comes back as a network agent (the twice-listed agents)");
+  const n = createCoreNetwork({}, { ...c.deps, ownConnections: () => ["con_lead"] }), r = await n.agents();
+  assert.deepEqual(r.agents.map((a) => a.address), [ANSWERER], "its connection says it's this machine's own: listed once, as a local agent");
+  assert.equal(n.matchSeats([MOVED, ANSWERER]).ids.length, 1, "never placed under another machine either");
+  assert.equal(n.addressFor("con_lead"), null); assert.equal(n.idFor("con_lead"), null);
+  assert.equal(n.addressFor("con_answerer"), ANSWERER, "another agent's connection still names it");
+  // The computer another agent runs on, as the hub says it (runsOn.machine), for Agents' "on <computer>".
+  const placed = createCoreNetwork({}, { ...fakeCore({ team: { ...TEAM, seats: [entry(ANSWERER, "qa-answerer", { connection: "con_answerer", runsOn: { machine: "Mac mini" } })] } }).deps });
+  assert.equal((await placed.agents()).agents[0].place, "Mac mini");
+  assert.deepEqual(r.ownConnectionNames, { con_lead: "workshop-lead" }, "its listed name by its connection, for About");
+});
+
+test("Sent: a request to this machine's own seat listed under another address keeps its row and name, with no link Agents would refuse", async () => {
+  const MOVED = `${LEAD_LOCAL}@north-box`;
+  const team = { ...TEAM, seats: [entry(MOVED, "workshop-lead", { connection: "con_lead" }), entry(ANSWERER, "qa-answerer", { connection: "con_answerer" })] };
+  const pinned = (r, connection) => ({ ...r, tags: [...r.tags, `network-peer-connection:${connection}`] });
+  const rows = [pinned(row("qitem-20261206073000-0123456789abcdef", MOVED, "To the moved seat"), "con_lead"),
+    row("qitem-20261206072000-fedcba9876543210", MOVED, "Older, by its address", { tsCreated: "2026-12-06T07:20:00.000Z" }),
+    pinned(row("qitem-20261206071000-1111111111111111", ANSWERER, "To the answerer", { tsCreated: "2026-12-06T07:10:00.000Z" }), "con_answerer")];
+  const c = fakeCore({ team, rows }), n = createCoreNetwork({}, { ...c.deps, ownConnections: () => ["con_lead"] });
+  const moved = (await createCoreNetwork({}, c.deps).agents()).agents.find((a) => a.address === MOVED).id;
+  assert.equal((await n.requests(moved)).why, WHY.unknownAgent, "its id is this machine's own, so Agents can't open it");
+  const answerer = (await n.agents()).agents.find((a) => a.address === ANSWERER).id;
+  const s = (await n.sent()).sent;
+  assert.deepEqual(s.map((x) => [x.summary, x.agentName, x.agentId, x.agentAddress]), [["To the moved seat", "workshop-lead", null, undefined],
+    ["Older, by its address", "workshop-lead (matched by address only)", null, undefined], ["To the answerer", "qa-answerer", answerer, ANSWERER]]);
+});
+
 test("agents: the network's agents through the lead's binding; own seat and people's Studios left out; the network's id and the agent a send comes from", async () => {
   const c = fakeCore(), n = createCoreNetwork({}, c.deps);
   const r = await n.agents();
@@ -398,9 +432,22 @@ test("Work: an outbound network row reads as its task, Sent to <agent> through t
   assert.equal(i.assignee.kind, "agent"); assert.equal(i.assignee.name, "bench-answer");
   const j = JSON.stringify(i);
   assert.ok(!j.includes("hub.example.test") && !j.includes("rig queue show") && !j.includes("daemon") && !j.includes(LEAD_HUB), j);
-  assert.equal(j.split(ANSWERER).length - 1, 1, "the address only as the recipient's, never in the title or body");
+  // The address only as the recipient's: its network line (toAddress) and its party's naming address (networkAddress), never the
+  // title or body, and never the party's .address (nothing local acts on it).
+  assert.equal(j.split(ANSWERER).length - 1, 2, j);
+  assert.equal(i.assignee.networkAddress, ANSWERER); assert.equal(i.assignee.address, "");
+  assert.ok(!String(i.title).includes(ANSWERER) && !String(i.body).includes(ANSWERER), "never in the title or body");
   assert.equal(toItem(q, { who: {} }).network.to, "qa-answerer", "no roster read: the seat's own name, never the address");
   assert.equal(netFromWords({ from: "x" }), "From x via the network", "inbound words unchanged");
+});
+test("Work's table: a network agent with no namesake keeps the name the network lists for it, on its network line too", async () => {
+  const { listModel, tableTpl } = await import("../web/places/work/list.mjs");
+  const q = row("qitem-20261206073000-0123456789abcdef", ANSWERER, "What is the capital of Australia?", { state: "pending" });
+  const i = toItem(q, { who: { netName: (s) => (s === ANSWERER ? "bench-answer" : null) } });
+  const ctx = { href: (/** @type {any} */ x) => (x.item ? `/work/item/${x.item}` : "/") };
+  const text = toHtml(tableTpl(/** @type {any} */ (listModel([i])), ctx)).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+  assert.match(text, /Sent to bench-answer through the network/);
+  assert.doesNotMatch(text, /Sent to qa-answerer/, "never its pod-seat in place of its listed name");
 });
 test("composer: Waiting ends when its own request is answered, failed or withdrawn; not for another request", () => {
   assert.equal(requestsEnded([{ id: "q1", state: "pending" }], "q1"), false);
@@ -570,7 +617,7 @@ test("same name, received: this Studio's own assignee by this machine; the item 
   // The item page: "Assigned to" our own lead by this machine (never the same words twice).
   const src = fs.readFileSync(new URL("../web/places/work/index.mjs", import.meta.url), "utf8");
   assert.match(src, /netFromWords\(same \? \{ \.\.\.i\.network, \[same\.dir\]: same\.net \} : i\.network\)/);
-  assert.match(src, /same && agent\.name === same\.name \? \(same\.dir === "to" \? same\.net : same\.here\) : agent\.name/);
+  assert.match(src, /namedWords\(agent, named\)/);
 });
 
 test("a send while the network can't be reached: refused as unreachable, nothing sent; the composer says the outage line", async (t) => {
