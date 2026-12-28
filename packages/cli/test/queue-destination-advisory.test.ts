@@ -521,6 +521,51 @@ describe("queue create scope advisories preserve admission and output", () => {
     expectHandoffJsonProjection(data);
   });
 
+  it.each(handoffVerbs)("queue handoff scope reports the place a gate-only $verb kept as inherited from the source", async ({ verb, closedState }) => {
+    const original = await seedHandoffSource(["mission:missing-mission", "project:alpha"]);
+    await handoff(source.app, original.qitemId, verb, { json: true, tags: ["gate:review"] });
+
+    const data = handoffResponses[0]!.data;
+    const created = data.created as { qitemId: string; tags: string[] | null };
+    expect(handoffResponses[0]!.status).toBe(201);
+    expect(created.tags).toEqual(["gate:review", "mission:missing-mission", "project:alpha"]);
+    expect(source.daemon.deps.queueRepo.getById(created.qitemId)?.tags).toEqual(created.tags);
+    expect(source.daemon.deps.queueRepo.getById(original.qitemId)?.state).toBe(closedState);
+    const [advisory] = handoffScopeAdvisories(data);
+    expect(advisory).toMatchObject({ code: "unresolved_scope", message: expect.stringContaining("inherited from the source item") });
+    expect(advisory?.message).not.toContain("explicit tags supplied on this handoff");
+    expect(process.exitCode ?? 0).toBe(0);
+    expectHandoffJsonProjection(data);
+  });
+
+  it.each(handoffVerbs)("queue handoff scope says which place tags a $verb naming a mission kept from the source", async ({ verb }) => {
+    const original = await seedHandoffSource(["mission:release", "slice:SLICE.ONE", "project:alpha"]);
+    await handoff(source.app, original.qitemId, verb, { json: true, tags: ["mission:missing-mission"] });
+
+    const data = handoffResponses[0]!.data;
+    const created = data.created as { qitemId: string; tags: string[] | null };
+    expect(handoffResponses[0]!.status).toBe(201);
+    expect(created.tags).toEqual(["mission:missing-mission", "project:alpha"]);
+    const [advisory] = handoffScopeAdvisories(data);
+    expect(advisory).toMatchObject({ code: "unresolved_scope", message: expect.stringContaining("mission:missing-mission") });
+    expect(advisory?.message).toContain("came from explicit tags supplied on this handoff, with project:alpha kept from the source item");
+    expectHandoffJsonProjection(data);
+  });
+
+  it.each(handoffVerbs)("queue handoff scope reports both missions a $verb naming a slice kept from a two-mission source", async ({ verb }) => {
+    const original = await seedHandoffSource(["mission:release", "mission:missing-mission", "project:alpha"]);
+    await handoff(source.app, original.qitemId, verb, { json: true, tags: ["slice:SLICE.ONE"] });
+
+    const data = handoffResponses[0]!.data;
+    const created = data.created as { qitemId: string; tags: string[] | null };
+    expect(handoffResponses[0]!.status).toBe(201);
+    expect(created.tags).toEqual(["slice:SLICE.ONE", "mission:release", "mission:missing-mission", "project:alpha"]);
+    const [advisory] = handoffScopeAdvisories(data);
+    expect(advisory).toMatchObject({ code: "conflicting_scope", message: expect.stringContaining("mission:release, mission:missing-mission") });
+    expect(advisory?.message).toContain("with mission:release, mission:missing-mission, project:alpha kept from the source item");
+    expectHandoffJsonProjection(data);
+  });
+
   it.each(handoffVerbs.flatMap(({ verb, closedState }) => [
     { verb, closedState, tags: ["mission:release", "slice:SLICE.ONE", "project:alpha"] },
     { verb, closedState, tags: null },

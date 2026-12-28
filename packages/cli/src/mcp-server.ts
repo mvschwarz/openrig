@@ -3854,7 +3854,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         body: z.string().optional().describe("The task as the next seat should read it (default: the item's own text)"),
         note: z.string().optional().describe("Transition note on the item passed on: why it goes there"),
         summary: z.string().optional().describe("One-line summary for the new item"),
-        tags: z.array(z.string()).optional().describe("Tags for the new item (default: the item's own)"),
+        tags: z.array(z.string()).optional().describe("Tags for the new item (default: the item's own). Replaces the item's other tags; its project:, mission: and slice: tags stay unless these name a level, which replaces that level and the ones under it (a row in two missions keeps both and adds the named one)"),
         priority: z.string().optional().describe("Priority for the new item (default: the item's own)"),
         evidenceRef: z.string().optional().describe("Pointer to the durable artifact, which a new item for a person needs"),
         host: z.string().min(1).optional().describe("Act on a REGISTERED remote host's daemon instead of this one (rig host list shows the hosts; as --host on the matching rig verb); a write there names this server's seat (rig_whoami) as its sender, as a local write does"),

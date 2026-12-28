@@ -1124,6 +1124,7 @@ export interface QueueHandoffInput {
   transitionNote?: string;
   priority?: QueuePriority;
   tier?: string;
+  /** The successor's tags; the source's project, mission and slice stay above the highest level these name (handoffSuccessorTags). */
   tags?: string[];
   /** Default true; nudge the destination after the close+create transaction. */
   nudge?: boolean;
@@ -1361,6 +1362,55 @@ export function deriveCrossHostSuccessorId(
     .digest("hex")
     .slice(0, 16);
   return `qitem-xh-${digest}`;
+}
+
+/** Where a row is filed: its project, mission and slice tags, as the rows made from it carry them, highest level first. */
+const PLACE_TAG = /^(project|mission|slice):/;
+const PLACE_LEVELS = ["project", "mission", "slice"];
+
+/** A place tag's level (0 project, 1 mission, 2 slice), or -1 for any other tag. */
+function placeLevel(tag: string): number {
+  const match = PLACE_TAG.exec(tag);
+  return match ? PLACE_LEVELS.indexOf(match[1]!) : -1;
+}
+
+/** The source's place tags a handoff with these tags keeps: those at levels above the highest level the tags name (all of
+ *  them when they name none), each once. Every mission of a row filed under two is kept when missions are.
+ *  A row filed under two missions or more (a mission and the service carrying it out, as the workshapes contract allows) keeps them
+ *  all when the caller names a mission too: a tag doesn't say which of them the new one replaces, so none is dropped, and the scope
+ *  check names the kept ones so a wrong home can be removed. A row in one mission has it replaced, as before. */
+export function inheritedPlaceTags(given: readonly string[], sourceTags: readonly string[] | null): string[] {
+  const named = given.map(placeLevel).filter((level) => level >= 0);
+  const highest = named.length > 0 ? Math.min(...named) : PLACE_LEVELS.length;
+  const missions = new Set((sourceTags ?? []).filter((tag) => placeLevel(tag) === 1));
+  const keepMissions = highest === 1 && missions.size > 1;
+  return (sourceTags ?? []).filter((tag, index, all) => {
+    const level = placeLevel(tag);
+    return level >= 0 && (level < highest || (keepMissions && level === 1)) && all.indexOf(tag) === index && !given.includes(tag);
+  });
+}
+
+/** Whether these tags name a project, mission or slice. */
+export function namesPlace(tags: readonly string[] | null | undefined): boolean {
+  return !!tags?.some((tag) => PLACE_TAG.test(tag));
+}
+
+/** The tag a forward from another host stamps with the forwarding host's own name (routes/queue.ts crossHostProvenanceTags). */
+const FROM_HOST_TAG_PREFIX = "from-host:";
+
+/** A handoff successor's tags, for both handoff verbs and a handoff to another host. With no tags from the caller, the
+ *  source's are copied whole. With tags, the caller's are kept as given, and they replace the source's other tags, while
+ *  the work stays where it was filed: a project, mission or slice the caller names replaces that level and the ones under
+ *  it, and the source's place tags above it are kept (inheritedPlaceTags). So a new mission keeps the project and never
+ *  sits beside an old slice, a new slice keeps the project and every mission, and a row in two missions keeps both beside a
+ *  new one (inheritedPlaceTags says why). A kept place also keeps the source's
+ *  from-host: tags, which say which host it was filed on; its cross-host tag, which marks a row that arrived, isn't kept. */
+export function handoffSuccessorTags(given: string[] | null | undefined, sourceTags: string[] | null): string[] | null {
+  if (given == null) return sourceTags;
+  const place = inheritedPlaceTags(given, sourceTags);
+  const filedOn = place.length === 0 ? [] : (sourceTags ?? [])
+    .filter((tag, index, all) => tag.startsWith(FROM_HOST_TAG_PREFIX) && all.indexOf(tag) === index && !given.includes(tag));
+  return [...given, ...place, ...filedOn];
 }
 
 /** The retained next owner must describe this closure, not a handoff before a reopen. */
@@ -5319,7 +5369,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     const body = input.body ?? source.body;
     const priority = input.priority ?? source.priority;
     const tier = input.tier ?? source.tier;
-    const handedTags = withHumanAlertTag(input.tags ?? source.tags, input.humanAlert);
+    const handedTags = withHumanAlertTag(handoffSuccessorTags(input.tags, source.tags), input.humanAlert);
     const tags = handedTags ? JSON.stringify(handedTags) : null;
     const chain = JSON.stringify([...(source.chainOfRecord ?? []), source.qitemId]);
     const targetRepo = input.targetRepo === undefined ? source.targetRepo : input.targetRepo;
@@ -5543,7 +5593,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     const body = input.body ?? source.body;
     const priority = input.priority ?? source.priority;
     const tier = input.tier ?? source.tier;
-    const handedTags = withHumanAlertTag(input.tags ?? source.tags, input.humanAlert);
+    const handedTags = withHumanAlertTag(handoffSuccessorTags(input.tags, source.tags), input.humanAlert);
     const tags = handedTags ? JSON.stringify(handedTags) : null;
     const chain = JSON.stringify([...(source.chainOfRecord ?? []), source.qitemId]);
     const targetRepo = input.targetRepo === undefined ? source.targetRepo : input.targetRepo;
