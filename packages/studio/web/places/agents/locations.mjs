@@ -131,6 +131,12 @@ export function agoShort(/** @type {string | null | undefined} */ iso, now = Dat
   const m = Math.max(0, Math.round((now - t) / 60000));
   return m < 1 ? "now" : m < 60 ? `${m} min` : m < 1440 ? `${Math.round(m / 60)} h` : `${Math.round(m / 1440)} d`;
 }
+/** A network agent's app id as the list reads it: the structured field, else its name's or label's '<App> · ' prefix, else "". */
+export const netAppId = (/** @type {any} */ a) => (a?.app && String(a.app)) || splitRosterName(a?.name ?? "").app?.id || splitRosterName(a?.label ?? "").app?.id || "";
+/** A connected network agent's stateOf input, from the network's list entry: ONE source for its row in the list and its own page's head
+ *  (as it opens and in its update), so the two never disagree (the list said Working while the page said Idle). @param {any} a */
+export const netStateInput = (a) => ({ kind: "", last: a.lastCallAt || null, checkedIn: a.checkedInAt || null, net: true, connection: a.connection ?? null, app: netAppId(a),
+  activity: a.activity ?? null, lastActivity: a.lastActivity ?? null });
 /**
  * THE state words for an agent on the Agents pages (one set): "Working · <time>", "Needs you · <time>" or "Waiting at a
  * prompt · <time>", "Idle since <time>" (or "Idle"), "Offline", "Disconnected", "Running" (no activity reported). Every view (cards, table, tree dots, graph)
@@ -138,7 +144,9 @@ export function agoShort(/** @type {string | null | undefined} */ iso, now = Dat
  * "Running" (All only, never Idle or Working; with room for it, "Running · activity isn't reported"); a connected network agent with no call yet
  * is "Connected"; an agent on a machine Studio can't reach is "Last seen <time>", greyed, never Offline or green.
  * Pi agents get the same words.
- * @param {{ kind: string, last?: string | null, checkedIn?: string | null, askAt?: string | null, seen?: boolean, seenAt?: string | null, net?: boolean, connection?: string | null, app?: string | null }} s
+ * A connected network agent whose network reports it working (activity "working", lastActivity when it took the work) is "Working · <time>",
+ * as a local agent is.
+ * @param {{ kind: string, last?: string | null, checkedIn?: string | null, askAt?: string | null, seen?: boolean, seenAt?: string | null, net?: boolean, connection?: string | null, app?: string | null, activity?: string | null, lastActivity?: string | null }} s
  * @returns {{ kind: "working" | "prompt" | "asked" | "idle" | "offline" | "disconnected" | "unknown" | "stale" | "active", cls: string, line: string, words: string, detail?: string }}
  */
 export function stateOf(s, now = Date.now()) {
@@ -151,6 +159,7 @@ export function stateOf(s, now = Date.now()) {
   // A connected chat agent: its calls to the network are its reported activity, worded as the network side words them (Active within 10 minutes).
   // Active counts under All only; quieter is Idle; no call read is "Connected" (connected, no call yet: never "On", which reads as the
   // network chip).
+  if (s.net && s.activity === "working") return { kind: "working", cls: "working", line: "", words: at("Working", s.lastActivity) };
   if (s.net) {
     // last is the agent's own last call; checkedIn its machine's check-in, which says it's connected, not that it's doing anything. So a
     // recent check-in with no call is "Checked in <ago>", never Active: a seat read "Active · just now" here while its own machine said
@@ -324,10 +333,12 @@ const introOnly = (/** @type {string} */ s) => {
 /**
  * The whole model.
  * @param {{ hereName: string, hereLocation?: string, hereSub?: string, agents?: any[], others?: any[], othersPending?: boolean, net?: any,
- *   asks?: Map<string, { at: string, id: string, title?: string, body?: string }>, says?: Map<string, { says: string, log: any[] }>, roster?: any }} o
+ *   asks?: Map<string, { at: string, id: string, title?: string, body?: string }>, says?: Map<string, { says: string, log: any[] }>, roster?: any, machine?: boolean }} o
+ *   machine: false for a Studio with no machine of its own (a network-only Studio): no location for this machine, so neither the tree
+ *   nor the views name one.
  * @returns {{ locations: Loc[], rows: Row[], notes: Note[] }}
  */
-export function buildModel({ hereName, hereLocation = "", hereSub = "", agents = [], others = [], othersPending = false, net = null, asks = new Map(), says = new Map(), roster = null }) {
+export function buildModel({ hereName, hereLocation = "", hereSub = "", agents = [], others = [], othersPending = false, net = null, asks = new Map(), says = new Map(), roster = null, machine = true }) {
   const askAt = new Map([...asks].map(([k, v]) => [k, v.at]));
   /** @returns {Row} */
   const local = (/** @type {any} */ a, /** @type {string} */ loc, /** @type {any} */ where, /** @type {string} */ id) => {
@@ -360,7 +371,7 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
   const locations = [];
   // A location named apart from its team keeps the team's name too.
   const place = hereLocation && hereLocation !== hereName ? hereLocation : hereName;
-  locations.push({ key: "here", name: place, sub: hereSub, kind: "here", why: "", page: "", reach: null, readAt: null, ...(place !== hereName ? { team: hereName } : {}),
+  if (machine !== false) locations.push({ key: "here", name: place, sub: hereSub, kind: "here", why: "", page: "", reach: null, readAt: null, ...(place !== hereName ? { team: hereName } : {}),
     rows: agents.map((a) => local(a, "here", { machine: hereName, machineId: null }, a.id)) });
   // A machine this one's Core paired (its host registry) is reached through this machine (a paired machine): it
   // nests under this machine as "<name> · through <this machine>", never "· your computer" (only this machine is) and never "Unnamed machine".
@@ -390,10 +401,10 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
   const nameCount = new Map(); for (const a of netAgents) { const k = splitRosterName(a?.name ?? "").name || String(a?.name ?? ""); nameCount.set(k, (nameCount.get(k) ?? 0) + 1); }
   for (const a of netAgents) {
     const split = splitRosterName(a?.name ?? "");
-    const app = (a.app && String(a.app)) || split.app?.id || splitRosterName(a?.label ?? "").app?.id || "";
+    const app = netAppId(a);
     const where = networkLocationOf(app), last = a.lastCallAt || a.checkedInAt || null;
     // The last good read's agents (the hub couldn't be read since): greyed, "Last seen <that read>", never live words.
-    const st = stale ? stateOf({ kind: "", seen: true, seenAt: stale }) : stateOf({ kind: "", last: a.lastCallAt || null, checkedIn: a.checkedInAt || null, net: true, connection: a.connection ?? null, app });
+    const st = stale ? stateOf({ kind: "", seen: true, seenAt: stale }) : stateOf(netStateInput(a));
     const labelWhose = (split.whose ?? "").replace(/'s$/, "");
     const whose = a.owner?.role === "shared" ? "shared" : a.owner?.role === "yours" ? "yours" : a.owner?.label ? String(a.owner.label) : labelWhose;
     const base = split.name || String(a.name ?? "");
@@ -476,7 +487,9 @@ export function topologyOf(model, { lead = null } = {}) {
       else apps.push(a);
     }
   }
-  const t = buildTopology({ machines, apps, people: [...people].map(([id, p]) => ({ id, name: p.name, agents: p.agents })), shared, here: "here", now: Date.now() });
+  // This Studio's machine is marked where there is one; a Studio with no machine of its own marks none, as the network's page does.
+  const here = model.locations.some((l) => l.kind === "here") ? "here" : null;
+  const t = buildTopology({ machines, apps, people: [...people].map(([id, p]) => ({ id, name: p.name, agents: p.agents })), shared, here, now: Date.now() });
   return { ...t, byId };
 }
 

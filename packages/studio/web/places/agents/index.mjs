@@ -13,14 +13,14 @@ import { waiting } from "../../kit/waiting.mjs";   // one way to say a view is w
 import { splitRosterName, isTeamLeadLabel } from "./names.mjs";
 import { machineAgent, isMachineAgent, isAddMachine, hereName, forgetMachines, parseMachineAgent, hhmm } from "./machines.mjs";
 // The tree, Cards | Table | Graph and a location's page. The old Wall and Everything views became Cards and Table there.
-import { agentsSidebar, agentsMain, addLocationView } from "./views.mjs";
+import { agentsSidebar, agentsMain, addLocationView, appName } from "./views.mjs";
 // The agent page.
 import { needsPollMs } from "../needs/filters.mjs";   // its asks re-read on Needs you's clock
 import { headTpl, followCrumbs, NOW_READ, stateChip, needsSignIn, followConversation, followReturn, headActions, aboutCards, aboutWrites, aboutSignin, aboutFolder, inlineAsks, headState, atPermission, promptRef, PWORDS, onSigninAnywhere, restartNote, herdrWhere, herdrAppHref } from "./agent-page.mjs";
 import { installCopy } from "../../kit/copy.mjs";
 import { AWORDS, TABS as VIEW_TABS, headerLine, KINDS } from "../../kit/agent-view.mjs";   // one agent view with the network
 import { networkAgentLink, networkAgentLinkHref } from "../../shell/crossing.mjs";   // the link back to this agent's page on the network
-import { asksFrom, hereSubOf, networkLocationOf, stateOf, agentsLink, scopeKey, NET_LOC, LWORDS, dayMonth, isUpkeepLine } from "./locations.mjs";
+import { asksFrom, hereSubOf, networkLocationOf, stateOf, netStateInput, agentsLink, scopeKey, NET_LOC, LWORDS, dayMonth, isUpkeepLine } from "./locations.mjs";
 import { dayWords, dayClock, agoWords } from "../../shell/times.mjs";
 import { workTab } from "./agent-work.mjs";
 import { FALLBACK_GEOMETRY, geometryOf, fitTerminal, charRatio, MONO, TERM_THEME, FONT_READABLE } from "./term-fit.mjs";
@@ -127,7 +127,7 @@ export const NET_TABS = Object.freeze(VIEW_TABS.network.map((t) => Object.freeze
 const NOT_KNOWN = AWORDS.notKnown, NOT_SHARED = AWORDS.notShared;
 const missing = (w) => html`<span class="muted">${w}</span>`;
 const withSub = (main, sub) => html`${main}${sub ? html`<span class="sub">${sub}</span>` : nothing}`;
-const aboutTable = (rows, name) => html`<div class="pad"><div class="card tblw"><table class="tbl"><tbody>${rows.map(([k, v]) => html`<tr><td class="muted" style="width:176px;white-space:nowrap">${k}</td><td>${v}</td></tr>`)}</tbody></table></div>${
+const aboutTable = (rows, name) => html`<div class="pad"><div class="card tblw"><table class="tbl about-tbl"><tbody>${rows.map(([k, v]) => html`<tr><td class="muted about-k">${k}</td><td>${v}</td></tr>`)}</tbody></table></div>${
   html`<p class="sub" style="margin-top:8px">${AWORDS.aboutNote(name)}</p>`}</div>`;
 
 // Local About: only what Core records; a missing fact reads "Not known".
@@ -182,10 +182,12 @@ export function netWhose(a) {
 }
 // An OpenRig team lead is told about new work by OpenRig while its machine runs; nothing else is known about how others pick up.
 const isTeamLead = (a) => [a?.label, a?.name].some(isTeamLeadLabel);
-// Its app: the structured field first (the module's agentApp, when the hub gives one), else the network's fixed '<App> · ' label prefix
-// (names.mjs APP_PREFIXES), else null ("Not shared"). One source for the header line, the icon and About's App.
+// Its app: the structured field first (the module's agentApp, when the hub gives one), named by APP, else by the views' fuller list (an
+// app such as OpenClaw), else the network's fixed '<App> · ' label prefix (names.mjs APP_PREFIXES), else null ("Not shared"). One source
+// for the header line, the icon and About's App.
 export function netApp(a) {
-  if (a?.app && APP[a.app]) return { id: a.app, name: APP[a.app] };
+  if (a?.app && Object.hasOwn(APP, a.app)) return { id: a.app, name: APP[a.app] };
+  if (typeof a?.app === "string" && appName(a.app)) return { id: a.app, name: appName(a.app) };
   return splitRosterName(a?.label ?? "").app ?? splitRosterName(a?.name ?? "").app ?? null;
 }
 // About's Kind: from the app only; anything else reads "Not shared" (Hermes has no entry, by design).
@@ -1674,6 +1676,8 @@ export function raceTimeout(read, ms) {
 /** True when the host says this Studio has no network (ctx.has, from /api/studio/info): Agents asks for no network agents (views.mjs).
  *  An older shell without ctx.has keeps asking. */
 export const noNetwork = (ctx) => typeof ctx?.has === "function" && !ctx.has("network");
+// A Studio with no machine of its own (its host's info says machine: false, such as a network-only Studio): no "This machine" location.
+export const noMachine = (ctx) => typeof ctx?.lacks === "function" && ctx.lacks("machine") === true;
 /** The agent's name on an exchange matched to it by address alone (the module's addressOnly): the same words as Sent's.
  *  @param {string} name */
 export const byAddressOnly = (name) => `${name} (matched by address only)`;
@@ -1857,9 +1861,10 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   const last = a.lastCallAt || a.checkedInAt;
   // Own-lead dedupe: done by the host (GET /api/studio/network drops the entry bound to this workspace's lead), never here by name.
   // The same frame as a machine's agent: breadcrumb (its network location), mark, name and the state chip in the network
-  // side's words (stateOf: Active · t, Idle since, Disconnected, On), the line under it, and the kit's tabs.
+  // side's words (stateOf: Working · t, Active · t, Idle since, Disconnected, On; from the list's own input, netStateInput), the line under
+  // it, and the kit's tabs.
   const where = networkLocationOf(app?.id ?? a.app ?? null), st = stale ? stateOf({ kind: "", seen: true, seenAt: list.asOf })
-    : stateOf({ kind: "", last: a.lastCallAt || null, checkedIn: a.checkedInAt || null, net: true, connection: a.connection ?? null, app: a.app ?? null });
+    : stateOf(netStateInput(a));
   // Its location: where the network's agents are listed.
   const crumbs = html`<nav class="or-crumbs v2a-crumbs" aria-label="Breadcrumb"><ol><li class="v2-phone-only"><a href="/agents">${PWORDS.agents}</a></li><li><a href=${agentsLink({ scope: scopeKey.loc(where) })}>${NET_LOC[where]}</a></li><li aria-current="page" data-crumb-agent>${name}</li></ol></nav>`;
   const title = html`<h1 class="v2a-title"><span class="v2a-mark" aria-hidden="true">${pi(app?.id ?? a.app)}</span><span class="v2a-name">${name}</span>${stateChipTpl({ kind: st.kind, cls: st.cls, words: st.words, line: st.line }, { net: true })}</h1>`;
@@ -1875,7 +1880,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   // agent reconnected and answered) and, renamed, everything that names it by its address (followAddress). networkList is the page's
   // shared read, re-read at most every 15 s, so this adds no extra load. Conversation also updates its own lines from the same read
   // (onRoster).
-  let shownState = st.kind, onRoster = (/** @type {any} */ _now) => {};
+  let shownState = st.kind, shownWords = st.words, onRoster = (/** @type {any} */ _now) => {};
   const followRoster = async () => {
     const l = await networkList(ctx); if (signal.aborted || l?.ok === false || (l?.why && l.stale !== true) || !Array.isArray(l?.agents)) return;
     const staleNow = l.stale === true && !!l.why;
@@ -1887,9 +1892,10 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     followAddress(el, now.address, { tabHref: (t) => ctx.href({ agent: `net:${now.address}`, tab: t }),
       refHref: (ref) => ctx.href({ agent: `net:${now.address}`, tab: "conv", ref }),
       backHref: () => networkAgentLinkHref({ network: netPage, seat: now.address, section: tab }) });
-    const ns = staleNow ? stateOf({ kind: "", seen: true, seenAt: l.asOf }) : stateOf({ kind: "", last: now.lastCallAt || null, checkedIn: now.checkedInAt || null, net: true, connection: now.connection ?? null, app: now.app ?? null });
-    if (ns.kind === shownState) return;
-    shownState = ns.kind;
+    const ns = staleNow ? stateOf({ kind: "", seen: true, seenAt: l.asOf }) : stateOf(netStateInput(now));
+    // Its words too, as the list's: "Working · 1 min" moves on to "Working · 4 min" as the list's row does.
+    if (ns.kind === shownState && ns.words === shownWords) return;
+    shownState = ns.kind; shownWords = ns.words;
     const chip = el.querySelector("[data-net-state]");
     // The header is drawn once (never re-rendered by lit afterwards), so its chip is updated in place.
     if (chip) {

@@ -26,7 +26,7 @@ import { walkTopology, TWORDS, studioPath } from "../../kit/topology.mjs";
 import { otherMachinesAgents, hereName, addMachineView, hhmm, forgetMachines } from "./machines.mjs";
 import { incomingLinks, forgetSlot } from "./link.mjs";   // a Studio asking to link this machine: its confirm; Forget a linked one
 import { SIGNIN_CHANNEL, SIGNIN_KEY } from "./signin-banner.mjs";   // a sign-in anywhere reads the roster again
-import { networkList, netRowKeeper, noNetwork, pinsOf, kept, distinctNames, HERDR_LABEL, HERDR_TIP, HERDR_APP_TIP, HERDR_DESKTOP_TIP, HERDR_OPENED, HERDR_OPENED_SOME, HERDR_DOWN, herdrFailed } from "./index.mjs";
+import { networkList, netRowKeeper, noNetwork, noMachine, pinsOf, kept, distinctNames, HERDR_LABEL, HERDR_TIP, HERDR_APP_TIP, HERDR_DESKTOP_TIP, HERDR_OPENED, HERDR_OPENED_SOME, HERDR_DOWN, herdrFailed } from "./index.mjs";
 import { reachState, shouldCheckQuietly, NOT_REACHABLE, notReachablePanel, ADDRESSES_LINE, BLOCKED, BLOCKED_PANEL, NOT_ALLOWED_PANEL, TRY_AGAIN, OPEN_TO_CHECK, OLDER_CORE } from "../../shell/reach.mjs";
 
 // ---- words ("Location", never Machines, workspace or server) --------------------------------------
@@ -79,7 +79,8 @@ export const VWORDS = Object.freeze({
 });
 const APP_NAME = Object.freeze({ "claude-code": "Claude Code", codex: "Codex", claude: "Claude", chatgpt: "ChatGPT", pi: "Pi", gemini: "Gemini", hermes: "Hermes",
   grok: "Grok", openclaw: "OpenClaw", openrig: "OpenRig" });
-const appName = (/** @type {string} */ a) => APP_NAME[/** @type {keyof typeof APP_NAME} */ (a)] ?? "";
+/** An app's name from its recorded id ("openclaw" -> "OpenClaw"), "" when unknown: the views' list, and About's App past its own short one. */
+export const appName = (/** @type {string} */ a) => (Object.hasOwn(APP_NAME, a) ? APP_NAME[/** @type {keyof typeof APP_NAME} */ (a)] : "");
 const DOT_WORDS = Object.freeze({ working: "Working", waiting: "Needs you", idle: "Idle", unknown: "Not reported", stuck: "Stuck", offline: "Offline" });
 export const VIEWS = /** @type {const} */ (["cards", "table", "graph"]);
 export const SIZES = /** @type {const} */ (["smaller", "default", "larger"]);
@@ -240,7 +241,7 @@ export function modelOf(ctx, d) {
   if (d.net && d.net.ok !== false) last.net = d.net;
   const agents = roster && roster.ok !== false ? distinctNames(roster.agents ?? []) : [];
   return buildModel({ hereName: hereName(ctx), hereLocation: hereLocationOf(ctx, hereName(ctx)), hereSub: hereSubOf(ctx), agents, others: others ?? [], othersPending: others == null, net,
-    asks: asksFrom(d.needs), says: said, roster });
+    asks: asksFrom(d.needs), says: said, roster, machine: !noMachine(ctx) });
 }
 /** @type {{ roster: any, others: any, net: any }} */
 const last = { roster: null, others: null, net: null };
