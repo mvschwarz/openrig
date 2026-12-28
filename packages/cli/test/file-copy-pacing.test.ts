@@ -152,7 +152,9 @@ describe("a paced copy that stops", () => {
   it("cancellation stops the rsync child (its ssh goes with it) and says where interrupted data was kept", async () => {
     const child = fakeChild();
     const signals = new EventEmitter();
-    const running = runFileCopy(plan("/tmp/a", "slow-box:/srv/a"), { spawn: (() => child) as never, signals });
+    const file = path.join(mkdtempSync(path.join(os.tmpdir(), "pace-src-")), "a.bin");
+    writeFileSync(file, "data");
+    const running = runFileCopy(plan(file, "slow-box:/srv/a"), { spawn: (() => child) as never, signals });
     await new Promise(r => setImmediate(r));
     signals.emit("SIGTERM");
     const result = await running;
@@ -185,7 +187,10 @@ describe("a paced copy that stops", () => {
 
   it("a failed paced upload names where its partial data is kept, and how to finish it", async () => {
     const child = fakeChild();
-    const running = runFileCopy(plan("/tmp/a", "slow-box:/srv/dir/"), { spawn: (() => child) as never, signals: new EventEmitter() });
+    // A single local file: its partial has one known folder.
+    const file = path.join(mkdtempSync(path.join(os.tmpdir(), "pace-src-")), "a.bin");
+    writeFileSync(file, "data");
+    const running = runFileCopy(plan(file, "slow-box:/srv/dir/"), { spawn: (() => child) as never, signals: new EventEmitter() });
     child.stderr.emit("data", "rsync: connection unexpectedly closed\n");
     child.emit("close", 12);
     const result = await running;
@@ -283,5 +288,20 @@ describe("#5725 review: where interrupted data is, and what a copy says", () => 
     if (!bad.ok) expect(bad.error).toContain("copy_rate_limit: A mapping isn't a rate OpenRig reads");
     const list = validateHostRegistry({ hosts: [{ id: "x", transport: "ssh", target: "x", copy_rate_limit: ["64KiB/s"] }] } as never);
     if (!list.ok) expect(list.error).toContain("copy_rate_limit: A list isn't a rate OpenRig reads");
+  });
+});
+
+describe("#5725 review round 2: a folder copy's partials", () => {
+  it("a folder copy names no single folder: each interrupted file's partial is in its own destination folder's .rig-partial", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "pace-dir-"));
+    mkdirSync(path.join(dir, "sub"));
+    writeFileSync(path.join(dir, "sub", "data.bin"), "data");
+    const child = fakeChild();
+    const running = runFileCopy(plan(dir, "slow-box:/srv/dir/"), { spawn: (() => child) as never, signals: new EventEmitter() });
+    child.stderr.emit("data", "rsync: connection unexpectedly closed\n");
+    child.emit("close", 12);
+    const result = await running;
+    expect(result.partialFolder).toBeUndefined();
+    expect(result.hint).toContain("If any of an interrupted file arrived, it's kept in a .rig-partial folder in that file's own destination folder (for a file at the top, slow-box:/srv/dir/.rig-partial)");
   });
 });

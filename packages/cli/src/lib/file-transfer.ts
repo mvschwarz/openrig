@@ -443,7 +443,7 @@ export interface FileCopyResult {
   warnings?: string[];
   /** A paced copy that didn't finish: the folder where rsync keeps data from an interrupted file, if any arrived
    *  (`<host>:<folder>/.rig-partial`, or a local folder), for the same copy run again to finish from. Set only when that
-   *  folder is certain; the hint names both candidates when it isn't. */
+   *  folder is certain: a single local file, into a known destination. A folder copy keeps one beside each file. */
   partialFolder?: string;
 }
 
@@ -564,15 +564,20 @@ export async function runFileCopy(plan: CopyPlan, deps: { spawn?: SpawnFn; signa
   stdout += stdoutDecoder.end();
   stderr += stderrDecoder.end();
   const folders = partialFolders(plan);
+  // A folder copy keeps each interrupted file's partial beside that file, in its own folder's .rig-partial: only a single
+  // local file's is one known folder. A remote source may be a folder too.
+  let singleFile = false;
+  if (plan.src.kind === "local") { try { singleFile = lstatSync(plan.src.path).isFile(); } catch { /* unknown: not one folder */ } }
   // Whether any data arrived isn't known here, and a killed rsync (a second stop) may not have kept what it had.
   const killed = cancelled !== null && killedHard;
   const keep = (result: FileCopyResult): FileCopyResult => {
     if (result.ok || folders === null || folders.length === 0) return result;
-    const where = folders.length === 1 ? folders[0]! : `${folders[0]} (or ${folders[1]}, if the destination is a folder)`;
+    const top = folders.length === 1 ? folders[0]! : `${folders[0]} (or ${folders[1]}, if the destination is a folder)`;
+    const where = singleFile ? top : `a .rig-partial folder in that file's own destination folder (for a file at the top, ${top})`;
     const said = killed
       ? `rsync was killed, so data from an interrupted file may not have been kept; any that was is in ${where}, never over the destination.`
       : `If any of an interrupted file arrived, it's kept in ${where} (once the receiving rsync has ended), never over the destination; run the same copy again to finish from it.`;
-    return { ...result, ...(folders.length === 1 && !killed ? { partialFolder: folders[0] } : {}), hint: [result.hint, said].filter(Boolean).join(" ") };
+    return { ...result, ...(folders.length === 1 && singleFile && !killed ? { partialFolder: folders[0] } : {}), hint: [result.hint, said].filter(Boolean).join(" ") };
   };
   if (cancelled !== null) {
     return keep({ ok: false, failedStep: "cancelled", exitCode, stdout, stderr: stderr || `stopped by ${cancelled}; the rsync copy was stopped with it` });
