@@ -15,6 +15,9 @@
 export const MUSIC_WORDS = {
   next: "Next",
   previous: "Previous",
+  playInstead: "Play this song instead",
+  /** Its accessible name: which song plays. @param {string} song */
+  playInsteadName: (song) => `Play ${song} instead`,
   playAll: "Play all",
   /** @param {number} n @param {number} m @param {string} folder */
   place: (n, m, folder) => `${n} of ${m} in ${folder}`,
@@ -30,8 +33,12 @@ export const PARK_CHECK_MS = 500;
 /** @type {ReturnType<typeof setInterval> | null} */
 let watch = null;
 /** The view that holds the element now, told when another view takes it (its Next and Previous go: they'd step a song it no longer has). */
-/** @type {{ slot: HTMLElement, taken?: () => void } | null} */
+/** @type {{ slot: HTMLElement, taken?: () => void, signal?: AbortSignal } | null} */
 let holder = null;
+/** Every live song view, by its slot: its song, and how it opens the next one. When the view holding the player goes while another view still
+ *  shows the same song (a quick look closed over its own song's page), the player goes back to that view, with its Next. */
+const views = new Map();
+const liveView = (/** @type {any} */ v, /** @type {HTMLElement} */ slot) => !!v && slot.isConnected !== false && !v.signal?.aborted;
 const unwatch = () => { if (watch) { clearInterval(watch); watch = null; } };
 
 /** iPhone: a page's sound plays through the silent switch only as "playback". Set before anything plays. */
@@ -46,7 +53,8 @@ function element() {
   a.controls = true; a.preload = "metadata"; a.style.cssText = "width:100%;max-width:480px";
   // A song that ends: the next in the folder, if there is one. The last song ends the folder.
   a.addEventListener("ended", () => { step(1); });
-  a.addEventListener("play", () => { playback(); session(); S.resume = false; S.gone = false; playState("playing"); });
+  // A play event that arrives while the element is paused is a stale one (queued before a stop): it never rebuilds a stopped song's lock screen.
+  a.addEventListener("play", () => { if (a.paused) return; playback(); session(); S.resume = false; S.gone = false; playState("playing"); });
   // Paused by being taken out of the document while it played (not by the person): played on when the same song is shown again.
   // A song left (left() below) stays "none": its own pause event comes a moment later and mustn't put a play button back.
   // Its own pause after left() isn't a removal either: a song left waits for a tap when it's opened again.
@@ -120,7 +128,13 @@ function shown(/** @type {string} */ k) {
 /** The view showing the player went away: parked if its song is still shown (a redraw, or the next song's page), else stopped. */
 function left(/** @type {HTMLElement} */ slot) {
   const a = S.el; if (!a || !slot.contains(a)) return;
-  if (shown(S.cur)) { park(); return; }
+  if (shown(S.cur)) {
+    // Another live view of this same song (its page, under the quick look that just closed): the player goes back there, never parked unseen.
+    for (const [s, v] of views) if (s !== slot && v.key === S.cur && liveView(v, s)) {
+      s.replaceChildren(a); holder = { slot: s, taken: v.taken, signal: v.signal }; S.go = v.go; S.urlOf = v.urlOf; unwatch(); return;
+    }
+    park(); return;
+  }
   stop();
 }
 
@@ -139,13 +153,26 @@ export const isCurrent = (/** @type {{ root: string, path: string }} */ t) => ke
 /**
  * A song's page: the player for it, in slot. The element is the one kept across pages: the same song carries on as it was (playing or
  * not); another song starts when opened by a tap, while that tap's activation is still live. Without a tap (a reload or a link
- * opened directly), it only loads. Returns the element.
+ * opened directly), it only loads. Returns the element, or null when another song plays in another live view and this is a redraw, not a
+ * tap: the slot then offers Play this song instead.
  * @param {HTMLElement} slot @param {{ track: Track, url: string, urlOf: (t: Track) => string, go: (t: Track) => void, signal?: AbortSignal, taken?: () => void }} o
  */
 export function attachPlayer(slot, { track, url, urlOf, go, signal, taken }) {
+  views.set(slot, { key: keyOf(track), go, urlOf, taken, signal });
+  signal?.addEventListener("abort", () => { if (views.get(slot)?.signal === signal) views.delete(slot); }, { once: true });
+  // Another song plays in another live view (a quick look beside this page): a redraw of this view doesn't take it. Only a tap does (the
+  // person chose this song): "Play this song instead".
+  if (S.cur && S.cur !== keyOf(track) && holder && holder.slot !== slot && liveView(holder, holder.slot) && !globalThis.navigator?.userActivation?.isActive) {
+    const b = document.createElement("button");
+    b.className = "or-btn small"; b.type = "button"; b.dataset.musicPlayInstead = ""; b.textContent = MUSIC_WORDS.playInstead;
+    b.setAttribute("aria-label", MUSIC_WORDS.playInsteadName(track.name.replace(/\.[^.]+$/, "")));
+    b.addEventListener("click", () => { attachPlayer(slot, { track, url, urlOf, go, signal, taken }); });
+    slot.replaceChildren(b);
+    return null;
+  }
   const a = element();
   if (holder && holder.slot !== slot) holder.taken?.();
-  holder = { slot, taken };
+  holder = { slot, taken, signal };
   S.urlOf = urlOf; S.go = go;
   const same = S.cur === keyOf(track);
   if (!same) { S.cur = keyOf(track); S.name = track.name; S.resume = false; a.src = url; a.setAttribute("aria-label", track.name); }
@@ -188,6 +215,6 @@ export function playAll(/** @type {Track[]} */ list, /** @type {string} */ folde
 
 /** For tests: forget the kept element and its state. */
 export function _resetPlayer() {
-  unwatch(); holder = null; S.el?.pause?.(); S.el?.remove?.(); S.park?.remove?.();
+  unwatch(); holder = null; views.clear(); S.el?.pause?.(); S.el?.remove?.(); S.park?.remove?.();
   Object.assign(S, { el: null, park: null, cur: "", name: "", folder: "", list: [], urlOf: () => "", go: () => {}, resume: false, gone: false });
 }

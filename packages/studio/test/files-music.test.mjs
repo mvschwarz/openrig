@@ -71,9 +71,12 @@ test("Files' words for the music: Next, Previous, Play all and where a song sits
 // Leaving and redrawing (attachPlayer, left and shown): a song's view is aborted on every redraw. If the address still shows its song, the
 // element waits in the document and plays on; if it doesn't, the music stops and the lock screen's buttons are cleared.
 const parked = (a) => [...document.body.children].some((d) => d.dataset?.filesMusicPark === "" && d.children.includes(a));
-const opened = (track, url = `/raw/${track.path}`) => {
+// tap: opened by the person's tap (navigator.userActivation), as a song's page or a quick look is; false: a redraw with no tap.
+const opened = (track, url = `/raw/${track.path}`, { tap = true, go = () => {} } = {}) => {
   const slot = el(), ctrl = new AbortController();
-  const a = P.attachPlayer(slot, { track, url, urlOf: (t) => `/raw/${t.path}`, go: () => {}, signal: ctrl.signal });
+  navigator.userActivation = { isActive: tap };
+  const a = P.attachPlayer(slot, { track, url, urlOf: (t) => `/raw/${t.path}`, go, signal: ctrl.signal });
+  navigator.userActivation = { isActive: false };
   return { slot, ctrl, a };
 };
 
@@ -192,7 +195,8 @@ test("another view taking the player tells the view that had it (its Next and Pr
   P._resetPlayer();
   const other = ["x.mp3", "y.mp3"].map((n) => ({ root: "music", path: `other/${n}`, name: n }));
   const told = [];
-  const at = (track, who) => P.attachPlayer(el(), { track, url: `/raw/${track.path}`, urlOf: (t) => `/raw/${t.path}`, go: () => {}, taken: () => told.push(who) });
+  // Each view opened by a tap (the person opened the page, the quick look, the page again).
+  const at = (track, who) => { navigator.userActivation = { isActive: true }; const a = P.attachPlayer(el(), { track, url: `/raw/${track.path}`, urlOf: (t) => `/raw/${t.path}`, go: () => {}, taken: () => told.push(who) }); navigator.userActivation = { isActive: false }; return a; };
   at(songs[1], "page");
   assert.deepEqual(told, [], "the first view takes it from nobody");
   at(other[0], "look");
@@ -200,6 +204,56 @@ test("another view taking the player tells the view that had it (its Next and Pr
   at(songs[1], "page again");
   assert.deepEqual(told, ["page", "look"], "and the quick look lost it back");
   P._resetPlayer();
+});
+
+test("a redraw of the page doesn't take the player from a quick look playing another song; a tap on Play this song instead does", () => {
+  P._resetPlayer();
+  const other = { root: "music", path: "other/x.mp3", name: "x.mp3" };
+  globalThis.location.href = "http://studio.invalid/files/music/album/2-noon.m4a?peek=file:music:other/x.mp3";
+  const page = opened(songs[1]);
+  const look = opened(other);   // the quick look, opened by a tap: it plays x
+  assert.deepEqual(look.slot.children, [look.a]);
+  // The page redraws (no tap): its old view goes, a new one attaches for its own song.
+  page.ctrl.abort();
+  const redrawn = opened(songs[1], undefined, { tap: false });
+  assert.equal(redrawn.a, null, "the redraw didn't take it");
+  assert.deepEqual(look.slot.children, [look.a], "the quick look keeps its player");
+  assert.equal(look.a.src, "/raw/other/x.mp3", "still playing x");
+  const here = redrawn.slot.children[0];
+  assert.equal(here.textContent, "Play this song instead");
+  assert.equal(here.attrs["aria-label"], "Play 2-noon instead", "its accessible name says which song");
+  navigator.userActivation = { isActive: true }; here.fire("click"); navigator.userActivation = { isActive: false };
+  assert.deepEqual(redrawn.slot.children, [look.a], "a tap on it takes it");
+  assert.equal(look.a.src, "/raw/album/2-noon.m4a");
+});
+
+test("closing a quick look that holds the player over its own song's page gives the player back to the page, with its Next", () => {
+  P._resetPlayer();
+  const pageGo = [], lookGo = [];
+  globalThis.location.href = "http://studio.invalid/files/music/album/2-noon.m4a?peek=file:music:album/2-noon.m4a";
+  const page = opened(songs[1], undefined, { go: (t) => pageGo.push(t.name) });
+  const look = opened(songs[1], undefined, { go: (t) => lookGo.push(t.name) });   // the same song: the quick look takes it
+  assert.deepEqual(look.slot.children, [look.a]);
+  P.setQueue(songs, "album");
+  globalThis.location.href = "http://studio.invalid/files/music/album/2-noon.m4a";   // the quick look closes; the page stays
+  look.ctrl.abort();
+  assert.deepEqual(page.slot.children, [look.a], "back in the page's own slot, its controls showing");
+  assert.equal(parked(look.a), false, "never parked unseen");
+  P.step(1);
+  assert.deepEqual(pageGo, ["3-dusk.flac"], "Next opens the page's next song");
+  assert.deepEqual(lookGo, [], "never the closed quick look's");
+});
+
+test("a play event that arrives after the song was stopped never rebuilds its lock screen", () => {
+  P._resetPlayer();
+  globalThis.location.href = "http://studio.invalid/files/music/album/2-noon.m4a";
+  const { ctrl, a } = opened(songs[1]);
+  a.play(); a.fire("play");
+  globalThis.location.href = "http://studio.invalid/agents";
+  ctrl.abort();   // left: stopped, the lock screen cleared
+  a.paused = true; a.fire("play");   // a late one, queued before the stop
+  assert.equal(navigator.mediaSession.playbackState, "none");
+  assert.equal(navigator.mediaSession.metadata, null);
 });
 
 test.after(() => P._resetPlayer());
