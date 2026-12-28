@@ -234,14 +234,15 @@ export function pairedConversationApi(ctx, who, { onSession = /** @type {null | 
       const c = await Promise.resolve(ctx.api(`${base}/current?${pageQuery(page)}`, o)).catch(() => null);
       if (!c || c.ok === false) return { ok: false, ...(typeof c?.error === "string" ? { error: c.error } : {}) };
       if (c.none === true || !Array.isArray(c.messages)) return { ok: false, error: "record_changed" };
-      return { ok: true, messages: c.messages.map((/** @type {any} */ m) => (m?.from === "me" ? sentBy(m, typedAs) : m)), ...windowOf(c) };
+      // A page sent without its token (an older reader there) is kept marked unconfirmed, so it's shown and never counts as read.
+      return { ok: true, messages: c.messages.map((/** @type {any} */ m) => (m?.from === "me" ? sentBy(m, typedAs) : m)), ...windowOf(c), ...(c.unconfirmed === true ? { unconfirmed: true } : {}) };
     },
     // Search in the current session, and a page forward from a hit (index.mjs conversation()): the same answers as a local agent's.
     search: async (/** @type {any} */ ask, /** @type {any} */ o) => (await Promise.resolve(ctx.api(`${base}/current?${searchQuery(ask)}`, o)).catch(() => null)) ?? { ok: false },
     later: async (/** @type {any} */ page, /** @type {any} */ o) => {
       const c = await Promise.resolve(ctx.api(`${base}/current?${forwardQuery(page)}`, o)).catch(() => null);
       if (!c || c.ok === false || !Array.isArray(c.messages)) return { ok: false, ...(typeof c?.error === "string" ? { error: c.error } : {}) };
-      return { ok: true, messages: c.messages.map((/** @type {any} */ m) => (m?.from === "me" ? sentBy(m, typedAs) : m)), ...(Number.isSafeInteger(c.laterFrom) ? { laterFrom: c.laterFrom } : {}) };
+      return { ok: true, messages: c.messages.map((/** @type {any} */ m) => (m?.from === "me" ? sentBy(m, typedAs) : m)), ...(Number.isSafeInteger(c.laterFrom) ? { laterFrom: c.laterFrom } : {}), ...(c.unconfirmed === true ? { unconfirmed: true } : {}) };
     },
     send: async (/** @type {{ text: string }} */ { text }) => {
       const r = await Promise.resolve(ctx.api(talk, { method: "POST", body: { text } })).catch(() => null);

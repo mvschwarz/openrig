@@ -438,3 +438,13 @@ test("a paired conversation read too slow for the link passes box-chat's code on
   assert.equal(r.error, "conversation_too_slow");
   assert.equal(api.machineName, "Studio Mac");
 });
+
+test("pairedConversationApi older and later keep a page's unconfirmed mark, so it's shown and never counts as read", async () => {
+  const page = { ok: true, unconfirmed: true, messages: [{ from: "agent", text: "Somewhere back" }] };
+  const api = pairedConversationApi(pairedCtx([[/\/current\?/, page]]), pairedWho);
+  const back = await api.older({ before: 5000 }, {}), fwd = await api.later({ forward: 2000, forwardUntil: 9000 }, {});
+  assert.equal(back.unconfirmed, true); assert.equal(fwd.unconfirmed, true);
+  assert.deepEqual(back.messages, page.messages); assert.deepEqual(fwd.messages, page.messages);
+  const plain = pairedConversationApi(pairedCtx([[/\/current\?/, { ok: true, messages: [] }]]), pairedWho);
+  assert.equal((await plain.older({ before: 5000 }, {})).unconfirmed, undefined, "a confirmed page carries no mark");
+});

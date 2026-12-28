@@ -1026,12 +1026,16 @@ type FindHit = { offset: number; bytes: number; line?: string; head?: string; lo
  *  hold the literal, newest first, until `maxHits` lines, `maxMs`, or since. A line of at most FIND_LINE bytes comes back whole;
  *  a longer one by its offset, size and first FIND_HEAD bytes (long). -> hits, scannedFrom (the line start down to which every
  *  line was examined: the next scan ends there), done (since reached). `end` must be a line start or the record's end. */
-async function findInRecord(handle: import("node:fs/promises").FileHandle, o: { since: number; end: number; literal: string;
+export async function findInRecord(handle: Pick<import("node:fs/promises").FileHandle, "read">, o: { since: number; end: number; literal: string;
   maxHits?: number; maxMs?: number; maxBytes?: number; now?: () => number; signal?: AbortSignal }): Promise<{ hits: FindHit[]; scannedFrom: number; done: boolean; scannedAt?: string }> {
   const pattern = findPattern(o.literal), width = Buffer.byteLength(o.literal), now = o.now ?? Date.now, t0 = now();
   const maxHits = o.maxHits ?? FIND_HITS, maxMs = o.maxMs ?? FIND_MS, maxBytes = o.maxBytes ?? FIND_BYTES, hits: FindHit[] = [];
   let sent = 0;
   const full = () => hits.length >= maxHits || sent >= maxBytes;
+  // What a hit of this many bytes adds to the answer (a long line: its head), and whether it still fits: the budget is checked with the next
+  // hit in it, so an answer never passes maxBytes; the first hit always goes, so a scan always moves on.
+  const cost = (bytes: number) => (bytes <= FIND_LINE ? bytes : FIND_HEAD);
+  const fits = (bytes: number) => hits.length < maxHits && (hits.length === 0 || sent + cost(bytes) <= maxBytes);
   const keep = (h: FindHit) => { hits.push(h); sent += h.line !== undefined ? h.bytes : FIND_HEAD; };
   const read = async (from: number, to: number) => { const b = Buffer.alloc(to - from); const { bytesRead } = await handle.read(b, 0, b.length, from); return b.subarray(0, bytesRead); };
   const hit = async (start: number, stop: number, buf?: Buffer): Promise<FindHit> => {
@@ -1051,6 +1055,8 @@ async function findInRecord(handle: import("node:fs/promises").FileHandle, o: { 
       let found = pattern.test(buf.toString("latin1")), from = s, start = -1;
       pattern.lastIndex = 0;
       while (from > o.since && start < 0) {
+        // Its reader has gone: stop here, unfinished. e is still a line start, so nothing resumes mid-line.
+        if (o.signal?.aborted) return { hits, scannedFrom: Math.max(e, o.since), done: false };
         const a = Math.max(o.since, from - FIND_CHUNK), piece = await read(a, Math.min(from + width - 1, e));
         const k = piece.subarray(0, from - a).lastIndexOf(0x0a);
         if (k >= 0) start = a + k + 1;
@@ -1059,6 +1065,8 @@ async function findInRecord(handle: import("node:fs/promises").FileHandle, o: { 
         from = a;
         await new Promise((r) => setImmediate(r));
       }
+      // A hit that doesn't fit the budget is left for the next scan, which ends at this line's end (e) and so finds it again.
+      if (found && !fits(e - start)) break;
       if (found) keep(await hit(start, e));
       e = start;
       continue;
@@ -1081,7 +1089,7 @@ async function findInRecord(handle: import("node:fs/promises").FileHandle, o: { 
     let next = s === o.since ? o.since : s + first;
     for (let k = found.length - 2; k >= 0; k -= 2) {
       const a = found[k]!, b = found[k + 1]!;
-      if (full()) { next = s + first + b + 1; break; }
+      if (!fits(b - a)) { next = s + first + b + 1; break; }
       keep(await hit(s + first + a, s + first + b, buf.subarray(first + a, first + b)));
     }
     e = next;

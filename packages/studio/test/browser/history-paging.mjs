@@ -110,7 +110,11 @@ window.harness = { run: async () => {
   let searches = 0;
   api.search = async (ask) => { searches++; const k = Number(/message (\d+)/.exec(ask.find)?.[1]);
     return { ok: true, generation: GEN, hits: Number.isFinite(k) ? [{ offset: k * 100, id: "qa-" + k, from: k % 2 ? "agent" : "user", at: "2026-12-19T10:00:00.000Z", snippet: `History message ${k}: …` }] : [], done: true }; };
-  api.later = async (p) => { const lo = p.forward / 100, until = (p.forwardUntil ?? end * 100) / 100, hi = Math.min(until, lo + 10);
+  // laterUnsure: the page forward comes back without its token (unconfirmed), as an older reader sends it. A flag, since conversation()
+  // takes its api when it opens.
+  let laterUnsure = false, laterCalls = 0;
+  api.later = async (p) => { laterCalls++; if (laterUnsure) return { ok: true, unconfirmed: true, messages: [m(p.forward / 100), m(p.forward / 100 + 1)] };
+    const lo = p.forward / 100, until = (p.forwardUntil ?? end * 100) / 100, hi = Math.min(until, lo + 10);
     return { ok: true, messages: Array.from({ length: hi - lo }, (_, i) => m(lo + i)), ...(hi < until ? { laterFrom: hi * 100 } : {}) }; };
   await open(); await until(() => document.querySelector("[data-search-open]"));
   check("Search is offered above the thread, and nothing ran", !!document.querySelector("[data-search-open]") && searches === 0);
@@ -140,6 +144,26 @@ window.harness = { run: async () => {
   check("Show earlier messages pages back from the hit", numbers()[0] === 27 && numbers().indexOf(37) === 10, numbers().slice(0, 12).join());
   document.querySelector("[data-search-back]").click(); await until(() => !numbers().includes(37));
   check("Back returns to where the person was: the newest window, no stretch to read", numbers().join() === Array.from({ length: 20 }, (_, i) => 100 + i).join() && !document.querySelector("[data-later-show]") && !document.querySelector("[data-search-back]"), numbers().join());
+  // A hit already on the page (the newest window holds it): it's marked where it is, and Back is still offered (CodeRabbit on #5312).
+  { const q2 = document.querySelector("[data-search-q]") ?? (document.querySelector("[data-search-show]")?.click(), null);
+    await until(() => document.querySelector("[data-search-q]") || document.querySelector("[data-search-open]"));
+    if (!document.querySelector("[data-search-q]")) { document.querySelector("[data-search-open]")?.click(); await until(() => document.querySelector("[data-search-q]")); }
+    const q3 = document.querySelector("[data-search-q]"); q3.value = "message 105"; q3.dispatchEvent(new Event("input"));
+    document.querySelector(".v2a-search-form").requestSubmit(); await until(() => document.querySelector('[data-search-hit="10500"]'));
+    document.querySelector('[data-search-hit="10500"]').click(); await until(() => document.querySelector('[data-mid="qa-105"].v2a-hit'));
+    check("a hit already on the page is marked in place, and Back is offered", !!document.querySelector("[data-search-back]") && numbers().join() === Array.from({ length: 20 }, (_, i) => 100 + i).join(), document.querySelector("[data-search-folded]")?.outerHTML?.slice(0, 200));
+    document.querySelector("[data-search-back]")?.click(); await wait(50); void q2; }
+  // A page forward from a hit that comes back without its token (unconfirmed): shown marked at the hit, and the stretch from it to the newest
+  // window stays to be read (Show later messages), never counted as read.
+  { laterUnsure = true; const callsBefore = laterCalls;
+    document.querySelector("[data-search-show]")?.click(); await wait(30);
+    if (!document.querySelector("[data-search-q]")) { document.querySelector("[data-search-open]")?.click(); await until(() => document.querySelector("[data-search-q]")); }
+    const q4 = document.querySelector("[data-search-q]"); q4.value = "message 37"; q4.dispatchEvent(new Event("input"));
+    document.querySelector(".v2a-search-form").requestSubmit(); await until(() => document.querySelector('[data-search-hit="3700"]'));
+    document.querySelector('[data-search-hit="3700"]').click();
+    try { await until(() => document.querySelector("[data-page-unsure]")); } catch { /* said in the check below */ }
+    check("an unconfirmed page from a hit: shown marked, and Show later messages still reads the stretch to the newest window", !!document.querySelector("[data-page-unsure]") && numbers().slice(0, 2).join() === "37,38" && !!document.querySelector("[data-later-show]"), `${numbers().slice(0, 4).join()} later=${laterCalls - callsBefore} err=${document.querySelector("[data-search-cant]")?.textContent ?? ""} folded=${!!document.querySelector("[data-search-folded]")}`);
+    laterUnsure = false; document.querySelector("[data-search-back]")?.click(); await until(() => !numbers().includes(37)); }
   // A word only far back: the search goes on by itself, saying how far it has got, until the hit; Stop stops it.
   let scans = 0;
   api.search = async (ask) => { scans++; await wait(30); const far = scans >= 3;

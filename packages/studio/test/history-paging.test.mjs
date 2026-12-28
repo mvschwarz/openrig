@@ -496,3 +496,12 @@ test("addGap never joins real messages onto an unconfirmed page, so dropping tha
   const real = addGap({ pages: [mint(8000, 9000, [{ id: "a" }])], below: [] }, [{ from: 9000, to: 9500, messages: [{ id: "b" }] }], mint);
   assert.deepEqual(real.pages.map((p) => p.messages.length), [2]);
 });
+
+test("a search's highlight falls on the match in the original text, even where lowercasing changes the length", async () => {
+  const { foldedHits } = await import("../web/places/agents/index.mjs");
+  const cut = (t, q) => foldedHits(t, q).map(([a, b]) => t.slice(a, b));
+  assert.deepEqual(cut("İxZ", "x"), ["x"], "İ lowercases to two code units: the x, never the Z");
+  assert.deepEqual(cut("Deploy then DEPLOY", "deploy"), ["Deploy", "DEPLOY"]);
+  assert.deepEqual(cut("İİ x", "i̇"), ["İ", "İ"], "a needle that is a folded character maps back to that whole character");
+  assert.deepEqual(foldedHits("abc", ""), []);
+});

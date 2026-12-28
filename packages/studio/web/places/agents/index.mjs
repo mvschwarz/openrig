@@ -585,6 +585,20 @@ export const _forgetConversations = () => conversations.clear();
 // once as their own dimmed bubble, 'Sending…' then 'Sent', until a read of the record has them; past ECHO_LATE_MS it adds a line. Client
 // side only: no extra daemon reads.
 export const ECHO_LATE_MS = 60_000;
+/** Where a search's lowercased needle falls in the original text, as [start, end) offsets into it: lowercasing can change a string's length
+ *  ("İ" lowercases to two code units), so the match is found in a folded copy and mapped back, never applied to the original as is.
+ *  @param {string} t @param {string} needle @returns {[number, number][]} */
+export function foldedHits(t, needle) {
+  if (!needle) return [];
+  let folded = ""; const at = /** @type {number[]} */ ([]);   // for each folded code unit, where its character starts in t
+  for (let i = 0; i < t.length;) { const ch = String.fromCodePoint(/** @type {number} */ (t.codePointAt(i))), lo = ch.toLowerCase(); for (let j = 0; j < lo.length; j++) at.push(i); folded += lo; i += ch.length; }
+  const out = /** @type {[number, number][]} */ ([]);
+  for (let k = folded.indexOf(needle); k >= 0; k = folded.indexOf(needle, k + needle.length)) {
+    const last = at[k + needle.length - 1] ?? t.length, end = last + String.fromCodePoint(/** @type {number} */ (t.codePointAt(last) ?? 0)).length;
+    out.push([at[k] ?? t.length, Math.min(end, t.length)]);
+  }
+  return out;
+}
 /** At most this many unconfirmed messages are kept per conversation (the newest). */
 export const UNCONFIRMED_KEPT = 5;
 /** A kept unconfirmed message is let go after six hours (by then it has arrived, or the person has written again). */
@@ -1416,8 +1430,8 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     for (const n of found) {
       const t = n.textContent ?? "", frag = document.createDocumentFragment();
       let at = 0;
-      for (let k = t.toLowerCase().indexOf(needle); k >= 0; k = t.toLowerCase().indexOf(needle, at)) {
-        frag.append(t.slice(at, k)); const m = document.createElement("mark"); m.dataset.hit = ""; m.textContent = t.slice(k, k + needle.length); frag.append(m); at = k + needle.length;
+      for (const [k, z] of foldedHits(t, needle)) {
+        frag.append(t.slice(at, k)); const m = document.createElement("mark"); m.dataset.hit = ""; m.textContent = t.slice(k, z); frag.append(m); at = z;
       }
       frag.append(t.slice(at)); n.parentNode?.replaceChild(frag, n);
     }
@@ -1433,10 +1447,12 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     if (search.gen && older.gen && search.gen !== older.gen) { searchEnded(); return; }   // found in a record that's since been replaced
     waitingHit = null;
     // Loaded with no place further back: the whole conversation is on the page, so the hit is already there.
-    if (older.frontier === undefined) { search.err = ""; search.hitId = hit.id ?? ""; search.folded = true; renderSearch(); markHit(hit); return; }
+    // Where the reader was, kept once per run of jumps before the hit moves them, so Back returns there (an already-loaded hit too).
+    const savePlace = () => { if (!search.saved) search.saved = { pages: older.pages, above: older.above, below: older.below, from: older.from, frontier: older.frontier, top: scrollViewport().scrollTop }; };
+    if (older.frontier === undefined) { search.err = ""; search.hitId = hit.id ?? ""; search.folded = true; savePlace(); renderSearch(); markHit(hit); return; }
     search.err = ""; search.hitId = hit.id ?? "";
     // Already on the page: the newest window, or a loaded page that holds it.
-    if (hit.offset >= older.frontier || older.pages.some((p) => hit.offset >= p.from && hit.offset < p.to)) { search.folded = true; renderSearch(); markHit(hit); return; }
+    if (hit.offset >= older.frontier || older.pages.some((p) => hit.offset >= p.from && hit.offset < p.to)) { search.folded = true; savePlace(); renderSearch(); markHit(hit); return; }
     const epoch = older.epoch, frontier = older.frontier;
     older.busy = "later"; older.v++; renderSearch(); draw({ local: true });
     const gen = search.gen || older.gen;   // the record the hit was found in; a replaced one is refused (record_changed)
@@ -1448,7 +1464,10 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     if (!search.saved) search.saved = { pages: older.pages, above: older.above, below: older.below, from: older.from, frontier, top: scrollViewport().scrollTop };
     const to = Number.isSafeInteger(p.laterFrom) && p.laterFrom > hit.offset && p.laterFrom < frontier ? p.laterFrom : frontier;
     const gone = older.pages.filter((x) => !search.saved.pages.includes(x));
-    Object.assign(older, jumpHistory(frontier, mint(hit.offset, to, p.messages ?? [])), { err: "", retry: false, laterErr: "", reading: null, epoch: older.epoch + 1, v: older.v + 1 });
+    // Not said where it belongs (a page sent without its token): shown marked at the hit, and the whole stretch to the newest window stays
+    // to be read, as laterMore keeps it; never an ordinary page that counts it as read.
+    const page = p.unconfirmed ? mintUnsure(hit.offset, (p.shown ?? p.messages) ?? []) : mint(hit.offset, to, p.messages ?? []);
+    Object.assign(older, jumpHistory(frontier, page), { err: "", retry: false, laterErr: "", reading: null, epoch: older.epoch + 1, v: older.v + 1 });
     forget(gone);
     search.folded = true;
     renderSearch();

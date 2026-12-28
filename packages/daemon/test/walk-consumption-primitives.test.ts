@@ -832,6 +832,36 @@ describe("GET /api/sessions/:sessionName/generation-record — the consumption-b
       expect(rest).toMatchObject({ done: true, scannedFrom: 0 });
     });
 
+    it("stops a walk back through one very long line as soon as its reader has gone, unfinished", async () => {
+      const { findInRecord } = await import("../src/routes/sessions.js");
+      const { open } = await import("node:fs/promises");
+      const dir = mkdtempSync(join(tmpdir(), "find-abort-")), file = join(dir, "long.jsonl");
+      writeFileSync(file, `zebra ${"x".repeat(13 * 1024 * 1024)}\n`);
+      const real = await open(file, "r"), size = (await real.stat()).size, ac = new AbortController();
+      let reads = 0;
+      const handle = { read: (...a: Parameters<typeof real.read>) => { if (++reads === 2) ac.abort(); return real.read(...a); } } as Pick<typeof real, "read">;
+      try {
+        const r = await findInRecord(handle, { since: 0, end: size, literal: "zebra", signal: ac.signal });
+        expect(r).toMatchObject({ hits: [], done: false, scannedFrom: size });
+        expect(reads).toBe(2);   // the chunk, then one piece of the walk: no more once it was aborted
+      } finally { await real.close(); rmSync(dir, { recursive: true, force: true }); }
+    });
+
+    it("never passes its 4 MiB of lines: the hit that would is left for the next scan, which finds it", async () => {
+      // 17 lines of about 250 KiB each, every one a hit: 16 fit in 4 MiB, the 17th would pass it.
+      const big = (n: number) => say(n, `zebra ${"x".repeat(250 * 1024 - 80)}`);
+      const lines = Array.from({ length: 17 }, (_, i) => big(i));
+      const at = (i: number) => Buffer.byteLength(lines.slice(0, i).join(""));
+      seedSidecar(seat, "gen-find", lines.join(""));
+      const first = await (await app.request(url(`?sinceBytes=0&find=zebra`))).json() as Found;
+      expect(first.hits.reduce((n, h) => n + (h.line !== undefined ? h.bytes : 4096), 0)).toBeLessThanOrEqual(4 * 1024 * 1024);
+      expect(first.hits.length).toBe(16);
+      expect(first).toMatchObject({ done: false, scannedFrom: at(1) });
+      const rest = await (await app.request(url(`?sinceBytes=0&untilBytes=${first.scannedFrom}&find=zebra`))).json() as Found;
+      expect(rest.hits.map((h) => h.offset)).toEqual([at(0)]);
+      expect(rest).toMatchObject({ done: true });
+    });
+
     it("says when the line it stopped at was written, so a page can say how far back it has looked", async () => {
       const dated = (n: number, t: string) => JSON.stringify({ type: "user", sessionId: "gen-find", timestamp: `2026-12-${String(10 + n).padStart(2, "0")}T08:00:00.000Z`, message: { role: "user", content: `${n}: ${t}` } }) + "\n";
       const lines = Array.from({ length: 65 }, (_, i) => dated(i % 20, "zebra"));
