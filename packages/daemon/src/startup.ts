@@ -14,7 +14,7 @@ import { EnvironmentPlatform } from "./domain/environment-platform.js";
 import { OpenShellDriver } from "./adapters/openshell-driver.js";
 import { isBoundTerminalSeat } from "./domain/terminal-seat.js";
 import { seatRuntimeHomeBySession, codexObservationHomeForSession, seatAccountHome, effectiveRuntimeHome, type HomeRuntime, type CodexObservationHomeCache } from "./domain/seat-runtime-home.js";
-import { recheckHeldNotices, recordedRecoveryInability, reportPreparationFailure, reportRestoreDeliveryFailure, reportRestoreUptakeUnknown, seatNameCarried, settleCompactionNotices, wireCompactionNoticeSeatRemoval } from "./domain/compaction-restore-notice.js";
+import { recheckHeldNotices, recordedRecoveryInability, reportPreparationFailure, reportRestoreDeliveryFailure, reportRestoreUptakeUnknown, seatNameCarried, settleCompactionNotices, settleRestoreUptakeNotice, wireCompactionNoticeSeatRemoval } from "./domain/compaction-restore-notice.js";
 import { readPlatformEnv } from "./domain/platform-env.js";
 import { ClaudeTokenUsage, claudeTokenUsageReader } from "./domain/provider/claude-token-usage.js";
 import type { ClaudeTokenIdentity } from "./domain/provider/provider-types.js";
@@ -29,7 +29,7 @@ import { SeatDeliveryGuard, resolveAddressedLastRecordedGeneration, resolveAddre
 import { CLAUDE_PLUGIN_DIRS_ENV, includesPluginDir, seatCodexCorePluginDir, vendoredCorePluginDir } from "./domain/claude-core-plugin-env.js";
 import { CLAUDE_ACTIVITY_HOOKS_RESOURCE_TYPE, claudeActivityRelayPath, deriveRelayEvents } from "./domain/claude-activity-hooks.js";
 import { withClaudeLaunchTelemetry, type ClaudeLaunchTelemetry } from "./adapters/claude-launch-telemetry.js";
-import { makePermissionPromptReader, queueRecoveryOwnedAmong, queueRecoveryOwnsWake, resolveWakeRetryIntervalSeconds } from "./domain/queue-wake-ladder.js";
+import { makePermissionPromptReader, queueRecoveryOwnedAmong, queueRecoveryOwnsWake, resolveWakeRetryCap, resolveWakeRetryIntervalSeconds } from "./domain/queue-wake-ladder.js";
 import { HealthPolicyStore } from "./domain/health-policy.js";
 import { HealthCheckpointSource } from "./domain/health-checkpoints.js";
 import { PassiveCeremonySource } from "./domain/health-passive-ceremony.js";
@@ -832,9 +832,12 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   seatStructuralActivityService.attachActivityChanged(retryPromptWakes);
   // A held message whose last try met the person's recent typing, a drain or a restore is offered again from the same
   // per-tick sweep, even when the seat's state stays the same (#3991). No capture or delivery path of its own.
+  // The same offer gives OpenRig's own paste the draft-aware guard left unsubmitted its bounded follow-up: the wake
+  // ladder's retry cap of tries, its retry interval apart.
   attachDraftHeldReoffer(seatStructuralActivityService, queueRepoInstance, sessionName => currentSeatActivity(sessionName).activity?.state,
     { onError: error => console.warn(`Draft-held message re-offer: ${error instanceof Error ? error.name : typeof error}`),
-      quietUntil: sessionName => deliveryGuard.inputQuietUntil(sessionName) });
+      quietUntil: sessionName => deliveryGuard.inputQuietUntil(sessionName),
+      withheldTries: resolveWakeRetryCap, withheldIntervalMs: () => resolveWakeRetryIntervalSeconds() * 1000 });
   eventBus.subscribe(event => { if (event.type === "agent.activity") retryPromptWakes(event.sessionName); });
   // #3315 — whether the daemon reaches its tmux server is state of its own (terminal-server-seats.ts): recorded once
   // per change, delivery to its seats held meanwhile, its return noticed by a read-only probe and owed work offered
@@ -1517,6 +1520,21 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         ]);
       } catch (err) {
         console.error(`[openrig] global ${skill} skill setup warning: ${(err as Error).message}`);
+      }
+    }
+    // building-studio-apps: the pinned Studio SDK's skill, which build-package copies into the packaged plugin, so a person's own
+    // agent asked for an app builds a Studio app (without it, such an agent built a plain web page instead). Absent from a source
+    // checkout's plugin, or left out on this machine (skills.core_leave_out): then nothing is seeded and nothing is said. The
+    // leave-out is read here too, so a copy that couldn't be moved aside still isn't published.
+    if (!leaveOut.includes("building-studio-apps")
+      && fs.existsSync(nodePath.join(userPluginsDir, "openrig-core", "skills", "building-studio-apps", "SKILL.md"))) {
+      try {
+        vendorService.ensureSkillGlobally("openrig-core", "building-studio-apps", [
+          nodePath.join(os.homedir(), ".claude", "skills"),
+          nodePath.join(os.homedir(), ".agents", "skills"),
+        ]);
+      } catch (err) {
+        console.error(`[openrig] global building-studio-apps skill setup warning: ${(err as Error).message}`);
       }
     }
     // `rigs` is the person-facing guide (skills/rigs, the skills.sh front door), for a session that isn't on a
@@ -3588,6 +3606,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
           onRestoreDeliveryFailure: (failure) => reportRestoreDeliveryFailure(db, queueRepoInstance, failure, { unable: recoveryInability }),
           onRestoreDeliveryComplete: (receipt) => reportRestoreDeliveryFailure(db, queueRepoInstance, receipt, { completed: true, unable: recoveryInability }),
           onRestoreUptakeUnknown: (unknown) => reportRestoreUptakeUnknown(db, queueRepoInstance, unknown, recoveryInability),
+          onRestoreUptakeSettled: (settled) => settleRestoreUptakeNotice(queueRepoInstance, settled),
           // #3688: a cancel, a new attempt or a replaced occupant settles the notices its debt opened.
           onCompactionDebtEnded: (ended) => settleCompactionNotices(queueRepoInstance, ended),
           terminalPolicies: new TerminalPolicyStore(db),
@@ -3640,6 +3659,11 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   deps.compactionEnforcer = compactionEnforcer;
   // #3688: a removed seat's open compaction notices close; nothing is left to deliver to or take up their steps.
   wireCompactionNoticeSeatRemoval(eventBus, queueRepoInstance, seatNameCarried(db));
+  // A person's accept on a context repair's Needs you card applies it, whichever surface it was answered on.
+  {
+    const { wireContextRepairAnswers, daemonCheckDeps } = await import("./domain/context-check-service.js");
+    wireContextRepairAnswers(eventBus, queueRepoInstance, () => daemonCheckDeps(db, contextPackLibrary));
+  }
   const { PiCompactionService } = await import("./domain/pi-compaction-service.js");
   const { PiCompactionRequestStore } = await import("./domain/pi-compaction-request-store.js");
   if (sessionTransport) deps.piCompactionService = new PiCompactionService({
