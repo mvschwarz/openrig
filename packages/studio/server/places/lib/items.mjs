@@ -20,7 +20,7 @@ const STREAM = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 export const REF = /^([A-Z]{2,4})-(\d{4,})$/;
 /** What the person reads on an ask apart from its answers: its title, words, kind, questions, detail and addressee, as a short fingerprint
  *  (cyrb53; plain JS, since the page imports this file). Core's revision moves with every answer, so a step's Done is taken at Core's
- *  current revision only while this is the one the person saw: a reworded ask is refused, as any changed ask is (CodeRabbit A1 on #5538). */
+ *  current revision only while this is the one the person saw (CodeRabbit A1 on #5538); otherwise the tick keeps Core's revision check. */
 export function askShape(row) {
   // The evidence pointer too: the card shows it, and Core's revision covers it (CodeRabbit on #5538).
   const s = JSON.stringify([row?.summary ?? null, row?.body ?? null, row?.humanIntent ?? null, row?.humanQuestions ?? null, row?.humanDetail ?? null, row?.destinationSession ?? null, row?.evidenceRef ?? null]);

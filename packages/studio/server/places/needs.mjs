@@ -1470,15 +1470,13 @@ async function answer(c, body, { daemon, json, res }) {
   // the same fields give the same revision, so it still says whether they saw it as it is, and Core's own goes with the answer.
   // A step's own Done answers only that step, so it's taken at Core's current revision while the ask reads as the person saw it (its
   // shape: title, words, questions; CodeRabbit A1 on #5538): two steps ticked one after the other, both sent at the revision the page
-  // read, both land, and a reworded ask is refused as any changed ask is. A page that sends no shape (the Conversation card) keeps the
-  // revision check. A step Core already holds as done (an earlier tick whose answer was lost, found by the page's check: A4) is that
+  // read, both land. A tick whose shape isn't the ask's now, or that sends none (the Conversation card), keeps the revision check: it's
+  // refused when Core's revision moved (the body, questions, answers or evidence changed), and taken when only the title or detail did.
+  // A step Core already holds as done (an earlier tick whose answer was lost, found by the page's check: A4) is that
   // tick landed, never "changed". Any other answer at a stale revision is refused.
   const picked = choices && typeof choices === "object" && !Array.isArray(choices) ? Object.entries(choices) : [];
   const stepPick = !(typeof text === "string" && text.trim()) && picked.length === 1 && picked[0][1] === "done"
     ? (it.ask?.questions ?? []).find((/** @type {any} */ q) => q.id === picked[0][0] && isStepQuestion(q)) ?? null : null;
-  // A step's tick sent with a shape that isn't the ask's now (a reworded ask, its evidence changed) is refused before anything else: a
-  // summary-only edit doesn't move Core's revision, so the revision check alone would pass it (CodeRabbit on #5538).
-  if (stepPick && typeof body.shape === "string" && body.shape !== it.shape) return json(res, 409, { ok: false, outcome: "changed", why: "This changed since you opened it, so your answer wasn't sent. Read it again, then answer.", item: it });
   // A step's tick on the ask the person saw: it's retried at Core's revision when another tick lands first (below).
   const stepShaped = !!stepPick && typeof body.shape === "string" && body.shape === it.shape;
   const stepQ = stepShaped && sinceSeen(body.seen, it) ? stepPick : null;

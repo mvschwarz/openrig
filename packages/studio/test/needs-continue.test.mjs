@@ -404,15 +404,14 @@ test("steps: a tick Core already recorded (its answer lost on the way) reads as 
 });
 
 // CodeRabbit's 15:01Z review of #5538.
-test("steps: a tick on an ask whose evidence changed, or whose summary alone changed (Core's revision unmoved), is refused as changed", async () => {
-  for (const change of [{ evidenceRef: "new-backup.png" }, { summary: "Set up the office storage, reworded" }]) {
-    const f = stepsFake(), cfg = cfgOf();
-    f.laptop.set(ASK, { ...f.laptop.get(ASK), evidenceRef: "old-backup.png" });
-    const it = await listed(f, cfg);
-    f.laptop.set(ASK, { ...f.laptop.get(ASK), ...change });   // decisionRevision unchanged
-    const r = await call(f.d, cfg, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, shape: it.shape, seen: it.ask?.answers ?? {}, choices: { copy: "done" }, operationId: OP(70) } });
-    assert.equal(r.body.outcome, "changed", JSON.stringify(change)); assert.equal(f.posts.filter((b) => b.verb === "answer").length, 0, "nothing sent");
-  }
+test("steps: a tick on an ask whose evidence changed while another step was done is refused as changed: the evidence is in the shape, so the tick keeps Core's revision check", async () => {
+  const f = stepsFake(), cfg = cfgOf();
+  f.laptop.set(ASK, { ...f.laptop.get(ASK), evidenceRef: "old-backup.png" });
+  const it = await listed(f, cfg);
+  // Another step done and the evidence replaced: Core's revision moves with both (it covers the evidence pointer).
+  f.laptop.set(ASK, { ...f.laptop.get(ASK), evidenceRef: "new-backup.png", humanAnswers: { check: "done" }, decisionRevision: "dr1-new-evidence", tsUpdated: "2026-12-09T01:08:00Z" });
+  const r = await call(f.d, cfg, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, shape: it.shape, seen: it.ask?.answers ?? {}, choices: { copy: "done" }, operationId: OP(70) } });
+  assert.equal(r.body.outcome, "changed", JSON.stringify(r.body)); assert.equal(f.posts.filter((b) => b.verb === "answer").length, 0, "nothing sent");
 });
 test("steps: a relay that moved Core's revision with no step newly done keeps the exact-revision check: the stale tick is refused", async () => {
   const f = stepsFake(), cfg = cfgOf();
