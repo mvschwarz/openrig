@@ -25,7 +25,8 @@ export interface StartupDeps {
   client: DaemonClient;
   home: string;
   probe: () => Promise<string>;
-  startDaemon: () => Promise<void>;
+  /** Starts the daemon. Resolves with what a started daemon said on stderr (why Studio isn't ready, and the command to fix it), or "". */
+  startDaemon: () => Promise<string | void>;
   onChange: () => void;
   onHelp?: () => void;
   readLocal?: (request: LocalRequest) => Promise<LocalResult>;
@@ -162,13 +163,16 @@ export class StartupController {
       this.changed(); return;
     }
     if (s.page === "down" && ["s", "enter"].includes(key)) {
-      let confirmed = false;
-      await this.run(async () => { s.notice = "Starting this daemon only… seats will be selected next."; this.changed(); await this.deps.startDaemon(); confirmed = true; });
+      let confirmed = false, said = "";
+      await this.run(async () => { s.notice = "Starting this daemon only… seats will be selected next."; this.changed(); said = String((await this.deps.startDaemon()) ?? "").trim(); confirmed = true; });
       const failure = s.notice;
       await this.refresh();
       if (!confirmed) { s.notice = failure; s.detail = failure; this.changed(); }
-      // refresh() moves the page on; read it again rather than through the narrowed `s.page`.
-      else if (this.state.page === "rigs") { s.notice = daemonOnlyNotice(s.rigs); this.changed(); }
+      // refresh() moves the page on; read it again rather than through the narrowed `s.page`. A started daemon whose Studio isn't
+      // ready says why on stderr: it stays under this screen's own notice, which refresh() just replaced.
+      else if (this.state.page === "rigs" || said) {
+        s.notice = [this.state.page === "rigs" ? daemonOnlyNotice(s.rigs) : s.notice, said].filter(Boolean).join("\n"); this.changed();
+      }
       return;
     }
     if (s.page === "rigs" && key === "k" && !s.rigs.some((r) => r.name === "kernel")) {

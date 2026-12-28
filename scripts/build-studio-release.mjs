@@ -10,7 +10,8 @@
 //   openrig-studio-<v>.tar.gz + SDK-MANIFEST.sha256, openrig-studio-apps-<v>.tar.gz + MANIFEST.sha256
 //   release.json   the openrig.release/v0 descriptor (the SDK's contract/release.md)
 //
-// The archives hold regular files only, sorted, owned by 0 with no names, dated 0, so the same packages give the same bytes.
+// The archives hold regular files only, sorted, owned by 0 with no names, dated 0, in stored (uncompressed) gzip blocks, so the same
+// packages give the same bytes on any build machine.
 // The SDK's own release code then reads the folder back: its descriptor validator, its digest checks and its archive check.
 // Any refusal stops the build, and --out is only created once everything has passed.
 import { spawnSync } from "node:child_process";
@@ -94,7 +95,7 @@ function ustarName(file) {
   return fail(`${file} is too long for a tar header.`);
 }
 
-/** A gzip ustar archive of sorted regular files: owner and group 0 with no names, time 0, the given 0644/0755 mode. */
+/** A ustar archive of sorted regular files in stored gzip: owner and group 0 with no names, time 0, the given 0644/0755 mode. */
 function tarGz(files) {
   const blocks = [];
   for (const file of files) {
@@ -118,10 +119,28 @@ function tarGz(files) {
     blocks.push(header, file.bytes, Buffer.alloc((512 - (file.bytes.length % 512)) % 512));
   }
   blocks.push(Buffer.alloc(1024));
-  const gz = zlib.gzipSync(Buffer.concat(blocks), { level: 9 });
-  gz.fill(0, 4, 8); // header mtime 0
-  gz[9] = 0xff; // header OS "unknown": zlib writes the system it was built for, which differs between build machines
-  return gz;
+  return gzipStored(Buffer.concat(blocks));
+}
+
+const STORED_MAX = 0xffff;
+
+/** A gzip member (RFC 1952) holding `data` in stored deflate blocks (RFC 1951, BTYPE 00), so its bytes follow from `data` alone. A
+ *  compressing zlib doesn't give that: Node's bundled zlib and a system one (Homebrew's Node) compress the same tar to different bytes,
+ *  and the descriptor, which locks each archive's sha256, then differed between builds of one release id. npm pack compresses the
+ *  package around these archives. Header: no name or flags, mtime 0, no compression hint, OS "unknown". */
+function gzipStored(data) {
+  const parts = [Buffer.from([0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff])];
+  for (let at = 0; at < data.length; at += STORED_MAX) {
+    const chunk = data.subarray(at, at + STORED_MAX), head = Buffer.alloc(5);
+    head[0] = at + STORED_MAX >= data.length ? 1 : 0; // BFINAL on the last block, BTYPE 00
+    head.writeUInt16LE(chunk.length, 1);
+    head.writeUInt16LE(~chunk.length & 0xffff, 3);
+    parts.push(head, chunk);
+  }
+  const trailer = Buffer.alloc(8);
+  trailer.writeUInt32LE(zlib.crc32(data), 0);
+  trailer.writeUInt32LE(data.length % 2 ** 32, 4);
+  return Buffer.concat([...parts, trailer]);
 }
 
 function component(pkg, archiveName, baselineName) {

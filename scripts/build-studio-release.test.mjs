@@ -74,6 +74,8 @@ function fixture(t, { pins = {}, inputs: edit = () => {}, reader = READER } = {}
   put(`${apps}/apps/notes/app.json`, JSON.stringify({ id: "notes" }));
   put(`${apps}/apps/notes/app/notes.html`, "<p>notes</p>\n");
   put(`${apps}/providers/notes-store/provider.json`, "{}\n");
+  // Over 64 KiB, so its archive takes more than one stored gzip block.
+  put(`${apps}/apps/notes/app/notes.wasm`, Buffer.alloc(150_000, 7));
   // Longer than a ustar name's 100 bytes, so the header's prefix field carries part of it.
   put(`${apps}/providers/notes-store/${"deep/".repeat(25)}index.mjs`, "export {};\n");
   const inputs = {
@@ -175,6 +177,31 @@ test("each archive holds exactly its package's regular files, in its manifest, w
   assert.deepEqual([modes["tools/start.sh"], modes["node_modules/semver/bin/semver.js"], modes.LICENSE], [0o755, 0o755, 0o644]);
   assert.ok(readArchive(path.join(out, release.components.studioApps.artifact.file)).entries.some((e) => Buffer.byteLength(e.path) > 100));
   assert.deepEqual(tree(path.join(out, "sdk")), tree(f.sdk, true), "sdk/ is the installed SDK, file for file and mode for mode");
+});
+
+// The descriptor locks each archive's sha256, so the archive's bytes must not depend on the build machine's zlib: Node's bundled zlib
+// and Homebrew Node's system zlib compressed the same tar differently, and two builds of one release id carried two descriptors.
+test("each archive is its tar in stored gzip blocks, read back here with no inflater, so no build machine's zlib changes its bytes", { skip }, (t) => {
+  const f = fixture(t), out = built(f), release = JSON.parse(fs.readFileSync(path.join(out, "release.json"), "utf8"));
+  for (const id of ["studioSdk", "studioApps"]) {
+    const gz = fs.readFileSync(path.join(out, release.components[id].artifact.file));
+    assert.deepEqual([...gz.subarray(0, 10)], [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff], "gzip header: deflate, no flags, mtime 0, no hint, OS unknown");
+    const data = [];
+    let at = 10, final = false;
+    while (!final) {
+      assert.equal(gz[at] & 0b110, 0, `${id}: block at ${at} is stored (BTYPE 00), not compressed`);
+      final = (gz[at] & 1) === 1;
+      const length = gz.readUInt16LE(at + 1);
+      assert.equal(gz.readUInt16LE(at + 3), ~length & 0xffff, "NLEN is LEN's complement");
+      data.push(gz.subarray(at + 5, at + 5 + length));
+      at += 5 + length;
+    }
+    const tar = Buffer.concat(data);
+    assert.equal(gz.length, at + 8, "the trailer follows the last block");
+    assert.equal(gz.readUInt32LE(at), zlib.crc32(tar), "CRC-32");
+    assert.equal(gz.readUInt32LE(at + 4), tar.length, "ISIZE");
+    assert.deepEqual(tar, zlib.gunzipSync(gz), "any gunzip reads the same tar");
+  }
 });
 
 // Exact key lists and whole-object comparisons: a field the inputs don't give (a hook, a starting config) fails here.
