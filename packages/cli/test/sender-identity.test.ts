@@ -149,6 +149,7 @@ describe("TMUX_PANE without TMUX: the pane id may be another tmux server's", () 
     strippedTmux("%0");
     realReads([4000, 1]);
     expect(resolveSenderSession(read, bound)).toBeUndefined();
+    expect(senderIdentityHeaders(undefined, undefined, read, bound)).toEqual({});
     resetSenderSession();
     expect(resolveSenderSession()).toBeUndefined();
   });
@@ -156,6 +157,12 @@ describe("TMUX_PANE without TMUX: the pane id may be another tmux server's", () 
   it("the caller's own pane still names its seat with TMUX removed: its process is this command's ancestor", () => {
     strippedTmux("%0");
     realReads([5000, 1]);
+    expect(resolveSenderSession(read, bound)).toBe("advisor-lead@kernel");
+  });
+
+  it("a tool call under a subshell still belongs to its ancestor pane", () => {
+    strippedTmux("%0");
+    realReads([4001, 4000, 5000, 1]);
     expect(resolveSenderSession(read, bound)).toBe("advisor-lead@kernel");
   });
 

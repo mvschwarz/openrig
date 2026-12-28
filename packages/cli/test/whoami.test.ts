@@ -1,9 +1,9 @@
 import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
 import http from "node:http";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { Command } from "commander";
 import { whoamiCommand, resolveIdentitySource } from "../src/commands/whoami.js";
 import { DaemonClient } from "../src/client.js";
@@ -359,7 +359,7 @@ describe("Whoami CLI", () => {
       expect(exec).not.toHaveBeenCalled();
     });
 
-    it("whoami says why it can't name the caller, and how to say who it is", async () => {
+    it.each([{ args: [] }, { args: ["--json"] }])("whoami says why it can't name the caller, and how to say who it is ($args)", async ({ args }) => {
       const tmuxDir = mkdtempSync(join(tmpdir(), "whoami-tmux-"));
       vi.stubEnv("TMUX", "");
       vi.stubEnv("TMUX_TMPDIR", tmuxDir); // an empty socket folder: no default server answers
@@ -367,7 +367,7 @@ describe("Whoami CLI", () => {
       const errors: string[] = [];
       vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => { errors.push(a.join(" ")); });
       try {
-        await makeCmd().parseAsync(["node", "rig", "whoami"]);
+        await makeCmd().parseAsync(["node", "rig", "whoami", ...args]);
       } finally { process.exitCode = undefined; rmSync(tmuxDir, { recursive: true, force: true }); }
       expect(errors.join("\n")).toContain("Cannot determine identity: TMUX_PANE is set without TMUX, so OpenRig can't tell which tmux server that pane is on, and couldn't confirm it's this command's own pane. Use --session or --node-id, or set OPENRIG_SESSION_NAME.");
     });
@@ -386,6 +386,23 @@ describe("Whoami CLI", () => {
       expect(child.stdout.trim()).toBe("null");
       expect(child.stderr).toBe("");
     } finally { rmSync(tmuxDir, { recursive: true, force: true }); }
+  });
+
+  it.skipIf(process.platform === "win32")("an unresponsive default tmux lookup returns unknown instead of hanging", () => {
+    const bin = mkdtempSync(join(tmpdir(), "whoami-unresponsive-"));
+    writeFileSync(join(bin, "tmux"), "#!/bin/sh\nexec /bin/sleep 6\n", { mode: 0o700 });
+    const env: NodeJS.ProcessEnv = { ...process.env, PATH: bin + delimiter + process.env.PATH, TMUX: "", TMUX_PANE: "%999999", NODE_NO_WARNINGS: "1" };
+    for (const key of ["OPENRIG_NODE_ID", "OPENRIG_SESSION_NAME", "RIGGED_NODE_ID", "RIGGED_SESSION_NAME"]) delete env[key];
+    const source = new URL("../src/commands/whoami.ts", import.meta.url).href;
+    try {
+      const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e",
+        `const { resolveIdentitySource } = await import(${JSON.stringify(source)}); console.log(JSON.stringify(resolveIdentitySource({})));`],
+        { env, encoding: "utf-8", timeout: 4_000 });
+      expect(child.error).toBeUndefined();
+      expect(child.status).toBe(0);
+      expect(child.stdout.trim()).toBe("null");
+      expect(child.stderr).toBe("");
+    } finally { rmSync(bin, { recursive: true, force: true }); }
   });
 
   it("human output includes rig, pod, session, peers, edges, transcript", async () => {

@@ -176,7 +176,7 @@ function whoamiPeersBound(): number {
 type TmuxExecFn = (cmd: string) => string;
 
 // tmux's stderr (an unset @rigged_* option, no server) rides the thrown error; callers fall through.
-const defaultTmuxExec: TmuxExecFn = (cmd: string) => execSync(cmd, { encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+const defaultTmuxExec: TmuxExecFn = (cmd: string) => execSync(cmd, { encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"], timeout: 1_000 }).trim();
 
 function buildPartialWhoamiResult(source: { nodeId?: string; sessionName?: string }): Record<string, unknown> {
   return {
