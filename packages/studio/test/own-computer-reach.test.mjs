@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { studioAddresses, studioReach, reachId, REPORT_EVERY_MS } from "../server/studio-reach.mjs";
 import { createHost, originsOf, loadConfig } from "../server/host.mjs";
-import { reachState, studioMayFetch, shouldCheckQuietly, localNetworkPermission, NOT_REACHABLE, BLOCKED, BLOCKED_PANEL, NOT_ALLOWED_PANEL, TRY_AGAIN, OPEN_TO_CHECK, OLDER_CORE, notReachablePanel } from "../web/shell/reach.mjs";
+import { reachState, studioMayFetch, shouldCheckQuietly, localNetworkPermission, NOT_REACHABLE, BLOCKED, BLOCKED_PANEL, NOT_ALLOWED_PANEL, TRY_AGAIN, OPEN_TO_CHECK, OLDER_CORE, notReachablePanel, isLocalOnly, localOnlyWords } from "../web/shell/reach.mjs";
 
 const sha = (s) => crypto.createHash("sha256").update(s).digest("hex");
 const SITE = "https://openrig.ai", SITE2 = "https://second.example.test";
@@ -263,7 +263,7 @@ test("reachState: a localhost that is ANOTHER computer's Studio (the laptop's ow
   const fetchImpl = reachAt({ [LOCAL.url]: ["inst-laptop"] });
   assert.deepEqual(await reachState([TAIL, LOCAL], { id: ID, fetchImpl, permissions: perms("granted") }), { state: "unreachable" });
   const bad = async () => new Response("nope", { status: 403 });
-  assert.deepEqual(await reachState([LOCAL], { id: ID, fetchImpl: bad, permissions: perms("granted") }), { state: "unreachable" });
+  assert.deepEqual(await reachState([LOCAL], { id: ID, fetchImpl: bad, permissions: perms("granted") }), { state: "local-only" }, "localhost alone: it opens only on that computer");
   assert.deepEqual(await reachState([], { id: ID, fetchImpl: bad, permissions: perms("granted") }), { state: "unreachable" }, "reported, none: unreachable");
 });
 
@@ -444,4 +444,22 @@ test("served: a self-hosted Studio's info lists its networks, connected first; n
   const off = await serve(t, { installations: [], openrigHome: dir });
   const j = await (await off.get("/api/studio/info")).json();
   assert.equal(j.network, undefined); assert.equal(j.networks, undefined); assert.equal(j.networkUnknown, undefined, "known: enrolled nowhere");
+});
+
+test("reachState 1.33.0: a computer that reports only localhost (Studio's default) and doesn't prove is 'local-only', with words that say where it opens", async () => {
+  const bad = async () => new Response("nope", { status: 403 });
+  const LOOP = { url: "http://127.0.0.1:9440", kind: "localhost" };
+  assert.equal(isLocalOnly([LOCAL, LOOP]), true); assert.equal(isLocalOnly([TAIL, LOCAL]), false); assert.equal(isLocalOnly([]), false); assert.equal(isLocalOnly(null), false);
+  assert.deepEqual(await reachState([LOCAL, LOOP], { id: ID, fetchImpl: bad, permissions: perms("granted") }), { state: "local-only" });
+  // Proven still wins: the person IS at that computer.
+  assert.deepEqual(await reachState([LOCAL], { id: ID, fetchImpl: reachAt({ [LOCAL.url]: [ID] }), permissions: perms("granted") }), { state: "reachable", url: LOCAL.url });
+  // A browser that wasn't asked, or was refused, keeps its own answer: those panels say what to do in the browser.
+  assert.deepEqual(await reachState([LOCAL], { id: ID, fetchImpl: bad, permissions: perms("denied") }), { state: "blocked" });
+  // Another kind beside localhost is not local-only.
+  assert.deepEqual(await reachState([LAN, LOCAL], { id: ID, fetchImpl: bad, permissions: perms("granted"), mayFetch: () => true }), { state: "unreachable" });
+  const w = localOnlyWords("Station B");
+  assert.equal(w.works, "This works on Station B itself. To open it from another computer, add Station B to your tailnet.");
+  assert.equal(w.failed, "Station B's Studio didn't open from this browser. It opens only on Station B itself.");
+  assert.equal(w.tailnet, "To open it from another computer, add Station B to your tailnet.");
+  assert.equal(w.title, "Works on Station B itself.");
 });

@@ -22,10 +22,22 @@ export const OPEN_TO_CHECK = "your computer · open it to check";
 export const NOT_ALLOWED_PANEL = "This browser hasn't been allowed to reach devices on your network. If you're on that computer, choose Try again and allow it when your browser asks.";
 // An older Core, no addresses reported: the row reads "<rig> · your computer" and its panel says this.
 export const OLDER_CORE = "Open Studio on that computer. Newer versions of OpenRig let you open it from here.";
+// Only on that computer (1.33.0): a Studio that reports only localhost (its default, unless it's given tailnet or LAN origins) opens only
+// from a browser on that same computer. Opening it there stays one press (the check proves it's that computer); these say where it works,
+// and, when the check doesn't prove it, why it didn't open. @param {string} rig
+export const localOnlyWords = (rig) => ({
+  works: `This works on ${rig} itself. To open it from another computer, add ${rig} to your tailnet.`,
+  failed: `${rig}'s Studio didn't open from this browser. It opens only on ${rig} itself.`,
+  tailnet: `To open it from another computer, add ${rig} to your tailnet.`,
+  title: `Works on ${rig} itself.`,
+});
 
 /** @typedef {{ url: string, kind: "tailnet" | "lan" | "localhost" }} Address */
 /** @typedef {{ query: (d: { name: any }) => Promise<{ state: string }> }} Permissions */
-/** @typedef {{ state: "reachable", url: string } | { state: "unreachable" } | { state: "blocked" } | { state: "not-allowed" } | { state: "open-to-check", url: string } | { state: "older" }} Reach */
+/** @typedef {{ state: "reachable", url: string } | { state: "unreachable" } | { state: "local-only" } | { state: "blocked" } | { state: "not-allowed" } | { state: "open-to-check", url: string } | { state: "older" }} Reach */
+
+/** Whether a computer reported only localhost addresses (none on a tailnet or LAN): a browser elsewhere can't reach its Studio. @param {Address[] | null | undefined} addresses */
+export const isLocalOnly = (addresses) => Array.isArray(addresses) && addresses.length > 0 && addresses.every((a) => a?.kind === "localhost");
 
 // The browser's local network permission, by the names Chrome has used: one "local-network-access" (Chrome 142), then split into
 // "local-network" and "loopback-network". The first name this browser knows answers; none known: no Local Network Access here.
@@ -115,5 +127,7 @@ export async function reachState(addresses, { id, fetchImpl = globalThis.fetch?.
   if (list.some((a) => after[spaceOf(a)] === "denied")) return { state: "blocked" };
   if (list.some((a) => !uncheckable(a) && after[spaceOf(a)] === "prompt")) return { state: "not-allowed" };
   const open = list.find(uncheckable);
-  return open ? { state: "open-to-check", url: open.url } : { state: "unreachable" };
+  if (open) return { state: "open-to-check", url: open.url };
+  // Only localhost, and it isn't this computer: it opens only on that computer (never "not reachable", which suggests a network fault).
+  return isLocalOnly(list) ? { state: "local-only" } : { state: "unreachable" };
 }

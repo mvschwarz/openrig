@@ -1,5 +1,13 @@
 # OpenRig UI kit: changelog
 
+## 1.33.0 (2026-12-28)
+
+- **Only on that computer (`reach.mjs`):** a computer that reports only localhost addresses (Studio's default, unless it's given tailnet or
+  LAN origins) and doesn't prove it's this computer now reads `{ state: "local-only" }` from `reachState`, not `"unreachable"`. A proven
+  address still wins, and a browser that was refused or wasn't asked keeps `"blocked"` or `"not-allowed"`. New: `isLocalOnly(addresses)` and
+  `localOnlyWords(rig)` (`works`, `failed`, `tailnet`, `title`), the words for where such a Studio opens and how to reach it from another
+  computer.
+
 ## 1.32.1 (2026-12-21)
 
 - **An agent's full address makes a link (`crossing.mjs` `networkAgentHref`):** the agent it names may be its whole address,
