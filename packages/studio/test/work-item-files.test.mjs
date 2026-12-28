@@ -23,7 +23,7 @@ test("each file: a download link by its name, then its kind, size, side and who"
 test("no files, or files with a link that isn't this server's own route: nothing drawn for them", () => {
   assert.equal(toHtml(filesTpl(undefined)), "");
   assert.equal(toHtml(filesTpl([])), "");
-  const odd = [{ ...FILES[0], href: "https://elsewhere.example/f?t=1" }, { ...FILES[1], href: "javascript:alert(1)" }];
+  const odd = [{ ...FILES[0], href: "https://elsewhere.example/f?t=1" }, { ...FILES[1], href: "javascript:alert(1)" }, { ...FILES[1], href: `/api/places/work/item/../files/${B}` }];
   assert.equal(toHtml(filesTpl(odd)), "");
   assert.doesNotMatch(toHtml(filesTpl([...odd, FILES[1]])), /elsewhere|javascript/);
 });

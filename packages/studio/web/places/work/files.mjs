@@ -17,7 +17,7 @@ export function sizeWords(/** @type {number} */ n) {
   return `${v < 10 ? v.toFixed(1).replace(/\.0$/, "") : Math.round(v)} ${u}`;
 }
 /** Only this server's own download route: a file's link is never taken from elsewhere. */
-const OWN_HREF = /^\/api\/places\/work\/item\/[A-Za-z0-9._%:-]{1,200}\/files\/att-[0-9a-f]{16}$/;
+const OWN_HREF = /^\/api\/places\/work\/item\/[A-Za-z0-9][A-Za-z0-9._%:-]{0,199}\/files\/att-[0-9a-f]{16}$/;
 /**
  * The Files part of an item's page, or nothing.
  * @param {Array<{ id: string, name: string, mimeType: string, size: number, side: string, from?: any, href: string }> | undefined} files

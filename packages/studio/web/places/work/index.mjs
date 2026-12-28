@@ -7,8 +7,8 @@
 import { liveClient, aboutItem } from "../../live.mjs";
 import { liveMain } from "./live.mjs";
 import { runLevel, isLive, newest, missionAt, missionRowAt, notYetTpl, liveParams, setLiveParams, viewOf, piecesTpl, piecesOf, rowsTpl, boardTpl, diagramTpl, feedTpl, feedRows, latestOf, workspaceTpl, besideTpl, splitOf, onHold, agentsTpl, LW_WORDS, setPlaces, viewsOf, shownView, stepsRecorded } from "./live-work.mjs";   // Calm and Live: one page per level
-import { SIDEBAR_KINDS, sidebarPeek } from "./live-sidebar.mjs";
-import { filesTpl } from "./files.mjs";   // an item's files, where it has them (a network request's)   // Live's readings in the drawer: a slice and an agent
+import { SIDEBAR_KINDS, sidebarPeek } from "./live-sidebar.mjs";   // Live's readings in the drawer: a slice and an agent
+import { filesTpl } from "./files.mjs";   // an item's files, where it has them (a network request's)
 import { lastUpdated } from "../../shell/times.mjs";
 import { html, nothing, render, trusted, mount, appIcon, live } from "../../shell/tpl.mjs";
 import { waiting, WAIT_WORDS } from "../../kit/waiting.mjs";   // one way to say a view is waiting on a read
