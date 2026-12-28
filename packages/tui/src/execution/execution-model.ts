@@ -175,29 +175,47 @@ function sliceFacts(execution: ExecutionViewSnap, scopes: readonly MissionScopes
   const care = execution.q3_care ?? [];
   const lanes = execution.q1_lanes ?? [];
   const parks = execution.q5_park ?? [];
+  // Preserve find's first-match ordering even when an id and directory match
+  // different rows. The projections can contain multiple rows per slice.
+  function firstIndex<T>(rows: readonly T[], key: (row: T) => unknown): Map<unknown, number> {
+    const result = new Map<unknown, number>();
+    rows.forEach((row, index) => { const value = key(row); if (!result.has(value)) result.set(value, index); });
+    return result;
+  }
+  const seqIds = firstIndex(seq, row => row["slice_id"]);
+  const seqDirs = firstIndex(seq, row => row["dir"]);
+  const scopeRows = missionScopes?.slices ?? [];
+  const scopeIds = firstIndex(scopeRows, row => row.id);
+  const scopeDirs = firstIndex(scopeRows, row => row.dirName);
+  const laneSlices = firstIndex(lanes, row => row["slice"]);
+  const careIds = firstIndex(care, row => row["slice_id"]);
+  const parkIds = firstIndex(parks, row => row["qitem_id"]);
+  const readinessRows = execution.readiness?.slices ?? [];
+  const readinessScopes = firstIndex(readinessRows, row => row.scope);
+  const earliest = (a: number | undefined, b: number | undefined): number => Math.min(a ?? Infinity, b ?? Infinity);
   return (execution.q4_ladder ?? []).map((ladder, index) => {
     const id = str(ladder["slice_id"] ?? ladder["dir"]);
     const dir = str(ladder["dir"], id);
     const cells = Object.fromEntries(RUNGS.map((rung) => [rung, rungCell(ladder, rung)])) as Record<Rung, RungCell>;
-    const seqIndex = seq.findIndex((item) => item["slice_id"] === id || item["dir"] === dir);
-    const scope = missionScopes?.slices.find((slice) => slice.id === id || slice.dirName === dir) ?? null;
-    const lane = lanes.find((candidate) => candidate["slice"] === id || candidate["slice"] === dir) ?? null;
+    const seqIndex = earliest(seqIds.get(id), seqDirs.get(dir));
+    const scope = scopeRows[earliest(scopeIds.get(id), scopeDirs.get(dir))] ?? null;
+    const lane = lanes[earliest(laneSlices.get(id), laneSlices.get(dir))] ?? null;
     return {
       id,
       dir,
       name: sliceName(scope, dir),
-      order: seqIndex >= 0 ? seqIndex : seq.length + index,
+      order: Number.isFinite(seqIndex) ? seqIndex : seq.length + index,
       ladder,
-      readiness: execution.readiness?.slices.find(s => s.scope === dir)?.readiness ?? scope?.readiness ?? null,
+      readiness: readinessRows[readinessScopes.get(dir) ?? -1]?.readiness ?? scope?.readiness ?? null,
       cells,
       rank: reachedRank(cells),
-      sequencing: seqIndex >= 0 ? seq[seqIndex]! : null,
-      care: care.find((item) => item["slice_id"] === id) ?? null,
+      sequencing: seq[seqIndex] ?? null,
+      care: care[careIds.get(id) ?? -1] ?? null,
       scope,
       lane,
       work: Array.isArray(seq[seqIndex]?.["work_rows"]) ? seq[seqIndex]!["work_rows"] as Array<Record<string, unknown>> : lane ? [lane] : [],
       plannedOwners: (seq[seqIndex]?.["planned_owners"] ?? []) as Array<{ component: string; owner: string; source: string }>,
-      park: lane ? parks.find((item) => item["qitem_id"] === lane["qitem_id"]) ?? null : null,
+      park: lane ? parks[parkIds.get(lane["qitem_id"]) ?? -1] ?? null : null,
     };
   }).sort((a, b) => a.order - b.order);
 }

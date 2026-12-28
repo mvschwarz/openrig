@@ -50,7 +50,7 @@ export async function perDayCached(daemon, key, actor, first, today, { now = Dat
 export async function handle(req, res, args) {
   const { path, viewer, daemon, json, cfg } = normalize(args);
   if (req.method !== "GET" || path.replace(/^\/+/, "") !== "days") return false;
-  const c = await requestContext({ viewer, daemon, cfg, netName: args?.netName });
+  const c = await requestContext({ viewer, daemon, cfg, netName: args?.netName, netAddress: args?.netAddress });
   if (!c.person) return json(res, 200, { known: false, why: "Choose who you're viewing as in the account menu to see what reached you.", chooseWho: true });
   const url = new URL(req.url ?? "/", "http://x");
   const n = Math.min(TRUST_DAYS_MAX, Math.max(7, Number.parseInt(url.searchParams.get("days") ?? "56", 10) || 56));

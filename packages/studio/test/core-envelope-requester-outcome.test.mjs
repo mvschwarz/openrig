@@ -17,9 +17,9 @@ test("an envelope with Core's Requester line folds as a delivery, never the pers
 
 test("a closed outbound request keeps its network handling with Core's outcome prefix", () => {
   for (const pre of ["", "Answered: ", "Failed: ", "Canceled: ", "Refused: "]) {
-    const t = networkToTitle(`${pre}To writer-a@n-netz8 via network hub: the deck for Friday`);
+    const t = networkToTitle(`${pre}To writer-a@desk@host-1a2b3c4d via network hub: the deck for Friday`);
     assert.deepEqual({ title: t?.title, to: t?.to }, { title: "the deck for Friday", to: "writer-a" }, pre || "(open)");
-    const row = { summary: `${pre}To writer-a@n-netz8 via network hub: the deck for Friday`, destinationSession: "daemon@kernel", tags: ["network-direction:outbound"] };
-    assert.doesNotMatch(displaySummary(row), /via network hub|@n-netz8/, `${pre}: the hub address never shows`);
+    const row = { summary: `${pre}To writer-a@desk@host-1a2b3c4d via network hub: the deck for Friday`, destinationSession: "daemon@kernel", tags: ["network-direction:outbound"] };
+    assert.doesNotMatch(displaySummary(row), /via network hub|@desk@host-1a2b3c4d/, `${pre}: the network address never shows`);
   }
 });

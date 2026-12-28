@@ -73,7 +73,7 @@ export function sourceLooksLikeTopology(source: string): boolean {
   if (/\.rigtopology$/i.test(source)) return true;
   // Name-form sources (no slash, no known extension) keep rig-name
   // semantics — never sniffed (same precedence as the daemon router).
-  if (!source.includes("/") && !source.match(/\.(ya?ml)$/i)) return false;
+  if (!/[\\/]/.test(source) && !source.match(/\.(ya?ml)$/i)) return false;
   try {
     const p = nodePath.resolve(source);
     if (!existsSync(p)) return false;
@@ -270,13 +270,13 @@ wait expires, check rig ps before deciding what to do next.
           return;
         }
         // The remote daemon restores a bare rig name from its own spec, so there is no launch for --env.
-        if (envOverrideBody && !source.includes("/") && !/\.(ya?ml|rigbundle|rigtopology)$/i.test(source)) {
+        if (envOverrideBody && !/[\\/]/.test(source) && !/\.(ya?ml|rigbundle|rigtopology)$/i.test(source)) {
           console.error("--env applies to a new launch from a rig spec or bundle. A restore keeps each seat's saved env:. "
             + `On host ${JSON.stringify(opts.host)}, run rig seat set-env <seat> KEY=VALUE --reason <text> against that host's daemon.`);
           process.exitCode = 1;
           return;
         }
-        if (rigName !== undefined && !source.includes("/") && !/\.(ya?ml|rigbundle|rigtopology)$/i.test(source)) {
+        if (rigName !== undefined && !/[\\/]/.test(source) && !/\.(ya?ml|rigbundle|rigtopology)$/i.test(source)) {
           console.error(HOST_RENAME_REFUSAL);
           process.exitCode = 1;
           return;
@@ -377,7 +377,7 @@ wait expires, check rig ps before deciding what to do next.
       // bare `factory.rigtopology` reaches the daemon's topology routing
       // instead of library/existing-rig name resolution. Extensionless
       // no-slash sources keep rig_name precedence byte-for-byte.
-      const isRigName = !source.includes("/") && !source.match(/\.(ya?ml|rigbundle|rigtopology)$/i);
+      const isRigName = !/[\\/]/.test(source) && !source.match(/\.(ya?ml|rigbundle|rigtopology)$/i);
       let sourceRef = isRigName ? source : nodePath.resolve(source);
 
       // If it looks like a name, check for library spec match
@@ -623,9 +623,9 @@ wait expires, check rig ps before deciding what to do next.
 
       if (opts.json) {
         console.log(JSON.stringify(res.data));
-        if (res.status >= 400) process.exitCode = res.status === 409 ? 1 : 2;
         const rigResult = res.data["rigResult"] as string | undefined;
         if (rigResult === "partially_restored" || rigResult === "failed" || rigResult === "not_attempted") process.exitCode = 1;
+        if (res.status >= 400) process.exitCode = res.status === 409 ? 1 : 2;
         return;
       }
 
@@ -666,8 +666,9 @@ wait expires, check rig ps before deciding what to do next.
         } else if (code === "preflight_failed") {
           const errors = (res.data["errors"] as string[]) ?? [];
           console.error(`Preflight check failed:\n${errors.map((e) => `  ${e}`).join("\n")}\nFix: resolve the issues above and retry.`);
-        } else if (code === "pre_restore_validation_failed") {
-          printRestoreNotAttempted(res.data as RestoreNotAttemptedData);
+        } else if (code === "pre_restore_validation_failed"
+          || (code === "service_boot_failed" && typeof res.data["rigResult"] === "string")) {
+          printRestoreFailure(res.data as RestoreFailureData, code === "pre_restore_validation_failed" ? "Restore blocked" : "Restore failed");
         } else if (code === "invalid_topology_manifest") {
           const errors = (res.data["errors"] as string[]) ?? [];
           console.error(`Topology manifest invalid:\n${errors.map((e) => `  ${e}`).join("\n")}\nFix: the manifest key set is CLOSED — rigs[]{source, host?} plus optional concurrency.`);
@@ -940,6 +941,16 @@ export function formatRemoteUpFailure(
     lines.push(`  ${entry["logicalId"]}${session}: ${entry["reason"]}`);
     detailAdded = true;
   }
+  for (const node of Array.isArray(payload?.["keptDown"]) ? payload["keptDown"] : []) {
+    if (node === null || typeof node !== "object" || Array.isArray(node)) continue;
+    if (!("logicalId" in node) || typeof node.logicalId !== "string") continue;
+    const reason = "reason" in node && typeof node.reason === "string" ? node.reason : "kept down";
+    lines.push(`  ${node.logicalId}: ${reason}`);
+    if (payload?.["code"] !== "service_boot_failed" && "restoreCommand" in node && typeof node.restoreCommand === "string" && node.restoreCommand.trim()) {
+      lines.push(`    On host ${hostId}, run: ${node.restoreCommand}`);
+    }
+    detailAdded = true;
+  }
   if (Array.isArray(payload?.["warnings"])) {
     for (const warning of payload["warnings"]) {
       if (typeof warning === "string" && warning.trim()) lines.push(`  warning: ${warning.trim()}`);
@@ -964,14 +975,16 @@ interface RestoreBlocker {
   remediation: string;
 }
 
-interface RestoreNotAttemptedData {
+interface RestoreFailureData {
+  code?: string;
   error?: string;
   rigResult?: string;
   blockers?: RestoreBlocker[];
+  keptDown?: Array<{ logicalId?: string; reason?: string; restoreCommand?: string }>;
 }
 
-function printRestoreNotAttempted(data: RestoreNotAttemptedData): void {
-  console.error(`Restore blocked: ${data.error ?? "pre-restore validation failed"}`);
+function printRestoreFailure(data: RestoreFailureData, heading: string): void {
+  console.error(`${heading}: ${data.error ?? "restore failed"}`);
   if (data.rigResult) {
     console.error(`Result: ${data.rigResult}`);
   }
@@ -980,5 +993,11 @@ function printRestoreNotAttempted(data: RestoreNotAttemptedData): void {
     console.error(`  ${scope}: ${blocker.message}`);
     if (blocker.path) console.error(`    path: ${blocker.path}`);
     console.error(`    remediation: ${blocker.remediation}`);
+  }
+  for (const seat of data.keptDown ?? []) {
+    if (!seat?.logicalId) continue;
+    const reason = seat.reason ? `: ${seat.reason}` : ": kept down";
+    const cmd = data.code !== "service_boot_failed" && seat.restoreCommand ? ` (start with: ${seat.restoreCommand})` : "";
+    console.error(`  ${seat.logicalId}${reason}${cmd}`);
   }
 }

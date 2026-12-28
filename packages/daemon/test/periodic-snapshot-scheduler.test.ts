@@ -149,6 +149,84 @@ describe("PeriodicSnapshotScheduler", () => {
     scheduler.stop();
   });
 
+  /** The tick's first rig selection, before its per-rig catch, fails once as a locked database would. */
+  function failFirstRigSelectionOnce() {
+    const prepare = db.prepare.bind(db);
+    let failures = 0;
+    const read = vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+      if (failures === 0 && sql.includes("SELECT DISTINCT r.id FROM rigs r")) {
+        failures++;
+        throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+      }
+      return prepare(sql);
+    }) as typeof db.prepare);
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on("unhandledRejection", onUnhandled);
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    return {
+      failures: () => failures,
+      unhandled,
+      reports: () => log.mock.calls.filter(([message]) => String(message).includes("[periodic-snapshot]")),
+      restore: () => { log.mockRestore(); read.mockRestore(); process.off("unhandledRejection", onUnhandled); },
+    };
+  }
+  const busyReport = [expect.stringContaining("tick failed"), expect.objectContaining({ code: "SQLITE_BUSY" })];
+
+  it("a failed interval tick is reported, leaves no unhandled rejection, and the next tick captures", async () => {
+    const rigId = seedRunningRig("r-interval-retry");
+    const failed = failFirstRigSelectionOnce();
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      scheduler.start(1000, 10);
+      await vi.advanceTimersByTimeAsync(1000);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(failed.failures()).toBe(1);
+      expect(failed.reports()).toEqual([busyReport]);
+      expect(failed.unhandled).toEqual([]);
+      expect(snapshotRepo.listSnapshots(rigId, { kind: "auto-periodic" })).toHaveLength(0);
+
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(snapshotRepo.listSnapshots(rigId, { kind: "auto-periodic" })).toHaveLength(1);
+      expect(failed.reports()).toHaveLength(1);
+    } finally {
+      scheduler.stop();
+      vi.useRealTimers();
+      failed.restore();
+    }
+  });
+
+  it("a failed long-interval tick is reported, keeps its one rescheduled timer, and the next interval captures", async () => {
+    const rigId = seedRunningRig("r-long-retry");
+    const failed = failFirstRigSelectionOnce();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+    // Past the native timer limit: one full chunk, then a 40 ms remainder whose callback runs the tick.
+    const interval = 2 ** 31 - 1 + 40;
+    try {
+      scheduler.start(interval, 10);
+      await vi.advanceTimersByTimeAsync(interval);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(failed.failures()).toBe(1);
+      expect(failed.reports()).toEqual([busyReport]);
+      expect(failed.unhandled).toEqual([]);
+      expect(snapshotRepo.listSnapshots(rigId, { kind: "auto-periodic" })).toHaveLength(0);
+      expect(scheduler.isActive).toBe(true);
+      expect(vi.getTimerCount()).toBe(1);
+
+      // The next tick comes one whole interval after the failed one.
+      await vi.advanceTimersByTimeAsync(interval - 1);
+      expect(snapshotRepo.listSnapshots(rigId, { kind: "auto-periodic" })).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(snapshotRepo.listSnapshots(rigId, { kind: "auto-periodic" })).toHaveLength(1);
+      expect(vi.getTimerCount()).toBe(1);
+      expect(failed.reports()).toHaveLength(1);
+    } finally {
+      scheduler.stop();
+      vi.useRealTimers();
+      failed.restore();
+    }
+  });
+
   // OPR.0.4.3.20 FR-4 — refresh the live per-seat resume ledger before serialize.
   type Refresher = import("../src/domain/resume-metadata-refresher.js").ResumeMetadataRefresher;
 

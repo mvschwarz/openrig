@@ -1,4 +1,5 @@
 import { windowsArguments } from "./windows-argv.js";
+import { codexRuledBoxPrompt } from "../domain/codex-pane-patterns.js";
 
 /** Parse only the literal word form produced by the runtime command builders.
  * No expansions, operators or substitutions are evaluated or translated. */
@@ -107,6 +108,6 @@ export function hasOnlyWindowsTerminalResponseDraft(content: string): boolean {
   const lines = content.split(/\r?\n/);
   let current = -1;
   for (let i = 0; i < lines.length; i++) if (/^\s*[›>]\s/.test(lines[i]!)) current = i;
-  if (current < 0 || (lines[current + 1] ?? "").trim() !== "") return false;
+  if (current < 0 || ((lines[current + 1] ?? "").trim() !== "" && codexRuledBoxPrompt(lines, current + 1) !== current)) return false;
   return /^\s*[›>]\s*(?:\](?:10|11);rgb:[0-9a-f]{1,4}\/[0-9a-f]{1,4}\/[0-9a-f]{1,4}\\){1,2}\s*$/i.test(lines[current]!);
 }

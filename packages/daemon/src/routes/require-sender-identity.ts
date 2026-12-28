@@ -1,6 +1,7 @@
 import type { Context } from "hono";
 import { networkInterfaces } from "node:os";
 import { getSelfHostId } from "../domain/hosts/fanout-contract.js";
+import type Database from "better-sqlite3";
 
 /**
  * P21 sender-provenance chokepoint — the ONE shared route helper that generalizes P18's inline
@@ -47,16 +48,34 @@ export const ORIGIN_UNKNOWN_HEADER = "x-openrig-origin-unknown";
  * unqualified name, a pre-boot (null) self id, or a shape that is not member@rig@host is unchanged.
  * Case-sensitive, matching resolvesToLocalHost.
  *
- * Scope: this canonicalizes the SENDER only. The CLI cannot fix it at the source, because a slow or
+ * Scope: as written, it canonicalizes the SENDER. The CLI cannot fix it at the source, because a slow or
  * failed locality probe is precisely the case where the CLI knows least; the daemon knows its own id.
- * Destinations are deliberately untouched: a self-suffixed destination still refuses with the C4
- * teaching (destinationRigTeaching in queue-repository.ts) and is never auto-stripped here.
+ * Send, capture and transcript apply it to the seat they reach too, through localSeatAddress below.
  */
 export function canonicalSenderSession(session: string, selfId: string | null = getSelfHostId()): string {
   if (!selfId) return session;
   const parts = session.split("@");
   if (parts.length !== 3 || parts.some(p => !p) || parts[2] !== selfId) return session;
   return `${parts[0]}@${parts[1]}`;
+}
+
+/** The seat an address names on this machine, for send, capture and transcript.
+ *  `x@rig@L` with L this machine's id is `x@rig`, and so is `x@rig@L@N` when N is also a network this machine is
+ *  connected to, as an active binding records it. A sender that hasn't learned this machine's id sends the address
+ *  whole with --host. Any other address is kept as typed, with today's outcome: another location, or a network this
+ *  machine isn't on. */
+export function localSeatAddress(session: string, db: Database.Database | undefined, selfId: string | null = getSelfHostId()): string {
+  const parts = session.split("@");
+  if (parts.length !== 4) return canonicalSenderSession(session, selfId);
+  if (parts.some((p) => !p) || !db) return session;
+  const located = parts.slice(0, 3).join("@");
+  const local = canonicalSenderSession(located, selfId);
+  if (local === located) return session;
+  try {
+    return db.prepare("SELECT 1 FROM network_bindings WHERE state = 'active' AND network_id = ?").get(parts[3]) ? local : session;
+  } catch {
+    return session; // a database from before the network has no bindings
+  }
 }
 
 /** The trimmed, canonicalized transport identity (X-OpenRig-Session), or undefined when absent/blank. */

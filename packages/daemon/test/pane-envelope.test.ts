@@ -11,7 +11,7 @@
 // envelope".
 
 import { describe, it, expect } from "vitest";
-import { wrapPaneEnvelope, appendDeliveredSegment, DELIVERED_LATENCY_FLAG_MS } from "../src/lib/pane-envelope.js";
+import { wrapPaneEnvelope, appendDeliveredSegment, DELIVERED_LATENCY_FLAG_MS, type PersonDiscovery } from "../src/lib/pane-envelope.js";
 
 describe("wrapPaneEnvelope — slice 23 envelope renderer (daemon-side)", () => {
   it("renders From / To / body / reply hint with both session names", () => {
@@ -43,7 +43,7 @@ describe("wrapPaneEnvelope — slice 23 envelope renderer (daemon-side)", () => 
   it("keeps an unrecorded conversation-shaped sender on the existing unreachable line", () => {
     const sender = "conversation-0123456789ab@kernel";
     expect(wrapPaneEnvelope(sender, "worker@rig", "hi", { senderReachable: false }).split("\n").at(-1))
-      .toBe(`↩ No reply by rig send: ${sender} has no session.`);
+      .toBe(`↩ No reply by rig send: ${sender} has no session. If a person sent it, reply to their registered address (rig gateway human list --json lists who's registered, with their addresses).`);
   });
 
 
@@ -231,8 +231,9 @@ describe("wrapPaneEnvelope — slice 23 envelope renderer (daemon-side)", () => 
   // These assertions are MIRRORED in packages/cli/test/send-header.test.ts against wrapSendBody (byte-identity contract).
   it("#2895 (a): senderReachable false replaces the rig send line with a plain note; absent or true keeps it", () => {
     const meta = { stampISO: "2026-08-06T17:42:09Z" };
+    const [planner, to] = [["planner", "global"].join("@"), ["b", "r"].join("@")];
     expect(wrapPaneEnvelope("planner@global", "b@r", "hi", { ...meta, senderReachable: false }))
-      .toBe("From: planner@global\nTo: b@r\nSent: 08-06 17:42Z\n---\nhi\n---\n↩ No reply by rig send: planner@global has no session.");
+      .toBe(`From: ${planner}\nTo: ${to}\nSent: 08-06 17:42Z\n---\nhi\n---\n↩ No reply by rig send: ${planner} has no session. If a person sent it, reply to their registered address (rig gateway human list --json lists who's registered, with their addresses).`);
     expect(wrapPaneEnvelope("a@r", "b@r", "hi", { ...meta, senderReachable: true })).toBe(wrapPaneEnvelope("a@r", "b@r", "hi", meta));
     expect(wrapPaneEnvelope("a@r", "b@r", "hi", meta).split("\n").at(-1)).toBe('↩ Reply: rig send a@r "..."');
   });
@@ -241,6 +242,23 @@ describe("wrapPaneEnvelope — slice 23 envelope renderer (daemon-side)", () => 
     for (const sender of ["alex@external", "daemon@kernel", "system:health"]) {
       expect(wrapPaneEnvelope(sender, "b@r", "hi", { senderReachable: false })).toBe(wrapPaneEnvelope(sender, "b@r", "hi"));
     }
+  });
+
+  // A person-looking sender with no session: the line points to the registered people first,
+  // names the default only when there is one, as a way to find a recipient and not as proof the sender is them, and never
+  // suggests making up a person. MIRRORED in packages/cli/test/send-header.test.ts against wrapSendBody.
+  it("points a sender with no session to the registered people, naming the default only when there is one", () => {
+    const [sender, person] = [["person", "notes-team"].join("@"), ["owner", "external"].join("@")];
+    const head = `↩ No reply by rig send: ${sender} has no session.`;
+    const line = (personDiscovery?: PersonDiscovery) =>
+      wrapPaneEnvelope(sender, "worker", "hi", { senderReachable: false, ...(personDiscovery ? { personDiscovery } : {}) }).split("\n").at(-1);
+    expect(line()).toBe(`${head} If a person sent it, reply to their registered address (rig gateway human list --json lists who's registered, with their addresses).`);
+    expect(line({ defaultAddress: person })).toBe(`${head} If a person sent it, reply to their registered address (rig gateway human list --json lists who's registered, with their addresses; `
+      + `the default person is ${person}, which finds a recipient but doesn't prove ${sender} is them).`);
+    expect(line("none-registered")).toBe(`${head} If a person sent it, rig gateway human list --json shows nobody registered here yet, so there's no reply route. `
+      + `Registering a person is the operator's setup step (rig gateway human add <id> --display-name "<name>" --delivery-class <A|B|C|D> --default), not a way to reach ${sender}.`);
+    // A sender with a session keeps the ordinary hint, whatever the registry says.
+    expect(wrapPaneEnvelope(sender, "worker", "hi", { personDiscovery: "none-registered" }).split("\n").at(-1)).toBe(`↩ Reply: rig send ${sender} "..."`);
   });
 
   // #3268: MIRRORED in packages/cli/test/send-header.test.ts against wrapSendBody (byte-identity contract).

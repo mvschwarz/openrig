@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
@@ -11,8 +11,13 @@ afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: 
 
 function repository() {
   const root = mkdtempSync(join(tmpdir(), "seat-reaper-git-")); roots.push(root);
+  // Match the production probe: inherited GIT_DIR/CEILING_* must not redirect
+  // fixture git commands at an outer repository.
+  const inherited = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+    !["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+      "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_CEILING_DIRECTORIES"].includes(key)));
   const git = (...args: string[]) => execFileSync("git", args, { cwd: root,
-    env: { ...process.env, GIT_MASTER: "1", GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+    env: { ...inherited, GIT_MASTER: "1", GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid",
       GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid" }, encoding: "utf8", stdio: "pipe" });
   git("init", "-b", "main"); writeFileSync(join(root, "tracked"), "one\n"); git("add", "tracked"); git("commit", "-m", "fixture");
   git("branch", "upstream"); git("config", "branch.main.remote", "."); git("config", "branch.main.merge", "refs/heads/upstream");
@@ -61,6 +66,75 @@ it("includes every declared repository plus seat directories and rejects missing
   // Then no repo is omitted and lack of any path is a failed probe.
   expect(paths).toEqual(["/one", "/two", "/knowledge", "/extra"]);
   expect(await probeReapWorkspace([])).toBe("defer-probe-failed");
+});
+
+// #5092: a seat cwd that is simply not a git repository (e.g. a read-only
+// helper folder) has no git state to protect. Treating its deterministic
+// "not a git repository" error as a probe failure made every seat in the rig
+// defer and tripped the permanent failed-passes stop. It must be skipped, not
+// fail the whole probe; genuine git errors (timeout, permission, corruption)
+// still defer.
+it("skips paths that are not git repositories instead of failing the probe (#5092)", async () => {
+  const plain = mkdtempSync(join(tmpdir(), "seat-reaper-nongit-")); roots.push(plain);
+  writeFileSync(join(plain, "notes.txt"), "no vcs here");
+  const repo = repository();
+  expect(await probeReapWorkspace([plain, repo.root])).toBe("clean");
+  expect(await probeReapWorkspace([plain])).toBe("clean");
+  // A non-repo path must not mask dirty work in a real repository.
+  const dirty = repository(); writeFileSync(join(dirty.root, "untracked"), "precious");
+  expect(await probeReapWorkspace([plain, dirty.root])).toBe("dirty-workspace");
+});
+
+// CodeRabbit major: the parent-discovery wording is also emitted when `.git`
+// exists but is invalid. Such a repository must stay uncertain (defer), not be
+// skipped as if no repository existed.
+it("keeps a damaged or unreadable .git directory uncertain (#5092 review)", async () => {
+  const damaged = repository();
+  rmSync(join(damaged.root, ".git", "HEAD"), { force: true });
+  expect(await probeReapWorkspace([damaged.root])).toBe("defer-probe-failed");
+
+  // An unreadable .git (owner denied) is metadata that exists but cannot be
+  // validated; skip this case when running as root, which bypasses modes.
+  if (typeof process.geteuid === "function" && process.geteuid() !== 0) {
+    const locked = repository();
+    chmodSync(join(locked.root, ".git"), 0o000);
+    try {
+      expect(await probeReapWorkspace([locked.root])).toBe("defer-probe-failed");
+    } finally {
+      chmodSync(join(locked.root, ".git"), 0o755);
+    }
+  }
+});
+
+// CodeRabbit major: GIT_CEILING_DIRECTORIES can stop discovery above a seat's
+// subdirectory and make a real repository look like a non-repo. The probe must
+// strip inherited ceilings so git still finds the parent repository; a dirty
+// repo under a ceiling must still be reported dirty.
+it("strips inherited GIT_CEILING_DIRECTORIES before probing a repository subdirectory (#5092 review)", async () => {
+  const repo = repository();
+  mkdirSync(join(repo.root, "seat"), { recursive: true });
+  writeFileSync(join(repo.root, "seat", "work.txt"), "uncommitted");
+  const saved = process.env.GIT_CEILING_DIRECTORIES;
+  process.env.GIT_CEILING_DIRECTORIES = repo.root;
+  try {
+    expect(await probeReapWorkspace([join(repo.root, "seat")])).toBe("dirty-workspace");
+  } finally {
+    if (saved === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
+    else process.env.GIT_CEILING_DIRECTORIES = saved;
+  }
+});
+
+// CodeRabbit major: a cwd supplied through a symlink must be canonicalized before
+// walking parents, otherwise the lexical walk misses the physical repository's
+// `.git` and a damaged repo is mistaken for a non-repo and skipped.
+it("walks the physical ancestry through a symlink cwd (#5092 review)", async () => {
+  const repo = repository();
+  mkdirSync(join(repo.root, "seat"), { recursive: true });
+  rmSync(join(repo.root, ".git", "HEAD"), { force: true });
+  const linkParent = mkdtempSync(join(tmpdir(), "seat-reaper-link-")); roots.push(linkParent);
+  const alias = join(linkParent, "alias");
+  symlinkSync(join(repo.root, "seat"), alias, "dir");
+  expect(await probeReapWorkspace([alias])).toBe("defer-probe-failed");
 });
 
 // #3836 review: inherited repo-location variables (GIT_DIR/GIT_WORK_TREE/…) can point the

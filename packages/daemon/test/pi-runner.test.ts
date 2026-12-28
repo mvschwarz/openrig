@@ -35,9 +35,12 @@ function fakeIo() {
     sendRpc: (cmd) => rpc.push(cmd),
     mirrorLine: (line) => lines.push(line),
     mirrorAppend: (text) => appends.push(text),
-    postActivity: (payload) => activity.push(payload),
+    // The daemon keeps a written session file's identity and says so.
+    postActivity: (payload) => { activity.push(payload); return payload.eventFamily === "session_identity" ? Promise.resolve({ ok: true, tokenPersisted: true }) : undefined; },
     writeSidecar: (state) => sidecars.push(state),
     now: () => "2026-07-06T10:00:00Z",
+    // A written session file; the tests of Pi's unwritten file say otherwise.
+    sessionFileExists: () => true,
   };
   return { io, rpc, lines, appends, activity, sidecars };
 }
@@ -809,6 +812,71 @@ describe("RunnerCore identity + sidecar", () => {
     expect(identity).toMatchObject({
       runtime: "pi", sessionName: SESSION, sessionId: "0197a2f0", sessionFile: SESSION_FILE,
     });
+  });
+
+  it("Pi: re-posts identity from its first written user message until the daemon confirms the token, then stops (#5224)", async () => {
+    let written = false;
+    type Delivery = { promise: Promise<Record<string, unknown> | null>; resolve: (body: Record<string, unknown> | null) => void };
+    const pending: Delivery[] = [];
+    const f = fakeIo();
+    f.io.sessionFileExists = (file) => written && file === SESSION_FILE;
+    f.io.postActivity = (payload) => {
+      f.activity.push(payload);
+      if (payload.eventFamily !== "session_identity") return;
+      let resolve!: Delivery["resolve"];
+      const promise = new Promise<Record<string, unknown> | null>((r) => { resolve = r; });
+      pending.push({ promise, resolve });
+      return promise;
+    };
+    const answer = async (index: number, body: Record<string, unknown> | null) => {
+      pending[index]!.resolve(body);
+      await pending[index]!.promise;
+      await Promise.resolve();
+    };
+    const { core } = readyCore(f);
+    // Pi reports its session file at ready but writes it only at the first user message.
+    expect(f.lines.some((l) => l.startsWith(PI_RUNNER_READY_MARKER))).toBe(true);
+    expect(pending).toHaveLength(0);
+    core.retrySessionIdentity();
+    core.handlePiLine(JSON.stringify({ type: "agent_end" }));
+    expect(pending).toHaveLength(0);
+    // Pi writes the file right after reporting the user message's end: the earliest point the identity can name it.
+    written = true;
+    core.handlePiLine(JSON.stringify({ type: "message_end", message: { role: "user", content: "first" } }));
+    expect(f.activity.filter((event) => event.eventFamily === "session_identity")).toEqual([
+      expect.objectContaining({ runtime: "pi", sessionFile: SESSION_FILE }),
+    ]);
+    // A delivery still in flight is not duplicated.
+    core.retrySessionIdentity();
+    expect(pending).toHaveLength(1);
+    // Daemon down: the POST resolved null, so the retry tick re-delivers.
+    await answer(0, null);
+    core.retrySessionIdentity();
+    expect(pending).toHaveLength(2);
+    // Reachable daemon that didn't keep it yet: still unconfirmed, so the turn's end re-delivers.
+    await answer(1, { ok: true, tokenPersisted: false });
+    core.handlePiLine(JSON.stringify({ type: "agent_end" }));
+    expect(pending).toHaveLength(3);
+    await answer(2, { ok: true, tokenPersisted: true });
+    core.retrySessionIdentity();
+    core.handlePiLine(JSON.stringify({ type: "message_end", message: { role: "user", content: "second" } }));
+    core.handlePiLine(JSON.stringify({ type: "agent_end" }));
+    expect(pending).toHaveLength(3);
+  });
+
+  it("Pi: a refused first prompt writes nothing, so no identity is posted until a later prompt is written (#5224)", () => {
+    let written = false;
+    const f = fakeIo();
+    f.io.sessionFileExists = () => written;
+    const { core } = readyCore(f);
+    const identities = () => f.activity.filter((event) => event.eventFamily === "session_identity");
+    // No provider: Pi refuses the prompt before recording the user message, and reports no message end.
+    core.handlePiLine(JSON.stringify({ type: "response", command: "prompt", success: false, error: "No API key found for the selected model." }));
+    core.retrySessionIdentity();
+    expect(identities()).toHaveLength(0);
+    written = true;
+    core.handlePiLine(JSON.stringify({ type: "message_end", message: { role: "user", content: "later" } }));
+    expect(identities()).toEqual([expect.objectContaining({ sessionFile: SESSION_FILE })]);
   });
 
   it("start() with a catch-up cursor issues get_entries since (durable catch-up, FR-5)", () => {

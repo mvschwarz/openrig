@@ -35,8 +35,11 @@ The daemon answers `403` with a sentence that says what to do. There are two kin
 
 `OPENRIG_ALLOWED_HOSTS` lists names you use to reach the daemon. `OPENRIG_ALLOWED_ORIGINS` lists
 web pages allowed to call it. They are separate: a UI served through your own domain usually needs
-both. Separate several entries with commas. Pages on other origins cannot read the refusal; the
-message is for you, the CLI and agents.
+both. Separate several entries with commas. Instead of the environment, you can save either list
+with `rig config set daemon.allowed_hosts <names>` or `rig config set daemon.allowed_origins <origins>`;
+the daemon reads them when it starts, and an environment variable that is set, even to an empty value,
+wins over the saved list. Pages on other origins cannot read the refusal; the message is for you, the
+CLI and agents.
 
 ### Limits
 

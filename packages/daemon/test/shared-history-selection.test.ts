@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
 import { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
+import { listSharedHistories } from "../src/domain/shared-history-selection.js";
 
 const secret = "private-native-token-do-not-echo";
 
@@ -366,5 +367,36 @@ describe("authenticated shared history selection", () => {
     const replacement = { ...f.snapshot.data, nodes: f.snapshot.data.nodes.map((entry) => entry.id === f.node.id ? { ...entry, id: "replacement-id" } : entry) };
     db.prepare("UPDATE snapshots SET data=? WHERE id=?").run(JSON.stringify(replacement), f.snapshot.id);
     expect(await (await request(f.path)).json()).toMatchObject({ code: "source_unavailable" });
+  });
+
+  it("lets only an original-only selection name one of the candidates a snapshot saved, and no other row", () => {
+    const f = fixture();
+    // An ended row of this seat is saved in the snapshot below but isn't one of its candidates.
+    const ended = setup.sessionRegistry.registerSession(f.node.id, "desk-ended@selection-codex");
+    setup.sessionRegistry.updateStatus(ended.id, "exited");
+    db.prepare("UPDATE sessions SET resume_type='codex_id', resume_token=? WHERE id=?").run(secret, ended.id);
+    // Two of the seat's rows running at capture: the snapshot saves both as candidates and picks neither.
+    setup.sessionRegistry.updateStatus(f.old.id, "running");
+    db.prepare("DELETE FROM snapshots WHERE id=?").run(f.snapshot.id);
+    const snapshot = setup.snapshotCapture.captureSnapshot(f.rig.id, "auto-pre-down");
+    const saved = snapshot.data.activeOccupantsByNode?.[f.node.id];
+    expect(saved?.kind === "ambiguous" && [...saved.candidateIds].sort()).toEqual([f.old.id, f.current.id].sort());
+    const deps = { rigRepo: setup.rigRepo, snapshotRepo: setup.snapshotRepo, restoreOrchestrator: setup.restoreOrchestrator };
+    const pick = (historySessionId: string, retained?: true) =>
+      listSharedHistories(deps, f.rig.id, f.node.id, { snapshotId: snapshot.id, historySessionId, ...(retained ? { retained } : {}) });
+    const writesBefore = (db.prepare("SELECT total_changes() AS n").get() as { n: number }).n;
+    for (const candidate of [f.old.id, f.current.id]) {
+      expect(pick(candidate, true)).toEqual({ ok: true, rigId: f.rig.id, nodeId: f.node.id, logicalId: f.node.logicalId, snapshotId: snapshot.id,
+        histories: [{ snapshotId: snapshot.id, historySessionId: candidate, resumeType: "codex_id", tokenState: "unverified" }] });
+    }
+    for (const other of [ended.id, f.foreign.id]) {
+      const refused = pick(other, true);
+      expect(refused).toMatchObject({ ok: false, code: "history_not_candidate" });
+      expect(JSON.stringify(refused)).not.toContain(secret);
+    }
+    // Without an original-only selection nothing is chosen: the list and an ordinary selection still refuse.
+    expect(listSharedHistories(deps, f.rig.id, f.node.id)).toMatchObject({ ok: false, code: "source_unavailable" });
+    expect(pick(f.old.id)).toMatchObject({ ok: false, code: "source_unavailable" });
+    expect((db.prepare("SELECT total_changes() AS n").get() as { n: number }).n).toBe(writesBefore);
   });
 });

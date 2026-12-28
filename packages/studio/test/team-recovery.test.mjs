@@ -359,3 +359,18 @@ test("host recovery reads the paired machines' agents at most six at once, and t
   assert.match(fn, /ms\.forEach\(\(m, at\) => \{\n[^\n]*\n\s+const got = machineRead\(m, reads\[at\] \?\? null\);/, "in the list's order; a failed machine still gives its unknown keys");
   assert.doesNotMatch(fn, /for \(const m of \(list\?\.machines \?\? \[\]\)\.slice\(0, 20\)\) \{\n[^}]*await machinesPlace\.agentsOf/);
 });
+
+test("an agent's unknown entry keeps that agent's card only: lead@team never covers lead@team2 (CodeRabbit 5031458556); a prefix ending ':' still covers its kind", () => {
+  let t = Date.parse("2026-12-06T12:00:00.000Z");
+  const h = createConditionHistory({ now: () => t });
+  const card = (id) => ({ id, kind: "prompt", where: "Bench", agents: ["x"], title: "x is waiting at a prompt", last: "2026-12-06T12:00:00.000Z" });
+  h.note([card("recovery:prompt:here:lead@team"), card("recovery:prompt:here:lead@team2")]);
+  t += 60_000;
+  const after = h.note([], ["recovery:prompt:here:lead@team"]);
+  assert.deepEqual(after.current.map((c) => c.id), ["recovery:prompt:here:lead@team"], "lead@team unread: kept; lead@team2 read: cleared");
+  t += 60_000;
+  assert.deepEqual(h.note([card("recovery:prompt:here:lead@team")], ["recovery:prompt:m1:"]).current.map((c) => c.id), ["recovery:prompt:here:lead@team"]);
+  t += 60_000;
+  h.note([card("recovery:prompt:m1:a@x")]); t += 60_000;
+  assert.deepEqual(h.note([], ["recovery:prompt:m1:"]).current.map((c) => c.id), ["recovery:prompt:m1:a@x"], "a machine's prefix keeps its cards");
+});
