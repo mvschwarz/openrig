@@ -1,0 +1,142 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { stringify } from "yaml";
+import { createFullTestDb, createTestApp, mockTmuxAdapter } from "./helpers/test-app.js";
+import { pack } from "../src/domain/bundle-archive.js";
+import { computeIntegrity } from "../src/domain/bundle-integrity.js";
+
+// Sweep X1: a .rigbundle gets the same install checks whichever door launches it. `rig bundle install`, `rig bootstrap` and
+// `rig up <github link>` post /api/bundles/install; `rig up <file>`, `rig up --host` and MCP rig_up post /api/up.
+describe("a .rigbundle is checked the same through both launch routes (X1)", () => {
+  let root: string;
+  let setup: ReturnType<typeof createTestApp>;
+  let db: ReturnType<typeof createFullTestDb>;
+  const auditPath = () => path.join(root, "home", "bundle-audit.jsonl");
+
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "launch-doors-"));
+    vi.stubEnv("OPENRIG_HOME", path.join(root, "home"));
+    fs.mkdirSync(path.join(root, "home"), { recursive: true });
+    db = createFullTestDb();
+    const tmux = mockTmuxAdapter();
+    tmux.probeSession = vi.fn(async () => ({ state: "absent" as const }));
+    const disk = { exists: fs.existsSync, readFile: (p: string) => fs.readFileSync(p, "utf8") };
+    setup = createTestApp(db, {
+      tmux, podInstantiatorFsOps: disk,
+      upRouterFsOps: { ...disk, readHead: (p, n) => fs.readFileSync(p).subarray(0, n) },
+    });
+  });
+  afterEach(() => { vi.restoreAllMocks(); db.close(); vi.unstubAllEnvs(); fs.rmSync(root, { recursive: true, force: true }); });
+
+  async function bundle(name: string, extra: Record<string, unknown> = {}) {
+    const stage = fs.mkdtempSync(path.join(root, "stage-"));
+    fs.writeFileSync(path.join(stage, "rig.yaml"), stringify({
+      version: "0.2", name,
+      pods: [{ id: "crew", label: "Crew", members: [{ id: "a", agent_ref: "builtin:terminal", profile: "none", runtime: "terminal", cwd: "." }], edges: [] }], edges: [],
+    }));
+    const integrity = computeIntegrity(stage, {
+      readFile: p => fs.readFileSync(p, "utf8"), readFileBuffer: p => fs.readFileSync(p),
+      writeFile: (p, c) => fs.writeFileSync(p, c), exists: fs.existsSync, walkFiles: () => ["rig.yaml"],
+    });
+    fs.writeFileSync(path.join(stage, "bundle.yaml"), stringify({
+      schema_version: 2, name, version: "1.0.0", created_at: "2026-12-28T00:00:00Z", rig_spec: "rig.yaml", agents: [], integrity, ...extra,
+    }));
+    const archive = path.join(root, `${name}.rigbundle`);
+    await pack(stage, archive);
+    return archive;
+  }
+
+  const routes = [
+    { door: "rig bundle install (POST /api/bundles/install)", route: "/api/bundles/install" },
+    { door: "rig up <file> and MCP rig_up (POST /api/up)", route: "/api/up" },
+  ];
+
+  async function launch(route: string, archive: string, extra: Record<string, unknown> = {}) {
+    const target = path.join(root, `target-${Math.random().toString(36).slice(2)}`);
+    const response = await setup.app.request(route, { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ bundlePath: archive, sourceRef: archive, targetRoot: target, ...extra }) });
+    return { status: response.status, body: await response.json() as Record<string, unknown>, target };
+  }
+
+  function seedRunning(name: string) {
+    const rig = setup.rigRepo.createRig(name);
+    const node = setup.rigRepo.addNode(rig.id, "crew.a", { runtime: "terminal", cwd: root });
+    const session = setup.sessionRegistry.registerSession(node.id, `crew-a@${name}`);
+    setup.sessionRegistry.updateStatus(session.id, "running");
+    return rig;
+  }
+
+  const auditRecords = () => fs.existsSync(auditPath())
+    ? fs.readFileSync(auditPath(), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>) : [];
+
+  for (const { door, route } of routes) {
+    it(`${door}: a bundle that needs a newer daemon is refused before anything is written or launched`, async () => {
+      const archive = await bundle("needs-new-daemon", { compatibility: { min_daemon_version: "99.0.0" } });
+      const res = await launch(route, archive);
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe("Bundle compatibility check failed");
+      expect((res.body.failures as Array<{ reason: string; required: string }>)[0]).toMatchObject({ reason: "daemon_version_mismatch", required: "99.0.0" });
+      expect(setup.rigRepo.findRigsByName("needs-new-daemon")).toHaveLength(0);
+      expect(fs.existsSync(res.target)).toBe(false);
+    });
+
+    it(`${door}: a bundle that needs a newer CLI than the caller's is refused`, async () => {
+      const archive = await bundle("needs-new-cli", { compatibility: { min_cli_version: "99.0.0" } });
+      const res = await launch(route, archive, { cliVersion: "0.8.5" });
+      expect(res.status).toBe(400);
+      expect((res.body.failures as Array<{ reason: string }>)[0]?.reason).toBe("cli_version_mismatch");
+      expect(setup.rigRepo.findRigsByName("needs-new-cli")).toHaveLength(0);
+    });
+
+    it(`${door}: skipVersionCheck is the operator's override, and the launch goes ahead`, async () => {
+      const archive = await bundle("override", { compatibility: { min_daemon_version: "99.0.0" } });
+      const res = await launch(route, archive, { skipVersionCheck: true, autoApprove: true });
+      expect(res.body.error).not.toBe("Bundle compatibility check failed");
+      expect(setup.rigRepo.findRigsByName("override")).toHaveLength(1);
+    });
+
+    it(`${door}: a running rig of the bundle's name is refused by the same conflict check`, async () => {
+      seedRunning("busy");
+      const archive = await bundle("busy");
+      const res = await launch(route, archive);
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe("Bundle install conflict check failed");
+      expect(res.body.status).toBe("not_attempted");
+      expect(setup.rigRepo.findRigsByName("busy")).toHaveLength(1);
+    });
+
+    it(`${door}: a completed install is recorded in the install audit (rig bundle history)`, async () => {
+      const archive = await bundle("audited");
+      const res = await launch(route, archive, { autoApprove: true, cliVersion: "0.8.5" });
+      expect([200, 201]).toContain(res.status);
+      const records = auditRecords();
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({ bundlePath: archive, outcome: "success", targetRigName: "audited", cliVersion: "0.8.5" });
+      const history = await setup.app.request("/api/bundles/history");
+      expect(JSON.stringify(await history.json())).toContain("audited");
+    });
+  }
+
+  it("rig up --name: a running rig with the bundle's own name doesn't block a launch under another name", async () => {
+    seedRunning("shared");
+    const archive = await bundle("shared");
+    const res = await launch("/api/up", archive, { rigName: "shared-two", autoApprove: true });
+    expect(res.body.error).not.toBe("Bundle install conflict check failed");
+    expect(setup.rigRepo.findRigsByName("shared-two")).toHaveLength(1);
+    expect(auditRecords()[0]).toMatchObject({ targetRigName: "shared-two", outcome: "success" });
+  });
+
+  it("a rig spec (not a bundle) through /api/up runs no bundle checks and writes no audit record", async () => {
+    const spec = path.join(root, "plain.yaml");
+    fs.writeFileSync(spec, stringify({
+      version: "0.2", name: "plain",
+      pods: [{ id: "crew", label: "Crew", members: [{ id: "a", agent_ref: "builtin:terminal", profile: "none", runtime: "terminal", cwd: root }], edges: [] }], edges: [],
+    }));
+    const response = await setup.app.request("/api/up", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sourceRef: spec, autoApprove: true }) });
+    expect([200, 201]).toContain(response.status);
+    expect(auditRecords()).toHaveLength(0);
+  });
+});

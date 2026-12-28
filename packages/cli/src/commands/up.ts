@@ -292,6 +292,8 @@ wait expires, check rig ps before deciding what to do next.
           targetRoot: opts.target,
           existing: opts.existing,
           freshLogicalIds: opts.fresh,
+          // A .rigbundle is checked against its minimum CLI version on the daemon, as rig bundle install is.
+          cliVersion: getCliVersion(),
         };
         const behaviour = /\.rigbundle$/i.test(source) && !opts.existing
           ? await showBundleBehaviourBeforeAction(async () => {
@@ -605,6 +607,7 @@ wait expires, check rig ps before deciding what to do next.
           targetRoot,
           // OPR.0.3.4.2 — operation B opt-in seats (deliberate fresh-prime).
           freshLogicalIds: opts.fresh,
+          cliVersion: getCliVersion(),
         }, { timeoutMs }); // #1654: a plan runs an apply's preflight, Codex profile probes included
       } catch (err) {
         if (err instanceof DaemonConnectionError && !opts.plan) {
@@ -672,7 +675,10 @@ wait expires, check rig ps before deciding what to do next.
         } else if (code === "invalid_topology_manifest") {
           const errors = (res.data["errors"] as string[]) ?? [];
           console.error(`Topology manifest invalid:\n${errors.map((e) => `  ${e}`).join("\n")}\nFix: the manifest key set is CLOSED — rigs[]{source, host?} plus optional concurrency.`);
-        } else if (code === "rig_name_running" || code === "generation_unconfirmed" || code === "compose_project_conflict") {
+        } else if (code === "rig_name_running" || code === "generation_unconfirmed" || code === "compose_project_conflict"
+          || (isRigBundle && Array.isArray(res.data["resolutions"]))) {
+          // A .rigbundle refused by the install checks (compatibility, a running rig of that name, an unsafe manifest)
+          // names what failed and the fix, as rig bundle install prints it.
           // S5b final-fix F1 (OPR.0.5.4.11): the guard's teaching refusal is
           // self-describing (running rig identity, what was checked,
           // nothing-created, alternatives) — render it verbatim, never the
@@ -854,6 +860,7 @@ wait expires, check rig ps before deciding what to do next.
           if (n.status === "failed" && n.error) console.error(`  ${n.logicalId}: failed: ${n.error}`);
         }
         for (const line of startupAttentionSummary(res.data)) console.log(line);
+        for (const line of bundleRoutingSummary(res.data)) console.log(line);
 
         // Surface warnings (e.g. transcript attach failures)
         const warnings = (res.data["warnings"] as string[]) ?? [];

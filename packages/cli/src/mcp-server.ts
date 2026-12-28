@@ -20,6 +20,7 @@ import { formatSeatActivity, type SeatActivityFields } from "./lib/seat-activity
 import { CLI_VERSION } from "./version.js";
 import { ConfigStore } from "./config-store.js";
 import { readRosters, rosterTeamName, teamPhrase, type RosterMember } from "./commands/roster.js";
+import { getCliVersion } from "./commands/bundle.js";
 import { mcpPresenceFilePath, readPresence } from "./mcp-presence.js";
 import { codeResultOf, planItemArtifact, type FileRead, type SharedRoot } from "./queue-artifact.js";
 import { noteAdvisoriesForHost } from "./queue-receipt.js";
@@ -1716,7 +1717,8 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
       try {
         const res = await client.post(
           "/api/up",
-          { sourceRef, plan: plan ?? false, autoApprove: autoApprove ?? false, targetRoot, cwdOverride: cwd, envOverride: env, rigName, freshLogicalIds: fresh },
+          // cliVersion: a .rigbundle is checked on the daemon as rig bundle install checks it, minimum CLI version included.
+          { sourceRef, plan: plan ?? false, autoApprove: autoApprove ?? false, targetRoot, cwdOverride: cwd, envOverride: env, rigName, freshLogicalIds: fresh, cliVersion: getCliVersion() },
           plan ? undefined : { timeoutMs: LONG_RUNNING_UP_TIMEOUT_MS },
         );
         return mapResult(res);

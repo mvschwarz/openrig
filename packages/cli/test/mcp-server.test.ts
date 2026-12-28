@@ -240,6 +240,8 @@ describe("MCP Server", () => {
         plan: false,
         autoApprove: true,
         targetRoot: undefined,
+        // X1: the daemon checks a .rigbundle's minimum CLI version against it, as rig bundle install does
+        cliVersion: expect.stringMatching(/^\d+\.\d+\.\d+/),
       },
       { timeoutMs: 120_000 },
     );

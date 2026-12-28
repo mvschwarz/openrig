@@ -78,13 +78,39 @@ describe("bundle view at the real CLI command boundary", () => {
       await program.parseAsync(["node", "rig", "up", "/tmp/example.rigbundle", "--json", ...(plan ? ["--plan"] : [])]);
       expect(events).toEqual(["/api/bundles/inspect", "header", "/api/up"]);
       expect(post.mock.calls[1]).toEqual([
-        "/api/up", expect.objectContaining({ sourceRef: "/tmp/example.rigbundle", plan }),
+        "/api/up", expect.objectContaining({ sourceRef: "/tmp/example.rigbundle", plan, cliVersion: expect.stringMatching(/^\d+\.\d+\.\d+/) }),
         { timeoutMs: 120_000 },
       ]);
       expect(process.exitCode).toBe(1);
       expect(output).toHaveBeenCalledTimes(1);
       expect(JSON.parse(String(output.mock.calls[0]?.[0]))).toMatchObject({ retained: true });
       expect(deps.forbidden).not.toHaveBeenCalled();
+    } finally { process.exitCode = oldExit; }
+  });
+
+  it("X1: a local bundle the daemon refuses on its install checks prints what failed and the fix, not a spec hint", async () => {
+    const errors: string[] = [];
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation((line: unknown) => { errors.push(String(line)); });
+    const client = new DaemonClient("http://127.0.0.1:8123");
+    vi.spyOn(client, "post").mockImplementation(async url => (url === "/api/bundles/inspect"
+      ? { status: 200, data: {} }
+      : { status: 400, data: {
+        error: "Bundle compatibility check failed",
+        failures: [{ reason: "daemon_version_mismatch", required: "99.0.0", actual: "0.8.5", description: "bundle requires daemon >= 99.0.0, current daemon is 0.8.5" }],
+        resolutions: ["upgrade the affected runtime to the required version (recommended)"],
+      } }) as never);
+    const program = new Command().exitOverride().addCommand(upCommand(runningDeps(client)));
+    const oldExit = process.exitCode;
+    process.exitCode = undefined;
+    try {
+      await program.parseAsync(["node", "rig", "up", "/tmp/example.rigbundle"]);
+      const text = errors.join("\n");
+      expect(text).toContain("Bundle compatibility check failed");
+      expect(text).toContain("bundle requires daemon >= 99.0.0, current daemon is 0.8.5");
+      expect(text).toContain("upgrade the affected runtime");
+      expect(text).not.toContain("rig spec validate");
+      expect(process.exitCode).toBe(2);
     } finally { process.exitCode = oldExit; }
   });
 
@@ -103,7 +129,7 @@ describe("bundle view at the real CLI command boundary", () => {
     expect(vi.mocked(runRemoteHttpOp).mock.calls[0]).toEqual([
       "selected", "POST", "/api/bundles/inspect", { bundlePath: "./remote.rigbundle" }, deps, expect.anything(),
     ]);
-    expect(vi.mocked(runRemoteHttpOp).mock.calls[1]?.[3]).toMatchObject({ sourceRef: "./remote.rigbundle" });
+    expect(vi.mocked(runRemoteHttpOp).mock.calls[1]?.[3]).toMatchObject({ sourceRef: "./remote.rigbundle", cliVersion: expect.stringMatching(/^\d+\.\d+\.\d+/) });
     expect(output).toHaveBeenCalledTimes(1);
     expect(JSON.parse(String(output.mock.calls[0]?.[0]))).toMatchObject({ ok: true, data: { retained: true } });
     expect(deps.forbidden).not.toHaveBeenCalled();
