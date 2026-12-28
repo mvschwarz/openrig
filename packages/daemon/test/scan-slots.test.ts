@@ -19,13 +19,25 @@ describe("scan slots: at most two record scans at once per daemon", () => {
     expect(slots.active).toBe(0);
   });
 
-  // An abandoned request (its reader gone) never takes a slot from another conversation's search, and the line has a cap.
-  it("a waiter whose signal aborts leaves the line, and a full line tells a newcomer no at once", async () => {
-    const slots = createScanSlots(1, 5_000, 2);
+  // Nine searches at once on two slots, each short, with the real 10 s allowance: every one is served. A count on the line turned the
+  // ninth away at once though it would have been served well inside its allowance (a scan's ~2 s is an upper bound, not its length).
+  it("nine short searches on two slots, the real wait allowance: all nine served, none turned away", async () => {
+    const slots = createScanSlots(2, 10_000);
+    const held = [await slots.take(), await slots.take()];
+    const takes = Array.from({ length: 9 }, () => slots.take().then((r) => { if (r) r(); return !!r; }));
+    await new Promise((r) => setTimeout(r, 5));
+    held.forEach((r) => r!());
+    const served = await Promise.all(takes);
+    expect(served.filter(Boolean).length).toBe(9);
+    expect(slots.active).toBe(0); expect(slots.waiting).toBe(0);
+  });
+
+  // An abandoned request (its reader gone) never takes a slot from another conversation's search.
+  it("a waiter whose signal aborts leaves the line, and the slot goes to the one still waiting", async () => {
+    const slots = createScanSlots(1, 5_000);
     const a = await slots.take();
     const gone = new AbortController(), stays = slots.take(gone.signal), next = slots.take();
     expect(slots.waiting).toBe(2);
-    expect(await slots.take()).toBeNull();   // the line is full: no at once, no wait
     gone.abort();
     expect(await stays).toBeNull();
     expect(slots.waiting).toBe(1);
