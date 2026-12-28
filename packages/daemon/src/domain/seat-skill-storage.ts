@@ -540,6 +540,9 @@ interface ProjectionRecord {
   /** Skills whose resource says `on_restore: follow_source`, by id (their folder under the skills root): the source
    *  folder each was copied from. A restore brings these up to their source, and removes one no longer selected. */
   following?: Record<string, { source: string }>;
+  /** Skill folders OpenRig copied whole from a source folder (every file but git's own), by folder: that source folder. A
+   *  file the source gains later makes such a copy behind; a single file OpenRig installed isn't listed here. */
+  whole?: Record<string, string>;
 }
 
 const readProjections = (path: string): ProjectionRecord => {
@@ -553,7 +556,16 @@ const readProjections = (path: string): ProjectionRecord => {
 function writeProjections(root: string, record: ProjectionRecord): void {
   writeInsideSeatStorage(root, nodePath.join(root, "skill-projections.json"),
     `${JSON.stringify({ schema: "openrig.seat-skill-projections/v1", files: record.files, ...(record.generated ? { generated: record.generated } : {}),
-      ...(record.following && Object.keys(record.following).length > 0 ? { following: record.following } : {}) }, null, 2)}\n`);
+      ...(record.following && Object.keys(record.following).length > 0 ? { following: record.following } : {}),
+      ...(record.whole && Object.keys(record.whole).length > 0 ? { whole: record.whole } : {}) }, null, 2)}\n`);
+}
+
+/** Record that OpenRig copied the skill folder `folder` whole from `source` (an adapter's folder copy), so a file the source
+ *  gains later reads as the copy being behind it. */
+export function recordSeatSkillFolderCopied(skillsRoot: string, folder: string, source: string): void {
+  const root = seatRootOfSkills(skillsRoot);
+  const record = readProjections(nodePath.join(root, "skill-projections.json"));
+  writeProjections(root, { ...record, whole: { ...(record.whole ?? {}), [nodePath.resolve(folder)]: nodePath.resolve(source) } });
 }
 
 /** Record a skill file the Claude adapter wrote (or found already identical) in a seat's storage, so cleanup can tell
@@ -978,6 +990,7 @@ export function followSeatSkills(paths: SeatSkillPaths, today: SeatSkillSelectio
   record = adoptFollowingLoadoutFiles(paths, [...Object.keys(record.following ?? {}), ...today.following.map(({ id }) => id)], record);
   const files = { ...record.files };
   const following = { ...(record.following ?? {}) };
+  const whole = { ...(record.whole ?? {}) };
   const recordedBelow = (dir: string) => Object.keys(files).filter((file) => file.startsWith(dir + nodePath.sep));
   /** Why the copy cannot be replaced, or undefined when every present file is unchanged and owned. */
   const notOurs = (dir: string): string | undefined => seatSkillCopyNotOurs(paths, dir, files);
@@ -989,6 +1002,7 @@ export function followSeatSkills(paths: SeatSkillPaths, today: SeatSkillSelectio
       if (lexists(file)) removeInsideSeatStorage(paths.root, file);
       delete files[file];
     }
+    delete whole[nodePath.resolve(dir)];
     removeEmptyFolders(paths.root, dir);
   };
 
@@ -1012,7 +1026,10 @@ export function followSeatSkills(paths: SeatSkillPaths, today: SeatSkillSelectio
           return { rel, bytes: fs.readFileSync(file), mode: fs.statSync(file).mode & 0o777 };
         });
       } catch {
-        out.warnings.push(`${step}: ${id} ${opts.declaredOnly ? "is declared today" : "follows its source"}, but ${sourceDir} can't be read as a skill; its saved copy is kept`);
+        let singleFile = false;
+        try { singleFile = fs.statSync(sourceDir).isFile(); } catch { /* not there, or unreadable */ }
+        out.warnings.push(`${step}: ${id} ${opts.declaredOnly ? "is declared today" : "follows its source"}, but ${singleFile
+          ? `its source ${sourceDir} is a single file, and this step brings up only skill folders` : `${sourceDir} can't be read as a skill`}; its saved copy is kept`);
         if (!opts.declaredOnly) following[id] = { source: sourceDir };
         continue;
       }
@@ -1029,13 +1046,14 @@ export function followSeatSkills(paths: SeatSkillPaths, today: SeatSkillSelectio
             // A restore's rehydration puts back what rig down removed; an apply has none, so it writes a missing file.
             && (lexists(file) ? (fs.statSync(file).mode & 0o777) === mode : !opts.declaredOnly);
         });
-      if (same) continue; // the saved copy is today's
+      if (same) { whole[nodePath.resolve(dir)] = sourceDir; continue; } // the saved copy is today's
       clear(dir);
       for (const { rel, bytes, mode } of tree) {
         const file = nodePath.join(dir, rel);
         writeInsideSeatStorage(paths.root, file, bytes, mode);
         files[file] = { sha256: sha256(bytes), source: nodePath.join(sourceDir, rel), mode };
       }
+      whole[nodePath.resolve(dir)] = sourceDir;
       (before.length > 0 ? out.refreshed : out.added).push(id);
     }
 
@@ -1056,7 +1074,7 @@ export function followSeatSkills(paths: SeatSkillPaths, today: SeatSkillSelectio
 
   } finally {
     // A partial refresh must remain owned so a later restore can finish it.
-    try { writeProjections(paths.root, { ...record, files, following }); }
+    try { writeProjections(paths.root, { ...record, files, following, whole }); }
     catch (error) { out.warnings.push(`Restore: could not record skill ownership in ${paths.root}: ${(error as Error).message}`); }
   }
   return out;
@@ -1103,12 +1121,14 @@ export function seatSkillsBehindSource(paths: SeatSkillPaths): string[] {
     const [folder, ...rest] = relative.split(nodePath.sep);
     folders.set(folder!, [...(folders.get(folder!) ?? []), { file, rel: rest.join(nodePath.sep), entry }]);
   }
+  const copiedWhole = wholeSkillFolders(paths);
   const behind: string[] = [];
   for (const [folder, held] of folders) {
     try {
       const asWritten = held.filter(({ file, entry }) => lexists(file) && matchesRecordedFile(file, entry));
       if (asWritten.length === 0) continue;
-      const moved = asWritten.some(({ entry }) => !sourceHasRecordedBytes(entry)) || sourceGainedFile(held);
+      const moved = asWritten.some(({ entry }) => !sourceHasRecordedBytes(entry))
+        || sourceGainedFile(copiedWhole.get(nodePath.resolve(paths.skillsRoot, folder)), held);
       // The ownership check reads the whole copy, so it runs once per folder, and only for one whose source moved.
       if (moved && !seatSkillCopyNotOurs(paths, nodePath.join(paths.skillsRoot, folder), files)) behind.push(folder);
     } catch { /* unreadable: not listed */ }
@@ -1116,13 +1136,26 @@ export function seatSkillsBehindSource(paths: SeatSkillPaths): string[] {
   return behind.sort();
 }
 
-/** Whether the source a skill copy came from has a file OpenRig didn't copy, as a launch copies every file but git's own. */
-function sourceGainedFile(held: ReadonlyArray<{ rel: string; entry: { source: string } }>): boolean {
-  const dirs = new Set(held.map(({ rel, entry }) => (entry.source.endsWith(nodePath.sep + rel) ? entry.source.slice(0, -(rel.length + 1)) : "")));
-  const [dir] = [...dirs];
-  if (dirs.size !== 1 || !dir) return false;
+/** Skill folders OpenRig copied whole, with the source folder each came from: those its record marks (an adapter's folder
+ *  copy, a restore's follow step, an apply) and those its launch manifest lists. A single file installed as a skill isn't
+ *  among them, nor is a folder recorded before copies were marked. */
+function wholeSkillFolders(paths: Pick<SeatSkillPaths, "manifestPath" | "projectionsPath">): Map<string, string> {
+  const out = new Map<string, string>(Object.entries(readProjections(paths.projectionsPath).whole ?? {})
+    .filter((entry): entry is [string, string] => typeof entry[1] === "string").map(([folder, source]) => [nodePath.resolve(folder), nodePath.resolve(source)]));
+  try {
+    const manifest = JSON.parse(fs.readFileSync(paths.manifestPath, "utf8")) as { skills?: unknown };
+    for (const skill of Array.isArray(manifest.skills) ? manifest.skills as Array<Record<string, unknown>> : []) {
+      if (typeof skill["target"] === "string" && typeof skill["sourceDir"] === "string") out.set(nodePath.resolve(skill["target"]), nodePath.resolve(skill["sourceDir"]));
+    }
+  } catch { /* no manifest */ }
+  return out;
+}
+
+/** Whether a skill folder OpenRig copied whole from `source` misses a file the source has now (git's own aside). */
+function sourceGainedFile(source: string | undefined, held: ReadonlyArray<{ rel: string }>): boolean {
+  if (!source) return false;
   const copied = new Set(held.map(({ rel }) => rel));
-  return filesBelow(dir).some((rel) => !isGitMetadataPath(rel) && !copied.has(rel));
+  return filesBelow(source).some((rel) => !isGitMetadataPath(rel) && !copied.has(rel));
 }
 
 /** What the seat holds of `folders` (skill folders behind their source): a digest of OpenRig's recorded copies in them,

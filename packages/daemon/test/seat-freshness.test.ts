@@ -9,7 +9,7 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { mergeManagedBlock, MANAGED_BLOCK_START, stripManagedBlocks, type ManagedBlockMergeFsOps } from "../src/domain/managed-blocks.js";
 import { managedBlockBodyHash, managedBlockRecords, type ManagedBlockRecords } from "../src/domain/managed-block-records.js";
 import { putBackSeatGuidance } from "../src/domain/restore-guidance.js";
-import { recordSeatSkillWrite, seatSkillPaths, seatSkillsBehindSource } from "../src/domain/seat-skill-storage.js";
+import { ensureSeatSkillPlugin, followSeatSkills, recordSeatSkillWrite, seatSkillPaths, seatSkillsBehindSource } from "../src/domain/seat-skill-storage.js";
 import { setDaemonRigCliForTest } from "../src/domain/seat-rig-cli.js";
 import { seatRigLinkPath } from "../src/domain/seat-launch-environment.js";
 import {
@@ -218,16 +218,33 @@ describe("putBackSeatGuidance names the blocks that hold other text than OpenRig
 });
 
 describe("seatSkillsBehindSource", () => {
-  it("names a skill whose source gained a file, though every file OpenRig copied still matches its source", () => {
+  const write = (file: string, text: string) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
+
+  it("names a skill copied whole whose source gained a file, though every file OpenRig copied still matches its source", () => {
     const home = tmp();
     const paths = seatSkillPaths({ rigId: "rig-1", logicalId: "impl", runtime: "claude-code" }, home);
-    const source = path.join(home, "skills", "tdd"), copied = path.join(paths.skillsRoot, "tdd", "SKILL.md");
-    const write = (file: string, text: string) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
-    write(path.join(source, "SKILL.md"), "tdd v1"); write(copied, "tdd v1");
-    recordSeatSkillWrite(paths.skillsRoot, copied, path.join(source, "SKILL.md"), "tdd v1");
+    ensureSeatSkillPlugin(paths);
+    const source = path.join(home, "skills", "tdd");
+    write(path.join(source, "SKILL.md"), "tdd v1");
+    // An apply copies the skill's whole folder, as a launch's folder copy does.
+    followSeatSkills(paths, { selected: new Set(["tdd"]), following: [{ id: "tdd", source }] }, { declaredOnly: true });
     expect(seatSkillsBehindSource(paths)).toEqual([]);
     write(path.join(source, "reference.md"), "a new reference");
     expect(seatSkillsBehindSource(paths)).toEqual(["tdd"]);
+  });
+
+  it("doesn't name a single SKILL.md OpenRig installed as a skill, whatever else its source folder holds", () => {
+    const home = tmp();
+    const paths = seatSkillPaths({ rigId: "rig-1", logicalId: "impl", runtime: "claude-code" }, home);
+    const source = path.join(home, "skills", "tdd"), copied = path.join(paths.skillsRoot, "tdd", "SKILL.md");
+    write(path.join(source, "SKILL.md"), "tdd v1");
+    write(path.join(source, "references", "notes.md"), "not part of the install");
+    // A startup file's SKILL.md (delivery hint auto) is installed and recorded as that one file.
+    write(copied, "tdd v1");
+    recordSeatSkillWrite(paths.skillsRoot, copied, path.join(source, "SKILL.md"), "tdd v1");
+    expect(seatSkillsBehindSource(paths)).toEqual([]);
+    write(path.join(source, "references", "more.md"), "added later");
+    expect(seatSkillsBehindSource(paths)).toEqual([]);
   });
 });
 

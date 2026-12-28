@@ -417,6 +417,14 @@ describe("a restore brings a following skill's copy up to its source, and keeps 
     expect(cleanSeatSkills(paths).removed).toEqual(expect.arrayContaining([join(paths.skillsRoot, "tdd", "SKILL.md"), join(paths.skillsRoot, "aws", "SKILL.md")]));
   });
 
+  it("declaredOnly: names a skill whose source is a single file as that, not as unreadable, and keeps its saved copy", () => {
+    const { paths, sourceOf, put } = seat();
+    const file = join(sourceOf("tdd"), "SKILL.md");
+    put(file, "tdd as one file");
+    const out = followSeatSkills(paths, { selected: new Set(["tdd"]), following: [{ id: "tdd", source: file }] }, { declaredOnly: true });
+    expect(out.warnings).toEqual([`Apply: tdd is declared today, but its source ${file} is a single file, and this step brings up only skill folders; its saved copy is kept`]);
+  });
+
   it("declaredOnly: puts back a recorded file missing from the seat's copy, rather than reading the copy as today's", () => {
     const { paths, sourceOf, launched, copy } = seat();
     launched("tdd", { "SKILL.md": "tdd v1" }, false);
