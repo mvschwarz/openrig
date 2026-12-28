@@ -52,6 +52,17 @@ describe("the CLI registry twin: reverse entries", () => {
       id: "mini", transport: "http", url: "http://127.0.0.1:9/api/hosts/mini/via", bearer_env: "OPENRIG_AUTH_BEARER_TOKEN" });
     expect(resolveHost(v.registry, "nope")).toMatchObject({ ok: false });
     expect((resolveHost(v.registry, "nope") as { error: string }).error).toContain("mini");
+
+    const many = validateHostRegistry({
+      hosts: [
+        ...Array.from({ length: 8 }, (_, i) => ({ id: `vps-${i}`, transport: "http", url: `http://vps-${i}:7433` })),
+        ...Array.from({ length: 4 }, (_, i) => ({ id: `mini-${i}`, transport: "reverse", bearer_file: `/f/${i}` })),
+      ],
+    }, "t");
+    if (!many.ok) throw new Error(many.error);
+    const miss = resolveHost(many.registry, "missing");
+    expect(miss.ok).toBe(false);
+    if (!miss.ok) expect(miss.error).toContain("(+2 more)");
   });
 
   it("looks an id up across both collections before any join key, and learned bindings reach reverse entries", () => {

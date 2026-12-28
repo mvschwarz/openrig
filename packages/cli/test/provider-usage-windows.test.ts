@@ -273,6 +273,25 @@ describe("rig provider status — usage windows", () => {
     ].join("\n"));
   });
 
+  it("#5537: an unreadable percentage prints ?% left with the reason, for the window and for a seat that disagrees", async () => {
+    const reason = "reported 250, not a percentage from 0 to 100";
+    model = { ...MODEL, usage: [{ ...READING, windows: [{ ...READING.windows[0], usedPercent: 250, remainingPercent: null, level: "unknown", levelReason: reason,
+      disagreeingSeats: [250, -5, null, 0].map((usedPercent, i) => ({ seatSession: `s${i}@rig`, usedPercent, resetsAt: null, observedAt: "2026-10-12T19:59:00.000Z" })) }] }] };
+    const { out } = await run(["status"], port);
+    expect(out).toContain(`?% left  unknown (${reason})`);
+    for (const seat of ["s0@rig", "s1@rig", "s2@rig"]) expect(out).toContain(`seat ${seat} reports ?% left`);
+    expect(out).toContain("seat s3@rig reports 100% left");
+  });
+
+  it("#5537: a Claude token row prints its paid-use fact with the reason and its time; a row without it prints none", async () => {
+    const claudeCredits = { observedAt: "2026-10-12T20:00:00.000Z", freshness: "fresh", creditAvailability: "available",
+      availabilityReason: "the provider reports overage allowed (overageStatus: allowed)" };
+    model = { ...MODEL, usage: [{ ...READING, provider: "claude", claudeCredits }, { ...READING, provider: "claude" }] };
+    const { out } = await run(["status"], port);
+    expect(out).toContain("    credits: available (the provider reports overage allowed (overageStatus: allowed)) · observed 2026-10-12T20:00:00.000Z");
+    expect(out.match(/ credits: /g)).toHaveLength(1);
+  });
+
   it("a Claude identity refresh that failed says the identity is from the last refresh that worked; no seat yet says so", async () => {
     model = { ...MODEL, usage: [{
       provider: "claude", identity: null, source: { kind: "claude_statusline_samples", host: "local" }, observedAt: null, seats: "unknown", windows: [],
