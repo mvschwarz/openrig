@@ -718,7 +718,7 @@ function askTitle(i, q) {
 }
 export function askCardTpl(i, a, ctx, st = {}) {
   // A held reply its asker reads (the server's heldWait: its words aren't delivered yet): the conversation says it waits, quietly, with no
-  // buttons; the server refuses the asker's own approval. Anyone else gets the card itself, words and buttons.
+  // buttons. Anyone else gets the card itself, words and buttons.
   if (i.heldReply && i.heldWait === true)
     return html`<p class="v2a-asksaid" role="status" data-inline-ask=${i.id} data-held-wait>${heldWords.wait(i.assignee?.name || HELD_OWNER, a?.name ?? i.heldReply.agent ?? "")}</p>`;
   const q = i.ask.questions.find((/** @type {any} */ x) => (i.ask.answers ?? {})[x.id] === undefined) ?? null, ref = String(i.reference?.ref ?? "");

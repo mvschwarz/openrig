@@ -1457,8 +1457,8 @@ async function answer(c, body, { daemon, json, res }) {
   if (convo && it.inTerminal) return json(res, 409, { ok: false, outcome: "refused", why: `Answer this in ${whoName(it.asker)}'s terminal, or in your conversation with it.` });
   if (!mine) return w.known ? json(res, 409, { ok: false, outcome: "changed", why: "This isn't waiting on anyone now, so your answer wasn't sent.", item: it })
     : json(res, 503, { ok: false, outcome: "unread", why: "What's waiting couldn't be read, so nothing was sent. Try again in a moment." });
-  // A held reply's asker can't approve or decline its own undelivered words, by its verified actor (never the view pick); a request-row
-  // reply's asker is read from that row first, and one that can't be read refuses.
+  // A held reply's asker answers like anyone: the answer goes to the agent holding the reply, recorded as the verified actor (never the view
+  // pick), and that agent decides under its owner's approval. Their list shows them only the wait (viewOfTeam's hideHeld).
   if (mine.parked) return json(res, 409, { ok: false, outcome: "refused", why: `This is ${whoName(mine.assignee)}'s own work, waiting on an answer. Reply on this card, or in ${whoName(mine.assignee)}'s conversation.` });
   if (!it.open) return json(res, 409, { ok: false, outcome: "changed", why: `This is ${it.stateWords?.toLowerCase() ?? "closed"} now.`, item: it });
   if (it.ask.intent === "update") return json(res, 409, { ok: false, outcome: "refused", why: "This is an update; it doesn't take an answer." });

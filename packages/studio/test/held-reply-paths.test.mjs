@@ -147,7 +147,7 @@ test("a paired machine's held reply is hidden from its asker where it's served (
 });
 
 // a request-row held reply on a PAIRED machine. Its request row lives on that machine, so it's read there (?host=),
-// never from home's Core, where it isn't: there the asker came back unread, so everyone was refused and the asker saw the words.
+// never from home's Core, where it isn't: read there, the asker came back unread, so the asker's own list showed the words.
 test("a paired machine's request-row held reply: its asker is read on that machine, for the list", async () => {
   const { heldAsker } = await import("../server/places/needs.mjs");
   const req = { qitemId: REQ, sourceSession: "sam@external", destinationSession: "helper@team", state: "pending", tags: [] };
