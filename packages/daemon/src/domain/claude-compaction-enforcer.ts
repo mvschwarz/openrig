@@ -184,7 +184,8 @@ export interface ManualCompactionStatus {
 
 export type ManualCompactionOutcome =
   | { triggered: true; stage: "compact-sent" }
-  | { triggered: false; stage: "skipped-or-failed"; reason: string; preparation?: Pick<PreparationState, "attemptId" | "mapPath" | "delivery" | "compact">;
+  | { triggered: false; stage: "skipped-or-failed"; reason: string;
+      preparation?: Pick<PreparationState, "attemptId" | "mapPath" | "delivery" | "compact" | "skipMap" | "latestReading">;
       /** /compact's result was lost, so its restore steps follow in case it ran. */
       restoreOwed?: true };
 
@@ -333,7 +334,10 @@ function buildPreCompactPrepPrompt(input: {
     ...(input.overflowCompactInstruction?.trim()
       ? [`Operator compaction instruction, too long for the /compact command, so it travels in this map; copy it into the map and follow it during restore: ${input.overflowCompactInstruction.trim().replace(/\s+/g, " ")}`]
       : []),
-    "OpenRig will wait for this exact completed map before managed /compact. Normal work and messages remain available. rig compact <session> --cancel ends preparation; --skip-map explicitly skips this prerequisite once.",
+    // A --skip-map request sends /compact on the seat's idle alone; telling the seat OpenRig waits for its map would be false.
+    input.preparation.skipMap
+      ? "This request was made with --skip-map: OpenRig sends /compact as soon as this seat reads idle, without waiting for the map, and the restore request names this map only if it is complete by then. Normal work and messages remain available. rig compact <session> --cancel ends preparation."
+      : "OpenRig will wait for this exact completed map before managed /compact. Normal work and messages remain available. rig compact <session> --cancel ends preparation; --skip-map explicitly skips this prerequisite once.",
   );
   return pieces.join("\n");
 }
@@ -681,6 +685,11 @@ export interface PreparationState {
   /** A completed automatic map may wait for idle until the original deadline plus the retry interval. */
   idleDeadlineAt?: number;
   reason?: string;
+  /** A manual request made with --skip-map: its /compact waits only for the seat to read idle, never for a map. */
+  skipMap?: true;
+  /** A manual attempt's latest completed reading of its seat while it waited: the state and reason the seat's reader gave,
+   *  and when (this.now()). A request that ends without /compact names it. Process memory only, like awaitingInput. */
+  latestReading?: { state: string; reason: string; observedAt: number };
   /** An automatic attempt whose map is complete but whose /compact was refused before input (a draft in the box, the pane
    *  in a tmux mode) or whose seat never went idle in its grace: it is held, with the same map and no new request, until a
    *  window opens (#2682). It stays `waiting`; the deadline no longer stops it. */
@@ -2494,6 +2503,7 @@ export class ClaudeCompactionEnforcer {
     const policyRefusal = this.terminalPolicyReason(input, actor);
     if (policyRefusal) return this.recordManualFailure(input.sessionName, policyRefusal);
     const attempt = this.beginPreparation(input, "manual", opts.skipMap === true, actor, requestedAt);
+    if (opts.skipMap === true) attempt.skipMap = true;
     if (attempt.status === "stopped") return this.recordManualFailure(input.sessionName, attempt.reason ?? "occupant_generation_unavailable");
     this.setManualStage(input.sessionName, "preparing", undefined, opts.operatorInitiated === true);
     return { attemptId: attempt.attemptId, completion: this.finishManualCompact(input, opts, attempt) };
@@ -2510,13 +2520,19 @@ export class ClaudeCompactionEnforcer {
         this.recordManualFailure(input.sessionName, reason);
       }
       return { triggered: false, stage: "skipped-or-failed", reason,
-        preparation: { attemptId: attempt.attemptId, mapPath: attempt.mapPath, delivery: attempt.delivery, compact: attempt.compact } };
+        preparation: { attemptId: attempt.attemptId, mapPath: attempt.mapPath, delivery: attempt.delivery, compact: attempt.compact,
+          ...(attempt.skipMap ? { skipMap: true as const } : {}), ...(attempt.latestReading ? { latestReading: { ...attempt.latestReading } } : {}) } };
     };
     await this.deliverPreparation(input, attempt);
     // Manual preparation can pause for an ordinary approval, before or after the map is complete. OpenRig never answers
     // it. It keeps the latest completed reading of the seat on the attempt (awaitingInput), recorded before deadline
     // reconciliation, so --state and the expiry reason describe the seat now rather than an earlier prompt.
-    const observe = (reading: { ok: boolean; reason?: string; activity?: { state?: string } } | null) => {
+    const observe = (reading: { ok: boolean; reason?: string; activity?: { state?: string; reason?: string } } | null) => {
+      // The latest reading the seat's reader gave, for the result and --state. A wait that ended because this attempt
+      // stopped read nothing; a reading that couldn't complete in time says so (no_observation_in_time).
+      if (reading?.activity?.state && reading.reason !== "preparation_cancelled") {
+        attempt.latestReading = { state: reading.activity.state, reason: reading.activity.reason ?? "unknown", observedAt: this.now() };
+      }
       const state = reading === null ? "unknown" : reading.ok ? "idle"
         : reading.reason === "target_needs_input" ? "needs_input" : reading.activity?.state ?? "unknown";
       if (state === "needs_input") {

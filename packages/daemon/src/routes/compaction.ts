@@ -3,7 +3,7 @@ import { physicalSessionName } from "../domain/session-registry.js";
 import { Hono } from "hono";
 import { shellQuote } from "../adapters/shell-quote.js";
 import type Database from "better-sqlite3";
-import type { ClaudeCompactionEnforcer, ManualCompactionOutcome } from "../domain/claude-compaction-enforcer.js";
+import type { ClaudeCompactionEnforcer, ManualCompactionOutcome, PreparationState } from "../domain/claude-compaction-enforcer.js";
 import { compactionBasisPercentage, type ContextUsageStore } from "../domain/context-usage-store.js";
 import type { SessionTransport } from "../domain/session-transport.js";
 import type { PiCompactionService } from "../domain/pi-compaction-service.js";
@@ -332,6 +332,10 @@ function manualOutcomeMessage(sessionName: string, outcome: Extract<ManualCompac
   const prep = outcome.preparation;
   if (!prep || prep.delivery === "not_sent") return manualReasonMessage(sessionName, outcome.reason);
   const effect = prep.delivery === "delivered" ? "Preparation was sent" : "Preparation may have reached the seat (delivery is unconfirmed)";
+  // A wait that ended without /compact says what it waited for, what OpenRig last read of the seat, and what to do for the
+  // request as it was made: after --skip-map it never suggests --skip-map.
+  const waitEnded = outcome.reason === "preparation_incomplete" || outcome.reason === "map_complete_seat_never_idle"
+    ? waitEndedMessage(sessionName, outcome.reason, prep) : undefined;
   // An input-box hold names the box only when nothing of /compact was written; once it may have gone in, the owed restore
   // below is what the person needs, and a retry is refused while it's owed.
   const heldBeforeCompact = outcome.reason.startsWith("draft_input_") && prep.compact === "not_sent" && !outcome.restoreOwed;
@@ -341,7 +345,7 @@ function manualOutcomeMessage(sessionName: string, outcome: Extract<ManualCompac
     : outcome.restoreOwed
       ? `/compact was not confirmed (${outcome.reason}) and is never sent again. Its restore steps follow in case it ran; the restore request tells the seat to say so and skip if it didn't compact.`
       : `/compact was not confirmed (${outcome.reason}). This attempt is disarmed.`;
-  return `${effect} for '${sessionName}' (attempt ${prep.attemptId}). ${detail} Its map remains at ${prep.mapPath} if written. Inspect rig compact ${shellQuote(sessionName)} --state before an explicit retry.`;
+  return `${effect} for '${sessionName}' (attempt ${prep.attemptId}). ${waitEnded ?? detail} Its map remains at ${prep.mapPath} if written. Inspect rig compact ${shellQuote(sessionName)} --state before an explicit retry.`;
 }
 
 /** The /compact command's result in words. `preparation.delivery` is the preparation prompt's delivery;
@@ -369,11 +373,11 @@ function manualReasonMessage(sessionName: string, reason: string): string {
     case "occupant_generation_unavailable":
       return `The occupant generation could not be resolved for '${sessionName}'; no preparation or compact was sent. For the confirmed live seat, run rig reconcile-session ${shellQuote(sessionName)} --no-launch, then explicitly retry rig compact ${shellQuote(sessionName)}. Reconciliation does not restart this attempt.`;
     case "map_complete_seat_never_idle":
-      return `Compaction for '${sessionName}': map complete, seat never idle within the bounded wait; managed compaction is disarmed. Inspect rig compact ${shellQuote(sessionName)} --state before an explicit retry.`;
+      return waitEndedMessage(sessionName, "map_complete_seat_never_idle");
     case "preparation_needs_input":
       return `Compaction for '${sessionName}' waited for the seat to answer a prompt (a permission request in its preparation turn, say) and it didn't become idle within the bounded wait; managed compaction is disarmed. Answer the prompt in the seat, then retry explicitly: rig compact ${shellQuote(sessionName)}. Inspect rig compact ${shellQuote(sessionName)} --state first.`;
     case "preparation_incomplete":
-      return `The restore map was not completed in time for '${sessionName}'; managed compaction is disarmed. Inspect rig compact ${sessionName} --state, retry explicitly, or use --skip-map once.`;
+      return waitEndedMessage(sessionName, "preparation_incomplete");
     case "pane_unknown_protected":
       return `Refused: '${sessionName}' uses draft-aware input protection, and its tmux pane is not recorded. Input to a protected seat needs a known pane, so no preparation or /compact was sent. Both fixes refuse while protection is on, so with the person's agreement turn it off first (rig seat set-typing-guard ${shellQuote(sessionName)} --mode off --reason "<why>") and back on afterwards (--mode draft-aware). To keep the session and resume token, run rig reconcile-session ${shellQuote(sessionName)} --repair-missing-pane --no-launch. Otherwise rig reconcile-session ${shellQuote(sessionName)} --no-launch adopts: a new session row (any running row for the seat is superseded); it re-captures the resume token if it can, and conversation continuity stays unverified. Then explicitly retry rig compact ${shellQuote(sessionName)}; reconciliation does not restart this attempt. If the intended pane cannot be resolved, use rig context get help for operator recovery.`;
     case "preparation_cancelled":
@@ -397,4 +401,28 @@ function manualReasonMessage(sessionName: string, reason: string): string {
     default:
       return `Manual compaction for '${sessionName}' did not complete (${reason}).`;
   }
+}
+
+/** A manual request's bounded wait ended without /compact (preparation_incomplete or map_complete_seat_never_idle): what it
+ *  waited for, OpenRig's latest reading of the seat when the attempt has one, and what to do. Under --skip-map no map was
+ *  needed, so the wait was for an idle seat alone, and the advice never suggests --skip-map again. Either way the reading
+ *  can't say why a seat that looks idle didn't read idle, so the advice covers both a working seat and an unreadable one. */
+function waitEndedMessage(sessionName: string, reason: string, prep?: Pick<PreparationState, "skipMap" | "latestReading">): string {
+  const seat = shellQuote(sessionName);
+  const skipped = prep?.skipMap === true;
+  const what = reason === "map_complete_seat_never_idle"
+    ? `Compaction for '${sessionName}': map complete, seat never idle within the bounded wait; managed compaction is disarmed.`
+    : skipped
+      ? `Compaction for '${sessionName}' ran with --skip-map, so it didn't wait for a restore map: it waited for the seat to read idle after its preparation turn, and that didn't happen within the 180-second wait, so /compact was not sent and managed compaction is disarmed.`
+      : `The restore map was not completed in time for '${sessionName}'; managed compaction is disarmed.`;
+  const reading = prep?.latestReading;
+  const seen = !prep ? ""
+    : !reading ? "No reading of the seat completed during the wait."
+    : `OpenRig's latest reading of the seat, at ${new Date(reading.observedAt).toISOString()}, was ${
+      reading.state === "running" ? "still working" : reading.state === "idle" ? "idle" : reading.state === "needs_input" ? "at a prompt"
+        : reading.state === "unknown" ? "unreadable: OpenRig couldn't tell whether it was working or idle" : reading.state} (${reading.reason}).`;
+  const next = reason === "preparation_incomplete" && !skipped
+    ? `Inspect rig compact ${seat} --state, retry explicitly, or use --skip-map once: it skips only the map, and /compact still waits for the seat to read idle.`
+    : `${skipped ? "--skip-map doesn't change this wait, so look" : "Look"} at the seat before a retry: rig capture ${seat}. If it's still working, retry the same request once it's idle. If it's idle at its prompt and OpenRig still doesn't read it as idle, Claude Code's own /compact compacts it: rig send ${seat} /compact --raw --verify. OpenRig's restore and audit requests don't follow that /compact, so once it has compacted, check that it restored its working context, and if it didn't, send it a normal restore request (naming its map, if it wrote one).`;
+  return [what, seen, next].filter(Boolean).join(" ");
 }
