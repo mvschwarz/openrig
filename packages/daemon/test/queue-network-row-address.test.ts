@@ -53,6 +53,8 @@ function fakeHub() {
     note: async () => {},
     close: async () => {},
     block: async () => {},
+    holdForPerson: async () => {},
+    resume: async () => {},
     team: async () => ({ seats: [{ session: PEER, connection: PEER_CONNECTION }], you: { address: `${SENDER}@${SELF}`, connection: "con_alex", network: NETWORK } }),
     create: async (input) => {
       creates.push({ qitemId: input.qitemId, destination: input.destination });
