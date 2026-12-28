@@ -613,6 +613,18 @@ function couldBeQueueNoteReceipt({ actorSession, transitionNote }: QueueNote): b
     || /^relinquished: ownership moved to .+ for transfer .+ \(archive [a-f0-9]{12}\); fenced: awaiting reconciliation$/.test(transitionNote)
     || /^runner-permission-(?:taken-by-hook|call-resolved|tool-completed): /.test(transitionNote)) return true;
 
+  // A filing correction's own record (addTags with remove): its two lists exactly as that write prints them.
+  const changed = /^tags changed: removed (\[.*\]); added (\[.*\])$/.exec(transitionNote);
+  if (changed) {
+    try {
+      const [removed, added] = [JSON.parse(changed[1]!), JSON.parse(changed[2]!)] as unknown[];
+      const tagList = (v: unknown) => Array.isArray(v) && v.every(tag => typeof tag === "string");
+      return tagList(removed) && (removed as unknown[]).length > 0 && tagList(added)
+        && transitionNote === `tags changed: removed ${JSON.stringify(removed)}; added ${JSON.stringify(added)}`;
+    } catch {
+      return false;
+    }
+  }
   const tagsPrefix = "tags added: ";
   const answerPrefix = "human-answer-recorded: ";
   if (transitionNote.startsWith(tagsPrefix) || transitionNote.startsWith(answerPrefix)) {

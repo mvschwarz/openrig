@@ -1862,6 +1862,21 @@ describe("queue routes", () => {
       });
     });
 
+    it("reads a filing correction's own record as receipt-shaped, like a tag addition's, not as someone's note", async () => {
+      const row = await create();
+      queueRepo.addTags({ qitemId: row.qitemId, actorSession: "a@r", tags: ["mission:old"] });
+      queueRepo.claim({ qitemId: row.qitemId, destinationSession: "b@r" });
+      const tags = await app.request(`/api/queue/${row.qitemId}/tags`, {
+        method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "a@r" },
+        body: JSON.stringify({ add: ["mission:new"], remove: ["mission:old"] }),
+      });
+      expect(tags.status).toBe(200);
+      const note = `tags changed: removed ["mission:old"]; added ["mission:new"]`;
+      const read = (await show(row.qitemId)).notesSinceClaim;
+      expect(read).toMatchObject({ count: 0, ambiguous: { kind: "note-or-receipt", count: 1, latest: { actorSession: "a@r", excerpt: note } } });
+      expect(read).not.toHaveProperty("latest");
+    });
+
     it.each([
       ["relay accepted", "relay-owner-notification-accepted "],
       ["relay failed", "relay-owner-notification-transport-failed "],
