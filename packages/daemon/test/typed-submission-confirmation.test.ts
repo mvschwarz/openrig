@@ -746,7 +746,7 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     const joined = await send(s, "check 17: reply pong17", undefined, () => true);
     expect(s.submitted).toEqual([`${draft}check 17: reply pong17`]);
     expect(joined.ownPasteSubmitted).toBeUndefined();
-    expect(joined.warning).toContain("had a draft at its prompt and transport.draft_delivery is deliver");
+    expect(joined.warning).toContain("had a draft at its prompt, so this message was added to the draft at the cursor");
   });
 
   // The box read clear, then, before the paste, a person typed the message's exact text; the paste timed out and never

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Command } from "commander";
 import { mkdtempSync, mkdirSync, writeFileSync, existsSync, realpathSync, renameSync, rmSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import Database from "better-sqlite3";
 import {
@@ -13,7 +13,11 @@ import {
   type DestroyDeps,
 } from "../src/destroy-helpers.js";
 import { destroyCommand } from "../src/commands/destroy.js";
+import { startupInstallForRetirement } from "../src/commands/daemon.js";
+import { OPENRIG_DIR } from "../src/daemon-lifecycle.js";
+import type { StartupInstall } from "../src/daemon-startup.js";
 import { readRecordedTmuxServerArgs } from "../src/tmux-attachment.js";
+import { shellWord } from "../src/cross-host-executor.js";
 
 function captureLogs(fn: () => Promise<void>): Promise<{ logs: string[]; exitCode: number | undefined }> {
   return new Promise(async (resolve) => {
@@ -392,6 +396,69 @@ describe("destroy helpers", () => {
   });
 });
 
+describe("destroy retires this home's start-at-login registration before the state goes", () => {
+  const plan = (stateRoot: string, backup = false) => ({
+    scope: "state" as const, backup, stateRoot, daemonHost: "127.0.0.1", daemonPort: 7433, managedTmuxSessions: [],
+    targets: [{ path: stateRoot, kind: "state_root" as const, ...(backup ? { backupPath: `${stateRoot}.backup` } : {}) }], warnings: [],
+  });
+
+  it("after the daemon stops and the port clears, before anything is removed or moved, for this state root", async () => {
+    const retireStartup = vi.fn(async () => ({ lines: ["Removed the systemd user unit openrig-daemon-abc.service that started this home's daemon at login, and its private environment file."], remaining: [] }));
+    const deps = makeDestroyDeps({ exists: vi.fn(() => true), retireStartup });
+    const result = await executeDestroy(plan("/home/you/.openrig", true), deps);
+    expect(retireStartup).toHaveBeenCalledWith("/home/you/.openrig");
+    const order = (fn: unknown) => vi.mocked(fn as () => unknown).mock.invocationCallOrder[0]!;
+    expect(order(deps.stopDaemon)).toBeLessThan(order(retireStartup));
+    expect(order(retireStartup)).toBeLessThan(order(deps.renamePath));
+    expect(order(retireStartup)).toBeLessThan(order(deps.mkdirp));
+    expect(result.startup).toEqual({ lines: ["Removed the systemd user unit openrig-daemon-abc.service that started this home's daemon at login, and its private environment file."], remaining: [] });
+  });
+
+  it("never stops the destroy: a retirement that throws is named, with the command that finishes it, and the state still goes", async () => {
+    const deps = makeDestroyDeps({ exists: vi.fn(() => true), retireStartup: vi.fn(async () => { throw new Error("config unreadable"); }) });
+    const result = await executeDestroy(plan("/home/you/.openrig"), deps);
+    expect(deps.removePath).toHaveBeenCalledWith("/home/you/.openrig");
+    expect(result.stateRecreated).toBe(true);
+    expect(result.startup).toEqual({ lines: ["This home's start-at-login registration couldn't be checked or removed: config unreadable"], remaining: ["rig daemon startup off"] });
+  });
+
+  it("a port that doesn't clear leaves the state, and so the registration, as they are", async () => {
+    const retireStartup = vi.fn(async () => ({ lines: [], remaining: [] }));
+    const deps = makeDestroyDeps({ exists: vi.fn(() => true), retireStartup, inspectListener: vi.fn(async () => ({ kind: "openrig" as const })) });
+    await executeDestroy(plan("/home/you/.openrig"), deps);
+    expect(retireStartup).not.toHaveBeenCalled();
+  });
+
+  it("the stop's warning (a manager stop that fell back to SIGTERM) is one of destroy's warnings", async () => {
+    const deps = makeDestroyDeps({ stopDaemon: vi.fn(async () => "Whether an OS manager runs this daemon couldn't be read (no bus), so it was sent SIGTERM here.") });
+    const result = await executeDestroy(plan("/home/you/.openrig"), deps);
+    expect(result.warnings).toContain("Whether an OS manager runs this daemon couldn't be read (no bus), so it was sent SIGTERM here.");
+  });
+
+  it("rig destroy prints what it did about the registration and the exact commands left", async () => {
+    const destroyDeps = makeDestroyDeps({
+      exists: vi.fn(() => false),
+      retireStartup: vi.fn(async () => ({
+        lines: ["The systemd user unit openrig-daemon-abc.service that starts this home's daemon couldn't be unregistered: the systemd user manager can't be reached from this shell."],
+        remaining: ["systemctl --user disable openrig-daemon-abc.service", "systemctl --user daemon-reload"],
+      })),
+    });
+    const program = new Command();
+    program.exitOverride();
+    program.addCommand(destroyCommand({
+      configStore: { resolve: () => ({ daemon: { port: 7433, host: "127.0.0.1" }, db: { path: "/tmp/db" }, transcripts: { enabled: true, path: "/tmp/tx" } }) },
+      destroyDeps,
+    }));
+    const { logs, exitCode } = await captureLogs(async () => {
+      await program.parseAsync(["node", "rig", "destroy", "--state", "--yes", "--confirm", DESTROY_CONFIRM_TOKEN]);
+    });
+    expect(exitCode).toBeUndefined();
+    const output = logs.join("\n");
+    expect(output).toContain("  starts at login: The systemd user unit openrig-daemon-abc.service that starts this home's daemon couldn't be unregistered: the systemd user manager can't be reached from this shell.");
+    expect(output).toContain("  starts at login, still to do (run these as this user, from a login session):\n    systemctl --user disable openrig-daemon-abc.service\n    systemctl --user daemon-reload");
+  });
+});
+
 describe("destroy command", () => {
   it("requires exactly one destroy scope", async () => {
     const program = new Command();
@@ -484,5 +551,44 @@ describe("destroy command", () => {
     expect(exitCode).toBeUndefined();
     expect(logs.join("\n")).toContain("DESTROY PLAN");
     expect(logs.join("\n")).toContain("bad config json");
+  });
+});
+
+describe("a private file the retirement couldn't remove is named where it is once the state has gone", () => {
+  const env = "/home/you/.openrig/daemon-startup.env";
+  const plan = (backup: boolean) => ({
+    scope: "state" as const, backup, stateRoot: "/home/you/.openrig", daemonHost: "127.0.0.1", daemonPort: 7433, managedTmuxSessions: [],
+    targets: [{ path: "/home/you/.openrig", kind: "state_root" as const, ...(backup ? { backupPath: "/home/you/.openrig.backup" } : {}) }], warnings: [],
+  });
+  const retired = () => vi.fn(async () => ({ lines: [`${env} couldn't be removed (EACCES: permission denied)`], remaining: [`rm -f ${env}`], left: [env] }));
+
+  it("with --backup: it went into the backup, and the command that removes it names it there", async () => {
+    const deps = makeDestroyDeps({ exists: vi.fn(() => true), retireStartup: retired() });
+    const result = await executeDestroy(plan(true), deps);
+    // Where it is now, joined as destroy joins it: native separators on each platform.
+    const inBackup = join("/home/you/.openrig.backup", "daemon-startup.env");
+    expect(result.startup).toEqual({
+      lines: [`${env} couldn't be removed (EACCES: permission denied)`, `${env} went into the backup with the rest, at ${inBackup}: it can hold secrets, so remove it there.`],
+      remaining: [`rm -f ${shellWord(inBackup)}`],
+    });
+  });
+
+  it("without --backup: it was removed with the rest, and no command is left for it", async () => {
+    const deps = makeDestroyDeps({ exists: vi.fn(() => true), retireStartup: retired() });
+    const result = await executeDestroy(plan(false), deps);
+    expect(result.startup).toEqual({ lines: [`${env} couldn't be removed (EACCES: permission denied)`, `${env} was removed with the rest.`], remaining: [] });
+  });
+});
+
+describe("retiring the registration needs only the home: a config that can't be read doesn't keep it", () => {
+  it("a malformed config.json: this home's own install, with the defaults", async () => {
+    const install = await startupInstallForRetirement(async () => { throw new Error("Config file at /home/you/.openrig/config.json is malformed. Fix the JSON or reset with: rig config reset"); });
+    expect(install.home).toBe(resolve(OPENRIG_DIR));
+    expect(install.port).toBe("7433");
+  });
+
+  it("a config that reads: the install it gives", async () => {
+    const given = { home: "/home/you/.openrig" } as unknown as StartupInstall;
+    expect(await startupInstallForRetirement(async () => given)).toBe(given);
   });
 });
