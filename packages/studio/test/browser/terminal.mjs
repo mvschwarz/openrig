@@ -192,8 +192,9 @@ window.harness.run = async () => {
   await until(() => !announced(), 3000); agentSays("Approve? y or n\r\n"); await until(announced, 3000);
   check("and the next prompt is announced on its own", announced().trim() === "Approve? y or n", announced().slice(0, 200));
   // Output with xterm's own words for dropped lines in it was taken for dropped lines, and read again every second.
-  await until(() => !announced(), 3000); agentSays("Too much output to announce, navigate to rows manually to read\r\n"); await until(announced, 3000); await until(() => !announced(), 3000);
-  check("output that quotes xterm's words for dropped lines is announced once", !(await until(announced, 2500)), announced().slice(0, 200));
+  await until(() => !announced(), 3000); agentSays("Too much output to announce, navigate to rows manually to read\r\n");
+  const quoted = await until(() => announced().includes("Too much output"), 3000) && await until(() => !announced(), 3000);
+  check("output that quotes xterm's words for dropped lines is announced once", quoted && !(await until(announced, 2500)), `${quoted ? "again" : "never, or never cleared"}: ${announced().slice(0, 200)}`);
   main().querySelector("#tlive").append(" · ~/code/site/a-long-worktree-name/packages/studio/web/places/agents/and/a/few/more/folders · started 26 Nov, 4:20 PM");
   dots().focus(); dots().click(); await until(() => document.activeElement === srItem(), 2000);
   const panel = more().querySelector(".or-menu-panel").getBoundingClientRect(), termBar = main().querySelector(".v2a-termbar").getBoundingClientRect();
