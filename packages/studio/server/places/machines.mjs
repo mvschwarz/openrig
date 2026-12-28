@@ -16,6 +16,7 @@ import { readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { pairedNameOf } from "../../web/places/agents/names.mjs";   // one name per machine, as the Agents tree shows it
 import { promptCommandOf, promptProgramOf } from "./lib/prompt-command.mjs";
+import { seatSleepOf } from "../../web/kit/agent-state.mjs";   // an agent asleep on that machine, the same as this machine's
 const HOST_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const SEAT = /^[^\s@]{1,120}@[^\s@]{1,120}$/;
 // The machine's own page (an added machine has its own page, with Accounts, behind the same OpenRig sign-in), as
@@ -193,6 +194,8 @@ export function agentOf(n, machineId) {
   const st = nodeState(n), startup = st === "stopped" || st === "exited" || st === "detached" ? null : startupOf(n);
   return { id: `m:${machineId}:${seat}`, seat, name, rig: str(n.rigName) ?? rig, app: str(n.runtime, 40), pod: Object.prototype.hasOwnProperty.call(n, "podNamespace") ? str(n.podNamespace, 80) ?? "" : (str(n.logicalId) ?? "").split(".")[0],
     state: st, model: str(n.model, 80), role: str(n.role, 80),
+    // Asleep on that machine: its Core's idle stop or its wake (kit agent-state.mjs), the same as this machine's own agents.
+    ...((s) => (s ? { sleep: s } : {}))(seatSleepOf(n)),
     // The seat's own attach command on its machine, as Core gives it (rig ps): the exact step a page prints where Studio can't do it yet.
     attach: stepText(n.tmuxAttachCommand, 300),
     // Core's own activity and when it last moved, for Everything's states (working, idle, needs-input; 'Idle since …').

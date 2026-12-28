@@ -639,7 +639,7 @@ function chips(/** @type {import("./locations.mjs").Row[]} */ rows, /** @type {s
   // The five always show, so the row keeps its shape and "0 working now" is said; a 0 chip is greyed and
   // can't be picked (unless it's the one already picked). Stuck shows only when something is stuck.
   const n = (/** @type {string} */ f) => rows.filter((r) => inFilter(r, f)).length;
-  return html`<div class="or-chip-row v2-chips" role="group" aria-label=${VWORDS.show}>${FILTERS.filter((f) => (f !== "stuck" && f !== "other") || n(f) > 0 || filter === f).map((f) => {
+  return html`<div class="or-chip-row v2-chips" role="group" aria-label=${VWORDS.show}>${FILTERS.filter((f) => (f !== "stuck" && f !== "asleep" && f !== "other") || n(f) > 0 || filter === f).map((f) => {
     const zero = f !== "all" && n(f) === 0 && filter !== f;
     return html`<button class="or-chip ${zero ? "" : f === "needs" ? "warn" : f === "stuck" ? "bad" : ""}${zero ? " v2-chip-zero" : ""}" type="button" data-filter=${f} aria-pressed=${String(filter === f)} ?disabled=${zero} @click=${() => pick(f)}>${FILTER_WORDS[f]} <span class="or-chip-count">${n(f)}</span></button>`;
   })}</div>`;

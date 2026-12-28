@@ -4,7 +4,8 @@
 // daemon.post(p, body) is the one write (/api/mission-control/action). Both return { status, body }.
 import path from "node:path";
 import { createStore } from "./store.mjs";
-import { classify, toItem, referenceOf, itemKey } from "./items.mjs";
+import { classify, toItem, referenceOf, itemKey, addressIdentity } from "./items.mjs";
+import { heldWords } from "../../../web/kit/agent-state.mjs";
 import { streamsOf, factsOf } from "./workstreams.mjs";
 import { readStreams } from "./press-streams.mjs";
 
@@ -125,20 +126,36 @@ export async function requestContext({ viewer, daemon, cfg, netName = null, netI
   // A row's workstreams by the one rule (lib/workstreams.mjs): its own workstream:<id> tags first, then each registered workstream that
   // covers it, most specific first (a tag, its slice, mission, service, team, rig). The first is the row's workstream; the rest, alsoIn.
   const placed = (/** @type {any} */ it, /** @type {any} */ row) => { if (it) { const w = streamsOf(factsOf(row), streams); it.workstream = w.workstream; it.alsoIn = w.alsoIn; } return it; };
-  const item = (/** @type {any} */ row) => placed(asItem(row), row);
+  // Who is acting (the verified person; with none, the viewed person, as needs.mjs actingAs), never the "Viewing as" pick when one is verified.
+  const actor = viewer && "actorEntityId" in viewer ? (viewer.actorEntityId ? `${viewer.actorEntityId}@external` : viewer.actorSession || null) : personAddress(person);
+  /** Whether an address is the acting person. @param {unknown} address */
+  const actorIs = (address) => typeof address === "string" && !!address && typeof actor === "string" && !!actor
+    && (address === actor || (!!addressIdentity(actor) && addressIdentity(actor) === addressIdentity(address)));
+  /** A held reply its asker reads: not delivered yet, so they see only the wait, with nothing to press. Everyone
+   *  else sees the words and acts, recorded as themselves. A copy; the item itself (a shared read's) is never changed. @param {any} it */
+  const hideHeld = (it) => {
+    const h = it?.heldReply;
+    if (!h?.asker || !actorIs(h.asker)) return it;
+    const owner = typeof it.assignee?.name === "string" && it.assignee.name ? it.assignee.name : typeof it.for?.name === "string" && it.for.name ? it.for.name : "its owner";
+    return { ...it, body: heldWords.wait(owner, String(h.agent ?? "")), heldWait: true, readOnly: true,
+      ...(it.ask ? { ask: { ...it.ask, questions: null, detail: null, proposal: null } } : {}) };
+  };
+  const rawItem = (/** @type {any} */ row) => placed(asItem(row), row);
+  // This request's own reads hide a held reply from its asker (Work, History, a single item); the team's shared read (as) never does.
+  const item = (/** @type {any} */ row) => hideHeld(rawItem(row));
   // The team's items, each read as the person it's for: "you" on a card is that person, as their own Needs you reads it. Kept per person
   // for this request. @type {Map<string, { who: any, item: (row: any) => any }>}
   const asPeople = new Map();
   // A card with no person of its own is read as nobody's (never as whoever's request read it: the team's list is shared).
   const as = (/** @type {any} */ p) => {
-    if (p?.entityId && p.entityId === person?.entityId && !!p.unattributed === !!person?.unattributed) return { who, item };
+    if (p?.entityId && p.entityId === person?.entityId && !!p.unattributed === !!person?.unattributed) return { who, item: rawItem };
     const k = p?.entityId ? `${p.unattributed ? "~" : ""}${p.entityId}` : "\u0000nobody";
     if (!asPeople.has(k)) { const w = { ...who, person: p?.entityId ? p : null }, mk = asItemAs(w); asPeople.set(k, { who: w, item: (/** @type {any} */ row) => placed(mk(row), row) }); }
     return /** @type {{ who: any, item: (row: any) => any }} */ (asPeople.get(k));
   };
   const stream = (id) => (id ? byStream.get(id) ?? { id, name: id, code: null, coordinator: null, registered: false } : null);
   return {
-    person, agents, store, daemonId, who, item, as, layerOf, stream, streams, mine,
+    person, agents, store, daemonId, who, item, rawItem, as, layerOf, stream, streams, mine, actor, actorIs, hideHeld,
     layersKnown: att.ok, referencesKnown: refs.ok, workstreamsKnown: ws.ok, missing,
     // Everyone admitted acts; the view (the pick) is never needed to write. Who acted is the person the host resolved, or the admitted
     // email beside the item's own person (needs.mjs writerFor); it never comes from the page.

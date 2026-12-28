@@ -13,10 +13,13 @@ const ctx = {
   href: (r) => `#${new URLSearchParams(Object.entries(r).filter(([, v]) => typeof v === "string")).toString()}`,
   store: { get: (k, d) => (store.has(k) ? store.get(k) : d), set: (k, v) => store.set(k, v) },
   api: async (path, opts = {}) => {
+    if (path.endsWith("/wake-request")) { (H.wakeRequests ??= []).push(opts.body); return H.wakeAnswer ?? { ok: true, request: `qitem-wake-${opts.body.id}` }; }
     if (path.endsWith("/send")) {
       // sendHold: the send hasn't answered yet; noEcho: the record doesn't have the message yet; sendFail: refused.
       const hold = H.sendHold; H.sendHold = null; if (hold) await hold;
       if (H.sendFail) return { ok: false, why: "It's busy" };
+      // sendAsleep: a sleeping agent this computer can't wake from a message yet (the host's 409 asleep).
+      if (H.sendAsleep) return { ok: false, status: 409, asleep: true, cantWake: true, update: true, ...(H.asleepAbout ? { about: H.asleepAbout } : {}), why: "The agent isn't running." };
       H.sent.push(opts.body.text);
       if (!H.noEcho) H.messages = [...H.messages, { from: "me", by: "you", text: opts.body.text, at: new Date().toISOString() }];
       // sendUnknown: the send answered without saying whether it was delivered.
@@ -290,6 +293,27 @@ window.harness.run = async () => {
   const hidden = [...document.querySelectorAll("[data-earlier-msgs] .vh")], pageHeight = () => document.scrollingElement.scrollHeight, withNames = pageHeight();
   for (const n of hidden) n.style.display = "none";
   check("an earlier session's hidden names don't stretch the page", hidden.length === 30 && withNames === pageHeight(), `${hidden.length} names: ${withNames} -> ${pageHeight()}`);
+  h.leave();
+  // An agent asleep, on a computer whose OpenRig can't wake it from a message yet: Not sent, the way forward first, the update line, and one
+  // queue request with what it was about; its words stay, in its queue, across a reload, and go only on its own hand-off in the record.
+  H.messages = [msg(1)]; H.canSend = true; H.noEcho = true; _forgetConversations();
+  agent.about = { sleep: { state: "asleep", reason: null, lastWokeAt: null, wakeStartedAt: null } }; H.sendAsleep = true; H.asleepAbout = "About (qitem-20261227000000-abcd): The plan\n\n";
+  await h.open();
+  const pend = () => document.querySelector("#cv [data-pending]");
+  h.ta().value = "Are you there?"; h.ta().dispatchEvent(new Event("input")); document.querySelector("#send").requestSubmit(); await h.wait(300);
+  check("asleep: Not sent, the way forward first, the update line, and one queue request",
+    !!pend()?.matches("[data-no-wake]") && /lead is asleep, and a message can't wake it on this machine yet\. A queue request does\./.test(pend()?.textContent ?? "") && /Updating OpenRig on .+ lets messages wake it too\./.test(pend()?.textContent ?? "") && !!pend()?.querySelector("[data-wake-request]"), pend()?.textContent);
+  await h.reload();
+  pend()?.querySelector("[data-wake-request]")?.click(); await h.wait(300);
+  check("asleep: the queue request files the words once, with what they were about and the bubble's own id; the words stay, in its queue",
+    H.wakeRequests?.length === 1 && H.wakeRequests[0].text === "About (qitem-20261227000000-abcd): The plan\n\nAre you there?" && /^[a-f0-9]{24}$/.test(H.wakeRequests[0].id) && !!pend()?.matches("[data-queued]") && /In lead's queue/.test(pend()?.textContent ?? ""), `${JSON.stringify(H.wakeRequests)} ${pend()?.textContent}`);
+  await h.reload();
+  check("asleep: after a reload, still in its queue", !!pend()?.matches("[data-queued]"), pend()?.textContent);
+  H.messages = [...H.messages, { from: "agent", text: "Something else.", at: new Date(Date.now() + 1000).toISOString(), id: "m-wake-3" }]; await h.wait(2400);
+  check("asleep: an unrelated line never takes the queued words away", !!pend()?.matches("[data-queued]"), pend()?.textContent ?? "");
+  H.messages = [...H.messages, { from: "other", sender: "you", handoff: true, qitemId: `qitem-wake-${H.wakeRequests[0].id}`, text: "Are you there?", at: new Date(Date.now() + 2000).toISOString(), id: "m-wake-4" }]; await h.wait(2400);
+  check("asleep: once its request is in the record, the queued words go", !pend(), pend()?.textContent ?? "");
+  H.sendAsleep = false; H.noEcho = false; agent.about = undefined;
   h.leave();
   return out;
 };

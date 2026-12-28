@@ -35,6 +35,7 @@ import createCoreNetwork, { ADDRESS as NETWORK_ADDRESS } from "../modules/networ
 import { readNetworkMessages } from "./places/lib/network-messages.mjs";   // a network agent's direct messages, for its Conversation
 import { MARK_FILES, MARK_HEAD, markBytes, markManifest } from "../web/kit/mark.mjs";
 import { GROUPS } from "../web/kit/topology.mjs";   // the five groups a network agent can sit in
+import { seatSleepOf } from "../web/kit/agent-state.mjs";   // an agent asleep: Core's idle stop and its wake, from Core's own fields only
 import { seatKnowledge, seatFile, filesRefOf } from "./places/lib/seatknow.mjs";
 import { seatCwdOf, storeFor } from "./places/lib/context.mjs";
 import { publishStreams } from "./places/lib/press-streams.mjs";   // at start: the workstreams' copy in this Studio's own Press, for a Studio showing it from another machine
@@ -722,6 +723,9 @@ export function aboutOf(node, { logicalId = null, networkAlias = null, network =
     lastActivity: iso(node.lastActivity) ?? iso(node.lastActivityAt), hostSelfId: str(node.hostSelfId, 120),
     // Core's own arbitrated activity (activityState.display), rendered as is, never re-arbitrated. null = not given.
     activity: startup ? "needs-input" : ["working", "idle", "needs-input", "unknown"].includes(node.activityState?.display) ? node.activityState.display : null,
+    // Asleep: Core stopped it while idle and new work wakes it (standbyStopped), or its wake is under way, waiting for room, or failed (Core's
+    // lifecycle word). The page says asleep, never Offline. Nothing else is ever read as asleep (kit agent-state.mjs).
+    ...((s) => (s ? { sleep: s } : {}))(seatSleepOf(node)),
     // Why it needs input (Core's arbitrated reason, e.g. permission_prompt), for the agent page's true state and Terminal banner;
     // and its working folder as Files can open it ({ root, path } under a Files root; null otherwise), for About's 'Open its folder in Files'.
     needsInput: startup?.needsInput ?? str(node.activityState?.needsInput?.reason, 40), folder: folderIn(roots, node.cwd),
@@ -1237,6 +1241,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // in exactly that shape: tag studio-ask (and, for someone sending as another person, one acted-by:<who> tag naming who typed it), a
   // non-local hostId, nudge on, and no other field (no park, no route, no repo, no classes).
   const ASK_FIELDS = ["body", "destinationSession", "hostId", "nudge", "sourceSession", "summary", "tags"];
+  // A sleeping agent's queue request (the Conversation's "Send as a queue request"): one row to this computer's own seat, in exactly this
+  // shape: tag studio-ask alone, nudge on, no hostId (it stays here), its id from the page's (qitem-wake-<hex>, so a retry files the same).
+  const WAKE_ASK_FIELDS = ["body", "destinationSession", "nudge", "qitemId", "sourceSession", "summary", "tags"];
+  const wakeAsk = (p, b) => p === "/api/queue/create" && !!b && typeof b === "object" && JSON.stringify(Object.keys(b).sort()) === JSON.stringify(WAKE_ASK_FIELDS)
+    && typeof b.qitemId === "string" && /^qitem-wake-[a-f0-9]{16,40}$/.test(b.qitemId) && Array.isArray(b.tags) && b.tags.length === 1 && b.tags[0] === "studio-ask" && b.nudge === true
+    && typeof b.destinationSession === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(b.destinationSession)
+    && typeof b.sourceSession === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(b.sourceSession)
+    && typeof b.body === "string" && b.body.length >= 1 && b.body.length <= 4000 && typeof b.summary === "string" && b.summary.length <= 120;
   const studioAsk = (p, b) => p === "/api/queue/create" && !!b && typeof b === "object"
     && JSON.stringify(Object.keys(b).sort()) === JSON.stringify(ASK_FIELDS)
     && Array.isArray(b.tags) && b.tags[0] === "studio-ask" && (b.tags.length === 1 || (b.tags.length === 2 && typeof b.tags[1] === "string" && /^acted-by:[^\s,]{1,200}$/.test(b.tags[1]))) && b.nudge === true
@@ -1332,7 +1344,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     && JSON.stringify(Object.keys(b)) === JSON.stringify(["person"]) && typeof b.person === "string" && /^[^\s,]{1,200}$/.test(b.person);
   const daemonPost = async (p, body, timeoutMs = 15000) => {
     const talk = studioTalk(p, body), decide = linkDecide(p, body);
-    if (!DAEMON_WRITES.has(p) && !DECISION_WRITE.test(p) && !contextCheck(p, body) && !contextPropose(p, body) && !decisionNotice(p, body) && !studioAsk(p, body) && !studioCorrection(p, body) && !talk && !linkStart(p, body) && !linkAttempt(p, body) && !decide && !linkForget(p, body) && !linkFeed(p, body) && !linkAccept(p, body) && !networkRequest(p, body)) return { status: 403, body: { error: "not a write this machine makes" } };
+    if (!DAEMON_WRITES.has(p) && !DECISION_WRITE.test(p) && !contextCheck(p, body) && !contextPropose(p, body) && !decisionNotice(p, body) && !studioAsk(p, body) && !wakeAsk(p, body) && !studioCorrection(p, body) && !talk && !linkStart(p, body) && !linkAttempt(p, body) && !decide && !linkForget(p, body) && !linkFeed(p, body) && !linkAccept(p, body) && !networkRequest(p, body)) return { status: 403, body: { error: "not a write this machine makes" } };
     const bearer = p.startsWith("/api/terminal/") || talk ? (cfg.terminalBearer || cfg.bearer) : cfg.bearer;
     const sent = talk ? { host: body.host, session: body.session, text: body.text, readsBack: true } : decide ? { request: body.request, decision: body.decision } : body;
     const session = talk ? body.author : decide ? body.author : undefined;
@@ -2136,7 +2148,11 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const kernel = kernelMember(a.rig, about.logicalId);
           const name = kernel?.name ?? label;
           const whatFor = str(typeof node?.agentSummary === "string" ? node.agentSummary.trim() : null, 300) ?? kernel?.whatFor ?? null;
-          return { ...a, ...(name ? { name, seatName: a.name } : {}), about: { ...about, ...(whatFor ? { whatFor } : {}) } };
+          // Asleep (Core stopped it while idle; new work wakes it): its Conversation stays open, so a message can be sent (and a queue request
+          // wakes it). Its history shows once it's awake (its record is read only from a running agent yet).
+          const sleepy = about.sleep && about.sleep.state !== "wake_failed" && a.conversationWhy === "not-running";
+          const open = sleepy ? (({ conversationWhy, ...rest }) => ({ ...rest, capabilities: { ...a.capabilities, conversation: true } }))(a) : a;
+          return { ...open, ...(name ? { name, seatName: a.name } : {}), about: { ...about, ...(whatFor ? { whatFor } : {}) } };
         });
     // server side only: the wall's batched read needs each agent's conversation id; never sent to the page. A complete roster is authoritative,
     // so a binding it no longer lists drops its kept read here, even if no wall read runs while the agent is away.
@@ -3397,7 +3413,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         return json(res, 200, { watch: true, type: typingNow === "on", ...(typingNow === "on" ? {} : { typing: typingNow }),
           ws: `/api/studio/machines/${encodeURIComponent(t.machine.id)}/agents/${encodeURIComponent(t.seat)}/terminal/ws`, session: t.seat, text: "" });
       }
-      const m = p.match(/^\/api\/studio\/agents\/([^/]+)\/(conversation|send|terminal|terminal-size|work|knows|told|check|propose|sessions|earlier)$/);
+      const m = p.match(/^\/api\/studio\/agents\/([^/]+)\/(conversation|send|terminal|terminal-size|work|knows|told|check|propose|sessions|earlier|wake-request)$/);
       if (m) {
         const id = decodeURIComponent(m[1]), what = m[2];
         if (what === "work") {
@@ -3537,7 +3553,26 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           // Core refuses a send while the seat is at its own prompt (needs-input, e.g. a selection_prompt). The page says
           // where to answer it instead of only "waiting for input".
           const waiting = code === 409 && (s?.needsInput === true || /needs[-_ ]?input|selection[-_ ]prompt|waiting for input/i.test(`${s?.result ?? ""} ${s?.code ?? ""} ${s?.reason ?? ""}`));
+          // Asleep, and this computer's OpenRig refused rather than woke it (it wakes a seat only for queue work yet): said as such, with the
+          // queue request that does wake it, and that updating lets messages wake it too. Only Core's own idle stop reads asleep (the last served
+          // roster's about.sleep); any other refusal is said as before. What it was about goes back too, for that queue request.
+          const asleep = code === 409 && !waiting && agentsServed.good?.agents?.find((x) => x.id === id)?.about?.sleep?.state === "asleep";
+          if (asleep) return json(res, 409, { ok: false, asleep: true, cantWake: true, update: true, ...(line ? { about: line } : {}), why: s?.reason ?? "Not sent." });
           return json(res, code, { ok: false, why: s?.reason ?? "Not sent.", ...(waiting ? { waiting: true } : {}) });
+        }
+        // A message to a sleeping agent its computer can't wake from a message yet: one queue request (which does wake it), sent as this
+        // computer's person (actorOf). The page's id makes a retry file the same request, never a second.
+        if (what === "wake-request" && req.method === "POST") {
+          let b; try { b = JSON.parse(await readBody(req) || "{}"); } catch { return json(res, 400, { ok: false, why: "Not a valid message." }); }
+          const text = String(b?.text ?? "").trim(), rid = String(b?.id ?? "");
+          if (!text || text.length > 4000 || !/^[a-f0-9]{16,40}$/.test(rid)) return json(res, 400, { ok: false, why: "That message can't go in the queue." });
+          const actor = (await actorOf(req).catch(() => null))?.id ?? null;
+          const qitemId = `qitem-wake-${rid}`;
+          const q = await daemonPost("/api/queue/create", { body: text, destinationSession: a.seat, sourceSession: actor ? `${actor}@external` : UNATTRIBUTED_PERSON, qitemId,
+            summary: text.split("\n")[0].slice(0, 120), nudge: true, tags: ["studio-ask"] }).catch(() => ({ status: 0, body: null }));
+          if (q.status === 200 || q.status === 201 || (q.status === 409 && (q.body?.error === "qitem_id_reuse" || q.body?.code === "qitem_id_reuse"))) return json(res, 200, { ok: true, request: qitemId });
+          if (!q.status || q.status >= 500) return json(res, 502, { ok: false, unknown: true, why: "We couldn't confirm it went in the queue. Check its queue in Work before you send it again." });
+          return json(res, 502, { ok: false, why: "It wasn't put in the queue." });
         }
       }
       // No Files host: the roots read is an ordinary answer, 200 with the plain reason (no 503 in the browser console); the

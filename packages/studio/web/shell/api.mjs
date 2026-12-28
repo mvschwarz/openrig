@@ -3,7 +3,8 @@
 // The `unreachable: true` answer (the network couldn't be reached) used to be dropped here, so the composer said "Not sent: The network isn't
 // reachable right now." instead of the designed "Not sent. <network> can't be reached right now. Your message is still here, so try again."
 // (the host answered 409 with unreachable:true; the page never saw it).
-// An error answer keeps the host's `waiting: true` (a send refused while the seat waits on a choice in its terminal): it
+// An error answer keeps a sleeping agent's refusal (asleep, cantWake, update and what it was about, for its queue request) and a
+// maybe-filed request's unknown. It keeps the host's `waiting: true` (a send refused while the seat waits on a choice in its terminal): it
 // was dropped here, so neither the agent page nor a Needs you card ever said where to answer it.
 // An error answer keeps the host's short machine `reason` (e.g. People's "Add me" 409 reason "someone": another tab set someone up
 // first). It was dropped here, so a page could only branch on a stub's reason, never the real one.
@@ -28,7 +29,7 @@ export async function api(path, init = {}) {
   const unreached = GATEWAY_DOWN.has(res.status) && !studioAnswer;
   noteReach(unreached ? 0 : res.status);
   const terminalUnavailable = body?.code === 4503 && /^\/api\/studio\/machines\/[^/]+\/agents\/[^/]+\/terminal$/.test(path);
-  if (!res.ok) return { ok: false, status: res.status, ...(unreached ? { unreached: true } : {}), ...(terminalUnavailable ? { code: 4503 } : typeof body?.code === "string" && /^[a-z_]{1,40}$/.test(body.code) ? { code: body.code } : {}), ...(typeof body?.outcome === "string" ? { outcome: body.outcome } : {}), ...(body?.terminal === true ? { terminal: true } : {}), ...(body?.waiting === true ? { waiting: true } : {}), ...(body?.unreachable === true ? { unreachable: true } : {}), ...(typeof body?.kind === "string" && /^[a-z_]{1,40}$/.test(body.kind) ? { kind: body.kind } : {}), ...(typeof body?.reason === "string" && /^[a-z_-]{1,40}$/.test(body.reason) ? { reason: body.reason } : {}),
+  if (!res.ok) return { ok: false, status: res.status, ...(unreached ? { unreached: true } : {}), ...(terminalUnavailable ? { code: 4503 } : typeof body?.code === "string" && /^[a-z_]{1,40}$/.test(body.code) ? { code: body.code } : {}), ...(typeof body?.outcome === "string" ? { outcome: body.outcome } : {}), ...(body?.terminal === true ? { terminal: true } : {}), ...(body?.waiting === true ? { waiting: true } : {}), ...(body?.asleep === true ? { asleep: true } : {}), ...(body?.cantWake === true ? { cantWake: true } : {}), ...(body?.update === true ? { update: true } : {}), ...(body?.asleep === true && typeof body?.about === "string" && body.about.length <= 600 ? { about: body.about } : {}), ...(body?.unknown === true ? { unknown: true } : {}), ...(body?.unreachable === true ? { unreachable: true } : {}), ...(typeof body?.kind === "string" && /^[a-z_]{1,40}$/.test(body.kind) ? { kind: body.kind } : {}), ...(typeof body?.reason === "string" && /^[a-z_-]{1,40}$/.test(body.reason) ? { reason: body.reason } : {}),
     // A refused write's own account of the item as it is now: Needs you's 409 'changed' carries the closed item (so the page can tell this
     // answer having landed from someone else's), where it was already answered, what happened next on another machine, and whether part
     // of a multi-part answer was taken. Dropping them made every such answer read "isn't waiting on you any more".

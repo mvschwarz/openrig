@@ -234,7 +234,7 @@ export async function machineAgent(el, route, ctx, signal, ui) {
   /** @type {Map<string, string>} */ let asks = new Map();
   const stateNow = () => {
     const row = rowOf(a, { machine: name, machineId: machine, seen: typeof r.readAt === "string" ? r.readAt : undefined, asks });
-    return stateOf({ kind: row.kind, last: row.last, askAt: row.ask, seen: !!row.seen, seenAt: row.seen });
+    return stateOf({ kind: row.kind, last: row.last, askAt: row.ask, seen: !!row.seen, seenAt: row.seen, sleep: row.sleep });
   };
   for (const row of rows) if (row[0] === "State") row[1] = stateNow().words;   // About's State row: the same words as the chip
   const chip = () => {

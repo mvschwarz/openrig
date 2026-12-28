@@ -7,6 +7,7 @@
 import { html, render, nothing, mount } from "../../shell/tpl.mjs";
 import { otherMachinesAgents, MWORDS, hereName, hhmm } from "./machines.mjs";
 import { isNotSignedInBanner } from "./signin-banner.mjs";
+import { sleepCard } from "../../kit/agent-state.mjs";   // an agent asleep: its words
 
 export const EWORDS = {
   subtitle: (/** @type {number} */ a, /** @type {number} */ m) => `${a} agent${a === 1 ? "" : "s"} on ${m} machine${m === 1 ? "" : "s"}`,
@@ -61,16 +62,20 @@ export function rowOf(a, where) {
   const activity = a.about?.activity ?? a.activity ?? null, last = a.about?.lastActivity ?? a.lastActivity ?? null;
   const ask = where.asks.get(where.machineId ? `${where.machineId}/${a.seat ?? a.id}` : a.id) ?? null;
   const offline = !!where.seen || OFFLINE_STATES.has(a.state);
+  // Asleep: Core stopped it while idle and new work wakes it, or its wake is under way (kit agent-state.mjs, Core's own fields only). Not
+  // Offline and not a problem; only a failed wake is (stuck). A machine Studio can't reach says last seen, as before.
+  const sleep = where.seen ? null : a.about?.sleep ?? a.sleep ?? null;
   // Only Core's own 'idle' is idle; an activity Core doesn't know (or didn't send) is 'not known', never counted as Idle.
-  const kind = offline ? "offline" : activity === "needs-input" ? "prompt" : activity === "working" ? "working" : ask ? "asked" : activity === "idle" ? "idle" : "unknown";
+  const kind = sleep ? (sleep.state === "wake_failed" ? "wake_failed" : "asleep") : offline ? "offline" : activity === "needs-input" ? "prompt" : activity === "working" ? "working" : ask ? "asked" : activity === "idle" ? "idle" : "unknown";
   return { a, id: a.id, name: a.name, rig: a.rig ?? "", pod: a.pod ?? "", app: a.app, machine: where.machine, machineId: where.machineId, seen: where.seen ?? null,
-    kind, last, ask, needsMe: kind === "prompt" || !!ask, stuck: false };   // stuck: when Core reports a restart loop (not yet a field), never guessed
+    kind, last, ask, needsMe: kind === "prompt" || !!ask, stuck: kind === "wake_failed", sleep };   // stuck: a failed wake; a restart loop isn't a field yet, never guessed
 }
 
 /** The words for a row's state, as a person reads it. @param {ReturnType<typeof rowOf>} r */
 export function stateLine(r) {
   // A machine that couldn't be reached shows its agents as last seen: never claimed offline, which isn't known.
   if (r.seen) { const t = hhmm(r.seen); return t ? MWORDS.lastSeenAt(t) : EWORDS.offline; }
+  if (r.sleep) return sleepCard(r.sleep)?.words ?? EWORDS.notKnown;
   if (r.kind === "offline") { const t = r.last ? hhmm(r.last) : ""; return t ? EWORDS.offlineSince(t) : EWORDS.offline; }
   if (r.kind === "prompt") { const m = mins(r.last); return m === null ? EWORDS.promptNow : EWORDS.prompt(m); }
   if (r.kind === "working") { const m = mins(r.last); return m === null || m < 1 ? EWORDS.workingNow : EWORDS.workingFor(m); }

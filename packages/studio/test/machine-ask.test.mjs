@@ -65,7 +65,7 @@ test("host.mjs lets a queue create through only in exactly the Ask row's shape",
   ]) assert.equal(studioAsk("/api/queue/create", b), false, name);
   assert.equal(studioAsk("/api/queue/update", row), false);
   // The guard refuses everything else (studioTalk, the paired machines' one other narrow shape, sits beside it).
-  assert.match(src, /!decisionNotice\(p, body\) && !studioAsk\(p, body\) && !studioCorrection\(p, body\) && !talk && !linkStart\(p, body\) && !linkAttempt\(p, body\) && !decide && !linkForget\(p, body\) && !linkFeed\(p, body\) && !linkAccept\(p, body\) && !networkRequest\(p, body\)\) return \{ status: 403/);   // + the link's two writes and Forget's; + a library's correction row (library-correction.test.mjs)
+  assert.match(src, /!decisionNotice\(p, body\) && !studioAsk\(p, body\) && !wakeAsk\(p, body\) && !studioCorrection\(p, body\) && !talk && !linkStart\(p, body\) && !linkAttempt\(p, body\) && !decide && !linkForget\(p, body\) && !linkFeed\(p, body\) && !linkAccept\(p, body\) && !networkRequest\(p, body\)\) return \{ status: 403/);   // + the link's two writes and Forget's; + a library's correction row (library-correction.test.mjs)
 });
 
 // An Ask's answer stayed in the agent's terminal and the request stayed pending (it tried a reply row a one-way
@@ -102,4 +102,16 @@ test("someone admitted with no person of their own asks too: as the viewed perso
   // A verified person sends as themselves, with nothing extra.
   await run({ entityId: "maya", actorEntityId: "sam" }); assert.deepEqual([sent.at(-1).sourceSession, sent.at(-1).tags], ["sam@external", [ASK_TAG]]);
   assert.equal("who" in AWORDS, false);
+});
+
+// A sleeping agent's queue request (the Conversation's "Send as a queue request"): one row to this computer's own seat, in exactly its shape.
+test("host.mjs lets a sleeping agent's queue request through only in its own shape: qitem-wake id, studio-ask alone, no hostId", () => {
+  const src = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
+  const def = src.slice(src.indexOf("const WAKE_ASK_FIELDS"), src.indexOf("const studioAsk"));
+  const wakeAsk = new Function(`${def}; return wakeAsk;`)();
+  const ok = { body: "Are you there?", destinationSession: "lead@team", nudge: true, qitemId: "qitem-wake-0123456789abcdef01234567", sourceSession: "maya@external", summary: "Are you there?", tags: ["studio-ask"] };
+  assert.equal(wakeAsk("/api/queue/create", ok), true);
+  for (const bad of [{ ...ok, hostId: "box2" }, { ...ok, qitemId: "qitem-held-0123456789abcdef" }, { ...ok, tags: ["studio-ask", "acted-by:x"] }, { ...ok, nudge: false }, { ...ok, body: "" }])
+    assert.equal(wakeAsk("/api/queue/create", bad), false, JSON.stringify(bad).slice(0, 80));
+  assert.equal(wakeAsk("/api/queue/update", ok), false);
 });

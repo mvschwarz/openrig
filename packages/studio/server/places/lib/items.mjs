@@ -4,6 +4,7 @@
 // stays missing (null) and the page says so in words.
 
 import { proposalOf } from "./decision-record.mjs";
+import { heldWords } from "../../../web/kit/agent-state.mjs";   // a held reply's card title
 import { shownAddress } from "../../../web/places/agents/address.mjs";
 
 export const STATE_WORDS = Object.freeze({
@@ -375,6 +376,23 @@ export const systemRow = (row) => {
     || (backlog[1].includes("=>") && summary.startsWith(`Stuck sweep: unclaimed-backlog on ${backlog[1].split("=>")[0]}, for its delegation parent ${backlog[1].split("=>").slice(1).join("=>")} (`));
 };
 /**
+ * A held reply (an agent holding its answer for its owner's approval) files one row per held answer to that owner, tagged held-reply and
+ * held-for:<the request it answers> (held-for:chat:<the asker's address> for a chat message), with a question 'send' (approve / decline) and
+ * the exact answer as its body. It's one only when the tag AND the 'send' question are both there. -> { for: row id | null, asker } or null.
+ * @param {string[]} tags @param {any} q
+ */
+export function heldReplyOf(tags, q) {
+  if (!tags.includes("held-reply") || !Array.isArray(q) || !q.some((x) => x?.id === "send")) return null;
+  const f = (tags.find((t) => t.startsWith("held-for:")) ?? "").slice(9);
+  const asker = f.startsWith("chat:") && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(f.slice(5)) ? f.slice(5) : null;
+  return { for: !asker && ID.test(f) ? f : null, asker };
+}
+/** The person a held reply answers, as the card names them: "you", their name, or their address's first part. @param {string} address @param {any} who */
+export function heldPerson(address, who = {}) {
+  const p = /** @type {any} */ (classify(address, who));
+  return p.kind === "you" ? "you" : (typeof p.name === "string" && p.name) || address.split("@")[0];
+}
+/**
  * @param {any} row a Core queue row
  * @param {{ who?: Parameters<typeof classify>[1], refs?: (id: string, tags: string[]) => any, layer?: (id: string, row: any) => string }} [opts]
  * @returns {import("../../../web/types").Item | null}
@@ -397,6 +415,10 @@ export function toItem(row, { who = {}, refs = () => null, layer = () => "curren
   const shortForm = tags.includes("runner-permission") ? permissionParts(stored) : null, permission = wholeCommand(shortForm, row.body);
   const title = net ? net.title : out ? out.title : shortForm ? `${shortForm.lead} ${shortForm.command}` : namePeople(redactHub(answeredTitle(stored, who)), who);
   const q = Array.isArray(row.humanQuestions) ? row.humanQuestions : null;
+  // A held reply's title is the approval itself, "Approve <agent>'s answer to <person>?"; the answer is the card's body. Its asker from a
+  // request row is named once that row is read (needs.mjs); until then, by the agent alone.
+  const held = heldReplyOf(tags, q), heldWho = held ? /** @type {any} */ (classify(row.sourceSession, who)) : null;
+  const heldAgent = held ? (typeof heldWho?.name === "string" && heldWho.name ? heldWho.name : String(row.sourceSession ?? "").split("@")[0]) : "";
   const questionsOk = q === null || q.every((x) => x && typeof x.id === "string" && typeof x.question === "string" && Array.isArray(x.options) && x.options.length >= 2 && x.options.every((o) => o && typeof o.id === "string" && typeof o.label === "string"));
   // A request sent to a network agent is that agent's to answer, not Core's relay (daemon@kernel): named as the network names it.
   // Its address stays "" (no seat on this machine: nothing local acts on it); networkAddress is the network's address for it, so the page's
@@ -407,7 +429,8 @@ export function toItem(row, { who = {}, refs = () => null, layer = () => "curren
   const delegated = row.delegatedDecision;
   return {
     id: row.qitemId,
-    title: title ? cutWords(title, 160) : null,
+    title: held ? cutWords(heldWords.title(heldAgent, held.asker ? heldPerson(held.asker, who) : "the person who asked"), 160) : title ? cutWords(title, 160) : null,
+    ...(held ? { heldReply: { for: held.for, asker: held.asker, agent: heldAgent } } : {}),
     ...(permission ? { permission } : {}),
     ...(net ? { network: { from: net.from, ...(net.fromId ? { fromId: net.fromId } : {}), ...(net.fromAddress ? { fromAddress: net.fromAddress } : {}) } }
       : out ? { network: { from: null, to: out.to, ...(out.toId ? { toId: out.toId } : {}), ...(out.toAddress ? { toAddress: out.toAddress } : {}) } } : {}),

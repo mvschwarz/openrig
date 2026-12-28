@@ -1539,6 +1539,12 @@ export async function handle(req, res, args) {
     // OpenRig's own checks (the stuck sweep, wake escalations) are never items, so a link to one says what it is
     // instead of 'couldn't be read'.
     if (!it) return systemRow(one.body) ? json(res, 200, { ok: false, own: true, why: OWN_CHECK_WHY }) : json(res, 503, { ok: false, why: "This item couldn't be read." });
+    // A held reply to a request row: its asker is that row's sender, read now on the machine that has it, so its asker sees only the wait here too.
+    if (it.heldReply && !it.heldReply.asker && it.heldReply.for) {
+      const q = await Promise.resolve(at(`/api/queue/${encodeURIComponent(it.heldReply.for)}`)).catch(() => null);
+      const asker = q?.status === 200 && typeof q.body?.sourceSession === "string" ? q.body.sourceSession : null;
+      if (asker) Object.assign(it, c.hideHeld({ ...it, heldReply: { ...it.heldReply, asker } }));
+    }
     it.stream = c.stream(it.workstream);
     // Work's item page: Core's own stuck record and where the item is in its workflow, as the list says them (stuckOf, stepsFor).
     const stuck = stuckOf(one.body); if (stuck) it.stuck = stuck;

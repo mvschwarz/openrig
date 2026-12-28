@@ -398,7 +398,7 @@ test("connected chat agents read as the network side words them: Active (All onl
   assert.equal(by("ana-gemini").words, "Disconnected"); assert.equal(by("new-bot").words, "Connected");
   for (const f of ["working", "idle", "offline"]) assert.equal(inFilter(by("ana-chatgpt"), f), false, `Active isn't under ${f}`);
   assert.equal(inFilter(by("theo-claude"), "idle"), true); assert.equal(inFilter(by("ana-gemini"), "offline"), true); assert.equal(inFilter(by("new-bot"), "idle"), false);
-  assert.deepEqual(stateCounts(m.rows), { working: 0, needs: 0, stuck: 0, offline: 1, idle: 1, other: 2 }, "Active and Connected are Other, so the chips add up to All");
+  assert.deepEqual(stateCounts(m.rows), { working: 0, needs: 0, stuck: 0, offline: 1, idle: 1, asleep: 0, other: 2 }, "Active and Connected are Other, so the chips add up to All");
   assert.equal(inFilter(by("ana-chatgpt"), "other"), true); assert.equal(inFilter(by("new-bot"), "other"), true); assert.equal(inFilter(by("theo-claude"), "other"), false);
   const h = toHtml(cardsTpl(m, m.rows, parseScope(""), ctxOf(), "default"));
   assert.match(h, /data-agent="net:n1">[\s\S]*?<div class="or-agent-card-state working"><span class="or-dot working"><\/span>Active · 2 minutes ago<\/div>/);
