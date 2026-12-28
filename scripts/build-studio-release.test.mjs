@@ -234,6 +234,20 @@ test("build-package.sh stages Studio after the build stamp and before recording 
   assert.ok(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])), JSON.stringify(order));
 });
 
+// Without this, no agent had the app-building skill, which lived only inside the bundled SDK. build-package copies it
+// into the packaged openrig-core plugin from the SDK it just generated (so it follows the pin), refuses a release without it, and does it
+// before the substance roots are recorded.
+test("build-package.sh puts the pinned SDK's building-studio-apps skill in the packaged openrig-core plugin, or stops", () => {
+  const script = fs.readFileSync(new URL("./build-package.sh", import.meta.url), "utf8");
+  const order = ['build-studio-release.mjs" --out "$CLI_DIR/daemon/assets/studio"',
+    'STUDIO_APPS_SKILL="$CLI_DIR/daemon/assets/studio/sdk/skills/building-studio-apps"',
+    '[ -f "$STUDIO_APPS_SKILL/SKILL.md" ] || {',
+    'cp -R "$STUDIO_APPS_SKILL" "$CLI_DIR/daemon/assets/plugins/openrig-core/skills/building-studio-apps"',
+    '"$CLI_DIR/daemon/substance-surfaces.json"'].map((s) => script.indexOf(s));
+  assert.ok(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])), JSON.stringify(order));
+  assert.match(script, /\[ -f "\$STUDIO_APPS_SKILL\/SKILL\.md" \] \|\| \{ echo "[^"]+" >&2; exit 1; \}/, "a release without the skill stops");
+});
+
 test("the installed Studio SDK's own release code accepts the output", { skip }, async (t) => {
   const real = findPackage("@openrig/studio", fileURLToPath(new URL("../packages/cli/", import.meta.url)));
   if (!real || !fs.existsSync(path.join(real, "lib/releases/manifest.mjs"))) return t.skip("@openrig/studio is not installed");
