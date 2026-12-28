@@ -12,7 +12,15 @@ import { paceOf, lastNight, tabTime, markPlayed, startOf } from "./live-replay.m
 import { sliceStep, sliceClosed, slicePaused, sliceUnread } from "./plan.mjs";
 import { styles } from "./view.mjs";
 import { SLICE_PEEK, AGENT_PEEK, showMoment, shortName, sliceRef, namesOf } from "./live-sidebar.mjs";   // Live's readings in the drawer: a slice, an agent
-import { sentence, feedNames } from "./live.mjs";
+import { sentence, feedNames, liveWho } from "./live.mjs";
+// Who is looking, as the host's open read last said: one browser's viewer, the same for every level it draws; unknown
+// (nobody is "you") until a read says.
+let lastWho = liveWho(null);
+/** An open read's viewer: a read that failed is a view whose viewer isn't known, never the last one's (a Viewing as switch then a failed
+ *  read must not keep the first person's "you"). @param {any} open */
+export const heard = (open) => { lastWho = open && Array.isArray(open.events) ? liveWho(open.viewer, open.people) : liveWho(null); };
+/** Who is looking now, as the last open read said. */
+export const viewerNow = () => lastWho;
 import { readStuck, followStuck, stuckNowOf } from "./live-stuck.mjs";
 import { coverage } from "./live-cover.mjs";   // whether the page shows the whole log up to now (Live or Behind live)   // Core's stuck judgement (Work's own rule), the one Live says
 
@@ -61,6 +69,16 @@ const markOf = (q, now, lateMs) => (q.st === "done" ? "done" : onHold(q, now) ? 
 const VIEWS = ["work", "rows", "board", "diagram", "agents"];
 /** Whether Work is shown Live here. @param {any} r */
 export const isLive = (r) => r?.live === true;
+/** Live's fresh reads of one thing (a list, a roster, a plan), numbered: each answer is applied when it arrives, unless a later read of
+ *  the same thing was applied already. read() gives the usable answer or null. @param {AbortSignal} signal */
+export function newest(signal) {
+  let asked = 0, applied = 0;
+  return async (/** @type {() => any} */ read, /** @type {(v: any) => void} */ apply) => {
+    const n = ++asked, v = await Promise.resolve().then(read).catch(() => null);
+    if (signal.aborted || !v || n < applied) return;
+    applied = n; apply(v);
+  };
+}
 /** The view a project (Rows by default) or a mission (Board by default) is shown in. @param {any} r */
 export const viewOf = (r) => (VIEWS.includes(r?.as) ? r.as : defaultView(r));
 /** A level's own view: the workspace's Work, a project's Rows, a mission's Board. @param {any} r */
@@ -446,7 +464,7 @@ export function feedTpl({ rows, latest, live, ctx, project = "", cap = Infinity,
   const go = (/** @type {any} */ x) => (x.one ? ctx.href({ work: { ...(r ?? {}) }, peek: { kind: AGENT_PEEK, ref: x.l.r.to } }) : ctx.href({ work: { ...(r ?? {}) }, peek: { kind: SLICE_PEEK, ref: sliceRef(x.m.id, x.s.key, x.m.project || project) } }));
   const name = (/** @type {any} */ x) => (x.one ? String(x.l.r.title ?? "").trim() || LW_WORDS.untitled : x.s.title);
   const stepOf = (/** @type {any} */ x) => (x.one ? (x.l.r.mission ? LW_WORDS.notInSlice : "") : LW_WORDS.steps[stepIndex(x.s.step)][1]);
-  const nm = feedNames(shown.map((x) => (live || x.one ? lastOf(x) : null)).filter(Boolean).map((l) => [l.s, l.r]));   // two agents with one short name read apart
+  const nm = feedNames(shown.map((x) => (live || x.one ? lastOf(x) : null)).filter(Boolean).map((l) => [l.s, l.r]), lastWho);   // two agents with one short name read apart
   const what = (/** @type {any} */ x) => { const l = live || x.one ? lastOf(x) : null; const said = l ? sentence(l.s, l.r, !!x.one, nm) : null;
     return said ? html`<span class=${`lw-say ${said.cls}`}>${said.text}</span>` : !live && x.rec?.intent ? html`<span class="sub">${x.rec.intent}</span>` : nothing; };   // Live: a pinned stuck slice says only where it is and how long
   const ago = (/** @type {any} */ x) => { const l = lastOf(x), at = l?.t ?? Date.parse(x.rec?.run?.last?.at ?? ""); if (!Number.isFinite(at)) return html`<span class="muted">—</span>`;
@@ -518,6 +536,7 @@ export async function followLog(ctx, signal, { win = globalThis, now = () => Dat
   signal.addEventListener("abort", () => off?.(), { once: true });
   // Read fresh, never the page cache's last answer: an earlier empty snapshot shown while this read fails would say nothing is open.
   const open = await ctx.api("/api/live/open", { fresh: true }).catch(() => null); if (signal.aborted) return null;
+  heard(open);
   // The snapshot's state goes to the page before any step is published (onSteps), so no render ever reads a failed or partial snapshot as
   // the whole of what's open.
   const openFailed = !open || open.ok === false || !Array.isArray(open.events);
@@ -603,11 +622,13 @@ const throttle = (fn, ms) => { let t = 0, due = false; return () => { if (t) { d
  * Run one Work level, Calm or Live. paint(body, { requests, now, live }) draws the page body (Work's own page for this level); it's called
  * first with no requests (the page shows at once), then with the log's requests, then at each moment Live shows. reread() reads the
  * level's records again and paints: Live calls it when something in scope happened (debounced), and whatever changed place glides there.
+ * head is read at each draw; onTop(redraw) hands the level a way to draw the heading and switches again once it has changed head.
  * @param {HTMLElement} el @param {{ r: any, ctx: any, signal: AbortSignal, head: { at: number, project?: string, projectTitle?: string,
  *   mission?: string, missionTitle?: string, views?: string[] }, paint: (body: HTMLElement, o: { requests: Map<string, any>, steps: any[], now: number, live: boolean, past: boolean, all: Map<string, any>, end: number }) => void,
- *   scope?: () => Set<string> | null, reread?: (() => Promise<void>) | null, missions?: () => any[], win?: any, now?: () => number }} o
+ *   scope?: () => Set<string> | null, reread?: (() => Promise<void>) | null, missions?: () => any[], win?: any, now?: () => number,
+ *   onTop?: ((redraw: () => void) => void) | null }} o
  */
-export async function runLevel(el, { r, ctx, signal, head, paint, scope = () => null, reread = null, missions = () => [], win = globalThis, now = () => Date.now() }) {
+export async function runLevel(el, { r, ctx, signal, head, paint, scope = () => null, reread = null, missions = () => [], win = globalThis, now = () => Date.now(), onTop = null }) {
   styles("/places/work/live-work.css");
   const f = workFrame(el), live = isLive(r);
   // requests: the log at reqAt, the moment they were read for (t moves with the time bar before the next read of them, so every draw and
@@ -619,6 +640,8 @@ export async function runLevel(el, { r, ctx, signal, head, paint, scope = () => 
   // The level line and the switches on top; under the page's title (its [data-lw-under] spot), what's moving and stuck, then the time bar.
   const top = () => { if (f.top) render(html`${levelLine({ ...head, r, ctx })}<div class="lw-h">${switchesTpl(r, ctx, head.views ?? viewsOf(r))}</div>`, f.top);
     if (f.say) render(html`${unread ? html`<p class="sub" role="status" data-lw-unread>${LW_WORDS.unreadOpen}${live ? nothing : html` <a href=${ctx.href({ work: { ...r, live: true } })}>${LW_WORDS.watch}</a>`}</p>` : nothing}${unread || partial || (count === null && !requests.size) ? nothing : sayTpl({ requests, now: live ? reqAt : now(), scope: scope(), live, r, ctx, stuck: !live || following ? stuckNow : null })}${partial ? html`<p class="sub" role="status">${LW_WORDS.partial}${live ? nothing : html` <a href=${ctx.href({ work: { ...r, live: true } })}>${LW_WORDS.watch}</a>`}</p>` : nothing}${historyPartial ? html`<p class="sub" role="status" data-lw-history-partial>${LW_WORDS.historyPartial}</p>` : nothing}`, f.say); };
+  // The level's heading and switches again, after its fresh plan changed them (Live isn't redrawn by the shell).
+  onTop?.(() => { if (!signal.aborted) top(); });
   const spot = () => { if (!f.under || signal.aborted) return; const s = f.body.querySelector?.("[data-lw-under]");
     if (s) { if (f.under.parentNode !== s) s.append(f.under); } else if (f.under.parentNode !== el) el.insertBefore(f.under, f.body); };
   if (f.under && typeof MutationObserver === "function") { const mo = new MutationObserver(spot); mo.observe(f.body, { childList: true, subtree: true }); signal.addEventListener("abort", () => mo.disconnect(), { once: true }); }
@@ -642,6 +665,7 @@ export async function runLevel(el, { r, ctx, signal, head, paint, scope = () => 
     // Calm: still. The open requests once, for the pieces and the line that opens Live.
     // Fresh, never the page cache's last answer (an earlier empty snapshot isn't what's open now): until the host answers, nothing is said.
     const open = await ctx.api("/api/live/open", { fresh: true }).catch(() => null); if (signal.aborted) return;
+    heard(open);
     steps = (open?.events ?? []).map((/** @type {any} */ e) => stepOf(e, { isPerson })).filter(Boolean);
     requests = requestsAt(steps, Infinity);
     stuckNow = await readStuck(ctx); if (signal.aborted) return;
@@ -651,6 +675,9 @@ export async function runLevel(el, { r, ctx, signal, head, paint, scope = () => 
     partial = !unread && !!open?.more; count = partial || unread ? null : inScope(); top(); draw(); return;
   }
   if (!f.bar) return;
+  // Live keeps itself current (its log, its stuck reads, reread): the shell doesn't redraw it, so a feed scrolled back with the wheel keeps its place.
+  // Calm, above, still takes the shell's redraw.
+  ctx.live?.();
   render(html`<div class="lw-tm"><span class="sub">${LW_WORDS.reading}</span></div>`, f.bar);
   /** @type {any} */ let bar = null; let connection = "reading";
   const shown = throttle(() => { requests = requestsAt(steps, t); reqAt = t; draw(); }, 200);

@@ -5,7 +5,7 @@
   },
   "sdk": {
     "package": "@openrig/studio",
-    "rev": "b4ed0938cf94b0e1bfaef1a794f6bb1ed069219f"
+    "rev": "70880554de4ee158e49f6638d9cc0f9dad159ef9"
   },
   "apps": {
     "package": "@openrig/studio-apps",

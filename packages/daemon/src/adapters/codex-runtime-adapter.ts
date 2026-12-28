@@ -1,6 +1,7 @@
 import { readNamedSessionCommand } from "./session-pane-lookup.js";
 import { codexEnvelopeArgs, codexResumeEnvelopeArgs, type CodexPermissionEnvelope } from "../domain/codex-rebuild-permissions.js";
 import { codexMemberEnvelope, codexMemberLaunch, observeCodexEnvelope, readProfileFingerprint, runningSeatPermissions, withSeatGitDirs, type CodexMemberPermissions, type CodexProfileObservation, type ProfileFingerprint } from "../domain/codex-member-permissions.js";
+import { codexRetiredUntrusted, codexReviewerArg, codexUntrustedRetiredRefusal, type CodexLaunchApproval } from "../domain/codex-approvals.js";
 import { codexPolicyWarning, resolveCodexFilesystemHome, verifyCodexFilesystemPolicy, type CodexFilesystemDecision, type CodexFilesystemVerifier } from "../domain/codex-filesystem-preflight.js";
 import { operationalLaunchArg } from "./kernel-authority.js";
 import nodePath from "node:path";
@@ -156,6 +157,9 @@ interface UpdatePromptAttempt {
 }
 
 type CodexProcess = NativeProcessRow;
+
+/** What Codex reads a seat's config files for: its Codex home, its folder and its selected profile (trimmed). */
+type CodexConfigSeat = { home: string; cwd: string; profile?: string };
 
 /** What a running Codex was launched with that a launch would otherwise decide by probing (the network
  *  reader, the --no-daemon support probe) or by preparing directories (add-dirs). A relaunch that must keep the
@@ -573,10 +577,10 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     if (notice) this.configChanges?.note(notice);
   }
 
-  /** Read only, the registration facts ensureCodexCorePlugin's "current" outcome rests on besides the cache folder: the
+  /** Read only, whether the config registers and enables the plugin, independent of the cached version: the
    *  config layers allow the plugin, OpenRig's marketplace is recorded with this plugins folder as its source, and the user
-   *  config enables the plugin. A missing, conflicting or unreadable registration isn't current. */
-  private coreInstallCurrent(codexHome: string, pluginsDir: string): boolean {
+   *  config enables the plugin. A missing, conflicting or unreadable registration doesn't count. */
+  private corePluginRegistered(codexHome: string, pluginsDir: string): boolean {
     const layers: CodexConfigLayerRead[] = codexReadableConfigLayers(codexHome, this.codexSystemConfigDir).map((layer) => {
       if (!this.fs.exists(layer.path)) return { ...layer, state: "absent" as const };
       try { return { ...layer, state: "read" as const, content: this.fs.readFile(layer.path) }; }
@@ -594,7 +598,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   /**
    * #3385: a Codex start that resumes a conversation (an in-place restart, once its old Codex has stopped, or a restore)
    * completes an openrig-core upgrade waiting in its home, before its Codex starts, once no other Codex seat runs there.
-   * It never makes a first install. Returns why the upgrade still waits, for the start's own result; undefined otherwise.
+   * It never makes a first install: the config must still register and enable the plugin; a cache folder alone isn't an
+   * install. Returns why the upgrade still waits, for the start's own result; undefined otherwise.
    */
   async upgradeCorePluginForResume(nodeId: string | undefined, home?: string): Promise<string | undefined> {
     if (!this.resolveCorePluginSelected || !this.resolveHooksEnabled) return undefined;
@@ -624,7 +629,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
    *
    * #3385: replacing an installed version waits ("deferred") while a Codex seat other than `exceptNodeId` runs in that
    * home, or might: a running Codex points its hooks at the new folder but keeps the approvals it started with, so Codex
-   * turns them off until it restarts. `upgradeOnly` does nothing unless such an upgrade is waiting.
+   * turns them off until it restarts. `upgradeOnly` does nothing unless the config still registers and enables the plugin
+   * and such an upgrade is waiting.
    */
   async ensureCodexCorePlugin(home?: string, opts: { exceptNodeId?: string; upgradeOnly?: boolean } = {}): Promise<CodexCorePluginResult> {
     // P1: why a due relay mirror couldn't be written this pass, reported with the pass's own outcome.
@@ -648,11 +654,11 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const cached = this.fs.exists(cachedDir);
     // The versions Codex's install would replace: the ones it keeps beside the vendored one's folder (null: unreadable).
     const replaced = cached ? [] : otherCoreVersions(cacheRoot, version);
-    if (opts.upgradeOnly && replaced?.length === 0) {
+    if (opts.upgradeOnly && (replaced?.length === 0 || !this.corePluginRegistered(codexHome, nodePath.dirname(pluginDir)))) {
       // P1: a restore still applies the person's activity-hook choice to the relays OpenRig owns.
       mirrorNote = this.reconcileActivityMirrorsInHome(codexHome, home);
       // The vendored version installed and registered here, by a separate install say: no upgrade waits here any more.
-      const found = cached && this.coreInstallCurrent(codexHome, nodePath.dirname(pluginDir)) ? { upToDate: true } : {};
+      const found = cached && this.corePluginRegistered(codexHome, nodePath.dirname(pluginDir)) ? { upToDate: true } : {};
       if (mirrorNote) return { ...report("skipped", "no openrig-core upgrade waits in this Codex home"), ...found };
       return { outcome: "skipped", reason: "no openrig-core upgrade waits in this Codex home", ...found };
     }
@@ -1955,6 +1961,12 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       ? checkedFork!.codexVersionResult
       : await this.resolveLaunchCodexVersion(binding, home);
     const omitResumeAddDirs = codexResumeKeepsSavedRoots(codexVersionResult.value);
+    // A seat's own approval, or the one a rebuild carries. Codex 0.149.0 and later refuse untrusted in any form, so the
+    // launch says so here instead of stopping at Codex's argument check.
+    const explicitApproval = memberChoice ? codexPermissions?.approval : envelope?.approvalPolicy;
+    if (explicitApproval === "untrusted" && codexRetiredUntrusted(codexVersionResult.value)) {
+      return { ok: false, error: codexUntrustedRetiredRefusal(codexVersionResult.value!.trim()) };
+    }
     if (opts.mode === "fork" && !useCheckedFork) {
       const refusal = this.forkProfileRefusal(binding, codexPermissions, codexVersionResult);
       if (refusal) return { ok: false, error: refusal };
@@ -1994,8 +2006,11 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     // An in-place restart reads the same files: it keeps the running `-p` (a profile change is drift it refuses).
     const conversationPlugin = await this.conversationPluginOff(home, { cwd: binding.cwd, profile, launchWrapper: binding.launchWrapper }, codexVersionResult);
     warnings.push(...conversationPlugin.notes);
+    // The floor and on-request name the person as the approvals reviewer, unless the seat's Codex config names one.
+    const reviewerArg = this.approvalsReviewerArg(home, { cwd: binding.cwd, profile },
+      explicitApproval ?? (!memberChoice && !envelope && codexNetworkDefaultApplies(appliedLaunch) ? "floor" : undefined));
     const postureArg = posture + operationalLaunchArg(this.runtime, memberChoice ? { ...binding, kernelAuthority: false, launchPosture: undefined } : binding)
-      + conversationPlugin.arg;
+      + conversationPlugin.arg + reviewerArg;
 
     const seatKey = binding.nodeId || name;
     let commitRetainedAddDirs: (() => void) | undefined;
@@ -2832,7 +2847,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     if (binding.launchWrapper?.length) return false;
     try {
       const cwd = nodePath.dirname(targetPath);
-      if (!this.codexTrustsProject(binding, cwd)) return false;
+      if (!this.codexTrustsProject(this.configSeat(binding), cwd)) return false;
       if (!this.fs.exists(targetPath) || this.fs.exists(nodePath.join(cwd, "AGENTS.override.md"))) return false;
       const text = this.fs.readFile(targetPath);
       const found = findManagedBlocks(text, blockId);
@@ -2911,22 +2926,26 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
    *  prepareLaunch selects it, trimmed), the managed file, and each `.codex/config.toml` from the seat's folder up. Without
    *  `projectLayers`, only the files Codex reads before it decides whether the project is trusted (its config loader adds the
    *  project's own layers after that decision, and disables them for a project it doesn't trust). */
-  private codexConfigLayers(binding: NodeBinding, projectLayers = true): string[] {
-    const home = this.homeFor(binding) ?? nodePath.join(this.fs.homedir ?? os.homedir(), ".codex");
-    const profile = binding.codexConfigProfile?.trim();
+  private codexConfigLayers(seat: CodexConfigSeat, projectLayers = true): string[] {
     const layers = [
       nodePath.join(this.codexSystemConfigDir, "config.toml"),
-      nodePath.join(home, "config.toml"),
-      ...(profile ? [nodePath.join(home, `${profile}.config.toml`)] : []),
+      nodePath.join(seat.home, "config.toml"),
+      ...(seat.profile ? [nodePath.join(seat.home, `${seat.profile}.config.toml`)] : []),
       nodePath.join(this.codexSystemConfigDir, "managed_config.toml"),
     ];
-    for (let dir = nodePath.normalize(binding.cwd); projectLayers;) {
+    for (let dir = nodePath.normalize(seat.cwd); projectLayers;) {
       layers.push(nodePath.join(dir, ".codex", "config.toml"));
       const parent = nodePath.dirname(dir);
       if (parent === dir) break;
       dir = parent;
     }
     return [...new Set(layers)];
+  }
+
+  /** The Codex home (else ~/.codex), folder and profile a seat's launch reads its config files for. */
+  private configSeat(binding: NodeBinding): CodexConfigSeat {
+    return { home: this.homeFor(binding) ?? nodePath.join(this.fs.homedir ?? os.homedir(), ".codex"), cwd: binding.cwd,
+      profile: binding.codexConfigProfile?.trim() || undefined };
   }
 
   /** Whether Codex will treat the seat's folder as a trusted project, and so load its AGENTS.md at all: Codex skips project
@@ -2938,7 +2957,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
    *  OpenRig can't tell whether Codex counts itself on WSL, so for such a path both lookups must land on a trusted entry.
    *  Only the files Codex reads before its trust decision can establish it: a project's own .codex/config.toml can't. Once they
    *  do, Codex enables those project files, and an entry there overrides theirs, so the same lookup over every file must agree. */
-  private codexTrustsProject(binding: NodeBinding, cwd: string): boolean {
+  private codexTrustsProject(seat: CodexConfigSeat, cwd: string): boolean {
     const given = nodePath.resolve(cwd);
     let real = given;
     try { real = fs.realpathSync.native(cwd); } catch { /* the path as given is the only key */ }
@@ -2946,7 +2965,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     return [false, true].every((projectLayers) => {
       let parsed: unknown[];
       try {
-        parsed = this.codexConfigLayers(binding, projectLayers).filter((path) => this.fs.exists(path)).map((path) => parseToml(this.fs.readFile(path)));
+        parsed = this.codexConfigLayers(seat, projectLayers).filter((path) => this.fs.exists(path)).map((path) => parseToml(this.fs.readFile(path)));
       } catch {
         return false;
       }
@@ -2962,7 +2981,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   }
 
   private configLayerSetting(binding: NodeBinding, key: string): string | null {
-    for (const path of this.codexConfigLayers(binding)) {
+    for (const path of this.codexConfigLayers(this.configSeat(binding))) {
       if (!this.fs.exists(path)) continue;
       let value: unknown;
       try { value = parseToml(this.fs.readFile(path)); } catch { return `${path} can't be read as TOML`; }
@@ -3017,7 +3036,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
 
   /** The config files Codex loads for a seat, as configuredDeveloperInstructions lists them: the system config, the
    *  user config, the selected profile's file, the legacy managed config (which outranks launch flags), and each
-   *  `.codex/config.toml` from cwd up (Codex loads only a trusted project's; any is read here). */
+   *  `.codex/config.toml` from cwd up, marked `project` (Codex loads only a trusted project's; any is read here). */
   private visibleConfigLayers(home: string, cwd: string, profile?: string): CodexVisibleLayer[] {
     const managed = nodePath.join(this.codexSystemConfigDir, "managed_config.toml");
     const paths = [
@@ -3026,6 +3045,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       ...(profile ? [nodePath.join(home, `${profile}.config.toml`)] : []),
       managed,
     ];
+    const fixed = new Set(paths);
     for (let dir = nodePath.normalize(cwd); nodePath.isAbsolute(dir);) {
       paths.push(nodePath.join(dir, ".codex", "config.toml"));
       const parent = nodePath.dirname(dir);
@@ -3033,12 +3053,29 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       dir = parent;
     }
     return [...new Set(paths)].map((path) => {
-      const layer = { name: path, path, ...(path === managed ? { managed: true } : {}) };
+      const layer = { name: path, path, ...(path === managed ? { managed: true } : {}), ...(fixed.has(path) ? {} : { project: true }) };
       try {
         if (!this.fs.exists(path)) return { ...layer, state: "absent" as const };
         return { ...layer, state: "read" as const, content: this.fs.readFile(path) };
       } catch (error) { return { ...layer, state: "unreadable" as const, reason: (error as Error).message.split("\n")[0]! }; }
     });
+  }
+
+  /** The launch argument naming the person as the seat's Codex approvals reviewer (codexReviewerArg), from the config files
+   *  Codex loads for the seat. Restore's resume path reaches it through `CodexResumeOptions.approvalsReviewerArg`, with only
+   *  the seat's Codex home, folder and profile, which is all the trust check below reads.
+   *  Codex loads a project's `.codex/config.toml` only in the folders from the project root down to the seat's folder, and
+   *  only in a folder it trusts (0.180.0 config loader). Startup trusts the seat's own folder (provisionWorkspaceTrust), so
+   *  that folder's file counts when codexTrustsProject finds the trust. Every other project file is left out: the flag
+   *  outranks it, so a reviewer named there doesn't hand the person's approvals to automatic review. */
+  approvalsReviewerArg(home: string | undefined, seat: { cwd: string; profile?: string }, approval: CodexLaunchApproval | undefined): string {
+    if (approval !== "floor" && approval !== "on-request") return "";
+    const profile = seat.profile?.trim() || undefined;
+    const codexHome = nodePath.dirname(this.resolveCodexConfigPath(home));
+    const ownFile = nodePath.join(nodePath.normalize(seat.cwd), ".codex", "config.toml");
+    const layers = this.visibleConfigLayers(codexHome, seat.cwd, profile).filter((layer) => !layer.project
+      || (layer.path === ownFile && layer.state === "read" && this.codexTrustsProject({ home: codexHome, cwd: seat.cwd, profile }, seat.cwd)));
+    return codexReviewerArg(approval, layers, profile);
   }
 
   /**

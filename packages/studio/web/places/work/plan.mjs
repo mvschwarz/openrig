@@ -9,6 +9,8 @@ import { glyph, whoWords, when, TOUR_WORDS, titleHtml, namedWords, namesFor, par
 import { pairedNow } from "../../shell/paired.mjs";   // other machines paired: an empty view here isn't the fleet's, so no empty-success line
 import { peekDoc } from "./services.mjs";
 import { waitParts, blockerOf } from "./blocker.mjs";   // what a row waits on, in plain words (never a raw id)   // a document card's plain click reads it in the one drawer
+import { proofChanged } from "./proof-changed.mjs";   // a changed promise whose proof may not apply: never Proven on its row
+export { proofChanged };
 
 // Template twins of view.mjs's string helpers, with the same markup and words (view.mjs converts on its own; these keep this file working
 // whichever form it lands in): the slice/mission glyph, who in words with the seat in a tooltip, a title whose item ids read 'item', the Tour line.
@@ -542,10 +544,11 @@ export function spacePage(d, ctx, { table, items = [], kind = "space" } = {}) {
 export function whereWords(s) {
   if (s.past) return /** @type {Record<string, string>} */ ({ planned: "Planned", building: "Building", review: "In review", qa: "In QA", proven: "Proven" })[s.past] ?? "Planned";   // Live's replay (live-work.mjs missionAt)
   const sc = s.scope, r = s.run;
-  if (sc && sc.total && sc.paired === sc.total) return "Proven";
+  // A changed promise whose proof may not apply is Changed, even when Core's pairing is complete.
+  if (sc && sc.total && sc.paired === sc.total) return proofChanged(s) ? "Changed" : "Proven";
   // Core has no proof contract for it (0 of 0, a legacy slice) and Studio's own plan-and-proof read has every requirement proven: Proven, not
   // "Awaiting proof". A contract Core does count still decides.
-  if (sc && !sc.total && s.stage?.key === "done") return "Proven";
+  if (sc && !sc.total && s.stage?.key === "done") return proofChanged(s) ? "Changed" : "Proven";
   if (r?.stuck) return "Stuck";
   if (!sc && s.stage?.key && s.stage.key !== "unknown") return stageWords(s);
   // Its work wasn't read (the host's runUnknown): where it is isn't known. Never "Planned" or "Paused" from an empty list.
@@ -564,7 +567,8 @@ export function sliceStep(sl, { owners = null } = {}) {
   if (sl.past) return sl.past;
   const w = whereWords(sl);
   // A review that's stuck is still a review: it stays In review, marked stuck there.
-  return w === "Proven" ? "proven" : sl.qaLinked || w === "Awaiting proof" ? "qa" : w === "In review" || (w === "Stuck" && sl.run?.open && sl.reviewLinked) || sl.stage?.key === "review" ? "review"
+  // Changed: its work is done and its proof needs another look, so it waits at QA beside Awaiting proof.
+  return w === "Proven" ? "proven" : sl.qaLinked || w === "Awaiting proof" || w === "Changed" ? "qa" : w === "In review" || (w === "Stuck" && sl.run?.open && sl.reviewLinked) || sl.stage?.key === "review" ? "review"
     : w === "Building" || w === "Stuck" || w === "Paused" || sl.run?.open || owners?.length ? "building" : "planned";
 }
 /** Since when a slice has been in its step (Live's board), from the records that set it (server lib/scope-read.mjs runOf's since): In review
@@ -587,18 +591,35 @@ export const sliceRank = (/** @type {any} */ s) => {
   const w = whereWords(s);
   return s.run?.stuck || s.run?.needsYou ? 0 : w === "Proven" || w === "Done" ? 3 : s.run?.open ? 1 : 2;
 };
+/** The slice table's proof column in a person's words: its heading "Proven", taught once in the heading's title; each slice "Proven" (every
+ *  promise has its proof), "Changed" (its words changed, so its proof can't count yet) or "Not yet", never a count, "unknown" or a blank. */
+export const PROVEN_WORDS = Object.freeze({
+  head: "Proven", teach: "Proven: every promise this slice makes has its proof. Changed: its words changed, so its proof needs another look.",
+  proven: "Proven", changed: "Changed", notYet: "Not yet",
+  of: (/** @type {any} */ s) => {
+    // Changed first: after a what-change, the recorded verdicts can all still say Proven while their applicability to the new wording is
+    // unknown. That's Studio's own reading (planproof's derive, spread onto the slice): counts.applicabilityUnknown, and the stage's code
+    // { key: "unknown", reason: "changed" }, never its sentence. Core's scope.stage is a string (the SPEC's own stage) and never says changed.
+    if (proofChanged(s)) return PROVEN_WORDS.changed;
+    // No proof contract in Core (0 of 0, an older slice) and Studio's own reading has every promise proven: Proven, as its Where says.
+    if (s?.scope && !s.scope.total && s?.stage?.key === "done") return PROVEN_WORDS.proven;
+    const c = s?.scope, total = c ? c.total : s?.total, done = c ? c.paired : s?.proven;
+    if (Number.isFinite(total) && total > 0 && done === total) return PROVEN_WORDS.proven;
+    return PROVEN_WORDS.notYet;
+  },
+});
 /** A mission's slices as a table: slice | owner | where it is | next step and who it waits on | proof | last movement. Every name links. */
 export function sliceTable(d, ctx, named = missionNames(d)) {
   const m = d.mission, slices = [...(d.slices ?? [])].filter((s) => !s.proposed).sort((a, b) => sliceRank(a) - sliceRank(b));
   if (!slices.length) return html`<p class="sub">No slices yet.</p>`;
-  const proof = (/** @type {any} */ s) => (s.scope ? (s.scope.total ? `${s.scope.paired} of ${s.scope.total}` : "—") : s.total ? `${s.proven ?? 0} of ${s.total}` : "—");
+  const proof = (/** @type {any} */ s) => PROVEN_WORDS.of(s);
   const owner = (/** @type {any} */ s) => (s.run?.owner?.kind === "agent" ? whoHtml(s.run.owner, named) : s.run?.owner?.name ? s.run.owner.name : s.run?.noOne ? html`<span class="wk-warnw">No one on this</span>` : html`<span class="muted">—</span>`);
   // The next step sits under the slice's name (at a laptop's width six columns crushed every cell): the item, then who it waits on.
   const next = (/** @type {any} */ s) => { const n = s.run?.next; if (!n) return "";
     const who = n.blockedOn ? html`waits on ${waitsHtml(n.blockedOn, ctx, named)}` : n.who ? html`waits on ${n.who.kind === "you" ? "you" : whoHtml(n.who, named)}` : "";
     return html`<span class="wk-snext" title=${String(n.title ?? "")}><span class="lab">Next</span> <a class="wk-snextl" href="${ctx.href({ item: n.id })}">${titleHtml(n.title)}</a>${who ? html` <span class="sub" style="display:inline">· ${who}</span>` : ""}</span>`; };
-  const tone = (/** @type {string} */ w) => (w === "Stuck" ? "bad" : w === "Proven" ? "ok" : w === "Paused" || w === "Awaiting proof" ? "wait" : w === "Not known" ? "muted" : "");
-  return html`<div class="card tblw wk-slicesw"><table class="tbl wk-slices"><thead><tr><th>Slice</th><th class="wk-c-where">Where</th><th class="wk-c-owner">Owner</th><th class="wk-c-proof">Proof</th><th class="wk-c-moved">Moved</th></tr></thead><tbody>${
+  const tone = (/** @type {string} */ w) => (w === "Stuck" ? "bad" : w === "Proven" ? "ok" : w === "Paused" || w === "Awaiting proof" || w === "Changed" ? "wait" : w === "Not known" ? "muted" : "");
+  return html`<div class="card tblw wk-slicesw"><table class="tbl wk-slices"><thead><tr><th>Slice</th><th class="wk-c-where">Where</th><th class="wk-c-owner">Owner</th><th class="wk-c-proof" title=${PROVEN_WORDS.teach}>${PROVEN_WORDS.head}</th><th class="wk-c-moved">Moved</th></tr></thead><tbody>${
     repeat(slices, (s) => s.key, (s) => { const w = whereWords(s);
       return html`<tr data-slice=${s.key}><td><a class="lnk wk-sname" href="${missionHref(ctx, m, { slice: s.key })}">${sliceName(s.title)}</a>${
         s.intent ? html`<span class="sub wk-sintent">${s.intent}</span>` : ""}${next(s)}</td><td class=${`wk-c-where ${tone(w)}`}>${w}</td><td class="wk-c-owner">${owner(s)}</td><td class="wk-c-proof">${proof(s)}</td><td class="wk-c-moved">${ago(s.run?.last?.at) || html`<span class="muted">—</span>`}</td></tr>`; })}</tbody></table></div>`;
@@ -624,6 +645,21 @@ export function executionHtml(d, ctx, named = missionNames(d)) {
   const ex = new Map((x?.waves ?? []).flatMap((w) => w.slices).map((/** @type {any} */ e) => [e.dir, e]));
   const exOf = (/** @type {any} */ sl) => sl.past ? null : ex.get(sl.key) ?? [...ex.values()].find((e) => e.id && (e.id === sl.id)) ?? null;
   const closedDirs = new Set((x?.closed ?? []).map((/** @type {any} */ c) => c.dir));
+  // What a slice comes after, by that slice's name ("After Prices on a phone", never "After M.3.1"): the execution view's depends_on names
+  // a slice by its folder or its id. An exact folder first, then an id; a name only when exactly one slice is meant, else the reference
+  // as written (two slices sharing an id is an ambiguity, never a guess at one of them).
+  const one = (/** @type {any[]} */ xs) => (xs.length === 1 ? xs[0] : null);
+  const sliceFor = (/** @type {string} */ ref) => {
+    const all = d.slices ?? [], byKey = all.filter((k) => k.key === ref);
+    if (byKey.length) return one(byKey);
+    const byId = all.filter((k) => k.id === ref);
+    if (byId.length) return one(byId);
+    const entries = [...ex.values()], viaDir = entries.filter((v) => v.dir === ref), via = one(viaDir.length ? viaDir : entries.filter((v) => v.id === ref));
+    if (!via) return null;
+    const atDir = all.filter((k) => k.key === via.dir);
+    return atDir.length ? one(atDir) : via.id ? one(all.filter((k) => k.id === via.id)) : null;
+  };
+  const afterName = (/** @type {string} */ ref) => { const sl = sliceFor(ref); return sl ? String(sliceName(sl.title ?? sl.key)) : ref; };
   const link = (/** @type {any} */ sl) => html`<a class="lnk" href="${missionHref(ctx, m, { slice: sl.key })}">${sliceName(sl.title ?? sl.key)}</a>`;
   const counts = (/** @type {any[]} */ xs) => { const t = new Map(); for (const s of xs) t.set(s.state, (t.get(s.state) ?? 0) + 1); return [...t].sort((a, b) => b[1] - a[1]).map(([w, n]) => `${n} ${w}`).join(", "); };
   const glance = x ? (() => { const pct = x.total ? Math.round((x.complete / x.total) * 100) : 0;
@@ -665,7 +701,7 @@ export function executionHtml(d, ctx, named = missionNames(d)) {
       <div class="wk-bname">${link(sl)}</div>
       <div class="wk-bstate" title=${problem ? `${state} · ${problem}` : state}>${told && e.mark ? html`<span aria-hidden="true">${e.mark}</span> ` : ""}${state}${problem ? html` · <span class="wk-xprob">${problem}</span>` : ""}</div>
       ${owners.length || (sl.run?.noOne && !sl.runUnknown) ? html`<div class="sub wk-bmeta" title=${owners.join(", ")}>${owners.length ? owners.map((o) => named(String(o))).join(", ") : html`<span class="wk-warnw">No one on this</span>`}</div>` : ""}
-      ${after || e?.wave ? html`<div class="sub wk-bmeta">${after ? `After ${after.join(", ")}` : ""}${after && e?.wave ? " · " : ""}${e?.wave ? `Wave ${e.wave}` : ""}</div>` : ""}
+      ${after || e?.wave ? html`<div class="sub wk-bmeta">${after ? `After ${after.map(afterName).join(", ")}` : ""}${after && e?.wave ? " · " : ""}${e?.wave ? `Wave ${e.wave}` : ""}</div>` : ""}
       ${d.lwPieces ? html`<div class="wk-bpcs">${d.lwPieces(sl)}</div>` : ""}</div>`; };
   const steps = /** @type {[string, string][]} */ ([["planned", "Planned"], ["building", "Building"], ["review", "In review"], ["qa", "In QA"], ["proven", "Proven"]]);
   const by = new Map(steps.map(([k]) => [k, /** @type {any[]} */ ([])])); for (const sl of live) by.get(stepOf(sl))?.push(sl);

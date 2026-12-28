@@ -17,7 +17,7 @@ import { machineAgent, isMachineAgent, isAddMachine, hereName, forgetMachines, p
 import { agentsSidebar, agentsMain, addLocationView } from "./views.mjs";
 // The agent page.
 import { needsPollMs } from "../needs/filters.mjs";   // its asks re-read on Needs you's clock
-import { headTpl, followCrumbs, NOW_READ, stateChip, needsSignIn, followConversation, followReturn, headActions, aboutCards, aboutWrites, aboutSignin, aboutFolder, inlineAsks, headState, atPermission, promptRef, PWORDS, onSigninAnywhere, restartNote, herdrWhere } from "./agent-page.mjs";
+import { headTpl, followCrumbs, NOW_READ, stateChip, needsSignIn, followConversation, followReturn, headActions, aboutCards, aboutWrites, aboutSignin, aboutFolder, inlineAsks, headState, atPermission, promptRef, PWORDS, onSigninAnywhere, restartNote, herdrWhere, herdrAppHref } from "./agent-page.mjs";
 import { installCopy } from "../../kit/copy.mjs";
 import { AWORDS, TABS as VIEW_TABS, headerLine, KINDS } from "../../kit/agent-view.mjs";   // one agent view with the network
 import { networkAgentLink, networkAgentLinkHref } from "../../shell/crossing.mjs";   // the link back to this agent's page on the network
@@ -29,6 +29,7 @@ import { termConnection, frameFor } from "./term-socket.mjs";
 import { relayClose, pairedTermInfo } from "./machine-term.mjs";   // a paired machine's agent's Terminal: the relay's close words
 import { watchKeys, WATCH_WORDS } from "./watch-hint.mjs";   // typing in Watch says so, with Type: honest terminal input
 import { knowsView } from "./knows.mjs";   // the What it knows tab
+import { toldView } from "./told.mjs";   // the What it was told tab
 import { isNotSignedInBanner, SIGNIN_HINT, signedInNow, bannerWords } from "./signin-banner.mjs";   // the Conversation points to Accounts under that banner
 import { signinLine, signinEvidence, signinLostWithAccount, checkingLine, followLimit } from "./recovery.mjs";
 import { NWORDS } from "./network-words.mjs";   // the network through Core's binding (who a send is from, the wrong network)
@@ -92,7 +93,9 @@ const pi = appIcon;
 export const stateWord = (a) => { const seat = SEAT_KIND[a.state]; return seat ? SEAT_WORDS[seat] : { running: "Running", starting: "Starting", working: "Working", waiting: "Waiting", idle: "Idle" }[a.state] ?? "Unknown"; };
 // [id, label, capability]: a null capability is always drawn (About).
 // "What it knows", what the agent's seat knows (its lessons and recap), kept by the seat when the agent is replaced.
-const TABS = [["conv", "Conversation", "conversation"], ["term", "Terminal", "terminal"], ["work", "Work", "work"], ["knows", "What it knows", null], ["about", "About", null]];
+// "What it was told", what reached it when it last started and where each piece came from (told.mjs; Studio's own: the kit's list is
+// the network's too, which shows no local tabs).
+const TABS = [["conv", "Conversation", "conversation"], ["term", "Terminal", "terminal"], ["work", "Work", "work"], ["knows", "What it knows", null], ["told", "What it was told", null], ["about", "About", null]];
 // Conversation always shows (it never silently disappears): without one, it says why (CONV_WHY).
 export const tabsFor = (a) => TABS.filter(([, , cap]) => cap === null || cap === "conversation" || a?.capabilities?.[cap]).map(([id, lab]) => [id, lab]);
 /** The tab a page opens on: the first that has something to show (Conversation only when there is one; else Terminal, then the rest). */
@@ -112,10 +115,13 @@ export const STOPPED_WORDS = Object.freeze({
 });
 /** Why there's no Conversation (the host's conversationWhy), said in the tab, with the one useful action where there is one. */
 export const CONV_WHY = Object.freeze({
-  "not-running": (/** @type {string} */ n) => `${n} isn't running, so there's no conversation to show. It's kept, and shows here when ${n} runs again.`,
-  pending: (/** @type {string} */ n) => `No conversation yet. It shows here once ${n}'s conversation is recorded, usually soon after it starts. If it's waiting at a prompt, answer it in its terminal.`,
-  "no-record": (/** @type {string} */ n) => `${n}'s app keeps no conversation Studio can show. Its terminal shows its work.`,
-  unknown: (/** @type {string} */ n) => `${n}'s conversation isn't available here.`,
+  "not-running": (/** @type {any} */ a) => `${a.name} isn't running, so there's no conversation to show. It's kept, and shows here when ${a.name} runs again.`,
+  pending: (/** @type {any} */ a) => `No conversation yet. It shows here once ${a.name}'s conversation is recorded, usually soon after it starts. If it's waiting at a prompt, answer it in its terminal.`,
+  // #5102: names the runtime, so a seat whose conversations Studio can't read (Pi) is said as such — never as a provenance failure.
+  "no-record": (/** @type {any} */ a) => typeof a.app === "string" && a.app
+    ? `${a.name}'s app (${a.app}) keeps no conversation Studio can show. Its terminal shows its work.`
+    : `${a.name}'s app keeps no conversation Studio can show. Its terminal shows its work.`,
+  unknown: (/** @type {any} */ a) => `${a.name}'s conversation isn't available here.`,
 });
 // A network agent runs in someone else's app: Conversation, Work and About, never a Terminal.
 export const NET_TABS = Object.freeze(VIEW_TABS.network.map((t) => Object.freeze([t, AWORDS.tabs[t]])));
@@ -221,14 +227,55 @@ function signinCurrentOf(ctx, signal) {
   if (!r) { r = Promise.resolve(ctx.api("/api/signin", { signal })).then(signinEvidence, () => null); signinReads.set(signal, r); }
   return r;
 }
-async function roster(ctx, signal) {
-  const r = await ctx.api("/api/studio/agents", { signal });
+async function roster(ctx, signal, { fresh = false } = {}) {
+  const r = await ctx.api("/api/studio/agents", { signal, ...(fresh ? { fresh: true } : {}) });
   if (r.ok === false) return { agents: [], why: r.why };
   // The host's roster has Core facts only. Combine the person's ordinary app read in this page, never in the shared host cache.
   const heldHere = (a) => a.about?.thisMachine === true && ["claude", "codex"].includes(a.about?.signinNeeded);
   const current = (r.agents ?? []).some(heldHere) ? await signinCurrentOf(ctx, signal) : null;
   return { ...r, agents: distinctNames((r.agents ?? []).map((a) => heldHere(a)
     ? { ...a, about: { ...a.about, signinLost: signinLostWithAccount(a, current) } } : a)) };
+}
+/** How long an agent page keeps checking for an agent this Studio doesn't list, and how often it reads the roster again meanwhile. A rig
+ *  that just started is listed once the roster reads it again, seconds later (longer on a busy machine), so a page opened at once said
+ *  "doesn't list this agent" and never looked again. The browser harness shortens both. */
+export const ADDING = { waitMs: 60_000, pollMs: 2000 };
+export const ADDING_WORDS = Object.freeze({ adding: "Studio is adding this agent…", long: "A rig that just started can take a minute to show here.",
+  notListed: "This Studio doesn't list this agent." });
+/** The page for an address the roster doesn't list: "Studio is adding this agent…" (or, while the roster can't be read, why) as the
+ *  roster is read again every pollMs; the agent's own page once it's listed (this address drawn again); after waitMs, what the last read
+ *  said. Drawn again only when its words change, so the waiting line keeps its place. Leaving the page stops it.
+ *  @param {any} el @param {any} route @param {any} ctx @param {AbortSignal} signal @param {any} last the read that didn't list it */
+function addingAgent(el, route, ctx, signal, last) {
+  const rig = route.agent.split("@")[1];
+  const why = (/** @type {any} */ r) => r?.why || r?.unreadRigs?.find((/** @type {any} */ g) => g.rig === rig)?.why || "";
+  const page = (/** @type {any} */ body) => render(html`<div class="pad"><h2 class="t">${route.agent}</h2>${body}<p><a class="lnk" href="/agents">See every agent</a></p></div>`, mount(el));
+  /** @type {string | null} */ let shown = null;
+  const checking = () => {
+    const w = why(last);
+    if (w === shown) return;
+    shown = w;
+    page(w ? html`<p class="muted">${w}</p>` : trusted(waiting(ADDING_WORDS.adding, { long: ADDING_WORDS.long })));
+  };
+  // The page keeps itself current: a shell redraw (another place's read changing the cache) would start its minute again.
+  ctx.live?.();
+  /** @type {ReturnType<typeof setTimeout> | undefined} */ let timer;
+  let done = false;
+  const stop = () => { done = true; clearTimeout(timer); clearTimeout(deadline); };
+  // The wait ends on time, its own timer, even while a read is still pending; a read that answers later draws nothing.
+  const deadline = setTimeout(() => { if (done || signal.aborted) return; stop(); page(html`<p class="muted">${why(last) || ADDING_WORDS.notListed}</p>`); }, ADDING.waitMs);
+  const read = async () => {
+    if (signal.aborted || done) return;
+    const r = await roster(ctx, signal, { fresh: true }).catch(() => null);
+    if (signal.aborted || done) return;
+    if (r?.agents?.some((/** @type {any} */ x) => x.id === route.agent)) { stop(); ctx.go(location.pathname + location.search, { replace: true }); return; }
+    if (r) last = r;
+    checking();
+    timer = setTimeout(read, ADDING.pollMs);
+  };
+  signal.addEventListener("abort", stop, { once: true });
+  checking();
+  timer = setTimeout(read, Math.min(ADDING.pollMs, ADDING.waitMs));
 }
 /** All-rigs desk: the seat (member@rig) is the identity; a short name two rigs share reads 'name · rig' everywhere it's
  *  shown, so equal names in different rigs never look like one agent. Single-rig rosters are unchanged. */
@@ -289,19 +336,21 @@ export default /** @satisfies {import("../../types").Place} */ ({
     if (segments.length > 1) return null;
     const agent = segments[0] ?? "";
     // Add a location's own step: tab=computer is the Connect a computer you run flow (views.mjs addLocationView).
-    const tab = ["conv", "term", "work", "knows", "about"].includes(params.tab) || (agent === "add-machine" && params.tab === "computer") ? params.tab : "conv";
+    const tab = ["conv", "term", "work", "knows", "told", "about"].includes(params.tab) || (agent === "add-machine" && params.tab === "computer") ? params.tab : "conv";
     // The Agents page's own scope, view and card size (views.mjs agentsLink). The old Wall and Everything addresses still open: as
     // Cards and as Table.
     const legacy = agent === "wall" ? "cards" : agent === "everything" ? "table" : "";
     const view = legacy || (["cards", "table", "graph"].includes(params.view) ? params.view : "");
     // restart=1: Needs you's "Restart <agent>" opens a stopped agent's page with its Restart confirm already open.
     return { agent: legacy ? "" : agent, tab, about: params.about ?? "", folder: params.folder ?? "", kind: params.kind ?? "", ref: params.ref ?? "", title: params.title ?? "", restart: params.restart === "1" ? "1" : "",
+      // check=1: a repair's receipt in Needs you opens What it was told with the check run, so the person sees the gap count drop.
+      check: params.check === "1" ? "1" : "",
       in: legacy ? "" : params.in ?? "", view, size: ["smaller", "default", "larger"].includes(params.size) ? params.size : "" };
   },
   // about=<queue item id> asks about an item; folder=<root>:<path> asks about a proposed Work slice (or, with kind=release, a proposed
   // release) by its folder.
   // A network agent's link carries its address, never Studio's own id for it (netHref).
-  href(r = {}) { return r.agent ? `/${encodeURIComponent(netHref(r.agent))}${qs({ tab: r.tab && r.tab !== "conv" ? r.tab : "", about: r.about, folder: r.folder, kind: r.folder && r.kind === "release" ? "release" : "", ref: r.ref, title: r.title, restart: r.restart === "1" ? "1" : "" })}` : ""; },
+  href(r = {}) { return r.agent ? `/${encodeURIComponent(netHref(r.agent))}${qs({ tab: r.tab && r.tab !== "conv" ? r.tab : "", about: r.about, folder: r.folder, kind: r.folder && r.kind === "release" ? "release" : "", ref: r.ref, title: r.title, restart: r.restart === "1" ? "1" : "", check: r.tab === "told" && r.check === "1" ? "1" : "" })}` : ""; },
 
   // One sidebar for every Agents address: the kit's tree (views.mjs), with what's open ringed.
   sidebar(el, route, ctx, signal) { return agentsSidebar(el, route, ctx, signal); },
@@ -321,7 +370,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     if (route.agent.startsWith("net:")) return networkAgent(el, route.agent.slice(4), route, ctx, signal);
     if (isMachineAgent(route.agent)) return machineAgent(el, route, ctx, signal, { APP, stateWord, missing, terminal, conversation, tabsLabel: PWORDS.tabs, typed });
     const a = agents.find((x) => x.id === route.agent);
-    if (!a) { const unavailable = why || unreadRigs?.find((g) => g.rig === route.agent.split("@")[1])?.why; render(html`<div class="pad"><h2 class="t">${route.agent}</h2><p class="muted">${unavailable || "This Studio doesn't list this agent."}</p><p><a class="lnk" href="/agents">See every agent</a></p></div>`, mount(el)); return; }
+    if (!a) return addingAgent(el, route, ctx, signal, { why, unreadRigs });
     const pins = pinsOf(ctx), pinned = pins.includes(a.id);
     const tabs = tabsFor(a);
     const tab = tabs.some(([id]) => id === route.tab) ? route.tab : firstTab(a);
@@ -448,18 +497,69 @@ export default /** @satisfies {import("../../types").Place} */ ({
     if (tab === "conv") { const ia = inlineAsks(a, ctx, signal, needs, settled); onAsks = ia.update; return conversation(body, a, route, ctx, signal, { canSend, asks: ia }); }
     if (tab === "term") return terminal(body, a, ctx, signal, needs);
     if (tab === "knows") return knowsTab(body, a, ctx, signal);
+    if (tab === "told") return toldView(body, a, ctx, signal, { check: route.check === "1" });
     return workTab(body, a, ctx, signal, needs);
   },
 });
 
-/** A short page (under SHORT_PX tall: a laptop's browser window at 300-520 px) is marked data-short, and the header keeps only the name,
- *  its state and the tabs (studio.css), so the Terminal's prompt row stays in view. Measured, not a size container: on a phone the page's
- *  height comes from its content. @param {Element | null} view @param {AbortSignal} signal */
+/** The box that scrolls a thread: the thread itself, or the page where the page scrolls as a whole (a short one: markShort, below).
+ *  @param {any} thread */
+function scrollViewport(thread) {
+  for (let box = thread; box; box = box.parentElement) if (box.scrollHeight > box.clientHeight && /^(auto|scroll)$/.test(getComputedStyle(box).overflowY)) return box;
+  return thread;
+}
+/** What scrolls below the thread with it: the composer, where the page scrolls. @param {any} thread @param {any} box */
+const underThread = (thread, box) => (box === thread ? 0 : thread.nextElementSibling?.offsetHeight ?? 0);
+/** What stays over the top of that box: the tabs, where they do (its scroll padding, studio.css). @param {any} box */
+const overTop = (box) => parseFloat(getComputedStyle(box).scrollPaddingTop) || 0;
+/** Show the thread's end. left: stay that far above the bottom; without it, the bottom, or the newest message alone where the composer
+ *  would leave it under three lines. @param {any} thread @param {number} [left] */
+function toThreadEnd(thread, left) {
+  const box = scrollViewport(thread), under = underThread(thread, box);
+  box.scrollTop = box.scrollHeight - box.clientHeight - (left ?? (box.clientHeight - overTop(box) - under < 72 ? under : 0));
+}
+/** Asked before a draw: what to do after it to follow the newest message, or null for a reader who is reading back. Where the page scrolls,
+ *  the composer is below the thread's end, and the reader stays as far down it as they were. @param {any} thread
+ *  @param {boolean} [jump] go to the end from anywhere (the first draw, a send) @returns {(() => void) | null} */
+function followEnd(thread, jump = false) {
+  const box = scrollViewport(thread), under = underThread(thread, box), left = box.scrollHeight - box.clientHeight - box.scrollTop;
+  return jump ? () => toThreadEnd(thread) : left <= under + 12 ? () => toThreadEnd(thread, Math.min(left, under)) : null;
+}
+/** Where the reader is, as a function that puts them back there once a resize has moved it: the thread's end, or the first message in view,
+ *  as far down it. @param {any} thread @returns {() => void} */
+function readerPlace(thread) {
+  if (followEnd(thread)) return () => toThreadEnd(thread);
+  const top = (/** @type {any} */ box) => box.getBoundingClientRect().top + overTop(box);
+  const from = top(scrollViewport(thread)), row = [...thread.querySelectorAll(".msg")].find((r) => r.getBoundingClientRect().bottom > from);
+  if (!row) return () => {};
+  const was = row.getBoundingClientRect(), at = was.top - from;
+  return () => {
+    const box = scrollViewport(thread), now = row.getBoundingClientRect();   // its lines wrap anew, so part way down it is a share of its height
+    if (row.isConnected) box.scrollTop += now.top - top(box) - (at < 0 ? at * now.height / was.height : at);
+  };
+}
+/** A short page (under SHORT_PX tall: a laptop's browser window at 300-520 px, or any window zoomed in) is marked data-short: the header
+ *  keeps only the name, its state and the tabs, so the Terminal's prompt row stays in view, and a Conversation scrolls with the page
+ *  (studio.css). Measured on the main area, never the view: the view then grows with its content. A resize keeps the reader's place,
+ *  whichever box scrolls before and after it. @param {Element | null} view @param {AbortSignal} signal */
 export const SHORT_PX = 520;
 function markShort(view, signal) {
-  if (!view || typeof ResizeObserver !== "function") return;
-  const ro = new ResizeObserver(() => view.toggleAttribute("data-short", view.clientHeight > 0 && view.clientHeight < SHORT_PX));
-  ro.observe(view); signal.addEventListener("abort", () => ro.disconnect(), { once: true });
+  const page = /** @type {HTMLElement | null} */ (view?.closest?.(".vmain") ?? null);
+  if (!view || !page || typeof ResizeObserver !== "function") return;
+  const thread = () => view.querySelector(".conv-b");
+  // Kept as they scroll: after a resize it's too late to tell, and the browser's own scroll as it lays the new size out isn't the reader's.
+  // (A click can open a long message, which moves the end.)
+  const size = () => `${page.offsetWidth}x${page.offsetHeight}`;
+  let at = "", back = () => { const t = thread(); if (t) toThreadEnd(t); };
+  const keep = () => { const t = thread(); if (t && size() === at) back = readerPlace(t); };
+  page.addEventListener("scroll", keep, { capture: true, passive: true, signal });
+  page.addEventListener("click", () => requestAnimationFrame(keep), { signal });
+  const ro = new ResizeObserver(() => {
+    const t = at ? null : thread(); if (t && !followEnd(t)) back = readerPlace(t);   // the first run: a Work link has already gone to its exchange
+    view.toggleAttribute("data-short", page.offsetHeight > 0 && page.offsetHeight - /** @type {HTMLElement} */ (view).offsetTop < SHORT_PX);
+    at = size(); back();
+  });
+  ro.observe(page, { box: "border-box" }); signal.addEventListener("abort", () => ro.disconnect(), { once: true });
 }
 /** What it knows (web/places/agents/knows.mjs). */
 export const knowsTab = (/** @type {HTMLElement} */ el, /** @type {any} */ a, /** @type {any} */ ctx, /** @type {AbortSignal} */ signal) => knowsView(el, a, ctx, signal);
@@ -571,7 +671,7 @@ export const CONV_FULL_MS = 30_000, CONV_PLAIN_MS = 2_000;   // the plain read k
 export const CONV_READ_MS = 15_000, CONV_SLOW = "This machine took too long to answer.";
 /** The Conversation tab with no conversation: one honest line and, where the agent has a Terminal, the way there. @param {any} a @param {any} ctx */
 export function convWhyTpl(a, ctx) {
-  const say = (CONV_WHY[/** @type {keyof typeof CONV_WHY} */ (a?.conversationWhy)] ?? CONV_WHY.unknown)(a.name);
+  const say = (CONV_WHY[/** @type {keyof typeof CONV_WHY} */ (a?.conversationWhy)] ?? CONV_WHY.unknown)(a);
   return html`<div class="pad v2a-convwhy" data-conv-why=${a?.conversationWhy ?? "unknown"}><p class="v2-none" role="status">${say}</p>${
     a.capabilities?.terminal ? html`<p><a class="or-link" href=${ctx.href({ agent: a.id, tab: "term" })}>Open its terminal →</a></p>` : nothing}</div>`;
 }
@@ -624,6 +724,10 @@ export function netReadOf(r) {
  *  good requests read is drawn as it is (and kept); when the requests can't be read, the messages read is still drawn, beside the last
  *  requests that could be (none yet: none), so a good messages read is never hidden and a later one replaces the old. null: nothing new.
  *  @param {any} r @param {any} kept @returns {{ r: any, kept: any }} */
+/** A network agent's Conversation is the viewer's own exchanges with it. When its host says other people have exchanges with it too
+ *  (othersInWork), the foot of the tab says where they are: Work, filtered to that agent. Null otherwise.
+ *  @param {any} r the requests read @param {string} name the agent's shown name */
+export const othersInWork = (r, name) => (r?.othersInWork === true && typeof name === "string" && name ? { before: `${name}'s requests with other people are in `, link: "Work" } : null);
 export function threadRead(r, kept) {
   if (netReadOf(r).rows) return { r, kept: r };
   if (!r?.dms) return { r: null, kept };
@@ -747,6 +851,8 @@ export const CWORDS = Object.freeze({
   requestOnly: (/** @type {string} */ _name) => "Answers show in Work",
 });
 export async function conversation(el, a, route, ctx, signal, opts = {}) {
+  // The thread keeps itself current (its own poll). A shell redraw would rebuild it at the end, under a person reading back (#5340).
+  ctx.live?.();
   const about = aboutOf(route);
   const key = JSON.stringify([a.id, about?.item ?? (about ? `${about.kind}:${about.folder.root}:${about.folder.path}` : "")]);
   const state = conversations.get(key) ?? { pending: false, status: "" };
@@ -894,23 +1000,27 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   // attribute, so a redraw of the kept row never collapses what the person opened.
   const lines = (m) => (m.from === "agent" && typeof m.text === "string" ? m.text.split("\n").length : 0);
   const showAll = (e) => { const b = /** @type {HTMLElement} */ (e.currentTarget), bub = b.previousElementSibling; if (bub instanceof HTMLElement) { bub.style.maxHeight = "none"; bub.style.overflow = "visible"; } b.remove(); };
-  // Your own messages are right bubbles with no label (another person's carry their name); the agent's read "<name> · <time>", then
+  // Your own messages are right bubbles with no visible label (another person's carry their name); the agent's read "<name> · <time>", then
   // plain text; a delivery from someone else keeps "From <sender>". The time is on every message (your own: on hover).
   const time = (m) => (m.at ? (opts.relTimes ? ago2(m.at) : when(m.at)) : "");
-  const label = (m) => !v2 ? html`<span class="lab${opts.relTimes ? " lab2" : ""}">${chatLabel(m, a.name, `To ${a.name}`)}${m.at ? " · " + time(m) : ""}</span>`
-    : m.from === "me" ? (m.byName ? html`<span class="v2a-lab">${m.byName}${m.at ? ` · ${time(m)}` : ""}</span>` : nothing)
+  // Where the look has no name, a screen reader still gets one, by the wall's rule: "You" only for a marked own send.
+  const unseenLabel = (m, t) => html`<span class="vh">${chatLabel(m, a.name, `To ${a.name}`) + (m.at ? `, ${t}` : "")}</span>`;
+  const label = (m, t) => !v2 ? html`<span class="lab${opts.relTimes ? " lab2" : ""}">${chatLabel(m, a.name, `To ${a.name}`)}${m.at ? " · " + t : ""}</span>`
+    : m.from === "me" ? (m.byName ? html`<span class="v2a-lab">${m.byName}${m.at ? ` · ${t}` : ""}</span>` : unseenLabel(m, t))
     // The agent's own messages carry its mark beside its name (they had no face); a run of them within ten minutes
     // reads under one name (cont), each still with its time on hover.
-    : cont.has(m) ? nothing
-    : html`<span class="v2a-lab">${v2 && m.from === "agent" ? html`<span class="v2a-av" aria-hidden="true">${pi(a.app)}</span>` : nothing}<b>${m.from === "other" ? chatLabel(m, a.name) : a.name}</b>${m.at ? ` · ${time(m)}` : ""}</span>`;
+    : cont.has(m) ? unseenLabel(m, t)
+    : html`<span class="v2a-lab">${v2 && m.from === "agent" ? html`<span class="v2a-av" aria-hidden="true">${pi(a.app)}</span>` : nothing}<b>${m.from === "other" ? chatLabel(m, a.name) : a.name}</b>${m.at ? ` · ${t}` : ""}</span>`;
   /** Messages that continue the one before: the same agent, within ten minutes, no day line or card between. */
   let cont = new WeakSet();
+  // t: its time, formatted once here (slow) for both its name and its hover.
+  const said = (m, t) => html`<div class="msg ${m.from === "me" ? "me" : ""} ${m.from === "other" ? "other" : ""} ${v2 && m.from === "agent" ? "v2a-said-by" : ""}${cont.has(m) ? " v2a-cont" : ""}" title=${(v2 && m.from === "me" || cont.has(m)) && m.at ? t : nothing}>${label(m, t)}${aboutLink(m)}${
+    lines(m) > LONG_LINES ? html`<div class="bub" data-long style="max-height:22em;overflow:hidden">${body(m)}</div><button class="or-link" type="button" data-show-all @click=${showAll}>${SHOW_ALL(lines(m))}</button>` : html`<div class="bub">${body(m)}</div>`}${signinHint(m)}</div>`;
   // An OpenRig event (a Core nudge about the agent's own work): one muted line that names OpenRig itself, no sender label. What Core
   // actually sent stays one click away behind it, so a line can never hide words.
   const eventLine = (m) => html`${m.text}${m.at ? ` · ${time(m)}` : ""}`;
   const row = (m) => m.event ? html`<div class="msg other event" data-event>${m.original ? html`<details class="orig"><summary class="sub">${eventLine(m)}</summary><pre>${m.original}</pre></details>` : html`<span class="sub">${eventLine(m)}</span>`}</div>`
-    : html`<div class="msg ${m.from === "me" ? "me" : ""} ${m.from === "other" ? "other" : ""} ${v2 && m.from === "agent" ? "v2a-said-by" : ""}${cont.has(m) ? " v2a-cont" : ""}" title=${(v2 && m.from === "me" || cont.has(m)) && m.at ? time(m) : nothing}>${label(m)}${aboutLink(m)}${
-    lines(m) > LONG_LINES ? html`<div class="bub" data-long style="max-height:22em;overflow:hidden">${body(m)}</div><button class="or-link" type="button" data-show-all @click=${showAll}>${SHOW_ALL(lines(m))}</button>` : html`<div class="bub">${body(m)}</div>`}${signinHint(m)}</div>`;
+    : said(m, time(m));
   // The asks this agent has open with you sit in the thread where they came up (an ask with no time: at the end). A day line ("Today",
   // "Yesterday", "3 Dec") starts each day.
   const asks = opts.asks ?? null;
@@ -928,9 +1038,10 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   // local: repaint from the last read (the pending bubble at Send), with no daemon read (client side only).
   // Conversation continuity: above the thread, where Core reports this agent started a new session, the earlier session (folded,
   // its own list: the send matching below never sees it) and the boundary line. Read once per open; an older Core shows nothing new.
+  // Read fresh: this view is live (no shell redraw), so a cached answer from an earlier open would stay (a restart since then unshown).
   const earlierEl = /** @type {HTMLElement | null} */ (root.querySelector("#earlier"));
   if (earlierEl) (async function readSessions() {
-    const s = await Promise.resolve(api.sessions({ signal })).catch(() => null);
+    const s = await Promise.resolve(api.sessions({ signal, fresh: true })).catch(() => null);
     if (signal.aborted) return;
     // A sessions read that fails is said, with Try again, never silence; an older Core (supported: false) shows nothing new.
     if (!s || s.ok === false) { render(html`<p class="sub" role="status" data-earlier-cant>${SESSION_WORDS.cant(a.name)} <button class="or-link" type="button" @click=${() => { render(nothing, earlierEl); readSessions(); }}>${SESSION_WORDS.again}</button></p>`, earlierEl); return; }
@@ -1027,7 +1138,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     fillMarkdown(messages);
     // Follow the newest message only when the reader was already at the end (or just sent); otherwise the rows change in place and
     // their scroll position simply holds.
-    const atEnd = previous === null || state.followSent === true || cv.scrollTop + cv.clientHeight >= cv.scrollHeight - 12;
+    const follow = followEnd(cv, previous === null || state.followSent === true);
     lastBanner = messages.findLast((m) => bannerWords(a.app, m)) ?? null;
     const keys = messageKeys(messages);
     // A lead's conversation used to open on a stack of OpenRig maintenance notices. They fold (foldEntries);
@@ -1055,7 +1166,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
       ? html`<div class="v2-panel" data-say-hello-card style="margin-bottom:12px"><p>${HELLO.lede(a.name, hereName(ctx) || "this machine")}</p><div class="or-acts"><button class=${needsSignIn(a) ? "btn sm" : "btn pri sm"} type="button" data-say-hello>${HELLO.button}</button></div></div>` : nothing;
     render(messages.length || state.echoes.length || flow.some((e) => e.ask) ? html`${hello}${repeat(flow, (e) => e.key, entry)}${echo}${working}` : html`${hello}${hello === nothing ? html`<p class="muted small">No conversation with ${a.name} yet.</p>` : nothing}`, cv);
     previous = next;
-    if (atEnd) cv.scrollTop = cv.scrollHeight;
+    follow?.();
     state.followSent = false;
   };
   // One send, from the box or from the bubble's 'Send again' (an unconfirmed send clears the box like a confirmed one; the
@@ -1202,7 +1313,8 @@ export const TERM_DOWN = Object.freeze({
 // "Open in Herdr": the same agents in Herdr's own layout, in a new tab. Offered only where this Studio's apps runtime serves Herdr
 // (its place says team: '/team/') AND this host can carry it (herdr 'forwarded'); elsewhere nothing. Name it by what it does; the tooltip
 // teaches the tool's name.
-export const HERDR_LABEL = "Open all terminals", HERDR_TIP = "Every agent's terminal side by side, in Herdr, in a new tab";
+export const HERDR_LABEL = "Open all terminals", HERDR_TIP = "Every agent's terminal side by side, in Herdr, in a new tab",
+  HERDR_APP_TIP = "Every agent's terminal side by side, in Herdr's layout, here in Studio";
 // On the owner's own computer (the host says herdr 'desktop': a browser on this computer, Core's Herdr running), the same control
 // asks Core to open every rig side by side in the Herdr app here (no new tab). These words; a technical reason (a path,
 // an exit code, a code name) becomes a plain line, the raw reason stays in the host's answer for the logs; no Herdr installed: nothing.
@@ -1218,13 +1330,20 @@ export const herdrFailed = (/** @type {unknown} */ why) => {
   return !w || /[/\\]|\bexit\b|\bcode\b|\berrno\b|\bspawn\b|\bE[A-Z]{3,}\b|\b[a-z]+_[a-z_]+\b|\d{2,}/i.test(w) ? "Herdr didn't open. Try again, or open Herdr yourself." : `Herdr didn't open: ${w}.`;
 };
 // The Herdr words, for Everything's groups and the agent page's '<Rig> rig in Herdr'.
-const HERDR_WORDS = { label: HERDR_LABEL, tip: HERDR_TIP, desktopTip: HERDR_DESKTOP_TIP, opened: HERDR_OPENED, openedSome: HERDR_OPENED_SOME, down: HERDR_DOWN, failed: herdrFailed };
-async function herdrLink(bar, ctx, signal) {
+const HERDR_WORDS = { label: HERDR_LABEL, tip: HERDR_TIP, appTip: HERDR_APP_TIP, desktopTip: HERDR_DESKTOP_TIP, opened: HERDR_OPENED, openedSome: HERDR_OPENED_SOME, down: HERDR_DOWN, failed: herdrFailed };
+async function herdrLink(bar, ctx, signal, /** @type {any} */ a = null) {
   if (!bar) return;
   // Where Herdr opens comes from the Agents page's own read (herdrWhere, kept a minute), NOT the terminal info route: attach
   // never waits on Core's Herdr status (#5241). Read here, after the terminal is drawn, so the socket opens regardless of its answer.
-  const herdr = await herdrWhere(ctx);
-  if (signal.aborted || !herdr) return;
+  const { at: herdr, app } = await herdrWhere(ctx);
+  if (signal.aborted) return;
+  // The Herdr app on this Studio: this agent's rig, here, on this agent (no new tab).
+  if (app && a?.id) {
+    const slot = document.createElement("span"); slot.className = "herdr"; slot.style.marginLeft = "auto";
+    render(html`<a class="or-btn small" href=${herdrAppHref(a.about?.rigName || a.rig || "", a.id)} title=${HERDR_APP_TIP}>${HERDR_LABEL}</a>`, slot);
+    bar.lastElementChild?.before(slot); return;
+  }
+  if (!herdr) return;
   if (herdr === "desktop") {
     const where = ctx.workspace || "this computer";
     const slot = document.createElement("span"); slot.className = "herdr row"; slot.style.marginLeft = "auto";
@@ -1253,6 +1372,7 @@ export const TWORDS = Object.freeze({
   // At a prompt, Claude Code keeps its message box active under the choices: a number typed there goes into the box, not the choice
   // ("Send or clear your message to answer"), in any terminal. So the line says how to choose.
   typingPrompt: (/** @type {string} */ name) => `You're typing into ${name}'s terminal. To choose, use ↑ ↓ and Enter; a number types into its message box.`,
+  leave: "F6 leaves the terminal.",
   watching: "Watching. Choose Type to take part.",
   /** While it waits at a prompt: where to answer, and the same question's ref in Needs you when it has one. */
   answer: (/** @type {string} */ ref) => `Watching. Choose Type to answer in the terminal${ref ? `; the same question is ${ref} in Needs you` : ""}.`,
@@ -1308,6 +1428,8 @@ const TYPING_RECHECK_MS = 5000;   // the server keeps each machine's list this l
 /** @param {{ info: string, typingAt?: string, machine: string, typed?: boolean } | null} [paired] a paired machine's agent (machine-term.mjs): its info
  *  address, where to ask whether this Studio still types into it, and the machine's name for the relay's close words. No size poll there: its pane size isn't known here, and the page says so. */
 export async function terminal(el, a, ctx, signal, needs = null, paired = null) {
+  // The open terminal keeps itself current (its socket). A shell redraw would reconnect it and lose its scrollback (#5340).
+  ctx.live?.();
   const infoPath = paired?.info ?? `/api/studio/agents/${encodeURIComponent(a.id)}/terminal`;
   // A paired machine's terminal always opens in Watch; Type is a choice each time: a one-shot flag the agent page's mount
   // took before its first await (place.main) and hands down as paired.typed. A local terminal keeps the browser's choice.
@@ -1340,7 +1462,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   const toType = () => choose("type");
   /** @type {Map<string, any> | null} */ let asks = null; let ref = "";
   const idle = () => termLine(a, { typing: mode === "type", canType: !!r.ws && !typingOff, ref });
-  render(html`<div class="bigterm v2a-term" style="flex:1;display:flex;flex-direction:column;min-height:0">${bar}<div style="flex:1;min-height:0;position:relative;display:flex;flex-direction:column"><div id="tv" class="tv" style="flex:1;min-height:0"></div><div id="tdown" role="alert" style="display:none;position:absolute;inset:0;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:16px;background:color-mix(in srgb,var(--term) 88%,transparent)"></div><div id="twatch" class="twatch" role="status" hidden></div></div><div class="in"><span id="tl" class=${mode === "type" ? "v2a-typing" : "v2a-watching"}>${idle()}</span>${sizeNote}<span id="twide" class="v2a-watching" style="margin-left:auto" hidden>${TWORDS.wide}</span></div></div>`, mount(el));
+  render(html`<div class="bigterm v2a-term" style="flex:1;display:flex;flex-direction:column;min-height:0">${bar}<div style="flex:1;min-height:0;position:relative;display:flex;flex-direction:column"><div id="tv" class="tv" style="flex:1;min-height:0"></div><div id="tdown" role="alert" style="display:none;position:absolute;inset:0;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:16px;background:color-mix(in srgb,var(--term) 88%,transparent)"></div><div id="twatch" class="twatch" role="status" hidden></div></div><div class="in"><span class="v2a-watching"><span id="tl" class=${mode === "type" ? "v2a-typing" : "v2a-watching"}>${idle()}</span><span id="tleave" hidden> ${TWORDS.leave}</span></span>${sizeNote}<span id="twide" class="v2a-watching" style="margin-left:auto" hidden>${TWORDS.wide}</span></div></div>`, mount(el));
   el.querySelectorAll("[data-wm]").forEach((b) => b.onclick = () => choose(String(b.dataset.wm)));
   const tv = el.querySelector("#tv"), tl = el.querySelector("#tl");
   // The LIVE line and the footer follow Core's state (a prompt answered: never 'waiting' after the answer) and Needs you's ref. The footer
@@ -1353,7 +1475,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   Promise.resolve(needs).then((d) => { if (signal.aborted || !d) return; asks = asksFrom(d); ref = promptRef(d, a); follow(); });
   // Only this machine's own terminal offers it: on a paired machine's terminal the button would act on THIS Studio — opening this
   // computer's rigs or linking this Studio's /team/ — and that route never carried a Herdr answer. The read stays off the attach path (#5241, #5292).
-  if (!paired) herdrLink(el.querySelector(".bigterm > .row"), ctx, signal);   // the button's own read, off the attach path
+  if (!paired) herdrLink(el.querySelector(".bigterm > .row"), ctx, signal, a);   // the button's own read, off the attach path
   if (r.ws) {
     let Terminal; try { Terminal = await loadXterm(); } catch (e) { tv.textContent = r.text; tl.textContent = e.message; return; }
     if (signal.aborted) return;
@@ -1372,6 +1494,18 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
       const tw = el.querySelector("#twatch");
       if (tw) watchKeys(tv, () => { render(typingOff ? html`<span>${r.typing === "unknown" ? WATCH_WORDS.unchecked(paired?.machine || "that machine") : WATCH_WORDS.off(a.name)}</span>`
         : html`<span>${WATCH_WORDS.line(a.name)}</span><button class="or-btn small" type="button" data-watch-type @click=${toType}>${WATCH_WORDS.type}</button>`, tw); tw.hidden = false; }, signal);
+      // xterm cancels Tab even with stdin disabled, which kept keyboard focus in the terminal (#5353).
+      term.attachCustomKeyEventHandler((/** @type {KeyboardEvent} */ e) => e.key !== "Tab");
+    }
+    if (mode === "type") {
+      // Type sends every other key to the agent, so F6 is the keyboard's way out (#5353). It goes back to the Type button, beside Watch,
+      // because nothing on this tab comes after the terminal. With a modifier, F6 is still the agent's.
+      el.querySelector("#tleave").hidden = false;
+      term.attachCustomKeyEventHandler((/** @type {KeyboardEvent} */ e) => {
+        if (e.key !== "F6" || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) return true;
+        if (e.type === "keydown") { e.preventDefault(); el.querySelector('[data-wm="type"]').focus(); }
+        return false;
+      });
     }
     // xterm draws each row a whole number of pixels tall, so the drawn screen can come out taller than the fit's estimate (on a real
     // box, 1280x720: 15.25 px drew 18 px rows, 432 px in a 401 px box, and Claude Code's prompt row fell out of view). So measure what was
@@ -1680,6 +1814,8 @@ export function followAddress(el, address, { tabHref, refHref, backHref }) {
 }
 export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   const tab = NET_TABS.some(([t]) => t === route.tab) ? route.tab : "conv";
+  // Its thread keeps itself current (its own poll), as a local agent's does: not redrawn under a person reading back (#5340).
+  if (tab === "conv") ctx.live?.();
   // The page's address names the agent by its address (net:<address>, what a person sees and copies): it's resolved to the agent's id
   // (keyed by its connection) through the network's current list, before anything is read by that id. An address no agent has now (a
   // renamed agent's old one) opens the not-found state below: no redirect, no alias. Studio's own id (net:<id>) is taken as it is.
@@ -1775,6 +1911,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
         : html`<tr><td colspan="3" class="muted">${reqs.ok === false || reqs.why ? reqs.why : `You haven't sent ${name} anything yet.`}</td></tr>`}</tbody></table></div><p class="sub" style="margin-top:8px">What you've sent ${name}</p>${reqs.bounded ? html`<p class="sub">Showing the most recent messages; there are more.</p>` : nothing}</div>`, body);
     return;
   }
+  markShort(el.querySelector(".agentview"), signal);
   render(html`<p class="sub" id="nread-note" role="status" hidden></p><div class="conv-b" id="nthread"></div>${
     html`<div class="composer" style="padding:12px 24px 16px"><form class="box" id="nreq"><textarea name="text" aria-label="Message ${name}" placeholder="Message ${name}…"></textarea><button class="btn pri" type="submit">Send</button></form>${sentAs ? html`<span class="sub" data-sent-as>${sentAsLine(shownName, shownSentAs, pair ? null : ctx.lead, networkName, typeof ctx.lead === "string" && !!ctx.lead)}</span>` : nothing}<span class="sub" id="nconn" role="status">${offlineLine(a, name)}</span><span class="sub">Each message is tracked as an item, so it shows in Work too.</span><span class="sub" id="nsent" role="status"></span><button class="btn ghost sm" id="ncheck" type="button">Check again</button></div>`}`, body);
   const f = body.querySelector("#nreq"), out = body.querySelector("#nsent"), history = body.querySelector("#nthread");
@@ -1848,7 +1985,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   const paint = () => {
     const { r, rows } = shown ?? { r: { ok: true }, rows: [] }, keys = messageKeys(rows.map((x) => x.q));
     render(r.ok === false ? html`<p class="muted small">${r.why}</p>${echoTpl()}` : html`${r.bounded ? html`<p class="sub">Showing the most recent messages; there are more.</p>` : nothing}${dmsLine(r.dms)}${
-      rows.length ? repeat(rows, (x, k) => keys[k], rowTpl) : send.echo || unsentList().length || r.requestsUnread || !dmsAnsweredNone(r.dms) ? nothing : html`<p class="muted small">No messages between you yet.</p>`}${echoTpl()}${r.why && r.stale !== true ? html`<p class="sub">${r.why}</p>` : nothing}`, history);
+      rows.length ? repeat(rows, (x, k) => keys[k], rowTpl) : send.echo || unsentList().length || r.requestsUnread || !dmsAnsweredNone(r.dms) ? nothing : html`<p class="muted small">No messages between you yet.</p>`}${echoTpl()}${((o) => (o && a.address ? html`<p class="muted small" data-others-in-work>${o.before}<a href=${ctx.href({ work: { agent: a.address } })}>${o.link}</a>.</p>` : nothing))(othersInWork(r, name))}${r.why && r.stale !== true ? html`<p class="sub">${r.why}</p>` : nothing}`, history);
     // A refused message's Retry sends it again as itself, in its own place.
     for (const retry of history.querySelectorAll("[data-net-retry]")) retry.onclick = () => {
       const u = unsentList().find((x) => String(x.key) === retry.getAttribute("data-net-retry")); if (u?.phase === "failed") void sendNow(u.text, null, u);
@@ -1897,9 +2034,9 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
       rows.push({ q, i, md, long, message });
     }
     if (signal.aborted || version !== renderVersion) return;
-    const atEnd = !history.childElementCount || history.scrollTop + history.clientHeight >= history.scrollHeight - 12;
+    const follow = followEnd(history, !history.childElementCount);
     shown = { r, rows }; paint();
-    if (atEnd) history.scrollTop = history.scrollHeight;
+    follow?.();
     // A network item's one home is its exchange, including the answer, in this conversation.
     if (route.ref && !focused) {
       const target = [...history.querySelectorAll("[data-message-id]")].find((e) => e.dataset.messageId === route.ref);
@@ -1927,7 +2064,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     send.pending = true; send.status = "";
     if (again) { again.phase = "sending"; again.why = ""; keepUnsent(); } else send.echo = { text, phase: "sending" };
     if (sentDraft !== null) { if (ndrafts.get(draftKey, "") === sentDraft) ndrafts.set(draftKey, ""); if (f.text.value === sentDraft) f.text.value = ""; opts.onDraft?.(); }
-    controls(); paint(); history.scrollTop = history.scrollHeight;
+    controls(); paint(); toThreadEnd(history);
     const sentAt = Date.now();   // Core makes the request's row when the send starts, so an unconfirmed echo is dated from here, not the answer
     const r = await ctx.api(reqUrl, { method: "POST", body: { text } });
     send.pending = false;

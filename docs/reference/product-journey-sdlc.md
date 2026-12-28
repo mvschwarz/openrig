@@ -234,16 +234,16 @@ sdlc:
     address: docs/reference/product-journey-sdlc.md#component-catalog
   components:
     - id: journey.choose
-      owner: planner
+      owner: planner@my-rig
     - id: journey.probe
-      owner: qa
+      owner: qa@my-rig
     - id: depth.look-below
-      owner: builder
+      owner: builder@my-rig
       admission: evidence-gated
     - id: build.minimal-gap
-      owner: builder
+      owner: builder@my-rig
     - id: qa.public-journey
-      owner: qa
+      owner: qa@my-rig
   edges:
     - from: journey.choose
       to: journey.probe
@@ -260,7 +260,8 @@ sdlc:
       to: qa.public-journey
 ```
 
-Resolve repository addresses from `git rev-parse --show-toplevel`. Use the
+Resolve repository addresses from the Git root of the repository that holds the
+YAML declaring the catalog (`git -C <that folder> rev-parse --show-toplevel`). Use the
 `loading-addressable-markdown` skill for `path#h2-slug` and
 `path#h2-slug/h3-slug` addresses outside the context library.
 

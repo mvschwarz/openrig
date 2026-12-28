@@ -243,14 +243,83 @@ export function attemptAllows(method: string, path: string): boolean {
 }
 
 /** why: this machine's own daemon's reason for refusing the attempt's pair request (such as no registered person to approve it), so the
- *  person who ran dial-home reads the fix, not only the outcome word. */
+ *  person who ran dial-home reads the fix, not only the outcome word. With outcome "unreached" (the connection never opened, so nothing
+ *  reached the home and the link command is unused) or "not-opened" (something answered, maybe the home, and whether the link command was
+ *  used isn't known), what answered instead and what to do (attemptRefusal). */
 export interface AttemptDialResult { outcome: string; hostId?: string; code?: string; why?: string }
+
+/** Why an attempt's connection never opened, from one plain GET of the same address: never followed, and with only the door's pass the
+ *  attempt was given, minus hop-by-hop headers (a plain GET can't use an attempt: the home's own route answers it 426, before any claim).
+ *  "unreached" only when what answered shows nothing reached the home: a sign-in door's own 401, a redirect, or Cloudflare's own refusal
+ *  (521-523 or 525-530, a challenge, or its block page; a `server: cloudflare` or `cf-ray` header alone marks an answer that only passed through it).
+ *  Anything else is "not-opened": something answered, maybe the home itself, or nothing could be asked (the home may have taken the attempt
+ *  before the answer to its connection was lost), so whether the link command was used isn't known. A check cancelled by `signal` learns
+ *  nothing and rejects. `timeoutMs` bounds it (at most 5 s). */
+export async function attemptRefusal(opts: { homeUrl: string; attempt: string; headers?: Record<string, string>; signal?: AbortSignal; fetchImpl?: typeof fetch; timeoutMs?: number }): Promise<{ outcome: "unreached" | "not-opened"; why: string }> {
+  const base = opts.homeUrl.replace(/\/$/, "");
+  let origin = base; try { origin = new URL(base).origin; } catch { /* as given */ }
+  const unreached = (what: string, next: string) => ({ outcome: "unreached" as const,
+    why: `${what}. Nothing reached the home, so this link command is still unused. ${next}, then run the same command again while it's under 10 minutes old.` });
+  const notOpened = (why: string) => ({ outcome: "not-opened" as const, why });
+  // Only end-to-end headers: an upgrade or connection header from a headers file would make this GET a socket request that claims the attempt.
+  const headers = Object.fromEntries(Object.entries(opts.headers ?? {}).filter(([k]) => !HOP_BY_HOP.has(k.toLowerCase())));
+  const limit = AbortSignal.timeout(Math.max(1, Math.min(5_000, opts.timeoutMs ?? 5_000)));
+  let r: Response;
+  try {
+    r = await (opts.fetchImpl ?? fetch)(`${base}/api/reverse-channel/attempt/${encodeURIComponent(opts.attempt)}`, { headers, redirect: "manual",
+      signal: opts.signal ? AbortSignal.any([opts.signal, limit]) : limit });
+  } catch (e) {
+    if (opts.signal?.aborted) throw e;   // cancelled: it learned nothing
+    const cause = (e as { cause?: { code?: unknown } }).cause?.code;
+    return notOpened(`${origin} couldn't be reached from this machine${typeof cause === "string" && /^[A-Z_]{3,40}$/.test(cause) ? ` (${cause})` : ""}, so the link's connection didn't open, and whether this link command was used isn't known. Check the address, or try from another network, then try the same command again while it's under 10 minutes old, or make a new one on the home.`);
+  }
+  // Cloudflare's own refusal is told by its status, its challenge header or its block page; the body is read only to look for that page.
+  const viaCloudflare = (r.headers.get("server") ?? "").toLowerCase() === "cloudflare" || r.headers.has("cf-ray");
+  let page = "";
+  // 520 and 524 reached the home (it answered badly, or slowly), whatever page Cloudflare puts in front: never its own refusal.
+  const reachedHome = r.status === 520 || r.status === 524;
+  if (viaCloudflare && r.status >= 400 && !reachedHome && !cloudflareStatus(r.status) && !r.headers.has("cf-mitigated")) page = await firstBytes(r, 65_536);
+  else void r.body?.cancel().catch(() => {});
+  // Cancelled while the body was read: it learned nothing, and a partial page is never classified.
+  if (opts.signal?.aborted) throw opts.signal.reason ?? new Error("cancelled");
+  // The home answers any plain GET here 426, valid attempt or not: it's reachable, but that doesn't say why the connection didn't open.
+  if (r.status === 426) return notOpened("The home answered, but the link's connection didn't open. This link command may have been used or expired (make a new one on the home), or something in front of the home doesn't pass WebSocket connections (ask whoever runs it).");
+  if (r.status === 401 && r.headers.has("x-openrig-front-door")) return unreached(`A sign-in door in front of ${origin} refused the connection (HTTP 401)`, "Give its pass with --headers-file, or ask whoever runs that machine");
+  if (r.status >= 300 && r.status < 400) {
+    let to = ""; try { to = new URL(r.headers.get("location") ?? "", base).host; } catch { /* no usable location */ }
+    return unreached(`${origin} sent the connection elsewhere (HTTP ${r.status}${to ? ` to ${to}` : ""}), often a sign-in page in front of it`, "Not followed. Ask whoever runs that machine, or give the door's pass with --headers-file");
+  }
+  if (viaCloudflare && r.status >= 400 && !reachedHome && (cloudflareStatus(r.status) || r.headers.has("cf-mitigated") || CLOUDFLARE_PAGE.test(page))) {
+    return unreached(`${origin} refused the connection (HTTP ${r.status} from Cloudflare)`, "Try from another network, or ask whoever runs that machine");
+  }
+  // Another answer may be the home's own: an older OpenRig without the link route (404), or one failing.
+  return notOpened(`${origin} answered HTTP ${r.status} instead of the home's link, so the connection didn't open, and whether this link command was used isn't known. ${r.status === 404 ? "Check that OpenRig on the home is current" : "Ask whoever runs that machine"}, then try the same command again while it's under 10 minutes old, or make a new one on the home.`);
+}
+/** Cloudflare's own block or error page (a WAF block: "Attention Required! | Cloudflare", "Sorry, you have been blocked"; its error pages'
+ *  cf-error-details), never an answer from the home that only passed through it. */
+/** Cloudflare's own statuses for an origin it couldn't reach or talk to (521-523, 525-530). Not 520 (the origin answered with something
+ *  Cloudflare couldn't read) or 524 (it connected to the origin and waited): both reached the home. */
+const cloudflareStatus = (status: number) => (status >= 521 && status <= 523) || (status >= 525 && status <= 530);
+/** At most `max` bytes of the body as text, then the rest cancelled: a front streaming a large page is never held whole. */
+async function firstBytes(r: Response, max: number): Promise<string> {
+  const reader = r.body?.getReader(); if (!reader) return "";
+  const parts: Uint8Array[] = []; let n = 0;
+  try {
+    while (n < max) { const { done, value } = await reader.read(); if (done || !value) break; parts.push(value); n += value.byteLength; }
+  } catch { /* what was read is enough */ } finally { void reader.cancel().catch(() => {}); }
+  return Buffer.concat(parts.map((p) => Buffer.from(p))).subarray(0, max).toString("utf8");
+}
+const CLOUDFLARE_PAGE = /Attention Required! \| Cloudflare|Sorry, you have been blocked|cf-error-details|cf-error-code|<title>[^<]*\| Cloudflare<\/title>/i;
+const HOP_BY_HOP = new Set(["upgrade", "connection", "host", "keep-alive", "transfer-encoding", "te", "trailer", "proxy-connection",
+  "sec-websocket-key", "sec-websocket-version", "sec-websocket-extensions", "sec-websocket-protocol"]);
 
 /** Dials an attempt and serves the home's pair client from this machine's own daemon; resolves with the outcome (and, approved, the
  *  machine's id at the home). `onCode` hears the pairing code the person approves on this machine. */
 export function runAttemptDial(opts: { homeUrl: string; attempt: string; localUrl: string; signal?: AbortSignal; onEvent?: (e: string) => void; onCode?: (code: string) => void; deadlineMs?: number;
   /** A sign-in door in front of the home: its pass, from the headers file dial-home was given (read just before this dial). */
-  headers?: Record<string, string> }): Promise<AttemptDialResult> {
+  headers?: Record<string, string>;
+  /** For attemptRefusal's check when the connection never opens. Unset: the global fetch. */
+  fetchImpl?: typeof fetch }): Promise<AttemptDialResult> {
   return new Promise((resolve) => {
     let ws: WebSocket;
     const result: AttemptDialResult = { outcome: "closed" };
@@ -263,6 +332,7 @@ export function runAttemptDial(opts: { homeUrl: string; attempt: string; localUr
     // machine, and this machine would start dialing it with its operator token.
     let pairId: string | null = null, approvedHere = false;
     // A home that goes silent never closes the socket: the attempt can't outlive its time at the home, so it ends here then too.
+    const deadlineAt = Date.now() + (opts.deadlineMs ?? ATTEMPT_TTL_MS + 30_000);
     const deadline = setTimeout(() => { if (result.outcome === "closed") result.outcome = "expired"; opts.onEvent?.("the attempt's time ran out"); try { ws.close(); } catch { /* closing */ } resolve(result); }, opts.deadlineMs ?? ATTEMPT_TTL_MS + 30_000);
     (deadline as { unref?: () => void }).unref?.();
     ws.onmessage = async (e) => {
@@ -293,8 +363,19 @@ export function runAttemptDial(opts: { homeUrl: string; attempt: string; localUr
         send({ t: "res", id: f.id, status: r.status, headers: { "content-type": r.headers.get("content-type") ?? "application/json" }, body });
       } catch { send({ t: "res-err", id: f.id, neverConnected: true }); }
     };
-    ws.onclose = () => { clearTimeout(deadline); resolve(result); };
-    ws.onerror = () => { clearTimeout(deadline); resolve(result); };
+    // A connection that never opened: say what answered instead (attemptRefusal), never just "closed". The check runs within the
+    // attempt's own time: it never outlives the deadline above.
+    let opened = false, ended = false;
+    ws.onopen = () => { opened = true; };
+    const end = () => {
+      if (ended) return; ended = true; clearTimeout(deadline);
+      const left = deadlineAt - Date.now();
+      if (opened || result.outcome !== "closed" || opts.signal?.aborted || left <= 0) { resolve(result); return; }
+      void attemptRefusal({ homeUrl: opts.homeUrl, attempt: opts.attempt, headers: opts.headers, signal: opts.signal, fetchImpl: opts.fetchImpl, timeoutMs: left })
+        .then((r) => { opts.onEvent?.(`not connected: ${r.why}`); resolve({ ...result, outcome: r.outcome, why: r.why }); }, () => resolve(result));
+    };
+    ws.onclose = end;
+    ws.onerror = end;
     opts.signal?.addEventListener("abort", () => { try { ws.close(); } catch { /* closing */ } }, { once: true });
   });
 }
