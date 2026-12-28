@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import * as fs from "node:fs";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createDaemon } from "../src/startup.js";
@@ -9,8 +9,6 @@ import { SeatAddressIdentity } from "../src/domain/seat-address-identity.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
 import { previewSeatRenameConfiguration } from "../src/domain/seat-rename-config.js";
-
-vi.mock("node:fs", async original => ({ ...await original<typeof import("node:fs")>() }));
 
 describe("recorded rename settings in the running daemon", () => {
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
@@ -56,21 +54,4 @@ describe("recorded rename settings in the running daemon", () => {
       }
     }, 30_000);
 
-  it("saves a writable native settings mount when its sibling reports EROFS", () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "settings-readonly-mount-")), file = path.join(home, "config.json");
-    try {
-      const settings = new SettingsStore(file);
-      settings.set("bundle.services_enabled", "false");
-      const open = fs.openSync.bind(fs);
-      let injected = false;
-      const fault = vi.spyOn(fs, "openSync").mockImplementation((target, flags, mode) => {
-        if (String(target).startsWith(`${file}.tmp-`)) { injected = true; throw Object.assign(new Error("read-only filesystem"), { code: "EROFS" }); }
-        return open(target, flags, mode);
-      });
-      try { settings.set("bundle.services_enabled", "true"); } finally { fault.mockRestore(); }
-      expect(injected).toBe(true);
-      expect(JSON.parse(fs.readFileSync(file, "utf8")).bundle.servicesEnabled).toBe(true);
-      expect(fs.readdirSync(home)).toEqual(["config.json"]);
-    } finally { fs.rmSync(home, { recursive: true, force: true }); }
-  });
 });

@@ -54,7 +54,7 @@ The six host settings are `agents.operator_session`, `agents.advisor_session`, `
 `stream.intake` and `policies.idle_gate_qitem.opt_in_sessions`. Recovery replaces only references that still name the old
 seat, preserving other edits, added list members and shifted Slack map entries. Preview and result retain the recorded list.
 Resetting a renamed receiver to its default still follows that same seat, as does a running gateway that held its old name.
-Slack settings publish through the same complete-file writer as native host settings, following file links and preserving owner and permissions. A failed staged data write keeps the prior usable file for retry. A writable file in a non-writable folder or a single-file mount keeps the native writer's direct-write fallback.
+Only a rename first checks its Slack save in a private folder beside the real target, removing that folder after the check; a failed check leaves the real file untouched and the move pending for retry. If that folder cannot be created because of permissions or a read-only filesystem, the move saves directly. The final save uses the normal in-place writer, preserving the file's inode, access lists, ownership, permissions and links.
 Preview checks the proposed saved and running Slack configuration with the writer's strict validation; an unsavable map or newer-version field blocks the rename before it commits.
 
 The short file list uses rename on one filesystem: the public topology seat folder, OpenRig transcript log, current

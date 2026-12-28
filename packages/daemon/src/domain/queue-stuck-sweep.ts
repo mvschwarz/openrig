@@ -2871,7 +2871,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         // another creator's row drops it). Without the mark (an operator that is no longer recognized, an older notice,
         // unreadable tags), it carries every unresolved row.
         const readable = backlogRowsOf(last.body);
-        const onlyFrom = markedCreator(last.tags); // Already-resolved notice metadata; never reinterpret it as a creator row.
+        const onlyFrom = unattributedSessionAddress(deps.db, markedCreator(last.tags)); // Historical metadata cannot identify a released creator.
         const stoodFor = readable ?? new Set((deps.db.prepare(`SELECT qitem_id AS qitemId, source_session AS sourceSession FROM queue_items WHERE destination_session = ?
             AND state = 'pending' AND claimed_at IS NULL
             AND NOT (json_valid(tags) AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?))`)
@@ -3230,7 +3230,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         const noticeRow = indexed(() => deps.queueRepo.getById(openNotice.qitemId, { waiting: false }));
         if (noticeRow && ["pending", "in-progress", "blocked"].includes(noticeRow.state)) {
           const creatorChanged = unattributedSessionAddress(deps.db, group.source) === null
-            && reachableNoticeTarget(group.creator, group.destination)
+            && (group.creator === null || reachableNoticeTarget(group.creator, group.destination))
             && (!noticeRow.handedOffFrom || noticeRow.sourceSession === "stuck-sweep@system")
             && noticeRow.destinationSession !== group.creator && !isHumanTarget(noticeRow.destinationSession)
             && ![(deps.resolveRecoveryAgentSeat ?? resolveRecoveryAgentSeat)(), (deps.resolveOperatorSeat ?? resolveOperatorSeat)()]

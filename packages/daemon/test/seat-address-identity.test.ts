@@ -12,6 +12,7 @@ import { withWatchdogReceipts } from "../src/domain/watchdog-delivery-receipts.j
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { WhoamiService } from "../src/domain/whoami-service.js";
 import { TranscriptStore } from "../src/domain/transcript-store.js";
+import { subscribe } from "../src/domain/stream-subscriptions.js";
 
 const OLD = "dev-maker@demo";
 const NEW = "build-maker@demo";
@@ -61,6 +62,15 @@ describe("seat identity carries work while a released name belongs to its next h
       .run(NEW, nodeId);
     sessions.updateBinding(nodeId, { tmuxSession: NEW });
   }
+
+  it("refuses a target subscription before carrying any work even when the source has no subscription", async () => {
+    await create(OLD);
+    subscribe(db, { readerSession: NEW, actor: OTHER });
+    const plan = identity.preview(nodeId), before = db.serialize();
+    expect(plan.references.readers).toEqual([]);
+    expect(() => identity.carry(plan, NEW, "target-reader", changeName)).toThrow("The target already has a stream subscription");
+    expect(db.serialize()).toEqual(before);
+  });
 
   it.each([false, true])("inherits name-based rows, returns, timers and deliveries unless the predecessor released it: %s", async released => {
     const own = await create(OLD), away = await create(OTHER, OLD);

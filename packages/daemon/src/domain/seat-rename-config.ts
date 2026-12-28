@@ -1,4 +1,5 @@
 import { dirname, isAbsolute, join } from "node:path";
+import fs from "node:fs";
 import { configPathFor, loadConfig, saveConfig, validateConfig, type SlackConnectorConfig } from "./gateway/slack/config.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { KERNEL_OPERATOR_SESSION } from "./default-receiver.js";
@@ -97,7 +98,11 @@ export function applySeatRenameConfigMove(move: SeatRenameConfigMove, from: stri
   if (move.kind === "gateway") { gateway?.(move); return; } // No live wire: its next construction reads the carried native files.
   if (move.kind === "slack") {
     const home = dirname(move.file), cfg = loadConfig(home, { strict: true });
-    if (applySlackSeatRename(cfg, { from, to })) saveConfig(cfg, home); return;
+    if (applySlackSeatRename(cfg, { from, to })) {
+      checkSlackSave(cfg, home);
+      saveConfig(cfg, home);
+    }
+    return;
   }
   const settings = new SettingsStore(move.file), explicit = settings.explicitValues(move.key).find(entry => entry.source === "file");
   const current = String(explicit?.value ?? settings.resolveOne(move.key).defaultValue ?? ""), next = carriedSetting(move.key, current, from, to);
@@ -107,4 +112,17 @@ export function applySeatRenameConfigMove(move: SeatRenameConfigMove, from: stri
   }
   // Retry notifies even if the file write already completed; the live binding may still need recovery.
   if (move.key === "workspace.operator_seat_name") operatorBinding?.(from, String(settings.resolveOne(move.key).value));
+}
+
+/** Catch validation/data-write failures before touching the real file, retaining native in-place save semantics. */
+function checkSlackSave(cfg: SlackConnectorConfig, home: string): void {
+  const target = fs.realpathSync(configPathFor(home));
+  let probe: string;
+  try { probe = fs.mkdtempSync(join(dirname(target), ".seat-rename-slack-")); }
+  catch (error) {
+    if (["EACCES", "EPERM", "EROFS"].includes((error as NodeJS.ErrnoException).code ?? "")) return;
+    throw error;
+  }
+  try { saveConfig(cfg, probe); }
+  finally { fs.rmSync(probe, { recursive: true, force: true }); }
 }

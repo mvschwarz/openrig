@@ -7,7 +7,6 @@
 // silent nothing) so `rig slack status` can tell the operator exactly what's left.
 import fs from "node:fs";
 import path from "node:path";
-import { writeConfigFile } from "../../../lib/write-config-file.js";
 import { getOpenRigHome } from "../../../openrig-compat.js";
 import { OWNER_NOTIFICATION_LEVELS, type OwnerNotificationLevel } from "../../queue-transition-log.js";
 import { BASELINE_REQUIRED_SCOPES } from "./capabilities.js";
@@ -154,7 +153,7 @@ export function saveConfig(cfg: SlackConnectorConfig, home?: string): string {
   fs.mkdirSync(path.dirname(p), { recursive: true });
   // An inherited destination is left out of the file, so the file records only a destination someone chose.
   const { inboundDestination, ...rest } = cfg;
-  writeConfigFile(p, JSON.stringify(inboundDestination === INHERIT_INBOUND_DESTINATION ? rest : cfg, null, 2) + "\n");
+  fs.writeFileSync(p, JSON.stringify(inboundDestination === INHERIT_INBOUND_DESTINATION ? rest : cfg, null, 2) + "\n");
   return p;
 }
 

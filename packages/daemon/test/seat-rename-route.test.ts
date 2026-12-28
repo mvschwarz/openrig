@@ -5,6 +5,7 @@ import { writeSeatRecapAt } from "../src/domain/context-packs/seat-recap-store.j
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -204,9 +205,10 @@ describe("the native rename API", () => {
     expect(await (await request(body)).json()).toMatchObject({ ok: true, nodeId });
   });
 
-  it("blocks a target stream subscription in preview and again at apply without overwriting it", async () => {
-    subscribe(db,{readerSession:source,actor:source});
+  it.each([false, true])("blocks a target stream subscription without overwriting it, source subscription=%s", async own => {
+    if (own) subscribe(db,{readerSession:source,actor:source});
     subscribe(db,{readerSession:destination,actor:destination},"2026-12-01T00:00:00Z");
+    const before = db.serialize();
     const message="The target already has a stream subscription; nothing renamed";
     const preview=await request({source,to:"build.maker",dryRun:true});
     expect(preview.status).toBe(200);
@@ -216,6 +218,94 @@ describe("the native rename API", () => {
     expect((await apply.json()).message).toBe(message);
     expect(rigs.getNode(nodeId)?.logicalId).toBe("dev.maker");
     expect(listSubscriptions(db).find(item=>item.readerSession===destination)?.readThrough.ts).toBe("2026-12-01T00:00:00Z");
+    expect(db.serialize()).toEqual(before);
+  });
+
+  it("keeps Slack unchanged and the rename pending when its private save check runs out of space, then retries", async () => {
+    const file = saveConfig({ ...DEFAULT_CONFIG, inboundDestination: source }, home), before = fs.readFileSync(file, "utf8");
+    const write = fs.writeFileSync.bind(fs), body = { source, to: "build.maker", renameId: "checked-slack", reason: "role", operator: "owner@demo" };
+    let injected = false;
+    const fault = vi.spyOn(fs, "writeFileSync").mockImplementation((target, content, options) => {
+      if (String(target).includes(".seat-rename-slack-")) {
+        injected = true;
+        write(target, String(content).slice(0, 5), options);
+        throw Object.assign(new Error("disk full during check"), { code: "ENOSPC" });
+      }
+      return write(target, content, options);
+    });
+    let response: Response;
+    try { response = await request(body); } finally { fault.mockRestore(); }
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: "rename_committed_moves_pending" });
+    expect(injected).toBe(true);
+    expect(fs.readFileSync(file, "utf8")).toBe(before);
+    expect(db.prepare("SELECT path_moves_pending AS pending FROM seat_renames WHERE rename_id=?").get(body.renameId)).toEqual({ pending: 1 });
+    expect(fs.readdirSync(home).filter(name => name.startsWith(".seat-rename-slack-"))).toEqual([]);
+    expect((await request(body)).status).toBe(200);
+    expect(loadConfig(home).inboundDestination).toBe(destination);
+    expect(db.prepare("SELECT path_moves_pending AS pending FROM seat_renames WHERE rename_id=?").get(body.renameId)).toEqual({ pending: 0 });
+    expect(fs.readdirSync(home).filter(name => name.startsWith(".seat-rename-slack-"))).toEqual([]);
+  });
+
+  it.each(["file", "link", "hard link"])("preserves Slack inode, ownership and permissions on rename through a %s", async kind => {
+    const file = saveConfig({ ...DEFAULT_CONFIG, inboundDestination: source }, home), parent = join(home, "slack-storage");
+    fs.mkdirSync(parent);
+    const target = kind === "link" ? join(parent, "target.json") : file, alias = join(parent, "alias.json");
+    if (kind === "link") { fs.renameSync(file, target); fs.symlinkSync(target, file); }
+    if (kind === "hard link") fs.linkSync(file, alias);
+    fs.chmodSync(target, 0o640);
+    const before = fs.statSync(target), make = fs.mkdtempSync.bind(fs);
+    let checked: string | undefined;
+    const probe = vi.spyOn(fs, "mkdtempSync").mockImplementation((prefix, options) => {
+      const dir = make(prefix, options);
+      if (String(prefix).includes(".seat-rename-slack-")) {
+        checked = String(dir);
+        expect(fs.realpathSync(join(String(dir), "..")).replaceAll("\\", "/")).toBe(fs.realpathSync(kind === "link" ? parent : home).replaceAll("\\", "/"));
+        if (process.platform !== "win32") expect(fs.statSync(dir).mode & 0o777).toBe(0o700);
+      }
+      return dir;
+    });
+    try { expect((await request({ source, to: "build.maker", renameId: "slack-metadata", reason: "role", operator: "owner@demo" })).status).toBe(200); }
+    finally { probe.mockRestore(); }
+    expect(fs.statSync(target)).toMatchObject({ ino: before.ino, uid: before.uid, gid: before.gid, mode: before.mode });
+    expect(checked).toBeDefined();
+    expect(fs.existsSync(checked!)).toBe(false);
+    if (kind === "link") expect(fs.lstatSync(file).isSymbolicLink()).toBe(true);
+    if (kind === "hard link") expect(JSON.parse(fs.readFileSync(alias, "utf8")).inboundDestination).toBe(destination);
+    expect(loadConfig(home).inboundDestination).toBe(destination);
+  });
+
+  it.each(["EACCES", "EPERM", "EROFS", "EIO"])("uses native Slack save only for an unavailable private folder: %s", async code => {
+    const file = saveConfig({ ...DEFAULT_CONFIG, inboundDestination: source }, home), before = fs.readFileSync(file, "utf8");
+    const make = fs.mkdtempSync.bind(fs);
+    let injected = false;
+    const fault = vi.spyOn(fs, "mkdtempSync").mockImplementation((prefix, options) => {
+      if (String(prefix).includes(".seat-rename-slack-")) { injected = true; throw Object.assign(new Error("check folder unavailable"), { code }); }
+      return make(prefix, options);
+    });
+    let response: Response;
+    try { response = await request({ source, to: "build.maker", renameId: "check-folder", reason: "role", operator: "owner@demo" }); }
+    finally { fault.mockRestore(); }
+    expect(injected).toBe(true);
+    expect(response.status).toBe(code === "EIO" ? 409 : 200);
+    if (code === "EIO") expect(fs.readFileSync(file, "utf8")).toBe(before);
+    else expect(loadConfig(home).inboundDestination).toBe(destination);
+    expect(fs.readdirSync(home).filter(name => name.startsWith(".seat-rename-slack-"))).toEqual([]);
+  });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("renames a writable Slack target in an unwritable folder without replacing its inode", async () => {
+    const file = saveConfig({ ...DEFAULT_CONFIG, inboundDestination: source }, home), parent = join(home, "slack-readonly-parent");
+    fs.mkdirSync(parent);
+    const target = join(parent, "target.json");
+    fs.renameSync(file, target); fs.symlinkSync(target, file); fs.chmodSync(target, 0o600);
+    const before = fs.statSync(target);
+    fs.chmodSync(parent, 0o500);
+    try {
+      expect((await request({ source, to: "build.maker", renameId: "writable-file", reason: "role", operator: "owner@demo" })).status).toBe(200);
+      expect(loadConfig(home).inboundDestination).toBe(destination);
+      expect(fs.statSync(target)).toMatchObject({ ino: before.ino, uid: before.uid, gid: before.gid, mode: before.mode });
+      expect(fs.lstatSync(file).isSymbolicLink()).toBe(true);
+    } finally { fs.chmodSync(parent, 0o700); }
   });
 
   it("looks up the renamed identity equally through local and self-host whoami addresses", async () => {

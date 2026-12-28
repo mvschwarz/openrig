@@ -187,7 +187,7 @@ export class SeatAddressIdentity {
         .get(plan.nodeId) as { name: string }).name;
       if (!destination.endsWith(`@${sourceRig}`) || destination.split("@").length !== 2) throw new Error("seat rename stays within one rig");
       beforeCarry?.(); // Lifecycle preflight must see the original work and definition, before any carry writes.
-      if (plan.references.readers.length && this.db.prepare("SELECT 1 FROM stream_subscriptions WHERE reader_session=?").get(destination))
+      if (this.db.prepare("SELECT 1 FROM stream_subscriptions WHERE reader_session=?").get(destination))
         throw new Error("The target already has a stream subscription; nothing renamed");
       const oldLogical = (this.db.prepare("SELECT logical_id FROM nodes WHERE id=?").get(plan.nodeId) as { logical_id: string }).logical_id;
       for (const item of plan.references.dispositions) this.db.prepare(`UPDATE stream_dispositions SET effect_destination=?,

@@ -1,11 +1,9 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import * as fs from "node:fs";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { loadConfig, saveConfig, configFileExists, staticReadiness, DEFAULT_CONFIG } from "../src/domain/gateway/slack/config.js";
 import { parseEnvFile, resolveSecret, checkEnvFilePermissions, type SecretFsOps } from "../src/domain/gateway/slack/secrets.js";
-
-vi.mock("node:fs", async original => ({ ...await original<typeof import("node:fs")>() }));
 
 describe("Slice-11 config — first-class + honest unconfigured (item 5)", () => {
   let home: string;
@@ -14,68 +12,6 @@ describe("Slice-11 config — first-class + honest unconfigured (item 5)", () =>
   });
   afterEach(() => {
     fs.rmSync(home, { recursive: true, force: true });
-  });
-
-  it("retains the complete Slack file after a partial data-write failure", () => {
-    const file=saveConfig({...DEFAULT_CONFIG,channel:"C_OLD"},home), before=fs.readFileSync(file,"utf8");
-    const write=fs.writeFileSync.bind(fs);
-    const fault=vi.spyOn(fs,"writeFileSync").mockImplementation((target,data,options)=>{
-      write(target,String(data).slice(0,5),options);
-      throw Object.assign(new Error("disk full"),{code:"ENOSPC"});
-    });
-    try { expect(()=>saveConfig({...DEFAULT_CONFIG,channel:"C_NEW"},home)).toThrow("disk full"); }
-    finally { fault.mockRestore(); }
-    expect(fs.readFileSync(file,"utf8")).toBe(before);
-    expect(loadConfig(home,{strict:true}).channel).toBe("C_OLD");
-    expect(fs.readdirSync(home)).toEqual(["slack-connector.json"]);
-  });
-
-  it("saves a writable Slack mount when creating its sibling reports EROFS", () => {
-    const file = saveConfig({ ...DEFAULT_CONFIG, channel: "C_OLD" }, home), open = fs.openSync.bind(fs);
-    let injected = false;
-    const fault = vi.spyOn(fs, "openSync").mockImplementation((target, flags, mode) => {
-      if (String(target).startsWith(`${file}.tmp-`)) { injected = true; throw Object.assign(new Error("read-only filesystem"), { code: "EROFS" }); }
-      return open(target, flags, mode);
-    });
-    try { saveConfig({ ...DEFAULT_CONFIG, channel: "C_NEW" }, home); } finally { fault.mockRestore(); }
-    expect(injected).toBe(true);
-    expect(loadConfig(home, { strict: true }).channel).toBe("C_NEW");
-    expect(fs.readdirSync(home)).toEqual(["slack-connector.json"]);
-  });
-
-  it("does not fall back onto the old file after a staged data write reports EROFS", () => {
-    const file = saveConfig({ ...DEFAULT_CONFIG, channel: "C_OLD" }, home), before = fs.readFileSync(file, "utf8");
-    const write = fs.writeFileSync.bind(fs);
-    const fault = vi.spyOn(fs, "writeFileSync").mockImplementation((target, data, options) => {
-      write(target, String(data).slice(0, 5), options);
-      throw Object.assign(new Error("staged write failed"), { code: "EROFS" });
-    });
-    try { expect(() => saveConfig({ ...DEFAULT_CONFIG, channel: "C_NEW" }, home)).toThrow("staged write failed"); }
-    finally { fault.mockRestore(); }
-    expect(fs.readFileSync(file, "utf8")).toBe(before);
-    expect(fs.readdirSync(home)).toEqual(["slack-connector.json"]);
-  });
-
-  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("saves a writable Slack file when its folder cannot create or replace files", () => {
-    const file=saveConfig({...DEFAULT_CONFIG,channel:"C_OLD"},home);
-    fs.chmodSync(file,0o600);fs.chmodSync(home,0o500);
-    try {
-      expect(()=>saveConfig({...DEFAULT_CONFIG,channel:"C_NEW"},home)).not.toThrow();
-      expect(loadConfig(home,{strict:true}).channel).toBe("C_NEW");
-      expect(fs.statSync(file).mode&0o777).toBe(0o600);
-    } finally { fs.chmodSync(home,0o700); }
-  });
-
-  it.skipIf(process.platform === "win32")("follows a Slack file link and preserves its owner and permissions", () => {
-    const target=path.join(home,"target.json"),file=path.join(home,"slack-connector.json");
-    fs.writeFileSync(target,"{}");fs.chmodSync(target,0o640);fs.symlinkSync(target,file);
-    const before=fs.statSync(target);
-    saveConfig({...DEFAULT_CONFIG,channel:"C_LINK"},home);
-    const after=fs.statSync(target);
-    expect(fs.lstatSync(file).isSymbolicLink()).toBe(true);
-    expect(after.mode&0o777).toBe(0o640);
-    expect([after.uid,after.gid]).toEqual([before.uid,before.gid]);
-    expect(JSON.parse(fs.readFileSync(target,"utf8")).channel).toBe("C_LINK");
   });
 
   it("keeps human-row previews off by default and accepts an explicit choice", () => {

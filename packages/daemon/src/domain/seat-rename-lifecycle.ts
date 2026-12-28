@@ -108,7 +108,7 @@ export class SeatRenameLifecycle {
         : !absent(target) ? { canApply: false, message: "The target process exists or its absence cannot be confirmed; nothing renamed." }
           : { canApply: true, message: "The seat is intentionally stopped; rename leaves it stopped." };
     }
-    if (work.references.readers.length && this.db.prepare("SELECT 1 FROM stream_subscriptions WHERE reader_session=?").get(next.session))
+    if (this.db.prepare("SELECT 1 FROM stream_subscriptions WHERE reader_session=?").get(next.session))
       readiness = { canApply: false, message: "The target already has a stream subscription; nothing renamed" };
     if (configuration.blocked.length) readiness = { canApply: false, message: configuration.blocked.join("\n") };
     const moves = [...previewSeatTopologyMove(session.session_name, next.session, this.folders.topologyRoot?.()),
