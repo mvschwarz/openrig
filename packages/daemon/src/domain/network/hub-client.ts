@@ -147,18 +147,27 @@ export async function hubFirstContact(connect: HubConnect, hubUrl: string, token
   const deadline = AbortSignal.timeout(timeoutMs);
   let hub: HubSession;
   try { hub = await connect(hubUrl, token, deadline); }
-  catch (error) { return contactFailure(error); }
+  catch (error) { return contactFailure(error, token); }
   try { return (await hub.offers("rig_team")) ? { result: "hub", why: "" } : { result: "unexpected", why: "it doesn't offer rig_team" }; }
-  catch (error) { return contactFailure(error); }
+  catch (error) { return contactFailure(error, token); }
   finally { await hub.end().catch(() => {}); }
 }
 
+/** text with every copy of the token taken out, as sent and as a URL would carry it. */
+function withoutToken(text: string, token: string): string {
+  if (!token) return text;
+  let out = text;
+  for (const form of new Set([token, encodeURIComponent(token)])) if (form) out = out.split(form).join("[token removed]");
+  return out;
+}
 /** A first contact's failure, sorted, from what connectMcpHub throws (a HubError keeping what the hub answered) or the SDK's own error. */
-function contactFailure(error: unknown): { result: "unexpected" | "refused" | "unreachable"; why: string } {
+function contactFailure(error: unknown, token = ""): { result: "unexpected" | "refused" | "unreachable"; why: string } {
   const status = error instanceof StreamableHTTPError && typeof error.code === "number" ? error.code : error instanceof HubError ? error.answered?.status : undefined;
   const mcpError = error instanceof McpError ? error.code !== ErrorCode.ConnectionClosed && error.code !== ErrorCode.RequestTimeout
     : error instanceof HubError && error.answered?.mcpError === true;
-  const message = error instanceof Error ? error.message : String(error);
+  // The hub's own words can echo what it was sent: the token comes out before the text is cut short or returned, so it never reaches the
+  // answer's firstContact or the CLI's warning.
+  const message = withoutToken(error instanceof Error ? error.message : String(error), token);
   if (status === 401 || (error instanceof HubError && error.kind === "revoked")) return { result: "refused", why: "it refused this token" };
   // The SDK's -1: an answer that isn't MCP (a web page's 200, say).
   if (status === -1) return { result: "unexpected", why: `it answered, but not with MCP (${message.replace(/^The hub couldn't be reached: /, "").replace(/^Streamable HTTP error: /, "").slice(0, 160)})` };

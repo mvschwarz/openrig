@@ -1126,4 +1126,15 @@ it("connect --hub saves the binding whatever the first contact found, and says '
   expect(said).toMatch(/^Saved /);
   expect(said).toContain("Not connected yet: the hub couldn't be reached just now (connect ECONNREFUSED).");
   expect(said).not.toMatch(/^Connected/);
+  // A hub whose error echoes the token: neither the plain warning nor --json carries it.
+  await cli().parseAsync(["node", "rig", "network", "disconnect", SEAT]);
+  app = routesWith(null, accountFetch, async () => { throw new Error("connect refused for participant-token"); });
+  out.mockClear(); err.mockClear();
+  await cli(tokens).parseAsync(args);
+  said = printed(out, err);
+  expect(said).toContain("[token removed]"); expect(said).not.toContain("participant-token");
+  await cli().parseAsync(["node", "rig", "network", "disconnect", SEAT]);
+  out.mockClear(); err.mockClear();
+  await cli(tokens).parseAsync([...args, "--json"]);
+  expect(printed(out, err)).not.toContain("participant-token");
 });

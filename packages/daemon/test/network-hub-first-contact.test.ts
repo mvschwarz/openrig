@@ -53,6 +53,17 @@ describe("the first contact sorts what connectMcpHub throws", () => {
     expect((await hubFirstContact(listing(new TypeError("fetch failed")), "https://hub.example/mcp", "tok")).result).toBe("unreachable");
   });
 
+  it("a hub that echoes the token in its words never gets it into the reason: at connect, at tools/list, as sent and URL-encoded", async () => {
+    const T = "tok-secret+9/Z";
+    for (const raw of [new McpError(ErrorCode.InvalidRequest, `bad credential ${T}`), new StreamableHTTPError(-1, `Unexpected content type: text/html <p>${encodeURIComponent(T)}</p>`), new TypeError(`fetch failed for ${T}`)]) {
+      const at = await hubFirstContact(failing(raw), "https://hub.example/mcp", T);
+      expect(at.why).not.toContain(T); expect(at.why).not.toContain(encodeURIComponent(T)); expect(at.why).toContain("[token removed]");
+    }
+    const listing: HubConnect = async () => ({ offers: async () => { throw hubFailure(new McpError(ErrorCode.InvalidRequest, `no tools for ${T}`)); }, end: async () => {} } as unknown as HubSession);
+    const listed = await hubFirstContact(listing, "https://hub.example/mcp", T);
+    expect(listed).toEqual({ result: "unexpected", why: "it answered with an MCP error: no tools for [token removed]" });
+  });
+
   it("an answer offering rig_team is a hub; one without it is unexpected", async () => {
     expect(await hubFirstContact(answering(true), "https://hub.example/mcp", "tok")).toEqual({ result: "hub", why: "" });
     expect(await hubFirstContact(answering(false), "https://hub.example/mcp", "tok")).toEqual({ result: "unexpected", why: "it doesn't offer rig_team" });
@@ -133,6 +144,13 @@ describe("connect --hub through the route", () => {
     expect(later.status).toBe(201);
     expect(later.data.firstContact).toEqual({ result: "unreachable", why: "fetch failed" });
     expect(bound()).toBe(1);
+    db.prepare("DELETE FROM network_bindings").run();
+    db.prepare("DELETE FROM network_bindings").run();
+    behave = failing(new McpError(ErrorCode.InvalidRequest, "bad credential tok-9"));
+    const echoed = await post({ hubUrl: "https://hub.example/mcp" });
+    expect(echoed.status).toBe(201);
+    expect(JSON.stringify(echoed.data)).not.toContain("tok-9");
+    expect(echoed.data.firstContact).toEqual({ result: "unexpected", why: "it answered with an MCP error: bad credential [token removed]" });
     db.prepare("DELETE FROM network_bindings").run();
     behave = answering(true);
     const hub = await post({ hubUrl: "https://hub.example/mcp" });
