@@ -1,7 +1,7 @@
 import { RunnerChannel } from "../domain/runner-channel.js";
 import { parseSessionName } from "../domain/session-name.js";
 import type { ClaudeCompactionEnforcer } from "../domain/claude-compaction-enforcer.js";
-import { OutboxHandler, heldMessagesNotice } from "../domain/outbox-handler.js";
+import { OutboxHandler, heldMessagesNotice, standingWithheldPaste } from "../domain/outbox-handler.js";
 import { Hono, type Context } from "hono";
 import type { RigRepository } from "../domain/rig-repository.js";
 import type { SessionRegistry } from "../domain/session-registry.js";
@@ -198,10 +198,12 @@ seatRoutes.get("/held-messages/:seatRef", c => {
       return c.json({ entry, ...(delivery ? { delivery } : {}), ...(coalesced.length > 0 ? { coalesced: { count: coalesced.length, outboxIds: coalesced } } : {}) });
     }
     const page = outbox.heldForNode(target.nodeId, Number(c.req.query("limit") ?? 100), Number(c.req.query("offset") ?? 0));
+    // Not a held message, but what holds them: OpenRig's own paste still in the seat's input with its Enter withheld.
+    const withheld = standingWithheldPaste(guard.db, target.nodeId, [target.session, c.req.param("seatRef")], target);
     return c.json({ ...page, items: page.items.map(entry => {
       const delivery = guarded?.lookup(entry.outboxId);
       return delivery ? { ...entry, delivery } : entry;
-    }) });
+    }), ...(withheld ? { inputHolds: withheld.notice } : {}) });
   } catch (error) { return c.json({ error: (error as Error).message }, 400); }
 });
 
@@ -622,7 +624,7 @@ function seatLifecycleStatus(code: string): 400 | 404 | 409 | 422 | 500 | 502 {
     || code === "missing_home" || code === "invalid_home" || code === "missing_expectation" || code === "invalid_operation_id"
     || code === "plan_required" || code === "missing_env" || code === "invalid_env") return 400;
   if (code === "seat_not_found") return 404;
-  if (code === "tmux_probe_failed") return 502;
+  if (code === "tmux_probe_failed" || code === "scope_stop_failed") return 502;
   // #3253: a seat whose process limit can't be applied; only an unverified check may pass on retry (409).
   if (code === "process_limits_unsupported" || code === "process_limits_setup" || code === "process_limits_invalid") return 422;
   if (code === "launch_unavailable" || code === "runtime_adapter_missing" || code === "launch_failed" || code === "startup_failed"
@@ -980,13 +982,14 @@ export function fleetDeps(c: { get(key: never): unknown }): FleetDeps {
       const readPane = () => transport.waitUntilIdle(sessionName, 5_000, opts.signal,
         { singleObservation: true, ...(opts.paneOnly ? { readinessFromPaneOnly: true as const } : {}) });
       const read = await readPane();
-      if (!read.ok) return { state: read.activity.state, detail: read.error };
+      if (!read.ok) return { state: read.activity.state, detail: read.error,
+        ...(read.activity.reason === "no_observation_in_time" ? { timedOut: true as const } : {}) };
       // Under the lease, idle also needs the input box itself to read empty: the pane can read idle from its mode footer
       // with a draft in the box above it. Then the pane once more: a prompt submitted between the two readings leaves an
       // empty box while its turn runs, and that turn shows in the pane's frame or in its fresh runtime hook.
       if (opts.paneOnly) {
         const box = await transport.claudeComposerEmpty(sessionName);
-        if (!box.empty) return { state: "draft", detail: box.detail };
+        if (!box.empty) return { state: "draft", detail: box.detail, ...(box.unrecordedVersion ? { unrecordedVersion: box.unrecordedVersion } : {}) };
         const again = await readPane();
         if (!again.ok) return { state: again.activity.state, detail: again.error };
       }
@@ -1081,6 +1084,7 @@ seatRoutes.post("/stop/:seatRef", async (c) => {
     seatRef: c.req.param("seatRef")!,
     reason: typeof body["reason"] === "string" ? body["reason"] : "",
     operator,
+    ...(body["stopScopes"] === true ? { stopScopes: true } : {}),
     ...(Object.prototype.hasOwnProperty.call(body, "expected") ? { expected: body["expected"] } : {}),
   });
   if (result.ok) return c.json(result);
