@@ -101,6 +101,12 @@ escalates to whoever holds that address then; edit the spec to use the new name 
 Returns from another host addressed as `old@rig@thishost` can still land at the old name. Update those senders' return
 routes through their owning host; local rename does not rewrite another host's configuration.
 
+If an open notice about waiting work can no longer be read as a list, it can close too early after its creator was renamed.
+The work itself stays and can get a new notice when it has waited long enough.
+
+An open notice about unreachable work stays with its owner when its rows have different creators after a rename and the
+owner's rig still exists; only count changes are recorded. A new notice goes to a reachable recovery agent or operator.
+
 To return to the earlier name, stop the renamed seat and run a new preview and rename in the opposite direction.
 The earlier name must be free. If another seat has taken it, choose another free name or resolve that seat through
 its own lifecycle first. Do not edit node IDs, receipts, snapshots or native session files to undo a rename.
