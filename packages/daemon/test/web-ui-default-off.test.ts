@@ -347,6 +347,15 @@ describe("web UI default off (ui.enabled)", () => {
     const failed = await post();
     expect(failed.status).toBe(500);
     expect(await failed.json()).toEqual({ error: "studio_app_enable_failed", message: "studio.json's profileKeep isn't a list, so nothing was changed." });
+    // Refusals before anything stops: a page missing from the release, and a restart this platform can't do safely.
+    deps.enableStudioApp = async () => { throw Object.assign(new Error("Herdr can't be turned on here: its page isn't in this Studio's release. Nothing was changed."), { name: "StudioAppIncomplete" }); };
+    const incomplete = await post();
+    expect(incomplete.status).toBe(409);
+    expect((await incomplete.json()).error).toBe("app_incomplete");
+    deps.enableStudioApp = async () => { throw Object.assign(new Error("Turning Herdr on needs Studio to restart, which OpenRig can't do safely on Windows yet. Nothing was changed."), { name: "StudioRestartUnsupported" }); };
+    const unsupported = await post();
+    expect(unsupported.status).toBe(409);
+    expect((await unsupported.json()).error).toBe("restart_unsupported");
     deps.shippedStudioApps = () => null;
     const none = await app.request("http://127.0.0.1/api/studio/apps/shipped");
     expect(none.status).toBe(409);

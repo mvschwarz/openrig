@@ -288,6 +288,24 @@ window.harness.run = async () => {
       && turn("observatory")?.getAttribute("aria-disabled") !== "true" && H.went.length === 0, `${JSON.stringify(unreadable)} ${rowMsg("observatory")}`);
   }
   H.shipped = SHIP;
+  // An unknown outcome (Core's answer lost on the host's side) and a gateway's lost answer (502, unreached) are waited out the same way.
+  for (const lost of [{ id: "observatory", name: "Observatory", state: "unknown" }, { ok: false, status: 502, unreached: true }]) {
+    TURN_ON.limitMs = 400; H.turnOn = lost; H.went = [];
+    const at = H.reads; const back = (n) => (n <= at + 1 ? reg : withObs);
+    main = fresh("main"); await apps.main(main, { app: "" }, ctxOf(back), sig());
+    turn("observatory").click(); await wait(200);
+    check("Turn on with its answer lost on the way: it waits, then opens the app once Apps lists it", JSON.stringify(H.went) === JSON.stringify([["/apps/observatory", false]]), `${JSON.stringify(lost)} ${JSON.stringify(H.went)} ${rowMsg("observatory")}`);
+  }
+  // A read that stalls doesn't hold the wait: the wait is wall-clock, and it ends unconfirmed with Turn on back.
+  { TURN_ON.limitMs = 60; TURN_ON.finalMs = 60; H.turnOn = { id: "observatory", name: "Observatory", state: "restarting" }; H.went = [];
+    const never = new Promise(() => {});
+    const ctx = ctxOf(reg); const api = ctx.api; let started = false;   // reads stall only once Turn on is pressed
+    ctx.api = (p, o) => { if (o?.method === "POST") started = true; return started && (p === "/api/studio/apps" || p === "/api/studio/apps/shipped") ? never : api(p, o); };
+    main = fresh("main"); await apps.main(main, { app: "" }, ctx, sig());
+    turn("observatory").click(); await wait(600);
+    check("…a read that stalls: the wait still ends, unconfirmed, with Turn on back", rowMsg("observatory") === "Studio couldn't check whether Observatory is on. Check Apps again in a moment."
+      && turn("observatory")?.getAttribute("aria-disabled") !== "true" && H.went.length === 0, `${rowMsg("observatory")} ${turn("observatory")?.getAttribute("aria-disabled")}`);
+    TURN_ON.finalMs = 10_000; }
   // No answer at all (the restart took this machine's answer with it): it waits the same way and opens the app once it's listed.
   TURN_ON.limitMs = 400; H.turnOn = { ok: false, status: 0, why: "This machine isn't answering." }; H.went = [];
   const readsAt2 = H.reads; const back2 = (n) => (n <= readsAt2 + 1 ? reg : n <= readsAt2 + 2 ? { ok: false, status: 0 } : withObs);

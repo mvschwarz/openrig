@@ -65,7 +65,9 @@ async function offApps(ctx, signal, apps) {
   return r.apps.filter((a) => a && typeof a.id === "string" && a.on !== true && !listed.has(a.id)).map((a) => ({ id: a.id, name: typeof a.name === "string" && a.name ? a.name : a.id }));
 }
 /** How long Turn on waits for Studio to come back from its restart with the app listed: a read every pollMs, for up to limitMs. */
-export const TURN_ON = { pollMs: 2000, limitMs: 120_000 };
+export const TURN_ON = { pollMs: 2000, limitMs: 120_000, finalMs: 10_000 };
+/** p's answer, or null if it hasn't come within ms (a stalled read never holds the wait). */
+const within = (/** @type {any} */ p, /** @type {number} */ ms) => Promise.race([Promise.resolve(p).catch(() => null), new Promise((resolve) => setTimeout(() => resolve(null), Math.max(0, ms)))]);
 /** Off apps, each with Turn on, drawn into `slot` and redrawn as each one turns on. On, an app opens here (`open`); not yet reported,
  *  the rail is refreshed and it says so; failed or refused, it says why beside the app. While one turns on its button is aria-disabled
  *  (not disabled, so the focus a person put there stays). */
@@ -80,19 +82,22 @@ function offSection(slot, off, ctx, signal, { heading = true, open = (/** @type 
     if (signal.aborted) return;
     const name = typeof r?.name === "string" && r.name ? r.name : a.name;
     if (r?.state === "active") { st.set(a.id, { done: true }); ctx.refreshSidebar?.(); open(a.id); return; }
-    // Restarting, or no answer at all because this machine stopped answering (the restart took the answer with it): wait for Apps to list it.
-    if (r?.state === "restarting" || (r?.ok === false && r?.status === 0)) {
+    // Restarting, or an answer lost on the way (this machine stopped answering, a gateway in front of it lost it, or Core's answer to this
+    // Studio was lost): the turn-on may be under way, so wait for Apps to list it.
+    if (r?.state === "restarting" || r?.state === "unknown" || (r?.ok === false && (r?.status === 0 || r?.unreached === true))) {
       // Core restarts the Studio with the app on (an app that brings a provider only starts with the Studio). Reads fail while it's down;
       // once Apps lists the app, it opens.
       st.set(a.id, { busy: true, msg: AWORDS.restarting(name) }); draw();
-      for (let waited = 0; waited < TURN_ON.limitMs; waited += TURN_ON.pollMs) {
-        await new Promise((resolve) => setTimeout(resolve, TURN_ON.pollMs)); if (signal.aborted) return;
-        const now = await Promise.resolve(ctx.api("/api/studio/apps")).catch(() => null); if (signal.aborted) return;
+      // One wall-clock deadline for the whole wait, reads included: a read that stalls is given up when time runs out.
+      const deadline = Date.now() + TURN_ON.limitMs;
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, Math.min(TURN_ON.pollMs, Math.max(0, deadline - Date.now())))); if (signal.aborted) return;
+        const now = await within(ctx.api("/api/studio/apps"), deadline - Date.now()); if (signal.aborted) return;
         if (Array.isArray(now?.apps) && now.apps.some((/** @type {any} */ x) => x?.id === a.id)) { st.set(a.id, { done: true }); ctx.refreshSidebar?.(); open(a.id); return; }
       }
       // The wait ended without Apps listing it. Say it's on only if Core's list says so: a turn-on that failed after its answer wrote nothing,
       // so then Turn on comes back.
-      const shipped = await Promise.resolve(ctx.api("/api/studio/apps/shipped")).catch(() => null); if (signal.aborted) return;
+      const shipped = await within(ctx.api("/api/studio/apps/shipped"), TURN_ON.finalMs); if (signal.aborted) return;
       const on = shipped?.ok !== false && Array.isArray(shipped?.apps) ? shipped.apps.find((/** @type {any} */ x) => x?.id === a.id)?.on : undefined;
       st.set(a.id, on === true ? { done: true, msg: AWORDS.notListed(name) } : { msg: on === false ? AWORDS.notTurnedOn(name) : AWORDS.turnUnchecked(name) }); ctx.refreshSidebar?.(); draw(); return;
     }

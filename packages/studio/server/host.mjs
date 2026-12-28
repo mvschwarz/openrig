@@ -3050,7 +3050,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           return json(res, 400, { ok: false, why: "Give one app's id, as this Studio lists it." });
         const r = await daemonPost("/api/studio/apps/enable", { id: b.id, wait: false }, 15000);
         if ((r.status === 200 || r.status === 202) && r.body && typeof r.body.state === "string") return json(res, 200, r.body);
-        if (r.status === 503 && !r.body) return json(res, 503, { ok: false, why: "This computer's OpenRig couldn't be reached, so nothing was turned on." });
+        // No answer from Core: it may have taken the ask before its answer was lost, so the outcome is unknown and the page checks Apps.
+        if (r.status === 503 && !r.body) return json(res, 200, { id: b.id, state: "unknown" });
         return json(res, r.status >= 400 ? r.status : 502, { ok: false, why: typeof r.body?.message === "string" && r.body.message ? r.body.message : "The app couldn't be turned on just now." });
       }
       const am = p.match(/^\/api\/studio\/apps\/([a-z0-9][a-z0-9-]{0,63})\/(archive|restore)$/);

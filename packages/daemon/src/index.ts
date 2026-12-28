@@ -11,7 +11,7 @@ import { studioFilesRoots, studioOwner, studioOwnerTimeZone, studioUiConfigChang
 import { NO_SERVED_ORIGINS, serveWatch, tailscaleCli, type ServedOrigins } from "./domain/studio-origins.js";
 import { StudioCleanupPending, type StudioRuntime } from "./domain/studio-runtime.js";
 import { installStudioApp, runtimeReport } from "./domain/studio-install-app.js";
-import { readStudioConfig, shippedStudioApp, shippedStudioApps, turnOnInStudioConfig } from "./domain/studio-enable-app.js";
+import { checkShippedAppPage, readStudioConfig, restartRefusal, shippedStudioApp, shippedStudioApps, StudioRestartUnsupported, turnOnInStudioConfig } from "./domain/studio-enable-app.js";
 import { formatDaemonHostForUrl } from "./domain/daemon-url.js";
 import { getDaemonVersion } from "./domain/daemon-version.js";
 import { launchExecutable } from "./domain/seat-launch-environment.js";
@@ -537,8 +537,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   // A rollback stays news until Studio is ready: a retry after it finds nothing to roll back and would drop it.
   const withStudioNotice = keepStudioNotice();
   let studioRepairing = false;
-  /** The last Studio start's raw failure, for enable-app's report only (studio-enable-app.ts): never on the entry page or in health. */
-  let studioStartFailure: string | undefined;
+  /** When the current Studio start began: a turn-on's report on an app counts only if the runtime wrote it since (runtimeReport since). */
+  let studioStartedAt = 0;
   let studioRepair = Promise.resolve();
   const retryStudio = () => {
     if (studioAbort.signal.aborted || studioRepairing || studioRetry || !studioEndpoint) return;
@@ -562,6 +562,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   const startStudio = (boundHost: string, daemonPort: number) => {
     const payload = studioPayload;
     if (!payload || studioAbort.signal.aborted || studioStarting) return;
+    studioStartedAt = Date.now();
     studioEndpoint = { host: boundHost, port: daemonPort };
     deps.studioEntry = withStudioNotice({ state: "starting" });
     studioStarting = Promise.resolve().then(async () => {
@@ -651,7 +652,6 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       // The mode and the Apps version this start launched.
       studioLaunched = { mode: "local", apps: { version: runtime.apps?.version ?? null } };
       studioRefusalLogged = undefined;
-      studioStartFailure = undefined;   // a later failure by another path never reports this start's old error
       const entry = withStudioNotice(studioReadyEntry(runtime.uiUrl, studioLaunched), runtime);
       if (!studioAbort.signal.aborted) deps.studioEntry = entry;
       // Its saved address was taken, so Studio came up on another: the kernel's operator tells the person once.
@@ -672,8 +672,6 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         // Sign-in the person set up and this release lacks: Studio stays off, with what to change.
         : error instanceof StudioSignInNotIncluded ? { state: "failed", reason: error.message, ...(error.command ? { command: error.command } : {}) }
         : { state: "failed" }, error);
-      // The raw error stays out of the entry page and health (only curated reasons show there); enable-app's report reads it from here.
-      studioStartFailure = error instanceof Error ? error.message : String(error);
       if (!studioAbort.signal.aborted) {
         // A sign-in refusal is retried (so fixing the setting starts Studio) but logged once until its reason changes.
         const refusal = error instanceof StudioSignInNotIncluded ? error.message : undefined;
@@ -785,15 +783,19 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
     deps.shippedStudioApps = () => shippedStudioApps(studioWorkspace());
     deps.enableStudioApp = async (id, opts) => {
       const workspace = studioWorkspace(), app = shippedStudioApp(workspace, id);
-      const report = async (waitMs: number, since?: number) => {
-        // A failed Studio cannot write a fresh app report. Core's known startup failure wins over a previous runtime's active status,
-        // including when the app is already in the config and a person asks again after the failed restart.
+      // Only a report the current Studio wrote counts (since its start began, by default): a repeat ask never takes a previous
+      // runtime's "active". A failed Studio can't write one: Core's known failure wins, in curated words (the raw error is in the log).
+      const report = async (waitMs: number, since = studioStartedAt) => {
         const entry = deps.studioEntry;
-        if (entry?.state === "failed") return { state: "failed" as const, error: entry.reason ?? studioStartFailure ?? "Studio couldn't start." };
+        if (entry?.state === "failed") return { state: "failed" as const, error: entry.reason ?? "Studio couldn't start; the OpenRig daemon's log says why." };
         if (entry?.state !== "ready") return { state: "pending" as const };
-        return runtimeReport({ workspace, id, waitMs, pollMs: 250, sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)), ...(since !== undefined ? { since } : {}) });
+        return runtimeReport({ workspace, id, waitMs, pollMs: 250, sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)), since });
       };
       if (app.on) return { app, done: report(0).then((r) => ({ id, name: app.name, ...r, already: true as const })) };
+      // Refused before anything is queued or stopped: an app whose page isn't in the release, and a restart this platform can't confirm.
+      checkShippedAppPage(workspace, id);
+      const refusal = restartRefusal(process.platform, app.name);
+      if (refusal) throw new StudioRestartUnsupported(refusal);
       // A background ask (the Studio host's) restarts a moment after it's answered, so that answer reaches the page before the host stops.
       const done = studioRepair.then(() => opts?.startAfterMs ? new Promise((resolve) => setTimeout(resolve, opts.startAfterMs)) : undefined).then(async () => {
         studioAbort.signal.throwIfAborted();

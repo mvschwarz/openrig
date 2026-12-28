@@ -12,6 +12,37 @@ import path from "node:path";
 export type ShippedApp = { id: string; name: string; on: boolean };
 export type StudioAppEnable = { id: string; name: string; state: "active" | "failed" | "pending"; error?: string; missing?: string[]; already?: true; url?: string };
 
+/** The release ships the app's manifest but not its page: nothing was changed (a Studio start would leave it out). */
+export class StudioAppIncomplete extends Error {
+  constructor(message: string) { super(message); this.name = "StudioAppIncomplete"; }
+}
+/** A turn-on needs a Studio restart this platform can't do safely: nothing was changed. */
+export class StudioRestartUnsupported extends Error {
+  constructor(message: string) { super(message); this.name = "StudioRestartUnsupported"; }
+}
+
+/** Why a turn-on can't restart Studio on `platform`, or null. On Windows a Studio helper's shutdown can't be confirmed
+ *  (studio-runtime.ts stop()), so a restart could leave Studio stopped and the app off: refused before anything stops. */
+export function restartRefusal(platform: NodeJS.Platform, name: string): string | null {
+  return platform === "win32" ? `Turning ${name} on needs Studio to restart, which OpenRig can't do safely on Windows yet. Nothing was changed.` : null;
+}
+
+/** Refuse a shipped app whose page isn't in the installed release, by Studio's own rule (compose-rail): an app with a surface url needs
+ *  no file; any other needs its surface entry, joined to its folder, to exist. Otherwise a Studio start would leave it out of the rail
+ *  (or fail on it) and report it active anyway. */
+export function checkShippedAppPage(workspace: string, id: string): void {
+  const dir = path.join(workspace, ".studio-release", "current", "studioApps", "apps");
+  for (const folder of fs.readdirSync(dir)) {
+    const appDir = path.join(dir, folder), manifest = readJson(path.join(appDir, "app.json"));
+    if (manifest?.id !== id) continue;
+    if (typeof manifest?.surface?.url === "string" && manifest.surface.url) return;
+    const entry = manifest?.surface?.entry, name = typeof manifest.name === "string" && manifest.name ? manifest.name : id;
+    if (typeof entry !== "string" || !entry || !fs.statSync(path.join(appDir, entry), { throwIfNoEntry: false })?.isFile())
+      throw new StudioAppIncomplete(`${name} can't be turned on here: its page isn't in this Studio's release. Nothing was changed.`);
+    return;
+  }
+}
+
 /** The release doesn't ship an app by that id: nothing was changed. */
 export class StudioAppNotShipped extends Error {
   constructor(message: string) { super(message); this.name = "StudioAppNotShipped"; }

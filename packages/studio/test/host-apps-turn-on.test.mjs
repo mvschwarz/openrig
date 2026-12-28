@@ -76,10 +76,11 @@ test('Turn on: Core\'s refusal or failure in its own words; Core unreachable say
   const r = await w.post('/api/studio/apps/turn-on', { id: 'herdr' });
   assert.equal(r.status, 404);
   assert.deepEqual(await r.json(), { ok: false, why: words });
+  // No answer from Core: it may have taken the ask before the answer was lost, so the outcome is unknown (the page then checks Apps), not "nothing".
   const down = await world(t, 'http://127.0.0.1:1');
   const d = await down.post('/api/studio/apps/turn-on', { id: 'observatory' });
-  assert.equal(d.status, 503);
-  const body = await d.json(); assert.equal(body.ok, false); assert.ok(body.why);
+  assert.equal(d.status, 200);
+  assert.deepEqual(await d.json(), { id: 'observatory', state: 'unknown' });
 });
 
 test('a Studio that doesn\'t make changes refuses Turn on with its own words, and Core is never asked; the list stays readable', async (t) => {

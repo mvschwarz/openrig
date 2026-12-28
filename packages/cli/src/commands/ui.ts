@@ -141,7 +141,7 @@ async function openClassicUi(overrideUrl: string | undefined, opts: { print?: bo
 
 /** The install route's refusals: the app or its folders were refused and nothing was added. */
 const INSTALL_REFUSALS = new Set(["app_refused", "invalid_app_source"]);
-const ENABLE_REFUSALS = new Set(["app_not_shipped", "invalid_app_id"]);
+const ENABLE_REFUSALS = new Set(["app_not_shipped", "invalid_app_id", "app_incomplete", "restart_unsupported"]);
 
 export function uiCommand(depsOverride?: UiDeps): Command {
   const cmd = new Command("ui").description("UI commands");
@@ -290,11 +290,12 @@ export function uiCommand(depsOverride?: UiDeps): Command {
           throw Object.assign(new Error(data?.message ?? `Turning the app on returned HTTP ${response.status}`), { status: response.status, code: data?.error });
         }
         if (options.json) console.log(JSON.stringify(data));
-        else if (data.already && data.state !== "failed") console.log(`${data.name} is already on in Studio's Apps.`);
-        else if (data.state === "active") console.log(`${data.name} is on in Studio's Apps. Studio restarted to start it; open pages reconnect by themselves.`);
         else if (data.state === "failed") console.log(`${data.name} was turned on but didn't start: ${data.error ?? "the Studio gave no reason"}`
           + (data.missing?.length ? ` (missing: ${data.missing.join(", ")})` : "") + ".");
-        else console.log(`${data.name} is on, and Studio restarted, but it hasn't reported on the app yet. Open Apps in a moment.`);
+        // Configured but not confirmed by the running Studio (still starting, or no fresh report yet): never "already on".
+        else if (data.state === "pending") console.log(`${data.name} is on, but Studio hasn't confirmed it's running yet. Open Apps in a moment.`);
+        else if (data.already) console.log(`${data.name} is already on in Studio's Apps.`);
+        else console.log(`${data.name} is on in Studio's Apps. Studio restarted to start it; open pages reconnect by themselves.`);
         if (data.state === "failed") process.exitCode = 1;
       } catch (error) {
         if (options.json && renderCaughtTransportError(error, true)) { process.exitCode = 1; return; }

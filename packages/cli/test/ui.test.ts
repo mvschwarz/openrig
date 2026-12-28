@@ -494,6 +494,13 @@ describe("rig ui disable-extension", () => {
       });
     });
 
+    it("already configured but not confirmed running: says so rather than 'already on'", async () => {
+      await withDaemon({ status: 200, body: { id: "observatory", name: "Observatory", state: "pending", already: true } }, async port => {
+        expect(await runIn(port, ["enable-app", "observatory"])).toContain("Observatory is on, but Studio hasn't confirmed it's running yet. Open Apps in a moment.");
+        expect(process.exitCode).not.toBe(1);
+      });
+    });
+
     it("an app already on says so, and exits 0", async () => {
       await withDaemon({ status: 200, body: { id: "observatory", name: "Observatory", state: "active", already: true } }, async port => {
         expect(await runIn(port, ["enable-app", "observatory"])).toContain("Observatory is already on in Studio's Apps.");

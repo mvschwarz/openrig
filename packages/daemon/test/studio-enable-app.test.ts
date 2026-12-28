@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { readStudioConfig, shippedStudioApp, shippedStudioApps, StudioAppNotShipped, turnOnInStudioConfig } from "../src/domain/studio-enable-app.js";
+import { checkShippedAppPage, readStudioConfig, restartRefusal, shippedStudioApp, shippedStudioApps, StudioAppIncomplete, StudioAppNotShipped, turnOnInStudioConfig } from "../src/domain/studio-enable-app.js";
 import { runtimeReport } from "../src/domain/studio-install-app.js";
 
 const dirs: string[] = [];
@@ -98,5 +98,27 @@ describe("runtimeReport after a restart", () => {
     writeJson(path.join(workspace, ".runtime", "extensions-status.json"), { marker: "m-1", state: "active", at: "2026-12-27T20:00:09.000Z" });
     expect(await runtimeReport({ workspace, id: "observatory", waitMs: 0, pollMs: 250, sleep: noSleep, since: Date.parse("2026-12-27T20:00:05Z") }))
       .toEqual({ state: "active" });
+  });
+});
+
+describe("checks before a turn-on stops anything (CodeRabbit round 1 on #5681)", () => {
+  it("refuses an app whose page isn't in the installed release, by Studio's own rule; an app with its page, or with a url, passes", () => {
+    const workspace = studio({ observatory: { id: "observatory", name: "Observatory", surface: { entry: "app/observatory.html" } },
+      herdr: { id: "herdr", name: "Herdr", surface: { entry: "../shared/herdr.html" } }, notes: { id: "notes", name: "Notes", surface: { entry: "app/notes.html" } },
+      web: { id: "web", name: "Web", surface: { url: "https://web.example.test/" } }, bare: { id: "bare", name: "Bare" } }, BASE);
+    const apps = path.join(workspace, ".studio-release", "current", "studioApps", "apps");
+    fs.mkdirSync(path.join(apps, "notes", "app"), { recursive: true }); fs.writeFileSync(path.join(apps, "notes", "app", "notes.html"), "<p>notes</p>");
+    fs.mkdirSync(path.join(apps, "shared"), { recursive: true }); fs.writeFileSync(path.join(apps, "shared", "herdr.html"), "<p>herdr</p>");
+    expect(() => checkShippedAppPage(workspace, "observatory")).toThrow(StudioAppIncomplete);
+    expect(() => checkShippedAppPage(workspace, "observatory")).toThrow("Observatory can't be turned on here: its page isn't in this Studio's release. Nothing was changed.");
+    expect(() => checkShippedAppPage(workspace, "herdr")).not.toThrow();   // Studio joins the entry to the folder with no containment rule
+    expect(() => checkShippedAppPage(workspace, "notes")).not.toThrow();
+    expect(() => checkShippedAppPage(workspace, "web")).not.toThrow();     // a surface url needs no file
+    expect(() => checkShippedAppPage(workspace, "bare")).toThrow(StudioAppIncomplete);   // no url and no entry: Studio's start would fail on it
+  });
+  it("on Windows, a turn-on is refused before the Studio stops: its helpers' shutdown can't be confirmed there", () => {
+    expect(restartRefusal("win32", "Observatory")).toBe("Turning Observatory on needs Studio to restart, which OpenRig can't do safely on Windows yet. Nothing was changed.");
+    expect(restartRefusal("linux", "Observatory")).toBeNull();
+    expect(restartRefusal("darwin", "Observatory")).toBeNull();
   });
 });

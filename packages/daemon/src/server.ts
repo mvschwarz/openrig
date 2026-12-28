@@ -1081,9 +1081,12 @@ export function createApp(deps: AppDeps): Hono {
       if (!/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(id)) return c.json({ error: "invalid_app_id", message: "Give the app's id, as `rig ui apps` lists it." }, 400);
       if (body && "wait" in body && typeof body.wait !== "boolean") return c.json({ error: "invalid_request", message: "wait is true or false." }, 400);
       if (!deps.enableStudioApp) return c.json({ error: "studio_not_configured", message: "Managed Studio is not configured on this daemon." }, 503);
-      const failed = (error: unknown) => (error as Error)?.name === "StudioAppNotShipped"
-        ? c.json({ error: "app_not_shipped", message: (error as Error).message }, 404)
-        : c.json({ error: "studio_app_enable_failed", message: error instanceof Error ? error.message : String(error) }, 500);
+      const named = (error: unknown) => (error as Error)?.name, message = (error: unknown) => error instanceof Error ? error.message : String(error);
+      // Refusals before anything changed: a 404 for an app it doesn't ship, a 409 for one it can't turn on here; anything else is a failure.
+      const failed = (error: unknown) => named(error) === "StudioAppNotShipped" ? c.json({ error: "app_not_shipped", message: message(error) }, 404)
+        : named(error) === "StudioAppIncomplete" ? c.json({ error: "app_incomplete", message: message(error) }, 409)
+        : named(error) === "StudioRestartUnsupported" ? c.json({ error: "restart_unsupported", message: message(error) }, 409)
+        : c.json({ error: "studio_app_enable_failed", message: message(error) }, 500);
       let started;
       try { started = await deps.enableStudioApp(id, body?.wait === false ? { startAfterMs: 1_000 } : undefined); } catch (error) { return failed(error); }
       if (body?.wait === false) {
