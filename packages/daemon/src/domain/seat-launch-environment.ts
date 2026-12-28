@@ -425,8 +425,11 @@ export class SeatLaunchEnvironment {
     const codexEnv = target.codexCwd !== undefined
       ? [searchPath ? `PATH=${shellQuote(searchPath)}` : "", codexHome ? `CODEX_HOME=${shellQuote(codexHome)}` : ""].filter(Boolean)
       : [];
+    // The identity path's always-set override, including "0": a fallback that still starts Codex must not
+    // leave a stale inherited window value in its place (or drop a managed positive one).
+    const codexWindow = target.runtime === "codex" ? `OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS=${target.prereviewWindowSeconds ?? 0}` : "";
     const program = (target.launcherPrefix ?? "") + command;
-    const fallback = codexEnv.length ? `env ${codexEnv.join(" ")} ${program}` : program;
+    const fallback = codexEnv.length || codexWindow ? `env ${[...codexEnv, codexWindow].filter(Boolean).join(" ")} ${program}` : program;
     let shell = "";
     // Set once the session proves it's this seat's; only then does a failed correction keep the seat's token step.
     let identityProven = false;
@@ -619,7 +622,7 @@ export class SeatLaunchEnvironment {
           console.warn("[seat launch] Environment correction unavailable; legacy Codex resume started with a warning." + detail);
           target.startOnFailedCorrection(`${session}: OpenRig couldn't correct this Codex resume's launch environment (${why}), so it started without OpenRig's session identity and rig commands, ${kept}.`);
           const unset = accountHome ? scrub.map((name) => `-u ${name} `).join("") : "";
-          return `env ${unset}${codexEnv.join(" ")} ${wrapper}${program}`;
+          return `env ${unset}${[...codexEnv, codexWindow].filter(Boolean).join(" ")} ${wrapper}${program}`;
         }
       }
       // This best-effort correction is not a new launch admission gate. Only codexEntry's branded reason is safe to

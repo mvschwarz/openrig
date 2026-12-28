@@ -206,6 +206,35 @@ describe.skipIf(process.platform === "win32")("seat launch environment after she
     expect(managedOff).toContain("OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS=0");
     expect(managedOff).not.toContain("OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS=99");
   });
+  it("a Nushell-pane fallback launch carries the managed pre-review window, including off, instead of an inherited value", async () => {
+    const f = fixture(); f.identity.OPENRIG_RUNTIME = "codex";
+    vi.spyOn(f.tmux, "getPaneCommand").mockResolvedValue("nu");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    f.env.OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS = "99";
+    const managedOff = await f.launch.command("seat@rig", "codex -s workspace-write resume 'native-id'", { codexCwd: f.binding.cwd, runtime: "codex", prereviewWindowSeconds: 0 });
+    expect(managedOff).toContain("OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS=0");
+    expect(managedOff).not.toContain("OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS=99");
+    const windowed = await f.launch.command("seat@rig", "codex -s workspace-write resume 'native-id'", { codexCwd: f.binding.cwd, runtime: "codex", prereviewWindowSeconds: 45 });
+    expect(windowed).toContain("OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS=45");
+    expect(windowed).not.toContain("OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS=99");
+    expect(warn).toHaveBeenCalledTimes(2);
+  });
+  it("a legacy-resume fallback launch carries the managed pre-review window, including off, instead of an inherited value", async () => {
+    const f = fixture(); f.identity.OPENRIG_RUNTIME = "codex";
+    vi.spyOn(f.tmux, "getPaneCommand").mockResolvedValue("fish");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    f.env.OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS = "99";
+    const warnings: string[] = [];
+    const managedOff = await f.launch.command("seat@rig", "codex -s workspace-write resume 'native-id'", { codexCwd: f.binding.cwd, runtime: "codex", accountHome: "/selected/home", prereviewWindowSeconds: 0, startOnFailedCorrection: (why) => warnings.push(why) });
+    expect(managedOff).toContain("OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS=0");
+    expect(managedOff).not.toContain("OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS=99");
+    expect(warnings).toHaveLength(1);
+    const windowed = await f.launch.command("seat@rig", "codex -s workspace-write resume 'native-id'", { codexCwd: f.binding.cwd, runtime: "codex", accountHome: "/selected/home", prereviewWindowSeconds: 45, startOnFailedCorrection: (why) => warnings.push(why) });
+    expect(windowed).toContain("OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS=45");
+    expect(windowed).not.toContain("OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS=99");
+    expect(warnings).toHaveLength(2);
+    expect(warn).toHaveBeenCalledTimes(2);
+  });
   it("legacy CodexResumeAdapter with launchWrapper prefixes resolved wrapper and keeps unconfigured byte-identical", async () => {
     const f = fixture(); await f.serve(); f.identity.OPENRIG_RUNTIME = "codex";
     vi.spyOn(f.tmux, "getPaneCommand").mockResolvedValue("bash");
