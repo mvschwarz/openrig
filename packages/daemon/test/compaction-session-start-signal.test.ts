@@ -10,7 +10,7 @@ import {mkdirSync, writeFileSync, rmSync, mkdtempSync, readFileSync} from 'node:
 import {tmpdir} from 'node:os';
 import {join, dirname} from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {ClaudeCompactionEnforcer, COMPACT_SIGNAL_WAIT_MS_DEFAULT, LATE_COMPACT_SIGNAL_WATCH_MS_DEFAULT, COMPACT_RUN_GRACE_MS_DEFAULT, POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT, buildPostCompactTurnBoundaryPrompt, type CompactSignal} from '../src/domain/claude-compaction-enforcer.js';
+import {ClaudeCompactionEnforcer, COMPACT_SIGNAL_WAIT_MS_DEFAULT, LATE_COMPACT_SIGNAL_WATCH_MS_DEFAULT, COMPACT_RUN_GRACE_MS_DEFAULT, POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT, AUTO_PREP_WAIT_MS_DEFAULT, buildPostCompactTurnBoundaryPrompt, type CompactSignal} from '../src/domain/claude-compaction-enforcer.js';
 import type {CompactTranscriptEvidence} from '../src/domain/compact-transcript-evidence.js';
 import {SessionTransport} from '../src/domain/session-transport.js';
 import {SeatDeliveryGuard} from '../src/domain/seat-delivery-guard.js';
@@ -75,6 +75,9 @@ const boundaries = (f: F) => f.writes.filter((t) => t === buildPostCompactTurnBo
 const restores = (f: F) => f.writes.filter((t) => t.includes('restoring this Claude session after compaction'));
 const audits = (f: F) => f.writes.filter((t) => t.startsWith('Now audit your compaction restore'));
 const sequences = (f: F) => ({boundaries: boundaries(f).length, restores: restores(f).length, audits: audits(f).length});
+/** The restore request's own words after the seat compacted on its own, before any /compact. */
+const OWN = 'You compacted on your own after this compaction was requested and before OpenRig sent /compact, so OpenRig sent no /compact and won\'t send one.';
+const names = (mapPath: string) => `This attempt's restore map is ${mapPath}; read it.`;
 function completeMap(e: ClaudeCompactionEnforcer) {
   const a = e.getPreparationState(seat)!; mkdirSync(dirname(a.mapPath), {recursive: true});
   writeFileSync(a.mapPath + '.tmp', `# Restore map\nCurrent work and next step.\n${a.marker}\n`);
@@ -129,21 +132,52 @@ it('a report older than the /compact write, or from another occupant, releases n
   expect(sequences(f)).toEqual({boundaries: 0, restores: 0, audits: 0});
 });
 
-it('a seat that compacts on its own after the attempt began gets no /compact: the attempt ends with that reason', async () => {
-  const f = fixture(); const e = f.daemon();
-  await e.maybeAutoCompact(high); completeMap(e);
+// #5084 ended these attempts with no restore at all (its tests asserted 0, 0, 0), so the map the seat had just written was named by
+// nothing. Changed on purpose: the restore steps a /compact would have brought follow, once, and still no /compact goes.
+it('a seat that compacts on its own after the attempt began gets no /compact: the attempt ends with that reason, and the restore request names its map', async () => {
+  const f = fixture(); f.policy.compactInstruction = 'Keep the open review threads.';
+  const e = f.daemon();
+  await e.maybeAutoCompact(high); const map = completeMap(e);
   f.advance(POLL);
   f.signals.push({observedAt: f.now(), generation: 'generation-one'});
   await e.maybeAutoCompact(high);
   for (let i = 0; i < 3; i++) await tick(e);
+  expect(restores(f)).toHaveLength(1);
+  expect(restores(f)[0]).toContain(names(map.mapPath));
+  expect(restores(f)[0]).toContain(OWN);
+  // The instruction the /compact would have carried travels in the request, as nothing ran.
+  expect(restores(f)[0]).toContain("Operator compaction instruction (OpenRig's /compact was not sent, so it travels here): Keep the open review threads.");
+  expect(restores(f)[0]).not.toContain('If you did not compact');
+  expect(restores(f)[0]).not.toContain('referenced by the compact summary');
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
   expect(compacts(f)).toHaveLength(0);
-  expect(sequences(f)).toEqual({boundaries: 0, restores: 0, audits: 0});
+  expect(e.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'seat_compacted_on_its_own', compact: 'not_sent'});
+  // A later report, of this compaction or another, owes nothing more, and no /compact goes.
+  f.advance(POLL); f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  for (let i = 0; i < 4; i++) { f.advance(POLL); await tick(e); }
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+  expect(compacts(f)).toHaveLength(0);
+});
+
+it('a report that lands after the poll\'s own check, before the send\'s, gets no /compact, and the restore request names the map', async () => {
+  const f = fixture(); const e = f.daemon();
+  await e.maybeAutoCompact(high); const map = completeMap(e);
+  f.advance(POLL);
+  f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  // The poll's check reads the reports before this one is stored; the send's check, before any of /compact is written, finds it.
+  f.since.mockImplementationOnce(() => null);
+  await e.maybeAutoCompact(high);
+  for (let i = 0; i < 3; i++) await tick(e);
+  expect(restores(f)).toHaveLength(1);
+  expect(restores(f)[0]).toContain(names(map.mapPath));
+  expect(compacts(f)).toHaveLength(0);
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
   expect(e.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'seat_compacted_on_its_own', compact: 'not_sent'});
 });
 
-it('a seat that compacts on its own while the /compact waits for idle gets no /compact', async () => {
+it('a seat that compacts on its own while the /compact waits for idle gets no /compact, and the restore request names the map', async () => {
   const f = fixture(); const e = f.daemon();
-  await e.maybeAutoCompact(high); completeMap(e);
+  await e.maybeAutoCompact(high); const map = completeMap(e);
   // The report lands after the send's first check, while the transport waits for the seat to be idle.
   const ready = (f.transport as any).classifySendReadiness;
   (f.transport as any).classifySendReadiness = async (...args: unknown[]) => {
@@ -151,11 +185,15 @@ it('a seat that compacts on its own while the /compact waits for idle gets no /c
     return ready(...args);
   };
   await e.maybeAutoCompact(high);
+  for (let i = 0; i < 3; i++) await tick(e);
+  expect(restores(f)).toHaveLength(1);
+  expect(restores(f)[0]).toContain(names(map.mapPath));
   expect(compacts(f)).toHaveLength(0);
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
   expect(e.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'seat_compacted_on_its_own', compact: 'not_sent'});
 });
 
-it('a report that lands while the paste is prepared, after the first write check, gets no /compact', async () => {
+it('a report that lands while the paste is prepared, after the first write check, gets no /compact, and the restore request names the map', async () => {
   const f = fixture(); const e = f.daemon();
   await e.maybeAutoCompact(high); completeMap(e);
   const tmux = (f.transport as any).tmuxAdapter;
@@ -168,7 +206,11 @@ it('a report that lands while the paste is prepared, after the first write check
     return paste(session, text);
   };
   await e.maybeAutoCompact(high);
+  for (let i = 0; i < 3; i++) await tick(e);
+  expect(restores(f)).toHaveLength(1);
+  expect(restores(f)[0]).toContain(names(e.getPreparationState(seat)!.mapPath));
   expect(compacts(f)).toHaveLength(0);
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
   expect(e.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'seat_compacted_on_its_own', compact: 'not_sent'});
 });
 
@@ -185,16 +227,54 @@ it('a report that lands after /compact was pasted does not withhold its Enter: n
   await e.maybeAutoCompact(high);
   expect(compacts(f)).toHaveLength(1);
   expect(e.getPreparationState(seat)).toMatchObject({status: 'compact-sent'});
+  // That /compact went in, so the report releases its ordinary restore steps, once, in the ordinary words.
+  for (let i = 0; i < 4; i++) await tick(e);
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+  expect(restores(f)[0]).toContain('referenced by the compact summary');
+  expect(restores(f)[0]).not.toContain(OWN);
 });
 
-it('a manual request whose seat compacts on its own before the send reports that, and writes no /compact', async () => {
+it('a manual --skip-map request whose seat compacts on its own before the send writes no /compact, and its restore follows with no map required', async () => {
+  // An operator's own request: its restore goes with automatic compaction off.
+  const f = fixture(); f.policy.enabled = false; const e = f.daemon();
+  f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  expect(await e.triggerManualCompact(high, {operatorInitiated: true, skipMap: true}))
+    .toMatchObject({triggered: false, reason: 'seat_compacted_on_its_own', restoreOwed: true, preparation: {compact: 'not_sent'}});
+  for (let i = 0; i < 3; i++) await tick(e);
+  expect(restores(f)).toHaveLength(1);
+  expect(restores(f)[0]).toContain('No restore map was required for this compaction (--skip-map)');
+  expect(restores(f)[0]).toContain(OWN);
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+  expect(compacts(f)).toHaveLength(0);
+  expect(e.getManualCompactionState(seat)).toMatchObject({stage: 'audit-sent', operatorInitiated: true});
+});
+
+it('a manual --skip-map request whose seat completed a map anyway: its restore request names that map', async () => {
   const f = fixture(); const e = f.daemon();
   f.signals.push({observedAt: f.now(), generation: 'generation-one'});
   expect(await e.triggerManualCompact(high, {operatorInitiated: true, skipMap: true}))
-    .toMatchObject({triggered: false, reason: 'seat_compacted_on_its_own', preparation: {compact: 'not_sent'}});
+    .toMatchObject({triggered: false, reason: 'seat_compacted_on_its_own', restoreOwed: true});
+  // The seat finishes a map at the attempt's path before the restore request goes; nothing publishes it under --skip-map.
+  const map = completeMap(e);
   for (let i = 0; i < 3; i++) await tick(e);
+  expect(restores(f)).toHaveLength(1);
+  expect(restores(f)[0]).toContain(names(`${map.mapPath}.tmp`));
+  expect(restores(f)[0]).not.toContain('No restore map was required');
   expect(compacts(f)).toHaveLength(0);
-  expect(sequences(f)).toEqual({boundaries: 0, restores: 0, audits: 0});
+});
+
+it('a manual request whose seat compacts on its own after writing its map writes no /compact, and its restore request names the map', async () => {
+  const f = fixture(); const e = f.daemon();
+  const start = e.startManualCompact(high, {operatorInitiated: true});
+  if (!('completion' in start)) throw new Error('not admitted');
+  const map = completeMap(e);
+  f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  expect(await start.completion).toMatchObject({triggered: false, reason: 'seat_compacted_on_its_own', restoreOwed: true, preparation: {compact: 'not_sent'}});
+  for (let i = 0; i < 3; i++) await tick(e);
+  expect(restores(f)).toHaveLength(1);
+  expect(restores(f)[0]).toContain(names(map.mapPath));
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+  expect(compacts(f)).toHaveLength(0);
 });
 
 it('rig compact tells the caller /compact was not sent because the seat compacted on its own', async () => {
@@ -212,9 +292,174 @@ it('rig compact tells the caller /compact was not sent because the seat compacte
   app.route('/api/compaction', compactionRoutes());
   const response = await app.request('/api/compaction/trigger', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({session: seat, skipMap: true})});
   const body = await response.json();
+  // What the person reads: /compact was not sent, and the restore steps follow, naming the map only if there is one.
+  expect(body.error).toContain('Its restore steps follow, as after a managed /compact: a turn boundary, then a normal restore request that names this attempt\'s restore map (with --skip-map, only one the seat completed anyway), then the post-restore audit.');
+  expect(body.error).toContain(`Its map (attempt ${body.preparation.attemptId}), if written, is at ${body.preparation.mapPath}.`);
+  expect(body.error).not.toContain('disarmed');
   expect(body.reason).toBe('seat_compacted_on_its_own');
   expect(body.error).toContain('compacted on its own after this attempt began, so /compact was not sent');
+  expect(body.compact).toBe('not sent: OpenRig has not sent /compact for this attempt.');
   expect(compacts(f)).toHaveLength(0);
+});
+
+/** An automatic attempt whose map is complete and whose seat then compacts on its own: one stale-sample poll ends it, with its
+ *  restore owed and nothing sent yet. */
+async function ownCompaction(f: F) {
+  const e = f.daemon();
+  await e.maybeAutoCompact(high); const map = completeMap(e);
+  recordFiles.set(e, join(dirname(map.mapPath), 'COMPACTION-STATE.json'));
+  f.advance(POLL); const seenAt = f.now();
+  f.signals.push({observedAt: seenAt, generation: 'generation-one'});
+  await tick(e);
+  return {e, map, seenAt};
+}
+
+it('the owed restore survives the attempt\'s stop and a daemon restart: the next daemon sends it once, naming the map, and no /compact', async () => {
+  const f = fixture(); const {e: first, map, seenAt} = await ownCompaction(f);
+  expect(sequences(f)).toEqual({boundaries: 0, restores: 0, audits: 0});
+  const owed = recordOf(first);
+  const restarted = f.daemon();
+  for (let i = 0; i < 4; i++) await tick(restarted);
+  expect(restores(f)).toHaveLength(1);
+  expect(restores(f)[0]).toContain(names(map.mapPath));
+  expect(restores(f)[0]).toContain(OWN);
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+  expect(compacts(f)).toHaveLength(0);
+  // What the stop left on record: the restore owed from the seat's report, with what the request carries. Nothing says a
+  // /compact was written or submitted.
+  expect(owed).toMatchObject({phase: 'turn_boundary', reason: 'seat_compacted_on_its_own', compactSignalSeenAt: seenAt,
+    restoreCarry: {mapPath: map.mapPath, compactedOnItsOwn: true}});
+  expect(owed.compactSubmitted).toBeUndefined(); expect(owed.uncertainCompact).toBeUndefined(); expect(owed.compactWriteAt).toBeUndefined();
+  expect(recordOf(first)).toMatchObject({phase: 'done'});
+  for (let i = 0; i < 3; i++) await tick(f.daemon());
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+
+  // A restart between the turn boundary and the restore request: the restore and the audit still go once.
+  const g = fixture(); const {e: gFirst, map: gMap} = await ownCompaction(g);
+  await tick(gFirst);
+  expect(sequences(g)).toEqual({boundaries: 1, restores: 0, audits: 0});
+  const gRestarted = g.daemon();
+  for (let i = 0; i < 3; i++) await tick(gRestarted);
+  expect(sequences(g)).toEqual({boundaries: 1, restores: 1, audits: 1});
+  expect(restores(g)[0]).toContain(names(gMap.mapPath));
+  expect(compacts(g)).toHaveLength(0);
+});
+
+it('rig compact --cancel after the seat compacted on its own ends its owed restore: nothing more is sent, also after a restart', async () => {
+  const f = fixture(); const {e, map} = await ownCompaction(f);
+  expect(e.getOwedRestore(seat)).toMatchObject({stage: 'turn_boundary', mapPath: map.mapPath});
+  // What a sender is told meanwhile: the seat has compacted, and OpenRig sent no /compact.
+  expect(e.observedCompaction(seat)).toMatchObject({stage: 'compacted', detail: expect.stringContaining('so none was sent')});
+  e.cancelPreparation(seat);
+  for (let i = 0; i < 4; i++) { f.advance(POLL); await tick(e); }
+  expect(sequences(f)).toEqual({boundaries: 0, restores: 0, audits: 0});
+  expect(recordOf(e)).toMatchObject({phase: 'ended', reason: 'compaction_cancelled'});
+  const restarted = f.daemon();
+  for (let i = 0; i < 4; i++) { f.advance(POLL); await tick(restarted); }
+  expect(sequences(f)).toEqual({boundaries: 0, restores: 0, audits: 0});
+  expect(compacts(f)).toHaveLength(0);
+  // As after a cancel of a sent /compact, no automatic preparation follows it.
+  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 3);
+  const sent = f.writes.length;
+  await restarted.maybeAutoCompact(high);
+  expect(f.writes.length).toBe(sent);
+});
+
+it('a new occupant, or a handover, before the restore goes: the earlier occupant\'s map is never named to the seat', async () => {
+  const f = fixture(); const {e} = await ownCompaction(f);
+  expect(e.getOwedRestore(seat)).toMatchObject({stage: 'turn_boundary'});
+  f.generation('generation-two');
+  for (let i = 0; i < 4; i++) { f.advance(POLL); await tick(e); }
+  expect(sequences(f)).toEqual({boundaries: 0, restores: 0, audits: 0});
+  expect(e.getOwedRestore(seat)).toBeNull();
+  for (let i = 0; i < 3; i++) { f.advance(POLL); await tick(f.daemon()); }
+  expect(sequences(f)).toEqual({boundaries: 0, restores: 0, audits: 0});
+  expect(compacts(f)).toHaveLength(0);
+
+  const g = fixture(); const {e: ge} = await ownCompaction(g);
+  expect(ge.getOwedRestore(seat)).toMatchObject({stage: 'turn_boundary'});
+  ge.invalidateOccupant(seat);
+  for (let i = 0; i < 4; i++) { g.advance(POLL); await tick(ge); }
+  g.generation('generation-two');
+  for (let i = 0; i < 3; i++) { g.advance(POLL); await tick(g.daemon()); }
+  expect(sequences(g)).toEqual({boundaries: 0, restores: 0, audits: 0});
+  expect(compacts(g)).toHaveLength(0);
+});
+
+it('an older attempt\'s late-report watch doesn\'t take the same report for a second restore, in memory or after a restart', async () => {
+  const f = fixture(); const e = await compact(f);
+  const older = recordOf(e);
+  f.advance(COMPACT_SIGNAL_WAIT_MS_DEFAULT); await tick(e);
+  expect(recordOf(e)).toMatchObject({phase: 'ended', reason: 'no_compact_boundary'});
+  // A later attempt prepares its map, and the seat then compacts on its own: one report, that both attempts could take.
+  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 2);
+  await e.maybeAutoCompact(high); const later = completeMap(e);
+  expect(later.attemptId).not.toBe(older.attemptId);
+  f.advance(POLL); f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  for (let i = 0; i < 4; i++) await tick(e);
+  expect(restores(f)).toHaveLength(1);
+  expect(restores(f)[0]).toContain(names(later.mapPath));
+  for (let i = 0; i < 4; i++) { f.advance(POLL); await tick(e); }
+  const restarted = f.daemon();
+  for (let i = 0; i < 6; i++) { f.advance(POLL); await tick(restarted); }
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+  expect(compacts(f)).toHaveLength(1); // the older attempt's own
+});
+
+it('a held map, or an armed one, whose seat compacts on its own: the low sample that follows doesn\'t end it without its restore', async () => {
+  const low = {...high, usedPercentage: 20};
+  const f = fixture(); const e = f.daemon();
+  await e.maybeAutoCompact(high); const map = completeMap(e);
+  // The /compact is refused before input by a draft in the box: the attempt holds its completed map for a window (#2682).
+  vi.spyOn(f.transport, 'send').mockResolvedValueOnce({ok: false, reason: 'draft_input_busy', inputPhase: 'not_reached', sent: false} as any);
+  expect(await e.maybeAutoCompact(high)).toMatchObject({triggered: false, reason: 'prepared_awaiting_window'});
+  expect(e.getPreparationState(seat)).toMatchObject({status: 'waiting', prepared: true});
+  // Claude Code compacts the seat on its own; the next fresh sample reads its context far below the threshold.
+  f.advance(POLL); f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  for (let i = 0; i < 4; i++) { f.advance(POLL); await e.maybeAutoCompact(low); }
+  expect(restores(f)).toHaveLength(1);
+  expect(restores(f)[0]).toContain(names(map.mapPath));
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+  expect(compacts(f)).toHaveLength(0);
+  expect(e.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'seat_compacted_on_its_own'});
+
+  // An armed map the seat completed, then a compaction of its own while it kept working: the same.
+  const g = fixture(); const ge = g.daemon();
+  await ge.maybeAutoCompact(high); const gMap = completeMap(ge);
+  g.advance(POLL); g.signals.push({observedAt: g.now(), generation: 'generation-one'});
+  for (let i = 0; i < 4; i++) { g.advance(POLL); await ge.maybeAutoCompact(low); }
+  expect(restores(g)).toHaveLength(1);
+  expect(restores(g)[0]).toContain(names(gMap.mapPath));
+  expect(compacts(g)).toHaveLength(0);
+});
+
+it('a seat that compacts on its own before finishing its map: the attempt waits for the map, and its restore then names it; an unfinished one ends as before', async () => {
+  const f = fixture(); const e = f.daemon();
+  await e.maybeAutoCompact(high);
+  f.advance(POLL); f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  for (let i = 0; i < 3; i++) { f.advance(POLL); await tick(e); }
+  // The map isn't finished, so nothing ends the attempt yet, and nothing is sent.
+  expect(e.getPreparationState(seat)).toMatchObject({status: 'waiting', compact: 'not_sent'});
+  expect(sequences(f)).toEqual({boundaries: 0, restores: 0, audits: 0});
+  // The seat finishes it after compacting: the next poll ends the attempt, and its restore request names the map.
+  const map = completeMap(e);
+  for (let i = 0; i < 4; i++) await tick(e);
+  expect(restores(f)).toHaveLength(1);
+  expect(restores(f)[0]).toContain(names(map.mapPath));
+  expect(compacts(f)).toHaveLength(0);
+
+  // One never finished ends at its deadline as it always has (preparation_incomplete): no restore request names it, and no
+  // second preparation request goes.
+  const g = fixture(); const ge = g.daemon();
+  await ge.maybeAutoCompact(high);
+  const prompts = () => g.writes.filter((w) => w.includes('Write a restore map')).length;
+  g.advance(POLL); g.signals.push({observedAt: g.now(), generation: 'generation-one'});
+  g.advance(AUTO_PREP_WAIT_MS_DEFAULT); await tick(ge);
+  expect(ge.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'preparation_incomplete', compact: 'not_sent'});
+  for (let i = 0; i < 4; i++) { g.advance(POLL); await tick(ge); }
+  expect(sequences(g)).toEqual({boundaries: 0, restores: 0, audits: 0});
+  expect(prompts()).toBe(1);
+  expect(compacts(g)).toHaveLength(0);
 });
 
 it('a compaction reported before the attempt began does not stop the /compact', async () => {
