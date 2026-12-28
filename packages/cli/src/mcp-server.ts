@@ -1017,6 +1017,23 @@ export const MCP_TOOL_PROFILES = ["full", "lean"] as const;
 export type McpToolProfile = typeof MCP_TOOL_PROFILES[number];
 const LEAN_PROFILE_NOTE = "This server lists OpenRig's lean tool set; rig mcp serve --tool-profile full lists every tool.";
 
+/** One MCP tool call as it's counted: no arguments, bodies, callers or ids. */
+export type McpToolCall = { tool: string; profile: string; code: string };
+
+/** How a tool call ended, as counted: "" when it worked, else its own refusal code, or error when it gave none. */
+export function toolCallCode(result: unknown): string {
+  const r = result as { isError?: boolean; structuredContent?: { code?: unknown } } | null;
+  if (!r || r.isError !== true) return "";
+  const code = r.structuredContent?.code;
+  return typeof code === "string" && /^[a-z0-9_.-]{1,64}$/.test(code) ? code : "error";
+}
+
+/** Reports each call to this machine's daemon, which keeps hourly counts (GET /api/mcp/tool-calls). Fire and forget: a
+ *  report that fails is dropped and never slows or fails the call. Nothing leaves this machine. */
+export function toolCallReporter(client: DaemonClient): (call: McpToolCall) => void {
+  return (call) => { void client.post("/api/mcp/tool-calls", call).catch(() => {}); };
+}
+
 /** How a member works its inbox, and asks a person while keeping the work: one versioned text, carried in this server's
  *  instructions and quoted in docs/reference/hosted-members.md. Change it here, bump the version, and update the quote. */
 export const MEMBER_WORKFLOW_VERSION = "member-workflow/v4";
@@ -1377,7 +1394,10 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
    *  given it: an HTTP grant's token digest. Without it, the stdio server uses this home's terminal token. */
   handleKey?: string;
   /** The stdio server's tool profile (rig mcp serve --tool-profile; default full). Not applied over HTTP or to a grant. */
-  toolProfile?: McpToolProfile } = {}): McpServer {
+  toolProfile?: McpToolProfile;
+  /** Told once per tool call: the tool, the profile it was listed under (http over HTTP), and how it ended ("" when it
+   *  worked, else its refusal code, error, or exception). rig mcp serve passes toolCallReporter. */
+  countToolCall?: (call: McpToolCall) => void } = {}): McpServer {
   const leanProfile = options.toolProfile === "lean" && options.requestSignal === undefined && !options.access;
   const coreInstructions = instructionsFor(options.access, options.frontDoor === true, leanProfile);
   const introduction = options.instructions?.introduction;
@@ -1385,6 +1405,23 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     name: "openrig",
     version: CLI_VERSION,
   }, { instructions: introduction ? `${coreInstructions}\n\n${introduction}` : coreInstructions });
+  const countToolCall = options.countToolCall;
+  if (countToolCall) {
+    const profile = options.requestSignal !== undefined ? "http" : leanProfile ? "lean" : "full";
+    const count = (tool: string, code: string) => { try { countToolCall({ tool, profile, code }); } catch { /* counts never fail a call */ } };
+    const register = server.registerTool.bind(server) as (...args: unknown[]) => unknown;
+    (server as unknown as { registerTool: (...args: unknown[]) => unknown }).registerTool = (name: unknown, config: unknown, handler: unknown) =>
+      register(name, config, async (...args: unknown[]) => {
+        try {
+          const result = await (handler as (...a: unknown[]) => Promise<unknown>)(...args);
+          count(String(name), toolCallCode(result));
+          return result;
+        } catch (error) {
+          count(String(name), "exception");
+          throw error;
+        }
+      });
+  }
   server.registerResource("openrig-coordination", "openrig://reference/coordination", { mimeType: "text/plain" }, async uri => ({
     contents: [{ uri: uri.href, mimeType: "text/plain", text: coreInstructions }],
   }));

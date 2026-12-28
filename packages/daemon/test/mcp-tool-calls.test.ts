@@ -1,0 +1,62 @@
+// Local per-tool MCP counts: one row per hour, tool, profile and outcome, with only a count; the shape the network hub's
+// tool_calls uses, with profile for its place. Malformed reports write nothing, and old hours are pruned.
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type Database from "better-sqlite3";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { MCP_TOOL_CALL_READ_LIMIT, McpToolCallStore, toolCallHour } from "../src/domain/mcp-tool-calls.js";
+import { mcpToolCallRoutes } from "../src/routes/mcp-tool-calls.js";
+
+describe("MCP tool call counts", () => {
+  let db: Database.Database;
+  let now: Date;
+  beforeEach(() => { db = cloneAllMigrationsTestDb(); now = new Date("2026-12-28T11:20:00Z"); });
+  afterEach(() => db.close());
+
+  it("counts calls per hour, tool, profile and outcome", () => {
+    const store = new McpToolCallStore(db, () => now);
+    for (let i = 0; i < 3; i++) expect(store.record({ tool: "rig_queue_create", profile: "lean", code: "" })).toBe(true);
+    store.record({ tool: "rig_queue_create", profile: "lean", code: "actor_required" });
+    now = new Date("2026-12-28T12:05:00Z");
+    store.record({ tool: "rig_queue_create", profile: "lean", code: "" });
+    expect(store.list().counts).toEqual([
+      { hour: "2026-12-28T12", tool: "rig_queue_create", profile: "lean", code: "", calls: 1 },
+      { hour: "2026-12-28T11", tool: "rig_queue_create", profile: "lean", code: "", calls: 3 },
+      { hour: "2026-12-28T11", tool: "rig_queue_create", profile: "lean", code: "actor_required", calls: 1 },
+    ]);
+    expect(store.list("2026-12-28T12").counts).toHaveLength(1);
+    expect(Object.keys(db.prepare("SELECT * FROM mcp_tool_calls LIMIT 1").get() as object).sort()).toEqual(["calls", "code", "hour", "profile", "tool"]);
+  });
+
+  it("writes nothing for a report that isn't a tool name, profile and code", () => {
+    const store = new McpToolCallStore(db, () => now);
+    for (const bad of [{ tool: "rig_x", profile: "full" }, { tool: "Bad Tool", profile: "full", code: "" }, { tool: "rig_x", profile: "full", code: "a code with spaces" },
+      { tool: "rig_x", profile: "x".repeat(40), code: "" }, { tool: 3, profile: "full", code: "" }]) {
+      expect(store.record(bad as never), JSON.stringify(bad)).toBe(false);
+    }
+    expect(store.list().counts).toEqual([]);
+  });
+
+  it("prunes hours past the retention as a new hour starts, and bounds a read", () => {
+    const store = new McpToolCallStore(db, () => now);
+    db.prepare("INSERT INTO mcp_tool_calls VALUES (?, 'rig_old', 'full', '', 7)").run(toolCallHour(new Date("2026-09-01T00:00:00Z")));
+    db.prepare("INSERT INTO mcp_tool_calls VALUES (?, 'rig_kept', 'full', '', 2)").run(toolCallHour(new Date("2026-11-01T00:00:00Z")));
+    store.record({ tool: "rig_status", profile: "full", code: "" });
+    expect(store.list().counts.map((row) => row.tool).sort()).toEqual(["rig_kept", "rig_status"]);
+    const insert = db.prepare("INSERT INTO mcp_tool_calls VALUES ('2026-12-01T00', ?, 'full', '', 1)");
+    for (let i = 0; i <= MCP_TOOL_CALL_READ_LIMIT; i++) insert.run(`rig_t${i}`);
+    const read = store.list();
+    expect(read.counts).toHaveLength(MCP_TOOL_CALL_READ_LIMIT);
+    expect(read.truncated).toBe(true);
+  });
+
+  it("POST counts one call (204) or refuses a malformed one (400); GET reads, with an hour to start from", async () => {
+    const app = mcpToolCallRoutes({ db: () => db, now: () => now });
+    const post = (body: unknown) => app.request("/", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    expect((await post({ tool: "rig_send", profile: "http", code: "" })).status).toBe(204);
+    expect((await post({ tool: "rig_send", profile: "http" })).status).toBe(400);
+    expect((await app.request("/", { method: "POST", body: "not json" })).status).toBe(400);
+    const read = await app.request("/?since=2026-12-28T11");
+    expect(await read.json()).toEqual({ ok: true, truncated: false, counts: [{ hour: "2026-12-28T11", tool: "rig_send", profile: "http", code: "", calls: 1 }] });
+    expect((await app.request("/?since=yesterday")).status).toBe(400);
+  });
+});

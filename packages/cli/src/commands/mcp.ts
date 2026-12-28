@@ -3,7 +3,7 @@ import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { conversationKey } from "@openrig/daemon/conversation-key";
 import { DaemonClient } from "../client.js";
 import { daemonMayAnswer, daemonStatusGuard, getDaemonStatus, getDaemonUrl, printStatusGuard, resolveConfiguredDaemonTarget } from "../daemon-lifecycle.js";
-import { createMcpServer, dropUnfilledSeat, MCP_TOOL_PROFILES, toolForGrantOperation, unfilledSeatText, type McpToolProfile, type UnfilledSeat } from "../mcp-server.js";
+import { createMcpServer, dropUnfilledSeat, MCP_TOOL_PROFILES, toolCallReporter, toolForGrantOperation, unfilledSeatText, type McpToolProfile, type UnfilledSeat } from "../mcp-server.js";
 import { addGrant, McpHttpConfigError, mcpTokenFilePath, readGrantServiceHeader, readGrants, revokeGrant, rotateGrant, startMcpHttpServer } from "../mcp-http.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
 import { realDeps } from "./daemon.js";
@@ -204,7 +204,7 @@ stays the endpoint; a proxy in front forwards the metadata path unchanged.`)
       // Serves the protocol revision the client opens with: 2026-07-28 per request, or 2025's initialize handshake.
       // The stdio server runs as a child of the app's conversation, so it can derive that conversation's key (slice 15).
       const served = serveStdio(() => createMcpServer(client, { frontDoor: opts.frontDoor === true, ...(unfilledSeat ? { unfilledSeat } : {}), conversationKey,
-        ...(toolProfile ? { toolProfile: toolProfile as McpToolProfile } : {}),
+        ...(toolProfile ? { toolProfile: toolProfile as McpToolProfile } : {}), countToolCall: toolCallReporter(client),
         ...(queueWaitCeilingSeconds !== undefined ? { queueWaitCeilingSeconds } : {}) }), { onerror: (err) => console.error(`rig mcp serve: ${err.message}`) });
       try {
         // EOF is a normal stdio disconnect, not an unresolved top-level await.
@@ -216,6 +216,35 @@ stays the endpoint; a proxy in front forwards the metadata path unchanged.`)
         process.removeListener("SIGTERM", finish);
         await served.close();
       }
+    });
+
+  cmd
+    .command("calls")
+    .description("How often each MCP tool was called on this machine, per hour, by profile and outcome (counts only)")
+    .option("--since <hour>", "From this hour on, YYYY-MM-DDTHH in UTC (default: every kept hour, up to 90 days)")
+    .option("--json", "Print the daemon's answer as JSON")
+    .addHelpText("after", `
+rig mcp serve counts each tool call here: its tool, the profile it was listed under (full or lean on stdio, http over
+--http), and how it ended (ok, or its refusal code, error or exception). No arguments, bodies, callers or ids are kept,
+and nothing is sent anywhere. Counts are evidence for decisions about the tool set, not a reason to remove a rare tool.`)
+    .action(async (opts: { since?: string; json?: boolean }) => {
+      const deps = getDepsF();
+      const daemon = await getDaemonStatus(deps.lifecycleDeps);
+      if (!daemonStatusGuard(daemon, { json: opts.json })) return;
+      const query = opts.since !== undefined ? `?since=${encodeURIComponent(opts.since)}` : "";
+      const response = await deps.clientFactory(getDaemonUrl(daemon)).get<{ ok?: boolean; error?: string;
+        counts?: Array<{ hour: string; tool: string; profile: string; code: string; calls: number }>; truncated?: boolean }>(`/api/mcp/tool-calls${query}`);
+      if (opts.json) {
+        console.log(JSON.stringify(response.data, null, 2));
+      } else if (response.status >= 400 || !Array.isArray(response.data?.counts)) {
+        console.error(response.data?.error ?? `MCP call counts unavailable (HTTP ${response.status})`);
+      } else if (response.data.counts.length === 0) {
+        console.log("No MCP tool calls counted in that time.");
+      } else {
+        for (const row of response.data.counts) console.log(`${row.hour}  ${row.tool}  ${row.profile}  ${row.code || "ok"}  ${row.calls}`);
+        if (response.data.truncated) console.log("(more: narrow with --since)");
+      }
+      if (response.status >= 400) process.exitCode = 1;
     });
 
   const token = cmd.command("token").description("Grants for rig mcp serve --http: who may connect, as which seat, reaching what");
