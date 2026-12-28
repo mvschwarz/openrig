@@ -28,11 +28,11 @@ export const TWORDS = Object.freeze({
   /** What Check it is for, beside the button until it has run. */
   checkWhy: (/** @type {string} */ name) => `Finds anything ${name} is told to read or use that isn't there.`,
   /** The check's answer in a sentence. */
-  found: (/** @type {string} */ name, /** @type {number} */ n) => (n === 1 ? `1 thing ${name} is told leads nowhere` : `${n} things ${name} is told lead nowhere`),
+  found: (/** @type {string} */ name, /** @type {number} */ n) => (n === 1 ? `1 thing ${name} is told to read isn't there` : `${n} things ${name} is told to read aren't there`),
   fixable: (/** @type {number} */ n) => (n === 1 ? "1 has a one-line fix" : `${n} have a one-line fix`),
   readNotes: (/** @type {number} */ n) => (n === 1 ? "1 thing to know about this list" : `${n} things to know about this list`),
   check: "Check it", checking: "Checking…", recheck: "Check again",
-  clean: (/** @type {string} */ name) => `Nothing ${name} is told leads nowhere.`,
+  clean: (/** @type {string} */ name) => `Everything ${name} is told to read is there.`,
   notes: (/** @type {number} */ n) => (n === 1 ? "1 note" : `${n} notes`),
   showNotes: (/** @type {number} */ n) => (n === 1 ? "Show the note" : `Show ${n} notes`), hideNotes: "Hide notes",
   notesWhy: "Notes look wrong from this machine but may be right where they're meant (another machine's path).",

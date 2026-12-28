@@ -154,8 +154,8 @@ test('a check\'s answer in words: a gap with a fix ready first, and the fix as t
   const chk = { seats: [{ findings: [{ id: 'a', severity: 'gap' }, { id: 'b', severity: 'gap', repair }, { id: 'n', severity: 'note' }] }] };
   assert.deepEqual(findingsOf(chk).gaps.map((f) => f.id), ['b', 'a']);
   assert.deepEqual(diffLines(repair.diff), ['-Read /x/playbook.md first.', '+Read /x/team/playbook.md first.']);
-  assert.equal(TWORDS.found('dev1-impl', 1), '1 thing dev1-impl is told leads nowhere');
-  assert.equal(TWORDS.found('dev1-impl', 5), '5 things dev1-impl is told lead nowhere');
+  assert.equal(TWORDS.found('dev1-impl', 1), "1 thing dev1-impl is told to read isn't there");
+  assert.equal(TWORDS.found('dev1-impl', 5), "5 things dev1-impl is told to read aren't there");
 });
 
 test('opened from a repair receipt (check=1), the tab runs the check at once, so the person sees the gap count as it is now', async () => {
@@ -165,7 +165,7 @@ test('opened from a repair receipt (check=1), the tab runs the check at once, so
   await toldView(e, { id: 'dev1-impl@acme', name: 'dev1-impl' }, { api, href: () => '#', store: { get: (_k, d) => d, set() {} } }, new AbortController().signal, { check: true });
   await new Promise((r) => setTimeout(r, 0));
   assert.ok(calls.some(([u, m]) => u.endsWith('/check') && m === 'POST'), 'the check ran on arrival');
-  assert.match(e.innerHTML, /Nothing dev1-impl is told leads nowhere\./);
+  assert.match(e.innerHTML.replace(/&#39;/g, "'"), /Everything dev1-impl is told to read is there\./);
   const plain = []; const e2 = fakeEl({ innerHTML: '', contains: () => true, querySelector: () => null, addEventListener() {} });
   await toldView(e2, { id: 'dev1-impl@acme', name: 'dev1-impl' }, { api: async (u, o) => { plain.push(o?.method ?? 'GET'); return { ok: true, ...told }; }, href: () => '#', store: { get: (_k, d) => d, set() {} } }, new AbortController().signal);
   await new Promise((r) => setTimeout(r, 0));
