@@ -771,8 +771,25 @@ export const everyoneTpl = (d) => (!d?.everyone ? nothing : html`<div class="nd-
 /** Whether the person was emailed about this card (the network mailed its owner; needs-notify.mjs). Nothing while it's being sent. */
 export const mailLine = (/** @type {any} */ i) => i?.mail?.state === "emailed" ? html`<p class="muted" data-mailed>${NWORDS.mailed(hhmm(i.mail.at))}</p>`
   : i?.mail?.state === "couldnt" ? html`<p class="warn" role="status" data-mail-failed>${NWORDS.mailFailed}</p>` : nothing;
+/** A card with ONE action of its own (i.action { label, href }, as a network's own card says it: "Connect a chat"): from whoever it speaks for,
+ *  its words, its action and Later; no answer box, Done, Ask or Decline, since there's nothing to answer or refuse. Once closed (History),
+ *  its closing words (i.closedLine), never "an answer was recorded". @param {any} i @param {any} r @param {any} data @param {any} named */
+function actionCard(i, r, data, named = null) {
+  const a = typeof i.action?.href === "string" && typeof i.action?.label === "string" ? i.action : null, ext = a?.external === true;
+  const closed = r.layer === "decided" || i.open === false;
+  const canAct = data.canWrite !== false && !i.readOnly && !closed;
+  const from = i.asker ?? i.from, w = fromWords(from, named);
+  const go = a && !closed ? html`<a class="or-btn small primary" data-card-action href=${a.href} target=${ext ? "_blank" : nothing} rel=${ext ? "noopener" : nothing}>${a.label}${ext ? " ↗" : ""}</a>` : nothing;
+  const later = !canAct ? nothing : r.layer === "later" ? html`<button class="or-btn small" type="button" data-layer="current" data-id=${keyOf(i)}>Bring back</button>`
+    : r.layer === "current" ? html`<button class="or-btn small" type="button" data-layer="later" data-id=${keyOf(i)}>Later</button>` : nothing;
+  const text = i.ask?.detail || i.body || "";
+  return html`<article class="ask-card" data-action-card=${keyOf(i)}><div class="hd"><div style="min-width:0"><div class="meta"><span class="chip ${closed ? "ok" : ""}">${closed ? NWORDS.done : kindOf(i)}</span><span class="sub" style="display:inline">from ${
+    w.includes(" · ") ? html`<span title=${partyAddress(from)}>${w}</span>` : w}${!closed && isNew(i) ? html` <span class="nd-new">${NWORDS.newWord}</span>` : nothing}</span></div><b class="ttl"><span>${i.title ?? ""}</span></b>${
+    closed ? (typeof i.closedLine === "string" && i.closedLine ? html`<p class="sub" data-closed-line>${i.closedLine}</p>` : nothing) : text ? html`<p class="sub" data-action-text>${text}</p>` : nothing}</div><span class="qa">${go}${later}</span></div></article>`;
+}
 function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = null, evidenceHtml = "") {
   if (i.recovery) return recoveryCard(i);
+  if (i.action) return actionCard(i, r, data, named);
   const open = r.open === keyOf(i);
   const n = notes.get(keyOf(i));
   const qsList = i.ask?.questions ?? null;
