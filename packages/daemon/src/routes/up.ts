@@ -235,8 +235,27 @@ upRoutes.post("/", async (c) => {
     // Rig name: restore from latest auto-pre-down snapshot
     if (sourceKind === "rig_name") {
       const { rigRepo } = getDeps(c);
-      const activeRigs = rigRepo.findUnarchivedRigsByName(sourceRef);
-      const rigs = activeRigs.length > 0 ? activeRigs : rigRepo.findRigsByName(sourceRef);
+      const rigs = rigRepo.findUnarchivedRigsByName(sourceRef);
+      // Never quietly restore an archived rig (sweep X2): the rule `rig up <name>` kept in the CLI, here so MCP rig_up, Studio and
+      // any HTTP client get it too. An archived rig is hidden from name resolution until it is unarchived, by its id.
+      if (rigs.length === 0) {
+        const archived = rigRepo.findRigsByName(sourceRef);
+        if (archived.length > 0) {
+          const ids = archived.map((r) => r.id);
+          return c.json({
+            code: "rig_archived", rig: sourceRef, archivedRigIds: ids,
+            error: {
+              fact: ids.length === 1
+                ? `Rig "${sourceRef}" is archived, so it is hidden from 'rig up' name resolution.`
+                : `${ids.length} archived rigs are named "${sourceRef}"; they are hidden from 'rig up' name resolution.`,
+              consequence: "Nothing was restored or launched.",
+              action: ids.length === 1
+                ? `Bring it back first with rig unarchive ${ids[0]}, then run rig up ${sourceRef}.`
+                : `Unarchive the one you want by id (${ids.join(", ")}) with rig unarchive <rigId>, then run rig up ${sourceRef}.`,
+            },
+          }, 409);
+        }
+      }
       if (rigs.length === 0) {
         return c.json({ error: `No rig found named "${sourceRef}". Provide a .yaml spec path to create a new rig.`, code: "rig_not_found" }, 404);
       }

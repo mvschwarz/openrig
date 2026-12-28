@@ -97,7 +97,10 @@ describe("Up API route", () => {
     expect((await res.json()).code).toBe("no_snapshot");
   });
 
-  it("restores the sole archived rig by name when no active rig has that name", async () => {
+  // Sweep X2: an archived rig is never restored by name, through any door (the CLI's rule since slice 19, now the route's). This
+  // replaces #513's sole-archived fallback; its main case, an archived duplicate beside an active rig, still resolves to the
+  // active one (the test above).
+  it("refuses a sole archived rig by name, naming its id and the unarchive step, and restores nothing", async () => {
     const rig = rigRepo.createRig("archived-restore");
     const node = rigRepo.addNode(rig.id, "worker", { role: "worker" });
     const session = sessionRegistry.registerSession(node.id, "worker@archived-restore");
@@ -114,8 +117,19 @@ describe("Up API route", () => {
       body: JSON.stringify({ sourceRef: "archived-restore" }),
     });
 
-    expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ status: "restored", rigId: rig.id });
+    expect(res.status).toBe(409);
+    const body = await res.json();
+    expect(body).toMatchObject({ code: "rig_archived", rig: "archived-restore", archivedRigIds: [rig.id] });
+    expect(body.error.action).toContain(`rig unarchive ${rig.id}`);
+    expect(db.prepare("SELECT status FROM sessions WHERE id = ?").get(session.id)).toMatchObject({ status: "exited" });
+  });
+
+  it("names every id when several archived rigs share the name", async () => {
+    const one = rigRepo.createRig("twice-archived"), two = rigRepo.createRig("twice-archived");
+    rigRepo.archiveRig(one.id); rigRepo.archiveRig(two.id);
+    const res = await app.request("/api/up", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sourceRef: "twice-archived" }) });
+    expect(res.status).toBe(409);
+    expect((await res.json()).archivedRigIds.sort()).toEqual([one.id, two.id].sort());
   });
 
   it("keeps two active rigs with the same name ambiguous", async () => {
