@@ -11188,7 +11188,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
       const wait: unknown = JSON.parse(row.remote_wait);
       if (!wait || typeof wait !== "object") return null;
       const value = wait as NetworkWait;
-      return ["requester-question", "another-request"].includes(value.kind) && typeof value.observedAt === "string" ? value : null;
+      return ["requester-question", "another-request", "not-taken"].includes(value.kind) && typeof value.observedAt === "string" ? value : null;
     } catch { return null; }
   }
 

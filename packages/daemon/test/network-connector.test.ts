@@ -2534,6 +2534,31 @@ describe("network connector", () => {
       } else expect(repo.getById("readable-answer")!.state).toBe("blocked");
     });
 
+    it("a pending request whose holder was woken and didn't take it keeps a not-taken wait, with this daemon's words, until it's active again", async () => {
+      const binding = bind();
+      const sent = await originateNetworkRequest(deps, binding, { peer: PEER, requestId: "gone-holder", body: "Check the build" });
+      const since = "2026-12-28T20:00:00.000Z";
+      Object.assign(hub.items.get(sent.hubQitemId)!, { state: "pending", holderPickup: { state: "woken-not-taken", since } });
+      await runNetworkBindingPass(deps, binding);
+      expect(repo.getById("gone-holder")!.networkWait).toMatchObject({ kind: "not-taken", blockerState: "woken-not-taken", since, hubQitemId: null, localQitemId: null });
+      const notes = () => (db.prepare("SELECT transition_note AS n FROM queue_transitions WHERE qitem_id = 'gone-holder' ORDER BY rowid").all() as Array<{ n: string | null }>).map((r) => r.n ?? "");
+      expect(notes().at(-1)).toMatch(/was woken for this request and hasn't taken it\. Its session may have closed\./);
+      await runNetworkBindingPass(deps, binding);
+      expect(notes().filter((n) => n.includes("was woken for this request"))).toHaveLength(1);
+      Object.assign(hub.items.get(sent.hubQitemId)!, { holderPickup: { state: "quiet", since } });
+      await runNetworkBindingPass(deps, binding);
+      expect(repo.getById("gone-holder")!.networkWait).toMatchObject({ kind: "not-taken", blockerState: "quiet" });
+      expect(notes().at(-1)).toMatch(/hasn't been heard from on the network since this request was sent/);
+      delete (hub.items.get(sent.hubQitemId) as { holderPickup?: unknown }).holderPickup;
+      await runNetworkBindingPass(deps, binding);
+      expect(repo.getById("gone-holder")).not.toHaveProperty("networkWait");
+      expect(notes().at(-1)).toBe("The agent this request went to is active on the network again.");
+      // An unknown state from the hub is no wait at all.
+      Object.assign(hub.items.get(sent.hubQitemId)!, { holderPickup: { state: "asleep", since } });
+      await runNetworkBindingPass(deps, binding);
+      expect(repo.getById("gone-holder")).not.toHaveProperty("networkWait");
+    });
+
     it("CR an unreadable hub handoff clears a previous wait projection", async () => {
       const binding = bind();
       const sent = await originateNetworkRequest(deps, binding, { peer: PEER, requestId: "handoff-wait", body: "Which audience?" });

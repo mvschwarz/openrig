@@ -29,7 +29,18 @@ export interface HubItem {
   successor?: string | null;
   /** The files the hub keeps with this item's answer, as rig_queue_show lists them (no bytes). Empty when it names none. */
   attachments?: HubAttachment[];
+  /** How its holder is doing with a pending request, as the hub's show names it to the asker: woken for it and not taken, or not
+   *  heard from since it was sent. Data only, since when; no text. Absent when the hub names none. */
+  holderPickup?: HubHolderPickup;
 }
+
+/** A pending request's holder, as the hub observed it. */
+export interface HubHolderPickup { state: "woken-not-taken" | "quiet"; since: string }
+
+const holderPickupOf = (value: unknown): HubHolderPickup | null => {
+  const row = (value ?? {}) as Record<string, unknown>;
+  return (row.state === "woken-not-taken" || row.state === "quiet") && typeof row.since === "string" && row.since ? { state: row.state, since: row.since } : null;
+};
 
 /** A file a hub keeps with an item's answer: its id (the same bytes on the same item are the same file), name, type as
  *  the hub read it from the bytes, size and sha256. */
@@ -260,8 +271,8 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
     claim: async (qitemId) => { await call("rig_queue_claim", { qitemId }); },
     show: async (qitemId) => {
       const shown = await call("rig_queue_show", { qitemId }) as Record<string, unknown>;
-      const files = hubAttachments(shown?.attachments);
-      return { ...item(shown?.item ?? shown), successor: successorId(shown?.successor), ...(files.length ? { attachments: files } : {}) };
+      const files = hubAttachments(shown?.attachments), holder = holderPickupOf(shown?.holderPickup);
+      return { ...item(shown?.item ?? shown), successor: successorId(shown?.successor), ...(files.length ? { attachments: files } : {}), ...(holder ? { holderPickup: holder } : {}) };
     },
     note: async (qitemId, note) => { await call("rig_queue_update", { qitemId, note }); },
     block: async (qitemId, blockedOn) => { await call("rig_queue_update", { qitemId, state: "blocked", blockedOn }); },

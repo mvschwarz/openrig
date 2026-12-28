@@ -494,9 +494,13 @@ function projectForExternal<T>(row: T, view: ExternalView): T {
   }
   if (fields.blockedOn != null && !shows(fields.blockedOn)) fields.blockedOn = null;
   // A network wait can refer to another daemon's item. This caller's view grants no reach by such a reference.
+  // A not-taken wait names no other item, so it keeps its kind and state.
   const genericNetworkWait = (value: unknown) => value && typeof value === "object"
-    ? { kind: "another-request", hubQitemId: null, localQitemId: null, blockerState: null,
-      observedAt: (value as { observedAt?: unknown }).observedAt } : undefined;
+    ? ((value as { kind?: unknown }).kind === "not-taken"
+      ? { kind: "not-taken", hubQitemId: null, localQitemId: null, blockerState: (value as { blockerState?: unknown }).blockerState ?? null,
+        observedAt: (value as { observedAt?: unknown }).observedAt, since: (value as { since?: unknown }).since ?? null }
+      : { kind: "another-request", hubQitemId: null, localQitemId: null, blockerState: null,
+        observedAt: (value as { observedAt?: unknown }).observedAt }) : undefined;
   if (fields.networkWait) fields.networkWait = genericNetworkWait(fields.networkWait);
   if (fields.closingTransition) fields.closingTransition = projectForExternal(fields.closingTransition, view);
   // The daemon's custody advisory names the target in its target and its message.

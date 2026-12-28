@@ -161,11 +161,14 @@ function sweepSeconds(): number {
 
 /** A hub's observed wait, already projected for this network participant. Receipts contain no question text. */
 export interface NetworkWait {
-  kind: "requester-question" | "another-request";
+  /** not-taken: the agent it went to was woken for it and hasn't taken it, or hasn't been heard from since it was sent (blockerState
+   *  says which: "woken-not-taken" or "quiet"; since: from when). */
+  kind: "requester-question" | "another-request" | "not-taken";
   hubQitemId: string | null;
   localQitemId: string | null;
   blockerState: string | null;
   observedAt: string;
+  since?: string | null;
 }
 
 /** What this daemon last read of a blocker on another host's item (`host:<hostId>/<qitemId>`). Kept in memory only, so a
