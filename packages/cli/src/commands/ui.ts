@@ -236,7 +236,7 @@ export function uiCommand(depsOverride?: UiDeps): Command {
     .option("--replace", "Replace the app if it's already in Studio (after you change it)")
     .option("--json", "Print the result as JSON")
     // Where an app comes from: an agent that doesn't know the skill is there builds a page, not an app.
-    .addHelpText("after", "\nTo build an app first, use the building-studio-apps skill, which an installed OpenRig gives your agents. Without it (a source checkout, say), scaffold one with create-studio <name> --app.")
+    .addHelpText("after", "\nTo build an app first, use the building-studio-apps skill, which an installed OpenRig gives your agents. Without it (a source checkout, say), scaffold one with the Studio SDK's scaffolder: node <sdk>/create-studio/index.mjs <name> --app, where <sdk> is the installed @openrig/studio (node_modules/@openrig/studio in a source checkout).")
     .action(async (dir: string, options: { provider?: string; replace?: boolean; json?: boolean }) => {
       const deps = getDeps();
       const status = await getDaemonStatus(deps.lifecycleDeps);

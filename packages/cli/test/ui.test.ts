@@ -484,7 +484,7 @@ describe("rig ui disable-extension", () => {
     };
 
     // An agent with only `rig` built a plain page; the help says where an app comes from.
-    it("its help names the building-studio-apps skill and create-studio --app, and `rig ui` says it adds apps", () => {
+    it("its help names the building-studio-apps skill and the SDK's runnable scaffolder, and `rig ui` says it adds apps", () => {
       const ui = uiCommand(runningDeps(1));
       expect(ui.description()).toContain("add an app");
       const install = ui.commands.find(c => c.name() === "install-app")!;
@@ -492,7 +492,10 @@ describe("rig ui disable-extension", () => {
       install.configureOutput({ writeOut: (text: string) => { out += text; } });
       install.outputHelp();
       expect(out).toContain("building-studio-apps skill");
-      expect(out).toContain("create-studio <name> --app");
+      // The scaffolder ships inside the Studio SDK (it isn't a published command), so the help gives the form the skill runs.
+      expect(out).toContain("node <sdk>/create-studio/index.mjs <name> --app");
+      expect(out).toContain("node_modules/@openrig/studio");
+      expect(out).not.toMatch(/(^|[^/])create-studio <name>/);
     });
 
     it("sends absolute folders with the operator bearer and says the app is in Apps", async () => {
