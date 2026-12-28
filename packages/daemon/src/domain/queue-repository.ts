@@ -157,6 +157,8 @@ import { NOTED_ON_QUEUED_ROW, QUEUED_AS_ROW, isQueueOnlyDeliveryCode } from "./w
 import { parkedRowNotePrefix, queuedAsRowNote } from "./park-wake-text.js";
 import { armQueueWait, backOffQueueWait, refreshQueueWaits, evaluateQueueWait, retargetQueueWait, isQueueWait } from "./queue-wait-backoff.js";
 import { parseHumanQuestions, unansweredQuestions, describeTypedReplyPlacement, formatHumanAnswers, humanAnswerText, type HumanQuestion, type HumanAnswers, type TypedHumanReply, type RecordHumanAnswerResult } from "@openrig/work-rules/human-questions";
+/** A step: a question its asker filed with an option of id "done" (an ask of steps is ticked off one step at a time). */
+export const isStepQuestion = (q: HumanQuestion): boolean => q.options.some((o) => o.id === "done");
 import { slackMicros } from "./gateway/slack/state-store.js";
 import { askBackRoute, RUNNER_CLOSE_WAITS, terminalAnswerMeaning } from "./receiver-context.js";
 import { runSyncSite, runSyncSiteWhenSlow } from "./sync-site-wrap.js";
@@ -3630,9 +3632,11 @@ export class QueueRepository {
         // Its own paste was refused before anything was written, which withdrew it from automatic retry (it stays held,
         // with its result). It no longer holds later messages back, so the pass goes on to them rather than ending as a draft.
         if (after === "retained" && !settled?.tags?.includes(DRAFT_HELD_ELIGIBLE_TAG)) continue;
-        // Held again because the guard couldn't read the input or its clients' activity: uncertainty, not a draft seen,
-        // so the periodic offer keeps trying (DraftHeldReoffer) while the guard still decides each delivery.
-        if (after !== "delivered") return after === "retained" ? heldFor === "draft_input_unknown" ? "unknown" : "draft" : "done";
+        // Held again because the guard couldn't read the input or its clients' activity, or the seat's tmux server didn't
+        // answer: uncertainty, not a draft seen, so the periodic offer keeps trying (DraftHeldReoffer) while the guard still
+        // decides each delivery.
+        if (after !== "delivered") return after === "retained"
+          ? heldFor === "draft_input_unknown" || heldFor === "tmux_unavailable" ? "unknown" : "draft" : "done";
       }
     } finally {
       this.draftHeldPasses.delete(key);
@@ -3678,6 +3682,7 @@ export class QueueRepository {
     const { withheld } = standing;
     const why = withheld.reason === "draft_input_changed" ? "the input didn't hold only that text"
       : withheld.reason === "draft_wake_superseded" ? "its queue row moved on between the paste and the Enter"
+      : withheld.reason === "target_needs_input" ? "a prompt opened there before it was submitted"
       : withheld.reading ? "OpenRig couldn't confirm the input held only that text" : "the input couldn't be read";
     const words: Record<LeftoverReading, string> = { own: "only OpenRig's message", mixed: "OpenRig's message beside other input",
       other: "input OpenRig can't show is only its message", unreadable: "unreadable" };
@@ -4317,6 +4322,55 @@ export class QueueRepository {
       for (const event of events) this.eventBus.notifySubscribers(event);
       deliverWakes();
     }
+  }
+
+  /**
+   * One step of an ask marked done (an ask filed as steps: each question offers an option with id "done"), while others are still
+   * open: the asker hears at once, in one progress reply that wakes it and leaves the ask open. The same person's same step is one reply,
+   * so a retry, or the step answered done again after a change, sends nothing twice. The last step's answer is the ordinary full answer.
+   */
+  returnStepProgress(input: { qitemId: string; actorSession: string; questionId: string; nudge?: boolean; identityProvenance?: string;
+    identityPrincipal?: string }, envelope?: { readonly register: NotifyRegister; readonly afterCommit: (wake: () => void) => void }): { qitemId: string; created: boolean } {
+    const events: PersistedEvent[] = [];
+    const wakes: QueueCreateInput[] = [];
+    const result = this.db.transaction((): { qitemId: string; created: boolean } => {
+      const ask = this.getByIdOrThrow(input.qitemId);
+      const qitemId = humanAnswerId(ask.qitemId, `progress:${JSON.stringify([input.actorSession, input.questionId, "done"])}`);
+      if (this.getById(qitemId)) return { qitemId, created: false };
+      const steps = (ask.humanQuestions ?? []).filter(isStepQuestion), answers = ask.humanAnswers ?? {};
+      const step = steps.find(q => q.id === input.questionId);
+      if (!step || answers[input.questionId] !== "done") return { qitemId, created: false };
+      const done = steps.filter(q => answers[q.id] === "done").length, left = steps.length - done;
+      const open = unansweredQuestions(ask.humanQuestions ?? [], answers);
+      const identity = { identityProvenance: input.identityProvenance, identityPrincipal: input.identityPrincipal };
+      const create = { qitemId, sourceSession: input.actorSession, destinationSession: ask.sourceSession,
+        summary: `Step done: ${ask.summary ?? ask.qitemId}`,
+        body: `${this.personNameOf(input.actorSession)} marked ${JSON.stringify(step.question)} done: ${done} of ${steps.length} done, ${left} to go.`
+          + `
+
+---
+In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answer). Still open: ${open.map(q => `${q.id}: ${q.question}`).join("; ") || "none"}.`
+          + " Check that the step is really done before you build on it; the full answer comes when the last one is.",
+        tags: ["human-answer-progress", ...(ask.tags ?? []).filter(t => /^(project|mission|slice):/.test(t))],
+        inboundReplyTo: ask.qitemId, nudge: input.nudge, ...identity };
+      let created: ReturnType<QueueRepository["createWithinTransaction"]>;
+      try {
+        created = this.createWithinTransaction(create);
+      } catch (error) {
+        // The asker's rig isn't known here: no progress line can go back, and the step stays recorded on the ask (the full answer is kept
+        // when the set completes, as createHumanAnswer keeps it).
+        if (error instanceof QueueRepositoryError && error.code === "unknown_destination_rig") return { qitemId, created: false };
+        throw error;
+      }
+      events.push(created.persistedEvent);
+      if (this.outbox) this.stageHandoffWake(qitemId, create.sourceSession, create.destinationSession, sideEffectProvenance(input.identityProvenance), input.nudge);
+      wakes.push(create);
+      events.push(...this.updateInTransactionalContext({ qitemId: ask.qitemId, actorSession: input.actorSession, ...identity,
+        transitionNote: `Step ${input.questionId} done; told the asker as ${qitemId}` }).persistedEvents);
+      return { qitemId, created: true };
+    })();
+    this.announceAnswerRows(events, wakes, envelope);
+    return result;
   }
 
   /**
@@ -5072,6 +5126,15 @@ export class QueueRepository {
     if (isHumanSeatSessionRef(destination)) return true;
     const registry = this.readHumanRegistry();
     return registry.ok && resolveRegisteredHumanAddress(destination, registry.entities) !== null;
+  }
+
+  /** A person as the asker reads them: the registry's display name for a registered person, else the address itself. */
+  private personNameOf(address: string): string {
+    const registry = this.readHumanRegistry();
+    if (!registry.ok) return address;
+    const canonical = resolveRegisteredHumanAddress(address, registry.entities);
+    const name = canonical ? registry.entities.find((e) => e.address === canonical)?.displayName : undefined;
+    return typeof name === "string" && name.trim() ? name.trim() : address;
   }
 
   /** The registered person an address names, so an ask back reaches them; null for anyone else, the unattributed

@@ -5,7 +5,7 @@
 // `allow_switch_decision` (BR-2).
 
 import { signalEligibleForAutomation } from "./provider-policy.js";
-import { rollupHostUsage } from "./host-usage-rollup.js";
+import { conflictingSeatWindows, isStatuslineMeter } from "./host-usage-rollup.js";
 import type { ProviderBinding, ProviderKind, ProviderSignal } from "./provider-types.js";
 
 /** One provider-native usage window from the Codex app-server `account/rateLimits/read`. */
@@ -292,7 +292,8 @@ export function deriveUsageLimitPools(input: {
     const home = seatSession ? input.claudeHomeOf?.(seatSession) : undefined;
     return home ? `claude:home:${home}` : "claude:local";
   };
-  // Reuse the rollup's conflict verdict within each proposed shared home. A different
+  // Reuse the rollup's conflict check within each proposed shared home, over old readings too: they still
+  // show two logins, though the host row no longer counts them. A different
   // home's reset schedule cannot disprove sharing among seats in this home.
   const claudeSignalsByPool = new Map<string, ProviderSignal[]>();
   for (const signal of input.signals) {
@@ -303,8 +304,7 @@ export function deriveUsageLimitPools(input: {
     claudeSignalsByPool.set(key, lane);
   }
   const conflictingClaudePools = new Set([...claudeSignalsByPool].filter(([, signals]) =>
-    rollupHostUsage({ signals, codexProfilesPresent: false, now: input.now.toISOString() })
-      .some(row => row.anomalies.some(anomaly => anomaly.kind === "conflicting_seat_windows")),
+    conflictingSeatWindows(signals.filter(isStatuslineMeter), input.now.toISOString()).length > 0,
   ).map(([key]) => key));
   const claudePoolKey = (seatSession: string | undefined) => {
     const sharedKey = sharedClaudePoolKey(seatSession);

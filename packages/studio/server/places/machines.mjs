@@ -212,6 +212,9 @@ export function agentOf(n, machineId) {
     lastActivity: [n.lastActivityAt, n.lastActivity].find((v) => typeof v === "string" && !Number.isNaN(Date.parse(v))) ?? null };
 }
 
+/** The mark on a machine list whose read went wrong (a symbol, so it never reaches a page's JSON). */
+const LIST_FAILED = Symbol("list read failed");
+
 export function createMachines({ now = Date.now, keepFile = null } = {}) {
   let list = null, listFlight = null;
   // Each drop() starts a new generation: a list read already in flight then neither keeps its answer (it may still name the machine
@@ -299,8 +302,9 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       const r = await daemon("/api/hosts").catch(() => ({ status: 0, body: null }));
       // Forgotten meanwhile: this answer may still hold that machine, and reading it would keep its name again. Read afresh.
       if (gen !== listGen) return machines(daemon);
-      // A failed read isn't kept: the next one asks again. The machines last listed still answer their own agents' reads (below).
-      if (r.status !== 200 || !Array.isArray(r.body?.hosts)) return { machines: [], why: WORDS.list };
+      // A failed read isn't kept: the next one asks again. The machines last listed still answer their own agents' reads (below). LIST_FAILED
+      // (never sent to a page): the read went wrong (anything but a Core with no list, 404), so a count built on it isn't a sure one.
+      if (r.status !== 200 || !Array.isArray(r.body?.hosts)) return { machines: [], why: WORDS.list, ...(r.status === 404 ? {} : { [LIST_FAILED]: true }) };
       // Only http entries and machines that dial in: Core's read-through refuses an SSH-declared host. 'local' is Core's own name for this machine,
       // and an entry Core marks self: true is this machine too (a registry entry that names its own daemon): it's listed once, as this machine.
       const seen = new Set(), seenAt = new Set(), out = [];
@@ -540,6 +544,8 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
   handle.useKeepFile = useKeepFile;
   // Needs you's conditions (team recovery, host.mjs recoveryFor) read the same kept list and agents, never a second read path.
   handle.machinesOf = machines; handle.agentsOf = agents;
+  /** Whether a list machinesOf answered came from a read that went wrong (team recovery's unread), not a Core with no list. @param {any} v */
+  handle.listFailed = (v) => v?.[LIST_FAILED] === true;
   return handle;
 }
 

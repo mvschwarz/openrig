@@ -24,6 +24,7 @@ import { classifyPaneActivity, classifyStyledFrame, draftDeliveryAllows, readDra
 import { readSendOutcome } from "../src/domain/connection-contract.js";
 import { SeatDeliveryGuard, resolveGuardTarget, type GuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { stepWallClock } from "./helpers/wall-step.js";
 import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
 import { seatDeliveryGuardSchema } from "../src/db/migrations/087_seat_delivery_guard.js";
 import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
@@ -623,6 +624,7 @@ describe("SessionTransport", () => {
     sleep?: (ms: number) => Promise<void>;
     waitForIdlePollMs?: number;
     now?: () => Date;
+    monotonicNow?: () => number;
     eventBus?: EventBus;
     runtimeAdapters?: Record<string, TransportReadinessChecker>;
     deliverOverDraft?: () => boolean;
@@ -1684,7 +1686,7 @@ describe("SessionTransport", () => {
         sendText: sendTextSpy,
       });
       const sleep = vi.fn(async (ms: number) => { await vi.advanceTimersByTimeAsync(ms); });
-      const transport = createTransport(tmux, { sleep, waitForIdlePollMs: 1 });
+      const transport = createTransport(tmux, { sleep, waitForIdlePollMs: 1, monotonicNow: () => Date.now() });
 
       const result = await transport.send("dev-impl@my-rig", "hello", { waitForIdleMs: 1 });
 
@@ -1727,7 +1729,7 @@ describe("SessionTransport", () => {
         sendText: sendTextSpy,
       });
       const sleep = vi.fn(async (ms: number) => { await vi.advanceTimersByTimeAsync(ms); });
-      const transport = createTransport(tmux, { sleep, waitForIdlePollMs: 1 });
+      const transport = createTransport(tmux, { sleep, waitForIdlePollMs: 1, monotonicNow: () => Date.now() });
 
       const result = await transport.send("dev-impl@my-rig", "hello", { waitForIdleMs: 1 });
 
@@ -1775,13 +1777,14 @@ describe("SessionTransport", () => {
   });
 
   // D2: an UNKNOWN observation is retried within the caller's ONE deadline and never
-  // authorizes the send. The wait loop reads Date.now(); a stepped clock makes the
-  // deadline and the attempt count exact.
+  // authorizes the send. The wait loop reads performance.now(); a stepped clock
+  // makes the deadline and the attempt count exact. Date.now() steps with it.
   function steppedClock() {
     let t = 1_000_000;
-    const spy = vi.spyOn(Date, "now").mockImplementation(() => t);
+    const spies = [vi.spyOn(Date, "now"), vi.spyOn(performance, "now")];
+    for (const spy of spies) spy.mockImplementation(() => t);
     const slept: number[] = [];
-    return { sleep: async (ms: number) => { slept.push(ms); t += ms; }, slept, restore: () => spy.mockRestore() };
+    return { sleep: async (ms: number) => { slept.push(ms); t += ms; }, slept, restore: () => spies.forEach((spy) => spy.mockRestore()) };
   }
   const IDLE_PANE = "› Use /skills to list available skills\n\n  gpt-5.5 high · Context [████ ] · ~/code/projects/openrig";
   const BUSY_PANE = "Working on task...\n⠋ Processing files\nesc to interrupt";
@@ -1931,7 +1934,7 @@ describe("SessionTransport", () => {
         sendText: sendTextSpy, sendKeys: sendKeysSpy,
         capturePaneContent: async () => { captures++; throw new Error("capture failed"); },
       });
-      const transport = createTransport(tmux, { waitForIdlePollMs: 10 });
+      const transport = createTransport(tmux, { waitForIdlePollMs: 10, monotonicNow: () => Date.now() });
       let result: Awaited<ReturnType<typeof transport.send>> | undefined;
       const pending = transport.send("dev-impl@my-rig", "hello", { waitForIdleMs: 60 }).then((r) => { result = r; });
 
@@ -1991,7 +1994,7 @@ describe("SessionTransport", () => {
           return step;
         },
       });
-      const transport = createTransport(tmux, { waitForIdlePollMs: 10, sleep: async (ms) => { t += oversleep || ms; } });
+      const transport = createTransport(tmux, { waitForIdlePollMs: 10, monotonicNow: () => t, sleep: async (ms) => { t += oversleep || ms; } });
       const result = await transport.send("dev-impl@my-rig", "hello", { waitForIdleMs: 50 });
       expect(result).toMatchObject({ ok: false, sent: false, reason: "target_activity_unknown", activity: { state: "unknown" } });
       expect(result.waitedMs).toBeLessThanOrEqual(50);
@@ -2306,6 +2309,7 @@ describe("SessionTransport", () => {
         agentActivityStore,
         sleep,
         waitForIdlePollMs: 1,
+        monotonicNow: () => Date.now(),
       });
 
       const result = await transport.send("dev-impl@my-rig", "hello", { waitForIdleMs: 1 });
@@ -3417,6 +3421,26 @@ describe("SessionTransport", () => {
     expect(result.ok).toBe(false);
     expect(result.reason).toBe("guard_unavailable");
     expect(sendTextSpy).not.toHaveBeenCalled();
+  });
+
+  it("a wall clock that steps forward during the idle wait doesn't end it early", async () => {
+    seedCanonicalRig();
+    const wall = stepWallClock();
+    try {
+      let reads = 0;
+      const sendTextSpy = vi.fn(async () => ({ ok: true as const }));
+      const localTmux = mockTmux({
+        capturePaneContent: async () => {
+          if (++reads === 1) wall.step();
+          return reads > 3 ? IDLE_PANE : BUSY_PANE;
+        },
+        sendText: sendTextSpy,
+      });
+      attachGuard(localTmux);
+      const result = await createTransport(localTmux, { waitForIdlePollMs: 50 }).send("dev-impl@my-rig", "hello", { waitForIdleMs: 1_500 });
+      expect(result).toMatchObject({ ok: true, sent: true, activity: { state: "idle" } });
+      expect(sendTextSpy).toHaveBeenCalledTimes(1);
+    } finally { vi.unstubAllGlobals(); }
   });
 
   it("#1084: idle at a dead budget still sends via one unraced observation", async () => {
