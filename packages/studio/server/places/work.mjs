@@ -2,7 +2,7 @@
 // Views over Core's items, read only: nothing here writes to Core or to Studio's store. Every read is headerless (no sender), so a
 // Studio read never counts as an agent checking in.
 import { missionScopes, sliceScopeKept, forgetScopes, runOf, notInSlice } from "./lib/scope-read.mjs";
-import { readExecution } from "./lib/exec-view.mjs";
+import { readExecutionResult } from "./lib/exec-view.mjs";
 import { requestContext, normalize, classify, personAddress } from "./lib/context.mjs";
 import { recordedViaSlack, slackReplyStep, slackPosted } from "./lib/items.mjs";   // also Work's list rows (closersFor)
 import { waiting, homeOf } from "./needs.mjs";
@@ -16,10 +16,12 @@ export const LATEST_READ = 12;
 /** What a link to one of OpenRig's own checks says. */
 export const OWN_CHECK_WHY = "This is one of OpenRig's own checks on the team's work, so it isn't shown as an item.";
 import { blockerOf, isOwnerHold } from "../../web/places/work/blocker.mjs";
+import { proofChanged } from "../../web/places/work/proof-changed.mjs";
 import { HOST_ID } from "./machinefiles.mjs";
 import fs, { machineBase, machinePathOf, setMachineReads, machinesUnread, noteMachineRead, machineDown, KEEP_MS, forgetReads, throttle, listingSig } from "./lib/hostfs.mjs";   // this machine's disk, or a paired machine's shared folder through home's Core (read only)
 import nodePath from "node:path";
 import { createHash } from "node:crypto";
+import { dutiesOf, handledOf } from "./lib/duties.mjs";   // a service's schedule: its duties' reminders, and what it handled in the last day
 import { parseSpec, parseProof, readMissionYaml, missionShape, workshapeOf, deliveredRef, parseDelivered, releasePhases, missionEnded, projectTitle, parseSliceYaml, derive, layout, requirementRows, markMissingEvidence, evidenceTarget, frontmatter, unquote, noteLinks, flowMap, sourcesStatus } from "./lib/planproof.mjs";
 import { tagValues, STATE_WORDS, systemRow, namePeople, scrubHubBody, idForRef, displaySummary } from "./lib/items.mjs";
 import { windowOf, windowed } from "./lib/window.mjs";
@@ -729,6 +731,8 @@ export async function sharedStuck(args) {
 export const WORK_STUCK_WAIT_MS = 15_000;
 /** Said where the shared read couldn't answer: stuck isn't known, never "nothing's stuck" (the services' words). */
 export const STUCK_UNKNOWN = "Studio couldn't check whether open items are past their pickup deadline, so some stuck items may not be marked.";
+/** A mission whose execution view this machine's Core couldn't give just now (the read failed or was refused). */
+export const EXECUTION_UNREAD = "This mission's diagram couldn't be read just now. Reload the page to check again.";
 const judgedAsIs = { of: (/** @type {any} */ row) => stuckOf(row), known: true };
 /** A service's (or area's) health from its items: open count, the oldest open item's creation, what needs you, what's stuck, and the newest
  *  item (rough edge 2: the newest ROW's time, summary and state, not its newest transition). */
@@ -1030,7 +1034,13 @@ async function planOf(c, daemon, roots, { mission, slice, project, dir = null, c
       attentionMore: Math.max(0, svcItems.filter((i) => i.open && ((i.assignee?.kind === "you" && !i.fyi) || i.stuck)).length - 20),
       attention: svcItems.filter((i) => i.open && ((i.assignee?.kind === "you" && !i.fyi) || i.stuck)).slice(0, 20)
         .map((i) => ({ id: i.id, title: i.title, kind: i.stuck ? "stuck" : "you", stuck: i.stuck ?? null, from: i.from ?? null, createdAt: i.createdAt, area: areaOf(i) })),
-      docs: dir ? [] : await docsAt(roots, mdir.real, SERVICE_DOCS) };   // The project list (dir) never shows them
+      docs: dir ? [] : await docsAt(roots, mdir.real, SERVICE_DOCS),   // The project list (dir) never shows them
+      // Its schedule, on its own page: each standing duty's clock from the reminder whose id SPEC.md names, and what its agents finished
+      // in the last day. A paired machine's Core holds its own jobs (this read doesn't relay watchdog reads), so its page names that machine.
+      // Handled is counted only from a complete work read; an incomplete one is said as unknown, never "0 handled".
+      ...(dir ? {} : { ...(missionItemsKnown ? { handled: handledOf(svcItems) } : { handledUnknown: true }),
+        ...(onMachine ? { scheduleOn: machineNames.get(onMachine) ?? onMachine }
+          : await dutiesOf(mspec.text, daemon).then((d) => (d.unread ? { scheduleUnread: true } : { duties: d.list, ...(d.more ? { dutiesMore: d.more } : {}) }))) }) };
   }
   // Each slice as OpenRig projects it (Core's scopes view: stage, status, proof-contract pairing), and who's on it from the queue (owner,
   // next step and who it waits on, last movement, "No one on this"). Work's mission table, overview and sidebar read these.
@@ -1057,13 +1067,19 @@ async function planOf(c, daemon, roots, { mission, slice, project, dir = null, c
     // so nothing says "No one on this" or names an owner from an empty list (a cold load painted
     // every slice Paused while its work was unread). The page says the work couldn't be read instead (itemsWhy).
     x.run = items === null ? null : runOf(items.filter((i) => (i.slices ?? []).some((k) => keys.has(k))),
-      { proven: sc ? sc.total > 0 && sc.paired === sc.total : x.total > 0 && x.proven === x.total, started: sc ? (sc.dropped ?? sc.paired) > 0 : (x.proven ?? 0) > 0, anySeat: !!onMachine });
+      // Never proven while a changed promise's proof may not apply (Studio's own reading), whatever Core pairs.
+      { proven: !proofChanged(x) && (sc ? sc.total > 0 && sc.paired === sc.total : x.total > 0 && x.proven === x.total), started: sc ? (sc.dropped ?? sc.paired) > 0 : (x.proven ?? 0) > 0, anySeat: !!onMachine });
     if (items === null) x.runUnknown = true;
   }
   // How the work runs: Core's execution view for this mission (the TUI's projection), on the mission's own page only.
-  const execution = isService || listOnly || slice ? null : await readExecution(daemon, { project: projectId ?? project, mission: nodePath.basename(mdir.real) });
-  // The diagram from a paired machine whose Core doesn't relay the execution view: said, never an empty space where it would be.
-  const executionWhy = !execution && onMachine && !isService && !listOnly && !slice ? `This mission's diagram is on ${machineNames.get(onMachine) ?? onMachine} and can't be shown here yet.` : null;
+  const exec = isService || listOnly || slice ? null : await readExecutionResult(daemon, { project: projectId ?? project, mission: nodePath.basename(mdir.real) });
+  const execution = exec?.view ?? null;
+  // The diagram from a paired machine whose Core doesn't relay the execution view, or one this machine's Core couldn't give: said, never an
+  // empty space where it would be, and never read as a mission not started (missionUnstarted). Core answering with nothing recorded is
+  // neither: no notice.
+  const executionWhy = execution || isService || listOnly || slice ? null
+    : onMachine ? `This mission's diagram is on ${machineNames.get(onMachine) ?? onMachine} and can't be shown here yet.`
+    : exec?.failed ? EXECUTION_UNREAD : null;
   const wsOut = { ...(execution ? { execution } : {}), ...(executionWhy ? { executionWhy } : {}), ...(ms?.tour ? { tour: true } : {}), workshape: ws.workshape, ...(ws.source ? { workshapeSource: ws.source } : {}), ...(ws.conflict ? { workshapeConflict: true } : {}), ...(service ? { service } : {}) };
   if (slice) {
     const s = out.find((x) => x.key === picked.key);
@@ -1151,6 +1167,8 @@ async function projectMissions(c, daemon, roots, project) {
       // Its stuck count couldn't be checked in full (the shared read failed): said with the counts, wherever they're shown.
       ...(plan.stuckWhy ? { stuckWhy: plan.stuckWhy } : {}),
       slices: (plan.slices ?? []).map((x) => ({ key: x.key, id: x.id ?? null, aliases: x.aliases ?? [], title: x.title ?? x.key, stage: x.stage ?? null, ...(x.unlabelled ? { unlabelled: x.unlabelled } : {}),
+        // The changed-proof mark, so the overview and the board read Changed as the mission page does, even where the slice's work read failed.
+        ...(proofChanged(x) ? { changedProof: true } : {}),
         ...(x.scope ? { scope: x.scope } : {}), ...(x.run ? { run: { owner: x.run.owner, open: x.run.open, needsYou: x.run.needsYou, stuck: x.run.stuck, noOne: x.run.noOne, ...(x.run.awaitingProof ? { awaitingProof: true } : {}), last: x.run.last?.at ?? null, ...(x.run.since ? { since: x.run.since } : {}), ...runNext(x.run) } } : {}),
         ...(x.runUnknown ? { runUnknown: true } : {}),
         // The step board's two gate facts (plan.mjs sliceStep: In review, In QA), so a read of every mission places each slice (Live's structure).

@@ -360,6 +360,19 @@ describe("Starter specs", () => {
     expect(role).toContain("A person's decisions go where they actually answer: this pane while they talk to you here;");
   });
 
+  it("the kernel operator adapts a built-in team to the logins the person has by switching runtimes, never by dropping a seat", () => {
+    const role = readFileSync(join(SPECS_ROOT, "rigs/launch/kernel/agents/operator/agent/guidance/role.md"), "utf-8").replace(/\s+/g, " ");
+    // A starter for someone with only Claude signed in is still a builder and a reviewer, both on Claude: never the builder alone.
+    // A missing login never shrinks the team; the person asking for a smaller one does.
+    expect(role).toContain("Adapting keeps every seat: never drop a seat because its provider is missing, and never start a team with a seat left out, unless the person asks for a smaller team.");
+    expect(role).toContain("For `starter` with only Claude Code signed in, that's the builder and the reviewer, both on Claude Code.");
+    // The adapted copy's own rule stays: each member's runtime changes to one they have.
+    expect(role).toContain("change each member's `runtime` to one they have and drop that member's `model:` pin.");
+    // The starter itself keeps both seats.
+    const starter = readFileSync(join(SPECS_ROOT, "rigs/launch/starter/rig.yaml"), "utf-8");
+    expect(starter).toMatch(/- id: build\b/); expect(starter).toMatch(/- id: review\b/);
+  });
+
   it("vault-specialist startup context grounds identity before topology claims", () => {
     const context = readFileSync(join(SPECS_ROOT, "agents/apps/vault-specialist/startup/context.md"), "utf-8").toLowerCase();
 

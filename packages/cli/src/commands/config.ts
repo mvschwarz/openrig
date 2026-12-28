@@ -4,6 +4,10 @@ import { initWorkspaceCommand } from "./config-init-workspace.js";
 import { readOpenRigUrl } from "../openrig-compat.js";
 import { DAEMON_RESTART_HINT } from "../daemon-restart-hint.js";
 
+/** The settings `rig daemon startup on` writes into the unit or agent (daemon-startup.ts): a daemon the OS manager starts
+ *  takes them from there, not from config.json. */
+const STARTUP_RECORDED_KEYS = new Set(["daemon.port", "daemon.host", "db.path", "transcripts.enabled", "transcripts.path"]);
+
 function formatRow(key: string, value: unknown): string {
   const hint = key === "daemon.host" ? " — daemon.host is a configuration value, not a listener list. See rig daemon status." : "";
   return `${key.padEnd(28)} ${value}${hint}`;
@@ -177,10 +181,12 @@ Keys:
   retention.send_log_text_days  remove a completed sent message's text N days after it was sent; who sent it, to whom,
                          when and the outcome stay. 90 by default; 0 keeps the text. Nothing is removed in the first
                          14 days after an install gets this setting. Held, pending and in-flight messages, queue
-                         notifications and native-route requests keep their text. To keep messages first: "rig queue
-                         outbox-list <seat> --limit -1 --json" (or --rig <rig> for a rig's sent and received). An
-                         older rig refuses this key; upgrade steps are in docs/reference/queue-erasure.md. Read at
-                         the next sweep
+                         notifications and native-route requests keep their text. To keep messages first, on each
+                         machine (each keeps its own send log): "rig queue outbox-list <seat> --limit -1 --json >
+                         <file>.json", or once for each rig "rig queue outbox-list --rig <rig> --limit -1 --json >
+                         <file>.json" for its sent and received; then check the file's count and that the bodies
+                         aren't empty. An older rig refuses this key; upgrade steps are in
+                         docs/reference/queue-erasure.md. Read at the next sweep
   retention.erasure_ledger  an absolute file where queue erasure appends each erased id and its action, one JSON
                          line each, before it commits them; keep it outside backups and replay it with "rig queue
                          erase --ids <file> --apply" after a restore. Empty keeps no ledger (default)
@@ -311,7 +317,8 @@ Precedence: CLI flag > environment variable > config file > default`)
             ? `note: this saved '${key}' in ${store.configPath}; '${key}' is read at daemon boot, so the daemon at ${target} (OPENRIG_URL) uses it after its next restart only if that is the config.json it reads and its own environment doesn't set it; for a daemon on another machine, set it there and restart it there.`
             : resolved.source === "env"
               ? `note: '${key}' is read at daemon BOOT — the running daemon keeps its current value; the saved value remains masked after restart while the environment override is set.`
-              : `note: '${key}' is read at daemon BOOT — the running daemon keeps its current value; this takes effect on the next daemon restart (${DAEMON_RESTART_HINT}).`);
+              : `note: '${key}' is read at daemon BOOT — the running daemon keeps its current value; this takes effect on the next daemon restart (${DAEMON_RESTART_HINT}).`
+                + (STARTUP_RECORDED_KEYS.has(key) ? ` If OpenRig starts at login (rig daemon startup on), run rig daemon startup on instead: its unit or agent records '${key}', and a restart through it keeps the recorded value.` : ""));
           if (key === "terminal.tmux_server") console.error("note: surviving sessions keep their previous server until deliberately stopped; rig terminal status shows the effective selection and any pending migration.");
         }
         if (LIVE_POLL_KEYS.includes(key) && (await probeDaemonRunning())) {

@@ -212,6 +212,23 @@ describe("actual run grants", () => {
     expect(f.grants.standing(replacement.grantId)).toBe("pending");
   });
 
+  it("moves only a pending grant still bound to the renamed pane, keeping its process", () => {
+    const f = run();
+    const staged = f.issue("staged");
+    f.grants.movePendingPane(staged.grantId, "%9", "psmux:seat:%1");
+    expect(f.grants.get(staged.grantId)!.binding).toEqual(f.anchor);
+    f.grants.movePendingPane(staged.grantId, "%1", "psmux:seat:%1");
+    expect(f.grants.get(staged.grantId)!.binding).toEqual({ ...f.anchor, pane: "psmux:seat:%1" });
+    const active = f.issue("active");
+    expect(f.grants.activate(active.grantId)).toBe(true);
+    f.grants.movePendingPane(active.grantId, "%1", "psmux:seat:%1");
+    expect(f.grants.get(active.grantId)!.binding).toEqual(f.anchor);
+    const revoked = f.issue("revoked");
+    f.grants.revoke({ grantId: revoked.grantId }, "cutover_failed");
+    f.grants.movePendingPane(revoked.grantId, "%1", "psmux:seat:%1");
+    expect(f.grants.get(revoked.grantId)!.binding).toEqual(f.anchor);
+  });
+
   it("does not let an older pending dispatch replace a newer active run", () => {
     const f = run();
     const older = f.issue("older"), newer = f.issue("newer");

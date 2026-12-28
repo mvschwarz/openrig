@@ -39,6 +39,8 @@ import { SnapshotRepository } from "../../src/domain/snapshot-repository.js";
 import { CheckpointStore } from "../../src/domain/checkpoint-store.js";
 import { SnapshotCapture } from "../../src/domain/snapshot-capture.js";
 import { RestoreOrchestrator } from "../../src/domain/restore-orchestrator.js";
+import { ServiceOrchestrator } from "../../src/domain/service-orchestrator.js";
+import { ComposeServicesAdapter } from "../../src/adapters/compose-services-adapter.js";
 import { RigSpecExporter } from "../../src/domain/rigspec-exporter.js";
 import { RigSpecPreflight } from "../../src/domain/rigspec-preflight.js";
 import { RigInstantiator, PodRigInstantiator } from "../../src/domain/rigspec-instantiator.js";
@@ -90,6 +92,8 @@ export const migrationsForFullTestDbExclusions: Record<string, string> = {
   "087_seat_delivery_guard.sql": "extends outbox_entries (027 is excluded); delivery-guard suites use ALL_MIGRATIONS. Revisit if a core-fixture consumer uses retained delivery.",
   "100_typing_guard_modes.sql": "extends outbox_entries and its typing guard (027 and 087 are excluded); guard-mode and retry suites use ALL_MIGRATIONS.",
   "148_outbox_dispatched_index.sql": "indexes outbox_entries (027 is excluded); outbox suites migrate it inline.",
+  "239_queue_transitions_slack_owner_notice_index.sql": "indexes queue_transitions and queue_transitions_archive (the archive is excluded here); posted-ask reads give the same rows without it, and its plan test migrates ALL_MIGRATIONS.",
+  "240_outbox_open_wake_intent_indexes.sql": "indexes outbox_entries' open wake intents (027 is excluded); the wake drain falls back to its unindexed reads without them, and its plan test migrates ALL_MIGRATIONS.",
   "226_outbox_owed_held_sender_notice_index.sql": "indexes outbox_entries' owed held-sender notices (027 is excluded); the owed-notice read falls back to the same unindexed query without it, and its plan test migrates ALL_MIGRATIONS.",
   "235_outbox_retained_audit_index.sql": "indexes outbox_entries' held entries (027 is excluded); the held-reminder retire reads the same rows without it, and its plan test migrates ALL_MIGRATIONS.",
   "203_outbox_runner_receipts_index.sql": "indexes outbox_entries' runner receipts (027 and 100 are excluded); runner and outbox suites migrate ALL_MIGRATIONS.",
@@ -227,6 +231,8 @@ export function createTestApp(
   opts?: {
     cmux?: CmuxAdapter;
     tmux?: TmuxAdapter;
+    /** Opt in to the real service gate with a synthetic Compose executor. */
+    serviceExec?: ExecFn;
     adapters?: Partial<Record<string, RuntimeAdapter>>;
     activityHookToken?: string;
     activityFreshnessMs?: number;
@@ -305,6 +311,9 @@ export function createTestApp(
   const restoreOrchestrator = new RestoreOrchestrator({
     db, rigRepo, sessionRegistry, eventBus, snapshotRepo, snapshotCapture,
     checkpointStore, nodeLauncher, tmuxAdapter: tmux, claudeResume, codexResume,
+    ...(opts?.serviceExec ? { serviceOrchestrator: new ServiceOrchestrator({
+      rigRepo, composeAdapter: new ComposeServicesAdapter(opts.serviceExec),
+    }) } : {}),
     ...(opts?.listProcesses ? { listProcesses: opts.listProcesses } : {}),
     ...(opts?.freshLaunch ? { freshLaunch: opts.freshLaunch } : {}),
     ...(opts?.freshLaunchAvailable ? { freshLaunchAvailable: opts.freshLaunchAvailable } : {}),
@@ -481,5 +490,7 @@ export function createTestApp(
     podInstantiator, podBundleSourceResolver, db, tmuxAdapter: tmux,
     agentActivityStore,
     startupOrchestrator,
+    /** The deps object createApp was given, with what createApp itself set on it (index.ts reads those). */
+    deps: testAppDeps,
   };
 }
