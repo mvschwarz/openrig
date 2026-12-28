@@ -173,7 +173,9 @@ async function view(el, root, path, ctx, signal, { compact = false } = {}) {
     draw(el, html`<div class="fprev fl-music"><div data-music></div><div data-music-nav></div></div>`);
     const dir = path.split("/").slice(0, -1).join("/"), where = dir.split("/").pop() || root;
     const open = (/** @type {{ root: string, path: string }} */ t) => ctx.go?.(compact ? songLook(ctx, t) : ctx.href({ file: { root: t.root, path: t.path } }));
-    attachPlayer(/** @type {HTMLElement} */ (el.querySelector("[data-music]")), { track: { root, path, name }, url: rawUrl(root, path), urlOf: (t) => rawUrl(t.root, t.path), go: open, signal });
+    // Another view taking the player (a song's page and a quick look of another song) takes this view's Next and Previous with it.
+    const taken = () => { const n = el.querySelector("[data-music-nav]"); if (n && !signal.aborted) draw(/** @type {HTMLElement} */ (n), nothing); };
+    attachPlayer(/** @type {HTMLElement} */ (el.querySelector("[data-music]")), { track: { root, path, name }, url: rawUrl(root, path), urlOf: (t) => rawUrl(t.root, t.path), go: open, signal, taken });
     // The folder's songs, in its order (as its page lists them): where this one sits, and Next and Previous. A folder that can't be read
     // leaves the player as it is, with no steps.
     const t = await ctx.api(filesUrl("tree", root, dir), { signal }); if (signal.aborted) return;

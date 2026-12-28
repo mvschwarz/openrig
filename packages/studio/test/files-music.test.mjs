@@ -188,4 +188,18 @@ test("paused by being taken out of the document, the same song shown again plays
   assert.equal(later.a.playing, false, "waits for a tap");
 });
 
+test("another view taking the player tells the view that had it (its Next and Previous go), and only that view", () => {
+  P._resetPlayer();
+  const other = ["x.mp3", "y.mp3"].map((n) => ({ root: "music", path: `other/${n}`, name: n }));
+  const told = [];
+  const at = (track, who) => P.attachPlayer(el(), { track, url: `/raw/${track.path}`, urlOf: (t) => `/raw/${t.path}`, go: () => {}, taken: () => told.push(who) });
+  at(songs[1], "page");
+  assert.deepEqual(told, [], "the first view takes it from nobody");
+  at(other[0], "look");
+  assert.deepEqual(told, ["page"], "the page lost it to the quick look");
+  at(songs[1], "page again");
+  assert.deepEqual(told, ["page", "look"], "and the quick look lost it back");
+  P._resetPlayer();
+});
+
 test.after(() => P._resetPlayer());

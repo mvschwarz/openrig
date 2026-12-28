@@ -29,6 +29,9 @@ const S = { el: null, park: null, cur: "", name: "", folder: "", list: [], urlOf
 export const PARK_CHECK_MS = 500;
 /** @type {ReturnType<typeof setInterval> | null} */
 let watch = null;
+/** The view that holds the element now, told when another view takes it (its Next and Previous go: they'd step a song it no longer has). */
+/** @type {{ slot: HTMLElement, taken?: () => void } | null} */
+let holder = null;
 const unwatch = () => { if (watch) { clearInterval(watch); watch = null; } };
 
 /** iPhone: a page's sound plays through the silent switch only as "playback". Set before anything plays. */
@@ -137,10 +140,12 @@ export const isCurrent = (/** @type {{ root: string, path: string }} */ t) => ke
  * A song's page: the player for it, in slot. The element is the one kept across pages: the same song carries on as it was (playing or
  * not); another song starts when opened by a tap, while that tap's activation is still live. Without a tap (a reload or a link
  * opened directly), it only loads. Returns the element.
- * @param {HTMLElement} slot @param {{ track: Track, url: string, urlOf: (t: Track) => string, go: (t: Track) => void, signal?: AbortSignal }} o
+ * @param {HTMLElement} slot @param {{ track: Track, url: string, urlOf: (t: Track) => string, go: (t: Track) => void, signal?: AbortSignal, taken?: () => void }} o
  */
-export function attachPlayer(slot, { track, url, urlOf, go, signal }) {
+export function attachPlayer(slot, { track, url, urlOf, go, signal, taken }) {
   const a = element();
+  if (holder && holder.slot !== slot) holder.taken?.();
+  holder = { slot, taken };
   S.urlOf = urlOf; S.go = go;
   const same = S.cur === keyOf(track);
   if (!same) { S.cur = keyOf(track); S.name = track.name; S.resume = false; a.src = url; a.setAttribute("aria-label", track.name); }
@@ -183,6 +188,6 @@ export function playAll(/** @type {Track[]} */ list, /** @type {string} */ folde
 
 /** For tests: forget the kept element and its state. */
 export function _resetPlayer() {
-  unwatch(); S.el?.pause?.(); S.el?.remove?.(); S.park?.remove?.();
+  unwatch(); holder = null; S.el?.pause?.(); S.el?.remove?.(); S.park?.remove?.();
   Object.assign(S, { el: null, park: null, cur: "", name: "", folder: "", list: [], urlOf: () => "", go: () => {}, resume: false, gone: false });
 }
