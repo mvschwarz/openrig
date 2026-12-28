@@ -31,6 +31,8 @@ export const QUEUE_TRANSFER_COLUMNS = {
     "evidence_ref_roots",
     // 239: the evidence the close itself named, and its writer's roots: the only file a network answer sends
     "close_evidence_ref", "close_evidence_ref_roots",
+    // 241's filing_transition_id isn't carried: it names one of the origin's transitions, which an import renumbers, so a moved
+    // row starts at NULL. A correction carrying the origin's version is then refused (409) and re-reads.
   ],
   // 025:17–24, 067:15, 140:15, 076:11–12, 205. Archive base and archived_at 054:38–46; additions 082:7, 140:16, 076:13–14, 205.
   queue_transitions: ["transition_id", "qitem_id", "ts", "state", "transition_note", "actor_session", "closure_reason",
