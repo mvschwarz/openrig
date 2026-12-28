@@ -386,30 +386,44 @@ const DATA_REF = /["'`]((?:\.\/)?[A-Za-z0-9_][A-Za-z0-9_\-./%]{0,150}\.(?:json|g
  */
 export async function fetchShim(html, read, bounds) {
   const page = String(html), tags = scanTags(page);
-  // Only script code: the bodies of the page's <script> elements (an inlined script's code is one of them by now).
-  const code = tags.filter((t) => t.name === "script" && t.body).map((t) => page.slice(t.body.from, t.body.to)).join("\n");
-  const want = new Set();
-  for (const m of code.matchAll(DATA_REF)) { const p = inlineRef(m[1].replace(/^\.\//, "")); if (p) want.add(p); if (want.size >= INLINE_REFS_MAX) break; }
+  // Only script code that runs: the bodies of the page's classic and module <script> elements (an inlined script's code is one of them by
+  // now), never a data block (type="application/json", "application/ld+json") or a template.
+  const runs = (/** @type {{ at: number, end: number }} */ t) => { const ty = /\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(page.slice(t.at, t.end));
+    const v = (ty ? ty[1] ?? ty[2] ?? ty[3] ?? "" : "").trim().toLowerCase(); return /^(?:|module|(?:text|application)\/(?:javascript|ecmascript))$/.test(v); };
+  const code = tags.filter((t) => t.name === "script" && t.body && runs(t)).map((t) => page.slice(t.body.from, t.body.to)).join("\n");
+  // Each file by its path (read once), with the names the page wrote for it: the answer is keyed by those, as the page will ask for them.
+  const want = /** @type {Map<string, Set<string>>} */ (new Map());
+  for (const m of code.matchAll(DATA_REF)) {
+    const p = inlineRef(m[1].replace(/^\.\//, "")); if (!p) continue;
+    if (!want.has(p)) { if (want.size >= INLINE_REFS_MAX) break; want.set(p, new Set()); }
+    want.get(p)?.add(m[1]);
+  }
   if (!want.size) return null;
   const files = /** @type {Record<string, [string, string]>} */ ({}); let left = bounds.left, n = 0;
-  for (const p of want) {
+  for (const [p, names] of want) {
     if (left <= 0 || n >= SHIM_FILES_MAX) break;
     let b = null; try { b = await read(p, Math.min(INLINE_FILE_MAX, left)); } catch { b = null; }
     if (!b || b.byteLength > INLINE_FILE_MAX || b.byteLength > left) continue;
-    left -= b.byteLength; files[p] = [DATA_TYPES[p.split(".").pop()?.toLowerCase() ?? ""] ?? "application/octet-stream", Buffer.from(b).toString("base64")]; n++;
+    left -= b.byteLength; const answer = /** @type {[string, string]} */ ([DATA_TYPES[p.split(".").pop()?.toLowerCase() ?? ""] ?? "application/octet-stream", Buffer.from(b).toString("base64")]);
+    for (const name of names) files[name] = answer;
+    n++;
   }
   if (!n) return null;
-  // The script reads only its own map; a path is matched against the page's own address, so "stops.json", "./stops.json?x=1" and
-  // new URL("stops.json", location) all answer. A request that isn't a GET (by its init, else by the Request's own method) goes as it would.
+  // The script reads only its own map; a name is matched against the page's own address, so "stops.json", "./stops.json?x=1" and
+  // new URL("stops.json", location) all answer. A request for anything else goes as it would, before its options are read; one that isn't
+  // a GET (by its init, else by the Request's own method) too; one whose signal is already aborted rejects, as fetch does.
   const script = `<script>(()=>{const F=${JSON.stringify(files).replace(/</g, "\\u003c")};const at={};for(const k in F){try{at[new URL(k,document.baseURI).href]=F[k]}catch{}}`
     + `const R=typeof Request==="function"?Request:null;const of=(i)=>{try{const u=new URL(R&&i instanceof R?i.url:String(i),document.baseURI);u.search="";u.hash="";return at[u.href]}catch{return undefined}};`
-    + `const go=window.fetch&&window.fetch.bind(window);window.fetch=(i,o)=>{const f=of(i),m=String((o&&o.method)||(R&&i instanceof R?i.method:"GET")).toUpperCase();if(!f||m!=="GET")return go(i,o);`
+    + `const go=window.fetch&&window.fetch.bind(window);window.fetch=(i,o)=>{const f=of(i);if(!f)return go(i,o);const q=R&&i instanceof R,m=String((o&&o.method)||(q?i.method:"GET")).toUpperCase();if(m!=="GET")return go(i,o);`
+    + `const g=(o&&o.signal)||(q?i.signal:null);if(g&&g.aborted)return Promise.reject(g.reason!==undefined?g.reason:new DOMException("The operation was aborted.","AbortError"));`
     + `const s=atob(f[1]),b=new Uint8Array(s.length);for(let j=0;j<s.length;j++)b[j]=s.charCodeAt(j);return Promise.resolve(new Response(b,{status:200,headers:{"content-type":f[0]}}))}})();</script>`;
   if (script.length > bounds.room) return null;
   // At the top of <head> (else right after <html>, else at the start), found by the same scanner, so a <head> in a comment isn't it; after
   // the page's own <meta charset> when it has one, so the charset stays where the browser looks for it (its first 1024 bytes).
   const head = tags.find((t) => t.name === "head"), root = tags.find((t) => t.name === "html");
   const charset = tags.find((t) => t.name === "meta" && /\bcharset\s*=/i.test(page.slice(t.at, t.end)));
-  const pos = charset ? charset.end : head ? head.end : root ? root.end : (/^\s*<!doctype[^>]*>/i.exec(page)?.[0].length ?? 0);
+  const at = charset ? charset.end : head ? head.end : root ? root.end : (/^\s*<!doctype[^>]*>/i.exec(page)?.[0].length ?? 0);
+  // Never after the page's first script, which may fetch as it runs.
+  const first = tags.find((t) => t.name === "script"), pos = first && first.at < at ? first.at : at;
   return { html: page.slice(0, pos) + script + page.slice(pos), n };
 }

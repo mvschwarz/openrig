@@ -154,7 +154,7 @@ test("the data files a page's scripts name are answered from the page: inside it
   const page = `<!doctype html><html><head><title>t</title></head><body><script>fetch("stops.json");fetch('./data/rows.csv?v=2');fetch("../secret.json");fetch("/etc/x.json");fetch("https://x.example/a.json");fetch("big.json");fetch("gone.json")</script></body></html>`;
   const r = await inlinePage(page, read);
   assert.match(r.html, /^<!doctype html><html><head><script>\(\(\)=>\{const F=\{"stops\.json":\["application\/json","/, "at the top of <head>, before the page's own scripts");
-  assert.match(r.html, /"data\/rows\.csv":\["text\/csv"/);
+  assert.match(r.html, /"\.\/data\/rows\.csv":\["text\/csv"/, "keyed by the name as the page wrote it");
   assert.ok(!/secret|etc\/x|x\.example|"big\.json"|"gone\.json"/.test(r.html.slice(0, r.html.indexOf("</script>"))), "never outside its folder, absolute, another site, past a bound, or missing");
   assert.ok(!asked.some((p) => /secret|etc/.test(p)), "a path out of the folder is never read");
   assert.equal(r.inlined, 2);
@@ -182,4 +182,41 @@ test("the fetch answer goes after the page's own <meta charset>, so the charset 
   const read = async (p) => (p === "stops.json" ? new TextEncoder().encode("{}") : null);
   const r = await fetchShim(`<!doctype html><html><head><meta charset="utf-8"><title>t</title></head><body><script>fetch("stops.json")</script></body></html>`, read, { left: 1e6, room: 1e6 });
   assert.match(r.html, /<head><meta charset="utf-8"><script>\(\(\)=>/);
+});
+
+// The shim itself, run as the page runs it (a window with a fetch, a document with its address).
+const runShim = async (html) => {
+  const vm = await import("node:vm");
+  const src = /<script>(\(\(\)=>\{const F=[\s\S]*?)<\/script>/.exec(html)[1];
+  const passed = [];
+  const win = { fetch: async (i, o) => { passed.push([i, o]); return "network"; } };
+  vm.runInNewContext(src, { window: win, document: { baseURI: "https://page.example/dir/index.html" }, URL, Request, Response, Uint8Array, atob, Promise, String, JSON, DOMException });
+  return { fetch: win.fetch, passed };
+};
+
+test("the shim: names only from scripts that run; before the first one; a URL key kept apart from its file path", async () => {
+  const { fetchShim } = await import("../server/places/lib/inline-page.mjs");
+  const asked = []; const read = async (p) => { asked.push(p); return new TextEncoder().encode(`{"p":"${p}"}`); };
+  const r = await fetchShim(`<html><head><script type="application/ld+json">{"logo":"brand.json"}</script><script type="text/template">"tpl.json"</script><script src="lib.js"></script><meta charset="utf-8"></head><body><script type="module">fetch("stops.json")</script></body></html>`, read, { left: 1e6, room: 1e6 });
+  assert.deepEqual(asked, ["stops.json"], "a data block or a template names nothing");
+  assert.ok(r.html.indexOf("const F=") < r.html.indexOf('<script type="application/ld+json">'), "the shim comes before the page's first script, even ahead of a later <meta charset>");
+  const named = await fetchShim(`<html><head></head><body><script>fetch("week%2052.json");fetch("a%2525.json")</script></body></html>`, read, { left: 1e6, room: 1e6 });
+  assert.deepEqual(asked.slice(1), ["week 52.json", "a%25.json"], "read by the decoded path");
+  const { fetch } = await runShim(named.html);
+  assert.equal(await (await fetch("week%2052.json")).text(), '{"p":"week 52.json"}', "answered at the address the page wrote");
+  assert.equal(await (await fetch("a%2525.json")).text(), '{"p":"a%25.json"}', "a percent in a name isn't decoded twice");
+});
+
+test("the shim: an unmatched request goes on untouched before its options are read; an aborted one rejects like fetch", async () => {
+  const { fetchShim } = await import("../server/places/lib/inline-page.mjs");
+  const read = async () => new TextEncoder().encode("{}");
+  const r = await fetchShim(`<html><head></head><body><script>fetch("stops.json")</script></body></html>`, read, { left: 1e6, room: 1e6 });
+  const { fetch, passed } = await runShim(r.html);
+  const touchy = { get method() { throw Error("read"); } };
+  assert.equal(await fetch("https://other.example/x", touchy), "network", "another URL: passed on, its options never read");
+  assert.equal(passed.length, 1);
+  const ac = new AbortController(); ac.abort();
+  await assert.rejects(fetch("stops.json", { signal: ac.signal }), (e) => e?.name === "AbortError", "an aborted signal rejects");
+  await assert.rejects(fetch(new Request("https://page.example/dir/stops.json", { signal: ac.signal })), (e) => e?.name === "AbortError", "a Request's own aborted signal too");
+  assert.equal(await (await fetch("stops.json")).text(), "{}");
 });
