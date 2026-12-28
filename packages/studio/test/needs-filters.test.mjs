@@ -295,6 +295,28 @@ test("an open card links down to the terminal of the agent that sent it; not for
   assert.doesNotMatch(await draw(it("t", { inTerminal: true })), /data-sender-terminal/, "an ask raised in the terminal already links it");
 }));
 
+// A gone asker's card: no thread from before they left is read or offered (no Ask box, no Ask a follow-up), and no link
+// to their terminal. The same card from a present agent reopens its thread and links its terminal.
+test("a gone asker's card reads no earlier thread, offers no Ask, and no terminal link", () => withGlobals(async () => {
+  const draw = async (item) => {
+    const e = el(), c = ctxOf([item]), needsHref = c.href, reads = [];
+    c.href = (t) => (t.agent ? `/agents?agent=${encodeURIComponent(t.agent)}&tab=${t.tab ?? ""}` : needsHref(t));
+    const list = c.api;
+    c.api = async (u, o) => { reads.push(String(u));
+      return String(u).includes("/conversation") ? { messages: [{ from: "me", about: { item: item.id }, text: "Is Friday fine?" }, { from: "agent", text: "Yes." }] } : list(u, o); };
+    await needs.main(e, { layer: "current", stream: "all", open: item.id }, c, signal);
+    await new Promise((r) => setTimeout(r, 20));
+    return { h: e.innerHTML, conv: reads.filter((u) => u.includes("/conversation")).length };
+  };
+  const here = await draw(it("thread-here"));
+  assert.match(here.h, /data-sender-terminal/, "a present agent: its terminal");
+  assert.ok(here.conv >= 1, "and its earlier thread is read");
+  const gone = await draw(it("thread-gone", { senderGone: { note: "harbor-lead was removed from Harbor." } }));
+  assert.doesNotMatch(gone.h, /data-sender-terminal/, "no terminal to open");
+  assert.equal(gone.conv, 0, "the gone agent's conversation isn't read");
+  assert.doesNotMatch(gone.h, /data-tq=|data-tsend=|data-tfollow=|Ask a follow-up/, "no Ask box, no follow-up");
+}));
+
 test("a card in two workstreams (the one rule's alsoIn) is under both: the filter keeps it and both chips count it, as Work does", () => {
   const items = [it("a", { workstream: "pay", alsoIn: ["ops"] }), it("b", { workstream: "ops" }), it("c")];
   assert.deepEqual(items.filter((i) => passes(i, { stream: "ops" })).map((i) => i.id), ["a", "b"]);
@@ -312,6 +334,7 @@ test("an ask whose agent has left (Item.senderGone): the card says so, Decline s
   const g = gone.innerHTML, h = here.innerHTML;
   assert.ok(g.includes(`data-sender-gone>${note}<`), "the server's words on the card");
   assert.ok(g.includes(WITHDRAW.gone("harbor-lead")) && g.includes(`data-wd-gone>${WITHDRAW.note}<`), "Decline: nobody is told");
+  assert.equal(WITHDRAW.note, "A note for yourself", "true on either server: Core's route wants a reason");
   assert.ok(!g.includes(WITHDRAW.tell("harbor-lead")));
   assert.doesNotMatch(g, />Ask harbor-lead/, "no one to ask");
   // A present agent's card keeps its own words and Ask.

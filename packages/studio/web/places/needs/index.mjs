@@ -326,7 +326,9 @@ export const WITHDRAW = { tell: (/** @type {string} */ asker) => `Decline it. Sa
   done: (/** @type {string} */ asker) => `Declined. ${asker} is told you won't answer this.`,
   told: (/** @type {string} */ asker) => `${asker} is told you won't answer it.`,
   // Whoever asked has left (Item.senderGone): a Decline closes it and tells nobody, so the reason is the person's own note.
-  gone: (/** @type {string} */ asker) => `Decline it. ${asker} isn't on this network now, so it won't be told.`, note: "A note for yourself (optional)" };
+  gone: (/** @type {string} */ asker) => `Decline it. ${asker} isn't on this network now, so it won't be told.`, note: "A note for yourself",
+  // After that Decline, at once and once it's recorded: nobody is being told.
+  goneTold: (/** @type {string} */ asker) => `${asker} isn't on this network now, so it wasn't told.` };
 /** The page's names (Live's one rule), kept by the last render for what's drawn outside its card loop (a decided card's note, a decline's
  *  note). @type {((a: string) => string) | null} */
 let pageNamed = null;
@@ -852,7 +854,8 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
   // the thread is offered there too (the owner, else the lead); Ask checks the conversation on click and, where it can't be read, opens the
   // card's note instead, and the card stops calling it Ask. A closed card there keeps no Ask, as before.
   const askee = askeeOf(i, ctx.lead);
-  const owner = noNetwork && (decided || i.open === false || (askee && notes.get(`noconv:${askee.address}`))) ? null : askee, th = owner ? notes.get(`thread:${keyOf(i)}`) : null;
+  // A gone asker (senderGone) has no one to ask: no thread, no Ask box, even one that was open before they left.
+  const owner = i.senderGone || (noNetwork && (decided || i.open === false || (askee && notes.get(`noconv:${askee.address}`)))) ? null : askee, th = owner ? notes.get(`thread:${keyOf(i)}`) : null;
   const clipped = long && !full;
   const body = html`<div class="bd">${why ? html`<div class="why${clipped ? " clip" : ""}" data-clip=${clipped ? keyOf(i) : nothing}>${typeof mainHtml === "string" ? trusted(mainHtml) : mainHtml ?? textHtml(sp ? sp.mainText : why)}</div>${
       long ? html`<button class="lnk" type="button" data-full=${keyOf(i)} aria-expanded=${String(full)} style="align-self:flex-start">${full ? "Show less" : "Show all"}</button>` : nothing}${
@@ -888,7 +891,7 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
     !link && canAct && canAnswer && r.layer === "current" && !i.inTerminal && !promptPick && !i.contextRepair ? html`<button class="or-act nd-withdraw" type="button" data-more=${keyOf(i)} aria-expanded="false">Decline</button>` : nothing}</div>${
     !link && canAct && canAnswer && !i.inTerminal && !promptPick && !i.contextRepair ? html`<div class="withdraw" data-wd=${keyOf(i)} hidden><label><span class="sub">${withdrawWords(from, named, !!i.senderGone)}</span><input type="text" maxlength="300" data-keep=${keyOf(i)} data-reason=${keyOf(i)}></label><div class="row"><button class="btn sec sm" type="button" data-withdraw=${keyOf(i)}>Decline</button></div></div>` : nothing}${
     // The sender's terminal: another way to answer, below the card's own (it used to sit between the reading and the answers).
-    senderHref && !i.inTerminal && !promptTerminal ? html`<p class="muted nd-term" data-sender-terminal><a class="lnk" href=${senderHref}>${NWORDS.senderTerminal(agentName(from, named))}</a></p>` : nothing}</div>`;
+    senderHref && !i.senderGone && !i.inTerminal && !promptTerminal ? html`<p class="muted nd-term" data-sender-terminal><a class="lnk" href=${senderHref}>${NWORDS.senderTerminal(agentName(from, named))}</a></p>` : nothing}</div>`;
   return html`<article class="ask-card open">${head}${heldRow}${body}</article>`;
 }
 
@@ -1529,14 +1532,14 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const peeked = new Set();
     const threadPeek = async (id) => {
       if (peeked.has(id)) return; peeked.add(id);
-      const i = find(id), o = i ? askeeOf(i, ctx.lead) : null;
+      const i = find(id), o = i && !i.senderGone ? askeeOf(i, ctx.lead) : null;
       if (!o || notes.get(`noconv:${o.address}`)) return;
       const res = await Promise.resolve(ctx.api(`/api/studio/agents/${encodeURIComponent(o.address)}/conversation`, { signal })).catch(() => null);
       if (signal.aborted || !res || res.ok === false || notes.get(`thread:${id}`)) return;
       if (!threadOf(res.messages, i.id).length) return;   // never asked about here: nothing to show, and no box is opened
       threadGo(id);
     };
-    if (r.open && notes.get(`thread:${r.open}`)?.open) threadGo(r.open, { resume: true });   // the card's thread stays open across a re-entry (a decision, a read)
+    if (r.open && notes.get(`thread:${r.open}`)?.open && !find(r.open)?.senderGone) threadGo(r.open, { resume: true });   // the card's thread stays open across a re-entry (a decision, a read)
     else if (r.open && !notes.get(`thread:${r.open}`)) threadPeek(r.open);
     // A confirmed move changes one card. Keep its siblings (and their drafts) mounted while the sidebar/counts refresh.
     const moved = async (button, id, res) => {
@@ -1801,10 +1804,11 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (ds.more) { const w = el.querySelector(`[data-wd="${CSS.escape(ds.more)}"]`); w.hidden = !w.hidden; t.setAttribute("aria-expanded", String(!w.hidden)); if (!w.hidden) w.querySelector("input")?.focus(); return; }
       if (ds.withdraw) { const reason = /** @type {HTMLInputElement | null} */ (el.querySelector(`input[data-reason="${CSS.escape(ds.withdraw)}"]`))?.value.trim(); t.disabled = true;
         // The line shows at once while the asker is told (no line for 2.5 s), then says what happened.
-        notes.set("declined:last", { key: ds.withdraw, title: find(ds.withdraw)?.title ?? "", layer: r.layer, at: Date.now(), words: NWORDS.declining }); draw();
+        const goneOf = (/** @type {any} */ x) => (x?.senderGone ? WITHDRAW.goneTold(nameIn(x.from, pageNamed, x.from?.kind === "agent" ? x.from.name ?? whoWords(x.from) : whoWords(x.from))) : null);
+        notes.set("declined:last", { key: ds.withdraw, title: find(ds.withdraw)?.title ?? "", layer: r.layer, at: Date.now(), words: goneOf(find(ds.withdraw)) ?? NWORDS.declining }); draw();
         const res = await writeApi("/api/places/needs/layer", { method: "POST", body: { id: find(ds.withdraw)?.id ?? ds.withdraw, layer: "withdrawn", reason, viewKey: viewOf(find(ds.withdraw)), ...(find(ds.withdraw)?.machine ? { machine: find(ds.withdraw).machine } : {}) } }); if (res.ok === false) { notes.delete("declined:last"); notes.set(ds.withdraw, { outcome: "refused", why: res.why }); } else { const it = find(ds.withdraw), f = it?.from;
         notes.set("declined:last", { key: ds.withdraw, title: it?.title ?? "", layer: r.layer, at: Date.now(),
-          words: res.tell?.told === false ? String(res.tell.why ?? "") : WITHDRAW.told(nameIn(f, pageNamed, f?.kind === "agent" ? f.name ?? whoWords(f) : whoWords(f))) }); } await moved(t, ds.withdraw, res); return; }
+          words: goneOf(it) ?? (res.tell?.told === false ? String(res.tell.why ?? "") : WITHDRAW.told(nameIn(f, pageNamed, f?.kind === "agent" ? f.name ?? whoWords(f) : whoWords(f)))) }); } await moved(t, ds.withdraw, res); return; }
       if (ds.tstart) {
         const id = ds.tstart;
         if (ctx.has && !ctx.has("network")) {   // no network module: only where the conversation can actually be read
