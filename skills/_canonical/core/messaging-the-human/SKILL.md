@@ -31,6 +31,58 @@ transport-neutral mechanics; installing it does not create an approval gate or
 choose a connector. If policy leaves a material decision ambiguous, identify the
 missing authority. Do not convert a solvable technical failure into a human gate.
 
+## Answering someone who wrote to you
+
+A message from an outside person (Slack, Telegram or another gateway route) is theirs to be answered, and you're the one
+to answer it. Replying in the same conversation needs no approval, whether or not you've been told so for this person:
+
+```bash
+rig queue create --destination <id>@external --human-intent update --reply-to <their row> --body-file <answer>
+```
+
+This covers the person who asked, in the conversation they asked in. It doesn't open sending to people who didn't write
+in, and the sharing guidance still says what may go in the answer.
+
+If something does have to wait (the request needs an authority you don't have), do both, at once:
+
+1. Tell the person, in the same conversation, what's waiting and why, with the command above.
+2. Ask the owner with a question addressed to them, so it shows in their Needs you
+   (`--destination <owner-id>@external --human-intent decision`), and block your work row on that question
+   (`rig queue block <their row> --on <question id> --wake-after <duration>`).
+
+Never wait only in your terminal: nobody is watching it.
+
+### When it's your answer that needs a yes
+
+Rare: the words spend or promise money, publish something, or your owner told you to check first. That the asker is
+outside your team is not a reason. One approval per answer, so the owner approves exactly what they read. The body is
+the answer exactly as you'd send it:
+
+```bash
+printf '%s' '[{"id":"send","question":"Send this answer as written?","options":[{"id":"approve","label":"Approve"},{"id":"decline","label":"Decline"}]}]' > send.json
+rig queue create --destination <owner-id>@external --human-intent decision --tags held-reply,held-for:<their row> \
+  --summary "Approve my answer to <person>?" --body-file <answer> --human-questions-file send.json
+rig queue block <their row> --on <question id> --wake-after 4h
+```
+
+Then tell the person it's waiting (`--human-intent update --reply-to <their row>`). A request that came over the network
+(its body names the network hub) is different: its requester gets the request's progress (queued, picked up, closed, a
+wait on a question to them, or an outcome that isn't known) and your answer when you close it. This approval to your
+owner, and any notes you add to their row, aren't forwarded to them, so don't close the row early.
+
+When the owner answers, their choice comes back to you. On **Approve**, send those exact words: to an `@external`
+address, the update command above, then close their row; for a network request,
+`rig queue update <their row> --state done --closure-reason no-follow-on --resolution "$(cat <answer>)"`, which takes
+the words from the file, so a `$` or a backtick in them is sent as written. On **Decline**, or anything else, don't
+send them: tell the person you can't answer that, and close their row with `--closure-reason denied`. A network
+request's close is the only thing its requester reads, so put that in it:
+`rig queue update <their row> --state done --closure-reason denied --resolution "$(cat <refusal>)"`. If the words
+change, cancel the old approval and ask again.
+
+A message typed into your own session by a person (Studio chat) is not a row. Whatever has to wait, say so in that
+conversation and ask the owner without blocking anything. Tag a held answer's approval
+`held-reply,held-for:chat:<their address as you saw it>`. On Approve, reply there with exactly those words.
+
 ## Discover, check, send, inspect
 
 Discover the registered participants and inspect the chosen human:
