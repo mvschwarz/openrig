@@ -9,6 +9,8 @@ export interface WindowsHelperJob {
   /** Cancels pending assignment or ends the job. True only on an empty-job report. */
   stop(): Promise<boolean>;
   readonly keeperExited: boolean;
+  /** The keeper reported the job empty. */
+  readonly reportedEmpty: boolean;
   /** The keeper exited saying processes remained 30 s after it ended the job. */
   readonly processesRemained: boolean;
   failure(): string;
@@ -84,6 +86,7 @@ export function containWindowsHelper(pid: number): WindowsHelperJob {
   if (!Number.isSafeInteger(pid) || pid <= 0) throw new TypeError(`Invalid Studio helper pid ${pid}`);
   let failure = "";
   let said = "";
+  let reportedEmpty = false;
   let contained!: (value: boolean) => void;
   let empty!: (value: boolean) => void;
   const result = { contained: new Promise<boolean>(resolve => { contained = resolve; }), empty: new Promise<boolean>(resolve => { empty = resolve; }) };
@@ -108,7 +111,7 @@ export function containWindowsHelper(pid: number): WindowsHelperJob {
     // Core cancels on helper exit. Approve only the handle already opened, never a later PID lookup.
     if (lines.includes("opened") && !stopping) keeper.stdin.write("assign\n");
     if (lines.includes("contained")) contained(true);
-    if (lines.includes("empty")) empty(true);
+    if (lines.includes("empty")) { reportedEmpty = true; empty(true); }
   });
   keeper.stderr?.setEncoding("utf8").on("data", (chunk: string) => { failure = (failure + chunk).slice(-2000); });
   keeper.stdin?.on("error", () => { /* A closed pipe can race the keeper's exit. */ });
@@ -120,6 +123,7 @@ export function containWindowsHelper(pid: number): WindowsHelperJob {
       return result.empty;
     },
     get keeperExited() { return keeper.exitCode !== null || keeper.signalCode !== null; },
+    get reportedEmpty() { return reportedEmpty; },
     get processesRemained() { return keeper.exitCode === PROCESSES_REMAIN; },
     failure: () => failure.trim(),
   };

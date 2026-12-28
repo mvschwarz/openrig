@@ -173,7 +173,49 @@ it.each([
   ended(keepers[0]!);
   keepers[1]!.empty();
   await Promise.all(keepers.map(keeper => keeper.closed));
-  await expect(runtime.close()).resolves.toBeUndefined();
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    await expect(runtime.close()).resolves.toBeUndefined();
+    // Only the helper whose job never reported empty is named: kill-on-close may still be ending a process in it.
+    const unconfirmed = warn.mock.calls.map(([text]) => String(text)).filter(text => text.includes("empty report"));
+    expect(unconfirmed).toEqual([`[studio] SDK (helper ${helpers[0]!.pid}) counted stopped without its Windows job's empty report; `
+      + "its keeper ended without one, so a process in the job may still be ending"]);
+  } finally { warn.mockRestore(); }
+}, 30_000);
+
+it("a helper counted stopped without a report is named once, though later retries fail on another helper", async () => {
+  const runtime = await timedOutStop();
+  keepers[0]!.end(1, null);
+  keepers[1]!.giveUp();
+  await Promise.all(keepers.map(keeper => keeper.closed));
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    await expect(runtime.close()).rejects.toThrow(`helpers ${helpers[1]!.pid} did not report empty`);
+    await expect(runtime.close()).rejects.toThrow(`helpers ${helpers[1]!.pid} did not report empty`);
+    expect(warn.mock.calls.map(([text]) => String(text)).filter(text => text.includes("empty report"))).toEqual([
+      `[studio] SDK (helper ${helpers[0]!.pid}) counted stopped without its Windows job's empty report; `
+        + "its keeper ended without one, so a process in the job may still be ending"]);
+  } finally { warn.mockRestore(); }
+}, 30_000);
+
+it("a retry doesn't name a helper whose job reported empty after a first stop that timed out on another helper's root", async () => {
+  const runtime = await start();
+  // The UI's root outlives its job's end for the first stop's 5 s, so that stop gives up before it waits on any job's report.
+  const ui = helpers[1]!;
+  const end = ui.end.bind(ui);
+  ui.end = () => false;
+  await expect(runtime.close()).rejects.toThrow(/did not disappear within 5s/);
+  keepers[0]!.empty();
+  keepers[1]!.end(1, null);
+  end(1, null);
+  await Promise.all(keepers.map(keeper => keeper.closed));
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    await expect(runtime.close()).resolves.toBeUndefined();
+    const unconfirmed = warn.mock.calls.map(([text]) => String(text)).filter(text => text.includes("empty report"));
+    expect(unconfirmed).toEqual([`[studio] UI (helper ${ui.pid}) counted stopped without its Windows job's empty report; `
+      + "its keeper ended without one, so a process in the job may still be ending"]);
+  } finally { warn.mockRestore(); }
 }, 30_000);
 
 // On Windows a write to a console, a pipe or a device runs on Core's thread until the other end takes it, so one that stops

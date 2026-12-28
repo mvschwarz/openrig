@@ -92,7 +92,12 @@ export async function startStudioRuntime(options: StudioRuntimeOptions): Promise
           // After both exits, kill-on-close has run and the keeper cannot answer a retry. Its last report still counts: a job it
           // said processes outlived stays unconfirmed.
           if (helper.contained && helper.job!.keeperExited && !helper.job!.processesRemained
-            && (helper.child.exitCode !== null || helper.child.signalCode !== null)) helper.stopped = true;
+            && (helper.child.exitCode !== null || helper.child.signalCode !== null)) {
+            // Kill-on-close ends the job's processes asynchronously, so one may still be ending: keep this case visible, once.
+            if (!helper.stopped && !helper.job!.reportedEmpty) console.warn(`[studio] ${helper.name} (helper ${helper.child.pid}) counted stopped without its Windows job's `
+              + "empty report; its keeper ended without one, so a process in the job may still be ending");
+            helper.stopped = true;
+          }
           continue;
         }
         helper.stopRequested = true;

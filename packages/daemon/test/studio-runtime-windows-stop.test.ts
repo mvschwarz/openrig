@@ -171,7 +171,7 @@ it.runIf(process.platform === "win32")("abort while waiting for assignment withh
   const abort = new AbortController();
   let assign!: (ok: boolean) => void;
   keeper.standIn = () => ({ contained: new Promise(resolve => { assign = resolve; }),
-    keeperExited: true, processesRemained: false, failure: () => "no job", stop: async () => false });
+    keeperExited: true, processesRemained: false, reportedEmpty: false, failure: () => "no job", stop: async () => false });
   const start = startStudioRuntime({ ...f.options, signal: abort.signal });
   const helper = vi.mocked(fork).mock.results[0]!.value as ChildProcess;
   const send = vi.spyOn(helper, "send");
@@ -193,7 +193,7 @@ it.runIf(process.platform === "win32").each(["before", "after"])("stop ends a si
   const contained = when === "before" ? Promise.resolve(true) : new Promise<boolean>(resolve => {
     vi.spyOn(stuck, "send").mockImplementation(() => { resolve(true); return true; });
   });
-  keeper.standIn = () => ({ contained, keeperExited: false, processesRemained: false, failure: () => "",
+  keeper.standIn = () => ({ contained, keeperExited: false, processesRemained: false, reportedEmpty: false, failure: () => "",
     stop: async () => { if (!stuck.killed) stuck.kill(); return true; } });
   const start = startStudioRuntime({ ...f.options, signal: abort.signal });
   abort.abort();
@@ -296,7 +296,7 @@ it.runIf(process.platform === "win32")("close() resolves only once every helper'
     const root = vi.mocked(fork).mock.results.at(-1)!.value;
     expect(root.pid).toBe(pid);
     let asked: Promise<boolean> | null = null;
-    return { contained: Promise.resolve(true), keeperExited: false, processesRemained: false, failure: () => "stand-in keeper",
+    return { contained: Promise.resolve(true), keeperExited: false, processesRemained: false, reportedEmpty: false, failure: () => "stand-in keeper",
       // Ends the helper's root at once, as TerminateJobObject would, and answers when the test says.
       stop: () => asked ??= (root.kill(), new Promise<boolean>(resolve => answers.push({ pid, resolve }))) };
   };
@@ -324,9 +324,9 @@ it.runIf(process.platform === "win32")("an uncontained helper does not cut short
   keeper.standIn = () => {
     const root = vi.mocked(fork).mock.results.at(-1)!.value;
     if (vi.mocked(fork).mock.calls.length === 1) {
-      return { contained: Promise.resolve(false), keeperExited: true, processesRemained: false, failure: () => "no job", stop: () => Promise.resolve(false) };
+      return { contained: Promise.resolve(false), keeperExited: true, processesRemained: false, reportedEmpty: false, failure: () => "no job", stop: () => Promise.resolve(false) };
     }
-    return { contained: Promise.resolve(true), keeperExited: false, processesRemained: false, failure: () => "",
+    return { contained: Promise.resolve(true), keeperExited: false, processesRemained: false, reportedEmpty: false, failure: () => "",
       stop: () => { if (!root.killed) root.kill(); return empty; } };
   };
   const s = await studio();
