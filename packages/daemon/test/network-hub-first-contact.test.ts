@@ -15,8 +15,8 @@ import { hubFailure, hubFirstContact, type HubConnect, type HubSession } from ".
 import { networkRoutes } from "../src/routes/network.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
-/** A connect that fails as connectMcpHub does: the raw failure, sorted by hubFailure. */
-const failing = (raw: unknown): HubConnect => async () => { throw hubFailure(raw); };
+/** A connect that fails as connectMcpHub does: the raw failure, sorted by hubFailure with the token it was given. */
+const failing = (raw: unknown): HubConnect => async (_url, token) => { throw hubFailure(raw, token); };
 /** A connect that answers: a session that offers rig_team or doesn't. */
 const answering = (offersTeam: boolean): HubConnect => async () => ({ offers: async () => offersTeam, end: async () => {} } as unknown as HubSession);
 
@@ -47,7 +47,7 @@ describe("the first contact sorts what connectMcpHub throws", () => {
   });
 
   it("tools/list sorts the same way: an MCP error there is unexpected, in its own words; no answer there is unreachable", async () => {
-    const listing = (raw: unknown): HubConnect => async () => ({ offers: async () => { throw hubFailure(raw); }, end: async () => {} } as unknown as HubSession);
+    const listing = (raw: unknown): HubConnect => async (_url, token) => ({ offers: async () => { throw hubFailure(raw, token); }, end: async () => {} } as unknown as HubSession);
     expect(await hubFirstContact(listing(new McpError(ErrorCode.InvalidRequest, "Unknown method tools/list")), "https://hub.example/mcp", "tok"))
       .toEqual({ result: "unexpected", why: "it answered with an MCP error: Unknown method tools/list" });
     expect((await hubFirstContact(listing(new TypeError("fetch failed")), "https://hub.example/mcp", "tok")).result).toBe("unreachable");
@@ -59,9 +59,37 @@ describe("the first contact sorts what connectMcpHub throws", () => {
       const at = await hubFirstContact(failing(raw), "https://hub.example/mcp", T);
       expect(at.why).not.toContain(T); expect(at.why).not.toContain(encodeURIComponent(T)); expect(at.why).toContain("[token removed]");
     }
-    const listing: HubConnect = async () => ({ offers: async () => { throw hubFailure(new McpError(ErrorCode.InvalidRequest, `no tools for ${T}`)); }, end: async () => {} } as unknown as HubSession);
+    const listing: HubConnect = async (_url, token) => ({ offers: async () => { throw hubFailure(new McpError(ErrorCode.InvalidRequest, `no tools for ${T}`), token); }, end: async () => {} } as unknown as HubSession);
     const listed = await hubFirstContact(listing, "https://hub.example/mcp", T);
     expect(listed).toEqual({ result: "unexpected", why: "it answered with an MCP error: no tools for [token removed]" });
+  });
+
+  it("a long token is taken out before hubFailure cuts the hub's words short, so no part of it is left (500 for an MCP error, 300 otherwise)", async () => {
+    const T = "t".repeat(350) + "Z".repeat(350);   // 700 bytes, within what a binding admits
+    for (const raw of [new McpError(ErrorCode.InvalidRequest, `${T} is not a credential this hub knows`), new TypeError(`fetch failed: ${T}`)]) {
+      for (const contact of [failing(raw), (async (_url: string, token: string) => ({ offers: async () => { throw hubFailure(raw, token); }, end: async () => {} })) as unknown as HubConnect]) {
+        const at = await hubFirstContact(contact, "https://hub.example/mcp", T);
+        expect(at.why).not.toMatch(/tttttttt|ZZZZZZZZ/); expect(at.why).toContain("[token removed]");
+      }
+    }
+    expect(hubFailure(new McpError(ErrorCode.InvalidRequest, `${T} refused`), T).message).not.toMatch(/tttttttt/);
+  });
+
+  it("a URL's other spellings of the token come out too: lowercase and mixed-case escapes, and partly escaped text; its own letters keep their case", async () => {
+    const T = "sample+key/value";
+    for (const echoed of ["sample%2bkey%2fvalue", "sample%2Bkey%2fvalue", "sample+key%2Fvalue", "%73ample+key/value"]) {
+      const at = await hubFirstContact(failing(new McpError(ErrorCode.InvalidRequest, `bad credential ${echoed}`)), "https://hub.example/mcp", T);
+      expect(at.why).toBe("it answered with an MCP error: bad credential [token removed]");
+    }
+    // A different value isn't touched: case is the token's own.
+    const other = await hubFirstContact(failing(new McpError(ErrorCode.InvalidRequest, "bad credential SAMPLE+KEY/VALUE")), "https://hub.example/mcp", T);
+    expect(other.why).toContain("SAMPLE+KEY/VALUE");
+  });
+
+  it("a token with a lone surrogate never makes the warning throw: it's still removed, and the reason still comes back", async () => {
+    const T = "abc\uD800def";
+    const at = await hubFirstContact(failing(new TypeError(`fetch failed for ${T}`)), "https://hub.example/mcp", T);
+    expect(at.result).toBe("unreachable"); expect(at.why).not.toContain(T); expect(at.why).toContain("[token removed]");
   });
 
   it("an answer offering rig_team is a hub; one without it is unexpected", async () => {

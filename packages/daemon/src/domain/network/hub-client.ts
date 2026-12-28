@@ -153,12 +153,22 @@ export async function hubFirstContact(connect: HubConnect, hubUrl: string, token
   finally { await hub.end().catch(() => {}); }
 }
 
-/** text with every copy of the token taken out, as sent and as a URL would carry it. */
-function withoutToken(text: string, token: string): string {
+/** A pattern for the token as sent and as a URL may spell it: each character itself, or its UTF-8 bytes as percent escapes in either
+ *  case of hex ("%2B" or "%2b"; mixed spellings and partly escaped text too). The token's own letters keep their case. null for no token.
+ *  Total for any string a binding admits: TextEncoder never throws (a lone surrogate encodes as U+FFFD), so the warning never fails. */
+function tokenPattern(token: string): RegExp | null {
+  if (!token) return null;
+  const bytes = new TextEncoder();
+  const hex = (b: number) => b.toString(16).toUpperCase().padStart(2, "0").replace(/[A-F]/g, (d) => `[${d}${d.toLowerCase()}]`);
+  const parts: string[] = [];
+  for (const ch of token) parts.push(`(?:${ch.replace(/[.*+?^${}()|[\]\\\/]/g, "\\$&")}|${[...bytes.encode(ch)].map((b) => `%${hex(b)}`).join("")})`);
+  try { return new RegExp(parts.join(""), "g"); } catch { return null; }
+}
+/** text with every copy of the token taken out, as sent or as a URL spells it. Run before any shortening, so a cut can't leave part of it. */
+export function withoutToken(text: string, token: string): string {
   if (!token) return text;
-  let out = text;
-  for (const form of new Set([token, encodeURIComponent(token)])) if (form) out = out.split(form).join("[token removed]");
-  return out;
+  const pattern = tokenPattern(token);
+  return pattern ? text.replace(pattern, "[token removed]") : text.split(token).join("[token removed]");
 }
 /** A first contact's failure, sorted, from what connectMcpHub throws (a HubError keeping what the hub answered) or the SDK's own error. */
 function contactFailure(error: unknown, token = ""): { result: "unexpected" | "refused" | "unreachable"; why: string } {
@@ -184,16 +194,19 @@ export type HubConnect = (hubUrl: string, token: string, signal?: AbortSignal) =
 
 /** A failure, sorted. The hub's own MCP endpoint answers 401 for an unknown or revoked credential and 503 when its grant
  *  authority can't answer (`packages/cli/src/mcp-http.ts`). */
-export function hubFailure(error: unknown): HubError {
+export function hubFailure(error: unknown, token = ""): HubError {
   if (error instanceof HubError) return error;
+  // The hub's words can echo what it was sent: the token comes out here, before any message below is cut short, so a 500- or
+  // 300-character cut can never leave the start of a long token behind.
+  const said = withoutToken(error instanceof Error ? error.message : String(error), token);
   if (error instanceof StreamableHTTPError && error.code === 401) {
     return new HubError("revoked", "The hub refused this participant's credential: it's unknown there or was revoked.");
   }
   if (error instanceof StreamableHTTPError && typeof error.code === "number" && error.code >= 300 && error.code < 400) {
-    return new HubError("unavailable", `The hub redirected the connection somewhere else, and the participant's token isn't sent there (${error.message.slice(0, 300)}). Connect the binding to the hub's own URL.`,
+    return new HubError("unavailable", `The hub redirected the connection somewhere else, and the participant's token isn't sent there (${said.slice(0, 300)}). Connect the binding to the hub's own URL.`,
       undefined, undefined, { status: error.code });
   }
-  const message = error instanceof Error ? error.message : String(error);
+  const message = said;
   // The hub was reached and answered with an MCP error (a hub that refuses this connector's version at initialize, say):
   // its words are the explanation, so they aren't put as a hub that couldn't be reached. It's still tried again later,
   // as before. A closed connection or a timed-out request, which the SDK reports the same way, wasn't answered.
@@ -292,13 +305,13 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
   } catch (error) {
     signal?.removeEventListener("abort", close);
     await client.close().catch(() => {});
-    throw hubFailure(error);
+    throw hubFailure(error, token);
   }
   const call = async (name: string, args: Record<string, unknown>): Promise<unknown> => {
     try {
       return parseHubToolResult(await client.callTool({ name, arguments: args }) as { isError?: boolean; content?: unknown; structuredContent?: unknown });
     } catch (error) {
-      throw hubFailure(error);
+      throw hubFailure(error, token);
     }
   };
   return {
@@ -351,7 +364,7 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
         }
       } catch (error) {
         if (catalog === pages) catalog = null;
-        throw hubFailure(error);
+        throw hubFailure(error, token);
       }
     },
     end: async () => { signal?.removeEventListener("abort", close); await client.close().catch(() => {}); },

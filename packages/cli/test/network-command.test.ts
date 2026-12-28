@@ -7,7 +7,8 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NetworkBindingStore } from "../../daemon/src/domain/network/network-bindings.js";
-import type { HubConnect, HubSession } from "../../daemon/src/domain/network/hub-client.js";
+import { hubFailure, type HubConnect, type HubSession } from "../../daemon/src/domain/network/hub-client.js";
+import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { networkCommand, shownHubUrl, type NetworkDeps } from "../src/commands/network.js";
 import { STATE_FILE, type LifecycleDeps } from "../src/daemon-lifecycle.js";
 import { ALL_MIGRATIONS } from "../../daemon/src/db/all-migrations.js";
@@ -1137,4 +1138,13 @@ it("connect --hub saves the binding whatever the first contact found, and says '
   out.mockClear(); err.mockClear();
   await cli(tokens).parseAsync([...args, "--json"]);
   expect(printed(out, err)).not.toContain("participant-token");
+  // A long token the hub echoes at the start of its MCP error, through the real formatter (hubFailure cuts at 500): no part of it shows.
+  const LONG = "p".repeat(350) + "Q".repeat(350);
+  for (const json of [false, true]) {
+    await cli().parseAsync(["node", "rig", "network", "disconnect", SEAT]);
+    app = routesWith(null, accountFetch, (async (_url: string, token: string) => { throw hubFailure(new McpError(ErrorCode.InvalidRequest, `${token} is not known here`), token); }) as never);
+    out.mockClear(); err.mockClear();
+    await cli({ "/long": LONG }).parseAsync(["node", "rig", "network", "connect", SEAT, "--hub", "https://not-a-hub.example/mcp", "--token-file", "/long", "--as", OWN, ...(json ? ["--json"] : [])]);
+    expect(printed(out, err)).not.toMatch(/pppppppp|QQQQQQQQ/); expect(printed(out, err)).toContain("[token removed]");
+  }
 });
