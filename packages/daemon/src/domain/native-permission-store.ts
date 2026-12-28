@@ -24,6 +24,11 @@ export function isNewTeamAutoDefault(selection: { runtime: string; mode: string;
 
 export type PermissionModeSource = "explicit" | "member_spec" | "rig_spec" | "kernel_default" | "system_default";
 
+/** A Claude seat on the default with no permission flag (migration 214): Claude's own order decides its mode, a
+ *  defaultMode in the person's settings, else Auto where it's available, else Manual. The live mode comes from the
+ *  seat's own hooks, not from here. */
+export const CLAUDE_DEFAULT_MODE = "claude_default";
+
 export interface ResolvedSeatPermission {
   effectiveMode: string;
   source: PermissionModeSource;
@@ -41,6 +46,8 @@ export interface LaunchDefaultMetadata {
   memberPolicy: string | null;
   rigPolicy: string | null;
   codexProfile: string | null;
+  /** The seat was materialized from a spec since migration 214. */
+  nativeDefault?: boolean;
 }
 
 export interface LaunchOverrideFacts {
@@ -89,7 +96,7 @@ function resolveLaunchDefaultFromMetadata(
 /** Pure launch-permission decision over already-read facts, shared by NativePermissionStore.launchOverride and batched node inventory. */
 export function resolveLaunchOverrideFromFacts(
   facts: LaunchOverrideFacts,
-): Pick<NodeBinding, "launchPosture" | "permissionMode" | "kernelAuthority" | "teamPermissionDefault" | "claudePermissions" | "claudeAutoMode" | "codexPermissions" | "automaticPermissionFallback"> {
+): Pick<NodeBinding, "launchPosture" | "permissionMode" | "kernelAuthority" | "teamPermissionDefault" | "claudePermissions" | "claudeAutoMode" | "codexPermissions" | "claudeNativeDefault" | "automaticPermissionFallback"> {
   const ruleBinding = { ...(facts.claudePermissions === undefined ? {} : { claudePermissions: facts.claudePermissions }),
     ...(facts.claudeAutoMode === undefined ? {} : { claudeAutoMode: facts.claudeAutoMode }) };
   let selection: NativePermissionSelection | null;
@@ -130,15 +137,21 @@ export function resolveLaunchOverrideFromFacts(
   const launchDefault = selection
     ? undefined
     : resolveLaunchDefaultFromMetadata(facts.runtime, facts.launchDefaultMetadata, facts.target?.codexProfile, facts.claudePermissions !== undefined);
+  // A Claude seat materialized since migration 214, on the kernel or team default with no choice of its
+  // own, launches without a permission flag, so Claude's own order decides (claudePostureFlag). An explicit choice, a
+  // policy that isn't the team default and every seat created before keep their launch as it was.
+  const claudeNative = facts.runtime === "claude-code" && !selection && launchDefault !== undefined
+    && facts.launchDefaultMetadata?.nativeDefault === true ? { claudeNativeDefault: true } : {};
   if (launchDefault === "kernel") {
-    return { ...ruleBinding, kernelAuthority: true, teamPermissionDefault: false, launchPosture: facts.runtime === "codex" ? "full_bypass" : "floor" };
+    return { ...ruleBinding, kernelAuthority: true, teamPermissionDefault: false, launchPosture: facts.runtime === "codex" ? "full_bypass" : "floor", ...claudeNative };
   }
   const priorDefault = automatic
     ? resolveLaunchDefaultFromMetadata(facts.runtime, facts.launchDefaultMetadata, undefined, facts.claudePermissions !== undefined)
     : undefined;
   return { ...ruleBinding, kernelAuthority: false, teamPermissionDefault: launchDefault === "team", ...permissionBindingOverride(selection),
     ...(policyOverridesDefault ? { permissionMode: undefined } : {}),
-    ...(automatic && !policyOverridesDefault ? { automaticPermissionFallback: { kernelAuthority: priorDefault === "kernel", teamPermissionDefault: priorDefault === "team" } } : {}) };
+    ...(automatic && !policyOverridesDefault ? { automaticPermissionFallback: { kernelAuthority: priorDefault === "kernel", teamPermissionDefault: priorDefault === "team" } } : {}),
+    ...claudeNative };
 }
 
 /** Why a seat whose policy asks for auto launches at the floor: only Claude Code has an auto mode. */
@@ -167,11 +180,21 @@ export class NativePermissionStore {
         memberPolicy: row.member_policy,
         rigPolicy: row.rig_policy,
         codexProfile: row.profile,
+        ...(runtime === "claude-code" && this.readNativeDefault(nodeId) ? { nativeDefault: true } : {}),
       };
     } catch {
       // This optional default must not block otherwise supported launches when
       // its metadata lookup is unavailable. Keep the existing permission path.
       return undefined;
+    }
+  }
+
+  /** Migration 214's mark; a database without the column has no such seats. */
+  private readNativeDefault(nodeId: string): boolean {
+    try {
+      return (this.db.prepare("SELECT native_permission_default AS mark FROM nodes WHERE id = ?").get(nodeId) as { mark: number | null } | undefined)?.mark === 1;
+    } catch {
+      return false;
     }
   }
 
@@ -183,7 +206,7 @@ export class NativePermissionStore {
    *  `target`: the target runtime's explicit selection (or none, to inherit policy) and its Codex profile, since the
    *  stored ones belong to the runtime being left. A Codex envelope, like Claude rules, stays with the seat and applies
    *  whenever it runs Codex, until an explicit mode replaces it. */
-  launchOverride(nodeId: string, runtime: string, target?: { selection: ProvenancedPermissionSelection | null; codexProfile: string | null }): Pick<NodeBinding, "launchPosture" | "permissionMode" | "kernelAuthority" | "teamPermissionDefault" | "claudePermissions" | "claudeAutoMode" | "codexPermissions" | "automaticPermissionFallback"> {
+  launchOverride(nodeId: string, runtime: string, target?: { selection: ProvenancedPermissionSelection | null; codexProfile: string | null }): Pick<NodeBinding, "launchPosture" | "permissionMode" | "kernelAuthority" | "teamPermissionDefault" | "claudePermissions" | "claudeAutoMode" | "codexPermissions" | "claudeNativeDefault" | "automaticPermissionFallback"> {
     const claudePermissions = runtime === "claude-code" ? readClaudePermissionRules(this.db, nodeId) : undefined;
     const claudeAutoMode = runtime === "claude-code" ? readClaudeAutoModeForLaunch(this.db, nodeId) : undefined;
     let selection: LaunchOverrideSelectionFact;
@@ -272,6 +295,16 @@ export class NativePermissionStore {
   }
 
   resolve(nodeId: string, runtime: string): ResolvedSeatPermission {
+    const base = this.resolveBase(nodeId, runtime);
+    // A seat on Claude's own mode (resolveLaunchOverrideFromFacts) reads as that, with the same source, rather than as
+    // the acceptEdits floor its launch no longer passes.
+    if (runtime !== "claude-code" || base.launchPosture !== "floor" || base.permissionMode !== undefined) return base;
+    let native = false;
+    try { native = this.launchOverride(nodeId, runtime).claudeNativeDefault === true; } catch { /* the launch reports it */ }
+    return native ? { ...base, effectiveMode: CLAUDE_DEFAULT_MODE } : base;
+  }
+
+  private resolveBase(nodeId: string, runtime: string): ResolvedSeatPermission {
     const omp = runtime === "omp" || runtime === "omp-tui";
     const floorMode = omp ? "always-ask" : runtime === "codex" ? "floor" : "acceptEdits";
     // Level 1: Explicit per-seat selection (records actor + reason, overrides member and rig)

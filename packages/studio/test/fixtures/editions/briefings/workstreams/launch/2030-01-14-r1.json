@@ -1,0 +1,42 @@
+{
+  "schema": "openrig.studio-briefing.v1",
+  "id": "2030-01-14-r1",
+  "date": "2030-01-14",
+  "revision": 1,
+  "kind": "workstream",
+  "workstream": "launch",
+  "title": "Checkout is on the preview",
+  "standfirst": "The app team built, tested and reviewed checkout overnight.",
+  "author": "coordinator@demo",
+  "writtenAt": "2030-01-14T07:10Z",
+  "fixture": true,
+  "digests": [
+    {
+      "team": "app-team",
+      "date": "2030-01-14",
+      "revision": 1
+    }
+  ],
+  "sections": [
+    {
+      "id": "checkout",
+      "workstream": "launch",
+      "author": "coordinator@demo",
+      "lead": true,
+      "headline": "Checkout passed its tests and is on [the preview](mention:1)",
+      "done": "Built, tested and reviewed.",
+      "next": "Your go to ship it.",
+      "digest": {
+        "team": "app-team",
+        "date": "2030-01-14"
+      },
+      "mentions": [
+        {
+          "kind": "url",
+          "target": "https://preview.example.com/checkout",
+          "text": "Preview"
+        }
+      ]
+    }
+  ]
+}

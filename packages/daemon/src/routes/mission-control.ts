@@ -242,6 +242,7 @@ export function missionControlRoutes(opts?: MissionControlRoutesOpts): Hono {
       const status =
         err.code === "qitem_not_found" ? 404
         : err.code === "qitem_already_terminal" ? 409
+        : err.code === "prompt_ended" ? 409
         : err.code === "destination_required" ? 400
         : err.code === "annotation_required" ? 400
         : err.code === "decision_required" ? 400

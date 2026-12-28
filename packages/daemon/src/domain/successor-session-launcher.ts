@@ -18,7 +18,8 @@ import { resolveReadinessTimeoutMs } from "./readiness-timeout.js";
 import { describeUnrunLaunch, withUnrunLaunch } from "./unrun-launch.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { terminatePaneInPlace, type PaneTerminationResult } from "./pane-cutover.js";
-import type { NativeProcessLister } from "./native-process-lineage.js";
+import { verifyPaneEmptyShell, type NativeProcessLister } from "./native-process-lineage.js";
+import type { readWindowsConsoleProcesses } from "./windows-process-facts.js";
 
 /**
  * OPR.0.4.3.04 — the explicit successor-creation seam for the seat-handover
@@ -65,6 +66,18 @@ export interface SuccessorNode {
   claudeMcp?: import("./claude-mcp.js").ClaudeMcp;
   codexPermissions?: import("./codex-member-permissions.js").CodexMemberPermissions;
   permissionMode?: string;
+  /** The member's permission-policy reference (nodes.permission_policy): SEAT_FOLDER_ENV_NAMES includes
+   *  OPENRIG_PERMISSION_POLICY, so omitting it here clears the override on handover instead of carrying it over.
+   *  Populated by the caller from node provenance; absent = no override. */
+  permissionPolicy?: string | null;
+  /** The member's logical ID (nodes.logical_id). node-launcher.ts already sets OPENRIG_AGENT_LOGICAL_ID on an
+   *  ordinary launch; the scoped POSIX/tmux launch clears its environment before exporting the selected
+   *  values, so a successor cannot rely on inheriting the departing occupant's copy — it must be carried here
+   *  too, for both a seat handover and a staged runtime switch. Populated by the caller from node provenance. */
+  logicalId?: string | null;
+  /** A Claude seat on the kernel or team default with no choice of its own launches with no permission flag, so Claude's
+   *  own order decides (NativePermissionStore's claudeNativeDefault). The successor keeps it, or it launches at the floor. */
+  claudeNativeDefault?: boolean;
   /** 0.5.2-07 model fidelity: the seat's SPEC-pinned model (nodes.model). The successor is a continuity
    *  edge of the same seat, so its launch must READ THE SPEC — a launch path that drops it makes the
    *  running topology drift from the founder-designed one. Populated by the caller from node provenance;
@@ -166,6 +179,12 @@ export type SuccessorLaunchResult =
       warnings?: string[];
     };
 
+/** A Windows pane's loader gets up to 20 tries, 500 ms apart, to start its shell, and no try starts after ten seconds:
+ *  one try reads the process table up to twice, and each read can take seconds. */
+const WINDOWS_BLANK_SHELL_ATTEMPTS = 20;
+const WINDOWS_BLANK_SHELL_POLL_MS = 500;
+const WINDOWS_BLANK_SHELL_WAIT_MS = 10_000;
+
 export class SuccessorSessionLauncher {
   private tmuxAdapter: TmuxAdapter;
   private discoveryRepo: DiscoveryRepository;
@@ -180,6 +199,7 @@ export class SuccessorSessionLauncher {
   private exitPollMs: number;
   private exitTimeoutMs: number;
   private listProcesses: NativeProcessLister | undefined;
+  private consoleProcesses: typeof readWindowsConsoleProcesses | undefined;
 
   constructor(
     tmuxAdapter: TmuxAdapter,
@@ -209,6 +229,8 @@ export class SuccessorSessionLauncher {
       exitTimeoutMs?: number;
       /** The process table the retiree's own exit is read from (tests); the OS's by default. */
       listProcesses?: NativeProcessLister;
+      /** Which processes share a Windows pane's console (tests); the OS's by default. */
+      consoleProcesses?: typeof readWindowsConsoleProcesses;
     } = {},
   ) {
     this.tmuxAdapter = tmuxAdapter;
@@ -224,6 +246,7 @@ export class SuccessorSessionLauncher {
     this.exitPollMs = opts.exitPollMs ?? 100;
     this.exitTimeoutMs = opts.exitTimeoutMs ?? 3_000;
     this.listProcesses = opts.listProcesses;
+    this.consoleProcesses = opts.consoleProcesses;
   }
 
   /**
@@ -270,6 +293,9 @@ export class SuccessorSessionLauncher {
       // #3328: the folder the respawned pane starts in (its -c below), for every seat; it replaces the session's copy.
       ...launchDirEnv(input.node.cwd),
       OPENRIG_OCCUPANT_GENERATION: input.occupantGeneration ?? undefined,
+      // SEAT_FOLDER_ENV_NAMES covers this name, so omitting it here would unset the session's copy instead of carrying it over.
+      OPENRIG_PERMISSION_POLICY: input.node.permissionPolicy ?? undefined,
+      OPENRIG_AGENT_LOGICAL_ID: input.node.logicalId ?? undefined,
     });
     const cwd = input.node.cwd ?? undefined;
 
@@ -321,7 +347,7 @@ export class SuccessorSessionLauncher {
     let preflightWarnings: string[] = [];
     if (adapter.preflightLaunch) {
       try {
-        const checked = await adapter.preflightLaunch(binding);
+        const checked = await adapter.preflightLaunch(binding, input.forkSource ? { forkSource: input.forkSource } : undefined);
         if (!checked.ok) return { ok: false, code: "successor_preflight_failed", step: "create_successor",
           message: checked.error, replacementStarted: false };
         preflightWarnings = checked.warnings ?? [];
@@ -401,7 +427,7 @@ export class SuccessorSessionLauncher {
     const warnings = [...preflightWarnings, ...(environmentWarning ? [environmentWarning] : []),
       ...(folderWarning ? [folderWarning] : []), ...(respawned.warnings ?? [])];
     const warningsNotice = warnings.length ? { warnings } : {};
-    const blank = await this.verifyPaneIsBlankShell(pane.id, blankShell);
+    const blank = await this.verifyPaneIsBlankShell(pane.id, blankShell, false);
     if (!blank.ok) {
       return {
         ok: false,
@@ -505,6 +531,10 @@ export class SuccessorSessionLauncher {
       ...(input.node.seatProjectDir && (input.node.runtime === "codex" || input.node.runtime === "claude-code") ? { [SEAT_NODE_ENV]: durableNodeExecutable() } : {}),
       ...launchDirEnv(input.node.cwd),
       OPENRIG_OCCUPANT_GENERATION: input.occupantGeneration,
+      // Same reasoning as createSuccessor: omitting it here would let a runtime switch copy the
+      // absence onto the canonical session and clear the member's policy override.
+      OPENRIG_PERMISSION_POLICY: input.node.permissionPolicy ?? undefined,
+      OPENRIG_AGENT_LOGICAL_ID: input.node.logicalId ?? undefined,
       ...input.stagingEnv,
     });
     // #3253: the staging launch's own warning (a limit it went ahead without) reaches the switch's result, also when
@@ -522,7 +552,10 @@ export class SuccessorSessionLauncher {
       input.onPaneCreated(pane);
       await this.tmuxOptionDefaults?.applyToFreshSession(input.stagingSession);
       const shell = (await this.tmuxAdapter.getDefaultShell()) ?? "/bin/sh";
-      const blank = await this.verifyPaneIsBlankShell(pane, shell);
+      // psmux reports the stem ("powershell") even when default-shell is an
+      // absolute .exe path. Match only the shell selected for this fresh pane.
+      const blank = await this.verifyPaneIsBlankShell(pane, this.tmuxAdapter.isNativeWindows
+        ? shell.replace(/\.exe$/i, "") : shell, true);
       if (!blank.ok) {
         return { ok: false, code: "successor_pane_not_blank", message: `The staging pane is running ${blank.observed ?? "an unknown command"}, not a blank shell; the target runtime wasn't started.`, ...limitsNotice };
       }
@@ -777,12 +810,34 @@ export class SuccessorSessionLauncher {
    *  (r2-B1: a configured tcsh/csh — or any configured default shell — is a valid blank; a
    *  hard-coded set here false-refused AFTER the destructive cutover). One bounded retry absorbs
    *  shell spawn latency; a null probe counts as unverified (refuse, never assume). */
-  private async verifyPaneIsBlankShell(paneId: string, expectedShell: string): Promise<{ ok: true } | { ok: false; observed: string | null }> {
+  private async verifyPaneIsBlankShell(paneId: string, expectedShell: string, fresh: boolean): Promise<{ ok: true } | { ok: false; observed: string | null }> {
+    // On native Windows OpenRig's loader is Windows PowerShell, so that name may be the loader before its shell starts.
+    // Only a fresh pane's processes can show its shell idle: a respawn runs it under `<shell> -Command <shell>`.
+    const processRead = fresh && this.tmuxAdapter.isNativeWindows;
+    const named = (name: string | null) => !!name && isShellForeground(name, expectedShell)
+      && !(processRead && name.toLowerCase() === "powershell");
     let observed = await this.tmuxAdapter.getPaneCommand(paneId);
-    if (observed && isShellForeground(observed, expectedShell)) return { ok: true };
+    if (named(observed)) return { ok: true };
     await this.sleep(this.exitPollMs);
     observed = await this.tmuxAdapter.getPaneCommand(paneId);
-    if (observed && isShellForeground(observed, expectedShell)) return { ok: true };
+    if (named(observed)) return { ok: true };
+    if (processRead) return this.verifyWindowsPaneIsBlankShell(paneId, observed);
+    return { ok: false, observed };
+  }
+
+  /** psmux names a pane's command without ".exe" ("pwsh"), and a pane started with a private environment first shows
+   *  its PowerShell loader, so the name doesn't match a default-shell given as a path. When the name didn't pass, the
+   *  pane's processes are read instead, with the idle-shell check a stop uses, while the loader starts the shell. */
+  private async verifyWindowsPaneIsBlankShell(paneId: string, observed: string | null): Promise<{ ok: true } | { ok: false; observed: string | null }> {
+    const lineage = { target: paneId, tmux: this.tmuxAdapter, ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}),
+      ...(this.consoleProcesses ? { consoleProcesses: this.consoleProcesses } : {}) };
+    const deadline = Date.now() + WINDOWS_BLANK_SHELL_WAIT_MS;
+    for (let attempt = 1; ; attempt++) {
+      if (await verifyPaneEmptyShell(lineage)) return { ok: true };
+      if (attempt >= WINDOWS_BLANK_SHELL_ATTEMPTS) break;
+      await this.sleep(WINDOWS_BLANK_SHELL_POLL_MS);
+      if (Date.now() >= deadline) break;
+    }
     return { ok: false, observed };
   }
 
@@ -824,6 +879,7 @@ function successorBinding(node: SuccessorNode, tmuxSession: string, tmuxPane: st
       // Seam B: continuity — the successor launches at the departing seat's posture.
       ...(node.launchPosture ? { launchPosture: node.launchPosture } : {}),
       ...(node.permissionMode ? { permissionMode: node.permissionMode } : {}),
+      ...(node.claudeNativeDefault && node.runtime === "claude-code" ? { claudeNativeDefault: true } : {}),
       // 0.5.2-07: the successor reads the seat's SPEC-pinned model (adapter emits -m/--model).
       model: node.model ?? undefined,
       // #75: the successor reads the seat's resolved effort (saved choice, else authored).

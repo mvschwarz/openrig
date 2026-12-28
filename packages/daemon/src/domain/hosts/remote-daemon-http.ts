@@ -102,6 +102,15 @@ export interface RemoteRawOptions extends RemoteJsonDeps {
   timeoutMs: number;
   /** Origin response headers to return as they came (only those present), e.g. a list's page marker. */
   passHeaders?: readonly string[];
+  /** Opt-in: the request method. Absent: GET, as before. */
+  method?: "GET" | "POST";
+  /** Opt-in: the request body, sent as given (a forwarded save's JSON text). */
+  body?: string;
+  /** Opt-in: extra request headers, merged after the bearer and the host's own headers (a forward's identity re-stamp,
+   *  a byte range). Absent: none, as before. */
+  headers?: Record<string, string>;
+  /** Opt-in: "bytes" returns the answer's bytes untouched (`bodyBytes`), never decoded as text, for raw file bytes. */
+  as?: "text" | "bytes";
 }
 
 // OPR.0.4.6.MH2 FR-2/FR-7 — the read-through's transport leg. Verbatim
@@ -111,12 +120,21 @@ export interface RemoteRawOptions extends RemoteJsonDeps {
 // a detail string. A caller can also name origin response headers to keep
 // (`passHeaders`; the read-through keeps the queue list's page marker).
 // Failure kinds stay transport-only (bearer/timeout/network)
-// — an origin that ANSWERED is always ok:true here. Text-only by design: the
-// v1 read allowlist carries JSON endpoints; binary surfaces (proof-asset)
-// are deliberately not allowlisted.
+// — an origin that ANSWERED is always ok:true here. Text by default; a caller
+// that passes raw file bytes opts into `as: "bytes"` and gets them untouched.
+// A failure carries the connection error's code and marks an answer that broke
+// mid-body as indeterminate, so a caller whose request writes can tell "never
+// reached" (requestNeverConnected) from "may have landed".
+export type RemoteRawFailure = {
+  ok: false; kind: Exclude<RemoteJsonFailureKind, "http">; phase?: "request" | "body"; status?: number; detail: string;
+  causeCode?: string; outcome?: "indeterminate";
+};
 export type RemoteRawResult =
   | { ok: true; status: number; contentType: string; bodyText: string; headers?: Record<string, string> }
-  | { ok: false; kind: Exclude<RemoteJsonFailureKind, "http">; phase?: "request" | "body"; status?: number; detail: string };
+  | RemoteRawFailure;
+export type RemoteRawBytesResult =
+  | { ok: true; status: number; contentType: string; bodyBytes: Uint8Array<ArrayBuffer>; headers?: Record<string, string> }
+  | RemoteRawFailure;
 
 /** Mirrors the CLI's resolveRemoteBearer (host-registry.ts): at-most-one of
  *  bearer_env / bearer_file, resolved at call time. Neither configured is an
@@ -253,11 +271,14 @@ async function readBounded(res: Response, maxBytes: number): Promise<string | nu
   return Buffer.concat(chunks).toString("utf8");
 }
 
-/** One bounded daemon→daemon GET, body passed through as text for ANY origin
- *  status (arch P3 verbatim rule). Same bearer resolution + single-deadline +
- *  explicit body race discipline as remoteJsonRequest; never hangs, never
- *  throws. */
-export async function remoteRawRequest(host: HttpHostEntry, path: string, opts: RemoteRawOptions): Promise<RemoteRawResult> {
+/** One bounded daemon→daemon request (a GET unless the caller opts into a
+ *  method and body), body passed through for ANY origin status (arch P3
+ *  verbatim rule): as text by default, or as untouched bytes with
+ *  `as: "bytes"`. Same bearer resolution + single-deadline + explicit body race
+ *  discipline as remoteJsonRequest; never hangs, never throws. */
+export function remoteRawRequest(host: HttpHostEntry, path: string, opts: RemoteRawOptions & { as: "bytes" }): Promise<RemoteRawBytesResult>;
+export function remoteRawRequest(host: HttpHostEntry, path: string, opts: RemoteRawOptions): Promise<RemoteRawResult>;
+export async function remoteRawRequest(host: HttpHostEntry, path: string, opts: RemoteRawOptions): Promise<RemoteRawResult | RemoteRawBytesResult> {
   const bearer = resolveBearer(host, opts);
   if (!bearer.ok) return { ok: false, kind: "bearer", detail: bearer.detail };
   // With the host's extra headers, a redirect isn't followed: the origin's 3xx is passed through as it answered.
@@ -273,15 +294,17 @@ export async function remoteRawRequest(host: HttpHostEntry, path: string, opts: 
   let res: Response;
   try {
     res = await fetchImpl(url, {
-      method: "GET",
-      headers: { ...(bearer.token ? { Authorization: `Bearer ${bearer.token}` } : {}), ...extra.headers },
+      method: opts.method ?? "GET",
+      headers: { ...(bearer.token ? { Authorization: `Bearer ${bearer.token}` } : {}), ...extra.headers, ...(opts.headers ?? {}) },
+      ...(opts.body !== undefined ? { body: opts.body } : {}),
       ...(redirect !== undefined ? { redirect } : {}),
       signal: controller.signal,
     });
   } catch (err) {
     clearTimeout(timer);
     if (controller.signal.aborted) return { ok: false, kind: "timeout", phase: "request", detail: "" };
-    return { ok: false, kind: "network", detail: (err as Error).message };
+    const causeCode = connectionCode(err);
+    return { ok: false, kind: "network", detail: (err as Error).message, ...(causeCode ? { causeCode } : {}) };
   }
 
   const abortRace = new Promise<never>((_resolve, reject) => {
@@ -291,12 +314,14 @@ export async function remoteRawRequest(host: HttpHostEntry, path: string, opts: 
   });
 
   let bodyText = "";
+  let bodyBytes: Uint8Array<ArrayBuffer> | undefined;
   let bodyTimedOut = false;
   try {
-    bodyText = await Promise.race([res.text(), abortRace]);
+    if (opts.as === "bytes") bodyBytes = new Uint8Array(await Promise.race([res.arrayBuffer(), abortRace]));
+    else bodyText = await Promise.race([res.text(), abortRace]);
   } catch (err) {
     if (controller.signal.aborted) bodyTimedOut = true;
-    else return { ok: false, kind: "network", status: res.status,
+    else return { ok: false, kind: "network", status: res.status, outcome: "indeterminate",
       detail: `Response body could not be read after HTTP ${res.status}; operation outcome is unknown: ${err instanceof Error ? err.message : String(err)}` };
   } finally {
     clearTimeout(timer);
@@ -304,11 +329,14 @@ export async function remoteRawRequest(host: HttpHostEntry, path: string, opts: 
 
   if (bodyTimedOut) return { ok: false, kind: "timeout", phase: "body", status: res.status, detail: "" };
   const contentType = res.headers.get("content-type") ?? "application/json";
-  if (!opts.passHeaders) return { ok: true, status: res.status, contentType, bodyText };
-  const headers: Record<string, string> = {};
-  for (const name of opts.passHeaders) {
-    const value = res.headers.get(name);
-    if (value !== null) headers[name] = value;
+  let headers: Record<string, string> | undefined;
+  if (opts.passHeaders) {
+    headers = {};
+    for (const name of opts.passHeaders) {
+      const value = res.headers.get(name);
+      if (value !== null) headers[name] = value;
+    }
   }
-  return { ok: true, status: res.status, contentType, bodyText, headers };
+  if (bodyBytes) return { ok: true, status: res.status, contentType, bodyBytes, ...(headers ? { headers } : {}) };
+  return { ok: true, status: res.status, contentType, bodyText, ...(headers ? { headers } : {}) };
 }

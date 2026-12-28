@@ -1,0 +1,30 @@
+{
+  "schema": "openrig.studio-briefing.v1",
+  "id": "2030-01-14-r1",
+  "date": "2030-01-14",
+  "revision": 1,
+  "kind": "daily",
+  "title": "Your briefing",
+  "author": "lead@demo",
+  "writtenAt": "2030-01-14T07:00Z",
+  "fixture": true,
+  "standfirst": "Checkout reached the preview and the launch page went live.",
+  "sections": [
+    {
+      "id": "launch",
+      "workstream": "launch",
+      "author": "lead@demo",
+      "lead": true,
+      "headline": "Checkout is on the preview",
+      "done": "The checkout flow passed its tests.",
+      "next": "Ask for your go to ship it."
+    },
+    {
+      "id": "growth",
+      "workstream": "growth",
+      "author": "lead@demo",
+      "headline": "The launch page is live",
+      "done": "The page went live with the new pricing."
+    }
+  ]
+}

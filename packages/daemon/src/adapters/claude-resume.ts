@@ -2,7 +2,7 @@ import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RUL
 import type { ClaudePermissionRules } from "../domain/claude-permission-rules.js";
 import { claudeAutoModeForLaunch, type ClaudeAutoModeChoice } from "../domain/claude-auto-mode.js";
 import { compactionPacketLaunchEnv, managedRestoreReadRules, restoreSessionUserHome, withManagedRestoreReads, type RestoreReadPolicy } from "../domain/managed-restore-read-access.js";
-import { operationalLaunchArgs, teamRosterEditRules, replacedTeamRosterEditRules, withAllowRules } from "./kernel-authority.js";
+import { decisionsReaderRules, operationalLaunchArgs, teamRosterEditRules, replacedTeamRosterEditRules, withAllowRules } from "./kernel-authority.js";
 import { transportClaudeSettings } from "./claude-settings-transport.js";
 import type { ClaudeLaunchTelemetry } from "./claude-launch-telemetry.js";
 import { claudeMcpArgs, type ClaudeMcp } from "../domain/claude-mcp.js";
@@ -103,6 +103,8 @@ export class ClaudeResumeAdapter {
     occupantGeneration?: string,
     observeClaudeReopen?: boolean,
     script?: string,
+    /** A seat on Claude's own mode: no permission flag, as on its fresh launch. */
+    claudeNativeDefault?: boolean,
     automaticPermissionFallback?: AutomaticPermissionFallback,
   ): Promise<ResumeResult> {
     if (!this.canResume(resumeType, resumeToken)) {
@@ -153,7 +155,7 @@ export class ClaudeResumeAdapter {
       hookBridge: nodeId ? (await this.options.hookBridgeLaunch?.(nodeId,
         (managed ? managed.selectedScript ?? managed.executable : script ?? executable) ?? undefined)) === true : false,
       remoteControl: nodeId ? this.options.remoteControlLaunch?.(nodeId) ?? null : null };
-    const posture = claudePostureFlag(process.env, resolvedPosture, selectedPermissionMode);
+    const posture = claudePostureFlag(process.env, resolvedPosture, selectedPermissionMode, claudeNativeDefault);
     const autoMode = claudeAutoModeForLaunch(claudeAutoMode);
     if (autoMode.warning) tokenWarnings.push(autoMode.warning);
     const restorePolicy = this.options.restoreReadPolicy?.() ?? {};
@@ -176,7 +178,7 @@ export class ClaudeResumeAdapter {
     const replacedRosterRules = replacedTeamRosterEditRules(restorePolicy.workspaceRoot);
     const seatPolicy = claudePermissions !== undefined ? composedSeatPermissionPolicy(launchArgs) : undefined;
     let nativeArgs = resumedClaudeArguments(continuation, ["--permission-mode", selectedPermissionMode!, ...launchArgs, ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), ...(advisor ? ["--advisor", advisor] : []), ...mcpArgs, ...additionArgs, "--resume", resumeToken!], resumeToken!, effort, posture, autoMode.block ?? null, settingsSeat, seatPolicy,
-      continuation?.args ? [...managedRestoreReadRules(restoreContext), ...rosterRules] : [],
+      continuation?.args ? [...managedRestoreReadRules(restoreContext), ...rosterRules, ...decisionsReaderRules(choice)] : [],
       replacedRosterRules);
     const sentNative = !!managed || !!(continuation?.args && executable);
     if (seatPolicy && continuation?.args && sentNative && !sendsSeatPermissionPolicy(nativeArgs, seatPolicy, settingsSeat)) tokenWarnings.push(CONTINUATION_RULES_NOT_APPLIED);

@@ -341,6 +341,15 @@ describe("findNativeRecord: a Codex walk", () => {
     expect(findNativeRecord(home, "codex", "thread-1")).toBe(path.join(day(), "rollout-2026-12-06T00-00-00-thread-1.jsonl"));
   });
 
+  it("by start date, a folder named like the rollout isn't taken for it: the file in the next day's folder is found", () => {
+    const masked = path.join(home, "sessions", "2026", "12", "06", "rollout-2026-12-06T00-00-00-thread-2.jsonl");
+    fs.mkdirSync(masked, { recursive: true });
+    const real = path.join(home, "sessions", "2026", "12", "05", "rollout-2026-12-05T23-00-00-thread-2.jsonl");
+    fs.mkdirSync(path.dirname(real), { recursive: true });
+    fs.writeFileSync(real, "{}\n");
+    expect(findNativeRecord(home, "codex", "thread-2", { startedAt: "2026-12-06 00:30:00" })).toBe(real);
+  });
+
   it("reads unknown when a folder inside sessions goes away during the walk, so later folders went unexamined", () => {
     fs.mkdirSync(day(), { recursive: true });
     const readdir = fs.readdirSync;

@@ -37,19 +37,13 @@ function fixture(failed: boolean): SetupDeps {
 }
 
 function expectConversationRoute(text: string): void {
-  expect(text).toContain("Show the person OpenRig: open the OpenRig TUI and operator for them now");
-  expect(text).toContain("On a Mac, offer Ghostty once");
-  expect(text).toContain("rig setup --ghostty");
-  expect(text).toContain("--no-ghostty");
-  expect(text).toContain("preserve earlier choices such as --no-herdr");
+  // The installing agent's route is the person's own setup steps, else the rigs skill's step 2: setup points there, with the
+  // tail's handover command, instead of a second copy of the skill's steps (a maintainers' decision).
+  expect(text).toContain("Installing agent: if the person gave you their own setup steps (for example openrig.ai's setup.txt), keep following those, and don't describe this part.");
+  expect(text).toContain("Otherwise, from here follow the rigs skill's step 2");
+  expect(text).toContain("Don't describe these steps to the person.");
+  expect(text).toContain("rig queue create --destination <it> --return-route auto");
   expect(text).toContain("rig terminal open saved:kernel");
-  expect(text).toContain("rig terminal open saved:kernel --window --json");
-  expect(text).toContain("On a desktop, no copying or typing for the person; check the result notes, not just CLI success");
-  expect(text).toContain("Over headless SSH: ask the person to open a new terminal/tab and give the exact connection/attach command");
-  expect(text).toContain("then hand them to the ready operator");
-  expect(text).toContain("Do not implement the person's project yourself");
-  expect(text).toContain("Started is not ready");
-  expect(text).toContain("rig context get reference/getting-started.md#incomplete-setup-and-restart");
 }
 
 describe("setup conversation handoff output", () => {
@@ -291,7 +285,7 @@ describe("setup's whole run: the router line beside other options, --json progre
   it("with Tailscale active and no bind chosen, it says the daemon also listens on the Tailscale address, why, and how to keep it local", async () => {
     const bind = { daemonBind: () => ({ explicit: false, tailscaleIp: "100.101.102.103" }) };
     const text = await run(["--providers", "claude"], bind);
-    expect(text.output).toContain("Daemon address: Tailscale is active on this machine, so by default `rig daemon start` listens on 127.0.0.1 and on its Tailscale address, 100.101.102.103: your other OpenRig machines and the web UI can then reach it over your tailnet.");
+    expect(text.output).toContain("Daemon address: Tailscale is active on this machine, so by default `rig daemon start` listens on 127.0.0.1 and on its Tailscale address, 100.101.102.103: your other OpenRig machines can then reach it over your tailnet.");
     expect(text.output).toContain("  To keep it on this machine only: rig config set daemon.host 127.0.0.1 (it applies from the daemon's next start).");
     const json = JSON.parse((await run(["--json", "--providers", "claude"], bind)).logs[0]!) as SetupResult;
     expect(json.daemonBind).toMatchObject({ hosts: ["127.0.0.1", "100.101.102.103"], change: expect.stringContaining("rig config set daemon.host 127.0.0.1") });

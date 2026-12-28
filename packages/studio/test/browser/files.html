@@ -1,0 +1,9 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Files: the template layer</title>
+<link rel="stylesheet" href="/web/kit/tokens.css"><link rel="stylesheet" href="/web/kit/components.css"><link rel="stylesheet" href="/web/shell/studio.css">
+<style>#side, #main { border: 1px solid #ccc; margin: 8px; }</style></head>
+<body><div id="side"></div><div id="main"></div><div id="scratch"></div>
+<!-- Files (folders, the file viewer, the quick look) through the template layer, driven by test/browser/files.mjs's
+     window.harness (a browser or Playwright calls it). Nothing here talks to a daemon: the ctx is fake. -->
+<script type="module" src="./files.mjs"></script>
+</body></html>

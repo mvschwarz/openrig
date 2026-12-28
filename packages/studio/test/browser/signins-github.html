@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Sign-ins: GitHub on this machine</title>
+<link rel="stylesheet" href="/web/kit/tokens.css"><link rel="stylesheet" href="/web/kit/components.css"><link rel="stylesheet" href="/web/shell/studio.css"></head>
+<body><main id="main"></main>
+<!-- Sign-ins' GitHub card through the real api() over a stubbed wire shaped as the Sign in app answers (its GitHub routes:
+     GET /api/signin/dev/github, POST …/start {}, POST …/signout {}): Sign in, GitHub's page and code, the page noticing the sign-in on its
+     own, Sign out asked in place, and a refused or failed read in its own words. Invented values. -->
+<script type="module">
+import place from "/web/places/accounts/index.mjs";
+import { api } from "/web/shell/api.mjs";
+const GH = "/api/signin/dev/github";
+const IN = { box: "bench-box", current: { claude: { signedIn: true, account: "ada@bench.invalid" }, codex: { signedIn: true } }, attempts: [],
+  accounts: { claude: [{ accountId: "claude-aaaaaaaaaaaa", label: "ada@bench.invalid", active: true }], codex: [{ accountId: "codex-aaaaaaaaaaaa", label: "Bench", active: true }] } };
+const WAITING = { state: "waiting", link: "https://github.com/login/device", code: "WDJB-MJHT", expiresAt: new Date(Date.now() + 600_000).toISOString() };
+let gh = /** @type {any} */ ({ state: "signed_out" }), ghStatus = 200;
+const posts = [];
+const wire = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+window.fetch = async (u, init = {}) => {
+  const p = new URL(String(u), location.href).pathname, method = init.method ?? "GET";
+  if (method === "POST") {
+    posts.push([p, init.body, init.headers?.["content-type"] ?? ""]);
+    if (p === `${GH}/start`) { gh = WAITING; return wire(200, WAITING); }
+    if (p === `${GH}/signout`) { gh = { state: "signed_out" }; return wire(200, gh); }
+    return wire(200, { ok: true });
+  }
+  if (p === GH) return ghStatus === 200 ? wire(200, gh) : ghStatus === 502 ? new Response("bad gateway", { status: 502 }) : wire(ghStatus, gh);
+  if (p === "/api/signin") return wire(200, IN);
+  if (p === "/api/signin/tailscale") return wire(200, { state: "signed_out", loginUrl: null });
+  if (p === "/api/hosts/project-secrets") return wire(200, { state: "unconfigured" });
+  if (p === "/api/studio/place") return wire(200, { access: "owner" });
+  if (p === "/api/studio/agents") return wire(200, { agents: [] });
+  return wire(404, { error: "not here" });
+};
+const ctx = { workspace: "bench-box", api, href: () => "/accounts", go: () => {}, live: () => {} };
+const until = async (f, ms = 3000) => { const t0 = Date.now(); while (!f() && Date.now() - t0 < ms) await new Promise((r) => setTimeout(r, 25)); return f(); };
+window.harness = {
+  async run() {
+    const out = [], check = (name, ok, detail = "") => out.push({ name, ok: !!ok, detail: String(detail).slice(0, 300) });
+    const main = document.getElementById("main");
+    const card = () => main.querySelector("#acct-github");
+    const btn = (act) => card()?.querySelector(`[data-act="${act}"]`);
+    let c = new AbortController();
+    await place.main(main, {}, ctx, c.signal);
+    await until(() => !!card());
+    check("a GitHub card, after Codex, with what it's for", !!card() && card().previousElementSibling?.id === "acct-codex" && card().textContent.includes("Your agents use GitHub to read your code and push their changes."), main.textContent);
+    check("not signed in: the plain line, the state word, and Sign in with GitHub (never the orange button)", card().textContent.includes("Not signed in yet.") && card().textContent.includes("Not signed in")
+      && btn("github-start")?.textContent.trim() === "Sign in with GitHub" && !btn("github-start").classList.contains("primary"), card().textContent);
+
+    // 1. Sign in: the start goes as an empty JSON body; GitHub's page opens in a new tab; the code is there to type, with Copy.
+    btn("github-start").click();
+    await until(() => !!card().querySelector('a[href="https://github.com/login/device"]'));
+    check("Sign in sends POST …/start with {}", JSON.stringify(posts.at(-1)) === JSON.stringify([`${GH}/start`, "{}", "application/json"]), JSON.stringify(posts));
+    const link = card().querySelector('a[href="https://github.com/login/device"]');
+    check("GitHub's own page, in a new tab", link?.target === "_blank" && link.rel.includes("noopener") && link.textContent.includes("Open GitHub's sign-in page"), link?.outerHTML);
+    check("the code to type there, with Copy, and that the page notices", card().querySelector("code.acct-code")?.textContent === "WDJB-MJHT" && !!card().querySelector(".acct-copy")
+      && card().textContent.includes("This page notices when you're done.") && card().textContent.includes("Waiting for you"), card().textContent);
+    // 2. GitHub approved it: the page reads again on its own while it waits (every 5 s) and shows who it signed in as.
+    gh = { state: "signed_in", account: "bench-dev" };
+    await until(() => card()?.textContent.includes("Signed in as bench-dev."), 8000);
+    check("the page notices the sign-in on its own", card().textContent.includes("Signed in as bench-dev. Your agents can read your repositories and push their changes."), card().textContent);
+    // 3. Sign out asks in place: Cancel sends nothing; Sign out sends it, and says where to end it at GitHub.
+    const before = posts.length;
+    btn("github-signout").click(); await until(() => !!card().querySelector('[role="alertdialog"]'));
+    check("Sign out asks first, in one sentence", card().querySelector('[role="alertdialog"]')?.textContent.includes("Sign out of bench-dev? Your agents on this machine can't read or push to GitHub until you sign in again."), card().textContent);
+    btn("github-signout-cancel").click(); await until(() => !card().querySelector('[role="alertdialog"]'));
+    check("Cancel closes it and sends nothing", posts.length === before && !card().querySelector('[role="alertdialog"]'));
+    btn("github-signout").click(); await until(() => !!btn("github-signout-confirm"));
+    btn("github-signout-confirm").click();
+    await until(() => card()?.textContent.includes("Signed out of bench-dev on this machine."));
+    check("Sign out sends POST …/signout with {}", JSON.stringify(posts.at(-1)) === JSON.stringify([`${GH}/signout`, "{}", "application/json"]), JSON.stringify(posts.slice(before)));
+    const revoke = card().querySelector('a[href="https://github.com/settings/applications"]');
+    check("signed out here, and where to end it at GitHub", !!revoke && revoke.target === "_blank" && card().textContent.includes("Not signed in"), card().textContent);
+    c.abort();
+
+    // 4. A read the Sign in app refuses (only this machine's owner): its own words through api(), no state, nothing to press.
+    gh = { error: "Sign in to this machine to sign its agents in." }; ghStatus = 403;
+    c = new AbortController(); main.replaceChildren(); await place.main(main, {}, ctx, c.signal); await until(() => !!card());
+    check("a refused read: the provider's words, no state, no button", card().textContent.includes("Sign in to this machine to sign its agents in.") && !card().querySelector(".acct-state, button"), card().textContent);
+    c.abort();
+    // 5. A read that didn't arrive (a gateway's own 502): Couldn't check, with Try again; never "Not signed in".
+    ghStatus = 502;
+    c = new AbortController(); main.replaceChildren(); await place.main(main, {}, ctx, c.signal); await until(() => !!card());
+    check("a failed read: Couldn't check and Try again", card().textContent.includes("Couldn't check") && /Try again/.test(card().textContent) && !card().textContent.includes("Not signed in"), card().textContent);
+    c.abort();
+    return out;
+  },
+};
+window.harnessReady = true;
+</script>
+</body></html>

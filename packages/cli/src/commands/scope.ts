@@ -112,14 +112,15 @@ function makeStdout(): Stdout {
 }
 
 /** The lifecycle compiler names a mission's workflow by `metadata.name`, so the scaffold records it (quoted: a name
- *  only excludes whitespace and path separators). */
-const missionManifest = (name: string) => `schema: openrig.mission/v0alpha1
+ *  only excludes whitespace and path separators), and its dot-ID as `metadata.id`, the same id its SPEC.md carries. */
+const missionManifest = (name: string, id: string) => `schema: openrig.mission/v0alpha1
 kind: mission
 # The project proof rollup counts only missions whose status is active or
 # release-candidate. A new mission is planned, so it stays outside the rollup
 # until you change this to active (or release-candidate).
 metadata:
   name: ${JSON.stringify(name)}
+  id: ${JSON.stringify(id)}
   status: planned
 composition:
   mission_markdown:
@@ -1501,7 +1502,7 @@ function buildMissionCreateCommand(): Command {
           const enclosing = enclosingMissionsRoot(missionsRoot);
           if (enclosing) {
             for (const node of readParentScope(enclosing).filter((node) => node.id === id)) {
-              rootAdvisories.push(`Mission ID ${id} is already used by ${node.path} in the enclosing project's missions (${enclosing}). Edit this mission's id: before creating its slices, since their ids inherit it. For later missions, set scope.idPrefix (2-3 uppercase letters, such as OPS) in this project's project.yaml, or pass --id.`);
+              rootAdvisories.push(`Mission ID ${id} is already used by ${node.path} in the enclosing project's missions (${enclosing}). Edit this mission's id in both its SPEC.md (id:) and its mission.yaml (metadata.id) before creating its slices, since their ids inherit it. For later missions, set scope.idPrefix (2-3 uppercase letters, such as OPS) in this project's project.yaml, or pass --id.`);
             }
           }
         } catch (error) {
@@ -1574,7 +1575,7 @@ function buildMissionCreateCommand(): Command {
         // New scaffolds author SPEC.md; existing README-backed nodes are never rewritten.
         const readmePath = path.join(absPath, "SPEC.md");
         fs.writeFileSync(readmePath, readmeBody, "utf8");
-        let manifestBody = missionManifest(name);
+        let manifestBody = missionManifest(name, id);
         if (opts.parent !== undefined) {
           const manifest = YAML.parseDocument(manifestBody);
           manifest.setIn(["metadata", "parent"], opts.parent);

@@ -34,11 +34,15 @@ export function yoloEnabled(
 // full RESOURCE TRUST (--approve), which is not a permission policy. ──
 
 /** Claude launch posture flag: floor `--permission-mode acceptEdits`, or the full bypass
- *  (global YOLO, or a per-seat resolved full_bypass policy attachment). */
+ *  (global YOLO, or a per-seat resolved full_bypass policy attachment), or, for a seat on Claude's own mode
+ *  (`nativeDefault`), no flag at all: Claude then starts in a defaultMode from the person's
+ *  settings, else its built-in Auto where it's available (Claude Code 2.1.283 and later), else Manual. A chosen mode,
+ *  a policy's auto and the full bypass still decide first. */
 export function claudePostureFlag(
   env: NodeJS.ProcessEnv = process.env,
   resolvedPosture?: ResolvedLaunchPosture,
   permissionMode?: string,
+  nativeDefault?: boolean,
 ): string {
   if (permissionMode !== undefined) {
     if (!/^[A-Za-z][A-Za-z0-9]*$/.test(permissionMode)) throw new Error("Invalid Claude permission mode");
@@ -47,7 +51,8 @@ export function claudePostureFlag(
   if (resolvedPosture === "auto") {
     return "--permission-mode auto";
   }
-  return yoloEnabled(env, resolvedPosture) ? "--dangerously-skip-permissions" : "--permission-mode acceptEdits";
+  if (yoloEnabled(env, resolvedPosture)) return "--dangerously-skip-permissions";
+  return nativeDefault ? "" : "--permission-mode acceptEdits";
 }
 
 /** Claude Code answers plan-mode turns with Sonnet when its model setting is exactly the alias `haiku` (its own

@@ -13,6 +13,8 @@ import type { NodeBinding } from "../src/domain/runtime-adapter.js";
 
 const CHILD = "11111111-1111-4111-8111-111111111111";
 const PARENT = "22222222-2222-4222-8222-222222222222";
+// The seat whose hooks save a long context's complete text beside its own restore marker and refocus state.
+const SAVED = "owner@rig";
 const roots: string[] = [];
 afterEach(() => { vi.unstubAllEnvs(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 function fixture(managed = false) {
@@ -73,6 +75,8 @@ it.each([
     ...bundledSpecReads,
     ...spellings(f.home).flatMap(home => [
       `Read(/${home}/compaction/restore-pending/owner@rig.json)`,
+      `Read(/${home}/compaction/restore-pending/${SAVED}.json.*.context.txt)`,
+      `Read(/${home}/refocus/${SAVED}__*.context.txt)`,
       `Read(/${home}/plugins/openrig-core/skills/refocusing/SKILL.md)`,
       `Read(/${home}/plugins/openrig-core/skills/claude-compaction-restore/SKILL.md)`,
       `Read(/${home}/compaction/post-compact-extra/owner@rig.md)`,
@@ -450,6 +454,54 @@ it.each([
   await resume.resume("owner@rig", "claude_id", CHILD, f.cwd, "floor", undefined, "acceptEdits", "node", undefined, undefined, false, true, undefined,
     undefined, claudePermissions, undefined, "/native/claude", undefined, undefined, continuation);
   granted(argvOf(f.commands.at(-1)!));
+});
+
+// A continuation keeps the running Claude's captured arguments, so a Manual seat whose Claude started before the decisions reader's
+// grants (or a team seat's, before their ~ spelling) gets them as the restore reads do: through the additive --allowedTools route,
+// on both Claude resume paths, with no recorded seat rules, whatever form the captured settings take, and only once on a second
+// continuation. The captured settings themselves are kept.
+it.each([
+  { shape: "inline JSON settings", captured: ["--settings", JSON.stringify({ permissions: { allow: ["Read(./**)"], ask: ["Bash(git push *)"], deny: ["Bash(rm *)"] } })] },
+  { shape: "a settings file", captured: ["--settings", "/elsewhere/settings.json"] },
+  { shape: "no settings", captured: [] as string[] },
+])("both Claude resume paths give a Manual continuation with $shape the decisions reader's rules, once", async ({ captured }) => {
+  const f = fixture(true);
+  vi.stubEnv("HOME", f.root);
+  vi.stubEnv("OPENRIG_HOME", f.home);
+  const plugin = path.join(f.home, "plugins", "openrig-core");
+  mkdirSync(path.join(plugin, ".claude-plugin"), { recursive: true });
+  writeFileSync(path.join(plugin, ".claude-plugin", "plugin.json"), "{}");
+  const script = path.join(plugin, "skills", "decisions", "scripts", "decisions.mjs");
+  mkdirSync(path.dirname(script), { recursive: true });
+  writeFileSync(script, "");
+  const forms = (at: string) => [`Bash(node ${at})`, `Bash(node ${at} --json)`, `Bash(node ${at} show *)`, `Bash(node ${at} cite *)`];
+  const expected = [...new Set([script, realpathSync(script)])].flatMap(forms).concat(forms("~/instance/plugins/openrig-core/skills/decisions/scripts/decisions.mjs"));
+  const reads = (argv: string[]) => {
+    const at = argv.indexOf("--allowedTools"), end = argv.indexOf("--resume");
+    expect(at, argv.join(" ")).toBeGreaterThan(-1);
+    return argv.slice(at + 1, end).filter(rule => rule.includes("decisions.mjs"));
+  };
+  const kept = (argv: string[]) => { if (captured.length) expect(argv.slice(argv.indexOf("--settings"), argv.indexOf("--settings") + 2)).toEqual(captured); };
+  const adapter = new ClaudeCodeAdapter({ tmux: f.tmux, stateDir: f.home, sessionIdFactory: () => CHILD, claudeManagedLaunch: f.claudeManagedLaunch,
+    fsOps: { readFile: () => "", writeFile: () => {}, exists: () => false, mkdirp: () => {}, copyFile: () => {} } });
+  vi.spyOn(adapter as any, "verifyResumeLaunch").mockResolvedValue({ ok: true });
+  const manual = { ...f.binding, teamPermissionDefault: false, permissionMode: "manual", claudeExecutable: "/native/claude" } as NodeBinding;
+  expect((await adapter.launchHarness({ ...manual, claudeLaunch: { args: [...captured, "--model", "opus"], warnings: [] } }, { name: "owner@rig", resumeToken: CHILD })).ok).toBe(true);
+  const first = argvOf(f.commands.at(-1)!);
+  expect(reads(first)).toEqual(expect.arrayContaining(expected));
+  kept(first);
+  // A second continuation of that Claude: its captured --allowedTools already carries the rules, so none is added again.
+  const again = first.slice(0, first.lastIndexOf("--resume"));
+  expect((await adapter.launchHarness({ ...manual, claudeLaunch: { args: again, warnings: [] } }, { name: "owner@rig", resumeToken: CHILD })).ok).toBe(true);
+  const second = argvOf(f.commands.at(-1)!);
+  for (const rule of expected) expect(second.filter(arg => arg === rule), rule).toHaveLength(1);
+  const resume = new ClaudeResumeAdapter(f.tmux, { openrigHome: f.home, claudeManagedLaunch: f.claudeManagedLaunch });
+  vi.spyOn(resume as any, "verifyResume").mockResolvedValue({ ok: true });
+  await resume.resume("owner@rig", "claude_id", CHILD, f.cwd, "floor", undefined, "manual", "node", undefined, undefined, false, false, undefined,
+    undefined, undefined, undefined, "/native/claude", undefined, undefined, { args: [...captured, "--model", "opus"], warnings: [] });
+  const resumed = argvOf(f.commands.at(-1)!);
+  expect(reads(resumed)).toEqual(expect.arrayContaining(expected));
+  kept(resumed);
 });
 
 // A seat whose working directory is elsewhere reads its own project's mission files without a native prompt: Claude Code

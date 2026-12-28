@@ -125,12 +125,17 @@ export const SETTINGS_VALID_KEYS = [
   "skills.root",
   // OPR.0.7.0.13 (router): the person's recorded yes to OpenRig's one-line seat-skills bootstrap in AGENTS.md / CLAUDE.md.
   "skills.router_line.enabled",
+  // openrig-core skills this machine leaves out of its vendored plugin copy (plugin-vendor-service.ts).
+  "skills.core_leave_out",
   "onboarding.default_pack.enabled",
   "launch.non_interruptive",
   "launch.codex_login_shell",
   "health.context_pressure.warning_percent",
   "health.context_pressure.critical_percent",
   "files.allowlist",
+  // The local Studio Files service's unix socket: the allowlisted roots it serves are saved and versioned through it
+  // (routes/files.ts). Read once at daemon start; empty (the default) leaves every root Core's own. Lockstep with the CLI twin.
+  "files.studio_socket",
   "progress.scan_roots",
   "ui.preview.refresh_interval_seconds",
   "ui.preview.max_pins",
@@ -138,6 +143,9 @@ export const SETTINGS_VALID_KEYS = [
   "ui.timezone",
   // The web UI pages and assets are off unless this is true (read at daemon start).
   "ui.enabled",
+  // A sign-in door's settings file for the managed Studio. This release has no sign-in door, so a set value keeps Studio off (with the
+  // reason) rather than run without the sign-in it asks for; read at every Studio start. Default unset: the local owner's Studio.
+  "studio.environment_file",
   // TUI topology: whether a remote rig's seats may be read through this daemon (off by default).
   "ui.topology_remote_seats",
   // OPR.0.4.0.1 — global cap on simultaneously-live terminals (default 2).
@@ -221,6 +229,8 @@ export const SETTINGS_VALID_KEYS = [
   "terminal.history_limit",
   "terminal.fixed_geometry",
   "terminal.inherit_tmux_environment",
+  // macOS window launcher app choice; CLI-read, twin of the CLI key (#5642).
+  "terminal.macos_app",
   // Slice 15 (OPR.0.7.0.15) — compact command-output defaults; CLI-read, twin of the CLI key.
   "output.compact",
   "output.whoami_peers",
@@ -267,6 +277,9 @@ export const SETTINGS_VALID_KEYS = [
   // only its id (queue-erasure). 0 (default) keeps them.
   "retention.closed_content_days",
   "retention.closed_metadata_days",
+  // A completed send-log message's text goes N days after it was sent (queue-retention scrubAgedSendLogText); who, to whom,
+  // when and the outcome stay. 90 by default; 0 keeps the text. Nothing goes in the first 14 days after it arrives.
+  "retention.send_log_text_days",
   // Where queue erasure appends each erased id and action (JSON lines), for replaying after a restore; empty keeps none.
   "retention.erasure_ledger",
   "retention.watchdog_keep_per_job",
@@ -327,17 +340,20 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "specs.builtins_visible": { primary: "OPENRIG_SPECS_BUILTINS_VISIBLE" },
   "skills.root": { primary: "OPENRIG_SKILLS_ROOT" },
   "skills.router_line.enabled": { primary: "OPENRIG_SKILLS_ROUTER_LINE_ENABLED" },
+  "skills.core_leave_out": { primary: "OPENRIG_SKILLS_CORE_LEAVE_OUT" },
   "onboarding.default_pack.enabled": { primary: "OPENRIG_ONBOARDING_DEFAULT_PACK_ENABLED" },
   "launch.non_interruptive": { primary: "OPENRIG_LAUNCH_NON_INTERRUPTIVE" },
   "launch.codex_login_shell": { primary: "OPENRIG_LAUNCH_CODEX_LOGIN_SHELL" },
   "health.context_pressure.warning_percent": { primary: "OPENRIG_HEALTH_CONTEXT_PRESSURE_WARNING_PERCENT" },
   "health.context_pressure.critical_percent": { primary: "OPENRIG_HEALTH_CONTEXT_PRESSURE_CRITICAL_PERCENT" },
   "files.allowlist": { primary: "OPENRIG_FILES_ALLOWLIST" },
+  "files.studio_socket": { primary: "OPENRIG_FILES_STUDIO_SOCKET" },
   "progress.scan_roots": { primary: "OPENRIG_PROGRESS_SCAN_ROOTS" },
   "ui.preview.refresh_interval_seconds": { primary: "OPENRIG_UI_PREVIEW_REFRESH_INTERVAL_SECONDS" },
   "ui.preview.max_pins": { primary: "OPENRIG_UI_PREVIEW_MAX_PINS" },
   "ui.timezone": { primary: "OPENRIG_UI_TIMEZONE" },
   "ui.enabled": { primary: "OPENRIG_UI_ENABLED" },
+  "studio.environment_file": { primary: "OPENRIG_STUDIO_ENVIRONMENT_FILE" },
   "ui.topology_remote_seats": { primary: "OPENRIG_UI_TOPOLOGY_REMOTE_SEATS" },
   "ui.preview.default_lines": { primary: "OPENRIG_UI_PREVIEW_DEFAULT_LINES" },
   "ui.terminal.max_live_terminals": { primary: "OPENRIG_UI_TERMINAL_MAX_LIVE_TERMINALS" },
@@ -390,6 +406,7 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "terminal.history_limit": { primary: "OPENRIG_TERMINAL_HISTORY_LIMIT" },
   "terminal.fixed_geometry": { primary: "OPENRIG_TERMINAL_FIXED_GEOMETRY" },
   "terminal.inherit_tmux_environment": { primary: "OPENRIG_TERMINAL_INHERIT_TMUX_ENVIRONMENT" },
+  "terminal.macos_app": { primary: "OPENRIG_TERMINAL_MACOS_APP" },
   "output.compact": { primary: "OPENRIG_OUTPUT_COMPACT" },
   "output.whoami_peers": { primary: "OPENRIG_OUTPUT_WHOAMI_PEERS" },
   "output.rebuild_recaps": { primary: "OPENRIG_OUTPUT_REBUILD_RECAPS" },
@@ -418,6 +435,7 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "retention.events_days": { primary: "OPENRIG_RETENTION_EVENTS_DAYS" },
   "retention.closed_content_days": { primary: "OPENRIG_RETENTION_CLOSED_CONTENT_DAYS" },
   "retention.closed_metadata_days": { primary: "OPENRIG_RETENTION_CLOSED_METADATA_DAYS" },
+  "retention.send_log_text_days": { primary: "OPENRIG_RETENTION_SEND_LOG_TEXT_DAYS" },
   "retention.erasure_ledger": { primary: "OPENRIG_RETENTION_ERASURE_LEDGER" },
   "retention.watchdog_keep_per_job": { primary: "OPENRIG_RETENTION_WATCHDOG_KEEP_PER_JOB" },
   "retention.stream_days": { primary: "OPENRIG_RETENTION_STREAM_DAYS" },
@@ -463,17 +481,20 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "specs.builtins_visible": ["specs", "builtinsVisible"],
   "skills.root": ["skills", "root"],
   "skills.router_line.enabled": ["skills", "routerLine", "enabled"],
+  "skills.core_leave_out": ["skills", "coreLeaveOut"],
   "onboarding.default_pack.enabled": ["onboarding", "defaultPack", "enabled"],
   "launch.non_interruptive": ["launch", "nonInterruptive"],
   "launch.codex_login_shell": ["launch", "codexLoginShell"],
   "health.context_pressure.warning_percent": ["health", "contextPressure", "warningPercent"],
   "health.context_pressure.critical_percent": ["health", "contextPressure", "criticalPercent"],
   "files.allowlist": ["files", "allowlist"],
+  "files.studio_socket": ["files", "studioSocket"],
   "progress.scan_roots": ["progress", "scanRoots"],
   "ui.preview.refresh_interval_seconds": ["ui", "preview", "refreshIntervalSeconds"],
   "ui.preview.max_pins": ["ui", "preview", "maxPins"],
   "ui.timezone": ["ui", "timezone"],
   "ui.enabled": ["ui", "enabled"],
+  "studio.environment_file": ["studio", "environmentFile"],
   "ui.topology_remote_seats": ["ui", "topologyRemoteSeats"],
   "ui.preview.default_lines": ["ui", "preview", "defaultLines"],
   "ui.terminal.max_live_terminals": ["ui", "terminal", "maxLiveTerminals"],
@@ -519,6 +540,7 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "terminal.history_limit": ["terminal", "historyLimit"],
   "terminal.fixed_geometry": ["terminal", "fixedGeometry"],
   "terminal.inherit_tmux_environment": ["terminal", "inheritTmuxEnvironment"],
+  "terminal.macos_app": ["terminal", "macosApp"],
   "output.compact": ["output", "compact"],
   "output.whoami_peers": ["output", "whoamiPeers"],
   "output.rebuild_recaps": ["output", "rebuildRecaps"],
@@ -546,6 +568,7 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "retention.events_days": ["retention", "eventsDays"],
   "retention.closed_content_days": ["retention", "closedContentDays"],
   "retention.closed_metadata_days": ["retention", "closedMetadataDays"],
+  "retention.send_log_text_days": ["retention", "sendLogTextDays"],
   "retention.erasure_ledger": ["retention", "erasureLedger"],
   "retention.watchdog_keep_per_job": ["retention", "watchdogKeepPerJob"],
   "retention.stream_days": ["retention", "streamDays"],
@@ -857,17 +880,20 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case "specs.builtins_visible": return true;
     case "skills.root": return DEFAULT_SKILLS_ROOT;
     case "skills.router_line.enabled": return false;
+    case "skills.core_leave_out": return "";
     case "onboarding.default_pack.enabled": return true;
     case "launch.non_interruptive": return false;
     case "launch.codex_login_shell": return false;
     case "health.context_pressure.warning_percent": return 95;
     case "health.context_pressure.critical_percent": return 99;
+    case "files.studio_socket": return ""; // unset: no Studio Files service; every root is Core's own
     // Preview Terminal v0 (PL-018) defaults — match cli/src/config-store.ts.
     case "ui.preview.refresh_interval_seconds": return 3;
     case "ui.preview.max_pins": return 4;
     case "ui.preview.default_lines": return 50;
     case "ui.timezone": return "America/Los_Angeles";
-    case "ui.enabled": return false;
+    case "ui.enabled": return true;
+    case "studio.environment_file": return "";
     case "ui.topology_remote_seats": return false;
     case "recovery.auto_drive_provider_prompts": return false;
     case "recovery.provider_auth_env_allowlist": return "";
@@ -926,6 +952,7 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case "terminal.history_limit": return 10000;
     case "terminal.fixed_geometry": return false;
     case "terminal.inherit_tmux_environment": return false;
+    case "terminal.macos_app": return "";
     case "output.compact": return false;
     case "output.whoami_peers": return 8;
     case "output.rebuild_recaps": return 3;
@@ -960,6 +987,7 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case "retention.events_days": return 0; // 0 = keep; pruning is opt-in
     case "retention.closed_content_days": return 0; // 0 = keep; closed-work erasure is opt-in
     case "retention.closed_metadata_days": return 0;
+    case "retention.send_log_text_days": return 90; // 0 = keep the text
     case "retention.erasure_ledger": return ""; // empty = keep no ledger
     case "retention.watchdog_keep_per_job": return 50;
     case "retention.stream_days": return 30;
@@ -1011,6 +1039,7 @@ function choiceConstraint(choices: readonly string[], message: (raw: string) => 
   });
 }
 const PROVIDER_SELECTED_CHOICES: readonly string[] = ["", "claude", "codex", "claude,codex", "codex,claude"];
+const MACOS_APP_CHOICES: readonly string[] = ["", "ghostty", "terminal", "iterm2"];
 
 function positiveIntegerConstraint(key: string) {
   return (raw: string, coerced: string | number | boolean): void => {
@@ -1048,6 +1077,15 @@ function seatScaleRigListConstraint(raw: string): void {
 }
 
 const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
+  "studio.environment_file": (raw) => {
+    // A sign-in door's settings file: an absolute path, or "" for none (the ordinary local Studio). Set, Studio stays off.
+    if (raw.trim() && !path.isAbsolute(raw.trim())) throw new Error(`Invalid value for studio.environment_file: an absolute path, or "" for none, got "${raw}"`);
+  },
+  "skills.core_leave_out": (raw) => {
+    // Skill folder names, because the daemon moves those folders out of its vendored openrig-core copy.
+    const bad = raw.split(",").map((id) => id.trim()).filter((id) => id && !/^[a-z0-9][a-z0-9-]*$/.test(id));
+    if (bad.length) throw new Error(`Invalid value for skills.core_leave_out: comma-separated openrig-core skill names (e.g. digests), or "" for none; not a skill name: ${bad.join(", ")}`);
+  },
   "retention.recaps_keep": (raw, value) => {
     if (!/^\d+$/.test(raw.trim()) || typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
       throw new Error(`Invalid value for retention.recaps_keep: must be an integer >= 0, got "${raw}"`);
@@ -1067,6 +1105,12 @@ const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
   "policies.seat_scale.opt_in_rigs": seatScaleRigListConstraint,
   "terminal.tmux_server": choiceConstraint(["inherit", "isolated"],
     (raw) => `Invalid value for terminal.tmux_server: must be "inherit" or "isolated", got "${raw}"`),
+  // Check the typed value: a hand-edited ["iterm2"] stringifies to a valid raw.
+  "terminal.macos_app": described({ choices: MACOS_APP_CHOICES }, (raw, value) => {
+    if (typeof value !== "string" || !MACOS_APP_CHOICES.includes(value)) {
+      throw new Error(`Invalid value for terminal.macos_app: must be "", "ghostty", "terminal", or "iterm2", got "${raw}"`);
+    }
+  }),
   // #4166 review: the daemon must reject what the CLI's retryInteger rejects, so both
   // writers stay in lockstep (same bounds, same style as the seat_scale entries above).
   "transport.retry_enabled": (_raw, value) => {
@@ -1280,6 +1324,14 @@ const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
       throw new Error(`Invalid value for retention.closed_metadata_days: must be an integer >= 0 (0 keeps the rows), got "${raw}"`);
     }
   },
+  "retention.send_log_text_days": (raw, coerced) => {
+    // A saved 1000000000000000000000 reads back from the file as the number 1e21, written "1e+21": the same whole number,
+    // so it's kept, never swapped for the 90-day default that would remove text this setting keeps.
+    const r = (raw ?? "").trim();
+    if (!(/^-?\d+$/.test(r) || r === String(coerced)) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 0) {
+      throw new Error(`Invalid value for retention.send_log_text_days: must be an integer >= 0 (0 keeps the text), got "${raw}"`);
+    }
+  },
   // Empty (the default) keeps no erasure ledger; otherwise an absolute file path, kept outside the backed-up data.
   "retention.erasure_ledger": described({ format: "absolute-path-or-empty" }, (raw) => {
     const value = (raw ?? "").trim();
@@ -1327,6 +1379,11 @@ const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
   "decisions.template_dir": described({ format: "absolute-path-or-empty" }, (_raw, value) => {
     if (typeof value !== "string" || (value !== "" && (!path.isAbsolute(value) || value.includes("\0")))) {
       throw new Error("Invalid decisions.template_dir: use an absolute path, or an empty string for the shipped templates only");
+    }
+  }),
+  "files.studio_socket": described({ format: "absolute-path-or-empty" }, (_raw, value) => {
+    if (typeof value !== "string" || (value !== "" && (!path.isAbsolute(value) || value.includes("\0")))) {
+      throw new Error("Invalid files.studio_socket: use the absolute path of the Studio Files service's socket, or an empty string for none");
     }
   }),
   // rig acp serve's receiver when --to isn't given: a team seat, member@rig, or empty for none.
@@ -1704,7 +1761,13 @@ export class SettingsStore {
     }
     const fc = this.readConfigFile();
     const wr = this.resolveWorkspaceRootRaw(fc);
-    const coerced = coerceAndValidate(key, value, wr);
+    let coerced = coerceAndValidate(key, value, wr);
+    // The empty default leaves this key as text. Save valid limits as numbers
+    // for the CLI while preserving the API's handling of other inputs.
+    if (key === "ui.terminal.max_live_terminals" && /^\d+$/.test(value.trim())) {
+      const limit = Number(value);
+      if (Number.isSafeInteger(limit) && limit > 0) coerced = limit;
+    }
     setNestedValue(fc, KEY_TO_PATH[key], coerced);
     if (key === "health.context_pressure.warning_percent" || key === "health.context_pressure.critical_percent") {
       const warning = getNestedValue(fc, KEY_TO_PATH["health.context_pressure.warning_percent"])

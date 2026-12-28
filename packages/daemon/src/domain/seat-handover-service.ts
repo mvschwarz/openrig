@@ -23,6 +23,7 @@ import { declaredCapabilities } from "./connection-contract.js";
 import { SeatHandoverPlanner, parseHandoverSource, SEAT_HANDOVER_SOURCE_CAPABILITIES, type SeatHandoverPlan, type SeatHandoverSource } from "./seat-handover-planner.js";
 import { discoverClaudeConversationRecords, discoverResumeToken } from "./agent-images/resume-token-discovery.js";
 import { resolveRebuildArtifacts } from "./session-source-rebuild-resolver.js";
+import { SEAT_FOLDER_ENV_NAMES, recordSeatFolderEnvInSession, seatFolderEnvWarning } from "./seat-launch-environment.js";
 import { PACKET_PREDATES_RECAP_HINT, type RebuildPrimingChain, type RebuildPredecessorIdentity } from "./rebuild-priming-chain.js";
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, sep } from "node:path";
@@ -158,7 +159,7 @@ export type PredecessorRecapResolver = (args: {
   nodeId: string;
   runtime: string | null;
   sessionName: string;
-}) => PredecessorRecapResolution;
+}) => PredecessorRecapResolution | Promise<PredecessorRecapResolution>;
 
 export interface SeatHandoverMutationResult {
   ok: true;
@@ -291,6 +292,9 @@ interface NodeRow {
   // resolver (OPR.0.7.0.7: a saved seat choice first), not this column alone.
   effort: string | null;
   advisor: string | null;
+  // The member's permission-policy reference (nodes.permission_policy): SEAT_FOLDER_ENV_NAMES
+  // includes OPENRIG_PERMISSION_POLICY, so omitting it here would clear the override instead of carrying it over.
+  permission_policy: string | null;
 }
 
 interface SessionRow {
@@ -701,7 +705,7 @@ export class SeatHandoverService {
     // the resolver ran post-launch, read the successor's fresh sidecar, and honestly found nothing —
     // silently). Resolution is a pure read; nothing downstream of it depends on the launch.
     const rawRecapResolution = this.predecessorRecapResolver
-      ? this.predecessorRecapResolver({ nodeId: node.id, runtime: node.runtime, sessionName: latestSession.session_name })
+      ? await this.predecessorRecapResolver({ nodeId: node.id, runtime: node.runtime, sessionName: latestSession.session_name })
       : undefined;
     // Defensive against the pre-B16 resolver contract (null = silent no-recap): an injected legacy
     // resolver must not crash the handover — its null becomes a named unavailable like every other.
@@ -845,7 +849,7 @@ export class SeatHandoverService {
       // spec (else the running topology drifts from the founder-designed one at every handover).
       // A4-profile: likewise carry the codex config profile (adapter emits -p) — the restore path
       // already threads it; handover must too, or a profile-pinned codex seat reverts at handover.
-      node: { id: node.id, runtime: node.runtime, cwd: node.cwd, ...(codexGuidance.written ? { codexGuidance } : {}), ...(codexRebuildPermissions ? { codexRebuildPermissions } : {}), ...(seatAdditions.additions ? { launchAdditions: seatAdditions.additions } : {}), ...(launchWrapper?.length ? { launchWrapper } : {}), claudePermissions: permissionOverride.claudePermissions, claudeAutoMode: permissionOverride.claudeAutoMode, claudeMcp, codexPermissions: permissionOverride.codexPermissions, kernelAuthority: permissionOverride.kernelAuthority, teamPermissionDefault: permissionOverride.teamPermissionDefault, automaticPermissionFallback: permissionOverride.automaticPermissionFallback, nonInterruptive: this.rigRepo.getRigNonInterruptive(statusResult.status.rig_id), launchPosture: effectivePosture, ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}), model: node.model, effort: readSeatEffort(this.db, node.id)?.effective ?? undefined, advisor: node.advisor ?? undefined, codexConfigProfile: node.codex_config_profile ?? undefined, seatEnv: withPluginDirs(this.rigRepo.getEffectiveSeatEnv(node.id), [corePluginDir, seatSkillDir, ...additionPluginDirs]), ...((corePluginDir || codexCorePluginDir) && node.cwd ? { seatProjectDir: node.cwd } : {}) },
+      node: { id: node.id, runtime: node.runtime, cwd: node.cwd, ...(codexGuidance.written ? { codexGuidance } : {}), ...(codexRebuildPermissions ? { codexRebuildPermissions } : {}), ...(seatAdditions.additions ? { launchAdditions: seatAdditions.additions } : {}), ...(launchWrapper?.length ? { launchWrapper } : {}), claudePermissions: permissionOverride.claudePermissions, claudeAutoMode: permissionOverride.claudeAutoMode, claudeMcp, codexPermissions: permissionOverride.codexPermissions, kernelAuthority: permissionOverride.kernelAuthority, teamPermissionDefault: permissionOverride.teamPermissionDefault, ...(permissionOverride.claudeNativeDefault ? { claudeNativeDefault: true } : {}), automaticPermissionFallback: permissionOverride.automaticPermissionFallback, nonInterruptive: this.rigRepo.getRigNonInterruptive(statusResult.status.rig_id), launchPosture: effectivePosture, ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}), model: node.model, effort: readSeatEffort(this.db, node.id)?.effective ?? undefined, advisor: node.advisor ?? undefined, codexConfigProfile: node.codex_config_profile ?? undefined, permissionPolicy: node.permission_policy ?? undefined, logicalId: statusResult.status.logical_id, seatEnv: withPluginDirs(this.rigRepo.getEffectiveSeatEnv(node.id), [corePluginDir, seatSkillDir, ...additionPluginDirs]), ...((corePluginDir || codexCorePluginDir) && node.cwd ? { seatProjectDir: node.cwd } : {}) },
       departingSessionName: latestSession.session_name,
       occupantGeneration,
       // OPR.0.5.5.5: a fork-sourced successor launches as a NATIVE FORK of the
@@ -1233,6 +1237,7 @@ export class SeatHandoverService {
         launchAdditionNotes: input.launchAdditionNotes, startedWithoutRequired: input.startedWithoutRequired,
         launchWarnings: warnings,
         processLimits: launch.processLimits, cleanup: null,
+        copySeatFolderEnvFrom: stagingSession,
         beforeCommit: async () => {
           const ready = await launch.recheckReady?.();
           if (!ready?.ready) return { ok: false, message: ready?.reason ?? "Claude fork readiness could not be rechecked." };
@@ -1895,6 +1900,11 @@ export class SeatHandoverService {
     expectedPredecessor?: { pane: string; generation: string | undefined };
     /** #2861 item 2: records the failed attempt of a composer-launched successor (returns whether it was recorded). */
     recordFailure?: (failureCode: string) => boolean;
+    /** The staging session to copy the successor's seat-folder vars from (SEAT_FOLDER_ENV_NAMES) at commit,
+     *  for the staged-fork case only - its own commit otherwise only carries runtime+occupantGeneration onto
+     *  the canonical session, so a seat-folder change on the successor (a policy override, say) never reaches
+     *  it. Other call sites omit this and skip the copy. */
+    copySeatFolderEnvFrom?: string;
     /** #2985: this finalization adopts the running successor of a failed handover (`--recover`). */
     recovered?: { attempt: SeatHandoverAttempt; continuity?: "resumed"; conversationUnconfirmed?: string };
   }): Promise<SeatHandoverResult> {
@@ -2041,6 +2051,19 @@ export class SeatHandoverService {
         .catch((error: unknown) => ({ ok: false as const, message: error instanceof Error ? error.message : String(error) }));
       if (written && !written.ok) sessionEnvWarning = `The seat's session environment still names the previous occupant (${written.message}), so a later pane or relaunch in ${discovered.tmuxSession} may start as it.`;
     }
+    // Best-effort, same reasoning as sessionEnvWarning above.
+    let folderEnvWarning: string | undefined;
+    if (input.copySeatFolderEnvFrom) {
+      const stagingSession = input.copySeatFolderEnvFrom;
+      try {
+        const values: Record<string, string | undefined> = {};
+        for (const name of SEAT_FOLDER_ENV_NAMES) values[name] = await this.tmuxAdapter.getSessionEnv(stagingSession, name);
+        folderEnvWarning = seatFolderEnvWarning(discovered.tmuxSession, await recordSeatFolderEnvInSession(this.tmuxAdapter, discovered.tmuxSession, values));
+      } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : String(error);
+        folderEnvWarning = `The successor's seat-folder environment could not be copied onto ${discovered.tmuxSession} (${message}), so a later pane or relaunch there may start without it.`;
+      }
+    }
 
     // B2 (discovered): the successor is an operator-prepared live session we did
     // NOT launch, so no launch token was scraped. Best-effort capture its live
@@ -2093,6 +2116,7 @@ export class SeatHandoverService {
     // #2426: the successor's preparation is named on the result, as a launch names it.
     if (input.launchWarnings?.length && "result" in committed) committed.result.warnings = [...(committed.result.warnings ?? []), ...input.launchWarnings];
     if (sessionEnvWarning && "result" in committed) committed.result.warnings = [...(committed.result.warnings ?? []), sessionEnvWarning];
+    if (folderEnvWarning && "result" in committed) committed.result.warnings = [...(committed.result.warnings ?? []), folderEnvWarning];
     if (snapshotWarning && "result" in committed) committed.result.warnings = [...(committed.result.warnings ?? []), snapshotWarning];
     if (input.processLimits && "result" in committed) committed.result.processLimits = input.processLimits;
     return committed;
@@ -2428,7 +2452,7 @@ export class SeatHandoverService {
 
   private lookupNode(status: SeatStatus): NodeRow {
     return this.db.prepare(
-      "SELECT id, runtime, cwd, model, codex_config_profile, effort, advisor FROM nodes WHERE rig_id = ? AND logical_id = ?"
+      "SELECT id, runtime, cwd, model, codex_config_profile, effort, advisor, permission_policy FROM nodes WHERE rig_id = ? AND logical_id = ?"
     ).get(status.rig_id, status.logical_id) as NodeRow;
   }
 

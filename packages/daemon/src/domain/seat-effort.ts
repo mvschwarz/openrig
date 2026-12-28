@@ -298,14 +298,15 @@ export async function readLaunchedEffort(input: {
   target: string;
   tmux: { getPanePid(target: string): Promise<number | null> };
   listProcesses?: () => NativeProcessRow[] | Promise<NativeProcessRow[]>;
-}): Promise<{ process: NativeProcessRow; emitted: { value: string | null } | null } | null> {
+}): Promise<{ process: NativeProcessRow; fingerprint: string; emitted: { value: string | null } | null } | null> {
   const { runtime, target, tmux, listProcesses } = input;
   const observe = runtime === "claude-code" ? observeClaudePaneRuntime : observeCodexPaneProcess;
-  const process = (await observe({ target, tmux, ...(runtime === "codex" ? { requireArgv: true } : {}),
-    ...(listProcesses ? { listProcesses } : {}) }))?.process;
-  if (!process) return null;
+  const observation = await observe({ target, tmux, ...(runtime === "codex" ? { requireArgv: true } : {}),
+    ...(listProcesses ? { listProcesses } : {}) });
+  if (!observation) return null;
+  const { process, fingerprint } = observation;
   const argv = runtime === "codex" ? codexProcessArgv(process) : processArgv(process.command);
-  if (!argv) return { process, emitted: null };
+  if (!argv) return { process, fingerprint, emitted: null };
   const flag = emittedEffortFromArgv(runtime, argv);
-  return { process, emitted: { value: flag.flag === "present" ? flag.value : null } };
+  return { process, fingerprint, emitted: { value: flag.flag === "present" ? flag.value : null } };
 }

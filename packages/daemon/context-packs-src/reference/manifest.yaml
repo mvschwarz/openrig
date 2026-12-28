@@ -20,6 +20,9 @@ files:
   - path: rig-spec.md
     role: reference
     summary: "The rig specification format."
+  - path: studio-local-install.md
+    role: reference
+    summary: "Local Studio: what its apps need, reaching it through Tailscale Serve, keeping it off the public internet, and finding the address for another computer (linked from operator guidance)."
   - path: tmux-servers.md
     role: reference
     summary: "Choosing the daemon's tmux server, and moving an existing team onto tmux control mode (linked from rig doctor and the daemon's log)."

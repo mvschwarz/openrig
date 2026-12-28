@@ -14,6 +14,13 @@ export interface AppliedLaunchObservation {
   approvalPolicy?: CodexObservedApprovalPolicy | null;
   /** Codex: true when the launch added --no-daemon, false when the probe found no such option; absent when not probed. */
   daemonOptOut?: boolean;
+  /** Codex, plain `-s workspace-write` floor only: true when the launch decided to add
+   *  -c sandbox_workspace_write.network_access=true, false when it decided not to (Codex's configuration then decides);
+   *  absent when no decision was made or recorded. */
+  networkOverride?: boolean;
+  /** Codex: the version the launch's own binary reported, absent when it wasn't read. It decides the form a resume of the
+   *  seat takes (codexResumeKeepsSavedRoots). */
+  codexVersion?: string;
   /** Claude: the autoMode block this launch sent in --settings; null when it sent none, absent when not recorded. */
   claudeAutoMode?: import("./claude-auto-mode.js").AppliedClaudeAutoMode;
   statusLineDecision?: import("./types.js").StatusLineDecision;
@@ -96,6 +103,9 @@ export function observeClaudePermission(flag: string): AppliedLaunchObservation 
   if (flag.trim() === "--dangerously-skip-permissions") {
     return { runtime: "claude-code", axis: "permission", state: "observed", value: "bypassPermissions", reason: "emitted_launch_arguments" };
   }
+  // No flag is a seat on Claude's own mode (claudePostureFlag): the launch chose nothing, so the mode Claude started in
+  // is known only from the seat itself (its hooks' permission_mode).
+  if (flag.trim() === "") return { runtime: "claude-code", axis: "permission", state: "unknown", value: null, reason: "claude_own_mode" };
   return { runtime: "claude-code", axis: "permission", state: "unknown", value: null, reason: "unrecognized_launch_argument" };
 }
 

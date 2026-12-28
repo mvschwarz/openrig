@@ -1,4 +1,5 @@
 import { DeliveryGuardError } from "../domain/seat-delivery-guard.js";
+import type Database from "better-sqlite3";
 import type { Context } from "hono";
 import { expectedConversation, resolveExpectedConversation, resolveVerifiedConversation, type ExpectedConversation } from "../domain/expected-conversation.js";
 import { unknownModelObservation, type CurrentModelReader } from "../domain/model-divergence/current-model-reader.js";
@@ -9,6 +10,7 @@ import { Hono } from "hono";
 import { observeInventoryHandler } from "../domain/request-phase-observer.js";
 import { getSelfHostId } from "../domain/hosts/fanout-contract.js";
 import { NATIVE_SESSIONS_PAGE, nativeSessionsForNode, nativeSessionRecord } from "../domain/native-session-history.js";
+import { readSeatContext } from "../domain/seat-context.js";
 import type { RigRepository } from "../domain/rig-repository.js";
 import type { SessionRegistry } from "../domain/session-registry.js";
 import type { NodeLauncher } from "../domain/node-launcher.js";
@@ -27,6 +29,7 @@ import {
   getNodeInventoryWithContext,
   getNodeDetailWithContext,
   deriveCanonicalFromEntry,
+  type AssignedWorkCounts,
 } from "../domain/node-inventory.js";
 import type { ContextUsageStore } from "../domain/context-usage-store.js";
 import type { RigLifecycleService } from "../domain/rig-lifecycle-service.js";
@@ -46,6 +49,7 @@ import { isCommunityHarnessRuntime } from "../domain/built-in-runtimes.js";
 import { loadCommunityHarnessPreset } from "../domain/community-harness-presets.js";
 import type { PermissionDriftReader } from "../domain/permission-drift-observer.js";
 import { runSyncSiteWhenSlow } from "../domain/sync-site-wrap.js";
+import { nativeIdFromLine } from "../domain/native-record-identity.js";
 
 
 /** The node inventory's synchronous steps run one at a time, each after a turn of the event loop. They're SQLite work
@@ -150,6 +154,100 @@ sessionsRoutes.get("/", (c) => {
   return c.json(sessionRegistry.getSessionsForRig(rigId));
 });
 
+type RigNodesOptions = { full: boolean; skipModel: boolean; assignedByDest?: Map<string, AssignedWorkCounts> };
+
+export async function projectRigNodesPayload(c: Context, rigId: string, opts: RigNodesOptions): Promise<unknown[]> {
+  return (await projectRigsNodesPayload(c, [rigId], opts)).get(rigId)!;
+}
+
+/** Several rigs' node rows, each rig's built as its own GET /api/rigs/:id/nodes builds it, with one model observation for
+ *  all of them. The observation reads every tmux pane (twice) and each seat's record: once per rig, a fleet read cost one
+ *  such pass per rig, which took seconds on a busy host. Rigs are read in the given order; ids are distinct. */
+export async function projectRigsNodesPayload(c: Context, rigIds: readonly string[], opts: RigNodesOptions): Promise<Map<string, unknown[]>> {
+  const built: Array<{ rigId: string; nodes: Awaited<ReturnType<typeof buildRigNodes>> }> = [];
+  for (const rigId of rigIds) built.push({ rigId, nodes: await buildRigNodes(c, rigId, opts) });
+  const deps = getDeps(c);
+  // Slice 13 fix 2 — HOST ATTRIBUTION AT THE SOURCE. A daemon only inventories its own seats, so
+  // every row it serves lives on THIS host; stamping the boot-reconciled self-id here means a
+  // merged multi-host roster stays attributable row-by-row (a roster missing a host is legible as
+  // partial instead of looking authoritative). Explicit null before the boot reconcile: the key is
+  // always present, so "not yet known" is a value, never an absence a consumer can misread.
+  // selfHostId ONLY — never host.name (display-only; the DP4 conflation healthz already refuses).
+  const hostSelfId = getSelfHostId();
+  const modelReader = opts.skipModel ? undefined : c.get("currentModelReader" as never) as CurrentModelReader | undefined;
+  const observations = modelReader ? await modelReader.observeInventory(built.flatMap((rig) => rig.nodes)) : null;
+  // #3513: the Remote Control session the seat's own hooks last reported, for its current occupant and conversation;
+  // null when none applies. An observation with its time ("last seen"), not proof of a live connection.
+  const remoteControlStore = new RemoteControlObservationStore(deps.rigRepo.db);
+  const remoteControlOf = (nodeId: string) => {
+    try {
+      return remoteControlStore.current({ nodeId,
+        isCurrentOccupant: (generation) => deps.sessionRegistry.isOccupantContinuedByAdoption(nodeId, generation) });
+    } catch {
+      return null;
+    }
+  };
+  const out = new Map<string, unknown[]>();
+  let offset = 0;
+  for (const { rigId, nodes } of built) {
+    out.set(rigId, nodes.map((n, i) => ({ ...n, hostSelfId,
+      modelObservation: observations?.[offset + i] ?? unknownModelObservation(opts.skipModel ? "not-requested" : "observer-unavailable"),
+      turnResults: currentTurnResults(deps.rigRepo.db, n),
+      remoteControl: remoteControlOf(n.nodeId),
+    })));
+    offset += nodes.length;
+  }
+  return out;
+}
+
+/** One rig's inventory with its activity, terminal and work: everything but the model observation and the per-seat rows
+ *  added with it. */
+async function buildRigNodes(c: Context, rigId: string, opts: RigNodesOptions) {
+  const deps = getDeps(c);
+  const contextUsageStore = c.get("contextUsageStore" as never) as ContextUsageStore | undefined;
+  const transcriptStore = c.get("transcriptStore" as never) as TranscriptStore | undefined;
+  const inventory = await inventoryStep("nodes.inventory.build", () => contextUsageStore
+    ? getNodeInventoryWithContext(deps.rigRepo.db, rigId, contextUsageStore, transcriptStore)
+    : getNodeInventory(deps.rigRepo.db, rigId));
+  // Slice 15 — enrich with the two new orthogonal primitives. Order is
+  // independent (each enrichment reads its own source), so the chain
+  // composes cleanly with attachAgentActivity. The non-inference
+  // contract is preserved at the data layer; this route is purely
+  // assembling the JSON response.
+  // OPR.0.4.3 healthz-wedge amplification fix: cheap by default (no per-node tmux
+  // capture). Opt into the per-node fallback with ?full=true / ?refresh=true — the
+  // latter already implies a fresh sweep before projection.
+  // The default path reads no pane, so it is one more synchronous step; a full read awaits pane captures, outside.
+  const attachActivity = () => attachAgentActivity(inventory, {
+    ...inventoryCaptureOptions(deps.rigRepo.db, deps.shadowCapture),
+    tmuxAdapter: deps.tmuxAdapter,
+    activityStore: deps.agentActivityStore,
+    structuralActivity: deps.seatStructuralActivityService,
+    // ACTIVITY D1+D2 — the SAME SeatActivityService instance `attachTerminalActivityAndWork` reads
+    // just below. One observation now feeds both the TERMINAL column and the ACTIVITY verdict.
+    //
+    // They can still DISAGREE, deliberately: TERMINAL projects the cached `isActiveWithinWindow`
+    // computed at POLL time, while ACTIVITY re-ages the raw `lastActivityAt` against the REQUEST
+    // clock. When the tmux read has been failing, `pollSeat` leaves the last record in place, so the
+    // cached boolean can stay `true` long after the pane went quiet — TERMINAL keeps reporting that
+    // stale `true` and ACTIVITY refuses it.
+    //
+    // That divergence IS the stale-cache protection working, not an inconsistency to reconcile. Do
+    // not "fix" it by making ACTIVITY trust the cached boolean again: the re-aging is the guard, and
+    // removing it restores a state where an unavailable observation reads as an affirmative liveness
+    // claim.
+    seatActivity: deps.seatActivityService,
+    captureFallback: opts.full,
+  });
+  const withActivity = opts.full ? await attachActivity() : await inventoryStep("nodes.inventory.activity_sync", attachActivity);
+  return inventoryStep("nodes.inventory.terminal_work", () => attachTerminalActivityAndWork(withActivity, {
+    db: deps.rigRepo.db,
+    seatActivity: deps.seatActivityService,
+    agentActivity: deps.agentActivityStore,
+    assignedByDest: opts.assignedByDest,
+  }));
+}
+
 // GET /api/rigs/:rigId/nodes — node inventory projection
 // ?refresh=true triggers a context-monitor re-sample before responding
 // ?model=false skips the model observation (each row reads it as not-requested), for a reader that discards it
@@ -176,74 +274,9 @@ nodesRoutes.get("/", observeInventoryHandler, async (c) => {
     }
   }
 
-  const contextUsageStore = c.get("contextUsageStore" as never) as ContextUsageStore | undefined;
-  const transcriptStore = c.get("transcriptStore" as never) as TranscriptStore | undefined;
-  const inventory = await inventoryStep("nodes.inventory.build", () => contextUsageStore
-    ? getNodeInventoryWithContext(deps.rigRepo.db, rigId, contextUsageStore, transcriptStore)
-    : getNodeInventory(deps.rigRepo.db, rigId));
-  // Slice 15 — enrich with the two new orthogonal primitives. Order is
-  // independent (each enrichment reads its own source), so the chain
-  // composes cleanly with attachAgentActivity. The non-inference
-  // contract is preserved at the data layer; this route is purely
-  // assembling the JSON response.
-  // OPR.0.4.3 healthz-wedge amplification fix: cheap by default (no per-node tmux
-  // capture). Opt into the per-node fallback with ?full=true / ?refresh=true — the
-  // latter already implies a fresh sweep above.
   const full = c.req.query("full") === "true" || refresh;
-  // The default path reads no pane, so it is one more synchronous step; a full read awaits pane captures, outside.
-  const attachActivity = () => attachAgentActivity(inventory, {
-    ...inventoryCaptureOptions(deps.rigRepo.db, deps.shadowCapture),
-    tmuxAdapter: deps.tmuxAdapter,
-    activityStore: deps.agentActivityStore,
-    structuralActivity: deps.seatStructuralActivityService,
-    // ACTIVITY D1+D2 — the SAME SeatActivityService instance `attachTerminalActivityAndWork` reads
-    // just below. One observation now feeds both the TERMINAL column and the ACTIVITY verdict.
-    //
-    // They can still DISAGREE, deliberately: TERMINAL projects the cached `isActiveWithinWindow`
-    // computed at POLL time, while ACTIVITY re-ages the raw `lastActivityAt` against the REQUEST
-    // clock. When the tmux read has been failing, `pollSeat` leaves the last record in place, so the
-    // cached boolean can stay `true` long after the pane went quiet — TERMINAL keeps reporting that
-    // stale `true` and ACTIVITY refuses it.
-    //
-    // That divergence IS the stale-cache protection working, not an inconsistency to reconcile. Do
-    // not "fix" it by making ACTIVITY trust the cached boolean again: the re-aging is the guard, and
-    // removing it restores a state where an unavailable observation reads as an affirmative liveness
-    // claim.
-    seatActivity: deps.seatActivityService,
-    captureFallback: full,
-  });
-  const withActivity = full ? await attachActivity() : await inventoryStep("nodes.inventory.activity_sync", attachActivity);
-  const withTerminalAndWork = await inventoryStep("nodes.inventory.terminal_work", () => attachTerminalActivityAndWork(withActivity, {
-    db: deps.rigRepo.db,
-    seatActivity: deps.seatActivityService,
-    agentActivity: deps.agentActivityStore,
-  }));
-  // Slice 13 fix 2 — HOST ATTRIBUTION AT THE SOURCE. A daemon only inventories its own seats, so
-  // every row it serves lives on THIS host; stamping the boot-reconciled self-id here means a
-  // merged multi-host roster stays attributable row-by-row (a roster missing a host is legible as
-  // partial instead of looking authoritative). Explicit null before the boot reconcile: the key is
-  // always present, so "not yet known" is a value, never an absence a consumer can misread.
-  // selfHostId ONLY — never host.name (display-only; the DP4 conflation healthz already refuses).
-  const hostSelfId = getSelfHostId();
   const skipModel = c.req.query("model") === "false";
-  const modelReader = skipModel ? undefined : c.get("currentModelReader" as never) as CurrentModelReader | undefined;
-  const observations = modelReader ? await modelReader.observeInventory(withTerminalAndWork) : null;
-  // #3513: the Remote Control session the seat's own hooks last reported, for its current occupant and conversation;
-  // null when none applies. An observation with its time ("last seen"), not proof of a live connection.
-  const remoteControlStore = new RemoteControlObservationStore(deps.rigRepo.db);
-  const remoteControlOf = (nodeId: string) => {
-    try {
-      return remoteControlStore.current({ nodeId,
-        isCurrentOccupant: (generation) => deps.sessionRegistry.isOccupantContinuedByAdoption(nodeId, generation) });
-    } catch {
-      return null;
-    }
-  };
-  const nodes = withTerminalAndWork.map((n, i) => ({ ...n, hostSelfId,
-    modelObservation: observations?.[i] ?? unknownModelObservation(skipModel ? "not-requested" : "observer-unavailable"),
-    turnResults: currentTurnResults(deps.rigRepo.db, n),
-    remoteControl: remoteControlOf(n.nodeId),
-  }));
+  const nodes = await projectRigNodesPayload(c, rigId, { full, skipModel });
   return c.json(nodes);
 });
 
@@ -267,6 +300,19 @@ nodesRoutes.get("/:logicalId/native-sessions", (c) => {
   const page = nativeSessionsForNode(deps.rigRepo.db, node.id, { limit, cursor });
   if (!page) return c.json({ error: "invalid_cursor", message: `'${cursor}' isn't one of this seat's native sessions. Start again without cursor.` }, 400);
   return c.json({ nodeId: node.id, ...page });
+});
+
+// GET /api/rigs/:rigId/nodes/:logicalId/context
+// What this seat was told, in the order it meets it, each piece with where it came from (seat-context.ts). Read-only:
+// the launch record, the seat's guidance file as it is now, its skills and the pointers it is told to run.
+nodesRoutes.get("/:logicalId/context", (c) => {
+  const rigId = c.req.param("rigId")!;
+  const logicalId = c.req.param("logicalId")!;
+  const deps = getDeps(c);
+  if (!deps.rigRepo.getRig(rigId)) return c.json({ error: `Rig "${rigId}" not found. List rigs with: rig ps` }, 404);
+  const context = readSeatContext(deps.rigRepo.db, rigId, logicalId);
+  if (!context) return c.json({ error: `Node "${logicalId}" not found in rig "${rigId}". Check node IDs with: rig ps --nodes` }, 404);
+  return c.json(context);
 });
 
 nodesRoutes.get("/:logicalId", async (c) => {
@@ -398,7 +444,7 @@ nodesRoutes.post("/:logicalId/launch", async (c) => {
     if (!restoreOrchestrator) {
       return c.json({ ok: false, code: "internal_error", error: "Restore orchestrator not available" }, 500);
     }
-    const result = await restoreOrchestrator.launchSingleNode(rigId, node.logicalId, { snapshotId: body.snapshotId, ...(keepModel ? { keepModel } : {}), ...(await resumeLaunchOpts(c)) });
+    const result = await restoreOrchestrator.launchSingleNode(rigId, node.logicalId, { expectedNodeId: node.id, snapshotId: body.snapshotId, ...(keepModel ? { keepModel } : {}), ...(await resumeLaunchOpts(c)) });
     if (!result.ok) {
       return c.json(result, narrowLaunchErrorStatus(result.code));
     }
@@ -482,7 +528,7 @@ nodesRoutes.post("/launch-subset", async (c) => {
   }
   const result = body.plan === true
     ? restoreOrchestrator.planNodeSubset(rigId, seats, { holdReason: body.holdReason, snapshotId: body.snapshotId, nonTargetMode: body.nonTargetMode })
-    : await restoreOrchestrator.launchNodeSubset(rigId, seats, { holdReason: body.holdReason, snapshotId: body.snapshotId, ...(await resumeLaunchOpts(c)) });
+    : await restoreOrchestrator.launchNodeSubset(rigId, seats, { holdReason: body.holdReason, snapshotId: body.snapshotId, namedSeats: true, ...(await resumeLaunchOpts(c)) });
   if (!result.ok) {
     return c.json({ ...result, ...ambiguity }, narrowLaunchErrorStatus(result.code));
   }
@@ -922,13 +968,9 @@ function serveNativeRecord(c: Context, o: {
         pending += chunk.subarray(0, n).toString("utf8"); offset += n;
         for (let newline = pending.indexOf("\n"); newline >= 0; newline = pending.indexOf("\n")) {
           const line = pending.slice(0, newline); pending = pending.slice(newline + 1);
-          let row;
-          try { row = JSON.parse(line); } catch { /* explicit no-answer below */ }
-          if (o.runtime === "codex") {
-            nativeId = row?.type === "session_meta" && typeof row.payload?.id === "string" ? row.payload.id : "";
-            break;
-          }
-          if (typeof row?.sessionId === "string") { nativeId = row.sessionId; break; }
+          // The one identity rule (native-record-identity.ts), shared with the overhead read.
+          nativeId = nativeIdFromLine(line, o.runtime);
+          if (nativeId !== undefined) break;
         }
       }
       if (nativeId !== o.sessionId) {

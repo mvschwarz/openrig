@@ -12,13 +12,12 @@ import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { basename, join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { getDefaultOpenRigPath } from "../openrig-compat.js";
-import { BUILT_IN_RUNTIMES, isCommunityHarnessRuntime } from "./built-in-runtimes.js";
+import { BUILT_IN_RUNTIMES, isCommunityHarnessName, isCommunityHarnessRuntime } from "./built-in-runtimes.js";
 
 export { BUILT_IN_RUNTIMES, isCommunityHarnessRuntime };
 
 export const COMMUNITY_HARNESS_PRESET_FORMAT = 1;
 const FIELDS = ["format", "name", "command", "maintainer", "limits", "launch_result", "names_conversation", "resume", "startup_assisted", "first_input", "runner", "passes_model", "launch_wrapper", "protocol", "activity_hooks", "model_catalog"] as const;
-const NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
 
 export type CommunityHarnessProtocol = "pi-rpc";
 
@@ -233,7 +232,7 @@ export function loadCommunityHarnessPreset(name: string, dir: string = community
       diagnostic: { field: "name", reason: "A community harness preset cannot use a built-in runtime name." } };
   }
   // The name check comes first: it keeps a runtime name from reaching outside the directory.
-  if (!NAME.test(name)) {
+  if (!isCommunityHarnessName(name)) {
     if (name === basename(name) && !name.startsWith(".") && existsSync(path)) {
       return { ok: false, kind: "incompatible", path,
         message: `community harness "${name}": the preset at ${path} can't be used: its name must be lowercase letters, digits and hyphens, starting with a letter or digit`,

@@ -33,6 +33,8 @@ let app: Hono;
 let senderDb: Database.Database | undefined;
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+/** The conversation a paired seat is bound to, as its own machine names it. */
+const EXPECTED = { nodeId: "node-1", sessionName: "worker-a@team", runtime: "claude-code", nativeId: "conv-1" };
 const failWith = (code: string) => Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error(code), { code }) });
 
 beforeEach(() => {
@@ -149,7 +151,7 @@ it("an unknown or ssh-registered machine is refused before any connection, and l
   expect(unknown).toMatchObject({ status: 404, data: { ok: false, host: "box9", error: "unknown_host" } });
   const ssh = await send({ session: "dev-impl@lab", text: "hello", host: "box3" }, "dev-lead@lab");
   expect(ssh).toMatchObject({ status: 409, data: { error: "unsupported_transport" } });
-  for (const extra of [{ submitOnly: true }, { deliveryId: "d-1" }]) {
+  for (const extra of [{ submitOnly: true }, { expectedIdentity: EXPECTED, expectedActivity: { eventSeq: 1, occupantGeneration: "g-1" } }]) {
     const out = await send({ session: "dev-impl@lab", text: "hello", host: "box2", ...extra }, "dev-lead@lab");
     expect(out).toMatchObject({ status: 400, data: { reason: "remote_send_unsupported_option" } });
   }
@@ -325,11 +327,96 @@ it("still sends to an unlisted seat on the same machine, and still captures a li
 });
 
 it("keeps the existing refusals of local-only options to another machine first, unchanged for a listed seat", async () => {
-  for (const extra of [{ submitOnly: true }, { deliveryId: "d-1" }]) {
+  for (const extra of [{ submitOnly: true }, { expectedIdentity: EXPECTED, expectedActivity: { eventSeq: 1, occupantGeneration: "g-1" } }]) {
     const out = await send({ session: "lead-desk@team", text: "hello", host: "box4", ...extra }, "sender-a@team");
     expect(out).toMatchObject({ status: 400, data: { reason: "remote_send_unsupported_option" } });
   }
   expect(calls).toHaveLength(0);
+});
+
+// A checked send to another machine's seat: that machine's own checked send answers it, as it answers a local one.
+it("a checked send goes to that machine's send-expected with its delivery id and expected conversation, and its receipt comes back", async () => {
+  answer = async () => json(200, { ok: true, sessionName: "worker-a@team", sent: true, verified: false,
+    identityContract: 1, checkedIdentity: EXPECTED, outboxIds: ["studio-1"] });
+  const out = await send({ session: "worker-a@team", text: "Which audience?", host: "box2", deliveryId: "studio-1", expectedIdentity: EXPECTED }, "sender-a@team");
+  expect(out.status).toBe(200);
+  expect(out.data).toMatchObject({ ok: true, host: "box2", outcome: "delivered", identityContract: 1, checkedIdentity: EXPECTED, outboxIds: ["studio-1"] });
+  expect(calls).toHaveLength(1);
+  expect(calls[0]!.url).toBe("http://box2.test:7433/api/transport/send-expected");
+  expect(calls[0]!.body).toMatchObject({ session: "worker-a@team", deliveryId: "studio-1", expectedIdentity: EXPECTED, exactText: "Which audience?" });
+  expect(calls[0]!.headers["X-OpenRig-Session"]).toBe("sender-a@team@host-self");
+  expect(local.send).not.toHaveBeenCalled();
+});
+
+it("this machine's own checked-send path forwards the same way", async () => {
+  const res = await app.request("/api/transport/send-expected", { method: "POST",
+    headers: { "Content-Type": "application/json", "X-OpenRig-Session": "sender-a@team" },
+    body: JSON.stringify({ session: "worker-a@team", text: "hello", host: "box2", deliveryId: "studio-2", expectedIdentity: EXPECTED }) });
+  expect(res.status).toBe(200);
+  expect(calls.map((c) => c.url)).toEqual(["http://box2.test:7433/api/transport/send-expected"]);
+  expect(calls[0]!.body).toMatchObject({ deliveryId: "studio-2", expectedIdentity: EXPECTED });
+});
+
+it("a delivery id without an expected conversation goes to that machine's own send route", async () => {
+  const out = await send({ session: "worker-a@team", text: "hello", host: "box2", deliveryId: "studio-3" }, "sender-a@team");
+  expect(out).toMatchObject({ status: 200, data: { ok: true, outcome: "delivered" } });
+  expect(calls.map((c) => c.url)).toEqual(["http://box2.test:7433/api/transport/send"]);
+  expect(calls[0]!.body).toMatchObject({ deliveryId: "studio-3" });
+  expect(calls[0]!.body).not.toHaveProperty("expectedIdentity");
+});
+
+it("a plain send to another machine carries no delivery id or expected conversation", async () => {
+  await send({ session: "worker-a@team", text: "hello", host: "box2" }, "sender-a@team");
+  expect(calls[0]!.url).toBe("http://box2.test:7433/api/transport/send");
+  expect(calls[0]!.body).not.toHaveProperty("deliveryId");
+  expect(calls[0]!.body).not.toHaveProperty("expectedIdentity");
+});
+
+it("an invalid expected conversation is refused here, before any connection", async () => {
+  const out = await send({ session: "worker-a@team", text: "hello", host: "box2", expectedIdentity: { nodeId: "n" } }, "sender-a@team");
+  expect(out).toMatchObject({ status: 400, data: { reason: "invalid_expected_identity" } });
+  expect(calls).toHaveLength(0);
+});
+
+it("an older machine without a checked send answers 404, and nothing was sent: said so, not as a refusal of the seat", async () => {
+  answer = async (call) => json(404, { error: "not_found", path: new URL(call.url).pathname });
+  const out = await send({ session: "worker-a@team", text: "hello", host: "box2", deliveryId: "studio-4", expectedIdentity: EXPECTED }, "sender-a@team");
+  expect(out).toMatchObject({ status: 409, data: { ok: false, host: "box2", outcome: "unsupported", sent: false, reason: "remote_checked_send_unsupported" } });
+  expect(out.data.error).toMatch(/without a checked send, so nothing was sent/);
+  expect(calls).toHaveLength(1);
+  // A missing seat on a current machine is that machine's own refusal, as before.
+  answer = async () => json(404, { ok: false, reason: "session_missing", error: "Session 'worker-b@team' not found" });
+  const missing = await send({ session: "worker-b@team", text: "hello", host: "box2", deliveryId: "studio-5", expectedIdentity: { ...EXPECTED, sessionName: "worker-b@team" } }, "sender-a@team");
+  expect(missing.data).toMatchObject({ outcome: "refused", remoteStatus: 404 });
+});
+
+it("a repeat under a delivery id is that machine's answer, with what it means for the person; nothing is typed here", async () => {
+  for (const [reason, says] of [
+    ["delivery_already_attempted", /^This request typed nothing\. That machine has an earlier send under this delivery id that may already have been typed, or may still be in progress: check its own result, the seat's conversation and its input line\. Don't send it again under a new delivery id because it isn't in the conversation yet; a new id is a separate, second input, not a retry\. sent:false and inputPhase here describe this request, not the earlier send\.$/],
+    ["delivery_identity_conflict", /Nothing was typed: that machine has a different message, or another conversation, under this delivery id/],
+  ] as const) {
+    answer = async () => json(409, { ok: false, sent: false, inputPhase: "not_reached", reason, identityContract: 1, outboxIds: ["studio-6"] });
+    const out = await send({ session: "worker-a@team", text: "hello", host: "box2", deliveryId: "studio-6", expectedIdentity: EXPECTED }, "sender-a@team");
+    expect(out.data, reason).toMatchObject({ ok: false, outcome: "refused", remoteStatus: 409, remote: { reason } });
+    expect(out.data.guidance, reason).toMatch(says);
+  }
+  // A reason that names no repeat, even one that's a property name, carries no such guidance.
+  for (const reason of ["expected_identity_mismatch", "constructor"]) {
+    answer = async () => json(409, { ok: false, sent: false, inputPhase: "not_reached", reason });
+    const other = await send({ session: "worker-a@team", text: "hello", host: "box2", deliveryId: "studio-6", expectedIdentity: EXPECTED }, "sender-a@team");
+    expect(other.data, reason).not.toHaveProperty("guidance");
+  }
+  // Without a delivery id, the same refusal carries no such guidance.
+  answer = async () => json(409, { ok: false, sent: false, inputPhase: "not_reached", reason: "delivery_identity_conflict" });
+  const plain = await send({ session: "worker-a@team", text: "hello", host: "box2" }, "sender-a@team");
+  expect(plain.data).not.toHaveProperty("guidance");
+  expect(local.send).not.toHaveBeenCalled();
+});
+
+it("a checked send whose answer is lost on the way back is unconfirmed, never failed", async () => {
+  answer = async () => { throw failWith("ECONNRESET"); };
+  const out = await send({ session: "worker-a@team", text: "hello", host: "box2", deliveryId: "studio-7", expectedIdentity: EXPECTED }, "sender-a@team");
+  expect(out).toMatchObject({ status: 202, data: { ok: false, outcome: "unconfirmed" } });
 });
 
 // A broadcast naming another machine is that machine's to resolve and send, with this relay's typing_off list held.
@@ -353,6 +440,17 @@ it("a broadcast naming another machine goes to that machine's own broadcast rout
   // A raw broadcast stays raw there, and the host isn't carried.
   expect(calls[0]!.body).not.toHaveProperty("envelopeSender");
   expect(calls[0]!.body).not.toHaveProperty("host");
+  expect(local.broadcast).not.toHaveBeenCalled();
+});
+
+it.each([
+  [{ waitForIdleMs: -5 }],
+  [{ waitForIdleMs: 1000, force: true }],
+])("a broadcast naming another machine with a wait it can't use (%j) is answered here, and nothing goes to that machine", async (wait) => {
+  answer = fanned("worker-a@other");
+  const out = await broadcast({ rig: "other", text: "standup in 5", host: "box2", ...wait }, "sender-a@team");
+  expect(out).toMatchObject({ status: 400, data: { ok: false, reason: "invalid_wait_for_idle" } });
+  expect(calls).toHaveLength(0);
   expect(local.broadcast).not.toHaveBeenCalled();
 });
 

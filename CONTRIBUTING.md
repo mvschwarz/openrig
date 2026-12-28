@@ -77,7 +77,12 @@ scripts remain blocked. Keep these approvals in the project, without changing
 user or global npm settings.
 
 `npm test` builds the daemon and runs repository checks before the package suites. Read the
-specific failure. Each shipped skill has one editable home in this repository (see
+specific failure. The whole run can take hours on a small machine: about four on a 2-CPU machine
+with 4 GB of memory. While you work, run only the package you changed, for example
+`npm run test -w packages/cli`, or a single file with `npx vitest run test/<name>.test.ts` from
+that package's folder. To run a whole package suite in parts, give vitest's `--shard` option, for
+example `npm run test -w packages/daemon -- --shard=1/12` through `--shard=12/12`. CI splits the
+daemon suite the same way. Each shipped skill has one editable home in this repository (see
 ["A shipped skill" in ARCHITECTURE.md](ARCHITECTURE.md#a-shipped-skill)). Edit its home, run
 `npm run mirror-skills` to regenerate its other copies and refresh the digests, then run
 `npm run mirror-skills:check` and commit the result. The apply reads nothing outside the repository.
@@ -112,6 +117,10 @@ your working copy.
   and what was simulated; a stub alone does not prove the native interaction works.
 - Do not edit `CHANGELOG.md`. Maintainers write release notes at the tag.
 - Do not bump versions.
+- If the change touches dependencies, bin entries, build scripts or files a package ships, also
+  run `npm run build:package`, which assembles the publishable `@openrig/cli`. It leaves an
+  assembled copy of the daemon in `packages/cli/daemon/`. If you change daemon source after that,
+  run it again or delete that folder, or `npm test` can fail on the stale copy.
 - Match the surrounding style. `npm run lint` typechecks; it does not format code.
 - Write commit messages in the form the log already uses: `fix(cli): …`, `feat(daemon): …`,
   `docs(reference): …`, `test: …`.
@@ -147,6 +156,12 @@ clarifying question or run the reproduction; a maintainer makes the merge decisi
 - **Using a coding agent?** Claude Code and Codex load the repository's `developing-openrig` skill
   when they work in this checkout (`.claude/skills/` and `.agents/skills/`). It points at the maps
   above and at what to run before you push.
+- **Want a team of agents on it?** [Workshop](https://github.com/mvschwarz/openrig-world/tree/main/rigs/workshop)
+  is a four-seat OpenRig team that works in a clone of this repository: a lead that scopes your goal and
+  hands it on, a builder, a QA seat and a reviewer, on Claude Code and Codex by default. In an OpenRig
+  clone its seats also load the `developing-openrig` skill. Its README says what you need first, how to
+  keep OpenRig's local setup files out of your commits, and how to install it ("Run it"). Its seats run with
+  permission prompts off, so read its "Permissions" section before you start.
 - Repository reference: `docs/reference/`; user documentation: [openrig.dev/docs](https://openrig.dev/docs).
 - Skills: `packages/daemon/specs/agents/shared/skills/`, plugin skills under
   `packages/daemon/assets/plugins/`, and `skills/_canonical/`; static context-pack sources:

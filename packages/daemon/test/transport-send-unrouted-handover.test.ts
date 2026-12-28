@@ -92,6 +92,16 @@ describe("an unsigned send to one team seat says it created no task or return ro
     expect(String(body.warning)).not.toContain("--return-route auto");
   });
 
+  // An unsigned "catch me up" to a kernel seat was answered in that seat's pane, which the asker could only read by capturing
+  // it. The notice says where the answer to the declared-sender task comes back, and how to read it whole.
+  it("the sign-it notice says the seat's answer comes back on that task, read whole with rig queue show --full", async () => {
+    const advisor = [{ sessionName: "advisor-lead@kernel", rigName: "kernel" }];
+    const body = (await (await post({ sessions: advisor, result: { ...sent, sessionName: "advisor-lead@kernel" } })).json()) as Record<string, unknown>;
+    expect(String(body.warning)).toContain("rig queue create --source <you>@external");
+    expect(String(body.warning)).toContain("The seat's answer comes back on that task, not on its screen: once the task is closed, "
+      + "`rig queue show <id> --full`, with the ID the create printed, gives who closed it and their whole note.");
+  });
+
   // Whether the destination is a terminal seat is read from the destination, as send() reads it, not from the result: a raw
   // send, --dangerously-interact or an MCP rig_send carries no exactText, so the result never says envelopeOmitted.
   const shell = [{ sessionName: "shell@my-team", rigName: "my-team" }];

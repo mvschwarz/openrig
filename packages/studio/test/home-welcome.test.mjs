@@ -1,0 +1,33 @@
+// Home's Welcome after the first post: Home opens on the Press, the Welcome heads Home's list, and its address shows it without the
+// Press's before-first line. Before the first post it's what Home opens on (say-hello.test.mjs, press-first-due.test.mjs).
+import test from "node:test";
+import assert from "node:assert/strict";
+import home, { parseRoute, routeHref, spineTpl, WWORDS } from "../web/places/home/index.mjs";
+import { fakeEl, toHtml } from "./browser/tpl-string.mjs";
+
+const LEAD = "dev-build@starter";
+const ctxOf = (press) => ({ lead: LEAD, workspace: "W", api: async (u) => (String(u).startsWith("/api/places/home/press") ? press : String(u) === "/api/studio/agents" ? { agents: [{ id: LEAD, name: "Dev Build" }] } : {}),
+  href: (t) => (t.agent ? `/agents/${t.agent}?tab=${t.tab}` : "/"), go() {}, live() {}, store: { get: () => null, set() {} } });
+const drawMain = async (press, route = {}) => { const el = fakeEl({ innerHTML: "", addEventListener() {}, querySelector: () => null }); await home.main(el, route, ctxOf(press), new AbortController().signal); return el.innerHTML; };
+
+test("the Welcome's address round-trips, on Home's own path only", () => {
+  assert.deepEqual(parseRoute([], { welcome: "1" }), { welcome: true });
+  assert.equal(routeHref({ welcome: true }), "?welcome=1");
+  assert.equal(parseRoute(["2026-01-05"], { welcome: "1" }).welcome, undefined, "a day's address isn't the Welcome");
+});
+
+test("after the first post, the Welcome opens from Home's list without the Press's before-first line; the spine always leads with it", async () => {
+  const press = { ok: true, empty: false, groups: [], today: "2026-01-05", opening: null };
+  const w = await drawMain(press, { welcome: true });
+  assert.match(w, /<h2>Welcome to your Studio<\/h2>/);
+  assert.match(w, /data-welcome-talk>Talk to Dev Build →<\/a>/);
+  assert.doesNotMatch(w, /land here by day|first post comes|The Press is off/, "the Press's before-first line is only for an empty Press");
+  assert.doesNotMatch(await drawMain(press, {}), /Welcome to your Studio/, "with a post, Home opens on the Press, not the Welcome");
+  const spine = toHtml(spineTpl(press, {}, ctxOf(press), new Map()));
+  assert.match(spine, new RegExp(`href="/home\\?welcome=1"[^>]*>.*${WWORDS.row}`));
+  assert.doesNotMatch(spine, /href="\/home\?welcome=1" aria-current="page"/, "on the Press, the Welcome isn't the current row");
+  const onWelcome = toHtml(spineTpl(press, { welcome: true }, ctxOf(press), new Map()));
+  assert.match(onWelcome, /href="\/home\?welcome=1" aria-current="page"/);
+  const empty = toHtml(spineTpl({ ok: true, empty: true, groups: [] }, {}, ctxOf(press), new Map()));
+  assert.match(empty, /href="\/home\?welcome=1" aria-current="page"/, "an empty Press opens on the Welcome, so it's the current row");
+});

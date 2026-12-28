@@ -13,6 +13,8 @@ vi.mock("../src/daemon-lifecycle.js", async (original) => {
     getDaemonStatus: vi.fn(async () => ({ state: "stopped" })),
     startDaemon: vi.fn(async () => ({ pid: 4242, port: 7433, host: "127.0.0.1" })),
     waitForKernelReady: vi.fn(),
+    // The start reports its Studio after the daemon binds; no daemon runs here, so these cases see none configured.
+    waitForStudioReady: vi.fn(async () => ({ state: "not-configured" as const })),
   };
 });
 // The held-seat read goes to the daemon this start reports; never a real one from a test.
@@ -92,7 +94,74 @@ it("a partial_ready kernel names the seat that needs attention and why, and any 
   expect(process.exitCode).toBeUndefined();
 });
 
+// #5275: every seat started and none was signed in. "Ready" would tell the person the seats can help, so the kernel reads as
+// started, each Claude seat's sign-in is listed, and the exit status stays 0 (the wait was for the kernel to start).
+it("a kernel whose Claude sign-in wasn't confirmed reads as started, not ready, and lists each Claude seat's sign-in", async () => {
+  const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
+  vi.mocked(checkKernelAttention).mockResolvedValue({
+    attention: [{ seat: "operator-agent@kernel", reason: "provider_auth_error (authentication_failed)", waitingOnPerson: false }],
+    unknown: [],
+    signIn: { note, seats: ["advisor-lead@kernel", "operator-agent@kernel"], confirmed: [], unconfirmed: ["advisor-lead@kernel"],
+      signedOut: ["operator-agent@kernel"] } });
+  await startWaiting({ ok: true, kernelState: "ready", variant: "rig-claude-only.yaml", signInUnconfirmed: note });
+  expect(checkKernelAttention).toHaveBeenCalledTimes(1);
+  expect(logs).toEqual(expect.arrayContaining([
+    "Kernel started, but its Claude seats' sign-in isn't confirmed (kernel_state=ready); variant=rig-claude-only.yaml",
+    `  ${note}`,
+    "  operator-agent@kernel needs attention: provider_auth_error (authentication_failed). Look at it with: rig capture operator-agent@kernel",
+    "  advisor-lead@kernel: Claude sign-in not confirmed. It hasn't finished a turn and has no sign-in failure recorded, so OpenRig can't tell whether it can work. Look at it with: rig capture advisor-lead@kernel",
+    // The proven recovery for the seat that failed its sign-in, never rig seat continue.
+    '    rig seat launch operator-agent@kernel --fresh --stop --reason "Claude sign-in"',
+  ]));
+  expect(logs).not.toContain("Kernel ready; variant=rig-claude-only.yaml");
+  expect(process.exitCode).toBeUndefined();
+});
+
+it("a kernel whose Claude seats have each finished a turn reads ready again, with what showed it", async () => {
+  const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
+  vi.mocked(checkKernelAttention).mockResolvedValue({ attention: [], unknown: [],
+    signIn: { note, seats: ["advisor-lead@kernel"], confirmed: ["advisor-lead@kernel"], unconfirmed: [], signedOut: [] } });
+  await startWaiting({ ok: true, kernelState: "ready", variant: "rig-claude-only.yaml", signInUnconfirmed: note });
+  expect(logs).toContain("Kernel ready; variant=rig-claude-only.yaml");
+  expect(logs).toContain("  advisor-lead@kernel finished a turn, so its Claude sign-in works.");
+  expect(logs).not.toContain(`  ${note}`);
+});
+
+it("a kernel whose sign-in couldn't be checked at all stays started, never ready", async () => {
+  const note = "Claude's sign-in wasn't confirmed: `claude auth status` didn't answer within 5 s.";
+  vi.mocked(checkKernelAttention).mockResolvedValue({ attention: [], unknown: [{ seat: "kernel", why: "the kernel status couldn't be read (HTTP 503)" }] });
+  await startWaiting({ ok: true, kernelState: "ready", variant: "rig-claude-only.yaml", signInUnconfirmed: note });
+  expect(logs).toContain("Kernel started, but its Claude seats' sign-in isn't confirmed (kernel_state=ready); variant=rig-claude-only.yaml");
+  expect(logs).toContain("  Couldn't check whether kernel needs attention: the kernel status couldn't be read (HTTP 503).");
+});
+
 it("a ready kernel asks nothing more of the daemon", async () => {
   await startWaiting({ ok: true, kernelState: "ready", variant: "claude-only" });
   expect(checkKernelAttention).not.toHaveBeenCalled();
+});
+
+// #5275: a boot that failed because a Claude seat's startup turn failed on its sign-in. The kernel's detail carries that seat's
+// recorded error, which says to continue it; with the sign-in unconfirmed, the seat's one recovery is the fresh launch.
+it("a kernel that failed on a seat's Claude sign-in gives that seat only the fresh launch, not the detail's continue advice", async () => {
+  const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
+  const detail = "Claude is running but cannot continue until the user logs in.; The seat hasn't read its startup context. "
+    + "Continuing delivers the whole startup again, the refused turn included.; "
+    + "After resolving it in queue-worker@kernel, run: rig seat continue 'queue-worker@kernel'";
+  vi.mocked(checkKernelAttention).mockResolvedValue({
+    attention: [{ seat: "queue-worker@kernel", reason: "provider_auth_error (authentication_failed)", waitingOnPerson: false }],
+    unknown: [],
+    signIn: { note, seats: ["queue-worker@kernel"], confirmed: [], unconfirmed: [], signedOut: ["queue-worker@kernel"] } });
+  const out = await startWaiting({ ok: false, kernelState: "bootstrap_failed", variant: "rig-claude-only.yaml", detail, signInUnconfirmed: note });
+  expect(out).toContain("Reason: kernel_state=bootstrap_failed; Claude is running but cannot continue until the user logs in.; "
+    + "The seat hasn't read its startup context.\n");
+  expect(out).not.toContain("rig seat continue 'queue-worker@kernel'");
+  expect(out).not.toContain("Continuing delivers");
+  expect(errors).toContain('    rig seat launch queue-worker@kernel --fresh --stop --reason "Claude sign-in"');
+  expect(process.exitCode).toBe(1);
+});
+
+it("a failed kernel whose sign-in was confirmed keeps the detail's own advice", async () => {
+  const detail = "Startup requires attention: the workspace trust dialog is open.; After resolving it in trust@kernel, run: rig seat continue 'trust@kernel'";
+  const out = await startWaiting({ ok: false, kernelState: "bootstrap_failed", variant: "rig-claude-only.yaml", detail });
+  expect(out).toContain(`Reason: kernel_state=bootstrap_failed; ${detail}\n`);
 });

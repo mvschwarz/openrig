@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { annotateInputBox, classifyPaneActivity, inspectComposerInput } from "../src/domain/session-transport.js";
 import { composerContainsOwnedText, ownCollapsedPaste, type ComposerSnapshot } from "../src/domain/composer-prompts.js";
 import { codexTwoRowComposer } from "./fixtures/codex-two-row-composer.js";
+import { CODEX_FRAME_RULE, codexFramedComposer } from "./fixtures/codex-framed-composer.js";
 
 function claude(body: string, cursor?: { x: number; y: number }, width = 80): ComposerSnapshot {
   const rows = body.split("\n");
@@ -13,6 +14,27 @@ function claude(body: string, cursor?: { x: number; y: number }, width = 80): Co
 }
 
 describe("cursor-bound composer input", () => {
+  it("reads Codex's framed placeholder with styling and keeps its native paste bounds (#5213)", () => {
+    const snapshot: ComposerSnapshot = { screen: codexFramedComposer("\x1b[2mAsk Codex to do anything\x1b[22m"),
+      cursor: { x: 2, y: 3, width: 80, height: 24 }, inMode: false };
+    expect(inspectComposerInput(snapshot, "codex")).toMatchObject({ state: "empty", rows: [""], columns: 77,
+      cursorAtEnd: true, pasteViewport: { columns: 77, rows: 12 } });
+    expect(annotateInputBox(codexFramedComposer(), snapshot.cursor, "codex")).toMatchObject({ status: "empty", confidence: "high" });
+    // The unstyled placeholder remains authored text to a cursor-bound guard, as on the older layout.
+    expect(inspectComposerInput({ ...snapshot, screen: codexFramedComposer() }, "codex").state).toBe("text");
+    snapshot.screen = codexFramedComposer("fix the failing test\nand report");
+    snapshot.cursor = { ...snapshot.cursor, x: 12, y: 4 };
+    const input = inspectComposerInput(snapshot, "codex");
+    expect(input).toMatchObject({ state: "text", rows: ["fix the failing test", "and report"], cursorAtEnd: true,
+      columns: 77, pasteViewport: { columns: 77, rows: 12 } });
+    expect(composerContainsOwnedText(input, "fix the failing test\nand report")).toBe(true);
+    snapshot.screen = codexFramedComposer(`draft\n${CODEX_FRAME_RULE}\nmore draft`);
+    expect(inspectComposerInput(snapshot, "codex").state).toBe("unknown");
+    snapshot.screen = codexFramedComposer(undefined, ["  unsupported footer"]);
+    snapshot.cursor = { ...snapshot.cursor, x: 2, y: 3 };
+    expect(inspectComposerInput(snapshot, "codex").state).toBe("unknown");
+  });
+
   it.each(["", "\x1b[2mAsk Codex to do anything\x1b[22m"])("reads a supported two-row Codex footer without losing empty-input evidence (%s)", body => {
     const frame = codexTwoRowComposer(body);
     expect(inspectComposerInput(frame, "codex")).toMatchObject({ state: "empty", cursor: { x: 2, y: 6, width: 42, height: 10 } });

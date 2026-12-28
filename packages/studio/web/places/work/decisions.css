@@ -1,0 +1,42 @@
+/* Work › Decisions (the kit's list and detail (.or-split); this file only lays out the
+   detail's own parts. Tokens from the kit; rings, not borders. */
+.dec-page { max-width: 1120px; }
+.dec-split { margin-top: 2px; }
+.or-split-list > [data-status="changed"], .or-split-list > [data-status="retired"] { opacity: 0.7; }
+.or-split-list > .dec-more { color: var(--or-muted); font: 400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans); text-align: left; background: none; cursor: pointer; }
+.or-split-list > .dec-more:hover { color: var(--or-text); }
+.dec-none { margin: 0; padding: 12px 14px; color: var(--or-muted); font-size: var(--or-meta-size); line-height: var(--or-meta-lh); }
+.dec-detail { display: flex; flex-direction: column; gap: 12px; }
+.dec-detail > * { margin: 0; }
+.dec-back { align-self: flex-start; }
+.dec-top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.dec-id { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.dec-ws { margin-left: auto; color: var(--or-muted); font-size: var(--or-meta-size); line-height: var(--or-meta-lh); text-decoration: none; }
+.dec-ws:hover { color: var(--or-text); }
+.dec-title { color: var(--or-text); font: 600 var(--or-agent-title-size)/var(--or-agent-title-lh) var(--or-sans); overflow-wrap: anywhere; }
+.dec-body { color: var(--or-text); font: 400 var(--or-body-size)/var(--or-body-lh) var(--or-sans); overflow-wrap: anywhere; }
+.dec-origin { color: var(--or-muted); font-size: var(--or-meta-size); line-height: var(--or-meta-lh); overflow-wrap: anywhere; }
+.dec-kicker { margin: 0; color: var(--or-muted); font: 400 var(--or-tag-size)/var(--or-tag-lh) var(--or-mono); letter-spacing: 0.12em; text-transform: uppercase; }
+.dec-sec { display: flex; flex-direction: column; gap: 8px; padding-top: 4px; }
+.dec-sec > p { margin: 0; }
+.dec-q { color: var(--or-text-2); font-size: var(--or-meta-size); line-height: var(--or-meta-lh); }
+.dec-opt { display: flex; align-items: baseline; gap: 10px; padding: 11px 14px; border-radius: var(--or-radius-control); box-shadow: var(--or-card-edge); }
+.dec-opt > b { font-weight: 600; overflow-wrap: anywhere; }
+.dec-opt[data-chosen] { box-shadow: inset 0 0 0 1px var(--or-ok-ring); }
+.dec-chosen { margin-left: auto; color: var(--or-ok); font: 400 var(--or-tag-size)/var(--or-tag-lh) var(--or-mono); letter-spacing: 0.12em; text-transform: uppercase; }
+.dec-why p { color: var(--or-text); font: 400 var(--or-body-size)/var(--or-body-lh) var(--or-sans); overflow-wrap: anywhere; }
+.dec-actions { margin-top: 4px; padding-top: 12px; box-shadow: inset 0 1px 0 var(--or-row-line); }   /* the kit's .or-acts lays the row out (1.11.0) */
+.dec-reach .or-link { padding: 0; border: 0; background: none; font: inherit; cursor: pointer; }
+.dec-change { display: flex; flex-direction: column; gap: 8px; }
+.dec-change label { display: flex; flex-direction: column; gap: 4px; color: var(--or-muted); font-size: var(--or-meta-size); }
+.dec-change label.row { flex-direction: row; align-items: center; gap: 8px; color: var(--or-text); }
+.dec-change input:not([type="checkbox"]), .dec-change textarea { box-sizing: border-box; width: 100%; padding: 7px 10px; border: 0; border-radius: var(--or-radius-control);
+  background: var(--or-base); box-shadow: var(--or-edge); color: var(--or-text); font: inherit; font-size: var(--or-body-size); }
+.dec-formacts { display: flex; gap: 8px; }
+/* The Standing hint says what OFF means, so it shows only while the box is off. */
+label:has(input[name=standing]:checked) + .dec-hint { display: none; }
+.dec-reach-form fieldset { border: 0; margin: 0; padding: 0; display: grid; gap: 6px; }
+/* The rig-wide reach is said only while Standing is ticked. */
+label:has(input[name=standing]:not(:checked)) ~ .dec-rigreach { display: none; }
+/* A phone: the filter sits under the title, and with one decision open the page is that decision (the kit's data-open). */
+openrig-shell[narrow] .dec-page .v2-head:has(+ .dec-split[data-open]) .dec-filter, openrig-shell[narrow] .dec-page .v2-head:has(~ .dec-split[data-open]) .dec-filter { display: none; }

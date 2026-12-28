@@ -39,7 +39,7 @@ interface Deps {
   sessions: Pick<SessionRegistry, "currentOccupantTenure" | "getBindingForNode" | "currentOccupantGenerationForSession" | "isOccupantContinuedByAdoption">;
   identities: Pick<SeatIdentityStore, "getForNode">;
   context: Pick<ContextUsageStore, "readSidecar">;
-  codexRollout: (threadId: string, sessionName: string, reporting: boolean) => string | null;
+  codexRollout: (threadId: string, sessionName: string, reporting: boolean) => string | null | Promise<string | null>;
   piRunner: (sessionName: string, runtime?: "pi" | "omp") => PiOccupantRecordInput["runner"];
   ompTuiState?: (sessionName: string) => OmpSeatState | null;
   native: CurrentGenerationDeps;
@@ -76,7 +76,7 @@ export class CurrentModelReader {
     if (seat.runtime === "codex") {
       const live = await resolveLiveCodexThreadId(target, native);
       if (!live.ok) return live;
-      const path = this.deps.codexRollout(live.id, seat.sessionName, reporting);
+      const path = await this.deps.codexRollout(live.id, seat.sessionName, reporting);
       return path ? { ok: true, path } : { ok: false, reason: "no readable rollout for the live thread" };
     }
     if (seat.runtime === "claude-code") {

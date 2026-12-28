@@ -25,21 +25,24 @@ const legacyDeclarations = Object.fromEntries(Object.entries(LEGACY_DECLARATIONS
 const readFlags = fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0);
 
 /** Codex rust-v0.164.0 plugin_fingerprint.rs. Strict comparison also includes entries Codex excludes as generated files. */
-export function codexPluginContentHash(root: string, strict = false): string {
-  return pluginContentHash(root, strict, false);
+export function codexPluginContentHash(root: string, strict = false, leaveOut: ReadonlySet<string> = new Set()): string {
+  return pluginContentHash(root, strict, false, leaveOut);
 }
 
 /** Expected bytes after the shipped openrig-core tree's exact platform projection.
  * Installed bytes always use codexPluginContentHash, without transformation. */
-export function shippedCodexPluginContentHash(root: string, strict = false): string {
-  return pluginContentHash(root, strict, true);
+export function shippedCodexPluginContentHash(root: string, strict = false, leaveOut: ReadonlySet<string> = new Set()): string {
+  return pluginContentHash(root, strict, true, leaveOut);
 }
 
-function pluginContentHash(root: string, strict: boolean, shipped: boolean): string {
+function pluginContentHash(root: string, strict: boolean, shipped: boolean, leaveOut: ReadonlySet<string>): string {
   if (!fs.lstatSync(root).isDirectory()) throw new Error("plugin root is not a directory");
   const hash = createHash("sha256").update("codex-plugin-bundle-v1");
   const length = (value: number) => { const bytes = Buffer.alloc(8); bytes.writeBigUInt64LE(BigInt(value)); hash.update(bytes); };
+  // `leaveOut`: skill ids (skills.core_leave_out) whose skills/<id> folder is hashed as absent, as the vendored copy holds it.
+  const leftOut = new Set([...leaveOut].map((id) => path.join("skills", id)));
   const visit = (file: string) => {
+    if (leftOut.has(path.relative(root, file))) return;
     const name = path.basename(file);
     if (file !== root && !strict && (name === "__pycache__" || name === ".venv" || name.endsWith(".pyc") || name.endsWith(".egg-info"))) return;
     const relative = Buffer.from(path.relative(root, file)); length(relative.length); hash.update(relative);
@@ -109,13 +112,18 @@ export const ownedCodexApprovalPath = (configPath: string) => path.join(path.dir
  */
 export function planOwnedCodexContentApproval(input: {
   configPath: string; content: string; layers: CodexConfigLayerRead[]; shipped: string; installed: string; freshGrant?: boolean;
+  /** skills.core_leave_out: the installed tree may be the shipped one without these skills' folders. */
+  leaveOut?: ReadonlySet<string>;
   /** P1: relay keys OpenRig keeps off as the person's activity choice (this grant's, or the owned record's). */
   mirrors?: Record<string, string>;
 }): { hashes: Record<string, string>; trustedHashes: Record<string, string>; approval: OwnedApproval } | undefined {
   try {
-    if (shippedCodexPluginContentHash(input.shipped, true) !== codexPluginContentHash(input.installed, true)) return;
-    // Approve the expected projected source bytes rather than rereading the cache.
-    const contentHash = shippedCodexPluginContentHash(input.shipped);
+    const installed = codexPluginContentHash(input.installed, true);
+    const omitted = installed === shippedCodexPluginContentHash(input.shipped, true) ? new Set<string>()
+      : input.leaveOut?.size && installed === shippedCodexPluginContentHash(input.shipped, true, input.leaveOut) ? input.leaveOut : undefined;
+    if (!omitted) return;
+    // The trees just matched (less any left-out skills), so approve the expected projected source bytes rather than rereading the cache.
+    const contentHash = shippedCodexPluginContentHash(input.shipped, false, omitted);
     const declarations: Record<string, string> = {};
     const manifest = JSON.parse(platformPluginFile("openrig-core", "hooks/codex.json", fs.readFileSync(path.join(input.shipped, "hooks/codex.json"), "utf8")));
     for (const [event, groups] of Object.entries(manifest.hooks) as Array<[string, Array<{ matcher?: string; hooks: Array<{ command: string; timeout: number }> }>]> ) {

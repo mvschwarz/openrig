@@ -53,7 +53,8 @@ describe("ClaudeResumeAdapter", () => {
     const tmux = mockTmux();
     const adapter = new ClaudeResumeAdapter(tmux, { pollMs: 0, maxWaitMs: 0, sleep: async () => {} });
     const args: Parameters<ClaudeResumeAdapter["resume"]> = ["seat@rig", "claude_id", "same", "/repo", "floor", undefined, "auto", "node"];
-    args[24] = { kernelAuthority: false, teamPermissionDefault: true };
+    // The fallback (args[25]) follows the native default (args[24]).
+    args[25] = { kernelAuthority: false, teamPermissionDefault: true };
     const result = await adapter.resume(...args);
     expect(result.ok).toBe(true);
     expect((result as { warnings?: string[] }).warnings?.join(" ")).toContain("Native Auto default unavailable");
@@ -115,6 +116,19 @@ describe("ClaudeResumeAdapter", () => {
       expect(file, JSON.stringify(result)).toBeDefined();
       expect(JSON.parse(fs.readFileSync(file!, "utf8"))).toEqual({ custom: "x".repeat(131072) });
     } finally { fs.rmSync(openrigHome, { recursive: true, force: true }); }
+  });
+
+  it("a seat on Claude's own mode resumes without a permission flag, as it launched", async () => {
+    const tmux = mockTmux();
+    const adapter = new ClaudeResumeAdapter(tmux, { maxWaitMs: 1, sleep: async () => {} });
+    const args: Parameters<ClaudeResumeAdapter["resume"]> = ["seat@rig", "claude_id", "same", "/repo", "floor"];
+    args[24] = true; // claudeNativeDefault, after observeClaudeReopen (22) and script (23)
+    const result = await adapter.resume(...args);
+    const sent = vi.mocked(tmux.sendText).mock.calls[0]?.[1] ?? "";
+    expect(sent, JSON.stringify(result)).toContain("--resume 'same'");
+    expect(sent).not.toContain("--permission-mode");
+    expect(sent).not.toContain("--dangerously-skip-permissions");
+    expect(result).toMatchObject({ ok: true, appliedLaunch: { state: "unknown", reason: "claude_own_mode" } });
   });
 
   it("warning-only capture on a classic resume still dispatches the ordinary command", async () => {
@@ -623,7 +637,7 @@ describe("ClaudeResumeAdapter", () => {
       };
       const old = "No conversation found with session ID: old\n$ ";
 
-      // The reviewer's cells (review50-r2, reviewer-count-edges.patch), with the typed line the pane shows once the shell
+      // The reviewer's cells (from a review), with the typed line the pane shows once the shell
       // has read the launch.
       it("an old report that scrolled out (or was replaced), then this launch's own report below its typed line: retried fresh", async () => {
         const { adapter, reads } = staged(n => n === 0 ? old : n === 1 ? "starting..." : `$ ${typedLaunch}\nNo conversation found with session ID: retained-history`, { readAt: 1 });
@@ -666,7 +680,7 @@ describe("ClaudeResumeAdapter", () => {
         expect(await adapter.resume("worker", "claude_id", "retained-history", "/repo")).toMatchObject({ ok: false, code: "retry_fresh" });
       });
 
-      // review50-r2 (reviewer-tests.patch): the script's name in output isn't the typed line, so it moves nothing.
+      // the script's name in output isn't the typed line, so it moves nothing.
       it("reviewer anchor: a later message naming the script doesn't hide this launch's missing report", async () => {
         const { adapter, reads } = staged(() => `${typedLaunch}\nNo conversation found with session ID: retained-history\ndiagnostic: ${launchName} finished\n$ `, { command: "claude" });
         const result = await adapter.resume("worker", "claude_id", "retained-history", "/repo");

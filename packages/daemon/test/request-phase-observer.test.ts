@@ -45,6 +45,8 @@ it("accepts one bounded token only on the inventory routes; malformed diagnostic
   expect(inventoryAttemptId([header, token])).toBe(token);
   for (const headers of [[header, token, header, token], [header, token.toUpperCase().replace("1111", "AAAA")], [header, "x".repeat(10000)], [header, ""], [header, token + " "]]) expect(inventoryAttemptId(headers)).toBeUndefined();
   expect(inventoryDiagnosticRoute("GET", "/api/rigs?includeArchived=true")).toBe("rigs_list");
+  expect(inventoryDiagnosticRoute("GET", "/api/rigs/nodes")).toBe("rigs_nodes");
+  expect(inventoryDiagnosticRoute("GET", "/api/rigs/nodes?ids=a,b")).toBe("rigs_nodes");
   expect(inventoryDiagnosticRoute("GET", "/api/rigs/private-name/nodes")).toBe("rig_nodes");
   for (const [method, url] of [["POST", "/api/rigs"], ["GET", "/healthz"], ["GET", "/api/rigs/a/nodes/b"], ["GET", "/api/ps"]]) expect(inventoryDiagnosticRoute(method, url)).toBeNull();
 });
