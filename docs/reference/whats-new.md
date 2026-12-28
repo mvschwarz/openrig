@@ -6,20 +6,20 @@ OpenRig 0.8.6 is a patch with no database updates, and a Studio workspace on 0.8
 
 From 0.8.4 or earlier, read [0.8.5's Before you upgrade](https://github.com/mvschwarz/openrig/releases/tag/v0.8.5) first: sent-message text is removed after 90 days unless you choose otherwise within 14 days of the first start. From 0.8.0 or 0.8.1, also read [0.8.2's](https://github.com/mvschwarz/openrig/releases/tag/v0.8.2); from 0.7.x, [0.8.0's](https://github.com/mvschwarz/openrig/releases/tag/v0.8.0).
 
-- **With only Claude Code signed in, the starter team keeps both agents:** the Operator now runs its builder and its reviewer on Claude Code, instead of starting the builder alone. Ask it for a smaller team if you want one (#5541).
+- **With only Claude Code signed in, the starter team is meant to keep both agents:** the Operator's guidance now says to run its builder and its reviewer on Claude Code, instead of starting the builder alone. Ask the Operator for a smaller team if you want one (#5541).
 - **A new skill in your skill folders.** OpenRig adds `building-studio-apps`, the Studio SDK's guide to making a Studio app, to `~/.claude/skills` and `~/.agents/skills` beside `openrig-skills`, and to the `openrig-core` plugin, which goes to 0.1.67 so existing installs get it (#5682). To keep it off a machine, run `rig config set skills.core_leave_out building-studio-apps` before the first 0.8.6 start, keeping any names already on that comma-separated list.
 - **`opus` and `sonnet` now mean Opus 5.6 and Sonnet 5.6** when OpenRig checks an agent's model, as Claude Code 2.1.355 runs them; `best` follows `opus`. On an older Claude Code that still runs 5.5 for those names, an agent pinned to `opus` or `sonnet` is reported as running a model it wasn't pinned to. Update Claude Code, or pin the full id, such as `claude-opus-5-5` (#5341).
 
 ## What gets better
 
 - **Building Studio apps.** `rig ui install-app --help` names the new skill. For an app that ships with Studio, such as Observatory, `rig ui install-app` now says to add its id to `apps` and `profileKeep` in `studio.json` and restart the daemon, instead of naming a `--keep-local` option it doesn't have (#5689).
-- **Studio from the keyboard.** Tab and Shift+Tab leave an agent's terminal in Watch, and F6 leaves it in Type. A short or zoomed-in window scrolls the whole agent page, the focused menu item shows a focus ring, and screen readers say who each message is from or to (#5465, #5466, #5467, #5471, #5472).
-- **Studio.** A team's web page opened in Studio behind a sign-in draws with its own styles and images (#5536). Work's Live feed stays where you scrolled it (#5589), and the What it knows tab opens the item you pick (#5364).
+- **Studio from the keyboard.** Tab and Shift+Tab leave an agent's terminal in Watch, and F6 leaves it in Type. In a short or zoomed-in window, an agent's Conversation scrolls with the whole page. The focused menu item shows a focus ring, and screen readers say who each message is from or to (#5465, #5466, #5467, #5471, #5472).
+- **Studio.** Most pages opened in Studio behind a sign-in now draw with their own styles and images (#5536). Work's Live feed stays where you scrolled it (#5589), and the What it knows tab opens the item you pick (#5364).
 - **A computer linked to your home machine without Tailscale** brings its questions for you to the home's Needs you, and your answer there reaches it (#5487). `rig host select` and `--all-hosts` include such computers (#5668).
-- **Native Windows (experimental).** `rig seat set-runtime` switches an agent on psmux (#5604), and a Claude agent in a new folder starts without Claude's "Quick safety check" (#5569). Four more Windows fixes cover context packs, restores, `rig up` paths and the agy example (#5362, #5369, #5392, #5639).
-- **Codex, Claude Code and OMP.** OpenRig reads Codex 0.177.3's input box (#5627), and an idle Codex agent no longer reads as waiting on a choice quoted earlier (#5608). A Claude agent forked from a long conversation in bypass mode no longer times out while it waits at its prompt (#5302). OMP v19 no longer mistakes OpenRig's input check for a pasted secret (#5539).
+- **Native Windows (experimental).** `rig seat set-runtime` switches a detached agent on psmux (#5604), and a Claude agent in a new folder starts without Claude's "Quick safety check" (#5569). Four more Windows fixes cover context packs, restores, `rig up` paths and the agy example (#5362, #5369, #5392, #5639).
+- **Codex, Claude Code and OMP.** OpenRig reads Codex 0.177.3's input box (#5627), and an idle Codex agent with an empty input box no longer reads as waiting on a choice quoted earlier (#5608). A Claude agent forked from a long conversation in bypass mode no longer times out while it waits at its prompt (#5302). OMP v19 no longer mistakes OpenRig's input check for a pasted secret (#5539).
 - **Commands.** `rig config set terminal.macos_app iterm2` (or `ghostty` or `terminal`) picks the macOS app for `rig terminal open --window` (#5653). On Linux, `--stop-scopes` on `rig down` and `rig seat stop` also stops the agents' systemd scopes; stopping is otherwise unchanged (#5259). `rig provider signals` and `rig provider status` take `--rig <rig>` for one rig's view, which isn't an access limit (#5646).
-- **Speed.** `rig ps --nodes --json --fields` skips the model check when the fields don't show it (#5056), whole-fleet agent lists check models once, not per rig (#5660), and on macOS a Codex process's open files are scanned once, not on every poll (#5640).
+- **Speed.** `rig ps --nodes --json --fields` skips the model check when the fields don't show it (#5056), whole-fleet agent lists check models once, not per rig (#5660), and on macOS, once a Codex process's open files name its database, they aren't scanned again on every poll (#5640).
 - **Also:** transcripts mask more credential shapes (#5204). All changes: [the comparison with 0.8.5](https://github.com/mvschwarz/openrig/compare/v0.8.5...v0.8.6).
 
 ## Behaviour that changed
@@ -33,7 +33,7 @@ From 0.8.4 or earlier, read [0.8.5's Before you upgrade](https://github.com/mvsc
 ## Known issues
 
 - **On tmux older than 3.1, on Windows, or with `OPENRIG_TMUX_CONTROL=1`,** a send that meets a frozen terminal can still be typed once it answers. Check with `rig capture <agent>` before sending again (#5423).
-- **Behind a sign-in, a page opened in Studio still loads without** CSS `@import`s, module scripts and data it fetches (#5536).
+- **Behind a sign-in, a page opened in Studio still loads without** CSS `@import`s, module, deferred and async scripts, and data it fetches. A page with its own Content Security Policy, a page over 1 MB, or a file over 256 KB loads as before (#5536).
 - [0.8.5's known issues](https://github.com/mvschwarz/openrig/releases/tag/v0.8.5) still apply, except `rig ui install-app`'s.
 
 ## For the agent doing the upgrade
