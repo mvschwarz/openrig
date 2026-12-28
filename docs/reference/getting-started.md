@@ -996,6 +996,11 @@ checks, by reading `claude --help`, that the installed Claude Code offers the se
 permission mode, and names a blocker when it doesn't or can't tell; the real switch
 checks again before it launches. Nothing changes until you run it without `--dry-run`.
 
+Retiring the old occupant can stop work it started, such as a long-running build.
+For a Codex or Claude Code seat, the dry run lists the names and PIDs of child
+processes it can verify. If it can't verify the list, check the terminal before
+switching. An empty list only describes what was running at the time of the check.
+
 Use `--runtime pi` to move a Claude Code or Codex seat to Pi; use `--runtime
 claude-code` or `--runtime codex` to move back. Pi uses a fresh managed state
 directory. Select a prepared Pi account with `--account-home /absolute/path`

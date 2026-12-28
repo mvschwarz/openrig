@@ -787,12 +787,18 @@ export async function listNativeProcessesOrThrow(options: { claudeLaunchPaths?: 
 /** A fresh read for previews that need to distinguish omitted processes from an empty observation. */
 export async function listNativeProcessCensus() {
   const census = await runAsyncSite("codex.runtime.list_processes", readProcessTableCensusNow);
-  return { ...census, rows: process.platform === "win32" ? census.rows : await enrichNativeProcesses(census.rows, {}) };
+  if (process.platform === "win32") return census;
+  // A foreground Codex binary can be a child of its npm launcher. Include only those possible
+  // parents in the existing batched reads, so both samples cover the launcher's identity too.
+  const codexParents = new Set(census.rows.filter(row => row.executableName === "codex" && row.pgid && row.pgid > 0 && row.pgid === row.tpgid)
+    .map(row => row.ppid));
+  return { ...census, rows: await enrichNativeProcesses(census.rows, {}, codexParents) };
 }
 
 async function enrichNativeProcesses(
   sampledRows: NativeProcessRow[],
   options: { claudeLaunchPaths?: boolean; frozenExecutable?: string },
+  codexParents?: ReadonlySet<number>,
 ): Promise<NativeProcessRow[]> {
   // Copies: the table can be shared with concurrent readers, and executable paths are added below.
   const rows = sampledRows.map(row => ({ ...row }));
@@ -801,7 +807,8 @@ async function enrichNativeProcesses(
   // installer's symlink resolved to its versioned file), which needs the path only of a path-named Claude whose
   // argv[0] isn't already the file; an exact launch is proved without it, and a helper timeout can't change its
   // fingerprint. Every other listing skips that read (on macOS it starts a helper process).
-  const candidates = rows.filter(row => needsClaudeExecutablePath(row) || (mayBeClaudeAfterScript(row) && (options.claudeLaunchPaths === true
+  const candidates = rows.filter(row => (row.executableName === "MainThread" && codexParents?.has(row.pid))
+    || needsClaudeExecutablePath(row) || (mayBeClaudeAfterScript(row) && (options.claudeLaunchPaths === true
     || (!!options.frozenExecutable && firstToken(row.command) !== options.frozenExecutable))));
   if (candidates.length > 0) {
     const paths = await readNativeExecutablePaths(candidates.map(row => row.pid));
@@ -812,7 +819,8 @@ async function enrichNativeProcesses(
   // Only foreground rows can be selected below. Read their argument boundaries in the existing macOS batch;
   // Claude's positional prompt cannot be reconstructed from ps text. Background processes need no helper read.
   const argumentCandidates = process.platform === "darwin"
-    ? rows.filter(row => (row.executableName === "codex" || mayBeClaudeRuntime(row))
+    ? rows.filter(row => (row.executableName === "codex" || mayBeClaudeRuntime(row)
+      || (row.executableName === "node" && codexParents?.has(row.pid)))
       && row.pgid !== undefined && row.pgid > 0 && row.pgid === row.tpgid)
       // Preserve Codex's place in the bounded reader when adding Claude candidates.
       .sort((a, b) => Number(b.executableName === "codex") - Number(a.executableName === "codex"))
@@ -1447,18 +1455,28 @@ function launcherChain(candidates: NativeProcessObservation[], rows: NativeProce
   return [...candidates].sort((a, b) => depth.get(b)! - depth.get(a)!);
 }
 
-/** The outer verified runtime in the pane, for a read-only retirement preview. An intervening launcher above the
- * verified chain could own other work, so only a runtime at the pane root or directly under its shell has a boundary. */
-export function retiringRuntimeProcess(rows: NativeProcessRow[], observation: NativeProcessObservation, runtime: NativeRuntime): NativeProcessRow | null {
+/** Walk out from the verified receiver so a nested Codex cannot hide work under the outer runtime.
+ * Only known launchers may intervene between it and the pane shell. Count their other branches too. */
+export function retiringRuntimeChain(rows: NativeProcessRow[], observation: NativeProcessObservation, runtime: NativeRuntime,
+  isLauncher: (row: NativeProcessRow) => boolean): NativeProcessRow[] | null {
   const { panePid, process } = observation;
   const chain = runtime === "codex" ? launcherChain(nativeProcessCandidates(rows, panePid, runtime), rows) : [observation];
   if (chain?.[0]?.process.pid !== process.pid) return null;
   const outer = chain.at(-1)?.process;
   if (!outer?.startedAt) return null;
-  if (outer.pid === panePid) return outer;
-  const paneRoot = rows.find(row => row.pid === panePid);
-  return outer.ppid === panePid && paneRoot && isShellForeground(executableName(firstToken(paneRoot.command).replace(/^-/, "")))
-    ? outer : null;
+  const byPid = new Map(rows.map(row => [row.pid, row]));
+  const launch = [outer];
+  let top = outer;
+  while (top.pid !== panePid) {
+    const parent = byPid.get(top.ppid);
+    if (!parent || launch.includes(parent)) return null;
+    if (parent.pid === panePid && isShellForeground(executableName(parent.executableName ?? ""))
+      && isShellForeground(executableName(firstToken(parent.command).replace(/^-/, "")))) break;
+    if (!isLauncher(parent)) return null;
+    launch.push(parent);
+    top = parent;
+  }
+  return launch;
 }
 
 /** The pane's own shell when it owns the foreground with nothing else in its group, else null. A wrapper's label is

@@ -52,9 +52,9 @@ import { seatCodexCorePluginDir, seatCorePluginDir, withPluginDirs } from "./cla
 import { retireSeatCoreSkillCopies } from "./seat-skill-storage.js";
 import { savedProjectionEntry } from "./projection-planner.js";
 import { planRuntimeSwitchMaterials, type RuntimeSwitchMaterials, type RuntimeSwitchMaterialsInput, type SwitchRuntime } from "./runtime-switch-materials.js";
-import { listNativeProcessCensus, retiringRuntimeProcess, verifyClaudePaneRuntime, verifyCodexPaneProcess, type NativeProcessRow } from "./native-process-lineage.js";
+import { listNativeProcessCensus, retiringRuntimeChain, verifyClaudePaneRuntime, verifyCodexPaneProcess, type NativeProcessRow } from "./native-process-lineage.js";
 import { readProcessChildrenNow } from "./process-table.js";
-import { descendants } from "./seat-restart-in-place.js";
+import { descendants, isCodexNodeScript, isStagedLaunchScript } from "./seat-restart-in-place.js";
 import { terminatePaneInPlace } from "./pane-cutover.js";
 import { inspectStartupStagedText, settleOwnStartupPaste, STARTUP_SUBMIT_CAPTURE_LINES, STARTUP_SUBMIT_RETRIES, waitForClaudeInputBox } from "./startup-submission-evidence.js";
 import { SEAT_FOLDER_ENV_NAMES, recordSeatFolderEnvInSession, seatFolderEnvWarning, seatFolderEnvWarningIn } from "./seat-launch-environment.js";
@@ -478,14 +478,19 @@ export class SeatRuntimeSwitchService {
     const occupant = runtime === "codex"
       ? await verifyCodexPaneProcess({ ...read, requireArgv: true })
       : await verifyClaudePaneRuntime(read);
-    const root = occupant && retiringRuntimeProcess(rows, occupant, runtime);
-    if (!root) return null;
-    const children = descendants(rows, root.pid, []).filter(child => child.state !== "Z");
+    const chain = occupant && retiringRuntimeChain(rows, occupant, runtime, parent => {
+      if (isStagedLaunchScript(parent)) return true;
+      const node = parent.executableName === "node"
+        || (parent.executableName === "MainThread" && nodePath.basename(parent.executablePath ?? "") === "node");
+      return runtime === "codex" && node && isCodexNodeScript(parent.argv ?? []);
+    });
+    if (!chain) return null;
+    const children = descendants(rows, chain.at(-1)!.pid, chain).filter(child => child.state !== "Z");
     if (children.some(child => child.identityReadable === false)) return null;
     const readChildren = this.deps.readProcessChildren ?? (process.platform === "linux" ? readProcessChildrenNow : undefined);
     if (readChildren) {
       const observed = new Map(rows.map(row => [row.pid, row.ppid]));
-      for (const parent of [root, ...children]) {
+      for (const parent of [...chain, ...children]) {
         const pids = await readChildren(parent.pid).catch(() => null);
         if (!pids || pids.some(pid => observed.get(pid) !== parent.pid)) return null;
       }

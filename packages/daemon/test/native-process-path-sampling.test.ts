@@ -6,7 +6,7 @@ vi.mock("../src/domain/native-process-arguments.js", async importOriginal => ({
   ...await importOriginal<typeof import("../src/domain/native-process-arguments.js")>(),
   readNativeProcessArguments: argumentsByPid,
 }));
-import { listNativeProcesses, observeClaudePaneProcess, verifyClaudePaneProcess } from "../src/domain/native-process-lineage.js";
+import { listNativeProcessCensus, listNativeProcesses, observeClaudePaneProcess, verifyClaudePaneProcess } from "../src/domain/native-process-lineage.js";
 import { restoreProc, serveFakeProc, type FakeProcess } from "./helpers/fake-proc.js";
 const row = (pid: number, name: string, command: string): FakeProcess => ({ pid, ppid: 10, pgid: 11, tpgid: 11, name, startedAt: "Sun Oct  4 15:21:03 2026", command });
 // The process table's two sources: ps off Linux, /proc on Linux.
@@ -22,6 +22,28 @@ beforeEach(() => { vi.resetAllMocks(); argumentsByPid.mockResolvedValue(new Map(
 afterEach(() => { restoreProc(); Object.defineProperty(process, "platform", platform); });
 describe.each(Object.entries(SOURCES))("from %s", (source, serve) => {
   afterEach(() => { if (source === "/proc") expect(execute).not.toHaveBeenCalled(); });
+  it("samples npm launcher identity only for parents of foreground Codex processes in the preview census", async () => {
+    const name = source === "ps" ? "node" : "MainThread";
+    const argv = ["/usr/bin/node", "/opt/my tools/bin/codex.js"];
+    serve([
+      { ...row(11, name, argv.join(" ")), argv },
+      { ...row(12, "codex", "codex"), ppid: 11 },
+      row(13, name, "node unrelated.js"),
+      { ...row(14, "codex", "codex"), ppid: 13, pgid: 14 },
+    ]);
+    argumentsByPid.mockResolvedValue(new Map([[11, argv], [12, ["codex"]]]));
+    paths.mockResolvedValue(new Map([[11, "/usr/bin/node"]]));
+    const { rows } = await listNativeProcessCensus();
+    const launcher = rows.find(r => r.pid === 11);
+    expect(launcher?.argv).toEqual(argv);
+    if (source === "ps") expect(argumentsByPid).toHaveBeenCalledExactlyOnceWith([12, 11]);
+    else {
+      expect(paths).toHaveBeenCalledExactlyOnceWith([11]);
+      expect(launcher?.executablePath).toBe("/usr/bin/node");
+      expect(argumentsByPid).not.toHaveBeenCalled();
+    }
+  });
+
   it("keeps native helper selection exact with long or structured command tails", async () => {
     const tail = `--label ${"unrelated 'quoted' text ".repeat(500)} --settings {"env": {"note": "claude node"}}`;
     serve([

@@ -1097,6 +1097,57 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
     expect(fakeTmux.signalPaneProcess).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { runtime: "claude-code", name: "bash", argv: ["/bin/sh", "/tmp/openrig-tmux-send-42-5b249a92-40d6-40c4-b424-57b3b6980529.txt"], known: true },
+    { runtime: "claude-code", name: "sh", argv: ["/bin/sh", "/tmp/other.sh"], known: false },
+    { runtime: "codex", name: "node", argv: ["/usr/bin/node", "/usr/local/bin/codex"], known: true },
+    { runtime: "codex", name: "MainThread", exe: "/usr/bin/node", argv: ["node", "/opt/codex/bin/codex.js"], known: true },
+    { runtime: "codex", name: "MainThread", argv: ["node", "/opt/codex/bin/codex.js"], known: false },
+    { runtime: "codex", name: "node", argv: ["node", "/opt/supervisor.js", "/usr/local/bin/codex"], known: false },
+  ])("previews retiring children only through a recognized $runtime launcher ($name, known=$known)", async ({ runtime, name, argv, exe, known }) => {
+    if (runtime === "claude-code") {
+      db.prepare("UPDATE nodes SET runtime = 'claude-code', codex_config_profile = NULL WHERE id = ?").run(nodeId);
+    }
+    fakeTmux.getPanePid.mockResolvedValue(10);
+    const group = { pgid: 11, tpgid: 11, startedAt: "Sat Jan  1 12:00:00 2000" };
+    const binary = runtime === "codex" ? "codex" : "claude";
+    const rows = [
+      { ...group, pid: 10, ppid: 1, pgid: 10, executableName: "zsh", command: "-zsh" },
+      { ...group, pid: 11, ppid: 10, executableName: name, executablePath: exe, command: argv.join(" "), argv },
+      { ...group, pid: 12, ppid: 11, executableName: binary, command: binary, argv: [binary] },
+      { ...group, pid: 13, ppid: 12, executableName: "build", command: "build private-argument" },
+    ];
+    const result = await service({
+      readProcessCensus: async () => ({ rows, permissionHiddenPids: [] }),
+      readProcessChildren: async pid => rows.filter(row => row.ppid === pid).map(row => row.pid),
+    }).setRuntime({ seatRef: SEAT, runtime: runtime === "codex" ? "claude-code" : "codex", reason: "Switch runtime", dryRun: true });
+    expect(result).toMatchObject({ ok: true, dryRun: true, retiringChildProcesses: known ? [{ pid: 13, name: "build" }] : null });
+    expect(JSON.stringify(result)).not.toContain("private-argument");
+    expect(openSwitch()).toBeUndefined();
+    expect(fakeTmux.createSession).not.toHaveBeenCalled();
+    expect(fakeTmux.signalPaneProcess).not.toHaveBeenCalled();
+  });
+
+  it("includes work branching off a staged npm launcher and checks its children for hidden PIDs", async () => {
+    fakeTmux.getPanePid.mockResolvedValue(10);
+    const group = { pgid: 11, tpgid: 11, startedAt: "Sat Jan  1 12:00:00 2000" };
+    const rows = [
+      { ...group, pid: 10, ppid: 1, pgid: 10, executableName: "zsh", command: "-zsh" },
+      { ...group, pid: 11, ppid: 10, executableName: "sh", command: "/bin/sh /tmp/openrig-tmux-send-42-5b249a92-40d6-40c4-b424-57b3b6980529.txt" },
+      { ...group, pid: 12, ppid: 11, executableName: "node", command: "node /opt/bin/codex", argv: ["node", "/opt/bin/codex"] },
+      { ...group, pid: 13, ppid: 12, executableName: "codex", command: "codex", argv: ["codex"] },
+      { ...group, pid: 14, ppid: 12, executableName: "build", command: "build" },
+      { ...group, pid: 15, ppid: 13, executableName: "worker", command: "worker" },
+      { ...group, pid: 16, ppid: 13, executableName: "exited", command: "[exited]", state: "Z" },
+    ];
+    const preview = (hidden: boolean) => service({
+      readProcessCensus: async () => ({ rows, permissionHiddenPids: [] }),
+      readProcessChildren: async pid => hidden && pid === 12 ? [13, 14, 99] : rows.filter(row => row.ppid === pid).map(row => row.pid),
+    }).setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Switch runtime", dryRun: true });
+    expect(await preview(false)).toMatchObject({ ok: true, retiringChildProcesses: [{ pid: 14, name: "build" }, { pid: 15, name: "worker" }] });
+    expect(await preview(true)).toMatchObject({ ok: true, retiringChildProcesses: null });
+  });
+
   it("the preview shows the target's settings and where each comes from, what is cleared, and the costs; nothing changes", async () => {
     new NativePermissionStore(db).write(nodeId, { runtime: "codex", mode: "full_bypass" }, "operator@test", "earlier choice");
     const result = await service().setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Codex usage limit", dryRun: true });
