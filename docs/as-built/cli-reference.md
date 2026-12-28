@@ -876,7 +876,10 @@ bytes refuse the operation; no whole-tree replacement, merge or restart occurs. 
 moves the actual target to a random backup name and checks those moved bytes before publishing
 complete staged text at the free target name. A late edit is preserved; if another file takes
 the name, both paths are retained and named for inspection. On drives without hard links, an
-exclusive copy is used and readers may briefly see incomplete copy content. POSIX owner and
+exclusive copy is used and readers may briefly see incomplete copy content. After copy-based
+restoration, the real original remains at the named backup so an editor with it open can still save there.
+An unsuccessful temporary-file cleanup adds its path to the receipt or refusal without hiding the outcome.
+POSIX owner and
 permission bits are retained; a target owned by another user is refused before moving it.
 On Windows, the new file inherits the folder's permissions rather than copying the original custom ACL.
 If interrupted after moving the original, preview reports **Missing** and keeps the backup;
