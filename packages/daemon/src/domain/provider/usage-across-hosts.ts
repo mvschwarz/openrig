@@ -341,6 +341,14 @@ const usageRowFields = {
     creditAvailability: oneOf("available", "unavailable", "unknown"),
     availabilityReason: optional(str),
   })),
+  // #5537: optional for the same reason.
+  claudeCredits: optional(record({
+    observedAt: str,
+    freshness: oneOf(...FRESHNESS),
+    freshnessReason: optional(str),
+    creditAvailability: oneOf("available", "unavailable", "unknown"),
+    availabilityReason: optional(str),
+  })),
 };
 
 /** A served row with every field the grouping and the views read, typed as provider-types.ts says. */
