@@ -555,7 +555,7 @@ describe("watchdog pause and resume", () => {
       db.prepare("UPDATE watchdog_jobs SET last_evaluation_at = ? WHERE job_id = ?").run(new Date(0).toISOString(), job.jobId);
       const res = await post(`${job.jobId}/resume`);
       expect(res.body).toMatchObject({ resumed: true, dueNow: true, nextDueAt: null });
-      expect(res.body.effect).toMatch(/wake was marked/);
+      expect(res.body.effect).toMatch(/wake was already marked/);
       const delivered: string[] = [];
       const engine = new WatchdogPolicyEngine({ jobsRepo: jobs, historyLog: history, eventBus: bus,
         deliver: async (req) => { delivered.push(req.targetSession); return { status: "ok" }; } });
@@ -598,6 +598,22 @@ describe("watchdog pause and resume", () => {
       const none = await post(`${job.jobId}/pause`);
       expect(none.body.nextDueAt).toBeNull();
       expect(none.body.effect).toMatch(/wakes its owner once/);
+    });
+  });
+
+  describe("an unknown due time", () => {
+    it("is not read as a marked wake or as due now, on resume or when nothing was paused", async () => {
+      const job = register();
+      db.prepare("UPDATE watchdog_jobs SET interval_seconds = ? WHERE job_id = ?").run(1e13, job.jobId);
+      const idle = await post(`${job.jobId}/resume`);
+      expect(idle.body).toMatchObject({ resumed: false, nextDueAt: null, dueNow: false });
+      expect(idle.body.effect).toMatch(/too far ahead to show a date/);
+      expect(idle.body.effect).not.toMatch(/due now/);
+      jobs.pause(job.jobId, new Date().toISOString(), null, null);
+      const res = await post(`${job.jobId}/resume`);
+      expect(res.body).toMatchObject({ resumed: true, nextDueAt: null, dueNow: false });
+      expect(res.body.effect).toMatch(/too far ahead to show a date/);
+      expect(res.body.effect).not.toMatch(/marked/);
     });
   });
 

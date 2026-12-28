@@ -667,7 +667,7 @@ Detail reads remain separate; clients need not fetch every body just to label co
   job stays `active` with `pausedAt`, `pausedUntil` and `pauseReason` set, and the answer is `{ job, alreadyPaused,
   pausedUntil, nextDueAt, role, effect }`. `POST /api/watchdog/:job_id/resume` (body `{}`) answers `{ job, resumed, nextDueAt,
   dueNow, effect }`; the schedule restarts from the resume, so the job next fires one interval later and the runs it
-  missed are not replayed. `POST /api/watchdog/pause` and `/resume` take `{ rig }` or `{ session }` (exactly one, else
+  missed are not replayed, except that a wake already marked on it wakes its owner once at the next pass. `POST /api/watchdog/pause` and `/resume` take `{ rig }` or `{ session }` (exactly one, else
   400 `selector_invalid`) instead of a job id: pause answers `{ selector, matched, pausedUntil, paused, skipped }`
   (each skipped job names why it was left running), resume answers `{ selector, matched, resumed, stillPaused }` (paused jobs the selector wouldn't have paused, left paused). A paused job's
   `GET /api/watchdog/:job_id/status` carries `pause`. `watchdog.job_paused` and `watchdog.job_resumed` (`trigger`

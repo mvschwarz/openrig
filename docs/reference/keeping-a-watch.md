@@ -413,7 +413,7 @@ at `--until`. It stays `active` in `rig watchdog list`, with `pausedAt` (and `pa
 stays paused until you resume it.
 
 When it resumes, its schedule starts again from that moment: it next fires one interval later, and the runs it missed
-while paused are not replayed. Nothing fires at the resume, except that a wake marked while the job was paused (a blocker change on a queue wait) wakes its owner once. The answer to `pause` and to `resume` says when it next fires.
+while paused are not replayed. Nothing fires at the resume, except that a wake already marked on it (a blocker change on a queue wait) wakes its owner once at the next pass. The answer to `pause` and to `resume` says when it next fires.
 Pausing a paused job again replaces its end time.
 
 `--until` takes a duration from now (`90m`, `12h`, `72h`, the `--wake-after` form), `HH:MM` (its next occurrence in
@@ -422,7 +422,7 @@ the local time of the machine running the command) or an ISO time with an offset
 To pause every plain reminder that wakes a rig's seats, or one seat, use `--rig` or `--session`:
 
 ```bash
-rig watchdog pause --rig my-team --until 2026-12-26T09:00:00-05:00
+rig watchdog pause --rig my-team --until 72h
 rig watchdog pause --session orch@my-team
 rig watchdog resume --rig my-team
 ```

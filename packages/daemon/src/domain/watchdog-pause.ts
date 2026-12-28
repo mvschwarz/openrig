@@ -175,13 +175,21 @@ export function resumeWatchdogJob(
       job, resumed: false, nextDueAt: projected.nextDueAt, dueNow: projected.dueNow,
       effect: projected.nextDueAt
         ? `It wasn't paused, so nothing changed. Next fire at ${projected.nextDueAt}.`
-        : "It wasn't paused, so nothing changed; it is due now.",
+        : projected.dueNow
+          ? "It wasn't paused, so nothing changed; it is due now."
+          : `It wasn't paused, so nothing changed. Its next fire is too far ahead to show a date (its ${cadenceSeconds(job)}s cadence is longer than a date can hold).`,
+    };
+  }
+  if (projected.nextDueAt === null && !projected.dueNow) {
+    return {
+      job, resumed: true, nextDueAt: null, dueNow: false,
+      effect: `Resumed. Its next fire is too far ahead to show a date (its ${cadenceSeconds(job)}s cadence is longer than a date can hold); the runs it missed since ${before.pausedAt} are not replayed.`,
     };
   }
   if (projected.nextDueAt === null) {
     return {
       job, resumed: true, nextDueAt: null, dueNow: true,
-      effect: `Resumed. A wake was marked while it was paused, so it wakes its owner once at the next pass (not a catch-up of the runs it missed since ${before.pausedAt}); after that it follows its ${cadenceSeconds(job)}s interval.`,
+      effect: `Resumed. A wake was already marked on it, so it wakes its owner once at the next pass (not a catch-up of the runs it missed since ${before.pausedAt}); after that it follows its ${cadenceSeconds(job)}s interval.`,
     };
   }
   return {

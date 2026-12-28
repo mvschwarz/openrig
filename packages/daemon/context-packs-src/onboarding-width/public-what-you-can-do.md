@@ -740,7 +740,8 @@ you that is still running.
   once every task they name has ended.
 - **`rig watchdog pause <jobId>` / `resume`** (`--until <when>`, or `--rig` / `--session` for every plain
   reminder that wakes those seats) — park a job without losing it; on resume it next fires one interval
-  later and missed runs aren't replayed.
+  later and missed runs aren't replayed, except that a wake already marked on it wakes its owner once at the next
+  pass. `--rig` doesn't match a recipient on another host (`member@rig@host`); use `--session` or the id.
 - **`rig watchdog list` / `show` / `status` / `stop`** — did it fire, is it still live, did someone
   stop it (`stop` is permanent; `pause` is not). `list` defaults to active, compact, and 100; `--all --full` is the complete history.
   **Quiet skips are not recorded**, so a healthy idle job and a job that never ran look identical

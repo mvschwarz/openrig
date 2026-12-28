@@ -478,7 +478,8 @@ The HTTP API also pages: GET /api/watchdog/list?state=<states>&target=<session>&
     .option("--json", "JSON output for agents")
     .addHelpText("after", `
 On resume (rig watchdog resume, or at --until) its schedule starts again from that moment: it next fires one
-interval later, and the runs it missed while paused are not replayed. The answer says when it next fires.
+interval later, and the runs it missed while paused are not replayed, except that a wake already marked on it wakes
+its owner once at the next pass. The answer says when it next fires.
 
 --until takes a duration from now (90m, 12h, 72h: the --wake-after form), HH:MM (its next occurrence in the local
 time of the machine running this command) or an ISO time with an offset (2026-12-26T09:00:00-05:00). Pausing a paused
@@ -495,7 +496,7 @@ by --rig rig: pause it by --session member@rig@host or by id.
 
 Examples:
   rig watchdog pause <jobId> --until 66h --reason "team parked until the usage window resets"
-  rig watchdog pause --rig my-team --until 2026-12-26T09:00:00-05:00
+  rig watchdog pause --rig my-team --until 72h
   rig watchdog resume --rig my-team`)
     .action(async (jobId: string | undefined, opts: { until?: Record<string, unknown>; rig?: string; session?: string; reason?: string; json?: boolean }) => {
       const given = [jobId, opts.rig, opts.session].filter((v) => v !== undefined).length;
@@ -523,7 +524,7 @@ Examples:
 
   cmd
     .command("resume [jobId]")
-    .description("Turn a paused job back on, by id, or with --rig/--session every paused job that selector would pause (a plain reminder paused by its id is resumed too; a job the selector wouldn't pause, such as a recovery, delivery or queue job paused by its id, is listed as still paused: resume it by id). Its schedule starts from now: it next fires one interval later, and the runs it missed are not replayed, except that a wake marked while it was paused wakes its owner once. The answer says when")
+    .description("Turn a paused job back on, by id, or with --rig/--session every paused job that selector would pause (a plain reminder paused by its id is resumed too; a job the selector wouldn't pause, such as a recovery, delivery or queue job paused by its id, is listed as still paused: resume it by id). Its schedule starts from now: it next fires one interval later, and the runs it missed are not replayed, except that a wake already marked on it wakes its owner once. The answer says when")
     .option("--rig <rig>", "Resume every paused job that wakes a seat in this rig")
     .option("--session <seat>", "Resume every paused job that wakes this seat")
     .option("--json", "JSON output for agents")
