@@ -761,8 +761,8 @@ export const SESSION_WORDS = Object.freeze({
   // Below pages read back, when the ones between them and the newest messages were let go to keep the page light: read again on request.
   later: "Show later messages", laterReading: "Reading later messages…", laterCant: "Couldn't read the later messages just now.",
   // A page this machine's conversation reader sent without saying where it belongs (an older reader): shown, never counted as read.
-  unsure: "These messages may not be in order, and some history here may be missing: this machine's conversation reader couldn't say where they belong.",
-  unsureGap: "Some history may be missing here: this machine's conversation reader couldn't say where its newest messages begin.",
+  unsure: "These messages may be out of order, and some earlier ones may be missing: this computer couldn't tell where they belong.",
+  unsureGap: "Some messages may be missing here: this computer couldn't tell where its newest messages begin.",
 });
 /** Only name a terminal the person can actually open from this agent's page. */
 export const skippedMessageWords = (terminal) => "One message here is too long to show in Studio." + (terminal ? " Open this agent's terminal to read it." : "");
