@@ -31,6 +31,8 @@ export interface PluginVendorFs {
   mkdirp(path: string): void;
   listFiles(dir: string): string[];
   rmrf?(path: string): void;
+  /** Remove an empty folder (fails if it isn't). Optional: without it, folders a removal empties stay. */
+  rmdir?(path: string): void;
   /** Move a folder (same filesystem). Optional: without it a left-out skill's folder stays, and the log says so. */
   rename?(from: string, to: string): void;
   /** Source file permission bits (for mode-preserving vendor staging). Optional: no-op if absent. */
@@ -44,6 +46,8 @@ export interface PluginVendorServiceDeps {
   userPluginsDir: string;
   fs: PluginVendorFs;
   logger?: (...args: unknown[]) => void;
+  /** Where each bundled plugin's shipped history is (<dir>/<plugin>.shipped.json). Default: plugin-history beside vendoredAssetsDir. */
+  shippedHistoryDir?: string;
 }
 
 const PLUGIN_MANIFESTS = [".claude-plugin/plugin.json", ".codex-plugin/plugin.json"] as const;
@@ -55,6 +59,10 @@ export function coreLeaveOutSkills(raw: unknown): string[] {
   return String(raw ?? "").split(",").map((id) => id.trim()).filter((id) => SKILL_NAME.test(id));
 }
 const GLOBAL_VENDOR_VERSION = ".openrig-vendor-version";
+/** A bundled plugin's shipped history (<assets>/plugin-history/<plugin>.shipped.json, outside assets/plugins, where every entry is a
+ *  plugin folder): { <rel>: [<sha256>, ...] }, every file each published release shipped in it. It lets the first start of a copy made
+ *  before its record existed recognise OpenRig's own files there. */
+export const SHIPPED_HISTORY_SUFFIX = ".shipped.json";
 
 function parseNumericVersion(raw: string, source: string): number[] {
   const value = raw.trim();
@@ -78,9 +86,11 @@ export class PluginVendorService {
   private userPluginsDir: string;
   private fs: PluginVendorFs;
   private logger: (...args: unknown[]) => void;
+  private shippedHistoryDir: string;
 
   constructor(deps: PluginVendorServiceDeps) {
     this.vendoredAssetsDir = deps.vendoredAssetsDir;
+    this.shippedHistoryDir = deps.shippedHistoryDir ?? nodePath.join(nodePath.dirname(deps.vendoredAssetsDir), "plugin-history");
     this.userPluginsDir = deps.userPluginsDir;
     this.fs = deps.fs;
     this.logger = deps.logger ?? (() => {});
@@ -168,6 +178,10 @@ export class PluginVendorService {
     }
 
     const sourceVersion = this.pluginVersion(sourceDir);
+    // What this version ships into the copy (a left-out skill never), as the copy holds it.
+    const updates: Array<[string, FileContent]> = this.fs.listFiles(sourceDir)
+      .filter((rel) => { const [top, skill] = rel.split(/[\\/]/); return !(top === "skills" && skill !== undefined && leftOut.has(skill)); })
+      .map(rel => [rel, platformPluginFile(pluginName, rel, this.read(nodePath.join(sourceDir, rel)))]);
     if (this.fs.exists(targetDir)) {
       const hasTargetManifest = PLUGIN_MANIFESTS.some((rel) => this.fs.exists(nodePath.join(targetDir, rel)));
       if (!hasTargetManifest) {
@@ -195,13 +209,12 @@ export class PluginVendorService {
           }
         }
         this.logger(`[plugin-vendor] bundled '${pluginName}' ${sourceVersion} equals installed ${targetVersion}; leaving installed bytes unchanged`);
+        // Every start, not only an upgrade: a copy upgraded before this ran still holds files its version dropped.
+        this.removeRetired(pluginName, sourceVersion, targetDir, updates, leftOut);
         return;
       }
     }
 
-    const updates: Array<[string, FileContent]> = this.fs.listFiles(sourceDir)
-      .filter((rel) => { const [top, skill] = rel.split(/[\\/]/); return !(top === "skills" && skill !== undefined && leftOut.has(skill)); })
-      .map(rel => [rel, platformPluginFile(pluginName, rel, this.read(nodePath.join(sourceDir, rel)))]);
     if (!this.preserveBeforeRefresh(targetDir, updates)) return;
     this.fs.mkdirp(targetDir);
 
@@ -218,6 +231,95 @@ export class PluginVendorService {
       this.write(destPath, content);
       this.preserveMode(srcPath, destPath);
     }
+    this.removeRetired(pluginName, sourceVersion, targetDir, updates, leftOut);
+  }
+
+  /** <home>/plugin-vendor/<plugin>.files.json: what this version ships into the copy, { version, files: { <rel>: <sha256> } }. It
+   *  sits outside the copy, so the copy holds only the plugin's own files (Codex approves its hooks by hashing the whole folder). */
+  private recordPath(pluginName: string): string {
+    return nodePath.join(nodePath.dirname(this.userPluginsDir), "plugin-vendor", `${pluginName}.files.json`);
+  }
+
+  /**
+   * Move out of the copy each file this version no longer ships that is OpenRig's own and unchanged: its bytes match the record of
+   * what an earlier version shipped here, or, for a copy made before the record existed, what some release shipped at that path
+   * (the shipped history). Moved files go to <home>/backups/managed-refresh/<uuid>/, like every file a refresh replaces.
+   * A skill folder no longer shipped that holds anything else (a file the person changed or added) stays whole, in place, and the
+   * log names it; so does a single file outside a skill whose bytes aren't OpenRig's. The person's own files are left alone.
+   * Then the record is written for this version. Nothing here refuses or stops the start.
+   */
+  private removeRetired(pluginName: string, version: string, targetDir: string, updates: Array<[string, FileContent]>, leftOut: ReadonlySet<string>): void {
+    const slash = (rel: string) => rel.split(nodePath.sep).join("/");
+    const recordPath = this.recordPath(pluginName);
+    try {
+      const shipped = new Set(updates.map(([rel]) => slash(rel)));
+      const recorded = this.readJson<{ files?: Record<string, string> }>(recordPath)?.files ?? {};
+      const history = this.readJson<Record<string, string[]>>(nodePath.join(this.shippedHistoryDir, `${pluginName}${SHIPPED_HISTORY_SUFFIX}`)) ?? {};
+      const skillOf = (rel: string) => { const [top, skill, ...rest] = rel.split("/"); return top === "skills" && skill !== undefined && rest.length > 0 ? skill : null; };
+      const stillShipped = new Set([...shipped].map(skillOf).filter((id): id is string => id !== null));
+      const ours: string[] = [], theirs = new Map<string, string>();   // theirs: rel -> "changed" | "added"
+      for (const rel of this.fs.listFiles(targetDir).map(slash)) {
+        if (shipped.has(rel)) continue;
+        const skill = skillOf(rel);
+        if (skill !== null && leftOut.has(skill)) continue;   // leaveOut moves the whole folder
+        const known = recorded[rel] !== undefined || history[rel] !== undefined;
+        if (known) {
+          const hash = hashContent(this.read(nodePath.join(targetDir, rel)));
+          if (recorded[rel] === hash || (history[rel] ?? []).includes(hash)) { ours.push(rel); continue; }
+        }
+        theirs.set(rel, known ? "changed" : "added");
+      }
+      // A skill is whole or gone: a dropped skill holding anything of the person's stays as it is, all of it.
+      const keptSkills = new Map<string, string[]>();
+      for (const [rel, how] of theirs) {
+        const skill = skillOf(rel);
+        // A file the person added counts only in a skill OpenRig also has files in here: otherwise it's the person's own skill.
+        if (skill !== null && !stillShipped.has(skill) && (how === "changed" || ours.some((r) => skillOf(r) === skill))) {
+          keptSkills.set(skill, [...(keptSkills.get(skill) ?? []), `${rel} ${how}`]);
+        }
+      }
+      for (const [skill, why] of keptSkills) {
+        this.logger(`[plugin-vendor] '${pluginName}' ${version} no longer ships skill ${skill}, but it holds a change of the person's (${why.join(", ")}); kept as it is at ${nodePath.join(targetDir, "skills", skill)}`);
+      }
+      const loose = [...theirs].filter(([rel, how]) => { const skill = skillOf(rel); return how === "changed" && (skill === null || stillShipped.has(skill)); }).map(([rel]) => rel);
+      if (loose.length > 0) this.logger(`[plugin-vendor] '${pluginName}' ${version} no longer ships ${loose.join(", ")}, but the bytes here aren't any release's; kept in place`);
+      const retired = ours.filter((rel) => { const skill = skillOf(rel); return skill === null || !keptSkills.has(skill); });
+      if (retired.length > 0 && !this.fs.rename) {
+        this.logger(`[plugin-vendor] can't remove ${retired.join(", ")} from '${pluginName}' here (no move available); left in place`);
+      } else if (retired.length > 0) {
+        const backupDir = nodePath.join(nodePath.dirname(this.userPluginsDir), "backups", "managed-refresh", randomUUID());
+        const moved: string[] = [];
+        for (const rel of retired) {
+          const from = nodePath.join(targetDir, rel), to = nodePath.join(backupDir, rel);
+          try { this.fs.mkdirp(nodePath.dirname(to)); this.fs.rename!(from, to); moved.push(rel); }
+          catch (error) { this.logger(`[plugin-vendor] couldn't move ${from} (${(error as Error).message}); it stays`); }
+        }
+        // The folders that emptied go too (a whole dropped skill), deepest first; never the copy itself.
+        const dirs = new Set(moved.flatMap((rel) => rel.split("/").slice(0, -1).map((_, i, parts) => parts.slice(0, i + 1).join("/"))));
+        for (const dir of [...dirs].sort((a, b) => b.split("/").length - a.split("/").length)) {
+          const abs = nodePath.join(targetDir, dir);
+          try { if (this.fs.rmdir && this.fs.listFiles(abs).length === 0) this.fs.rmdir(abs); } catch { /* gone already, or not empty */ }
+        }
+        if (moved.length > 0) this.logger(`[plugin-vendor] '${pluginName}' ${version} no longer ships ${moved.length} file(s) here, unchanged since OpenRig wrote them: moved them to ${backupDir}: ${moved.join(", ")}`);
+      }
+    } catch (error) {
+      this.logger(`[plugin-vendor] couldn't check '${pluginName}' for files it no longer ships (${(error as Error).message}); left as they are`);
+    }
+    // What this version ships here, for the next start to recognise. Written only when it changes.
+    const record = `${JSON.stringify({ version, files: Object.fromEntries(updates.map(([rel, content]) => [slash(rel), hashContent(content)])) }, null, 1)}\n`;
+    try {
+      if (!this.fs.exists(recordPath) || this.fs.readFile(recordPath) !== record) {
+        this.fs.mkdirp(nodePath.dirname(recordPath));
+        this.fs.writeFile(recordPath, record);
+      }
+    } catch (error) {
+      this.logger(`[plugin-vendor] couldn't record what '${pluginName}' ${version} ships at ${recordPath} (${(error as Error).message})`);
+    }
+  }
+
+  private readJson<T>(path: string): T | null {
+    if (!this.fs.exists(path)) return null;
+    try { return JSON.parse(this.fs.readFile(path)) as T; } catch { this.logger(`[plugin-vendor] ignoring unreadable ${path}`); return null; }
   }
 
   /** A plugin file as the fs reads it exactly: bytes when it can, else text. */
@@ -371,6 +473,7 @@ export function nodePluginVendorFs(): PluginVendorFs {
       return r;
     },
     rename: (from, to) => fs.renameSync(from, to),
+    rmdir: (p) => fs.rmdirSync(p),
     statMode: (p) => fs.statSync(p).mode,
     chmod: (p, m) => fs.chmodSync(p, m),
   };
