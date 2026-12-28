@@ -43,7 +43,7 @@ export const PWORDS = Object.freeze({
   // never contradicts a person shown above it, so it says what the list is, not that no one is here.
   here: "On this machine", hereWhat: "The people who use this machine.", hereEmpty: "No one has been added to this machine yet.",
   // Remove a person this machine holds (anyone here; the host records who). The host's answer is the line after.
-  remove: "Remove", removeYes: "Remove", removeNo: "Cancel", removing: "Removing…",
+  remove: "Remove", removeYes: "Remove", removeNo: "Keep them", removing: "Removing…",
   removeConfirm: (/** @type {string} */ name) => `Remove ${name} from this machine? Their questions stop coming here. If they can still open this Studio, signing in adds them again.`,
   removeFailed: "That didn't work just now. Try again in a moment.",
   netLink: "See them on openrig.ai →",

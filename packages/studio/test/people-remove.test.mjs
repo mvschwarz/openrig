@@ -87,6 +87,7 @@ test("the page: Remove on each person here, a confirm in place, the host's line 
   const asking = toHtml(machineList(people, "rosa", "", { asking: "sam", busy: null }));
   assert.ok(asking.includes(PWORDS.removeConfirm("Sam")) && asking.includes('data-person-remove-yes="sam"') && asking.includes("data-person-remove-no"), asking);
   assert.ok(toHtml(machineList(people, "rosa", "", { asking: null, busy: "sam" })).includes(PWORDS.removing));
+  assert.ok(asking.includes(">Keep them<"), "the way out keeps them");
   const page = toHtml(peopleTpl({ network: "", invite: "", people, remove: { asking: null, busy: null, line: "Removed Sam.", bad: false } }));
   assert.match(page, /role="status" data-person-removed>Removed Sam\.</);
   assert.equal(PWORDS.removeConfirm("Sam"), REMOVE_WORDS.confirm("Sam"), "one wording for the confirm");
