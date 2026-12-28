@@ -102,13 +102,14 @@ export function replaceCraft(preview: CraftPreview, selected: string, expectedCu
     try { fs.closeSync(fd); } catch (caught) { error ??= caught; }
     if (error) throw error;
   };
-  const publish = (from: string, to: string) => {
+  const publish = (from: string, to: string, restore = false) => {
     if (fs.lstatSync(from).isSymbolicLink()) { fs.symlinkSync(fs.readlinkSync(from), to); return true; }
-    try { fs.linkSync(from, to); return true; }
+    if (!restore) try { fs.linkSync(from, to); return true; }
     catch (error) {
-      if (!["ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "") || !fs.lstatSync(from).isFile()) throw error;
-      write(to, fs.readFileSync(from), fs.lstatSync(from)); return false;
+      if (!["ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
     }
+    if (!fs.lstatSync(from).isFile()) throw new Error(`Craft publication requires an ordinary file: ${from}`);
+    write(to, fs.readFileSync(from), fs.lstatSync(from)); return false;
   };
   try {
     noLinks(file.path, preview.topologyRoot);
@@ -126,14 +127,12 @@ export function replaceCraft(preview: CraftPreview, selected: string, expectedCu
     failure = error instanceof Error ? error : new Error(String(error));
     if (moved) {
       outcome = `Craft replacement refused; both paths need inspection. ${recovery}`;
-      try {
-        if (publish(backup, file.path)) { fs.unlinkSync(backup); outcome = "Original restored; replacement refused"; }
-        else outcome = `Original restored by copy; replacement refused. ${recovery}`;
-      } catch { /* Both paths remain for inspection. */ }
+      try { publish(backup, file.path, true); outcome = `Original restored; replacement refused; ${recovery}`; }
+      catch { /* Both paths remain for inspection. */ }
     }
   }
   if (staged) try { fs.unlinkSync(temporary); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") warning = ` Staged craft text remains at ${temporary}: ${(error as Error).message}.`; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") warning = ` Staged craft text remains at ${temporary}: ${(error as Error).message}. Remove it before the next preview.`; }
   if (failure) throw new Error(`${outcome}. ${failure instanceof Error ? failure.message : String(failure)}${warning}`);
   return { path: file.path, state: "replaced", backup, recovery: recovery + warning };
 }
