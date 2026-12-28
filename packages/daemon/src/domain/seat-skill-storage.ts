@@ -578,6 +578,12 @@ export function recordSeatSkillWrite(skillsRoot: string, dest: string, source: s
   let mode: number | undefined;
   try { mode = fs.statSync(dest).mode & 0o777; } catch {}
   record.files[nodePath.resolve(dest)] = { sha256: sha256(Buffer.from(bytes)), source: nodePath.resolve(source), ...(mode === undefined ? {} : { mode }) };
+  // A file recorded one at a time ends a whole-copy mark on its skill folder: a single SKILL.md installed there now, or a
+  // folder copy that didn't finish. A complete folder copy marks the folder again afterwards (recordSeatSkillFolderCopied).
+  const relative = nodePath.relative(nodePath.resolve(skillsRoot), nodePath.resolve(dest));
+  if (record.whole && !relative.startsWith("..") && !nodePath.isAbsolute(relative) && relative.includes(nodePath.sep)) {
+    delete record.whole[nodePath.resolve(skillsRoot, relative.split(nodePath.sep)[0]!)];
+  }
   writeProjections(root, record);
 }
 

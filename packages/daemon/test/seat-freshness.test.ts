@@ -233,6 +233,19 @@ describe("seatSkillsBehindSource", () => {
     expect(seatSkillsBehindSource(paths)).toEqual(["tdd"]);
   });
 
+  it("drops the whole-copy mark when the same folder is later installed as a single SKILL.md", () => {
+    const home = tmp();
+    const paths = seatSkillPaths({ rigId: "rig-1", logicalId: "impl", runtime: "claude-code" }, home);
+    ensureSeatSkillPlugin(paths);
+    const source = path.join(home, "skills", "tdd"), copied = path.join(paths.skillsRoot, "tdd", "SKILL.md");
+    write(path.join(source, "SKILL.md"), "tdd v1");
+    followSeatSkills(paths, { selected: new Set(["tdd"]), following: [{ id: "tdd", source }] }, { declaredOnly: true });
+    // The spec now installs the skill as one SKILL.md (a startup file), from a folder that holds other files too.
+    write(path.join(source, "references", "notes.md"), "not part of the install");
+    recordSeatSkillWrite(paths.skillsRoot, copied, path.join(source, "SKILL.md"), "tdd v1");
+    expect(seatSkillsBehindSource(paths)).toEqual([]);
+  });
+
   it("doesn't name a single SKILL.md OpenRig installed as a skill, whatever else its source folder holds", () => {
     const home = tmp();
     const paths = seatSkillPaths({ rigId: "rig-1", logicalId: "impl", runtime: "claude-code" }, home);
