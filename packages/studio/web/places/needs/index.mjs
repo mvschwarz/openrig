@@ -751,7 +751,7 @@ const todoDone = (i, data, layer = "") => !i?.update && kindKey(i) === "todo" &&
 /** "Already done": any other card that can be answered here, its work done another way. One press beside Later, held with Undo, then the
  *  words "Already done." go to the asker as the answer. Not a To-do (its Done means it), nor a permission prompt (it takes a pick) or a
  *  link request. @param {any} i @param {any} data */
-const alreadyDoneHere = (i, data, layer = "") => !i?.update && !todoDone(i, data, layer) && !isPromptPick(i) && !linkRequestOf(i) && answerableHere(i, data, layer);
+const alreadyDoneHere = (i, data, layer = "") => !i?.update && !todoDone(i, data, layer) && !i?.permission && !linkRequestOf(i) && answerableHere(i, data, layer);
 /** A step: a question its asker filed with an option of id "done". Each is one line on the card, ticked Done on its own; the card stays,
  *  partly done, until every step is (or Already done settles the rest). @param {any} q */
 export const isStep = (q) => Array.isArray(q?.options) && q.options.some((/** @type {any} */ o) => o?.id === "done");
@@ -1652,7 +1652,9 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const dec0 = already || step || stepsOnly(i) ? null : decisionOf(i, notes, body.choices ?? {});
       const dec = dec0 && quick && !notes.has(`dkind:${keyOf(i)}`) ? { ...dec0, kind: "one-time" } : dec0;
       const sent = await writeApi("/api/places/needs/answer", { method: "POST", signal: AbortSignal.timeout(answerTiming.writeMs), body: { id: i.id, revision: i.revision, operationId: op, viewKey: viewOf(i), ...body,
-        ...(step && typeof i.shape === "string" ? { shape: i.shape } : {}),
+        // A step's tick carries the shape and the answers the page drew: the server takes it at Core's current revision only while nothing but
+        // other steps' done changed since (CodeRabbit on #5538).
+        ...(step && typeof i.shape === "string" ? { shape: i.shape, seen: i.ask?.answers ?? {} } : {}),
         ...(dec ? { decision: { ...(dec.title ? { title: dec.title } : {}), kind: dec.kind, ...(dec.kind === "standing" && dec.reach ? { reach: dec.reach.level } : {}) } } : {}), ...(i.machine ? { machine: i.machine } : {}) } });
       // "unread" (the item couldn't be read first, so THIS send went nowhere) is a definite no only for a first answer. After an unconfirmed
       // one (the automatic check, or the card still holding its receipt) an earlier send may have landed, so it stays unconfirmed.
@@ -1698,7 +1700,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
             typed: typeof body.text === "string" && body.text.trim() ? body.text.trim() : (Object.keys(body.choices ?? {}).length ? words : "") }
         : res.ok && !res.item ? { outcome: "unknown", answerUnconfirmed: true, title: i.title, layer: r.layer, workstream: i.workstream, why: again ? NOT_SAVED : CHECKING }
         : res.ok ? { outcome: "partial", why: res.outcome === "already" ? "That was already answered. The rest still waits on you."
-          : res.decision?.title ? NWORDS.partialSaved(res.decision.title) : "Recorded. The rest still waits on you." }
+          : res.decision?.title ? NWORDS.partialSaved(res.decision.title)
+          : typeof res.decisionWhy === "string" && res.decisionWhy ? `Recorded. The rest still waits on you. ${res.decisionWhy}` : "Recorded. The rest still waits on you." }
         : (() => { const outcome = res.outcome ?? (res.status === 0 || res.status >= 500 ? "unknown" : res.status === 409 ? "changed" : res.status === 404 ? "gone" : "refused");
           // An unconfirmed answer (unknown, or a timeout) keeps its receipt too, so if Core closed the item, the warning
           // and Check stay after the next list read drops it.
@@ -1721,7 +1724,9 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // Unconfirmed: check once, on its own, while this answer is still the card's latest word; then redraw whichever view is showing.
       if (!again && notes.get(keyOf(i))?.outcome === "unknown") {
         const mine = notes.get(keyOf(i)), here = location.href;
-        const tm = /** @type {number | { unref?: () => void }} */ (setTimeout(async () => { if (notes.get(keyOf(i)) !== mine) return; await answer(i, body, { quick, done, already, step, again: true }); fresh();
+        const tm = /** @type {number | { unref?: () => void }} */ (setTimeout(async () => { const check = async () => { if (notes.get(keyOf(i)) !== mine) return false; await answer(i, body, { quick, done, already, step, again: true }); return true; };
+          // A step's check waits its card's turn, as every step send does, and looks again in that turn (CodeRabbit on #5538).
+          if (!(await (step ? inTurn(keyOf(i), check) : check()))) return; fresh();
           if (!signal.aborted) draw(); else if (location.href === here) ctx.go(location.pathname + location.search, { replace: true }); }, answerTiming.recheckMs));
         if (typeof tm === "object") tm.unref?.();   // in Node (the tests), a pending check never holds the process open
       }

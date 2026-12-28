@@ -1352,6 +1352,23 @@ async function landedReceipt(c, { id, it, row, convo, machine, judging, notNotif
 }
 /** "Already done": the words Core records for a card whose work got done another way, and the asker reads as the answer. */
 export const ALREADY_DONE_WORDS = "Already done.";
+/** Whether the only change since the page drew the card is steps marked done: every answer it drew (body.seen) is still Core's, at least
+ *  one step is done that wasn't, and nothing else is new. Only then is a step's tick taken at Core's current revision. A relay that
+ *  answered or corrected a question moves Core's revision without a new step's done (Studio may not even see it), so the tick then keeps
+ *  the exact-revision check and a stale card is refused (CodeRabbit A on #5538). No seen (an older page): never.
+ *  @param {any} seen @param {any} it */
+const sinceSeen = (seen, it) => {
+  if (!seen || typeof seen !== "object" || Array.isArray(seen)) return false;
+  const now = it?.ask?.answers ?? {}, qs = it?.ask?.questions ?? [];
+  for (const [q, o] of Object.entries(seen)) if (now[q] !== o) return false;
+  let grew = false;
+  for (const [q, o] of Object.entries(now)) {
+    if (Object.hasOwn(seen, q)) continue;
+    if (!(o === "done" && isStepQuestion(qs.find((/** @type {any} */ x) => x.id === q)))) return false;
+    grew = true;
+  }
+  return grew;
+};
 /** A step: a question its asker files with an option of id "done", ticked on its own in Needs you. */
 const isStepQuestion = (/** @type {any} */ q) => Array.isArray(q?.options) && q.options.some((/** @type {any} */ o) => o?.id === "done");
 /** An ask of steps only isn't a decision, so its answers write no Decisions record. @param {any} it */
@@ -1457,8 +1474,14 @@ async function answer(c, body, { daemon, json, res }) {
   // revision check. A step Core already holds as done (an earlier tick whose answer was lost, found by the page's check: A4) is that
   // tick landed, never "changed". Any other answer at a stale revision is refused.
   const picked = choices && typeof choices === "object" && !Array.isArray(choices) ? Object.entries(choices) : [];
-  const stepQ = !(typeof text === "string" && text.trim()) && picked.length === 1 && picked[0][1] === "done" && typeof body.shape === "string" && body.shape === it.shape
+  const stepPick = !(typeof text === "string" && text.trim()) && picked.length === 1 && picked[0][1] === "done"
     ? (it.ask?.questions ?? []).find((/** @type {any} */ q) => q.id === picked[0][0] && isStepQuestion(q)) ?? null : null;
+  // A step's tick sent with a shape that isn't the ask's now (a reworded ask, its evidence changed) is refused before anything else: a
+  // summary-only edit doesn't move Core's revision, so the revision check alone would pass it (CodeRabbit on #5538).
+  if (stepPick && typeof body.shape === "string" && body.shape !== it.shape) return json(res, 409, { ok: false, outcome: "changed", why: "This changed since you opened it, so your answer wasn't sent. Read it again, then answer.", item: it });
+  // A step's tick on the ask the person saw: it's retried at Core's revision when another tick lands first (below).
+  const stepShaped = !!stepPick && typeof body.shape === "string" && body.shape === it.shape;
+  const stepQ = stepShaped && sinceSeen(body.seen, it) ? stepPick : null;
   const stepTick = !!stepQ && ((it.ask?.answers ?? {})[stepQ.id] == null || (it.ask?.answers ?? {})[stepQ.id] === "done");
   if (!stepTick && !sawCurrent(revision, it, now, machine)) return json(res, 409, { ok: false, outcome: "changed", why: "This changed since you opened it, so your answer wasn't sent. Read it again, then answer.", item: it });
   // Core's actor for a conversation question (the view person) answers it, unless the request carries a verified person of its own
@@ -1474,7 +1497,12 @@ async function answer(c, body, { daemon, json, res }) {
       if (answered[qid] !== undefined) continue;
       calls.push({ questionId: qid, optionId: oid, op: `${operationId}-${qid}` });
     }
-    if (!calls.length) return json(res, 200, { ok: true, outcome: "already", item: it, sentTo: it.from?.address ?? null });
+    // A step's tick Core already holds, on an ask whose every question holds an answer but which is still open: Core saved the set and its
+    // return didn't finish. Core's own resume (an answer with no choice) sends exactly those answers, so that's what goes (CodeRabbit D
+    // on #5538), never a success on the stored choice alone.
+    const qsAll = it.ask?.questions ?? [];
+    if (!calls.length && stepTick && it.open && qsAll.length && qsAll.every((/** @type {any} */ q) => answered[q.id] != null)) calls.push({ op: `${operationId}-resume`, resume: true });
+    else if (!calls.length) return json(res, 200, { ok: true, outcome: "already", item: it, sentTo: it.from?.address ?? null });
   } else if (typeof text === "string" && text.trim() && text.length <= 4000) {
     // The person's own words answer the whole ask. Since Core 0.7.28 typed words on an ask with several questions answer only the first
     // and keep it open unless closeAsk says otherwise; an older Core closes it with them anyway and ignores the field.
@@ -1490,17 +1518,17 @@ async function answer(c, body, { daemon, json, res }) {
   let rev = it.revision, last = null, tries = 0;
   for (let k = 0; k < calls.length; k++) {
     const call = calls[k];
-    const { op, ...rest } = call;
+    const { op, resume: _resume, ...rest } = call;
     // Studio's own revision for another machine's row was checked just above against a fresh read; Core can't check it, so it isn't sent.
     const r = relayed(await daemon.post("/api/mission-control/action", { verb: "answer", qitemId: id, actorSession: actor, ...(studioRevision(rev) ? {} : { expectedRevision: rev }), auditNotes: { operationId: op, ...(c.actedBy ? { actedBy: c.actedBy } : {}) }, ...rest, ...(machine ? { hostId: machine } : {}) }), machine, machine ? machinesPlace.names(daemon).get(machine) ?? null : null);
     if (r.status === 0 || r.status >= 500 || r.status === undefined) {
       // A timeout after sending: it may have been recorded. Never "Decided".
       return json(res, 200, { ok: false, outcome: "unknown", why: "Your answer isn't confirmed. Check the item before answering again." });
     }
-    if (r.status === 409 && stepTick && call.questionId && tries < 3) {
+    if (r.status === 409 && stepShaped && call.questionId && tries < 3) {
       const again = await current(c, daemon, id, machine);
       const ai = again.item, a = ai?.ask?.answers?.[call.questionId];
-      if (ai?.open && ai.shape === it.shape && (a == null || a === "done")) {
+      if (ai?.open && ai.shape === it.shape && sinceSeen(body.seen, ai) && (a == null || a === "done")) {
         tries++;
         if (a === "done") { last = { answer: { outcome: "recorded" } }; continue; }
         rev = ai.revision; k--; continue;   // the same tick again, at the revision Core holds now

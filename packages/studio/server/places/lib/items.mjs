@@ -22,7 +22,8 @@ export const REF = /^([A-Z]{2,4})-(\d{4,})$/;
  *  (cyrb53; plain JS, since the page imports this file). Core's revision moves with every answer, so a step's Done is taken at Core's
  *  current revision only while this is the one the person saw: a reworded ask is refused, as any changed ask is (CodeRabbit A1 on #5538). */
 export function askShape(row) {
-  const s = JSON.stringify([row?.summary ?? null, row?.body ?? null, row?.humanIntent ?? null, row?.humanQuestions ?? null, row?.humanDetail ?? null, row?.destinationSession ?? null]);
+  // The evidence pointer too: the card shows it, and Core's revision covers it (CodeRabbit on #5538).
+  const s = JSON.stringify([row?.summary ?? null, row?.body ?? null, row?.humanIntent ?? null, row?.humanQuestions ?? null, row?.humanDetail ?? null, row?.destinationSession ?? null, row?.evidenceRef ?? null]);
   let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
   for (let i = 0; i < s.length; i++) { const ch = s.charCodeAt(i); h1 = Math.imul(h1 ^ ch, 2654435761); h2 = Math.imul(h2 ^ ch, 1597334677); }
   h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);

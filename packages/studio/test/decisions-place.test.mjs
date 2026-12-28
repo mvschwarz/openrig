@@ -747,7 +747,7 @@ test("a mixed card: the person's Decide saves its Decision with their settings w
   assert.equal(rec.title, "Importer database: SQLite, for now", "the person's own title"); assert.equal(rec.decidedBy.name, "Maya");
   assert.equal(rec.decision, "SQLite", "the real question's answer only, never a step's Done");
   const now = (await call(needs, core.d, cfg, { p: "/items" })).body.items.find((i) => i.id === ASK);
-  const tick = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: now.revision, shape: now.shape, choices: { nas: "done" }, operationId: "op-mixed-0002", viewKey: "maya" } });
+  const tick = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: now.revision, shape: now.shape, seen: now.ask?.answers ?? {}, choices: { nas: "done" }, operationId: "op-mixed-0002", viewKey: "maya" } });
   assert.equal(tick.body.outcome, "recorded", JSON.stringify(tick.body)); assert.equal(tick.body.decision, undefined); assert.equal(tick.body.decisionWhy, undefined);
   assert.equal(core.stream.filter((s) => (s.hintTags ?? []).includes("decision")).length, 1, "one record, the Decide's");
   assert.equal(tick.body.delivered, true, "Core returned the answer as a new row: delivered");
@@ -756,7 +756,7 @@ test("an answer Core kept on the ask (the asker's rig unknown here) is said kept
   const core = mixedCore(), cfg = cfgOf(); core.kept = true;
   core.rows.set(ASK, { ...core.rows.get(ASK), humanAnswers: { q1: "sqlite" } });
   const it = (await call(needs, core.d, cfg, { p: "/items" })).body.items.find((i) => i.id === ASK);
-  const r = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, shape: it.shape, choices: { nas: "done" }, operationId: "op-kept-0001", viewKey: "maya" } });
+  const r = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, shape: it.shape, seen: it.ask?.answers ?? {}, choices: { nas: "done" }, operationId: "op-kept-0001", viewKey: "maya" } });
   assert.equal(r.body.outcome, "recorded", JSON.stringify(r.body));
   assert.equal(r.body.kept, true); assert.equal(r.body.delivered, undefined);
 });
@@ -765,14 +765,14 @@ test("a runner's permission prompt answered in its ask (Core's own id, no kept m
   const core = mixedCore(), cfg = cfgOf(); core.ownAsk = true;
   core.rows.set(ASK, { ...core.rows.get(ASK), tags: [...(core.rows.get(ASK).tags ?? []), "runner-permission"], humanAnswers: { q1: "sqlite" } });
   const it = (await call(needs, core.d, cfg, { p: "/items" })).body.items.find((i) => i.id === ASK);
-  const r = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, shape: it.shape, choices: { nas: "done" }, operationId: "op-perm-0001", viewKey: "maya" } });
+  const r = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, shape: it.shape, seen: it.ask?.answers ?? {}, choices: { nas: "done" }, operationId: "op-perm-0001", viewKey: "maya" } });
   assert.equal(r.body.outcome, "recorded", JSON.stringify(r.body));
   assert.equal(r.body.kept, undefined, "answered in its ask, where its runner reads it: not kept"); assert.equal(r.body.delivered, undefined);
   // The same own id with no runner tag but no kept message either (a host pairing ask): not kept.
   const core2 = mixedCore(), cfg2 = cfgOf(); core2.ownAsk = true;
   core2.rows.set(ASK, { ...core2.rows.get(ASK), humanAnswers: { q1: "sqlite" } });
   const it2 = (await call(needs, core2.d, cfg2, { p: "/items" })).body.items.find((i) => i.id === ASK);
-  const r2 = await call(needs, core2.d, cfg2, { method: "POST", p: "/answer", body: { id: ASK, revision: it2.revision, shape: it2.shape, choices: { nas: "done" }, operationId: "op-pair-0001", viewKey: "maya" } });
+  const r2 = await call(needs, core2.d, cfg2, { method: "POST", p: "/answer", body: { id: ASK, revision: it2.revision, shape: it2.shape, seen: it2.ask?.answers ?? {}, choices: { nas: "done" }, operationId: "op-pair-0001", viewKey: "maya" } });
   assert.equal(r2.body.kept, undefined, "Core's own id alone never means kept");
 });
 

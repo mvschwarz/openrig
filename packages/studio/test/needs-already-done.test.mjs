@@ -113,3 +113,13 @@ test("Already done: 'has been told' only when Core delivered it; kept on the ask
     t.mock.timers.reset(); _dropHolds();
   }
 });
+
+test("a permission prompt never offers Already done, wherever it comes from: another machine's native prompt carries no conversation routing (CodeRabbit on #5538)", async () => {
+  const id = "qitem-already-perm";
+  const perm = decision(id, { permission: { lead: "Run", command: "rm -rf build/" }, machine: "laptop", machineName: "Laptop" });
+  // Another machine's card is keyed "<machine>/<id>": no Already done under any key.
+  const e = await studio("v-adp", [perm]).open({});
+  assert.match(e.innerHTML, /data-pick=/, "its picks are there"); assert.doesNotMatch(e.innerHTML, /data-already=/);
+  const open = await studio("v-adp2", [perm]).open({ open: `laptop/${id}` });
+  assert.doesNotMatch(open.innerHTML, /data-already=/);
+});

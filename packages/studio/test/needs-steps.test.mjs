@@ -152,3 +152,17 @@ test("an unconfirmed final tick, found landed by the page's check, keeps its ste
   assert.equal(s.posts.length, 2, "the check sent it again");
   assert.match(e.innerHTML, /All 3 done\./);
 });
+test("a step's tick sends the answers the page drew beside its shape; a partial answer whose Decision couldn't be saved says so (CodeRabbit on #5538)", async (t) => {
+  fake(t);
+  const id = "qitem-steps-seen", s = studio("v-st11", [card(id, { shape: "a1:00000000000000bb" })]);
+  const e = await s.open({ open: id });
+  await click(e, { step: id, q: "copy" }); await settle(); t.mock.timers.tick(5000); await settle();
+  assert.deepEqual(s.posts[0].seen, { nas: "done" });
+  const q = { id: "where", question: "Which NAS share?", options: [{ id: "a", label: "Archive" }, { id: "b", label: "Backups" }] };
+  const mixed = card("qitem-steps-why", { ask: { intent: "decision", questions: [STEPS[1], q], answers: {} } });
+  const m = studio("v-st12", [mixed], () => ({ ok: true, outcome: "partial", decisionWhy: "This decision couldn't be saved to Decisions.", item: { ...mixed, revision: "dr-2", ask: { ...mixed.ask, answers: { where: "a" } } } }));
+  const me = await m.open({ open: mixed.id });
+  await click(me, { opt: mixed.id, q: "where", o: "a" }); await settle();
+  await click(me, { decide: mixed.id }); await settle();
+  assert.match(me.innerHTML, /Recorded\. The rest still waits on you\. This decision couldn't be saved to Decisions\./);
+});
