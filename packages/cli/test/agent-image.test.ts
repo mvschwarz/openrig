@@ -139,6 +139,36 @@ describe("rig agent-image create — --image-version flag", () => {
     expect(optionNames).toContain("--image-version");
     expect(optionNames).not.toContain("--version");
   });
+
+  it("--lineage splits comma-separated parent names, trims blanks, and keeps variadic values", async () => {
+    const runCreate = async (lineageArgs: string[]) => {
+      captured.length = 0;
+      const program = new Command();
+      program.exitOverride();
+      program.addCommand(agentImageCommand({
+        lifecycleDeps: runningLifecycleDeps(port),
+        clientFactory: (url) => new DaemonClient(url),
+      }));
+      const log = vi.spyOn(console, "log").mockImplementation(() => {});
+      try {
+        await program.parseAsync([
+          "node", "rig", "agent-image", "create", "alice@rigA",
+          "--name", "child",
+          "--lineage", ...lineageArgs,
+        ]);
+      } finally {
+        log.mockRestore();
+      }
+      expect(captured).toHaveLength(1);
+      return JSON.parse(captured[0]!.body) as { lineage?: string[] };
+    };
+
+    expect((await runCreate(["base,mid"])).lineage).toEqual(["base", "mid"]);
+    expect((await runCreate(["base, mid , ,leaf"])).lineage).toEqual(["base", "mid", "leaf"]);
+    expect((await runCreate(["base", "mid"])).lineage).toEqual(["base", "mid"]);
+    expect((await runCreate(["base,mid", "leaf"])).lineage).toEqual(["base", "mid", "leaf"]);
+    expect((await runCreate([" , "])).lineage).toBeUndefined();
+  });
 });
 
 describe("rig agent-image prune", () => {

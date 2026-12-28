@@ -251,7 +251,11 @@ Examples:
           const n = Number(opts.estimatedTokens);
           if (Number.isFinite(n)) body["estimatedTokens"] = n;
         }
-        if (opts.lineage && opts.lineage.length > 0) body["lineage"] = opts.lineage;
+        const lineage = opts.lineage
+          ?.flatMap((entry) => entry.split(","))
+          .map((name) => name.trim())
+          .filter((name) => name.length > 0);
+        if (lineage && lineage.length > 0) body["lineage"] = lineage;
         const res = await client.post<{ imageId: string; imagePath: string; manifest: { name: string; version: string; runtime: string } }>(
           "/api/agent-images/snapshot",
           body,
