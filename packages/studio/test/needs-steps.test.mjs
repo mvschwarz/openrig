@@ -4,7 +4,7 @@
 // ("done") and nothing else. A question without a "done" option keeps its options and Decide. The page's own handlers on fake timers.
 import test, { beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import needs, { _dropHolds, isStep, ANSWER_WORDS } from "../web/places/needs/index.mjs";
+import needs, { _dropHolds, isStep, ANSWER_WORDS, answerTiming } from "../web/places/needs/index.mjs";
 import { NWORDS } from "../web/places/needs/filters.mjs";
 import { fakeEl } from "./browser/tpl-string.mjs";
 
@@ -93,4 +93,62 @@ test("a card that mixes a step with a real question: the question keeps its opti
   assert.match(e.innerHTML, new RegExp(`data-opt="${id}" data-q="where" data-o="a"`));
   assert.match(e.innerHTML, /data-decide=/);
   assert.match(e.innerHTML, /data-steps-done>0 of 1 done</);
+});
+
+// CodeRabbit on #5538 (12:44Z).
+test("a card of ONE step draws its step line, and its Done sends (no options that send nothing)", async (t) => {
+  fake(t);
+  const id = "qitem-steps-one", it = card(id, { ask: { intent: "decision", questions: [STEPS[1]], answers: {} } });
+  const s = studio("v-st6", [it], (b) => ({ ok: true, outcome: "recorded", sentTo: "dev-build@team", delivered: true, item: { ...it, open: false, ask: { ...it.ask, answers: { ...b.choices } } } }));
+  const e = await s.open({ open: id });
+  assert.match(e.innerHTML, new RegExp(`data-step="${id}" data-q="copy"`)); assert.doesNotMatch(e.innerHTML, /data-opt=/);
+  await click(e, { step: id, q: "copy" }); await settle();
+  t.mock.timers.tick(5000); await settle();
+  assert.equal(s.posts.length, 1); assert.deepEqual(s.posts[0].choices, { copy: "done" });
+  assert.match(e.innerHTML, /All 1 done\./);
+});
+test("a step's tick carries the ask's shape the page drew (the server takes it at Core's revision only with it)", async (t) => {
+  fake(t);
+  const id = "qitem-steps-shape", s = studio("v-st7", [card(id, { shape: "a1:00000000000000aa" })]);
+  const e = await s.open({ open: id });
+  await click(e, { step: id, q: "copy" }); await settle(); t.mock.timers.tick(5000); await settle();
+  assert.equal(s.posts[0].shape, "a1:00000000000000aa");
+});
+test("the last tick closes a card Core holds an earlier Not yet on: it says how many were done, never All 3 done", async (t) => {
+  fake(t);
+  const id = "qitem-steps-notyet", it = card(id, { ask: { intent: "decision", questions: STEPS, answers: { nas: "not-yet", copy: "done" } } });
+  const s = studio("v-st8", [it], (b) => ({ ok: true, outcome: "recorded", sentTo: "dev-build@team", item: { ...it, open: false, ask: { ...it.ask, answers: { ...it.ask.answers, ...b.choices } } } }));
+  const e = await s.open({ open: id });
+  await click(e, { step: id, q: "check" }); await settle(); t.mock.timers.tick(5000); await settle();
+  assert.doesNotMatch(e.innerHTML, /All 3 done/); assert.match(e.innerHTML, /2 of 3 done\./);
+  assert.doesNotMatch(e.innerHTML, /chip ok">Done<\/span><span class="sub"/, "not marked Done: a step is still Not yet");
+});
+test("two steps due at once go one after the other: the second waits for the first's answer, so an older partial never replaces the closed receipt", async (t) => {
+  fake(t);
+  const id = "qitem-steps-order", it = card(id, { ask: { intent: "decision", questions: STEPS, answers: { nas: "done" } } });
+  let release; const first = new Promise((r) => { release = r; });
+  const s = studio("v-st9", [it], async (b) => b.choices.copy
+    ? (await first, { ok: true, outcome: "partial", item: { ...it, revision: "dr-2", ask: { ...it.ask, answers: { nas: "done", copy: "done" } } } })
+    : { ok: true, outcome: "recorded", sentTo: "dev-build@team", item: { ...it, open: false, ask: { ...it.ask, answers: { nas: "done", copy: "done", check: "done" } } } });
+  const e = await s.open({ open: id });
+  await click(e, { step: id, q: "copy" }); await settle();
+  await click(e, { step: id, q: "check" }); await settle();
+  t.mock.timers.tick(5000); await settle();
+  assert.equal(s.posts.length, 1, "the second waits while the first is in flight");
+  release(); await settle();
+  assert.equal(s.posts.length, 2);
+  assert.match(e.innerHTML, /All 3 done\./, "the closed receipt stands");
+});
+test("an unconfirmed final tick, found landed by the page's check, keeps its steps receipt (All N done), as it would have", async (t) => {
+  fake(t);
+  const was = { ...answerTiming }; t.after(() => Object.assign(answerTiming, was));
+  const id = "qitem-steps-recheck", it = card(id, { ask: { intent: "decision", questions: STEPS, answers: { nas: "done", copy: "done" } } });
+  let n = 0;
+  const s = studio("v-st10", [it], (b) => (++n === 1 ? { ok: false, outcome: "unknown", why: "not confirmed" }
+    : { ok: false, outcome: "changed", item: { ...it, open: false, ask: { ...it.ask, answers: { ...it.ask.answers, ...b.choices } } } }));
+  const e = await s.open({ open: id });
+  await click(e, { step: id, q: "check" }); await settle(); t.mock.timers.tick(5000); await settle();
+  t.mock.timers.tick(answerTiming.recheckMs); await settle();
+  assert.equal(s.posts.length, 2, "the check sent it again");
+  assert.match(e.innerHTML, /All 3 done\./);
 });

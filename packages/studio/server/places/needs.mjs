@@ -1451,11 +1451,15 @@ async function answer(c, body, { daemon, json, res }) {
   if (!it.revision) return json(res, 409, { ok: false, outcome: "refused", why: `This item can't be answered here. Ask ${it.from?.name ?? "who sent it"} about it instead.` });
   // The page drew another machine's ask from the aggregate (Studio's own revision over what the person read); read there directly now,
   // the same fields give the same revision, so it still says whether they saw it as it is, and Core's own goes with the answer.
-  // A step's own Done answers only that step, still open in Core's item as read just now, so it's taken at Core's current revision: two
-  // steps ticked one after the other, both sent at the revision the page read, both land. Any other answer at a stale revision is refused.
+  // A step's own Done answers only that step, so it's taken at Core's current revision while the ask reads as the person saw it (its
+  // shape: title, words, questions; CodeRabbit A1 on #5538): two steps ticked one after the other, both sent at the revision the page
+  // read, both land, and a reworded ask is refused as any changed ask is. A page that sends no shape (the Conversation card) keeps the
+  // revision check. A step Core already holds as done (an earlier tick whose answer was lost, found by the page's check: A4) is that
+  // tick landed, never "changed". Any other answer at a stale revision is refused.
   const picked = choices && typeof choices === "object" && !Array.isArray(choices) ? Object.entries(choices) : [];
-  const stepTick = !(typeof text === "string" && text.trim()) && picked.length === 1 && picked[0][1] === "done"
-    && isStepQuestion((it.ask?.questions ?? []).find((/** @type {any} */ q) => q.id === picked[0][0])) && (it.ask?.answers ?? {})[picked[0][0]] == null;
+  const stepQ = !(typeof text === "string" && text.trim()) && picked.length === 1 && picked[0][1] === "done" && typeof body.shape === "string" && body.shape === it.shape
+    ? (it.ask?.questions ?? []).find((/** @type {any} */ q) => q.id === picked[0][0] && isStepQuestion(q)) ?? null : null;
+  const stepTick = !!stepQ && ((it.ask?.answers ?? {})[stepQ.id] == null || (it.ask?.answers ?? {})[stepQ.id] === "done");
   if (!stepTick && !sawCurrent(revision, it, now, machine)) return json(res, 409, { ok: false, outcome: "changed", why: "This changed since you opened it, so your answer wasn't sent. Read it again, then answer.", item: it });
   // Core's actor for a conversation question (the view person) answers it, unless the request carries a verified person of its own
   // (a verified person answers as themselves). Anyone else answers as the card's person, recorded with who they are.
@@ -1483,14 +1487,24 @@ async function answer(c, body, { daemon, json, res }) {
   const before = askerAddr ? await askerRows(daemon, machine, askerAddr, id, { heldOnly: true }) : null;
   const heldIds = (before?.held ?? []).map((x) => x.qitemId);
 
-  let rev = it.revision, last = null;
-  for (const call of calls) {
+  let rev = it.revision, last = null, tries = 0;
+  for (let k = 0; k < calls.length; k++) {
+    const call = calls[k];
     const { op, ...rest } = call;
     // Studio's own revision for another machine's row was checked just above against a fresh read; Core can't check it, so it isn't sent.
     const r = relayed(await daemon.post("/api/mission-control/action", { verb: "answer", qitemId: id, actorSession: actor, ...(studioRevision(rev) ? {} : { expectedRevision: rev }), auditNotes: { operationId: op, ...(c.actedBy ? { actedBy: c.actedBy } : {}) }, ...rest, ...(machine ? { hostId: machine } : {}) }), machine, machine ? machinesPlace.names(daemon).get(machine) ?? null : null);
     if (r.status === 0 || r.status >= 500 || r.status === undefined) {
       // A timeout after sending: it may have been recorded. Never "Decided".
       return json(res, 200, { ok: false, outcome: "unknown", why: "Your answer isn't confirmed. Check the item before answering again." });
+    }
+    if (r.status === 409 && stepTick && call.questionId && tries < 3) {
+      const again = await current(c, daemon, id, machine);
+      const ai = again.item, a = ai?.ask?.answers?.[call.questionId];
+      if (ai?.open && ai.shape === it.shape && (a == null || a === "done")) {
+        tries++;
+        if (a === "done") { last = { answer: { outcome: "recorded" } }; continue; }
+        rev = ai.revision; k--; continue;   // the same tick again, at the revision Core holds now
+      }
     }
     if (r.status === 409) {
       const again = await current(c, daemon, id, machine);
@@ -1537,7 +1551,20 @@ async function answer(c, body, { daemon, json, res }) {
   const notNotified = judging && (last?.answer?.notNotified === true || card?.answered?.notNotified === true);
   // A context repair's answer is no Decision (recordFromAnswer says why), Accept or Not now; nor is Already done, or an ask of steps only:
   // nothing is saved for them, and nothing is said about saving.
-  const saved = outcome === "recorded" && afterItem?.open === false && !machine && !judging && !alreadyDone && !stepsOnly(it) && !it?.contextRepair ? await decide(c, daemon, it, body, actor) : null;
+  // A mixed card (a real question beside steps) saves its Decision when the person's Decide completes its real questions, with the settings
+  // and the person of that Decide, whether or not steps are still open; a step's tick, closing the card or not, saves nothing (CodeRabbit's
+  // thread at :1647 and A3 on #5538: a later tick by someone else saved a default one-time record under their name). The record holds the
+  // real questions' answers only, never a step's Done.
+  const realQs = (it.ask?.questions ?? []).filter((/** @type {any} */ q) => !isStepQuestion(q));
+  const mixed = realQs.length > 0 && realQs.length < (it.ask?.questions?.length ?? 0);
+  const decidedNow = mixed ? !stepTick && afterItem && realQs.every((/** @type {any} */ q) => (afterItem.ask?.answers ?? {})[q.id] != null || afterItem.open === false)
+    && (calls.some((x) => realQs.some((/** @type {any} */ q) => q.id === x.questionId)) || calls.some((x) => typeof x.decision === "string"))
+    : afterItem?.open === false;
+  const saved = (outcome === "recorded" || (mixed && outcome === "partial")) && decidedNow && !machine && !judging && !alreadyDone && !stepsOnly(it) && !it?.contextRepair
+    ? await decide(c, daemon, mixed ? { ...it, ask: { ...it.ask, questions: realQs } } : it, body, actor) : null;
+  // Where Core put the answer that closed the ask: back to the asker as a new row (delivered), or kept on the ask itself because this
+  // OpenRig doesn't know the asker's rig (Core's createdQitemId is then the ask's own id). A receipt says "told" only when delivered (A2).
+  const closedBy = afterItem?.open === false && typeof last?.createdQitemId === "string" ? (last.createdQitemId === id ? "kept" : "delivered") : null;
   // On another machine: what happened next there (the agent has the answer; the work it was holding up), for the card to show and link.
   const next = machine && askerAddr && (outcome === "recorded" || outcome === "already") ? await continuation(daemon, machine, askerAddr, id, heldIds) : null;
   // And Studio's own note of it, so Decided finds this answer again after a reload (home's Decided reads home's Core only). The answer
@@ -1546,7 +1573,7 @@ async function answer(c, body, { daemon, json, res }) {
     from: askerAddr, words: sentWords ?? (setWords || null), held: heldIds, by: sentAs ?? actor }).catch(() => null);
   // Where the answer actually went, and Your replies' note of it, by the same rule a retry that finds it landed uses (landedReceipt).
   const receipt = await landedReceipt(c, { id, it, row: after.row, convo, machine, judging, notNotified, reply: outcome === "recorded" ? replyWords : null, operationId, daemon });
-  return json(res, 200, { ok: true, outcome, item: afterItem, ...receipt,
+  return json(res, 200, { ok: true, outcome, item: afterItem, ...receipt, ...(closedBy ? { [closedBy]: true } : {}),
     ...(saved?.ok ? { decision: { id: saved.id, title: saved.decision.title } } : saved ? { decisionWhy: saved.why } : {}),
     ...(next ? { next: { ...next, machineName: machinesPlace.names(daemon).get(machine) ?? null } } : {}) });
 }

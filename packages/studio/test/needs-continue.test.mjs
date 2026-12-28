@@ -343,12 +343,62 @@ test("steps: two ticks sent at the revision the page read both land; a real ques
     return { status: 200, body: { ok: true, outcome: "recorded" } };
   };
   const it = await listed(f, cfg);
-  const one = await call(f.d, cfg, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, choices: { copy: "done" }, operationId: OP(50) } });
-  const two = await call(f.d, cfg, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, choices: { check: "done" }, operationId: OP(51) } });
+  // The page sends the ask's shape it drew with a step's tick (CodeRabbit A1 on #5538): the step is taken at Core's revision only with it.
+  const one = await call(f.d, cfg, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, shape: it.shape, choices: { copy: "done" }, operationId: OP(50) } });
+  const two = await call(f.d, cfg, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, shape: it.shape, choices: { check: "done" }, operationId: OP(51) } });
   assert.equal(one.body.outcome, "partial", JSON.stringify(one.body)); assert.equal(two.body.outcome, "partial", JSON.stringify(two.body));
   assert.deepEqual(f.laptop.get(ASK).humanAnswers, { copy: "done", check: "done" });
   // Words, or "not-yet" on a step, at the stale revision: refused as before (only a step's own Done is taken at Core's current revision).
   const stale = await call(f.d, cfg, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, choices: { nas: "not-yet" }, operationId: OP(52) } });
   assert.equal(stale.body.outcome, "changed");
   assert.deepEqual(f.laptop.get(ASK).humanAnswers, { copy: "done", check: "done" });
+});
+
+// CodeRabbit on #5538 (12:44Z): a step's tick is taken at Core's current revision only while the ask reads as the person saw it; two ticks
+// in flight at once both land; a tick Core already recorded, sent again by the page's check, reads as landed.
+function stepsFake() {
+  const f = fake();
+  const step = (id, q) => ({ id, question: q, options: [{ id: "done", label: "Done" }, { id: "not-yet", label: "Not yet" }] });
+  f.laptop.set(ASK, ask({ humanQuestions: [step("copy", "Copy the archive"), step("check", "Check the backup ran"), step("nas", "Connect the NAS")], humanAnswers: {} }));
+  f.d.post = async (_p, b) => {
+    f.posts.push(b);
+    // Both requests read the row before either writes (the overlap), then Core checks each revision as it comes.
+    await new Promise((r) => setImmediate(r));
+    const r = f.laptop.get(b.qitemId);
+    if (b.expectedRevision !== undefined && r.decisionRevision !== b.expectedRevision) return { status: 409, body: { error: "decision_revision_changed", message: "stale" } };
+    const answers = { ...(r.humanAnswers ?? {}), [b.questionId]: b.optionId }, n = Object.keys(answers).length;
+    f.laptop.set(b.qitemId, { ...r, humanAnswers: answers, decisionRevision: `dr1-step${n}`, tsUpdated: `2026-12-09T01:0${n}:30Z`, ...(n === r.humanQuestions.length ? { state: "done" } : {}) });
+    return { status: 200, body: { ok: true, outcome: "recorded" } };
+  };
+  return f;
+}
+test("steps: two ticks in flight at once (both at the revision read before either wrote) both land; Core's refusal of the second is retried", async () => {
+  const f = stepsFake(), cfg = cfgOf();
+  const it = await listed(f, cfg);
+  const [one, two] = await Promise.all([
+    call(f.d, cfg, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, shape: it.shape, choices: { copy: "done" }, operationId: OP(60) } }),
+    call(f.d, cfg, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, shape: it.shape, choices: { check: "done" }, operationId: OP(61) } })]);
+  assert.deepEqual([one.body.outcome, two.body.outcome], ["partial", "partial"], JSON.stringify([one.body, two.body]));
+  assert.deepEqual(f.laptop.get(ASK).humanAnswers, { copy: "done", check: "done" });
+});
+test("steps: a tick on an ask reworded since the page read it is refused as changed; a tick with no shape keeps the revision check", async () => {
+  const f = stepsFake(), cfg = cfgOf();
+  const it = await listed(f, cfg);
+  f.laptop.set(ASK, { ...f.laptop.get(ASK), summary: "Set up the office storage, and the second site too", decisionRevision: "dr1-reworded" });
+  const r = await call(f.d, cfg, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, shape: it.shape, choices: { copy: "done" }, operationId: OP(62) } });
+  assert.equal(r.body.outcome, "changed", JSON.stringify(r.body)); assert.equal(f.posts.filter((b) => b.verb === "answer").length, 0, "nothing sent");
+  const g = stepsFake(), cfg2 = cfgOf(), it2 = await listed(g, cfg2);
+  g.laptop.set(ASK, { ...g.laptop.get(ASK), humanAnswers: { nas: "done" }, decisionRevision: "dr1-other", tsUpdated: "2026-12-09T01:05:00Z" });   // as Core moves both
+  const bare = await call(g.d, cfg2, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it2.revision, choices: { copy: "done" }, operationId: OP(63) } });
+  assert.equal(bare.body.outcome, "changed", "the Conversation card sends no shape: its stale revision is refused, as before");
+});
+test("steps: a tick Core already recorded (its answer lost on the way) reads as landed on the page's check, never as changed", async () => {
+  const f = stepsFake(), cfg = cfgOf();
+  const it = await listed(f, cfg);
+  const body = { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, shape: it.shape, choices: { copy: "done" }, operationId: OP(64) };
+  await call(f.d, cfg, { method: "POST", p: "answer", body });   // recorded; say the page never got this answer
+  const again = await call(f.d, cfg, { method: "POST", p: "answer", body });   // the page's check: the same answer, the same revision
+  assert.equal(again.body.ok, true, JSON.stringify(again.body)); assert.equal(again.body.outcome, "already");
+  assert.equal(again.body.item.ask.answers.copy, "done");
+  assert.equal(f.posts.filter((b) => b.verb === "answer").length, 1, "never sent twice");
 });

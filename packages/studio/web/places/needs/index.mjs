@@ -503,7 +503,7 @@ export const answerWords = (i, body, done = false) => done ? NWORDS.doneWords
   : typeof body?.text === "string" && body.text.trim() ? (i?.permission ? "Answered in your words." : DECIDED_WORDS.yourAnswer(body.text.trim()))
   : Object.values(body?.choices ?? {}).map((o) => (i?.ask?.questions ?? []).flatMap((q) => q.options).find((x) => x.id === o)?.label).filter(Boolean).join(", ") + ".";
 // "Answered · just now" (the card turns in place the moment the answer is in).
-const decidedCard = (n, title, ctx = null) => n.repair ? repairCard(n.repair, ctx) : html`<article class="ask-card"><div class="hd"><div><div class="meta"><span class="chip ok">${n.done ? NWORDS.done : "Answered"}</span><span class="sub" style="display:inline">${n.outcome === "already" ? "Already answered" : "just now"}</span></div><b>${title ?? "(no summary)"}</b><span class="sub">${n.alreadyDone ? NWORDS.alreadyMarked : n.words ?? ""}${answeredSentence(n.attribution)}${n.alreadyDone && n.sentTo ? ` ${NWORDS.alreadyTold(sentToWords(n))}` : sentToLine(n)}</span>${savedLine(n, ctx)}${n.wordsKept ? html`<span class="sub" data-words-kept>${DECIDED_WORDS.wordsKept}</span><blockquote class="nd-unsent">${n.wordsKept}</blockquote><button class="or-link" type="button" data-copy=${n.wordsKept}>${NWORDS.copyAnswer}</button>` : nothing}${
+const decidedCard = (n, title, ctx = null) => n.repair ? repairCard(n.repair, ctx) : html`<article class="ask-card"><div class="hd"><div><div class="meta"><span class="chip ok">${n.done ? NWORDS.done : "Answered"}</span><span class="sub" style="display:inline">${n.outcome === "already" ? "Already answered" : "just now"}</span></div><b>${title ?? "(no summary)"}</b><span class="sub">${n.alreadyDone ? NWORDS.alreadyMarked : n.words ?? ""}${answeredSentence(n.attribution)}${n.kept ? ` ${NWORDS.keptOnAsk(n.sentTo ? sentToWords(n) : NWORDS.theAsker)}` : n.alreadyDone ? (n.delivered && n.sentTo ? ` ${NWORDS.alreadyTold(sentToWords(n))}` : "") : sentToLine(n)}</span>${savedLine(n, ctx)}${n.wordsKept ? html`<span class="sub" data-words-kept>${DECIDED_WORDS.wordsKept}</span><blockquote class="nd-unsent">${n.wordsKept}</blockquote><button class="or-link" type="button" data-copy=${n.wordsKept}>${NWORDS.copyAnswer}</button>` : nothing}${
   // Team recovery: the work this answer was holding up, one click away (its item in Work, where its progress and result show).
   n.unblocks && ctx?.href ? html`<a class="lnk" data-unblocked href=${ctx.href({ item: n.unblocks })}>${DECIDED_WORDS.unblocked}</a>` : nothing}${
   n.sender?.address && ctx?.href ? html`<p class="muted" data-sender-terminal><a class="lnk" href=${ctx.href({ agent: n.sender.address, tab: "term" })}>${NWORDS.senderTerminal(agentName(n.sender, pageNamed))}</a></p>` : nothing}${nextLines(n.next)}</div></div></article>`;
@@ -762,6 +762,11 @@ const stepsOnly = (i) => { const qs = i?.ask?.questions ?? []; return qs.length 
 const ticked = new Set();
 /** A step ticked: Core holds its "done", or this page sent it since the read. @param {any} i @param {string} q */
 const stepDone = (i, q) => i?.ask?.answers?.[q] === "done" || ticked.has(`${keyOf(i)}\n${q}`);
+/** One card's step sends, one after another: two held steps can come due together, and their answers must land and be read in order
+ *  (an older partial answer never replaces the closed receipt of a newer one; CodeRabbit on #5538). @type {Map<string, Promise<unknown>>} */
+const turns = new Map();
+/** Runs send() after the card's earlier step sends have settled. @param {string} k @param {() => unknown} send */
+const inTurn = (k, send) => { const next = (turns.get(k) ?? Promise.resolve()).then(() => send(), () => send()); turns.set(k, next); return next; };
 /** A held step's key: one hold per step, so two steps can be held at once. */
 const stepHold = (/** @type {string} */ k, /** @type {string} */ q) => `${k}\nstep:${q}`;
 /** One step's line: Done once ticked (or the answer Core holds for it), "Marking done in 5 s · Undo" while held, else its Done button.
@@ -891,7 +896,7 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
   const sp = rendered && typeof rendered === "object" && "mainText" in rendered ? /** @type {any} */ (rendered) : null;
   const mainHtml = sp ? sp.main : rendered, results = sp?.results && qsList?.length === 1 ? sp.results : null;
   const opts = qsList === null ? html`<p class="muted">This item's options can't be read. You can still answer in your own words.</p>`
-    : qsList.map((q) => isStep(q) && qsList.length > 1 ? stepLine(i, q) : html`${qsList.length > 1 ? html`<span class="lab">${q.question}</span>` : nothing}<div class="opts" role="group" aria-label=${q.question ?? ""}>${q.options.map((o) => html`<button class="opt" type="button" data-opt=${keyOf(i)} data-q=${q.id} data-o=${o.id} aria-pressed=${String(ch[q.id] === o.id)}><span class="radio"></span><span><b>${o.label}</b>${o.recommended ? html`<span class="rec">Recommended</span>` : nothing}${
+    : qsList.map((q) => isStep(q) && (qsList.length > 1 || stepsOnly(i)) ? stepLine(i, q) : html`${qsList.length > 1 ? html`<span class="lab">${q.question}</span>` : nothing}<div class="opts" role="group" aria-label=${q.question ?? ""}>${q.options.map((o) => html`<button class="opt" type="button" data-opt=${keyOf(i)} data-q=${q.id} data-o=${o.id} aria-pressed=${String(ch[q.id] === o.id)}><span class="radio"></span><span><b>${o.label}</b>${o.recommended ? html`<span class="rec">Recommended</span>` : nothing}${
       results?.get(o.id) ? html`<span class="opt-res" data-opt-result>${results.get(o.id)}</span>` : nothing}</span></button>`)}</div>`);
   // A parked item is an agent's row waiting on the person: it has no answer of its own here; the person replies in that agent's
   // conversation.
@@ -1647,12 +1652,18 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const dec0 = already || step || stepsOnly(i) ? null : decisionOf(i, notes, body.choices ?? {});
       const dec = dec0 && quick && !notes.has(`dkind:${keyOf(i)}`) ? { ...dec0, kind: "one-time" } : dec0;
       const sent = await writeApi("/api/places/needs/answer", { method: "POST", signal: AbortSignal.timeout(answerTiming.writeMs), body: { id: i.id, revision: i.revision, operationId: op, viewKey: viewOf(i), ...body,
+        ...(step && typeof i.shape === "string" ? { shape: i.shape } : {}),
         ...(dec ? { decision: { ...(dec.title ? { title: dec.title } : {}), kind: dec.kind, ...(dec.kind === "standing" && dec.reach ? { reach: dec.reach.level } : {}) } } : {}), ...(i.machine ? { machine: i.machine } : {}) } });
       // "unread" (the item couldn't be read first, so THIS send went nowhere) is a definite no only for a first answer. After an unconfirmed
       // one (the automatic check, or the card still holding its receipt) an earlier send may have landed, so it stays unconfirmed.
       const recheck = again || notes.get(keyOf(i))?.answerUnconfirmed === true;
       const res = recheck && sent?.outcome === "unread" ? { ...sent, outcome: "unknown" } : sent;
-      const allSteps = step && stepsOnly(i) ? `${NWORDS.stepsAll(stepsOf(i).length)}.` : null;
+      // The steps' receipt reads Core's answers as it returns them: "All N done" only when every step is, else how many were (an earlier
+      // Not yet from another surface stays one; CodeRabbit on #5538).
+      const stepAnswers = { ...(res?.item?.ask?.answers ?? {}), ...(body.choices ?? {}) }, stepsN = stepsOf(i).length;
+      const doneN = stepsOf(i).filter((q) => stepAnswers[q.id] === "done").length;
+      const allSteps = step && stepsOnly(i) ? (doneN === stepsN ? `${NWORDS.stepsAll(stepsN)}.` : `${NWORDS.stepsDone(doneN, stepsN)}.`) : null;
+      const allDone = !!allSteps && doneN === stepsN;
       const words = already ? NWORDS.alreadyWords : allSteps ?? answerWords(i, body, done);
       // Decided only when the item Core returns after the answer is closed (the server's own cache rule).
       // An item still open keeps its remaining questions usable; a sent answer whose item couldn't be read afterwards is unconfirmed.
@@ -1675,7 +1686,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       notes.set(keyOf(i), was ? { outcome: "elsewhere", title: i.title, layer: r.layer, workstream: i.workstream, words: typeof was.words === "string" ? was.words : "",
           place: was.place, at: typeof was.at === "string" ? was.at : null, asker: agentName(i.asker ?? i.from, pageNamed),
           typed: typeof body.text === "string" && body.text.trim() ? body.text.trim() : (Object.keys(body.choices ?? {}).length ? words.replace(/\.$/, "") : "") }
-        : closed ? { outcome: landed ? "already" : res.outcome, at: Date.now(), words, ...(done || already || allSteps ? { done: true } : {}), ...(already ? { alreadyDone: true } : {}), attribution: recordedAnswerAttribution(res.item), sentTo: res.sentTo, ...(res.toConversation === true ? { toConversation: true, ...(res.notNotified === true ? { notNotified: true } : {}) } : {}), ...(res.passedOn === true ? { passedOn: true, judge: !!body.text } : {}), sentWho: res.item?.from ?? i.from, title: i.title, layer: r.layer,
+        : closed ? { outcome: landed ? "already" : res.outcome, at: Date.now(), words, ...(done || already || allDone ? { done: true } : {}), ...(already ? { alreadyDone: true } : {}), attribution: recordedAnswerAttribution(res.item), sentTo: res.sentTo,
+          ...(res.kept === true ? { kept: true } : res.delivered === true ? { delivered: true } : {}), ...(res.toConversation === true ? { toConversation: true, ...(res.notNotified === true ? { notNotified: true } : {}) } : {}), ...(res.passedOn === true ? { passedOn: true, judge: !!body.text } : {}), sentWho: res.item?.from ?? i.from, title: i.title, layer: r.layer,
           ...(res.repair && typeof res.repair === "object" ? { repair: res.repair } : {}),
           ...(localAgentSender(i) ? { sender: localAgentSender(i) } : {}),
           ...(Array.isArray(i.holdsUpIds) && typeof i.holdsUpIds[0] === "string" ? { unblocks: i.holdsUpIds[0] } : {}),
@@ -1685,7 +1697,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
         : notSent ? { outcome: "notsent", answerNotSent: true, title: i.title, layer: r.layer, workstream: i.workstream, why: res.why ?? "This is closed now, so your answer wasn't sent.",
             typed: typeof body.text === "string" && body.text.trim() ? body.text.trim() : (Object.keys(body.choices ?? {}).length ? words : "") }
         : res.ok && !res.item ? { outcome: "unknown", answerUnconfirmed: true, title: i.title, layer: r.layer, workstream: i.workstream, why: again ? NOT_SAVED : CHECKING }
-        : res.ok ? { outcome: "partial", why: res.outcome === "already" ? "That was already answered. The rest still waits on you." : "Recorded. The rest still waits on you." }
+        : res.ok ? { outcome: "partial", why: res.outcome === "already" ? "That was already answered. The rest still waits on you."
+          : res.decision?.title ? NWORDS.partialSaved(res.decision.title) : "Recorded. The rest still waits on you." }
         : (() => { const outcome = res.outcome ?? (res.status === 0 || res.status >= 500 ? "unknown" : res.status === 409 ? "changed" : res.status === 404 ? "gone" : "refused");
           // An unconfirmed answer (unknown, or a timeout) keeps its receipt too, so if Core closed the item, the warning
           // and Check stay after the next list read drops it.
@@ -1695,7 +1708,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
               ...(typeof res.terminalOf === "string" && res.terminalOf && !i.machine ? { terminalOf: res.terminalOf } : {}) } : {}),
             ...(outcome === "unknown" ? { answerUnconfirmed: true, title: i.title, layer: r.layer, workstream: i.workstream } : {}) }; })());
       // An unconfirmed answer keeps what it sent (same item revision and body, so the same operation id), for Check to send it again.
-      { const n = notes.get(keyOf(i)); if (n?.answerUnconfirmed === true) notes.set(keyOf(i), { ...n, replay: { i, body, quick } }); }
+      { const n = notes.get(keyOf(i)); if (n?.answerUnconfirmed === true) notes.set(keyOf(i), { ...n, replay: { i, body, quick, done, already, step } }); }
       if (closed) { chosen.delete(keyOf(i)); notes.delete(`own:${keyOf(i)}`); clearDraft(i); sessionDecided(ctx, keyOf(i)); }
       // It's in History now: the count goes up at once, and the next card takes its place (opened, when this one was).
       if (closed && r.layer !== "decided") {
@@ -1708,7 +1721,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // Unconfirmed: check once, on its own, while this answer is still the card's latest word; then redraw whichever view is showing.
       if (!again && notes.get(keyOf(i))?.outcome === "unknown") {
         const mine = notes.get(keyOf(i)), here = location.href;
-        const tm = /** @type {number | { unref?: () => void }} */ (setTimeout(async () => { if (notes.get(keyOf(i)) !== mine) return; await answer(i, body, { quick, again: true }); fresh();
+        const tm = /** @type {number | { unref?: () => void }} */ (setTimeout(async () => { if (notes.get(keyOf(i)) !== mine) return; await answer(i, body, { quick, done, already, step, again: true }); fresh();
           if (!signal.aborted) draw(); else if (location.href === here) ctx.go(location.pathname + location.search, { replace: true }); }, answerTiming.recheckMs));
         if (typeof tm === "object") tm.unref?.();   // in Node (the tests), a pending check never holds the process open
       }
@@ -1856,7 +1869,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       }
       if (ds.step && ds.q) {
         const it = find(ds.step); if (!it || stepDone(it, ds.q)) return;
-        if (holdAnswer(stepHold(keyOf(it), ds.q), () => act(async () => { const res = await answer(it, { choices: { [ds.q]: "done" } }, { quick: true, step: true }); return res; }), ANSWER_WORDS.marking)) draw();
+        if (holdAnswer(stepHold(keyOf(it), ds.q), () => inTurn(keyOf(it), () => act(async () => { const res = await answer(it, { choices: { [ds.q]: "done" } }, { quick: true, step: true }); return res; })), ANSWER_WORDS.marking)) draw();
         return;
       }
       if (ds.done) {
@@ -1932,7 +1945,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // with this answer, shown Decided and kept in Decided; a plain re-read only sees the card gone.
         const n = notes.get(ds.check);
         if (n?.answerUnconfirmed === true && n.replay) {
-          const here = location.href; await answer(n.replay.i, n.replay.body, { quick: n.replay.quick, again: true }); fresh();
+          const here = location.href; await answer(n.replay.i, n.replay.body, { quick: n.replay.quick, done: n.replay.done === true, already: n.replay.already === true, step: n.replay.step === true, again: true }); fresh();
           // As the automatic check does: a list read that redrew the view meanwhile has replaced this draw, so go to it again.
           if (!signal.aborted) draw(); else if (location.href === here) ctx.go(location.pathname + location.search, { replace: true });
           return;

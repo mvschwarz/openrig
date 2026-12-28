@@ -716,6 +716,48 @@ test("a card of steps (each question has a 'done' option) writes no Decisions re
   assert.equal(core.stream.filter((s) => (s.hintTags ?? []).includes("decision")).length, 0);
 });
 
+// CodeRabbit on #5538 (thread at needs/index.mjs:1647, A3): a card with a real question beside a step saves its Decision at the person's
+// Decide, with the settings and the person of that Decide, while the step is still open; the step's tick that closes it saves nothing.
+// Core as it is for a set: each answer recorded, the revision moved, the ask closed (and the answer returned as a new row) by the last one.
+function mixedCore() {
+  const core = fakeCore(), r0 = core.rows.get(ASK);
+  core.rows.set(ASK, { ...r0, humanQuestions: [r0.humanQuestions[0], { id: "nas", question: "Connect the NAS", options: [{ id: "done", label: "Done" }, { id: "not-yet", label: "Not yet" }] }], humanAnswers: {} });
+  const post = core.d.post; let n = 0;
+  core.d.post = async (p, b) => {
+    if (p !== "/api/mission-control/action" || b.verb !== "answer" || !b.questionId) return post(p, b);
+    core.posts.push({ p, b });
+    const r = core.rows.get(b.qitemId);
+    if (b.expectedRevision !== undefined && b.expectedRevision !== r.decisionRevision) return { status: 409, body: { message: "stale" } };
+    const answers = { ...(r.humanAnswers ?? {}), [b.questionId]: b.optionId }, done = Object.keys(answers).length === r.humanQuestions.length;
+    core.rows.set(r.qitemId, { ...r, humanAnswers: answers, decisionRevision: `rm${++n}`, ...(done ? { state: "done", answers: [{ by: b.actorSession, at: "2026-11-23T04:41:07Z", text: "set" }] } : {}) });
+    return { status: 200, body: { ok: true, ...(done ? { createdQitemId: core.kept ? b.qitemId : "qitem-20261123050000-reply0001" } : {}) } };
+  };
+  return core;
+}
+test("a mixed card: the person's Decide saves its Decision with their settings while the step is open; the step's tick that closes it saves nothing", async () => {
+  const core = mixedCore(), cfg = cfgOf();
+  const it = (await call(needs, core.d, cfg, { p: "/items" })).body.items.find((i) => i.id === ASK);
+  const d = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, choices: { q1: "sqlite" }, operationId: "op-mixed-0001", viewKey: "maya", decision: { title: "Importer database: SQLite, for now", kind: "one-time" } } });
+  assert.equal(d.body.outcome, "partial", JSON.stringify(d.body));
+  assert.ok(d.body.decision?.id, "saved at the Decide, though the step is open");
+  const rec = JSON.parse(core.stream.find((s) => s.streamItemId === d.body.decision.id).body);
+  assert.equal(rec.title, "Importer database: SQLite, for now", "the person's own title"); assert.equal(rec.decidedBy.name, "Maya");
+  assert.equal(rec.decision, "SQLite", "the real question's answer only, never a step's Done");
+  const now = (await call(needs, core.d, cfg, { p: "/items" })).body.items.find((i) => i.id === ASK);
+  const tick = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: now.revision, shape: now.shape, choices: { nas: "done" }, operationId: "op-mixed-0002", viewKey: "maya" } });
+  assert.equal(tick.body.outcome, "recorded", JSON.stringify(tick.body)); assert.equal(tick.body.decision, undefined); assert.equal(tick.body.decisionWhy, undefined);
+  assert.equal(core.stream.filter((s) => (s.hintTags ?? []).includes("decision")).length, 1, "one record, the Decide's");
+  assert.equal(tick.body.delivered, true, "Core returned the answer as a new row: delivered");
+});
+test("an answer Core kept on the ask (the asker's rig unknown here) is said kept, never delivered (CodeRabbit A2 on #5538)", async () => {
+  const core = mixedCore(), cfg = cfgOf(); core.kept = true;
+  core.rows.set(ASK, { ...core.rows.get(ASK), humanAnswers: { q1: "sqlite" } });
+  const it = (await call(needs, core.d, cfg, { p: "/items" })).body.items.find((i) => i.id === ASK);
+  const r = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, shape: it.shape, choices: { nas: "done" }, operationId: "op-kept-0001", viewKey: "maya" } });
+  assert.equal(r.body.outcome, "recorded", JSON.stringify(r.body));
+  assert.equal(r.body.kept, true); assert.equal(r.body.delivered, undefined);
+});
+
 // A kernel's asks carry a mission (and slice) tag but no project. A mission with no project is still an area: the card offers the
 // mission or the slice, defaulting to the mission, and the save keeps the reach the card showed, so "from now on" reaches the team's next
 // slice. Card and save get it from one function (askReach), so a reach the person wasn't shown is never saved.

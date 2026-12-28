@@ -45,6 +45,10 @@ export const NWORDS = {
   alreadyDone: "Already done", alreadyWords: "Already done.", alreadyMarked: "Marked already done.", alreadyTold: (/** @type {string} */ asker) => `${asker} has been told.`,
   // A card of steps (each question offers "done"): how far it is, and once every step is ticked.
   stepsDone: (/** @type {number} */ done, /** @type {number} */ of) => `${done} of ${of} done`, stepsAll: (/** @type {number} */ of) => `All ${of} done`,
+  // Core kept the answer on the ask (this OpenRig doesn't know the asker's team), so nothing was passed on: never "told" (CodeRabbit A2 on #5538).
+  keptOnAsk: (/** @type {string} */ asker) => `It's kept on the ask: this OpenRig doesn't know ${asker}'s team, so it wasn't passed on.`, theAsker: "the asker",
+  // A mixed card's Decide saved its Decision while steps are still open.
+  partialSaved: (/** @type {string} */ title) => `Recorded and saved to Decisions as "${title}". The steps still wait on you.`,
   // A search with nothing in this view, when another view has matching cards: where they are, one click away.
   elsewhere: (/** @type {number} */ n, /** @type {string} */ view) => `${n === 1 ? "1 card matches" : `${n} cards match`} in ${view}.`,
   chose: (/** @type {string} */ who, /** @type {string} */ what) => `${who} chose: ${what}`,

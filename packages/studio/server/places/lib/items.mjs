@@ -18,6 +18,17 @@ const ID = /^[A-Za-z0-9][\w.:-]{2,160}$/;
 export const itemKey = (id, machine = null) => (machine && machine !== "local" ? `${machine}/${id}` : id);
 const STREAM = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 export const REF = /^([A-Z]{2,4})-(\d{4,})$/;
+/** What the person reads on an ask apart from its answers: its title, words, kind, questions, detail and addressee, as a short fingerprint
+ *  (cyrb53; plain JS, since the page imports this file). Core's revision moves with every answer, so a step's Done is taken at Core's
+ *  current revision only while this is the one the person saw: a reworded ask is refused, as any changed ask is (CodeRabbit A1 on #5538). */
+export function askShape(row) {
+  const s = JSON.stringify([row?.summary ?? null, row?.body ?? null, row?.humanIntent ?? null, row?.humanQuestions ?? null, row?.humanDetail ?? null, row?.destinationSession ?? null]);
+  let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+  for (let i = 0; i < s.length; i++) { const ch = s.charCodeAt(i); h1 = Math.imul(h1 ^ ch, 2654435761); h2 = Math.imul(h2 ^ ch, 1597334677); }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return "a1:" + (h2 >>> 0).toString(16).padStart(8, "0") + (h1 >>> 0).toString(16).padStart(8, "0");
+}
 
 /** Cut text by code points (never inside a surrogate pair). */
 export const cut = (s, n) => { const a = Array.from(String(s ?? "")); return a.length > n ? a.slice(0, n - 1).join("") + "…" : a.join(""); };
@@ -457,6 +468,7 @@ export function toItem(row, { who = {}, refs = () => null, layer = () => "curren
       choices: Array.isArray(delegated.choices) ? delegated.choices.map((q) => ({ question: q.question, chosen: q.chosen, options: q.options })) : [],
     } : null,
     revision: typeof row.decisionRevision === "string" && row.decisionRevision ? row.decisionRevision : null,
+    shape: askShape(row),
     urgency: typeof row.priority === "string" && row.priority !== "routine" ? row.priority : null,
     createdAt: typeof row.tsCreated === "string" ? row.tsCreated : null,
     updatedAt: typeof row.tsUpdated === "string" ? row.tsUpdated : null,
