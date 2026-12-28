@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { draftTeam, studioLink, draftEdition, writeNext, finish, reminder, podSeats, podLabel, findStudio, STUDIO_NOT_RUNNING, loadStudio, foldersOf, urlLink, changeLink, previousOf, registryOf } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs";
+import { draftTeam, studioLink, draftEdition, writeNext, finish, reminder, podSeats, podLabel, findStudio, coreStudioConfig, STUDIO_NOT_RUNNING, loadStudio, foldersOf, urlLink, changeLink, previousOf, registryOf } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs";
 
 const STUDIO_DIR = process.env.OPENRIG_STUDIO_UI_DIR || fileURLToPath(new URL("..", import.meta.url));
 const studio = await loadStudio(STUDIO_DIR);
@@ -357,6 +357,12 @@ test("finding Studio: flags, then the environment, then the UI host running here
   // Two of this user's Studios: no guess.
   const two = findStudio({ env: {}, uid: 1, ps: () => " 1 node /a/server/host.mjs --config /a/c.json\n 2 node /b/server/host.mjs --config /b/c.json\n" });
   assert.equal(two.dir, null); assert.match(two.why, /2 Studios/);
+  // Two Studios, one of them the one OpenRig itself runs (its config in OpenRig's own Studio folder): that one is this machine's Studio, so
+  // a hand run with nothing named works; any other is chosen only by name.
+  const beside = " 1 node /opt/cli/studio/server/host.mjs --config /h/.openrig/studio/.runtime/core/studio-ui.json\n 2 node /trial/studio-ui/server/host.mjs --config /trial/studio-ui.json\n";
+  assert.deepEqual(findStudio({ env: { OPENRIG_HOME: "/h/.openrig" }, uid: 1, ps: () => beside }), { dir: "/opt/cli/studio", config: "/h/.openrig/studio/.runtime/core/studio-ui.json" });
+  assert.deepEqual(findStudio({ env: { OPENRIG_STUDIO_DIR: "/trial" }, uid: 1, ps: () => beside }).dir, null, "a Studio folder set elsewhere: neither is OpenRig's, no guess");
+  assert.equal(coreStudioConfig({}, "/home/me"), "/home/me/.openrig/studio/.runtime/core/studio-ui.json");
   // The process list asked for is this user's only (ps -U <uid>), so another user's Studio never appears in it.
   let asked = null; findStudio({ env: {}, uid: 1234, ps: () => { asked = true; return ""; } }); assert.equal(asked, true);
   const d = tmp(), cfg = path.join(d, "studio-ui.json");

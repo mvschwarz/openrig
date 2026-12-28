@@ -5,7 +5,7 @@ import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { parse as parseYaml, stringify } from "yaml";
 import type { WorkflowSpec, WorkflowStepSpec } from "./workflow-types.js";
-import { WorkflowSpecError, parseWorkflowSpec } from "./workflow-spec-cache.js";
+import { WorkflowSpecError, assertAcceptanceFields, parseWorkflowSpec } from "./workflow-spec-cache.js";
 import { WorkflowValidator } from "./workflow-validator.js";
 import { isNodeId, lifecycleScopeAdvisories } from "./workflow-scope.js";
 import {
@@ -220,6 +220,7 @@ export function compileProjectLifecycle(input: {
       ...(execution.gate ? { gate: asMapping(execution.gate, `${slicePath}: execution.gate`) as unknown as WorkflowStepSpec["gate"] } : {}),
       ...(execution.acceptance ? { acceptance: asMapping(execution.acceptance, `${slicePath}: execution.acceptance`) as unknown as WorkflowStepSpec["acceptance"] } : {}),
     };
+    if (step.acceptance) assertAcceptanceFields(step.acceptance as unknown as Mapping, "execution.acceptance", slicePath);
     steps.push(step);
     stepSliceDir.set(step, dirname(slicePath));
     // A compiled step keeps its own slice, whatever another slice is named.

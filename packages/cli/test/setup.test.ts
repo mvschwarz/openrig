@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { createProgram } from "../src/index.js";
 import { Command } from "commander";
 import { parse as parseYaml } from "yaml";
-import { setupCommand, runSetup, goldenPathNextSteps, installingAgentReminderLines, permissionPolicyMenuLines, parseSetupProviders, routerLineLines, type SetupDeps, type SetupResult, type SetupStep } from "../src/commands/setup.js";
+import { setupCommand, runSetup, goldenPathNextSteps, offerLoginPath, sameInstallOf, loginBinDir, bashLoginProfile, answerYes, installingAgentReminderLines, permissionPolicyMenuLines, parseSetupProviders, routerLineLines, type SetupDeps, type SetupResult, type SetupStep } from "../src/commands/setup.js";
 import { ConfigStore } from "../src/config-store.js";
 import type { DoctorDeps } from "../src/commands/doctor.js";
 
@@ -309,7 +309,29 @@ describe("rig setup", () => {
   it("--dry-run on darwin still reports brew and herdr_install as would be attempted", async () => {
     const dry = await runSetup(makeDeps({ platform: "darwin" }), { dryRun: true });
     expect(dry.steps.find((s) => s.id === "brew")).toEqual({ id: "brew", status: "skipped", message: "Dry run: brew would be attempted." });
-    expect(dry.steps.find((s) => s.id === "herdr_install")).toEqual({ id: "herdr_install", status: "skipped", message: "Dry run: herdr_install would be attempted." });
+    expect(dry.steps.find((s) => s.id === "herdr_install")).toEqual({ id: "herdr_install", status: "skipped", message: "Dry run: would install Herdr with its own installer, a third-party script from herdr.dev that isn't pinned to a version (curl -fsSL https://herdr.dev/install.sh | sh), unless herdr is already installed. Skip it with --no-herdr." });
+  });
+
+  // A newcomer's walk: nothing said setup runs a third-party installer. The dry run says what it fetches, from where, and how to
+  // skip it; a real run says so just before it runs it, and only when herdr isn't already installed.
+  it("says it runs Herdr's third-party installer, from where, and how to skip it: in the dry run, and just before it runs", async () => {
+    const dry = await runSetup(makeDeps({ platform: "linux" }), { dryRun: true });
+    expect(dry.steps.find((s) => s.id === "herdr_install")?.message).toBe("Dry run: would install Herdr with its own installer, a third-party script from herdr.dev that isn't pinned to a version (curl -fsSL https://herdr.dev/install.sh | sh), unless herdr is already installed. Skip it with --no-herdr.");
+    const said: string[] = [], ran: string[] = [];
+    let installed = false;
+    const deps = makeDeps({ platform: "linux", exec: (cmd: string) => {
+      if (cmd.includes("herdr") && cmd.endsWith("--version")) { if (installed) return "herdr 0.9.5\n"; throw new Error("not found"); }
+      if (cmd.includes("herdr.dev/install.sh")) { ran.push(said.length ? said[said.length - 1]! : "nothing said yet"); installed = true; return ""; }
+      if (cmd === "tmux -V") return "tmux 3.4\n";
+      if (cmd === "claude --version") return "2.1.101 (Claude Code)\n";
+      if (cmd === "claude auth status") return "Authenticated\n";
+      if (cmd === "codex --version") return "codex-cli 0.118.0\n";
+      if (cmd === "codex login status") return "Logged in\n";
+      return "";
+    } });
+    const real = await runSetup(deps, { notice: (line) => said.push(line) });
+    expect(real.steps.find((s) => s.id === "herdr_install")?.status, JSON.stringify(real.steps.find((s) => s.id === "herdr_install"))).toBe("applied");
+    expect(ran).toEqual(["herdr_install: running Herdr's own installer, a third-party script from herdr.dev that isn't pinned to a version (curl -fsSL https://herdr.dev/install.sh | sh); --no-herdr skips it"]);
   });
 
   it("core profile execution with all tools present returns pass/applied steps and ready=true", async () => {
@@ -425,77 +447,38 @@ describe("rig setup", () => {
 
   // OPR.0.3.3.04.2 (AC-1): the ONE canonical ordered golden path over EXISTING
   // verbs (no mega-command), in sequence, with the durable doc reference.
-  it("AC-1: goldenPathNextSteps is the ordered sequence over existing verbs, with the durable doc", () => {
+  // An installing agent follows the person's own setup steps, else the rigs skill's step 2: setup points to them in three lines
+  // instead of a second copy that drifts (a maintainers' decision). The manual path stays for a person at a terminal, in order, over
+  // existing verbs only.
+  it("AC-1: points an installing agent to the person's own steps or the rigs skill, and keeps the manual path's order", () => {
     const out = goldenPathNextSteps().join("\n");
-    const upIdx = out.indexOf("rig up");
-    const loginIdx = out.indexOf("claude auth status");
-    const daemonIdx = out.indexOf("rig daemon start");
-    const statusIdx = out.indexOf("rig status");
-    const offerIdx = out.indexOf("Show the person OpenRig");
-    const viewIdx = out.indexOf("rig terminal open saved:kernel");
-    const wsIdx = out.indexOf("rig workspace doctor");
-    const wfIdx = out.indexOf("rig workflow specs");
-    const scopeIdx = out.indexOf("rig scope");
-    expect(upIdx).toBeGreaterThan(-1);
-    expect(loginIdx).toBeGreaterThan(-1);
-    expect(daemonIdx).toBeGreaterThan(loginIdx);
-    expect(statusIdx).toBeGreaterThan(daemonIdx);
-    expect(offerIdx).toBeGreaterThan(statusIdx);
-    expect(viewIdx).toBeGreaterThan(offerIdx);
-    expect(upIdx).toBeGreaterThan(viewIdx);
-    expect(wsIdx).toBeGreaterThan(statusIdx);
-    expect(wfIdx).toBeGreaterThan(wsIdx);
-    expect(scopeIdx).toBeGreaterThan(wsIdx);
-    expect(out).toContain("rig up <team> --cwd . --plan");
-    for (const name of ["starter", "workshop", "factory"]) expect(out).toContain(name);
-    expect(out).not.toContain("first-project-claude");
-    expect(out).not.toContain("first-project-mixed");
+    expect(out).toContain("Installing agent: if the person gave you their own setup steps (for example openrig.ai's setup.txt), keep following those, and don't describe this part.");
+    expect(out).toContain("Otherwise, from here follow the rigs skill's step 2 (read its SKILL.md if your skill tool doesn't list rigs). It starts OpenRig, opens the view, and hands the person's goal to the operator with a return route.");
+    expect(out).toContain("Don't describe these steps to the person.");
     expect(out).toContain("Check only selected logins");
-    expect(out).toContain("Started is not ready");
-    expect(out).toContain("If they said not now: give the command to open it later");
-    expect(out).toContain("Over headless SSH: ask the person to open a new terminal/tab and give the exact connection/attach command");
-    expect(out).toContain("On a desktop, no copying or typing for the person; check the result notes, not just CLI success");
-    expect(out).toContain("rig send dev-build@starter");
-    expect(out).toContain("rig queue list --destination dev-build@starter");
-    expect(out).not.toContain("rig queue list --rig");
-    expect(out).toContain("rig tui --shared");
     expect(out).toContain("rig context get reference/getting-started.md");
-    // no magic mega-command - the path is existing verbs only
+    const manual = out.slice(out.indexOf("Manual path (without the operator)"));
+    const at = (t: string) => manual.indexOf(t);
+    expect(at("rig daemon start")).toBeGreaterThan(-1);
+    expect(at("rig status")).toBeGreaterThan(at("rig daemon start"));
+    expect(at("rig terminal open saved:kernel")).toBeGreaterThan(at("rig status"));
+    expect(at("rig up <team> --cwd . --plan")).toBeGreaterThan(at("rig terminal open saved:kernel"));
+    expect(at("rig send dev-build@starter")).toBeGreaterThan(at("rig up <team> --cwd . --plan"));
+    expect(at("rig workflow specs")).toBeGreaterThan(at("rig workspace doctor"));
+    for (const name of ["starter", "workshop", "factory"]) expect(manual).toContain(name);
+    expect(out).toContain("rig queue list --destination dev-build@starter");
+    expect(out).not.toContain("first-project-claude");
     expect(out).not.toMatch(/rig (journey|onboarding)\b/);
-    // built-in discovery surface is `rig workflow specs` (lists registered specs,
-    // built-ins tagged "(built-in)"), NOT `rig workflow list` (lists instances) -
-    // the path must point a fresh operator at the right discovery command.
-    expect(out).toContain("rig workflow specs");
     expect(out).not.toContain("rig workflow list");
   });
 
-  it("puts the openrig plugin offer after the goal's handover and its wait, apart from the questions before it", () => {
-    // Before the daemon, the offer sat beside the start, register and goal questions and was asked together with them.
+  it("doesn't repeat the rigs skill's steps: no plugin offer, view or handover walkthrough of its own, beyond the tail's one command", () => {
     const out = goldenPathNextSteps().join("\n");
-    const daemonIdx = out.indexOf("rig daemon start");
-    const waitIdx = out.indexOf("Right after the handover, start the rigs skill's background wait");
-    const pluginIdx = out.indexOf("offer its openrig plugin as its own question");
-    expect.soft(waitIdx).toBeGreaterThan(daemonIdx);
-    expect.soft(pluginIdx).toBeGreaterThan(waitIdx);
-    expect.soft(out.indexOf("offer this app's openrig plugin")).toBe(-1);
-    expect.soft(out).not.toMatch(/plugin offer is the exception/);
-    // The closing reminder names the offer's own point, not the crowded moment right after the handover.
-    // One observable trigger when the operator asks nothing, and one order: questions already put to the person, the offer, then
-    // seat prompts that came in meanwhile (in Codex, those first in the same reply, since the offer ends the turn).
-    expect(installingAgentReminderLines().join(" ")).toContain("Then offer the plugin alone, unless this app has it or, in Codex, you already "
-      + "offered it with the shared config writes before Codex seats started (after a no there, ask again only once the team's first "
-      + "question is answered and recorded): once the person's "
-      + "answers to the operator's first questions are relayed, or, at your first turn after the handover, if no question from it is waiting "
-      + "then. Finish any question you've already put to the person first. Keep the handover message to the handover; at that point the "
-      + "offer is your very next message, on its own, and seat prompts that came in meanwhile follow it (in Codex, where the offer ends "
-      + "your turn, relay those first in the same reply and put the offer last, as its own question).");
-    expect(installingAgentReminderLines().join(" ")).not.toMatch(/if it asks none|other open questions first/);
-    // CodeRabbit on #4526: in Codex the offer comes with the config writes before seats start, so the golden path's
-    // later offer skips Codex when that early offer was made, and an early no is asked again only as the skill allows.
-    expect(out).toContain("unless this app already has it or, in Codex, you already offered it with the shared config writes "
-      + "before Codex seats started (after a no there, ask again only once the team's first question is answered and recorded)");
-    expect(installingAgentReminderLines().join(" ")).not.toMatch(/after step 5's handover and wait, offer the plugin/);
-    // An agent may read only setup's tail, so the reminder carries step 5's handover command, not only its number.
+    expect(out).not.toContain("offer its openrig plugin");
+    expect(out).not.toContain("Show the person OpenRig");
+    expect(out).not.toContain("start the rigs skill's background wait");
+    expect(installingAgentReminderLines().join(" ")).not.toMatch(/offer the plugin/);
+    // An agent may read only setup's tail, so the reminder still carries the handover command, not only a pointer.
     expect(installingAgentReminderLines().join(" ")).toContain("rig queue create --destination <it> --return-route auto");
   });
 
@@ -505,9 +488,9 @@ describe("rig setup", () => {
     // A C4 leg's agent ran `rig setup | tail -40`, followed the manual path's rig send, and lost the return route.
     expect(out).toMatch(/Manual path \(without the operator\)[^\n]*no return route/);
     const reminder = lines.slice(-installingAgentReminderLines().length).join(" ");
-    expect(reminder).toContain("Installing agent: steps 1-5 above, with the rigs skill, are your path");
+    expect(reminder).toContain("Installing agent: the person's own setup steps, else the rigs skill's step 2, are your path, not the manual one.");
     expect(reminder).toContain("read its SKILL.md with your file-read tool");
-    expect(out.indexOf("Installing agent: steps 1-5")).toBeGreaterThan(out.indexOf("rig send dev-build@starter"));
+    expect(out.indexOf("Installing agent: the person's own setup steps")).toBeGreaterThan(out.indexOf("rig send dev-build@starter"));
   });
 
   it("prints the installing agent's reminder as setup's last lines, after the router line and the permission menu", async () => {
@@ -518,12 +501,258 @@ describe("rig setup", () => {
     const out = logs.join("\n").split("\n");
     expect(out.filter((l) => l.trim()).slice(-installingAgentReminderLines().length)).toEqual(installingAgentReminderLines());
     const at = (s: string) => out.findIndex((l) => l.includes(s));
-    const reminders = out.flatMap((l, i) => (l.includes("Installing agent: steps 1-5") ? [i] : []));
+    const reminders = out.flatMap((l, i) => (l.includes("Installing agent: the person's own setup steps") ? [i] : []));
     expect(reminders).toHaveLength(2);
     // The route (the golden path, with its reminder) still comes before the router line and the menu; the repeat comes after.
     expect(reminders[0]).toBeLessThan(at("The one line OpenRig can add"));
     expect(at("The one line OpenRig can add")).toBeLessThan(at("Permission policy (optional"));
     expect(reminders[1]).toBeGreaterThan(at("Permission policy (optional"));
+  });
+
+  // After a per-user npm prefix, a login shell may not find rig. On bash, setup offers to add rig's folder to the login profile and
+  // writes it only on the person's yes; otherwise it prints the line. A profile that already has it is left alone (a maintainers' decision).
+  describe("offering rig's folder for the login shell", () => {
+    const BIN = "/home/ada/.npm-global/bin";
+    const LINE = `export PATH="${BIN}:$PATH"`;
+    const run = async (opts: { shell?: string; files?: Record<string, string>; answer?: boolean | "no-ask"; unreadable?: boolean; unwritable?: boolean; otherInstall?: boolean | null; partial?: boolean; restoreFails?: boolean; brokenLink?: boolean; otherWriter?: boolean; savedBetween?: boolean; cutMidChar?: boolean }) => {
+      const files: Record<string, string> = { ...(opts.files ?? {}) };
+      const links = new Set(opts.brokenLink ? ["/home/ada/.profile"] : []);
+      const said: string[] = [], asked: string[] = [];
+      await offerLoginPath({ shell: opts.shell ?? "bash", home: "/home/ada", binDir: BIN,
+        readFile: (p) => opts.unreadable ? null : files[p] ?? null,
+        appendFile: (p, c) => {
+          // A write that gets part of the line in before it fails (EFBIG under a file-size limit, say).
+          // Another writer's line lands first (an editor saving the profile meanwhile).
+          if (opts.otherWriter) files[p] = (files[p] ?? "") + "export EDITOR=vim\n";
+          // An editor saving the profile after setup's snapshot and before its write.
+          if (opts.savedBetween) files[p] = "# mine and more, saved again\n";
+          // A write that stops inside a multibyte character: the read-back ends with one U+FFFD.
+          if (opts.cutMidChar) { files[p] = (files[p] ?? "") + c.slice(0, c.indexOf("\u00e9")) + "\ufffd"; throw new Error("EFBIG: file too large"); }
+          if (opts.partial) { files[p] = (files[p] ?? "") + c.slice(0, 8); throw new Error("EFBIG: file too large"); }
+          if (opts.unwritable) throw new Error("EACCES: permission denied"); files[p] = (files[p] ?? "") + c;
+        },
+        // What was at the path before the append, without following a link: a broken link is there, though nothing reads.
+        // An editor saving the profile after setup read it and before it measured it: the size is the saved file's.
+        sizeBefore: (p) => opts.brokenLink ? "unknown" : p in files ? Buffer.byteLength(files[p]!) : "absent",
+        readBytes: (p) => opts.unreadable || opts.brokenLink || !(p in files) ? null : Buffer.from(files[p]!),
+        restore: (p, before) => {
+          if (opts.restoreFails) throw new Error("EROFS");
+          // As the daemon's own restore does: nothing there before (null, as an earlier restore was told) unlinks the path.
+          if (before === "absent" || before === null) { links.delete(p); delete files[p]; }
+          else if (typeof before === "number") files[p] = Buffer.from(files[p] ?? "").subarray(0, before).toString();
+          else if (typeof before === "string") files[p] = before;
+        },
+        exists: (p) => p in files, say: (l) => said.push(l), ...(opts.otherInstall ? { sameInstall: false } : opts.otherInstall === null ? { sameInstall: null } : {}),
+        ...(opts.answer === "no-ask" ? {} : { ask: async (q: string) => { asked.push(q); return opts.answer === true; } }) });
+      return { files, said, asked, links };
+    };
+    it("asks once, in the person's words, naming the folder and the profile", async () => {
+      const { asked } = await run({ answer: false });
+      expect(asked).toEqual([`Your npm puts its programs in ${BIN}, which a new login shell won't find yet. Add it to /home/ada/.profile so rig works in new login shells (on a Linux desktop, after your next login)? (y/N)`]);
+    });
+    it("on a yes, adds the line to bash's login profile and says so", async () => {
+      const { files, said } = await run({ answer: true, files: { "/home/ada/.bash_profile": "# mine\n" } });
+      expect(files["/home/ada/.bash_profile"]).toBe(`# mine\n${LINE}\n`);
+      expect(said).toEqual(["Added this line to /home/ada/.bash_profile:", `  ${LINE}`,
+        "It takes effect in new login shells. To check that one finds rig and can start it (node too), run rig doctor in a new terminal."]);
+    });
+    // The profile is the person's own file: it's never rewritten, only appended to, and never touched when it can't be read.
+    it("a profile that exists but can't be read is left alone: nothing asked or written, and the line printed", async () => {
+      const { files, said, asked } = await run({ answer: true, unreadable: true, files: { "/home/ada/.profile": "# mine\n" } });
+      expect(asked).toEqual([]);
+      expect(files).toEqual({ "/home/ada/.profile": "# mine\n" });
+      expect(said).toEqual(["Couldn't read /home/ada/.profile, so it wasn't changed. To add it yourself, put this line in it:", `  ${LINE}`]);
+    });
+    it("a write that fails after a yes says so and prints the line, instead of ending setup on an error", async () => {
+      const { files, said } = await run({ answer: true, unwritable: true, files: { "/home/ada/.profile": "# mine\n" } });
+      expect(files).toEqual({ "/home/ada/.profile": "# mine\n" });
+      expect(said).toEqual(["Couldn't write /home/ada/.profile (EACCES: permission denied), so it wasn't changed. To add it yourself, put this line in it:", `  ${LINE}`]);
+    });
+    // I88Mh: a write that changed part of the profile before it failed puts the profile back as it was, and says it's unchanged
+    // only once it reads back as it was; otherwise it says to check it.
+    it("a write that fails partway puts the profile back, and says it's unchanged only when it reads so", async () => {
+      const kept = await run({ answer: true, partial: true, files: { "/home/ada/.profile": "# mine\n" } });
+      expect(kept.files).toEqual({ "/home/ada/.profile": "# mine\n" });
+      expect(kept.said).toEqual(["Couldn't write /home/ada/.profile (EFBIG: file too large), so it wasn't changed. To add it yourself, put this line in it:", `  ${LINE}`]);
+      const made = await run({ answer: true, partial: true });
+      expect(made.files).toEqual({});
+      const left = await run({ answer: true, partial: true, restoreFails: true, files: { "/home/ada/.profile": "# mine\n" } });
+      expect(left.said).toEqual([`Couldn't write /home/ada/.profile (EFBIG: file too large), and its last line may be part of this one, starting "export PATH=": check the end of the file and remove it. To add it yourself, put this line in it:`, `  ${LINE}`]);
+    });
+    // A profile that's a broken link (a dotfiles link to a drive that isn't mounted) reads as nothing, but it's the person's
+    // file: a failed write leaves the link where it was.
+    it("a profile that's a broken link isn't written at all: the link stays, and setup prints the line", async () => {
+      const { links, files, said } = await run({ answer: true, partial: true, brokenLink: true });
+      expect([...links, files]).toEqual(["/home/ada/.profile", {}]);
+      expect(said).toEqual(["Couldn't tell what /home/ada/.profile is (a link whose target can't be read), so it wasn't changed. To add it yourself, put this line in it:", `  ${LINE}`]);
+    });
+    // A rollback touches only what setup itself wrote: another writer's change meanwhile is kept, and setup says to check the file.
+    it("a failed write after another writer changed the profile leaves both, and says to check it", async () => {
+      const { files, said } = await run({ answer: true, partial: true, otherWriter: true, files: { "/home/ada/.profile": "# mine\n" } });
+      expect(files["/home/ada/.profile"]).toBe(`# mine\nexport EDITOR=vim\n${LINE.slice(0, 8)}`);
+      expect(said).toEqual([`Couldn't write /home/ada/.profile (EFBIG: file too large), and setup couldn't confirm the file holds only what it read and what it wrote (something else may have changed it meanwhile), so it left it as it is. Its last line may be part of this one, starting "export PATH=": check the end of the file and remove it. To add it yourself, put this line in it:`, `  ${LINE}`]);
+    });
+    // The rollback's offset must describe the same file the own-bytes check compared: a size measured after another save is
+    // a different file, so it isn't cut.
+    it("doesn't cut a profile saved again between setup's read and its write", async () => {
+      const { files, said } = await run({ answer: true, partial: true, savedBetween: true, files: { "/home/ada/.profile": "# mine and more\n" } });
+      expect(files["/home/ada/.profile"]).toBe(`# mine and more, saved again\n${LINE.slice(0, 8)}`);
+      expect(said[0]).toContain("so it left it as it is");
+    });
+    // One byte snapshot decides the rollback: a write cut inside a multibyte character, and a profile that isn't UTF-8 text,
+    // are both put back exactly.
+    const bytesSeat = (initial: Buffer, bin: string, cutAfter: (added: Buffer) => number) => {
+      const files: Record<string, Buffer> = { "/home/ada/.profile": initial };
+      const said: string[] = [];
+      const run = () => offerLoginPath({ shell: "bash", home: "/home/ada", binDir: bin,
+        readFile: (p) => files[p]?.toString("utf-8") ?? null, readBytes: (p) => files[p] ?? null, exists: (p) => p in files,
+        appendFile: (p, c) => { const added = Buffer.from(c); files[p] = Buffer.concat([files[p]!, added.subarray(0, cutAfter(added))]); throw new Error("EFBIG: file too large"); },
+        sizeBefore: (p) => files[p]?.length ?? "absent", restore: (p, before) => { if (typeof before === "number") files[p] = files[p]!.subarray(0, before); },
+        say: (l) => said.push(l), ask: async () => true });
+      return { files, said, run };
+    };
+    it("rolls back a write cut inside a multibyte character", async () => {
+      const seat = bytesSeat(Buffer.from("# mine\n"), "/home/ada/caf\u00e9/bin", (added) => added.indexOf(Buffer.from("\u00e9")) + 1);
+      await seat.run();
+      expect(seat.files["/home/ada/.profile"]).toEqual(Buffer.from("# mine\n"));
+      expect(seat.said[0]).toContain("so it wasn't changed");
+    });
+    it("rolls back a profile that isn't UTF-8 text exactly", async () => {
+      const latin1 = Buffer.from([0x23, 0x20, 0xe9, 0x74, 0xe9, 0x0a]); // "# ete" with an e-acute (0xe9) in Latin-1, not UTF-8
+      const seat = bytesSeat(latin1, "/home/ada/.npm-global/bin", () => 8);
+      await seat.run();
+      expect(seat.files["/home/ada/.profile"]).toEqual(latin1);
+      expect(seat.said[0]).toContain("so it wasn't changed");
+    });
+    // The separator follows the same observation as the rollback: a profile saved without its final newline after setup read
+    // it as text still gets the line on a line of its own.
+    it("decides the newline before the line from the byte snapshot", async () => {
+      let wrote = "";
+      await offerLoginPath({ shell: "bash", home: "/home/ada", binDir: BIN, readFile: () => "# mine\n", readBytes: () => Buffer.from("# mine"),
+        appendFile: (_p, c) => { wrote = c; }, exists: () => true, sizeBefore: () => 6, restore: () => {}, say: () => {}, ask: async () => true });
+      expect(wrote).toBe(`\n${LINE}\n`);
+    });
+    // An existing profile that can't be read as bytes has no rollback to fall back on: nothing is written.
+    it("writes nothing to an existing profile it can't read as bytes", async () => {
+      const said: string[] = []; let wrote = false;
+      await offerLoginPath({ shell: "bash", home: "/home/ada", binDir: BIN, readFile: () => "# mine\n", readBytes: () => null,
+        appendFile: () => { wrote = true; }, exists: () => true, sizeBefore: () => 7, restore: () => {}, say: (l) => said.push(l), ask: async () => true });
+      expect(wrote).toBe(false);
+      expect(said[0]).toBe("Couldn't read /home/ada/.bash_profile, so it wasn't changed. To add it yourself, put this line in it:");
+    });
+    // The folder written is the absolute one setup checked: a relative lookup result is made absolute from setup's folder.
+    it("writes the absolute folder of a relative rig lookup", () => {
+      expect(loginBinDir("node_modules/.bin/rig", "/home/ada/project")).toBe("/home/ada/project/node_modules/.bin");
+      expect(loginBinDir("/home/ada/.npm-global/bin/rig", "/elsewhere")).toBe("/home/ada/.npm-global/bin");
+    });
+    // The words never quote the profile's own text (it can hold a secret), and a file the write created says so.
+    it("a partial write's words quote none of the profile, and name a file the write created", async () => {
+      const secret = `export API_KEY="${"s".repeat(40)}"`;
+      const left = await run({ answer: true, partial: true, restoreFails: true, files: { "/home/ada/.profile": `${secret}\n` } });
+      expect(left.said.join("\n")).not.toContain("API_KEY");
+      const made = await run({ answer: true, partial: true, restoreFails: true });
+      expect(made.said[0]).toBe("Couldn't write /home/ada/.profile (EFBIG: file too large), and it may now hold part of the line: it didn't exist before, so it can be removed. To add it yourself, put this line in it:");
+    });
+    it("on a yes, appends only the line, after a newline when the profile doesn't end with one", async () => {
+      const { files } = await run({ answer: true, files: { "/home/ada/.profile": "# mine" } });
+      expect(files["/home/ada/.profile"]).toBe(`# mine\n${LINE}\n`);
+    });
+    it("on a no, or with no way to ask, writes nothing and prints the line to add", async () => {
+      for (const answer of [false, "no-ask"] as const) {
+        const { files, said } = await run({ answer });
+        expect(files).toEqual({});
+        expect(said).toEqual(["To add it yourself, put this line in /home/ada/.profile:", `  ${LINE}`]);
+      }
+    });
+    it("leaves a profile that already has the folder alone, and offers nothing on another shell yet", async () => {
+      const has = await run({ answer: true, files: { "/home/ada/.profile": `export PATH="${BIN}:$PATH"\n` } });
+      // Doctor still warns, so something else is missing (node's folder, say): setup says so rather than staying quiet.
+      expect([has.asked, has.files["/home/ada/.profile"]]).toEqual([[], `export PATH="${BIN}:$PATH"\n`]);
+      expect(has.said).toEqual([`/home/ada/.profile already puts ${BIN} on PATH, yet a login shell still can't find or start rig: rig doctor's fix says what's missing (node's folder, say).`]);
+      const zsh = await run({ shell: "zsh", answer: true });
+      expect([zsh.asked, zsh.said, zsh.files]).toEqual([[], [], {}]);
+    });
+    // Only an active PATH entry naming this exact folder counts as already there: a commented-out line, or a folder that
+    // only starts with this one's name, doesn't.
+    // I88Mf: another variable naming it, or a comment after a PATH line, isn't a PATH entry either.
+    it.each([[`# export PATH="${BIN}:$PATH"\n`], [`export PATH="${BIN}-old:$PATH"\n`], [`MANPATH="${BIN}"\n`], [`export PATH="$PATH" # ${BIN}\n`],
+      [`echo PATH=${BIN}\n`]])("still offers when the profile only mentions it: %j", async (profile) => {
+      const { asked } = await run({ answer: false, files: { "/home/ada/.profile": profile } });
+      expect(asked).toHaveLength(1);
+    });
+    // A PATH set for one command (`PATH=… cmd …`), or a line left unfinished, isn't a PATH entry: the offer stays.
+    it.each([[`PATH=/usr/bin some-command ${BIN}\n`], [`export PATH="${BIN}\n`]])("still offers for a command-scoped or unfinished line: %j", async (profile) => {
+      const { asked } = await run({ answer: false, files: { "/home/ada/.profile": profile } });
+      expect(asked).toHaveLength(1);
+    });
+    // The line setup writes escapes $, `, " and \ in the folder: it's recognized as already there, as is a plain quoted spelling.
+    it("recognizes the escaped folder spelling it writes, and a plain quoted one", async () => {
+      for (const profile of ['export PATH="/home/ada/a\\$b/bin:$PATH"\n', "PATH='/home/ada/a$b/bin':$PATH\n", 'PATH="/a b:/home/ada/a\\$b/bin:$PATH"\n',
+        "PATH=/home/ada/a\\$b/bin:$PATH\n"]) {
+        const said: string[] = [], asked: string[] = [];
+        await offerLoginPath({ shell: "bash", home: "/home/ada", binDir: "/home/ada/a$b/bin", readFile: () => profile, appendFile: () => { throw new Error("no write"); },
+          exists: () => true, say: (l) => said.push(l), ask: async (q) => { asked.push(q); return false; } });
+        expect(asked, profile).toEqual([]);
+        expect(said[0], profile).toContain("already puts /home/ada/a$b/bin on PATH");
+      }
+    });
+    // Inside single quotes bash keeps a backslash, so the escaped spelling there names another folder: the offer stays.
+    it("doesn't count an escaped spelling inside single quotes", async () => {
+      const asked: string[] = [];
+      await offerLoginPath({ shell: "bash", home: "/home/ada", binDir: "/home/ada/a$b/bin", readFile: () => "PATH='/home/ada/a\\$b/bin':$PATH\n",
+        appendFile: () => {}, exists: () => true, say: () => {}, ask: async (q) => { asked.push(q); return false; } });
+      expect(asked).toHaveLength(1);
+    });
+    it.each([[`PATH="${BIN}:$PATH"\n`], [`export PATH=${BIN}:$PATH\n`], [`  export PATH="$HOME/x:${BIN}" # mine\n`], [`PATH+=":${BIN}"\n`]])(
+      "counts an active PATH assignment naming it: %j", async (profile) => {
+      const { asked } = await run({ answer: false, files: { "/home/ada/.profile": profile } });
+      expect(asked).toHaveLength(0);
+    });
+    // The rig this terminal finds isn't the install that's running (rig setup run by another path): its folder isn't the one
+    // to add, so nothing is asked or written, and doctor's own fix names the right one.
+    it("offers nothing when the rig on PATH isn't the install that's running", async () => {
+      const { asked, said, files } = await run({ answer: true, otherInstall: true });
+      expect([asked, files]).toEqual([[], {}]);
+      expect(said).toEqual([`The rig this terminal finds (${BIN}) isn't the one running this setup, so no profile change is offered. rig doctor's fix names the folder to add.`]);
+    });
+    // Review body (re-read the profile): a writer that appends without a newline while the question waits doesn't join the line.
+    it("re-reads the profile after the yes, so the line starts on its own line", async () => {
+      const files: Record<string, string> = { "/home/ada/.profile": "# mine\n" };
+      await offerLoginPath({ shell: "bash", home: "/home/ada", binDir: BIN, readFile: (p) => files[p] ?? null,
+        appendFile: (p, c) => { files[p] = (files[p] ?? "") + c; }, exists: (p) => p in files, say: () => {},
+        ask: async () => { files["/home/ada/.profile"] += "export EDITOR=vim"; return true; } });
+      expect(files["/home/ada/.profile"]).toBe(`# mine\nexport EDITOR=vim\n${LINE}\n`);
+    });
+    // I5y6D: when setup can't tell whether the rig on PATH is the running install, it says it couldn't tell, not that they differ.
+    it("an install it can't compare reads unknown: nothing offered or written, and it says it couldn't tell", async () => {
+      const { asked, said, files } = await run({ answer: true, otherInstall: null });
+      expect([asked, files]).toEqual([[], {}]);
+      expect(said).toEqual([`Setup couldn't tell whether the rig this terminal finds (${BIN}) is the one running this setup, so no profile change is offered. rig doctor's fix names the folder to add.`]);
+    });
+    it("compares the rig on PATH with the running install: the same, another, or unknown when either can't be read", () => {
+      const pkgs: Record<string, string> = { "/a/lib/node_modules/@openrig/cli/package.json": JSON.stringify({ name: "@openrig/cli" }),
+        "/b/lib/node_modules/@openrig/cli/package.json": JSON.stringify({ name: "@openrig/cli" }) };
+      const read = (p: string) => pkgs[p] ?? null;
+      const real = (p: string) => p.replace("/bin/rig", "/lib/node_modules/@openrig/cli/dist/rig.js");
+      const own = "/a/lib/node_modules/@openrig/cli/dist";
+      expect(sameInstallOf(own, "/a/bin/rig", read, real)).toBe(true);
+      expect(sameInstallOf(own, "/b/bin/rig", read, real)).toBe(false);
+      expect(sameInstallOf(own, "/c/bin/rig", read, real)).toBe(null);
+      expect(sameInstallOf("/nowhere", "/a/bin/rig", read, real)).toBe(null);
+      expect(sameInstallOf(own, "/a/bin/rig", read, () => { throw new Error("ENOENT"); })).toBe(null);
+    });
+    // Ctrl-D at the question is a no: setup prints the line and goes on. Any other failure still stops it.
+    it("a cancelled question (Ctrl-D) reads as no; another failure still throws", async () => {
+      expect(await answerYes(async () => { throw Object.assign(new Error("Aborted with Ctrl+D"), { name: "AbortError", code: "ABORT_ERR" }); })).toBe(false);
+      await expect(answerYes(async () => { throw new Error("EIO"); })).rejects.toThrow("EIO");
+      expect(await answerYes(async () => " Yes ")).toBe(true);
+    });
+
+    it("bash's login profile is .bash_profile, else .bash_login, else .profile", () => {
+      expect(bashLoginProfile("/h", (p) => p === "/h/.bash_login")).toBe("/h/.bash_login");
+      expect(bashLoginProfile("/h", (p) => p === "/h/.bash_profile" || p === "/h/.bash_login")).toBe("/h/.bash_profile");
+      expect(bashLoginProfile("/h", () => false)).toBe("/h/.profile");
+    });
   });
 
   it("fails setup honestly when tmux is installed but the default control socket is unhealthy", async () => {
