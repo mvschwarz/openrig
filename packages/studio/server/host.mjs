@@ -1330,10 +1330,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // actor: the bound seat that relays it (Core records a relay's writer; with no session header, its body claim, verified as Core does).
   const RELAY_FIELDS = new Set(["attributedTo", "channel", "text", "questionId", "optionId", "answeredAt", "actor", "expect"]);
   // What the relay says it saw (needs-notify.mjs mirrorPass: the card's summary and its questions as questionsOf reads them), for Core to
-  // compare inside its write (queue-repository writeRelayedAnswer, 409 subject_changed). Exactly that shape, bounded: one summary, at most
-  // four questions, each with its id, words and options (id and label only).
+  // compare inside its write (queue-repository writeRelayedAnswer, 409 subject_changed). Exactly that shape: one summary (any length: Core sets
+  // none on a card's summary and mirrorPass sends all of it), at most four questions, each with its id, words and options (id and label only).
   const onlyKeys = (/** @type {any} */ o, /** @type {string[]} */ ks) => !!o && typeof o === "object" && !Array.isArray(o) && Object.keys(o).every((k) => ks.includes(k));
-  const relayExpect = (/** @type {any} */ e) => onlyKeys(e, ["summary", "humanQuestions"]) && typeof e.summary === "string" && e.summary.length <= 4000
+  const relayExpect = (/** @type {any} */ e) => onlyKeys(e, ["summary", "humanQuestions"]) && typeof e.summary === "string"
     && Array.isArray(e.humanQuestions) && e.humanQuestions.length <= 4
     && e.humanQuestions.every((/** @type {any} */ q) => onlyKeys(q, ["id", "question", "options"]) && typeof q.id === "string" && q.id.length <= 40
       && typeof q.question === "string" && q.question.length <= 4000 && Array.isArray(q.options) && q.options.length <= 12

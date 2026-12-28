@@ -534,8 +534,10 @@ test("the write gate: a person's network seat is a request's peer; a relayed ans
   const seen = { summary: "Which day?", humanQuestions: questionsOf(card) };
   assert.equal(relayedAnswer(P, { ...ok, expect: seen }), true, "the relay's own expect, as mirrorPass builds it");
   assert.equal(relayedAnswer(P, { ...ok, expect: { summary: "Publish the menu?", humanQuestions: [] } }), true, "a plain ask's");
+  // Core sets no length on a card's summary and mirrorPass sends the whole of it, so the gate doesn't either: a long one crosses.
+  for (const n of [5000, 70000]) assert.equal(relayedAnswer(P, { ...ok, expect: { summary: "x".repeat(n), humanQuestions: [] } }), true, `a ${n}-character summary`);
   for (const bad of [{ summary: 3, humanQuestions: [] }, { summary: "x" }, { summary: "x", humanQuestions: "no" }, { summary: "x", humanQuestions: [], extra: 1 },
-    { summary: "x".repeat(4001), humanQuestions: [] }, { summary: "x", humanQuestions: Array.from({ length: 5 }, () => seen.humanQuestions[0]) },
+    { summary: "x", humanQuestions: Array.from({ length: 5 }, () => seen.humanQuestions[0]) },
     { summary: "x", humanQuestions: [{ ...seen.humanQuestions[0], body: "y" }] }, { summary: "x", humanQuestions: [{ ...seen.humanQuestions[0], options: [{ id: "a", label: 3 }] }] }, "seen", null])
     assert.equal(relayedAnswer(P, { ...ok, expect: bad }), false, JSON.stringify(bad));
 });
