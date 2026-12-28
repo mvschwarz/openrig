@@ -645,6 +645,13 @@ describe("MCP Server", () => {
     await cleanup();
   });
 
+  // Both were lost once in a shortening (v9's first cut): an answer must not be reused for a later, similar question, and the
+  // cross-run approval recommended for scheduled runs is for OpenRig's read tools only.
+  it("keeps the answer-reuse guard and the read-tools scope of a cross-run approval", () => {
+    expect(FRONT_DOOR_WORKFLOW).toContain("An answer covers only its question: a later one, even one like it, goes back to them.");
+    expect(FRONT_DOOR_WORKFLOW).toContain("each run waits and shows the person only 'Needs your input', not the team's question, until they approve it or choose an approval that lasts across runs for OpenRig's read tools ('Always allow', or 'Allow for all scheduled runs'), where the app offers one.");
+  });
+
   it("conditions hook delivery on an address issued to this conversation", () => {
     expect(FRONT_DOOR_WORKFLOW).toContain("addresses OpenRig issued to this conversation");
   });
