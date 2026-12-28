@@ -4,7 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { canDo, chatUrlOf, shownOf, doneWords, afterReread, rowFromList } from "../web/places/agents/network-actions.mjs";
+import { canDo, chatUrlOf, shownOf, doneWords, afterReread, rowFromList, carryNote, takeNote } from "../web/places/agents/network-actions.mjs";
 import { NWORDS } from "../web/places/agents/network-words.mjs";
 
 const CODER = { id: "a1", actions: ["remove", "rename", "describe"] };
@@ -24,6 +24,9 @@ test("About shows only what the host lists, in one order", () => {
 
 test("the chat's link only as an https address", () => {
   assert.equal(chatUrlOf(CHAT), "https://claude.ai/chat/abc");
+  const thread = "codex://threads/0b5e2c1a-1111-4222-8333-944455556666";
+  assert.equal(chatUrlOf({ chatUrl: thread }), thread, "a Codex thread's own link, as its host stores it");
+  assert.equal(chatUrlOf({ chatUrl: "codex://elsewhere/x" }), "", "but no other codex: address");
   for (const bad of ["javascript:alert(1)", "http://claude.ai/x", "https://a b", "", null]) assert.equal(chatUrlOf({ chatUrl: bad }), "", String(bad));
 });
 
@@ -41,7 +44,7 @@ test("what a press answered, in the kit's words; a refusal says the host's why, 
 test("the page: the chat in the head, the actions in About; each press posts the host's path and re-reads the roster", () => {
   const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
   const page = src.slice(src.indexOf("async function networkAgent("));
-  assert.match(page, /reconnectTpl\("head", !canReconnect\(a\)\)\}\$\{chatHeadTpl\(a, name\)\}/, "beside Reconnect in the head's actions");
+  assert.match(page, /reconnectTpl\("head", !canReconnect\(a\)\)\}<span data-net-chat-slot><\/span>/, "beside Reconnect in the head's actions");
   assert.match(page, /drawNetActions\(manage, a, ctx, signal, \{ nameOf: netName, network: networkName, reread:/, "About's actions");
   assert.match(page, /shared\.at = 0;\s*await followRoster\(\)/, "re-read now, not from the 15 s cache");
   const mod = fs.readFileSync(new URL("../web/places/agents/network-actions.mjs", import.meta.url), "utf8");
@@ -100,5 +103,21 @@ test("after a press, a roster the hub couldn't give (stale: the last good read) 
   assert.equal(rowFromList({ agents: [{ id: "b2" }] }, "a1"), null, "read, and not listed any more");
   assert.deepEqual(rowFromList({ agents: [row] }, "a1"), row);
   const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
-  assert.match(src, /return rowFromList\(await networkList\(ctx\)\.catch\(\(\) => null\), id\);/, "the page's re-read uses it");
+  assert.match(src, /return rowFromList\(l, id\);/, "the page's re-read uses it");
+});
+
+test("after an action the rest of the page follows too: the head's chat link, the sidebar, and take over's words on the page it opens", () => {
+  carryNote("old-1", "This chat is now Pug chat.");
+  assert.equal(takeNote("old-1"), "This chat is now Pug chat.", "shown on the old agent's page");
+  assert.equal(takeNote("old-1"), "", "once");
+  carryNote("", "x"); carryNote("y", ""); assert.equal(takeNote("y"), "");
+  const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
+  const page = src.slice(src.indexOf("async function networkAgent("));
+  assert.match(page, /if \(chatSlot\) render\(chatHeadTpl\(now, netName\(now\)\), chatSlot\);/, "Open its chat follows an Add or Change");
+  assert.match(page, /<span data-net-chat-slot><\/span>/, "the head's slot starts empty, so a render replaces its link rather than adding a second");
+  assert.match(page, /if \(cs\) render\(chatHeadTpl\(a, name\), cs\);/, "and is filled after the head draws");
+  assert.match(page, /const l = await networkList\(ctx\)\.catch\(\(\) => null\);\s*noteNetworkRead\(ctx, l\);/, "the sidebar and the wall follow a rename, from the same fresh read");
+  const mod = fs.readFileSync(new URL("../web/places/agents/network-actions.mjs", import.meta.url), "utf8");
+  assert.match(mod, /carryNote\(pick, said\); ctx\.go\?\.\(/, "take over keeps its words for the page it opens");
+  assert.match(mod, /said = takeNote\(String\(a\?\.id \?\? ""\)\)/, "and that page shows them");
 });

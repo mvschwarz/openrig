@@ -9,8 +9,9 @@ import { NWORDS } from "./network-words.mjs";
 
 /** Whether the host lists this action for the agent. @param {any} a @param {string} verb */
 export const canDo = (a, verb) => Array.isArray(a?.actions) && a.actions.includes(verb);
-/** The chat's own address, only when it's an https link. @param {any} a */
-export const chatUrlOf = (a) => (typeof a?.chatUrl === "string" && /^https:\/\/[^\s]+$/.test(a.chatUrl) ? a.chatUrl : "");
+/** The chat's own address, in the forms its host stores (an https chat address, or a Codex thread's codex://threads/<id>), else "". Never
+ *  another scheme in an href. @param {any} a */
+export const chatUrlOf = (a) => (typeof a?.chatUrl === "string" && (/^https:\/\/[^\s]+$/.test(a.chatUrl) || /^codex:\/\/threads\/[0-9a-f-]{36}$/.test(a.chatUrl)) ? a.chatUrl : "");
 
 /** What About shows for a row: its editable rows (name, purpose, chat) and its actions row's buttons, in order. A row for the name appears
  *  where it can be renamed, or where only what it's for can be set (named on its computer). @param {any} a */
@@ -47,6 +48,13 @@ export const rowFromList = (l, id) => (!l || l.ok === false || l.stale === true 
  *  here; a read that failed keeps the row's actions and says it couldn't check. @param {any} row @param {any} now the row, null, or undefined */
 export const afterReread = (row, now) => (now === undefined ? { row, note: NWORDS.couldNotCheck } : now === null ? { row: { ...row, actions: [] }, note: "" } : { row: now, note: "" });
 
+/** A press's words kept for the page it opened (take over goes to the old agent's page): shown once there. */
+const carried = new Map();
+/** Keep words for an agent's page that's about to open. @param {string} id @param {string} words */
+export const carryNote = (id, words) => { if (id && words) carried.set(id, words); };
+/** The words a press left for this agent's page, once. @param {string} id */
+export const takeNote = (id) => { const w = carried.get(id) ?? ""; carried.delete(id); return w; };
+
 /**
  * About's part for the agent's actions, drawn into host and redrawn as it changes. reread() reads the roster afresh and gives this agent's
  * row now (null when it isn't listed any more: removed, or moved by a take-over; undefined when the read failed). nameOf names it from a row,
@@ -56,7 +64,7 @@ export const afterReread = (row, now) => (now === undefined ? { row, note: NWORD
  */
 export function drawNetActions(host, a, ctx, signal, { nameOf, network, reread }) {
   let row = a, editing = /** @type {"" | "rename" | "describe" | "chat"} */ (""), ask = /** @type {"" | "disconnect" | "remove" | "take-over"} */ (""),
-    busy = false, said = "", pick = String(a?.takeOver?.[0]?.id ?? "");
+    busy = false, said = takeNote(String(a?.id ?? "")), pick = String(a?.takeOver?.[0]?.id ?? "");
   const name = () => nameOf(row);
   const post = (/** @type {string} */ verb, /** @type {any} */ body = {}) => ctx.api(`/api/studio/network/${encodeURIComponent(row.id)}/${verb}`, { method: "POST", body }).catch(() => null);
   async function act(/** @type {string} */ verb, /** @type {any} */ body = {}) {
@@ -66,7 +74,7 @@ export function drawNetActions(host, a, ctx, signal, { nameOf, network, reread }
     if (r?.ok === true) {
       editing = ""; ask = "";
       // The old agent moved into this chat: its own page is where it is now.
-      if (verb === "take-over" && pick) { ctx.go?.(ctx.href({ agent: `net:${pick}`, tab: "about" })); return; }
+      if (verb === "take-over" && pick) { carryNote(pick, said); ctx.go?.(ctx.href({ agent: `net:${pick}`, tab: "about" })); return; }
     }
     // The roster afresh after every press, a refused one too (its answer may have been lost after it went through).
     const now = await reread().catch(() => undefined); if (signal.aborted) return;

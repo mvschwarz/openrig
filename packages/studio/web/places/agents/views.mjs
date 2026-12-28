@@ -184,6 +184,13 @@ if (globalThis.window?.addEventListener) {
   globalThis.window.addEventListener("focus", () => rereadAll(false));
   globalThis.document?.addEventListener?.("visibilitychange", () => { if (globalThis.document.visibilityState === "visible") rereadAll(false); });
 }
+/** A network list read elsewhere (an agent page's read after an action): the sidebar and the wall show it too, so a rename or a removal
+ *  there follows at once. A failed, refused or stale read changes nothing. @param {any} ctx @param {any} v */
+export function noteNetworkRead(ctx, v) {
+  const d = shared.get(ctx.api);
+  if (!d || !v || typeof v !== "object" || v.ok === false || v.stale === true || v.why || !Array.isArray(v.agents)) return;
+  d.net = v; bumpAll();
+}
 /** What has answered so far (null: not yet), the latest-read words, and the reads in flight. @param {any} ctx */
 function dataOf(ctx) {
   let d = shared.get(ctx.api);

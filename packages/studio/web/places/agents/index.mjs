@@ -13,7 +13,7 @@ import { waiting } from "../../kit/waiting.mjs";   // one way to say a view is w
 import { splitRosterName, isTeamLeadLabel } from "./names.mjs";
 import { machineAgent, isMachineAgent, isAddMachine, hereName, forgetMachines, parseMachineAgent, hhmm } from "./machines.mjs";
 // The tree, Cards | Table | Graph and a location's page. The old Wall and Everything views became Cards and Table there.
-import { agentsSidebar, agentsMain, addLocationView } from "./views.mjs";
+import { agentsSidebar, agentsMain, addLocationView, noteNetworkRead } from "./views.mjs";
 // The agent page.
 import { needsPollMs } from "../needs/filters.mjs";   // its asks re-read on Needs you's clock
 import { headTpl, followCrumbs, NOW_READ, stateChip, needsSignIn, followConversation, followReturn, headActions, aboutCards, aboutWrites, aboutSignin, aboutFolder, inlineAsks, headState, atPermission, promptRef, PWORDS, onSigninAnywhere, restartNote, herdrWhere, herdrAppHref } from "./agent-page.mjs";
@@ -1835,7 +1835,10 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   const reconnectTpl = (/** @type {string} */ where, hidden = false) => html`<button class="or-btn small" type="button" data-net-reconnect=${where} ?hidden=${hidden} @click=${pressReconnect}>${NWORDS.reconnect}</button>`;
   // The page names the agent by its address (data-agent-page; its state stays keyed by its id), and its head shows the address under the
   // title, muted monospace.
-  render(html`<div class="agentview v2a" data-agent-page=${a.address ?? id}><header class="v2a-head"><div class="v2a-headtext">${crumbs}${title}${addressLine(a.address)}<p class="v2a-sub" data-subline>${sub.charAt(0).toUpperCase() + sub.slice(1)}</p>${html`<p class="v2a-note" role="status" data-stale ?hidden=${!stale}>${stale ? NWORDS.asOf(String(list.why), list.asOf ? hhmm(list.asOf) : "") : ""}</p>`}<p class="v2a-note" role="status" data-net-reconnect-said hidden></p></div><div class="v2a-actions">${reconnectTpl("head", !canReconnect(a))}${chatHeadTpl(a, name)}${back ? trusted(back) : nothing}</div></header><nav class="or-tabs v2a-tabs" aria-label=${PWORDS.tabs}>${netTabs}</nav><div id="nb" class="v2a-body"></div></div>`, mount(el));
+  render(html`<div class="agentview v2a" data-agent-page=${a.address ?? id}><header class="v2a-head"><div class="v2a-headtext">${crumbs}${title}${addressLine(a.address)}<p class="v2a-sub" data-subline>${sub.charAt(0).toUpperCase() + sub.slice(1)}</p>${html`<p class="v2a-note" role="status" data-stale ?hidden=${!stale}>${stale ? NWORDS.asOf(String(list.why), list.asOf ? hhmm(list.asOf) : "") : ""}</p>`}<p class="v2a-note" role="status" data-net-reconnect-said hidden></p></div><div class="v2a-actions">${reconnectTpl("head", !canReconnect(a))}<span data-net-chat-slot></span>${back ? trusted(back) : nothing}</div></header><nav class="or-tabs v2a-tabs" aria-label=${PWORDS.tabs}>${netTabs}</nav><div id="nb" class="v2a-body"></div></div>`, mount(el));
+  // The head's link to its chat, rendered into its own slot (and again there as the roster changes), so a later render replaces it, never adds a
+  // second beside it.
+  { const cs = /** @type {HTMLElement | null} */ (el.querySelector("[data-net-chat-slot]")); if (cs) render(chatHeadTpl(a, name), cs); }
   // The page follows the roster while it's open, on every tab: the head's stale note and state chip ("Disconnected" stayed 80 s after the
   // agent reconnected and answered) and, renamed, everything that names it by its address (followAddress). networkList is the page's
   // shared read, re-read at most every 15 s, so this adds no extra load. Conversation also updates its own lines from the same read
@@ -1853,6 +1856,8 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     const nameEl = el.querySelector(".v2a-name"); if (nameEl) nameEl.textContent = netName(now);
     const crumb = el.querySelector("[data-crumb-agent]"); if (crumb) crumb.textContent = netName(now);
     const note = el.querySelector("[data-about-note]"); if (note) note.textContent = AWORDS.aboutNote(netName(now));
+    // Its chat's link added or changed here (or elsewhere): the head's Open its chat follows.
+    const chatSlot = /** @type {HTMLElement | null} */ (el.querySelector("[data-net-chat-slot]")); if (chatSlot) render(chatHeadTpl(now, netName(now)), chatSlot);
     // Renamed while the page is open: the same agent (its id, so its thread, drafts and sends stay), shown and linked at its new address.
     followAddress(el, now.address, { tabHref: (t) => ctx.href({ agent: `net:${now.address}`, tab: t }),
       refHref: (ref) => ctx.href({ agent: `net:${now.address}`, tab: "conv", ref }),
@@ -1881,7 +1886,9 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
       await followRoster().catch(() => {});
       // A read that failed, or a stale list (the hub out of reach: Studio's last good read), says nothing about this agent: undefined, so the
       // actions stay and the page says it couldn't check (rowFromList).
-      return rowFromList(await networkList(ctx).catch(() => null), id);
+      const l = await networkList(ctx).catch(() => null);
+      noteNetworkRead(ctx, l);   // its name, or its leaving, in the sidebar and the wall too (their own copy of the list)
+      return rowFromList(l, id);
     } });
     return;
   }
