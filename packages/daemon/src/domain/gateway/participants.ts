@@ -11,7 +11,7 @@
 // fragments, this file's own features report the error, and with several people no default is chosen. A reference to a
 // person whose fragment is gone is a warning and is ignored, never a reason to refuse the whole file.
 
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { getOpenRigHome } from "../../openrig-compat.js";
 import { ADDRESS_DOMAIN, ENTITY_ID_PATTERN, HANDLE_PATTERN, atomicWrite, participantsPath, projectHumans, type HumanFragment } from "./human-registry.js";
@@ -182,10 +182,18 @@ export type ReadParticipantsResult =
 /** Read and validate the side file. Absent is an empty file (a one-person install needs none). */
 export function readParticipantsFile(home: string = getOpenRigHome(), personIds?: ReadonlySet<string>): ReadParticipantsResult {
   const path = participantsPath(home);
-  if (!existsSync(path)) return { ok: true, file: emptyParticipantsFile(), exists: false, warnings: [] };
+  // Only a confirmed absence (ENOENT) is an empty file. One that's there but can't be read, or under a folder that can't
+  // be searched, is unknown, and says why.
+  let text: string;
+  try { text = readFileSync(path, "utf8"); } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return { ok: true, file: emptyParticipantsFile(), exists: false, warnings: [] };
+    return { ok: false, error: `can't read the participants file at ${path} (${code}), so its shared channels and default person `
+      + "aren't known: give the daemon's user access to it and the folders above it" };
+  }
   let raw: unknown;
   try {
-    raw = parseYaml(readFileSync(path, "utf8"));
+    raw = parseYaml(text);
   } catch (err) {
     return { ok: false, error: `the participants file at ${path} doesn't parse: ${(err as Error).message}` };
   }
@@ -223,7 +231,8 @@ export function updateParticipantsFile(
   home: string = getOpenRigHome(),
 ): UpdateParticipantsResult {
   const people = projectHumans(home);
-  if (!people.ok) return { ok: false, error: `can't check participants against the person registry, which is invalid: ${people.error}` };
+  // The registry's own error says what's wrong: a fragment that's invalid, or a registry that can't be read.
+  if (!people.ok) return { ok: false, error: `can't check participants against the person registry: ${people.error}` };
   const personIds = new Set(people.entities.map((entity) => entity.entityId));
   const current = readParticipantsFile(home, personIds);
   if (!current.ok) return current;
