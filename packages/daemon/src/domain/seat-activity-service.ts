@@ -1254,6 +1254,9 @@ export class SeatActivityService {
       || needsInput.reason !== seat.arbitrated.needsInput.reason
       || (needsInputEvidence?.rung ?? null) !== (seat.arbitrated.needsInputEvidence?.rung ?? null)
       || (usageLimit?.observedAt ?? null) !== (seat.arbitrated.usageLimit?.observedAt ?? null);
+    // #5293: a background shell's start and end still reach a stream client, which re-reads the projection; the push
+    // leaves seq and changedAt alone, as above.
+    const backgroundMoved = (backgroundWork?.observedAt ?? null) !== (seat.arbitrated.backgroundWork?.observedAt ?? null);
     seat.arbitrated = {
       ...seat.arbitrated,
       activity: nextActivity,
@@ -1268,6 +1271,8 @@ export class SeatActivityService {
     };
     if (changed) {
       this.resolveWaiters(seat);
+      this.emitActivityChanged(seat);
+    } else if (backgroundMoved) {
       this.emitActivityChanged(seat);
     }
   }

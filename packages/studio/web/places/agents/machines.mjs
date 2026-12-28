@@ -12,6 +12,7 @@ import { drawSeatWork, pairedConversationApi, PAIRED_STATE_MS, TWORDS, askOutcom
 import { pairedTerminal, pairedTermInfo, pairedTypingAt, MTWORDS, terminalWhyNot } from "./machine-term.mjs";   // its Terminal, relayed by home's Core
 import { SIGNIN_HINT } from "./signin-banner.mjs";
 import { checkingLine, followLimit } from "./recovery.mjs";   // a sign-in the host is checking; the usage-limit note
+import { followBackground } from "./background.mjs";   // idle with a background command still running (#5293)
 import { linkForm, linkMachine, dialForm, KWORDS } from "./link.mjs";   // link a machine through Core's own pairing
 import { installCopy } from "../../kit/copy.mjs";   // the step's Copy command button
 import { knowsView, KWORDS as KNOWS } from "./knows.mjs";   // What it knows, the local page's own view, reading that machine's seat files
@@ -234,7 +235,7 @@ export async function machineAgent(el, route, ctx, signal, ui) {
   /** @type {Map<string, string>} */ let asks = new Map();
   const stateNow = () => {
     const row = rowOf(a, { machine: name, machineId: machine, seen: typeof r.readAt === "string" ? r.readAt : undefined, asks });
-    return stateOf({ kind: row.kind, last: row.last, askAt: row.ask, seen: !!row.seen, seenAt: row.seen });
+    return stateOf({ kind: row.kind, last: row.last, askAt: row.ask, seen: !!row.seen, seenAt: row.seen, background: !!row.background });
   };
   for (const row of rows) if (row[0] === "State") row[1] = stateNow().words;   // About's State row: the same words as the chip
   const chip = () => {
@@ -250,7 +251,7 @@ export async function machineAgent(el, route, ctx, signal, ui) {
     (a.signinNeeded === "claude" || a.signinNeeded === "codex") && a.signinChecking === true ? html`<p class="v2a-note" role="status" data-signin-hint data-signin-checking style="padding:0 24px">${checkingLine(a.signinNeeded, name)}</p>`
     : a.signinNeeded === "claude" || a.signinNeeded === "codex" ? html`<p class="v2a-note" role="status" data-signin-hint style="padding:0 24px">${SIGNIN_HINT[a.signinNeeded]}</p>` : nothing}${
     // Out of usage on its plan: the local page's line (followLimit draws it, below).
-    html`<div data-limit-slot></div>`}</div>${tabs}${
+    html`<div data-limit-slot></div><div data-background-slot></div>`}</div>${tabs}${
     tab === "term" && canTerm ? html`<div class="v2a-body" data-machine-term></div>`
     : tab === "term" ? html`<div class="pad"><div data-term-gap-slot></div>${
       whyNot ? html`<p class="sub">${whyNot}</p>` : nothing}</div>`
@@ -272,17 +273,27 @@ export async function machineAgent(el, route, ctx, signal, ui) {
   // state is read again (freshState) and when its stated reset passes.
   const limitSlot = el.querySelector("[data-limit-slot]");
   const drawLimit = followLimit(a, (line) => { if (limitSlot) render(line ? html`<p class="v2a-note" role="status" data-limit style="padding:0 24px">${line}</p>` : nothing, limitSlot); }, signal);
-  Promise.resolve(ctx.api("/api/places/needs/items", { signal })).then((d) => { if (signal.aborted) return; asks = new Map([...asksFrom(d)].map(([k, v]) => [k, v?.at ?? ""])); chip(); }).catch(() => {});
+  // Idle with a background command still running (#5293): the local page's note, only while the state is Idle.
+  const bgSlot = el.querySelector("[data-background-slot]");
+  const drawBackground = followBackground(a, (note) => { if (bgSlot) render(note ? html`<div class="v2a-note" role="status" data-background style="padding:0 24px"><p>${note.why}</p>${
+    note.queue ? html`<p class="sub" data-queue-check>${note.queue}</p>` : nothing}</div>` : nothing, bgSlot); }, signal, () => stateNow().kind === "idle");
+  Promise.resolve(ctx.api("/api/places/needs/items", { signal })).then((d) => { if (signal.aborted) return; asks = new Map([...asksFrom(d)].map(([k, v]) => [k, v?.at ?? ""])); chip(); drawBackground(); }).catch(() => {});
   // A stop the Terminal hears changes what the note may say (limitLine says nothing for a stop), so both follow it.
-  el.addEventListener("agent-state", () => { chip(); drawLimit(); }, { signal });
+  el.addEventListener("agent-state", () => { chip(); drawLimit(); drawBackground(); }, { signal });
   // Its state (the chip and the usage-limit note) is read again, fresh, every PAIRED_STATE_MS while the page is visible, on every tab, as a
   // local agent's follows its seat (the chip kept 'Idle' through a 45 s task, a stop or start showed only after a reload, and a limit with no
   // stated reset stayed after the agent resumed).
   const freshState = () => Promise.resolve(ctx.api(`/api/places/machines/${encodeURIComponent(machine)}/agents`, { signal, fresh: true })).then((/** @type {any} */ d) => {
-    const now = !signal.aborted && d?.ok !== false && Array.isArray(d?.agents) ? d.agents.find((/** @type {any} */ x) => x?.seat === seat) : null;
+    if (signal.aborted) return;
+    const now = d?.ok !== false && Array.isArray(d?.agents) ? d.agents.find((/** @type {any} */ x) => x?.seat === seat) : null;
     // A limit that's over is absent from the new read, so it's taken off too (assigning the new read alone would keep it).
-    if (now) { if (!Object.hasOwn(now, "usageLimit")) delete a.usageLimit; Object.assign(a, now); chip(); drawLimit(); }
-  }).catch(() => {});
+    // So is a background command that ended (#5293).
+    if (now) { if (!Object.hasOwn(now, "usageLimit")) delete a.usageLimit; if (!Object.hasOwn(now, "background")) delete a.background; Object.assign(a, now); drawLimit(); }
+    // A kept copy (readAt: the machine can't be read now) or a read without this agent can't vouch for a background command, so neither
+    // the chip nor the note keeps claiming one this page can no longer see.
+    if (!now || d?.readAt) delete a.background;
+    chip(); drawBackground();
+  }).catch(() => { if (signal.aborted) return; delete a.background; chip(); drawBackground(); });
   const stateTick = setInterval(() => { if (globalThis.document?.visibilityState !== "hidden") void freshState(); }, PAIRED_STATE_MS);
   signal.addEventListener("abort", () => clearInterval(stateTick), { once: true });
   // Watch by default, Type on choice, as a local terminal; no size poll (its pane size isn't known here, and the view says so).

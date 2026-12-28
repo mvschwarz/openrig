@@ -121,6 +121,17 @@ export function usageLimitOf(n) {
   if (n.activityState === undefined && n.agentActivity?.reason === "usage_limit") return { resetsAt: at(n.agentActivity.resetsAt) };
   return null;
 }
+/** #5293: an idle seat whose own trusted report says a background command is still running (Core's activityState.backgroundWork), with
+ *  when it last checked its own queue while Core's listening window holds (activityState.queueCheck: { at, until }). {} or
+ *  { queueCheck }; null when Core doesn't say so, or the seat isn't idle. It names no command and says nothing about progress. @param {any} n */
+export function backgroundOf(n) {
+  if (!n || typeof n !== "object" || n.activityState?.display !== "idle") return null;
+  const st = nodeState(n); if (st === "stopped" || st === "exited" || st === "detached") return null;
+  const b = n.activityState.backgroundWork; if (!b || typeof b !== "object") return null;
+  const at = (/** @type {unknown} */ v) => (typeof v === "string" && v && !Number.isNaN(Date.parse(v)) ? v : null);
+  const q = n.activityState.queueCheck, qAt = at(q?.at), qUntil = at(q?.until);
+  return qAt && qUntil ? { queueCheck: { at: qAt, until: qUntil } } : {};
+}
 /** A seat that started without its setup notes. Its startup was held at Claude's or Codex's sign-in (Core's own words), the person signed in,
  *  and it has answered since (answeredSince). But Core doesn't deliver the startup context it held back, so it stays
  *  attention_required and the seat works without it. So it isn't signed out, and it isn't fine: { continuable, why? }, where
@@ -205,6 +216,7 @@ export function agentOf(n, machineId) {
     signinNeeded: startup?.signinNeeded ?? null, signinLost: startup?.signinLost === true, ...(startup?.signinErrorAt ? { signinErrorAt: startup.signinErrorAt } : {}),
     ...((cp) => (cp ? { contextPending: cp } : {}))(contextPendingOf(n)),
     ...((u) => (u && !startup ? { usageLimit: u } : {}))(usageLimitOf(n)),   // out of usage on its plan: why it stopped, and when it resumes
+    ...((b) => (b && !startup ? { background: b } : {}))(backgroundOf(n)),   // idle, with a background command still running (#5293)
     lastActivity: [n.lastActivityAt, n.lastActivity].find((v) => typeof v === "string" && !Number.isNaN(Date.parse(v))) ?? null };
 }
 
