@@ -65,7 +65,10 @@ export function recordRemoval(dataDir, rec) {
     try { const j = JSON.parse(text); if (Array.isArray(j)) list = j; else throw new Error("not a list"); }
     catch { try { fs.renameSync(file, `${file}.unreadable-${Date.now()}`); } catch { return false; } }
   }
-  list = [...list, rec].slice(-200);
+  // The history keeps its newest 200, and the latest entry for anyone older: whom this Studio removed (removedIds) never ages out of it.
+  const all = [...list, rec], newest = all.slice(-200), have = new Set(newest.map((r) => r?.id));
+  const older = new Map(all.slice(0, -200).filter((r) => typeof r?.id === "string" && !have.has(r.id)).map((r) => [r.id, r]));
+  list = [...older.values(), ...newest];
   try {
     fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     const tmp = `${file}.${process.pid}.tmp`;

@@ -1794,15 +1794,21 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // answers are attributed to. Not authentication. Precedence: this browser's pick > config person > the
   // ONE human Core lists > none (a choice still to make).
   let humansCache = { at: 0, list: null };
+  // Each change to Core's people (a removal, an add) starts a new generation: a read begun before it answers into its own request only, so
+  // a removal is never undone in the cache by a list Core gave before it.
+  let humansGen = 0;
+  const peopleChanged = () => { humansGen++; humansCache = { at: 0, list: null }; };
   // The computer user's full name, for "Add me" (add-self.mjs ownFullName): read once, never failing the page.
   let ownNameRead = /** @type {Promise<string> | null} */ (null);
   const ownName = () => (ownNameRead ??= Promise.resolve((fullNameOpt ?? ownFullName)()).then((n) => (typeof n === "string" ? n : ""), () => ""));
   const humans = async () => {
     if (Date.now() - humansCache.at < 30e3 && humansCache.list) return humansCache.list;
+    const gen = humansGen;
     const g = await daemon("/api/gateway/connections");
     // Core lists no one when it can't read its people (registry unavailable): that's unknown, never "nobody", so it proves no one gone.
     const list = g.body?.registry?.state !== "unavailable" && Array.isArray(g.body?.humans) ? g.body.humans.filter((h) => typeof h?.entityId === "string" && h.entityId).map((h) => ({ id: h.entityId, name: String(h.displayName ?? h.name ?? h.label ?? h.entityId), ...(typeof h.email === "string" ? { email: h.email } : {}), ...(typeof h.address === "string" && h.address ? { address: h.address } : {}) })) : null;
-    humansCache = { at: Date.now(), list }; return list;
+    if (gen === humansGen) humansCache = { at: Date.now(), list };
+    return list;
   };
   // Core's person through `rig gateway human add`, as this host's own user (People's Add me).
   const addHuman = (/** @type {string} */ id, /** @type {string} */ name) => new Promise((resolve, reject) => {
@@ -2877,17 +2883,17 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         let b; try { b = JSON.parse(await readBody(req) || "{}"); } catch { return json(res, 400, { ok: false, why: SELF_WORDS.badName, reason: "bad_name" }); }
         const name = nameOf(b?.name); if (!name) return json(res, 400, { ok: false, why: SELF_WORDS.badName, reason: "bad_name" });
         const turn = addSelfTurn.then(async () => {
-          humansCache.at = 0; const list = await humans();
+          peopleChanged(); const list = await humans();
           if (!Array.isArray(list)) return { code: 503, body: { ok: false, why: SELF_WORDS.unread, reason: "unread" } };
           if (list.length) return { code: 409, body: { ok: false, why: SELF_WORDS.someone, reason: "someone" } };
           const id = idOfName(name);
           try { await (addHumanOpt ?? addHuman)(id, name); }
           catch (e) {
             // The same person already in Core (another Studio tab, or a run that ended before it answered): that's done, not a failure.
-            humansCache.at = 0; const now = await humans().catch(() => null);
+            peopleChanged(); const now = await humans().catch(() => null);
             if (!now?.some((h) => h.id === id)) return { code: 502, body: { ok: false, why: SELF_WORDS.failed(String(/** @type {any} */ (e)?.message ?? "").replace(/[.\s]+$/, "")), reason: "rig" } };
           }
-          humansCache.at = 0;
+          peopleChanged();
           return { code: 200, id, body: { ok: true, person: id, name } };
         });
         addSelfTurn = turn.catch(() => {});
@@ -2902,7 +2908,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       if (p === "/api/studio/people/remove" && req.method === "POST") {
         let b; try { b = JSON.parse(await readBody(req) || "{}"); } catch { return json(res, 400, { ok: false, why: REMOVE_WORDS.failed, reason: "bad_request" }); }
         const id = typeof b?.person === "string" ? b.person : "";
-        humansCache.at = 0; const list = await humans();
+        peopleChanged(); const list = await humans();
         if (!Array.isArray(list)) return json(res, 503, { ok: false, why: REMOVE_WORDS.failed, reason: "unread" });
         const h = list.find((x) => x.id === id);
         if (!h || cfg.hiddenPeople?.includes(id)) return json(res, 404, { ok: false, why: REMOVE_WORDS.unknown, reason: "unknown" });
@@ -2922,10 +2928,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           // rig failed without a refusal (a timeout, say): Core may have removed them anyway. Its list says which; never "didn't work" for a
           // removal that happened. (Core's refusals, open work and couldn't check, are made before anything changes.)
           late = why === "archived";
-          const happened = late || (why === "failed" && await (async () => { humansCache.at = 0; const after = await humans(); return Array.isArray(after) && !after.some((x) => x.id === id); })());
+          const happened = late || (why === "failed" && await (async () => { peopleChanged(); const after = await humans(); return Array.isArray(after) && !after.some((x) => x.id === id); })());
           if (why !== "gone" && !happened) return json(res, why === "failed" ? 502 : 409, { ok: false, why: why === "busy" ? REMOVE_WORDS.busy(name) : why === "unread" ? REMOVE_WORDS.unread(name) : REMOVE_WORDS.failed, reason: why });
         }
-        humansCache.at = 0; removedHere.add(id);
+        peopleChanged(); removedHere.add(id);
         // What this Studio knows: when, and whom the page was viewing as (a view, not who acted). A history that can't be written doesn't undo
         // the removal: it's said.
         const recorded = recordRemoval(cfg.dataDir, rec);

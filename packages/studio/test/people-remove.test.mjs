@@ -16,9 +16,16 @@ import { toHtml, fakeEl } from "./browser/tpl-string.mjs";
 async function host(t, { humans, refuse = "", cfgMore = {}, dir = "" } = /** @type {any} */ ({})) {
   const dataDir = dir || fs.mkdtempSync(path.join(os.tmpdir(), "people-remove-")); if (!dir) t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
   const removed = [], registry = { state: "available" };
+  // A read held back (holdNext): Core answers with the people as they were when it was asked, delivered once released.
+  let hold = /** @type {Promise<void> | null} */ (null);
+  const holdNext = () => { let release = () => {}; hold = new Promise((r) => { release = r; }); return release; };
   // Core's answer when its people can't be read: the registry says unavailable, and the list is empty (connections-projection).
-  const fetchImpl = async (/** @type {any} */ u) => String(u).endsWith("/api/gateway/connections") ? new Response(JSON.stringify({ registry: { ...registry }, humans: registry.state === "unavailable" ? [] : humans }), { headers: { "content-type": "application/json" } })
-    : new Response("{}", { status: 404 });
+  const fetchImpl = async (/** @type {any} */ u) => {
+    if (!String(u).endsWith("/api/gateway/connections")) return new Response("{}", { status: 404 });
+    const body = JSON.stringify({ registry: { ...registry }, humans: registry.state === "unavailable" ? [] : humans });
+    const wait = hold; hold = null; if (wait) await wait;
+    return new Response(body, { headers: { "content-type": "application/json" } });
+  };
   const removeHuman = async (/** @type {string} */ id) => {
     if (refuse === "rig failed, then people unreadable") { registry.state = "unavailable"; throw new Error("Error: timed out"); }
     if (refuse === "archived, then projection failed") { removed.push(id); throw refusalError('refused: fragment archived to /home/x/.openrig/humans/.archive/sam.2026.yaml but re-projection failed: EACCES'); }
@@ -35,7 +42,7 @@ async function host(t, { humans, refuse = "", cfgMore = {}, dir = "" } = /** @ty
     return { status: r.status, body: await r.json() }; };
   const read = async () => (await fetch(origin + "/api/studio/people", { headers })).json();
   const info = async () => (await fetch(origin + "/api/studio/info", { headers })).json();
-  return { remove, read, info, removed, dataDir, registry };
+  return { remove, read, info, removed, dataDir, registry, holdNext };
 }
 const two = () => [{ entityId: "rosa", displayName: "Rosa" }, { entityId: "sam", displayName: "Sam" }];
 
@@ -356,4 +363,29 @@ test("Yes sends the name the confirm asked about: a refresh while it's open can'
     assert.deepEqual(sent, [{ person: "sam", name: "Sam" }], "Yes sends the name confirmed, so the host refuses the replacement");
     ac.abort();
   } finally { mock.timers.reset(); globalThis.document = prev; }
+});
+
+test("a removal stands though a read of the people began before it and answers after: the late answer isn't kept", async (t) => {
+  const h = await host(t, { humans: two() });
+  const release = h.holdNext();
+  const early = h.read();   // Core is asked while Sam is listed; its answer is held
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal((await h.remove("sam")).status, 200);
+  release(); await early;   // the early answer, with Sam, arrives after the removal
+  assert.deepEqual((await h.read()).people.map((/** @type {any} */ p) => p.id), ["rosa"], "the next read doesn't serve the list from before the removal");
+});
+
+test("whom this Studio removed stays known however long the history grows: the oldest entries go, never the last word on a person", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "people-remove-cap-")); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  assert.equal(recordRemoval(dir, { id: "sam", name: "Sam", viewingAs: null, at: "2026-12-28T00:00:00.000Z" }), true);
+  for (let i = 0; i < 230; i++) recordRemoval(dir, { id: `p${i}`, name: `P${i}`, viewingAs: null, at: new Date(Date.UTC(2026, 11, 28, 1, 0, i)).toISOString() });
+  assert.ok(removedIds(dir).has("sam"), "Sam, removed before 230 others, is still known as removed");
+  assert.equal(removedIds(dir).size, 231);
+  // The newest 200 entries, and the latest entry for each person older than them: a person removed again and again (added back between)
+  // keeps only their last entries, so the history stays bounded by whom it names.
+  for (let i = 0; i < 260; i++) recordRemoval(dir, { id: "kai", name: "Kai", viewingAs: null, at: new Date(Date.UTC(2026, 11, 28, 2, 0, i)).toISOString() });
+  const kept = JSON.parse(fs.readFileSync(path.join(dir, "removed-people.json"), "utf8"));
+  assert.equal(kept.filter((/** @type {any} */ r) => r.id === "kai").length, 200, "Kai's newest 200");
+  assert.equal(kept.length, 200 + 231, "and one entry each for Sam and the 230 before Kai");
+  assert.ok(removedIds(dir).has("sam") && removedIds(dir).has("p0"));
 });
