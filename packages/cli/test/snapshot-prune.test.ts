@@ -213,8 +213,10 @@ describe("rig snapshot prune", () => {
 
   it("the suggested delete line can be copied whole into a shell", async () => {
     await run("solo", "--keep", "1");
-    const line = out.find((entry) => entry.includes("To delete: "))!;
-    expect(line.slice(line.indexOf("To delete: ") + "To delete: ".length)).toBe(`rig snapshot prune ${RIG_ID} --keep 1 --apply`);
+    const lines = out.join("\n").split("\n");
+    const command = lines.indexOf(`rig snapshot prune ${RIG_ID} --keep 1 --apply`);
+    expect(command).toBeGreaterThan(0);
+    expect(lines[command - 1]).toBe("Nothing was deleted. --apply checks again first. To delete:");
   });
 
   it.each([[[]], [["--keep", "0"]], [["--keep", "all"]]])("refuses %j without asking the daemon", async (args) => {

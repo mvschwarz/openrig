@@ -203,7 +203,10 @@ export function snapshotCommand(depsOverride?: StatusDeps): Command {
         for (const row of gone.slice(0, PRUNE_ROWS_SHOWN)) console.log(`  ${row.id}  ${row.createdAt}`);
         if (gone.length > PRUNE_ROWS_SHOWN) console.log(`  ... and ${gone.length - PRUNE_ROWS_SHOWN} more (--json lists them all)`);
       }
-      if (!applied && gone.length > 0) console.log(`Nothing was deleted. --apply checks again first. To delete: rig snapshot prune ${rigId} --keep ${opts.keep} --apply`);
+      if (!applied && gone.length > 0) {
+        console.log("Nothing was deleted. --apply checks again first. To delete:");
+        console.log(`rig snapshot prune ${rigId} --keep ${opts.keep} --apply`);
+      }
     });
 
   return cmd;
