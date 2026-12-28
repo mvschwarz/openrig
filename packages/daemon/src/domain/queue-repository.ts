@@ -7296,7 +7296,11 @@ export class QueueRepository {
         transitionNote: `blocker custody moved from ${input.closedRef} to ${input.rebindTo}`,
         identityProvenance: input.identityProvenance });
       const jobs = this.watchdogJobsRepo ?? new WatchdogJobsRepository(this.db);
-      const retainedTimer = oldWake?.kind === "timer" && retargetQueueWait(this.db, jobs, oldWake.ref, input.rebindTo);
+      // A queue-wait timer (--wake-after with --wake-max) follows the blocker to its successor. A plain --wake-after reminder is about
+      // this row, not its blocker: while it's live it stays as it is, due when the person asked for it.
+      const timerJob = oldWake?.kind === "timer" ? jobs.getById(oldWake.ref) : null;
+      const retainedTimer = !!timerJob && (retargetQueueWait(this.db, jobs, timerJob.jobId, input.rebindTo)
+        || (timerJob.state === "active" && !isQueueWait(timerJob.specYaml)));
       if (!input.keepBackstop) {
         if (!retainedTimer) this.retireParkGeneratedTimer(r.qitem_id, "blocker_custody_moved");
         this.wakeRepo.record({ transitionId: rebound.transitionId, qitemId: r.qitem_id, phase: "armed",
