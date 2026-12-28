@@ -44,11 +44,11 @@ export async function renameSeat(c: Context, resolveSeat: (ref: string) => SeatR
     topologyRoot: () => String(settings.resolveOne("topology.root").value),
     configuration: (from, to) => previewSeatRenameConfiguration(from, to, { home, settings, liveSlack: (from, to) => gateway?.seatRenameMoves(from, to) ?? [] }),
     native: { home, transcriptsRoot: transcripts?.transcriptsRoot ?? getCompatibleOpenRigPath("transcripts"),
-      applyConfigMove: (move, from, to) => applySeatRenameConfigMove(move, from, to, entry => gateway?.applySeatRenameMove(entry)),
+      applyConfigMove: (move, from, to) => applySeatRenameConfigMove(move, from, to, entry => gateway?.applySeatRenameMove(entry),
+        (from, resolved) => (c.get("missionControlReadLayer" as never) as MissionControlReadLayer | undefined)?.applySeatRenameMove(from, resolved)),
       beforeMove: from => enforcer.invalidateOccupant(from),
       invalidate: (from, to) => {
         invalidator.invalidateRetiringOccupant({ retiringSessionName: from, successorSessionName: to });
-        (c.get("missionControlReadLayer" as never) as MissionControlReadLayer | undefined)?.applySeatRenameMove(from, to);
       } },
   });
   try {

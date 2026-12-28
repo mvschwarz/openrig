@@ -28,6 +28,30 @@ describe("Slice-11 config — first-class + honest unconfigured (item 5)", () =>
     expect(fs.readdirSync(home)).toEqual(["slack-connector.json"]);
   });
 
+  it("saves a writable Slack mount when creating its sibling reports EROFS", () => {
+    const file = saveConfig({ ...DEFAULT_CONFIG, channel: "C_OLD" }, home), open = fs.openSync.bind(fs);
+    const fault = vi.spyOn(fs, "openSync").mockImplementation((target, flags, mode) => {
+      if (String(target).startsWith(`${file}.tmp-`)) throw Object.assign(new Error("read-only filesystem"), { code: "EROFS" });
+      return open(target, flags, mode);
+    });
+    try { saveConfig({ ...DEFAULT_CONFIG, channel: "C_NEW" }, home); } finally { fault.mockRestore(); }
+    expect(loadConfig(home, { strict: true }).channel).toBe("C_NEW");
+    expect(fs.readdirSync(home)).toEqual(["slack-connector.json"]);
+  });
+
+  it("does not fall back onto the old file after a staged data write reports EROFS", () => {
+    const file = saveConfig({ ...DEFAULT_CONFIG, channel: "C_OLD" }, home), before = fs.readFileSync(file, "utf8");
+    const write = fs.writeFileSync.bind(fs);
+    const fault = vi.spyOn(fs, "writeFileSync").mockImplementation((target, data, options) => {
+      write(target, String(data).slice(0, 5), options);
+      throw Object.assign(new Error("staged write failed"), { code: "EROFS" });
+    });
+    try { expect(() => saveConfig({ ...DEFAULT_CONFIG, channel: "C_NEW" }, home)).toThrow("staged write failed"); }
+    finally { fault.mockRestore(); }
+    expect(fs.readFileSync(file, "utf8")).toBe(before);
+    expect(fs.readdirSync(home)).toEqual(["slack-connector.json"]);
+  });
+
   it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("saves a writable Slack file when its folder cannot create or replace files", () => {
     const file=saveConfig({...DEFAULT_CONFIG,channel:"C_OLD"},home);
     fs.chmodSync(file,0o600);fs.chmodSync(home,0o500);

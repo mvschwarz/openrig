@@ -92,7 +92,8 @@ export function readSeatRenameConfigMove(value: Record<string, unknown>): SeatRe
 }
 
 /** While recovery reserves the old name, every remaining reference to it still belongs to this seat. Preserve other edits. */
-export function applySeatRenameConfigMove(move: SeatRenameConfigMove, from: string, to: string, gateway?: (move: GatewaySeatRenameMove) => void): void {
+export function applySeatRenameConfigMove(move: SeatRenameConfigMove, from: string, to: string, gateway?: (move: GatewaySeatRenameMove) => void,
+  operatorBinding?: (from: string, resolved: string) => void): void {
   if (move.kind === "gateway") { gateway?.(move); return; } // No live wire: its next construction reads the carried native files.
   if (move.kind === "slack") {
     const home = dirname(move.file), cfg = loadConfig(home, { strict: true });
@@ -100,7 +101,10 @@ export function applySeatRenameConfigMove(move: SeatRenameConfigMove, from: stri
   }
   const settings = new SettingsStore(move.file), explicit = settings.explicitValues(move.key).find(entry => entry.source === "file");
   const current = String(explicit?.value ?? settings.resolveOne(move.key).defaultValue ?? ""), next = carriedSetting(move.key, current, from, to);
-  if (current === next) return;
-  if (next === settings.resolveOne(move.key).defaultValue) settings.reset(move.key);
-  else settings.set(move.key, next);
+  if (current !== next) {
+    if (next === settings.resolveOne(move.key).defaultValue) settings.reset(move.key);
+    else settings.set(move.key, next);
+  }
+  // Retry notifies even if the file write already completed; the live binding may still need recovery.
+  if (move.key === "workspace.operator_seat_name") operatorBinding?.(from, String(settings.resolveOne(move.key).value));
 }

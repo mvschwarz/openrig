@@ -44,10 +44,12 @@ An open unanswered question carries its lead when that lead was its destination.
 Only a name the recorded node gave up in a rename follows that node. Other recorded names keep ordinary replacement behavior, including a renamed seat's current name after its node or rig is replaced.
 Work inherited from a same-name predecessor also moves, unless that predecessor explicitly released that name.
 Stream subscriptions (including exact self-ID filter tags) and unapplied stream dispositions follow the renamed seat; other topic tags stay unchanged. Unread items that matched before the rename remain readable once, in order; later items sent to the old name belong to its next holder.
+The recorded stream position fixes exactly what was unread before each rename, even after a filter change; updated filters apply only to items after that position.
 Creator notices use the item's minting generation when known; an unknown released creator uses existing recovery recipients.
 
 Native host settings and Slack routes move through their existing writers. The same recorded list updates the running
 gateway and Mission Control operator binding in place, without a connector or daemon restart. Built-in receiver defaults become explicit native settings.
+Mission Control updates only for a recorded operator-setting move while its cached binding still names the old seat, using the setting's current value including environment overrides.
 The six host settings are `agents.operator_session`, `agents.advisor_session`, `workspace.operator_seat_name`, `acp.to`,
 `stream.intake` and `policies.idle_gate_qitem.opt_in_sessions`. Recovery replaces only references that still name the old
 seat, preserving other edits, added list members and shifted Slack map entries. Preview and result retain the recorded list.

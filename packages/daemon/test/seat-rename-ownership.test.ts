@@ -116,6 +116,73 @@ describe("rename preserves the owner of returns and publishes committed work", (
     expect(db.prepare("SELECT * FROM stream_items ORDER BY rowid LIMIT 3").all()).toEqual(historical);
   });
 
+  it.each(["predecessor", "unbound"].flatMap(pin => ["removed", "archived"].map(end => ({ pin, end }))))(
+    "keeps inherited closed answers after the replacement is $end with a $pin pin", async ({ pin, end }) => {
+      const person = "alex@external", original = nodeId;
+      const qa = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [
+        { entityId: "alex", class: "human", address: person, displayName: "Alex", connectorBindings: [], prefs: {} }] }) });
+      const ask = await qa.create({ sourceSession: OLD, destinationSession: person, body: "Pick one", nudge: false });
+      if (pin === "unbound") rigs.deleteNode(original);
+      const answer = await qa.createHumanAnswer({ sourceSession: person, destinationSession: OLD, body: "Small option", inboundReplyTo: ask.qitemId, nudge: false });
+      qa.update({ qitemId: answer.qitemId, actorSession: OLD, state: "done", closureReason: "no-follow-on" });
+      const historical = db.prepare("SELECT * FROM queue_items WHERE qitem_id=?").get(answer.qitemId);
+      if (pin === "predecessor") rigs.deleteNode(original);
+      const replacement = add("demo", "dev.maker");
+      await service.apply({ renameId: "removed-answer", plan: await service.preview(replacement.id, "ops.maker"), reason: "role", actor: "operator@demo" });
+      expect(qa.getHumanAnswer(ask.qitemId, person)?.qitemId).toBe(answer.qitemId);
+      if (end === "removed") rigs.deleteNode(replacement.id); else rigs.archiveRig(rigId);
+      expect(qa.getHumanAnswer(ask.qitemId, person)?.qitemId).toBe(answer.qitemId);
+      expect(qa.listHumanAnswers(ask.qitemId, person).map(row => row.qitemId)).toEqual([answer.qitemId]);
+      expect(qa.answersForAsk(ask.qitemId).map(row => row.qitemId)).toEqual([answer.qitemId]);
+      expect(db.prepare("SELECT * FROM queue_items WHERE qitem_id=?").get(answer.qitemId)).toEqual(historical);
+    });
+
+  it("does not acquire a released name's earlier unread items", async () => {
+    const stream = new StreamStore(db, bus), other = add("demo", "build.maker");
+    subscribe(db, { readerSession: OLD, actor: OLD }, "2020-01-01T00:00:00.000Z");
+    subscribe(db, { readerSession: NEW, actor: NEW }, "2020-01-01T00:00:00.000Z");
+    stream.emit({ streamItemId: "other-unread", sourceSession: PEER, body: "other", hintDestination: NEW });
+    await service.apply({ renameId: "other-releases", plan: await service.preview(other.id, "ops.maker"), reason: "role", actor: "operator@demo" });
+    await rename();
+    stream.emit({ streamItemId: "mine-after", sourceSession: PEER, body: "mine", hintDestination: NEW });
+    expect(listSubscriptions(db).find(s => s.readerSession === NEW)?.unread.items).toBe(1);
+    expect(readPage(db, NEW)!.items.map(item => item.streamItemId)).toEqual(["mine-after"]);
+    expect(readPage(db, "ops-maker@demo")!.items.map(item => item.streamItemId)).toEqual(["other-unread"]);
+  });
+
+  it("renames back without taking the intervening holder's unread items", async () => {
+    const stream = new StreamStore(db, bus);
+    subscribe(db, { readerSession: OLD, actor: OLD }, "2020-01-01T00:00:00.000Z");
+    stream.emit({ streamItemId: "mine-before", sourceSession: PEER, body: "mine", hintDestination: OLD });
+    await rename();
+    const other = add("demo", "dev.maker");
+    subscribe(db, { readerSession: OLD, actor: OLD }, "2020-01-01T00:00:00.000Z");
+    expect(readPage(db, OLD)!.items.map(item => item.streamItemId)).toEqual(["mine-before"]);
+    stream.emit({ streamItemId: "intervening", sourceSession: PEER, body: "other", hintDestination: OLD });
+    await service.apply({ renameId: "other-leaves", plan: await service.preview(other.id, "ops.maker"), reason: "role", actor: "operator@demo" });
+    await service.apply({ renameId: "back", plan: await service.preview(nodeId, "dev.maker"), reason: "role", actor: "operator@demo" });
+    stream.emit({ streamItemId: "mine-after-back", sourceSession: PEER, body: "mine again", hintDestination: OLD });
+    expect(readPage(db, OLD, { limit: 1 })!.items.map(item => item.streamItemId)).toEqual(["mine-before"]);
+    expect(readPage(db, OLD)!.items.map(item => item.streamItemId)).toEqual(["mine-after-back"]);
+    expect(readPage(db, OLD)!.items).toEqual([]);
+    expect(readPage(db, "ops-maker@demo")!.items.map(item => item.streamItemId)).toEqual(["intervening"]);
+  });
+
+  it("freezes all pre-cutover unread matches while a changed filter applies only after cutover", async () => {
+    const stream = new StreamStore(db, bus);
+    subscribe(db, { readerSession: OLD, hintTags: ["ci"], actor: OLD }, "2020-01-01T00:00:00.000Z");
+    stream.emit({ streamItemId: "ci-before", sourceSession: PEER, body: "ci", hintTags: ["ci"] });
+    stream.emit({ streamItemId: "direct-before", sourceSession: PEER, body: "direct", hintDestination: OLD });
+    stream.emit({ streamItemId: "security-before", sourceSession: PEER, body: "not mine at cutover", hintTags: ["security"], hintType: "alert" });
+    await rename();
+    subscribe(db, { readerSession: NEW, hintTags: ["security"], hintType: "alert", actor: NEW });
+    stream.emit({ streamItemId: "ci-after", sourceSession: PEER, body: "no longer matched", hintTags: ["ci"] });
+    stream.emit({ streamItemId: "wrong-type-after", sourceSession: PEER, body: "wrong type", hintTags: ["security"], hintType: "note" });
+    stream.emit({ streamItemId: "security-after", sourceSession: PEER, body: "new match", hintTags: ["security"], hintType: "alert" });
+    expect(readPage(db, NEW)!.items.map(item => item.streamItemId)).toEqual(["ci-before", "direct-before", "security-after"]);
+    expect(readPage(db, NEW)!.items).toEqual([]);
+  });
+
   it("a generated stuck finding keeps the original creator generation after old-name reuse", async () => {
     const original = await queue.create({sourceSession:OLD,destinationSession:PEER,body:"unclaimed original",nudge:false});
     stampCreator(original.qitemId,nodeId,"original-generation");

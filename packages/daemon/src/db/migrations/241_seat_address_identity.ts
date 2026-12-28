@@ -6,6 +6,7 @@ export const seatAddressIdentitySchema: Migration = {
   name: "241_seat_address_identity.sql",
   sql: `
     ALTER TABLE stream_subscriptions ADD COLUMN carried_items TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE stream_subscriptions ADD COLUMN carried_through TEXT;
     CREATE TABLE queue_seat_owners (
       qitem_id TEXT PRIMARY KEY REFERENCES queue_items(qitem_id) ON DELETE CASCADE ON UPDATE CASCADE,
       destination_node_id TEXT,

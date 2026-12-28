@@ -3960,9 +3960,9 @@ export class QueueRepository {
     const recorded = recordedSeatAddress(this.db, answer.destinationSession, owner);
     // A replacement can inherit a closed answer by name. Its conversation pin records that inheritance at rename;
     // a predecessor's explicit release still wins, and a later holder's reply has a different conversation pin.
-    const inherited = recorded === answer.destinationSession && nodeId !== null && slackOwner === nodeId
-      ? recordedSeatAddress(this.db, answer.destinationSession, { nodeId }) : recorded;
-    return asker !== null ? inherited === asker : nodeId !== null && owner?.nodeId === nodeId;
+    const isInherited = recorded === answer.destinationSession && nodeId !== null && slackOwner === nodeId;
+    const inherited = isInherited ? recordedSeatAddress(this.db, answer.destinationSession, { nodeId }) : recorded;
+    return asker !== null ? inherited === asker : nodeId !== null && (owner?.nodeId === nodeId || isInherited);
   }
 
   /** First committed return of a direct ask, including pre-shared-ID Slack replies. `primaryUser`: the actor is the

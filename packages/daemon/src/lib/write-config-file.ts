@@ -45,7 +45,7 @@ export function writeConfigFile(filePath: string, content: string): void {
     fs.renameSync(temporary, target);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (canFallBack && (code === "EACCES" || code === "EPERM" || code === "EBUSY")) {
+    if (canFallBack && (code === "EACCES" || code === "EPERM" || code === "EBUSY" || code === "EROFS")) {
       // Preserve setups that permit writing the file but not replacing it,
       // such as an unwritable parent or a single-file bind mount.
       fs.writeFileSync(target, content, "utf-8");

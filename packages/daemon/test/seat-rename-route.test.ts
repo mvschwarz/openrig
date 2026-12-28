@@ -96,6 +96,25 @@ describe("the native rename API", () => {
     expect((await request({ source, to: "build.maker", renameId: "missing-actor", reason: "role" })).status).toBe(400);
   });
 
+  it("does not change Mission Control when a hand edit removed its setting from the recorded moves", async () => {
+    const settings = new SettingsStore(join(home, "config.json"));
+    settings.set("workspace.operator_seat_name", "alex@external");
+    const preview = await (await request({ source, to: "build.maker", dryRun: true })).json();
+    expect(preview.moves.some((move: { key?: string }) => move.key === "workspace.operator_seat_name")).toBe(false);
+    expect((await request({ source, to: "build.maker", renameId: "unrecorded-mc", reason: "role", operator: "owner@demo" })).status).toBe(200);
+    expect(mcReadLayer.getDefaultOperatorSession()).toBe(source);
+    expect(settings.resolveOne("workspace.operator_seat_name").value).toBe("alex@external");
+  });
+
+  it("preserves a running Mission Control binding that no longer names the old seat", async () => {
+    const settings = new SettingsStore(join(home, "config.json"));
+    settings.set("workspace.operator_seat_name", source);
+    mcReadLayer.applySeatRenameMove(source, "alex@external");
+    expect((await request({ source, to: "build.maker", renameId: "changed-cache", reason: "role", operator: "owner@demo" })).status).toBe(200);
+    expect(settings.resolveOne("workspace.operator_seat_name").value).toBe(destination);
+    expect(mcReadLayer.getDefaultOperatorSession()).toBe("alex@external");
+  });
+
   it("previews and carries saved settings and Slack routes through their native writers", async () => {
     const settings=new SettingsStore(join(home,"config.json"));
     settings.set("agents.operator_session",source);

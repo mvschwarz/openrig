@@ -987,12 +987,12 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       : seatAccountHome(db, nodeId, runtime));
   const detectCodexVersion = createCodexVersionDetector({ seatLaunchEnvironment, launchPath: process.env.PATH, codexHome: configuredCodexHome });
   const nodeLauncher = new NodeLauncher({
-    onSeatRenameConfigMove: (move, from, to) => applySeatRenameConfigMove(move, from, to, entry => deps.gatewaySubsystem?.applySeatRenameMove(entry)),
+    onSeatRenameConfigMove: (move, from, to) => applySeatRenameConfigMove(move, from, to, entry => deps.gatewaySubsystem?.applySeatRenameMove(entry),
+      (from, resolved) => deps.missionControlReadLayer?.applySeatRenameMove(from, resolved)),
     onSeatRenameBeforeMove: from => deps.compactionEnforcer?.invalidateOccupant(from),
     onSeatRenameComplete: (from, to) => {
       if (!deps.occupantInvalidator) throw new Error("Seat rename recovery needs the native occupant invalidator");
       deps.occupantInvalidator.invalidateRetiringOccupant({ retiringSessionName: from, successorSessionName: to });
-      deps.missionControlReadLayer?.applySeatRenameMove(from, to);
     },
     db,
     rigRepo,
