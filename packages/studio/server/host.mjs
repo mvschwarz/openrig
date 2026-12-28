@@ -11,7 +11,7 @@ import path from "node:path";
 import { spawn, execFile } from "node:child_process";
 import { linkedViewer } from "./bind-people.mjs";
 import { SELF_WORDS, nameOf, idOfName, ownFullName } from "./add-self.mjs";
-import { REMOVE_WORDS, removeRefusal, recordRemoval, configGone, configuredCustomer } from "./remove-person.mjs";
+import { REMOVE_WORDS, removeRefusal, recordRemoval, removedIds, configGone, configuredCustomer } from "./remove-person.mjs";
 import { Readable, pipeline } from "node:stream";
 import net from "node:net";
 import { homedir } from "node:os";
@@ -1878,9 +1878,11 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   });
   // The person or customer the config names stands only while Core lists them: one removed here (People's Remove) isn't "you" any more,
   // and Core refuses writes from them, so nobody is until a person is chosen. A list that couldn't be read keeps the config (unknown, not gone).
+  // Whom this Studio removed (its history, and each removal since): one of them stays gone even when Core lists no one now.
+  const removedHere = removedIds(cfg.dataDir);
   const actorOf = async (_req) => {
     const list = await humans();
-    if (cfg.person && configGone(list, cfg.person)) return { id: null, source: null, configGone: cfg.person };
+    if (cfg.person && configGone(list, cfg.person, removedHere)) return { id: null, source: null, configGone: cfg.person };
     if (cfg.person) return { id: cfg.person, source: "config" };
     if (list && list.length === 1) return { id: list[0].id, source: "only" };
     return { id: null, source: null };
@@ -2910,14 +2912,16 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const why = removeRefusal(String(/** @type {any} */ (e)?.message ?? ""));
           if (why !== "gone") return json(res, why === "failed" ? 502 : 409, { ok: false, why: why === "busy" ? REMOVE_WORDS.busy(name) : why === "unread" ? REMOVE_WORDS.unread(name) : REMOVE_WORDS.failed, reason: why });
         }
-        humansCache.at = 0;
+        humansCache.at = 0; removedHere.add(id);
         // What this Studio knows: when, and whom the page was viewing as (a view, not who acted). A history that can't be written doesn't undo
         // the removal: it's said.
         const viewingAs = who?.id ? (list.find((x) => x.id === who.id)?.name ?? who.id) : null;
         const recorded = recordRemoval(cfg.dataDir, { id, name, viewingAs, at: new Date(now()).toISOString() });
         console.error(`studio-ui: removed ${name} (${id}) from this machine${viewingAs ? ` (the page was viewing as ${viewingAs})` : ""}${recorded ? "" : "; not noted in removed-people.json"}`);
         const named = cfg.person === id || cfg.customer === `${id}@external`;
-        const said = [recorded ? REMOVE_WORDS.done(name) : REMOVE_WORDS.unrecorded(name), ...(named ? [REMOVE_WORDS.wasConfigured(name)] : [])].join(" ");
+        // The config named them: choose who you are, or, when they were the last person here, no one is left to choose.
+        const last = !list.some((x) => x.id !== id);
+        const said = [recorded ? REMOVE_WORDS.done(name) : REMOVE_WORDS.unrecorded(name), ...(named ? [last ? REMOVE_WORDS.wasConfiguredLast(name) : REMOVE_WORDS.wasConfigured(name)] : [])].join(" ");
         return json(res, 200, { ok: true, person: id, said, ...(recorded ? {} : { recorded: false }), ...(named ? { configNames: true } : {}) });
       }
       if (p === "/api/studio/person" && req.method === "POST") {
@@ -2942,7 +2946,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // sends them to human@host then), and an answer is recorded as human@host, never refused for want of a person to choose.
         const unregistered = Array.isArray(people) && people.length === 0 && !entityId;
         // A configured customer who is a person Core no longer lists (removed here) records nothing: Core would refuse them.
-        const configured = configuredCustomer(cfg.customer, people);
+        const configured = configuredCustomer(cfg.customer, people, removedHere);
         const actorSession = !actorEntityId && configured ? configured : unregistered && !actorEntityId ? UNATTRIBUTED_PERSON : null;
         const viewId = entityId ?? (unregistered ? UNATTRIBUTED_VIEW : null);
         const v = { ...viewer, ownerName: cfg.owner?.name ? String(cfg.owner.name) : null, entityId: viewId, viewEntityId: viewId, ...(unregistered && viewId === UNATTRIBUTED_VIEW ? { unattributed: true } : {}), actorEntityId, actorSession, actorLocal: true, name: people?.find((h) => h.id === viewId)?.name ?? null, people: (people ?? []).map(({ id, name }) => ({ id, name })),

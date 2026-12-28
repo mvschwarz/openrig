@@ -14,6 +14,8 @@ export const REMOVE_WORDS = Object.freeze({
   unread: (/** @type {string} */ name) => `This machine's work couldn't be checked just now, so ${name} wasn't removed. Try again in a moment.`,
   // This Studio's settings named the person just removed: nobody here is them now, and the page asks who you are.
   wasConfigured: (/** @type {string} */ name) => `This Studio was set to act as ${name}, so choose who you are in Viewing as before you send anything.`,
+  // ...and they were the last person here: there's no one to choose, so what's sent goes as this machine's own person (Core's own rule).
+  wasConfiguredLast: (/** @type {string} */ name) => `This Studio was set to act as ${name}. No one is on this machine now, so what you send goes as this machine's own person until someone is added with rig gateway human add.`,
   unknown: "That person isn't on this machine now.",
   failed: "That didn't work just now. Try again in a moment.",
 });
@@ -50,14 +52,24 @@ export function recordRemoval(dataDir, rec) {
   } catch { return false; }
 }
 
-/** Whether the config's person (an entity id) is one Core no longer lists: removed here, so not "you" and not an actor any more. A list that
- *  couldn't be read (not an array) or is empty (no one registered: the machine's own person) proves nothing.
- *  @param {any[] | null | undefined} list Core's people as the host reads them ({ id }) @param {string | null | undefined} id */
-export const configGone = (list, id) => !!id && Array.isArray(list) && list.length > 0 && !list.some((h) => h?.id === id);
+/** The ids this Studio removed, from its history (removed-people.json): one it removed stays gone while Core doesn't list them, even when Core
+ *  lists no one. A history that can't be read is an empty set.  @param {string | null | undefined} dataDir -> Set<string> */
+export function removedIds(dataDir) {
+  try {
+    const j = dataDir ? JSON.parse(fs.readFileSync(path.join(dataDir, "removed-people.json"), "utf8")) : null;
+    return new Set(Array.isArray(j) ? j.map((r) => r?.id).filter((x) => typeof x === "string") : []);
+  } catch { return new Set(); }
+}
+
+/** Whether the config's person (an entity id) is one Core no longer lists, so not "you" and not an actor any more. A list that couldn't be read
+ *  (not an array) proves nothing. An empty one (no one registered: the machine's own person) proves it only for a person this Studio removed.
+ *  @param {any[] | null | undefined} list Core's people as the host reads them ({ id }) @param {string | null | undefined} id
+ *  @param {Set<string>} [removedHere] whom this Studio removed (removedIds) */
+export const configGone = (list, id, removedHere) => !!id && Array.isArray(list) && !list.some((h) => h?.id === id) && (list.length > 0 || !!removedHere?.has(id));
 
 /** The configured customer seat a local request records as, or null when it names a person Core no longer lists (Core would refuse them).
- *  @param {string | null | undefined} customer @param {any[] | null | undefined} list */
-export const configuredCustomer = (customer, list) => {
+ *  @param {string | null | undefined} customer @param {any[] | null | undefined} list @param {Set<string>} [removedHere] */
+export const configuredCustomer = (customer, list, removedHere) => {
   const c = /^[a-z0-9][a-z0-9._-]{0,79}@[a-z0-9][a-z0-9-]{0,79}$/.test(String(customer ?? "")) ? String(customer) : null;
-  return c && c.endsWith("@external") && configGone(list, c.slice(0, -"@external".length)) ? null : c;
+  return c && c.endsWith("@external") && configGone(list, c.slice(0, -"@external".length), removedHere) ? null : c;
 };

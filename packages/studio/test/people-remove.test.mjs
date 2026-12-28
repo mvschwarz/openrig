@@ -8,13 +8,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHost, attachHost } from "../server/host.mjs";
-import { REMOVE_WORDS, removeRefusal, configuredCustomer, recordRemoval } from "../server/remove-person.mjs";
+import { REMOVE_WORDS, removeRefusal, configuredCustomer, recordRemoval, removedIds } from "../server/remove-person.mjs";
 import { machineList, peopleTpl, PWORDS } from "../web/places/people/index.mjs";
 import { toHtml } from "./browser/tpl-string.mjs";
 
 /** A host over Core's people (`humans`), with the removeHuman stand-in (`refuse`: what Core says instead of removing). */
-async function host(t, { humans, refuse = "", cfgMore = {} } = /** @type {any} */ ({})) {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "people-remove-")); t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+async function host(t, { humans, refuse = "", cfgMore = {}, dir = "" } = /** @type {any} */ ({})) {
+  const dataDir = dir || fs.mkdtempSync(path.join(os.tmpdir(), "people-remove-")); if (!dir) t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
   const removed = [];
   const fetchImpl = async (/** @type {any} */ u) => String(u).endsWith("/api/gateway/connections") ? new Response(JSON.stringify({ humans }), { headers: { "content-type": "application/json" } })
     : new Response("{}", { status: 404 });
@@ -139,4 +139,34 @@ test("a removal history that isn't a list is kept aside, never replaced", (t) =>
   assert.equal(kept.length, 1, "the earlier history, beside the new one");
   assert.equal(fs.readFileSync(path.join(dir, kept[0]), "utf8"), '{"hand":"edited"}');
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "removed-people.json"), "utf8")).map((/** @type {any} */ x) => x.id), ["sam"]);
+});
+
+test("removing the last person, whom the config names: they stay gone though Core lists no one, after a restart too, and the line says no one is left", async (t) => {
+  const humans = [{ entityId: "sam", displayName: "Sam" }];
+  const h = await host(t, { humans, cfgMore: { person: "sam", customer: "sam@external" } });
+  assert.equal((await h.read()).person, "sam");
+  const r = await h.remove("sam");
+  assert.equal(r.status, 200);
+  assert.equal(r.body.said, `${REMOVE_WORDS.done("Sam")} ${REMOVE_WORDS.wasConfiguredLast("Sam")}`, "no one is left to choose in Viewing as");
+  assert.equal((await h.read()).person ?? null, null, "not 'you' though Core's list is empty now");
+  // A restart: the history still says this Studio removed them.
+  const again = await host(t, { humans: [], cfgMore: { person: "sam", customer: "sam@external" }, dir: h.dataDir });
+  assert.equal((await again.read()).person ?? null, null, "still gone after a restart");
+  // Added back with rig gateway human add: Core lists them, so the config's person stands again.
+  const back = await host(t, { humans: [{ entityId: "sam", displayName: "Sam" }], cfgMore: { person: "sam" }, dir: h.dataDir });
+  assert.equal((await back.read()).person, "sam", "listed again: the config's person stands");
+});
+
+test("an empty list proves a configured person or customer gone only when this Studio removed them", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "people-removed-")); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  assert.deepEqual([...removedIds(dir)], [], "no history: no one");
+  recordRemoval(dir, { id: "sam", name: "Sam", viewingAs: null, at: "2026-12-28T07:00:00.000Z" });
+  const gone = removedIds(dir);
+  assert.deepEqual([...gone], ["sam"]);
+  assert.equal(configuredCustomer("sam@external", [], gone), null, "removed here, no one listed: gone");
+  assert.equal(configuredCustomer("rosa@external", [], gone), "rosa@external", "not removed here: an empty list proves nothing");
+  assert.equal(configuredCustomer("sam@external", [{ id: "sam" }], gone), "sam@external", "added back: listed, so it stands");
+  assert.equal(configuredCustomer("sam@external", null, gone), "sam@external", "unread: unknown, kept");
+  fs.writeFileSync(path.join(dir, "removed-people.json"), "{not json");
+  assert.deepEqual([...removedIds(dir)], [], "an unreadable history: no one");
 });
