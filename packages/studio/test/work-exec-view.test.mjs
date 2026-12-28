@@ -42,7 +42,7 @@ test("Core's execution view reduced as the TUI does: plan order, states, problem
   assert.equal(x.waves[1].reviewModel, "MEDIUM: one review");
   assert.deepEqual([x.complete, x.total, x.working, x.waiting], [1, 5, 1, 1], "the closed slice counts as complete, as the TUI counts it");
   assert.deepEqual(x.now.map((n) => n.dir), ["02-prices", "03-fonts"]);
-  assert.equal(x.next.dir, "01-menu"); assert.equal(x.next.words, "dependency eligibility unknown");
+  assert.equal(x.next.dir, "01-menu"); assert.equal(x.next.words, null, "no reason recorded: just the slice, never a guessed one");
   assert.equal(by["02-prices"].ladder.find((r) => r.rung === "built").state, "not recorded");
   assert.equal(by["02-prices"].ladder.find((r) => r.rung === "live").state, "not applicable");
 });
@@ -61,9 +61,9 @@ test("the mission page leads with how the work runs: Now / Next / Progress, then
     sl("04-launch", "M.4", "Launch", { scope: { paired: 2, total: 2 } }), sl("05-old", "M.5", "Old one")];
   const d = { mission: { id: "m", title: "Menu", project: "p", execution: x }, slices };
   const h = toHtml(plan.executionHtml(d, ctx)), t = h.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
-  assert.match(t, /How the work runs · Outcomes open · 5 slices/);
+  assert.match(t, /How the work runs · In progress · 5 slices/);
   // The glance's Progress cell: the count with its bar, then the TUI's own progress line.
-  assert.match(t, /Progress 1 of 5 1\/5 outcomes complete · 1 working · 1 waiting/);
+  assert.match(t, /Progress 1 of 5 slices done · 1 working · 1 waiting/);
   // The board: the process left to right, every step shown with its count.
   assert.deepEqual([...h.matchAll(/data-step="([a-z]+)"/g)].map((m) => m[1]), ["planned", "building", "review", "qa", "proven"]);
   const col = (k) => h.slice(h.indexOf(`data-step="${k}"`), h.indexOf("data-step=", h.indexOf(`data-step="${k}"`) + 10) >>> 0 || undefined);

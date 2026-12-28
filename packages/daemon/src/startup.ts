@@ -137,7 +137,8 @@ import { attachDraftHeldReoffer } from "./domain/draft-held-reoffer.js";
 import { deriveSelfHostIdSource, SeatIdentityReconciler, reconcileSelfHostIdentity } from "./domain/seat-identity-reconciler.js";
 import { SeatIdentityStore, SelfHostIdentityStore } from "./domain/seat-identity-store.js";
 import { DaemonLifecycleStore } from "./domain/daemon-lifecycle-store.js";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { homeInstanceId } from "./home-instance-id.js";
 import { setSelfHostId, setSelfHostIdSource } from "./domain/hosts/fanout-contract.js";
 import { UpCommandRouter } from "./domain/up-command-router.js";
 import { RigTeardownOrchestrator } from "./domain/rig-teardown.js";
@@ -1522,6 +1523,21 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         console.error(`[openrig] global ${skill} skill setup warning: ${(err as Error).message}`);
       }
     }
+    // building-studio-apps: the pinned Studio SDK's skill, which build-package copies into the packaged plugin, so a person's own
+    // agent asked for an app builds a Studio app (without it, such an agent built a plain web page instead). Absent from a source
+    // checkout's plugin, or left out on this machine (skills.core_leave_out): then nothing is seeded and nothing is said. The
+    // leave-out is read here too, so a copy that couldn't be moved aside still isn't published.
+    if (!leaveOut.includes("building-studio-apps")
+      && fs.existsSync(nodePath.join(userPluginsDir, "openrig-core", "skills", "building-studio-apps", "SKILL.md"))) {
+      try {
+        vendorService.ensureSkillGlobally("openrig-core", "building-studio-apps", [
+          nodePath.join(os.homedir(), ".claude", "skills"),
+          nodePath.join(os.homedir(), ".agents", "skills"),
+        ]);
+      } catch (err) {
+        console.error(`[openrig] global building-studio-apps skill setup warning: ${(err as Error).message}`);
+      }
+    }
     // `rigs` is the person-facing guide (skills/rigs, the skills.sh front door), for a session that isn't on a
     // team yet, so it isn't a plugin skill: that would put it in every seat's loadout. Its packaged copy
     // installs under OpenRig's own version, so each upgrade refreshes it; a copy installed another way has no
@@ -1774,16 +1790,21 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     ...(standby ? { standby } : {}),
   });
   let kernelBootTracker: import("./domain/kernel-boot-tracker.js").KernelBootTracker | undefined;
+  let retryKernelBoot: import("./domain/kernel-boot.js").KernelBootRetry | undefined;
   // Whether a kernel was here before this start: one left running or restored keeps its first-launch guidance.
   let kernelExisted = false;
   try { kernelExisted = rigRepo.findUnarchivedRigsByName("kernel").length > 0; } catch { /* read as new: the guidance is only recorded */ }
   try {
-    const { bootKernelIfNeeded } = await import("./domain/kernel-boot.js");
+    const { bootKernelIfNeeded, kernelBootRetry } = await import("./domain/kernel-boot.js");
+    const { KernelBootTracker } = await import("./domain/kernel-boot-tracker.js");
     const degradedRaw = readOpenRigEnv("OPENRIG_KERNEL_DEGRADED_MS");
     const degradedTimeoutMs = degradedRaw && /^\d+$/.test(degradedRaw)
       ? parseInt(degradedRaw, 10)
       : undefined;
-    kernelBootTracker = await bootKernelIfNeeded({
+    // One tracker for the daemon's life: a boot that stopped at auth_blocked runs again on it (retryKernelBoot, with these
+    // same deps), so every status reader sees it move.
+    const kernelBootDeps: import("./domain/kernel-boot.js").KernelBootDeps & { tracker: import("./domain/kernel-boot-tracker.js").KernelBootTracker } = {
+      tracker: new KernelBootTracker({ eventBus, sessionRegistry, rigRepo, degradedTimeoutMs }),
       rigRepo,
       sessionRegistry,
       eventBus,
@@ -1803,7 +1824,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         restoreExistingRigUnattended({ rigRepo, snapshotRepo, snapshotCapture, restoreOrchestrator, runtimeAdapters: runtimeAdaptersMap, tmuxAdapter }, rigId, (p) => fs.existsSync(p), interrupted),
       probeKernelSession: (name) => tmuxAdapter.probeSession(name),
       detachedAtStart,
-    });
+    };
+    kernelBootTracker = await bootKernelIfNeeded(kernelBootDeps);
+    retryKernelBoot = kernelBootRetry(kernelBootDeps);
     try {
       // eslint-disable-next-line no-console
       console.log(`kernel-boot: tracker-state=${kernelBootTracker.getStatus().kernelState}`);
@@ -1875,13 +1898,15 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     codexHome: configuredCodexHome,
     resolveCodexObservationHome: (sessionName, pass) => {
       // One lister per seat; share the adapter's base identity so home and readiness checks
-      // can reuse a table while every post-capture recheck still starts a later observation.
+      // can reuse a table. The post-read recheck takes only a table begun after its own call, so after the home read and
+      // its second pane lookup; in a gathered poll the seats waiting at that point share one such table.
       const listProcesses = pass?.lister(defaultListProcessesOrThrow);
       return codexObservationHomeForSession(db, sessionName, {
         cache: codexObservationHomes,
         observe: async (target, fresh) => {
           const observed = await observeCodexPaneProcess({ target, tmux: tmuxAdapter,
-            listProcesses: listProcesses ?? (() => fresh ? modelCensus.listFresh() : modelCensus.list()) });
+            listProcesses: listProcesses ? () => listProcesses({ begunAfterCall: fresh === true })
+              : () => fresh ? modelCensus.listFresh() : modelCensus.list() });
           return observed ? { pid: observed.process.pid, fingerprint: observed.fingerprint } : null;
         },
         readHome: async pid => (await readRunningCodexHomes([pid])).get(pid),
@@ -2275,6 +2300,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     serviceOrchestrator,
     composeAdapter,
     kernelBootTracker,
+    retryKernelBoot,
     specReviewService,
     specLibraryService: (() => {
       const userSpecsRoot = userSpecLibraryRoot;
@@ -2772,7 +2798,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     const herdrAppHcEnv = hcEnv();
     const herdrApp = await createHerdrAppProviders({
       herdrAppDir,
-      daemonInstance: createHash("sha256").update(nodePath.resolve(OPENRIG_HOME)).digest("hex").slice(0, 12),
+      daemonInstance: homeInstanceId(OPENRIG_HOME),
       hcEnv: herdrAppHcEnv,
       hc: createHcRunner({ env: herdrAppHcEnv }),
       defaultAppHome: () => resolveHerdrAppHome(process.env),

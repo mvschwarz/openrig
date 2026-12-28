@@ -23,6 +23,7 @@ import { splitRosterName } from "../web/places/agents/names.mjs";
 import { shownAddress } from "../web/places/agents/address.mjs";
 import { isNotSignedInBanner } from "../web/places/agents/signin-banner.mjs";
 import { displaySummary } from "./places/lib/items.mjs";
+import { inlinePage, INLINE_FILE_MAX, INLINE_PAGE_MAX } from "./places/lib/inline-page.mjs";
 import { workBookkeeping } from "./places/lib/housekeeping.mjs";
 import { studioReach, serveReach, REACH_PATH } from "./studio-reach.mjs";
 import { pressDuties, coreRoster } from "./press-duties.mjs";
@@ -920,9 +921,11 @@ export function lastGood(waitMs) {
 // the original text stays as 'original' for 'Show details'. Anything else stays the person's own message. The sender is the envelope's own
 // From: line (content, not a verified field). Core 0.7.58 (#4882) adds a 'Requester: <hub seat> (via network hub)' line after To: on an
 // incoming network request (pane-envelope.ts:137-138); it's part of the envelope, never the person's words.
-const ENVELOPE = /(?:^|\n)(?:Urgent \(marked by [^)\n]{1,120}\):\n)?From: ([^\n]{1,200})\nTo: [^\n]*\n(?:Requester: [^\n]{1,300}\n)?(?:Sent: [^\n]*\n)?---\n([\s\S]*?)\n---\n\u21a9 (?:Reply\b|Sent by OpenRig|No reply\b|Answer here, in this conversation\b|[^\s@]{1,120}@\S{1,200} names no person:)[^\n]*/g;
+const ENVELOPE = /(?:^|\n)(?:Urgent \(marked by [^)\n]{1,120}\):\n)?From: ([^\n]{1,200})\nTo: [^\n]*\n(?:Requester: [^\n]{1,300}\n)?(?:Sent: [^\n]*\n)?---\n([\s\S]*?)\n---\n\u21a9 (?:Reply\b|Sent by OpenRig|Sent from a plain shell, so there's no sender to reply to\.|No reply\b|Answer here, in this conversation\b|[^\s@]{1,120}@\S{1,200} names no person:)[^\n]*/g;
 // Core ends every delivery with ONE '\u21a9 ' line: 'Reply: …', 'Reply if needed …', 'Sent by OpenRig …', and also 'No reply route …',
-// 'No reply by rig send …', '<address> names no person: …' or 'Answer here, in this conversation …' (pane-envelope.ts, reply-route-hint.ts).
+// 'No reply by rig send …', '<address> names no person: …', 'Answer here, in this conversation …' or, from a plain shell, its whole fixed
+// opening 'Sent from a plain shell, so there's no sender to reply to.' (then its default return route, or why there's none), so a
+// person's own line that merely starts 'Sent from a plain shell' stays theirs (pane-envelope.ts, reply-route-hint.ts).
 // Each of those, and only those, closes the envelope; without them a paired seat's Talk send, From human@host@<host>, read as the person's words with Core's plumbing inside.
 // An operator's notice sent from a non-seat shell ends '\u21a9 Reply if needed: ...',
 // which the footer above didn't accept (only 'Reply:'), so the envelope read as the owner's words. Any '\u21a9 Reply...' footer folds now.
@@ -1021,7 +1024,7 @@ export function plumbingOf(text) {
 // the sticky envelope start only where a candidate first letter sits after it; each try reads at most a header's length.
 const ENVELOPE_START = /(?:Urgent \(marked by [^)\n]{1,120}\):\n)?From: [^\n]{1,200}\nTo: |\[OpenRig [^\]\n]{1,200}\]\n/y;
 const PERSON_FROM = /^(?:human@host|[^\s@]{1,120}@external)(?:@[^\s@]{1,200})?$/;
-const FOOTER = /\u21a9 (?:Reply\b|Sent by OpenRig|No reply\b|Answer here, in this conversation\b|[^\s@]{1,120}@\S{1,200} names no person:)/;
+const FOOTER = /\u21a9 (?:Reply\b|Sent by OpenRig|Sent from a plain shell, so there's no sender to reply to\.|No reply\b|Answer here, in this conversation\b|[^\s@]{1,120}@\S{1,200} names no person:)/;
 function splitBatchedFooters(t) {
   if (!t.includes("\u21a9")) return t;
   let out = "", i = 0;
@@ -1113,7 +1116,7 @@ export function deliveredBlocks(text, { person = null } = {}) {
   const textPart = (s) => {
     const x = s.trim(); if (!x) return;
     if (/^\[OpenRig [^\]\n]{1,200}\]\n/.test(x)) { out.push(openrigBlock(x)); return; }
-    if (/^(?:---[ \t]*\r?\n)?\u21a9 (?:Reply\b|Sent by OpenRig)[^\n]*$/.test(x)) return;
+    if (/^(?:---[ \t]*\r?\n)?\u21a9 (?:Reply\b|Sent by OpenRig|Sent from a plain shell, so there's no sender to reply to\.)[^\n]*$/.test(x)) return;
     out.push({ person: true, summary: x });
   };
   for (let m; (m = ENVELOPE.exec(t));) {
@@ -2329,21 +2332,41 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (recoveryKept && now() - recoveryKept.at < RECOVERY_MS) return recoveryKept.value;
     return (recoveryFlight ??= (async () => {
       // A roster no older than these conditions' own window: one read converges.
-      const served = await servedAgents(viewer, undefined, { maxAge: RECOVERY_MS }).catch(() => null), agents = served?.body?.agents;
-      if (!Array.isArray(agents)) return null;
+      const served = await servedAgents(viewer, undefined, { maxAge: RECOVERY_MS }).catch(() => null);
+      // No team on this machine: no lead configured, no agent in the last good roster, and Core lists no rigs (read now, and read well).
+      // Nothing here can need recovering, so
+      // this machine's half is a known, empty reading, whatever the roster said, and it's kept like any reading (the badge's sure 0 at once,
+      // as before 0.8.5). A Core read that fails isn't that: unknown, as before.
+      const noTeam = !cfg.lead && !(agentsServed.good?.agents?.length > 0) && await daemon("/api/ps", 3000).then((r) => r?.status === 200 && Array.isArray(r.body) && !r.body.some((e) => typeof e?.rigId === "string" && e.rigId), () => false);
+      const body = noTeam ? { agents: [] } : served?.body;
+      // The kernel still starting (Core's own status): a reading that isn't whole now is settling, so the badge's reader reads again until it
+      // is (needs.mjs refreshing), rather than keeping an n+ the team's start will clear.
+      const settling = async () => kernelStarting((await kernelReadiness()).state) === true;
+      if (!Array.isArray(body?.agents)) {
+        if (!(await settling())) return null;
+        const value = { current: [], cleared: [], unread: true, settling: true };
+        recoveryKept = { at: now(), value };
+        return value;
+      }
+      const agents = body.agents;
       // A cause that couldn't be read this time keeps its card as it was (never "Cleared", then back with a new Since):
       // this machine's when its roster read says why (failed, or not every rig read), another machine's when the list or its agents
       // weren't read, a stopped agent's when its open work wasn't.
-      /** @type {string[]} */ const unknown = served.body.why ? ["recovery:signin:here:", "recovery:stopped:", "recovery:prompt:here:"] : served.body.activityUnread ? ["recovery:prompt:here:"] : [];
+      /** @type {string[]} */ const unknown = body.why ? ["recovery:signin:here:", "recovery:stopped:", "recovery:prompt:here:"] : body.activityUnread ? ["recovery:prompt:here:"] : [];
       // A rig the roster couldn't read this time (all rigs: unreadRigs): its agents' cards stay as they were, never Cleared on a carried
       // reading, and this machine's sign-in cards too (they group agents of every rig by provider).
-      const lostRigs = new Set((Array.isArray(served.body.unreadRigs) ? served.body.unreadRigs : []).map((u) => String(u?.rig ?? "")).filter(Boolean));
+      const lostRigs = new Set((Array.isArray(body.unreadRigs) ? body.unreadRigs : []).map((u) => String(u?.rig ?? "")).filter(Boolean));
       if (lostRigs.size) {
         unknown.push("recovery:signin:here:");
         for (const a of agents) if (lostRigs.has(String(a?.rig ?? String(a?.id ?? "").split("@")[1] ?? ""))) unknown.push(`recovery:prompt:here:${a.id}`, `recovery:stopped:${a.id}`);
       }
       const list = await machinesPlace.machinesOf?.(daemon).catch(() => null);
-      if (!Array.isArray(list?.machines)) unknown.push("recovery:signin:", "recovery:prompt:");
+      // The paired machines' half isn't whole when their list failed, or a machine's agents couldn't be read now (failed or unreachable, or
+      // only as last seen), or a rig of one couldn't be read: the read is unread (the badge n+, never a sure 0) and their cards keep their
+      // state. A Core with no list (404) and a machine read whole and empty are known; so is a Studio with no paired machines.
+      const listFailed = !Array.isArray(list?.machines) || machinesPlace.listFailed?.(list) === true;
+      if (listFailed) unknown.push("recovery:signin:", "recovery:prompt:");
+      let remoteUnread = listFailed;
       const machines = [];
       // Each machine's agents, at most RECOVERY_AT_ONCE at a time (one after another is too slow on a machine with many paired), then taken in
       // the list's order, so the cards and their keys come out as before. A failed or slow machine is machineRead(m, null): its unknown keys
@@ -2358,14 +2381,21 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const got = machineRead(m, reads[at] ?? null);
         if (got.machine) machines.push(got.machine);
         unknown.push(...got.unknown);
+        const lostRigs = reads[at]?.body?.unreadRigs;
+        if (!got.machine || got.machine.stale || (Array.isArray(lostRigs) && lostRigs.length > 0)) remoteUnread = true;
       });
+      const before = unknown.length;
       const cards = await conditionsOf({ here: { name: cfg.workspace || "This machine", agents }, machines, openOf, unknown });
+      // A stopped agent whose open work couldn't be read (conditionsOf lists it as unknown and makes no card): not knowing isn't "nothing
+      // open", so the read is unread too, and a kept copy of it answers n+, never a sure 0.
+      const workUnread = unknown.slice(before).some((k) => k.startsWith("recovery:stopped:"));
       // unread: this machine's roster (or a rig of it), or its agents' activity from Core, couldn't be read this time, so no count built on it is a sure one
       // (the badge says n+). A Studio with no lead of its own answers its roster with the chat provider's "isn't configured" why on every
       // read (the agents route's noLead: its agents are on paired machines). That's how it's set up, not a failed read, so it never makes
       // the badge n+; a read that failed (readFailed, answered from the kept roster) is unread on any Studio.
-      const rosterUnread = !!served.body.readFailed || !!served.body.rosterFailed || (!!served.body.why && !!cfg.lead);
-      const value = { ...conditionHistory.note(cards, unknown), ...(rosterUnread || served.body.activityUnread || lostRigs.size ? { unread: true } : {}) };
+      const rosterUnread = !!body.readFailed || !!body.rosterFailed || (!!body.why && !!cfg.lead);
+      const unread = rosterUnread || body.activityUnread || lostRigs.size || workUnread || remoteUnread;
+      const value = { ...conditionHistory.note(cards, unknown), ...(unread ? { unread: true, ...((await settling()) ? { settling: true } : {}) } : {}) };
       recoveryKept = { at: now(), value };
       return value;
     })().finally(() => { recoveryFlight = null; }));
@@ -3872,6 +3902,37 @@ export function studioHostTakesSocket(appsRoot, { read = (f) => fs.readFileSync(
   try { return /arg\(\s*["']--socket["']/.test(read(path.join(appsRoot, "providers/studio-host/host-server.mjs"))); } catch { return false; }
 }
 
+/** A response's body as bytes, at most `max` of them (null past that, or on a failed read): from its stream when it has one, so it serves
+ *  socketFetch's answer (text, json and body, no arrayBuffer) and a native Response alike, never more than `max` in memory. With `until` (a
+ *  time in ms), a body still coming then is given up (its stream cancelled) and null: a body that stalls after its headers can't hold the
+ *  caller past it. With `signal`, the same happens when it aborts (the viewer left). @param {any} res @param {number} max
+ *  @param {number} [until] @param {AbortSignal} [signal] @returns {Promise<Uint8Array | null>} */
+export async function readBounded(res, max, until = Infinity, signal = undefined) {
+  let timer = null, onAbort = null;
+  if (signal?.aborted) { try { await res?.body?.cancel?.(); } catch { /* drained */ } return null; }
+  const ends = [];
+  if (Number.isFinite(until)) ends.push(new Promise((r) => { timer = setTimeout(() => r(LATE), Math.max(0, until - Date.now())); }));
+  if (signal) ends.push(new Promise((r) => { onAbort = () => r(LATE); signal.addEventListener("abort", onAbort, { once: true }); }));
+  const late = ends.length ? Promise.race(ends) : null;
+  const inTime = (/** @type {Promise<any>} */ p) => (late ? Promise.race([p, late]) : p);
+  try {
+    const reader = res?.body?.getReader?.();
+    if (reader) {
+      const chunks = []; let n = 0;
+      for (;;) {
+        const got = await inTime(reader.read());
+        if (got === LATE) { reader.cancel().catch(() => { /* drained */ }); return null; }
+        const { done, value } = got; if (done) break;
+        n += value.byteLength; if (n > max) { try { await reader.cancel(); } catch { /* drained */ } return null; } chunks.push(value);
+      }
+      const out = new Uint8Array(n); let at = 0; for (const c of chunks) { out.set(c, at); at += c.byteLength; } return out;
+    }
+    const got = await inTime(typeof res?.arrayBuffer === "function" ? res.arrayBuffer().then((x) => new Uint8Array(x)) : typeof res?.text === "function" ? res.text().then((x) => new TextEncoder().encode(x)) : Promise.resolve(null));
+    const b = got === LATE ? null : got;
+    return b && b.byteLength <= max ? b : null;
+  } catch { return null; } finally { if (timer) clearTimeout(timer); if (onAbort) signal?.removeEventListener("abort", onAbort); }
+}
+const LATE = Symbol("late");
 /** fetch over a unix socket (enough for the Files bridge: status, headers, json(), and body as a web stream). The URL's host is ignored. */
 export function socketFetch(socketPath) {
   return (u, init = {}) => new Promise((resolve, reject) => {
@@ -3938,10 +3999,13 @@ export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = 
   };
   const up = (p, q) => `http://127.0.0.1:${internalPort}${p}?${new URLSearchParams(q)}`;
   // A bounded ask of studio-host, and "not answering" (503) said apart
-  // from "not there" (404). The bound covers the wait for the answer's start only, so a long video still streams.
-  const ask = async (u, init = {}) => {
-    const ac = new AbortController(), t = setTimeout(() => ac.abort(), timeoutMs);
-    try { return await fetchImpl(u, { ...init, signal: ac.signal }); } catch { return null; } finally { clearTimeout(t); }
+  // from "not there" (404). The bound covers the wait for the answer's start only, so a long video still streams. A page's assembly asks
+  // with a shorter bound (what's left of its deadline) and its own signal (the viewer left), either of which ends the wait.
+  const ask = async (u, init = {}, ms = timeoutMs) => {
+    const { signal: also, ...rest } = /** @type {any} */ (init);
+    const ac = new AbortController(), t = setTimeout(() => ac.abort(), Math.max(0, ms));
+    const stop = () => ac.abort(); if (also?.aborted) stop(); else also?.addEventListener?.("abort", stop, { once: true });
+    try { return await fetchImpl(u, { ...rest, signal: ac.signal }); } catch { return null; } finally { clearTimeout(t); also?.removeEventListener?.("abort", stop); }
   };
   const asJson = async (u) => { const r = await ask(u); if (!r) return undefined; try { return await r.json(); } catch { return undefined; } };
   const notAnswering = (res) => json(res, 503, { ok: false, why: FILES_NOT_ANSWERING });
@@ -3952,7 +4016,8 @@ export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = 
     // raw?root=…&path=…, since its relative links resolved to /api/studio/files/style.css). page/<root>/<path> serves the same bytes, the same
     // way as raw, at an address where the page's relative links (style.css, img/a.png, a form posting to itself) land beside it. Any query
     // (a form's own GET) is ignored: the file is the file.
-    if (v.startsWith("page/")) {
+    const asPage = v.startsWith("page/");
+    if (asPage) {
       if (req.method !== "GET" && req.method !== "HEAD") return json(res, 405, { ok: false });
       try { const segs = v.slice("page/".length).split("/").map(decodeURIComponent); root = segs[0] ?? ""; rel = segs.slice(1).join("/"); }
       catch { return json(res, 404, { ok: false, code: "outside_files", why: "That isn't in this machine's files." }); }
@@ -4072,9 +4137,60 @@ export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = 
       return json(res, 200, { versions });
     }
     if (v === "raw") {
+      // Whether the viewer has left, watched from before the first await: a viewer who goes while studio-host answers is gone too.
+      // The assembly's own signal ends a file's wait that's still going when they leave.
+      const left = new AbortController();
+      let gone = !!res.destroyed; res.on("close", () => { gone = true; left.abort(); });
       const r = await ask(up("/api/files/raw", { path: abs }), { headers: req.headers.range ? { range: req.headers.range } : {} });
       if (!r) { res.writeHead(503, SEC); return res.end(); }
       if (!r.ok && r.status !== 206) { res.writeHead(404, SEC); return res.end(); }
+      // A page opened at its own address: its own files go into the document (lib/inline-page.mjs), since the sandboxed page's own requests
+      // carry no sign-in cookie. Each one read from inside the page's folder, by its real path (no symlink out). A part read (Range) is as it was.
+      // Only a page whose size is said and within INLINE_PAGE_MAX is read whole; any other streams as before (never a large page in memory).
+      const pageLen = Number(r.headers.get("content-length") ?? NaN);
+      // A page under a policy the file server sent beyond its sandbox (script-src, default-src, ...) is sent as it is, as a meta policy is
+      // (inline-page.mjs): inlining would change what that policy allows.
+      const policy = String(r.headers.get("content-security-policy") ?? "").split(/[;,]/).map((d) => d.trim().split(/\s+/)[0].toLowerCase()).filter(Boolean);
+      if (asPage && r.status === 200 && /\.html?$/i.test(rel) && !req.headers.range && Number.isFinite(pageLen) && pageLen <= INLINE_PAGE_MAX && policy.every((d) => d === "sandbox")) {
+        const folder = path.dirname(abs);
+        let realFolder = null; try { realFolder = realpath(folder); } catch { realFolder = null; }
+        // The assembly is tied to the viewer: once they leave (the answer's connection closes) or one deadline for the whole page passes, no
+        // further read starts, and a body still coming at the deadline is given up, so an abandoned or stalled preview releases its share of
+        // Files (CodeRabbit on #5536).
+        const until = Date.now() + timeoutMs;
+        const read = async (/** @type {string} */ p, /** @type {number} */ max = INLINE_FILE_MAX) => {
+          if (gone || Date.now() > until) return null;
+          const cap = Math.min(INLINE_FILE_MAX, Math.max(0, Number(max) || 0));
+          const f = path.resolve(folder, p);
+          let real = null; try { real = realpath(f); } catch { return null; }
+          if (!realFolder || !real.startsWith(realFolder + path.sep)) return null;
+          const a = await ask(up("/api/files/raw", { path: f }), { signal: left.signal }, until - Date.now());
+          // A file whose size isn't said, or is past what may still be read (its own bound, or what's left of the page's), isn't read: it stays
+          // a reference.
+          const len = Number(a?.headers.get("content-length") ?? NaN);
+          // An answer that names a charset other than UTF-8 is read that way by the browser: it stays a reference (CodeRabbit on #5536).
+          const charset = /;\s*charset\s*=\s*"?([^";\s]+)/i.exec(a?.headers.get("content-type") ?? "")?.[1];
+          if (!a?.ok || !Number.isFinite(len) || len > cap || (charset && !/^utf-?8$/i.test(charset))) { try { await a?.body?.cancel(); } catch { /* drained */ } return null; }
+          return readBounded(a, cap, until, left.signal);
+        };
+        const bytes = gone ? null : await readBounded(r, INLINE_PAGE_MAX, until, left.signal);
+        if (gone) { try { await r.body?.cancel(); } catch { /* drained */ } return res.end(); }
+        // The page's body is read now: a read that failed can't fall back to streaming it, so it says Files didn't answer.
+        if (!bytes) { res.writeHead(503, SEC); return res.end(); }
+        // Only a page that is UTF-8 is rewritten (a UTF-16 byte-order mark, or bytes that aren't UTF-8, go out as they came), and a page with
+        // nothing inlined goes out as its original bytes, its own encoding marks and all (CodeRabbit on #5536).
+        const utf16 = bytes.length >= 2 && ((bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] === 0xfe && bytes[1] === 0xff));
+        let text = null; if (!utf16) { try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { text = null; } }
+        const { html, inlined } = text === null ? { html: "", inlined: 0 } : await inlinePage(text, read);
+        if (gone) return res.end();
+        if (!inlined) return sendBytes(res, new Response(bytes, { status: 200, headers: new Headers(r.headers) }), rel);
+        {
+          const headers = new Headers(r.headers); headers.delete("content-length"); headers.delete("content-encoding");
+          // A UTF-8 byte-order mark (the decoder took it off) goes back on: it may be all that says the page is UTF-8.
+          const bom = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+          return sendBytes(res, new Response(bom ? `\uFEFF${html}` : html, { status: 200, headers }), rel);
+        }
+      }
       return sendBytes(res, r, rel);
     }
     return json(res, 404, { ok: false, why: "Not a Files route." });

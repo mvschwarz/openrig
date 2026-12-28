@@ -481,11 +481,17 @@ export function buildSeatContext(input: SeatContextInput): SeatContext {
   // Skills the runtime finds by itself: the seat folder's own and this user's.
   if (input.cwd && (input.runtime === "claude-code" || input.runtime === "codex")) {
     const dir = input.runtime === "claude-code" ? ".claude" : ".agents";
-    for (const [root, describe] of [[nodePath.join(input.cwd, dir, "skills"), "A skill in the seat folder's own skills, which the runtime loads by itself"],
-      [nodePath.join(home, dir, "skills"), "A skill in this user's own skills, which the runtime loads for every session"]] as const) {
+    // A Claude seat with its own CLAUDE_CONFIG_DIR reads user skills there, not in ~/.claude (#5439).
+    const userSkillsRoot = input.runtime === "claude-code"
+      ? nodePath.join(input.runtimeHome ?? nodePath.join(home, ".claude"), "skills")
+      : nodePath.join(home, ".agents", "skills");
+    for (const [root, layer, describe] of [
+      [nodePath.join(input.cwd, dir, "skills"), "runtime", "A skill in the seat folder's own skills, which the runtime loads by itself"],
+      [userSkillsRoot, "user", "A skill in this user's own skills, which the runtime loads for every session"],
+    ] as const) {
       for (const sk of skillsIn(root, read)) {
         if (skills.some((k) => k.id === sk.id)) continue; // the more specific one is listed already
-        skills.push({ ...sk, source: { layer: root.startsWith(input.cwd) ? "runtime" : "user", path: sk.file, describe } });
+        skills.push({ ...sk, source: { layer, path: sk.file, describe } });
       }
     }
   }

@@ -61,12 +61,12 @@ one command away. Your memory of the fleet is a claim about the past.
   Since 0.7.30, when a resumed Codex seat runs but OpenRig couldn't prove it reopened the requested
   conversation, `rig ps --nodes` shows `conversation unverified` (and `rig seat status`
   `Conversation: unverified since …`) beside the ready runtime; a later match in Codex's own records marks it verified.
-  Known limit in 0.8.0 and 0.8.1: issue #5016 reports that Codex 0.178.0 refuses OpenRig's managed resume of a
-  Codex seat with `Cannot confirm --add-dir in the current workspace before resuming`. In one run on 0.8.1 with
-  Codex 0.179.0, `rig launch` of a stopped Codex seat picked the seat's current conversation, then failed that
-  way: Codex exited to the shell, the launch reported `attention_required`, and the seat showed as needing
-  attention. The conversation stayed intact. Only that `rig launch` was measured, not a restore, `rig up` or a
-  keep_alive relaunch. 0.8.1 doesn't fix it.
+  Since 0.8.2 restoring, restarting or forking a Codex seat works again on Codex 0.178 and later; in 0.8.0 and 0.8.1
+  it failed there with `Cannot confirm --add-dir in the current workspace before resuming` (#5016). A resumed
+  conversation works with the folders it saved, with one limit: on Codex 0.178 or later, if the seat's own
+  `codex_permissions.writable_roots` lists any folder, that list replaces the extra folders its conversation saved.
+  Include every folder the seat still needs to write. The launch warning may leave some saved folders out, so don't
+  treat it as the full list.
   Since 0.7.31, when OpenRig can't prove which process runs in a seat, it records `unconfirmed`, shown in seat status, not
   `mismatch`, so a running seat no longer reads as stopped; `mismatch` still means a positively different process, conversation or pane.
   **`rig ps --resources`** shows this host's load and transcript capture cost. Since 0.7.30 it also reports
@@ -195,7 +195,7 @@ unseen — which makes messages the one delivery channel that never gets skipped
   seat whose typing guard lets only urgent input type (`openrig-urgent` or `urgent-only`, below).
   **A seat whose prompt holds a person's typed draft gets the message joined to it** by default
   (`transport.draft_delivery` `deliver`): the message is pasted at the cursor and the combined input
-  submitted as one prompt, and the result says when it joined a draft OpenRig saw. Tell the person.
+  submitted as one prompt, and the result says when it joined a draft OpenRig saw. That's normal and needs no follow-up.
   `rig config set transport.draft_delivery refuse` brings back the refusal (`prompt_draft`) from the
   next send. Menus and permission prompts still refuse ordinary input under either value.
   A seat's typing guard and `--wait-for-idle` retain their checks. Managed compaction follows the
@@ -220,8 +220,12 @@ unseen — which makes messages the one delivery channel that never gets skipped
   in the box it presses Enter again, at most twice, and `rig send` prints `Typed into <seat>,
   unconfirmed: …` instead of `Sent to <seat>` when it can't confirm (still exit 0). Since 0.7.28 `rig send --host` and fan-out sends that
   can't confirm submission read the same way. OpenRig's own
-  leftover text is submitted before the next message instead of joined to it. Such a message can
-  still occasionally sit unsent: look with `rig capture <seat>` and press Enter in that pane. Codex
+  leftover text is submitted before the next message instead of joined to it, but only while the input box shows
+  that text alone: since 0.8.5 a later send doesn't press Enter on it when the box shows anything besides it, or,
+  on Claude Code, shows it only as a paste label. Since 0.8.5, typing into a busy Claude Code seat, OpenRig holds
+  Enter back if a prompt opened while it typed, and the send can report `target_needs_input` with its text typed
+  and Enter held back. A held message stays in the box and later messages wait behind it. If `rig capture <seat>` shows only
+  OpenRig's message, press Enter in that pane. Codex
   seats aren't covered by the confirmation, and after a daemon restart OpenRig no longer knows that
   leftover text is its own, so `transport.draft_delivery: refuse` holds later sends as if a person
   were drafting.
@@ -1210,8 +1214,8 @@ not have to tear one down to change it, and you rarely have to start from nothin
   live seat uses a working folder, it takes back what OpenRig added there: its guidance blocks, and
   a Claude folder's status line, activity hooks and context collector. It keeps and lists an
   edited skills-line block, edited team skill files, and settings or a collector that don't match
-  what OpenRig wrote or that another seat shares by a link. Any other guidance block goes even if
-  someone edited it.
+  what OpenRig wrote or that another seat shares by a link. Any other guidance block someone
+  edited is kept and listed too.
   Since 0.7.28 managed Claude launches put OpenRig's activity hooks and context collection in each
   launch's own settings, not the project's `.claude/settings.local.json`, and a later launch removes
   the entries earlier launches wrote there once no running session may still read that file. The
@@ -1975,7 +1979,8 @@ version, from checking the environment to a useful report to the OpenRig team.
   empty box, with the same map and no new preparation prompt. A held attempt stops on a fresh sample below the threshold
   or from another conversation (`below_threshold_while_prepared`), once usage has risen 15 points since its request or
   two hours after its map was ready (`prepared_map_stale`), or when its map no longer reads ready
-  (`preparation_incomplete`). After an attempt
+  (`preparation_incomplete`). Any attempt, held or not, sends no `/compact` once the seat reports it compacted on its
+  own since the attempt began (`seat_compacted_on_its_own`). After an attempt
   stops with its request delivered, the next automatic request for the same conversation waits for an idle seat, also
   across a daemon restart, for up to the restart-recovery window (6 hours by default) after that attempt stopped. Manual expiry reads
   `map_complete_seat_never_idle` when the map is finished; in either mode, `preparation_incomplete` when it is not.
