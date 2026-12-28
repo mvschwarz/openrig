@@ -73,7 +73,7 @@ export function sourceLooksLikeTopology(source: string): boolean {
   if (/\.rigtopology$/i.test(source)) return true;
   // Name-form sources (no slash, no known extension) keep rig-name
   // semantics — never sniffed (same precedence as the daemon router).
-  if (!source.includes("/") && !source.match(/\.(ya?ml)$/i)) return false;
+  if (!/[\\/]/.test(source) && !source.match(/\.(ya?ml)$/i)) return false;
   try {
     const p = nodePath.resolve(source);
     if (!existsSync(p)) return false;
@@ -270,13 +270,13 @@ wait expires, check rig ps before deciding what to do next.
           return;
         }
         // The remote daemon restores a bare rig name from its own spec, so there is no launch for --env.
-        if (envOverrideBody && !source.includes("/") && !/\.(ya?ml|rigbundle|rigtopology)$/i.test(source)) {
+        if (envOverrideBody && !/[\\/]/.test(source) && !/\.(ya?ml|rigbundle|rigtopology)$/i.test(source)) {
           console.error("--env applies to a new launch from a rig spec or bundle. A restore keeps each seat's saved env:. "
             + `On host ${JSON.stringify(opts.host)}, run rig seat set-env <seat> KEY=VALUE --reason <text> against that host's daemon.`);
           process.exitCode = 1;
           return;
         }
-        if (rigName !== undefined && !source.includes("/") && !/\.(ya?ml|rigbundle|rigtopology)$/i.test(source)) {
+        if (rigName !== undefined && !/[\\/]/.test(source) && !/\.(ya?ml|rigbundle|rigtopology)$/i.test(source)) {
           console.error(HOST_RENAME_REFUSAL);
           process.exitCode = 1;
           return;
@@ -377,7 +377,7 @@ wait expires, check rig ps before deciding what to do next.
       // bare `factory.rigtopology` reaches the daemon's topology routing
       // instead of library/existing-rig name resolution. Extensionless
       // no-slash sources keep rig_name precedence byte-for-byte.
-      const isRigName = !source.includes("/") && !source.match(/\.(ya?ml|rigbundle|rigtopology)$/i);
+      const isRigName = !/[\\/]/.test(source) && !source.match(/\.(ya?ml|rigbundle|rigtopology)$/i);
       let sourceRef = isRigName ? source : nodePath.resolve(source);
 
       // If it looks like a name, check for library spec match

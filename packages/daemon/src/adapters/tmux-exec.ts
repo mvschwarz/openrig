@@ -95,9 +95,10 @@ function withExecOutput(err: unknown): unknown {
  * Production ExecFn for TmuxAdapter.
  * Wraps child_process.exec (shell command string) and returns stdout.
  */
-export const execCommand: ExecFn = async (cmd: string): Promise<string> => {
+export const execCommand: ExecFn = async (cmd, options): Promise<string> => {
   try {
-    const { stdout, stderr } = await execAsync(tmuxStartShell(cmd), { env: /^tmux(?:\s|$)/.test(cmd) ? tmuxClientEnvironment() : process.env });
+    const { stdout, stderr } = await execAsync(tmuxStartShell(cmd), { env: /^tmux(?:\s|$)/.test(cmd) ? tmuxClientEnvironment() : process.env,
+      ...(!/^tmux(?:\s|$)/.test(cmd) && options ? { timeout: options.timeoutMs, killSignal: "SIGKILL" as const } : {}) });
     reportTmuxServerLimit(stderr);
     return stdout;
   } catch (err) {
@@ -116,17 +117,19 @@ function tmuxStartShell(cmd: string, replaceShell = false): string {
 }
 
 /** Replace the shell only for tmux clients; other adapter commands keep shell builtins such as kill. */
-export const execTmuxCommand: ExecFn = async (cmd: string): Promise<string> => {
+export const execTmuxCommand: ExecFn = async (cmd, options): Promise<string> => {
   const started = performance.now();
+  const ownDeadline = !/^tmux(?:\s|$)/.test(cmd) ? options?.timeoutMs : undefined;
   try {
-    const result = await execFileAsync("/bin/sh", ["-c", tmuxStartShell(cmd, true)], { ...tmuxExecOptions(), env: tmuxClientEnvironment() });
+    const result = await execFileAsync("/bin/sh", ["-c", tmuxStartShell(cmd, true)], { ...tmuxExecOptions(),
+      ...(ownDeadline !== undefined ? { timeout: ownDeadline } : {}), env: tmuxClientEnvironment() });
     reportTmuxServerLimit(result.stderr);
     return result.stdout;
   } catch (err) {
     reportTmuxServerLimit((err as { stderr?: unknown }).stderr);
     // Tokens are diagnostic labels only; the command is executed by the shell without rewriting its arguments.
     const labels = (cmd.match(/'[^']*'|"[^"]*"|\S+/g) ?? []).map(word => word.replace(/^(['"])(.*)\1$/, "$2"));
-    warnTmuxDeadline(err, started, labels);
+    if (ownDeadline === undefined) warnTmuxDeadline(err, started, labels);
     throw withExecOutput(err);
   }
 };
