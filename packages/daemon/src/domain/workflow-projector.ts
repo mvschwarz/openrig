@@ -1418,6 +1418,8 @@ export class WorkflowProjector {
     this.eventBus.withNotifyEnvelope((register) => {
       const addEvent = (event: PersistedEvent): void => { emitted.push(event); register(event); };
       const ownerPlans = this.planSuccessors(instance, spec, nextSteps, input.nextOwnerSession);
+      // A waiting exit parks the packet in place only when it routes nowhere; a mapped waiting moves on to its target.
+      const parkedInPlace = effectiveExit === "waiting" && ownerPlans.length === 0;
 
       if (!alreadyClosed) {
         const closureOwner = ownerPlans.length === 1 ? ownerPlans[0]!.owner : null;
@@ -1464,7 +1466,7 @@ export class WorkflowProjector {
         addEvent(updated.persistedEvent);
       }
 
-      if (effectiveExit !== "waiting") {
+      if (!parkedInPlace) {
         this.instanceStore.removeFrontierBinding(instance.instanceId, input.currentPacketId);
         if (this.watchdogJobsRepo) {
           disarmWorkflowKeepalive(
@@ -1514,7 +1516,7 @@ export class WorkflowProjector {
       }
 
       const remainingFrontier = instance.currentFrontier.filter((packetId) => packetId !== input.currentPacketId);
-      const nextFrontier = effectiveExit === "waiting"
+      const nextFrontier = parkedInPlace
         ? [...remainingFrontier, input.currentPacketId]
         : [...remainingFrontier, ...createdPackets.map((packet) => packet.qitemId)];
       const unresolvedCount = this.instanceStore.listFailureOccurrences(instance.instanceId, "unresolved").length;

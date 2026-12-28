@@ -51,6 +51,8 @@ import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
 import { seatDeliveryGuardSchema } from "../src/db/migrations/087_seat_delivery_guard.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
+import { PsmuxAdapter } from "../src/adapters/psmux.js";
+import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import { ensureSeatSkillPlugin, seatSkillLocation, seatSkillPaths } from "../src/domain/seat-skill-storage.js";
 import { reconcileSkillLoadout, resolvePluginSkills } from "../src/domain/skill-catalog.js";
@@ -135,6 +137,14 @@ describe("live seat runtime switch", () => {
     sleep: async (ms) => { clock += ms; await onSleep?.(); }, now: () => new Date(clock),
     ...overrides,
   });
+
+  /** The fake's commands as native Windows' adapter, which exchanges psmux sessions by name with `arrangeSwitch`. */
+  const nativeTmux = (arrangeSwitch: (pair: { staging: string }, direction: string) => Promise<unknown>, guard?: object) => {
+    const native = Object.assign(Object.create(PsmuxAdapter.prototype) as PsmuxAdapter, fakeTmux,
+      { arrangeSwitch: vi.fn(arrangeSwitch), awaitSwitchRenames: vi.fn(async () => {}), releaseSwitchHolds: vi.fn(async () => ({ ok: true as const })) });
+    Object.defineProperties(native, { isNativeWindows: { value: true }, deliveryGuard: { value: guard } });
+    return native;
+  };
 
   const openSwitch = () => db.prepare("SELECT * FROM seat_runtime_switches ORDER BY created_at DESC LIMIT 1").get() as
     { id: string; phase: string; successor_generation: string; committed_at: string | null; outcome: string | null; attention: string | null } | undefined;
@@ -365,6 +375,81 @@ describe("live seat runtime switch", () => {
       expect(piAccountStateRoot(db, base, SEAT, "omp")).toBe(piAccountSwitchStateRoot(base, openSwitch()!.successor_generation));
     }
     expect(sessionRegistry.getBindingForNode(nodeId)).toMatchObject({ tmuxSession: SEAT, tmuxPane: "%5" });
+  });
+
+  describe("on native Windows, where the exchange renames psmux sessions", () => {
+    it("an exchange refused before any rename abandons the switch, with nothing to undo or recover", async () => {
+      // An attached seat, say: a rollback would be refused the same way.
+      const refused = { ok: false, message: "Expected the exact detached single-pane session", renamed: false };
+      const native = nativeTmux(async () => refused);
+      const svc = service({ tmuxAdapter: native }); successorConfirms(svc);
+      const result = await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "x" });
+      expect(result).toMatchObject({ ok: false, message: expect.stringMatching(/couldn't be exchanged: Expected the exact detached/) });
+      expect(result).not.toHaveProperty("recoveryPending");
+      expect(vi.mocked(native.arrangeSwitch).mock.calls.map(([, direction]) => direction)).toEqual(["commit"]);
+      expect(openSwitch()).toMatchObject({ phase: "abandoned", attention: null });
+      expect(nodeRow().runtime).toBe("codex");
+    });
+    it("an exchange that failed after a rename is put back before the switch is abandoned", async () => {
+      const native = nativeTmux(async (_pair, direction) => direction === "commit"
+        ? { ok: false, message: "reply lost", renamed: true } : { ok: true, pane: "%0" });
+      const svc = service({ tmuxAdapter: native }); successorConfirms(svc);
+      expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "x" })).toMatchObject({ ok: false });
+      expect(vi.mocked(native.arrangeSwitch).mock.calls.map(([, direction]) => direction)).toEqual(["commit", "rollback"]);
+      expect(openSwitch()).toMatchObject({ phase: "abandoned" });
+    });
+    it("the renamed successor keeps the fresh-pane standing its launch gave it, as a swapped tmux pane keeps its id", async () => {
+      const guard = { ownsLifecycle: vi.fn(() => true), rebindLifecycle: vi.fn(), moveFreshLifecyclePane: vi.fn() };
+      const native = nativeTmux(async () => ({ ok: true, pane: "psmux:seat:%1" }), guard);
+      const svc = service({ tmuxAdapter: native }); successorConfirms(svc);
+      expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "x" })).toMatchObject({ ok: true, changed: true });
+      // From the staged pane its launch noted (%5) to the renamed one: the guard moves a note only if there is one.
+      expect(guard.moveFreshLifecyclePane).toHaveBeenCalledWith(nodeId, "%5", "psmux:seat:%1");
+      expect(guard.rebindLifecycle.mock.invocationCallOrder[0]).toBeLessThan(guard.moveFreshLifecyclePane.mock.invocationCallOrder[0]!);
+    });
+    it("the renamed successor's run grant moves to its new pane address and activates at commit", async () => {
+      const grants = new ActivityGrantStore(db);
+      const target = adapter("claude-code");
+      let stagedId = "";
+      vi.mocked(target.launchHarness).mockImplementation(async binding => {
+        const staged = grants.issue({ nodeId, generation: binding.launchGeneration!, issuedBy: "runner-launch", run: { runId: "staged",
+          binding: { runtime: "claude-code", runner: 1, pane: binding.tmuxPane!, panePid: 200 } } });
+        stagedId = staged.grantId;
+        // While the successor starts, the identity sweep records the predecessor's process at the seat's address.
+        new SeatIdentityStore(db).upsert({ nodeId, verdict: "unconfirmed", evidenceSource: "pane_process", reason: null, sessionName: SEAT,
+          observedAt: new Date().toISOString(), evidence: { registeredPane: "psmux:seat:%1", observedPid: 100, observedPanePid: 100,
+            observedCommand: "codex", matchedLayer: null } });
+        return { ok: true, activityGrantId: stagedId };
+      });
+      const native = nativeTmux(async () => ({ ok: true, pane: "psmux:seat:%1" }));
+      const svc = service({ tmuxAdapter: native, runtimeAdapters: { codex: adapter("codex"), "claude-code": target } }); successorConfirms(svc);
+      expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "x" })).toMatchObject({ ok: true, changed: true });
+      // Issued for the staged pane (%5); the same process, under the seat's name.
+      expect(grants.get(stagedId)!.binding).toEqual({ runtime: "claude-code", runner: 1, pane: "psmux:seat:%1", panePid: 200 });
+      expect(grants.standing(stagedId)).toBe("current");
+    });
+    it("an OMP terminal seat switched by rename finds its successor's storage again after an adoption", async () => {
+      const at = (session: string) => `psmux:${Buffer.from(session).toString("base64url")}:%1`;
+      const native = nativeTmux(async () => ({ ok: true, pane: at(SEAT) }));
+      // psmux addresses each pane under its session's name.
+      Object.assign(native, { createSession: vi.fn(async (name: string, _cwd?: string, env?: Record<string, string>) => {
+        panes.set(name, at(name)); sessionEnvs.set(name, { ...env }); return { ok: true };
+      }) });
+      const svc = service({ tmuxAdapter: native }); successorConfirms(svc);
+      expect(await svc.setRuntime({ seatRef: SEAT, runtime: "omp-tui", reason: "x" })).toMatchObject({ ok: true, changed: true });
+      const staging = (openSwitch() as unknown as { staging_session: string }).staging_session;
+      sessionRegistry.registerClaimedSession(nodeId, SEAT, "adopt");
+      expect(ompSeatLocation(db, SEAT)).toMatchObject({ storageSession: SEAT, pendingAdoption: { storageSession: staging, pane: at(SEAT) } });
+    });
+  });
+
+  it("a tmux switch keeps the seat's identity record, which names the predecessor's own pane", async () => {
+    new SeatIdentityStore(db).upsert({ nodeId, verdict: "unconfirmed", evidenceSource: "pane_process", reason: null, sessionName: SEAT,
+      observedAt: new Date(clock).toISOString(), evidence: { registeredPane: "%0", observedPid: 100, observedPanePid: 100,
+        observedCommand: "codex", matchedLayer: null } });
+    const svc = service(); successorConfirms(svc);
+    expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "x" })).toMatchObject({ ok: true, changed: true });
+    expect(new SeatIdentityStore(db).getForNode(nodeId)?.evidence.registeredPane).toBe("%0");
   });
 
   it.each([
@@ -2376,6 +2461,108 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
         expect([...panes.keys()]).toEqual([SEAT]);
         expect(piAccountStateRoot(db, home, SEAT)).toBe(committed && to === "pi" ? piAccountSwitchStateRoot(home, "g-next") : home);
       });
+    });
+
+    it("on native Windows, drops the psmux holds a crashed switch left before it recovers any switch", async () => {
+      record("confirmed");
+      const order: string[] = [];
+      const native = nativeTmux(async (_pair, direction) => { order.push(direction); return { ok: true, pane: "%0" }; });
+      Object.defineProperty(native, "dropLeakedSwitchHolds", { value: vi.fn(async () => { order.push("drop"); }) });
+      await service({ tmuxAdapter: native }).recoverAll();
+      expect(order).toEqual(["drop", "rollback"]);
+    });
+
+    it("on native Windows, a confirmed switch whose sessions a restart took is settled, and its holds released", async () => {
+      record("confirmed");
+      panes.clear();
+      const native = nativeTmux(async () => ({ ok: false, message: "Cannot reconcile native sessions in state ---", renamed: false }));
+      expect(await service({ tmuxAdapter: native }).recover(nodeId)).toMatchObject({ ok: true, outcome: expect.stringMatching(/no session was found at the seat/) });
+      expect(native.arrangeSwitch).toHaveBeenCalledWith(expect.objectContaining({ staging: "openrig-switch-sw1" }), "rollback");
+      expect(native.releaseSwitchHolds).toHaveBeenCalledWith("openrig-switch-sw1");
+      expect(openSwitch()).toMatchObject({ phase: "abandoned", attention: null });
+    });
+
+    it("on native Windows, a successor left alone at the seat isn't taken for the predecessor whose pane number it shares", async () => {
+      record("confirmed");
+      panes.clear();
+      // psmux numbers each server's panes from %1, so the successor under the seat's name reads as the predecessor's pane.
+      panes.set(SEAT, "%0");
+      sessionEnvs.set(SEAT, { OPENRIG_OCCUPANT_GENERATION: "g-next" });
+      clock = Date.parse("2026-10-24T03:00:01Z");
+      const native = nativeTmux(async () => ({ ok: false, message: "Cannot reconcile native sessions in state N--", renamed: false }));
+      expect(await service({ tmuxAdapter: native }).recover(nodeId))
+        .toMatchObject({ ok: false, code: "runtime_switch_pending", message: expect.stringMatching(/Cannot reconcile/) });
+      expect(openSwitch()).toMatchObject({ phase: "confirmed" });
+      expect(fakeTmux.killSession).not.toHaveBeenCalled();
+      expect(native.releaseSwitchHolds).not.toHaveBeenCalled();
+    });
+
+    it("on native Windows, a session at the seat with no occupant generation keeps the switch pending", async () => {
+      record("confirmed");
+      panes.clear();
+      panes.set(SEAT, "%0");
+      sessionEnvs.set(SEAT, {});
+      clock = Date.parse("2026-10-24T03:00:01Z");
+      const native = nativeTmux(async () => ({ ok: false, message: "Unexpected native pane or generation for seat", renamed: false }));
+      expect(await service({ tmuxAdapter: native }).recover(nodeId)).toMatchObject({ ok: false, code: "runtime_switch_pending" });
+      expect(openSwitch()).toMatchObject({ phase: "confirmed" });
+    });
+
+    it("on native Windows, the predecessor restored under its own name settles the switch before its deadline, and its holds go", async () => {
+      record("confirmed");
+      panes.clear();
+      panes.set(SEAT, "%7");
+      sessionEnvs.set(SEAT, { OPENRIG_OCCUPANT_GENERATION: predecessorGeneration });
+      const native = nativeTmux(async () => ({ ok: false, message: "Unexpected native pane or generation for seat", renamed: false }));
+      expect(await service({ tmuxAdapter: native }).recover(nodeId)).toMatchObject({ ok: true, outcome: expect.stringMatching(/the codex occupant holds the seat/) });
+      expect(native.releaseSwitchHolds).toHaveBeenCalledWith("openrig-switch-sw1");
+      expect(openSwitch()).toMatchObject({ phase: "abandoned", attention: null });
+    });
+
+    it("on native Windows, recovery reads the sessions only after a late rename had its time to land", async () => {
+      record("confirmed");
+      panes.clear();
+      panes.set(SEAT, "%0");
+      sessionEnvs.set(SEAT, { OPENRIG_OCCUPANT_GENERATION: predecessorGeneration });
+      const native = nativeTmux(async () => ({ ok: false, message: "Unexpected native pane or generation for seat", renamed: false }));
+      // The exchange's first rename, answered before psmux made it, parks the predecessor during the wait.
+      vi.mocked(native.awaitSwitchRenames).mockImplementation(async () => { panes.delete(SEAT); panes.set("openrig-switch-sw1-hold", "%0"); });
+      expect(await service({ tmuxAdapter: native }).recover(nodeId)).toMatchObject({ ok: false, code: "runtime_switch_pending" });
+      expect(native.releaseSwitchHolds).not.toHaveBeenCalled();
+      expect(openSwitch()).toMatchObject({ phase: "confirmed" });
+    });
+
+    it("on native Windows, another occupant at the seat isn't named as the predecessor, whatever its pane number", async () => {
+      record("confirmed");
+      panes.clear();
+      panes.set(SEAT, "%0");
+      sessionEnvs.set(SEAT, { OPENRIG_OCCUPANT_GENERATION: "g-restored" });
+      const native = nativeTmux(async () => ({ ok: false, message: "Unexpected native pane or generation for seat", renamed: false }));
+      const result = await service({ tmuxAdapter: native }).recover(nodeId);
+      expect(result).toMatchObject({ ok: true, outcome: expect.stringMatching(/isn't the codex occupant's/) });
+    });
+
+    it("on native Windows, a settled switch whose holds can't be released stays pending", async () => {
+      record("confirmed");
+      panes.clear();
+      sessionEnvs.set(SEAT, { OPENRIG_OCCUPANT_GENERATION: predecessorGeneration });
+      panes.set(SEAT, "%0");
+      const native = nativeTmux(async () => ({ ok: false, message: "Unexpected native pane or generation for seat", renamed: false }));
+      vi.mocked(native.releaseSwitchHolds).mockResolvedValue({ ok: false, message: "EPERM" } as never);
+      expect(await service({ tmuxAdapter: native }).recover(nodeId))
+        .toMatchObject({ ok: false, code: "runtime_switch_pending", message: expect.stringMatching(/holds.*EPERM/) });
+      expect(openSwitch()).toMatchObject({ phase: "confirmed" });
+    });
+
+    it.each(["openrig-switch-sw1", "openrig-switch-sw1-hold"])("on native Windows, a switch that can't be put back while %s is left stays for recovery", async left => {
+      record("confirmed");
+      panes.clear();
+      panes.set(left, "%0");
+      clock = Date.parse("2026-10-24T03:00:01Z");
+      const native = nativeTmux(async () => ({ ok: false, message: "Cannot reconcile native sessions in state -X-", renamed: false }));
+      expect(await service({ tmuxAdapter: native }).recover(nodeId))
+        .toMatchObject({ ok: false, code: "runtime_switch_pending", message: expect.stringMatching(/Cannot reconcile/) });
+      expect(fakeTmux.killSession).not.toHaveBeenCalled();
     });
 
     it("panes that match neither side: nothing is touched, and the seat's status says why", async () => {
