@@ -35,6 +35,8 @@ export interface PluginVendorFs {
   rmdir?(path: string): void;
   /** Whether the path is a plain file, not a link or anything else (lstat). Optional: without it every listed entry counts as one. */
   isPlainFile?(path: string): boolean;
+  /** Whether the path itself is a symbolic link (lstat). Optional: without it the copy's own folder is taken as a folder. */
+  isLink?(path: string): boolean;
   /** Move a folder (same filesystem). Optional: without it a left-out skill's folder stays, and the log says so. */
   rename?(from: string, to: string): void;
   /** Source file permission bits (for mode-preserving vendor staging). Optional: no-op if absent. */
@@ -180,8 +182,9 @@ export class PluginVendorService {
     }
 
     const sourceVersion = this.pluginVersion(sourceDir);
-    // What this version ships into the copy (a left-out skill never), as the copy holds it.
-    const updates: Array<[string, FileContent]> = this.fs.listFiles(sourceDir)
+    // What this version ships into the copy (a left-out skill never), as the copy holds it. Read only once the copy's own
+    // authority and version say this start acts on it: a newer installed copy is left as it is without reading these.
+    const readUpdates = (): Array<[string, FileContent]> => this.fs.listFiles(sourceDir)
       .filter((rel) => { const [top, skill] = rel.split(/[\\/]/); return !(top === "skills" && skill !== undefined && leftOut.has(skill)); })
       .map(rel => [rel, platformPluginFile(pluginName, rel, this.read(nodePath.join(sourceDir, rel)))]);
     if (this.fs.exists(targetDir)) {
@@ -212,11 +215,12 @@ export class PluginVendorService {
         }
         this.logger(`[plugin-vendor] bundled '${pluginName}' ${sourceVersion} equals installed ${targetVersion}; leaving installed bytes unchanged`);
         // Every start, not only an upgrade: a copy upgraded before this ran still holds files its version dropped.
-        this.removeRetired(pluginName, sourceVersion, targetDir, updates, leftOut);
+        this.removeRetired(pluginName, sourceVersion, targetDir, readUpdates(), leftOut);
         return;
       }
     }
 
+    const updates = readUpdates();
     if (!this.preserveBeforeRefresh(targetDir, updates)) return;
     this.fs.mkdirp(targetDir);
 
@@ -258,7 +262,26 @@ export class PluginVendorService {
     const recordPath = this.recordPath(pluginName);
     const shipped = new Set(updates.map(([rel]) => slash(rel)));
     const older = (v: unknown): v is string => { try { return typeof v === "string" && compareVersions(v, version) < 0; } catch { return false; } };
-    const prior = this.readJson<VendorRecord>(recordPath) ?? {};
+    // A copy whose own folder is a link reaches a tree OpenRig didn't make: nothing in it is retired, and its record stays.
+    try {
+      if (this.fs.isLink?.(targetDir)) {
+        this.logger(`[plugin-vendor] '${pluginName}' at ${targetDir} is a link, so files it no longer ships aren't removed there`);
+        return;
+      }
+    } catch (error) {
+      this.logger(`[plugin-vendor] couldn't check whether ${targetDir} is a link (${(error as Error).message}); nothing removed, and a later start tries again`);
+      return;
+    }
+    // A record that exists but can't be read is kept as it is, and nothing is retired this start: treating it as absent
+    // would rewrite it without the evidence a later start needs.
+    let prior: VendorRecord = {};
+    if (this.fs.exists(recordPath)) {
+      try { prior = JSON.parse(this.fs.readFile(recordPath)) as VendorRecord; }
+      catch (error) {
+        this.logger(`[plugin-vendor] couldn't read ${recordPath} (${(error as Error).message}); kept as it is, nothing removed, and a later start tries again`);
+        return;
+      }
+    }
     const evidence = new Map<string, { sha256: string; version: string }>();
     if (older(prior.version)) {
       for (const [rel, sha256] of Object.entries(prior.files ?? {})) if (typeof sha256 === "string") evidence.set(rel, { sha256, version: prior.version });
@@ -268,7 +291,10 @@ export class PluginVendorService {
     }
     const moved = new Set<string>();
     try {
-      const history = this.readJson<Record<string, string[]>>(nodePath.join(this.shippedHistoryDir, `${pluginName}${SHIPPED_HISTORY_SUFFIX}`)) ?? {};
+      const historyFile = this.readJson<Record<string, unknown>>(nodePath.join(this.shippedHistoryDir, `${pluginName}${SHIPPED_HISTORY_SUFFIX}`)) ?? {};
+      // Only the history's own entries that are lists of hashes: a file named like an object property (constructor) isn't one.
+      const history: Record<string, string[] | undefined> = Object.create(null);
+      for (const [rel, hashes] of Object.entries(historyFile)) if (Array.isArray(hashes)) history[rel] = hashes.filter((h): h is string => typeof h === "string");
       const skillOf = (rel: string) => { const [top, skill, ...rest] = rel.split("/"); return top === "skills" && skill !== undefined && rest.length > 0 ? skill : null; };
       const stillShipped = new Set([...shipped].map(skillOf).filter((id): id is string => id !== null));
       const ours: string[] = [], theirs = new Map<string, string>();   // theirs: rel -> "changed" | "added" | "not a plain file"
@@ -313,7 +339,13 @@ export class PluginVendorService {
         const dirs = new Set([...moved].flatMap((rel) => rel.split("/").slice(0, -1).map((_, i, parts) => parts.slice(0, i + 1).join("/"))));
         for (const dir of [...dirs].sort((a, b) => b.split("/").length - a.split("/").length)) {
           const abs = nodePath.join(targetDir, dir);
-          try { if (this.fs.rmdir && this.fs.listFiles(abs).length === 0) this.fs.rmdir(abs); } catch { /* gone already, or not empty */ }
+          try { if (this.fs.rmdir && this.fs.listFiles(abs).length === 0) this.fs.rmdir(abs); }
+          catch (error) {
+            // Gone already is fine; anything else leaves an empty folder, and says so.
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+              this.logger(`[plugin-vendor] couldn't remove the emptied folder ${abs} (${(error as Error).message}); it stays, empty`);
+            }
+          }
         }
         if (moved.size > 0) this.logger(`[plugin-vendor] '${pluginName}' ${version} no longer ships ${moved.size} file(s) here, unchanged since OpenRig wrote them: moved them to ${backupDir}: ${[...moved].join(", ")}`);
       }
@@ -330,7 +362,14 @@ export class PluginVendorService {
     try {
       if (!this.fs.exists(recordPath) || this.fs.readFile(recordPath) !== record) {
         this.fs.mkdirp(nodePath.dirname(recordPath));
-        this.fs.writeFile(recordPath, record);
+        // Replaced whole: written beside it, then moved over it, so a failed write leaves the previous record readable.
+        if (this.fs.rename) {
+          const staged = `${recordPath}.${randomUUID()}.tmp`;
+          this.fs.writeFile(staged, record);
+          this.fs.rename(staged, recordPath);
+        } else {
+          this.fs.writeFile(recordPath, record);
+        }
       }
     } catch (error) {
       this.logger(`[plugin-vendor] couldn't record what '${pluginName}' ${version} ships at ${recordPath} (${(error as Error).message})`);
@@ -503,6 +542,7 @@ export function nodePluginVendorFs(): PluginVendorFs {
     rename: (from, to) => fs.renameSync(from, to),
     rmdir: (p) => fs.rmdirSync(p),
     isPlainFile: (p) => fs.lstatSync(p).isFile(),
+    isLink: (p) => fs.lstatSync(p).isSymbolicLink(),
     statMode: (p) => fs.statSync(p).mode,
     chmod: (p, m) => fs.chmodSync(p, m),
   };

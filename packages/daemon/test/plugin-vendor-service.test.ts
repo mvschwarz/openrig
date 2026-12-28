@@ -808,6 +808,97 @@ describe("PluginVendorService — files OpenRig no longer ships", () => {
       realFs.rmSync(root, { recursive: true, force: true });
     }
   });
+
+  // Review round on #5719: reads only once a start acts on the copy; an unreadable record is kept; a linked copy isn't
+  // touched; the history's own entries only; a failed folder removal is said; the record is replaced whole.
+  it("a newer installed copy is left as it is without reading the bundled files", async () => {
+    const fs = moveFs({ ...bundled("0.1.0", { "skills/broken/SKILL.md": "x" }),
+      ...Object.fromEntries(Object.entries(bundled("0.2.0")).map(([k, v]) => [k.replace("/asset-root/openrig-core", TARGET), v])) });
+    const readFile = fs.readFile;
+    fs.readFile = (p: string) => { if (p.endsWith("/skills/broken/SKILL.md")) throw new Error("EIO"); return readFile(p); };
+    const logger = vi.fn();
+    await expect(svc(fs, logger).ensureVendored("openrig-core")).resolves.not.toThrow();
+    expect(said(logger)).toMatch(/is not newer than installed 0\.2\.0/);
+  });
+
+  it("a record that can't be read is kept, nothing is removed that start, and the next start finishes", async () => {
+    const fs = moveFs(bundled("0.1.0", { "skills/openrig-operator/SKILL.md": "# operator" }));
+    await svc(fs).ensureVendored("openrig-core");
+    const recordBefore = fs._store[RECORD];
+    release(fs, bundled("0.2.0"));
+    const readFile = fs.readFile;
+    fs.readFile = (p: string) => { if (p === RECORD) throw new Error("EIO"); return readFile(p); };
+    const logger = vi.fn();
+    await svc(fs, logger).ensureVendored("openrig-core");
+    expect(fs._store[`${TARGET}/skills/openrig-operator/SKILL.md`]).toBe("# operator");
+    expect(fs._store[RECORD]).toBe(recordBefore);
+    expect(said(logger)).toMatch(/couldn't read .*openrig-core\.files\.json \(EIO\); kept as it is, nothing removed/);
+    fs.readFile = readFile;
+    await svc(fs).ensureVendored("openrig-core");
+    expect(under(fs, `${TARGET}/skills/openrig-operator`)).toEqual([]);
+  });
+
+  it("a shipped-history lookup takes only the history's own entries: a file named constructor doesn't stop the cleanup", async () => {
+    const fs = moveFs({ ...bundled("0.1.0", { "skills/openrig-operator/SKILL.md": "# operator" }), "/plugin-history/openrig-core.shipped.json": "{}" });
+    await svc(fs).ensureVendored("openrig-core");
+    fs._store[`${TARGET}/constructor`] = "mine";
+    fs._store[`${TARGET}/__proto__`] = "mine too";
+    release(fs, bundled("0.2.0"));
+    const logger = vi.fn();
+    await svc(fs, logger).ensureVendored("openrig-core");
+    expect(under(fs, `${TARGET}/skills/openrig-operator`)).toEqual([]);
+    expect(fs._store[`${TARGET}/constructor`]).toBe("mine");
+    expect(said(logger)).not.toMatch(/couldn't check/);
+  });
+
+  it("an emptied folder that can't be removed is named in the log", async () => {
+    const fs = moveFs(bundled("0.1.0", { "skills/openrig-operator/SKILL.md": "# operator" }));
+    await svc(fs).ensureVendored("openrig-core");
+    release(fs, bundled("0.2.0"));
+    fs.rmdir.mockImplementation(() => { throw new Error("EBUSY"); });
+    const logger = vi.fn();
+    await svc(fs, logger).ensureVendored("openrig-core");
+    expect(said(logger)).toMatch(/couldn't remove the emptied folder .*skills\/openrig-operator \(EBUSY\); it stays, empty/);
+  });
+
+  it("the record is replaced whole: a write that fails leaves the previous record readable", async () => {
+    const fs = moveFs(bundled("0.1.0", { "skills/openrig-operator/SKILL.md": "# operator" }));
+    await svc(fs).ensureVendored("openrig-core");
+    const recordBefore = fs._store[RECORD]!;
+    release(fs, bundled("0.2.0", { "skills/openrig-new/SKILL.md": "# new" }));
+    const writeFile = fs.writeFile;
+    fs.writeFile = (p: string, c: string) => { if (p.startsWith(`${RECORD}.`)) { fs._store[p] = c.slice(0, 5); throw new Error("ENOSPC"); } writeFile(p, c); };
+    await svc(fs).ensureVendored("openrig-core");
+    expect(fs._store[RECORD]).toBe(recordBefore);
+    expect(() => JSON.parse(fs._store[RECORD]!)).not.toThrow();
+  });
+
+  it("on disk: a copy whose own folder is a link isn't cleaned: the tree it points to keeps every file", async () => {
+    const realFs = await import("node:fs"), os = await import("node:os"), path = await import("node:path");
+    const { nodePluginVendorFs } = await import("../src/domain/plugin-vendor-service.js");
+    const root = realFs.mkdtempSync(path.join(os.tmpdir(), "c1-linkroot-"));
+    try {
+      const assets = path.join(root, "assets", "plugins"), history = path.join(root, "assets", "plugin-history");
+      const external = path.join(root, "elsewhere", "openrig-core"), plugins = path.join(root, "home", "plugins");
+      const put = (file: string, text: string) => { realFs.mkdirSync(path.dirname(file), { recursive: true }); realFs.writeFileSync(file, text); };
+      for (const dir of [path.join(assets, "openrig-core"), external]) {
+        put(path.join(dir, ".claude-plugin/plugin.json"), '{"name":"openrig-core","version":"0.1.67"}');
+        put(path.join(dir, ".codex-plugin/plugin.json"), '{"name":"openrig-core","version":"0.1.67"}');
+        put(path.join(dir, "skills/openrig-user/SKILL.md"), "# user");
+      }
+      put(path.join(history, "openrig-core.shipped.json"), JSON.stringify({ "skills/openrig-operator/SKILL.md": [hashOf("# operator")] }));
+      put(path.join(external, "skills/openrig-operator/SKILL.md"), "# operator");
+      realFs.mkdirSync(plugins, { recursive: true });
+      realFs.symlinkSync(external, path.join(plugins, "openrig-core"));
+      const logger = vi.fn();
+      await new PluginVendorService({ vendoredAssetsDir: assets, userPluginsDir: plugins, fs: nodePluginVendorFs(), logger }).ensureVendored("openrig-core");
+      expect(realFs.readFileSync(path.join(external, "skills/openrig-operator/SKILL.md"), "utf8")).toBe("# operator");
+      expect(realFs.existsSync(path.join(root, "home", "backups"))).toBe(false);
+      expect(said(logger)).toMatch(/is a link, so files it no longer ships aren't removed there/);
+    } finally {
+      realFs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 function hashOf(text: string): string {
