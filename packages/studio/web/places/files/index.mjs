@@ -107,7 +107,7 @@ export function placeWords(path) {
   return parts.slice(-2).join(" \u203a ");
 }
 import { html, render, nothing, repeat, trusted, mount } from "../../shell/tpl.mjs";
-import { attachPlayer, setQueue, placeOf, playAll, step, MUSIC_WORDS } from "./player.mjs";   // a folder of songs plays through
+import { attachPlayer, setQueue, placeOf, playAll, stepFor, MUSIC_WORDS } from "./player.mjs";   // a folder of songs plays through
 /** A song's quick look beside its folder, where a folder's rows open (and where Play all and the next song open). */
 const songLook = (/** @type {any} */ ctx, /** @type {{ root: string, path: string }} */ t) =>
   ctx.href({ file: { root: t.root, path: t.path.split("/").slice(0, -1).join("/") }, peek: { file: { root: t.root, path: t.path } } });
@@ -179,9 +179,10 @@ async function view(el, root, path, ctx, signal, { compact = false } = {}) {
     const t = await ctx.api(filesUrl("tree", root, dir), { signal }); if (signal.aborted) return;
     const list = Array.isArray(t?.entries) ? t.entries.filter((/** @type {any} */ e) => !e.dir && KIND(String(e.name)) === "audio")
       .map((/** @type {any} */ e) => ({ root, path: dir ? `${dir}/${e.name}` : String(e.name), name: String(e.name) })) : [];
-    setQueue(list, where);
+    // Another view (the page beside a quick look) may have taken the player meanwhile: its queue and steps stay its own.
+    if (!setQueue(list, where, { root, path })) return;
     const p = placeOf({ root, path }), nav = el.querySelector("[data-music-nav]");
-    if (p && p.m > 1 && nav) draw(/** @type {HTMLElement} */ (nav), html`<p class="sub fl-music-nav"><button class="or-btn small" type="button" data-music-prev ?disabled=${p.first} @click=${() => step(-1)}>${MUSIC_WORDS.previous}</button> <button class="or-btn small" type="button" data-music-next ?disabled=${p.last} @click=${() => step(1)}>${MUSIC_WORDS.next}</button> <span data-music-place>${MUSIC_WORDS.place(p.n, p.m, where)}</span></p>`);
+    if (p && p.m > 1 && nav) draw(/** @type {HTMLElement} */ (nav), html`<p class="sub fl-music-nav"><button class="or-btn small" type="button" data-music-prev ?disabled=${p.first} @click=${() => stepFor({ root, path }, -1)}>${MUSIC_WORDS.previous}</button> <button class="or-btn small" type="button" data-music-next ?disabled=${p.last} @click=${() => stepFor({ root, path }, 1)}>${MUSIC_WORDS.next}</button> <span data-music-place>${MUSIC_WORDS.place(p.n, p.m, where)}</span></p>`);
     return;
   }
   if (k === "image" || k === "video") {

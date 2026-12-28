@@ -4,11 +4,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
+const take = (c, to) => { const was = c.parentNode; if (was && was !== to) was.children = was.children.filter((x) => x !== c); c.parentNode = to; };
 const el = () => {
   const l = {};
-  return { style: {}, dataset: {}, children: [], hidden: false, isConnected: true, ended: false, src: "", attrs: {},
+  return { style: {}, dataset: {}, children: [], parentNode: null, hidden: false, isConnected: true, ended: false, src: "", attrs: {},
     addEventListener(t, f) { (l[t] ??= []).push(f); }, fire(t) { for (const f of l[t] ?? []) f(); },
-    setAttribute(k, v) { this.attrs[k] = v; }, appendChild(c) { this.children.push(c); return c; }, replaceChildren(...c) { this.children = c; },
+    // A child has one parent: appending or replacing moves it there, out of where it was (as in a browser).
+    setAttribute(k, v) { this.attrs[k] = v; },
+    appendChild(c) { take(c, this); this.children.push(c); return c; }, replaceChildren(...c) { for (const x of this.children) x.parentNode = null; this.children = []; for (const x of c) take(x, this); this.children = c; },
     contains(c) { return this.children.includes(c); }, play() { this.playing = true; return Promise.resolve(); }, pause() { this.playing = false; }, remove() {} };
 };
 // Files' module (and the template library under it) loads before the stand-in document, which only the player uses.
@@ -120,3 +123,69 @@ test("the same song attached again keeps its source: the redrawn page takes over
   assert.equal(again.a.playing, true);
   assert.deepEqual(again.slot.children, [first.a]);
 });
+
+test("parked by a redraw, then left before any view takes it over: within PARK_CHECK_MS it stops and the lock screen is cleared", (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  P._resetPlayer();
+  globalThis.location.href = "http://studio.invalid/files/music/album/2-noon.m4a";
+  const { ctrl, a } = opened(songs[1]);
+  P.setQueue(songs, "album");
+  a.play(); a.fire("play");
+  ctrl.abort();
+  assert.equal(parked(a), true);
+  t.mock.timers.tick(P.PARK_CHECK_MS);
+  assert.equal(a.playing, true, "still its page: plays on while the redraw finishes");
+  globalThis.location.href = "http://studio.invalid/agents";
+  t.mock.timers.tick(P.PARK_CHECK_MS);
+  assert.equal(a.playing, false);
+  assert.equal(navigator.mediaSession.metadata, null); assert.equal(handlers.nexttrack, null); assert.equal(navigator.mediaSession.playbackState, "none");
+  P._resetPlayer();
+});
+
+test("Play all on the song already open in the quick look keeps the player in that view; closing the quick look stops it", () => {
+  P._resetPlayer();
+  globalThis.location.href = "http://studio.invalid/files/music/album?peek=file:music:album/1-dawn.mp3";
+  const { slot, ctrl, a } = opened(songs[0]);
+  P.playAll(songs, "album", (x) => `/raw/again/${x.path}`, () => {});
+  assert.deepEqual(slot.children, [a], "still in the quick look, with its controls");
+  assert.equal(parked(a), false);
+  assert.equal(a.src, "/raw/album/1-dawn.mp3", "not reloaded");
+  assert.equal(a.playing, true);
+  globalThis.location.href = "http://studio.invalid/files/music/album";
+  ctrl.abort();
+  assert.equal(a.playing, false);
+  assert.equal(navigator.mediaSession.metadata, null); assert.equal(navigator.mediaSession.playbackState, "none");
+});
+
+test("a view whose song isn't playing any more neither replaces the queue nor steps it", () => {
+  P._resetPlayer();
+  const other = ["x.mp3", "y.mp3"].map((n) => ({ root: "music", path: `other/${n}`, name: n }));
+  const look = opened(other[0]);
+  const page = opened(songs[1]);
+  assert.equal(page.a, look.a);
+  P.setQueue(songs, "album", songs[1]);
+  P.setQueue(other, "other", other[0]);   // the quick look's late folder read
+  assert.deepEqual(P.placeOf(songs[1]), { n: 2, m: 3, first: false, last: false }, "the page's queue stays");
+  assert.equal(navigator.mediaSession.metadata.album, "album");
+  assert.equal(P.stepFor(other[0], 1), false, "the quick look's Next does nothing");
+  assert.equal(P.stepFor(songs[1], 1), true);
+  P._resetPlayer();
+});
+
+test("paused by being taken out of the document, the same song shown again plays on; a song that was left waits for a tap", () => {
+  P._resetPlayer();
+  globalThis.location.href = "http://studio.invalid/files/music/album/2-noon.m4a";
+  const first = opened(songs[1]);
+  first.a.play(); first.a.fire("play");
+  first.a.isConnected = false; first.a.pause(); first.a.fire("pause"); first.a.isConnected = true;
+  const again = opened(songs[1]);
+  assert.equal(again.a.playing, true, "played on");
+  globalThis.location.href = "http://studio.invalid/agents";
+  again.ctrl.abort();
+  again.a.isConnected = false; again.a.fire("pause"); again.a.isConnected = true;
+  globalThis.location.href = "http://studio.invalid/files/music/album/2-noon.m4a";
+  const later = opened(songs[1]);
+  assert.equal(later.a.playing, false, "waits for a tap");
+});
+
+test.after(() => P._resetPlayer());

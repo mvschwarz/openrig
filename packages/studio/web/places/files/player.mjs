@@ -7,7 +7,7 @@
 // even with the phone locked. On iPhone the element is unlocked by the first tap on play, so later songs need no tap.
 // Every redraw of the page (a soft one too) aborts the view first and then rebuilds it, so on that abort the element is parked at once while
 // the address still shows its song (the same page drawn again, or the next song), and it never leaves the document. Leaving the song (another
-// page, the quick look closed) stops the music and clears the lock screen's buttons. Should a removal ever pause it anyway, the same song
+// page, the quick look closed) stops the music and clears the lock screen's buttons, also while it waits parked with no view holding it. Should a removal ever pause it anyway, the same song
 // shown again plays on.
 
 /** @typedef {{ root: string, path: string, name: string }} Track */
@@ -24,6 +24,12 @@ const keyOf = (/** @type {{ root: string, path: string }} */ t) => `${t.root}\u0
 /** @type {{ el: HTMLAudioElement | null, park: HTMLElement | null, cur: string, name: string, folder: string, list: Track[],
  *  urlOf: (t: Track) => string, go: (t: Track) => void, resume: boolean, gone: boolean }} */
 const S = { el: null, park: null, cur: "", name: "", folder: "", list: [], urlOf: () => "", go: () => {}, resume: false, gone: false };
+/** While the element waits parked, with no view holding it: the address is checked every PARK_CHECK_MS, and the song stops once it isn't
+ *  shown (the person left before a view took it over, or the quick look it played beside was closed). */
+export const PARK_CHECK_MS = 500;
+/** @type {ReturnType<typeof setInterval> | null} */
+let watch = null;
+const unwatch = () => { if (watch) { clearInterval(watch); watch = null; } };
 
 /** iPhone: a page's sound plays through the silent switch only as "playback". Set before anything plays. */
 function playback() {
@@ -52,6 +58,7 @@ function park() {
   if (!S.el) return;
   if (!S.park?.isConnected) { const d = document.createElement("div"); d.hidden = true; d.dataset.filesMusicPark = ""; document.body.appendChild(d); S.park = d; }
   S.park.appendChild(S.el);
+  if (!watch) watch = setInterval(() => { if (!S.el || S.el.parentNode !== S.park) unwatch(); else if (!shown(S.cur)) stop(); }, PARK_CHECK_MS);
 }
 
 const at = () => S.list.findIndex((t) => keyOf(t) === S.cur);
@@ -63,13 +70,16 @@ function playState(/** @type {"playing" | "paused" | "none"} */ v) {
 /** Load a song into the element and play it; then show its page. The element plays first, so the sound goes on while the page is drawn. */
 function playTrack(/** @type {Track} */ t) {
   const a = element();
+  // Play all on the song a view already shows (its quick look open beside the folder): that view keeps the element, its controls and
+  // its cleanup; the shell doesn't draw the same song again.
+  const held = keyOf(t) === S.cur && !!a.parentNode && a.parentNode !== S.park && a.isConnected;
   S.cur = keyOf(t); S.name = t.name;
-  a.src = S.urlOf(t);
+  if (!held) a.src = S.urlOf(t);
   a.setAttribute("aria-label", t.name);
   playback();
   void a.play().catch(() => { /* the browser wants a tap: the page shows the player */ });
   session();
-  park();
+  if (!held) park();
   S.go(t);
 }
 
@@ -108,10 +118,20 @@ function shown(/** @type {string} */ k) {
 function left(/** @type {HTMLElement} */ slot) {
   const a = S.el; if (!a || !slot.contains(a)) return;
   if (shown(S.cur)) { park(); return; }
+  stop();
+}
+
+/** The song left: paused, and the lock screen's song and skip buttons cleared. */
+function stop() {
+  unwatch();
+  const a = S.el; if (!a) return;
   a.pause(); S.resume = false; S.gone = true; playState("none");
   const ms = /** @type {any} */ (globalThis.navigator)?.mediaSession;
   if (ms) { try { ms.metadata = null; ms.setActionHandler("nexttrack", null); ms.setActionHandler("previoustrack", null); } catch { /* not supported */ } }
 }
+
+/** Is this the song the player has now? A view's late folder read, or its Next and Previous, act only for the current song. */
+export const isCurrent = (/** @type {{ root: string, path: string }} */ t) => keyOf(t) === S.cur;
 
 /**
  * A song's page: the player for it, in slot. The element is the one kept across pages: the same song carries on as it was (playing or
@@ -125,6 +145,7 @@ export function attachPlayer(slot, { track, url, urlOf, go, signal }) {
   const same = S.cur === keyOf(track);
   if (!same) { S.cur = keyOf(track); S.name = track.name; S.resume = false; a.src = url; a.setAttribute("aria-label", track.name); }
   slot.replaceChildren(a);
+  unwatch();
   if (!same && globalThis.navigator?.userActivation?.isActive) {
     playback();
     void a.play().catch(() => { /* the browser wants another tap: the page shows the player */ });
@@ -136,10 +157,16 @@ export function attachPlayer(slot, { track, url, urlOf, go, signal }) {
 }
 
 /** The folder's songs, in its order, once its listing is read; and the folder's name for the lock screen. */
-export function setQueue(/** @type {Track[]} */ list, /** @type {string} */ folder) {
+export function setQueue(/** @type {Track[]} */ list, /** @type {string} */ folder, /** @type {{ root: string, path: string } | undefined} */ forTrack = undefined) {
+  // A view's folder read that lands after another view took the player (the page beside a quick look) leaves the queue as it is.
+  if (forTrack && !isCurrent(forTrack)) return false;
   S.list = list; S.folder = folder;
   session();
+  return true;
 }
+
+/** A view's Next or Previous: steps only while that view's song is the one playing, else does nothing. */
+export const stepFor = (/** @type {{ root: string, path: string }} */ t, /** @type {number} */ d) => isCurrent(t) && step(d);
 
 /** Where the current song sits in its folder ({ n, m }), or null when it isn't in the list read. */
 export function placeOf(/** @type {{ root: string, path: string }} */ t) {
@@ -156,6 +183,6 @@ export function playAll(/** @type {Track[]} */ list, /** @type {string} */ folde
 
 /** For tests: forget the kept element and its state. */
 export function _resetPlayer() {
-  S.el?.pause?.(); S.el?.remove?.(); S.park?.remove?.();
+  unwatch(); S.el?.pause?.(); S.el?.remove?.(); S.park?.remove?.();
   Object.assign(S, { el: null, park: null, cur: "", name: "", folder: "", list: [], urlOf: () => "", go: () => {}, resume: false, gone: false });
 }
