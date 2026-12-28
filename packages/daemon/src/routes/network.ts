@@ -112,10 +112,12 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
       const bindings = store(c);
       const problem = directAddressProblem(db(c), bindings.freeSeat(body.session).nodeId, body.hubSeat, (opts?.selfHostId ?? getSelfHostId)());
       if (problem) throw new NetworkBindingError("address_not_this_seat", problem, 400);
-      // One first contact before binding: an endpoint that isn't an OpenRig network hub, or refuses this token,
-      // is said at once and nothing is saved; one that can't be reached now is bound, and the answer says it wasn't reached yet.
-      const contact = typeof body.hubUrl === "string" && typeof body.token === "string" && body.token
-        ? await hubFirstContact(opts?.hubConnect ?? connectMcpHub, body.hubUrl, body.token, opts?.hubProbeTimeoutMs) : null;
+      // The binding's own checks first (the URL's scheme and --allow-http among them), so a token is never sent where the
+      // binding would refuse it. Then one first contact before binding: an endpoint that isn't an OpenRig network hub, or refuses
+      // this token, is said at once and nothing is saved; one that can't be reached now is bound, and the answer says so.
+      const checked = bindings.checkDirect({ session: body.session, hubUrl: body.hubUrl, hubSeat: body.hubSeat, token: body.token,
+        allowHttp: body.allowHttp, provider: body.provider, removal: body.removal });
+      const contact = await hubFirstContact(opts?.hubConnect ?? connectMcpHub, checked.hubUrl, checked.token, opts?.hubProbeTimeoutMs);
       if (contact?.result === "not_hub") throw new NetworkBindingError("not_a_hub", `${body.hubUrl} isn't an OpenRig network hub (${contact.why}), so nothing was connected. Check the hub's MCP URL with whoever runs the network.`, 400);
       if (contact?.result === "refused") throw new NetworkBindingError("token_refused", `The hub at ${body.hubUrl} refused this token, so nothing was connected. Ask whoever runs the network for a new one.`, 400);
       const made = bindings.create({ session: body.session, hubUrl: body.hubUrl, hubSeat: body.hubSeat, token: body.token, allowHttp: body.allowHttp, provider: body.provider, removal: body.removal });

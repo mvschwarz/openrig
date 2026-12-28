@@ -238,9 +238,11 @@ rig network connect <seat> --hub <url> --as <pod-seat@rig@location> --token-file
 
 - `--as` is the address the hub assigned the participant, and the token file holds its bearer. It must be the seat's
   own name at this machine's id; any other address is refused, with the one it should be.
-- `connect` contacts the hub once before saving the binding. An endpoint that isn't an OpenRig network hub (it doesn't
-  answer as one, or doesn't offer `rig_team`), or a hub that refuses the token, is refused, and nothing is saved. A hub
-  that can't be reached right then is saved, and `connect` says it wasn't reached rather than that it's connected.
+- `connect` checks the URL as the binding does first: plain http without `--allow-http` is refused before anything is
+  sent, so the token never goes to it. Then it contacts the hub once before saving the binding. An endpoint that isn't
+  an OpenRig network hub (it answers 4xx or redirects, answers with an MCP error, or doesn't offer `rig_team`), or a hub
+  that refuses the token, is refused, and nothing is saved. A hub that can't be reached right then, or answers with a
+  server error, is saved, and `connect` says it wasn't reached rather than that it's connected.
 - The binding waits for the hub's ids (see Addresses and connections) until the connector's first pass reads them.
 - The binding follows the seat's node, so a relaunched seat keeps it. A rename in the rig spec makes a new node, so a
   new seat with no binding.

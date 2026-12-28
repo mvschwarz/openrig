@@ -286,7 +286,6 @@ export interface MessageSide {
 }
 /** One direct message between two of the network's agents, as the account answers it. */
 export interface AgentMessage { id: string; at: string; from: MessageSide; to: MessageSide; text: { text: string; truncated: boolean }; thread?: string }
-/** A read of one agent's direct messages: the enrollment it went through, and the messages, or why there are none to show. */
 /** An invitation made from this computer (`rig network invite`): the link to give the person, or what happened to an earlier
  *  invitation with the same id (state other than invited, no link, and the account's words). */
 export interface NetworkInvitation {
@@ -296,6 +295,7 @@ export interface NetworkInvitation {
 /** The agent kinds an invitation may name, as the account takes them. */
 export const INVITE_AGENTS: readonly string[] = Object.freeze(["claude", "chatgpt", "gemini", "grok", "mistral", "claude-code", "codex"]);
 const INVITE_OP_ID = /^[A-Za-z0-9._:-]{1,128}$/;
+/** A read of one agent's direct messages: the enrollment it went through, and the messages, or why there are none to show. */
 export interface NetworkMessages {
   enrollment: string; network: EnrolledNetwork | null;
   /** Whether the account read them; false when it doesn't offer the read, can't be reached, or refused the key. */

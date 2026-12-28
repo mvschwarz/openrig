@@ -81,7 +81,10 @@ export class HubError extends Error {
    *  qitem_id_reuse), or `grant_authority_unavailable` (a 503), which means the hub was reached; a network answers it on
    *  purpose while it's still setting up a new connection's participant. */
   /** `detail`: the hub's own answer to a refused call, as it came, for diagnosis. `message` is the explanation to show. */
-  constructor(readonly kind: HubErrorKind, message: string, readonly code?: string, readonly detail?: string) {
+  /** `answered`: the hub's URL answered, with this HTTP status or with an MCP error, before the failure was sorted. A first
+   *  contact reads it to tell an endpoint that answered but isn't a hub from one that couldn't be reached (hubFirstContact). */
+  constructor(readonly kind: HubErrorKind, message: string, readonly code?: string, readonly detail?: string,
+    readonly answered?: { status?: number; mcpError?: boolean }) {
     super(message);
   }
 }
@@ -134,23 +137,34 @@ export function readHubPolicy(value: unknown): HubPolicy {
 /**
  * One bounded first contact with a hub URL before a seat is bound to it (`rig network connect --hub`, so an endpoint
  * that isn't a hub never reads as connected and then waits forever). "hub": it answered MCP and offers rig_team; "not_hub": it answered,
- * but isn't an OpenRig network hub (no MCP there, an MCP error, or no rig_team); "refused": it refused this token; "unreachable": no
- * answer in time, which says nothing about what it is, so the caller still binds and says so.
+ * but isn't an OpenRig network hub (a 4xx or a redirect, an MCP error, or no rig_team); "refused": it refused this token; "unreachable":
+ * no answer in time or a server error, which says nothing about what it is, so the caller still binds and says so. The caller checks the
+ * URL first (validHubUrl), so a token is never sent where the binding would refuse it. connectMcpHub sorts every failure into a
+ * HubError (hubFailure), which keeps the status or MCP error it answered with; both shapes are read here.
  */
 export async function hubFirstContact(connect: HubConnect, hubUrl: string, token: string, timeoutMs = 8_000): Promise<{ result: "hub" | "not_hub" | "refused" | "unreachable"; why: string }> {
   const deadline = AbortSignal.timeout(timeoutMs);
   let hub: HubSession;
   try { hub = await connect(hubUrl, token, deadline); }
   catch (error) {
-    if (error instanceof StreamableHTTPError && error.code === 401) return { result: "refused", why: "it refused this token" };
-    if (error instanceof StreamableHTTPError && typeof error.code === "number" && error.code >= 400 && error.code < 500) return { result: "not_hub", why: `it answered ${error.code}, not as a hub` };
-    if (error instanceof McpError && error.code !== ErrorCode.ConnectionClosed && error.code !== ErrorCode.RequestTimeout) return { result: "not_hub", why: "it answered with an error, not as a hub" };
-    if (error instanceof HubError && error.kind === "revoked") return { result: "refused", why: "it refused this token" };
-    return { result: "unreachable", why: (error instanceof Error ? error.message : String(error)).slice(0, 200) };
+    const status = error instanceof StreamableHTTPError && typeof error.code === "number" ? error.code : error instanceof HubError ? error.answered?.status : undefined;
+    const mcpError = error instanceof McpError ? error.code !== ErrorCode.ConnectionClosed && error.code !== ErrorCode.RequestTimeout
+      : error instanceof HubError && error.answered?.mcpError === true;
+    if (status === 401 || (error instanceof HubError && error.kind === "revoked")) return { result: "refused", why: "it refused this token" };
+    if (status !== undefined && status >= 300 && status < 400) return { result: "not_hub", why: `it redirected to another address (${status}), not answered as a hub` };
+    if (status !== undefined && status >= 400 && status < 500) return { result: "not_hub", why: `it answered ${status}, not as a hub` };
+    if (mcpError) return { result: "not_hub", why: "it answered with an error, not as a hub" };
+    return { result: "unreachable", why: unreachableWhy(error) };
   }
   try { return (await hub.offers("rig_team")) ? { result: "hub", why: "" } : { result: "not_hub", why: "it doesn't offer rig_team" }; }
-  catch (error) { return { result: "unreachable", why: (error instanceof Error ? error.message : String(error)).slice(0, 200) }; }
+  catch (error) { return { result: "unreachable", why: unreachableWhy(error) }; }
   finally { await hub.end().catch(() => {}); }
+}
+
+/** Why a first contact got no answer, as the cause alone: the caller's sentence already says it couldn't be reached. */
+function unreachableWhy(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.replace(/^The hub couldn't be reached: /, "").slice(0, 200);
 }
 
 /** `signal` closes the connection when it aborts, which ends any call still waiting on the hub. */
@@ -164,17 +178,19 @@ export function hubFailure(error: unknown): HubError {
     return new HubError("revoked", "The hub refused this participant's credential: it's unknown there or was revoked.");
   }
   if (error instanceof StreamableHTTPError && typeof error.code === "number" && error.code >= 300 && error.code < 400) {
-    return new HubError("unavailable", `The hub redirected the connection somewhere else, and the participant's token isn't sent there (${error.message.slice(0, 300)}). Connect the binding to the hub's own URL.`);
+    return new HubError("unavailable", `The hub redirected the connection somewhere else, and the participant's token isn't sent there (${error.message.slice(0, 300)}). Connect the binding to the hub's own URL.`,
+      undefined, undefined, { status: error.code });
   }
   const message = error instanceof Error ? error.message : String(error);
   // The hub was reached and answered with an MCP error (a hub that refuses this connector's version at initialize, say):
   // its words are the explanation, so they aren't put as a hub that couldn't be reached. It's still tried again later,
   // as before. A closed connection or a timed-out request, which the SDK reports the same way, wasn't answered.
   if (error instanceof McpError && error.code !== ErrorCode.ConnectionClosed && error.code !== ErrorCode.RequestTimeout) {
-    return new HubError("unavailable", `The hub answered with an error: ${message.slice(0, 500)}`);
+    return new HubError("unavailable", `The hub answered with an error: ${message.slice(0, 500)}`, undefined, undefined, { mcpError: true });
   }
   const grantUnavailable = error instanceof StreamableHTTPError && error.code === 503 && GRANT_UNAVAILABLE_BODY.test(error.message);
-  return new HubError("unavailable", `The hub couldn't be reached: ${message.slice(0, 300)}`, grantUnavailable ? "grant_authority_unavailable" : undefined);
+  return new HubError("unavailable", `The hub couldn't be reached: ${message.slice(0, 300)}`, grantUnavailable ? "grant_authority_unavailable" : undefined, undefined,
+    error instanceof StreamableHTTPError && typeof error.code === "number" ? { status: error.code } : undefined);
 }
 
 /** The hub's codes for a request it couldn't make to its own daemon (unreachable, timed out, or failed in flight): try
