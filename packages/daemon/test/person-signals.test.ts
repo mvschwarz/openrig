@@ -135,11 +135,14 @@ describe("a person's signals", () => {
     const clicked = await f.ask("Clicked in Slack by Rosa");
     const r = f.repo.recordHumanAnswer({ qitemId: clicked, actorSession: "rosa@external", questionId: "q1", optionId: "no", primaryUser: true });
     expect(r.status).toBe("recorded");
+    // A Slack reply to a pending card (not parked on a person) closes it directly, as the Slack subsystem does after Mission control's
+    // resolve refuses it: no Mission control act, only the close by whoever replied.
     const replied = await f.ask("Replied in Slack by Rosa");
-    const resolve = f.db.prepare("INSERT INTO mission_control_actions (action_id, action_verb, qitem_id, actor_session, acted_at, reason) VALUES (?, 'resolve', ?, ?, ?, ?)");
-    resolve.run("a-rosa", replied, "rosa@external", "2026-12-26T10:00:00.000Z", "Not yet");
+    expect(f.repo.resolveDirectHumanReply({ qitemId: replied, actorSession: "rosa@external", decision: "Not yet", primaryUser: true })).toBe(true);
     const mine = await f.ask("Clicked in Slack by Maya");
     expect(f.repo.recordHumanAnswer({ qitemId: mine, actorSession: PERSON, questionId: "q1", optionId: "yes" }).status).toBe("recorded");
+    const myReply = await f.ask("Replied in Slack by Maya");
+    expect(f.repo.resolveDirectHumanReply({ qitemId: myReply, actorSession: PERSON, decision: "Ship it Monday" })).toBe(true);
     const read = personSignals(f.db, "maya", { since: "2026-01-01T00:00:00.000Z", now: f.now });
     if (!read.ok) throw new Error(read.error);
     for (const title of ["Clicked in Slack by Rosa", "Replied in Slack by Rosa"]) {
@@ -150,7 +153,10 @@ describe("a person's signals", () => {
     const own = read.cards.find((x) => x.title === "Clicked in Slack by Maya");
     expect(own?.answeredBySomeoneElse).toBeUndefined();
     expect(own?.answer).toEqual({ choices: ["Merge it"] });
-    expect(read.counts.answered).toBe(1);
+    const ownReply = read.cards.find((x) => x.title === "Replied in Slack by Maya");
+    expect(ownReply?.answeredBySomeoneElse).toBeUndefined();
+    expect(ownReply?.answer).toEqual({ words: "Ship it Monday" });
+    expect(read.counts.answered).toBe(2);
   });
 
   it("an answer to an ask with no questions keeps the person's words", async () => {

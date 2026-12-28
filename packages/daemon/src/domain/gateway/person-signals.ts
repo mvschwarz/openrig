@@ -90,10 +90,12 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
   const actsOf = db.prepare(`SELECT action_verb, acted_at, reason, annotation, audit_notes_json FROM mission_control_actions
     WHERE qitem_id = ? AND actor_session = ? ORDER BY acted_at, rowid`);
   // Who answered the card, from every record of an answer: Needs you's and the CLI's acts (answer, approve, deny), a Slack reply's
-  // (resolve), and a Slack click's recorded answer (a human-answer-recorded transition, by the clicker). A teammate may answer another
-  // person's ask as themselves.
+  // (resolve, on a card parked on a person), a Slack click's recorded answer (a human-answer-recorded transition, by the clicker), and an
+  // answer's close (a human-decision-resolved transition, by whoever answered: a Slack reply to a pending card closes it so, with no act).
+  // A teammate may answer another person's ask as themselves.
   const answerBy = db.prepare(`SELECT actor_session AS who FROM mission_control_actions WHERE qitem_id = ? AND action_verb IN ('answer', 'approve', 'deny', 'resolve')
-    UNION SELECT actor_session AS who FROM queue_transitions WHERE qitem_id = ? AND transition_note LIKE 'human-answer-recorded:%'`);
+    UNION SELECT actor_session AS who FROM queue_transitions WHERE qitem_id = ? AND transition_note LIKE 'human-answer-recorded:%'
+    UNION SELECT actor_session AS who FROM queue_transitions WHERE qitem_id = ? AND owner_notification_kind = 'human-decision-resolved'`);
   const closingOf = db.prepare(`SELECT ts, state, closure_target, actor_session FROM queue_transitions
     WHERE qitem_id = ? AND state IN ('done', 'failed', 'handed-off', 'denied', 'canceled') ORDER BY transition_id DESC LIMIT 1`);
   const firstByPerson = db.prepare("SELECT MIN(ts) AS ts FROM queue_transitions WHERE qitem_id = ? AND actor_session = ? AND transition_note != 'created'");
@@ -142,7 +144,7 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
     const journal = parse<{ relays?: Array<{ by?: unknown; questionId?: unknown; optionId?: unknown; text?: unknown }>;
       directAnswers?: Array<{ by?: unknown }>; corrections?: Array<{ by?: unknown }> }>(r.relayed_answers, {});
     const said = [...(journal?.relays ?? []), ...(journal?.directAnswers ?? []), ...(journal?.corrections ?? [])].filter((e) => typeof e?.by === "string");
-    const recorded = (answerBy.all(id, id) as Array<{ who: string | null }>).map((x) => x.who).filter((w): w is string => typeof w === "string");
+    const recorded = (answerBy.all(id, id, id) as Array<{ who: string | null }>).map((x) => x.who).filter((w): w is string => typeof w === "string");
     const saidByThem = said.some((e) => e.by === address) || recorded.includes(address);
     const saidByOther = said.some((e) => e.by !== address) || recorded.some((w) => w !== address);
     // A relayed answer the person gave: its choice and words are theirs too (a relay keeps its answer in the journal, not on the row).
