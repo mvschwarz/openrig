@@ -8,9 +8,11 @@ export function attachDraftHeldReoffer(
   repo: { draftHeldSeats(): Array<{ session: string; newest: string }>;
     deliverDraftHeldMessagesOnIdle(sessionName: string, state: AgentActivity["state"] | undefined): Promise<DraftHeldPassEnd>;
     draftHeldWakeSeats(): Array<{ session: string; lastTry: string }>;
-    retryDraftHeldWakesOnIdle(sessionName: string, state: AgentActivity["state"] | undefined): Promise<DraftHeldPassEnd> },
+    retryDraftHeldWakesOnIdle(sessionName: string, state: AgentActivity["state"] | undefined): Promise<DraftHeldPassEnd>;
+    withheldPasteSeats?(): Array<{ session: string; since: number; tries: number }>;
+    retryWithheldPaste?(sessionName: string): Promise<WithheldPasteTryEnd> },
   stateOf: (sessionName: string) => AgentActivity["state"] | undefined,
-  opts: Pick<DraftHeldReofferDeps, "now" | "intervalMs" | "onError" | "quietUntil"> = {},
+  opts: Pick<DraftHeldReofferDeps, "now" | "intervalMs" | "onError" | "quietUntil" | "withheldTries" | "withheldIntervalMs"> = {},
 ): void {
   structural.attachSweepCompleted(createDraftHeldReoffer({ ...opts,
     heldSeats: () => repo.draftHeldSeats(),
@@ -18,8 +20,21 @@ export function attachDraftHeldReoffer(
     paneActivity: sessionName => structural.paneActivity(sessionName),
     heldWakeSeats: () => repo.draftHeldWakeSeats(),
     deliverWakes: sessionName => repo.retryDraftHeldWakesOnIdle(sessionName, stateOf(sessionName)),
+    ...(repo.withheldPasteSeats && repo.retryWithheldPaste ? {
+      withheldSeats: () => repo.withheldPasteSeats!(),
+      retryWithheld: (sessionName: string) => repo.retryWithheldPaste!(sessionName),
+    } : {}),
   }));
 }
+
+/** How one bounded follow-up try for a paste the draft-aware guard left unsubmitted ended (QueueRepository
+ *  .retryWithheldPaste): a try was made (`tried`, counted toward the cap), none was (`skipped`, `paused`: offered again
+ *  after the interval), or nothing stands any more (`done`). */
+export type WithheldPasteTryEnd = "tried" | "skipped" | "paused" | "done";
+
+/** The bounded follow-up's defaults, the wake ladder's own (queue.wake_retry_cap, queue.wake_retry_interval_seconds). */
+const WITHHELD_PASTE_TRIES = 3;
+const WITHHELD_PASTE_INTERVAL_MS = 300_000;
 
 /** The shortest wait before a held message is offered again after a try that left it held: the guard's quiet window for
  *  recent client activity (3 s), tmux's whole-second activity time (up to 999 ms) and its paste settle (300 ms). */
@@ -41,6 +56,15 @@ export interface DraftHeldReofferDeps {
   /** When the guard's recent-client-activity window for the seat ends, epoch ms (SeatDeliveryGuard.inputQuietUntil); null
    *  with no writable client, undefined when unknown. */
   quietUntil?: (session: string) => Promise<number | null | undefined>;
+  /** Seats where the draft-aware guard holds OpenRig's own paste left unsubmitted, with when it went in (epoch ms) and how
+   *  many follow-up tries it has had (the guard's record counts them). */
+  withheldSeats?: () => Array<{ session: string; since: number; tries: number }>;
+  /** One bounded follow-up try at that paste (QueueRepository.retryWithheldPaste). */
+  retryWithheld?: (session: string) => Promise<WithheldPasteTryEnd>;
+  /** The follow-up's bound: at most this many tries per paste (default 3), the first and each next one this long after
+   *  the paste or the last offer (default 300 s). Read at each offer. */
+  withheldTries?: () => number;
+  withheldIntervalMs?: () => number;
   now?: () => number;
   intervalMs?: number;
   onError?: (error: unknown) => void;
@@ -114,8 +138,39 @@ export function createDraftHeldReoffer(deps: DraftHeldReofferDeps): () => void {
         .finally(() => wakesRunning.delete(session));
     }
   };
+  // The bounded follow-up for OpenRig's own paste the draft-aware guard left unsubmitted (no new delivery needed: a seat
+  // whose only arrivals are OpenRig's own notices, which a queue-only level never types, gets it too). Each paste, known by
+  // its seat and when it went in, gets at most `withheldTries` tries (counted on the guard's record, so the stuck sweep
+  // knows when they're spent), the first `withheldIntervalMs` after the paste and each next one that long after the last
+  // offer. An offer that made no try (held by the seat's level, a drain) isn't counted.
+  const withheld = new Map<string, { done: boolean; due: number }>();
+  const withheldRunning = new Set<string>();
+  const offerWithheld = () => {
+    const withheldSeats = deps.withheldSeats, retryWithheld = deps.retryWithheld;
+    if (!withheldSeats || !retryWithheld) return;
+    let seats: Array<{ session: string; since: number; tries: number }>;
+    try { seats = withheldSeats(); } catch (error) { deps.onError?.(error); return; }
+    const interval = deps.withheldIntervalMs?.() ?? WITHHELD_PASTE_INTERVAL_MS;
+    const cap = deps.withheldTries?.() ?? WITHHELD_PASTE_TRIES;
+    const keys = new Set(seats.map(seat => `${seat.session}\n${seat.since}`));
+    for (const key of Array.from(withheld.keys())) if (!keys.has(key)) withheld.delete(key);
+    for (const { session, since, tries } of seats) {
+      const key = `${session}\n${since}`;
+      const state = withheld.get(key) ?? { done: false, due: since + interval };
+      withheld.set(key, state);
+      if (withheldRunning.has(session) || state.done || tries >= cap || now() < state.due) continue;
+      withheldRunning.add(session);
+      void retryWithheld(session).then(end => {
+        // Nothing to try for this paste any more: it isn't offered again, even while a record of it is still listed.
+        if (end === "done") { state.done = true; return; }
+        state.due = now() + interval;
+      }, error => { state.due = now() + interval; deps.onError?.(error); })
+        .finally(() => withheldRunning.delete(session));
+    }
+  };
   return () => {
     offerWakes();
+    offerWithheld();
     let seats: Array<{ session: string; newest: string }>;
     try { seats = deps.heldSeats(); } catch (error) { deps.onError?.(error); return; }
     const held = new Set(seats.map(seat => seat.session));

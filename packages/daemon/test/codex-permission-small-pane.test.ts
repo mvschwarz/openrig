@@ -36,7 +36,7 @@ function tinyWindow(screen: string, opts: { resizeFails?: boolean; readThrows?: 
     capturePaneContent: read,
   };
   const transport = Object.create(SessionTransport.prototype) as SessionTransport;
-  Object.assign(transport, { tmuxAdapter: tmux, now: () => new Date(), sleep: async () => {} });
+  Object.assign(transport, { tmuxAdapter: tmux, now: () => new Date(), monotonicNow: () => performance.now(), sleep: async () => {} });
   const reader = makeLivePermissionPromptReader({ tmuxAdapter: tmux as unknown as TmuxAdapter, claudeInTmux: () => true,
     binding: () => ({ tmuxSession: opts.boundSession ?? "worker@rig", tmuxPane: opts.boundPane === undefined ? "%1" : opts.boundPane }),
     transport: () => transport });

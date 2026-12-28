@@ -3,13 +3,14 @@ import { cachedHookReviewCandidates, makeKernelHookReviewReader } from "./domain
 import { serve, type ServerType } from "@hono/node-server";
 import fs from "node:fs";
 import os from "node:os";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { localStudioIdentity, registerInstallingPerson, teamFolderRoots } from "./domain/studio-local-identity.js";
 import { ghConfigDir, vercelGlobalDir } from "./domain/studio-signin-folders.js";
 import { environmentFileRefusal, keepStudioNotice, packagedStudio, startManagedStudio, studioReadyEntry, studioUiCapabilities, StudioSignInNotIncluded, StudioWorkspaceNotReady, writeStudioUiConfig } from "./domain/studio-startup.js";
 import { studioFilesRoots, studioOwner, studioOwnerTimeZone, studioUiConfigChange } from "./domain/studio-local-composition.js";
 import { NO_SERVED_ORIGINS, serveWatch, tailscaleCli, type ServedOrigins } from "./domain/studio-origins.js";
 import { StudioCleanupPending, type StudioRuntime } from "./domain/studio-runtime.js";
+import { installStudioApp } from "./domain/studio-install-app.js";
 import { formatDaemonHostForUrl } from "./domain/daemon-url.js";
 import { getDaemonVersion } from "./domain/daemon-version.js";
 import { launchExecutable } from "./domain/seat-launch-environment.js";
@@ -17,7 +18,7 @@ import path from "node:path";
 import { networkInterfaces } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { endProbeGroupsOnStartupSignal, stopRuntimeProbes } from "./adapters/bounded-probe-exec.js";
-import { closeHttpServer, createDaemonShutdown, DAEMON_SHUTDOWN_RECEIPT, DAEMON_STATE_BY_LAUNCHER_ENV, trackHttpServerResponses, startWindowsDaemonControl, DAEMON_LISTEN_FAILED_EXIT_CODE, occupiedPortGuidance } from "./daemon-shutdown.js";
+import { closeHttpServer, createDaemonShutdown, DAEMON_SHUTDOWN_RECEIPT, DAEMON_STATE_BY_LAUNCHER_ENV, trackHttpServerResponses, startWindowsDaemonControl, DAEMON_LISTEN_FAILED_EXIT_CODE, DAEMON_SUPERVISOR_ENV, occupiedPortGuidance } from "./daemon-shutdown.js";
 import { entryListenEndpoints, listenerPortHeld, listenerTally, ownPidNamespace, publishDaemonState, removeOwnDaemonState } from "./daemon-state-record.js";
 import { readOpenRigEnv, OPENRIG_HOME } from "./openrig-compat.js";
 import { makeOperatorDeliveryEngine } from "./domain/gateway/operator-delivery-engine.js";
@@ -28,14 +29,17 @@ import { createDaemon } from "./startup.js";
 import { startLifecycleHeartbeat, type LifecycleHeartbeat } from "./db/heartbeat-worker.js";
 import { recordLaunchingSessionEnv, removeParentSessionEnv } from "./domain/parent-session-env.js";
 import { exposureLogLine, resolveBindPlan } from "./domain/bind-plan.js";
+import { watchForTailnet } from "./domain/tailnet-listener-watch.js";
 import { getSelfHostId, getSelfHostIdSource } from "./domain/hosts/fanout-contract.js";
-import { runQueueRetentionSweep, RETENTION_DEFAULTS } from "./domain/queue-retention.js";
+import { runQueueRetentionSweep, RETENTION_DEFAULTS, type RetentionSweepSummary } from "./domain/queue-retention.js";
 import { answerOpenQueueWaits } from "./domain/queue-read-wait.js";
 import {
   createStuckSweepStatus,
   resolveStuckSweepIntervalSeconds,
   runStuckSweep,
 } from "./domain/queue-stuck-sweep.js";
+import { runRemoteBlockerPass, type RemoteHostReads } from "./domain/remote-blocker.js";
+import { loadHostRegistry } from "./domain/hosts/hosts-registry-reader.js";
 import { seatEvidenceReader } from "./domain/seat-evidence.js";
 import { seatSignedOut } from "./domain/agent-activity-store.js";
 import {
@@ -138,17 +142,32 @@ export function startPeriodicSnapshotScheduler(deps: {
   deps.psProjectionService.setPeriodicSnapshotState(true, intervalS);
 }
 
+/** What a sweep did to the send log's text, for the daemon log: the messages whose text it removed, or, while the first
+ *  archive window is open, the date removal may start. Nothing when there was nothing to do. */
+export function sendLogRetentionLine(summary: Pick<RetentionSweepSummary, "sendLogScrubbed" | "sendLogKeptUntil">, days: number): string | null {
+  const save = "save messages on this machine, once for each rig, with `rig queue outbox-list --rig <rig> --limit -1 --json > <rig>-messages.json` (a message sent to another machine is in that machine's log), or keep all text with `rig config set retention.send_log_text_days 0`.";
+  if (summary.sendLogScrubbed > 0)
+    return `[queue-retention] Removed the text of ${summary.sendLogScrubbed} completed sent message(s) older than ${days} days; their sender, recipient, times and delivery outcome stay. Before later messages reach that age, ${save}`;
+  if (summary.sendLogKeptUntil === "unknown")
+    return "[queue-retention] Completed sent messages keep their text: the send log's retention has no recorded start date.";
+  if (summary.sendLogKeptUntil)
+    return `[queue-retention] Completed sent messages older than ${days} days keep their text until ${summary.sendLogKeptUntil}, the end of the first archive window. Before then, ${save}`;
+  return null;
+}
+
 /** OPR.0.4.6.FS-1 W2 — start the queue-retention maintenance sweep (arch D3): a
  *  boot sweep + a daily tick that archives aged terminal `queue_transitions`
  *  (never-delete) and prunes `watchdog_history`, `usage_samples`, stream items and
  *  the history-only event types of `events`, and (opt-in) erases closed work
- *  (`retention.closed_content_days`, `retention.closed_metadata_days`), all in bounded batches with
+ *  (`retention.closed_content_days`, `retention.closed_metadata_days`), and removes completed send-log text after
+ *  `retention.send_log_text_days` (default 90, 0 keeps it), all in bounded batches with
  *  event-loop yields. Reads the `retention.*` settings (baked defaults via
  *  RETENTION_DEFAULTS). Fire-and-forget with error logging — a sweep failure must
  *  never crash the daemon. Returns the daily interval handle (cleared on
  *  shutdown), or null when disabled. */
 export function startQueueRetentionScheduler(deps: {
   rigRepo: { db: import("better-sqlite3").Database };
+  eventBus?: import("./domain/event-bus.js").EventBus;
   settingsStore?: { resolveOne(key: string): { value: unknown } };
 }): ReturnType<typeof setInterval> | null {
   const store = deps.settingsStore;
@@ -164,7 +183,10 @@ export function startQueueRetentionScheduler(deps: {
     return typeof v === "string" && v.length > 0 ? v : undefined;
   };
   const runOnce = (): void => {
+    // Read once: the log names the window this sweep used, even if the setting changes while it runs.
+    const sendLogTextDays = num("retention.send_log_text_days", RETENTION_DEFAULTS.sendLogTextDays);
     void runQueueRetentionSweep(db, {
+      eventBus: deps.eventBus,
       nowIso: new Date().toISOString(),
       transitionsRetentionDays: num("retention.transitions_days", RETENTION_DEFAULTS.transitionsRetentionDays),
       watchdogRetentionDays: num("retention.watchdog_days", RETENTION_DEFAULTS.watchdogRetentionDays),
@@ -176,7 +198,11 @@ export function startQueueRetentionScheduler(deps: {
       eventsRetentionDays: num("retention.events_days", RETENTION_DEFAULTS.eventsRetentionDays),
       closedContentDays: num("retention.closed_content_days", RETENTION_DEFAULTS.closedContentDays),
       closedMetadataDays: num("retention.closed_metadata_days", RETENTION_DEFAULTS.closedMetadataDays),
+      sendLogTextDays,
       ...(ledger() ? { erasureLedgerPath: ledger() } : {}),
+    }).then((summary) => {
+      const line = sendLogRetentionLine(summary, sendLogTextDays);
+      if (line) console.log(line);
     }).catch((err: unknown) => {
       console.error(`[queue-retention] sweep error: ${err instanceof Error ? err.message : String(err)}`);
     });
@@ -202,6 +228,8 @@ export function startStuckSweepScheduler(deps: {
   contextUsageStore?: import("./domain/context-usage-store.js").ContextUsageStore;
   /** A seat signed out of its provider gets no finding of its own (seatSignedOut). */
   agentActivityStore?: Pick<import("./domain/agent-activity-store.js").AgentActivityStore, "latestUnsupersededProviderFailure">;
+  /** How the check of `host:` blockers reaches other hosts (set by createApp; absent: the registry and global fetch). */
+  remoteHostReads?: RemoteHostReads;
 }): { stop(): void } | null {
   const queueRepo = deps.queueRepo;
   if (!queueRepo) return null;
@@ -216,9 +244,20 @@ export function startStuckSweepScheduler(deps: {
   let skipped = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let stopped = false;
+  // The check of rows waiting on another host's item runs on the same tick, with its own one-at-a-time flag: a slow host
+  // never holds back the local sweep, and a long local sweep never holds back the check.
+  let remoteRunningSince: string | null = null;
+  const runRemoteOnce = (): void => {
+    if (remoteRunningSince) return;
+    remoteRunningSince = new Date().toISOString();
+    void Promise.resolve(runRemoteBlockerPass({ repo: queueRepo, loadRegistry: loadHostRegistry, ...deps.remoteHostReads })).catch((err: unknown) => {
+      console.error(`[remote-blocker] pass error: ${err instanceof Error ? err.message : String(err)}`);
+    }).finally(() => { remoteRunningSince = null; });
+  };
   const runOnce = (): void => {
     if (stopped) return;
     timer = setTimeout(runOnce, resolveStuckSweepIntervalSeconds() * 1000);
+    runRemoteOnce();
     if (runningSince) {
       // Never silent: a pass that hangs (an awaited send that never settles) shows up here on every tick.
       skipped++;
@@ -320,15 +359,24 @@ export function startWakeLadderScheduler(deps: {
   return scheduler;
 }
 
+/** Whether a launchd agent runs this entry (DAEMON_SUPERVISOR_ENV), read once by startServer. */
+let underLaunchd = false;
+
 /** A listener that fails to bind ends the process cleanly: one `OPENRIG_LISTEN_FAILED` line and the distinct exit
  *  code, without the shutdown, so it writes no shutdown receipt and records no stop. In a multi-bind, a listener
  *  that came up first may have started the monitors; the exit ends them, as the unhandled error did before. Once a
- *  listener is up, its later server errors keep their usual path. */
+ *  listener is up, its later server errors keep their usual path. Under launchd the code is 0: its KeepAlive restarts
+ *  every other status, and a failed bind needs a look before another start. */
 function exitListenFailed(code: string, host: string, port: number, guidance: string): never {
   const address = host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
   // Synchronous: the process exits next, and a supervisor's stderr can be an asynchronous pipe.
-  try { fs.writeSync(2, `OPENRIG_LISTEN_FAILED ${code} ${address} ${guidance}\n`); } catch { /* the exit code still says it */ }
-  process.exit(DAEMON_LISTEN_FAILED_EXIT_CODE);
+  try {
+    fs.writeSync(2, `OPENRIG_LISTEN_FAILED ${code} ${address} ${guidance}\n`);
+    // launchd names the job in its environment (XPC_SERVICE_NAME), so the line can give the exact command.
+    if (underLaunchd) fs.writeSync(2, `[openrig] Exiting 0, not ${DAEMON_LISTEN_FAILED_EXIT_CODE}: launchd starts this agent again after any other exit status. `
+      + `Once the port is free, start it again with: launchctl kickstart gui/${process.getuid?.() ?? "$(id -u)"}/${process.env.XPC_SERVICE_NAME || "<its label>"}\n`);
+  } catch { /* the exit code still says it */ }
+  process.exit(underLaunchd ? 0 : DAEMON_LISTEN_FAILED_EXIT_CODE);
 }
 
 function exitOnListenFailure(server: ServerType, host: string, port: number, portHint: boolean): void {
@@ -345,8 +393,10 @@ function exitOnListenFailure(server: ServerType, host: string, port: number, por
  *  once every listener is up. A caller that imports startServer keeps its own record. */
 export async function startServer(port?: number, options: { asEntry?: boolean } = {}) {
   const launcherPublishes = process.env[DAEMON_STATE_BY_LAUNCHER_ENV] === "1";
-  // Seats start from this daemon's environment; a daemon one of them runs must not read this launcher's marker.
+  underLaunchd = options.asEntry === true && process.env[DAEMON_SUPERVISOR_ENV] === "launchd";
+  // Seats start from this daemon's environment; a daemon one of them runs must not read this launcher's or supervisor's marker.
   delete process.env[DAEMON_STATE_BY_LAUNCHER_ENV];
+  delete process.env[DAEMON_SUPERVISOR_ENV];
   const p = port ?? parseInt(readOpenRigEnv("OPENRIG_PORT", "RIGGED_PORT") ?? "7433", 10);
   const guestPort = process.env.OPENRIG_GUEST_ACTIVITY_PORT ? Number(process.env.OPENRIG_GUEST_ACTIVITY_PORT) : undefined;
   if (guestPort !== undefined && (!Number.isInteger(guestPort) || guestPort < 1 || guestPort > 65535 || guestPort === p))
@@ -464,6 +514,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
 
   let lifecycleReady = process.platform !== "win32";
   deps.startupReady = () => lifecycleReady;
+  // The key this daemon carries an agent's app requests to its Studio with: one per daemon process, in memory only, given to Studio at start.
+  deps.studioDaemonKey = randomBytes(32).toString("base64url");
 
   // Multi-bind via N serve() instances sharing the same Hono app.
   // Hono's serve() targets a single host:port; for multi-bind we spawn
@@ -575,7 +627,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         // The folders the person's teams work in, door or not; the identity refresh keeps them current. Never the owner's
         // home folder by itself.
         teamRoots,
-        bearerToken: bearer.operatorToken, terminalBearerToken: bearer.terminalToken,
+        bearerToken: bearer.operatorToken, terminalBearerToken: bearer.terminalToken, daemonKey: deps.studioDaemonKey,
         signIn: {
           home: path.join(studioDir, "data/signin"), box: signInBox, agentHome: home,
           codexHome: process.env.CODEX_HOME || path.join(home, ".codex"),
@@ -721,6 +773,17 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       studioRepair = operation.then(() => {}, () => {});
       return operation;
     };
+    // Add an app (studio-install-app.ts): the Studio's own SDK installer, then the runtime's report on it. No restart: the running SDK
+    // picks the new registration up. It waits behind any repair already under way, as a disable does.
+    deps.installStudioApp = (source, opts) => {
+      const operation = studioRepair.then(() => {
+        studioAbort.signal.throwIfAborted();
+        const workspace = process.env.OPENRIG_STUDIO_DIR || path.join(OPENRIG_HOME, "studio");
+        return installStudioApp({ workspace, source, ...(opts?.provider ? { provider: opts.provider } : {}), ...(opts?.replace ? { replace: true } : {}) });
+      });
+      studioRepair = operation.then(() => {}, () => {});
+      return operation;
+    };
     studioUnsubscribe = deps.eventBus.subscribe(event => {
       if (/^(rig\.|node\.|binding\.)/.test(event.type)) refreshStudioIdentity();
     });
@@ -858,6 +921,31 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
     trackHttpServerResponses(srv, deps.requestPhaseObserver?.observeRequest);
     servers.push(srv);
   }
+  // A default bind that found no Tailscale address at start (a daemon an OS manager started at boot, before Tailscale) adds
+  // the tailnet listener once one appears, through the same serve() as above, and /healthz's bind then names it. A failure
+  // to bind it is logged and tried again; it never ends a daemon that already serves on loopback.
+  const tailnetWatch = bindPlan.mode === "default" && !bindPlan.tailscaleDetected ? watchForTailnet({
+    detect: detectTailscaleInterface,
+    log: (line) => console.warn(line),
+    listen: (host) => new Promise<void>((resolve, reject) => {
+      const port = deps.boundListeners?.()[0]?.port ?? p;
+      const srv = serve({ fetch: app.fetch, port, hostname: host }, (info) => {
+        srv.off("error", failed);
+        console.log(`OpenRig daemon listening on http://${host}:${info.port} (the tailnet address appeared after the daemon started)`);
+        const exposure = exposureLogLine("The daemon", info.address, info.port, networkInterfaces(),
+          "OPENRIG_BIND_HOST where the daemon starts, or daemon.host in OpenRig's config file");
+        if (exposure) console.warn(exposure);
+        bindPlan.hosts.push(host);
+        bindPlan.tailscaleDetected = true;
+        servers.push(srv);
+        resolve();
+      });
+      const failed = (error: Error) => { srv.close(); reject(error); };
+      srv.once("error", failed);
+      injectWebSocket(srv);
+      trackHttpServerResponses(srv, deps.requestPhaseObserver?.observeRequest);
+    }),
+  }) : undefined;
 
   // PL-004 Phase C: graceful shutdown — stop scheduler before process
   // exit so any in-flight policy evaluation completes (or is awaited).
@@ -894,6 +982,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["rex-status", () => deps.rexStatusRelay?.stop()],
       ["windows-control", () => closeWindowsControl?.()],
       ["timers", async () => {
+        tailnetWatch?.stop();
         deps.resumeMetadataRefresher?.stop();
         if (retentionTimer) clearInterval(retentionTimer);
         if (stuckSweepTimer) stuckSweepTimer.stop();

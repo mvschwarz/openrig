@@ -18,7 +18,11 @@ export const ASK_TAG = "studio-ask";
 // which a one-way link can't carry ("no route to host-…"), and left the request pending. Work showed it pending for good, though the
 // page says "its answer shows in Work". The row now says where the answer goes: on the row itself, as its resolution, which Work reads
 // (machinequeue.mjs detailOf's answer). Core's limit is 4000 characters for the whole body, so the person's words get 4000 less this line.
-export const ANSWER_ON_ROW = "(Answer by closing this request with your answer: rig queue update <this request's id> --state done --closure-reason no-follow-on --resolution \"<your answer>\". I read the answer from my Studio. No reply row is needed.)";
+// The answer goes in a file, never on a shell line: inside double quotes, backticks or $( ) in an answer would run. A machine whose rig
+// predates --resolution-file takes it in single quotes instead.
+export const ANSWER_ON_ROW = "(Answer by closing this request with your answer: write it to a file (not through a shell), then run rig queue update <this request's id> --state done --closure-reason no-follow-on --resolution-file <that file>. If that rig has no --resolution-file, put the answer in single quotes after --resolution, writing each ' in it as '\\''. I read the answer from my Studio. No reply row is needed.)";
+/** The line before the file form, still on Asks sent then: like the current one, it's never shown back to the person. */
+export const ANSWER_ON_ROW_BEFORE = "(Answer by closing this request with your answer: rig queue update <this request's id> --state done --closure-reason no-follow-on --resolution \"<your answer>\". I read the answer from my Studio. No reply row is needed.)";
 export const askBody = (/** @type {string} */ words) => `${words}\n\n${ANSWER_ON_ROW}`;
 export const MAX_ASK = 4000 - askBody("").length;
 // The refusals are worded as given; "not sent" and "couldn't confirm" match the composer (the page names the agent).

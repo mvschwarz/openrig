@@ -1508,6 +1508,7 @@ async function proseInput(source: { inline?: string; file?: string }, flags: Pro
 const NOTE_FLAGS: ProseFlags = { inline: "--note", file: "--note-file", noun: "note" };
 const REASON_FLAGS: ProseFlags = { inline: "--reason", file: "--reason-file", noun: "reason" };
 const TEXT_FLAGS: ProseFlags = { inline: "--text", file: "--text-file", noun: "text" };
+const RESOLUTION_FLAGS: ProseFlags = { inline: "--resolution", file: "--resolution-file", noun: "resolution" };
 /** `--body -` or `--body-file -` beside `--note-file -` would read stdin twice; refuse before reading either. */
 function refuseDoubleStdin(opts: { body?: string; bodyFile?: string; noteFile?: string; json?: boolean }): boolean {
   if (opts.noteFile !== "-" || (opts.body !== "-" && opts.bodyFile !== "-")) return false;
@@ -1816,7 +1817,7 @@ const QUEUE_HOST_OPTION_HELP =
   "Route this queue write to the REGISTERED host with this name in hosts.yaml (see rig host ls), as named: --host is the explicit choice, and OpenRig never reroutes it. Queue verbs never follow the persisted 'rig host select' selection. A destination's pod-seat@rig@location is different: its location is a machine's id, which is this machine, the registered host whose id it is, or a machine on your network.";
 
 const QUEUE_HOST_ROW_OPTION_HELP =
-  "#2637: read or act on a row held by a REGISTERED remote host (see rig host ls). This CLI calls that host's daemon directly with its bearer, as send --host does; a write is recorded there as <seat>@<rig>@<this host>. EXPLICIT-ONLY — queue verbs never follow the persisted 'rig host select' selection. A blocker, watchdog or row id given with it must exist on that host.";
+  "#2637: read or act on a row held by a REGISTERED remote host (see rig host ls). This CLI calls that host's daemon directly with its bearer, as send --host does; a write is recorded there as <seat>@<rig>@<this host>. EXPLICIT-ONLY — queue verbs never follow the persisted 'rig host select' selection. A blocker, watchdog or row id given with it must exist on that host, except a host:<host>/<qitem-id> blocker, which that host reads from the host it names.";
 
 export function queueCommand(depsOverride?: QueueDeps): Command {
   const cmd = new Command("queue").description("Coordination L3 — owned-work queue + inbox/outbox");
@@ -1852,7 +1853,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
     .option("--tier <tier>", "Tier (e.g. fast, routine, deep, critical) — drives SLA")
     .option("--tags <tags>", "Comma-separated tags (composes with --mission and --slice)")
     .option("--expires-at <iso>", "Informational ISO timestamp with no effect on queue state")
-    .option("--blocked-on <blocker>", "Create in state=blocked on a live qitem, a human seat, or a typed gate; uses the same blocker rules as queue update. Not needed on an ask to a person: it already waits on their answer. To make your own work wait for that answer, create the ask, then block your work row on the ask's id (rig queue block <work-id> --on <ask-id>)")
+    .option("--blocked-on <blocker>", "Create in state=blocked on a live qitem, a human seat, or a typed gate; uses the same blocker rules as queue update (host:<host>/<qitem-id> names an item on another registered host; --host still names where the new row goes). Not needed on an ask to a person: it already waits on their answer. To make your own work wait for that answer, create the ask, then block your work row on the ask's id (rig queue block <work-id> --on <ask-id>)")
     .option("--wake-after <duration>", "For a blocked create: atomically arm a timer (for example 90s, 15m, 2h)", wakeDurationSeconds)
     .option("--id <qitemId>", "Retry identity: reuse for the same create after an unknown outcome; otherwise generated and printed before sending")
     .option("--target-repo <name>", "PL-007: typed repo scope (must match a repo in the source rig's RigSpec.workspace.repos[])")
@@ -2226,8 +2227,10 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
                 `next write. Don't promise delivery in the background.`);
               // Agents reliably load this receipt; the skill's answer route for a question here may not have been read. Only a
               // person's conversation gets the answer's return when it closes a question, and the route alone doesn't say whether
-              // this address is one, so the advice names when it applies.
-              const answer = `rig queue update ${windows ? "'<id>'" : "<id>"} --state done --closure-reason no-follow-on --resolution '<their words>'`;
+              // this address is one, so the advice names when it applies. PowerShell reads a bare < as an operator, so on Windows
+              // both placeholders are quoted.
+              const file = "<a file holding their words>";
+              const answer = `rig queue update ${windows ? "'<id>'" : "<id>"} --state done --closure-reason no-follow-on --resolution-file ${windows ? `'${file}'` : file}`;
               routeLines.push(`If this address is the person's conversation, record their answer to a question that arrives there by closing it, ` +
                 `with the same OPENRIG_SESSION_NAME ${windows ? "in the PowerShell wrapper" : "in front"} ` +
                 `(a seat's permission ask there is decided with rig seat decide-permission instead): ` +
@@ -2398,7 +2401,8 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
     .option("--closure-target <target>", "Required for handed_off_to, escalation, and superseded; blocked_on park records use state=blocked with --blocked-on")
     .option("--closure-required-at <iso>", "Accept a revised closure deadline on an in-progress item; keeps the claim and records the old/new time and accepting actor")
     .option("--resolution <text>", "The outcome, stored on the row and shown by rig queue show. Needs --state done, canceled, denied, failed or handed-off, and non-blank text. Stored when the update closes an open row, after anything the row already has (a fallback line, an earlier outcome); a row that is already closed keeps what it has")
-    .option("--blocked-on <blocker>", "For state=blocked: the blocker — a qitem id (must exist and be live), a human seat (FR-6 park; requires summary + evidence_ref), or a typed non-qitem gate 'fold:<what>' / 'auth:<what>' / 'external:<what>'. To wait on a person, ask them with a row to their registered address (rig gateway human list) and block on that row, which their answer resolves; an unregistered human seat such as human@host asks no one and doesn't close by itself")
+    .option("--resolution-file <path>", "Read the outcome from a file path (use - for stdin; mutually exclusive with --resolution), with the same rules as --resolution. The file's text is never parsed by a shell, so an answer can hold quotes, backticks or $( )")
+    .option("--blocked-on <blocker>", "For state=blocked: the blocker — a qitem id (must exist and be live), a human seat (FR-6 park; requires summary + evidence_ref), or a typed non-qitem gate 'fold:<what>' / 'auth:<what>' / 'external:<what>'. 'host:<host>/<qitem-id>' waits on a live item another registered host keeps: this daemon checks it on its stuck-sweep tick and returns the row to pending when it closes, or moves the wait to its successor when it was handed off (--host still names where the row is). To wait on a person, ask them with a row to their registered address (rig gateway human list) and block on that row, which their answer resolves; an unregistered human seat such as human@host asks no one and doesn't close by itself")
     .option("--wake-watchdog <jobId>", "For state=blocked: attach an existing live watchdog id targeting the row owner")
     .option("--wake-after <duration>", "For state=blocked: atomically arm a timer (for example 90s, 15m, 2h)", wakeDurationSeconds)
     .option("--summary <text>", "Summary persisted onto the item, with or without a state change (a blank one isn't stored)")
@@ -2426,6 +2430,7 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
       closureTarget?: string;
       closureRequiredAt?: string;
       resolution?: string;
+      resolutionFile?: string;
       blockedOn?: string;
       wakeWatchdog?: string;
       wakeAfter?: number;
@@ -2437,13 +2442,25 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
       json?: boolean;
       full?: boolean;
     }) => {
-      // --resolution is checked here, before anything is sent: it names the outcome of a close, so it
+      if (opts.noteFile === "-" && opts.resolutionFile === "-") {
+        emitBodyResolveError(Object.assign(new Error("The note and the resolution both read stdin."), {
+          fact: "Both --note-file and --resolution-file read stdin (-), and stdin can be read only once.",
+          consequence: QUEUE_NOT_RUN,
+          action: "Read the note or the resolution from a file path instead of stdin.",
+        }), opts.json ?? false);
+        return;
+      }
+      // The outcome as given: inline, or from its file or stdin, byte for byte (a shell never reads the file form).
+      const resolution = await proseInput({ inline: opts.resolution, file: opts.resolutionFile }, RESOLUTION_FLAGS, opts.json);
+      if (resolution === PROSE_FAILED) return;
+      // The resolution is checked here, before anything is sent: it names the outcome of a close, so it
       // needs a closing --state and some text. The daemon ignores it anywhere else.
-      if (opts.resolution !== undefined) {
+      if (resolution !== undefined) {
+        const flag = opts.resolutionFile !== undefined ? "--resolution-file" : "--resolution";
         const problem = opts.state === undefined || !CLOSING_STATES.includes(opts.state)
-          ? { code: "resolution_needs_closing_state", message: `--resolution records the outcome of a close, so it needs --state ${CLOSING_STATES_PHRASE}${opts.state === undefined ? "" : ` (got '${opts.state}')`}. Nothing was sent.` }
-          : opts.resolution.trim().length === 0
-            ? { code: "resolution_needs_text", message: "--resolution needs text; it is blank. Nothing was sent." }
+          ? { code: "resolution_needs_closing_state", message: `${flag} records the outcome of a close, so it needs --state ${CLOSING_STATES_PHRASE}${opts.state === undefined ? "" : ` (got '${opts.state}')`}. Nothing was sent.` }
+          : resolution.trim().length === 0
+            ? { code: "resolution_needs_text", message: `${flag} needs text; it is blank. Nothing was sent.` }
             : null;
         if (problem) {
           if (opts.json) console.error(JSON.stringify({ error: problem.code, message: problem.message }));
@@ -2484,7 +2501,7 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
           closureReason: opts.closureReason,
           closureTarget: opts.closureTarget,
           ...(opts.closureRequiredAt !== undefined ? { closureRequiredAt: opts.closureRequiredAt } : {}),
-          resolution: opts.resolution,
+          resolution,
           blockedOn: opts.blockedOn,
           wakeWatchdogId: opts.wakeWatchdog,
           wakeAfterSeconds: opts.wakeAfter,
@@ -2528,7 +2545,9 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
           // update did (a learned self-id routes queue verbs only; send reads the registry alone).
           const kept = after.length > 0 && !opts.json ? (advisories as unknown[]).filter((advisory) => !after.includes(advisory as never)) : advisories;
           const sentAs = writtenId !== qitemId ? { senderQitemId: qitemId } : {};
-          const hostRow = withHostTransitionsCommand(verified.row, writtenId, target);
+          // Whether a park on another host's item has a timed backstop comes with the write only; the stored row doesn't say.
+          const armed = (res.data as { backstopArmed?: unknown } | null)?.backstopArmed;
+          const hostRow = { ...withHostTransitionsCommand(verified.row, writtenId, target), ...(typeof armed === "boolean" ? { backstopArmed: armed } : {}) };
           const row = Array.isArray(kept) ? noteAdvisoriesForHost({ ...hostRow, ...sentAs, advisories: kept }, target.entry ?? target.remote) : { ...hostRow, ...sentAs };
           await printQueueItemResult(target.client, writtenId, opts.json ?? false, row, res.status, writeReceipt(opts.full, { verb: "update" }), target.remote);
           await printAfterReceipt(after.map((advisory) => advisory.message));
@@ -2648,7 +2667,7 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
   cmd
     .command("block <qitemId>")
     .description("Park a qitem as HELD with a continuation and wake. Requires --on <blocker>. Choose --wake-watchdog, --wake-after, or a live blocker qitem for the wake.")
-    .requiredOption("--on <blocker>", "The blocker: a live blocker qitem, typed gate, or human-seat session. To wait on a person, block on a row you sent to their registered address (rig gateway human list), which their answer resolves; an unregistered human seat such as human@host asks no one")
+    .requiredOption("--on <blocker>", "The blocker: a live blocker qitem, typed gate, or human-seat session; host:<host>/<qitem-id> names a live item on another registered host (--host names where the row is, not the blocker). To wait on a person, block on a row you sent to their registered address (rig gateway human list), which their answer resolves; an unregistered human seat such as human@host asks no one")
     .option("--actor <session>", "(deprecated, ignored) the actor is derived from the seat env (X-OpenRig-Session); the park writes via the same P21 I3 header-deriving update route")
     .option("--summary <text>", "Plain-language summary of the decision owed (required for human-seat parks unless already on the item)")
     .option("--evidence-ref <path>", "Durable artifact the human judges (required for human-seat parks unless already on the item)")
@@ -2667,6 +2686,11 @@ Every deliberate HELD row should name its continuation and one live wake:
   --wake-after <duration>  arm a timer atomically with the park
 
 A live blocker qitem supplied with --on also wakes the row when resolved.
+--on host:<host>/<qitem-id> waits on an item another registered host keeps:
+this daemon checks that host on its stuck-sweep tick and wakes the row when
+the item closes. When the item is handed off, the wait follows it to its
+successor. Add --wake-after as a backstop in case that host can't be reached;
+rig queue resolve <qitemId> --decision "..." ends the wait by hand.
 
 --on external:<name> with no wake is an event-only hold: it stays visible, no
 reminder fires, and rig queue resolve <qitemId> --decision "..." ends it.
@@ -2732,7 +2756,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
   // in-progress on the SAME item) — never a closure, never a new owner.
   cmd
     .command("resolve <qitemId>")
-    .description("Resolve a qitem blocked on a human seat or a typed gate (external:, fold:, auth:): records the decision or satisfaction evidence durably, unparks blocked -> in-progress, and nudges the owner. Non-closure; qitem dependencies are not resolved by this command.")
+    .description("Resolve a qitem blocked on a human seat or a typed gate (external:, fold:, auth:, or host:<host>/<qitem-id>, an item on another host): records the decision or satisfaction evidence durably, unparks blocked -> in-progress, and nudges the owner. Non-closure; a wait on a qitem of this daemon is not resolved by this command.")
     .requiredOption("--decision <text>", "The human decision or typed-gate satisfaction evidence (non-empty; lands in transition_note + the audit row)")
     .option("--actor <session>", "(deprecated, ignored) resolver is derived from the seat env (X-OpenRig-Session)")
     .option("--bearer <token>", "Operator bearer token for the mission-control write gate (or set OPENRIG_AUTH_BEARER_TOKEN; loopback daemons without a configured bearer need none)")
@@ -3586,14 +3610,15 @@ Examples:
   // #3269 — queue delivery pulled over SSH (docs/reference/queue-pull.md).
   cmd
     .command("pull")
-    .description("Collect the queue rows that registered SSH senders staged for this host, accept them here, and acknowledge them")
-    .option("--host <id>", "Pull only this entry (repeatable); default: every ssh entry with queue_pull: true", (v: string, prev: string[] = []) => [...prev, v])
+    .description("Collect the queue rows that registered senders staged for this host (over an ssh entry, or an http entry with its bearer), accept them here, and acknowledge them")
+    .option("--host <id>", "Pull only this entry (repeatable); default: every ssh or http entry with queue_pull: true", (v: string, prev: string[] = []) => [...prev, v])
     .option("--json", "JSON output for agents")
     .addHelpText("after", [
       "",
-      "This host opens every connection, over each entry's own SSH access; a sender never reaches back. Entries are pulled",
-      "at the same time, so an unreachable or older sender is reported and the others go on. An item is acknowledged only",
-      "after its row is committed here; a lost acknowledgement is acknowledged again on the next pull, with no second row.",
+      "This host opens every connection, over each entry's own SSH access or its http bearer; a sender never reaches",
+      "back. Entries are pulled at the same time, so an unreachable or older sender is reported and the others go on. An",
+      "item is acknowledged only after its row is committed here; a lost acknowledgement is acknowledged again on the next",
+      "pull, with no second row.",
       "There is no periodic pull yet: run this from your own scheduler (cron, launchd, a systemd timer).",
       "Exit 1 when any entry or item needs attention.",
     ].join("\n"))
@@ -3982,13 +4007,22 @@ Examples:
     });
 
   cmd
-    .command("outbox-list <senderSession>")
-    .description("List outbox entries for a sender seat")
-    .option("--limit <n>", "Result limit", "100")
+    .command("outbox-list [senderSession]")
+    .description("List a seat's sent messages (its send log on this machine), newest first; with --rig, a rig's messages sent from or "
+      + "to its seats. A completed message keeps its text for retention.send_log_text_days (default 90); to keep messages that "
+      + "matter, save this list first on each machine, once for each seat or rig, for example: "
+      + "rig queue outbox-list --rig <rig> --limit -1 --json > <rig>-messages.json")
+    .option("--rig <rig>", "List the messages sent from or to this rig's seats on this machine (any address ending in @<rig>, ignoring case), instead of one seat's")
+    .option("--limit <n>", "Result limit (-1 for all)", "100")
     .option("--json", "JSON output for agents")
-    .action(async (senderSession: string, opts: { limit: string; json?: boolean }) => {
+    .action(async (senderSession: string | undefined, opts: { rig?: string; limit: string; json?: boolean }) => {
+      if (!senderSession === !opts.rig) {
+        console.error("Name one seat, or a rig with --rig.");
+        process.exitCode = 1;
+        return;
+      }
       const deps = getDeps();
-      const params = new URLSearchParams({ senderSession, limit: opts.limit });
+      const params = new URLSearchParams({ ...(senderSession ? { senderSession } : { rig: opts.rig! }), limit: opts.limit });
       await withClient(deps, async (client) => {
         const res = await client.get<unknown>(`/api/queue/outbox/list?${params.toString()}`);
         printResult(opts.json ?? false, res.data, res.status);

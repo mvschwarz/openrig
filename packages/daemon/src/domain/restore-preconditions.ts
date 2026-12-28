@@ -262,12 +262,17 @@ export function validatePreRestore(
   };
 }
 
+/** A POSIX or Windows path: rooted, home-relative, explicitly relative, drive-rooted (C:\ or C:/) or a UNC share. */
 function pathLike(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0 && (
     value.startsWith("/")
     || value.startsWith("./")
     || value.startsWith("../")
     || value.startsWith("~")
+    || value.startsWith(".\\")
+    || value.startsWith("..\\")
+    || value.startsWith("\\\\")
+    || /^[A-Za-z]:[\\/]/.test(value)
   );
 }
 

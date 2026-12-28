@@ -726,7 +726,15 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
       const sessionFile = stringOrNull(body.sessionFile);
       const validation = isPi ? validateResumeToken("pi", sessionFile) : validateSessionFileFormat(sessionFile, resolved.runtime ?? "community");
       const resumeType = isPi ? "pi_session_file" : `community:${resolved.runtime}`;
-      if (validation.ok) {
+      // Pi reports its session file's path before it writes the file at the first user message. As for OMP above,
+      // persist only materialized history and answer with the stored state, so the runner re-announces until it's kept.
+      // A pi-rpc community harness keeps its format-checked write: its write timing isn't checked.
+      let tokenPersisted: boolean = validation.ok;
+      if (validation.ok && isPi) {
+        tokenPersisted = existsSync(validation.token)
+          && (sessionRegistry.updateResumeToken(resolved.sessionId, resumeType, validation.token, "hook")
+            || sessionRegistry.resumeTokenMatches(resolved.sessionId, resumeType, validation.token));
+      } else if (validation.ok) {
         sessionRegistry.updateResumeToken(resolved.sessionId, resumeType, validation.token, "hook");
       }
       eventBus.emit({
@@ -738,7 +746,7 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
         sessionId,
         provenance: "rpc",
       });
-      return c.json({ ok: true, sessionId, provenance: "rpc", tokenPersisted: validation.ok });
+      return c.json({ ok: true, sessionId, provenance: "rpc", tokenPersisted });
     }
 
     // The resume-type label derives from the RUNTIME, never a fixed default: this line used to stamp
@@ -1348,7 +1356,8 @@ async function submitPermission(c: Context, installTokenAccepted: boolean): Prom
   // Claimed tags remain deny-only withdrawal hints, never positive native-turn authority.
   const correlation = correlationUnverified ? { correlation: "unverified", warning: "Native turn correlation is unavailable; this ask is uncorrelated." } : {};
   const result = await ctx.permissions.submit(seat, parsed.request);
-  if (!result.ok) return c.json({ ok: false, code: result.code, error: result.message,
+  const diagnostic = result.policyReadFailed ? { policyReadFailed: true } : {};
+  if (!result.ok) return c.json({ ok: false, code: result.code, error: result.message, ...diagnostic,
     ...("refusalSource" in result ? { refusalSource: result.refusalSource } : {}) }, PERMISSION_REFUSAL_STATUS[result.code] ?? 409);
   // No one to ask: permitted at once with the agent's own allow. Nothing waits on a person, so nothing reads needs input.
   if ("state" in result) return c.json({ ...result, ...correlation });
@@ -1364,7 +1373,7 @@ async function submitPermission(c: Context, installTokenAccepted: boolean): Prom
       sessionName: seat.sessionName, nodeId: seat.nodeId, generation: seat.generation, hookEvent: "Notification",
       subtype: "permission_prompt", turnId: parsed.request.turnId, occurredAt: stringOrNull(body.occurredAt) ?? new Date().toISOString() });
   }
-  return c.json({ ok: true, askId: result.askId, created: result.created, ...correlation });
+  return c.json({ ok: true, askId: result.askId, created: result.created, ...correlation, ...diagnostic });
 }
 
 /** Read the one answer for this seat's own request, waiting up to 25 seconds for it to change. A grant reads only its
