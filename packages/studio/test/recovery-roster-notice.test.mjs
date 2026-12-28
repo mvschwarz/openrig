@@ -15,7 +15,7 @@ const notice = {
 };
 
 /** @param {any} [node] how Core says the seat ended; it stopped unexpectedly unless given */
-async function readConditions(t, rows, node = { sessionStatus: "detached" }) {
+async function readConditions(t, rows, node = { sessionStatus: "detached" }, kind = "stopped") {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "recovery-roster-"));
   const agent = { key: "builder", seat, runtime: "codex", logicalId: "dev.build", available: false, state: node.sessionStatus };
   const chat = { handle: async (_req, verb) => verb === "roster" ? [200, { groups: [{ agents: [agent] }] }] : [200, { messages: [] }] };
@@ -48,7 +48,7 @@ async function readConditions(t, rows, node = { sessionStatus: "detached" }) {
   assert.equal(response.status, 200);
   const body = await response.json();
   assert.ok(Array.isArray(body.items), JSON.stringify(body));
-  return body.items.filter((item) => item.kind === "stopped");
+  return body.items.filter((item) => item.kind === kind);
 }
 
 test("an informational roster notice alone never asks the person to restart a stopped agent", async (t) => {
@@ -66,6 +66,23 @@ test("real open work of a seat the idle reaper put on standby keeps its Restart 
   const work = { qitemId: "qitem-real-label-change", sourceSession: "operator@team", destinationSession: seat, state: "pending", summary: "Widen the date blank", tags: [] };
   const cards = await readConditions(t, [work], { sessionStatus: "exited", intentionallyStopped: false, standbyStopped: true });
   assert.deepEqual(cards.map((c) => c.item), [work.qitemId]);
+});
+
+test("real open work of a seat whose session failed keeps its Restart card", async (t) => {
+  const work = { qitemId: "qitem-real-label-change", sourceSession: "operator@team", destinationSession: seat, state: "pending", summary: "Widen the date blank", tags: [] };
+  assert.deepEqual((await readConditions(t, [work], { sessionStatus: "failed" })).map((c) => c.item), [work.qitemId]);
+});
+
+// Core keeps the sign-in a seat waited on after it ends. Restart alone can't help a crashed one, so only a deliberate end drops it.
+test("a sign-in kept from before a deliberate stop asks nobody; one behind a crash, a standby or a running seat still does", async (t) => {
+  const held = { startupStatus: "attention_required", latestError: "Startup requires attention: Codex needs you to sign in" };
+  const cards = async (node) => (await readConditions(t, [], { ...held, ...node }, "signin")).length;
+  assert.equal(await cards({ sessionStatus: "exited", intentionallyStopped: true }), 0);
+  assert.equal(await cards({ sessionStatus: "exited", stopRequested: true }), 0);
+  assert.equal(await cards({ sessionStatus: "detached", attachmentType: null }), 0, "let go with rig unclaim");
+  assert.equal(await cards({ sessionStatus: "detached" }), 1);
+  assert.equal(await cards({ sessionStatus: "exited", standbyStopped: true }), 1);
+  assert.equal(await cards({ sessionStatus: "running" }), 1);
 });
 
 test("real open work behind the roster notice still names that work in its Restart card", async (t) => {
