@@ -982,10 +982,11 @@ function serveNativeRecord(c: Context, o: {
     }
     o.assertCurrent?.();
     if (o.tail !== undefined) {
-      // The newest whole lines: from the first line start at or after totalBytes - tail (startBytes), through totalBytes. A line
-      // start never falls inside a multibyte character, so the window decodes cleanly. When the newest line is longer than the
-      // window there are no whole lines: startBytes is totalBytes, and a larger tailBytes reads it. Bytes appended after this
-      // read's totalBytes come with the next sinceBytes read from it.
+      // The newest whole lines in the window: from the first line start at or after totalBytes - tail (startBytes) to the end of
+      // the last line that has its newline (endBytes). A record is appended while it's read, so its final entry can still be
+      // unfinished at totalBytes, even inside a multibyte character: it isn't served, and the next sinceBytes read from endBytes
+      // gets it whole. Both ends are line boundaries, so the served bytes decode cleanly. With no whole line in the window,
+      // nothing is served and startBytes equals endBytes; a larger tailBytes reads it.
       const from = Math.max(0, totalBytes - o.tail);
       const lookback = from > 0 ? 1 : 0; // the byte before `from` says whether `from` already starts a line
       const buf = Buffer.alloc(totalBytes - from + lookback);
@@ -993,8 +994,9 @@ function serveNativeRecord(c: Context, o: {
       if (read < buf.length) return c.json({ error: "record_truncated", message: "Generation record shrank while it was read." }, 409);
       const newline = lookback ? buf.indexOf(0x0a) : -1;
       const start = lookback ? (newline < 0 ? buf.length : newline + 1) : 0;
+      const end = Math.max(start, buf.lastIndexOf(0x0a) + 1);
       return c.json({ generationId, sessionId: o.sessionId, runtime: o.runtime, totalBytes, ...o.receipt,
-        startBytes: from - lookback + start, suffix: buf.subarray(start).toString("utf8"), truncated: false });
+        startBytes: from - lookback + start, endBytes: from - lookback + end, suffix: buf.subarray(start, end).toString("utf8"), truncated: false });
     }
     if (o.sinceRaw === undefined) return c.json({ generationId, sessionId: o.sessionId, runtime: o.runtime, totalBytes, ...o.receipt });
     if (o.since > totalBytes) return c.json({ error: "record_truncated", message: "Generation record shrank below the requested byte boundary." }, 409);

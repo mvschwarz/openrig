@@ -612,8 +612,10 @@ Detail reads remain separate; clients need not fetch every body just to label co
   Each page is decoded on its own, so a character split by a page boundary reads as a replacement character.
   To open on the newest part of a record in one read, add `&tailBytes=<n>` instead (a whole number from 1 to 8 MiB, never
   with `sinceBytes`). It returns the record's newest whole lines in at most n bytes. `startBytes` is the offset of the first
-  line served, and a later `sinceBytes` read from `totalBytes` continues after them. When the newest line is longer than n,
-  no lines are served and `startBytes` equals `totalBytes`; ask again with a larger n. `generation-record` and
+  line served and `endBytes` the offset just after the last, and a later `sinceBytes` read from `endBytes` continues after
+  them. A final line still being written (no newline yet) isn't served; that later read gets it whole. `totalBytes` is the
+  record's size, which can be past `endBytes`. When no whole line fits in n bytes, no lines are served and `startBytes`
+  equals `endBytes`; ask again with a larger n. `generation-record` and
   `generation-record-expected` take `tailBytes` too. A daemon from before `tailBytes` ignores it and answers with identity
   and size only, with no `suffix`.
 - **A seat's new work:** since 0.7.31, `GET /api/queue/wait?seat=<session>&since=<cursor>&waitSeconds=<0-50>` returns

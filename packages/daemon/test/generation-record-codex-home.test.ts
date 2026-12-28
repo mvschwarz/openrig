@@ -1,6 +1,6 @@
 import { afterAll, afterEach, expect, it, vi } from "vitest";
 import { Hono } from "hono";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -279,16 +279,41 @@ it("tailBytes serves the newest whole lines with totalBytes and their line start
   const whole = await (await f.request("/generation-record?sinceBytes=0")).json() as { suffix: string; totalBytes: number };
   const bytes = Buffer.from(whole.suffix, "utf8"), total = whole.totalBytes, second = bytes.indexOf(0x0a) + 1;   // where line 2 starts
   expect(bytes.length).toBe(total);
-  const ask = async (route: string) => { const r = await f.request(route); return { status: r.status, body: await r.json() as { suffix: string; totalBytes: number; startBytes: number; truncated: boolean } }; };
+  const ask = async (route: string) => { const r = await f.request(route); return { status: r.status, body: await r.json() as { suffix: string; totalBytes: number; startBytes: number; endBytes: number; truncated: boolean } }; };
   for (const [tail, start, why] of [[total - second, second, "exactly the last line"], [total - second + 5, second, "starts mid-line: from the next line start"],
     [10, total, "the newest line is longer than the window: no whole lines"], [total + 1000, 0, "more than the record holds: all of it"]] as const) {
     for (const route of [`/generation-record?tailBytes=${tail}`, `/generation-record-expected?tailBytes=${tail}&expectedNodeId=${f.node.id}&expectedRuntime=codex&expectedNativeId=${A}`]) {
       const { status, body } = await ask(route);
       expect(status, `${why}: ${route}`).toBe(200);
-      expect([body.totalBytes, body.startBytes, body.truncated], `${why}: ${route}`).toEqual([total, start, false]);
+      expect([body.totalBytes, body.startBytes, body.endBytes, body.truncated], `${why}: ${route}`).toEqual([total, start, total, false]);   // the record ends on a line
       expect(body.suffix, `${why}: ${route}`).toBe(bytes.subarray(start).toString("utf8"));
     }
   }
+});
+
+// A native record is appended while it's read: its final entry can be unfinished at the sampled end, even inside a multibyte
+// character. The tail serves whole lines only and says where they end (endBytes), so a reader that resumes there gets that entry whole.
+it("tailBytes leaves an entry still being written for the next read, which gets it whole from endBytes", async () => {
+  const f = fixture();
+  const file = join(f.selectedHome, `${A}.jsonl`);
+  const whole = Buffer.from(((await (await f.request("/generation-record?sinceBytes=0")).json()) as { suffix: string }).suffix, "utf8");
+  const entry = Buffer.from(JSON.stringify({ marker: "caf\u00e9 au lait" }) + "\n", "utf8"), cut = entry.indexOf(0xc3) + 1;   // inside the é
+  appendFileSync(file, entry.subarray(0, cut));
+  const total = whole.length + cut;
+  type Tail = { suffix: string; totalBytes: number; startBytes: number; endBytes: number; truncated: boolean };
+  for (const route of [`/generation-record?tailBytes=4096`, `/generation-record-expected?tailBytes=4096&expectedNodeId=${f.node.id}&expectedRuntime=codex&expectedNativeId=${A}`]) {
+    const body = await (await f.request(route)).json() as Tail;
+    expect([body.totalBytes, body.startBytes, body.endBytes, body.truncated], route).toEqual([total, 0, whole.length, false]);
+    expect(body.suffix, route).toBe(whole.toString("utf8"));
+    expect(body.suffix, route).not.toContain("\ufffd");
+  }
+  // A window holding only the unfinished entry's start: no whole lines, and both offsets name where that entry starts.
+  const only = await (await f.request(`/generation-record?tailBytes=${cut + 3}`)).json() as Tail;
+  expect([only.suffix, only.startBytes, only.endBytes, only.totalBytes]).toEqual(["", whole.length, whole.length, total]);
+  // The write finishes; the read from endBytes gets the entry whole.
+  appendFileSync(file, entry.subarray(cut));
+  const next = await (await f.request(`/generation-record?sinceBytes=${whole.length}`)).json() as { suffix: string };
+  expect(next.suffix).toBe(entry.toString("utf8"));
 });
 
 it("tailBytes is refused outside 1 to 8 MiB, and beside sinceBytes", async () => {
