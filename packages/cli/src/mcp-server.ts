@@ -3919,12 +3919,12 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   if (offered("rig_queue_tag")) server.registerTool(
     "rig_queue_tag",
     {
-      description: "Add tags to a queue item in any state, and correct where it's filed, as rig queue tag does. remove takes away project:, mission: or slice: tags in the same write as add, on this same item (no other tag can be removed), so a misfiled item moves without a second create. Its state, claim and return route stay, and a closed item stays closed. If a tag you remove is already gone, its filing changed since you read it: nothing is written, and the error carries its tags now. Pass expectFilingTransitionId from your rig_queue_show to catch any filing change since that read, one back to the same tags included. A retry of a correction already in place changes nothing (changed: false).",
+      description: "Add tags to a queue item in any state, and correct where it's filed, as rig queue tag does. remove takes away project:, mission: or slice: tags in the same write as add, on this same item (no other tag can be removed), so a misfiled item moves without a second create. Its state, claim and return route stay, and a closed item stays closed. If a tag you remove is already gone, its filing changed since you read it: nothing is written, and the error carries its tags now. With remove, pass expectFilingTransitionId from your rig_queue_show to catch any filing change since that read, one back to the same tags included; without it, only a removed tag that's already gone is caught, and an addition alone isn't checked. A retry of a correction already in place changes nothing (changed: false).",
       inputSchema: z.object({
         qitemId: z.string().describe("The queue item to tag or correct"),
         add: z.array(z.string()).optional().describe("Exact tags to add, such as mission:<id>"),
         remove: z.array(z.string()).optional().describe("project:, mission: or slice: tags to take away in the same write"),
-        expectFilingTransitionId: z.number().int().positive().nullable().optional().describe("The filingTransitionId from the rig_queue_show you decided on (null when it had no correction). With it, any change to the item's filing since, even one back to the same tags, means nothing is written and you're told what it has now; without it, only a removed tag that's already gone is caught"),
+        expectFilingTransitionId: z.number().int().positive().nullable().optional().describe("With remove: the filingTransitionId from the rig_queue_show you decided on (null when it had no correction). Then any change to the item's filing since, even one back to the same tags, means nothing is written and you're told what it has now; without it, only a removed tag that's already gone is caught. An addition alone isn't checked"),
       }),
       annotations: DESTRUCTIVE,
     },

@@ -5,17 +5,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { Hono } from "hono";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { coreSchema } from "../src/db/migrations/001_core_schema.js";
-import { eventsSchema } from "../src/db/migrations/003_events.js";
-import { streamItemsSchema } from "../src/db/migrations/023_stream_items.js";
-import { queueItemsSchema } from "../src/db/migrations/024_queue_items.js";
-import { queueTransitionsSchema } from "../src/db/migrations/025_queue_transitions.js";
-import { inboxEntriesSchema } from "../src/db/migrations/026_inbox_entries.js";
-import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
-import { queueTargetRepoSchema } from "../src/db/migrations/039_queue_target_repo.js";
-import { i3IdentityProvenanceSchema } from "../src/db/migrations/067_i3_identity_provenance.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { queueRoutes } from "../src/routes/queue.js";
@@ -27,9 +17,7 @@ describe("correcting where a queue row is filed", () => {
   let app: Hono;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, [coreSchema, eventsSchema, streamItemsSchema, queueItemsSchema, queueTransitionsSchema, inboxEntriesSchema,
-      outboxEntriesSchema, queueTargetRepoSchema, i3IdentityProvenanceSchema]);
+    db = cloneAllMigrationsTestDb();   // every shipped migration, the filing version's column (241) included
     const bus = new EventBus(db);
     repo = new QueueRepository(db, bus);
     app = new Hono();
@@ -120,6 +108,9 @@ describe("correcting where a queue row is filed", () => {
     expect(typeof view).toBe("number");
     repo.claim({ qitemId: item.qitemId, destinationSession: "builder@rig" });
     repo.update({ qitemId: item.qitemId, actorSession: "builder@rig", transitionNote: "working on it" });
+    // A note can say anything, a tag change's own record included: it changes no tag, so the version stays.
+    repo.update({ qitemId: item.qitemId, actorSession: "builder@rig", transitionNote: 'tags changed: removed ["mission:b"]; added ["mission:z"]' });
+    repo.update({ qitemId: item.qitemId, actorSession: "builder@rig", transitionNote: 'tags added: ["mission:q"]' });
     expect((await change(item.qitemId, { add: ["review"] })).status).toBe(200);
     expect((await read(item.qitemId)).filingTransitionId).toBe(view);
     const fresh = await change(item.qitemId, { remove: ["mission:b"], add: ["mission:c"], expectFilingTransitionId: view });
@@ -128,6 +119,20 @@ describe("correcting where a queue row is filed", () => {
     expect(body.filingTransitionId).toBe((await read(item.qitemId)).filingTransitionId);
     expect(body.filingTransitionId).not.toBe(view);
     expect(tagsOf(item.qitemId)).toEqual(["review", "mission:c"]);
+  });
+
+  it("an addition from an earlier view isn't a correction: it lands after a newer filing change, and still moves the version", async () => {
+    const item = await row(["mission:a"]);
+    const view = (await read(item.qitemId)).filingTransitionId;
+    expect((await change(item.qitemId, { remove: ["mission:a"], add: ["mission:b"] }, "lead@rig")).status).toBe(200);
+    const moved = (await read(item.qitemId)).filingTransitionId;
+    const late = await change(item.qitemId, { add: ["slice:notes"], expectFilingTransitionId: view });
+    expect(late.status).toBe(200);
+    expect(tagsOf(item.qitemId)).toEqual(["mission:b", "slice:notes"]);
+    const after = (await read(item.qitemId)).filingTransitionId;
+    expect(typeof after).toBe("number");
+    expect(after).not.toBe(moved);
+    expect((await late.json()).filingTransitionId).toBe(after);
   });
 
   it("a retry of a correction that landed, sent with the same earlier view, is answered as already in place, not as a conflict", async () => {

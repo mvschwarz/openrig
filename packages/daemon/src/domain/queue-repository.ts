@@ -1033,8 +1033,8 @@ export interface QueueTagAddInput {
   /** Filing tags to remove in the same write (project:, mission:, slice: only; see changeTags). */
   remove?: readonly string[];
   /** The caller's earlier view of the row's filing: the filingTransitionId it read (null when no correction had been made). When
-   *  given and the row's filing changed since (even back to the same tags), a write that changes the filing fails with
-   *  `tags_changed`. Absent, only a removed tag that's already gone is caught. */
+   *  given and the row's filing changed since (even back to the same tags), a correction (one that removes a filing tag) fails with
+   *  `tags_changed`; an addition isn't checked. Absent, only a removed tag that's already gone is caught. */
   expectFilingTransitionId?: number | null;
   identityProvenance?: string | null;
   identityPrincipal?: string | null;
@@ -1864,6 +1864,8 @@ export class QueueRepository {
   private readonly hasEvidenceRefColumn: boolean;
   private readonly hasEvidenceRefRootsColumn: boolean;
   private readonly hasCloseEvidenceColumns: boolean;
+  /** Migration 241: the transition that last changed the row's filing (filingTransitionId). */
+  private readonly hasFilingTransitionColumn: boolean;
   private readonly hasMintingGenColumn: boolean;
   private readonly hasClaimedGenColumn: boolean;
   private readonly hasQueueTransitionsTable: boolean;
@@ -1991,6 +1993,7 @@ export class QueueRepository {
     this.hasEvidenceRefColumn = detectQueueColumn(db, "evidence_ref");
     this.hasEvidenceRefRootsColumn = detectQueueColumn(db, "evidence_ref_roots");
     this.hasCloseEvidenceColumns = detectQueueColumn(db, "close_evidence_ref") && detectQueueColumn(db, "close_evidence_ref_roots");
+    this.hasFilingTransitionColumn = detectQueueColumn(db, "filing_transition_id");
     this.hasQueueTransitionsTable = detectTable(db, "queue_transitions");
     this.hasErasedIdsTable = detectTable(db, "queue_erased_ids");
     const transitionColumns = this.hasQueueTransitionsTable
@@ -6341,20 +6344,13 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
    * (a retry), nothing is written and `tags_changed` says what the row has now, so a correction never overwrites a newer one.
    */
   /** The transition that last changed this row's filing (a project:, mission: or slice: tag added or removed through tag), or null
-   *  when none has since it was created. It moves with every filing change, a change back to the same tags included, and not with
-   *  notes, state changes or other tags: the version a correction from an earlier view is checked against. */
+   *  when none has since it was created. The tag write records it on the row in the same transaction (migration 241), so it moves
+   *  with every filing change, one back to the same tags included, and never with a note's text, a state change or another tag: the
+   *  version a correction from an earlier view is checked against. A store without the column reads null. */
   filingTransitionId(qitemId: string): number | null {
-    const rows = this.db.prepare(
-      "SELECT transition_id, transition_note FROM queue_transitions WHERE qitem_id = ? AND (transition_note LIKE 'tags changed: %' OR transition_note LIKE 'tags added: %') ORDER BY transition_id DESC",
-    ).all(qitemId) as Array<{ transition_id: number; transition_note: string }>;
-    for (const row of rows) {
-      if (row.transition_note.startsWith("tags changed: ")) return row.transition_id;   // a correction always removes a filing tag
-      try {
-        const added: unknown = JSON.parse(row.transition_note.slice("tags added: ".length));
-        if (Array.isArray(added) && added.some((tag) => typeof tag === "string" && FILING_TAG.test(tag))) return row.transition_id;
-      } catch { /* a note that isn't the add's own record changes no filing */ }
-    }
-    return null;
+    if (!this.hasFilingTransitionColumn) return null;
+    const row = this.db.prepare("SELECT filing_transition_id FROM queue_items WHERE qitem_id = ?").get(qitemId) as { filing_transition_id: number | null } | undefined;
+    return typeof row?.filing_transition_id === "number" ? row.filing_transition_id : null;
   }
 
   addTags(input: QueueTagAddInput): { item: QueueItem; added: string[]; removed: string[]; changed: boolean } {
@@ -6391,9 +6387,10 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     }
     const removed = toRemove;
     if (added.length === 0 && removed.length === 0) return { added, removed, persistedEvents: [] };
-    // From an earlier view: any filing change since it (one back to the same tags included) means this one is stale.
+    // From an earlier view: a correction (it removes a filing tag) after any filing change since that view, one back to the same
+    // tags included, is stale. An addition removes nothing, so it isn't checked; it still moves the version.
     const filingChange = removed.length > 0 || added.some((tag) => FILING_TAG.test(tag));
-    if (input.expectFilingTransitionId !== undefined && filingChange) {
+    if (input.expectFilingTransitionId !== undefined && removed.length > 0) {
       const now = this.filingTransitionId(input.qitemId);
       if (now !== input.expectFilingTransitionId) {
         throw new QueueRepositoryError("tags_changed",
@@ -6403,7 +6400,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     }
     const after = [...existing.filter((tag) => !removed.includes(tag)), ...added];
     this.db.prepare("UPDATE queue_items SET tags = ? WHERE qitem_id = ?").run(JSON.stringify(after), input.qitemId);
-    this.transitionLog.append({
+    const transition = this.transitionLog.append({
       qitemId: input.qitemId,
       state: qitem.state,
       actorSession: input.actorSession,
@@ -6416,6 +6413,10 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
       identityPrincipal: input.identityPrincipal ?? null,
       writerRuntime: input.writerRuntime,
     });
+    // The filing version moves with this write itself, in its transaction (filingTransitionId).
+    if (filingChange && this.hasFilingTransitionColumn) {
+      this.db.prepare("UPDATE queue_items SET filing_transition_id = ? WHERE qitem_id = ?").run(transition.transitionId, input.qitemId);
+    }
     const persistedEvent = this.eventBus.persistWithinTransaction({
       type: "queue.updated",
       qitemId: input.qitemId,
