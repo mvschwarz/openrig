@@ -38,10 +38,10 @@ From 0.8.4 or earlier, read [0.8.5's Before you upgrade](https://github.com/mvsc
 
 ## For the agent doing the upgrade
 
-Run the upgrade where the daemon runs, with the same `OPENRIG_HOME`. If the daemon was started with `--db` or `OPENRIG_DB`, set `DB=` to that path first; the block keeps it. If systemd or launchd runs the daemon, use [0.8.0's manager steps](https://github.com/mvschwarz/openrig/releases/tag/v0.8.0) with `@openrig/cli@0.8.6` instead.
+Run the upgrade where the daemon runs, with the same `OPENRIG_HOME`. The first line reads this shell's database path (`OPENRIG_DB`, legacy `RIGGED_DB`, or the configured one), never a value left from an earlier run. If the daemon was started with `--db`, or with `OPENRIG_DB` or `RIGGED_DB` set differently from this shell, replace that line with `DB="<that path>" &&`. If systemd or launchd runs the daemon, use [0.8.0's manager steps](https://github.com/mvschwarz/openrig/releases/tag/v0.8.0) with `@openrig/cli@0.8.6` instead.
 
 ```sh
-DB="${DB:-$(rig config get db.path)}" &&
+DB="$(rig config get db.path)" &&
 STOP="$(rig daemon stop)" && printf '%s\n' "$STOP" &&
 { printf '%s\n' "$STOP" | grep -qx 'Daemon stopped' || { echo "The stop wasn't confirmed clean; see 0.8.0's steps." >&2; false; }; } &&
 BACKUP="$DB.before-0.8.6-$(date -u +%Y%m%dT%H%M%SZ)" &&
