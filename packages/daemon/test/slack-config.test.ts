@@ -1,9 +1,11 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import fs from "node:fs";
+import * as fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { loadConfig, saveConfig, configFileExists, staticReadiness, DEFAULT_CONFIG } from "../src/domain/gateway/slack/config.js";
 import { parseEnvFile, resolveSecret, checkEnvFilePermissions, type SecretFsOps } from "../src/domain/gateway/slack/secrets.js";
+
+vi.mock("node:fs", async original => ({ ...await original<typeof import("node:fs")>() }));
 
 describe("Slice-11 config — first-class + honest unconfigured (item 5)", () => {
   let home: string;
@@ -30,11 +32,13 @@ describe("Slice-11 config — first-class + honest unconfigured (item 5)", () =>
 
   it("saves a writable Slack mount when creating its sibling reports EROFS", () => {
     const file = saveConfig({ ...DEFAULT_CONFIG, channel: "C_OLD" }, home), open = fs.openSync.bind(fs);
+    let injected = false;
     const fault = vi.spyOn(fs, "openSync").mockImplementation((target, flags, mode) => {
-      if (String(target).startsWith(`${file}.tmp-`)) throw Object.assign(new Error("read-only filesystem"), { code: "EROFS" });
+      if (String(target).startsWith(`${file}.tmp-`)) { injected = true; throw Object.assign(new Error("read-only filesystem"), { code: "EROFS" }); }
       return open(target, flags, mode);
     });
     try { saveConfig({ ...DEFAULT_CONFIG, channel: "C_NEW" }, home); } finally { fault.mockRestore(); }
+    expect(injected).toBe(true);
     expect(loadConfig(home, { strict: true }).channel).toBe("C_NEW");
     expect(fs.readdirSync(home)).toEqual(["slack-connector.json"]);
   });
