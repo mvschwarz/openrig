@@ -190,6 +190,8 @@ export interface RiggedConfig {
     historyLimit: number;
     fixedGeometry: boolean;
     inheritTmuxEnvironment: boolean;
+    /** macOS `--window` launcher app: unset keeps automatic detection; ghostty, terminal, or iterm2 wins over it. */
+    macosApp: "" | "ghostty" | "terminal" | "iterm2";
   };
   // Slice 15 (OPR.0.7.0.15) — the ONE switch for compact command-output
   // defaults (default off: today's output). Read by the CLI only; the daemon
@@ -250,6 +252,7 @@ export interface RiggedConfig {
     eventsDays: number;
     closedContentDays: number;
     closedMetadataDays: number;
+    sendLogTextDays: number;
     erasureLedger: string;
     batchSize: number;
   };
@@ -411,6 +414,7 @@ const DEFAULTS = {
     historyLimit: 10000,
     fixedGeometry: false,
     inheritTmuxEnvironment: false,
+    macosApp: "",
   },
   // Slice 15 — compact command-output defaults OFF until the switch is on.
   output: {
@@ -465,6 +469,7 @@ const DEFAULTS = {
     eventsDays: 0,
     closedContentDays: 0,
     closedMetadataDays: 0,
+    sendLogTextDays: 90,
     erasureLedger: "",
     batchSize: 500,
   },
@@ -615,6 +620,8 @@ export const VALID_KEYS = [
   "terminal.history_limit",
   "terminal.fixed_geometry",
   "terminal.inherit_tmux_environment",
+  // macOS window launcher app choice; CLI-read, twin of the daemon key (#5642).
+  "terminal.macos_app",
   // Slice 15 — compact command-output defaults; lockstep with the daemon twin.
   "output.compact",
   "output.whoami_peers",
@@ -658,6 +665,8 @@ export const VALID_KEYS = [
   // lockstep with the daemon twin.
   "retention.closed_content_days",
   "retention.closed_metadata_days",
+  // A completed send-log message's text goes N days after it was sent; 90 (default), 0 keeps it; lockstep with the daemon twin.
+  "retention.send_log_text_days",
   // Queue erasure's ledger file (JSON lines of erased ids and actions); empty keeps none; lockstep with the daemon twin.
   "retention.erasure_ledger",
   "stream.intake",
@@ -779,6 +788,7 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "terminal.history_limit": { primary: "OPENRIG_TERMINAL_HISTORY_LIMIT" },
   "terminal.fixed_geometry": { primary: "OPENRIG_TERMINAL_FIXED_GEOMETRY" },
   "terminal.inherit_tmux_environment": { primary: "OPENRIG_TERMINAL_INHERIT_TMUX_ENVIRONMENT" },
+  "terminal.macos_app": { primary: "OPENRIG_TERMINAL_MACOS_APP" },
   "output.compact": { primary: "OPENRIG_OUTPUT_COMPACT" },
   "output.whoami_peers": { primary: "OPENRIG_OUTPUT_WHOAMI_PEERS" },
   "output.rebuild_recaps": { primary: "OPENRIG_OUTPUT_REBUILD_RECAPS" },
@@ -810,6 +820,7 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "retention.events_days": { primary: "OPENRIG_RETENTION_EVENTS_DAYS" },
   "retention.closed_content_days": { primary: "OPENRIG_RETENTION_CLOSED_CONTENT_DAYS" },
   "retention.closed_metadata_days": { primary: "OPENRIG_RETENTION_CLOSED_METADATA_DAYS" },
+  "retention.send_log_text_days": { primary: "OPENRIG_RETENTION_SEND_LOG_TEXT_DAYS" },
   "retention.erasure_ledger": { primary: "OPENRIG_RETENTION_ERASURE_LEDGER" },
   "stream.intake": { primary: "OPENRIG_STREAM_INTAKE" },
   "retention.batch_size": { primary: "OPENRIG_RETENTION_BATCH_SIZE" },
@@ -914,6 +925,7 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "terminal.history_limit": ["terminal", "historyLimit"],
   "terminal.fixed_geometry": ["terminal", "fixedGeometry"],
   "terminal.inherit_tmux_environment": ["terminal", "inheritTmuxEnvironment"],
+  "terminal.macos_app": ["terminal", "macosApp"],
   "output.compact": ["output", "compact"],
   "output.whoami_peers": ["output", "whoamiPeers"],
   "output.rebuild_recaps": ["output", "rebuildRecaps"],
@@ -944,6 +956,7 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "retention.events_days": ["retention", "eventsDays"],
   "retention.closed_content_days": ["retention", "closedContentDays"],
   "retention.closed_metadata_days": ["retention", "closedMetadataDays"],
+  "retention.send_log_text_days": ["retention", "sendLogTextDays"],
   "retention.erasure_ledger": ["retention", "erasureLedger"],
   "stream.intake": ["stream", "intake"],
   "retention.batch_size": ["retention", "batchSize"],
@@ -1241,6 +1254,12 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
       throw new Error(`Invalid value for terminal.tmux_server: must be "inherit" or "isolated", got "${raw}"`);
     }
   },
+  "terminal.macos_app": (raw, value) => {
+    // Check the typed value: a hand-edited ["iterm2"] stringifies to a valid raw.
+    if (typeof value !== "string" || (value !== "" && value !== "ghostty" && value !== "terminal" && value !== "iterm2")) {
+      throw new Error(`Invalid value for terminal.macos_app: must be "", "ghostty", "terminal", or "iterm2", got "${raw}"`);
+    }
+  },
   "daemon.db_conflict": (raw) => {
     if (raw !== "warn" && raw !== "stop") throw new Error("daemon.db_conflict must be warn or stop");
   },
@@ -1470,6 +1489,14 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
   "retention.closed_metadata_days": (raw, coerced) => {
     if (!/^-?\d+$/.test((raw ?? "").trim()) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 0) {
       throw new Error(`Invalid value for retention.closed_metadata_days: must be an integer >= 0 (0 keeps the rows), got "${raw}"`);
+    }
+  },
+  "retention.send_log_text_days": (raw, coerced) => {
+    // A saved 1000000000000000000000 reads back from the file as the number 1e21, written "1e+21": the same whole number,
+    // so it's kept, never swapped for the 90-day default that would remove text this setting keeps.
+    const r = (raw ?? "").trim();
+    if (!(/^-?\d+$/.test(r) || r === String(coerced)) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 0) {
+      throw new Error(`Invalid value for retention.send_log_text_days: must be an integer >= 0 (0 keeps the text), got "${raw}"`);
     }
   },
   // Empty (the default) keeps no erasure ledger; otherwise an absolute file path, kept outside the backed-up data.
@@ -1748,6 +1775,7 @@ export class ConfigStore {
         historyLimit: v("terminal.history_limit") as number,
         fixedGeometry: v("terminal.fixed_geometry") as boolean,
         inheritTmuxEnvironment: v("terminal.inherit_tmux_environment") as boolean,
+        macosApp: v("terminal.macos_app") as "" | "ghostty" | "terminal" | "iterm2",
       },
       output: {
         compact: v("output.compact") as boolean,
@@ -1782,6 +1810,7 @@ export class ConfigStore {
         eventsDays: v("retention.events_days") as number,
         closedContentDays: v("retention.closed_content_days") as number,
         closedMetadataDays: v("retention.closed_metadata_days") as number,
+        sendLogTextDays: v("retention.send_log_text_days") as number,
         erasureLedger: v("retention.erasure_ledger") as string,
         batchSize: v("retention.batch_size") as number,
       },

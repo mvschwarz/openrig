@@ -38,6 +38,8 @@ export async function api(path, init = {}) {
     // went, and how. Dropped here, the card lost its "Sent to … to judge." line.
     ...(typeof body?.sentTo === "string" ? { sentTo: body.sentTo } : {}), ...(body?.passedOn === true ? { passedOn: true } : {}),
     ...(body?.toConversation === true ? { toConversation: true } : {}), ...(body?.notNotified === true ? { notNotified: true } : {}),
+    // A retried Accept on a context repair: Core's outcome (Fixed, Not fixed yet, Not applied). Dropped here, the card read a plain "Answered".
+    ...(isObj(body?.repair) ? { repair: body.repair } : {}),
     // A pick that reached a seat's permission prompt after it ended (Needs you's 409 'ended'): the seat whose terminal may still take it, so
     // the line links it. Dropped here, the page said "answer in its terminal." with no link.
     ...(typeof body?.terminalOf === "string" && /^[^\s@/]{1,128}@[^\s@/]{1,128}$/.test(body.terminalOf) ? { terminalOf: body.terminalOf } : {}),

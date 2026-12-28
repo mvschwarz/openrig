@@ -178,9 +178,9 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
         : { ok: false, reason: "missing_sidecar" };
     }
     if (!state.sessionFile) return { ok: false, reason: "missing_sidecar" };
-    // OMP announces a future path before its first persisted turn. A path
-    // that does not exist cannot be used as a resume token.
-    if (this.runtime === "omp" && !this.fs.exists(state.sessionFile)) return { ok: false, reason: "missing_sidecar" };
+    // OMP and Pi announce a future path before their first persisted turn. A
+    // path that does not exist cannot be used as a resume token.
+    if ((this.runtime === "omp" || this.runtime === "pi") && !this.fs.exists(state.sessionFile)) return { ok: false, reason: "missing_sidecar" };
     return { ok: true, sessionFile: state.sessionFile };
   }
 
@@ -478,13 +478,14 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
         return { ok: false, error: `${this.runtime} launch: the runner reported a malformed session file (${validation.error})` };
       }
 
-      // OMP lazily creates its JSONL on the first persisted turn. Readiness
-      // is real, but until then there is no history to resume after a reboot.
+      // OMP lazily creates its JSONL on the first persisted turn, and Pi at its
+      // first user message. Readiness is real, but until then there is no
+      // history to resume after a reboot.
       authorizedLaunchSucceeded = true;
       const warnings = authorityUnavailable ? [dispatchedWithoutAuthority
         ? "Native command dispatched; run-bound reporting could not be confirmed. Cleanup of its grant was attempted; nothing was replayed."
         : "Run-bound reporting unavailable; using existing unbound install-token reporting."] : undefined;
-      if (this.runtime === "omp" && !this.fs.exists(validation.token)) return { ok: true, appliedLaunch,
+      if ((this.runtime === "omp" || this.runtime === "pi") && !this.fs.exists(validation.token)) return { ok: true, appliedLaunch,
         ...(authority ? { activityGrantId: authority.grantId } : {}), ...(warnings ? { warnings } : {}) };
       return { ok: true, resumeToken: validation.token, resumeType: this.resumeType, appliedLaunch,
         ...(authority ? { activityGrantId: authority.grantId } : {}), ...(warnings ? { warnings } : {}) };

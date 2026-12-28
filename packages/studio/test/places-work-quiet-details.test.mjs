@@ -60,7 +60,7 @@ test('no After line unless an order is recorded',()=>{
 test('identical consecutive history lines read as one (a run of the same step is one line with its count)',async()=>{
   const {historyRuns}=await import('../web/places/work/view.mjs');
   const src=fs.readFileSync(new URL('../web/places/work/index.mjs',import.meta.url),'utf8');
-  assert.ok(src.includes('historyRuns(d.history, i, d.ending, named)'),'the item page renders history through historyRuns (with how the item ended)');
+  assert.ok(src.includes('historyRuns(s.history, i, s.ending, named)'),'the item page renders history through historyRuns (with how the item ended)');
   const h=(state,at)=>({state,at,by:null});
   const runs=historyRuns([h('pending','2026-11-16T00:50:00Z'),h('pending','2026-11-16T00:50:00Z'),h('pending','2026-11-16T00:51:00Z'),h('done','2026-11-16T01:00:00Z'),h('pending','2026-11-16T01:05:00Z')],{});
   assert.deepEqual(runs.map((r)=>[r.label,r.count]),[['Pending',3],['Done',1],['Pending',1]],'a later repeat after a change stays its own line');
@@ -109,7 +109,7 @@ test('the item page shows Started: <slice> → in place of "not in a slice", and
   assert.ok(src.includes('Started: ${gi("slice")}${started.title} →</a>'), "Started: <slice> → (a template part: escaped by lit-html)");
   // The state chip sits beside the title, and the Ended here line follows straight under them.
   assert.ok(src.includes('${itemChip(i)}${'));
-  assert.ok(src.includes('</div>${\n      d.startedSlice?.ending && !d.ending ? legacy(endingHtml(d.startedSlice.ending, ctx, named)) : ""}'));
+  assert.ok(src.includes('</div>${\n      s.startedSlice?.ending && !s.ending ? legacy(endingHtml(s.startedSlice.ending, ctx, named)) : ""}'));
 });
 
 // An origin row in this exact shape has no tags; its children record request/project/mission membership.

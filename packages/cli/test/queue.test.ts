@@ -3123,6 +3123,14 @@ describe("rig queue CLI", () => {
       expect(help).toContain("--state canceled takes no reason, except 'superseded'");
     });
 
+    it("resolve --help names a wait on another host's item among the gates it ends, and update --help says the wait follows a handoff", async () => {
+      const { deps } = makeDeps();
+      const program = createProgram({ queueDeps: deps });
+      const help = (name: string) => program.commands.find((c) => c.name() === "queue")!.commands.find((c) => c.name() === name)!.helpInformation().replace(/\s+/g, " ");
+      expect(help("resolve")).toContain("(external:, fold:, auth:, or host:<host>/<qitem-id>, an item on another host)");
+      expect(help("update")).toContain("or moves the wait to its successor when it was handed off");
+    });
+
     it("update without --resolution sends no resolution", async () => {
       const { deps, calls } = makeDeps();
       const program = createProgram({ queueDeps: deps });
