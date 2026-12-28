@@ -388,8 +388,10 @@ export async function fetchShim(html, read, bounds) {
   const page = String(html), tags = scanTags(page);
   // Only script code that runs: the bodies of the page's classic and module <script> elements (an inlined script's code is one of them by
   // now), never a data block (type="application/json", "application/ld+json") or a template.
-  const runs = (/** @type {{ at: number, end: number }} */ t) => { const ty = /\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(page.slice(t.at, t.end));
-    const v = (ty ? ty[1] ?? ty[2] ?? ty[3] ?? "" : "").trim().toLowerCase(); return /^(?:|module|(?:text|application)\/(?:javascript|ecmascript))$/.test(v); };
+  // Its type read from the scanner's own attributes (as the inlining above reads it), never a second parser: no type, "module", or a
+  // text/ or application/ JavaScript or ECMAScript type.
+  const attr = (/** @type {any} */ t, /** @type {string} */ name) => String(t.attrs?.find((/** @type {any} */ x) => x.name === name)?.value ?? "");
+  const runs = (/** @type {any} */ t) => /^(?:|module|(?:text|application)\/(?:javascript|ecmascript))$/.test(attr(t, "type").trim().toLowerCase());
   const code = tags.filter((t) => t.name === "script" && t.body && runs(t)).map((t) => page.slice(t.body.from, t.body.to)).join("\n");
   // Each file by its path (read once), with the names the page wrote for it: the answer is keyed by those, as the page will ask for them.
   const want = /** @type {Map<string, Set<string>>} */ (new Map());
@@ -417,13 +419,17 @@ export async function fetchShim(html, read, bounds) {
     + `const go=window.fetch&&window.fetch.bind(window);window.fetch=(i,o)=>{const f=of(i);if(!f)return go(i,o);const q=R&&i instanceof R,m=String((o&&o.method)||(q?i.method:"GET")).toUpperCase();if(m!=="GET")return go(i,o);`
     + `const g=(o&&o.signal)||(q?i.signal:null);if(g&&g.aborted)return Promise.reject(g.reason!==undefined?g.reason:new DOMException("The operation was aborted.","AbortError"));`
     + `const s=atob(f[1]),b=new Uint8Array(s.length);for(let j=0;j<s.length;j++)b[j]=s.charCodeAt(j);return Promise.resolve(new Response(b,{status:200,headers:{"content-type":f[0]}}))}})();</script>`;
-  if (script.length > bounds.room) return null;
   // At the top of <head> (else right after <html>, else at the start), found by the same scanner, so a <head> in a comment isn't it; after
-  // the page's own <meta charset> when it has one, so the charset stays where the browser looks for it (its first 1024 bytes).
+  // the page's own charset declaration when it has one (<meta charset>, or the http-equiv form), so the charset stays where the browser
+  // looks for it (its first 1024 bytes).
   const head = tags.find((t) => t.name === "head"), root = tags.find((t) => t.name === "html");
-  const charset = tags.find((t) => t.name === "meta" && /\bcharset\s*=/i.test(page.slice(t.at, t.end)));
+  const charset = tags.find((t) => t.name === "meta" && (t.attrs?.some((/** @type {any} */ x) => x.name === "charset")
+    || (/^content-type$/i.test(attr(t, "http-equiv").trim()) && /charset\s*=/i.test(attr(t, "content")))));
   const at = charset ? charset.end : head ? head.end : root ? root.end : (/^\s*<!doctype[^>]*>/i.exec(page)?.[0].length ?? 0);
-  // Never after the page's first script, which may fetch as it runs.
-  const first = tags.find((t) => t.name === "script"), pos = first && first.at < at ? first.at : at;
-  return { html: page.slice(0, pos) + script + page.slice(pos), n };
+  // Never after the page's first script, which may fetch as it runs. Moved ahead of a charset declaration that comes after that script, a
+  // copy of the declaration goes first (the answer's script is ASCII), so the browser still finds it within its first 1024 bytes.
+  const first = tags.find((t) => t.name === "script"), early = !!first && first.at < at, pos = early ? /** @type {any} */ (first).at : at;
+  const copy = early && charset && charset.at >= /** @type {any} */ (first).at ? page.slice(charset.at, charset.end) : "";
+  if (script.length + copy.length > bounds.room) return null;
+  return { html: page.slice(0, pos) + copy + script + page.slice(pos), n };
 }

@@ -220,3 +220,17 @@ test("the shim: an unmatched request goes on untouched before its options are re
   await assert.rejects(fetch(new Request("https://page.example/dir/stops.json", { signal: ac.signal })), (e) => e?.name === "AbortError", "a Request's own aborted signal too");
   assert.equal(await (await fetch("stops.json")).text(), "{}");
 });
+
+test("the shim: a data-type attribute isn't the script's type; moved ahead of a late charset declaration, a copy of it goes first", async () => {
+  const { fetchShim } = await import("../server/places/lib/inline-page.mjs");
+  const asked = []; const read = async (p) => { asked.push(p); return new TextEncoder().encode("{}"); };
+  await fetchShim(`<html><head></head><body><script data-type="x">fetch("a.json")</script></body></html>`, read, { left: 1e6, room: 1e6 });
+  assert.deepEqual(asked, ["a.json"], "a script with only data-type runs, so its names count");
+  const late = await fetchShim(`<html><head><script>fetch("a.json")</script><meta charset="utf-8"><title>é</title></head></html>`, read, { left: 1e6, room: 1e6 });
+  assert.match(late.html, /^<html><head><meta charset="utf-8"><script>\(\(\)=>\{const F=/, "the charset first, then the answer, then the page's own script");
+  assert.match(late.html, /<\/script><script>fetch\("a\.json"\)<\/script><meta charset="utf-8">/, "the page's own declaration stays where it was");
+  const equiv = await fetchShim(`<html><head><script>fetch("a.json")</script><meta http-equiv="Content-Type" content="text/html; charset=utf-8"></head></html>`, read, { left: 1e6, room: 1e6 });
+  assert.match(equiv.html, /^<html><head><meta http-equiv="Content-Type" content="text\/html; charset=utf-8"><script>\(\(\)=>/, "the http-equiv form too");
+  const early = await fetchShim(`<html><head><meta charset="utf-8"><script>fetch("a.json")</script></head></html>`, read, { left: 1e6, room: 1e6 });
+  assert.equal((early.html.match(/<meta charset/g) ?? []).length, 1, "a charset already first isn't copied");
+});
