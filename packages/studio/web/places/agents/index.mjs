@@ -1424,7 +1424,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     // xterm takes this while it runs, so switching never reconnects the terminal or loses its scrollback.
     applyScreenReader = () => {
       term.options.screenReaderMode = screenReader;
-      if (screenReader) announceOutput(term, Terminal.strings.tooMuchOutput);
+      if (screenReader) announceOutput(term);
     };
     applyScreenReader();
     // xterm's real row height for this font, measured once it has drawn, then the fit again with it.

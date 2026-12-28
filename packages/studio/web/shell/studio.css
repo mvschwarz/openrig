@@ -760,11 +760,12 @@ openrig-shell:not([narrow]) .v2a-crumbs li.v2-phone-only + li::before{content:no
 .v2a-composer textarea{min-height:44px;background:var(--or-panel)}
 /* Terminal: the frame, the LIVE line, Watch | Type, the terminal, the footer. */
 .v2a-term{margin:20px 28px 24px}
-.v2a-termbar{gap:12px;margin-bottom:12px}
+.v2a-termbar{position:relative;gap:12px;margin-bottom:12px}
 .v2a-live{display:inline-flex;align-items:center;gap:8px;min-width:0;color:var(--or-muted);font-family:var(--or-sans);font-size:var(--or-meta-size);line-height:var(--or-meta-lh);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}   /* sentence case */
 .v2a-tmore{display:flex;flex:none;margin-right:auto;white-space:normal}   /* "…" beside the LIVE line: unseen until focused, open, or something in it is on */
 .v2a-tmore:not([data-on],:focus-within,:has([open])){position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 .v2a-tmore .or-menu > summary{min-width:32px;height:32px}
+.v2a-tmore :is(or-menu,.or-menu){position:static}   /* its menu hangs from the bar's left edge: from the button's, a long LIVE line pushed it off the screen */
 .tv .xterm-accessibility{overflow:clip}   /* screen reader mode's unseen rows are in the page's font, so they can run wider than the terminal */
 .v2a-seg{flex:none}
 /* The working folder keeps its case (mono, the text colour) and gives way first; "started …" in the sans line. */
@@ -813,8 +814,6 @@ openrig-shell[narrow] .v2a-composer{padding:8px 12px}
    the line under the name, and the composer sat mid-screen. The frame's own padding is 16 above and 16 + the 64px bar below. */
 openrig-shell[narrow] .agentview.v2a{min-height:calc(100dvh - var(--or-topbar,52px) - 64px - 32px - env(safe-area-inset-bottom,0px))}
 openrig-shell[narrow] .v2a-term{margin:12px 16px 16px}
-openrig-shell[narrow] .v2a-termbar{position:relative}
-openrig-shell[narrow] .v2a-tmore :is(or-menu,.or-menu){position:static}   /* its menu hangs from the bar's left edge: from the button's, a long LIVE line pushed it off the screen */
 openrig-shell[narrow] .v2a-cols{grid-template-columns:minmax(0,1fr)}
 openrig-shell[narrow] .v2a-remove{margin-left:0}
 /* A short page (a laptop's browser window at 300-520 px; index.mjs marks it data-short as it measures the page): the header keeps the

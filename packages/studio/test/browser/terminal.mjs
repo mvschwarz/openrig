@@ -191,6 +191,14 @@ window.harness.run = async () => {
   check("in Watch, a prompt at the end of a long output is announced with the lines just before it", announced().endsWith("line 60\nRun npm publish?\n❯ 1. Yes\n2. No") && !announced().includes("line 40\n"), announced().slice(-200));
   await until(() => !announced(), 3000); agentSays("Approve? y or n\r\n"); await until(announced, 3000);
   check("and the next prompt is announced on its own", announced().trim() === "Approve? y or n", announced().slice(0, 200));
+  // Output with xterm's own words for dropped lines in it was taken for dropped lines, and read again every second.
+  await until(() => !announced(), 3000); agentSays("Too much output to announce, navigate to rows manually to read\r\n"); await until(announced, 3000); await until(() => !announced(), 3000);
+  check("output that quotes xterm's words for dropped lines is announced once", !(await until(announced, 2500)), announced().slice(0, 200));
+  main().querySelector("#tlive").append(" · ~/code/site/a-long-worktree-name/packages/studio/web/places/agents/and/a/few/more/folders · started 26 Nov, 4:20 PM");
+  dots().focus(); dots().click(); await until(() => document.activeElement === srItem(), 2000);
+  const panel = more().querySelector(".or-menu-panel").getBoundingClientRect(), termBar = main().querySelector(".v2a-termbar").getBoundingClientRect();
+  check("its menu stays inside the bar beside a long LIVE line", panel.left >= termBar.left && panel.right <= termBar.right, `${panel.left}-${panel.right} in ${termBar.left}-${termBar.right}`);
+  dots().click();
   await choose(); dots().blur();
   check("turning it off says so", more().querySelector('[role="status"]').textContent === "Screen reader mode is off.");
   check("turning it off takes the rows away, and the button goes unseen again", srRows().length === 0 && !seen());
