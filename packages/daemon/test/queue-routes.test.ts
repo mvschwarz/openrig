@@ -4030,6 +4030,35 @@ describe("queue routes", () => {
       expect(queueRepo.getById((await create(["mission:pottery-website"])).qitemId)!.tags).toEqual(["mission:pottery-website", "project:alpha"]);
     });
 
+    // The uncatalogued fallback is for a workspace with no catalog at all. A catalog that's there but can't be read as a file (a
+    // link to nothing) isn't that: nothing is added, never the workspace's own project. A link to a real catalog file is that catalog.
+    it.skipIf(process.platform === "win32")("a catalog that's a link to nothing adds no project; an absent one keeps the uncatalogued fallback", async () => {
+      temporaryWorkspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "openrig-project-from-mission-dangling-")));
+      fs.writeFileSync(path.join(temporaryWorkspace, "project.yaml"), "id: solo\n");
+      fs.mkdirSync(path.join(temporaryWorkspace, "missions", "pottery-website", "slices", "01-site"), { recursive: true });
+      fs.writeFileSync(path.join(temporaryWorkspace, "missions", "pottery-website", "SPEC.md"), "# Pottery website\n");
+      const catalog = path.join(temporaryWorkspace, "workspace.yaml");
+      app = buildApp({ eventBus: bus, queueRepo, inboxHandler: inbox, outboxHandler: outbox,
+        settingsStore: { resolveOne: (key) => ({ value: key === "workspace.root" ? temporaryWorkspace : key === "workspace.catalog_path" ? catalog : null }) } });
+      const create = async () => {
+        const res = await app.request("/api/queue/create", { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "lead@starter" },
+          body: JSON.stringify({ sourceSession: "lead@starter", destinationSession: "build@starter", body: "build v1", tags: ["mission:pottery-website"], nudge: false }) });
+        expect([200, 201]).toContain(res.status);
+        return queueRepo.getById(((await res.json()) as { qitemId: string }).qitemId)!.tags;
+      };
+      // No catalog: the workspace is its one project.
+      expect(await create()).toEqual(["mission:pottery-website", "project:solo"]);
+      // A catalog that links to nothing: nothing added.
+      fs.symlinkSync(path.join(temporaryWorkspace, "gone.yaml"), catalog);
+      expect(await create()).toEqual(["mission:pottery-website"]);
+      // The link now reaches a catalog that lists the project holding the mission: that catalog places it.
+      fs.mkdirSync(path.join(temporaryWorkspace, "alpha", "missions", "pottery-website"), { recursive: true });
+      fs.writeFileSync(path.join(temporaryWorkspace, "alpha", "missions", "pottery-website", "SPEC.md"), "# Pottery website\n");
+      fs.writeFileSync(path.join(temporaryWorkspace, "alpha", "project.yaml"), "id: alpha\n");
+      fs.writeFileSync(path.join(temporaryWorkspace, "gone.yaml"), "projects:\n  - id: alpha\n    root: alpha\n");
+      expect(await create()).toEqual(["mission:pottery-website", "project:alpha"]);
+    });
+
     it("selects the seat's project as work-install does, or says why none was selected (#3320)", async () => {
       temporaryWorkspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "openrig-whoami-work-project-")));
       const catalog = path.join(temporaryWorkspace, "workspace.yaml");

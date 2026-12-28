@@ -338,8 +338,10 @@ function missionLevel(el, r, d, plan, ctx, signal, planQ) {
     missionMain(sp.work, r, d, shown, ctx, signal);
     if (sp.side) render(html`<h3 class="h3s">${LW_WORDS.latest}</h3>${feedTpl({ rows: feedRows(one, r.project ?? ""), latest: latestOf(o.steps, o.now), live: true, ctx, project: r.project ?? "", key: body, now: o.now, compact: true, r, within: one })}`, sp.side);
   };
-  const headOf = (/** @type {any} */ p) => ({ missionTitle: p.mission?.title ?? m.id, views: viewsOf(r, stepsRecorded([{ slices: p.slices }])) });
-  const head = { at: 2, project: r.project ?? m.project ?? "", projectTitle: m.projectTitle ?? "", mission: m.id, ...headOf(plan) };
+  // The heading's names and views as a plan gives them: the first draw's, then each fresh plan's (a renamed mission or project included).
+  const headOf = (/** @type {any} */ p) => ({ projectTitle: p.mission?.projectTitle ?? "", missionTitle: p.mission?.title ?? m.id,
+    views: viewsOf(r, stepsRecorded([{ slices: p.slices }])) });
+  const head = { at: 2, project: r.project ?? m.project ?? "", mission: m.id, ...headOf(plan) };
   // Live isn't redrawn by the shell (it keeps the feed's scroll): after the instant draw from the page cache, the plan (it carries the
   // mission's items) is read fresh once and with each reread, and painted in place with the heading and views it gives, unless a later
   // read was painted already.
