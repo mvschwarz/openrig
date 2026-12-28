@@ -18,7 +18,9 @@ const T0 = Date.parse("2026-12-08T15:00:00.000Z");
 async function studio(t, { coreDelayMs = 0 } = {}) {
   // The Machines place is one per process, with its own kept list and agents: each studio starts without box2's, and leaves none behind.
   machinesPlace.drop("box2"); t.after(() => machinesPlace.drop("box2"));
-  const s = { clock: T0, prompt: false, psFails: false, psReads: 0, stopped: false, workFails: false, paired: /** @type {string | null} */ (null) };
+  const s = { clock: T0, prompt: false, psFails: false, psReads: 0, stopped: false, workFails: false, paired: /** @type {string | null} */ (null),
+    // s.held: box2's agents read waits on it; s.answers: the queue's aggregate hears box2 answer ok (set by the held read as it starts).
+    held: /** @type {Promise<void> | null} */ (null), answers: false, heldReads: 0 };
   const node = () => ({ logicalId: "x.lead", canonicalSessionName: "lead@team", runtime: "codex", startupStatus: "ready",
     activityState: s.prompt ? { display: "needs-input", needsInput: { reason: "selection_prompt" } } : { display: "idle" } });
   const cfg = { ...CFG, agentRigs: "all", lead: "lead@team" };
@@ -35,8 +37,11 @@ async function studio(t, { coreDelayMs = 0 } = {}) {
       if (p === "/api/hosts") return s.paired === "list" ? new Response("{}", { status: 503 })
         : new Response(JSON.stringify({ hosts: [s.paired === "never" ? { id: "box2", transport: "reverse", status: "unreachable", name: "Box 2", link: { state: "never-connected" } }
           : { id: "box2", transport: "http", url: "http://box2.invalid", status: "reachable", name: "Box 2" }] }), { status: 200 });
-      if (p === "/api/queue/attention-aggregate") return new Response(JSON.stringify({ items: [], hosts: [{ hostId: "box2", status: s.paired === "never" ? "unreachable" : "ok" }] }), { status: 200 });
-      if (s.paired === "never" && u.searchParams.get("host") === "box2") return new Response("{}", { status: 503 });
+      if (p === "/api/queue/attention-aggregate") return new Response(JSON.stringify({ items: [], hosts: [{ hostId: "box2", status: s.paired === "never" && !s.answers ? "unreachable" : "ok" }] }), { status: 200 });
+      if (s.paired === "never" && u.searchParams.get("host") === "box2") {
+        if (s.held && p === "/api/ps") { s.heldReads++; s.answers = true; await s.held; }
+        return new Response("{}", { status: 503 });
+      }
       if (u.searchParams.get("host") === "box2") {
         if (p === "/api/ps") return s.paired === "fail" ? new Response("{}", { status: 503 }) : new Response(JSON.stringify(s.paired === "rigs" ? [{ rigId: "r1", rigName: "r1" }] : []), { status: 200 });
         if (p === "/api/rigs/r1/nodes") return new Response("{}", { status: 503 });
@@ -376,4 +381,38 @@ test("a paired machine that has never connected doesn't make the team's conditio
   s.clock = T0 + 20_000;
   const b = await s.badge();
   assert.deepEqual(b, { count: 0 }, `an off machine is said in Needs you, never counted as couldn't be checked: ${JSON.stringify(b)}`);
+});
+
+test("an off machine heard from while its agents read is on its way: that read failing makes the badge partial, never a sure 0", async (t) => {
+  const s = await studio(t); s.paired = "never";
+  await s.warm(); await settle();
+  await s.badge(); await settle();
+  s.clock = T0 + 20_000;
+  assert.deepEqual(await s.badge(), { count: 0 }, "steady off: a sure count, as before");
+  await settle();
+  // A new conditions read starts while box2 is still off; its agents read waits, and meanwhile the queue's aggregate hears box2 answer.
+  let release = () => {}; s.held = new Promise((r) => { release = () => r(); });
+  s.clock = T0 + 40_000;
+  await s.badge();
+  for (let n = 0; n < 50 && !s.heldReads; n++) await new Promise((r) => setTimeout(r, 20));
+  assert.ok(s.heldReads > 0, "box2's agents read began after box2 was read as off");
+  s.clock = T0 + 41_000;
+  await s.get("/api/places/needs/items");   // the aggregate's answer from box2 is noted
+  release(); s.held = null; await settle();
+  s.clock = T0 + 42_000;
+  const b = await s.badge();
+  assert.equal(b.partial, true, `box2 answered before its failed read finished: not a sure count: ${JSON.stringify(b)}`);
+});
+
+test("an off machine heard from after the conditions were read: the kept answer that excused it is handed out as partial, never a sure 0", async (t) => {
+  const s = await studio(t); s.paired = "never";
+  await s.warm(); await settle();
+  await s.badge(); await settle();
+  s.clock = T0 + 20_000;
+  assert.deepEqual(await s.badge(), { count: 0 }, "steady off: a sure count");
+  s.answers = true;   // box2 answers the queue's aggregate now; the kept conditions were read while it was off
+  s.clock = T0 + 21_000;
+  await s.get("/api/places/needs/items");
+  const b = await s.badge();
+  assert.equal(b.partial, true, `the kept answer excused box2, which has answered since: ${JSON.stringify(b)}`);
 });

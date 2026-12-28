@@ -2322,13 +2322,16 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // agent at a prompt then counts on a fresh Studio before anyone opens Needs you.
   const RECOVERY_BADGE_MS = 10 * 60_000;
   const RECOVERY_AT_ONCE = 6;   // paired machines' agents read at once for team recovery
-  const recoveryFor = async (viewer, { keptOnly = false, freshen = false } = {}) => {
+  // The machines not connected now (machines.mjs notConnected), or `failed` when that can't be read.
+  const offNow = (/** @type {any} */ failed = new Map()) => { try { return machinesPlace.notConnected?.(daemon) ?? failed; } catch { return failed; } };
+  const EXCUSED = Symbol("excused");   // the ids a conditions read excused as off: kept on its answer, never sent
+  const recoveryRead = async (viewer, { keptOnly = false, freshen = false } = {}) => {
     if (keptOnly) {
       const kept = recoveryKept && now() - recoveryKept.at < RECOVERY_BADGE_MS ? recoveryKept.value : null;
       if (!freshen || (recoveryKept && now() - recoveryKept.at < RECOVERY_MS)) return kept;
       // Past the window the badge answers with the one shared read (needs.mjs waits only RECOVERY_GRACE_MS for it, then takes the kept
       // ones), so it converges after a quiet stretch instead of answering the old count until someone opens Needs you.
-      return recoveryFor(viewer).catch(() => kept);
+      return recoveryRead(viewer).catch(() => kept);
     }
     if (recoveryKept && now() - recoveryKept.at < RECOVERY_MS) return recoveryKept.value;
     return (recoveryFlight ??= (async () => {
@@ -2376,18 +2379,20 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       // A machine that isn't connected (never connected, or not heard from for a day: machines.mjs notConnected) is said in Needs you as
       // off, and its questions show once it's back: its failed read keeps its cards as they were (its unknown keys) but doesn't make the
       // read unread. One that answered lately and fails now still does.
-      const off = (() => { try { return machinesPlace.notConnected?.(daemon) ?? new Map(); } catch { return new Map(); } })();
       let next = 0;
       await Promise.all(Array.from({ length: Math.min(RECOVERY_AT_ONCE, ms.length) }, async () => {
         for (;;) { const at = next++; if (at >= ms.length) return; reads[at] = await Promise.resolve(machinesPlace.agentsOf?.(daemon, ms[at].id)).catch(() => null); }
       }));
+      // Taken once the reads are done, so a machine heard from while its read was on its way isn't excused as off; the ones excused are kept
+      // with the answer (EXCUSED) and checked again whenever it's handed out (recoveryFor), so a later answer from one makes it unread.
+      const off = offNow(), excused = [];
       ms.forEach((m, at) => {
         // recovery.mjs machineRead: read now, kept from before (readAt), unreachable (why) or failed, and which cards keep their state.
         const got = machineRead(m, reads[at] ?? null);
         if (got.machine) machines.push(got.machine);
         unknown.push(...got.unknown);
         const lostRigs = reads[at]?.body?.unreadRigs;
-        if (!off.has(m.id) && (!got.machine || got.machine.stale || (Array.isArray(lostRigs) && lostRigs.length > 0))) remoteUnread = true;
+        if (!got.machine || got.machine.stale || (Array.isArray(lostRigs) && lostRigs.length > 0)) { if (off.has(m.id)) excused.push(m.id); else remoteUnread = true; }
       });
       const before = unknown.length;
       const cards = await conditionsOf({ here: { name: cfg.workspace || "This machine", agents }, machines, openOf, unknown });
@@ -2401,9 +2406,19 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       const rosterUnread = !!body.readFailed || !!body.rosterFailed || (!!body.why && !!cfg.lead);
       const unread = rosterUnread || body.activityUnread || lostRigs.size || workUnread || remoteUnread;
       const value = { ...conditionHistory.note(cards, unknown), ...(unread ? { unread: true, ...((await settling()) ? { settling: true } : {}) } : {}) };
+      if (excused.length) Object.defineProperty(value, EXCUSED, { value: excused });
       recoveryKept = { at: now(), value };
       return value;
     })().finally(() => { recoveryFlight = null; }));
+  };
+  // Every answer handed out, fresh or kept: a machine its read excused as off that has been heard from since isn't off any more, so its failed
+  // read makes this answer unread (the badge n+), never a sure count. When that can't be told, it's unread too.
+  const recoveryFor = async (/** @type {any} */ viewer, /** @type {any} */ o) => {
+    const value = await recoveryRead(viewer, o);
+    const ex = value?.[EXCUSED];
+    if (!ex?.length || value.unread === true) return value;
+    const off = offNow(null);
+    return off && ex.every((/** @type {string} */ id) => off.has(id)) ? value : { ...value, unread: true };
   };
   const freshenAgent = async (id, rigId, logical) => {
     const r = await daemon(`/api/rigs/${encodeURIComponent(rigId)}/nodes`, 5000);
