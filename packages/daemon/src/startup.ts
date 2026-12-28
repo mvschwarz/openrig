@@ -963,6 +963,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   tmuxAdapter.seatProcessLimits = (nodeId) => rigRepo.getNodeProcessLimits(nodeId);
   // #80: the rig whose slice a seat's new scopes go beneath (rig spec `seat_slice: rig`), read at each launch.
   tmuxAdapter.seatSliceRig = (nodeId) => rigRepo.getNodeSeatSliceRig(nodeId);
+  tmuxAdapter.builtinKernelSeatSliceRig = (nodeId) => rigRepo.getNodeBuiltinKernelSeatSliceRig(nodeId);
   const tmuxOptionDefaults = new TmuxOptionDefaultsApplier({
     tmuxAdapter,
     platform: opts?.tmuxOptionPlatform,

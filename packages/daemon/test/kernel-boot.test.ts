@@ -33,6 +33,7 @@ import type { BootstrapOrchestrator } from "../src/domain/bootstrap-orchestrator
 import type { SessionRegistry } from "../src/domain/session-registry.js";
 import type { EventBus } from "../src/domain/event-bus.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { createTestApp } from "./helpers/test-app.js";
 
 function makeRigRepo(existingRigs: Array<{ id?: string; name: string }>): RigRepository {
   return {
@@ -120,6 +121,46 @@ beforeEach(() => {
 afterEach(() => {
   delete process.env.OPENRIG_NO_KERNEL;
   if (tmpSpecsDir) rmSync(tmpSpecsDir, { recursive: true, force: true });
+});
+
+it("cold-boots a shipped kernel through the real bootstrap and persists built-in grouping provenance", async () => {
+  const db = cloneAllMigrationsTestDb();
+  const setup = createTestApp(db, { podInstantiatorFsOps: {
+    readFile: (path) => readFileSync(path, "utf8"),
+    exists: existsSync,
+  } });
+  // startup.ts resolves ../specs from the daemon's src/ or dist/; use that shipped directory, not tmpSpecsDir.
+  const specsDir = fileURLToPath(new URL("../specs", import.meta.url));
+  const bootstrap = vi.spyOn(setup.bootstrapOrchestrator, "bootstrap");
+  const tracker = await bootKernelIfNeeded(makeBaseDeps({
+    rigRepo: setup.rigRepo,
+    sessionRegistry: setup.sessionRegistry,
+    eventBus: setup.eventBus,
+    bootstrapOrchestrator: setup.bootstrapOrchestrator,
+    cwdOverride: tmpSpecsDir,
+    selectedProviders: () => "claude",
+    probeRuntimes: async () => ({ claudeCode: "ok", codex: "unavailable" }),
+  }, specsDir));
+  try {
+    expect(bootstrap).toHaveBeenCalledOnce();
+    expect(bootstrap.mock.calls[0]?.[0].sourceRef).toBe(join(specsDir, "rigs/launch/kernel/rig-claude-only.yaml"));
+    const boot = bootstrap.mock.results[0];
+    if (!boot || boot.type !== "return") throw new Error("Kernel boot did not call bootstrap");
+    const result = await boot.value;
+    expect(result.errors).toEqual([]);
+    expect(result.status).toBe("completed");
+    if (!result.rigId) throw new Error("Kernel boot returned no rig id");
+    const kernel = setup.rigRepo.getRig(result.rigId);
+    if (!kernel) throw new Error("Kernel boot created no rig");
+    expect(kernel.nodes.map(n => n.logicalId).sort()).toEqual(["advisor.lead", "operator.agent", "operator.human", "queue.worker"]);
+    for (const node of kernel.nodes) {
+      expect(setup.rigRepo.getNodeBuiltinKernelSeatSliceRig(node.id)).toBe("kernel");
+      expect(setup.rigRepo.getNodeSeatSliceRig(node.id)).toBeUndefined();
+    }
+  } finally {
+    tracker.stop();
+    db.close();
+  }
 });
 
 describe("selectVariant — auth-state → variant mapping", () => {
