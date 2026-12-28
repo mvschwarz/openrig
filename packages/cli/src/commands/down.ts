@@ -188,7 +188,7 @@ Once no live seat uses a working folder, rig down also takes back what OpenRig a
 guidance blocks, and in a Claude seat's folder the status line, activity hooks and context collector.
 It keeps and lists an edited skills-line block, edited team skill files, and settings or a collector
 that don't match what OpenRig wrote or that another seat shares by a link. Any other guidance block
-goes even if someone edited it. rig up <rig> --existing puts the guidance back.
+someone edited is kept and listed too. rig up <rig> --existing puts the guidance back.
 Before stopping, rig down also shows (on stderr, never in --json) what still depends on the rig's seats: open rows
 routed or addressed to them, the receiving agent, rows handed on in the last hour, and escalations that go to them
 or have no single owner, each with a possible action. It only reports, and only a complete report is shown: when the

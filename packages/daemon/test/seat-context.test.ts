@@ -388,9 +388,11 @@ describe("readSeatContext for a seat with its own runtime home (#5439)", () => {
       const own = path.join(root, "accounts", "dev");
       fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
       fs.writeFileSync(path.join(home, ".claude", "CLAUDE.md"), "the daemon user's own\n");
+      write(path.join(home, ".claude", "skills", "daemon-only", "SKILL.md"), "---\nname: daemon-only\ndescription: From the daemon user's ~/.claude.\n---\nbody\n");
       fs.mkdirSync(path.join(own, "rules"), { recursive: true });
       fs.writeFileSync(path.join(own, "CLAUDE.md"), "the seat's own\n");
       fs.writeFileSync(path.join(own, "rules", "style.md"), "a rule\n");
+      write(path.join(own, "skills", "account-skill", "SKILL.md"), "---\nname: account-skill\ndescription: From the seat's CLAUDE_CONFIG_DIR.\n---\nbody\n");
       const db = cloneAllMigrationsTestDb();
       const rigs = new RigRepository(db);
       const rigId = rigs.createRig("acme").id;
@@ -401,9 +403,55 @@ describe("readSeatContext for a seat with its own runtime home (#5439)", () => {
       expect(files).toContain(path.join(own, "CLAUDE.md"));
       expect(files).toContain(path.join(own, "rules", "style.md"));
       expect(files).not.toContain(path.join(home, ".claude", "CLAUDE.md"));
+      const skillPieces = ctx.pieces.filter((p) => p.channel === "skills");
+      expect(skillPieces).toContainEqual(expect.objectContaining({
+        title: "account-skill",
+        file: path.join(own, "skills", "account-skill", "SKILL.md"),
+        source: expect.objectContaining({ layer: "user" }),
+      }));
+      expect(skillPieces.map((p) => p.title)).not.toContain("daemon-only");
       db.close();
     } finally {
       if (saved === undefined) delete process.env.OPENRIG_HOME; else process.env.OPENRIG_HOME = saved;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("tags user skills as layer 'user' even when the runtime home or home shares a path prefix with or lives inside cwd", () => {
+    const root = tmp();
+    try {
+      const cwd = path.join(root, "work");
+      const home = path.join(root, "work-home");
+      const runtimeHome = path.join(cwd, ".claude-account");
+      write(path.join(cwd, ".claude", "skills", "seat-skill", "SKILL.md"), "---\nname: seat-skill\ndescription: Seat-folder skill.\n---\nbody\n");
+      write(path.join(runtimeHome, "skills", "personal", "SKILL.md"), "---\nname: personal\ndescription: Personal skill inside cwd.\n---\nbody\n");
+      const claudeCtx = buildSeatContext({
+        rigId: "r1", rigName: "acme", logicalId: "dev.build", session: null, runtime: "claude-code", cwd,
+        launchedAt: null, guidanceFile: null, startupFiles: [], startupActions: [], projectionEntries: [], seatSkills: [],
+        assetsRoot: path.join(root, "assets"), home, runtimeHome,
+      });
+      const claudeSkills = claudeCtx.pieces.filter((p) => p.channel === "skills");
+      expect(claudeSkills.find((p) => p.title === "seat-skill")).toMatchObject({
+        file: path.join(cwd, ".claude", "skills", "seat-skill", "SKILL.md"),
+        source: { layer: "runtime" },
+      });
+      expect(claudeSkills.find((p) => p.title === "personal")).toMatchObject({
+        file: path.join(runtimeHome, "skills", "personal", "SKILL.md"),
+        source: { layer: "user" },
+      });
+
+      write(path.join(home, ".agents", "skills", "codex-user", "SKILL.md"), "---\nname: codex-user\ndescription: Codex user skill.\n---\nbody\n");
+      const codexCtx = buildSeatContext({
+        rigId: "r1", rigName: "acme", logicalId: "dev.build", session: null, runtime: "codex", cwd,
+        launchedAt: null, guidanceFile: null, startupFiles: [], startupActions: [], projectionEntries: [], seatSkills: [],
+        assetsRoot: path.join(root, "assets"), home,
+      });
+      const codexSkills = codexCtx.pieces.filter((p) => p.channel === "skills");
+      expect(codexSkills.find((p) => p.title === "codex-user")).toMatchObject({
+        file: path.join(home, ".agents", "skills", "codex-user", "SKILL.md"),
+        source: { layer: "user" },
+      });
+    } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
