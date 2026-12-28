@@ -373,6 +373,15 @@ window.harness.run = async () => {
   check("no lead: the owner links it here, never 'Only the owner' or 'ask your lead'", !!$("#main [data-own-rig] [data-link-form]") && !/Only the owner/.test(own()) && !$("#main [data-or-lead]") && !/ask your lead/i.test(own()), own());
   ctx.lead = lead;
 
+  // Smaller cards hide their links, but a seat that can be restarted keeps its Restart, however it stopped.
+  const seat = H.roster[0], roster = H.roster;
+  H.roster = [seat, { ...seat, id: "rests@team", name: "rests", state: "stopped" }, { ...seat, id: "crashed@team", name: "crashed", state: "detached" }]; reset();
+  await place.main(main(), R("/agents?view=cards&size=smaller"), fresh(), again()); await until(() => !!card("rests@team"));
+  const shown = (id, sel) => !!card(id)?.querySelector(sel)?.getClientRects().length;
+  check("Smaller cards: Restart shows on a stopped seat and on one that stopped unexpectedly", shown("rests@team", "[data-restart]") && shown("crashed@team", "[data-restart]"));
+  check("Smaller cards: a running seat's links stay hidden", !!card(LEAD)?.querySelector(".or-agent-card-links a") && !shown(LEAD, ".or-agent-card-links a"));
+  H.roster = roster; store.delete("size");
+
   again(); main().replaceChildren(); side().replaceChildren(); reset();
   return out;
 };

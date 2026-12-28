@@ -521,13 +521,14 @@ export const inFilter = (r, f) => (f === "offline" ? r.kind === "disconnected"
 /** A lost connection, or a seat that stopped unexpectedly, counts as news for a day; after that a connection is simply offline. */
 export const LOST_RECENT_MS = 24 * 60 * 60 * 1000;
 /** Needs a look: waiting at a prompt, asked you, stuck (however old), or, in the last day, a network agent disconnected or a seat that stopped
- *  unexpectedly; shown first whatever the location. A row with no readable last time isn't recent. A seat stopped on purpose and an older
+ *  unexpectedly; shown first whatever the location. A disconnection with no readable last time isn't recent; an
+ *  unexpected stop with none stays, since Core clears the time once it confirms the session is gone. A seat stopped on purpose and an older
  *  disconnection go to the quiet groups at the end instead (on a busy Studio they buried the one agent that needed attention). @param {Row} r @param {number} [now] */
 export const needsLook = (r, now = Date.now()) => {
   if (r.needsMe || r.stuck) return true;
   if (r.kind !== "disconnected" && r.kind !== "lost") return false;
   const t = Date.parse(r.last ?? "");
-  return Number.isFinite(t) && now - t <= LOST_RECENT_MS;
+  return Number.isFinite(t) ? now - t <= LOST_RECENT_MS : r.kind === "lost";
 };
 /** The quiet Offline group: disconnected, and not in Needs a look ("Last seen" machines Studio can't reach stay where they are). */
 export const quietOffline = (/** @type {Row} */ r, now = Date.now()) => r.kind === "disconnected" && !needsLook(r, now);

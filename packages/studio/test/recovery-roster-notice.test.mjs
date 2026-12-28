@@ -58,6 +58,14 @@ test("an informational roster notice alone never asks the person to restart a st
 test("real open work of a deliberately stopped agent is paused, and asks nobody for a Restart", async (t) => {
   const work = { qitemId: "qitem-real-label-change", sourceSession: "operator@team", destinationSession: seat, state: "pending", summary: "Widen the date blank", tags: [] };
   assert.deepEqual(await readConditions(t, [work], { sessionStatus: "exited", intentionallyStopped: true }), []);
+  assert.deepEqual(await readConditions(t, [work], { sessionStatus: "exited", stopRequested: true }), []);
+});
+
+// Its wake can fail, and then nobody else would say that the work waits.
+test("real open work of a seat the idle reaper put on standby keeps its Restart card", async (t) => {
+  const work = { qitemId: "qitem-real-label-change", sourceSession: "operator@team", destinationSession: seat, state: "pending", summary: "Widen the date blank", tags: [] };
+  const cards = await readConditions(t, [work], { sessionStatus: "exited", intentionallyStopped: false, standbyStopped: true });
+  assert.deepEqual(cards.map((c) => c.item), [work.qitemId]);
 });
 
 test("real open work behind the roster notice still names that work in its Restart card", async (t) => {

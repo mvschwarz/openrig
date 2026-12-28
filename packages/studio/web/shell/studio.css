@@ -632,7 +632,7 @@ openrig-shell[narrow] .v2-page{padding:var(--or-space-4)}
 :is(.v2a-head,[data-machine-chip]) .v2a-chip.v2a-chip:has(.v2-lost){color:var(--or-wait)}   /* a header's other states keep neutral words */
 .v2-treelost{display:flex;align-items:baseline;gap:6px;white-space:normal;color:var(--or-wait);font-size:var(--or-tag-size);line-height:var(--or-tag-lh)}
 .or-tree-row:has(.v2-treelost){height:auto;padding-block:4px}
-.or-agent-cards.small .or-agent-card:has(.v2-lost) .or-agent-card-links{display:flex}   /* its Restart shows at every size */
+.or-agent-cards.small .or-agent-card:has([data-restart]) .or-agent-card-links{display:flex}   /* a Restart shows at every size */
 .v2-statenote{display:block;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans);white-space:normal}
 /* The quiet groups at the end, Stopped (open) and Offline (closed): a disclosure with a section head; open, its sub then the cards. */
 .v2-quiet > details > summary{display:flex;align-items:baseline;gap:var(--or-space-2);list-style:none;cursor:pointer;border-radius:var(--or-radius-control)}

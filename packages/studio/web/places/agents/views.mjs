@@ -545,7 +545,8 @@ export function cardsTpl(/** @type {any} */ model, /** @type {import("./location
   const locName = (/** @type {any} */ r) => { const l = byKey.get(r.loc); return !l ? "" : r.rig === HOSTED_RIG && l.team ? `${l.team} · ${l.name}` : l.name; };
   if (!rows.length) return html`<p class="v2-none">${scope.kind === "pinned" ? VWORDS.pinnedNone : VWORDS.noneMatch}</p>`;
   const now = Date.now();
-  const look = scope.kind === "pod" ? [] : rows.filter((r) => needsLook(r, now));
+  // What waits on the person before what only stopped or disconnected.
+  const look = scope.kind === "pod" ? [] : rows.filter((r) => needsLook(r, now)).sort((a, b) => Number(b.needsMe) - Number(a.needsMe));
   // The All chip on a whole list (not a pod): at the end, seats stopped on purpose in one open group, then offline agents outside Needs a
   // look in a collapsed one.
   const apart = whole && scope.kind !== "pod", stopped = apart ? rows.filter(quietStopped) : [], quiet = apart ? rows.filter((r) => quietOffline(r, now)) : [];

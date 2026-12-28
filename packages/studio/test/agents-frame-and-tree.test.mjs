@@ -609,6 +609,9 @@ test("Needs a look narrows: needs-you and stuck however old; a disconnection or 
   assert.equal(needsLook(qrow("lost-bad", { kind: "disconnected", net: true, last: "not a date" }), now), false);
   assert.equal(needsLook(qrow("crashed", { kind: "lost", last: ago(LOST_RECENT_MS - 60000) }), now), true, "stopped unexpectedly within the day");
   assert.equal(needsLook(qrow("crashed-old", { kind: "lost", last: ago(LOST_RECENT_MS + 60000) }), now), false);
+  // Core clears the last activity once it confirms the session is gone.
+  const lost = buildModel({ hereName: "h", agents: [], others: [{ machine: { id: "m", name: "M" }, agents: [{ id: "m:m:a@r", seat: "a@r", name: "a", rig: "r", state: "detached", lastActivity: null }] }] }).rows[0];
+  assert.equal(needsLook(lost, now), true, "stopped unexpectedly, with no time: it stays in view");
   assert.equal(needsLook(qrow("stopped", { kind: "stopped", last: ago(60000) }), now), false, "a seat stopped on purpose needs nobody, however recent");
   assert.equal(quietStopped(qrow("stopped", { kind: "stopped" })), true); assert.equal(quietStopped(qrow("asks", { kind: "stopped", needsMe: true })), false);
   assert.equal(quietStopped(qrow("crashed", { kind: "lost" })), false); assert.equal(quietOffline(qrow("stopped", { kind: "stopped" }), now), false);

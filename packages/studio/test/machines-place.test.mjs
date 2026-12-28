@@ -166,6 +166,15 @@ test("this machine's seat: Core's node explains the chat roster's state, and nev
   assert.equal(seatState("starting", stopped), "starting");
   assert.equal(seatState("detached", { sessionStatus: "running" }), "detached", "the node was read before the session went");
   assert.equal(seatState("detached", undefined), "detached", "no node: the roster's word");
+  assert.equal(seatState("exited", stopped, false), "exited", "another session's stop doesn't explain this one's end");
+  assert.equal(seatState("running", unread, false), "unreadable", "a running seat is checked as before");
+});
+
+test("a seat the idle reaper put on standby is carried as such; one a person stopped isn't", () => {
+  const seat = { nodeKind: "agent", canonicalSessionName: "a@b", sessionStatus: "exited" };
+  const parked = agentOf({ ...seat, intentionallyStopped: false, standbyStopped: true }, "m");
+  assert.deepEqual([parked.state, parked.standby], ["stopped", true]);
+  for (const stop of [{ intentionallyStopped: true }, { stopRequested: true }]) assert.equal("standby" in agentOf({ ...seat, ...stop }, "m"), false);
 });
 
 test("a machine's own page: an https origin from the entry's notes, and nothing else ever leaves", async (t) => {

@@ -37,7 +37,7 @@ import { MARK_FILES, MARK_HEAD, markBytes, markManifest } from "../web/kit/mark.
 import { seatKnowledge, seatFile, filesRefOf } from "./places/lib/seatknow.mjs";
 import { seatCwdOf, storeFor } from "./places/lib/context.mjs";
 import { publishStreams } from "./places/lib/press-streams.mjs";   // at start: the workstreams' copy in this Studio's own Press, for a Studio showing it from another machine
-import machinesPlace, { startupOf, agentOf, contextPendingOf, usageLimitOf, seatState } from "./places/machines.mjs";
+import machinesPlace, { startupOf, agentOf, contextPendingOf, usageLimitOf, seatState, standbyOf } from "./places/machines.mjs";
 import { ANSWER_HERE } from "./places/machinetalk.mjs";   // the line this Studio adds to a Talk send to another machine (deliveredBlocks)
 import { conditionsOf, createConditionHistory, machineRead } from "./places/recovery.mjs";
 import { signinEvidence, signinLostWithAccount, NOTES_WORDS } from "../web/places/agents/recovery.mjs";
@@ -1753,6 +1753,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     }
     return { val, at: d.at, complete };
   };
+  // Which session each seat of box-chat's roster is about (Core's sessionStartedAt): its discovery holds the nodes the roster was built from,
+  // however old. Empty for an older Apps or a single rig, which don't say.
+  const rosterSessions = () => {
+    let d = null; try { d = chat?.discovery?.(); } catch { /* not said */ }
+    return new Map((d?.rigs ?? []).flatMap((/** @type {any} */ r) => (Array.isArray(r?.nodes) ? r.nodes : [])).map((/** @type {any} */ n) => [n?.canonicalSessionName, n?.sessionStartedAt]));
+  };
   // mark: whether this read records its rig set's completeness (nodesReadOk, which the agents answer reads). A read outside the agents
   // answer (the lead's runtime) never does, so it can't overwrite the roster's own reading of the same set (CodeRabbit 5031633557).
   const localNodes = async (rigs, { mark = true } = {}) => {
@@ -2088,7 +2094,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const agentsBody = async (viewer, signin = undefined) => {
         // The bindings read starts with the roster; the nodes read as soon as the roster names the rigs. Both waits overlap (<= 1.5 s together).
         const boundP = cfg.lead ? bindingsLast(cfg.lead, async () => { const x = await daemon("/api/network/bindings"); return x.status === 200 ? x : null; }) : null;
-        const r = await roster(viewer);
+        const r = await roster(viewer), sessions = rosterSessions();
         const rigs = [...new Set(r.agents.map((a) => a.rig))].sort();
         // A team started outside Studio (rig up) gets its Press duties now, not at the next 10-minute check. Only a complete read says what's
         // there (a failed read listed none, so the next good one made every rig 'new' and re-ran the check); a rig box-chat
@@ -2133,7 +2139,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const kernel = kernelMember(a.rig, about.logicalId);
           const name = kernel?.name ?? label;
           const whatFor = str(typeof node?.agentSummary === "string" ? node.agentSummary.trim() : null, 300) ?? kernel?.whatFor ?? null;
-          return { ...a, state: seatState(a.state, node), ...(name ? { name, seatName: a.name } : {}), about: { ...about, ...(whatFor ? { whatFor } : {}) } };
+          // A node kept from before a failed read can be about an earlier session. Where the sessions aren't known, only a recent node counts.
+          const session = sessions.get(a.id), same = session && node?.sessionStartedAt ? session === node.sessionStartedAt : !!node && now() - (nodeReadAt.get(node) ?? 0) < ENRICH_ALL_MS;
+          const state = seatState(a.state, node, same);
+          return { ...a, state, ...(state === "stopped" ? standbyOf(node) : {}), ...(name ? { name, seatName: a.name } : {}), about: { ...about, ...(whatFor ? { whatFor } : {}) } };
         });
     // server side only: the wall's batched read needs each agent's conversation id; never sent to the page. A complete roster is authoritative,
     // so a binding it no longer lists drops its kept read here, even if no wall read runs while the agent is away.

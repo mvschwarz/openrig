@@ -273,6 +273,7 @@ test('Work: an open item whose agent stopped or can\'t sign in is held, never "I
   const roster = { agents: [
     { id: 'w@team', name: 'writer', state: 'detached', about: {} },
     { id: 'z@team', name: 'rests', state: 'stopped', about: {} },
+    { id: 's@team', name: 'parked', state: 'stopped', standby: true, about: {} },
     { id: 'x@team', name: 'coder', state: 'running', about: { signinNeeded: 'codex', signinLost: true } },
     { id: 'y@team', name: 'busy', state: 'running', about: { activity: 'working' } }] };
   const agents = agentsOf(roster);
@@ -281,6 +282,7 @@ test('Work: an open item whose agent stopped or can\'t sign in is held, never "I
   assert.deepEqual([w.held?.reason, w.progress.words, w.progress.tone], ['stopped', 'In progress · paused: its agent has stopped', 'warn']);
   const z = rowOf(item('z@team'), agents);
   assert.deepEqual([z.progress.words, z.progress.tone], ['In progress · paused: its agent has stopped', 'off'], 'stopped on purpose: said, but grey');
+  assert.equal(rowOf(item('s@team'), agents).progress.tone, 'warn', 'on standby: nobody stopped it on purpose');
   assert.equal(rowOf(item('x@team', 'pending'), agents).progress.words.endsWith('paused: its agent needs a sign-in'), true);
   assert.equal(rowOf(item('y@team'), agents).held, null, 'working: no hold');
   assert.equal(rowOf({ ...item('w@team'), open: false, state: 'done' }, agents).held, null, 'an ended item is never held');

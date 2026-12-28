@@ -84,14 +84,16 @@ export function nodeState(n) {
   if (n?.identityVerdict?.verdict === "tmux_unavailable") return "unreadable";
   return s === "running" || s === "starting" ? s : "unknown";
 }
+/** Stopped by Core's idle reaper, not by a person: work sent to it should wake it, and still waits on somebody when that fails. @param {any} n */
+export const standbyOf = (n) => (n?.standbyStopped === true && n.intentionallyStopped !== true && n.stopRequested !== true ? { standby: true } : {});
 /** The states of a seat whose session OpenRig no longer runs. */
 const ENDED = new Set(["stopped", "exited", "detached", "released"]);
 /** A seat of this machine: the chat app's roster carries only Core's sessionStatus, so Core's own node says why it ended, or that tmux
  *  couldn't be read. The node can be an older read, so it only explains the roster's state and never contradicts it.
- *  @param {string} state the roster's @param {any} node */
-export function seatState(state, node) {
+ *  @param {string} state the roster's @param {any} node @param {boolean} [same] the node is about the roster's session: an earlier session's stop never explains a newer one's end */
+export function seatState(state, node, same = true) {
   const said = nodeState(node), up = ["running", "working", "waiting", "idle"].includes(state);
-  return (up ? said === "unreadable" : state !== "starting" && ENDED.has(said) && said !== "exited") ? said : state;
+  return (up ? said === "unreadable" : same && state !== "starting" && ENDED.has(said) && said !== "exited") ? said : state;
 }
 
 // A lead whose Claude wasn't signed in read "Idle", since only the session and the activity were read.
@@ -208,7 +210,7 @@ export function agentOf(n, machineId) {
   // nothing waits on it now: no sign-in or startup prompt is reported for it, so Sign-ins and Needs you don't count it.
   const st = nodeState(n), startup = ENDED.has(st) ? null : startupOf(n);
   return { id: `m:${machineId}:${seat}`, seat, name, rig: str(n.rigName) ?? rig, app: str(n.runtime, 40), pod: Object.prototype.hasOwnProperty.call(n, "podNamespace") ? str(n.podNamespace, 80) ?? "" : (str(n.logicalId) ?? "").split(".")[0],
-    state: st, model: str(n.model, 80), role: str(n.role, 80),
+    state: st, ...(st === "stopped" ? standbyOf(n) : {}), model: str(n.model, 80), role: str(n.role, 80),
     // The seat's own attach command on its machine, as Core gives it (rig ps): the exact step a page prints where Studio can't do it yet.
     attach: stepText(n.tmuxAttachCommand, 300),
     // Core's own activity and when it last moved, for Everything's states (working, idle, needs-input; 'Idle since …').
