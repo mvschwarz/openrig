@@ -27,7 +27,7 @@ import { otherMachinesAgents, hereName, addMachineView, hhmm, forgetMachines } f
 import { incomingLinks, forgetSlot } from "./link.mjs";   // a Studio asking to link this machine: its confirm; Forget a linked one
 import { SIGNIN_CHANNEL, SIGNIN_KEY } from "./signin-banner.mjs";   // a sign-in anywhere reads the roster again
 import { networkList, netRowKeeper, noNetwork, pinsOf, kept, distinctNames, HERDR_LABEL, HERDR_TIP, HERDR_APP_TIP, HERDR_DESKTOP_TIP, HERDR_OPENED, HERDR_OPENED_SOME, HERDR_DOWN, herdrFailed } from "./index.mjs";
-import { reachState, shouldCheckQuietly, NOT_REACHABLE, notReachablePanel, ADDRESSES_LINE, BLOCKED, BLOCKED_PANEL, NOT_ALLOWED_PANEL, TRY_AGAIN, OPEN_TO_CHECK, OLDER_CORE } from "../../shell/reach.mjs";
+import { reachState, shouldCheckQuietly, NOT_REACHABLE, notReachablePanel, ADDRESSES_LINE, BLOCKED, BLOCKED_PANEL, NOT_ALLOWED_PANEL, TRY_AGAIN, OPEN_TO_CHECK, OLDER_CORE, localOnlyWords } from "../../shell/reach.mjs";
 
 // ---- words ("Location", never Machines, workspace or server) --------------------------------------
 /** A zone as a person says it (Intl's long generic name: "Pacific Time"); UTC stays UTC; never the IANA string. */
@@ -119,7 +119,7 @@ const reached = new Map();
  *  is a member of). */
 export function reachWords(/** @type {any} */ r, theirs = false) {
   const whose = theirs ? LWORDS.ownersComputer : LWORDS.yourComputer;
-  return !r ? whose : r.state === "unreachable" ? NOT_REACHABLE : r.state === "blocked" ? BLOCKED : r.state === "open-to-check" || r.state === "not-allowed" ? OPEN_TO_CHECK
+  return !r ? whose : r.state === "unreachable" || r.state === "local-only" ? NOT_REACHABLE : r.state === "blocked" ? BLOCKED : r.state === "open-to-check" || r.state === "not-allowed" ? OPEN_TO_CHECK
     : whose;
 }
 /** A view-only row's one way in (an agent the network lists on a machine this Studio isn't connected to): its agent page in its machine's own
@@ -310,7 +310,7 @@ export function treeTpl(model, sel, ctx, { open = {}, pins = [], query = "", lab
       // A location's row is its name and count, with a dot while it can't be reached (no words cut off beside the name); its words
       // ("your computer", "not reachable") are its hover, and once on its own page.
       const words = l.readAt && l.kind !== "machine" ? l.sub : l.kind === "rig" ? reachWords(r, l.theirs === true) : l.sub === through ? "" : l.sub;
-      const away = l.kind === "rig" ? !!r && "state" in r && ["unreachable", "blocked", "open-to-check", "not-allowed"].includes(String(r.state)) : l.sub === LWORDS.notReachable;
+      const away = l.kind === "rig" ? !!r && "state" in r && ["unreachable", "local-only", "blocked", "open-to-check", "not-allowed"].includes(String(r.state)) : l.sub === LWORDS.notReachable;
       const head = row(b, { key, toggle: kids.length ? on : b ? null : undefined, controls: g, ic: locIcon(l), label: html`<b>${l.name}</b>`, text: l.name,
         count: l.rows.length || "", dot: away ? "offline" : "", href: l.kind === "rig" ? reachHref(l, r) : agentsLink({ scope: scopeKey.loc(l.key) }),
         current: scope.kind === "loc" && scope.loc === l.key, title: [l.name, through, words, l.rows.length ? LWORDS.agents(l.rows.length) : ""].filter(Boolean).join(" · ") });
@@ -733,6 +733,8 @@ export function locationTpl(/** @type {any} */ model, l, /** @type {any} */ ctx,
       : r.state === "blocked" ? html`<div class="or-notice warn band" role="status"><p>${BLOCKED_PANEL}</p><button class="or-btn small" type="button" data-reach-retry @click=${() => o.onRetry?.()}>${TRY_AGAIN}</button></div>`
       : r.state === "not-allowed" ? html`<div class="or-notice band" role="status"><p>${NOT_ALLOWED_PANEL}</p><button class="or-btn small" type="button" data-reach-retry @click=${() => o.onRetry?.()}>${TRY_AGAIN}</button></div>`
       : r.state === "older" ? html`<div class="or-notice band" role="status"><p>${OLDER_CORE}</p></div>`
+      // Only localhost, and this browser isn't on that computer: where it opens, and how to reach it from elsewhere (kit 1.33.0).
+      : r.state === "local-only" ? html`<div class="or-notice band" role="status" data-reach-local-only><p>${localOnlyWords(l.name).failed}</p><p>${localOnlyWords(l.name).tailnet}</p></div>`
       : html`<div class="or-notice band" role="status"><p>${notReachablePanel(l.name)}</p></div>${addresses.length ? html`<p class="v2-sub">${ADDRESSES_LINE} ${addresses.map((/** @type {any} */ a) => html`<button class="or-ref" type="button" data-copy=${a.url} aria-label=${`Copy ${a.url}`}>${a.url} ${trusted(icon("copy", { size: 11 }))}</button> `)}</p>` : nothing}`;
     return html`<div class="v2-page" data-location=${l.key}>${headTpl({ crumbs: up, kicker: LWORDS.location, ic: locIcon(l), title: html`${l.name}<span class="v2-titlesub"> · ${reachWords(r && r.state !== "reachable" ? r : null, l.theirs === true)}</span>` })}${panel}</div>`;
   }
