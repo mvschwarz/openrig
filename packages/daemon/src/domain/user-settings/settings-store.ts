@@ -1749,7 +1749,13 @@ export class SettingsStore {
     }
     const fc = this.readConfigFile();
     const wr = this.resolveWorkspaceRootRaw(fc);
-    const coerced = coerceAndValidate(key, value, wr);
+    let coerced = coerceAndValidate(key, value, wr);
+    // The empty default leaves this key as text. Save valid limits as numbers
+    // for the CLI while preserving the API's handling of other inputs.
+    if (key === "ui.terminal.max_live_terminals" && /^\d+$/.test(value.trim())) {
+      const limit = Number(value);
+      if (Number.isSafeInteger(limit) && limit > 0) coerced = limit;
+    }
     setNestedValue(fc, KEY_TO_PATH[key], coerced);
     if (key === "health.context_pressure.warning_percent" || key === "health.context_pressure.critical_percent") {
       const warning = getNestedValue(fc, KEY_TO_PATH["health.context_pressure.warning_percent"])

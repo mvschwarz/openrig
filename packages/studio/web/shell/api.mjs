@@ -41,6 +41,8 @@ export async function api(path, init = {}) {
     // A notes save Core never answered (it may have landed), or one refused because the notes changed: What I bring you reads each.
     // Dropped here, a save that landed read as someone else's newer notes.
     ...(body?.unconfirmed === true ? { unconfirmed: true } : {}), ...(body?.stale === true ? { stale: true } : {}),
+    // A retried Accept on a context repair: Core's outcome (Fixed, Not fixed yet, Not applied). Dropped here, the card read a plain "Answered".
+    ...(isObj(body?.repair) ? { repair: body.repair } : {}),
     // A pick that reached a seat's permission prompt after it ended (Needs you's 409 'ended'): the seat whose terminal may still take it, so
     // the line links it. Dropped here, the page said "answer in its terminal." with no link.
     ...(typeof body?.terminalOf === "string" && /^[^\s@/]{1,128}@[^\s@/]{1,128}$/.test(body.terminalOf) ? { terminalOf: body.terminalOf } : {}),

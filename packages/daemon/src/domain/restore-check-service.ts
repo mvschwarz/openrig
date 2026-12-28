@@ -260,7 +260,9 @@ export interface RestoreCheckDeps {
   exists: (path: string) => boolean;
   /** Read a declaration/config file. Kept injectable so restore-check remains testable and source-safe. */
   readFile: (path: string) => string;
-  /** Shared-docs root for rig spec path resolution. */
+  /** The rig spec path recorded by the rig's latest spec launch; null when no launch recorded one. */
+  getRecordedSpecSource?: (rigId: string) => string | null;
+  /** Shared-docs root for rig spec path resolution, used when no launch spec is recorded. */
   substrateRoot?: string;
   /** Read-only probe of the daemon SQLite queue store. */
   probeQueueStore?: () => QueueStoreProbeResult;
@@ -1493,6 +1495,21 @@ export class RestoreCheckService {
   }
 
   private checkSpecPresent(rig: { rigId: string; name: string }): CheckEntry {
+    // #5271: the spec the rig was launched from, when a launch recorded one. A relative path can't be
+    // resolved after the fact, so it counts as no record.
+    const source = this.deps.getRecordedSpecSource?.(rig.rigId);
+    if (source && isAbsolute(source)) {
+      const check = `rig.${rig.name}.spec-present`;
+      return this.deps.exists(source)
+        ? { check, status: "green", evidence: `Launch spec present at ${source}`, remediation: "" }
+        : {
+            check, status: "yellow",
+            evidence: `Launch spec missing: this rig was launched from ${source}, which does not exist`,
+            remediation: `Put the rig spec back at ${source}`,
+            remediationSafe: false,
+          };
+    }
+
     // OPR.0.3.2.14 — subpath scrubbed (internal-team layout → generic placeholder).
     const substrateRoot = this.deps.substrateRoot ?? join(process.env["HOME"] ?? "~", ".openrig", "shared-docs");
     const rigRoot = join(substrateRoot, "rigs", rig.name);
