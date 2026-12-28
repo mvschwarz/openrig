@@ -154,16 +154,22 @@ describe("TMUX_PANE without TMUX: the pane id may be another tmux server's", () 
     expect(resolveSenderSession()).toBeUndefined();
   });
 
-  it("the caller's own pane still names its seat with TMUX removed: its process is this command's ancestor", () => {
+  // Windows reads no process table (callerAncestors is null there), so its pane can't be confirmed as this command's own:
+  // the sender stays unresolved, never another seat's.
+  it.each(["linux", "win32"] as const)("the caller's own pane still names its seat with TMUX removed: its process is this command's ancestor (%s)", (platform) => {
+    vi.stubGlobal("process", Object.create(process, { platform: { value: platform } }));
     strippedTmux("%0");
     realReads([5000, 1]);
-    expect(resolveSenderSession(read, bound)).toBe("advisor-lead@kernel");
+    try { expect(resolveSenderSession(read, bound)).toBe(platform === "win32" ? undefined : "advisor-lead@kernel"); }
+    finally { vi.unstubAllGlobals(); }
   });
 
-  it("a tool call under a subshell still belongs to its ancestor pane", () => {
+  it.each(["linux", "win32"] as const)("a tool call under a subshell still belongs to its ancestor pane (%s)", (platform) => {
+    vi.stubGlobal("process", Object.create(process, { platform: { value: platform } }));
     strippedTmux("%0");
     realReads([4001, 4000, 5000, 1]);
-    expect(resolveSenderSession(read, bound)).toBe("advisor-lead@kernel");
+    try { expect(resolveSenderSession(read, bound)).toBe(platform === "win32" ? undefined : "advisor-lead@kernel"); }
+    finally { vi.unstubAllGlobals(); }
   });
 
   it("with TMUX set, as before: the pane is on the caller's own server", () => {

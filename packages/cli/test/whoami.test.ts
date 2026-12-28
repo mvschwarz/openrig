@@ -181,8 +181,35 @@ describe("Whoami CLI", () => {
     expect(displayCalls).toHaveLength(1);
     expect(displayCalls[0]![0]).toBe(platform === "win32"
       ? 'tmux display-message -p "#{session_name}"'
-      : 'tmux display-message -p -t "%42" "#{session_name}"');
+      : "tmux display-message -p -t '%42' \"#{session_name}\"");
     expect(result).toEqual({ sessionName: "dev-impl@my-rig" });
+  });
+
+  // A pane id reaches tmux through a shell, as one word that shell doesn't expand: single-quoted for a POSIX shell, and
+  // double-quoted on Windows, whose cmd.exe doesn't quote with single quotes (and doesn't run $(...)).
+  it.each(["linux", "win32"] as const)("quotes the pane id as one shell word in every tmux read on %s", (platform) => {
+    vi.stubGlobal("process", Object.create(process, { platform: { value: platform } }));
+    vi.stubEnv("TMUX", "");
+    vi.stubEnv("OPENRIG_NODE_ID", "");
+    vi.stubEnv("OPENRIG_SESSION_NAME", "");
+    process.env["TMUX_PANE"] = "%1$(echo hi)";
+    const commands: string[] = [];
+    const mockTmuxExec = vi.fn((cmd: string) => {
+      commands.push(cmd);
+      if (cmd.includes("#{pane_pid}")) return String(process.ppid);
+      throw new Error("unknown option");
+    });
+    try {
+      resolveIdentitySource({}, mockTmuxExec, () => new Set([process.pid, process.ppid]));
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
+    const tmuxReads = commands.filter((cmd) => cmd.includes(" -t "));
+    expect(tmuxReads).toHaveLength(4);
+    for (const cmd of tmuxReads) {
+      expect(cmd).toContain(platform === "win32" ? ' -t "%1$(echo hi)" ' : " -t '%1$(echo hi)' ");
+    }
   });
 
   it("--json prints raw daemon JSON response", async () => {

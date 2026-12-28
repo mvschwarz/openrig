@@ -175,6 +175,12 @@ function whoamiPeersBound(): number {
 
 type TmuxExecFn = (cmd: string) => string;
 
+/** A pane id as one shell word for tmuxExec's shell: single-quoted for a POSIX shell (no `$(...)` or other expansion
+ *  inside), double-quoted on Windows, whose cmd.exe doesn't treat single quotes as quoting. */
+function paneWord(pane: string): string {
+  return process.platform === "win32" ? JSON.stringify(pane) : shellQuote(pane);
+}
+
 // tmux's stderr (an unset @rigged_* option, no server) rides the thrown error; callers fall through.
 const defaultTmuxExec: TmuxExecFn = (cmd: string) => execSync(cmd, { encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"], timeout: 1_000 }).trim();
 
@@ -243,19 +249,19 @@ export function resolveIdentitySource(
   // TMUX_PANE fallback — try OpenRig metadata first, then raw session name
   const tmuxPane = process.env["TMUX_PANE"];
   const panePid = (pane: string) => {
-    const value = tmuxExec(`tmux display-message -p -t ${JSON.stringify(pane)} "#{pane_pid}"`);
+    const value = tmuxExec(`tmux display-message -p -t ${paneWord(pane)} "#{pane_pid}"`);
     return /^\d+$/.test(value) ? Number(value) : null;
   };
   if (tmuxPane && callerOwnsPane(tmuxPane, { panePid, ancestors })) {
     // Step 5: @rigged_node_id metadata (strongest adopted-session anchor)
     try {
-      const nodeId = tmuxExec(`tmux show-option -v -t ${JSON.stringify(tmuxPane)} @rigged_node_id`);
+      const nodeId = tmuxExec(`tmux show-option -v -t ${paneWord(tmuxPane)} @rigged_node_id`);
       if (nodeId) return { nodeId };
     } catch { /* metadata not set — continue */ }
 
     // Step 6: @rigged_session_name metadata
     try {
-      const sessionName = tmuxExec(`tmux show-option -v -t ${JSON.stringify(tmuxPane)} @rigged_session_name`);
+      const sessionName = tmuxExec(`tmux show-option -v -t ${paneWord(tmuxPane)} @rigged_session_name`);
       if (sessionName) return { sessionName };
     } catch { /* metadata not set — continue */ }
 
@@ -263,7 +269,7 @@ export function resolveIdentitySource(
     try {
       // On Windows, psmux can resolve a bare pane target on the default server.
       // Without a target, it uses the calling pane's TMUX socket.
-      const target = process.platform === "win32" && process.env["TMUX"] ? "" : ` -t ${JSON.stringify(tmuxPane)}`;
+      const target = process.platform === "win32" && process.env["TMUX"] ? "" : ` -t ${paneWord(tmuxPane)}`;
       const sessionName = tmuxExec(`tmux display-message -p${target} "#{session_name}"`);
       if (sessionName) return { sessionName };
     } catch {
