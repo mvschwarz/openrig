@@ -417,6 +417,17 @@ describe("a restore brings a following skill's copy up to its source, and keeps 
     expect(cleanSeatSkills(paths).removed).toEqual(expect.arrayContaining([join(paths.skillsRoot, "tdd", "SKILL.md"), join(paths.skillsRoot, "aws", "SKILL.md")]));
   });
 
+  it("declaredOnly: puts back a recorded file missing from the seat's copy, rather than reading the copy as today's", () => {
+    const { paths, sourceOf, launched, copy } = seat();
+    launched("tdd", { "SKILL.md": "tdd v1" }, false);
+    // rig down removed OpenRig's unedited copy, whose source still has its bytes.
+    expect(cleanSeatSkills(paths).removed).toContain(join(paths.skillsRoot, "tdd", "SKILL.md"));
+    const out = followSeatSkills(paths, { selected: new Set(["tdd"]), following: [{ id: "tdd", source: sourceOf("tdd") }] }, { declaredOnly: true });
+    expect(existsSync(join(paths.skillsRoot, "tdd", "SKILL.md"))).toBe(true);
+    expect(copy("tdd", "SKILL.md")).toBe("tdd v1");
+    expect(out).toEqual({ refreshed: ["tdd"], added: [], removed: [], warnings: [] });
+  });
+
   it("declaredOnly: keeps an edited copy and a person's own folder, naming each as an apply", () => {
     const { paths, sourceOf, put, launched, copy } = seat();
     launched("tdd", { "SKILL.md": "tdd v1" }, false);

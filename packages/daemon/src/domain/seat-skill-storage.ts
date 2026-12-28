@@ -1026,9 +1026,10 @@ export function followSeatSkills(paths: SeatSkillPaths, today: SeatSkillSelectio
           return files[file]?.sha256 === sha256(bytes)
             && files[file]?.source === nodePath.join(sourceDir, rel)
             && (files[file]?.mode === undefined || files[file]?.mode === mode)
-            && (!lexists(file) || (fs.statSync(file).mode & 0o777) === mode);
+            // A restore's rehydration puts back what rig down removed; an apply has none, so it writes a missing file.
+            && (lexists(file) ? (fs.statSync(file).mode & 0o777) === mode : !opts.declaredOnly);
         });
-      if (same) continue; // the saved copy is today's; the usual rehydration puts back whatever rig down removed
+      if (same) continue; // the saved copy is today's
       clear(dir);
       for (const { rel, bytes, mode } of tree) {
         const file = nodePath.join(dir, rel);
@@ -1089,22 +1090,39 @@ function recordedSeatSkillFiles(paths: Pick<SeatSkillPaths, "root" | "skillsRoot
 }
 
 /** The seat's skill folders (by name under its skills root) holding a copy OpenRig wrote that is still as it wrote it
- *  while its source no longer has those bytes: saved copies a restore keeps (on_restore keep_saved), which
- *  `rig skill loadout --seat <seat> --apply` can bring up to today's. An edited or unrecorded copy isn't listed. Reads only. */
+ *  while its source has moved on (a file OpenRig copied now reads otherwise there, or the source has a file OpenRig didn't
+ *  copy): saved copies a restore keeps (on_restore keep_saved), which `rig skill loadout --seat <seat> --apply` can bring
+ *  up to today's. An edited or unrecorded copy isn't listed. Reads only, each folder once. */
 export function seatSkillsBehindSource(paths: SeatSkillPaths): string[] {
   const recorded = recordedSeatSkillFiles(paths);
   const files = Object.fromEntries(recorded);
-  const behind = new Set<string>();
+  const folders = new Map<string, Array<{ file: string; rel: string; entry: { sha256: string; source: string; mode?: number } }>>();
   for (const [file, entry] of recorded) {
     const relative = nodePath.relative(paths.skillsRoot, file);
     if (relative.startsWith("..") || nodePath.isAbsolute(relative) || !relative.includes(nodePath.sep)) continue;
-    const folder = relative.split(nodePath.sep)[0]!;
+    const [folder, ...rest] = relative.split(nodePath.sep);
+    folders.set(folder!, [...(folders.get(folder!) ?? []), { file, rel: rest.join(nodePath.sep), entry }]);
+  }
+  const behind: string[] = [];
+  for (const [folder, held] of folders) {
     try {
-      if (lexists(file) && matchesRecordedFile(file, entry) && !sourceHasRecordedBytes(entry)
-        && !seatSkillCopyNotOurs(paths, nodePath.join(paths.skillsRoot, folder), files)) behind.add(folder);
+      const asWritten = held.filter(({ file, entry }) => lexists(file) && matchesRecordedFile(file, entry));
+      if (asWritten.length === 0) continue;
+      const moved = asWritten.some(({ entry }) => !sourceHasRecordedBytes(entry)) || sourceGainedFile(held);
+      // The ownership check reads the whole copy, so it runs once per folder, and only for one whose source moved.
+      if (moved && !seatSkillCopyNotOurs(paths, nodePath.join(paths.skillsRoot, folder), files)) behind.push(folder);
     } catch { /* unreadable: not listed */ }
   }
-  return [...behind].sort();
+  return behind.sort();
+}
+
+/** Whether the source a skill copy came from has a file OpenRig didn't copy, as a launch copies every file but git's own. */
+function sourceGainedFile(held: ReadonlyArray<{ rel: string; entry: { source: string } }>): boolean {
+  const dirs = new Set(held.map(({ rel, entry }) => (entry.source.endsWith(nodePath.sep + rel) ? entry.source.slice(0, -(rel.length + 1)) : "")));
+  const [dir] = [...dirs];
+  if (dirs.size !== 1 || !dir) return false;
+  const copied = new Set(held.map(({ rel }) => rel));
+  return filesBelow(dir).some((rel) => !isGitMetadataPath(rel) && !copied.has(rel));
 }
 
 /** What the seat holds of `folders` (skill folders behind their source): a digest of OpenRig's recorded copies in them,

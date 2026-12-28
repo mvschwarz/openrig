@@ -172,6 +172,27 @@ describe("pointSeatRigLinks: a home's seat rig links follow the daemon's CLI", (
     expect(readdirSync(path.join(f.home, "run")).filter((name) => name.startsWith("."))).toEqual([]);
   });
 
+  it.each([
+    ["pointed back at the CLI its folder is named for (a rollback)", (f: ReturnType<typeof fixture>) => f.oldCli],
+    ["pointed at a third CLI (a later upgrade)", (f: ReturnType<typeof fixture>) => path.join(f.root, "third", "bin.js")],
+  ] as const)("keeps a link it pointed before as its own when %s fails, so the next start points it", (_kind, target) => {
+    const f = fixture();
+    const folder = f.launchFolder(f.oldCli);
+    pointSeatRigLinks(f.home, f.newCli);
+    const cli = target(f);
+    const failing = { ...realSeatRigLinkOps, rename: (from: string, to: string) => {
+      if (path.basename(to) === "rig") throw new Error("EIO");
+      realSeatRigLinkOps.rename(from, to);
+    } };
+    expect(pointSeatRigLinks(f.home, cli, { ops: failing })).toEqual([{ folder, outcome: "failed", why: "its rig link couldn't be replaced (EIO)" }]);
+    expect(readlinkSync(path.join(folder, "rig"))).toBe(f.newCli);
+    // The next start, the file system working again: the link is still OpenRig's, and it's pointed.
+    expect(pointSeatRigLinks(f.home, cli)).toEqual([{ folder, outcome: "pointed", from: f.newCli, to: cli }]);
+    expect(readlinkSync(path.join(folder, "rig"))).toBe(cli);
+    expect(JSON.parse(readFileSync(seatRigLinksRecordPath(f.home), "utf8")))
+      .toEqual({ version: 1, pointed: cli === f.oldCli ? {} : { [path.basename(folder)]: cli } });
+  });
+
   it("does nothing on Windows, where seat folders hold scripts", () => {
     const f = fixture();
     const folder = f.launchFolder(f.oldCli);

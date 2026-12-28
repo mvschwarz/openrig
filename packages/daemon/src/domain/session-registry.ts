@@ -1170,9 +1170,12 @@ export class SessionRegistry {
   }
 
   /** #4488: the node's most recent Claude launch record, on any of its rows: the start path its next launch reuses. */
-  latestClaudeLaunch(nodeId: string): ClaudeLaunchRecord | null {
+  latestClaudeLaunch(nodeId: string, opts: { excludeSessionId?: string } = {}): ClaudeLaunchRecord | null {
     if (!this.hasClaudeLaunchColumn()) return null;
-    const rows = this.db.prepare("SELECT claude_launch FROM sessions WHERE node_id = ? AND claude_launch IS NOT NULL").all(nodeId) as Array<{ claude_launch: string }>;
+    // `excludeSessionId`: a resumed session's own record, left out to read the seat's launch before the resume.
+    const rows = (opts.excludeSessionId
+      ? this.db.prepare("SELECT claude_launch FROM sessions WHERE node_id = ? AND claude_launch IS NOT NULL AND id != ?").all(nodeId, opts.excludeSessionId)
+      : this.db.prepare("SELECT claude_launch FROM sessions WHERE node_id = ? AND claude_launch IS NOT NULL").all(nodeId)) as Array<{ claude_launch: string }>;
     let latest: ClaudeLaunchRecord | null = null;
     for (const row of rows) {
       const record = parseClaudeLaunchRecord(row.claude_launch);

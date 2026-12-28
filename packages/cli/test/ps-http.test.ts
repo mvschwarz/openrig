@@ -104,6 +104,34 @@ describe("rig ps --host HTTP", () => {
     expect(text.stdout.join("\n")).not.toContain("Start it with: rig seat launch");
   });
 
+  it("--nodes --json gives a remote seat's rig restart that host's --host, in the compact, --full and --fields forms alike", async () => {
+    vi.stubEnv("HOST_B_TOKEN", "remote-secret");
+    const next = `rig seat restart 'dev.impl@team' --keep-conversation --reason "<why>" --restart-anyway`;
+    const seatRig = { state: "stale", seatCli: "/old/cli/dist/index.js", seatVersion: "0.8.4", daemonCli: "/new/cli/dist/index.js",
+      daemonVersion: "0.8.6", nextStep: next };
+    const nodes = { status: 200, data: [{ rigId: "rig-1", rigName: "team", logicalId: "dev.impl", canonicalSessionName: "dev-impl@team",
+      runtime: "claude-code", sessionStatus: "running", seatRig }] };
+    // --full asks the daemon for its fuller read, and --fields without the model observation skips that read.
+    const client = mockClient({
+      "/api/ps": { status: 200, data: [{ rigId: "rig-1", name: "team", rigName: "team" }] },
+      "/api/rigs/rig-1/nodes": nodes, "/api/rigs/rig-1/nodes?full=true": nodes, "/api/rigs/rig-1/nodes?model=false": nodes,
+    });
+    const deps: PsDeps = { lifecycleDeps: {} as PsDeps["lifecycleDeps"], clientFactory: () => client,
+      hostRegistryLoader: mockRegistry([{ id: "host-b", transport: "http", url: "http://x", bearer_env: "HOST_B_TOKEN" }]) };
+    for (const extra of [[], ["--full"], ["--fields", "seatRig"]]) {
+      const { stdout } = await captureLogs(async () => {
+        await makeCmd(deps).parseAsync(["node", "rig", "ps", "--host", "host-b", "--nodes", "--rig", "team", "--json", ...extra]);
+      });
+      expect(stdout.join(""), extra.join(" ") || "compact").toContain("--restart-anyway --host 'host-b'");
+    }
+    // The text lines name the host once.
+    const { stdout } = await captureLogs(async () => {
+      await makeCmd(deps).parseAsync(["node", "rig", "ps", "--host", "host-b", "--nodes", "--rig", "team"]);
+    });
+    expect(stdout.join("\n")).toContain("--restart-anyway --host 'host-b'");
+    expect(stdout.join("\n")).not.toContain("--host 'host-b' --host");
+  });
+
   it("--nodes calls /api/rigs/:rigId/nodes with bearer", async () => {
     vi.stubEnv("HOST_B_TOKEN", "remote-secret");
     const client = mockClient({

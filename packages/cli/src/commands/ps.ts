@@ -729,6 +729,22 @@ function agentLivenessLine(seat: string, node: NodeEntry): string {
     + `wrapper; rig capture ${seat} shows the pane.`;
 }
 
+/** A rig state's restart command scoped to the registered host it was read from, once: `--host` added to a
+ *  `rig seat restart`, and a plain step left as it is. */
+function restartOnHost<T extends { nextStep: string }>(rig: T, host: string): T {
+  const scoped = ` --host ${shellQuote(host)}`;
+  return rig.nextStep.startsWith("rig seat restart ") && !rig.nextStep.endsWith(scoped) ? { ...rig, nextStep: `${rig.nextStep}${scoped}` } : rig;
+}
+
+/** Nodes read from another host's daemon with each seat's rig restart scoped to that host, so every JSON form (compact,
+ *  --full, --fields, several hosts) names the daemon a restart reaches, as the text lines do. */
+export function seatRigOnHost<N extends { seatRig?: unknown }>(nodes: N[], host: string): N[] {
+  return nodes.map((node) => {
+    const rig = node.seatRig as { nextStep?: unknown } | undefined;
+    return rig && typeof rig.nextStep === "string" ? { ...node, seatRig: restartOnHost(rig as { nextStep: string }, host) } : node;
+  });
+}
+
 /** The lines under the nodes table for running seats whose rig command isn't the daemon's: one per stale or broken seat
  *  (its rig and the daemon's, with versions and paths, and the next step), and, only beside those (an upgrade is under
  *  way), one counting the seats whose rig command the daemon couldn't tell from their launch records. The JSON keeps every
@@ -738,8 +754,7 @@ function agentLivenessLine(seat: string, node: NodeEntry): string {
 export function seatRigLines(nodes: NodeEntry[], host?: string): string[] {
   const lines: string[] = [];
   let unknown = 0;
-  const onHost = <T extends { nextStep: string }>(rig: T): T => host && rig.nextStep.startsWith("rig seat restart ")
-    ? { ...rig, nextStep: `${rig.nextStep} --host ${shellQuote(host)}` } : rig;
+  const onHost = <T extends { nextStep: string }>(rig: T): T => (host ? restartOnHost(rig, host) : rig);
   for (const n of nodes) {
     if (!isSeatRigState(n.seatRig)) continue;
     if (n.seatRig.state === "unknown") { unknown += 1; continue; }
@@ -1594,7 +1609,7 @@ async function handleNodes(
   // launch, not a recorded startup error that says to continue it, in every view below (--json included).
   const { withKernelSignInRecovery } = await import("../seat-attention.js");
   const signIn = await withKernelSignInRecovery(client, allNodes, requestOptions, remoteHost);
-  let narrowed = signIn.nodes;
+  let narrowed = remoteHost ? seatRigOnHost(signIn.nodes, remoteHost) : signIn.nodes;
   if (opts.rig) narrowed = narrowed.filter((n) => n.rigName === opts.rig);
   if (opts.session) narrowed = narrowed.filter((n) => n.canonicalSessionName === opts.session);
 
@@ -2201,7 +2216,7 @@ async function runFanOutPs(
         // #5275: a host's kernel seat whose sign-in failed reads as rig ps shows it on that host, from that host's kernel status, and
         // its recovery says to run it on that host.
         const { withKernelSignInRecovery } = await import("../seat-attention.js");
-        return { host: id, ok: true, failedStep: "none", data: (await withKernelSignInRecovery(client, nodes, { headers, redirect }, id)).nodes };
+        return { host: id, ok: true, failedStep: "none", data: seatRigOnHost((await withKernelSignInRecovery(client, nodes, { headers, redirect }, id)).nodes, id) };
       } catch (err) {
         return { host: id, ok: false, failedStep: classifyHttpError(err), error: (err as Error).message };
       }

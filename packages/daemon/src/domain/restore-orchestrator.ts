@@ -370,7 +370,10 @@ export interface RestoreOrchestratorDeps {
    *  the result is known; never awaited by the restore. */
   seatFreshness?: (input: { rigId: string; nodeId: string; logicalId: string; runtime: string | null; sessionName: string;
     startupCtx: NodeStartupSnapshot | null; cwd: string | null | undefined;
-    guidance?: { file: string; updated: string[]; kept: string[] } }) => Promise<unknown>;
+    guidance?: { file: string; updated: string[]; kept: string[] };
+    /** The session the resume launched: its own launch record already names the daemon's CLI, so the seat's rig command
+     *  before the resume is the launch before it. */
+    launchedSessionId?: string }) => Promise<unknown>;
 }
 
 /** A restored seat's checkpoint file in its working directory, named for the seat, so seats restored into one folder (a
@@ -2302,7 +2305,7 @@ export class RestoreOrchestrator {
       ...(keptPane ? { launchStarted: true as const } : {}),
       // #3253: the provisional shell's notice, unless a replacement retired it and reported its own (the key is set).
       ...(launchResult.processLimits && !("processLimits" in restored) ? { processLimits: launchResult.processLimits } : {}) };
-    this.tellSeatWhatChanged(checked, entry.node, rigId, launchResult.sessionName, data);
+    this.tellSeatWhatChanged(checked, entry.node, rigId, launchResult.sessionName, data, launchResult.session.id);
     if (currentSession) {
       // The seat's current conversation was launched, not the selected snapshot's: say which, so a reader of the result
       // (not only its warnings) gets the identity that runs.
@@ -2518,14 +2521,16 @@ export class RestoreOrchestrator {
 
   /** The seat's freshness notice (seat-freshness), once its restore's result is known: a seat restored with its own
    *  conversation is told what OpenRig changed for it since it began. Not awaited, and it never changes the result. */
-  private tellSeatWhatChanged(result: RestoreNodeResult, node: SnapshotData["nodes"][number], rigId: string, sessionName: string, data: SnapshotData): void {
+  private tellSeatWhatChanged(result: RestoreNodeResult, node: SnapshotData["nodes"][number], rigId: string, sessionName: string, data: SnapshotData,
+    launchedSessionId?: string): void {
     const guidance = this.guidanceRepairs.get(node.id);
     this.guidanceRepairs.delete(node.id);
     if (!this.seatFreshness || result.status !== "resumed") return;
     const live = this.rigRepo.getRig(rigId)?.nodes.find((candidate) => candidate.id === result.nodeId);
     try {
       void this.seatFreshness({ rigId, nodeId: result.nodeId, logicalId: node.logicalId, runtime: live?.runtime ?? node.runtime ?? null, sessionName,
-        startupCtx: data.nodeStartupContext?.[node.id] ?? null, cwd: node.cwd ?? live?.cwd, ...(guidance ? { guidance } : {}) })
+        startupCtx: data.nodeStartupContext?.[node.id] ?? null, cwd: node.cwd ?? live?.cwd, ...(guidance ? { guidance } : {}),
+        ...(launchedSessionId ? { launchedSessionId } : {}) })
         .catch(() => { /* a notice never fails a restore */ });
     } catch { /* a notice never fails a restore */ }
   }

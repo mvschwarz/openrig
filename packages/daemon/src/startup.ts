@@ -1227,7 +1227,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     harnessNotStartedNotice: (input) => noticeHarnessNotStarted(db, queueRepoInstance, input),
     // A seat resumed with its own conversation is told once what OpenRig changed for it since it began (seat-freshness).
     seatFreshness: (input) => tellRestoredSeat({ create: (row) => queueRepoInstance.create(row),
-      claudeLaunch: (nodeId) => sessionRegistry.latestClaudeLaunch(nodeId) }, input),
+      claudeLaunch: (nodeId, launchedSessionId) => sessionRegistry.latestClaudeLaunch(nodeId, launchedSessionId ? { excludeSessionId: launchedSessionId } : {}) }, input),
   });
 
   // #2829 slice 1 — queue-driven seat cold start: the queue's positive no-receiver

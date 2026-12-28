@@ -9,7 +9,9 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { mergeManagedBlock, MANAGED_BLOCK_START, stripManagedBlocks, type ManagedBlockMergeFsOps } from "../src/domain/managed-blocks.js";
 import { managedBlockBodyHash, managedBlockRecords, type ManagedBlockRecords } from "../src/domain/managed-block-records.js";
 import { putBackSeatGuidance } from "../src/domain/restore-guidance.js";
-import { recordSeatSkillWrite, seatSkillPaths } from "../src/domain/seat-skill-storage.js";
+import { recordSeatSkillWrite, seatSkillPaths, seatSkillsBehindSource } from "../src/domain/seat-skill-storage.js";
+import { setDaemonRigCliForTest } from "../src/domain/seat-rig-cli.js";
+import { seatRigLinkPath } from "../src/domain/seat-launch-environment.js";
 import {
   SEAT_FRESHNESS_LINE, SEAT_FRESHNESS_TAG, codexSeatBlocksPath, markSeatFreshnessTold, noticeSeatFreshness, seatFreshnessBeforeCompaction,
   seatFreshnessDelivered, seatFreshnessLines, seatFreshnessRecordPath, tellRestoredSeat, writeCodexSeatBlocks,
@@ -215,7 +217,49 @@ describe("putBackSeatGuidance names the blocks that hold other text than OpenRig
   });
 });
 
+describe("seatSkillsBehindSource", () => {
+  it("names a skill whose source gained a file, though every file OpenRig copied still matches its source", () => {
+    const home = tmp();
+    const paths = seatSkillPaths({ rigId: "rig-1", logicalId: "impl", runtime: "claude-code" }, home);
+    const source = path.join(home, "skills", "tdd"), copied = path.join(paths.skillsRoot, "tdd", "SKILL.md");
+    const write = (file: string, text: string) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
+    write(path.join(source, "SKILL.md"), "tdd v1"); write(copied, "tdd v1");
+    recordSeatSkillWrite(paths.skillsRoot, copied, path.join(source, "SKILL.md"), "tdd v1");
+    expect(seatSkillsBehindSource(paths)).toEqual([]);
+    write(path.join(source, "reference.md"), "a new reference");
+    expect(seatSkillsBehindSource(paths)).toEqual(["tdd"]);
+  });
+});
+
 describe("tellRestoredSeat: two exact resumes after one upgrade tell what changed once", () => {
+  it("Claude: tells the rig command it ran before the resume, read from the launch before the resumed process's own", async () => {
+    const root = fs.realpathSync(tmp()), home = path.join(root, "home");
+    const install = (folder: string, version: string) => {
+      const pkg = path.join(root, folder, "cli");
+      fs.mkdirSync(path.join(pkg, "dist"), { recursive: true });
+      fs.writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ name: "@openrig/cli", version, bin: { rig: "dist/index.js" } }));
+      const entry = path.join(pkg, "dist", "index.js");
+      fs.writeFileSync(entry, "#!/usr/bin/env node\n", { mode: 0o755 });
+      return entry;
+    };
+    const OLD = install("old", "0.8.4"), NEW = install("new", "0.8.6");
+    // The seat's earlier launch made its link for the old CLI; the daemon's start pointed it at the new one.
+    const link = seatRigLinkPath(home, OLD);
+    fs.mkdirSync(path.dirname(link), { recursive: true });
+    fs.symlinkSync(NEW, link);
+    setDaemonRigCliForTest({ cli: NEW, openrigHome: home });
+    try {
+      const create = vi.fn(async (_row: { body: string }) => ({ qitemId: "q" }));
+      // The resumed process has recorded its own launch, on the daemon's CLI, by the time the notice reads one.
+      const claudeLaunch = (_nodeId: string, launchedSessionId?: string) =>
+        launchedSessionId === "s-resumed" ? { rigCli: OLD, rigVia: "seat-link" } : { rigCli: NEW, rigVia: "seat-link" };
+      const seat = { rigId: `rig-${path.basename(root)}`, nodeId: "n1", logicalId: "dev.impl", runtime: "claude-code", sessionName: "dev-impl@team",
+        startupCtx: null, cwd: "/w" };
+      expect(await tellRestoredSeat({ create, claudeLaunch }, { ...seat, launchedSessionId: "s-resumed" })).toBe("sent");
+      expect(create.mock.calls[0]![0].body).toContain(`Your rig command is now rig 0.8.6 at ${NEW} (it was ${OLD})`);
+    } finally { setDaemonRigCliForTest(); }
+  });
+
   const kept = (file: string) => [`guidance_block_edited: ${file}: RULES.md was edited by hand since OpenRig wrote it, so it wasn't refreshed from /spec/RULES.md`];
 
   it("Claude: the first resume tells the updated block and the edited one behind it; the second sends nothing", async () => {

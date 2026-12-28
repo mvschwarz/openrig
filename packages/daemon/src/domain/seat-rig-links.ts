@@ -58,9 +58,10 @@ export function seatRigLinksRecordPath(home: string): string {
 const FOLDER_NAME = /^[0-9a-f]{64}$/;
 const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex");
 
-/** Whether `folder` is a seat rig folder OpenRig can positively identify as its own, and where its link leads; else why not. */
+/** Whether `folder` is a seat rig folder OpenRig can positively identify as its own, and where its link leads; else why not.
+ *  `previous`: the target a link OpenRig was pointing elsewhere led to, kept until that replacement is confirmed. */
 export function ownedSeatRigLink(folder: string, pointed: Readonly<Record<string, string>>,
-  ops: SeatRigLinkOps = realSeatRigLinkOps): { ok: true; target: string } | { ok: false; why: string } {
+  ops: SeatRigLinkOps = realSeatRigLinkOps, previous: Readonly<Record<string, string>> = {}): { ok: true; target: string } | { ok: false; why: string } {
   const name = path.basename(folder);
   if (!FOLDER_NAME.test(name)) return { ok: false, why: "its name isn't one OpenRig gives a seat rig folder" };
   let entries: string[];
@@ -75,24 +76,39 @@ export function ownedSeatRigLink(folder: string, pointed: Readonly<Record<string
     target = ops.readlink(link);
   } catch { return { ok: false, why: "its rig can't be read" }; }
   if (!path.isAbsolute(target)) return { ok: false, why: "its rig link names a relative path" };
-  if (sha256(target) === name || pointed[name] === target) return { ok: true, target };
+  if (sha256(target) === name || pointed[name] === target || previous[name] === target) return { ok: true, target };
   return { ok: false, why: "its rig link was changed by something other than OpenRig" };
 }
 
-/** Where OpenRig pointed links, from its record. `unreadable` says why a record that exists can't be used: it's then left
- *  as it is, so no entry in it is lost, and the links it names read as someone else's until it can be read. */
-function readPointed(home: string, ops: SeatRigLinkOps): { pointed: Record<string, string>; unreadable?: string } {
+/** Where OpenRig pointed links, from its record, and where links it was pointing elsewhere led before (`previous`, until the
+ *  replacement is confirmed). `unreadable` says why a record that exists can't be used: it's then left as it is, so no entry
+ *  in it is lost, and the links it names read as someone else's until it can be read. */
+function readPointed(home: string, ops: SeatRigLinkOps): { pointed: Record<string, string>; previous: Record<string, string>; unreadable?: string } {
   let text: string;
   try { text = ops.readFile(seatRigLinksRecordPath(home)); }
   catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ENOENT" ? { pointed: {} } : { pointed: {}, unreadable: (error as Error).message };
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? { pointed: {}, previous: {} } : { pointed: {}, previous: {}, unreadable: (error as Error).message };
   }
+  const entries = (value: unknown): Record<string, string> => Object.fromEntries(Object.entries(value && typeof value === "object" ? value as Record<string, unknown> : {})
+    .filter((entry): entry is [string, string] => FOLDER_NAME.test(entry[0]) && typeof entry[1] === "string"));
   try {
-    const record = JSON.parse(text) as { version?: unknown; pointed?: unknown };
-    if (record?.version !== 1 || !record.pointed || typeof record.pointed !== "object") return { pointed: {}, unreadable: "it isn't a record OpenRig wrote" };
-    return { pointed: Object.fromEntries(Object.entries(record.pointed as Record<string, unknown>)
-      .filter((entry): entry is [string, string] => FOLDER_NAME.test(entry[0]) && typeof entry[1] === "string")) };
-  } catch (error) { return { pointed: {}, unreadable: (error as Error).message }; }
+    const record = JSON.parse(text) as { version?: unknown; pointed?: unknown; previous?: unknown };
+    if (record?.version !== 1 || !record.pointed || typeof record.pointed !== "object") return { pointed: {}, previous: {}, unreadable: "it isn't a record OpenRig wrote" };
+    return { pointed: entries(record.pointed), previous: entries(record.previous) };
+  } catch (error) { return { pointed: {}, previous: {}, unreadable: (error as Error).message }; }
+}
+
+/** Replace the record (written beside it, then renamed over it); the error's message when it couldn't be. */
+function writeRecord(home: string, ops: SeatRigLinkOps, pointed: Record<string, string>, previous: Record<string, string>): string | undefined {
+  const scratch = scratchPath(home, "seat-bin-links");
+  try {
+    ops.writeFile(scratch, `${JSON.stringify({ version: 1, pointed, ...(Object.keys(previous).length > 0 ? { previous } : {}) }, null, 2)}\n`);
+    ops.rename(scratch, seatRigLinksRecordPath(home));
+    return undefined;
+  } catch (error) {
+    try { ops.unlink(scratch); } catch { /* never made */ }
+    return (error as Error).message;
+  }
 }
 
 /** A unique name beside `seat-bin` for a link or record being made, then renamed into place. */
@@ -117,25 +133,29 @@ export function pointSeatRigLinks(home: string, cli: string,
     const only = path.resolve(opts.only);
     names = names.filter((name) => path.join(root, name) === only);
   }
-  const { pointed, unreadable } = readPointed(home, ops);
+  const { pointed, previous, unreadable } = readPointed(home, ops);
   const results: SeatRigLinkResult[] = [];
   const toPoint: Array<{ folder: string; name: string; from: string }> = [];
   for (const name of names) {
     const folder = path.join(root, name);
     try { if (!ops.lstat(folder).isDirectory()) continue; } catch { continue; }
-    const owned = ownedSeatRigLink(folder, pointed, ops);
+    const owned = ownedSeatRigLink(folder, pointed, ops, previous);
     if (!owned.ok) results.push({ folder, outcome: "kept", why: owned.why });
     else if (owned.target === cli) results.push({ folder, outcome: "current", cli });
     else toPoint.push({ folder, name, from: owned.target });
   }
   if (toPoint.length > 0) {
     // The record first: every link about to be pointed at a CLI its folder isn't named for gets its entry, and one pointed
-    // home loses it. Entries for folders that are gone are dropped.
+    // home loses it. Until its replacement is confirmed, where a link leads now stays OpenRig's too (`previous`), so a
+    // replacement that fails, or a stop before it, leaves a link the next start still points. Entries for folders that
+    // are gone are dropped.
     const next: Record<string, string> = { ...pointed };
-    if (!opts.only) for (const name of Object.keys(next)) if (!names.includes(name)) delete next[name];
-    for (const { name } of toPoint) {
+    const before: Record<string, string> = { ...previous };
+    if (!opts.only) for (const record of [next, before]) for (const name of Object.keys(record)) if (!names.includes(name)) delete record[name];
+    for (const { name, from } of toPoint) {
       if (sha256(cli) === name) delete next[name];
       else next[name] = cli;
+      if (sha256(from) !== name) before[name] = from;
     }
     // Why a link that needs an entry in the record isn't pointed, when the record can't take one.
     let recordProblem: string | undefined;
@@ -143,16 +163,11 @@ export function pointSeatRigLinks(home: string, cli: string,
       recordProblem = `the record of links OpenRig points can't be read (${unreadable}), so it was left as it is: fix or remove `
         + `${seatRigLinksRecordPath(home)} (removing it forgets the links OpenRig pointed before)`;
     }
-    else if (JSON.stringify(next) !== JSON.stringify(pointed)) {
-      const scratch = scratchPath(home, "seat-bin-links");
-      try {
-        ops.writeFile(scratch, `${JSON.stringify({ version: 1, pointed: next }, null, 2)}\n`);
-        ops.rename(scratch, seatRigLinksRecordPath(home));
-      } catch (error) {
-        recordProblem = `the record of links OpenRig points couldn't be written (${(error as Error).message})`;
-        try { ops.unlink(scratch); } catch { /* never made */ }
-      }
+    else if (JSON.stringify([next, before]) !== JSON.stringify([pointed, previous])) {
+      const failed = writeRecord(home, ops, next, before);
+      if (failed) recordProblem = `the record of links OpenRig points couldn't be written (${failed})`;
     }
+    const replaced: string[] = [];
     for (const { folder, name, from } of toPoint) {
       if (recordProblem && sha256(cli) !== name) {
         results.push({ folder, outcome: "failed", why: recordProblem });
@@ -170,8 +185,15 @@ export function pointSeatRigLinks(home: string, cli: string,
       }
       let now: string | undefined;
       try { now = ops.readlink(link); } catch { /* reported below */ }
+      if (now === cli) replaced.push(name);
       results.push(now === cli ? { folder, outcome: "pointed", from, to: cli }
         : { folder, outcome: "failed", why: "its rig link didn't lead to the CLI after it was replaced" });
+    }
+    // The replacements confirmed: where those links led before is no longer OpenRig's. Best effort: a leftover entry names
+    // only a target OpenRig did point that link at.
+    if (!recordProblem && replaced.some((name) => name in before)) {
+      for (const name of replaced) delete before[name];
+      writeRecord(home, ops, next, before);
     }
   }
   return results.sort((a, b) => a.folder.localeCompare(b.folder));
@@ -186,13 +208,13 @@ export function listSeatRigLinks(home: string, opts: { ops?: SeatRigLinkOps; pla
   const root = path.join(home, "run", "seat-bin");
   let names: string[];
   try { names = ops.readdir(root).sort(); } catch { return []; }
-  const { pointed } = readPointed(home, ops);
+  const { pointed, previous } = readPointed(home, ops);
   return names.flatMap((name) => {
     const folder = path.join(root, name);
     try { if (!ops.lstat(folder).isDirectory()) return []; } catch { return []; }
     let target: string | null = null;
     try { target = ops.readlink(path.join(folder, "rig")); } catch { /* not a readable link */ }
-    const owned = ownedSeatRigLink(folder, pointed, ops);
+    const owned = ownedSeatRigLink(folder, pointed, ops, previous);
     return [owned.ok ? { folder, target, owned: true } : { folder, target, owned: false, why: owned.why }];
   });
 }

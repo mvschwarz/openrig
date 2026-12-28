@@ -138,8 +138,9 @@ export function markSeatFreshnessTold(paths: Pick<SeatSkillPaths, "root">, lines
 
 /**
  * Tell a seat what changed as a queue row from OpenRig with the queue's own durable wake: only the lines it wasn't told
- * already, and nothing when there are none. The lines are recorded only after the row exists, so a failed one is tried
- * again at the next restore. Never throws.
+ * already, and nothing when there are none. The lines are recorded only after the row exists, so when it can't be created
+ * the lines still true are tried again at the next restore; an updated-blocks line isn't, since the blocks are current by
+ * then. Never throws.
  */
 export async function noticeSeatFreshness(deps: {
   lines: string[];
@@ -228,12 +229,13 @@ export function refreshSeatGuidanceBeforeCompaction(input: {
 
 /** A Claude seat's rig command, moved by the daemon's start: its launch recorded a seat link to another CLI, and that link
  *  now leads to the daemon's (seat-rig-cli reads the link as it is). Undefined otherwise, including when it can't tell. */
-export function seatRigMove(launch: { rigCli?: string | null; rigVia?: string | null } | null | undefined): SeatFreshnessChange["rig"] {
+export function seatRigMove(launch: { rigCli?: string | null; rigVia?: string | null; rigPath?: string | null } | null | undefined): SeatFreshnessChange["rig"] {
   try {
     if (!launch?.rigCli || (launch.rigVia && launch.rigVia !== "seat-link")) return undefined;
     const daemon = daemonRigCli();
     if (!daemon.cli || launch.rigCli === daemon.cli) return undefined;
-    const state = seatRigCliState({ seat: { logicalId: "", rigName: "", runtime: "claude-code" }, launchRig: { rigCli: launch.rigCli, rigVia: "seat-link" },
+    const state = seatRigCliState({ seat: { logicalId: "", rigName: "", runtime: "claude-code" },
+      launchRig: { rigCli: launch.rigCli, rigVia: "seat-link", ...(launch.rigPath ? { rigPath: launch.rigPath } : {}) },
       daemonCli: daemon.cli, openrigHome: daemon.openrigHome });
     return state.state === "current" ? { from: launch.rigCli, to: daemon.cli, version: state.version } : undefined;
   } catch { return undefined; }
@@ -246,10 +248,11 @@ export function seatRigMove(launch: { rigCli?: string | null; rigVia?: string | 
  */
 export async function tellRestoredSeat(deps: {
   create: Parameters<typeof noticeSeatFreshness>[0]["create"];
-  /** The seat's last Claude launch record (its rig command), for a Claude seat. */
-  claudeLaunch?: (nodeId: string) => { rigCli?: string | null; rigVia?: string | null } | null | undefined;
+  /** The seat's last Claude launch record (its rig command), for a Claude seat: the last one before `launchedSessionId`'s, the
+   *  resumed process's own, which already names the daemon's CLI. */
+  claudeLaunch?: (nodeId: string, launchedSessionId?: string) => { rigCli?: string | null; rigVia?: string | null; rigPath?: string | null } | null | undefined;
 }, input: { rigId: string; nodeId: string; logicalId: string; runtime: string | null; sessionName: string; startupCtx: NodeStartupSnapshot | null;
-  cwd: string | null | undefined; guidance?: SeatFreshnessChange["guidance"] }): Promise<SeatFreshnessNotice | "skipped"> {
+  cwd: string | null | undefined; guidance?: SeatFreshnessChange["guidance"]; launchedSessionId?: string }): Promise<SeatFreshnessNotice | "skipped"> {
   try {
     if (input.runtime !== "claude-code" && input.runtime !== "codex") return "skipped";
     const paths = seatSkillPaths({ rigId: input.rigId, logicalId: input.logicalId, runtime: input.runtime });
@@ -259,7 +262,7 @@ export async function tellRestoredSeat(deps: {
       ...(input.guidance ? { guidance: input.guidance } : {}),
       ...(codex ? { codexBlocksFile: codex.file } : {}),
       skillsBehind,
-      ...(input.runtime === "claude-code" ? { rig: seatRigMove(deps.claudeLaunch?.(input.nodeId)) } : {}),
+      ...(input.runtime === "claude-code" ? { rig: seatRigMove(deps.claudeLaunch?.(input.nodeId, input.launchedSessionId)) } : {}),
     }, input.sessionName);
     return await noticeSeatFreshness({ lines, ...(codex ? { key: codex.sha256 } : {}), skillsKey: seatSkillsHeldDigest(paths, skillsBehind),
       destinationSession: input.sessionName, paths, create: deps.create });
