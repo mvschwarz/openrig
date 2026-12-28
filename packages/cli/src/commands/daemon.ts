@@ -31,6 +31,7 @@ import {
   statusGuardMessage,
   bearerChecksPhrase,
   statusBearerChecks,
+  locateInPidNamespace,
 } from "../daemon-lifecycle.js";
 
 interface ProcessAliveDeps {
@@ -124,6 +125,14 @@ export function realDeps(): LifecycleDeps {
     if (process.platform !== "linux") return "host";
     try { return fs.readlinkSync("/proc/self/ns/pid"); } catch { return undefined; }
   };
+  const locatePid = (namespace: string, pid: number, stateFile: string): number | null | undefined => process.platform !== "linux" ? undefined
+    : locateInPidNamespace(namespace, pid, {
+      ownNamespace: pidNamespace,
+      list: () => { try { return fs.readdirSync("/proc"); } catch { return undefined; } },
+      namespaceOf: (entry) => { try { return fs.readlinkSync(`/proc/${entry}/ns/pid`); } catch { return undefined; } },
+      statusOf: (entry) => { try { return fs.readFileSync(`/proc/${entry}/status`, "utf-8"); } catch { return undefined; } },
+      ownsRecord: () => { try { return fs.statSync(stateFile).uid === process.getuid?.(); } catch { return false; } },
+    });
 
   return {
     requestStop: process.platform === "win32" ? state => requestWindowsDaemonStop(OPENRIG_DIR, state) : undefined,
@@ -201,6 +210,7 @@ export function realDeps(): LifecycleDeps {
     // RULING 1ae863d2 — sibling-home scan (home-resolution honesty).
     listDir: (p) => { try { return fs.readdirSync(p); } catch { return []; } },
     pidNamespace,
+    locatePid,
     // #3315: what the start records and stop checks to confirm a start reservation still names its child.
     bootId: currentBootId,
     processStartToken,

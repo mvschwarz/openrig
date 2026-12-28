@@ -9,6 +9,7 @@ import { afterEach, describe, it, expect, vi } from "vitest";
 import {
   daemonStatusGuard,
   getDaemonStatus,
+  locateInPidNamespace,
   statusGuardMessage,
   STATE_FILE,
   type DaemonState,
@@ -203,5 +204,114 @@ describe("#2860: `rig daemon status` says what the guard says", () => {
     vi.spyOn(console, "log").mockImplementation((line: string) => { lines.push(line); });
     await daemonCommand(d).parseAsync(["status"], { from: "user" });
     expect(lines).toEqual([message.fact, `  ${message.consequence}`, `  ${message.action}`]);
+  });
+});
+
+// A daemon a Claude Code command started (its own pid namespace, pid 16 there) has stopped with that command. Read from the
+// host's own namespace, the record's number means another process, so the record is looked up by its namespace instead:
+// gone reads down, and the person is told to start it, which works from there.
+describe("a record from another pid namespace, read from the host's own: looked up by that namespace", () => {
+  const SANDBOX_PID = 16, HOST_PID = 2781157;
+  const fromHost = (locatePid: LifecycleDeps["locatePid"], over: Partial<LifecycleDeps> = {}) =>
+    deps(recorded({ pid: SANDBOX_PID }), { pidNamespace: () => INITIAL_NAMESPACE, locatePid, ...over });
+
+  it("not there: the daemon is down, and status says to start it as for any stopped daemon", async () => {
+    const locatePid = vi.fn(() => null);
+    const status = await getDaemonStatus(fromHost(locatePid));
+    expect(locatePid).toHaveBeenCalledWith(DAEMON_NAMESPACE, SANDBOX_PID, STATE_FILE);
+    expect(status.state).toBe("stale");
+    expect(status.pidUnseen).toBeUndefined();
+    expect(statusGuardMessage(status).fact).toBe("Daemon not running.");
+    expect(shouldAutoStartDaemon(status)).toBe(true);
+  });
+
+  it("found and alive: its own process is the one checked, never what its number means here, and it reads running", async () => {
+    const processLiveness = vi.fn((pid: number) => (pid === HOST_PID ? "alive" as const : "dead" as const));
+    const status = await getDaemonStatus(fromHost(vi.fn(() => HOST_PID), { processLiveness, fetch: vi.fn(async () => ({ ok: true })) }));
+    expect(processLiveness).toHaveBeenCalledWith(HOST_PID);
+    expect(processLiveness).not.toHaveBeenCalledWith(SANDBOX_PID);
+    expect(status.state).toBe("running");
+  });
+
+  it("found, but its process has just ended: down", async () => {
+    const status = await getDaemonStatus(fromHost(vi.fn(() => HOST_PID), { processLiveness: vi.fn(() => "dead" as const) }));
+    expect(status.state).toBe("stale");
+  });
+
+  it("where the lookup can't tell (another sandbox, no /proc), status still says it couldn't connect from this shell", async () => {
+    const status = await getDaemonStatus(fromHost(vi.fn(() => undefined)));
+    expect(status.state).toBe("unverified");
+    expect(status.pidUnseen).toBe(true);
+    expect(statusGuardMessage(status).action).toMatch(/don't start another daemon/i);
+  });
+
+  it("a loopback OPENRIG_URL that is this record reads stopped once the lookup shows it gone", async () => {
+    process.env.OPENRIG_URL = "http://127.0.0.1:7433";
+    try { expect((await getDaemonStatus(fromHost(vi.fn(() => null)))).state).toBe("stopped"); } finally { delete process.env.OPENRIG_URL; }
+  });
+});
+
+describe("locateInPidNamespace", () => {
+  type Entry = { ns?: string; nspid?: string };
+  const proc = (own: string | undefined, entries: Record<string, Entry> | undefined, ownsRecord = true) => ({
+    ownNamespace: () => own,
+    list: () => (entries ? [...Object.keys(entries), "self", "sys"] : undefined),
+    namespaceOf: (entry: string) => entries?.[entry]?.ns,
+    statusOf: (entry: string) => (entries?.[entry]?.nspid !== undefined ? `Name:\tnode\nNSpid:\t${entries[entry]!.nspid}\n` : undefined),
+    ownsRecord: () => ownsRecord,
+  });
+  const HOST_VIEW: Record<string, Entry> = {
+    "2781050": { ns: DAEMON_NAMESPACE, nspid: "2781050\t15" },
+    "2781157": { ns: DAEMON_NAMESPACE, nspid: "2781157\t16" },
+    "900": { ns: SANDBOX_NAMESPACE, nspid: "900\t16" },
+    "16": { ns: INITIAL_NAMESPACE, nspid: "16" },
+    "77": {},
+  };
+
+  it("from the host's own namespace, finds the process by its namespace and its number there", () => {
+    expect(locateInPidNamespace(DAEMON_NAMESPACE, 16, proc(INITIAL_NAMESPACE, HOST_VIEW))).toBe(2781157);
+  });
+
+  it("shows it isn't running when no process in that namespace has that number, or the namespace is gone", () => {
+    expect(locateInPidNamespace(DAEMON_NAMESPACE, 17, proc(INITIAL_NAMESPACE, HOST_VIEW))).toBeNull();
+    expect(locateInPidNamespace("pid:[4026539999]", 16, proc(INITIAL_NAMESPACE, HOST_VIEW))).toBeNull();
+  });
+
+  it("can't tell from any other namespace, an unreadable one, a platform without them, or without /proc", () => {
+    for (const own of [SANDBOX_NAMESPACE, undefined, "host"]) expect(locateInPidNamespace(DAEMON_NAMESPACE, 16, proc(own, HOST_VIEW))).toBeUndefined();
+    expect(locateInPidNamespace(DAEMON_NAMESPACE, 16, proc(INITIAL_NAMESPACE, undefined))).toBeUndefined();
+  });
+
+  // Another user's process shows its NSpid (/proc/<pid>/status is readable by anyone) but not its namespace: a daemon root
+  // started in a container that shares this OpenRig home looks just like this.
+  it("can't tell when another user's process has the recorded number in a namespace of its own, which can't be read here", () => {
+    const withOtherUsers: Record<string, Entry> = { ...HOST_VIEW, "3105": { nspid: "3105\t16" }, "3200": { nspid: "16" } };
+    expect(locateInPidNamespace("pid:[4026539999]", 16, proc(INITIAL_NAMESPACE, withOtherUsers))).toBeUndefined();
+    // Another user's host process (one number) is no match, and this user's daemon is still found when it's there.
+    expect(locateInPidNamespace("pid:[4026539999]", 16, proc(INITIAL_NAMESPACE, { ...HOST_VIEW, "3200": { nspid: "16" } }))).toBeNull();
+    expect(locateInPidNamespace(DAEMON_NAMESPACE, 16, proc(INITIAL_NAMESPACE, withOtherUsers))).toBe(2781157);
+  });
+
+  // Under hidepid, /proc doesn't list another user's processes at all, so for a record another user wrote, not being
+  // there is no evidence. It's still found when it is there.
+  it("can't tell, when it isn't there, for a record another user wrote", () => {
+    expect(locateInPidNamespace(DAEMON_NAMESPACE, 17, proc(INITIAL_NAMESPACE, HOST_VIEW, false))).toBeUndefined();
+    expect(locateInPidNamespace(DAEMON_NAMESPACE, 16, proc(INITIAL_NAMESPACE, HOST_VIEW, false))).toBe(2781157);
+  });
+
+  // A process in the recorded namespace whose status can't be read, or names no NSpid (a kernel without it gives none for
+  // any process), may be the daemon itself. That isn't absence, so status still says it couldn't connect from this shell.
+  it("can't tell when a process in the recorded namespace has a status it can't read, or one without NSpid", async () => {
+    const unreadable = proc(INITIAL_NAMESPACE, { ...HOST_VIEW, "2781157": { ns: DAEMON_NAMESPACE } });
+    const withoutNSpid = { ...proc(INITIAL_NAMESPACE, HOST_VIEW), statusOf: (entry: string) => (entry in HOST_VIEW ? "Name:\tnode\n" : undefined) };
+    for (const view of [unreadable, withoutNSpid]) {
+      expect(locateInPidNamespace(DAEMON_NAMESPACE, 16, view)).toBeUndefined();
+      const status = await getDaemonStatus(deps(recorded({ pid: 16 }), {
+        pidNamespace: () => INITIAL_NAMESPACE, locatePid: (namespace, pid) => locateInPidNamespace(namespace, pid, view),
+      }));
+      expect(status.state).toBe("unverified");
+      expect(status.pidUnseen).toBe(true);
+      expect(statusGuardMessage(status).action).toMatch(/don't start another daemon/i);
+    }
   });
 });
