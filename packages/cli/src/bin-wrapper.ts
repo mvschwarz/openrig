@@ -21,7 +21,10 @@ if (process.argv.length > 2 || (process.stdin.isTTY && process.stdout.isTTY)) en
  *  home that doesn't exist yet gets no cache: creating it would change which home a later command picks. */
 function enableCompileCache(): void {
   if (!module.enableCompileCache) return;
-  const home = process.env.OPENRIG_HOME || process.env.RIGGED_HOME || path.join(os.homedir(), ".openrig");
+  // An empty HOME counts as unset (the shared rule in openrig-home.cjs, inline because nothing may load yet).
+  let userHome = process.env.HOME?.trim() ? process.env.HOME : "";
+  if (!userHome) { try { userHome = os.userInfo().homedir; } catch { userHome = ""; } }
+  const home = process.env.OPENRIG_HOME || process.env.RIGGED_HOME || path.join(userHome, ".openrig");
   if (!existsSync(home)) return;
   const dir = path.join(home, "run", "compile-cache");
   try {

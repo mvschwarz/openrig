@@ -14,6 +14,7 @@ import { SELF_WORDS, nameOf, idOfName, ownFullName } from "./add-self.mjs";
 import { Readable, pipeline } from "node:stream";
 import net from "node:net";
 import { homedir } from "node:os";
+import { openrigHome as resolveOpenRigHome, userHome } from "./openrig-home.mjs";
 import { randomUUID, createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { stripVTControlCharacters as stripVT } from "node:util";
 import { pathToFileURL, fileURLToPath } from "node:url";
@@ -216,7 +217,7 @@ export function configReloader(cfg, file, { statSync = fs.statSync, readFileSync
 
 /** The config's Files roots, each an absolute folder ("~" is the home folder), as loadConfig reads them and a reload re-reads them. */
 export function rootsOf(c, env = process.env) {
-  const home = env.HOME ?? "";
+  const home = userHome(env);
   const abs = (p) => path.resolve(String(p).startsWith("~") ? path.join(home, String(p).slice(1)) : String(p));
   const r = c?.roots;   // a plain object of names to folders; anything else names none, and a non-text folder is left out
   return r && typeof r === "object" && !Array.isArray(r) ? Object.fromEntries(Object.entries(r).filter(([, p]) => typeof p === "string" && p).map(([id, p]) => [id, abs(p)])) : {};
@@ -232,7 +233,7 @@ export function loadConfig(file, env = process.env, { log = (line) => console.lo
   const c = JSON.parse(fs.readFileSync(file, "utf8"));
   const frontDoor = frontDoorOf(c.frontDoor);
   if (typeof c.localSocket === "string" && c.localSocket) throw new Error(LOCAL_SOCKET_REFUSED);
-  const home = env.HOME ?? "";
+  const home = userHome(env);
   const abs = (p) => path.resolve(String(p).startsWith("~") ? path.join(home, String(p).slice(1)) : String(p));
   return {
     port: Number(c.port ?? 9440),
@@ -1690,7 +1691,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     return { ok: true, relaunched: out, woke };
   };
   // OPENRIG_HOME is Core's: the network key lives under it.
-  const openrigHome = cfg.openrigHome || process.env.OPENRIG_HOME || path.join(homedir(), ".openrig");
+  const openrigHome = cfg.openrigHome || resolveOpenRigHome();
   // Own computer (studio-reach.mjs): where this Studio answers, sent to each openrig.ai installation it's connected through, so
   // the owner's other Studios and openrig.ai can open it; and /.openrig/reach, which says which installations this Studio is. The reporter
   // starts with the listening server (handler.reach.start()), never in a host built for a test.

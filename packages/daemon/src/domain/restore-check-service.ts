@@ -4,7 +4,7 @@ import { deriveRelayEvents, parseManagedClaudeNodeCommand } from "./claude-activ
 import { claudeActivityRelayPath } from "./claude-activity-hooks.js";
 import { existsSync, accessSync, constants } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
-import { getCompatibleOpenRigPath } from "../openrig-compat.js";
+import { getCompatibleOpenRigPath, userHome } from "../openrig-compat.js";
 import { reanchorBuiltinStartupFile, reanchorShippedProjectionEntry } from "./builtin-startup-files.js";
 import { SEAT_STARTUP_BLOCKERS, validatePreRestore } from "./restore-preconditions.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
@@ -1511,7 +1511,7 @@ export class RestoreCheckService {
     }
 
     // OPR.0.3.2.14 — subpath scrubbed (internal-team layout → generic placeholder).
-    const substrateRoot = this.deps.substrateRoot ?? join(process.env["HOME"] ?? "~", ".openrig", "shared-docs");
+    const substrateRoot = this.deps.substrateRoot ?? join(userHome(), ".openrig", "shared-docs");
     const rigRoot = join(substrateRoot, "rigs", rig.name);
     const rigYaml = join(rigRoot, "rig.yaml");
 

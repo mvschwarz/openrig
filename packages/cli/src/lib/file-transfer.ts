@@ -47,7 +47,7 @@ import { StringDecoder } from "node:string_decoder";
 import { spawn as nodeSpawn } from "node:child_process";
 import { loadHostRegistry, resolveHost, type SshHostEntry } from "./../host-registry.js";
 import { looksLikePermissionGate } from "./../cross-host-executor.js";
-import { getDefaultOpenRigPath, getOpenRigHome } from "./../openrig-compat.js";
+import { getDefaultOpenRigPath, getOpenRigHome, userHome } from "./../openrig-compat.js";
 import { runNativeLocalCopy } from "./native-local-copy.js";
 import { runNativeSftpCopy } from "./native-sftp-copy.js";
 
@@ -120,7 +120,7 @@ export type PathCheck = { ok: true; normalizedPath: string } | { ok: false; erro
  *  the RESOLVED form. The resolved form is what rsync receives. */
 export function checkLocalPath(raw: string): PathCheck {
   const resolved = path.resolve(expandLocalTilde(raw));
-  const home = os.homedir();
+  const home = userHome();
   const activeOpenRigHome = path.resolve(getOpenRigHome());
   const activeHostsRegistry = path.resolve(getDefaultOpenRigPath("hosts.yaml"));
   // Windows paths are case-insensitive; spelling changes must not bypass the wall.

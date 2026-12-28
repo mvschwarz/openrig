@@ -27,6 +27,7 @@ import { parseStubScript, DEFAULT_STUB_SCRIPT, type StubScript } from "./stub-sc
 import { fireCompaction, type CompactionResult } from "./stub-compaction.js";
 import { fireRefocus, type StubRefocusResult } from "./stub-refocus.js";
 import { fireRestore, type RestoreResult } from "./stub-restore.js";
+import { resolveOpenRigHome } from "../openrig-compat.js";
 
 export interface StubRunnerArgs {
   sessionName: string;
@@ -279,7 +280,7 @@ export function resolveStubActivityEndpoint(env: NodeJS.ProcessEnv): { baseUrl: 
   }
   if (!baseUrl || !token) {
     try {
-      const home = env.OPENRIG_HOME?.trim() || nodePath.join(env.HOME ?? "", ".openrig");
+      const home = resolveOpenRigHome(env);
       const parsed = JSON.parse(nodeFs.readFileSync(nodePath.join(home, "activity-endpoint.json"), "utf8"));
       if (!baseUrl && typeof parsed.baseUrl === "string") baseUrl = parsed.baseUrl;
       if (!token && typeof parsed.token === "string") token = parsed.token;
@@ -349,7 +350,7 @@ export async function runStubRunner(args: StubRunnerArgs): Promise<void> {
   // default) and EXECUTE its steps against the real IO seam. `emit compaction` fires
   // the exact shipped precompact seam (arch R3: TRIGGER, never fabricate). A broken
   // scenario script fails LOUDLY on the pane rather than silently no-opping.
-  const openrigHome = process.env.OPENRIG_HOME?.trim() || nodePath.join(process.env.HOME ?? "", ".openrig");
+  const openrigHome = resolveOpenRigHome();
   // The stub compacts its OWN authored transcript (never a foreign one discovered
   // under ~/.claude/projects) — authored below from the resolved script.
   const transcriptPath = nodePath.join(args.cwd, ".openrig", "stub", "transcript.jsonl");

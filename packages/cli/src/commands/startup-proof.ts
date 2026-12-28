@@ -1,9 +1,8 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { Command } from "commander";
 import { formatDaemonHostForUrl, openRigUrlHeaders } from "../client.js";
-import { readOpenRigUrl } from "../openrig-compat.js";
+import { readOpenRigUrl, userHome } from "../openrig-compat.js";
 import { redirectWithHeaders, redirectNotFollowed } from "@openrig/daemon/host-headers";
 
 export interface StartupProofDeps {
@@ -34,7 +33,7 @@ function first(...values: unknown[]): string | null {
 export function resolveStartupProofEndpoint(deps: StartupProofDeps = {}): Endpoint | null {
   const env = deps.env ?? process.env;
   const readFile = deps.readFile ?? ((p: string) => fs.readFileSync(p, "utf8"));
-  const home = first(env["OPENRIG_HOME"], env["RIGGED_HOME"]) ?? path.join(os.homedir(), ".openrig");
+  const home = first(env["OPENRIG_HOME"], env["RIGGED_HOME"]) ?? path.join(userHome(env), ".openrig");
   // Startup proof has always trimmed these and skipped blank ones; keep that, then pick and
   // normalize through the shared reader like every other OPENRIG_URL reader.
   let baseUrl = readOpenRigUrl({ OPENRIG_URL: env["OPENRIG_URL"]?.trim(), RIGGED_URL: env["RIGGED_URL"]?.trim() }) ?? null;

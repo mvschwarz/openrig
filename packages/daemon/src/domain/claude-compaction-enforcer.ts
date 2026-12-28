@@ -12,8 +12,8 @@ import { claimRestorePacket, type RestorePacketClaim } from "./compaction-packet
 import * as fs from "node:fs";
 import { checkWindowsDirectoryWriteAccess, readWindowsOwnedText } from "./windows-owned-text.js";
 import { createHash, randomUUID } from "node:crypto";
-import * as os from "node:os";
 import * as path from "node:path";
+import { resolveOpenRigHome } from "../openrig-compat.js";
 
 /**
  * Slice 27 — Claude auto-compaction policy enforcer.
@@ -343,7 +343,7 @@ function sanitizeSessionKey(value: string): string {
 }
 
 function defaultOpenRigHome(): string {
-  return process.env["OPENRIG_HOME"] || process.env["RIGGED_HOME"] || path.join(os.homedir(), ".openrig");
+  return resolveOpenRigHome();
 }
 
 /**

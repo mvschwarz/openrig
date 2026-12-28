@@ -1,7 +1,11 @@
 import { existsSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readPlatformEnv } from "@openrig/daemon/windows-launch";
+// The one home rule (an empty HOME counts as unset; never /tmp), shared with the daemon and the openrig-core hooks.
+import { userHome } from "@openrig/daemon/openrig-home";
+
+export { userHome };
 
 const warnedKeys = new Set<string>();
 
@@ -47,11 +51,11 @@ export function isFixtureScopedHome(home: string): boolean {
 export function getOpenRigHome(env: NodeJS.ProcessEnv = process.env): string {
   const configured = readOpenRigEnv("OPENRIG_HOME", "RIGGED_HOME", env);
   if (configured !== undefined) return configured;
-  return join(homedir(), ".openrig");
+  return join(userHome(env), ".openrig");
 }
 
 export function getLegacyRiggedHome(): string {
-  return join(homedir(), ".rigged");
+  return join(userHome(), ".rigged");
 }
 
 export const OPENRIG_HOME = getOpenRigHome();

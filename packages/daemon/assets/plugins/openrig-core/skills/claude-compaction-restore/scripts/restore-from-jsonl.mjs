@@ -33,12 +33,25 @@ function stripBinary(text) {
 //    directory without a grant. The compaction folder ignores itself in Git, as the daemon makes it for the maps;
 //    without OpenRig's ignore file there, or a folder it can write, it's
 // 4. the OpenRig home's packet folder.
+// OpenRig's home by the shared rule (openrig-core's hooks/scripts/openrig-home.cjs, inline because a skill's script runs on
+// its own): OPENRIG_HOME, else .openrig in the user's home, where an empty HOME counts as unset and the OS account's home
+// answers. Never /tmp.
+function userHome(env = process.env) {
+  const named = process.platform === "win32" ? (env.USERPROFILE || env.HOME) : env.HOME;
+  if (typeof named === "string" && named.trim() !== "") return named;
+  try { return os.userInfo().homedir || ""; } catch { return ""; }
+}
+function openrigHomeOf(env = process.env) {
+  for (const key of ["OPENRIG_HOME", "RIGGED_HOME"]) if (typeof env[key] === "string" && env[key].trim() !== "") return env[key];
+  return path.join(userHome(env), ".openrig");
+}
+
 function defaultOutRoot(env = process.env) {
   if (env.OPENRIG_COMPACTION_OUT_ROOT) return env.OPENRIG_COMPACTION_OUT_ROOT;
   const granted = env.OPENRIG_COMPACTION_PACKET_ROOT;
   if (granted && path.isAbsolute(granted)) return granted;
   return launchProjectPackets(env)
-    ?? path.join(env.OPENRIG_HOME || env.RIGGED_HOME || path.join(os.homedir(), ".openrig"), "run", "compaction-restore");
+    ?? path.join(openrigHomeOf(env), "run", "compaction-restore");
 }
 
 function launchProjectPackets(env) {

@@ -30,6 +30,17 @@ async function readStdin() {
   });
 }
 
+// OpenRig's home by the shared rule in openrig-home.cjs, kept inline because this file is staged on its own: OPENRIG_HOME,
+// else .openrig in the user's home, where an empty HOME counts as unset and the OS account's home answers. Never /tmp.
+function openrigHomeOf(env) {
+  const named = firstString(env.OPENRIG_HOME, env.RIGGED_HOME);
+  if (named) return named;
+  const own = process.platform === "win32" ? (env.USERPROFILE || env.HOME) : env.HOME;
+  let home = typeof own === "string" && own.trim() !== "" ? own : "";
+  if (!home) { try { home = os.userInfo().homedir || ""; } catch { home = ""; } }
+  return path.join(home, ".openrig");
+}
+
 function parseJson(value) {
   try {
     const parsed = JSON.parse(value || "{}");
@@ -379,7 +390,7 @@ function resolveEndpoint(env = process.env) {
       const fs = require("node:fs");
       const path = require("node:path");
       const os = require("node:os");
-      const home = firstString(env.OPENRIG_HOME, env.RIGGED_HOME) || path.join(os.homedir(), ".openrig");
+      const home = openrigHomeOf(env);
       const parsed = JSON.parse(fs.readFileSync(path.join(home, "activity-endpoint.json"), "utf8"));
       if (!baseUrl && typeof parsed.baseUrl === "string" && parsed.baseUrl.length > 0) baseUrl = parsed.baseUrl;
       if (!token && typeof parsed.token === "string" && parsed.token.length > 0) token = parsed.token;

@@ -1,17 +1,19 @@
 import { existsSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
+// The one home rule (an empty HOME counts as unset; never /tmp), shared with the CLI and the openrig-core hooks.
+import { userHome } from "../assets/plugins/openrig-core/hooks/scripts/openrig-home.cjs";
+export { userHome, openrigHome as resolveOpenRigHome } from "../assets/plugins/openrig-core/hooks/scripts/openrig-home.cjs";
 
 const warnedKeys = new Set<string>();
 
 export function getOpenRigHome(): string {
   const configured = readOpenRigEnv("OPENRIG_HOME", "RIGGED_HOME");
   if (configured !== undefined) return configured;
-  return join(homedir(), ".openrig");
+  return join(userHome(), ".openrig");
 }
 
 export function getLegacyRiggedHome(): string {
-  return join(homedir(), ".rigged");
+  return join(userHome(), ".rigged");
 }
 
 export const OPENRIG_HOME = getOpenRigHome();

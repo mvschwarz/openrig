@@ -2,11 +2,11 @@ import { readFileSync, mkdirSync, unlinkSync, existsSync, realpathSync } from "n
 import { isIP } from "node:net";
 import { writeTextAtomically } from "./atomic-text-write.js";
 import { join, dirname, resolve, isAbsolute, normalize } from "node:path";
-import { homedir } from "node:os";
 import { DEFAULT_QUEUE_WAIT_MAX_SECONDS, QUEUE_WAIT_MAX_SECONDS_KEY, validateQueueWaitCeiling } from "@openrig/daemon/queue-wait-settings";
 import {
   getDefaultOpenRigPath,
   readOpenRigEnv,
+  userHome,
 } from "./openrig-compat.js";
 
 function seatScaleRigListConstraint(raw: string): void {
@@ -286,7 +286,7 @@ const DEFAULT_WORKSPACE_ROOT = getDefaultOpenRigPath("workspace");
  *  This is the ONE CLI home for the literal; walkers import it and carry none. */
 export function resolveLegacyTopologyRigsRoot(): string {
   const sharedDocsRoot = process.env["OPENRIG_SHARED_DOCS_ROOT"]?.trim()
-    || join(homedir(), ".openrig", "shared-docs");
+    || join(userHome(), ".openrig", "shared-docs");
   return join(sharedDocsRoot, "rigs");
 }
 

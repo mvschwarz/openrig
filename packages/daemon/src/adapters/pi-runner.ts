@@ -47,6 +47,7 @@ import {
   PI_RUNNER_READY_MARKER, PI_RUNNER_EXIT_MARKER, PI_RUNNER_ERROR_MARKER, PI_PROVIDER_ENV_VARS, PI_RUNNER_LAUNCH_PATH_ENV,
   type PiRunnerState, type RunnerRuntime,
 } from "./pi-runner-protocol.js";
+import { userHome } from "../openrig-compat.js";
 
 /** Bind the selected account's credentials while retaining the seat's own Pi resources. */
 export function preparePiAccount(agentDir: string, accountHome: string | undefined): void {
@@ -2930,7 +2931,7 @@ function resolveActivityEndpoint(env: NodeJS.ProcessEnv): { baseUrl: string; tok
   }
   if (!baseUrl || !token) {
     try {
-      const home = env.OPENRIG_HOME?.trim() || nodePath.join(process.env.HOME ?? "", ".openrig");
+      const home = env.OPENRIG_HOME?.trim() || nodePath.join(userHome(), ".openrig");
       const parsed = JSON.parse(fs.readFileSync(nodePath.join(home, "activity-endpoint.json"), "utf8"));
       if (!baseUrl && typeof parsed.baseUrl === "string") baseUrl = parsed.baseUrl;
       if (!token && typeof parsed.token === "string") token = parsed.token;

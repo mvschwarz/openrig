@@ -13,7 +13,6 @@
 // another seat's restore state) and surfaces the per-seat restore-map pointer.
 
 const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
 const { boundForClaude } = require("./context-output.cjs");
 
@@ -54,9 +53,8 @@ function nowIso(env = process.env) {
   return typeof injected === "string" && injected.trim().length > 0 ? injected : new Date().toISOString();
 }
 
-function openrigHome(env = process.env) {
-  return firstString(env.OPENRIG_HOME, env.RIGGED_HOME) || path.join(os.homedir(), ".openrig");
-}
+// The shared home rule: an empty HOME counts as unset, and nothing falls back to /tmp.
+const { openrigHome } = require("./openrig-home.cjs");
 
 function sanitizeKey(value) {
   return value.replace(/[^a-zA-Z0-9_.@-]/g, "_");

@@ -22,9 +22,9 @@
 //   POST /feed             { machine }                    -> { ok } | { ok: false, why }: a linked machine's questions reach Needs you (on
 //                                                             approval it's done here by itself; this is for one linked before)
 import { readFile, writeFile, mkdir, rm } from "node:fs/promises";
-import { homedir } from "node:os";
 import path from "node:path";
 import machinesDefault from "./machines.mjs";
+import { openrigHome, userHome } from "../openrig-home.mjs";
 
 const PAIR_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CODE = /^\d{6}$/;
@@ -138,7 +138,7 @@ export async function withCorePort(/** @type {string} */ origin, /** @type {bool
 export const hasPort = (/** @type {unknown} */ raw) => /^(?:https?:\/\/)?(?:\[[^\]]+\]|[^/:@\s]+):\d{1,5}(?:\/)?$/i.test(String(raw ?? "").trim());
 
 export function createLink({ log = (/** @type {string} */ line) => console.error(line), fetchImpl = (/** @type {any} */ u, /** @type {any} */ o) => fetch(u, o), machines = machinesDefault, platform = process.platform, removeFile = (/** @type {string} */ f) => rm(f), readText = (/** @type {string} */ f) => readFile(f, "utf8"), writeText = async (/** @type {string} */ f, /** @type {string} */ t) => { await mkdir(path.dirname(f), { recursive: true }); await writeFile(f, t, { mode: 0o600 }); } } = {}) {
-  const serverFile = (cfg) => path.join(cfg?.dataDir || path.join(homedir(), ".openrig-studio"), "link-machine.json");
+  const serverFile = (cfg) => path.join(cfg?.dataDir || path.join(userHome(), ".openrig-studio"), "link-machine.json");
   const fileMark = async (cfg) => { try { const m = JSON.parse(await readText(serverFile(cfg))); return m && typeof m === "object" ? m : null; } catch { return null; } };
   // Whether this machine takes links from its network without the extra step: Core's own setting (pairing.accept_network_tickets; set
   // wins, unset is Linux on and macOS/Windows off). Core's answer to a read is { value, source } with source "default" when unset. A Core
@@ -281,7 +281,7 @@ export function createLink({ log = (/** @type {string} */ line) => console.error
 
   async function requests(daemon, cfg, viewer) {
     const [r, hosts, checks, mark] = await Promise.all([daemon.get("/api/hosts/pair-requests"), daemon.get("/api/hosts").catch(() => null),
-      bearerChecks(cfg?.openrigHome || process.env.OPENRIG_HOME || path.join(homedir(), ".openrig"), daemon.get, readText), markState(daemon, cfg)]);
+      bearerChecks(cfg?.openrigHome || openrigHome(), daemon.get, readText), markState(daemon, cfg)]);
     const server = mark.value;
     const here = { name: studioName(cfg) || str(hosts?.body?.ownName, 60) || null, personal: DESKTOPS.has(platform) && !server, desktop: DESKTOPS.has(platform), server, ...(mark.core ? { network: true } : {}), writes: cfg?.writes === true,
       // The line "It can't type into a terminal here unless you allow that separately" is true only with this machine's own terminal token.
@@ -349,7 +349,7 @@ export function createLink({ log = (/** @type {string} */ line) => console.error
     }
     // A Core that deletes the key file pairing wrote says so (tokenFileRemoved); an older one leaves it to this place, as before.
     if (typeof r.body?.tokenFileRemoved === "boolean") return { status: 200, body: { ok: true, id, keyRemoved: r.body.tokenFileRemoved } };
-    const own = path.join(cfg?.openrigHome || process.env.OPENRIG_HOME || path.join(homedir(), ".openrig"), "secrets", `host-${id}.token`);
+    const own = path.join(cfg?.openrigHome || openrigHome(), "secrets", `host-${id}.token`);
     if (entry.bearer_file !== own) return { status: 200, body: { ok: true, id, keyRemoved: null } };
     try { await removeFile(own); } catch (e) {
       if (/** @type {any} */ (e)?.code !== "ENOENT") return { status: 200, body: { ok: true, id, keyRemoved: false, why: WORDS.keyLeft(own) } };

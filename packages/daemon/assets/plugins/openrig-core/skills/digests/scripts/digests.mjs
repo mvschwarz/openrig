@@ -99,9 +99,27 @@ export function findStudio({ flags = {}, env = process.env, uid = process.getuid
   return { dir: dir ?? pick?.dir ?? null, config: config ?? pick?.config ?? null, ...(!dir && !config && !seen && out ? { notRunning: true } : {}) };
 }
 
+// OpenRig's home by the shared rule (openrig-core's hooks/scripts/openrig-home.cjs, inline because a skill's script runs on
+// its own): OPENRIG_HOME, else .openrig in the user's home, where an empty HOME counts as unset and the OS account's home
+// answers. Never /tmp.
+function userHome(env = process.env) {
+  const named = process.platform === "win32" ? (env.USERPROFILE || env.HOME) : env.HOME;
+  if (typeof named === "string" && named.trim() !== "") return named;
+  try { return os.userInfo().homedir || ""; } catch { return ""; }
+}
+function openrigHomeOf(env = process.env) {
+  for (const key of ["OPENRIG_HOME", "RIGGED_HOME"]) if (typeof env[key] === "string" && env[key].trim() !== "") return env[key];
+  return path.join(userHome(env), ".openrig");
+}
+
+/** Where setup keeps the reminder specs it registers: --spec-dir, else digests in OpenRig's home. */
+export function digestSpecDir(flags = {}, env = process.env) {
+  return flags["spec-dir"] || path.join(openrigHomeOf(env), "digests");
+}
+
 /** The config of the Studio OpenRig itself runs: <OpenRig's Studio folder>/.runtime/core/studio-ui.json, as Core gives its seats
  *  (OPENRIG_STUDIO_DIR, else <OPENRIG_HOME, else ~/.openrig>/studio). */
-export const coreStudioConfig = (env = process.env, home = os.homedir()) =>
+export const coreStudioConfig = (env = process.env, home = userHome(env)) =>
   path.resolve(env.OPENRIG_STUDIO_DIR || path.join(env.OPENRIG_HOME || env.RIGGED_HOME || path.join(home, ".openrig"), "studio"), ".runtime", "core", "studio-ui.json");
 
 /** What a seat reads when no Studio is running here and none was named: a wait, not a question for the person. */
@@ -1042,7 +1060,7 @@ async function main(argv) {
       // A front-page reminder moves only to a SAVED zone (--tz or Studio's owner.timeZone), never to this machine's own.
       const saved = [flags.tz, cfg?.timeZone].find((z) => typeof z === "string" && z && validZone(z)) ?? null;
       // The reminders (the location's front page, this pod's 05:00 post) are the writer's own team's matter, never another rig's.
-      const frontPage = other ? null : postFrontPage({ press: !!press, pod: p, run: rigRun, register: (args) => rigRun(args), registerAs: (who, args) => rigRun(args, registrarEnv(who)), update: (id, secs, spec) => rigRun(["watchdog", "update", String(id), "--interval-seconds", String(secs), "--spec", spec, "--json"]), tz, saved, specDir: flags["spec-dir"] || path.join(os.homedir(), ".openrig", "digests"), config: flags.config ?? null });
+      const frontPage = other ? null : postFrontPage({ press: !!press, pod: p, run: rigRun, register: (args) => rigRun(args), registerAs: (who, args) => rigRun(args, registrarEnv(who)), update: (id, secs, spec) => rigRun(["watchdog", "update", String(id), "--interval-seconds", String(secs), "--spec", spec, "--json"]), tz, saved, specDir: digestSpecDir(flags), config: flags.config ?? null });
       // This pod's post reminder stays at 05:00 in the owner's zone (a reminder registered at another time moves there on its next post).
       // Another rig's team: its reminder (naming it whole) reminds the writer, so the writer's own reminder for it is the one settled.
       try { if (p.me && (other || p.me === leadOf(p))) settlePost({ run: rigRun, update: (id, secs) => rigRun(["watchdog", "update", String(id), "--interval-seconds", String(secs), "--json"]), pod: p.pod, lead: p.me, tz, now: nowMs, ...(other ? { rig, host } : {}) }); } catch { /* next time */ }
@@ -1163,7 +1181,7 @@ async function main(argv) {
     // Core records its CLI caller ahead of --registered-by. Only the registration child runs as the explicit registrar;
     // discovery, writer selection, kept-job updates and an ordinary setup keep the calling seat's identity.
     const registrationEnv = flags["registered-by"] ? registrarEnv(registeredBy) : { ...process.env };
-    const specDir = flags["spec-dir"] || path.join(os.homedir(), ".openrig", "digests");
+    const specDir = digestSpecDir(flags);
     let r;
     // Another rig's team (--rig, --host): its reminder names it whole, and its posts are written by the seat named here.
     const host = flags.host == null ? null : String(flags.host), rig = flags.rig == null ? null : String(flags.rig);

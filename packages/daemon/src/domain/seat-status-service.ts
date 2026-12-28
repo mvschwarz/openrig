@@ -21,6 +21,7 @@ import { latestClaudePermissionMode, type AgentActivityStore } from "./agent-act
 import { readRefocusRecord, type RefocusRecord } from "./refocus-record.js";
 import { readGuidanceProjection, type GuidanceProjection, type GuidanceSession } from "./guidance-projection.js";
 import { readNodeStartupSnapshot, seatGuidanceFile } from "./restore-guidance.js";
+import { resolveOpenRigHome } from "../openrig-compat.js";
 
 const SEAT_LOOKUP_GUIDANCE = "List seats with: rig ps --nodes";
 
@@ -284,8 +285,8 @@ export class SeatStatusService {
 
   private refocusStatus(entry: NodeInventoryEntry): Pick<SeatStatus, "refocus"> {
     if ((entry.runtime !== "claude-code" && entry.runtime !== "codex") || !entry.canonicalSessionName) return {};
-    // The same home the hook resolves (refocus.cjs).
-    const home = this.env.OPENRIG_HOME || path.join(this.env.HOME || "/tmp", ".openrig");
+    // The same home the hook resolves (refocus.cjs), by the shared rule.
+    const home = resolveOpenRigHome(this.env);
     return { refocus: readRefocusRecord(home, entry.canonicalSessionName, entry.resumeToken ?? null) };
   }
 

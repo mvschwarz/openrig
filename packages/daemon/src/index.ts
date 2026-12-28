@@ -613,7 +613,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         payload, studioDir, daemonUrl: `http://${formatDaemonHostForUrl(connectHost)}:${daemonPort}`,
         // A NEW Studio's writing folder, beside media (Writing in 0.8.0); an existing Studio keeps its roots.
         writingRoot: path.join(studioDir, "data", "writing"),
-        coreVersion: getDaemonVersion(), environment: { ...process.env },
+        // Studio uses this daemon's home, never one it works out again from HOME: a second daemon can't steer it at another home.
+        coreVersion: getDaemonVersion(), environment: { ...process.env, OPENRIG_HOME },
         // Vendored at startup, before this; Studio's host registers the Press duties with this copy's digests skill.
         corePluginDir: vendoredCorePluginDir(),
         // Studio's header names the machine: the configured host.name, else the host's short name.

@@ -12,6 +12,7 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const { spawnSync } = require("node:child_process");
 const { recordRefocusResult } = require("./refocus-health.cjs");
+const { openrigHome } = require("./openrig-home.cjs");
 const { openRefocusState, processExists } = require("./refocus-state.cjs");
 const { boundForClaude, saveFullText } = require("./context-output.cjs");
 
@@ -644,7 +645,7 @@ function runsForThisSeatsProject(env = process.env) {
   if (event === "SessionStart") process.exit(0);
 
   const seat = process.env.OPENRIG_SESSION_NAME || "unknown-seat";
-  const home = process.env.OPENRIG_HOME || path.join(process.env.HOME || "/tmp", ".openrig");
+  const home = openrigHome();
   const transcriptPath = input.transcript_path || input.transcriptPath || "";
 
   const stateDir = path.join(home, "refocus");

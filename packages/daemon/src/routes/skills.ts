@@ -36,7 +36,7 @@ import type { SessionTransport } from "../domain/session-transport.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
 import { applySeatSkills, bootstrapLineChoice, inspectSeatSkills, resolveSeat } from "../domain/seat-skill-apply.js";
 import { transportSenderSession } from "./require-sender-identity.js";
-import { getDefaultOpenRigPath } from "../openrig-compat.js";
+import { getDefaultOpenRigPath, userHome } from "../openrig-compat.js";
 
 type ContextGetter = (key: string) => unknown;
 
@@ -211,7 +211,7 @@ export function skillsRoutes(): Hono {
     const { auditSkills, listBundledSkillSources } = await import("../domain/skill-audit.js");
     const { getDefaultOpenRigPath } = await import("../openrig-compat.js");
 
-    const homedir = c.get("homedir" as never) as string | undefined ?? process.env.HOME ?? "/tmp";
+    const homedir = c.get("homedir" as never) as string | undefined ?? userHome();
     const cwd = c.get("cwd" as never) as string | undefined ?? process.cwd();
     // The installed plugins the daemon projects bundled skills from (startup's userPluginsDir).
     const pluginsDir = c.get("pluginsDir" as never) as string | undefined ?? getDefaultOpenRigPath("plugins");

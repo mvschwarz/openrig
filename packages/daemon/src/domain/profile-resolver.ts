@@ -1,7 +1,7 @@
 import nodePath from "node:path";
 import { readFileSync, realpathSync } from "node:fs";
 import { canonicalCompactionStrategy, canonicalContinuityMechanic } from "./agent-manifest.js";
-import { homedir as osHomedir } from "node:os";
+import { userHome } from "../openrig-compat.js";
 import type {
   AgentSpec, AgentResources, ProfileSpec, LifecycleDefaults,
   RigSpec, RigSpecPod, RigSpecPodMember, StartupBlock,
@@ -227,7 +227,7 @@ export function resolveNodeConfig(ctx: ResolutionContext): ResolutionResult {
   if (runtime === "claude-code" || runtime === "codex" || runtime === "pi" || runtime === "omp-tui") {
     const discoveryPaths = {
       runtime: runtime as SkillRuntime,
-      homedir: ctx.homedir ?? osHomedir(),
+      homedir: ctx.homedir ?? userHome(),
       cwd,
       specInstallDir: ctx.specRoot,
       ...(ctx.skillsRoot ? { skillsRoot: ctx.skillsRoot } : {}),
@@ -265,7 +265,7 @@ export function resolveNodeConfig(ctx: ResolutionContext): ResolutionResult {
   // topology selector (profile.uses.skills). System comes from catalog.yaml;
   // project comes from project.yaml install.skills. Topology resources that
   // are not catalog-managed retain the established AgentSpec/local behavior.
-  const catalogRoot = ctx.skillsRoot ?? nodePath.join(ctx.homedir ?? osHomedir(), ".openrig", "skills");
+  const catalogRoot = ctx.skillsRoot ?? nodePath.join(ctx.homedir ?? userHome(), ".openrig", "skills");
   const catalogResult = resolveSkillLoadout({
     catalogRoot,
     ...(ctx.systemSkills !== undefined ? { systemSkills: ctx.systemSkills } : {}),

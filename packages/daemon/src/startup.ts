@@ -243,7 +243,7 @@ import {
 import { MissionControlAuditBrowse } from "./domain/mission-control/audit-browse.js";
 import { MissionControlNotificationDispatcher } from "./domain/mission-control/notification-dispatcher.js";
 import { notificationAdapterFromEnv } from "./domain/mission-control/notification-adapter-from-env.js";
-import { OPENRIG_HOME } from "./openrig-compat.js";
+import { OPENRIG_HOME, userHome } from "./openrig-compat.js";
 import { homeIsolationAdvisory } from "./domain/home-isolation.js";
 import { CodexConfigChanges } from "./domain/codex-config-changes.js";
 import { materializeBuiltinPolicyReference } from "./domain/builtin-policy-reference.js";
@@ -398,7 +398,8 @@ export function providerAuthCredentialNames(env: Record<string, string>): string
 
 /** Assemble the daemon services and runtime adapters using the selected installation assets. */
 export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> {
-  const daemonHome = os.homedir();
+  // The account home even when HOME is empty (the shared rule in openrig-home.cjs): seats are launched with it.
+  const daemonHome = userHome();
   const configuredCodexHome = process.env.CODEX_HOME || undefined;
   const configuredClaudeHome = process.env.CLAUDE_CONFIG_DIR;
   if (configuredCodexHome && !nodePath.isAbsolute(configuredCodexHome)) {
