@@ -485,8 +485,15 @@ export class SeatRuntimeSwitchService {
       return runtime === "codex" && node && isCodexNodeScript(parent.argv ?? []);
     });
     if (!chain) return null;
-    const children = descendants(rows, chain.at(-1)!.pid, chain).filter(child => child.state !== "Z");
+    const root = chain.at(-1)!;
+    const children = descendants(rows, root.pid, chain).filter(child => child.state !== "Z");
     if (children.some(child => child.identityReadable === false)) return null;
+    if (root.platform === "win32") {
+      // Windows retains the original parent PID after exit. A recycled PID can join an
+      // unrelated process to any branch, so require creation order on every reported link.
+      const starts = new Map([...chain, ...children].map(row => [row.pid, Date.parse(row.startedAt ?? "")]));
+      if (!children.every(child => starts.get(child.ppid)! <= starts.get(child.pid)!)) return null;
+    }
     const readChildren = this.deps.readProcessChildren ?? (process.platform === "linux" ? readProcessChildrenNow : undefined);
     if (readChildren) {
       const observed = new Map(rows.map(row => [row.pid, row.ppid]));

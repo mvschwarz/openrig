@@ -1148,6 +1148,32 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
     expect(await preview(true)).toMatchObject({ ok: true, retiringChildProcesses: null });
   });
 
+  it.each([
+    { scenario: "ordered", buildStart: "2026-01-01T00:00:03.000Z", verified: true },
+    { scenario: "reused intermediate PID", buildStart: "2026-01-01T00:00:01.000Z", verified: false },
+    { scenario: "unknown creation time", buildStart: "", verified: false },
+  ])("checks every Windows parent link in the retiring tree ($scenario)", async ({ buildStart, verified }) => {
+    fakeTmux.getPanePid.mockResolvedValue(10);
+    fakeTmux.getPaneCommand.mockResolvedValue("codex");
+    const windowsRow = (pid: number, ppid: number, name: string, startedAt: string) => ({
+      platform: "win32" as const, pid, ppid, startedAt, executableName: name,
+      executablePath: `C:\\bin\\${name}`, command: `C:\\bin\\${name}`,
+    });
+    const rows = [
+      windowsRow(10, 1, "codex.exe", "2026-01-01T00:00:00.000Z"),
+      windowsRow(11, 10, "worker.exe", "2026-01-01T00:00:02.000Z"),
+      windowsRow(12, 11, "build.exe", buildStart),
+    ];
+    const result = await service({
+      readProcessCensus: async () => ({ rows, permissionHiddenPids: [] }),
+      readProcessChildren: async pid => rows.filter(row => row.ppid === pid).map(row => row.pid),
+    }).setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Switch runtime", dryRun: true });
+    expect(result).toMatchObject({ ok: true, dryRun: true, retiringChildProcesses: verified
+      ? [{ pid: 11, name: "worker.exe" }, { pid: 12, name: "build.exe" }] : null });
+    if (!verified) expect(JSON.stringify(result)).not.toContain("build.exe");
+    expect(fakeTmux.signalPaneProcess).not.toHaveBeenCalled();
+  });
+
   it("the preview shows the target's settings and where each comes from, what is cleared, and the costs; nothing changes", async () => {
     new NativePermissionStore(db).write(nodeId, { runtime: "codex", mode: "full_bypass" }, "operator@test", "earlier choice");
     const result = await service().setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Codex usage limit", dryRun: true });
