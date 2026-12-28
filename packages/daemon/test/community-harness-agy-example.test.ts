@@ -3,7 +3,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { loadCommunityHarnessPreset } from "../src/domain/community-harness-presets.js";
 import { deriveCanonicalSessionName } from "../src/domain/session-name.js";
 import { Hono } from "hono";
@@ -22,6 +22,8 @@ import { waitForLaunchResult } from "../src/domain/community-harness-launch-resu
 const EXAMPLE = resolve(__dirname, "../../../docs/reference/community-harness-examples/agy");
 const RUNNER = join(EXAMPLE, "openrig-agy-runner.mjs");
 const KEY = "test-gemini-key-not-real";
+// A Windows pane names the variable Path; Node reads either spelling there.
+const PATH_KEY = process.platform === "win32" ? "Path" : "PATH";
 
 const FAKE_AGY = `#!${process.execPath}
 import { appendFileSync } from "node:fs";
@@ -198,7 +200,7 @@ async function realOpenRig(options: { policy?: string; deny?: boolean; legacy?: 
     OPENRIG_OCCUPANT_GENERATION: sessions.currentOccupantTenure(node.id)!.generationUuid } };
 }
 
-function start(openrig: { url: string }, opts: { args?: string[]; env?: NodeJS.ProcessEnv; mcp?: (dir: string) => unknown; mcpRaw?: string } = {}) {
+function start(openrig: { url: string }, opts: { args?: string[]; rigPath?: string; env?: NodeJS.ProcessEnv; mcp?: (dir: string) => unknown; mcpRaw?: string } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "agy-example-"));
   const fake = join(dir, "fake-agy.mjs");
   writeFileSync(fake, FAKE_AGY);
@@ -210,14 +212,20 @@ function start(openrig: { url: string }, opts: { args?: string[]; env?: NodeJS.P
   const logFile = join(dir, "agy.log");
   const launchResult = join(dir, "launch", "result.json");
   mkdirSync(join(dir, "launch"));
-  const args = opts.args ?? ["--agy-home", agyHome, "--agy", fake, "--key-file", keyFile, "--model", "gemini-4-neon-high"];
+  // Windows can't start the stand-in by its shebang (spawn EFTYPE). There it runs as Node's main module: the runner
+  // starts `<agy> acp`, so `node acp` loads ./acp.js from the seat's folder, which hands over to the stand-in with the
+  // subcommand as the runner spelled it (Node keeps argv[1] as typed).
+  const nodeAgy = process.platform === "win32";
+  if (nodeAgy) writeFileSync(join(dir, "acp.js"), `import { basename } from "node:path";\nprocess.argv.splice(2, 0, basename(process.argv[1]));\nawait import("./fake-agy.mjs");\n`);
+  const args = opts.args ?? ["--agy-home", agyHome, "--agy", nodeAgy ? process.execPath : fake, "--key-file", keyFile, "--model", "gemini-4-neon-high"];
+  if (opts.rigPath) args.push("--rig-path", opts.rigPath);
   if (opts.mcp || opts.mcpRaw !== undefined) {
     const config = join(dir, ".mcp.json");
     writeFileSync(config, opts.mcpRaw ?? JSON.stringify(opts.mcp?.(dir)));
     args.push("--mcp-config", config);
   }
   const child: ChildProcess = spawn(process.execPath, [RUNNER, ...args], { cwd: dir, stdio: "pipe", env: {
-    PATH: process.env["PATH"]!, FAKE_LOG: logFile, OPENRIG_HOME: join(dir, "home"),
+    [PATH_KEY]: process.env["PATH"]!, FAKE_LOG: logFile, OPENRIG_HOME: join(dir, "home"),
     OPENRIG_URL: openrig.url, OPENRIG_ACTIVITY_HOOK_TOKEN: "test-token",
     OPENRIG_SESSION_NAME: deriveCanonicalSessionName("dev", "agy", "test-rig"), OPENRIG_NODE_ID: "node-1", OPENRIG_OCCUPANT_GENERATION: "gen-1", OPENRIG_RUNTIME: "agy",
     OPENRIG_LAUNCH_RESULT: launchResult, OPENRIG_LAUNCH_ATTEMPT: "attempt-1", ...opts.env,
@@ -552,6 +560,84 @@ describe("the documented agy example runner", () => {
     expect(seat.out()).toContain('MCP left out "directory": stdio executable is unavailable');
   });
 
+  // Claude-style configs name npx, node or uvx bare. On Windows the runner looks a command up as OpenRig's own
+  // findWindowsExecutable does: each PATHEXT extension, folder by folder, so npx is npx.cmd, never the extensionless sh
+  // script npm puts beside it.
+  it.runIf(process.platform === "win32")("resolves a bare MCP command through PATHEXT on Windows, never to an extensionless file", async () => {
+    const env: NodeJS.ProcessEnv = {};
+    let first = "";
+    let second = "";
+    const seat = start(await fakeOpenRig(), { env, mcp: (dir) => {
+      first = join(dir, "first-bin");
+      second = join(dir, "second-bin");
+      mkdirSync(first);
+      mkdirSync(second);
+      writeFileSync(join(first, "tool"), "#!/bin/sh\nexit 0\n");
+      writeFileSync(join(first, "tool.cmd"), "@exit /b 0\r\n");
+      writeFileSync(join(first, "tool.exe"), "");
+      writeFileSync(join(second, "tool.exe"), "");
+      // Folder by folder: other.exe in the first folder wins over other.cmd in the second.
+      writeFileSync(join(first, "other.exe"), "");
+      writeFileSync(join(second, "other.cmd"), "@exit /b 0\r\n");
+      // Only in the second folder, which PATH names in quotes.
+      writeFileSync(join(second, "late.exe"), "");
+      // An extensionless file on its own is never chosen: Windows would not start it.
+      writeFileSync(join(first, "lone"), "#!/bin/sh\nexit 0\n");
+      // A named extension matches whatever its case or PATHEXT's: Tool.Exe against .exe, server.mcp against .MCP.
+      writeFileSync(join(first, "server.mcp"), "");
+      env[PATH_KEY] = `${first}${delimiter}"${second}"`;
+      // The seat's own PATHEXT wins: .CMD before .EXE, the reverse of Windows' default, and an added .MCP.
+      env.PATHEXT = ".CMD;.EXE;.MCP";
+      return { mcpServers: { tool: { command: "tool" }, named: { command: "tool.CMD" },
+        other: { command: "other" }, late: { command: "late" }, lone: { command: "lone" }, mixed: { command: "Tool.Exe" }, listed: { command: "server.mcp" } } };
+    } });
+    await waitFor(seat.launch, "the PATHEXT selection");
+    // The extension comes back as PATHEXT or the config spells it (.CMD); Windows file names ignore case.
+    const sent = (requests(seat.log(), "session/new")[0]?.params as { mcpServers: Array<{ name: string; command: string }> }).mcpServers;
+    expect(sent.map(({ name, command }) => [name, command.toLowerCase()])).toEqual([
+      ...["tool", "named"].map((name) => [name, join(first, "tool.cmd").toLowerCase()]),
+      ["other", join(first, "other.exe").toLowerCase()], ["late", join(second, "late.exe").toLowerCase()],
+      ["mixed", join(first, "tool.exe").toLowerCase()], ["listed", join(first, "server.mcp").toLowerCase()]]);
+    expect(seat.out()).toContain('MCP sent: ["tool","named","other","late","mixed","listed"]');
+    expect(seat.out()).toContain('MCP left out "lone": stdio executable is unavailable');
+  });
+
+  // A path, absolute or relative, is used as written: PATHEXT neither adds an extension nor has to list its own.
+  it.runIf(process.platform === "win32")("uses an explicit MCP path as written on Windows, whatever PATHEXT lists", async () => {
+    const env: NodeJS.ProcessEnv = {};
+    let bin = "";
+    const seat = start(await fakeOpenRig(), { env, mcp: (dir) => {
+      bin = join(dir, "bin");
+      mkdirSync(bin);
+      writeFileSync(join(bin, "server.ps1"), "");
+      // Were PATHEXT applied to the path, server.ps1.exe would be sent in place of the file the config names.
+      writeFileSync(join(bin, "server.ps1.exe"), "");
+      env.PATHEXT = ".CMD;.EXE";
+      return { mcpServers: { relative: { command: "./bin/server.ps1" }, backslash: { command: ".\\bin\\server.ps1" }, absolute: { command: join(bin, "server.ps1") } } };
+    } });
+    await waitFor(seat.launch, "the explicit-path selection");
+    const sent = (requests(seat.log(), "session/new")[0]?.params as { mcpServers: Array<{ name: string; command: string }> }).mcpServers;
+    expect(sent.map(({ name, command }) => [name, command])).toEqual(["relative", "backslash", "absolute"].map((name) => [name, join(bin, "server.ps1")]));
+  });
+
+  // As in findWindowsExecutable, the default list stands in only for an unset PATHEXT.
+  it.runIf(process.platform === "win32")("with an empty PATHEXT on Windows, resolves only an MCP command that names its extension", async () => {
+    const env: NodeJS.ProcessEnv = {};
+    let bin = "";
+    const seat = start(await fakeOpenRig(), { env, mcp: (dir) => {
+      bin = join(dir, "bin");
+      mkdirSync(bin);
+      writeFileSync(join(bin, "tool.exe"), "");
+      env[PATH_KEY] = bin;
+      env.PATHEXT = "";
+      return { mcpServers: { bare: { command: "tool" }, named: { command: "tool.exe" } } };
+    } });
+    await waitFor(seat.launch, "the empty-PATHEXT selection");
+    const sent = (requests(seat.log(), "session/new")[0]?.params as { mcpServers: Array<{ name: string; command: string }> }).mcpServers;
+    expect(sent.map(({ name, command }) => [name, command.toLowerCase()])).toEqual([["named", join(bin, "tool.exe").toLowerCase()]]);
+    expect(seat.out()).toContain('MCP left out "bare": stdio executable is unavailable');
+  });
+
   it.each(["toString", "constructor"])("does not treat the inherited %s property as an MCP environment variable", async (key) => {
     const seat = start(await fakeOpenRig(), { env: { [key]: undefined }, mcp: () => ({ mcpServers: {
       bad: { command: process.execPath, args: ["${" + key + "}"] }, good: { command: process.execPath },
@@ -768,6 +854,23 @@ describe("the documented agy example runner", () => {
     expect(seat.out()).not.toContain(secret);
     expect(seat.out()).not.toContain("version check:");
     expect(seat.launch()).toBeUndefined();
+  });
+
+  it("puts --rig-path first on agy's one PATH, with the platform's separator", async () => {
+    const rigPath = EXAMPLE;
+    const inherited = [join(EXAMPLE, "first"), join(EXAMPLE, "second")];
+    const seat = start(await fakeOpenRig(), { rigPath, env: { FAKE_INSPECT_ENV: "1", [PATH_KEY]: inherited.join(delimiter) } });
+    const environment = (await waitFor(() => seat.log().find((entry) => entry.environment), "agy's environment")).environment as Record<string, string>;
+    const paths = Object.entries(environment).filter(([key]) => key.toUpperCase() === "PATH");
+    expect(paths).toHaveLength(1);
+    expect(paths[0]![1].split(delimiter)).toEqual([rigPath, ...inherited]);
+  });
+
+  // An empty PATH entry reads as the working folder, to a POSIX shell and to OpenRig's own Windows lookup.
+  it("puts --rig-path alone on agy's PATH when the pane's PATH is empty", async () => {
+    const seat = start(await fakeOpenRig(), { rigPath: EXAMPLE, env: { FAKE_INSPECT_ENV: "1", [PATH_KEY]: "" } });
+    const environment = (await waitFor(() => seat.log().find((entry) => entry.environment), "agy's environment")).environment as Record<string, string>;
+    expect(Object.entries(environment).filter(([key]) => key.toUpperCase() === "PATH")).toEqual([["PATH", EXAMPLE]]);
   });
 
   it("gives agy the key in its environment only, pins the model, then writes the launch record and reports the model", async () => {

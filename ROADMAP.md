@@ -6,9 +6,9 @@ This isn't a schedule or a promise: we release often, and an item ships when a g
 To see what's being worked on, by release and theme, open the [OpenRig roadmap board](https://github.com/users/mvschwarz/projects/1).
 Issues labelled `good first issue` are also listed on the [contribute page](https://github.com/mvschwarz/openrig/contribute).
 
-## Released in 0.8.4
+## Released in 0.8.5
 
-[0.8.4 is published](https://github.com/mvschwarz/openrig/releases/tag/v0.8.4): OpenRig 0.8.4 is a small update to Studio's Live and Work views. Your own team's agents read as Advisor, Operator and Queue worker, an agent reached over an OpenRig network reads apart from a same-named agent on your machine, and Work now says when it can't read open requests instead of showing nothing in progress. It includes everything in 0.8.2 and 0.8.3. See its release notes for what shipped, known limits and upgrade instructions. If you're upgrading from 0.8.0 or 0.8.1, read 0.8.2's Before you upgrade first.
+[0.8.5 is published](https://github.com/mvschwarz/openrig/releases/tag/v0.8.5): OpenRig 0.8.5 brings three Studio apps you can turn on (Rig Architect, Observatory and Herdr's Studio app) and shows what each agent was told when it started. A message OpenRig types into a busy Claude Code agent no longer answers a permission prompt that opened while it was typing. Three defaults change, so read its Before you upgrade first. See its release notes for what shipped, known limits and upgrade instructions.
 
 ## How to help
 
