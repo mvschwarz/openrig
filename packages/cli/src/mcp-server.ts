@@ -501,7 +501,8 @@ function projectForExternal<T>(row: T, view: ExternalView): T {
     const projected: Record<string, unknown> = { ...advice, closedBy };
     if (successor === undefined) delete projected.successor;
     const closing = closedBy && typeof advice.closedAt === "string"
-      ? `Closed by ${closedBy} at ${advice.closedAt}. ` : "The closer is unavailable in this view. ";
+      ? `Closed by ${closedBy} at ${advice.closedAt}. `
+      : advice.closedBy === null && advice.closedAt === null ? "Closing actor and time are unknown. " : "The closer is unavailable in this view. ";
     projected.message = `${advice.qitemId} is closed (${advice.closedState}). ${closing}`
       + "The note was recorded in its history only; this update notified no one. "
       + (successor ? `Recorded successor: ${successor} (not checked for reachability or current ownership). ` : "")
