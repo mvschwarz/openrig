@@ -835,6 +835,7 @@ Only Claude and Codex tenures can be woken.
 | `rig context reconstruction view <revision>` | — | `--store <absolute-path>`<br>`--store-map <file>`<br>`--project <id>`<br>`--mission <id>`<br>`--slice <id>`<br>`--cwd <path>`<br>`--item <id>`<br>`--category <name>`<br>`--tag <name>`<br>`--check-sources`<br>`--max-bytes <bytes>`<br>`--json` |
 | `rig context work-install` | — | `--project <id>`<br>`--mission <id>`<br>`--slice <id>`<br>`--deliver`<br>`--runtime <runtime>`<br>`--cwd <path>`<br>`--topology <ids>`<br>`--apply-skills`<br>`--json` |
 | `rig context trace` | — | `--rig <rig>` **required**<br>`--pod <pod>`<br>`--seat <seat>`<br>`--name <file>` **required**<br>`--json` |
+| `rig context craft-refresh` | — | `--rig <rig>` **required**<br>`--spec <name-or-id>` **required**<br>`--replace <path>`<br>`--expect-current <sha256>`<br>`--expect-default <sha256>`<br>`--json` |
 | `rig context compose` | — | `--out <ref>` **required**<br>`--from <files...>` **required** |
 | `rig context list` | — | `--json` |
 | `rig context show <name-or-ref>` | — | `--json` |
@@ -848,6 +849,34 @@ Only Claude and Codex tenures can be woken.
 | `rig context source inspect <ref>` | — | `--json` |
 | `rig context source update <ref>` | — | `--json` |
 | `rig context rm <ref>` | — | `--json` |
+
+#### Preview and replace shipped craft files
+
+Run `rig context craft-refresh --rig my-team --spec factory` on the daemon host to compare
+the installed built-in spec's craft defaults with `topology.root`. Choose the built-in spec
+explicitly; OpenRig does not infer a template from a custom rig. The preview changes nothing.
+Each file starts with **same**, **different**, or **missing**. A difference may be older text
+or a local edit; without an earlier baseline, OpenRig cannot tell. Full current and chosen
+bytes follow as JSON-escaped text and base64, with their byte counts and SHA-256 values.
+
+The starting topology and spec folders are resolved once, so linked starting folders work.
+The preview displays canonical (resolved) destinations; use that spelling with `--replace`.
+Symbolic links below either starting folder remain refused. Shipped source files may be
+hard-linked; the writable target and backup must each have only one link.
+
+To replace one existing file, copy its exact destination and both hashes from the preview:
+
+```sh
+rig context craft-refresh --rig my-team --spec factory --replace /exact/destination/CRAFT.md --expect-current CURRENT_SHA256 --expect-default DEFAULT_SHA256
+```
+
+Only shipped `CRAFT.md` files at instance, rig and seat levels, and rig-level
+`ORCHESTRATION-CRAFT.md`, can be selected. Missing files cannot be replaced. Unsafe links and changed
+bytes refuse the operation; no whole-tree replacement, merge or restart occurs. The command
+verifies a separate backup before replacing and names it in the result. If publication fails,
+the target may have changed: preserve any newer edits, then copy that verified backup over
+the named target to restore it. `--json` returns the same exact-byte preview and receipt.
+Earned files such as `LEARNED.md`, `CULTURE.md` and checkpoints are never selected.
 
 ### plugin
 
