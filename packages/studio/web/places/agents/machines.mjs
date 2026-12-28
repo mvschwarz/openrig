@@ -43,7 +43,8 @@ export const MWORDS = {
   runOn: (/** @type {string} */ machine) => `To use it now, run this in a terminal on ${machine}:`,
   copyCommand: "Copy command",
   noAttach: (/** @type {string} */ agent, /** @type {string} */ machine) => `The command to attach to ${agent} on ${machine} isn't available here.`,
-  cant: (name) => `${name} can't be reached right now.`,
+  // A machine whose read failed: the one way Agents says it (its row, its page, the wall), never a count or "no agents" from a failed read.
+  cant: (name) => `Can't reach ${name} right now.`,
   // A machine that dials this Studio in: its own state when it isn't connected.
   dialWaiting: (/** @type {string} */ name) => `Waiting for ${name} to connect. Its OpenRig dials this Studio by itself once it's running.`,
   // What was seen (its connection was refused), not a cause: a refusal also comes from a forgotten entry or an unreadable key.
@@ -134,15 +135,28 @@ const RUNNING = ["running", "working", "waiting", "idle"];
 // re-read every machine's agents (~235 ms each, proxied to that machine), costing the daemons more than the tab opened. So this page keeps
 // each read for KEEP_MS across redraws and shares one in flight; 'Check again' reads afresh. A failed read isn't kept.
 export const KEEP_MS = 30_000;
+// A shared read ends on its own after this (a little past a refresh's own bound, views.mjs OTHERS_READ_MS), and a read still in flight that
+// long is never handed out again: the next read asks afresh. A page leaving still never ends a read another page shares.
+export const SHARED_READ_MS = 50_000;
+// A machine's id in its network's directory (Core's machine-directory contract): up to 128 characters.
+const DIRECTORY_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+/** When the server read a machine's agents (its readTime), on a good read; a symbol, so the redraws' JSON comparisons never see it. */
+export const READ_TIME = Symbol("read time");
 const kept = new Map();
 export const forgetMachines = () => kept.clear();
 function readKept(/** @type {any} */ ctx, /** @type {string} */ path, /** @type {AbortSignal} */ signal, fresh = false) {
   const k = kept.get(path);
-  if (!fresh && k && (k.pending || Date.now() - k.at < KEEP_MS)) return k.flight;
-  // The flight isn't tied to one page's signal: a redraw that aborts the page shouldn't throw away a read the next redraw wants.
-  const flight = Promise.resolve(ctx.api(path)).then((v) => { const good = v && v.ok !== false && !v.why && !v.readAt; if (good) kept.set(path, { at: Date.now(), flight, pending: false }); else kept.delete(path); return v; },
-    (e) => { kept.delete(path); throw e; });
-  kept.set(path, { at: Date.now(), flight, pending: true });
+  if (!fresh && k && Date.now() - k.at < (k.pending ? SHARED_READ_MS : KEEP_MS)) return k.flight;
+  // The flight isn't tied to one page's signal: a redraw that aborts the page shouldn't throw away a read the next redraw wants. It has its
+  // own end instead, and only the newest flight for a path is kept: a late answer from one given up leaves the newer one in place.
+  const end = new AbortController(), timer = setTimeout(() => end.abort(), SHARED_READ_MS);
+  const entry = { at: Date.now(), flight: /** @type {Promise<any>} */ (Promise.resolve(null)), pending: true };
+  const flight = Promise.resolve(ctx.api(path, { signal: end.signal })).then((v) => {
+    const good = v && v.ok !== false && !v.why && !v.readAt;
+    if (kept.get(path) === entry) { if (good) kept.set(path, { at: Date.now(), flight, pending: false }); else kept.delete(path); }
+    return v;
+  }, (e) => { if (kept.get(path) === entry) kept.delete(path); throw e; }).finally(() => clearTimeout(timer));
+  entry.flight = flight; kept.set(path, entry);
   return signal?.aborted ? Promise.resolve(null) : flight;
 }
 const roots = new WeakMap(), rootOf = (el) => { let r = roots.get(el); if (!r || r.parentNode !== el) roots.set(el, (r = mount(el))); return r; };
@@ -396,17 +410,42 @@ export async function addMachineView(el, route, ctx, signal) {
  *  format everywhere): 'Last seen', 'as of', 'Idle since'. */
 export const hhmm = (iso) => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? "" : d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }); };
 /** The Wall: onMachine(o) gets each machine as its own read lands, so a slow machine never holds the others; onList(ms,
- *  why) gets the list first. The machine carries its page (its own Studio) when home's host entry names one. Reads are the kept ones (KEEP_MS).
+ *  why, unrouted) gets the list first, with the network-only machines (nothing to read for them). The machine carries its page (its own Studio) when home's host entry names one. Reads are the kept ones (KEEP_MS).
  *  @returns {Promise<any[] & { listWhy?: string }>} */
-export async function otherMachinesAgents(ctx, signal, /** @type {((o: any) => void) | undefined} */ onMachine = undefined, /** @type {((ms: any[], why: string) => void) | undefined} */ onList = undefined) {
-  const list = await readKept(ctx, "/api/places/machines/", signal);
+export async function otherMachinesAgents(ctx, signal, /** @type {((o: any) => void) | undefined} */ onMachine = undefined, /** @type {((ms: any[], why: string, unrouted: any[]) => void) | undefined} */ onList = undefined) {
+  // With a signal, each read ends when it aborts (a refresh bounds its reads, so one machine that never answers can't hold it): an aborted
+  // machine read comes back as can't reach, never as a good read with no agents.
+  const read = (/** @type {string} */ path) => {
+    const f = readKept(ctx, path, signal);
+    if (!signal) return f;
+    if (signal.aborted) return Promise.resolve(null);
+    return new Promise((res, rej) => {
+      const off = () => res(null);
+      signal.addEventListener("abort", off, { once: true });
+      f.then((v) => { signal.removeEventListener("abort", off); res(v); }, (e) => { signal.removeEventListener("abort", off); rej(e); });
+    });
+  };
+  const list = await read("/api/places/machines/");
   // A list that failed (no answer, ok:false, no array, or the server's own 'why') is said with the local rows, never dropped.
   const failed = !list || list.ok === false || !Array.isArray(list.machines) || (typeof list.why === "string" && list.why !== "");
   const ms = !failed ? list.machines : Array.isArray(list?.machines) ? list.machines : [];
   const listWhy = failed ? (typeof list?.why === "string" && list.why) || MWORDS.listFailed : "";
-  onList?.(ms, listWhy);
+  // The network's machines this Core has no route to yet (the server's unrouted list): each a machine with nothing read from it, so Agents
+  // shows it with what the network knows, never as unreachable (nothing tried to reach it). No read is made for them, so they go out with the
+  // list (onList), never held behind a paired machine's slow read. Their ids live under directory: (Core's prefix for directory-only
+  // entries), which no paired machine's alias can be, so the two never share a location.
+  const unrouted = [];
+  for (const m of !failed && Array.isArray(list.unrouted) ? list.unrouted : []) {
+    if (!m || typeof m.id !== "string" || !DIRECTORY_ID.test(m.id) || typeof m.name !== "string" || !m.name) continue;
+    unrouted.push({ machine: { id: `directory:${m.id}`, name: m.name.slice(0, 60), machineId: m.id, kind: m.kind === "hosted" ? "hosted" : "own", ...(m.unnamed === true ? { unnamed: true } : {}),
+      // Its name is another of the network's machines' too (perhaps one past the list's limit): never matched by name (locations.mjs).
+      ...(m.sharedName === true ? { sharedName: true } : {}) }, agents: [], unrouted: true });
+  }
+  onList?.(ms, listWhy, unrouted);
   const out = await Promise.all(ms.map(async (m) => {
-    const r = await readKept(ctx, `/api/places/machines/${encodeURIComponent(m.id)}/agents`, signal);
+    const r = await read(`/api/places/machines/${encodeURIComponent(m.id)}/agents`), cut = r === null && !!signal?.aborted;
+    // A read that answered without an agents list is a failed read (said, so the agents shown before are kept), never a good empty one.
+    const noList = !!r && !r.why && r.ok !== false && !Array.isArray(r.agents);
     const agents = r && r.ok !== false && Array.isArray(r.agents) ? r.agents : [];
     const rigs = Array.isArray(r?.unreadRigs) ? r.unreadRigs.filter((x) => typeof x === "string" && x).slice(0, 20) : [];
     // Its services (terminal and infrastructure seats): the tree shows them, never counted or listed as agents.
@@ -414,10 +453,15 @@ export async function otherMachinesAgents(ctx, signal, /** @type {((o: any) => v
     // The link's own state rides along: without it the location page never said a refused machine's reason, only "couldn't
     // read it" over its last-seen agents for the ten minutes they're kept.
     const link = typeof m.link === "string" && /^[a-z-]{1,24}$/.test(m.link) ? { link: m.link } : {};
-    const o = { machine: { id: m.id, name: m.name, ...(typeof m.page === "string" && /^https:\/\/[^\s"'<>]+$/.test(m.page) ? { page: m.page } : {}), ...link }, agents, ...(r?.why || r?.ok === false ? { why: r?.why || MWORDS.cant(m.name) } : {}),
-      ...(agents.length && typeof r?.readAt === "string" ? { lastSeen: r.readAt } : {}), ...(rigs.length ? { unreadRigs: rigs } : {}), ...(services.length ? { services } : {}) };
+    // Its own host id (Core's machineId) rides along too: the network names its seats by it (<seat>@<host id>), so the same seat isn't
+    // listed twice, once from this read and once from the network's.
+    const own = typeof m.machineId === "string" && DIRECTORY_ID.test(m.machineId) ? { machineId: m.machineId } : {};
+    const o = { machine: { id: m.id, name: m.name, ...(typeof m.page === "string" && /^https:\/\/[^\s"'<>]+$/.test(m.page) ? { page: m.page } : {}), ...link, ...own }, agents, ...(r?.why || r?.ok === false || cut || noList ? { why: r?.why || MWORDS.cant(m.name) } : {}),
+      ...(agents.length && typeof r?.readAt === "string" ? { lastSeen: r.readAt } : {}), ...(rigs.length ? { unreadRigs: rigs } : {}), ...(services.length ? { services } : {}),
+      ...(r && !r.why && r.ok !== false && typeof r.readTime === "string" && Number.isFinite(Date.parse(r.readTime)) ? { [READ_TIME]: r.readTime } : {}) };
     if (!signal?.aborted) onMachine?.(o);
     return o;
   }));
+  out.push(...unrouted);
   return failed ? Object.assign(out, { listWhy }) : out;
 }

@@ -444,3 +444,144 @@ test("hostedInNetwork: only the shown network's Hosted machines when Core holds 
   assert.deepEqual((await call(async () => { throw new Error("hub down"); })).hostedInNetwork, ["Hosted machine 1"], "a failed read: as before");
   assert.deepEqual((await call(undefined)).hostedInNetwork, ["Hosted machine 1"]);
 });
+
+// Any Studio shows the whole team: the network's machines this Core has no route to yet are listed apart (unrouted), one per machine, so
+// only Agents shows them (with what the network knows) and no reader asks for their agents through an id that can't route.
+test("unrouted: the network's machines with no route from here, apart from the machines, named and kinded, once each; never an address", async (t) => {
+  const s = state();
+  s.hosts = [...HOSTS.map((h) => (h.id === "laptop" ? { ...h, machineId: "host-laptop1" } : h)),
+    { id: "directory:host-aa25b3a4", machineId: "host-aa25b3a4", name: "Hosted machine 1", transport: null, status: "unrouted", terminal: false,
+      directory: [{ networkId: "net1", kind: "hosted", displayName: "Hosted machine 1", self: false }] },
+    { id: "directory:vps-1", machineId: "vps-1", name: "Rosa's VPS", transport: null, status: "unrouted", directory: [{ networkId: "net1", kind: "own", displayName: "Rosa's VPS" }] },
+    { id: "directory:vps-1", machineId: "vps-1", name: "Rosa's VPS", transport: null, status: "unrouted", directory: [{ networkId: "net1", kind: "own" }] },
+    { id: "directory:host-laptop1", machineId: "host-laptop1", name: "laptop", transport: null, status: "unrouted", directory: [] },
+    { id: "directory:me", machineId: "me", name: "This one", transport: null, status: "unrouted", self: true },
+    { id: "directory:bad id", machineId: "bad id", name: "x", transport: null, status: "unrouted" },
+    { id: "directory:host-n0name", machineId: "host-n0name", name: "", transport: null, status: "unrouted" }];
+  const { get, seen } = await serve(t, s);
+  const r = await get("/api/places/machines/");
+  assert.deepEqual(r.body.unrouted, [
+    { id: "host-aa25b3a4", machineId: "host-aa25b3a4", name: "Hosted machine 1", kind: "hosted" },
+    { id: "vps-1", machineId: "vps-1", name: "Rosa's VPS", kind: "own" },
+    { id: "host-n0name", machineId: "host-n0name", name: "Unnamed machine", unnamed: true, kind: "own" }]);
+  assert.equal(r.body.machines.some((m) => m.machineId === "host-aa25b3a4" || m.id === "vps-1"), false, "not among the machines whose agents are read");
+  assert.equal(JSON.stringify(r.body.unrouted).includes("http"), false, "never an address");
+  assert.equal(seen.some((x) => x.path.includes("host-aa25b3a4") || x.path.includes("vps-1")), false, "nothing read through them");
+});
+test("unrouted: absent when every network machine has a route (or there's no directory)", async (t) => {
+  const { get } = await serve(t, state());
+  assert.equal("unrouted" in (await get("/api/places/machines/")).body, false);
+});
+
+// The unrouted list follows the same network rule as the Hosted names: with directories for several networks, only the machines of the
+// network this Studio shows (a machine in that network and another is listed); one network, or the shown one unknown: all, as before.
+test("unrouted: only the shown network's machines when Core holds directories for several; otherwise all", async () => {
+  const { createMachines: make } = await import("../server/places/machines.mjs");
+  const hosts = [{ id: "directory:h1", machineId: "h1", name: "Hosted machine 1", transport: null, status: "unrouted", directory: [{ networkId: "neta", kind: "hosted", displayName: "Hosted machine 1" }] },
+    { id: "directory:m2", machineId: "m2", name: "June's mac", transport: null, status: "unrouted", directory: [{ networkId: "netb", kind: "own", displayName: "June's mac" }] },
+    { id: "directory:both", machineId: "both", name: "Shared box", transport: null, status: "unrouted", directory: [{ networkId: "netb", kind: "own" }] },
+    { id: "directory:both", machineId: "both", name: "Shared box", transport: null, status: "unrouted", directory: [{ networkId: "neta", kind: "own" }] },
+    { id: "directory:loose", machineId: "loose", name: "No network said", transport: null, status: "unrouted", directory: [] }];
+  const handle = make({ now: () => 1 });
+  const call = async (deskNetwork) => { let out; await handle({ method: "GET" }, null, { path: "/", cfg: {}, daemon: async (p) => (p === "/api/hosts" ? { status: 200, body: { hosts } } : { status: 404, body: null }), deskNetwork, json: (s, b) => { out = JSON.parse(JSON.stringify(b)); } }); return out; };
+  const ids = (/** @type {any} */ v) => (v.unrouted ?? []).map((/** @type {any} */ m) => m.id);
+  assert.deepEqual(ids(await call(async () => "neta")), ["h1", "both"], "network A's machines only: never B's, nor one no network claims");
+  assert.deepEqual(ids(await call(async () => "netb")), ["m2", "both"]);
+  // The shown network not established (its lookup failed, timed out or isn't offered) or not among Core's: none, never every network's.
+  assert.deepEqual(ids(await call(async () => null)), [], "unknown: withheld");
+  assert.deepEqual(ids(await call(async () => { throw new Error("hub down"); })), [], "a failed lookup: withheld");
+  assert.deepEqual(ids(await call(async () => "other")), [], "an id not among them: withheld");
+  assert.deepEqual(ids(await call(undefined)), []);
+  // The Hosted names keep their fallback (names only, as before).
+  assert.deepEqual((await call(async () => null)).hostedInNetwork, ["Hosted machine 1"]);
+});
+
+// A network that holds only this machine is one of Core's networks too: its records are Core's self, and every network is in its
+// top-level networks. Showing that network lists none of another network's machines.
+test("unrouted: a network that holds only this machine counts, so its Studio lists no other network's machines", async () => {
+  const { createMachines: make } = await import("../server/places/machines.mjs");
+  const hosts = [{ id: "directory:m2", machineId: "m2", name: "June's mac", transport: null, status: "unrouted", directory: [{ networkId: "netb", kind: "own" }] }];
+  for (const body of [{ hosts, networks: [{ id: "neta" }, { id: "netb" }] }, { hosts, self: { id: "me", machineId: "me", directory: [{ networkId: "neta", kind: "own", self: true }] } }]) {
+    const handle = make({ now: () => 1 });
+    const call = async (desk) => { let out; await handle({ method: "GET" }, null, { path: "/", cfg: {}, daemon: async (p) => (p === "/api/hosts" ? { status: 200, body } : { status: 404, body: null }), deskNetwork: async () => desk, json: (s, b) => { out = JSON.parse(JSON.stringify(b)); } }); return out; };
+    assert.equal("unrouted" in (await call("neta")), false, "network A shows none of B's machines");
+    assert.deepEqual((await call("netb")).unrouted.map((/** @type {any} */ m) => m.id), ["m2"]);
+  }
+});
+
+// The network directory's machine ids run to 128 characters (Core's directory contract); the listed id is the directory's, not a route alias.
+test("unrouted: a directory id up to 128 characters is listed; longer, or not an id, is not", async () => {
+  const { createMachines: make } = await import("../server/places/machines.mjs");
+  const long = "a".repeat(128), over = "b".repeat(129);
+  const hosts = [long, over].map((id) => ({ id: `directory:${id}`, machineId: id, name: "Avery's box", transport: null, status: "unrouted", directory: [{ networkId: "neta", kind: "own" }] }));
+  let out; await make({ now: () => 1 })({ method: "GET" }, null, { path: "/", cfg: {}, daemon: async (p) => (p === "/api/hosts" ? { status: 200, body: { hosts } } : { status: 404, body: null }), json: (s, b) => { out = JSON.parse(JSON.stringify(b)); } });
+  assert.deepEqual(out.unrouted.map((/** @type {any} */ m) => m.id), [long]);
+});
+
+// A good read served again from the server's short cache says when it was read (readTime), so a later failure's "Showing what it had at"
+// names that read, not the moment it was served.
+test("a machine's agents say when they were read, also when served again from the cache", async (t) => {
+  const s = state();
+  const { get } = await serve(t, s);
+  const first = await get("/api/places/machines/laptop/agents");
+  assert.equal(first.body.readTime, new Date(s.t).toISOString());
+  const at = s.t; s.t += 5_000;
+  const again = await get("/api/places/machines/laptop/agents");
+  assert.equal(again.body.readTime, new Date(at).toISOString(), "the first read's time");
+  assert.equal("readAt" in again.body, false, "a good read is no kept one");
+});
+
+// Past the list's 20 machines, a listed machine's later directory entries still count: one listed first for network B, whose entry for
+// network A comes after 20 others, is listed for A too.
+test("unrouted: a listed machine's networks come from all of its entries, even past the 20 listed", async () => {
+  const { createMachines: make } = await import("../server/places/machines.mjs");
+  const many = Array.from({ length: 21 }, (_, n) => ({ id: `directory:b${n}`, machineId: `b${n}`, name: `Box ${n}`, transport: null, status: "unrouted", directory: [{ networkId: "netb", kind: "own" }] }));
+  const hosts = [many[0], ...many.slice(1), { id: "directory:b0", machineId: "b0", name: "Box 0", transport: null, status: "unrouted", directory: [{ networkId: "neta", kind: "own" }] }];
+  const handle = make({ now: () => 1 });
+  let out; await handle({ method: "GET" }, null, { path: "/", cfg: {}, daemon: async (p) => (p === "/api/hosts" ? { status: 200, body: { hosts } } : { status: 404, body: null }), deskNetwork: async () => "neta", json: (s, b) => { out = JSON.parse(JSON.stringify(b)); } });
+  assert.deepEqual((out.unrouted ?? []).map((/** @type {any} */ m) => m.id), ["b0"]);
+});
+
+// The 20 listed are the shown network's 20: other networks' machines earlier in Core's list never use up its slots.
+test("unrouted: the 20-machine limit applies after the shown network is chosen", async () => {
+  const { createMachines: make } = await import("../server/places/machines.mjs");
+  const box = (/** @type {string} */ id, /** @type {string} */ net) => ({ id: `directory:${id}`, machineId: id, name: `Box ${id}`, transport: null, status: "unrouted", directory: [{ networkId: net, kind: "own" }] });
+  const hosts = [...Array.from({ length: 21 }, (_, n) => box(`b${n}`, "netb")), box("a0", "neta"), box("a1", "neta")];
+  const call = async (/** @type {any} */ desk, list = hosts) => { const handle = make({ now: () => 1 }); let out;
+    await handle({ method: "GET" }, null, { path: "/", cfg: {}, daemon: async (p) => (p === "/api/hosts" ? { status: 200, body: { hosts: list } } : { status: 404, body: null }), deskNetwork: desk, json: (s, b) => { out = JSON.parse(JSON.stringify(b)); } });
+    return out; };
+  assert.deepEqual((await call(async () => "neta")).unrouted.map((/** @type {any} */ m) => m.id), ["a0", "a1"], "network A's machines, though B's 21 came first");
+  assert.equal((await call(async () => "netb")).unrouted.length, 20, "still at most 20");
+  assert.equal((await call(undefined, hosts.slice(0, 21))).unrouted.length, 20, "one network: at most 20");
+});
+
+// A name the shown network gives two machines is said to be shared, even when the limit leaves one of them out: the client then never
+// places an agent under the one it got by that name.
+test("unrouted: a name two of the shown network's machines share is marked, even when the limit leaves one out", async () => {
+  const { createMachines: make } = await import("../server/places/machines.mjs");
+  const box = (/** @type {string} */ id, /** @type {string} */ net, name = `Box ${id}`) => ({ id: `directory:${id}`, machineId: id, name, transport: null, status: "unrouted", directory: [{ networkId: net, kind: "own" }] });
+  const call = async (/** @type {any[]} */ list, /** @type {any} */ desk) => { const handle = make({ now: () => 1 }); let out;
+    await handle({ method: "GET" }, null, { path: "/", cfg: {}, daemon: async (p) => (p === "/api/hosts" ? { status: 200, body: { hosts: list } } : { status: 404, body: null }), deskNetwork: desk, json: (s, b) => { out = JSON.parse(JSON.stringify(b)); } });
+    return out; };
+  const one = [box("t0", "neta", "Twin"), ...Array.from({ length: 19 }, (_, n) => box(`a${n}`, "neta")), box("t1", "neta", "twin")];
+  const got = (await call(one, undefined)).unrouted;
+  assert.equal(got.length, 20); assert.equal(got.some((/** @type {any} */ m) => m.id === "t1"), false, "the second Twin is past the limit");
+  assert.equal(got.find((/** @type {any} */ m) => m.id === "t0").sharedName, true, "the first Twin's name is marked shared");
+  assert.equal(got.filter((/** @type {any} */ m) => m.sharedName).length, 1, "no other machine is marked");
+  const two = [...one, box("b0", "netb", "Twin")];
+  const shown = (await call(two, async () => "neta")).unrouted;
+  assert.equal(shown.find((/** @type {any} */ m) => m.id === "t0").sharedName, true, "with several networks: the shown network's names");
+  const alone = (await call([box("t0", "neta", "Twin"), box("b0", "netb", "Twin")], async () => "neta")).unrouted;
+  assert.equal(alone[0].sharedName, undefined, "another network's Twin doesn't make it shared");
+});
+
+// The kind (Hosted or own) is the shown network's: a machine Hosted only in another network reads as own here.
+test("unrouted: a machine's kind comes from the shown network's records", async () => {
+  const { createMachines: make } = await import("../server/places/machines.mjs");
+  const hosts = [{ id: "directory:m1", machineId: "m1", name: "Box", transport: null, status: "unrouted", directory: [{ networkId: "neta", kind: "own" }, { networkId: "netb", kind: "hosted" }] }];
+  const call = async (/** @type {any} */ desk) => { const handle = make({ now: () => 1 }); let out;
+    await handle({ method: "GET" }, null, { path: "/", cfg: {}, daemon: async (p) => (p === "/api/hosts" ? { status: 200, body: { hosts } } : { status: 404, body: null }), deskNetwork: desk, json: (s, b) => { out = JSON.parse(JSON.stringify(b)); } });
+    return out; };
+  assert.equal((await call(async () => "neta")).unrouted[0].kind, "own", "own in the shown network");
+  assert.equal((await call(async () => "netb")).unrouted[0].kind, "hosted");
+});

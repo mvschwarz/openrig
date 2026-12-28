@@ -62,18 +62,18 @@ test("the words: CPU % of N CPUs; GB of GB in use; GB of GB used; null never 0; 
   // The CPU's reasons.
   const cpuWith = (c) => tiles({ ok: true, resources: resourcesOf({ ...CORE, cpu: c }) })[0];
   assert.match(cpuWith({ busyPercent: null, from: null, to: null, unavailable: "first-sample-pending" }), /Measuring…/);
-  assert.match(cpuWith({ busyPercent: null, from: null, to: null, unavailable: "no-cpu-counters" }), /CPU live Not reported$/);
+  assert.match(cpuWith({ busyPercent: null, from: null, to: null, unavailable: "no-cpu-counters" }), /^CPU Not reported$/);
   const t = new Date(); t.setHours(9, 20, 0, 0);
   assert.match(cpuWith({ busyPercent: null, from: null, to: t.toISOString(), unavailable: "stale" }), /Not reported since 0?9:20/);
   assert.match(cpuWith({ busyPercent: null, from: null, to: "2026-12-03T09:20:00.000Z", unavailable: "stale" }), /Not reported since 3 Dec/);
   // Memory not reported; Linux has no Mac line.
-  assert.match(tiles({ ok: true, resources: resourcesOf({ ...CORE, memory: { totalBytes: null, freeBytes: null, note: "", unavailable: "not-reported" } }) })[1], /Memory live Not reported$/);
+  assert.match(tiles({ ok: true, resources: resourcesOf({ ...CORE, memory: { totalBytes: null, freeBytes: null, note: "", unavailable: "not-reported" } }) })[1], /^Memory Not reported$/);
   assert.doesNotMatch(tiles({ ok: true, resources: resourcesOf({ ...CORE, memory: { ...CORE.memory, note: "free is the kernel's estimate (MemAvailable)" } }) })[1], /Mac/);
   // Two disks: each labelled; one failed reads Not reported; a database in memory isn't shown.
   const two = tiles({ ok: true, resources: resourcesOf({ ...CORE, storage: [
     { holds: ["openrig-home"], paths: ["/a"], totalBytes: 512 * GB, availableBytes: 298 * GB, unavailable: null },
     { holds: ["database"], paths: ["/b"], totalBytes: null, availableBytes: null, unavailable: "statfs-failed", detail: "x" }] }) });
-  assert.deepEqual(two.slice(2), ["Storage · OpenRig's home live 214 GB of 512 GB used", "Storage · Database live Not reported"]);
+  assert.deepEqual(two.slice(2), ["Storage · OpenRig's home live 214 GB of 512 GB used", "Storage · Database Not reported"]);
   const mem2 = tiles({ ok: true, resources: resourcesOf({ ...CORE, storage: [{ holds: ["openrig-home"], paths: ["/a"], totalBytes: 512 * GB, availableBytes: 298 * GB, unavailable: null },
     { holds: ["database"], paths: [null], totalBytes: null, availableBytes: null, unavailable: "in-memory-database" }] }) });
   assert.equal(mem2.length, 3); assert.equal(mem2[2], "Storage live 214 GB of 512 GB used");
