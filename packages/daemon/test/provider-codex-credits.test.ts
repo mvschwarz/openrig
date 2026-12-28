@@ -150,6 +150,14 @@ describe("served rows: tied to the row's account, limit and read time; old readi
     expect(strip(rich.w.project(at(1))[0])).toEqual(strip(base.w.project(at(1))[0]));
     expect(rich.w.project(at(1))[0]).toMatchObject({ seats: "unknown", currentAvailability: "known" });
   });
+
+  it("P6 (#5537): available credits don't make an unreadable percentage readable, and it doesn't change them", async () => {
+    const { w } = windows([read(T0, { primaryUsed: 250, credits: { hasCredits: true, unlimited: false, balance: "5" } })]);
+    await w.refresh();
+    const [row] = w.project(at(1));
+    expect(row!.windows.find((x) => x.window === "primary")).toMatchObject({ usedPercent: 250, remainingPercent: null, level: "unknown", levelReason: "reported 250, not a percentage from 0 to 100" });
+    expect(credits(row)).toMatchObject({ freshness: "fresh", creditAvailability: "available" });
+  });
 });
 
 describe("identity: the facts follow the row's own account, workspace or unresolved read, never another's", () => {

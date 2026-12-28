@@ -361,14 +361,18 @@ export type RunnerPermissionRequest = {
 };
 
 export type SubmitRefusalCode = "denied_by_seat" | "duplicate_request" | "invalid_permission_request" | "options_unsupported" | "turn_withdrawn";
-export type SubmitResult =
+export type SubmitResult = (
   | { ok: true; askId: string; created: boolean; askedOf?: string; answerBy?: string }
   | { ok: true; state: "permitted"; optionId: string; reason: string; policyDigest?: string }
   /** A native ask nobody can be asked: nothing is decided, and the harness's own prompt carries on. */
   | { ok: true; state: "not_asked"; reason: string }
   /** Keep the legacy refusal code so older runners refuse; policy-aware runners can use their offered once rejection. */
   | { ok: false; code: "denied_by_seat"; refusalSource: "policy"; message: string }
-  | { ok: false; code: SubmitRefusalCode; message: string };
+  | { ok: false; code: SubmitRefusalCode; message: string }
+) & {
+  /** The saved policy could not be read; this does not mean no policy was selected. */
+  policyReadFailed?: true;
+};
 /** What a native ask's read adds: how it was answered and by whom, the words for the harness's agent, why it ended, and
  *  whether the hook took the answer and the tool call later completed. */
 export type NativeReadFacts = {
@@ -628,7 +632,16 @@ export class RunnerPermissions {
       return { ok: false, code: "denied_by_seat",
         message: "This seat's operator chose to refuse its runner's permission requests (rig seat set-permissions-to --deny). Refuse the request and hold attention." };
     }
-    const policy = decideRunnerPolicy(this.deps.policyOf?.(seat.nodeId), request.policyDigest, request.toolCall);
+    let policyText: string | undefined;
+    const diagnostic: Pick<SubmitResult, "policyReadFailed"> = {};
+    try { policyText = this.deps.policyOf?.(seat.nodeId); }
+    catch {
+      // Read errors can contain the saved environment. Log only the failed operation and seat identity.
+      console.error(`[runner-permissions] permission policy read failed for ${seat.sessionName}`);
+      diagnostic.policyReadFailed = true;
+    }
+    // A carried digest still refuses when the read fails; without one, retain the ordinary answered path.
+    const policy = decideRunnerPolicy(policyText, request.policyDigest, request.toolCall);
     // Policy decisions never open a human ask; retire their predecessor here
     // without changing default permits or putting a cleanup ahead of --deny.
     if (policy.state !== "off") {
@@ -637,7 +650,8 @@ export class RunnerPermissions {
     }
     // Existing runners treat unknown errors as an outage and permit by default. Use their established refusal code
     // even when they have not relaunched with the policy (or do not implement policy-aware mode).
-    if (policy.state === "refused") return { ok: false, code: "denied_by_seat", refusalSource: "policy", message: policy.reason };
+    if (policy.state === "refused") return { ...diagnostic, ok: false, code: "denied_by_seat", refusalSource: "policy",
+      message: diagnostic.policyReadFailed ? "This seat's saved permission policy couldn't be read, so the request is refused." : policy.reason };
     if (policy.state === "permitted") {
       const once = request.options.filter((option) => option.kind === "allow_once");
       if (once.length !== 1 || new Set(request.options.map((option) => option.optionId)).size !== request.options.length)
@@ -658,8 +672,8 @@ export class RunnerPermissions {
     const reject = request.options.find((option) => option.kind === "reject_once") ?? request.options.find((option) => option.kind === "reject_always");
     // OpenRig's default is permit: when no one can be asked, the agent gets its own allow option at once.
     const permit = (why: string): SubmitResult => {
-      if (this.turnFenced(seat.nodeId, request)) return { ok: false, code: "turn_withdrawn", message: "Native turn permissions are withdrawn." };
-      if (!allow) return { ok: false, code: "options_unsupported", message: `No one can be asked (${why}), and the agent offered no allow option to permit.` };
+      if (this.turnFenced(seat.nodeId, request)) return { ...diagnostic, ok: false, code: "turn_withdrawn", message: "Native turn permissions are withdrawn." };
+      if (!allow) return { ...diagnostic, ok: false, code: "options_unsupported", message: `No one can be asked (${why}), and the agent offered no allow option to permit.` };
       // One record per request and turn: a resubmitted request finds its record already there.
       const key = JSON.stringify([seat.nodeId, seat.generation, request.nativeRef, request.requestId, request.turnId]);
       this.recordPermit(`runner-permit-request-${createHash("sha256").update(key).digest("hex").slice(0, 24)}`, seat.sessionName, seat.nodeId, () => [
@@ -669,7 +683,7 @@ export class RunnerPermissions {
         `- **Option given:** ${optionText(allow.name, allow.kind, allow.optionId)}.`,
         `- **Conversation:** ${request.nativeRef}, turn ${request.turnId}, request ${request.requestId}.`,
       ]);
-      return { ok: true, state: "permitted", optionId: allow.optionId, reason: why };
+      return { ...diagnostic, ok: true, state: "permitted", optionId: allow.optionId, reason: why };
     };
     const owner = selected ? resolvePermissionOwner(selected, this.deps.humanRegistry) : defaultPermissionOwner(this.deps.humanRegistry);
     if (!owner.ok) return permit(selected ? `the person chosen for this seat can't be asked: ${owner.message}` : `no one can be asked: ${owner.message}`);
@@ -679,12 +693,13 @@ export class RunnerPermissions {
       return permit("these options can't be shown to a person: an ask takes 2-4 options with distinct ids of letters, digits, \"-\" or \"_\"");
     }
 
-    this.withdrawEarlierGenerations(seat);
+    try { this.withdrawEarlierGenerations(seat); }
+    catch (error) { console.error(`[runner-permissions] the predecessor asks of ${seat.sessionName} weren't retired`, error); }
     const askId = RunnerPermissions.askIdFor(seat, request);
     const existing = this.deps.queueRepo.getById(askId);
     if (existing) {
-      if (tagValue(existing, TURN_TAG) === request.turnId) return { ok: true, askId, created: false };
-      return { ok: false, code: "duplicate_request", message: `Request ${request.requestId} of this conversation was already submitted in turn ${tagValue(existing, TURN_TAG)}.` };
+      if (tagValue(existing, TURN_TAG) === request.turnId) return { ...diagnostic, ok: true, askId, created: false };
+      return { ...diagnostic, ok: false, code: "duplicate_request", message: `Request ${request.requestId} of this conversation was already submitted in turn ${tagValue(existing, TURN_TAG)}.` };
     }
 
     // The agent's own text, shown to the person: bounded like the summary.
@@ -724,9 +739,9 @@ export class RunnerPermissions {
       });
       if (this.turnFenced(seat.nodeId, request)) {
         this.withdrawOne(seat, askId, "turn_cancelled");
-        return { ok: false, code: "turn_withdrawn", message: "Native turn ended while the ask was being submitted." };
+        return { ...diagnostic, ok: false, code: "turn_withdrawn", message: "Native turn ended while the ask was being submitted." };
       }
-      return { ok: true, askId, created: true };
+      return { ...diagnostic, ok: true, askId, created: true };
     } finally {
       const remaining = counts.get(key)! - 1;
       if (remaining) counts.set(key, remaining); else counts.delete(key);

@@ -13,6 +13,32 @@ function host() {
 }
 const tick = () => new Promise((r) => setImmediate(r));
 
+for (const invalidation of ["reset", "write"]) {
+  test(`${invalidation} lets a new background read run without waiting for an old generation`, async () => {
+    const h = host(), changed = [];
+    const c = swrCache(h.api, { minAgeMs: 0, onChange: (p) => changed.push(p) });
+    h.answers.set("/a", { n: 1 }); await c.reader()("/a");
+    let oldDone, newDone;
+    const old = new Promise((resolve) => { oldDone = resolve; });
+    h.answers.set("/a", () => old); await c.reader()("/a");
+    if (invalidation === "reset") c.reset();
+    else { h.answers.set("/write", { ok: true }); await c.reader()("/write", { method: "POST" }); }
+    h.answers.set("/a", { n: 2 }); await c.reader()("/a");
+    const fresh = new Promise((resolve) => { newDone = resolve; });
+    h.answers.set("/a", () => fresh);
+    assert.deepEqual(await c.reader()("/a"), { n: 2 });
+    const gets = () => h.asked.filter(([path, method]) => path === "/a" && method === "GET").length;
+    assert.equal(gets(), 4, "revalidation belongs to the new generation");
+    oldDone({ n: -1 }); await tick();
+    assert.deepEqual(changed, [], "the retired answer cannot publish a change");
+    assert.deepEqual(await c.reader()("/a"), { n: 2 });
+    assert.equal(gets(), 4, "retiring the old read must not remove the new flight");
+    newDone({ n: 3 }); await tick();
+    assert.deepEqual(changed, ["/a"]);
+    assert.deepEqual(await c.reader()("/a"), { n: 3 });
+  });
+}
+
 test("a place's first read in a render draws the last good answer at once and asks again behind; a changed answer says so", async () => {
   const h = host(); let t = 0; const changed = [];
   const c = swrCache(h.api, { onChange: (p) => changed.push(p), now: () => t, minAgeMs: 3000 });

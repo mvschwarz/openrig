@@ -85,9 +85,15 @@ export async function installStudioApp(opts: {
   const output = `${r.stdout}${r.stderr}`.trim();
   const why = { timeout: `after ${INSTALLER_LIMIT_MS / 1000} seconds`, signal: "by a signal", output: `because its output passed ${INSTALLER_OUTPUT_MAX / 1024 / 1024} MB` } as const;
   if (r.stopped) throw new StudioAppStopped(`The installer was stopped ${why[r.stopped]} before it finished, so the app may be partly added. Check Studio's Apps, then add it again with --replace.`, output);
+  const id = manifest.id, name = typeof manifest.name === "string" && manifest.name ? manifest.name : manifest.id;
   if (r.code !== 0) {
+    const raw = (r.stderr || r.stdout).trim();
+    // An app Studio already ships: the SDK refuses to shadow it and names --keep-local, which this command doesn't have (and --replace
+    // gets the same refusal). A shipped app is turned on in studio.json instead, so say that.
+    if (/replaces a shipped app\/provider|--keep-local/.test(raw))
+      throw new StudioAppRefused(`${name} ships with Studio: add its id, "${id}", to "apps" and "profileKeep" in ${path.join(workspace, "studio.json")} and restart the daemon (rig daemon stop, then rig daemon start).`, output);
     // The installer's words, except its own flag: here, replacing an app already in the Studio is --replace (replace: true).
-    const words = ((r.stderr || r.stdout).trim() || `The installer stopped (exit ${r.code}).`)
+    const words = (raw || `The installer stopped (exit ${r.code}).`)
       .replace("Use --force to replace it.", "Add it again with --replace to replace it.")
       .replace("retry the same command with --force --enable.", "add it again with --replace.");
     // Copied, then not enabled (the SDK's own words for it): the files are in the Studio, so it's a partial add, never a refusal.
@@ -97,7 +103,6 @@ export async function installStudioApp(opts: {
   // The installer's last write is the registration record with a fresh marker; the runtime reports on that marker.
   const record = readJson(path.join(workspace, ".studio-release", "extensions.json"));
   const marker = typeof record?.marker === "string" ? record.marker : null;
-  const id = manifest.id, name = typeof manifest.name === "string" && manifest.name ? manifest.name : manifest.id;
   for (let waited = 0; marker && waited <= waitMs; waited += pollMs) {
     const status = readJson(path.join(workspace, ".runtime", "extensions-status.json"));
     if (status?.marker === marker && (status.state === "active" || status.state === "failed")) {
