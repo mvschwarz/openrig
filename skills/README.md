@@ -40,7 +40,7 @@ selects. You don't have to do anything.
 
 The `rigs` skill is the exception: it's for a Claude Code or Codex session
 that isn't part of a team yet, so no seat's profile selects it. Add it with
-`npx skills add https://github.com/mvschwarz/openrig/tree/v0.8.5/skills/rigs --skill rigs`,
+`npx skills add https://github.com/mvschwarz/openrig/tree/v0.8.6/skills/rigs --skill rigs`,
 at the release tag the install docs use. Once OpenRig is installed, its
 daemon also installs `rigs` into `~/.claude/skills` and `~/.agents/skills`, and
 refreshes it on each upgrade. A copy you added with skills.sh stays as it is.
