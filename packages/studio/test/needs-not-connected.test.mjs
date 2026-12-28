@@ -165,3 +165,23 @@ test("the words, one sentence: a shared day is one clause, a mix is joined, past
   assert.equal(NWORDS.notConnected(four.map((name, i) => ({ name, since: i ? d27 : null }))), "office, studio2 and 2 more aren't connected now, so questions from their teams show here once they are.");
   assert.doesNotMatch(NWORDS.notConnected([{ name: null, since: null }]), /One of your machines|Unnamed machine/);
 });
+
+test("a machine that answers every minute is still written down every ten, so after a restart it isn't read as off (and every ten minutes, as before)", async () => {
+  const { createMachines } = await import("../server/places/machines.mjs");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "answered-cadence-"));
+  const daemon = async () => ({ status: 200, body: { hosts: [{ id: "lab", name: "Lab", transport: "http", url: "http://127.0.0.1:9999", status: "unreachable" }] } });
+  for (const every of [1, 10]) {
+    const keepFile = path.join(dir, `names-${every}.json`), start = Date.parse("2026-12-01T00:00:00Z");
+    let t = start;
+    const m = createMachines({ now: () => t, keepFile });
+    await m.machinesOf(daemon); m.noteAnswered(["lab"]);
+    for (let minute = every; minute <= 25 * 60; minute += every) { t = start + minute * 60_000; await m.machinesOf(daemon); m.noteAnswered(["lab"]); }
+    const saved = Date.parse(JSON.parse(fs.readFileSync(keepFile, "utf8")).answered.lab);
+    assert.ok(t - saved < 10 * 60_000, `every ${every} min: written down within the last ten minutes (saved ${new Date(saved).toISOString()})`);
+    assert.equal(m.notConnected(daemon).has("lab"), false, `every ${every} min: not off before a restart`);
+    const again = createMachines({ now: () => t, keepFile });
+    await again.machinesOf(daemon);
+    assert.equal(again.notConnected(daemon).has("lab"), false, `every ${every} min: not off after a restart`);
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+});

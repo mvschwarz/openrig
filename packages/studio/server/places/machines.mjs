@@ -230,6 +230,9 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
   // When each paired machine last answered this Studio's reads (Needs you's cross-machine read), kept beside the names so a restart
   // remembers: a machine heard from before isn't "not connected yet" because Core's channel record started again.
   let heard = /** @type {Map<string, number>} */ (new Map());
+  // When each machine's answer was last written down: the ten-minute cadence counts from that, not from the last answer, so a machine
+  // answering every minute is still written down every ten (counted from its last answer, it never was, and read as off after a restart).
+  const answeredSaved = /** @type {Map<string, number>} */ (new Map());
   const keptNames = () => {
     if (kept) return kept;
     kept = new Map();
@@ -249,6 +252,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       writeFileSync(tmp, `${JSON.stringify({ names: Object.fromEntries(kept), ...(fallback.size ? { fallback: [...fallback] } : {}),
         ...(heard.size ? { answered: Object.fromEntries([...heard].map(([k, t]) => [k, new Date(t).toISOString()])) } : {}) }, null, 1)}\n`, { mode: 0o600 });
       renameSync(tmp, keepPath);
+      for (const [k, t] of heard) answeredSaved.set(k, t);   // written down now (a failed write isn't: the next answer tries again)
     } catch { /* kept for this run only */ }
   };
   const useKeepFile = (/** @type {string | null} */ f) => {
@@ -438,7 +442,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     const t = now(); let save = false;
     for (const id of ids) {
       if (!HOST_ID.test(String(id))) continue;
-      if (t - (heard.get(id) ?? -Infinity) >= ANSWERED_SAVE_MS) save = true;
+      if (t - (answeredSaved.get(id) ?? -Infinity) >= ANSWERED_SAVE_MS) save = true;
       heard.set(id, t);
     }
     if (save) saveKept();
@@ -483,7 +487,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     const known = list?.value?.[ENTRIES] ?? afterForget;
     afterForget = id && known ? new Set([...known].filter((x) => x !== id)) : null;
     list = null; listFlight = null;
-    if (id) { byMachine.delete(id); flights.delete(id); nameTried.delete(id); given.delete(id); fallback.delete(id); const had = heard.delete(id); if (keptNames().delete(id) || had) saveKept(); }
+    if (id) { byMachine.delete(id); flights.delete(id); nameTried.delete(id); given.delete(id); fallback.delete(id); const had = heard.delete(id); answeredSaved.delete(id); if (keptNames().delete(id) || had) saveKept(); }
   };
   handle.useKeepFile = useKeepFile;
   // Needs you's conditions (team recovery, host.mjs recoveryFor) read the same kept list and agents, never a second read path.
