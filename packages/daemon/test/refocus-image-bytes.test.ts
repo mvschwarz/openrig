@@ -2,7 +2,8 @@
 // reached the 2.6 MB threshold within a minute or two of a fresh start (65-83% of the bytes were image data), so the
 // refocus fired into a seat that had just booted. These fixtures pin: screenshots alone never fire; text growth still
 // fires with screenshots before it; a partial image line never makes the counted size go down; newline-free text
-// counts every byte as before.
+// counts every byte as before; a first observation starts at the transcript's end, so an older state's queued refocus
+// survives the upgrade.
 import { afterEach, describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
 import { appendFileSync, chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -51,6 +52,7 @@ function runHook(home: string, transcript: string) {
     },
     timeout: 15_000,
   });
+  expect(res.status, res.stderr ?? "").toBe(0);
   return { stdout: res.stdout ?? "", stderr: res.stderr ?? "" };
 }
 
@@ -94,6 +96,30 @@ describe("refocus growth without image payloads", () => {
     expect(fired(complete)).toBe(false);
     expect(complete.stderr, "the counted size never went down").not.toMatch(/baseline reset/);
     expect(stateOf(home).lastReset).toBeUndefined();
+  });
+
+  it("a first observation reads nothing before the transcript's end", () => {
+    const { home, transcript } = makeHome();
+    writeFileSync(transcript, text(100) + image(5 * THRESHOLD) + text(100));
+    const raw = readFileSync(transcript).length;
+    expect(fired(runHook(home, transcript))).toBe(false);
+    const state = stateOf(home);
+    expect(state.imageScan).toMatchObject({ offset: raw, imageBytes: 0 });
+    expect(state.lastBytes, "the baseline is the raw size, as an older baseline recorded it").toBe(raw);
+  });
+
+  it("an old-format state with images in its history keeps a queued refocus", () => {
+    const { home, transcript } = makeHome();
+    writeFileSync(transcript, text(100) + image(5 * THRESHOLD) + text(100));
+    const raw = readFileSync(transcript).length;
+    // A state file written before imageScan existed: its baseline is the raw size, and Stop queued a refocus.
+    writeFileSync(join(home, "refocus", `${SEAT}__occupant-img.json`), JSON.stringify({
+      lastBytes: raw, baselineAt: new Date().toISOString(),
+      pendingOn: "Stop", pendingAt: new Date().toISOString(), pendingRevision: "queued-before-upgrade",
+    }));
+    const r = runHook(home, transcript);
+    expect(r.stderr, "the image-free size is not taken for a shrink").not.toMatch(/baseline reset/);
+    expect(fired(r), "the queued refocus is delivered").toBe(true);
   });
 
   it("text without newlines counts every byte, as before", () => {

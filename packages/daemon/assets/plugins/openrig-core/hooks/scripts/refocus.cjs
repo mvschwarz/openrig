@@ -91,6 +91,10 @@ function threshold() {
 // minutes of a fresh start. The measurement is incremental: complete lines are scanned once and the position is kept
 // in the occupant's state (imageScan = { ino, offset, imageBytes }). A trailing partial line that already names an
 // image counts as zero until it completes, so the counted size does not go down while the transcript only grows.
+// With no saved position (a new occupant, or a state file from before imageScan) the scan starts at the transcript's
+// current end: bytes before the baseline never count toward growth, so they are not read, and the first counted size
+// equals the raw size an older baseline recorded. A replaced or truncated transcript (new inode, or an offset past the
+// end) still scans from the start.
 const IMAGE_SCAN_CHUNK = 1 << 20;
 // The scan position is saved with the state when it has moved this far, so a run between refocuses rescans at most this.
 const IMAGE_SCAN_SAVE_BYTES = 1 << 20;
@@ -131,7 +135,7 @@ function measureTranscript(file, prior) {
       && prior.offset >= 0 && prior.offset <= raw && prior.imageBytes >= 0 && prior.imageBytes <= prior.offset;
     const scan = resume
       ? { ino: st.ino, offset: prior.offset, imageBytes: prior.imageBytes }
-      : { ino: st.ino, offset: 0, imageBytes: 0 };
+      : { ino: st.ino, offset: prior ? 0 : raw, imageBytes: 0 };
     let carry = Buffer.alloc(0);
     let pos = scan.offset;
     while (pos < raw) {
@@ -154,6 +158,8 @@ function measureTranscript(file, prior) {
     const tail = raw - scan.offset;
     const tailCounts = tail > 0 && carry.length === tail && carry.indexOf(IMAGE_MARK) !== -1 ? 0 : tail;
     return { size: scan.offset - scan.imageBytes + tailCounts, scan };
+  } catch {
+    return { size: 0, scan: null };
   } finally {
     fs.closeSync(fd);
   }
