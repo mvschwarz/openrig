@@ -29,7 +29,7 @@ import { SeatDeliveryGuard, resolveAddressedLastRecordedGeneration, resolveAddre
 import { CLAUDE_PLUGIN_DIRS_ENV, includesPluginDir, seatCodexCorePluginDir, vendoredCorePluginDir } from "./domain/claude-core-plugin-env.js";
 import { CLAUDE_ACTIVITY_HOOKS_RESOURCE_TYPE, claudeActivityRelayPath, deriveRelayEvents } from "./domain/claude-activity-hooks.js";
 import { withClaudeLaunchTelemetry, type ClaudeLaunchTelemetry } from "./adapters/claude-launch-telemetry.js";
-import { makePermissionPromptReader, queueRecoveryOwnedAmong, queueRecoveryOwnsWake, resolveWakeRetryIntervalSeconds } from "./domain/queue-wake-ladder.js";
+import { makePermissionPromptReader, queueRecoveryOwnedAmong, queueRecoveryOwnsWake, resolveWakeRetryCap, resolveWakeRetryIntervalSeconds } from "./domain/queue-wake-ladder.js";
 import { HealthPolicyStore } from "./domain/health-policy.js";
 import { HealthCheckpointSource } from "./domain/health-checkpoints.js";
 import { PassiveCeremonySource } from "./domain/health-passive-ceremony.js";
@@ -137,7 +137,8 @@ import { attachDraftHeldReoffer } from "./domain/draft-held-reoffer.js";
 import { deriveSelfHostIdSource, SeatIdentityReconciler, reconcileSelfHostIdentity } from "./domain/seat-identity-reconciler.js";
 import { SeatIdentityStore, SelfHostIdentityStore } from "./domain/seat-identity-store.js";
 import { DaemonLifecycleStore } from "./domain/daemon-lifecycle-store.js";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { homeInstanceId } from "./home-instance-id.js";
 import { setSelfHostId, setSelfHostIdSource } from "./domain/hosts/fanout-contract.js";
 import { UpCommandRouter } from "./domain/up-command-router.js";
 import { RigTeardownOrchestrator } from "./domain/rig-teardown.js";
@@ -832,9 +833,12 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   seatStructuralActivityService.attachActivityChanged(retryPromptWakes);
   // A held message whose last try met the person's recent typing, a drain or a restore is offered again from the same
   // per-tick sweep, even when the seat's state stays the same (#3991). No capture or delivery path of its own.
+  // The same offer gives OpenRig's own paste the draft-aware guard left unsubmitted its bounded follow-up: the wake
+  // ladder's retry cap of tries, its retry interval apart.
   attachDraftHeldReoffer(seatStructuralActivityService, queueRepoInstance, sessionName => currentSeatActivity(sessionName).activity?.state,
     { onError: error => console.warn(`Draft-held message re-offer: ${error instanceof Error ? error.name : typeof error}`),
-      quietUntil: sessionName => deliveryGuard.inputQuietUntil(sessionName) });
+      quietUntil: sessionName => deliveryGuard.inputQuietUntil(sessionName),
+      withheldTries: resolveWakeRetryCap, withheldIntervalMs: () => resolveWakeRetryIntervalSeconds() * 1000 });
   eventBus.subscribe(event => { if (event.type === "agent.activity") retryPromptWakes(event.sessionName); });
   // #3315 — whether the daemon reaches its tmux server is state of its own (terminal-server-seats.ts): recorded once
   // per change, delivery to its seats held meanwhile, its return noticed by a read-only probe and owed work offered
@@ -1519,6 +1523,21 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         console.error(`[openrig] global ${skill} skill setup warning: ${(err as Error).message}`);
       }
     }
+    // building-studio-apps: the pinned Studio SDK's skill, which build-package copies into the packaged plugin, so a person's own
+    // agent asked for an app builds a Studio app (without it, such an agent built a plain web page instead). Absent from a source
+    // checkout's plugin, or left out on this machine (skills.core_leave_out): then nothing is seeded and nothing is said. The
+    // leave-out is read here too, so a copy that couldn't be moved aside still isn't published.
+    if (!leaveOut.includes("building-studio-apps")
+      && fs.existsSync(nodePath.join(userPluginsDir, "openrig-core", "skills", "building-studio-apps", "SKILL.md"))) {
+      try {
+        vendorService.ensureSkillGlobally("openrig-core", "building-studio-apps", [
+          nodePath.join(os.homedir(), ".claude", "skills"),
+          nodePath.join(os.homedir(), ".agents", "skills"),
+        ]);
+      } catch (err) {
+        console.error(`[openrig] global building-studio-apps skill setup warning: ${(err as Error).message}`);
+      }
+    }
     // `rigs` is the person-facing guide (skills/rigs, the skills.sh front door), for a session that isn't on a
     // team yet, so it isn't a plugin skill: that would put it in every seat's loadout. Its packaged copy
     // installs under OpenRig's own version, so each upgrade refreshes it; a copy installed another way has no
@@ -1771,16 +1790,21 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     ...(standby ? { standby } : {}),
   });
   let kernelBootTracker: import("./domain/kernel-boot-tracker.js").KernelBootTracker | undefined;
+  let retryKernelBoot: import("./domain/kernel-boot.js").KernelBootRetry | undefined;
   // Whether a kernel was here before this start: one left running or restored keeps its first-launch guidance.
   let kernelExisted = false;
   try { kernelExisted = rigRepo.findUnarchivedRigsByName("kernel").length > 0; } catch { /* read as new: the guidance is only recorded */ }
   try {
-    const { bootKernelIfNeeded } = await import("./domain/kernel-boot.js");
+    const { bootKernelIfNeeded, kernelBootRetry } = await import("./domain/kernel-boot.js");
+    const { KernelBootTracker } = await import("./domain/kernel-boot-tracker.js");
     const degradedRaw = readOpenRigEnv("OPENRIG_KERNEL_DEGRADED_MS");
     const degradedTimeoutMs = degradedRaw && /^\d+$/.test(degradedRaw)
       ? parseInt(degradedRaw, 10)
       : undefined;
-    kernelBootTracker = await bootKernelIfNeeded({
+    // One tracker for the daemon's life: a boot that stopped at auth_blocked runs again on it (retryKernelBoot, with these
+    // same deps), so every status reader sees it move.
+    const kernelBootDeps: import("./domain/kernel-boot.js").KernelBootDeps & { tracker: import("./domain/kernel-boot-tracker.js").KernelBootTracker } = {
+      tracker: new KernelBootTracker({ eventBus, sessionRegistry, rigRepo, degradedTimeoutMs }),
       rigRepo,
       sessionRegistry,
       eventBus,
@@ -1800,7 +1824,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         restoreExistingRigUnattended({ rigRepo, snapshotRepo, snapshotCapture, restoreOrchestrator, runtimeAdapters: runtimeAdaptersMap, tmuxAdapter }, rigId, (p) => fs.existsSync(p), interrupted),
       probeKernelSession: (name) => tmuxAdapter.probeSession(name),
       detachedAtStart,
-    });
+    };
+    kernelBootTracker = await bootKernelIfNeeded(kernelBootDeps);
+    retryKernelBoot = kernelBootRetry(kernelBootDeps);
     try {
       // eslint-disable-next-line no-console
       console.log(`kernel-boot: tracker-state=${kernelBootTracker.getStatus().kernelState}`);
@@ -2272,6 +2298,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     serviceOrchestrator,
     composeAdapter,
     kernelBootTracker,
+    retryKernelBoot,
     specReviewService,
     specLibraryService: (() => {
       const userSpecsRoot = userSpecLibraryRoot;
@@ -2769,7 +2796,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     const herdrAppHcEnv = hcEnv();
     const herdrApp = await createHerdrAppProviders({
       herdrAppDir,
-      daemonInstance: createHash("sha256").update(nodePath.resolve(OPENRIG_HOME)).digest("hex").slice(0, 12),
+      daemonInstance: homeInstanceId(OPENRIG_HOME),
       hcEnv: herdrAppHcEnv,
       hc: createHcRunner({ env: herdrAppHcEnv }),
       defaultAppHome: () => resolveHerdrAppHome(process.env),
@@ -3641,6 +3668,11 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   deps.compactionEnforcer = compactionEnforcer;
   // #3688: a removed seat's open compaction notices close; nothing is left to deliver to or take up their steps.
   wireCompactionNoticeSeatRemoval(eventBus, queueRepoInstance, seatNameCarried(db));
+  // A person's accept on a context repair's Needs you card applies it, whichever surface it was answered on.
+  {
+    const { wireContextRepairAnswers, daemonCheckDeps } = await import("./domain/context-check-service.js");
+    wireContextRepairAnswers(eventBus, queueRepoInstance, () => daemonCheckDeps(db, contextPackLibrary));
+  }
   const { PiCompactionService } = await import("./domain/pi-compaction-service.js");
   const { PiCompactionRequestStore } = await import("./domain/pi-compaction-request-store.js");
   if (sessionTransport) deps.piCompactionService = new PiCompactionService({

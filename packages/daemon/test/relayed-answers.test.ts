@@ -93,7 +93,7 @@ it("refuses a relay to an ordinary ask at an agent's own address by naming it an
   expect(refused.message).toMatch(new RegExp(`^This ask is addressed to ${conversation}, not to a registered person, so it takes no `
     + `relayed answer\\. If you aren't the agent at that address, give the person's words to that agent\\. If you are, record their `
     + `answer by closing it: OPENRIG_SESSION_NAME='${conversation}' rig queue update '${question.qitemId}' --state done `
-    + `--closure-reason no-follow-on --resolution '<their words>'$`));
+    + `--closure-reason no-follow-on --resolution-file <a file holding their words>$`));
   expect(refused.message).not.toContain("permission requests or host pairing");
   // An agent's ordinary seat isn't a conversation: the refusal says so without a close to copy.
   const seatAsk = await f.repo.create({ sourceSession: asker, destinationSession: "dev-build@team", summary: "Plan?",

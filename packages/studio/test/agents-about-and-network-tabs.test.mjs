@@ -20,10 +20,10 @@ const unent = (x) => x.replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&
 const row = (rows, k) => unent(toHtml(rows.find(([x]) => x === k)?.[1] ?? "").replace(/<[^>]+>/g, ""));
 
 test("About is offered for every local agent, beside only the tabs its capabilities allow", () => {
-  assert.deepEqual(tabsFor({ capabilities: { conversation: true, terminal: true, work: true } }).map(([id]) => id), ["conv", "term", "work", "knows", "about"]);
+  assert.deepEqual(tabsFor({ capabilities: { conversation: true, terminal: true, work: true } }).map(([id]) => id), ["conv", "term", "work", "knows", "told", "about"]);
   // Conversation never vanishes : it shows, and says why there's none.
-  assert.deepEqual(tabsFor({ capabilities: { conversation: false, terminal: false, work: true } }).map(([id]) => id), ["conv", "work", "knows", "about"]);
-  assert.deepEqual(tabsFor({}).map(([id]) => id), ["conv", "knows", "about"], "Knows (the seat's own knowledge, or why not) and About even when nothing else is reachable");
+  assert.deepEqual(tabsFor({ capabilities: { conversation: false, terminal: false, work: true } }).map(([id]) => id), ["conv", "work", "knows", "told", "about"]);
+  assert.deepEqual(tabsFor({}).map(([id]) => id), ["conv", "knows", "told", "about"], "Knows (the seat's own knowledge, or why not) and About even when nothing else is reachable");
 });
 
 test("no conversation yet: the tab says why with the one useful action, and the page opens on a tab that has something", async () => {

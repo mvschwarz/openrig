@@ -3170,13 +3170,17 @@ export class PodRigInstantiator {
       }]
       : [...protectedFiltered, ...bootstrapLine];
 
+    // An agent image starts through the same native fork (see the session_source dispatch below).
+    const startsAsClaudeFork = input.member.runtime === "claude-code"
+      && (input.member.sessionSource?.mode === "fork" || input.member.sessionSource?.mode === "agent_image");
     const binding: NodeBinding = {
       id: launchResult.binding.id,
       nodeId: input.nodeId,
       tmuxSession: launchResult.binding.tmuxSession,
       tmuxWindow: null,
-      // Only the run-grant launch owners need this anchor; unrelated builtins keep their existing session target.
-      tmuxPane: input.member.runtime === "pi" || input.member.runtime === "omp" || input.member.runtime === "omp-tui" || isCommunityHarnessRuntime(input.member.runtime) ? launchResult.binding.tmuxPane : null,
+      // The run-grant launch owners need this anchor, and so does a Claude fork: its parent's history can scroll Claude's
+      // header off the screen, and then only the process in this pane proves it's ready. Others keep their session target.
+      tmuxPane: startsAsClaudeFork || input.member.runtime === "pi" || input.member.runtime === "omp" || input.member.runtime === "omp-tui" || isCommunityHarnessRuntime(input.member.runtime) ? launchResult.binding.tmuxPane : null,
       cmuxWorkspace: null,
       cmuxSurface: null,
       updatedAt: "",

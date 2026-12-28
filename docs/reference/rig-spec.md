@@ -1343,7 +1343,11 @@ Following and cancelling restart nothing, so they don't take `--keep-conversatio
   seat's pane is read once more under its lease before anything stops, and its input box must read empty: a draft,
   or a box that can't be read, isn't idle (Claude's faint suggestion is an empty box). Text typed after that reading
   isn't seen.
-  Seats never seen idle are reported as not restarted. Without it, activity is shown, not refused, as for one seat.
+  Seats never seen idle are reported as not restarted. So is an idle seat whose pane still shows the banner of a
+  Claude Code version OpenRig hasn't recorded, since its input box can't be read; the result names that version.
+  Check that seat for unsent text (`rig capture <seat>`), then restart it on its own: the single-seat restart doesn't
+  look for any.
+  Without `--wait-for-idle`, activity is shown, not refused, as for one seat.
 - **`--cancel <handle>`** starts no further seat in that run. A restart already under way finishes.
 - **`--plan`** may be given to the plan form. Beside `--apply` or `--cancel` it is refused, so a command that reads
   as a preview never acts.
@@ -1697,7 +1701,7 @@ members:
 - **Native child and `exec` contract:** The wrapper prefixes the resolved Codex entry, prefixes the resolved Pi child executable inside the host runner, or prefixes the real Claude executable and native arguments. Managed Claude applies it after rebuilding the environment; pinned continuations retain their executable. The wrapper must `exec` its child in place, preserving working directory, environment, signals, exit status and TTY stdio (Claude/Codex) or RPC pipes (Pi). Supervising wrappers are unsupported.
 - **Classic Claude lookup:** Wrapped classic launch supports bash, zsh, sh and dash and requires `command -v claude` to resolve to an executable file. OpenRig doesn't look past an alias or function named `claude`, which may carry your settings: the pane prints `OpenRig: claude is a shell function here, and a launch_wrapper needs claude to be an executable file; no agent started.` (or `shell alias`), and the seat's ready check reports that reason with the remedy. Any other lookup failure prints `launch_wrapper unavailable; no agent started.` To keep custom flags or environment, put them in a `#!` script named `claude` on `PATH`; the wrapper runs that script ([#1477](https://github.com/mvschwarz/openrig/issues/1477)).
 - **Fail-closed (never unwraps):** The selected wrapper applies across fresh launch, relaunch, rebuild, resume, fork, restore, handover and supported runtime switches. Invalid stored metadata, non-POSIX panes, unavailable wrapper support, missing session identity or an unusable wrapper refuses launch. Failures after dispatch remain visible in the pane or Pi runner's markers; OpenRig never runs unwrapped, including Pi's long-command (`launch_path_too_long`) host-runner retry.
-- **Persistence and clear:** On new seats, absent or `launch_wrapper: []` stores no wrapper. Applying an authored spec to an existing seat retains the stored selection when absent, clears it with `launch_wrapper: []`, and replaces it with a non-empty array. Recreation/import uses the incoming spec; older snapshots preserve the current selection. First-start retry refuses wrapper changes. Runtime switches carry it to supported successors; validation occurs at execution. There is no live edit verb: change the spec and use the supported create/recreate/apply flow. Export and node inventory include the configured value.
+- **Persistence and clear:** On new seats, absent or `launch_wrapper: []` stores no wrapper. Applying an authored spec to an existing seat retains the stored selection when absent, clears it with `launch_wrapper: []`, and replaces it with a non-empty array. Recreation/import uses the incoming spec; older snapshots preserve the current selection. First-start retry refuses wrapper changes. Runtime switches carry it to supported successors; validation occurs at execution. For an existing seat, `rig seat set-launch-wrapper <seat> --argv-file <json> --reason <text>` (or `--clear`) saves a wrapper for its next launch, resume, restore or runtime switch without changing the running process; otherwise change the spec and use the supported create/recreate/apply flow. Export and node inventory include the configured value.
 - **Boundary:** An argv prefix is not proof of sandbox isolation, tooling availability, memory wiring or governance enforcement. Verify the wrapper and runtime independently.
 
 ### Process limits (Linux/systemd)
@@ -1814,9 +1818,23 @@ members:
   (the stored request can't be read; only this seat is affected, and the value is kept). A seat with no limit stored
   shows nothing and is not read at all, so a seat whose limit was cleared while it ran stays in its launch's scope,
   unreported, until its next fresh launch starts it without one. With `tasks_max`, it also shows `pids.current` and how many times a fork hit the limit (`pids.events` `max`). With `memory_max`, apart from those, it shows `memory.current`, how many times the seat's usage was about to go over the limit (`memory.events` `max`), and how many processes in its scope an OOM killer killed (`memory.events` `oom_kill`: any OOM killer, so a kill there is not proof that this limit ended the seat). Never
-  stop a seat's scope by hand: that kills every process in it; use `rig seat stop`. Stopping a seat ends its session,
-  not its scope: a process the seat left running detached stays in that old scope, under its limit, until it exits,
-  and the status, which reads only the running seat's pane, doesn't show it.
+  stop a seat's scope by hand: that kills every process in it; use `rig seat stop`. By default a stop ends the session,
+  leaving detached processes in its old scope, under its limit, until they exit. On Linux/systemd, `rig seat stop <seat>
+  --reason <text> --stop-scopes` or `rig down <rig> --stop-scopes` also stops the exact scope observed from the process
+  before shutdown. The unit must match this seat's launch name and contain neither the terminal server nor the daemon;
+  an inner seat inheriting an outer seat's scope leaves that scope alone. Each scope and session outcome is reported separately. No scope, no running process, or an unsupported
+  host is reported without a process-name search or fallback. An unloaded unit counts as stopped; repeating a stop with
+  this flag succeeds when the session is already gone. Scope names are not saved with launches: after an earlier agent
+  exit or failed scope cleanup, a later stop cannot rediscover the old unit. A failed captured-unit stop names that unit
+  for manual cleanup. A scope stop waits up to two minutes; a timeout is unconfirmed and the unit may still be stopping.
+  A final session-target refusal leaves the captured scope alone, even if an earlier check passed. Whole-rig cleanup
+  starts independent scope stops together after the guarded session stops, so their wait windows do not add. Both
+  local and remote CLI requests allow that scope window in addition to the existing teardown window.
+  With this flag, failures after cleanup starts retain the exact scope report, including in JSON: a single-seat
+  bookkeeping failure returns `stop_uncertain`, and whole-rig teardown collects started scope reports alongside later
+  errors. An unconfirmed target is left alone. Without the flag, ordinary stop errors keep their existing behavior.
+  A CLI talking to a daemon that does not report scope cleanup exits unsuccessfully, preserving its session result.
+  Status reads only the running pane and does not show those old scopes.
 - **Values:** `tasks_max` takes any count from 1 (systemd's own minimum) to 4194304 (the kernel's `PID_MAX_LIMIT`). No
   floor is imposed for every runtime: how many tasks a harness needs is the operator's choice, and a fork past the
   limit fails visibly as a limit hit. `memory_max` takes an integer number of bytes or a string `<n>K`, `<n>M`, `<n>G`
