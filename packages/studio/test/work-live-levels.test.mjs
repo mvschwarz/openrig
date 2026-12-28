@@ -497,3 +497,21 @@ test("the unfiled row carries one muted line: a choice to show, not an error", (
   assert.match(wall, line);
   assert.doesNotMatch(toHtml(rowsTpl({ missions: [], services: [], requests: new Map(), project: null, r: {}, ctx })), /data-lw-unfiled-line/, "no unfiled requests: no line");
 });
+
+test("Rows' unfiled row holds only requests outside every mission and service the project has; a mission page draws none", () => {
+  const filed = { id: "qitem-s1", st: "waiting", since: Date.now() - 60_000, summary: "Help desk ask", mission: "help-desk", project: "p" };
+  const other = { id: "qitem-m1", st: "claimed", since: Date.now() - 60_000, summary: "Release work", mission: "launch", project: "p" };
+  const requests = new Map([[filed.id, filed], [other.id, other]]);
+  const site = { id: "site", title: "New website", slices: [] };
+  const every = [site, { id: "help-desk", workshape: "service" }, { id: "launch", shape: { shape: "release" } }];
+  // The project page draws its other missions, and knows every one: a service's or a release's request isn't "in no mission".
+  const page = toHtml(rowsTpl({ missions: [site], services: [], requests, project: "p", r: {}, ctx, everyMission: every }));
+  assert.doesNotMatch(page, /Not in a mission or service|data-lw-unfiled-line/);
+  // Without the whole list (before), the same requests read as unfiled.
+  assert.match(toHtml(rowsTpl({ missions: [site], services: [], requests, project: "p", r: {}, ctx })), /data-lw-unfiled-line/);
+  // A mission page is about its mission: no unfiled row, even with a request truly in none.
+  const loose = { id: "qitem-u2", st: "waiting", since: Date.now() - 60_000, summary: "One-off", project: "p" };
+  assert.doesNotMatch(toHtml(rowsTpl({ missions: [site], services: [], requests: new Map([[loose.id, loose]]), project: "p", r: {}, ctx, unfiled: false })), /Not in a mission or service/);
+  // A request truly in none still shows, with its line, on the project page.
+  assert.match(toHtml(rowsTpl({ missions: [site], services: [], requests: new Map([[loose.id, loose]]), project: "p", r: {}, ctx, everyMission: every })), /data-lw-unfiled-line/);
+});

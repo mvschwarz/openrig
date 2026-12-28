@@ -63,7 +63,6 @@ export function boardTpl(s, o) {
       ${s.services.length ? html`<p class="lb-sh">Services</p>${repeat(s.services, (/** @type {any} */ v) => v.id, (/** @type {any} */ v) => html`<section class="lb-sv"><header><h3>${v.title}</h3><span class="q">${v.requests.filter((/** @type {any} */ r) => r.st !== "done").length} open</span></header>
         ${v.requests.filter((/** @type {any} */ r) => r.st !== "done").slice(0, 6).map(row)}</section>`)}` : nothing}
       <section class="lb-un"><header><h3>Not in a mission or service</h3><span class="q">${s.unfiled.filter((/** @type {any} */ r) => r.st !== "done").length} open</span></header>
-        <p class="sub lw-unf-line" data-lw-unfiled-line>Requests no one put in a mission. That's fine for one-off asks.</p>
         ${s.unfiled.filter((/** @type {any} */ r) => r.st !== "done").slice(0, 8).map(row)}</section>
     </aside></div>`;
 }

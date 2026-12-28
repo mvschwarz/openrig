@@ -280,15 +280,18 @@ export const stepIndex = (step) => Math.max(0, STEP_KEYS.indexOf(step));
 
 /**
  * Rows (a project's main view): one line for each slice, across the five steps, under its mission; its requests as pieces at its step.
- * Services follow as standing lines, then "Not in a mission or service". @param {{ missions: any[], services: any[], requests: Map<string, any>,
- * project: string, r: any, ctx: any, now?: number }} p
+ * Services follow as standing lines, then "Not in a mission or service": only requests outside every mission and service the project has, so
+ * everyMission names them all (releases, services and closed ones included, drawn or not); a page about one mission draws no such row
+ * (unfiled: false). @param {{ missions: any[], services: any[], requests: Map<string, any>, project: string, r: any, ctx: any, now?: number,
+ * everyMission?: any[], unfiled?: boolean }} p
  */
-export function rowsTpl({ missions, services, requests, project, r, ctx, now = Date.now() }) {
+export function rowsTpl({ missions, services, requests, project, r, ctx, now = Date.now(), everyMission = [], unfiled = true }) {
   const keep = isLive(r) ? { live: true } : {};
-  const named = levelNames(missions), ms = missions.map((m) => missionModel(m, named)), known = new Set([...ms.flatMap((m) => m.names), ...services.flatMap((s) => [s.id, s.recordedId].filter(Boolean).map(String))]);
+  const named = levelNames(missions), ms = missions.map((m) => missionModel(m, named)), known = new Set([...ms.flatMap((m) => m.names), ...services.flatMap((s) => [s.id, s.recordedId].filter(Boolean).map(String)),
+    ...everyMission.flatMap((/** @type {any} */ m) => [m?.id, m?.recordedId, m?.key].filter(Boolean).map(String))]);
   // A project with more than four missions folds each one's proven and not-started slices into one line, so what's moving reads first.
   const big = ms.length > FOLD_MISSIONS, moving = (/** @type {any} */ s) => s.step !== "proven" && s.step !== "planned";
-  const loose = [...requests.values()].filter((q) => inProject(q, project)).filter((q) => !inMissions(q, known)).filter((q) => q.st !== "done");
+  const loose = unfiled ? [...requests.values()].filter((q) => inProject(q, project)).filter((q) => !inMissions(q, known)).filter((q) => q.st !== "done") : [];
   const row = (/** @type {any} */ m, /** @type {any} */ s) => html`<div class="lw-row" data-lw-slice=${`${m.id}/${s.key}`} style=${`--c:${stepIndex(s.step)}`}>
     <a class="lw-n lnk" href=${ctx.href({ work: { ...r }, peek: { kind: SLICE_PEEK, ref: sliceRef(m.id, s.key, project) } })}>${s.title}</a>
     <span class="lw-tr"><span class="lw-trail"></span><span class="lw-mk">${piecesTpl(piecesOf(requests, { mission: m.names, slice: s.names, project }), { now })}</span>${
