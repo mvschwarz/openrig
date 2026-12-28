@@ -186,15 +186,25 @@ describe.skipIf(process.platform === "win32")("seat launch environment after she
     expect(recorded.node).toBe("node-current");
     expect(recorded.runtime).toBe("codex");
   });
-  it("omits the Codex pre-review window var when off (default), and carries it when set", async () => {
+  it("sets the Codex pre-review window var to 0 when off (default or explicit), and carries it when set", async () => {
     const f = fixture(); await f.serve(); f.identity.OPENRIG_RUNTIME = "codex";
     vi.spyOn(f.tmux, "getPaneCommand").mockResolvedValue("bash");
     const unset = await f.launch.command("seat@rig", "codex -s workspace-write resume 'native-id'", { codexCwd: f.binding.cwd, runtime: "codex" });
     const zero = await f.launch.command("seat@rig", "codex -s workspace-write resume 'native-id'", { codexCwd: f.binding.cwd, runtime: "codex", prereviewWindowSeconds: 0 });
-    expect(unset).not.toContain("OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS");
+    expect(unset).toContain("OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS=0");
     expect(zero).toBe(unset);
     const windowed = await f.launch.command("seat@rig", "codex -s workspace-write resume 'native-id'", { codexCwd: f.binding.cwd, runtime: "codex", prereviewWindowSeconds: 45 });
     expect(windowed).toContain("OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS=45");
+  });
+  it("a managed-off setting clears an inherited positive pre-review window var rather than leaving it unset", async () => {
+    const f = fixture(); await f.serve(); f.identity.OPENRIG_RUNTIME = "codex";
+    vi.spyOn(f.tmux, "getPaneCommand").mockResolvedValue("bash");
+    // Simulate a stale positive value reaching the daemon's own launch environment (e.g. inherited
+    // from a prior occupant or shell) while the managed setting is explicitly off (0).
+    f.env.OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS = "99";
+    const managedOff = await f.launch.command("seat@rig", "codex -s workspace-write resume 'native-id'", { codexCwd: f.binding.cwd, runtime: "codex", prereviewWindowSeconds: 0 });
+    expect(managedOff).toContain("OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS=0");
+    expect(managedOff).not.toContain("OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS=99");
   });
   it("legacy CodexResumeAdapter with launchWrapper prefixes resolved wrapper and keeps unconfigured byte-identical", async () => {
     const f = fixture(); await f.serve(); f.identity.OPENRIG_RUNTIME = "codex";

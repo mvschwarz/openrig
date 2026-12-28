@@ -452,9 +452,10 @@ export class SeatLaunchEnvironment {
       // still names the predecessor. The caller owns the reserved generation.
       if (target.runtime !== undefined) identity.OPENRIG_RUNTIME = target.runtime;
       if (target.generation !== undefined) identity.OPENRIG_OCCUPANT_GENERATION = target.generation;
-      // Off (0/undefined) is the byte-identical pre-feature path: the var is left unset entirely, not set to
-      // "0", so a hook built before this feature (or run with the var stripped by hand) behaves exactly as before.
-      if (target.runtime === "codex" && target.prereviewWindowSeconds) identity.OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS = String(target.prereviewWindowSeconds);
+      // Always set for codex, including "0": a hook built before this feature never reads the var, so
+      // behaviour for it stays byte-identical. Setting "0" explicitly (rather than leaving it unset)
+      // also clears a stale positive value otherwise inherited from this.sessionEnv.
+      if (target.runtime === "codex") identity.OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS = String(target.prereviewWindowSeconds ?? 0);
       // Codex help/preflight uses the daemon PATH. Preserve its executable and
       // interpreter selection while child tools retain the user's PATH.
       if (target.codexCwd !== undefined) {
