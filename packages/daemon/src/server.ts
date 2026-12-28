@@ -147,6 +147,7 @@ import { scopeApproveRoutes } from "./routes/scope-approve.js";
 import { registerTerminalWs } from "./routes/terminal-ws.js";
 import { closeWebSocketServer } from "./daemon-shutdown.js";
 import { createNodeWebSocket } from "@hono/node-ws";
+import { getDefaultOpenRigPath } from "./openrig-compat.js";
 import { ReverseChannelHub, reverseChannelContext, registerReverseChannelRoute } from "./domain/hosts/reverse-channel.js";
 import { ReverseAttempts, registerAttemptRoutes } from "./domain/hosts/reverse-attempt.js";
 import { createLinkToken, HomeDialer, reverseEntrance } from "./domain/hosts/home-dialer.js";
@@ -837,7 +838,7 @@ export function createApp(deps: AppDeps): Hono {
   // The reverse channel: a machine with no route in dials this home and holds one WebSocket; its `transport: reverse` entry is
   // served over that channel through the same fetch, registry and socket seams every remote path reads (domain/hosts/reverse-channel.ts).
   // On when OPENRIG_REVERSE_CHANNEL=1 (a home that machines dial sets it); off, nothing below changes and no route exists.
-  const reverseHub = process.env.OPENRIG_REVERSE_CHANNEL === "1" ? new ReverseChannelHub({ pingMs: 15_000 }) : null;
+  const reverseHub = process.env.OPENRIG_REVERSE_CHANNEL === "1" ? new ReverseChannelHub({ pingMs: 15_000, historyFile: getDefaultOpenRigPath("reverse-channel-history.json") }) : null;
   if (reverseHub) app.use("*", reverseChannelContext(reverseHub));
   // The stuck sweep reads other hosts outside any request: the same registry and fetch the requests get above.
   deps.remoteHostReads = reverseHub

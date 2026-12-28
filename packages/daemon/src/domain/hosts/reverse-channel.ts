@@ -32,6 +32,8 @@
 // Liveness on both ends: the home pings every channel and closes one that answers nothing for 2.5 pings (4408); the machine
 // closes and redials when nothing arrives for its idle bound.
 import { randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import WsClient from "ws";
 import type { Context, Hono, Next } from "hono";
 import { constantTimeEqual } from "../../middleware/auth-bearer-token.js";
@@ -240,10 +242,14 @@ export class HomeChannel {
 export interface ReverseChannelHubOptions {
   /** How often the home pings each channel, so a peer can tell a half-open channel from a quiet one. */
   pingMs?: number;
+  /** Where each machine's last channel times are kept (JSON), so this daemon still knows after a restart that a machine connected before.
+   *  Without it a restart made every dialed-in machine read "never-connected" until it dialed again, though each one connects to pair.
+   *  Absent: kept in memory only. */
+  historyFile?: string;
 }
 
 /** What the home can say about a reverse host right now (/api/hosts): connected since, down since its last channel, refused (its
- *  last dial presented a token this home's entry doesn't hold: link it again), or never connected since this daemon started. */
+ *  last dial presented a token this home's entry doesn't hold: link it again), or never connected (since this daemon started, unless it keeps a history file). */
 export type ReverseHostStatus =
   | { state: "connected"; since: string }
   | { state: "down"; lastConnectedAt: string; endedAt: string }
@@ -254,16 +260,47 @@ export type ReverseHostStatus =
 export class ReverseChannelHub {
   private readonly channels = new Map<string, { channel: HomeChannel; ping?: ReturnType<typeof setInterval>; since: number }>();
   private readonly history = new Map<string, { lastConnectedAt?: number; endedAt?: number; refusedAt?: number }>();
-  constructor(private readonly opts: ReverseChannelHubOptions & { now?: () => number } = {}) {}
+  constructor(private readonly opts: ReverseChannelHubOptions & { now?: () => number } = {}) { this.load(); }
   private now(): number { return (this.opts.now ?? Date.now)(); }
+
+  /** The history kept before this daemon started. A channel still up when it stopped has no end recorded: it ended no later than now, so
+   *  it reads as down since now, never as down since it connected (days ago, for a machine that stayed connected) or as never connected. */
+  private load(): void {
+    const f = this.opts.historyFile;
+    if (!f) return;
+    let kept: unknown;
+    try { kept = JSON.parse(readFileSync(f, "utf8")); } catch { return; }
+    const hosts = (kept as { hosts?: unknown })?.hosts;
+    if (!hosts || typeof hosts !== "object") return;
+    const at = (v: unknown) => { const t = typeof v === "string" ? Date.parse(v) : NaN; return Number.isFinite(t) ? t : undefined; };
+    for (const [id, v] of Object.entries(hosts as Record<string, unknown>)) {
+      if (!id || id.length > 128 || !v || typeof v !== "object") continue;
+      const r = v as Record<string, unknown>, h = { lastConnectedAt: at(r.lastConnectedAt), endedAt: at(r.endedAt), refusedAt: at(r.refusedAt) };
+      if (h.lastConnectedAt !== undefined && (h.endedAt === undefined || h.endedAt < h.lastConnectedAt)) h.endedAt = this.now();
+      if (h.lastConnectedAt !== undefined || h.refusedAt !== undefined) this.history.set(id, Object.fromEntries(Object.entries(h).filter(([, t]) => t !== undefined)));
+    }
+  }
+  /** Written after each change, whole and atomically; a failed write keeps the history for this run only. */
+  private save(): void {
+    const f = this.opts.historyFile;
+    if (!f) return;
+    const iso = (t: number | undefined) => (t === undefined ? undefined : new Date(t).toISOString());
+    const hosts = Object.fromEntries([...this.history].map(([id, h]) => [id, { lastConnectedAt: iso(h.lastConnectedAt), endedAt: iso(h.endedAt), refusedAt: iso(h.refusedAt) }]));
+    try {
+      mkdirSync(dirname(f), { recursive: true });
+      const tmp = `${f}.tmp`;
+      writeFileSync(tmp, `${JSON.stringify({ hosts }, null, 1)}\n`, { mode: 0o600 });
+      renameSync(tmp, f);
+    } catch { /* kept for this run only */ }
+  }
 
   isConnected(hostId: string): boolean { return this.channels.get(hostId)?.channel.open === true; }
   channelOf(hostId: string): HomeChannel | undefined { return this.channels.get(hostId)?.channel; }
 
   /** A dial for `hostId` was refused (401: the token it presented isn't the one this home holds for it). */
-  noteRefused(hostId: string): void { this.history.set(hostId, { ...this.history.get(hostId), refusedAt: this.now() }); }
+  noteRefused(hostId: string): void { this.history.set(hostId, { ...this.history.get(hostId), refusedAt: this.now() }); this.save(); }
   /** Forget: nothing more to say about this id until it pairs again. */
-  forget(hostId: string): void { this.detach(hostId, 4410, "forgotten"); this.history.delete(hostId); }
+  forget(hostId: string): void { this.detach(hostId, 4410, "forgotten"); this.history.delete(hostId); this.save(); }
 
   status(hostId: string): ReverseHostStatus {
     const iso = (t: number) => new Date(t).toISOString();
@@ -280,6 +317,7 @@ export class ReverseChannelHub {
   private ended(hostId: string): void {
     const h = this.history.get(hostId) ?? {};
     this.history.set(hostId, { ...h, endedAt: this.now() });
+    this.save();
   }
 
   attach(hostId: string, wire: ChannelWire): HomeChannel {
@@ -297,6 +335,7 @@ export class ReverseChannelHub {
     const since = this.now();
     this.channels.set(hostId, { channel, ping, since });
     this.history.set(hostId, { lastConnectedAt: since });
+    this.save();
     channel.emit({ t: "hello", v: 1, hostId, flow: 1 });
     return channel;
   }
