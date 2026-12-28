@@ -7,6 +7,7 @@ import { locatedGuidanceContext } from "../src/domain/restore-guidance.js";
 import type { NodeStartupSnapshot } from "../src/domain/types.js";
 import type { NodeBinding } from "../src/domain/runtime-adapter.js";
 import { OmpSeatLauncher } from "../src/adapters/omp-seat-launch.js";
+import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
 import { ompSeatLocation } from "../src/domain/omp-seat-location.js";
 import { ompFiles } from "./helpers/omp-files.js";
 import { createHash } from "node:crypto";
@@ -1050,10 +1051,10 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
       expect(row.claude_token_ref ? JSON.parse(row.claude_token_ref) : null).toEqual(to.token ? token : null);
     });
 
-  it.each(["populated", "empty", "unavailable", "permission-hidden", "hidden-child", "nested", "ambiguous"] as const)("previews %s retiring child processes without switching", async (scenario) => {
+  it.each(["populated", "empty", "zombie", "unavailable", "permission-hidden", "hidden-child", "nested", "ambiguous"] as const)("previews %s retiring child processes without switching", async (scenario) => {
     fakeTmux.getPanePid.mockResolvedValue(10);
     const startedAt = "Sat Jan  1 12:00:00 2000";
-    const rows = [
+    const rows: NativeProcessRow[] = [
       { pid: 10, ppid: 1, pgid: 10, tpgid: 11, executableName: "zsh", command: "-zsh", startedAt },
       { pid: 11, ppid: 10, pgid: 11, tpgid: 11, executableName: "codex", command: "/fixture/codex",
         argv: ["/fixture/codex"], startedAt },
@@ -1064,6 +1065,9 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
         { pid: 13, ppid: 10, pgid: 13, tpgid: 11, executableName: "unrelated", command: "unrelated", startedAt },
       );
     }
+    if (scenario === "zombie") rows.push(
+      { pid: 12, ppid: 11, pgid: 12, tpgid: 11, executableName: "build", command: "build <defunct>", startedAt, state: "Z" },
+    );
     if (scenario === "nested") rows.push(
       { pid: 12, ppid: 11, pgid: 11, tpgid: 11, executableName: "sh", command: "/bin/sh", startedAt },
       { pid: 13, ppid: 12, pgid: 11, tpgid: 11, executableName: "codex", command: "/fixture/codex",
@@ -1089,7 +1093,7 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
     expect(result).toMatchObject({
       ok: true, dryRun: true, retiringChildProcesses: scenario === "populated" ? [{ pid: 12, name: "build" }]
         : scenario === "nested" ? [{ pid: 12, name: "sh" }, { pid: 14, name: "build" }, { pid: 13, name: "codex" }]
-        : scenario === "empty" ? [] : null,
+        : scenario === "empty" || scenario === "zombie" ? [] : null,
     });
     expect(JSON.stringify(result)).not.toContain("private-argument");
     expect(openSwitch()).toBeUndefined();

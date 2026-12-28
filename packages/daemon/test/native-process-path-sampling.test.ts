@@ -14,7 +14,7 @@ const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
 const SOURCES = {
   ps: (rows: FakeProcess[]) => {
     Object.defineProperty(process, "platform", { value: "darwin" });
-    execute.mockResolvedValue({ stdout: "HEADER\n" + rows.map((r) => `${r.pid} ${r.ppid} ${r.pgid} ${r.tpgid} ${r.name} ${r.startedAt} ${r.command}`).join("\n") });
+    execute.mockResolvedValue({ stdout: "HEADER\n" + rows.map((r) => `${r.pid} ${r.ppid} ${r.pgid} ${r.tpgid} ${r.state ?? "S"}+ ${r.name} ${r.startedAt} ${r.command}`).join("\n") });
   },
   "/proc": (rows: FakeProcess[]) => { restoreProc(); serveFakeProc(rows); },
 };

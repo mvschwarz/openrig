@@ -28,7 +28,7 @@ export interface NativeProcessRow {
   /** OS executable path, not argv[0], for otherwise unresolved Claude rows. */
   executablePath?: string;
   startedAt?: string;
-  /** The run state's letter, where it was read (Linux /proc); `Z` is a zombie. */
+  /** The run state's letter, where it was read (Linux /proc or macOS ps); `Z` is a zombie. */
   state?: string;
 }
 

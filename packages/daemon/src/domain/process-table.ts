@@ -7,7 +7,7 @@ import { readWindowsProcessesStrict } from "./windows-process-table.js";
 
 const execFileAsync = promisify(execFile);
 
-/** One OS process, as `ps -Ao pid,ppid,pgid,tpgid,ucomm,lstart,command` prints it in the C locale. */
+/** One OS process, as `ps -Ao pid,ppid,pgid,tpgid,stat,ucomm,lstart,command` prints it in the C locale. */
 export interface ProcessTableRow {
   pid: number;
   ppid: number;
@@ -24,8 +24,7 @@ export interface ProcessTableRow {
   command: string;
   /** Exact argv for Codex and foreground processes from this same /proc sample; null when unreadable or malformed. */
   argv?: string[] | null;
-  /** The run state's letter from the same /proc stat line (`Z` is a zombie, proc_pid_stat(5) field 3). Absent where it
-   *  wasn't read: `ps` on other platforms isn't asked for it. */
+  /** The run state's letter from the same /proc stat line or ps stat column (`Z` is a zombie). */
   state?: string;
 }
 
@@ -126,11 +125,11 @@ export function setProcRootForTest(root = "/proc"): void {
   procRoot = root;
 }
 
-const PS_ROW = /^(\d+)\s+(\d+)\s+(-?\d+)\s+(-?\d+)\s+(.+?)\s+(\w{3}\s+\w{3}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+)$/;
+const PS_ROW = /^(\d+)\s+(\d+)\s+(-?\d+)\s+(-?\d+)\s+(\S+)\s+(.+?)\s+(\w{3}\s+\w{3}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+)$/;
 
 async function readPsTable(): Promise<ProcessTableRow[]> {
   // lstart is locale-formatted; the child-only C locale keeps the English date the parser expects.
-  const { stdout } = await execFileAsync("ps", ["-Ao", "pid,ppid,pgid,tpgid,ucomm,lstart,command"], { encoding: "utf-8", maxBuffer: 8 * 1024 * 1024, env: { ...process.env, LC_ALL: "C" } });
+  const { stdout } = await execFileAsync("ps", ["-Ao", "pid,ppid,pgid,tpgid,stat,ucomm,lstart,command"], { encoding: "utf-8", maxBuffer: 8 * 1024 * 1024, env: { ...process.env, LC_ALL: "C" } });
   return stdout.split("\n").slice(1).flatMap((line) => {
     // ucomm may contain spaces on every platform: macOS app helpers (`Slack Helper`), and on
     // Linux task names set by prctl(PR_SET_NAME) or process.title (`tmux: server`,
@@ -138,7 +137,7 @@ async function readPsTable(): Promise<ProcessTableRow[]> {
     // ucomm (16 bytes at most) is too short to contain such a date, so matching ucomm lazily
     // up to the first date is exact.
     const match = line.trim().match(PS_ROW);
-    return match ? [{ pid: Number(match[1]), ppid: Number(match[2]), pgid: Number(match[3]), tpgid: Number(match[4]), executableName: match[5]!, startedAt: match[6]!, command: match[7]! }] : [];
+    return match ? [{ pid: Number(match[1]), ppid: Number(match[2]), pgid: Number(match[3]), tpgid: Number(match[4]), state: match[5]![0], executableName: match[6]!, startedAt: match[7]!, command: match[8]! }] : [];
   });
 }
 
