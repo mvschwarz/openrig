@@ -1526,7 +1526,8 @@ describe("Up CLI", () => {
     ["fresh alias", [], [], false, 0, "first-project"],
     ["existing starter", [{ id: "new-rig", name: "starter" }], [], false, 1, "first-project"],
     ["existing old name", [{ id: "old-rig", name: "first-project" }], [], false, 1, "first-project"],
-    // Sweep X2: an archived rig of the name (or of the alias's canonical name) is restored by name, as /api/up does.
+    // Sweep X2 review: a library name launches the library fresh even when an archived rig has the name (or the alias's canonical
+    // name), and names the archived rig with the way to bring it back.
     ["archived starter", [], [{ id: "archived-new", name: "starter" }], false, 0, "first-project"],
     ["archived old name", [], [{ id: "archived-old", name: "first-project" }], false, 0, "first-project"],
     ["explicit old restore", [{ id: "old-rig", name: "first-project" }], [], true, 0, "first-project"],
@@ -1562,10 +1563,10 @@ describe("Up CLI", () => {
         else expect(result.logs.join("\n")).toContain(`rig up ${active[0]!.name} --existing`);
       } else {
         expect(posts).toHaveLength(1);
-        const restoredName = archived.length ? archived[0]!.name : undefined;
-        expect(posts[0]!.sourceRef).toBe(existing ? "first-project" : restoredName ?? "/builtin/starter/rig.yaml");
+        expect(posts[0]!.sourceRef).toBe(existing ? "first-project" : "/builtin/starter/rig.yaml");
         if (existing) expect(requests.some((url) => url.startsWith("/api/specs/library"))).toBe(false);
-        else if (!restoredName) expect(posts[0]!.cwdOverride).toBe(process.cwd());
+        else expect(posts[0]!.cwdOverride).toBe(process.cwd());
+        if (archived.length) expect(result.logs.join("\n")).toContain(`rig unarchive ${archived[0]!.id}, then rig up ${archived[0]!.name}`);
         expect(result.logs.filter((line) => line.startsWith("{")).map((line) => JSON.parse(line))).toHaveLength(1);
       }
     } finally {

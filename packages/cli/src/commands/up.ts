@@ -404,8 +404,8 @@ wait expires, check rig ps before deciding what to do next.
         }
         return rigSummariesCache;
       };
-      // An archived rig named <name>, with no active rig of that name: `rig up <name>` restores it as /api/up does (#513, sweep X2),
-      // and the daemon unarchives it and says so. Its ids, so a library spec of the same name doesn't take the launch instead.
+      // The archived rigs named <name> when no active rig has that name. A name that isn't a library spec restores such a rig, as
+      // /api/up does (#513, sweep X2: the daemon unarchives it and says so); a library name launches fresh and names them.
       const archivedOnly = async (name: string): Promise<string[]> => {
         if ((await fetchRigSummaries()).some((r) => r.name === name)) return [];
         try {
@@ -433,8 +433,7 @@ wait expires, check rig ps before deciding what to do next.
       // With --name a bare name can only mean a library spec to launch under the new name, so a rig of the
       // same name, running or archived, does not make it ambiguous; with no library match the restore refuses --name.
       const launchingUnderNewName = rigName !== undefined;
-      const restoresArchived = isRigName && !launchingUnderNewName && (await archivedOnly(source)).length > 0;
-      if (isRigName && !opts.existing && !restoresArchived) {
+      if (isRigName && !opts.existing) {
         try {
           const { resolveLibrarySpec } = await import("./specs.js");
           const entry = await resolveLibrarySpec(client, source, { kind: "rig" });
@@ -444,22 +443,25 @@ wait expires, check rig ps before deciding what to do next.
           // An alias must not bypass the canonical name's existing/archive checks.
           const resolvedName = source === "first-project" && entry.name === "starter" && entry.sourceType === "builtin"
             ? entry.name : source;
-          // An alias whose canonical name is an archived rig restores that rig, as the name itself would.
-          if (!launchingUnderNewName && resolvedName !== source && (await archivedOnly(resolvedName)).length > 0) {
-            sourceRef = resolvedName;
-          } else {
-            const rigMatches = launchingUnderNewName ? [] : rigSummaries.filter((r) => r.name === source || r.name === resolvedName);
-            if (rigMatches.length > 0) {
-              console.error(`'${source}' is ambiguous — it matches both an existing rig restore target and a library spec.`);
-              console.error(`  To launch the library spec: rig up ${entry.sourcePath}`);
-              console.error(`  The rig-name match refers to a stopped rig / snapshot-backed restore path.`);
-              console.error(`  To recover the existing rig instead of importing a starter: rig up ${rigMatches[0]!.name} --existing`);
-              process.exitCode = 1;
-              return;
-            }
-            sourceRef = entry.sourcePath;
-            if (!opts.cwd && entry.kind === "rig" && entry.sourceType === "builtin") {
-              defaultLibraryCwdOverride = process.cwd();
+          const rigMatches = launchingUnderNewName ? [] : rigSummaries.filter((r) => r.name === source || r.name === resolvedName);
+          if (rigMatches.length > 0) {
+            console.error(`'${source}' is ambiguous — it matches both an existing rig restore target and a library spec.`);
+            console.error(`  To launch the library spec: rig up ${entry.sourcePath}`);
+            console.error(`  The rig-name match refers to a stopped rig / snapshot-backed restore path.`);
+            console.error(`  To recover the existing rig instead of importing a starter: rig up ${rigMatches[0]!.name} --existing`);
+            process.exitCode = 1;
+            return;
+          }
+          sourceRef = entry.sourcePath;
+          if (!opts.cwd && entry.kind === "rig" && entry.sourceType === "builtin") {
+            defaultLibraryCwdOverride = process.cwd();
+          }
+          // A library name launches that library fresh, even when an archived rig has the name (orch-advisor, X2 review): someone
+          // typing a library name expects the library. The archived one is named, with the way to bring it back instead.
+          const names = launchingUnderNewName ? [] : [...new Set([source, resolvedName])];
+          for (const name of names) {
+            for (const id of await archivedOnly(name)) {
+              console.error(`Note: an archived rig named "${name}" exists (${id}); this launches the library's ${entry.name} fresh. To bring the archived one back instead: rig unarchive ${id}, then rig up ${name}.`);
             }
           }
         } catch (resolveErr) {
@@ -477,8 +479,7 @@ wait expires, check rig ps before deciding what to do next.
         // "Turning on ..." per the rig's derived lifecycleState. Help text honesty:
         // "Recover" describes what `rig up` does; it does not promise success before
         // tester L4 VM proof completes.
-        // A restore by name (the name itself, or an alias's archived canonical rig) takes no --env or --name.
-        if (!/[\\/]/.test(sourceRef) && (refuseEnvOnRestore() || refuseNameOnRestore())) return;
+        if (sourceRef === source && (refuseEnvOnRestore() || refuseNameOnRestore())) return;
         if (sourceRef === source && !opts.json) {
           const summaries = await fetchRigSummaries();
           const match = summaries.find((r) => r.name === source);
@@ -488,8 +489,6 @@ wait expires, check rig ps before deciding what to do next.
             console.log(`Turning on rig "${source}"...`);
           }
         }
-      } else if (restoresArchived && (refuseEnvOnRestore() || refuseNameOnRestore())) {
-        return;
       } else if (isRigName && opts.existing && refuseEnvOnRestore()) {
         return;
       } else if (isRigName && opts.existing && !opts.json) {
