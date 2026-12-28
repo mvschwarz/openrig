@@ -481,8 +481,6 @@ export class HookBridge {
     return { armId };
   }
 
-  /** #3766: an in-place restart is about to stop the seat's Claude: its waiter's arm ends here, in memory (the persisted
-   *  arm is cleared with the fence). Until the replacement's own waiter arms, a send to the seat is typed. */
   /** Whether OpenRig's startup of this node is under way: its latest startup event is `node.startup_pending` (the startup
    *  orchestrator's own, emitted before it types the seat's first input; ready or failed follows). None recorded, or one
    *  that can't be read, isn't. */
@@ -494,6 +492,8 @@ export class HookBridge {
     } catch { return false; }
   }
 
+  /** #3766: an in-place restart is about to stop the seat's Claude: its waiter's arm ends here, in memory (the persisted
+   *  arm is cleared with the fence). Until the replacement's own waiter arms, a send to the seat is typed. */
   retireArm(nodeId: string): void {
     const seat = this.seats.get(nodeId);
     if (seat) seat.arm = null;
