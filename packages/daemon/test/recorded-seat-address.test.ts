@@ -35,6 +35,12 @@ describe("recorded name and owner interpretation", () => {
     expect(recordedSeatAddress(db, oldName, { nodeId: "removed" })).toBe(oldName);
   });
 
+  it.each([false, true])("a rename does not reserve its new name forever, node gone=%s", gone => {
+    db.prepare("INSERT INTO seat_address_releases(node_id,address,rename_id) VALUES (?,?,'fixture')").run(nodeId, oldName);
+    if (gone) rigs.deleteNode(nodeId);
+    expect(recordedSeatAddress(db, newName, { nodeId })).toBe(newName);
+  });
+
   it("preserves Slack's unpinned legacy messages while its pinned reader follows the shared rule", () => {
     db.prepare("INSERT INTO seat_address_releases(node_id,address,rename_id) VALUES (?,?,'fixture')").run(nodeId, oldName);
     expect(slackSeatAddress(db, "source", "legacy", oldName)).toBe(oldName);

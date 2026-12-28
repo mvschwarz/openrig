@@ -34,6 +34,9 @@ import { normalizeStartupBlock } from "../src/domain/startup-validation.js";
 import { deriveOriented } from "../src/domain/startup-proof.js";
 import { deriveRehydrateSessionIdByNode } from "../src/domain/active-occupant.js";
 import { readFreshOccupantRelations } from "../src/domain/fresh-occupant-relation.js";
+import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
+import { seatDeliveryGuardSchema } from "../src/db/migrations/087_seat_delivery_guard.js";
+import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
 import type { NativeProcessLister, NativeProcessRow } from "../src/domain/native-process-lineage.js";
 import type { ProcessTableRow } from "../src/domain/process-table.js";
 
@@ -183,6 +186,27 @@ describe("SeatLifecycleService.launchFresh", () => {
   });
 
   afterEach(() => db.close());
+
+  it("a failed rename recovery under the lease leaves fresh-start history and binding untouched", async () => {
+    db.exec(outboxEntriesSchema.sql);
+    db.exec(seatDeliveryGuardSchema.sql);
+    const seat = seedSeat();
+    alive.delete(seat.sessionName);
+    sessionRegistry.updateStatus(seat.session!.id, "detached");
+    const guard = new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name));
+    tmux.deliveryGuard = guard;
+    const recover = vi.spyOn(NodeLauncher.prototype, "finishPendingSeatRename").mockImplementation(nodeId => {
+      expect(guard.ownsLifecycle(nodeId)).toBe(true);
+      throw new Error("conflicting target folder");
+    });
+    const before = { sessions: sessionRegistry.getSessionsForRig(seat.rig.id), binding: sessionRegistry.getBindingForNode(seat.node.id) };
+    const result = await service.launchFresh({ seatRef: seat.sessionName, fresh: true, reason: "replace occupant" });
+    recover.mockRestore();
+    expect(result).toMatchObject({ ok: false, message: expect.stringContaining("conflicting target folder") });
+    expect({ sessions: sessionRegistry.getSessionsForRig(seat.rig.id), binding: sessionRegistry.getBindingForNode(seat.node.id) }).toEqual(before);
+    expect(invalidations).toEqual([]);
+    expect(killed).toEqual([]);
+  });
 
   it("reports saved startup text when an override overlaps saved fresh-launch actions", async () => {
     const seat = seedSeat();

@@ -714,7 +714,7 @@ seatRoutes.post("/move-work", async (c) => {
   if (result.ok) return c.json(result, 200);
   const status = result.code === "seat_not_found" ? 404
     : result.code === "move_id_reused" || result.code === "plan_changed" || result.code === "plan_seats_mismatch"
-      || result.code === "seat_address_conflict" ? 409 : 400;
+      || result.code === "seat_address_conflict" || result.code === "rename_committed_moves_pending" ? 409 : 400;
   return c.json(result, status);
 });
 seatRoutes.post("/set-permissions/node/:nodeId", setPermissionsHandler);

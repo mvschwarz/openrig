@@ -2333,6 +2333,8 @@ export class SeatLifecycleService {
     const prepared = this.resolveFreshLaunch(resolved, input.seatRef);
     if ("code" in prepared) return prepared;
     const { seat, node, adapter, startup, canonicalSessionName, nodeLauncher, startupOrchestrator } = prepared;
+    try { nodeLauncher.finishPendingSeatRename(node.id); }
+    catch (error) { return { ok: false, code: "launch_failed", message: `Seat path move is unfinished; nothing launched: ${String(error)}` }; }
     // Chosen before the new session's row exists, so it's always an earlier session.
     const recapSource = input.recap === true ? this.freshRecapSource(node.id) : null;
     const recapWarnings = recapSource && "unavailable" in recapSource ? [`No earlier-session recap: ${recapSource.unavailable}.`] : [];

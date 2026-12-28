@@ -70,6 +70,40 @@ describe("rename preserves the owner of returns and publishes committed work", (
     return row;
   };
 
+  it.each(["current", "released"])("only the released name is protected when a replacement takes the %s name", async name => {
+    const person = "alex@external";
+    const qa = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [
+      { entityId: "alex", class: "human", address: person, displayName: "Alex", connectorBindings: [], prefs: {} }] }) });
+    qa.attachOutbox(new OutboxHandler(db));
+    if (name === "current") await rename();
+    const address = name === "current" ? NEW : OLD;
+    const question = await qa.create({ sourceSession: PEER, destinationSession: address, body: "Question", nudge: false,
+      identityProvenance: "principal:v1", identityPrincipal: "fixture", lateAnswerRecipient: person,
+      answerConversation: { id: "replacement", position: 0 } });
+    const ask = await qa.create({ sourceSession: address, destinationSession: person, body: "Which option?", nudge: false });
+    stampCreator(ask.qitemId, nodeId, "asking-generation");
+    if (name === "released") await rename();
+    rigs.deleteNode(nodeId); add("demo", name === "current" ? "build.maker" : "dev.maker");
+    const answer = () => qa.update({ qitemId: question.qitemId, actorSession: address, identityProvenance: "transport:v1", state: "done",
+      closureReason: "no-follow-on", resolution: "Replacement answer" });
+    if (name === "current") {
+      answer();
+      const item = qa.getByIdOrThrow(question.qitemId);
+      const close = qa.transitionLog.listForQitem(item.qitemId).find(t => t.state === "done")!;
+      expect(qa.conversationAnswerResolution(item, close)).toBe("Replacement answer");
+      expect(qa.lateAnswerStatus(item)).toMatchObject({ hasAnswer: true });
+    } else {
+      answer();
+      const item = qa.getByIdOrThrow(question.qitemId);
+      const close = qa.transitionLog.listForQitem(item.qitemId).find(t => t.state === "done")!;
+      expect(qa.conversationAnswerResolution(item, close)).toBeNull();
+      expect(qa.lateAnswerStatus(item)).toMatchObject({ hasAnswer: false });
+    }
+    const reply = await qa.createHumanAnswer({ sourceSession: person, destinationSession: address, body: "Small option", inboundReplyTo: ask.qitemId, nudge: false });
+    if (name === "current") expect(reply).toMatchObject({ destinationSession: NEW, replyTo: ask.qitemId });
+    else expect(reply.qitemId).toBe(ask.qitemId);
+  });
+
   it.each([false,true])("carries the late-answer lead while leaving its historical sender unchanged (wait stopped=%s)", async stopped => {
     const row = await queue.create({ sourceSession: PEER, destinationSession: OLD, body: "answer later", nudge: false });
     db.prepare("INSERT INTO queue_late_answers(question_id,delivery_id,principal,lead,recipient) VALUES (?,?,?,?,?)")

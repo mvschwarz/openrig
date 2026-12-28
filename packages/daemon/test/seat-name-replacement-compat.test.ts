@@ -80,6 +80,27 @@ describe.each(["seat replaced", "rig recreated", "rig archived", "stopped predec
     expect(queue.list({ limit: 100 }).find(item => item.tags?.includes("parked-owner-escalation"))).toMatchObject({ destinationSession: seat });
   });
 
+  it("a current-name replacement answers both conversation and late-answer readers", async () => {
+    const question = await queue.create({ sourceSession: peer, destinationSession: seat, body: "Question", nudge: false,
+      identityProvenance: "principal:v1", identityPrincipal: "fixture", lateAnswerRecipient: person,
+      answerConversation: { id: "current-name", position: 0 } });
+    replace();
+    queue.update({ qitemId: question.qitemId, actorSession: seat, identityProvenance: "transport:v1", state: "done",
+      closureReason: "no-follow-on", resolution: "Current-name answer" });
+    const item = queue.getByIdOrThrow(question.qitemId);
+    const close = queue.transitionLog.listForQitem(item.qitemId).find(t => t.state === "done")!;
+    expect(queue.conversationAnswerResolution(item, close)).toBe("Current-name answer");
+    expect(queue.lateAnswerStatus(item)).toMatchObject({ hasAnswer: true });
+  });
+
+  it("a current-name replacement receives a reply to its predecessor's human ask", async () => {
+    const ask = await queue.create({ sourceSession: seat, destinationSession: person, body: "Which option?", nudge: false });
+    replace();
+    const reply = await queue.createHumanAnswer({ sourceSession: person, destinationSession: seat, body: "Small option", inboundReplyTo: ask.qitemId, nudge: false });
+    expect(reply).toMatchObject({ destinationSession: seat, replyTo: ask.qitemId });
+    expect(queue.getHumanAnswer(ask.qitemId, person)?.qitemId).toBe(reply.qitemId);
+  });
+
   it("sends the held-sender notice to the recorded creator name", async () => {
     const row = await work(); replace();
     db.prepare("UPDATE queue_items SET last_nudge_result='retained:typing_guard',last_nudge_attempt=ts_created WHERE qitem_id=?").run(row.qitemId);

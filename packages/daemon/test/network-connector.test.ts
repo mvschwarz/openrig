@@ -5868,6 +5868,14 @@ describe("network connector", () => {
         return seatIn(rigs.createRig("lab").id, "researcher");
       };
       const activeBindings = () => bindings.list().filter((b) => b.state === "active").map((b) => b.id);
+      it.each(["known replacement", "explicit null"])("carries ordinary-name work by name despite a different pin: %s", async owner => {
+        const { held, local, lab, oldNode } = await heldSeat();
+        const replacement = relaunchRenamed(lab, oldNode);
+        db.prepare("UPDATE queue_seat_owners SET destination_node_id=? WHERE qitem_id=?").run(owner === "explicit null" ? null : replacement.nodeId, local);
+        const result = await carry(NEW, held.id);
+        expect(result.status).toBe(200);
+        expect(result.body.carried.moved).toEqual([expect.objectContaining({ from: local })]);
+      });
       it.each(["live", "retired-handoff", "released"] as const)("carries unpinned upgrade work only at an unreleased address (%s)", async state => {
         const { held, local, lab, oldNode } = await heldSeat();
         const work = state === "retired-handoff"
@@ -6662,6 +6670,23 @@ describe("network connector", () => {
       };
 
       // Passes on the earlier version too: a carry of work that wasn't waiting does what it did.
+      it("carries by an unreleased name after its rig is recreated and work is pinned to the same-name replacement", async () => {
+        const { reader, oldNode, lab } = await validSeat();
+        hub.add("hub-same-name-work", "Summarize notes", `${VALID}@${HOST}`, READER);
+        expect(await pass(reader.id)).toMatchObject({ taken: 1 });
+        const [work] = runs("hub-same-name-work");
+        const target = relaunchRenamed(lab, oldNode);
+        const rigs = new RigRepository(db);
+        const replacement = seatIn(rigs.getNode(target.nodeId)!.rigId, "reader");
+        expect(replacement.session).toBe(VALID);
+        db.prepare("UPDATE queue_seat_owners SET destination_node_id=? WHERE qitem_id=?").run(replacement.nodeId, work!.qitemId);
+        expect(db.prepare("SELECT 1 FROM seat_address_releases WHERE node_id=?").get(oldNode)).toBeUndefined();
+        const result = await carry(NEW, reader.id);
+        expect(result.status).toBe(200);
+        expect(result.body.carried.moved).toEqual([expect.objectContaining({ from: work!.qitemId })]);
+        expect(repo.getById(result.body.carried.moved[0]!.to)).toMatchObject({ destinationSession: NEW, state: "pending" });
+      });
+
       it.each(["handoff", "redirect"] as const)("does not take %s work from a live later holder of a released address", async kind => {
         const { reader, oldNode, lab } = await validSeat();
         const rigs = new RigRepository(db), lead = "dev-lead@lab";

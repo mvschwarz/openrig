@@ -25,6 +25,7 @@ import { imageTypeOf } from "../files/image-type.js";
 import type { AllowlistRoot } from "../files/path-safety.js";
 import { carriedRequesterWaitNote, carriedRequesterWaitVersion, networkRequestContinuation, noteEndedBindingRequests, reconcileNetworkRequests } from "./network-requests.js";
 import { resolveSessionNodeId } from "../queue-owner.js";
+import { recordedSeatAddress } from "../seat-address-identity.js";
 import { awaitingReconnectWords, networkLocalOf, type NetworkInstallationStore } from "./network-installations.js";
 import { giveNetworkInstructions } from "./network-instructions.js";
 
@@ -1023,12 +1024,10 @@ function carryOwedWork(deps: Pick<NetworkConnectorDeps, "db" | "queueRepo">, car
   const { binding, to, session, note, from, oldNames } = carry;
   const atOldSeat = (item: QueueItem | null | undefined, requestOwner?: string): item is QueueItem => {
     if (!item || !OPEN.has(item.state) || !oldNames.has(item.destinationSession)) return false;
-    const owner = (detectTable(db, "queue_seat_owners") ? (db.prepare("SELECT destination_node_id FROM queue_seat_owners WHERE qitem_id=?").get(item.qitemId) as
-      { destination_node_id: string | null } | undefined)?.destination_node_id : null) ?? requestOwner;
-    if (owner) return owner === binding.nodeId;
-    // Migration 241 leaves old work unpinned. Its spelling remains usable only until an explicit release.
-    return !detectTable(db, "seat_address_releases")
-      || !db.prepare("SELECT 1 FROM seat_address_releases WHERE address=? LIMIT 1").get(item.destinationSession);
+    const owner = (detectTable(db, "queue_seat_owners") ? db.prepare("SELECT destination_node_id AS nodeId FROM queue_seat_owners WHERE qitem_id=?").get(item.qitemId) as
+      { nodeId: string | null } | undefined : undefined) ?? (requestOwner ? { nodeId: requestOwner } : undefined);
+    return recordedSeatAddress(db, item.destinationSession, { nodeId: binding.nodeId }) === item.destinationSession
+      || owner?.nodeId === binding.nodeId;
   };
   // Work a pass made for this binding's participant at a seat the binding has since left, gone or archived: an item whose id
   // that seat's node derived (networkLocalItemId), never handed on, still open there. A pass under way when the binding moved

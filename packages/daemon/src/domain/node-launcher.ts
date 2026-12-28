@@ -124,7 +124,7 @@ interface NodeLauncherDeps {
 /** For a kept pane: the failures that come before its takeover sent any signal, so this attempt stopped nothing. Every
  *  later failure comes after TERM, and a death probe that fails reads as "not ended", so those stay unknown. */
 export const NOTHING_STOPPED_LAUNCH_CODES: ReadonlySet<string> = new Set([
-  "node_not_found", "selection_changed", "already_bound", "invalid_session_name", "address_conflict",
+  "node_not_found", "selection_changed", "already_bound", "invalid_session_name", "address_conflict", "rename_committed_moves_pending",
   "pane_not_found",
   // #888: the empty-shell recheck refused before any signal.
   "pane_not_empty",
@@ -133,7 +133,7 @@ export const NOTHING_STOPPED_LAUNCH_CODES: ReadonlySet<string> = new Set([
 /** For a new terminal: the failures that leave none, the refusals before its creation and tmux reporting that none was
  *  created. An unconfirmed creation, a failed write and every later failure stay unknown. */
 export const NO_TERMINAL_LAUNCH_CODES: ReadonlySet<string> = new Set([
-  "node_not_found", "selection_changed", "already_bound", "invalid_session_name", "address_conflict",
+  "node_not_found", "selection_changed", "already_bound", "invalid_session_name", "address_conflict", "rename_committed_moves_pending",
   "session_not_created",
   // #3253: refused by the scope check before tmux is asked for a session. `process_limits_unverified` is not here: it
   // can also come after the session was made, when its scope start isn't confirmed, and that session's removal is
@@ -253,7 +253,7 @@ export class NodeLauncher {
     try { this.sessionRegistry.assertAddressAvailable(node.id, sessionName); }
     catch (error) {
       if (!(error instanceof SessionAddressConflict)) throw error;
-      return { ok: false, code: "address_conflict", message: error.message };
+      return { ok: false, code: error.code, message: error.message };
     }
 
     // 3. Reserve the source-bound occupant generation before the process starts. Reservation is

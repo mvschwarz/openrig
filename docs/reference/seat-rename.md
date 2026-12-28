@@ -41,7 +41,7 @@ If a later preflight fails, harmless identity pins can remain: they still name t
 
 Every saved session row using a released source address moves to the new name; other old spellings stay with the seat and are not freed.
 Late-answer readers resolve the question's recorded owner; saved lead and closing names stay historical, so existing answers remain readable.
-Seats that were never renamed keep name-based replacement behavior, including after their node or rig is replaced.
+Only a name the recorded node gave up in a rename follows that node. Other recorded names keep ordinary replacement behavior, including a renamed seat's current name after its node or rig is replaced.
 Stream subscriptions (including exact self-ID filter tags) and unapplied stream dispositions follow the renamed seat; other topic tags stay unchanged.
 Creator notices use the item's minting generation when known; an unknown released creator uses existing recovery recipients.
 

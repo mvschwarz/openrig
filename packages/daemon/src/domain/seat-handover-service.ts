@@ -653,7 +653,7 @@ export class SeatHandoverService {
       catch (error) {
         if (error instanceof SeatRenamePendingError) return { ok: false, code: error.code, message: error.message };
         if (!(error instanceof SessionAddressConflict)) throw error;
-        return { ok: false, code: "address_conflict", message: error.message, guidance: "Choose another member name; no successor was started." };
+        return { ok: false, code: error.code, message: error.message, guidance: "Choose another member name; no successor was started." };
       }
     }
 
@@ -1987,7 +1987,7 @@ export class SeatHandoverService {
     catch (error) {
       if (error instanceof SeatRenamePendingError) return fail({ ok: false, code: error.code, message: error.message });
       if (!(error instanceof SessionAddressConflict)) throw error;
-      return fail({ ok: false, code: "address_conflict", message: error.message, guidance: "Choose another member name; this discovered session was not bound." });
+      return fail({ ok: false, code: error.code, message: error.message, guidance: "Choose another member name; this discovered session was not bound." });
     }
 
     let tmuxPresent: boolean;

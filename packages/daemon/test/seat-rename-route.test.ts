@@ -15,6 +15,7 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { seatRoutes } from "../src/routes/seat.js";
+import { nodesRoutes } from "../src/routes/sessions.js";
 import { mcpTokenFilePath, readStoredGrants } from "../src/domain/mcp-grant-store.js";
 import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
 import { SeatAddressIdentity } from "../src/domain/seat-address-identity.js";
@@ -270,6 +271,32 @@ describe("the native rename API", () => {
     expect(db.prepare("SELECT path_moves_pending AS n FROM seat_renames WHERE node_id=?").get(nodeId)).toEqual({ n: 0 });
     expect(settings.resolveOne("agents.operator_session").value).toBe(destination);
     expect(loadConfig(home).inboundDestination).toBe(destination);
+  });
+
+  it("pending renames give move-work and another seat's start a structured address conflict", async () => {
+    const other = add("ops.imported", "ops-imported@demo");
+    db.prepare(`INSERT INTO seat_renames(rename_id,node_id,from_logical_id,to_logical_id,from_session,to_session,request_json,result_json,path_moves_pending)
+      VALUES ('reserved',?,'dev.maker','build.maker',?,?,'{}','{}',1)`).run(nodeId, source, destination);
+    const response = await app.request("/api/seat/move-work", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ source, destination: "ops-imported@demo", operator: "owner@demo", dryRun: true }) });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ ok: false, code: "rename_committed_moves_pending", message: expect.stringContaining("reserved") });
+    const launcher = new NodeLauncher({ db, rigRepo: rigs, sessionRegistry: sessions, eventBus: new EventBus(db), tmuxAdapter: tmux });
+    const before = sessions.getSessionsForRig(rigId);
+    const result = await launcher.launchNode(rigId, other.logicalId, { sessionName: destination });
+    expect(result).toMatchObject({ ok: false, code: "rename_committed_moves_pending", message: expect.stringContaining("reserved") });
+    expect(sessions.getSessionsForRig(rigId)).toEqual(before);
+    const legacy = rigs.addNode(rigId, "ops.legacy", { runtime: "codex" });
+    db.prepare("UPDATE seat_renames SET to_session='ops-legacy@demo' WHERE rename_id='reserved'").run();
+    const starts = new Hono();
+    starts.use("*", async (c, next) => {
+      c.set("rigRepo" as never, rigs); c.set("nodeLauncher" as never, launcher);
+      await next();
+    });
+    starts.route("/api/rigs/:rigId/nodes", nodesRoutes);
+    const start = await starts.request(`/api/rigs/${rigId}/nodes/${legacy.logicalId}/launch`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+    expect(start.status).toBe(409);
+    expect(await start.json()).toMatchObject({ ok: false, code: "rename_committed_moves_pending" });
   });
 
   it("an exact retry finishes the same list after a setting was written but its acknowledgement was lost", async () => {

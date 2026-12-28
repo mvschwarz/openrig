@@ -1,4 +1,5 @@
 import { ActivityGrantStore } from "./activity-grants.js";
+import { SessionAddressConflict } from "./session-address-conflict.js";
 import type Database from "better-sqlite3";
 import { monotonicFactory } from "ulid";
 import { randomUUID } from "node:crypto";
@@ -301,10 +302,7 @@ export function savedSessionName(db: Database.Database, address: string): string
   return physicalSessionName(db, address);
 }
 
-export class SessionAddressConflict extends Error {
-  readonly code = "address_conflict";
-  constructor(address: string) { super(`Team address '${address}' conflicts with another member. Choose another member name.`); }
-}
+export { SessionAddressConflict } from "./session-address-conflict.js";
 
 export class SessionRegistry {
   readonly db: Database.Database;

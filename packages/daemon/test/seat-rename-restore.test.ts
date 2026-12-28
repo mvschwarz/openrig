@@ -507,6 +507,22 @@ describe("restoring a recorded same-node rename from an older snapshot", () => {
     expect(f.tmux.createSession).not.toHaveBeenCalled();
   });
 
+  it("a reserved address refuses restore and restores the binding cleared for its launch", async () => {
+    const f = await setup("codex", false, false, true, { unchanged: true });
+    const other = f.rigRepo.addNode(f.rig.id, "ops.pending", { runtime: "codex" });
+    f.sessionRegistry.updateBinding(f.node.id, { tmuxSession: f.oldName, tmuxPane: "%saved" });
+    const before = f.sessionRegistry.getBindingForNode(f.node.id)!;
+    db.prepare(`INSERT INTO seat_renames(rename_id,node_id,from_logical_id,to_logical_id,from_session,to_session,request_json,result_json,path_moves_pending)
+      VALUES ('another-seat-pending',?,'ops.old','ops.pending',?,'ops-pending@rename-test','{}','{}',1)`).run(other.id, f.oldName);
+    const node = f.rigRepo.getRig(f.rig.id)!.nodes.find(n => n.id === f.node.id)!;
+    const result = await f.guard.lifecycle([f.node.id], () => f.restore.restoreNodeCore({ node }, f.rig.id, f.snapshot.id, f.snapshot.data,
+      { adapters: { codex: f.adapter } }));
+    expect(result).toMatchObject({ status: "failed", error: expect.stringContaining("unfinished rename") });
+    const { id: _id, updatedAt: _updatedAt, ...address } = before;
+    expect(f.sessionRegistry.getBindingForNode(f.node.id)).toMatchObject(address);
+    expect(f.tmux.createSession).not.toHaveBeenCalled();
+  });
+
   it("native start flushes the retiring writer into the old preparation folder before moving it", async () => {
     const f = await setup("codex", true, true, true);
     writeFileSync(join(f.preparation(f.oldName), "final.json"), "retiring writer still owes its final record");

@@ -2875,6 +2875,8 @@ export class PodRigInstantiator {
     if (guard && !guard.ownsLifecycle(input.nodeId)) {
       return guard.lifecycle([input.nodeId], () => this.launchExistingAgentMember(input));
     }
+    try { this.deps.nodeLauncher.finishPendingSeatRename(input.nodeId); }
+    catch (error) { return { status: "failed", code: "seat_path_move_pending", error: `Seat path move is unfinished; nothing launched: ${String(error)}` }; }
     const resolveResult = input.resolveResult ?? resolveAgentRef(input.member.agentRef, input.rigRoot, this.deps.fsOps);
     if (!resolveResult.ok) {
       const msg = resolveResult.code === "validation_failed"
@@ -3431,6 +3433,8 @@ export class PodRigInstantiator {
     if (guard && !guard.ownsLifecycle(input.nodeId)) {
       return guard.lifecycle([input.nodeId], () => this.launchExistingTerminalMember(input));
     }
+    try { this.deps.nodeLauncher.finishPendingSeatRename(input.nodeId); }
+    catch (error) { return { status: "failed", code: "seat_path_move_pending", error: `Seat path move is unfinished; nothing launched: ${String(error)}` }; }
     const terminalRigLayers = this.rigStartupLayers(input.rigSpec, input.rigRoot, input.rigId);
     const startup = resolveStartup({ specStartup: { files: [], actions: [] }, profileStartup: undefined,
       rigCultureFile: terminalRigLayers.cultureFile, rigStartup: terminalRigLayers.startup,

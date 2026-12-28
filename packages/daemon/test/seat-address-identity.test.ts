@@ -240,7 +240,7 @@ describe("seat identity carries work while a released name belongs to its next h
     expect(result.closed.state).toBe("handed-off");
   });
 
-  it.each(["unknown", "unavailable"] as const)("offers a supported create-and-close recovery for a %s return seat", async reason => {
+  it.each(["unknown", "unavailable"] as const)("retains an unreleased current return name and offers recovery for a released unknown name (%s)", async reason => {
     const source = await create(OTHER, OLD);
     if (reason === "unknown") db.prepare("DELETE FROM queue_seat_owners WHERE qitem_id=?").run(source.qitemId);
     // This open historical reference cannot be identified for an actual cutover when it lacks a pin. Model its
@@ -252,8 +252,14 @@ describe("seat identity carries work while a released name belongs to its next h
       db.prepare("UPDATE rigs SET archived_at='2026-12-26T00:00:00Z' WHERE id=?").run(rigId);
     }
     const count = queue.list().length;
+    if (reason === "unavailable") {
+      const result = await queue.handoff({ qitemId: source.qitemId, fromSession: OTHER, toSession: OTHER, nudge: false });
+      expect(result.created.returnRoute).toBe(NEW);
+      expect(result.closed.state).toBe("handed-off");
+      return;
+    }
     await expect(queue.handoff({ qitemId: source.qitemId, fromSession: OTHER, toSession: OTHER, nudge: false }))
-      .rejects.toMatchObject({ code: `return_route_${reason === "unknown" ? "identity_unknown" : "seat_unavailable"}`,
+      .rejects.toMatchObject({ code: "return_route_identity_unknown",
         message: expect.stringContaining("rig queue create --destination <seat> --return-route <address> --body-file <file>") });
     expect(queue.list()).toHaveLength(count);
     expect(queue.getById(source.qitemId)?.state).toBe("pending");

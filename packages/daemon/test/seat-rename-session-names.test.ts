@@ -139,7 +139,7 @@ describe("current readers after renaming a seat with several saved sessions", ()
     expect(queue.listHumanAnswers(ask.qitemId, "eddy@external")).not.toContainEqual(expect.objectContaining({ qitemId: unrelated.qitemId }));
   });
 
-  it.each(["removed", "unowned", "notice-failed"] as const)("keeps a remote handoff closed when its claimant notice cannot be placed (%s)", async reason => {
+  it.each(["removed", "unowned", "notice-failed"] as const)("keeps a remote handoff closed across claimant lookup and notice failures (%s)", async reason => {
     const alpha = add("alpha");
     const work = await queue.create({ sourceSession: "operator@demo", destinationSession: "dev-alpha@demo", body: "Hand this off.", nudge: false });
     queue.claim({ qitemId: work.qitemId, destinationSession: "dev-alpha@demo" });
@@ -152,7 +152,8 @@ describe("current readers after renaming a seat with several saved sessions", ()
     const close = { qitemId: work.qitemId, fromSession: "operator@demo", toSession: "dev-other@remote", terminalState: "done" as const,
       closureTarget: "qitem-remote-1@other-host", successorQitemId: "qitem-remote-1", claimedAtBeforeForward: null };
     const result = queue.closeCrossHostHandoffSource(close);
-    expect(result.item).toMatchObject({ state: "done", closureTarget: close.closureTarget, lastNudgeResult: expect.stringContaining("failed:wake not retained:") });
+    expect(result.item).toMatchObject({ state: "done", closureTarget: close.closureTarget,
+      lastNudgeResult: reason === "removed" ? null : expect.stringContaining("failed:wake not retained:") });
     expect(queue.closeCrossHostHandoffSource(close)).toMatchObject({ absorbed: true, item: { state: "done" } });
   });
 
