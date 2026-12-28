@@ -63,7 +63,7 @@ export const NWORDS = Object.freeze({
   actionFailed: (/** @type {string} */ why) => why || "That didn't go through. Try again in a moment.",
   /** After a press, when the network couldn't be read again to show the change. */
   couldNotCheck: "Studio couldn't read the network just now to show it here. Look again in a moment.",
-  /** A chat's link has to be its own https address. */
+  /** A chat's link has to be its own address: an https chat, or a Codex thread's codex://threads/<id> (network-actions.mjs chatUrlOf). */
   chatNotHttps: "That isn't a chat's own address. Copy it from the chat as your browser shows it.",
   /** A read that failed after a good one: the last view, as of then. */
   // The composer when the network can't be reached: "Not sent" with its reason.
