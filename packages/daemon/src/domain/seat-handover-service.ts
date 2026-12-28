@@ -276,7 +276,8 @@ type ClaudeRestorePacketObservation =
 type RestorePacketDelivery =
   | { ok: true; confirmation: "confirmed" }
   | { ok: true; confirmation: "unconfirmed" | "accepted"; reason: string }
-  | { ok: false; message: string; kind?: "staged" };
+  /** `not_sent`: nothing was typed, so a failed handover records its packet as not sent, not as unconfirmed. */
+  | { ok: false; message: string; kind?: "staged" | "not_sent" };
 
 interface NodeRow {
   id: string;
@@ -956,7 +957,7 @@ export class SeatHandoverService {
         const failedToken = this.successorLaunchToken(forkSource, launch.resumeToken, launch.resumeType, latestSession.id);
         const recorded = this.recordUnadoptedSuccessor({ node, latestSession, occupantGeneration, predecessorGeneration,
           sourceRaw: parsed.source.raw, reason, operator, pane: launch.tmuxPane, launchToken: failedToken,
-          contextDelivery: "unconfirmed", departingProcess: launch.retireeExit === "forced" ? "ended-forced" : "ended-graceful",
+          contextDelivery: delivered.kind === "not_sent" ? "not_sent" : "unconfirmed", departingProcess: launch.retireeExit === "forced" ? "ended-forced" : "ended-graceful",
           launchAdditionNotes, startedWithoutRequired, appliedLaunch: launch.appliedLaunch ?? null,
           launchedExecutable: launch.launchedExecutable ?? null, failedStep: "deliver-restore-packet", failureCode: "context_delivery_failed" });
         if (recorded && failedToken) recordPrompt(failedToken.token);
@@ -1042,7 +1043,7 @@ export class SeatHandoverService {
         await this.successorLauncher.cleanup(launch.tmuxSession, launch.discoveredId, launch.activityGrantId);
         const recorded = this.recordUnadoptedSuccessor({ node, latestSession, occupantGeneration, predecessorGeneration,
           sourceRaw: parsed.source.raw, reason, operator, pane: launch.tmuxPane, launchToken,
-          contextDelivery: "unconfirmed", departingProcess: launch.retireeExit === "forced" ? "ended-forced" : "ended-graceful",
+          contextDelivery: delivered.kind === "not_sent" ? "not_sent" : "unconfirmed", departingProcess: launch.retireeExit === "forced" ? "ended-forced" : "ended-graceful",
           launchAdditionNotes, startedWithoutRequired, appliedLaunch: launch.appliedLaunch ?? null,
           launchedExecutable: launch.launchedExecutable ?? null, sourceOutcome, failedStep: "deliver-rebuild-priming", failureCode: "context_delivery_failed" });
         return {
@@ -2297,7 +2298,7 @@ export class SeatHandoverService {
     let received: ReturnType<NonNullable<RuntimeAdapter["prepareInput"]>> | undefined;
     // A successor agent that has exited to its shell would get this text as shell commands. When that's seen, nothing is typed.
     if (runtime !== "terminal" && await verifyAgentExitedToShell({ target: successorSession, tmux: this.tmuxAdapter, listProcesses: this.listProcesses })) {
-      return { ok: false, message: `The ${runtime ?? "seat's"} agent in ${successorSession} has exited to its shell, so nothing was typed (the shell would run it as commands).` };
+      return { ok: false, kind: "not_sent", message: `The ${runtime ?? "seat's"} agent in ${successorSession} has exited to its shell, so nothing was typed (the shell would run it as commands).` };
     }
     if (runtime === "omp-tui") {
       try {

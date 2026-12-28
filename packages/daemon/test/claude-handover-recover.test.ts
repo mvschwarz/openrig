@@ -601,6 +601,33 @@ describe("#2985 recover: adopt the running successor of a failed handover", () =
       primedArtifacts: [expect.objectContaining({ address: "/project/a.md" })] });
   });
 
+  // A successor whose Claude exits to its shell after it's ready and before its packet gets nothing typed (the shell would
+  // run it). The failed handover records that no packet was sent, so once Claude runs there again on the launch's
+  // conversation, the recovery says no packet reached it, and a rebuild adopted that way is a fresh conversation.
+  it.each([
+    ["rebuild", "deliver-rebuild-priming", (exit: () => void) => ({ rebuildPrimingResolver: (async () => { exit(); return { emptyReason: "fixture: no chain" }; }) as never })],
+    ["fresh", "deliver-restore-packet", (exit: () => void) => ({ authoredRecapResolver: () => { exit(); return { absentReason: "fixture: no recap" }; } })],
+  ] as const)("%s: a successor that exits to its shell before its packet is recorded as sent nothing, and recovered so", async (source, step, deps) => {
+    nativeAt = 0;
+    let exited = false;
+    let typedBefore = { text: -1, keys: -1 };
+    const live = paneProcesses;
+    paneProcesses = () => exited
+      ? [{ pid: 100, ppid: 1, pgid: 100, tpgid: 100, command: "-zsh", executableName: "zsh", startedAt } as NativeProcessRow] : live();
+    vi.mocked(tmuxRef.getPaneCommand).mockImplementation(async () => exited ? "zsh" : running() ? "claude" : "zsh");
+    const exit = () => { exited = true; typedBefore = { text: calls.sendText.mock.calls.length, keys: calls.sendKeys.mock.calls.length }; };
+    const failed = await service(deps(exit)).handover({ seatRef: SEAT, source, reason: "context-wall" });
+    expect(failed).toMatchObject({ ok: false, code: "context_delivery_failed", message: expect.stringContaining(`"${step}"`) });
+    expect({ text: calls.sendText.mock.calls.length, keys: calls.sendKeys.mock.calls.length }).toEqual(typedBefore);
+    expect(openHandoverAttempt(db, nodeId)).toMatchObject({ failedStep: step, contextDelivery: "not_sent" });
+    exited = false;
+    const result = await service().recover({ seatRef: SEAT, reason: "adopt" });
+    if (!result.ok || !("result" in result)) throw new Error(`expected a committed recovery: ${JSON.stringify(result)}`);
+    expect(result.result.restorePacket).toBeUndefined();
+    expect(result.result.sideEffects.startupContextDelivered).toBe(false);
+    expect(db.prepare("SELECT continuity_outcome FROM nodes WHERE id = ?").get(nodeId)).toEqual({ continuity_outcome: "fresh" });
+  });
+
   it.each([
     ["successor_tmux_absent", () => beforeFinalize(() => { (tmuxRef.hasSession as ReturnType<typeof vi.fn>).mockResolvedValueOnce(false); })],
     ["runtime_mismatch", () => {

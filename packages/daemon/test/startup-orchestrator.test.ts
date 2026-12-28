@@ -3381,7 +3381,7 @@ describe("StartupOrchestrator", () => {
       const orchestrator = new StartupOrchestrator({ db, sessionRegistry, eventBus, tmuxAdapter: target,
         readinessSettings: { resolveOne: () => ({ value: 30, source: "default", defaultValue: 30 }) } as unknown as Pick<SettingsStore, "resolveOne">,
         sleep: async () => {}, listProcesses: listProcesses as never });
-      return { target, adapter, result: orchestrator.startNode(makeInput(seed, { adapter, startupActions: [makeIdentityAction()], ...overrides })) };
+      return { seed, target, adapter, result: orchestrator.startNode(makeInput(seed, { adapter, startupActions: [makeIdentityAction()], ...overrides })) };
     }
     const errorsOf = (result: StartupResult) => (result.ok ? [] : result.errors).join(" ");
 
@@ -3392,6 +3392,23 @@ describe("StartupOrchestrator", () => {
       expect(target.sendKeys).not.toHaveBeenCalled();
       expect(started.ok).toBe(false);
       expect(errorsOf(started)).toContain(`The ${runtime} agent in r01-impl has exited to its shell, so this startup input wasn't typed`);
+    });
+
+    // The held start's harness is gone and its pane is a shell, as when readiness sees the agent return there. With nothing
+    // else under that shell, the failure records it so, and a fresh launch replaces the shell without --stop. Its reason
+    // for not continuing is the exit, not input that may be in an input box: nothing was typed.
+    const background = { pid: 4301, ppid: 4242, pgid: 4301, tpgid: 4242, executableName: "sleep", command: "sleep 600",
+      startedAt: "Sat Jan  1 12:01:00 2000" };
+    it.each([
+      ["nothing else runs under the shell", [init, shell()], "returned_to_shell"],
+      ["a job runs in the background under the shell", [init, shell(), background], undefined],
+    ])("a start held because its agent exited, when %s, says so and marks the shell for a fresh launch only when empty", async (_case, rows, code) => {
+      const { seed, target, result } = start("codex", "bash", async () => rows);
+      expect(await result).toMatchObject({ ok: false, startupStatus: "attention_required" });
+      expect(target.sendText).not.toHaveBeenCalled();
+      const failure = getLatestStartupFailedEvent(db, seed.nodeId, seed.sessionId);
+      expect(failure?.readinessCode).toBe(code);
+      expect(failure?.notContinuable).toBe("the seat's agent exited to its shell, so its startup can't be continued; launch the seat to start it again");
     });
 
     // Codex types its own startup files. The real adapter runs here, with the pane's reading changed by what it types.
