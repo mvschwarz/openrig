@@ -10,7 +10,9 @@ import { emptyTpl } from "../web/places/apps/index.mjs";
 import { toHtml } from "./browser/tpl-string.mjs";
 
 const unent = (x) => x.replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
-const row = (rows, k) => unent(toHtml(rows.find(([x]) => x === k)?.[1] ?? "").replace(/<[^>]+>/g, ""));
+// Studio's own rendered row as its visible words: every tag removed, again until none is left, then the entities.
+const untag = (h) => { let s = h, was; do { was = s; s = s.replace(/<[^<>]*>/g, ""); } while (s !== was); return s; };
+const row = (rows, k) => unent(untag(toHtml(rows.find(([x]) => x === k)?.[1] ?? "")));
 
 test("a kernel row's name is never evidence: a machine named like an owner or a team lead reads as neither", () => {
   // kernelNetName builds "Advisor · <machine>" from the machine's name, another network member's text.

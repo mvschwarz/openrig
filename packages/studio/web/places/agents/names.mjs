@@ -2,7 +2,7 @@
 // A network agent's name and whose it is, from the network roster's label.
 // Strict: only the roster's FIXED suffixes at the very end are recognised. Anything else keeps its whole text as the name and whose stays
 // null (never guessed). Shared by the page and the host (the host reads the lead's own listed name with it).
-import { kernelNameOf } from "./kernel-team.mjs";   // a kernel agent's name is Studio's own, never parsed
+import { kernelNameOf, KERNEL_TEAM } from "./kernel-team.mjs";   // a kernel agent's name is Studio's own, never parsed
 const TEAM_LEAD = /^(.*\S)['’]s OpenRig team lead \(([^()\s]+)\)(?:; .*)?$/;
 export const isTeamLeadLabel = (text) => typeof text === "string" && TEAM_LEAD.test(text);
 /** @type {[RegExp, (m: RegExpExecArray) => string, number?][]} */
@@ -39,6 +39,30 @@ export function splitRosterName(text) {
 export const listedName = (name, address) => {
   const n = typeof name === "string" ? name : name == null ? "" : String(name);
   return kernelNameOf(String(address ?? "")) ? n : splitRosterName(n).name || n;
+};
+
+// A roster field as plain text: control characters as spaces, trimmed, at most `max` (the network modules' own text()).
+const netText = (/** @type {unknown} */ v, /** @type {number} */ max) => (typeof v === "string" ? v.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, max) : "");
+// A kernel's member on the network, by kernelNameOf (the one kernel mapping), the same on both network modules (core.mjs, server.mjs). The network's own label wins when it's a real name; a label
+// that's only the seat, its logical id, seat@rig, the address or a bare kernel name ("Advisor", "Operator") isn't one. Otherwise another
+// computer's Advisor, Operator or Queue worker reads "<Name> · <place>": the name the network gives its computer (runsOn.machine: the one
+// its person gave it, or the machine's own name), unless that's only an id; else the address's location. The roster names no network's
+// default Advisor, so none reads plain. This computer's own (own) reads its kernel name alone. Null for any other agent. The address stays
+// the address.
+const KERNEL_NAMES = Object.values(KERNEL_TEAM).map((m) => m.name);
+// A machine name that's only an id: Core's machine id (host-<hex>), a bare hex or uuid, an IP address.
+const ID_ONLY = /^(?:host-[0-9a-f]{6,}|[0-9a-f]{8,}(?:-[0-9a-f]{4,})*|(?:ip-)?\d{1,3}(?:[.-]\d{1,3}){3})$/i;
+export const kernelNetName = (/** @type {any} */ s, /** @type {string} */ label, own = false) => {
+  const session = String(s?.session ?? ""), k = kernelNameOf(session);
+  if (!k) return null;
+  const [seat, rig, location = ""] = session.split("@");
+  // The network's label, without whose it is (that's read from the label itself): a real name is that name; only its seat or kernel name
+  // is no name. What this returns is shown whole (listedName), so a label's suffix never rides along.
+  const named = label ? splitRosterName(label).name || label : "";
+  if (named && ![seat, seat.replace("-", "."), `${seat}@${rig}`, session, ...KERNEL_NAMES].includes(named)) return named;
+  if (own) return k;
+  const machine = netText(s?.runsOn?.machine, 80), place = (machine && !ID_ONLY.test(machine) && !machine.includes("@") ? machine : "") || location;
+  return place ? `${k} · ${place}` : k;
 };
 
 /** A paired machine's name (Core names it by its configured name, else its hostname, else its rig name; never

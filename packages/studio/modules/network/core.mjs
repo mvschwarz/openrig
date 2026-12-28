@@ -15,7 +15,7 @@
 import crypto from "node:crypto";
 import { CAVEAT_STATES, STUDIO_CAVEAT, NETWORK_ADDRESS, onNetworkAddress, memberConnection, ADDRESS_ONLY, unlistedName } from "./server.mjs";
 import { KERNEL_TEAM, kernelNameOf } from "../../web/places/agents/kernel-team.mjs";   // the kernel's members by their names (Advisor, Operator)
-import { splitRosterName } from "../../web/places/agents/names.mjs";   // a hub label's name, without whose it is
+import { kernelNetName } from "../../web/places/agents/names.mjs";   // a kernel member's name, the same on both network modules
 
 // An agent's address on a network: <pod-seat>@<rig>@<location>, three parts, compared byte-exact (a computer seat's is its Core session
 // name and its machine's id, e.g. advisor-lead@kernel@host-1a2b3c4d; a chat's is the hub's, e.g. ada@chats@claude). The same address with
@@ -67,27 +67,7 @@ const fallbackName = (session) => {
   const rest = String(session).split("@")[0].replace(/^cus-[a-z0-9]+-/i, "");
   return rest && !/cus-|cus_|@/i.test(rest) ? rest : "Unnamed agent";
 };
-// A kernel's member on the network, by kernelNameOf (the one kernel mapping). The network's own label wins when it's a real name; a label
-// that's only the seat, its logical id, seat@rig, the address or a bare kernel name ("Advisor", "Operator") isn't one. Otherwise another
-// computer's Advisor, Operator or Queue worker reads "<Name> · <place>": the name the network gives its computer (runsOn.machine: the one
-// its person gave it, or the machine's own name), unless that's only an id; else the address's location. The roster names no network's
-// default Advisor, so none reads plain. This computer's own (own) reads its kernel name alone. Null for any other agent. The address stays
-// the address.
-const KERNEL_NAMES = Object.values(KERNEL_TEAM).map((m) => m.name);
-// A machine name that's only an id: Core's machine id (host-<hex>), a bare hex or uuid, an IP address.
-const ID_ONLY = /^(?:host-[0-9a-f]{6,}|[0-9a-f]{8,}(?:-[0-9a-f]{4,})*|(?:ip-)?\d{1,3}(?:[.-]\d{1,3}){3})$/i;
-const kernelNetName = (s, label, own = false) => {
-  const session = String(s?.session ?? ""), k = kernelNameOf(session);
-  if (!k) return null;
-  const [seat, rig, location = ""] = session.split("@");
-  // The network's label, without whose it is (that's read from the label itself): a real name is that name; only its seat or kernel name
-  // is no name. What this returns is shown whole (listedName), so a label's suffix never rides along.
-  const named = label ? splitRosterName(label).name || label : "";
-  if (named && ![seat, seat.replace("-", "."), `${seat}@${rig}`, session, ...KERNEL_NAMES].includes(named)) return named;
-  if (own) return k;
-  const machine = text(s?.runsOn?.machine, 80), place = (machine && !ID_ONLY.test(machine) && !machine.includes("@") ? machine : "") || location;
-  return place ? `${k} · ${place}` : k;
-};
+// A kernel's member on the network: kernelNetName (names.mjs), one rule for this module and the hub module (server.mjs).
 /** The network a binding is on: Core's networkId for it (the hub's answer), or null until the hub has said it. */
 const networkOf = (b) => (typeof b?.networkId === "string" && NETWORK_ID.test(b.networkId) ? b.networkId : null);
 /** Is this roster session on network `id`. The roster is the bound network's own (rig_team through Core's binding), so a three-part address
