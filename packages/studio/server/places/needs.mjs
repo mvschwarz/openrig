@@ -1563,8 +1563,13 @@ async function answer(c, body, { daemon, json, res }) {
   const saved = (outcome === "recorded" || (mixed && outcome === "partial")) && decidedNow && !machine && !judging && !alreadyDone && !stepsOnly(it) && !it?.contextRepair
     ? await decide(c, daemon, mixed ? { ...it, ask: { ...it.ask, questions: realQs } } : it, body, actor) : null;
   // Where Core put the answer that closed the ask: back to the asker as a new row (delivered), or kept on the ask itself because this
-  // OpenRig doesn't know the asker's rig (Core's createdQitemId is then the ask's own id). A receipt says "told" only when delivered (A2).
-  const closedBy = afterItem?.open === false && typeof last?.createdQitemId === "string" ? (last.createdQitemId === id ? "kept" : "delivered") : null;
+  // OpenRig doesn't know the asker's rig. A receipt says "told" only when delivered (A2). Kept is Core's own word for it ("Your answer is
+  // kept on …"), never its own id alone: a runner's permission request and a host pairing ask are answered in the ask too, read there by
+  // their runner or poll, and those keep their sent-to line (createHumanAnswer; dev60-review's C1 on #5538).
+  const keptSaid = typeof last?.answer?.message === "string" && /\bis kept on\b/.test(last.answer.message)
+    && !(Array.isArray(now.row?.tags) && now.row.tags.includes("runner-permission"));
+  const closedBy = afterItem?.open === false && typeof last?.createdQitemId === "string"
+    ? (last.createdQitemId !== id ? "delivered" : keptSaid ? "kept" : null) : null;
   // On another machine: what happened next there (the agent has the answer; the work it was holding up), for the card to show and link.
   const next = machine && askerAddr && (outcome === "recorded" || outcome === "already") ? await continuation(daemon, machine, askerAddr, id, heldIds) : null;
   // And Studio's own note of it, so Decided finds this answer again after a reload (home's Decided reads home's Core only). The answer

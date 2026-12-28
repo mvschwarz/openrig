@@ -730,7 +730,10 @@ function mixedCore() {
     if (b.expectedRevision !== undefined && b.expectedRevision !== r.decisionRevision) return { status: 409, body: { message: "stale" } };
     const answers = { ...(r.humanAnswers ?? {}), [b.questionId]: b.optionId }, done = Object.keys(answers).length === r.humanQuestions.length;
     core.rows.set(r.qitemId, { ...r, humanAnswers: answers, decisionRevision: `rm${++n}`, ...(done ? { state: "done", answers: [{ by: b.actorSession, at: "2026-11-23T04:41:07Z", text: "set" }] } : {}) });
-    return { status: 200, body: { ok: true, ...(done ? { createdQitemId: core.kept ? b.qitemId : "qitem-20261123050000-reply0001" } : {}) } };
+    // Core's answer: a new row back to the asker, or the ask's own id. Its own id comes back for a kept answer (the asker's rig unknown here,
+    // with Core's "Your answer is kept on …" message) and for a runner's permission request or a host pairing ask (answered in the ask).
+    return { status: 200, body: { ok: true, ...(done ? { createdQitemId: core.kept || core.ownAsk ? b.qitemId : "qitem-20261123050000-reply0001",
+      answer: { outcome: "answered", unanswered: [], ...(core.kept ? { message: `Your answer is kept on ${b.qitemId}. It couldn't go back to dev-review@greystone: this OpenRig doesn't know that seat's rig, and the ask's history says so.` } : {}) } } : {}) } };
   };
   return core;
 }
@@ -756,6 +759,21 @@ test("an answer Core kept on the ask (the asker's rig unknown here) is said kept
   const r = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, shape: it.shape, choices: { nas: "done" }, operationId: "op-kept-0001", viewKey: "maya" } });
   assert.equal(r.body.outcome, "recorded", JSON.stringify(r.body));
   assert.equal(r.body.kept, true); assert.equal(r.body.delivered, undefined);
+});
+
+test("a runner's permission prompt answered in its ask (Core's own id, no kept message) is never said kept (dev60-review C1 on #5538)", async () => {
+  const core = mixedCore(), cfg = cfgOf(); core.ownAsk = true;
+  core.rows.set(ASK, { ...core.rows.get(ASK), tags: [...(core.rows.get(ASK).tags ?? []), "runner-permission"], humanAnswers: { q1: "sqlite" } });
+  const it = (await call(needs, core.d, cfg, { p: "/items" })).body.items.find((i) => i.id === ASK);
+  const r = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, shape: it.shape, choices: { nas: "done" }, operationId: "op-perm-0001", viewKey: "maya" } });
+  assert.equal(r.body.outcome, "recorded", JSON.stringify(r.body));
+  assert.equal(r.body.kept, undefined, "answered in its ask, where its runner reads it: not kept"); assert.equal(r.body.delivered, undefined);
+  // The same own id with no runner tag but no kept message either (a host pairing ask): not kept.
+  const core2 = mixedCore(), cfg2 = cfgOf(); core2.ownAsk = true;
+  core2.rows.set(ASK, { ...core2.rows.get(ASK), humanAnswers: { q1: "sqlite" } });
+  const it2 = (await call(needs, core2.d, cfg2, { p: "/items" })).body.items.find((i) => i.id === ASK);
+  const r2 = await call(needs, core2.d, cfg2, { method: "POST", p: "/answer", body: { id: ASK, revision: it2.revision, shape: it2.shape, choices: { nas: "done" }, operationId: "op-pair-0001", viewKey: "maya" } });
+  assert.equal(r2.body.kept, undefined, "Core's own id alone never means kept");
 });
 
 // A kernel's asks carry a mission (and slice) tag but no project. A mission with no project is still an area: the card offers the
