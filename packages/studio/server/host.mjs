@@ -1850,10 +1850,18 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // folders). Absent (an older Core) stays absent, so it never reads as "can't tell".
         ...(typeof x.readable === "boolean" || x.readable === null ? { readable: x.readable } : {}) })) };
   };
-  const earlierAnswer = (code, c) => (code === 200 && c?.gone ? { ok: false, gone: true } : code === 200 && c?.supported === false ? { ok: false, supported: false }
+  /** Whether a paged answer confirms the window it was asked for: one that asked a place (before, or forward) needs the provider's record
+   *  token back, the one it named when it named one. An older provider ignores the place and sends its newest messages with no token; taken
+   *  as the asked window they'd show twice and close a stretch still unread. A valid final page needs no olderFrom. @param {any} asked @param {any} c */
+  const confirmsPage = (asked, c) => !asked || (asked.before === undefined && asked.forward === undefined)
+    || (typeof c?.generation === "string" && /^[0-9a-f]{16}$/.test(c.generation) && (asked.generation === undefined || asked.generation === c.generation));
+  /** A paged answer that can't confirm its window: refused, as a read that failed (the page offers Try again; a newer provider answers it). */
+  const UNCONFIRMED_PAGE = Object.freeze({ ok: false, error: "window_unconfirmed", why: "The conversation couldn't be read." });
+  const earlierAnswer = (code, c, asked = null) => (code === 200 && c?.gone ? { ok: false, gone: true } : code === 200 && c?.supported === false ? { ok: false, supported: false }
     // Core's own code (its read and its host read-through keep it: session_not_for_node, record_gone, record_unreadable, ...), so the
     // page can tell a definite refusal from one worth a Try again. Only a short known-shaped word, never free text.
     : code !== 200 ? { ok: false, why: c?.reason ?? "This agent's earlier session couldn't be read.", ...codeOf(c) }
+    : !confirmsPage(asked, c) ? { ...UNCONFIRMED_PAGE }
     : { ok: true, windowed: c.windowed === true, ...windowFacts(c), messages: chatMessages(c.messages) });
   /** olderFrom: where a record read goes further back (a page back reads the window ending there, with the answer's generation token).
    *  Only a whole offset and a 16-hex token pass. An older conversation provider sends neither, and the page then offers no page back. @param {any} c */
@@ -1906,8 +1914,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       ...(Number.isSafeInteger(c.search.total) && c.search.total >= 0 ? { total: c.search.total } : {}) };
   };
   /** A page forward's answer: its messages, and where the next page forward begins (none: it reached the newest window). */
-  const forwardAnswer = (/** @type {number} */ code, /** @type {any} */ c, /** @type {any} */ labels = null) => (code !== 200
+  const forwardAnswer = (/** @type {number} */ code, /** @type {any} */ c, /** @type {any} */ labels = null, /** @type {any} */ asked = null) => (code !== 200
     ? { ok: false, why: c?.reason ?? "The conversation couldn't be read.", ...codeOf(c) }
+    : !confirmsPage(asked, c) ? { ...UNCONFIRMED_PAGE }
     : { ok: true, ...windowFacts(c), messages: chatMessages(c.messages, labels), ...(Number.isSafeInteger(c.laterFrom) && c.laterFrom >= 0 ? { laterFrom: c.laterFrom } : {}) });
   const pairedSeat = async (id, seat) => {
     const mp = await placeFor("machines");
@@ -3252,7 +3261,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const mp = await placeFor("machines"), get = (x) => daemon(x);
           const list = typeof mp?.machines === "function" ? await within(mp.machines(get).catch(() => null)) : null;
           mark("machines");
-          if (list === LATE || !Array.isArray(list?.machines)) return tooSlow();
+          if (list === LATE || !Array.isArray(list?.machines) || list.why) return tooSlow();   // a failed list (its why) is a slow link, never absence
           mach = list.machines.find((x) => x.id === mid);
           if (!mach) return json(res, 404, { ok: false, why: "That machine isn't connected to your Studio." });
           const ag = typeof mp?.agents === "function" ? await within(mp.agents(get, mach.id).catch(() => null)) : null;
@@ -3295,10 +3304,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             // Core marks a session current only while the seat runs: a stopped seat has none, and its last conversation is the newest earlier one.
             ...(Array.isArray(ss.earlier) && ss.earlier.length ? { earlier: true } : {}) });
           // The record gets what's left of the deadline (box-chat's own press deadline is never longer).
-          const [code, c] = await call(viewer, `remote/${mach.id}/${seat}/earlier/${cid}`, { ...back, pressMs: Math.max(1, budgetEnd - Date.now()) });
+          // Held to the same deadline here too: a provider that ignores pressMs (an older one) never keeps the press past its budget.
+          const got = await within(call(viewer, `remote/${mach.id}/${seat}/earlier/${cid}`, { ...back, pressMs: Math.max(1, budgetEnd - Date.now()) }));
+          if (got === LATE) return tooSlow();
+          const [code, c] = got;
           mark("record");
-          if (look || fwd) return json(res, 200, { ...shape(code, c), current: true });
-          const ea = earlierAnswer(code, c);
+          if (look) return json(res, 200, { ...shape(code, c), current: true });
+          if (fwd) return json(res, 200, { ...forwardAnswer(code, c, null, back), current: true });
+          const ea = earlierAnswer(code, c, back);
           // Its own words: box-chat's reason names an earlier session (a paired Core refusing the read: 401).
           // Except a read too slow for the link: box-chat's own words say that, and what fixes it.
           if (ea.ok === false && ea.why && ea.error !== "older_core_too_slow" && ea.error !== "read_too_slow" && ea.error !== "conversation_too_slow") ea.why = "This agent's conversation couldn't be read.";
@@ -3306,8 +3319,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         }
         const sid = url.searchParams.get("session") ?? "";
         if (!/^[A-Za-z0-9_-]{1,64}$/.test(sid)) return json(res, 404, { ok: false, why: "That earlier session isn't this agent's." });
-        const [ecode, ec] = await call(viewer, `remote/${mach.id}/${seat}/earlier/${sid}`, { ...back, pressMs: Math.max(1, budgetEnd - Date.now()) });
-        return json(res, 200, look || fwd ? shape(ecode, ec) : earlierAnswer(ecode, ec));
+        const egot = await within(call(viewer, `remote/${mach.id}/${seat}/earlier/${sid}`, { ...back, pressMs: Math.max(1, budgetEnd - Date.now()) }));
+        if (egot === LATE) return tooSlow();
+        const [ecode, ec] = egot;
+        return json(res, 200, look ? shape(ecode, ec) : fwd ? forwardAnswer(ecode, ec, null, back) : earlierAnswer(ecode, ec, back));
       }
       // A paired machine's agent's Terminal (Core's relay): the same answer as a local agent's, with that machine's socket. It
       // carries no screen text and no size: the screen comes only through the socket, and no pane size is read for a seat on another machine.
@@ -3395,8 +3410,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           // A page back's answer is the earlier routes' shape: its refusal keeps the code (the page tells a change from a passing failure),
           // and it carries no Send facts (the thread's own read does).
           if (look) return json(res, 200, searchAnswer(code, c));
-          if (fwd) return json(res, 200, forwardAnswer(code, c, await labelsFor(await viewerKey(req))));
+          if (fwd) return json(res, 200, forwardAnswer(code, c, await labelsFor(await viewerKey(req)), back));
           if (back.before !== undefined) return json(res, 200, code !== 200 ? { ok: false, why: c?.reason ?? "The conversation couldn't be read.", ...codeOf(c) }
+            : !confirmsPage(back, c) ? { ...UNCONFIRMED_PAGE }
             : { ok: true, ...windowFacts(c), messages: chatMessages(c.messages, await labelsFor(await viewerKey(req))) });
           // box-chat's can't-confirm answer carries terminal:true: its reason is the whole sentence, and the page offers the
           // agent's Terminal.
@@ -3421,7 +3437,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const back = look || fwd || pageBack(url.searchParams);
           if (!back) return json(res, 400, { ok: false, why: PLACE_UNREADABLE });
           const [code, c] = await call(viewer, `${a.key}/earlier/${sid}`, { ...named(a), ...back });
-          return json(res, 200, look ? searchAnswer(code, c) : fwd ? forwardAnswer(code, c) : earlierAnswer(code, c));
+          return json(res, 200, look ? searchAnswer(code, c) : fwd ? forwardAnswer(code, c, null, back) : earlierAnswer(code, c, back));
         }
         if (what === "send" && req.method === "POST") {
           // Attribution: this computer's owner on its own page (the configured customer caller); the browser's person pick is a view.

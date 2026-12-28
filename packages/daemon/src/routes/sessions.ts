@@ -993,7 +993,7 @@ type FindHit = { offset: number; bytes: number; line?: string; head?: string; lo
  *  a longer one by its offset, size and first FIND_HEAD bytes (long). -> hits, scannedFrom (the line start down to which every
  *  line was examined: the next scan ends there), done (since reached). `end` must be a line start or the record's end. */
 async function findInRecord(handle: import("node:fs/promises").FileHandle, o: { since: number; end: number; literal: string;
-  maxHits?: number; maxMs?: number; maxBytes?: number; now?: () => number }): Promise<{ hits: FindHit[]; scannedFrom: number; done: boolean; scannedAt?: string }> {
+  maxHits?: number; maxMs?: number; maxBytes?: number; now?: () => number; signal?: AbortSignal }): Promise<{ hits: FindHit[]; scannedFrom: number; done: boolean; scannedAt?: string }> {
   const pattern = findPattern(o.literal), width = Buffer.byteLength(o.literal), now = o.now ?? Date.now, t0 = now();
   const maxHits = o.maxHits ?? FIND_HITS, maxMs = o.maxMs ?? FIND_MS, maxBytes = o.maxBytes ?? FIND_BYTES, hits: FindHit[] = [];
   let sent = 0;
@@ -1008,6 +1008,7 @@ async function findInRecord(handle: import("node:fs/promises").FileHandle, o: { 
   let e = o.end, chunks = 0;
   while (e > o.since && !full()) {
     if (chunks++ && now() - t0 >= maxMs) break;
+    if (o.signal?.aborted) break;   // its reader has gone: no one reads the rest
     const s = Math.max(o.since, e - FIND_CHUNK), buf = await read(s, e);
     // The first line start inside the chunk; its last byte is the newline that ends the line before e, which starts no line in it.
     const nl = s === o.since ? -1 : buf.subarray(0, buf.length - 1).indexOf(0x0a);
@@ -1124,8 +1125,11 @@ function serveNativeRecord(c: Context, o: {
  *  for the scan, so a record replaced since its identity read is refused, never scanned). The answer carries the identity, `find`
  *  (echoed, so a caller can tell a Core that scans from one that served a suffix), the hits, scannedFrom and done. */
 async function findAnswer(c: Context, o: { fs: typeof import("node:fs"); path: string; sessionId: string; runtime: string; since: number;
-  find: string; end: number; totalBytes: number; generationId: string; receipt: Record<string, unknown>; stat: import("node:fs").Stats }): Promise<Response> {
-  const release = await findSlots.take();
+  find: string; end: number; totalBytes: number; generationId: string; receipt: Record<string, unknown>; stat: import("node:fs").Stats;
+  assertCurrent?: () => void }): Promise<Response> {
+  // A reader that has gone (its request aborted) leaves the line, and a scan it started stops (createScanSlots, findInRecord).
+  const signal: AbortSignal | undefined = c.req.raw?.signal;
+  const release = await findSlots.take(signal);
   if (!release) return c.json({ error: "find_busy", message: "This machine is already searching other conversations; try again in a moment." }, 503);
   let handle: import("node:fs/promises").FileHandle;
   try { handle = await o.fs.promises.open(o.path, "r"); } catch (err) { release(); throw err; }
@@ -1134,7 +1138,10 @@ async function findAnswer(c: Context, o: { fs: typeof import("node:fs"); path: s
     if (now.dev !== o.stat.dev || now.ino !== o.stat.ino || now.birthtimeMs !== o.stat.birthtimeMs || now.size < o.end) {
       return c.json({ error: "record_changed", message: "The record changed while it was being searched." }, 409);
     }
-    const found = await findInRecord(handle, { since: o.since, end: o.end, literal: o.find });
+    // The occupant checked again now the scan starts: the seat may have changed occupant while this waited for a slot, and the file being the
+    // same one says nothing about that (CodeRabbit on #5312). A change throws, refused by the route as at the first check.
+    o.assertCurrent?.();
+    const found = await findInRecord(handle, { since: o.since, end: o.end, literal: o.find, signal });
     return c.json({ generationId: o.generationId, sessionId: o.sessionId, runtime: o.runtime, totalBytes: o.totalBytes, ...o.receipt,
       find: o.find, hits: found.hits, scannedFrom: found.scannedFrom, done: found.done, ...(found.scannedAt ? { scannedAt: found.scannedAt } : {}) });
   } finally {

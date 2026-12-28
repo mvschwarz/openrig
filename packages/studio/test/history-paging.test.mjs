@@ -378,3 +378,79 @@ test("a first read cut by a slow link names the machine and says it's trying aga
   assert.equal(readFailWords(slow, undefined, null, 5), "The link to that machine is too slow to read this conversation just now. Trying again…");
   assert.equal(readFailWords({ ok: false, why: "Core refused it." }, "Studio Mac", null, 5), "The conversation couldn't be read: Core refused it.", "anything else, as before");
 });
+
+// A provider that ignores the place asked for (an older one after a rollback, with a paging tab still open) sends its newest messages with no
+// paging token. Taken as the asked window they'd show twice and close a stretch still unread: a paged read needs the provider's token back,
+// the one it named, or it's refused as a read that failed. A valid final page (no olderFrom) still passes.
+test("a page back or forward that can't confirm its window is refused, on every route; a final page with its token passes", async (t) => {
+  forgetPairedSessions?.();
+  let gen = null;   // null: the provider sends no token; a string: that token
+  const { get } = await serve(t, () => [200, { windowed: true, ...(gen ? { generation: gen } : {}), messages: [{ id: "n1", from: "agent", text: "newest" }] }]);
+  const T = "0123456789abcdef", L = encodeURIComponent("lead@team");
+  const routes = [`/api/studio/agents/${L}/conversation?before=5000&generation=${T}`, `/api/studio/agents/${L}/earlier?session=01OLD&before=5000&generation=${T}`,
+    `/api/studio/machines/peer/agents/${SEAT}/current?before=5000&generation=${T}`, `/api/studio/machines/peer/agents/${SEAT}/earlier?session=01POLD&before=5000&generation=${T}`,
+    `/api/studio/agents/${L}/conversation?forward=200&forwardUntil=900&generation=${T}`, `/api/studio/agents/${L}/earlier?session=01OLD&forward=200&generation=${T}`];
+  for (const route of routes) {
+    gen = null; let r = await get(route);
+    assert.deepEqual([r.status, r.body.ok, r.body.error, "messages" in r.body], [200, false, "window_unconfirmed", false], `${route}: no token`);
+    gen = "fedcba9876543210"; r = await get(route);
+    assert.deepEqual([r.body.ok, r.body.error], [false, "window_unconfirmed"], `${route}: another record's token`);
+    gen = T; r = await get(route);
+    assert.equal(r.body.ok, true, `${route}: its own token, and no olderFrom (a final page)`);
+  }
+  // Not paged (the newest window): no token needed, as before.
+  gen = null;
+  assert.equal((await get(`/api/studio/agents/${L}/earlier?session=01OLD`)).body.ok, true);
+});
+
+// A machines list that failed (machines.mjs: { machines: [], why }) is a slow link, never "that machine isn't connected": only a complete list
+// can say a machine is absent (CodeRabbit on #5312).
+test("a paired agent's read when the machines list failed: a slow link, never 'not connected'; a complete list without it still is", async (t) => {
+  const make = async (list) => {
+    const chat = { handle: async (req, verb) => (verb === "roster" ? [200, { groups: [{ agents: AGENTS }] }] : [200, { messages: [] }]) };
+    const machines = { machines: async () => list, agents: async () => ({ status: 404, body: {} }) };
+    const cfg = { origins: [], dataDir: null, ...CFG };
+    const h = await createHost(cfg, { boxChat: chat, accessGate: null, places: { machines }, fetchImpl: async () => new Response("{}", { status: 404 }) });
+    const srv = http.createServer(h); await new Promise((r) => srv.listen(0, "127.0.0.1", r)); t.after(() => srv.close()); cfg.port = srv.address().port;
+    const r = await fetch(`http://127.0.0.1:${srv.address().port}/api/studio/machines/peer/agents/${SEAT}/current`);
+    return { status: r.status, body: await r.json() };
+  };
+  const failed = await make({ machines: [], why: "The machines couldn't be read just now." });
+  assert.deepEqual([failed.status, failed.body.ok, failed.body.error], [200, false, "conversation_too_slow"]);
+  const complete = await make({ machines: [{ id: "other", name: "other" }] });
+  assert.equal(complete.status, 404, "a complete list without it: not connected");
+});
+
+// A provider that ignores pressMs (an older one) and hangs on the record read: the press still ends at its deadline, as too slow, never left
+// waiting (CodeRabbit on #5312).
+test("a paired press whose record read hangs ends at its deadline as too slow", async (t) => {
+  forgetPairedSessions?.();
+  const chat = { handle: async (req, verb) => {
+    if (verb === "roster") return [200, { groups: [{ agents: AGENTS }] }];
+    if (verb === "remote/peer/work-builder@peerwork/sessions") return [200, { supported: true, host: "peer", sessions: [{ id: "01PCUR", current: true, startedAt: "2026-12-19T10:00:00.000Z" }, { id: "01POLD", current: false, startedAt: "2026-12-18T10:00:00.000Z" }] }];
+    if (/\/earlier\//.test(verb)) return new Promise(() => {});   // never answers
+    return [200, { messages: [] }]; } };
+  const machines = { machines: async () => ({ machines: [{ id: "peer", name: "peerwork" }] }),
+    agents: async (_get, id) => (id === "peer" ? { status: 200, body: { machine: { id }, agents: [{ seat: "work-builder@peerwork" }] } } : { status: 404, body: {} }) };
+  const cfg = { origins: [], dataDir: null, ...CFG, pairedPressMs: 600, pairedOpenMs: 600 };
+  const h = await createHost(cfg, { boxChat: chat, accessGate: null, places: { machines }, fetchImpl: async () => new Response("{}", { status: 404 }) });
+  const srv = http.createServer(h); await new Promise((r) => srv.listen(0, "127.0.0.1", r)); t.after(() => srv.close()); cfg.port = srv.address().port;
+  const o = `http://127.0.0.1:${srv.address().port}`;
+  await (await fetch(`${o}/api/studio/agents`)).json();
+  for (const p of [`/current?before=5000&generation=0123456789abcdef`, `/earlier?session=01POLD&before=5000&generation=0123456789abcdef`]) {
+    const t0 = Date.now(), r = await (await fetch(`${o}/api/studio/machines/peer/agents/${SEAT}${p}`)).json();
+    assert.deepEqual([r.ok, r.error], [false, "read_too_slow"], p);
+    assert.ok(Date.now() - t0 < 3000, `${p}: ended at its deadline (${Date.now() - t0} ms)`);
+  }
+});
+
+// Back while a gap fill is pending would restore the saved pages without the stretch it's reading and move the epoch, so the fill's result
+// and the newer window queued behind it would be thrown away (CodeRabbit on #5312). Back waits for the fill, as it waits for a press, and the
+// search bar redraws when either ends.
+test("Back waits for a pending gap fill as for a press, and its bar redraws once both are idle", async () => {
+  const src = (await import("node:fs")).readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /const was = search\.saved; if \(!was \|\| older\.busy \|\| older\.filling\) return;/);
+  assert.equal((src.match(/data-search-back \?disabled=\$\{!!older\.busy \|\| !!older\.filling\}/g) ?? []).length, 2, "both Back buttons wait for it");
+  assert.match(src, /searchBusy = !!older\.busy \|\| !!older\.filling;/);
+  assert.match(src, /if \(searchBusy !== \(!!older\.busy \|\| !!older\.filling\)\) renderSearch\(\);/);
+});

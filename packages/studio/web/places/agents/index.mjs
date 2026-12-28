@@ -1289,7 +1289,9 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     markHit(hit);
   };
   const backFromJump = async () => {
-    const was = search.saved; if (!was || older.busy) return;
+    // Not while a gap fill is pending either: Back would restore the saved pages without the stretch it's reading and move the epoch, so the
+    // fill's result (and the newer window queued behind it) would be thrown away, leaving an unmarked gap (CodeRabbit on #5312). It waits.
+    const was = search.saved; if (!was || older.busy || older.filling) return;
     search.saved = null; search.hitId = ""; marked = null; search.folded = false;
     const gone = older.pages;
     // What the newest window moved on over while the person was away stays to be read (Show later messages), never a silent hole.
@@ -1311,12 +1313,12 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   const who = (/** @type {any} */ h) => (h.from === "user" ? "You" : h.from === "tool" ? SEARCH_WORDS.tool : a.name);
   let searchBusy = false;
   function renderSearch() {
-    searchBusy = !!older.busy;   // what its Back shows (disabled while a read is in flight); draw redraws it once that's stale
+    searchBusy = !!older.busy || !!older.filling;   // what its Back shows (disabled while a read is in flight); draw redraws it once that's stale
     if (!searchEl || !searching) return;
     if (!search.open) { render(html`<p class="sub v2a-search-open"><button class="or-link" type="button" data-search-open @click=${() => { search.open = true; renderSearch(); /** @type {HTMLInputElement | null} */ (searchEl.querySelector("[data-search-q]"))?.focus(); }}>${SEARCH_WORDS.open}</button></p>`, searchEl); return; }
     if (search.folded) {
       // Folded after a hit opened: one line, so the thread around the hit has the room.
-      render(html`${search.note ? html`<p class="sub" role="status" data-search-note>${search.note}</p>` : nothing}<p class="sub v2a-search-bar" data-search-folded>${SEARCH_WORDS.count(search.hits.length, search.done)} · <button class="or-link" type="button" data-search-show @click=${() => { search.folded = false; renderSearch(); }}>${SEARCH_WORDS.show}</button>${search.saved ? html` · <button class="or-link" type="button" data-search-back ?disabled=${!!older.busy} @click=${backFromJump}>${SEARCH_WORDS.back}</button>` : nothing} · <button class="or-link" type="button" data-search-close @click=${() => { search.open = false; search.on = false; search.folded = false; renderSearch(); }}>${SEARCH_WORDS.close}</button></p>`, searchEl);
+      render(html`${search.note ? html`<p class="sub" role="status" data-search-note>${search.note}</p>` : nothing}<p class="sub v2a-search-bar" data-search-folded>${SEARCH_WORDS.count(search.hits.length, search.done)} · <button class="or-link" type="button" data-search-show @click=${() => { search.folded = false; renderSearch(); }}>${SEARCH_WORDS.show}</button>${search.saved ? html` · <button class="or-link" type="button" data-search-back ?disabled=${!!older.busy || !!older.filling} @click=${backFromJump}>${SEARCH_WORDS.back}</button>` : nothing} · <button class="or-link" type="button" data-search-close @click=${() => { search.open = false; search.on = false; search.folded = false; renderSearch(); }}>${SEARCH_WORDS.close}</button></p>`, searchEl);
       return;
     }
     const list = search.hits.map((h) => html`<li><button class="or-link v2a-search-hit" type="button" data-search-hit=${h.offset} @click=${() => jumpTo(h)}><span class="sub">${who(h)}${h.at ? ` · ${when(h.at)}` : ""}</span> ${h.skipped === "too_long" ? SEARCH_WORDS.tooLong : h.snippet}</button></li>`);
@@ -1325,7 +1327,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
       <button class="or-btn small" type="submit" ?disabled=${search.busy}>${search.busy && !search.hits.length ? SEARCH_WORDS.searching : SEARCH_WORDS.go}</button>
       <label class="sub"><input type="checkbox" data-search-tools .checked=${search.tools} @change=${(/** @type {any} */ e) => { search.tools = e.target.checked; }}> ${SEARCH_WORDS.tools}</label>
       <button class="or-link" type="button" data-search-close @click=${() => { search.open = false; search.on = false; renderSearch(); }}>${SEARCH_WORDS.close}</button></form>
-      ${search.saved ? html`<p class="sub"><button class="or-link" type="button" data-search-back ?disabled=${!!older.busy} @click=${backFromJump}>${SEARCH_WORDS.back}</button></p>` : nothing}
+      ${search.saved ? html`<p class="sub"><button class="or-link" type="button" data-search-back ?disabled=${!!older.busy || !!older.filling} @click=${backFromJump}>${SEARCH_WORDS.back}</button></p>` : nothing}
       ${search.err ? html`<p class="sub" role="status" data-search-cant>${search.err}</p>` : nothing}
       ${waitingHit ? html`<p class="sub" role="status" data-search-waiting>${SEARCH_WORDS.waiting}</p>` : nothing}
       ${search.asked && !search.err && !search.on && !(search.busy && !search.hits.length) ? html`<p class="sub" role="status" data-search-count>${search.hits.length ? SEARCH_WORDS.count(search.hits.length, search.done) : search.done ? SEARCH_WORDS.none : search.busy ? SEARCH_WORDS.searching : SEARCH_WORDS.noneSoFar}</p>` : nothing}
@@ -1566,7 +1568,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     render(olderBar(), f.earlier); render(hello, f.hello); render(laterBar(), f.later);
     // The search bar's Back is drawn disabled while a read is in flight, and a press's end redraws only the thread: drawn during that read,
     // Back stayed disabled after it, so Back did nothing (seen under load in the paging harness). Redrawn once stale.
-    if (searchBusy !== !!older.busy) renderSearch();
+    if (searchBusy !== (!!older.busy || !!older.filling)) renderSearch();
     remark();
     // A hit that waited for a read in flight opens now that the paging is idle again.
     if (waitingHit && older.loaded && !older.busy) { const h = waitingHit; waitingHit = null; setTimeout(() => { if (!signal.aborted) jumpTo(h); }, 0); }

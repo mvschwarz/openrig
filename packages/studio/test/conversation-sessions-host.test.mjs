@@ -145,7 +145,7 @@ test("a paired agent: a list that fails or is slow says the link is too slow, ne
   const never = () => new Promise(() => {});
   const chat = { handle: async (_req, verb, _body, options = {}) => verb === "roster" ? [200, { groups: [{ agents: AGENTS }] }]
     : verb === "remote/peer/work-builder@peerwork/sessions" ? (sessionsMode === "hang" ? never() : [200, { supported: true, host: "peer", sessions: [{ id: "01PNEW", current: true, startedAt: "2026-12-04T23:00:00.000Z" }] }])
-    : verb === "remote/peer/work-builder@peerwork/earlier/01PNEW" ? (pressMs = options.pressMs ?? null, [200, { windowed: true, messages: [{ from: "user", text: "Hi", at: "2026-12-04T23:01:00.000Z" }] }])
+    : verb === "remote/peer/work-builder@peerwork/earlier/01PNEW" ? (pressMs = options.pressMs ?? null, [200, { windowed: true, generation: "0123456789abcdef", messages: [{ from: "user", text: "Hi", at: "2026-12-04T23:01:00.000Z" }] }])   // a paging provider's token (a paged answer must confirm its window)
     : [200, { messages: [] }] };
   const machines = { machines: async () => ({ machines: [{ id: "peer", name: "peerwork" }] }),
     agents: async () => { agentReads++;
