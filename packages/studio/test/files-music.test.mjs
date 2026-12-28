@@ -225,8 +225,10 @@ test("a redraw of the page doesn't take the player from a quick look playing ano
   assert.equal(here.textContent, "Play this song instead");
   assert.equal(here.attrs["aria-label"], "Play this song instead: 2-noon", "its accessible name starts with its visible words, then which song");
   // A click is a tap, even where the browser says nothing of one (no userActivation flag at all).
+  look.a.playing = false;
   navigator.userActivation = undefined; here.fire("click"); navigator.userActivation = { isActive: false };
   assert.deepEqual(redrawn.slot.children, [look.a], "a click on it takes it");
+  assert.equal(look.a.playing, true, "and plays it at once, with no second tap");
   assert.equal(look.a.src, "/raw/album/2-noon.m4a");
   assert.deepEqual(gained, ["page"], "then the page's own queue and steps");
   P.step(1);

@@ -181,7 +181,7 @@ export function attachPlayer(slot, { track, url, urlOf, go, signal, taken, gaine
   if (!same) { S.cur = keyOf(track); S.name = track.name; S.resume = false; a.src = url; a.setAttribute("aria-label", track.name); }
   slot.replaceChildren(a);
   unwatch();
-  if (!same && globalThis.navigator?.userActivation?.isActive) {
+  if (!same && (tapped || globalThis.navigator?.userActivation?.isActive)) {
     playback();
     void a.play().catch(() => { /* the browser wants another tap: the page shows the player */ });
   }
