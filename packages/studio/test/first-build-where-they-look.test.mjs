@@ -66,6 +66,8 @@ test("the kernel's own members read by their names in a conversation (From Opera
   // One blocker releasing several parked rows: Core groups them into one wake (queue-repository), still OpenRig's own.
   const grouped = block(deliveredBlocks(env("operator-agent@kernel", "Blocker qitem-20261120090000-dddddddddddddddd resolved; 2 parked qitems are pending:\n- qitem-20261120090000-eeeeeeeeeeeeeeee\n- qitem-20261120090000-ffffffffffffffff\nResume each row's recorded continuation and update the row.")));
   assert.equal(grouped.sender, "OpenRig", "a grouped Core wake is OpenRig's too");
+  assert.equal(grouped.event, true, "and one quiet event line, as the one-row wake is, never a bubble with raw row ids");
+  assert.equal(grouped.summary, "OpenRig let it know something it was waiting on is done.");
   const added = block(deliveredBlocks(env("operator-agent@kernel", "Blocker qitem-20261120090000-dddddddddddddddd resolved; 2 parked qitems are pending:\n- qitem-20261120090000-eeeeeeeeeeeeeeee\n- qitem-20261120090000-ffffffffffffffff\nResume each row's recorded continuation and update the row.\nAlso, the seat's own words.")));
   assert.equal(added.sender, "Operator", "words after Core's grouped wake are the seat's");
 });

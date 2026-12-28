@@ -1071,7 +1071,9 @@ const NUDGES = [
   [new RegExp(`^Wake timer fired for parked qitem ${QID}\\. Resume the recorded continuation and update the row\\.`
     + `(?:\\nRecorded continuation(?: \\(the first \\d+ of \\d+ characters; read the rest with rig queue show ${QID} --full\\))?: [^\\n]*\\n${WAKE_HELP})?$`), NUDGE_WORDS.wake],
   [new RegExp(`^Wake timer fired for parked qitems ${QIDS}\\. Resume each row's recorded continuation and update it\\.$`), NUDGE_WORDS.wake],
-  [new RegExp(`^Blocker ${QID} resolved; parked qitem ${QID} is pending\\. Resume the recorded continuation and update the row\\.$`), NUDGE_WORDS.resolved]];
+  [new RegExp(`^Blocker ${QID} resolved; parked qitem ${QID} is pending\\. Resume the recorded continuation and update the row\\.$`), NUDGE_WORDS.resolved],
+  // One blocker releasing several parked rows: Core groups them into one wake (queue-repository), a list of the rows.
+  [new RegExp(`^Blocker ${QID} resolved; \\d{1,4} parked qitems are pending:(?:\\n- ${QID}){2,500}\\nResume each row's recorded continuation and update the row\\.$`), NUDGE_WORDS.resolved]];
 /** The event line for a Core nudge's WHOLE text (surrounding blank space aside), or null. @param {unknown} text */
 export const nudgeLine = (text) => { const t = String(text ?? "").replace(/\r\n/g, "\n").trim(); return NUDGES.find(([r]) => /** @type {RegExp} */ (r).test(t))?.[1] ?? null; };
 // Core's watchdog types a periodic reminder as '[OpenRig watchdog scheduler · policy: periodic-reminder · job: <id>]' (or '· <n> jobs ·

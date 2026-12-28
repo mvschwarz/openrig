@@ -480,7 +480,7 @@ test("Home opened while a general lead starts takes the lead's name from the rea
   const c = { lead: GENERAL, workspace: "Bench", href: ctx.href, live() {}, has: () => false, go() {}, store: { get: (_k, d) => d, set() {} },
     api: async (/** @type {string} */ u) => {
       const p = String(u);
-      if (p.startsWith("/api/places/home/press")) return { ok: true, empty: true, groups: [] };
+      if (p.startsWith("/api/places/home/press")) return { ok: true, empty: true, groups: [], firstDue: { post: { lead: GENERAL, at: new Date(Date.now() + 3_600_000).toISOString() }, front: null, tz: "UTC" } };
       if (p === "/api/studio/agents") return roster;
       if (p === "/api/places/needs/badge") return { count: 0 };
       if (p === "/api/places/needs/workstreams") return { streams: [], known: true };
@@ -491,4 +491,7 @@ test("Home opened while a general lead starts takes the lead's name from the rea
   t.mock.timers.tick(5000); await flush();
   assert.match(el.innerHTML, /Ask Ada to start one\./);
   assert.doesNotMatch(el.innerHTML, /Ask ada-lead to start one/);
+  // The first post's line (who writes it) names the lead the same way, once the roster names it.
+  assert.match(el.innerHTML, /Ada/);
+  assert.doesNotMatch(el.innerHTML, /ada-lead(?!@)/, "never the seat id's prefix as a name");
 });

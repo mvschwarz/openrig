@@ -891,18 +891,22 @@ const home = /** @satisfies {import("../../types").Place} */ ({
       if (lead || dueLead(p.firstDue)) { agents = await rosterRead(ctx); if (signal.aborted) return; }
       const nameOf = (/** @type {string} */ seat) => agents.get(seat)?.name || seat.split("@")[0];
       // Off the viewer's own computer (ctx.has("rigs") is the host's own-computer check), the line names the machine and links Sign-ins.
-      const duty = agents.get(dueLead(p.firstDue));
-      const away = typeof ctx.has === "function" && !ctx.has("rigs") ? { app: appOf(duty), machine: String(ctx.workspace ?? ""), needed: duty?.held?.reason === "signin" } : null;
-      const due = p.empty ? firstDueLine(p.firstDue, { name: nameOf }) : "", needs = due ? needsLine(p.firstDue, { name: nameOf, away }) : "";
-      const needsTpl = needs ? html`<p class="press-needs">${needs}${away ? html` <a class="lnk" href="/accounts">${PWORDS.signins} →</a>` : nothing}</p>` : nothing;
-      const under = !p.empty ? nothing : pressOff(p) ? html`${offTpl(p)}${p.why ? html`<p class="v2-none">${p.why}</p>` : nothing}`
-        : html`<p>${due || PWORDS.firstLine}</p>${needsTpl}${p.why ? html`<p class="v2-none">${p.why}</p>` : nothing}`;
+      // Built from the names as they are now: a roster read later (the lead coming up) names the lead in these lines too, never its seat id.
+      const firstLines = () => {
+        const duty = agents.get(dueLead(p.firstDue));
+        const away = typeof ctx.has === "function" && !ctx.has("rigs") ? { app: appOf(duty), machine: String(ctx.workspace ?? ""), needed: duty?.held?.reason === "signin" } : null;
+        const due = p.empty ? firstDueLine(p.firstDue, { name: nameOf }) : "", needs = due ? needsLine(p.firstDue, { name: nameOf, away }) : "";
+        const needsTpl = needs ? html`<p class="press-needs">${needs}${away ? html` <a class="lnk" href="/accounts">${PWORDS.signins} →</a>` : nothing}</p>` : nothing;
+        return pressOff(p) ? html`${offTpl(p)}${p.why ? html`<p class="v2-none">${p.why}</p>` : nothing}`
+          : html`<p>${due || PWORDS.firstLine}</p>${needsTpl}${p.why ? html`<p class="v2-none">${p.why}</p>` : nothing}`;
+      };
+      const under = !p.empty ? nothing : firstLines();
       if (!p.empty) { render(welcomeTpl({ lead, leadName: lead ? nameOf(lead) : "", under, ctx }), root); return; }
       // Before the first piece: Today, drawn at once and filled as its three reads come back.
       // Home's Ask goes to the kernel's Advisor once the agents answer lists it (askTargetOf), else the lead.
       let askTo = lead, leadUp = /** @type {boolean | null} */ (null), askReading = true;
       const talkTo = () => (askTo ? ctx.href({ agent: askTo, tab: "conv" }) : "");
-      const foot = pressOff(p) ? under : html`<p>${due || PWORDS.firstLine}</p>${needsTpl}${p.why ? html`<p class="v2-none">${p.why}</p>` : nothing}`;
+
       let apps = /** @type {any[] | null} */ ([]), done = /** @type {any[] | null} */ ([]), needsN = /** @type {number | string | null} */ (null), signin = "", signinSure = true;
       let kernelStarting = false;   // no lead configured yet, and Core says its kernel is starting (the host's kernelStarting)
       let kernelFailed = false;   // Core says the kernel's boot failed (the host's kernelFailed)
@@ -915,7 +919,7 @@ const home = /** @satisfies {import("../../types").Place} */ ({
       // The workstreams list is a hint (the one teaching line), read on its own like the other machines: the lead's readiness and the Ask box
       // never wait for it (a paired machine's Press may refresh first). The line appears when it answers.
       Promise.resolve(ctx.api("/api/places/needs/workstreams")).catch(() => null).then((ws) => { if (signal.aborted) return; streamsNone = Array.isArray(ws?.streams) && ws?.known !== false && ws.streams.length === 0; if (streamsNone) drawToday(); });
-      const drawToday = () => { if (!signal.aborted) render(todayTpl({ name: String(ctx.workspace ?? ""), lead, talk: talkTo(), askTo, leadUp, askReading, checking: askReading && checking(), noShell: typeof ctx.has === "function" && ctx.has("noShell"), apps, done, needs: needsN, foot, ctx, signin, signinSure, missed: missedTpl(p, ctx, nameOf), machines, blocked, signinOk, providers, signedIn, kernelStarting, kernelFailed, streamsNone, streamsWho: askTo ? nameOf(askTo) : ""}), root); };
+      const drawToday = () => { if (!signal.aborted) render(todayTpl({ name: String(ctx.workspace ?? ""), lead, talk: talkTo(), askTo, leadUp, askReading, checking: askReading && checking(), noShell: typeof ctx.has === "function" && ctx.has("noShell"), apps, done, needs: needsN, foot: firstLines(), ctx, signin, signinSure, missed: missedTpl(p, ctx, nameOf), machines, blocked, signinOk, providers, signedIn, kernelStarting, kernelFailed, streamsNone, streamsWho: askTo ? nameOf(askTo) : ""}), root); };
       drawToday();
       const [ar, wr, nb, si, ro] = await Promise.all([ctx.api("/api/studio/apps").catch(() => null), ctx.api("/api/places/work/latest").catch(() => null), ctx.api("/api/places/needs/badge").catch(() => null),
         Promise.resolve(ctx.api("/api/signin")).catch(() => null), Promise.resolve(ctx.api("/api/studio/agents")).catch(() => null)]);
