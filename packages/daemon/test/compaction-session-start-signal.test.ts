@@ -428,11 +428,11 @@ it('a held map, or an armed one, whose seat compacts on its own: the low sample 
 });
 
 /** An automatic attempt whose completed map is held for a window (#2682): its /compact was refused before input by a draft. */
-async function heldMap(f: F) {
+async function heldMap(f: F, input: typeof high | typeof conv = high) {
   const e = f.daemon();
-  await e.maybeAutoCompact(high); const map = completeMap(e);
+  await e.maybeAutoCompact(input); const map = completeMap(e);
   vi.spyOn(f.transport, 'send').mockResolvedValueOnce({ok: false, reason: 'draft_input_busy', inputPhase: 'not_reached', sent: false} as any);
-  expect(await e.maybeAutoCompact(high)).toMatchObject({triggered: false, reason: 'prepared_awaiting_window'});
+  expect(await e.maybeAutoCompact(input)).toMatchObject({triggered: false, reason: 'prepared_awaiting_window'});
   expect(e.getPreparationState(seat)).toMatchObject({status: 'waiting', prepared: true});
   return {e, map};
 }
@@ -491,6 +491,69 @@ it('a held map a low sample ended stays ended after a cancel, for a new occupant
     expect(sequences(f), name).toEqual({boundaries: 0, restores: 0, audits: 0});
     expect(compacts(f), name).toHaveLength(0);
   }
+});
+
+it('a restart whose first look reads the occupant as unknown keeps a low-sample stop inert: the same occupant then restores it once', async () => {
+  const f = fixture(); const {e, map} = await heldMap(f);
+  f.advance(POLL); const compactedAt = f.now();
+  await e.maybeAutoCompact(low);
+  expect(e.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'below_threshold_while_prepared'});
+  f.generation(null as any);
+  const restarted = f.daemon();
+  f.advance(POLL); await restarted.maybeAutoCompact(low);
+  f.generation('generation-one');
+  f.signals.push({observedAt: compactedAt, generation: 'generation-one'});
+  for (let i = 0; i < 4; i++) { f.advance(POLL); await restarted.maybeAutoCompact(low); }
+  expect(restores(f)).toHaveLength(1);
+  expect(restores(f)[0]).toContain(names(map.mapPath));
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+  expect(compacts(f)).toHaveLength(0);
+});
+
+it.each(['another occupant', 'a cancel while the occupant is unknown'] as const)('a low-sample stop kept through an unknown occupant restores nothing after %s', async (then) => {
+  const f = fixture(); const {e} = await heldMap(f);
+  f.advance(POLL); const compactedAt = f.now();
+  await e.maybeAutoCompact(low);
+  f.generation(null as any);
+  const restarted = f.daemon();
+  f.advance(POLL); await restarted.maybeAutoCompact(low);
+  if (then === 'a cancel while the occupant is unknown') restarted.cancelPreparation(seat);
+  f.generation(then === 'another occupant' ? 'generation-two' : 'generation-one');
+  f.signals.push({observedAt: compactedAt, generation: 'generation-one'});
+  for (let i = 0; i < 4; i++) { f.advance(POLL); await restarted.maybeAutoCompact(low); }
+  for (let i = 0; i < 3; i++) { f.advance(POLL); await tick(f.daemon()); }
+  expect(sequences(f)).toEqual({boundaries: 0, restores: 0, audits: 0});
+  expect(compacts(f)).toHaveLength(0);
+});
+
+const lowIn = (sessionId?: string) => ({...high, usedPercentage: 20, ...(sessionId ? {sessionId} : {})});
+
+it.each([false, true])('after a low sample ends conversation A\'s held map, a sample naming B retires it: A\'s report, read while the conversation is unknown, restores nothing (restart=%s)', async (restart) => {
+  const f = fixture(); const {e} = await heldMap(f, conv);
+  f.advance(POLL); const compactedAt = f.now();
+  await e.maybeAutoCompact(lowIn('native-one'));
+  expect(e.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'below_threshold_while_prepared'});
+  // The same occupant, positively in another conversation, and still no report.
+  f.advance(POLL); await e.maybeAutoCompact(lowIn('native-two'));
+  const d = restart ? f.daemon() : e;
+  f.signals.push({observedAt: compactedAt, generation: 'generation-one'});
+  for (let i = 0; i < 4; i++) { f.advance(POLL); await d.maybeAutoCompact(lowIn()); }
+  for (let i = 0; i < 3; i++) { f.advance(POLL); await tick(d); }
+  expect(restores(f)).toHaveLength(0);
+  expect(sequences(f)).toEqual({boundaries: 0, restores: 0, audits: 0});
+  expect(compacts(f)).toHaveLength(0);
+});
+
+it('a sample whose conversation reads unknown doesn\'t retire a low-sample stop: A\'s report still restores A\'s map once', async () => {
+  const f = fixture(); const {e, map} = await heldMap(f, conv);
+  f.advance(POLL); const compactedAt = f.now();
+  await e.maybeAutoCompact(lowIn('native-one'));
+  f.advance(POLL); await e.maybeAutoCompact(lowIn());
+  f.signals.push({observedAt: compactedAt, generation: 'generation-one'});
+  for (let i = 0; i < 4; i++) { f.advance(POLL); await e.maybeAutoCompact(lowIn('native-one')); }
+  expect(restores(f)).toHaveLength(1);
+  expect(restores(f)[0]).toContain(names(map.mapPath));
+  expect(compacts(f)).toHaveLength(0);
 });
 
 it('a manual request whose map is complete, its seat never idle, and its own compaction reported before the deadline: not sent, and its restore follows', async () => {

@@ -1441,7 +1441,7 @@ export class ClaudeCompactionEnforcer {
     this.reconcilePreparations();
     this.checkRestoreUptake(input.sessionName);
     const gated = await this.endedAttemptGate(input);
-    if (input.runtime === "claude-code") this.endOnOwnCompaction(input.sessionName);
+    if (input.runtime === "claude-code") this.endOnOwnCompaction(input.sessionName, undefined, input.sessionId);
     // Every sampled poll of a Claude seat, the gate's too: a seat at its context wall may wait at the gate on every poll.
     // An unsampled poll re-checks in drainPendingPreparedCompact.
     if (input.runtime === "claude-code" && input.usedPercentage != null) await this.recheckHeldNotices(input.sessionName);
@@ -1675,7 +1675,7 @@ export class ClaudeCompactionEnforcer {
     this.reconcilePreparations();
     this.checkRestoreUptake(input.sessionName);
     if (input.runtime === "claude-code") {
-      this.endOnOwnCompaction(input.sessionName);
+      this.endOnOwnCompaction(input.sessionName, undefined, input.sessionId);
       // #3389: this runs every poll for a seat with no fresh sample, the one that owes a late report's sequence.
       this.noteTranscriptPath(input);
       this.reseedIfOwed(input.sessionName);
@@ -3362,12 +3362,22 @@ export class ClaudeCompactionEnforcer {
    *  waiting for it, as before. True when it ended the attempt.
    *  A held map that a low sample already ended (endHeldMapOnLowSample) is read too, while its seat's report of a compaction
    *  from before that stop may still come (the report wasn't recorded yet at that poll, or its reader failed once): for as
-   *  long as a /compact's report is waited for, from the stop, and only for the same occupant. Every other stop stands. */
-  private endOnOwnCompaction(session: string, attempt = this.pendingPreCompactPrep.get(session)): boolean {
+   *  long as a /compact's report is waited for, from the stop, and only for the same occupant. Every other stop stands.
+   *  `conversation` is the poll's sample's conversation, when it names one. A conversation known on both sides and different
+   *  never gets this attempt's restore: a waiting attempt is left to the poll's own conversation checks, and a low-sample stop's
+   *  recovery is retired for good (retireLateRecovery). An identity that reads unknown changes nothing. */
+  private endOnOwnCompaction(session: string, attempt = this.pendingPreCompactPrep.get(session), conversation?: string | null): boolean {
     if (!attempt || attempt.compact !== "not_sent" || attempt.compactInFlight || attempt.delivery === "pending" || attempt.cancelled
       || this.pendingPostCompactRestore.has(session)) return false;
+    const otherConversation = !!attempt.sessionId && !!conversation && attempt.sessionId !== conversation;
+    const live = this.liveGeneration(session);
+    if (endedHeldOnLowSample(attempt) && (otherConversation || (live !== null && live !== attempt.occupantGeneration))) {
+      this.retireLateRecovery(session, attempt, otherConversation ? "conversation" : "occupant");
+      return false;
+    }
+    if (otherConversation) return false;
     const late = endedHeldOnLowSample(attempt) && this.now() - attempt.stoppedAt! < this.compactSignalWaitMs
-      && attempt.occupantGeneration !== null && this.liveGeneration(session) === attempt.occupantGeneration;
+      && attempt.occupantGeneration !== null && live === attempt.occupantGeneration;
     if (!late && (attempt.status !== "waiting" || attempt.controller.signal.aborted)) return false;
     const skipMap = attempt.skipMap === true;
     if (!skipMap && !this.mapReady(attempt)) return false;
@@ -3382,6 +3392,21 @@ export class ClaudeCompactionEnforcer {
     } else this.stopPreparation(session, "seat_compacted_on_its_own", attempt);
     this.oweRestoreAfterOwnCompaction(session, attempt, signal, skipMap, operatorInitiated);
     return true;
+  }
+
+  /** A low-sample stop whose recovery a known mismatch rules out, the occupant checks' and the conversation checks' rule for a
+   *  waiting attempt applied to this stopped one. Another conversation, under the same occupant: the dip's mark comes off the
+   *  attempt and its record, so neither a later poll whose conversation reads unknown nor a restart restores the old map, while
+   *  the stopped attempt keeps its place and its retry interval. Another occupant: the attempt and its record are dropped, as
+   *  an ended attempt's gate is (endedAttemptGate); a restart never keeps them for another occupant (recoverAfterRestart). */
+  private retireLateRecovery(session: string, attempt: PreparationAttempt, by: "conversation" | "occupant"): void {
+    if (by === "occupant") {
+      if (this.pendingPreCompactPrep.get(session) === attempt) this.pendingPreCompactPrep.delete(session);
+      if (this.records.get(session)?.record.attemptId === attempt.attemptId) this.records.delete(session);
+      return;
+    }
+    delete attempt.belowSince;
+    this.persist(session, attempt.attemptId, { belowSince: undefined });
   }
 
   /** A held map ends on a fresh sample below the threshold (#2682). The dip is recorded on it (belowSince), which tells this
@@ -3686,10 +3711,16 @@ export class ClaudeCompactionEnforcer {
       if (record.occupantGeneration !== null && live === record.occupantGeneration
         && this.now() - (record.endedAt ?? record.updatedAt) < this.restartRecoveryWindowMs) this.records.set(session, newest);
       // A held map a low sample ended, its seat's report perhaps not readable yet: kept as the stopped attempt it was in memory,
-      // within that report's wait, so a poll can still restore it (endOnOwnCompaction).
-      if (this.compactSignalSince && !this.pendingPreCompactPrep.has(session) && this.records.get(session) === newest && record.mode === "automatic") {
+      // within that report's wait, so a poll can still restore it (endOnOwnCompaction). An occupant that reads unknown at this
+      // first look keeps it too, inert, as the gate below keeps its record: only a positive match restores it, and a known other
+      // occupant drops it (another occupant at this look returned above).
+      if (this.compactSignalSince && !this.pendingPreCompactPrep.has(session) && record.mode === "automatic" && record.occupantGeneration !== null
+        && (live === null || live === record.occupantGeneration) && (!this.records.has(session) || this.records.get(session) === newest)) {
         const kept = lowSampleEndedAttempt(record);
-        if (endedHeldOnLowSample(kept) && this.now() - kept.stoppedAt! < this.compactSignalWaitMs) this.pendingPreCompactPrep.set(session, kept);
+        if (endedHeldOnLowSample(kept) && this.now() - kept.stoppedAt! < this.compactSignalWaitMs) {
+          this.records.set(session, newest);
+          this.pendingPreCompactPrep.set(session, kept);
+        }
       }
       // An ended automatic attempt of this occupant whose request was delivered and whose /compact was never sent keeps a
       // busy seat from a fresh request (#2682), as in memory. Only a stop writes endedAt; a /compact that was sent (and then
