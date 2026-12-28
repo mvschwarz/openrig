@@ -921,9 +921,11 @@ export function lastGood(waitMs) {
 // the original text stays as 'original' for 'Show details'. Anything else stays the person's own message. The sender is the envelope's own
 // From: line (content, not a verified field). Core 0.7.58 (#4882) adds a 'Requester: <hub seat> (via network hub)' line after To: on an
 // incoming network request (pane-envelope.ts:137-138); it's part of the envelope, never the person's words.
-const ENVELOPE = /(?:^|\n)(?:Urgent \(marked by [^)\n]{1,120}\):\n)?From: ([^\n]{1,200})\nTo: [^\n]*\n(?:Requester: [^\n]{1,300}\n)?(?:Sent: [^\n]*\n)?---\n([\s\S]*?)\n---\n\u21a9 (?:Reply\b|Sent by OpenRig|No reply\b|Answer here, in this conversation\b|[^\s@]{1,120}@\S{1,200} names no person:)[^\n]*/g;
+const ENVELOPE = /(?:^|\n)(?:Urgent \(marked by [^)\n]{1,120}\):\n)?From: ([^\n]{1,200})\nTo: [^\n]*\n(?:Requester: [^\n]{1,300}\n)?(?:Sent: [^\n]*\n)?---\n([\s\S]*?)\n---\n\u21a9 (?:Reply\b|Sent by OpenRig|Sent from a plain shell, so there's no sender to reply to\.|No reply\b|Answer here, in this conversation\b|[^\s@]{1,120}@\S{1,200} names no person:)[^\n]*/g;
 // Core ends every delivery with ONE '\u21a9 ' line: 'Reply: …', 'Reply if needed …', 'Sent by OpenRig …', and also 'No reply route …',
-// 'No reply by rig send …', '<address> names no person: …' or 'Answer here, in this conversation …' (pane-envelope.ts, reply-route-hint.ts).
+// 'No reply by rig send …', '<address> names no person: …', 'Answer here, in this conversation …' or, from a plain shell, its whole fixed
+// opening 'Sent from a plain shell, so there's no sender to reply to.' (then its default return route, or why there's none), so a
+// person's own line that merely starts 'Sent from a plain shell' stays theirs (pane-envelope.ts, reply-route-hint.ts).
 // Each of those, and only those, closes the envelope; without them a paired seat's Talk send, From human@host@<host>, read as the person's words with Core's plumbing inside.
 // An operator's notice sent from a non-seat shell ends '\u21a9 Reply if needed: ...',
 // which the footer above didn't accept (only 'Reply:'), so the envelope read as the owner's words. Any '\u21a9 Reply...' footer folds now.
@@ -1022,7 +1024,7 @@ export function plumbingOf(text) {
 // the sticky envelope start only where a candidate first letter sits after it; each try reads at most a header's length.
 const ENVELOPE_START = /(?:Urgent \(marked by [^)\n]{1,120}\):\n)?From: [^\n]{1,200}\nTo: |\[OpenRig [^\]\n]{1,200}\]\n/y;
 const PERSON_FROM = /^(?:human@host|[^\s@]{1,120}@external)(?:@[^\s@]{1,200})?$/;
-const FOOTER = /\u21a9 (?:Reply\b|Sent by OpenRig|No reply\b|Answer here, in this conversation\b|[^\s@]{1,120}@\S{1,200} names no person:)/;
+const FOOTER = /\u21a9 (?:Reply\b|Sent by OpenRig|Sent from a plain shell, so there's no sender to reply to\.|No reply\b|Answer here, in this conversation\b|[^\s@]{1,120}@\S{1,200} names no person:)/;
 function splitBatchedFooters(t) {
   if (!t.includes("\u21a9")) return t;
   let out = "", i = 0;
@@ -1114,7 +1116,7 @@ export function deliveredBlocks(text, { person = null } = {}) {
   const textPart = (s) => {
     const x = s.trim(); if (!x) return;
     if (/^\[OpenRig [^\]\n]{1,200}\]\n/.test(x)) { out.push(openrigBlock(x)); return; }
-    if (/^(?:---[ \t]*\r?\n)?\u21a9 (?:Reply\b|Sent by OpenRig)[^\n]*$/.test(x)) return;
+    if (/^(?:---[ \t]*\r?\n)?\u21a9 (?:Reply\b|Sent by OpenRig|Sent from a plain shell, so there's no sender to reply to\.)[^\n]*$/.test(x)) return;
     out.push({ person: true, summary: x });
   };
   for (let m; (m = ENVELOPE.exec(t));) {
