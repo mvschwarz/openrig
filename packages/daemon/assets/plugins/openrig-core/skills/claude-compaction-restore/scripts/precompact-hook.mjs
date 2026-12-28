@@ -381,6 +381,8 @@ try {
     process.stderr.write("OPENRIG_TEST_CLOCK_NOW active — timestamps are injected\n");
   }
   const input = readHookInput();
+  // Claude also runs PreCompact when a sub-agent compacts, with its agent_id set; the seat itself didn't compact.
+  if (input.agent_id) process.exit(0);
   const jobId = randomUUID();
   const { jobPath, resultPath, reportPath } = packetJobPaths(input, jobId);
   writeExpectedSentinel(input, { jobId, resultPath, reportPath }); // R5: sentinel FIRST, before the packet + marker (catches hook-died-partway)
