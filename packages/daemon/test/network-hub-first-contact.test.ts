@@ -1,5 +1,6 @@
 // `rig network connect --hub`'s first contact (hub-client.ts hubFirstContact, routes/network.ts): the binding's own checks run first, so
-// a URL the binding refuses (plain http without --allow-http) never receives the token; then one bounded contact sorts the endpoint.
+// a URL the binding refuses (plain http without --allow-http) never receives the token; then one bounded contact sorts what came back,
+// and the binding is saved whatever it was (save and warn), with the problem as firstContact.
 // The failures are thrown as connectMcpHub throws them: every one sorted into a HubError by hubFailure.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import Database from "better-sqlite3";
@@ -21,11 +22,12 @@ const answering = (offersTeam: boolean): HubConnect => async () => ({ offers: as
 
 describe("the first contact sorts what connectMcpHub throws", () => {
   it.each([
-    ["a 404 (a web server, or the wrong path)", new StreamableHTTPError(404, "Not Found"), "not_hub", "it answered 404, not as a hub"],
-    ["a 405", new StreamableHTTPError(405, "Method Not Allowed"), "not_hub", "it answered 405, not as a hub"],
-    ["a redirect", new StreamableHTTPError(302, "Found"), "not_hub", "it redirected to another address (302), not answered as a hub"],
-    ["an MCP error, in the hub's own words", new McpError(ErrorCode.MethodNotFound, "Method not found"), "not_hub", "it answered with an MCP error: Method not found"],
-    ["a 200 that isn't MCP (a web page)", new StreamableHTTPError(-1, "Unexpected content type: text/html"), "not_hub", "it answered, but not with MCP (Unexpected content type: text/html)"],
+    ["a 404 (a web server, or the wrong path)", new StreamableHTTPError(404, "Not Found"), "unexpected", "it answered 404"],
+    ["a 405", new StreamableHTTPError(405, "Method Not Allowed"), "unexpected", "it answered 405"],
+    ["a 403 (which a real hub can answer too: said as it came back, not as 'not a hub')", new StreamableHTTPError(403, "Forbidden"), "unexpected", "it answered 403"],
+    ["a redirect", new StreamableHTTPError(302, "Found"), "unexpected", "it redirected to another address (302)"],
+    ["an MCP error, in the hub's own words", new McpError(ErrorCode.MethodNotFound, "Method not found"), "unexpected", "it answered with an MCP error: Method not found"],
+    ["a 200 that isn't MCP (a web page)", new StreamableHTTPError(-1, "Unexpected content type: text/html"), "unexpected", "it answered, but not with MCP (Unexpected content type: text/html)"],
     ["a 401", new StreamableHTTPError(401, "Unauthorized"), "refused", "it refused this token"],
   ])("%s", async (_name, raw, result, why) => {
     expect(await hubFirstContact(failing(raw), "https://hub.example/mcp", "tok")).toEqual({ result, why });
@@ -44,16 +46,16 @@ describe("the first contact sorts what connectMcpHub throws", () => {
     expect(contact.why).not.toMatch(/couldn't be reached/);
   });
 
-  it("tools/list sorts the same way: an MCP error there is not a hub, in its own words; no answer there is unreachable", async () => {
+  it("tools/list sorts the same way: an MCP error there is unexpected, in its own words; no answer there is unreachable", async () => {
     const listing = (raw: unknown): HubConnect => async () => ({ offers: async () => { throw hubFailure(raw); }, end: async () => {} } as unknown as HubSession);
     expect(await hubFirstContact(listing(new McpError(ErrorCode.InvalidRequest, "Unknown method tools/list")), "https://hub.example/mcp", "tok"))
-      .toEqual({ result: "not_hub", why: "it answered with an MCP error: Unknown method tools/list" });
+      .toEqual({ result: "unexpected", why: "it answered with an MCP error: Unknown method tools/list" });
     expect((await hubFirstContact(listing(new TypeError("fetch failed")), "https://hub.example/mcp", "tok")).result).toBe("unreachable");
   });
 
-  it("an answer offering rig_team is a hub; one without it isn't", async () => {
+  it("an answer offering rig_team is a hub; one without it is unexpected", async () => {
     expect(await hubFirstContact(answering(true), "https://hub.example/mcp", "tok")).toEqual({ result: "hub", why: "" });
-    expect(await hubFirstContact(answering(false), "https://hub.example/mcp", "tok")).toEqual({ result: "not_hub", why: "it doesn't offer rig_team" });
+    expect(await hubFirstContact(answering(false), "https://hub.example/mcp", "tok")).toEqual({ result: "unexpected", why: "it doesn't offer rig_team" });
   });
 });
 
@@ -111,16 +113,31 @@ describe("connect --hub through the route", () => {
     expect(bound()).toBe(0);
   });
 
-  it("an endpoint that answers 404 is refused as not a hub, and nothing is saved; one that can't be reached is bound and says so", async () => {
+  it("save and warn: whatever the first contact found, the binding is saved, and anything but a hub's answer comes back as firstContact", async () => {
     behave = failing(new StreamableHTTPError(404, "Not Found"));
-    const notHub = await post({ hubUrl: "https://hub.example/wrong" });
-    expect(notHub.status).toBe(400);
-    expect(notHub.data).toMatchObject({ error: "not_a_hub" });
-    expect(bound()).toBe(0);
+    const odd = await post({ hubUrl: "https://hub.example/wrong" });
+    expect(odd.status).toBe(201);
+    expect(odd.data.firstContact).toEqual({ result: "unexpected", why: "it answered 404" });
+    expect(odd.data).not.toHaveProperty("token");
+    expect(JSON.stringify(odd.data)).not.toContain("tok-9");
+    expect(bound()).toBe(1);
+    db.prepare("DELETE FROM network_bindings").run();
+    behave = failing(new StreamableHTTPError(401, "Unauthorized"));
+    const refusedToken = await post({ hubUrl: "https://hub.example/mcp" });
+    expect(refusedToken.status).toBe(201);
+    expect(refusedToken.data.firstContact).toEqual({ result: "refused", why: "it refused this token" });
+    expect(bound()).toBe(1);
+    db.prepare("DELETE FROM network_bindings").run();
     behave = failing(new TypeError("fetch failed"));
     const later = await post({ hubUrl: "https://hub.example/mcp" });
     expect(later.status).toBe(201);
-    expect(later.data.firstContact).toEqual({ reached: false, why: "fetch failed" });
+    expect(later.data.firstContact).toEqual({ result: "unreachable", why: "fetch failed" });
+    expect(bound()).toBe(1);
+    db.prepare("DELETE FROM network_bindings").run();
+    behave = answering(true);
+    const hub = await post({ hubUrl: "https://hub.example/mcp" });
+    expect(hub.status).toBe(201);
+    expect(hub.data).not.toHaveProperty("firstContact");
     expect(bound()).toBe(1);
   });
 });

@@ -1101,24 +1101,29 @@ it("rig network invite prints the link to give the person and what they do with 
   expect(String(err.mock.calls.at(-1)?.[0])).toContain("'slack' isn't an agent an invitation can name");
 });
 
-it("connect --hub to an endpoint that isn't an OpenRig hub says so and saves nothing; one that can't be reached is saved, never called connected", async () => {
+it("connect --hub saves the binding whatever the first contact found, and says 'saved', never 'connected', with the exact problem", async () => {
   const out = vi.spyOn(console, "log").mockImplementation(() => {});
   const err = vi.spyOn(console, "error").mockImplementation(() => {});
   const tokens = { "/t": "participant-token" };
   const args = ["node", "rig", "network", "connect", SEAT, "--hub", "https://not-a-hub.example/mcp", "--token-file", "/t", "--as", OWN];
   app = routesWith(null, accountFetch, async () => ({ offers: async () => false, end: async () => {} }) as never);
   await cli(tokens).parseAsync(args);
-  expect(process.exitCode).toBe(1);
-  expect(printed(out, err)).toContain("https://not-a-hub.example/mcp didn't answer as an OpenRig network hub (it doesn't offer rig_team), so nothing was connected.");
-  expect(printed(out, err)).not.toContain("participant-token");
-  process.exitCode = undefined;
+  expect(process.exitCode).toBeUndefined();
+  let said = printed(out, err);
+  expect(said).toMatch(/Saved /);
+  expect(said).toContain("Not connected: on first contact, https://not-a-hub.example/mcp didn't answer the way an OpenRig network hub does (it doesn't offer rig_team).");
+  expect(said).toContain(`rig network disconnect ${SEAT} and connect again with the right one`);
+  expect(said).not.toContain("participant-token");
+  expect(said).not.toMatch(/^Connected/m);
   await cli().parseAsync(["node", "rig", "network", "status", "--json"]);
-  expect(JSON.parse(String(out.mock.calls.at(-1)?.[0])).bindings ?? []).toHaveLength(0);
+  expect(JSON.parse(String(out.mock.calls.at(-1)?.[0])).bindings ?? []).toHaveLength(1);
+  await cli().parseAsync(["node", "rig", "network", "disconnect", SEAT]);
+  out.mockClear(); err.mockClear();
   app = routesWith(null, accountFetch, async () => { throw new Error("connect ECONNREFUSED"); });
   await cli(tokens).parseAsync(args);
   expect(process.exitCode).toBeUndefined();
-  const said = String(out.mock.calls.at(-1)?.[0]);
+  said = String(out.mock.calls.at(-1)?.[0]);
   expect(said).toMatch(/^Saved /);
-  expect(said).toContain("The hub couldn't be reached just now (connect ECONNREFUSED), so whether it's an OpenRig network hub isn't known yet.");
+  expect(said).toContain("Not connected yet: the hub couldn't be reached just now (connect ECONNREFUSED).");
   expect(said).not.toMatch(/^Connected/);
 });

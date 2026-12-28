@@ -113,15 +113,14 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
       const problem = directAddressProblem(db(c), bindings.freeSeat(body.session).nodeId, body.hubSeat, (opts?.selfHostId ?? getSelfHostId)());
       if (problem) throw new NetworkBindingError("address_not_this_seat", problem, 400);
       // The binding's own checks first (the URL's scheme and --allow-http among them), so a token is never sent where the
-      // binding would refuse it. Then one first contact before binding: an endpoint that isn't an OpenRig network hub, or refuses
-      // this token, is said at once and nothing is saved; one that can't be reached now is bound, and the answer says so.
+      // binding would refuse it. Then one first contact, and the binding is saved whatever it found: one answer doesn't prove a
+      // real hub is the wrong endpoint. Anything but a hub's answer comes back as firstContact (what happened, in its own words),
+      // so the person hears "saved", never "connected", with the problem.
       const checked = bindings.checkDirect({ session: body.session, hubUrl: body.hubUrl, hubSeat: body.hubSeat, token: body.token,
         allowHttp: body.allowHttp, provider: body.provider, removal: body.removal });
       const contact = await hubFirstContact(opts?.hubConnect ?? connectMcpHub, checked.hubUrl, checked.token, opts?.hubProbeTimeoutMs);
-      if (contact?.result === "not_hub") throw new NetworkBindingError("not_a_hub", `${body.hubUrl} didn't answer as an OpenRig network hub (${contact.why}), so nothing was connected. Check the hub's MCP URL with whoever runs the network.`, 400);
-      if (contact?.result === "refused") throw new NetworkBindingError("token_refused", `The hub at ${body.hubUrl} refused this token, so nothing was connected. Ask whoever runs the network for a new one.`, 400);
       const made = bindings.create({ session: body.session, hubUrl: body.hubUrl, hubSeat: body.hubSeat, token: body.token, allowHttp: body.allowHttp, provider: body.provider, removal: body.removal });
-      return c.json({ ...made, ...(contact?.result === "unreachable" ? { firstContact: { reached: false, why: contact.why } } : {}) }, 201);
+      return c.json({ ...made, ...(contact && contact.result !== "hub" ? { firstContact: { result: contact.result, why: contact.why } } : {}) }, 201);
     } catch (error) { return refused(c, error); }
   });
 

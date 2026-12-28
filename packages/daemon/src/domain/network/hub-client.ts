@@ -135,38 +135,38 @@ export function readHubPolicy(value: unknown): HubPolicy {
 }
 
 /**
- * One bounded first contact with a hub URL before a seat is bound to it (`rig network connect --hub`, so an endpoint
- * that isn't a hub never reads as connected and then waits forever). "hub": it answered MCP and offers rig_team; "not_hub": it answered,
- * but isn't an OpenRig network hub (a redirect, a 4xx other than 408 or 429, a 200 that isn't MCP, an MCP error at initialize or
- * tools/list, or no rig_team); "refused": it refused this token; "unreachable": no answer in time, a server error, or a 408 or 429
- * (wait and try again), which says nothing about what it is, so the caller still binds and says so. The caller checks the URL first
+ * One bounded first contact with a hub URL as a seat is bound to it (`rig network connect --hub`, so a binding that can't work
+ * never reads as connected and then waits silently). "hub": it answered MCP and offers rig_team; "unexpected": it answered, but not as
+ * a hub's first contact does (a redirect, a 4xx other than 408 or 429, a 200 that isn't MCP, an MCP error at initialize or tools/list,
+ * or no rig_team), which says what came back, not that it isn't a hub; "refused": it refused this token; "unreachable": no answer in
+ * time, a server error, or a 408 or 429 (wait and try again). The caller binds in every case and says which. The caller checks the URL first
  * (validHubUrl), so a token is never sent where the binding would refuse it. connectMcpHub sorts every failure into a HubError
  * (hubFailure), which keeps the status or MCP error it answered with; both shapes are read here.
  */
-export async function hubFirstContact(connect: HubConnect, hubUrl: string, token: string, timeoutMs = 8_000): Promise<{ result: "hub" | "not_hub" | "refused" | "unreachable"; why: string }> {
+export async function hubFirstContact(connect: HubConnect, hubUrl: string, token: string, timeoutMs = 8_000): Promise<{ result: "hub" | "unexpected" | "refused" | "unreachable"; why: string }> {
   const deadline = AbortSignal.timeout(timeoutMs);
   let hub: HubSession;
   try { hub = await connect(hubUrl, token, deadline); }
   catch (error) { return contactFailure(error); }
-  try { return (await hub.offers("rig_team")) ? { result: "hub", why: "" } : { result: "not_hub", why: "it doesn't offer rig_team" }; }
+  try { return (await hub.offers("rig_team")) ? { result: "hub", why: "" } : { result: "unexpected", why: "it doesn't offer rig_team" }; }
   catch (error) { return contactFailure(error); }
   finally { await hub.end().catch(() => {}); }
 }
 
 /** A first contact's failure, sorted, from what connectMcpHub throws (a HubError keeping what the hub answered) or the SDK's own error. */
-function contactFailure(error: unknown): { result: "not_hub" | "refused" | "unreachable"; why: string } {
+function contactFailure(error: unknown): { result: "unexpected" | "refused" | "unreachable"; why: string } {
   const status = error instanceof StreamableHTTPError && typeof error.code === "number" ? error.code : error instanceof HubError ? error.answered?.status : undefined;
   const mcpError = error instanceof McpError ? error.code !== ErrorCode.ConnectionClosed && error.code !== ErrorCode.RequestTimeout
     : error instanceof HubError && error.answered?.mcpError === true;
   const message = error instanceof Error ? error.message : String(error);
   if (status === 401 || (error instanceof HubError && error.kind === "revoked")) return { result: "refused", why: "it refused this token" };
   // The SDK's -1: an answer that isn't MCP (a web page's 200, say).
-  if (status === -1) return { result: "not_hub", why: `it answered, but not with MCP (${message.replace(/^The hub couldn't be reached: /, "").replace(/^Streamable HTTP error: /, "").slice(0, 160)})` };
-  if (status !== undefined && status >= 300 && status < 400) return { result: "not_hub", why: `it redirected to another address (${status}), not answered as a hub` };
+  if (status === -1) return { result: "unexpected", why: `it answered, but not with MCP (${message.replace(/^The hub couldn't be reached: /, "").replace(/^Streamable HTTP error: /, "").slice(0, 160)})` };
+  if (status !== undefined && status >= 300 && status < 400) return { result: "unexpected", why: `it redirected to another address (${status})` };
   // 408 and 429 ask the client to wait: a working hub can answer either, so they say nothing about what it is.
-  if (status !== undefined && status >= 400 && status < 500 && status !== 408 && status !== 429) return { result: "not_hub", why: `it answered ${status}, not as a hub` };
+  if (status !== undefined && status >= 400 && status < 500 && status !== 408 && status !== 429) return { result: "unexpected", why: `it answered ${status}` };
   // The hub's own words are the explanation (hubFailure says so), kept after the sorting.
-  if (mcpError) return { result: "not_hub", why: `it answered with an MCP error: ${message.replace(/^The hub answered with an error: /, "").replace(/^MCP error -?\d+: /, "").slice(0, 160)}` };
+  if (mcpError) return { result: "unexpected", why: `it answered with an MCP error: ${message.replace(/^The hub answered with an error: /, "").replace(/^MCP error -?\d+: /, "").slice(0, 160)}` };
   return { result: "unreachable", why: message.replace(/^The hub couldn't be reached: /, "").slice(0, 200) };
 }
 

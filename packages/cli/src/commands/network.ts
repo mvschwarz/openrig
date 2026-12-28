@@ -406,9 +406,13 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
       if (!daemon) return;
       const res = await daemon.post<Record<string, unknown>>("/api/network/bindings", body, { headers: operatorAuthHeaders(), timeoutMs: ACCOUNT_WRITE_TIMEOUT_MS });
       finish(res.status, res.data, opts.json, (b) => {
-        const bound = b as unknown as Binding & { firstContact?: { reached: boolean; why: string } };
-        // A hub URL that couldn't be reached just now: bound, but not called connected.
-        if (bound.firstContact?.reached === false) return `Saved ${line(bound)}\nThe hub couldn't be reached just now (${bound.firstContact.why}), so whether it's an OpenRig network hub isn't known yet. The connector keeps trying; rig network status shows whether it connects.`;
+        const bound = b as unknown as Binding & { firstContact?: { result: "unexpected" | "refused" | "unreachable"; why: string } };
+        // Saved whatever the first contact found (one answer doesn't prove a real hub is the wrong endpoint), but never called
+        // connected when it wasn't: the exact problem, and what to do about it.
+        const fc = bound.firstContact;
+        if (fc?.result === "unreachable") return `Saved ${line(bound)}\nNot connected yet: the hub couldn't be reached just now (${fc.why}). The connector keeps trying; rig network status shows whether it connects.`;
+        if (fc?.result === "unexpected") return `Saved ${line(bound)}\nNot connected: on first contact, ${opts.hub} didn't answer the way an OpenRig network hub does (${fc.why}). Check the hub's MCP URL with whoever runs the network; if it's wrong, run rig network disconnect ${seat} and connect again with the right one. rig network status shows whether it connects.`;
+        if (fc?.result === "refused") return `Saved ${line(bound)}\nNot connected: on first contact, the hub refused this token. Ask whoever runs the network for a new one, then run rig network disconnect ${seat} and connect again with it. rig network status shows whether it connects.`;
         const waiting = !bound.connectionId || !bound.networkId
           ? `\nIt takes no work until the hub gives its ids (its connection and network), which the connector asks for on its first pass; rig network status shows where it stands.`
           : `\nWork for ${bound.hubSeat} reaches ${seat} once the connector runs; rig network status shows its last contact.`;
