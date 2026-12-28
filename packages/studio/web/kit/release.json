@@ -2,7 +2,7 @@
   "name": "openrig-ui-kit",
   "version": "1.33.0",
   "files": {
-    "CHANGELOG.md": "5b5ab8cc251429df44da6541810addad517bfd90c11769e8a406ad45291bf66e",
+    "CHANGELOG.md": "f149b84a6ac765c6636661864120b1704aab441222ed0b59e671ba1a420fecbf",
     "NOTICE": "77dc406b3e4e32073b1cea42cd9c45e8b7618b0a37f051bc2d82fa4c6196aae4",
     "VERSION": "c9e8d26bcff77837f90872ed227cd4f50f75c8f845335de098570538a3fbe98e",
     "agent-view.mjs": "04d8378f162b78e2ce785488d3b6cc5edd5baad4766fe8155db6f083de0e9a2a",

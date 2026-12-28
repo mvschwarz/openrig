@@ -3,9 +3,11 @@
 ## 1.33.0 (2026-12-28)
 
 - **The installed app window keeps a visible Back and Reload (`mark.mjs` manifest):** `display_override`
-  now tries `minimal-ui` before falling back to `standalone`, so an installed window keeps its browser
-  chrome (Back arrow, Reload, title bar) instead of hiding it entirely. A browser that honors neither
-  override entry falls through to `display: "standalone"`, today's unchanged behavior.
+  now tries `minimal-ui` before falling back to `standalone`, so an installed window whose browser
+  honors `minimal-ui` keeps its browser chrome (Back arrow, Reload, title bar) instead of hiding it
+  entirely. The controls are the browser's to provide: one that doesn't support `minimal-ui` falls
+  back to `standalone` (the second override entry, or the plain `display` value) and may not show
+  them - today's unchanged behavior there.
 
 ## 1.32.1 (2026-12-21)
 
