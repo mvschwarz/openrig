@@ -24,7 +24,8 @@ describe("the first contact sorts what connectMcpHub throws", () => {
     ["a 404 (a web server, or the wrong path)", new StreamableHTTPError(404, "Not Found"), "not_hub", "it answered 404, not as a hub"],
     ["a 405", new StreamableHTTPError(405, "Method Not Allowed"), "not_hub", "it answered 405, not as a hub"],
     ["a redirect", new StreamableHTTPError(302, "Found"), "not_hub", "it redirected to another address (302), not answered as a hub"],
-    ["an MCP error", new McpError(ErrorCode.MethodNotFound, "Method not found"), "not_hub", "it answered with an error, not as a hub"],
+    ["an MCP error, in the hub's own words", new McpError(ErrorCode.MethodNotFound, "Method not found"), "not_hub", "it answered with an MCP error: MCP error -32601: Method not found"],
+    ["a 200 that isn't MCP (a web page)", new StreamableHTTPError(-1, "Unexpected content type: text/html"), "not_hub", "it answered, but not with MCP (Unexpected content type: text/html)"],
     ["a 401", new StreamableHTTPError(401, "Unauthorized"), "refused", "it refused this token"],
   ])("%s", async (_name, raw, result, why) => {
     expect(await hubFirstContact(failing(raw), "https://hub.example/mcp", "tok")).toEqual({ result, why });
@@ -34,11 +35,20 @@ describe("the first contact sorts what connectMcpHub throws", () => {
     ["no answer", new TypeError("fetch failed"), "fetch failed"],
     ["a server error", new StreamableHTTPError(503, "Service Unavailable"), "Streamable HTTP error: Service Unavailable"],
     ["a closed connection", new McpError(ErrorCode.ConnectionClosed, "Connection closed"), "MCP error -32000: Connection closed"],
+    ["a 408 (wait)", new StreamableHTTPError(408, "Request Timeout"), "Request Timeout"],
+    ["a 429 (wait)", new StreamableHTTPError(429, "Too Many Requests"), "Too Many Requests"],
   ])("%s is unreachable, and its why is the cause alone, once", async (_name, raw, cause) => {
     const contact = await hubFirstContact(failing(raw), "https://hub.example/mcp", "tok");
     expect(contact.result).toBe("unreachable");
     expect(contact.why).toContain(cause.replace(/^Streamable HTTP error: /, ""));
     expect(contact.why).not.toMatch(/couldn't be reached/);
+  });
+
+  it("tools/list sorts the same way: an MCP error there is not a hub, in its own words; no answer there is unreachable", async () => {
+    const listing = (raw: unknown): HubConnect => async () => ({ offers: async () => { throw hubFailure(raw); }, end: async () => {} } as unknown as HubSession);
+    expect(await hubFirstContact(listing(new McpError(ErrorCode.InvalidRequest, "Unknown method tools/list")), "https://hub.example/mcp", "tok"))
+      .toEqual({ result: "not_hub", why: "it answered with an MCP error: MCP error -32600: Unknown method tools/list" });
+    expect((await hubFirstContact(listing(new TypeError("fetch failed")), "https://hub.example/mcp", "tok")).result).toBe("unreachable");
   });
 
   it("an answer offering rig_team is a hub; one without it isn't", async () => {
