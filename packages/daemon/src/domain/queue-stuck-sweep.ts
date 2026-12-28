@@ -706,8 +706,8 @@ function isMachinerySession(session: string): boolean {
 }
 
 /** One recipient lookup for every source-based route in this sweep; audit text and grouping keys stay historical. */
-function creatorAddress(db: Database.Database, recorded: string | null): string | null {
-  return recorded === null ? null : queueCreatorAddress(db, recorded);
+function creatorAddress(db: Database.Database, recorded: string | null, qitemId?: string): string | null {
+  return recorded === null ? null : queueCreatorAddress(db, recorded, qitemId);
 }
 
 function custodyFindingRoute(db: Database.Database, queueRepo: QueueRepository, row: QueueItem): string {
@@ -1541,7 +1541,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       const notification = humanNotice ? deps.queueRepo.transitionLog.latestOwnerNotificationForQitem(row.qitemId) : null;
       const resolutionNotice = notification?.ownerNotificationKind === "human-decision-resolved";
       // Match the notification source in slack/queue-access.ts, not the agent wake's escalator.
-      const noticeOwner = row.state === "blocked" || resolutionNotice ? row.destinationSession : creatorAddress(deps.db, row.sourceSession);
+      const noticeOwner = row.state === "blocked" || resolutionNotice ? row.destinationSession : creatorAddress(deps.db, row.sourceSession, row.qitemId);
       const noticeRecipient = resolutionNotice ? notification.actorSession : row.state === "blocked" ? row.blockedOn : row.destinationSession;
       // Slack answered 2xx but its body couldn't be read (slack-delivery's POSSIBLY_POSTED_CLASS): it may be in Slack.
       const possiblyPosted = humanNotice && /\bclass=possibly-posted\b/.test(row.deliveryFailureDetail ?? "");
@@ -1570,7 +1570,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         if (recordSuppression) suppressedTags.add(findingDedupTag("undelivered-wake", row.qitemId));
         return null;
       }
-      const route = humanNotice ? noticeOwner : resolveOrch(row.destinationSession, row) ?? row.destinationSession;
+      const route = (humanNotice ? noticeOwner : null) ?? resolveOrch(row.destinationSession, row) ?? row.destinationSession;
       if (route === null) return null;
       return {
         kind: humanNotice ? "undelivered-human-notice" : "undelivered-wake",

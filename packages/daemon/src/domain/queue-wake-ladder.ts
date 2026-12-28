@@ -64,6 +64,7 @@ import { recordSlowSyncSite, runSyncSite } from "./sync-site-wrap.js";
 
 import type Database from "better-sqlite3";
 import type { OwedNoticeCursor, QueueItem, QueueRepository } from "./queue-repository.js";
+import { queueCreatorAddress } from "./seat-address-identity.js";
 import { deriveUsageLimitPools, type UsageLimitPool } from "./provider/provider-signals.js";
 import type { FourBlockReadModel } from "./provider/provider-types.js";
 import {
@@ -696,7 +697,7 @@ interface HeldSenderNotice { sender: string; body: string; outboxId: string | nu
  *  marked, and sent after it (sendHeldSenderNotice): a restart in between, or a send that definitely wrote nothing,
  *  leaves it owed for the next tick's owed-notice pass, never lost and never marked told. */
 function stageHeldSenderNotice(deps: WakeLadderDeps, m: { row: QueueItem; view: LadderView }, owner: string, now: Date): HeldSenderNotice | null {
-  const { row } = m, dest = row.destinationSession, sender = row.sourceSession;
+  const { row } = m, dest = row.destinationSession, sender = row.sourceSession ? queueCreatorAddress(deps.db, row.sourceSession, row.qitemId) : null;
   const held = readWakeOutcome(row.lastNudgeResult);
   if (m.view.senderNoticed || held?.fact !== "held" || !sender || sender === dest || isOpenRigSender(sender)
     || /@(system|external)$/.test(sender)) return null;

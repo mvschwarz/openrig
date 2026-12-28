@@ -8,6 +8,7 @@ import { workflowHumanDestination } from "./workflow-human-destination.js";
 import { physicalSessionName } from "./session-registry.js";
 import { isTerminalSeat } from "./terminal-seat.js";
 import { shellQuote } from "../adapters/shell-quote.js";
+import { queueCreatorAddress } from "./seat-address-identity.js";
 
 export const PARKED_UNCLAIMED_TAG = "parked-owner-escalation";
 const EPISODE_TAG = "parked-owner-episode:";
@@ -16,7 +17,8 @@ const SOURCE_TAG = "parked-owner-source:";
 /** Who hears that a delivered reminder's row is still unclaimed: the row's creator when that is a local seat, else the
  *  parked seat's escalation owner, else the default receiver, else the registered person. Skip known terminal seats and the parked seat itself,
  *  under any of its addresses (its physical session or its derived sender address). */
-export function unclaimedReminderRecipient(db: Database.Database, queue: QueueRepository, seat: string, creator: string | null): string {
+export function unclaimedReminderRecipient(db: Database.Database, queue: QueueRepository, seat: string, creator: string | null, qitemId?: string): string {
+  creator = creator === null ? null : queueCreatorAddress(db, creator, qitemId);
   const usable = (candidate: string | null | undefined): candidate is string => !!candidate && candidate !== seat
     && physicalSessionName(db, candidate) !== physicalSessionName(db, seat) && queue.acceptsDestination(candidate)
     && !isTerminalSeat(db, physicalSessionName(db, candidate));
@@ -37,7 +39,7 @@ export async function escalateUnclaimedReminder(db: Database.Database, queue: Qu
     const row = queue.getById(qitemId);
     // A notice like this one is never escalated in turn, so two idle seats can't pass notices back and forth.
     if (row?.tags?.includes(PARKED_UNCLAIMED_TAG)) continue;
-    const recipient = unclaimedReminderRecipient(db, queue, input.seat, row?.sourceSession ?? null);
+    const recipient = unclaimedReminderRecipient(db, queue, input.seat, row?.sourceSession ?? null, row?.qitemId);
     byRecipient.set(recipient, [...(byRecipient.get(recipient) ?? []), qitemId]);
   }
   const seat = shellQuote(input.seat);

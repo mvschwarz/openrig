@@ -176,7 +176,7 @@ describe("rig mcp serve --http on the daemon's routes", () => {
     const invalid = JSON.parse(pinnedBytes);
     invalid.principals[0].seatNodes = { "worker@team": null };
     fs.writeFileSync(tokenFile, JSON.stringify(invalid));
-    expect(() => readGrants(tokenFile)).toThrow(/malformed/);
+    expect(readGrants(tokenFile)).toEqual([]);
     await expect(call("rig_whoami")).rejects.toThrow();
   });
 
@@ -218,6 +218,25 @@ describe("rig mcp serve --http on the daemon's routes", () => {
       seatNodes: { "old@team": "original-node", "second@team": "second-node" } };
     expect(await resolveGrantSeatIdentities(value, async node => node === "original-node" ? "new@team" : "other@team"))
       .toEqual({ ...value, seat: "new@team", seats: ["other@team"], peerSeats: ["new@team", "peer@team"] });
+  });
+
+  it("a malformed identity map disables only its own grant", async () => {
+    await addGrant(tokenFile,{name:"bad",seat:"worker@team",rigs:["team"],roots:[],owner:false,workspace:false});
+    await addGrant(tokenFile,{name:"valid",seat:"peer@team",rigs:["team"],roots:[shared],owner:false,workspace:false,readOnly:true});
+    const stored = JSON.parse(fs.readFileSync(tokenFile,"utf8"));
+    stored.principals[0].seatNodes={"worker@team":null};
+    fs.writeFileSync(tokenFile,JSON.stringify(stored));
+    expect(readGrants(tokenFile)).toEqual([stored.principals[1]]);
+  });
+
+  it("omits an unavailable pinned peer for this request without widening the grant", async () => {
+    const value = {name:"scoped",seat:"worker@team",peerSeats:["gone@team","kept@team"],seatNodes:{"gone@team":"missing"},
+      rigs:["team"],roots:[shared],owner:false,workspace:false,objects:{queue:["show"]},readOnly:true,tokenSha256:"synthetic",createdAt:"fixture"};
+    const notes:string[]=[];
+    const resolved=await resolveGrantSeatIdentities(value,async()=>null,note=>notes.push(note));
+    expect(resolved).toEqual({...value,peerSeats:["kept@team"]});
+    expect(notes).toEqual([expect.stringContaining("gone@team")]);
+    expect(value.peerSeats).toEqual(["gone@team","kept@team"]);
   });
 
   it("records only the grant seat's current proof without marking startup ready", async () => {
@@ -913,7 +932,7 @@ describe("rig mcp serve --http on the daemon's routes", () => {
     }
   });
 
-  it("treats a malformed grant as an unreadable file, never acting as the env's seat, and keeps the file's text out of the reply", async () => {
+  it("refuses malformed grants without acting as the env's seat, and keeps unreadable file text out of replies", async () => {
     const logged = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       await expect(addGrant(tokenFile, { name: "erin", seat: "  ", rigs: ["team"], roots: [], workspace: false, owner: false })).rejects.toThrow(/seat/);

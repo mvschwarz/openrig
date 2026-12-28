@@ -33,25 +33,32 @@ export { mcpTokenFilePath, readGrants, withGrantsLock, pinGrantSeatIdentities, p
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
-/** Resolve every pinned acting/peer seat together. A missing node refuses the request; it cannot fall back to its
- * former address or silently drop a restriction. Used on every HTTP request, including an initialized conversation. */
-export async function resolveGrantSeatIdentities(grant: McpGrant, resolve: (nodeId: string) => Promise<string | null>): Promise<McpGrant> {
+/** Resolve acting seats without falling back to former names. An unavailable peer is omitted with a note;
+ * the remaining capabilities stay unchanged. Repeated on every HTTP request, including initialized conversations. */
+export async function resolveGrantSeatIdentities(grant: McpGrant, resolve: (nodeId: string) => Promise<string | null>, note: (message: string) => void = () => {}): Promise<McpGrant> {
   if (!grant.seatNodes) return grant;
   const peerSeats = Array.isArray(grant.peerSeats) ? grant.peerSeats : [];
   const references = [...new Set([grant.seat, ...(grant.seats ?? []), ...peerSeats])];
   const resolved = new Map<string, string>();
   const nodes = new Map<string, string>();
+  const acting = new Set([grant.seat, ...(grant.seats ?? [])]);
   for (const name of references) {
     const nodeId = Object.hasOwn(grant.seatNodes, name) ? grant.seatNodes[name] : undefined;
     if (nodeId === undefined) { resolved.set(name, name); continue; }
-    const address = nodes.get(nodeId) ?? await resolve(nodeId);
-    if (!address) throw new Error(`Grant ${JSON.stringify(grant.name)} names an unavailable seat identity`);
+    let address: string | null;
+    try { address = nodes.get(nodeId) ?? await resolve(nodeId); }
+    catch (error) { if (acting.has(name)) throw error; address = null; }
+    if (!address) {
+      if (acting.has(name)) throw new Error(`Grant ${JSON.stringify(grant.name)} names an unavailable seat identity`);
+      note(`Peer ${JSON.stringify(name)} is unavailable and is omitted from this request's grant.`);
+      continue;
+    }
     nodes.set(nodeId, address);
     resolved.set(name, address);
   }
   return { ...grant, seat: resolved.get(grant.seat)!,
     ...(grant.seats ? { seats: grant.seats.map(s => resolved.get(s)!) } : {}),
-    ...(grant.peerSeats !== undefined ? { peerSeats: peerSeats.map(s => resolved.get(s)!) } : {}) };
+    ...(grant.peerSeats !== undefined ? { peerSeats: peerSeats.flatMap(s => { const address = resolved.get(s); return address ? [address] : []; }) } : {}) };
 }
 
 const sha256 = (value: string): string => createHash("sha256").update(value).digest("hex");
@@ -819,12 +826,13 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
           return;
         }
         let grant: McpGrant;
-        const lookupTimer = setTimeout(() => controller.abort(), resolverTimeout);
+        const lookup = new AbortController(), lookupSignal = AbortSignal.any([controller.signal, lookup.signal]);
+        const lookupTimer = setTimeout(() => lookup.abort(), resolverTimeout);
         lookupTimer.unref?.();
         try {
           grant = await resolveGrantSeatIdentities(heldGrant, async (nodeId) => {
             const response = await fetch(`${opts.daemonUrl.replace(/\/+$/, "")}/api/whoami?${new URLSearchParams({ nodeId, compact: "1" })}`,
-              { signal: controller.signal });
+              { signal: lookupSignal });
             if (!response.ok) return null;
             const value: unknown = await response.json();
             if (!value || typeof value !== "object" || !("identity" in value) || !value.identity || typeof value.identity !== "object") return null;
@@ -833,12 +841,12 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
               || typeof identity.sessionName !== "string" || !identity.sessionName) return null;
             // A removed/archived node may still have a saved name. It must not borrow that name's later holder.
             const named = await fetch(`${opts.daemonUrl.replace(/\/+$/, "")}/api/whoami?${new URLSearchParams({ sessionName: identity.sessionName, compact: "1" })}`,
-              { signal: controller.signal });
+              { signal: lookupSignal });
             if (!named.ok) return null;
             const current: unknown = await named.json();
             return current && typeof current === "object" && "identity" in current && current.identity && typeof current.identity === "object"
               && "nodeId" in current.identity && current.identity.nodeId === nodeId ? identity.sessionName : null;
-          });
+          }, message => console.error(`rig mcp serve --http: ${message}`));
         } catch {
           refuse(res, { status: 503, error: "seat_unavailable", message: "This grant's seat identity is unavailable.", log: "A pinned token-file seat could not be resolved" });
           return;

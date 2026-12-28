@@ -14,6 +14,7 @@ import { seatRenameConfigConflicts } from "../domain/seat-rename-config.js";
 import { getCompatibleOpenRigPath, getOpenRigHome } from "../openrig-compat.js";
 import { localSeatAddress, transportSenderSession } from "./require-sender-identity.js";
 import type { SeatResolution } from "../domain/seat-move-work.js";
+import { shellQuote } from "../adapters/shell-quote.js";
 
 /** No caller-supplied filesystem paths or plan objects. The daemon previews and applies its own native facts. */
 export async function renameSeat(c: Context, resolveSeat: (ref: string) => SeatResolution) {
@@ -58,6 +59,13 @@ export async function renameSeat(c: Context, resolveSeat: (ref: string) => SeatR
     if (dryRun) return c.json({ ok: true, dryRun: true, willMutate: false, ...plan, workRows, workJobs });
     return c.json({ ok: true, ...await service.apply({ renameId, plan, reason, actor }) });
   } catch (error) {
+    const committed = dryRun ? undefined : repo.db.prepare("SELECT request_json,path_moves_pending FROM seat_renames WHERE rename_id=?").get(renameId) as { request_json: string; path_moves_pending: number } | undefined;
+    const recorded = committed ? JSON.parse(committed.request_json) as Parameters<SeatRenameLifecycle["apply"]>[0] : undefined;
+    const sameRequest = recorded && [recorded.plan.nodeId,recorded.plan.from,recorded.plan.logicalId].includes(source)
+      && recorded.plan.to===body.to && recorded.reason===reason && recorded.actor===actor;
+    if (committed?.path_moves_pending && sameRequest) return c.json({ ok: false, code: "rename_committed_moves_pending", renameId,
+      retryCommand: `rig seat rename ${shellQuote(source)} --to ${shellQuote(body.to)} --rename-id ${shellQuote(renameId)} --reason ${shellQuote(reason)} --operator ${shellQuote(actor)}`,
+      message: `The seat was renamed; its recorded moves still need to finish. ${error instanceof Error ? error.message : "Retry the same rename."}` }, 409);
     return c.json({ ok: false, code: "rename_refused_or_incomplete", renameId: dryRun ? null : renameId,
       message: error instanceof Error ? error.message : "Rename did not complete; inspect or retry the same rename id." }, 409);
   }

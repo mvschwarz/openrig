@@ -11,7 +11,12 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
-import { SeatAddressIdentity } from "../src/domain/seat-address-identity.js";
+import { SeatAddressIdentity, queueCreatorAddress } from "../src/domain/seat-address-identity.js";
+import { unclaimedReminderRecipient } from "../src/domain/parked-owner-escalation.js";
+import { subscribe, listSubscriptions } from "../src/domain/stream-subscriptions.js";
+import { StreamStore } from "../src/domain/stream-store.js";
+import { unappliedDispositions } from "../src/domain/stream-dispositions.js";
+import { runWakeLadderTick } from "../src/domain/queue-wake-ladder.js";
 import { SeatRenameLifecycle } from "../src/domain/seat-rename-lifecycle.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { eraseQueue } from "../src/domain/queue-erasure.js";
@@ -53,11 +58,89 @@ describe("rename preserves the owner of returns and publishes committed work", (
   afterEach(() => { db.close(); rmSync(home, { recursive: true, force: true }); });
   const rename = async () => service.apply({ renameId: "rename-owner", plan: await service.preview(nodeId, "build.maker"),
     reason: "change role", actor: "operator@demo" });
+  const stampCreator = (id: string, node: string, generation: string) => {
+    db.prepare("INSERT INTO occupant_tenures(id,node_id,generation_ordinal,generation_uuid,kind) VALUES (?,?,99,?,'fresh')").run(generation,node,generation);
+    db.prepare("UPDATE queue_items SET minting_generation_uuid=? WHERE qitem_id=?").run(generation,id);
+  };
   const closedReturn = async () => {
     const row = await queue.create({ sourceSession: PEER, destinationSession: PEER, returnRoute: OLD, body: "external follow-up", nudge: false });
     queue.update({ qitemId: row.qitemId, actorSession: PEER, state: "done", closureReason: "no-follow-on" });
     return row;
   };
+
+  it.each([false,true])("carries the late-answer lead while leaving its historical sender unchanged (wait stopped=%s)", async stopped => {
+    const row = await queue.create({ sourceSession: PEER, destinationSession: OLD, body: "answer later", nudge: false });
+    db.prepare("INSERT INTO queue_late_answers(question_id,delivery_id,principal,lead,recipient) VALUES (?,?,?,?,?)")
+      .run(row.qitemId, "delivery-late", "synthetic", OLD, "alex@external");
+    if(stopped) db.prepare("UPDATE queue_late_answers SET stopped=1 WHERE question_id=?").run(row.qitemId);
+    await rename(); add("demo", "dev.maker");
+    expect(db.prepare("SELECT lead FROM queue_late_answers WHERE question_id=?").get(row.qitemId)).toEqual({ lead: NEW });
+    expect(queue.getById(row.qitemId)?.sourceSession).toBe(PEER);
+    queue.stopLateAnswerWait(row.qitemId,PEER,"synthetic","alex@external");
+    expect(queue.getById("delivery-late-follow-up")?.destinationSession).toBe(NEW);
+  });
+
+  it.each(["reader", "disposition"])("carries the stream %s by identity while preserving applied history", async kind => {
+    subscribe(db, { readerSession: OLD, hintTags: ["ci"], actor: OLD }, "2026-12-01T00:00:00Z");
+    const stream = new StreamStore(db, bus);
+    for (const id of ["pending-disposition", "applied-disposition"]) {
+      stream.emit({ streamItemId: id, sourceSession: PEER, body: "synthetic" });
+      db.prepare(`INSERT INTO stream_dispositions(stream_item_id,disposition,accepted_by,effect_operation,effect_destination,
+        template_digest,template_text,request_json,provenance_json,accepted_at,applied_at)
+        VALUES (?,'deferred',?,'create',?,'digest','template','{}','{}','then',?)`)
+        .run(id, OLD, OLD, id.startsWith("applied") ? "done" : null);
+    }
+    await rename(); add("demo", "dev.maker");
+    if (kind === "reader") expect(listSubscriptions(db)).toMatchObject([{ readerSession: NEW, hintTags: ["ci"], readThrough: { ts: "2026-12-01T00:00:00Z" } }]);
+    else expect(unappliedDispositions(db, 10)).toMatchObject([{ effect: { destination: NEW } }]);
+    expect(db.prepare("SELECT effect_destination FROM stream_dispositions WHERE stream_item_id='applied-disposition'").get())
+      .toEqual({ effect_destination: OLD });
+  });
+
+  it.each(["renamed", "later holder"])("creator recovery follows the minting identity: %s", async epoch => {
+    const first = await queue.create({ sourceSession: OLD, destinationSession: PEER, body: "earlier work", nudge: false });
+    stampCreator(first.qitemId,nodeId,"earlier-generation");
+    await rename(); const later = add("demo", "dev.maker");
+    const current = epoch === "renamed" ? first : await queue.create({ sourceSession: OLD, destinationSession: PEER, body: "later work", nudge: false });
+    if (epoch !== "renamed") stampCreator(current.qitemId,later.id,"later-generation");
+    const creator = epoch === "renamed" ? NEW : OLD;
+    expect(queueCreatorAddress(db,OLD,current.qitemId)).toBe(creator);
+    expect(unclaimedReminderRecipient(db,queue,PEER,OLD,current.qitemId)).toBe(creator);
+  });
+
+  it.each(["renamed", "later holder", "unknown"])("keeps an undelivered human finding when a creator spelling was released: %s", async epoch => {
+    const human = {entityId:"alex",class:"human" as const,displayName:"Alex",address:"alex@external",
+      connectorBindings:[{connector:"slack",ref:"U_SYNTHETIC",primary:true}],prefs:{}};
+    const notices = new QueueRepository(db,bus,{validateRig:()=>true,loadHumanRegistry:()=>({ok:true,entities:[human]})});
+    const ask=()=>notices.create({sourceSession:OLD,destinationSession:human.address,body:"Synthetic status",summary:"Status",
+      humanIntent:"decision",humanAlert:true,evidenceRef:"https://example.test/status",nudge:false});
+    const first=await ask();
+    if(epoch!=="unknown") stampCreator(first.qitemId,nodeId,"earlier-generation");
+    await rename(); const later=add("demo","dev.maker");
+    const row=epoch==="later holder" ? await ask() : first;
+    if(epoch==="later holder") stampCreator(row.qitemId,later.id,"later-generation");
+    const episode=notices.transitionLog.latestOwnerNotificationForQitem(row.qitemId)!;
+    db.prepare("UPDATE queue_transitions SET ts=? WHERE transition_id=?")
+      .run(new Date(Date.now()-5*60_000).toISOString(),episode.transitionId);
+    expect(notices.findUndelivered().find(item=>item.qitemId===row.qitemId)?.deliveryOutcome).toBe("never-posted");
+    const result=await runStuckSweep({db,queueRepo:notices,status:createStuckSweepStatus(),now:new Date(Date.now()+5*60_000),
+      resolveOrchestrator:()=>PEER,isRegisteredHost:()=>false,log:()=>{}});
+    expect(result.outcome,result.error).not.toBe("failed");
+    const finding=notices.list({limit:100}).find(item=>item.tags?.includes(findingDedupTag("undelivered-human-notice",row.qitemId)));
+    expect(finding).toMatchObject({destinationSession:epoch==="unknown" ? PEER : epoch==="renamed" ? NEW : OLD});
+  });
+
+  it.each([false,true])("a held-sender notice never goes to the later holder of a creator name (identity known=%s)", async known => {
+    const row=await queue.create({sourceSession:OLD,destinationSession:PEER,body:"Held work",nudge:false});
+    if(known) stampCreator(row.qitemId,nodeId,"earlier-generation");
+    await rename(); add("demo","dev.maker"); add("other","dev.orch");
+    queue.attachOutbox(new OutboxHandler(db));
+    db.prepare("UPDATE queue_items SET last_nudge_result='retained:typing_guard',last_nudge_attempt=ts_created WHERE qitem_id=?").run(row.qitemId);
+    await runWakeLadderTick({db,queueRepo:queue,attemptWake:async()=>"retained:typing_guard",resolveOrchestrator:()=>"dev-orch@other",
+      now:new Date(Date.now()+45*60_000),retryIntervalSeconds:300,retryCap:3,unconfirmedWindowMinutes:30,swapGraceSeconds:180,log:()=>{}});
+    const notices=db.prepare("SELECT destination_session AS destination FROM outbox_entries WHERE body LIKE 'Your queue row % is held,%'").all();
+    expect(notices).toEqual(known ? [{destination:NEW}] : []);
+  });
 
   it.each([false, true])("a conversation returns to its recorded requester, parked=%s", async parked => {
     const conversation = "conversation-0123456789ab@kernel";

@@ -55,7 +55,7 @@ function isGrant(entry: unknown): entry is StoredMcpGrant {
 
 /** The configured grants, or null when there is no token file (auth not configured). A file that can't be read or parsed,
  *  or holds a grant with malformed required fields, throws so it cannot be mistaken for "no auth". */
-export function readStoredGrants(file: string): StoredMcpGrant[] | null {
+export function readStoredGrants(file: string, skipMalformed = false): StoredMcpGrant[] | null {
   let text: string;
   try {
     text = fs.readFileSync(file, "utf8");
@@ -67,17 +67,19 @@ export function readStoredGrants(file: string): StoredMcpGrant[] | null {
   if (!parsed || typeof parsed !== "object" || !("principals" in parsed) || !Array.isArray(parsed.principals)) {
     throw new Error(`${file} must hold { "principals": [...] }`);
   }
-  return parsed.principals.map((entry: unknown, index: number) => {
+  return parsed.principals.flatMap((entry: unknown, index: number) => {
     if (!isGrant(entry)) {
+      if (skipMalformed) return [];
       throw new Error(`${file}: grant ${index + 1} is malformed; each needs a name, a tokenSha256, a non-blank seat, and lists of rigs and roots`);
     }
-    return entry;
+    return [entry];
   });
 }
 
-/** Only a valid optional person binding reaches consumers. Grant edits retain the stored fields. */
+/** Authentication omits malformed grants without disabling other callers or treating an empty list as no auth.
+ * Writers keep their strict read, so editing a grant never discards another malformed entry. */
 export function readGrants(file: string, onUnusablePerson?: (grantName: string) => void): McpGrant[] | null {
-  return readStoredGrants(file)?.map(({ person, seats, ...stored }) => {
+  return readStoredGrants(file, true)?.map(({ person, seats, ...stored }) => {
     // Only the usable further seats: non-blank strings. A grant with none acts as its one seat, as before.
     const usable = Array.isArray(seats) ? [...new Set((seats as unknown[]).flatMap((s) => typeof s === "string" && s.trim() ? [s.trim()] : []))] : [];
     const grant = usable.length > 0 ? { ...stored, seats: usable } : stored;

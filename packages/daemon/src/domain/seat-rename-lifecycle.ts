@@ -125,6 +125,8 @@ export class SeatRenameLifecycle {
         network: this.db.prepare("SELECT id,state FROM network_bindings WHERE node_id=? ORDER BY id").all(nodeId) as Array<{ id: string; state: string }>,
         slack: { roots: slack?.roots.length ?? 0, parts: slack?.parts.length ?? 0 },
         leftUnchanged: ["Closed rows and historical source/actor text", "Native provider session files, credentials and authored external paths",
+          "Saved specs that name this seat's old address as an escalation target",
+          "Returns from other hosts addressed to the released name on this host",
           "Cross-host configuration and external grant services; reconnect them with their native owner tools",
           "Network installation publishes the current local address on its next connector pass; remote credentials are unchanged"] };
     }

@@ -10,10 +10,17 @@ const exists = (db: Database.Database, table: string) =>
 
 /** A Slack source pin denotes the agent side of a conversation, not necessarily a queue row's creator.
  * Releases in schema 241/242 have no time, so a released creator spelling cannot prove which epoch made the row.
- * Refuse that creator fallback; the sweep keeps its existing recovery alternatives. Unreleased names are unchanged. */
-export function queueCreatorAddress(db: Database.Database, recorded: string): string | null {
+ * A minting generation proves its creator's node; otherwise refuse that spelling and retain recovery alternatives.
+ * Unreleased names without a stamp are unchanged. */
+export function queueCreatorAddress(db: Database.Database, recorded: string, qitemId?: string): string | null {
   const local = routeOnThisHost(recorded);
   if (local === null || !exists(db, "seat_address_releases")) return recorded;
+  if (qitemId && exists(db, "occupant_tenures")) {
+    const creator = db.prepare(`SELECT t.node_id FROM queue_items q JOIN occupant_tenures t
+      ON t.generation_uuid=q.minting_generation_uuid WHERE q.qitem_id=? AND q.source_session=?`)
+      .get(qitemId, recorded) as { node_id: string } | undefined;
+    if (creator) return addressOfSeatNode(db, creator.node_id);
+  }
   return db.prepare("SELECT 1 FROM seat_address_releases WHERE address=? LIMIT 1").get(local) ? null : recorded;
 }
 
@@ -78,6 +85,7 @@ export interface SeatIdentityWorkPlan {
   jobs: Array<{ jobId: string; digest: string }>;
   deliveries: Array<{ outboxId: string; digest: string; state: string }>;
   blocked: Array<{ kind: "delivery"; id: string; reason: string }>;
+  references: { readers: Array<{ id: string; digest: string }>; dispositions: Array<{ id: string; digest: string }>; lateAnswers: Array<{ id: string; digest: string }> };
   check: string;
 }
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -121,8 +129,19 @@ export class SeatAddressIdentity {
       .map(row => ({ outboxId: String(row.outbox_id), digest: digest(row), state: String(row.delivery_state) }));
     const blocked = deliveries.filter(d => !["pending", "retained"].includes(d.state))
       .map(d => ({ kind: "delivery" as const, id: d.outboxId, reason: `delivery is ${d.state}; settle its existing receipt before renaming` }));
-    const facts = { nodeId, addresses, rows, jobs, deliveries, blocked };
+    const references = {
+      readers: this.referenceRows("stream_subscriptions", "reader_session", "reader_session", addresses),
+      dispositions: this.referenceRows("stream_dispositions", "stream_item_id", "effect_destination", addresses, "AND applied_at IS NULL"),
+      lateAnswers: this.referenceRows("queue_late_answers", "question_id", "lead", addresses, "AND queued=0"),
+    };
+    const facts = { nodeId, addresses, rows, jobs, deliveries, blocked, references };
     return { ...facts, check: digest(facts) };
+  }
+
+  private referenceRows(table: string, id: string, address: string, addresses: string[], where = ""): Array<{ id: string; digest: string }> {
+    if (!exists(this.db, table)) return [];
+    return (this.db.prepare(`SELECT * FROM ${table} WHERE ${address} IN (SELECT value FROM json_each(?)) ${where} ORDER BY ${id}`)
+      .all(JSON.stringify(addresses)) as Array<Record<string, unknown>>).map(row => ({ id: String(row[id]), digest: digest(row) }));
   }
 
   carry(plan: SeatIdentityWorkPlan, destination: string, renameId: string, changeIdentity: () => void, beforeCarry?: () => void): void {
@@ -143,6 +162,13 @@ export class SeatAddressIdentity {
         .get(plan.nodeId) as { name: string }).name;
       if (!destination.endsWith(`@${sourceRig}`) || destination.split("@").length !== 2) throw new Error("seat rename stays within one rig");
       beforeCarry?.(); // Lifecycle preflight must see the original work and definition, before any carry writes.
+      if (plan.references.readers.length && this.db.prepare("SELECT 1 FROM stream_subscriptions WHERE reader_session=?").get(destination))
+        throw new Error("The target already has a stream subscription; nothing renamed");
+      for (const reader of plan.references.readers) this.db.prepare("UPDATE stream_subscriptions SET reader_session=? WHERE reader_session=?").run(destination, reader.id);
+      for (const item of plan.references.dispositions) this.db.prepare(`UPDATE stream_dispositions SET effect_destination=?,
+        owner_session=CASE WHEN owner_session IN (SELECT value FROM json_each(?)) THEN ? ELSE owner_session END WHERE stream_item_id=?`)
+        .run(destination,JSON.stringify(plan.addresses),destination,item.id);
+      for (const answer of plan.references.lateAnswers) this.db.prepare("UPDATE queue_late_answers SET lead=? WHERE question_id=?").run(destination,answer.id);
       for (const row of plan.rows) {
         this.queue.carrySeatIdentity(row.qitemId, plan.nodeId, destination, renameId, row);
       }

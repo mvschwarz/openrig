@@ -26,6 +26,25 @@ describe("a renamed seat's node-owned skill storage", () => {
   afterEach(() => { db.close(); vi.unstubAllEnvs(); fs.rmSync(home, { recursive: true, force: true }); });
   const put = (file: string, bytes: string) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, bytes); };
 
+  it.each([false, true])("a pending rename blocks deletion but permits a plain stop (delete=%s)", async deleting => {
+    const rig = rigs.createRig("pending");
+    const node = rigs.addNode(rig.id, "dev.maker", { runtime: "codex" });
+    const session = sessions.registerSession(node.id, "dev-maker@pending"); sessions.updateStatus(session.id, "running");
+    db.prepare(`INSERT INTO seat_renames(rename_id,node_id,from_logical_id,to_logical_id,from_session,to_session,request_json,result_json,path_moves_pending)
+      VALUES ('pending',?,'dev.old','dev.maker','dev-old@pending','dev-maker@pending','unreadable','{}',1)`).run(node.id);
+    const tmux = new TmuxAdapter(async () => { throw new Error("No native tmux in this fixture"); });
+    vi.spyOn(tmux,"probeSession").mockResolvedValue({ state: "absent" });
+    const eventBus = new EventBus(db);
+    const capture = new SnapshotCapture({ db, rigRepo: rigs, sessionRegistry: sessions,
+      snapshotRepo: new SnapshotRepository(db), checkpointStore: new CheckpointStore(db), eventBus });
+    const result = await new RigTeardownOrchestrator({ db, rigRepo: rigs, sessionRegistry: sessions, eventBus,
+      tmuxAdapter: tmux, snapshotCapture: capture }).teardown(rig.id,{delete:deleting,snapshot:false});
+    expect(result.deleteBlocked).toBe(deleting);
+    expect(result.errors.length > 0).toBe(deleting);
+    expect(sessions.getSessionsForRig(rig.id)[0]?.status).toBe(deleting ? "running" : "exited");
+    expect(rigs.getRig(rig.id)).not.toBeNull();
+  });
+
   it.each([false, true])("cleans the original storage after deleting a renamed seat (live=%s)", async live => {
     const rig = rigs.createRig("demo");
     const node = rigs.addNode(rig.id, "dev.maker", { runtime: "claude-code" });

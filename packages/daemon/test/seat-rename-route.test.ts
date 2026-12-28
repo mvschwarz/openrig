@@ -32,7 +32,7 @@ import { TranscriptStore } from "../src/domain/transcript-store.js";
 describe("the native rename API", () => {
   let db: Database.Database, home: string, rigId: string, nodeId: string;
   let rigs: RigRepository, sessions: SessionRegistry, queue: QueueRepository, tmux: TmuxAdapter, app: Hono;
-  const invalidate = vi.fn(), pending = vi.fn(() => null);
+  const invalidate = vi.fn(), beforeMove = vi.fn(), pending = vi.fn(() => null);
   const source = "dev-maker@demo", destination = "build-maker@demo";
   const add = (id: string, address: string) => {
     const [namespace, member] = id.split(".") as [string, string];
@@ -56,10 +56,10 @@ describe("the native rename API", () => {
     tmux = new TmuxAdapter(async () => { throw new Error("No real process is used"); });
     tmux.deliveryGuard = new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name));
     vi.spyOn(tmux, "probeSession").mockResolvedValue({ state: "absent" });
-    invalidate.mockClear(); pending.mockReset().mockReturnValue(null);
+    invalidate.mockClear(); beforeMove.mockReset(); pending.mockReset().mockReturnValue(null);
     app = new Hono(); app.use("*", async (c, next) => {
       for (const [key, value] of Object.entries({ rigRepo: rigs, sessionRegistry: sessions, queueRepo: queue, eventBus, tmuxAdapter: tmux,
-        compactionEnforcer: { getOwedRestore: pending, getPreparationState: () => null, invalidateOccupant: () => {} },
+        compactionEnforcer: { getOwedRestore: pending, getPreparationState: () => null, invalidateOccupant: beforeMove },
         occupantInvalidator: { invalidateRetiringOccupant: invalidate } })) c.set(key as never, value);
       await next();
     }); app.route("/api/seat", seatRoutes);
@@ -72,6 +72,12 @@ describe("the native rename API", () => {
     expect(preview.status).toBe(200);
     expect(db.prepare("SELECT COUNT(*) AS n FROM seat_renames").get()).toEqual({ n: 0 });
     expect((await request({ source, to: "build.maker", renameId: "missing-actor", reason: "role" })).status).toBe(400);
+  });
+
+  it.each(["Saved specs that name this seat's old address as an escalation target", "Returns from other hosts addressed to the released name on this host"])("names a retained limitation in the preview: %s", async limitation => {
+    const response=await request({source,to:"build.maker",dryRun:true});
+    expect(response.status).toBe(200);
+    expect((await response.json()).bindings.leftUnchanged).toContain(limitation);
   });
 
   it("normalizes a self-host full address on preview, apply and exact retry", async () => {
@@ -287,6 +293,16 @@ describe("the native rename API", () => {
     add("dev.maker", source);
     await service.retry({ renameId: "interrupted", source, to: "build.maker", reason: "role", actor: "owner@demo" });
     expect(invalidate).toHaveBeenCalledOnce(); expect(beforeMove).toHaveBeenCalledTimes(2);
+  });
+
+  it("reports a committed rename with pending moves separately from an unchanged refusal", async () => {
+    const tree = join(home,"topology","rigs","demo","seats","dev-maker"); mkdirSync(tree,{recursive:true});
+    beforeMove.mockImplementationOnce(() => { throw new Error("move interrupted"); });
+    const body = { source,to:"build.maker",renameId:"committed-pending",reason:"role",operator:"owner@demo" };
+    const response = await request(body);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ok:false,code:"rename_committed_moves_pending",renameId:body.renameId,retryCommand:expect.stringContaining(body.renameId)});
+    expect(rigs.getRig(rigId)?.nodes.find(n=>n.id===nodeId)?.logicalId).toBe("build.maker");
   });
 
   it("a held native grant-writer lock refuses without releasing the name or changing its token file", async () => {

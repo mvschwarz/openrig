@@ -144,7 +144,7 @@ export class RigTeardownOrchestrator {
       deleted: false, deleteBlocked: false, alreadyStopped: false, errors: [],
       ...(opts?.stopScopes ? { scopeStops: [] } : {}),
     };
-    try { this.deps.rigRepo.prepareNodeRemoval(ids); }
+    try { if (opts?.delete) this.deps.rigRepo.prepareNodeRemoval(ids); }
     catch (error) {
       result.deleteBlocked = opts?.delete === true;
       result.errors.push(error instanceof Error ? error.message : String(error));
