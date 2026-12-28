@@ -221,12 +221,24 @@ describe("rig mcp serve --http on the daemon's routes", () => {
   });
 
   it("a malformed identity map disables only its own grant", async () => {
+    const logged=vi.spyOn(console,"error").mockImplementation(()=>{});
     await addGrant(tokenFile,{name:"bad",seat:"worker@team",rigs:["team"],roots:[],owner:false,workspace:false});
-    await addGrant(tokenFile,{name:"valid",seat:"peer@team",rigs:["team"],roots:[shared],owner:false,workspace:false,readOnly:true});
+    const valid=await addGrant(tokenFile,{name:"valid",seat:"peer@team",rigs:["team"],roots:[shared],owner:false,workspace:false,readOnly:true});
     const stored = JSON.parse(fs.readFileSync(tokenFile,"utf8"));
     stored.principals[0].seatNodes={"worker@team":null};
     fs.writeFileSync(tokenFile,JSON.stringify(stored));
     expect(readGrants(tokenFile)).toEqual([stored.principals[1]]);
+    expect(logged.mock.calls).toEqual([[expect.stringMatching(/bad.*seatNodes/)]]);
+    const served=await listen();
+    expect((await post(served.url,{Authorization:`Bearer ${valid}`})).status).toBe(200);
+  });
+
+  it("still reports a missing token instead of silently omitting the grant", async () => {
+    await addGrant(tokenFile,{name:"missing-token",seat:"worker@team",rigs:["team"],roots:[],owner:false,workspace:false});
+    const stored=JSON.parse(fs.readFileSync(tokenFile,"utf8"));
+    delete stored.principals[0].tokenSha256;
+    fs.writeFileSync(tokenFile,JSON.stringify(stored));
+    expect(()=>readGrants(tokenFile)).toThrow(/grant 1 is malformed/);
   });
 
   it("omits an unavailable pinned peer for this request without widening the grant", async () => {

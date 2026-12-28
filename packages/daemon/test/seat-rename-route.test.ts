@@ -28,6 +28,7 @@ import { ThreadSeatMap } from "../src/domain/gateway/slack/thread-seat-map.js";
 import { whoamiRoutes } from "../src/routes/whoami.js";
 import { WhoamiService } from "../src/domain/whoami-service.js";
 import { TranscriptStore } from "../src/domain/transcript-store.js";
+import { subscribe, listSubscriptions } from "../src/domain/stream-subscriptions.js";
 
 describe("the native rename API", () => {
   let db: Database.Database, home: string, rigId: string, nodeId: string;
@@ -89,6 +90,20 @@ describe("the native rename API", () => {
     expect(await (await request(body)).json()).toMatchObject({ ok: true, nodeId });
     add("dev.maker", source);
     expect(await (await request(body)).json()).toMatchObject({ ok: true, nodeId });
+  });
+
+  it("blocks a target stream subscription in preview and again at apply without overwriting it", async () => {
+    subscribe(db,{readerSession:source,actor:source});
+    subscribe(db,{readerSession:destination,actor:destination},"2026-12-01T00:00:00Z");
+    const message="The target already has a stream subscription; nothing renamed";
+    const preview=await request({source,to:"build.maker",dryRun:true});
+    expect(preview.status).toBe(200);
+    expect((await preview.json()).readiness).toEqual({canApply:false,message});
+    const apply=await request({source,to:"build.maker",renameId:"subscription-conflict",reason:"role",operator:"owner@demo"});
+    expect(apply.status).toBe(409);
+    expect((await apply.json()).message).toBe(message);
+    expect(rigs.getNode(nodeId)?.logicalId).toBe("dev.maker");
+    expect(listSubscriptions(db).find(item=>item.readerSession===destination)?.readThrough.ts).toBe("2026-12-01T00:00:00Z");
   });
 
   it("looks up the renamed identity equally through local and self-host whoami addresses", async () => {
