@@ -7,7 +7,7 @@ import { contextCommand } from "../src/commands/context.js";
 import { addCraftRefreshCommand, previewCraft, replaceCraft } from "../src/commands/context-craft-refresh.js";
 import { ConfigStore } from "../src/config-store.js";
 import { DaemonClient } from "../src/client.js";
-import * as atomic from "../src/atomic-text-write.js";
+import { installTopologyDefaults } from "../../daemon/src/domain/topology-defaults-installer.js";
 
 const homes: string[] = [];
 afterEach(() => {
@@ -49,6 +49,78 @@ async function cli(f: ReturnType<typeof fixture>, args: string[] = [], type = "b
 }
 
 describe("craft refresh", () => {
+  it.each(["overwrite", "rename", "link"])("preserves a %s save at the last source read without touching neighbouring text", kind => {
+    const f = fixture(), s = selected(f), read = fs.readFileSync;
+    const neighbour = join(f.root, "LEARNED.md"), late = "Late editor save\n";
+    put(neighbour, "Earned knowledge\n");
+    let reads = 0;
+    vi.spyOn(fs, "readFileSync").mockImplementation((...args: Parameters<typeof fs.readFileSync>) => {
+      const bytes = read(...args);
+      if (args[0] === f.source && ++reads === 2) {
+        if (kind === "overwrite") fs.writeFileSync(f.target, late);
+        else if (kind === "rename") { put(join(f.home, "save.tmp"), late); fs.renameSync(join(f.home, "save.tmp"), f.target); }
+        else { if (fs.existsSync(f.target)) fs.unlinkSync(f.target); fs.symlinkSync(neighbour, f.target); }
+      }
+      return bytes;
+    });
+    expect(() => replaceCraft(s.preview, f.target, s.current, s.chosen)).toThrow();
+    expect(fs.readFileSync(neighbour, "utf8")).toBe("Earned knowledge\n");
+    if (kind !== "link") expect(fs.readFileSync(f.target, "utf8")).toBe(late);
+  });
+
+  it("never publishes partial staged text when its write fails", () => {
+    const f = fixture(), s = selected(f), prior = fs.readFileSync(f.target), write = fs.writeFileSync;
+    vi.spyOn(fs, "writeFileSync").mockImplementation((file, ...args) => {
+      if (typeof file === "string" && file.endsWith(".tmp")) { write(file, "Partial text"); throw new Error("staging write failed"); }
+      return write(file, ...args);
+    });
+    expect(() => replaceCraft(s.preview, f.target, s.current, s.chosen)).toThrow(/staging write failed/);
+    expect(fs.readFileSync(f.target)).toEqual(prior);
+  });
+
+  it("uses an exclusive copy when the drive cannot publish hard links", () => {
+    const f = fixture(), s = selected(f), prior = fs.readFileSync(f.target);
+    const link = vi.spyOn(fs, "linkSync").mockImplementation(() => { throw Object.assign(new Error("no hard links"), { code: "ENOTSUP" }); });
+    const result = replaceCraft(s.preview, f.target, s.current, s.chosen);
+    expect(link).toHaveBeenCalled(); expect(fs.readFileSync(f.target)).toEqual(fs.readFileSync(f.source));
+    expect(fs.readFileSync(result.backup!)).toEqual(prior);
+  });
+
+  it("a refused rename leaves the original and its name unchanged", () => {
+    const f = fixture(), s = selected(f), before = tree(f.home);
+    vi.spyOn(fs, "renameSync").mockImplementationOnce(() => { throw Object.assign(new Error("file is open"), { code: "EBUSY" }); });
+    expect(() => replaceCraft(s.preview, f.target, s.current, s.chosen)).toThrow(/Cannot move.*nothing changed.*file is open/);
+    expect(tree(f.home)).toEqual(before);
+  });
+
+  it.skipIf(!process.getuid)("refuses a differently owned target before moving it", () => {
+    const f = fixture(), s = selected(f), uid = fs.lstatSync(f.target).uid, before = tree(f.home);
+    vi.spyOn(process, "getuid").mockReturnValue(uid + 1);
+    const rename = vi.spyOn(fs, "renameSync");
+    expect(() => replaceCraft(s.preview, f.target, s.current, s.chosen)).toThrow(/belongs to another user/);
+    expect(rename).not.toHaveBeenCalled(); expect(tree(f.home)).toEqual(before);
+  });
+
+  it("refuses a link moved into the backup and restores the link without touching its referent", () => {
+    const f = fixture(), s = selected(f), rename = fs.renameSync, neighbour = join(f.root, "LEARNED.md");
+    put(neighbour, "Earned knowledge\n");
+    vi.spyOn(fs, "renameSync").mockImplementationOnce((from, to) => {
+      fs.unlinkSync(f.target); fs.symlinkSync(neighbour, f.target); rename(from, to);
+    });
+    expect(() => replaceCraft(s.preview, f.target, s.current, s.chosen)).toThrow(/symlinks/);
+    expect(fs.lstatSync(f.target).isSymbolicLink()).toBe(true);
+    expect(fs.readFileSync(neighbour, "utf8")).toBe("Earned knowledge\n");
+  });
+
+  it("an interrupted move previews Missing without changes and the default installer can fill it later", () => {
+    const f = fixture(), prior = fs.readFileSync(f.target), backup = `${f.target}.backup-interrupted`;
+    fs.renameSync(f.target, backup);
+    const before = tree(f.home), preview = previewCraft(f.spec, f.root, "example");
+    expect(preview.files[0]?.state).toBe("missing"); expect(tree(f.home)).toEqual(before);
+    expect(installTopologyDefaults({ specDir: f.spec, topologyRoot: f.root, rigName: "example" }).installed).toContain(f.target);
+    expect(fs.readFileSync(f.target)).toEqual(fs.readFileSync(f.source)); expect(fs.readFileSync(backup)).toEqual(prior);
+  });
+
   it("offers the scoped preview command under context", () => {
     expect(contextCommand().commands.find(command => command.name() === "craft-refresh")).toBeDefined();
   });
@@ -150,34 +222,33 @@ describe("craft refresh", () => {
     expect(tree(f.home)).toEqual(before);
   });
 
-  it("rechecks after backup and preserves a newly edited target", () => {
-    const f = fixture(), s = selected(f), copy = fs.copyFileSync;
-    vi.spyOn(fs, "copyFileSync").mockImplementationOnce((from, to, flags) => {
-      copy(from, to, flags); fs.writeFileSync(f.target, "Edit made during backup\n");
+  it("preserves a target name taken again after moving the backup", () => {
+    const f = fixture(), s = selected(f), rename = fs.renameSync;
+    vi.spyOn(fs, "renameSync").mockImplementationOnce((from, to) => {
+      rename(from, to); fs.writeFileSync(f.target, "Edit made during backup\n");
     });
-    expect(() => replaceCraft(s.preview, f.target, s.current, s.chosen)).toThrow(/Verified backup/);
+    expect(() => replaceCraft(s.preview, f.target, s.current, s.chosen)).toThrow(/both paths need inspection.*Original retained at.*target:/);
     expect(fs.readFileSync(f.target, "utf8")).toBe("Edit made during backup\n");
   });
 
-  it("a failed write names the verified backup, possible target change and recovery", () => {
-    const f = fixture(), s = selected(f), prior = fs.readFileSync(f.target);
-    vi.spyOn(atomic, "writeTextAtomically").mockImplementationOnce(file => {
-      fs.writeFileSync(file, "Partial replacement"); throw new Error("no space left");
+  it("a failed staged write restores the complete original and cleans the partial temporary", () => {
+    const f = fixture(), s = selected(f), prior = fs.readFileSync(f.target), write = fs.writeFileSync;
+    vi.spyOn(fs, "writeFileSync").mockImplementationOnce(file => {
+      write(file, "Partial replacement"); throw new Error("no space left");
     });
-    expect(() => replaceCraft(s.preview, f.target, s.current, s.chosen)).toThrow(/target may have changed.*Verified backup:.*To restore,.*copy this backup over/s);
-    const backup = fs.readdirSync(f.root).find(name => name.includes(".backup-"))!;
-    expect(fs.readFileSync(join(f.root, backup))).toEqual(prior);
-    expect(fs.readFileSync(f.target, "utf8")).toBe("Partial replacement");
+    expect(() => replaceCraft(s.preview, f.target, s.current, s.chosen)).toThrow(/Original restored.*no space left/);
+    expect(fs.readFileSync(f.target)).toEqual(prior);
+    expect(fs.readdirSync(f.root)).toEqual(["CRAFT.md"]);
   });
 
-  it("a failed or corrupt backup prevents publication", () => {
-    const f = fixture(), s = selected(f), before = fs.readFileSync(f.target);
-    vi.spyOn(fs, "copyFileSync").mockImplementationOnce(() => { throw new Error("backup denied"); });
+  it("a refused move or a changed moved file prevents publication", () => {
+    const f = fixture(), s = selected(f), before = fs.readFileSync(f.target), rename = fs.renameSync;
+    vi.spyOn(fs, "renameSync").mockImplementationOnce(() => { throw new Error("backup denied"); });
     expect(() => replaceCraft(s.preview, f.target, s.current, s.chosen)).toThrow(/backup denied/);
     expect(fs.readFileSync(f.target)).toEqual(before);
-    vi.mocked(fs.copyFileSync).mockImplementationOnce((_from, to) => { fs.writeFileSync(to, "wrong bytes"); });
-    expect(() => replaceCraft(s.preview, f.target, s.current, s.chosen)).toThrow(/Backup verification failed/);
-    expect(fs.readFileSync(f.target)).toEqual(before);
+    vi.mocked(fs.renameSync).mockImplementationOnce((from, to) => { fs.writeFileSync(f.target, "New edit\n"); rename(from, to); });
+    expect(() => replaceCraft(s.preview, f.target, s.current, s.chosen)).toThrow(/Original restored.*moved craft file changed/);
+    expect(fs.readFileSync(f.target, "utf8")).toBe("New edit\n");
   });
 
   it.each(["../CRAFT.md", "LEARNED.md", "rigs/example", "CRAFT.md/../LEARNED.md", "folder/../CRAFT.md"])("refuses an unlisted replace selection %s", name => {
@@ -261,9 +332,9 @@ describe("craft refresh", () => {
   });
 
   it("a changed shipped source during backup prevents replacement", () => {
-    const f = fixture(), s = selected(f), copy = fs.copyFileSync, prior = fs.readFileSync(f.target);
-    vi.spyOn(fs, "copyFileSync").mockImplementationOnce((from, to, flags) => { copy(from, to, flags); fs.writeFileSync(f.source, "New package\n"); });
-    expect(() => replaceCraft(s.preview, f.target, s.current, s.chosen)).toThrow(/Verified backup/);
+    const f = fixture(), s = selected(f), rename = fs.renameSync, prior = fs.readFileSync(f.target);
+    vi.spyOn(fs, "renameSync").mockImplementationOnce((from, to) => { rename(from, to); fs.writeFileSync(f.source, "New package\n"); });
+    expect(() => replaceCraft(s.preview, f.target, s.current, s.chosen)).toThrow(/Original restored.*Chosen craft bytes changed/);
     expect(fs.readFileSync(f.target)).toEqual(prior);
   });
 });

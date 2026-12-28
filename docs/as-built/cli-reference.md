@@ -873,9 +873,17 @@ rig context craft-refresh --rig my-team --spec factory --replace /exact/destinat
 Only shipped `CRAFT.md` files at instance, rig and seat levels, and rig-level
 `ORCHESTRATION-CRAFT.md`, can be selected. Missing files cannot be replaced. Unsafe links and changed
 bytes refuse the operation; no whole-tree replacement, merge or restart occurs. The command
-verifies a separate backup before replacing and names it in the result. If publication fails,
-the target may have changed: preserve any newer edits, then copy that verified backup over
-the named target to restore it. `--json` returns the same exact-byte preview and receipt.
+moves the actual target to a random backup name and checks those moved bytes before publishing
+complete staged text at the free target name. A late edit is preserved; if another file takes
+the name, both paths are retained and named for inspection. On drives without hard links, an
+exclusive copy is used and readers may briefly see incomplete copy content. POSIX owner and
+permission bits are retained; a target owned by another user is refused before moving it.
+On Windows, the new file inherits the folder's permissions rather than copying the original custom ACL.
+If interrupted after moving the original, preview reports **Missing** and keeps the backup;
+a later rig-up or rematerialization can refill the missing default through the copy-if-absent installer.
+This protects ordinary saves, not another program with the same filesystem rights swapping
+parent folders during the operation. Before recovery, preserve any newer target and inspect
+the named backup; `--json` returns the same exact-byte preview and receipt.
 Earned files such as `LEARNED.md`, `CULTURE.md` and checkpoints are never selected.
 
 ### plugin

@@ -1,11 +1,10 @@
 import { Command } from "commander";
 import fs from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import type { DaemonClient } from "../client.js";
 import { ConfigStore } from "../config-store.js";
 import { buildBackupPath } from "../destroy-helpers.js";
-import { writeTextAtomically } from "../atomic-text-write.js";
 import { resolveLibrarySpec } from "./specs.js";
 
 type Bytes = { sha256: string; bytes: number; base64: string; text: string | null };
@@ -90,17 +89,43 @@ export function replaceCraft(preview: CraftPreview, selected: string, expectedCu
   const { current, chosen } = unchanged();
   if (chosen.text === null) throw new Error("The chosen shipped craft file is not UTF-8 text; nothing was replaced.");
   if (current.sha256 === chosen.sha256) return { path: file.path, state: "same", backup: null };
-  const backup = buildBackupPath(file.path, path => fs.lstatSync(path, { throwIfNoEntry: false }) !== undefined);
-  noLinks(backup, preview.topologyRoot);
-  fs.copyFileSync(file.path, backup, fs.constants.COPYFILE_EXCL);
-  if (read(backup, preview.topologyRoot)?.sha256 !== current.sha256) throw new Error(`Backup verification failed at ${backup}; nothing was replaced.`);
-  const recovery = `Verified backup: ${backup}. To restore, preserve any newer edits, then copy this backup over ${file.path}.`;
+  const owner = fs.lstatSync(file.path);
+  if (process.getuid && owner.uid !== process.getuid()) throw new Error("The craft file belongs to another user; nothing changed.");
+  const backup = buildBackupPath(file.path, path => fs.lstatSync(path, { throwIfNoEntry: false }) !== undefined) + `.${randomUUID()}`, temporary = `${backup}.tmp`;
+  const recovery = `Original retained at ${backup}; target: ${file.path}. To restore, preserve any newer target, then move the original back.`;
+  const publish = (from: string, to: string) => {
+    try { fs.linkSync(from, to); }
+    catch (error) {
+      if (!["ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "") || !fs.lstatSync(from).isFile()) throw error;
+      fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL);
+      const metadata = fs.lstatSync(from);
+      if (process.getuid) fs.chownSync(to, metadata.uid, metadata.gid);
+      fs.chmodSync(to, metadata.mode & 0o777);
+    }
+  };
+  let moved = false;
   try {
-    unchanged();
-    writeTextAtomically(file.path, chosen.text, "craft file");
+    noLinks(file.path, preview.topologyRoot);
+    fs.renameSync(file.path, backup); moved = true;
+    if (read(backup, preview.topologyRoot)?.sha256 !== current.sha256) throw new Error("The moved craft file changed; replacement refused.");
+    const saved = fs.lstatSync(backup);
+    if (process.getuid && saved.uid !== process.getuid()) throw new Error("The moved craft file belongs to another user.");
+    if (read(file.source, preview.specRoot, false)?.sha256 !== chosen.sha256) throw new Error("Chosen craft bytes changed after backup.");
+    fs.writeFileSync(temporary, chosen.text, { flag: "wx", mode: 0o600 });
+    if (process.getuid) fs.chownSync(temporary, saved.uid, saved.gid);
+    fs.chmodSync(temporary, saved.mode & 0o777);
+    noLinks(file.path, preview.topologyRoot);
+    publish(temporary, file.path); fs.unlinkSync(temporary);
     if (read(file.path, preview.topologyRoot)?.sha256 !== chosen.sha256) throw new Error("Replacement readback did not match the selected bytes.");
   } catch (error) {
-    throw new Error(`Craft replacement did not complete; the target may have changed. ${recovery} ${(error as Error).message}`);
+    if (moved) {
+      try { publish(backup, file.path); fs.unlinkSync(backup); }
+      catch { throw new Error(`Craft replacement refused; both paths need inspection. ${recovery} ${(error as Error).message}`); }
+    }
+    throw new Error(`${moved ? "Original restored; replacement refused" : "Cannot move the craft file; nothing changed"}. ${(error as Error).message}`);
+  } finally {
+    try { fs.unlinkSync(temporary); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error(`Staged craft text remains at ${temporary}; ${recovery}`); }
   }
   return { path: file.path, state: "replaced", backup, recovery };
 }
