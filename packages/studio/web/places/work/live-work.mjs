@@ -37,6 +37,8 @@ export const LW_WORDS = Object.freeze({
   steps: [["planned", "Planned"], ["building", "Building"], ["review", "In review"], ["qa", "In QA"], ["proven", "Proven"]],
   heads: ["Planned", "Building", "Review", "QA", "Proven"],   // over narrow columns; the full word is the title
   notInSlice: "Not in a slice", noSlice: "No slice", unfiled: "Not in a mission or service",
+  // The unfiled row's one muted line: a choice to show, not an error (plain styling, no warning colour).
+  unfiledLine: "Requests no one put in a mission. That's fine for one-off asks.",
   quiet: (/** @type {number} */ n) => `${n} quiet mission${n === 1 ? "" : "s"}, nothing in the last day`,
   // A past moment: slices the log can't place (nothing in it yet, a step it doesn't record, a close it didn't see) aren't placed, and the page says how many.
   notYet: (/** @type {number} */ n) => `Where ${n === 1 ? "1 slice" : `${n} slices`} stood at this moment isn't recorded, so ${n === 1 ? "it isn't" : "they aren't"} placed.`, more: (/** @type {number} */ n) => `and ${n} more`, onHold: "On hold", noOne: "No one on it", nobody: "No one", notStarted: "Not started", done: "Done",
@@ -302,7 +304,7 @@ export function rowsTpl({ missions, services, requests, project, r, ctx, now = D
     ${services.length ? html`<h3 class="lab lw-svh">${LW_WORDS.services}</h3>${repeat(services, (v) => v.id, (v) => html`<div class="lw-row lw-svc" data-lw-svc=${v.id}>
       <a class="lw-n lnk" href=${ctx.href({ work: { mission: v.id, ...(project ? { project } : {}) } })}>${v.title ?? v.id}</a>
       <span class="lw-tr lw-full"><span class="lw-mk">${piecesTpl([...requests.values()].filter((q) => inProject(q, project)).filter((q) => inMissions(q, new Set([v.id, v.recordedId].filter(Boolean).map(String))) && q.st !== "done"), { now })}</span></span></div>`)}` : nothing}
-    ${loose.length ? html`<div class="lw-row lw-unf"><a class="lw-n lnk" href=${ctx.href({ work: { view: "not-in-a-slice" } })}>${LW_WORDS.unfiled}</a><span class="lw-tr lw-full"><span class="lw-mk">${piecesTpl(loose, { now })}</span></span></div>` : nothing}${notYetTpl(missions)}</section>`;
+    ${loose.length ? html`<div class="lw-row lw-unf"><a class="lw-n lnk" href=${ctx.href({ work: { view: "not-in-a-slice" } })}>${LW_WORDS.unfiled}</a><span class="lw-tr lw-full"><span class="lw-mk">${piecesTpl(loose, { now })}</span></span></div>` : nothing}${loose.length ? html`<p class="sub lw-unf-line" data-lw-unfiled-line>${LW_WORDS.unfiledLine}</p>` : nothing}${notYetTpl(missions)}</section>`;
 }
 
 /**
@@ -393,7 +395,7 @@ export function workspaceTpl({ groups, requests, r, ctx, now = Date.now(), all =
       ${((ms) => html`${ms.some(lively) ? heads : nothing}${repeat(ms.filter(lively), (m) => m.id, (m) => line(g, m))}${((q) => (q.length ? html`<details class="lw-quiet"><summary class="sub">${LW_WORDS.quiet(q.length)}</summary>${repeat(q, (m) => m.id, (m) => line(g, m))}</details>` : nothing))(ms.filter((m) => !lively(m)))}`)(g.missions.filter((m) => m.ok !== false && !m.ended).map((m) => ({ ...m, project: g.project })))}
       ${g.services.filter((m) => lively({ ...m, project: g.project })).length ? repeat(g.services.filter((m) => lively({ ...m, project: g.project })), (v) => v.id, (v) => html`<div class="lw-wl lw-svl" data-lw-svc=${v.id}><a class="lw-n lnk" href=${ctx.href({ work: { mission: v.id, project: g.project } })}>${v.title ?? v.id}</a>
         <span class="lw-ds">${dots([...requests.values()].filter((q) => inProject(q, g.project)).filter((q) => inMissions(q, new Set([v.id, v.recordedId].filter(Boolean).map(String)))))}</span></div>`) : nothing}</section>`)}
-    ${loose.length ? html`<div class="lw-wl lw-svl lw-unf"><a class="lw-n lnk" href=${ctx.href({ work: { view: "not-in-a-slice" } })}>${LW_WORDS.unfiled}</a><span class="lw-ds">${dots(loose)}</span></div>` : nothing}${notYetTpl(groups.flatMap((g) => g.missions))}</section>`;
+    ${loose.length ? html`<div class="lw-wl lw-svl lw-unf"><a class="lw-n lnk" href=${ctx.href({ work: { view: "not-in-a-slice" } })}>${LW_WORDS.unfiled}</a><span class="lw-ds">${dots(loose)}</span></div>` : nothing}${loose.length ? html`<p class="sub lw-unf-line" data-lw-unfiled-line>${LW_WORDS.unfiledLine}</p>` : nothing}${notYetTpl(groups.flatMap((g) => g.missions))}</section>`;
 }
 /** The workspace page: the work, and the feed beside it on a wide window (below it on a narrow one). @param {any} work @param {any} feed */
 export const besideTpl = (work, feed) => html`<div class="lw-split"><div class="lw-work">${work}</div><aside class="lw-side" aria-label="What's happening">${feed}</aside></div>`;

@@ -486,3 +486,14 @@ test("the Diagram's own grouping keeps two holders with one short name apart: a 
   const one = toHtml(diagramTpl({ missions: [{ id: "m", title: "M", slices: [{ key: "a", title: "A", run: own("dev-build@alpha") }] }], requests: new Map(), ctx }));
   assert.match(one, /data-lw-agent="dev-build"/);
 });
+
+test("the unfiled row carries one muted line: a choice to show, not an error", () => {
+  const q = { id: "qitem-u1", st: "waiting", since: Date.now() - 60_000, summary: "A one-off ask" };
+  const line = /<p class="sub lw-unf-line" data-lw-unfiled-line>Requests no one put in a mission\. That's fine for one-off asks\.<\/p>/;
+  const rows = toHtml(rowsTpl({ missions: [], services: [], requests: new Map([[q.id, q]]), project: null, r: {}, ctx }));
+  assert.match(rows, /Not in a mission or service/); assert.match(rows, line);
+  assert.doesNotMatch(rows, /warn|lw-red|danger/, "no warning colour");
+  const wall = toHtml(workspaceTpl({ groups: [], requests: new Map([[q.id, q]]), r: {}, ctx }));
+  assert.match(wall, line);
+  assert.doesNotMatch(toHtml(rowsTpl({ missions: [], services: [], requests: new Map(), project: null, r: {}, ctx })), /data-lw-unfiled-line/, "no unfiled requests: no line");
+});
