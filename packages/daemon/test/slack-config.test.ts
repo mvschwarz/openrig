@@ -28,6 +28,16 @@ describe("Slice-11 config — first-class + honest unconfigured (item 5)", () =>
     expect(fs.readdirSync(home)).toEqual(["slack-connector.json"]);
   });
 
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("saves a writable Slack file when its folder cannot create or replace files", () => {
+    const file=saveConfig({...DEFAULT_CONFIG,channel:"C_OLD"},home);
+    fs.chmodSync(file,0o600);fs.chmodSync(home,0o500);
+    try {
+      expect(()=>saveConfig({...DEFAULT_CONFIG,channel:"C_NEW"},home)).not.toThrow();
+      expect(loadConfig(home,{strict:true}).channel).toBe("C_NEW");
+      expect(fs.statSync(file).mode&0o777).toBe(0o600);
+    } finally { fs.chmodSync(home,0o700); }
+  });
+
   it.skipIf(process.platform === "win32")("follows a Slack file link and preserves its owner and permissions", () => {
     const target=path.join(home,"target.json"),file=path.join(home,"slack-connector.json");
     fs.writeFileSync(target,"{}");fs.chmodSync(target,0o640);fs.symlinkSync(target,file);

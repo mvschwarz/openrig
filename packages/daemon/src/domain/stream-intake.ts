@@ -7,9 +7,9 @@ import { detectTable, type QueueRepository } from "./queue-repository.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { RUNNER_PERMIT_TAG } from "./runner-permissions.js";
 import { OPENRIG_SENDER } from "../lib/pane-envelope.js";
+import { STREAM_INTAKE_KERNEL_SEAT } from "./stream-intake-target.js";
 
 export const STREAM_INTAKE_TAG = "stream-subscription";
-import { STREAM_INTAKE_KERNEL_SEAT } from "./stream-intake-target.js";
 export { STREAM_INTAKE_KERNEL_SEAT } from "./stream-intake-target.js";
 
 /**

@@ -3,8 +3,8 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 
 /** Publish a complete configuration, following a file link and preserving its owner and permissions.
- * SettingsStore retains its existing direct-write fallback for bind mounts; strict publishers can disable it. */
-export function writeConfigFile(filePath: string, content: string, directWriteFallback = true): void {
+ * Retain native settings behavior when only the existing file is writable, including single-file mounts. */
+export function writeConfigFile(filePath: string, content: string): void {
   let target = filePath;
   // Follow config-file links just as writeFileSync did; rename the target,
   // never the link. A dangling final target is still created normally.
@@ -45,7 +45,7 @@ export function writeConfigFile(filePath: string, content: string, directWriteFa
     fs.renameSync(temporary, target);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (directWriteFallback && canFallBack && (code === "EACCES" || code === "EPERM" || code === "EBUSY")) {
+    if (canFallBack && (code === "EACCES" || code === "EPERM" || code === "EBUSY")) {
       // Preserve setups that permit writing the file but not replacing it,
       // such as an unwritable parent or a single-file bind mount.
       fs.writeFileSync(target, content, "utf-8");
