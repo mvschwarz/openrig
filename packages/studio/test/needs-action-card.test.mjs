@@ -45,6 +45,16 @@ test('closed (History): Done, its closing words, and no action', async () => {
   assert.doesNotMatch(c, /data-card-action|Later|an answer was recorded|details aren't available/i);
 });
 
+test("a page of the site outside Studio loads whole (target _self), so the shell never routes it inside Studio; a Studio place stays routed", async () => {
+  const c = cardHtml(await draw([card({ action: { label: 'Connect a chat', href: '/account?n=net1&connect=add', page: true } })]));
+  assert.match(c, /data-card-action href="\/account\?n=net1&amp;connect=add" target="_self">Connect a chat<\/a>/);
+  const plain = cardHtml(await draw([card()]));
+  assert.doesNotMatch(plain, /target=/, "a plain action has no target: the shell routes it as any Studio link");
+  // The shell's own rule: a same-site link is routed inside Studio only when it has no target.
+  const shell = (await import('node:fs')).readFileSync(new URL('../web/shell/app.mjs', import.meta.url), 'utf8');
+  assert.match(shell, /h\.startsWith\("\/"\) && !h\.startsWith\("\/\/"\)[^\n]*!t\.target[^\n]*e\.preventDefault\(\); go\(h\);/);
+});
+
 test('an external action opens in a new tab, marked ↗', async () => {
   const c = cardHtml(await draw([card({ action: { label: 'Open Claude', href: 'https://claude.ai', external: true } })]));
   assert.match(c, /data-card-action href="https:\/\/claude\.ai" target="_blank" rel="noopener">Open Claude ↗<\/a>/);
