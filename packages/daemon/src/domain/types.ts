@@ -958,6 +958,9 @@ export interface NodeInventoryEntry {
   nodeId: string;
   rigId: string;
   rigName: string;
+  /** The rig's readable team name (its spec's top-level `label:`), carried on each node so a roster built from node lists
+   *  needs no second read. Null when the rig has none. */
+  rigLabel: string | null;
   logicalId: string;
   podId: string | null;
   podNamespace?: string | null;

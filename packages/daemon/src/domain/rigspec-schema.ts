@@ -72,6 +72,8 @@ const RIG_KEYS = new Set([
   "startup", "services", "workspace", "pods", "edges", "non_interruptive", "seat_slice", "env", "default_onboarding_pack",
   "watchdogs",
 ]);
+/** A rig's top-level label is a team name a person reads: kept to one short line. */
+export const RIG_LABEL_MAX = 80;
 const POD_KEYS = new Set(["id", "label", "summary", "continuity_policy", "startup", "members", "edges", "cold_start"]);
 const MEMBER_KEYS = new Set([
   "id", "label", "agent_ref", "profile", "runtime", "codex_config_profile",
@@ -142,8 +144,12 @@ export class RigSpecSchema {
     // Required fields
     if (!obj["name"] || typeof obj["name"] !== "string") errors.push("name: required non-empty string");
     if (!obj["version"] || typeof obj["version"] !== "string") errors.push("version: required non-empty string");
-    if (obj["label"] !== undefined && (typeof obj["label"] !== "string" || !obj["label"].trim())) {
-      errors.push("label: must be a non-empty string");
+    if (obj["label"] !== undefined) {
+      // Shown as the team's name wherever the rig appears, so one line of plain text: no control or direction-changing characters.
+      const label = obj["label"];
+      if (typeof label !== "string" || !label.trim()) errors.push("label: must be a non-empty string");
+      else if (label.trim().length > RIG_LABEL_MAX) errors.push(`label: at most ${RIG_LABEL_MAX} characters`);
+      else if (/[\p{Cc}\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(label.trim())) errors.push("label: must be one line of plain text (no control or direction characters)");
     }
 
     // culture_file path safety

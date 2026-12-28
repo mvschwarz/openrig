@@ -57,6 +57,8 @@ export interface NodeEntry {
   needsInputEvidence?: { rung: string; observedAt: string } | null;
   rigId: string;
   rigName: string;
+  /** The rig's readable team name (its spec's top-level label), null when it has none. */
+  rigLabel?: string | null;
   logicalId: string;
   podId: string | null;
   podNamespace?: string | null;
@@ -252,6 +254,7 @@ const ALLOWED_RIG_FIELDS = new Set([
 const ALLOWED_NODE_FIELDS = new Set([
   "rigId",
   "rigName",
+  "rigLabel",
   "logicalId",
   "podId",
   "podNamespace",

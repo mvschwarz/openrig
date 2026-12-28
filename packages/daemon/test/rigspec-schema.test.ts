@@ -79,6 +79,14 @@ describe("RigSpec schema (pod-aware)", () => {
     expect(result.errors).toContain("label: must be a non-empty string");
   });
 
+  it("refuses a top-level label over the length limit, or with a control or direction character", () => {
+    expect(RigSpecSchema.validate({ ...VALID_RIG, label: "x".repeat(81) }).errors).toContain("label: at most 80 characters");
+    expect(RigSpecSchema.validate({ ...VALID_RIG, label: "x".repeat(80) }).valid).toBe(true);
+    for (const bad of ["Build\nand check", "Build\u0007", "Build \u202Eand check", "\u2066Build"]) {
+      expect(RigSpecSchema.validate({ ...VALID_RIG, label: bad }).errors).toContain("label: must be one line of plain text (no control or direction characters)");
+    }
+  });
+
   it("keeps a top-level label trimmed, and leaves it absent when the spec has none", () => {
     expect(RigSpecSchema.validate({ ...VALID_RIG, label: "  Build and check " }).valid).toBe(true);
     expect(RigSpecSchema.normalize({ ...VALID_RIG, label: "  Build and check " }).label).toBe("Build and check");

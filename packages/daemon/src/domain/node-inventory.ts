@@ -69,6 +69,7 @@ interface InventoryRow {
   node_id: string;
   rig_id: string;
   rig_name: string;
+  rig_label: string | null;
   logical_id: string;
   pod_id: string | null;
   pod_namespace: string | null;
@@ -1060,6 +1061,7 @@ function runInventoryRowQuery(db: Database.Database, whereClause: string, orderC
       n.id as node_id,
       n.rig_id,
       r.name as rig_name,
+      ${rigColumnOrNull("label")} as rig_label,
       n.logical_id,
       n.pod_id,
       p.namespace as pod_namespace,
@@ -1302,6 +1304,7 @@ function buildInventoryItem(
       ? { statusLineDecision: recordedLaunch.statusLineDecision } : {}),
     rigId: row.rig_id,
     rigName: row.rig_name,
+    rigLabel: row.rig_label ?? null,
     logicalId: row.logical_id,
     podId: row.pod_id,
     podNamespace: row.pod_namespace,
