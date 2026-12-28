@@ -712,6 +712,9 @@ Detail reads remain separate; clients need not fetch every body just to label co
   `null`), and optionally `evidence`, `expectedEvidence`, `subject`, `operationId`, `replace`, `project` and
   `projectRoot`. The judge is the request's sender identity. The response is `judgment`, the slice's `readiness`,
   `replayed` and `notification`: 201 for a new judgment, 200 when an `operationId` replays an earlier one.
+  Artifact judgments may include a writer-captured `subjectHash: { ref, sha256 }`.
+  Readiness items and their per-judge views include advisory `subjectCoverage`;
+  see [proof subject coverage](sdlc-conventions.md) for its states and file boundary.
 - **`POST /api/workflow/instantiate`** requires `specPath`, `rootObjective` and `createdBySession`, and takes
   `entryOwnerSession`, `targetRig` and `scope` (see [Project workspace](project-workspace.md) for `scope`).
   Success is 201 with `instance`, `spec`, `entryQitemId` and `entryOwnerSession`, any `advisories`, and
@@ -723,9 +726,19 @@ Detail reads remain separate; clients need not fetch every body just to label co
   and a `state`). A Claude row's `windows` are the seats' status-line readings, one entry per reading, each with
   its `window`, `usedPercent`, `resetsAt`, `asOf` and `seatSession`. A Codex row has `windows: []`. Treating the
   readings as one account rests on the deployment assumption the row's `provenance` names (one account per
-  host), not on a measured identity. Readings whose reset times disagree are reported as `anomalies`, and the
-  row's `state` can then be `explicit_unknown`. Show the row's `state`, `anomalies` and each reading's seat and
-  `asOf` as reported, rather than merging readings that happen to match.
+  host), not on a measured identity. Only current readings decide a Claude row's `state`: a percentage from 0 to
+  100, a reset that hasn't passed, and not yet past the reading's own freshness limit (15 minutes after `asOf` when it has none).
+  Two exceptions: an old 100% whose reset is still ahead keeps the row `limited`, unless a current reading of the
+  same `window` exists, and so does fresh limit evidence from the provider (a seat's usage-limit failure). A `limited`
+  Claude row has `resetsAt` only when the reset of every window that is, or may be, at its limit is known. Current
+  readings whose reset times disagree are reported as `anomalies`, and the row's `state` can then be
+  `explicit_unknown`. A current 100% whose reset time can't be read still makes the row `limited`, with no `resetsAt`.
+  When no reading can decide, fresh limit evidence from the provider keeps the row `limited`; without it, the row is
+  `explicit_unknown`. The row is also `explicit_unknown`, never `ok`, when one of its windows has no usable reading and
+  nothing else makes it `nearing` or `limited`. `unknownReason` says why; it starts with `stale_reading:` for an old
+  reading or a passed reset, and with `unreadable_reading:` for a value that can't be read, which it names. Readings
+  that don't decide stay in `windows`. The row says nothing about paid credits. Show the row's `state`, `anomalies` and
+  each reading's seat and `asOf` as reported, rather than merging readings that happen to match.
 - **Slack channels and people:** `GET /api/gateway/slack/channels` and `GET /api/gateway/slack/users` each return
   one page from Slack, read with the daemon's configured bot token, which never leaves the daemon. Channels are
   public and unarchived, as `{ id, name, isMember }`; people are `{ id, name, realName, displayName, isBot,

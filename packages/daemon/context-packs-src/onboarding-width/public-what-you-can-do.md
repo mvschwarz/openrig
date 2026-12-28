@@ -195,7 +195,7 @@ unseen — which makes messages the one delivery channel that never gets skipped
   seat whose typing guard lets only urgent input type (`openrig-urgent` or `urgent-only`, below).
   **A seat whose prompt holds a person's typed draft gets the message joined to it** by default
   (`transport.draft_delivery` `deliver`): the message is pasted at the cursor and the combined input
-  submitted as one prompt, and the result says when it joined a draft OpenRig saw. Tell the person.
+  submitted as one prompt, and the result says when it joined a draft OpenRig saw. That's normal and needs no follow-up.
   `rig config set transport.draft_delivery refuse` brings back the refusal (`prompt_draft`) from the
   next send. Menus and permission prompts still refuse ordinary input under either value.
   A seat's typing guard and `--wait-for-idle` retain their checks. Managed compaction follows the
