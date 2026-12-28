@@ -1125,6 +1125,18 @@ function byHandBecause(lookup: Exclude<DaemonManagerLookup, { state: "none" } | 
   return `Whether an OS manager starts this home's daemon couldn't be read (${lookup.reason}), so this start ran it by hand, as before. If one does, its own start ends on the held port without restarting it.`;
 }
 
+/** The OS manager couldn't say whether it runs the daemon before this start asked it for anything: startDaemon then runs the
+ *  daemon by hand, through the ordinary start, instead of stopping there. Only this first read: once the manager was asked to
+ *  start it, that start is followed through (ManagedStartError), never repeated by hand. */
+class ManagerUnreadBeforeStart extends Error {
+  constructor(readonly manager: DaemonManager, readonly reason: string) { super(reason); }
+}
+
+/** Why a start ran the daemon by hand although the manager has this home's daemon: the manager couldn't be read. */
+function managerUnreadWords({ manager, reason }: ManagerUnreadBeforeStart): string {
+  return `${manager.describe} couldn't be asked whether it runs the daemon (${reason}), so this start ran the daemon by hand. Startup through it is still set up, not turned off; this daemon doesn't run under it, so it won't come back after a crash. If ${manager.describe} starts one too, that start ends on the held port without restarting it. rig daemon status shows what it says once it answers.`;
+}
+
 export async function startDaemon(opts: StartOptions, deps: LifecycleDeps): Promise<StartedDaemon> {
   if (!deps.acquireStartLock) throw new Error("Daemon startup requires a local launch reservation");
   // A start that ended pending left its child running and its reservation naming it: finish that start first.
@@ -1143,7 +1155,16 @@ export async function startDaemon(opts: StartOptions, deps: LifecycleDeps): Prom
   }
   let preserve = false;
   try {
-    if (lookup?.state === "on") return await startManagedDaemon(opts, deps, lookup.manager);
+    if (lookup?.state === "on") {
+      try { return await startManagedDaemon(opts, deps, lookup.manager); }
+      catch (error) {
+        if (!(error instanceof ManagerUnreadBeforeStart)) throw error;
+        // Nothing was asked of the manager: the ordinary start, with the same options, reservation and checks.
+        const started = await startOwnedDaemon(opts, deps, lock);
+        console.error(managerUnreadWords(error));
+        return started;
+      }
+    }
     const started = await startOwnedDaemon(opts, deps, lock);
     if (lookup && lookup.state !== "none") console.error(byHandBecause(lookup));
     return started;
@@ -1220,9 +1241,8 @@ async function startManagedDaemon(opts: StartOptions, deps: LifecycleDeps, manag
   }
   const logOffset = deps.fileSize?.(LOG_FILE) ?? Buffer.byteLength(deps.readFile(LOG_FILE) ?? "");
   const before = await manager.mainPid();
-  if (before !== null && typeof before === "object") {
-    throw new ManagedStartError("manager", `${manager.describe} couldn't be asked whether it runs the daemon (${before.unknown}); nothing was started.`);
-  }
+  // Nothing has been asked of the manager yet: startDaemon starts the daemon by hand instead (ManagerUnreadBeforeStart).
+  if (before !== null && typeof before === "object") throw new ManagerUnreadBeforeStart(manager, before.unknown);
   if (before === null) {
     try { await manager.start(); }
     catch (error) { throw new ManagedStartError("manager", error instanceof Error ? error.message : String(error)); }

@@ -465,7 +465,11 @@ export async function turnStartupOff(ctx: StartupControlDeps): Promise<boolean> 
   const registration = await readStartupRegistration(probe);
   const ours = registration.registered && !registration.earlierName ? registration : undefined;
   if (registration.startsAtLogin === "unknown") {
-    ctx.err(`Nothing changed: whether a ${kind} starts this home's daemon couldn't be read (${registration.reason}).`);
+    // Removing or unloading a registration whose effect can't be read could stop a running daemon or another home's setup, so it
+    // stays; the person learns what was kept, where the same read shows, and the manager's own read to look at.
+    const name = registration.name ?? placed.name;
+    const look = placed.manager === "launchd" ? `launchctl print gui/${probe.uid ?? "$(id -u)"}/${name}` : `systemctl --user show ${name}`;
+    ctx.err(`Nothing changed: whether a ${kind} starts this home's daemon couldn't be read (${registration.reason}). Startup wasn't turned off: the ${kind} ${name} and any daemon running now are as they were. rig daemon status shows the same read; ${look} shows what the manager has for it. Once that answers, run rig daemon startup off again.`);
     return false;
   }
   const earlier = await readEarlierRegistration(probe);

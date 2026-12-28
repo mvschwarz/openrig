@@ -510,6 +510,29 @@ describe("rig daemon startup off, on Linux", () => {
     expect(world.out).toEqual(["Already off: no systemd user unit starts this home's daemon. Nothing changed."]);
   });
 
+  it("whether a unit starts this home's daemon can't be read: nothing is turned off, and it says what was kept and where to look", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const world = linuxWorld();
+    await turnStartupOn(world.ctx);
+    const managed = world.pid();
+    const before = world.manager.keys().length;
+    world.answer(`systemctl --user is-enabled ${world.unit}`, ok("", 1, "Failed to connect to bus: Connection timed out\n"));
+    world.out.length = 0;
+    world.err.length = 0;
+    expect(await turnStartupOff(world.ctx)).toBe(false);
+    expect(world.err).toHaveLength(1);
+    expect(world.err[0]).toMatch(new RegExp(`^Nothing changed: whether a systemd user unit starts this home's daemon couldn't be read \\(.+\\)\\. `
+      + `Startup wasn't turned off: the systemd user unit ${world.unit.replace(/[.]/g, "\\.")} and any daemon running now are as they were\\. `
+      + `rig daemon status shows the same read; systemctl --user show ${world.unit.replace(/[.]/g, "\\.")} shows what the manager has for it\\. `
+      + `Once that answers, run rig daemon startup off again\\.$`));
+    expect(world.out).toEqual([]);
+    expect(world.files.has(world.unitPath)).toBe(true);
+    expect(world.files.has(world.envFile)).toBe(true);
+    expect(world.alive.has(managed)).toBe(true);
+    expect(world.manager.keys().slice(before).filter((key) => /^systemctl --user (disable|stop|daemon-reload)\b/.test(key))).toEqual([]);
+    expect(world.spawn).not.toHaveBeenCalled();
+  });
+
   it("whether systemd runs a daemon now can't be read: nothing is stopped or removed, and it says why, never 'started by hand'", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const world = linuxWorld();

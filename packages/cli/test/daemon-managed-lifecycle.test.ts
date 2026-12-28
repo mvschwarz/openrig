@@ -145,6 +145,32 @@ describe("rig daemon start, once the OS manager has this home's daemon", () => {
     expect(w.spawn).not.toHaveBeenCalled();
   });
 
+  it("a manager whose PID can't be read before anything was asked of it: one ordinary start by hand, with the same options, said as it is", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const w = world();
+    (w.manager.mainPid as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ unknown: "systemctl --user show timed out after 5 s" });
+    const started = await startDaemon({ port: 7433, host: "127.0.0.1" }, w.deps);
+    expect(w.manager.calls).toEqual([]);                                   // nothing was asked of the manager
+    expect(w.spawn).toHaveBeenCalledOnce();                                // the ordinary start, once
+    expect(started).toMatchObject({ port: 7433 });
+    expect(started.managedBy).toBeUndefined();
+    // The same start a deliberate one by hand makes: the same command, arguments and environment.
+    const byHand = world();
+    await startDaemon({ port: 7433, host: "127.0.0.1", byHand: true }, byHand.deps);
+    expect(w.spawn.mock.calls[0]).toEqual(byHand.spawn.mock.calls[0]);
+    const lines = error.mock.calls.map((call) => String(call[0]));
+    expect(lines).toContain("systemd user unit openrig-daemon-abc.service couldn't be asked whether it runs the daemon (systemctl --user show timed out after 5 s), so this start ran the daemon by hand. Startup through it is still set up, not turned off; this daemon doesn't run under it, so it won't come back after a crash. If systemd user unit openrig-daemon-abc.service starts one too, that start ends on the held port without restarting it. rig daemon status shows what it says once it answers.");
+    expect(lines.join("\n")).not.toMatch(/--port|--no-kernel|startup is off|turned it off/);
+  });
+
+  it("a daemon already running, with the manager's PID unreadable: already running, as before, and nothing is spawned", async () => {
+    const w = world({ managerRunning: true });
+    (w.manager.mainPid as ReturnType<typeof vi.fn>).mockResolvedValue({ unknown: "systemctl --user show timed out after 5 s" });
+    await expect(startDaemon({ port: 7433 }, w.deps)).rejects.toThrow(/^Daemon already running \(pid \d+ on port 7433\)$/);
+    expect(w.spawn).not.toHaveBeenCalled();
+    expect(w.manager.calls).toEqual([]);
+  });
+
   it("a manager that can't be asked: a ManagedStartError at the manager stage, nothing spawned", async () => {
     const w = world();
     (w.manager.start as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error("systemctl --user start openrig-daemon-abc.service exited 1: Job failed"));
