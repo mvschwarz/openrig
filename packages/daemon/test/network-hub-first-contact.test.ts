@@ -24,7 +24,7 @@ describe("the first contact sorts what connectMcpHub throws", () => {
     ["a 404 (a web server, or the wrong path)", new StreamableHTTPError(404, "Not Found"), "not_hub", "it answered 404, not as a hub"],
     ["a 405", new StreamableHTTPError(405, "Method Not Allowed"), "not_hub", "it answered 405, not as a hub"],
     ["a redirect", new StreamableHTTPError(302, "Found"), "not_hub", "it redirected to another address (302), not answered as a hub"],
-    ["an MCP error, in the hub's own words", new McpError(ErrorCode.MethodNotFound, "Method not found"), "not_hub", "it answered with an MCP error: MCP error -32601: Method not found"],
+    ["an MCP error, in the hub's own words", new McpError(ErrorCode.MethodNotFound, "Method not found"), "not_hub", "it answered with an MCP error: Method not found"],
     ["a 200 that isn't MCP (a web page)", new StreamableHTTPError(-1, "Unexpected content type: text/html"), "not_hub", "it answered, but not with MCP (Unexpected content type: text/html)"],
     ["a 401", new StreamableHTTPError(401, "Unauthorized"), "refused", "it refused this token"],
   ])("%s", async (_name, raw, result, why) => {
@@ -47,7 +47,7 @@ describe("the first contact sorts what connectMcpHub throws", () => {
   it("tools/list sorts the same way: an MCP error there is not a hub, in its own words; no answer there is unreachable", async () => {
     const listing = (raw: unknown): HubConnect => async () => ({ offers: async () => { throw hubFailure(raw); }, end: async () => {} } as unknown as HubSession);
     expect(await hubFirstContact(listing(new McpError(ErrorCode.InvalidRequest, "Unknown method tools/list")), "https://hub.example/mcp", "tok"))
-      .toEqual({ result: "not_hub", why: "it answered with an MCP error: MCP error -32600: Unknown method tools/list" });
+      .toEqual({ result: "not_hub", why: "it answered with an MCP error: Unknown method tools/list" });
     expect((await hubFirstContact(listing(new TypeError("fetch failed")), "https://hub.example/mcp", "tok")).result).toBe("unreachable");
   });
 

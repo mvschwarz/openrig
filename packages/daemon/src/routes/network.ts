@@ -118,7 +118,7 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
       const checked = bindings.checkDirect({ session: body.session, hubUrl: body.hubUrl, hubSeat: body.hubSeat, token: body.token,
         allowHttp: body.allowHttp, provider: body.provider, removal: body.removal });
       const contact = await hubFirstContact(opts?.hubConnect ?? connectMcpHub, checked.hubUrl, checked.token, opts?.hubProbeTimeoutMs);
-      if (contact?.result === "not_hub") throw new NetworkBindingError("not_a_hub", `${body.hubUrl} isn't an OpenRig network hub (${contact.why}), so nothing was connected. Check the hub's MCP URL with whoever runs the network.`, 400);
+      if (contact?.result === "not_hub") throw new NetworkBindingError("not_a_hub", `${body.hubUrl} didn't answer as an OpenRig network hub (${contact.why}), so nothing was connected. Check the hub's MCP URL with whoever runs the network.`, 400);
       if (contact?.result === "refused") throw new NetworkBindingError("token_refused", `The hub at ${body.hubUrl} refused this token, so nothing was connected. Ask whoever runs the network for a new one.`, 400);
       const made = bindings.create({ session: body.session, hubUrl: body.hubUrl, hubSeat: body.hubSeat, token: body.token, allowHttp: body.allowHttp, provider: body.provider, removal: body.removal });
       return c.json({ ...made, ...(contact?.result === "unreachable" ? { firstContact: { reached: false, why: contact.why } } : {}) }, 201);

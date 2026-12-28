@@ -166,7 +166,7 @@ function contactFailure(error: unknown): { result: "not_hub" | "refused" | "unre
   // 408 and 429 ask the client to wait: a working hub can answer either, so they say nothing about what it is.
   if (status !== undefined && status >= 400 && status < 500 && status !== 408 && status !== 429) return { result: "not_hub", why: `it answered ${status}, not as a hub` };
   // The hub's own words are the explanation (hubFailure says so), kept after the sorting.
-  if (mcpError) return { result: "not_hub", why: `it answered with an MCP error: ${message.replace(/^The hub answered with an error: /, "").slice(0, 160)}` };
+  if (mcpError) return { result: "not_hub", why: `it answered with an MCP error: ${message.replace(/^The hub answered with an error: /, "").replace(/^MCP error -?\d+: /, "").slice(0, 160)}` };
   return { result: "unreachable", why: message.replace(/^The hub couldn't be reached: /, "").slice(0, 200) };
 }
 

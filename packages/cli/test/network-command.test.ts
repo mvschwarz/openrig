@@ -1109,7 +1109,7 @@ it("connect --hub to an endpoint that isn't an OpenRig hub says so and saves not
   app = routesWith(null, accountFetch, async () => ({ offers: async () => false, end: async () => {} }) as never);
   await cli(tokens).parseAsync(args);
   expect(process.exitCode).toBe(1);
-  expect(printed(out, err)).toContain("https://not-a-hub.example/mcp isn't an OpenRig network hub (it doesn't offer rig_team), so nothing was connected.");
+  expect(printed(out, err)).toContain("https://not-a-hub.example/mcp didn't answer as an OpenRig network hub (it doesn't offer rig_team), so nothing was connected.");
   expect(printed(out, err)).not.toContain("participant-token");
   process.exitCode = undefined;
   await cli().parseAsync(["node", "rig", "network", "status", "--json"]);
