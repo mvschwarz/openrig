@@ -37,5 +37,10 @@ export function formatModelObservation(value: ModelObservation): string {
     ? value.source === "runner_reported"
       ? `${model} (runner-reported; sample ${value.observedAt})`
       : `${model} (${value.source}; native record ${value.observedAt})`
-    : `UNKNOWN (${value.reason})`;
+    : `UNKNOWN (${UNKNOWN_WORDS.get(value.reason ?? "") ?? value.reason})`;
 }
+
+/** Plain words for the unknown reasons that read like a fault by their code alone; the code stays in --json. */
+const UNKNOWN_WORDS: ReadonlyMap<string, string> = new Map([
+  ["record-predates-current-occupant", "no observation yet for this occupant: the last record is from before it started"],
+]);
