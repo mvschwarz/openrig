@@ -266,11 +266,13 @@ export default function createCoreNetwork(cfg, deps = {}) {
     const r = await get(`/api/network/bindings/${encodeURIComponent(b.binding.id)}/peers`);
     const team = r?.status === 200 ? r.body?.team : null;
     if (!team || typeof team !== "object") return { why: r?.status === 200 ? WHY.answer : WHY.unreachable, network: b.network, asOf: roster?.at ?? null };
-    const seats = new Map(), listed = new Map(), connections = new Map(), byConnection = new Map(), own = ownSeats();
+    const seats = new Map(), listed = new Map(), connections = new Map(), byConnection = new Map(), own = ownSeats(), conns = ownConnections();
     for (const s of membersOf(team)) {
       const session = typeof s.session === "string" && onNetwork(s.session, b.network.id) ? s.session : null;
       if (!session) continue;
-      const name = kernelNetName(s, text(s.label, 200), session === b.binding.hubSeat || own.has(session)) || text(s.label, 200) || fallbackName(session);
+      // This workspace's own by its address or its binding's connection (ownSeat, as the list uses), so one listed under a new address
+      // keeps its plain kernel name, never another computer's "<Name> · <place>".
+      const name = kernelNetName(s, text(s.label, 200), session === b.binding.hubSeat || ownSeat(own, conns, session, s.connection)) || text(s.label, 200) || fallbackName(session);
       listed.set(session, name);
       // The member's join-issued connection, from the hub's team read (0.8.2): the key its id, work and messages are kept under,
       // which a rename or a reused address never moves. Opaque: kept exactly as the hub gave it, never parsed.

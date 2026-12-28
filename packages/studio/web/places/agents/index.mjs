@@ -173,7 +173,8 @@ function leadNetworkWords(ab) {
 }
 
 // A network agent's name without the network's label suffix, wherever it shows.
-export const netName = (a) => splitRosterName(a?.name ?? "").name || String(a?.name ?? "");
+// A kernel row's name is Studio's own ("<Name> · <its machine>"), kept whole: its machine part is another person's text, never a label.
+export const netName = (a) => (kernelRow(a) ? String(a?.name ?? "") : splitRosterName(a?.name ?? "").name || String(a?.name ?? ""));
 // Whose it is: the structured owner first, then the network's label suffix, else null ("Not known"). Never the agent's own name.
 export function netWhose(a) {
   if (a?.owner?.role === "shared") return "The network's shared agent";

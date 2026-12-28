@@ -1151,6 +1151,13 @@ test("kernel agents on another computer: the network's real label, else <Name> �
   assert.equal(here.rows.find((x) => x.id === "advisor-lead@kernel")?.name, "Advisor");
 });
 
+test("this computer's own kernel agent listed under another address is still its own by its connection: its plain kernel name, no place (CodeRabbit on #5330)", async () => {
+  const c = kernelCore(); c.deps.ownConnections = () => ["con_adv5e6f"];   // NAMED is this computer's Advisor, listed under a new address
+  const n = createCoreNetwork({}, c.deps); await n.agents();
+  assert.equal(n.nameFor(NAMED), "Advisor", "not 'Advisor · Studio desk': it has no other place");
+  assert.equal(n.nameFor(THEIR_OP), "Operator · Studio desk", "another computer's keeps its place");
+});
+
 test("a send from a computer's Studio: from your Operator (the bound seat, sentAsAddress), said by that name, never as the team's lead agent", async (t) => {
   const r = await createCoreNetwork({}, kernelCore().deps).agents();
   assert.deepEqual([r.sentAs, r.sentAsAddress], ["Operator", OP_HUB]);

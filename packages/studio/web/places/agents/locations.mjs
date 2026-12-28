@@ -9,6 +9,7 @@
 import { rowOf, sayOf, inFilter as rowFilter } from "./everything.mjs";
 import { machineRoute, isMachineAgent, hhmm, MWORDS } from "./machines.mjs";
 import { splitRosterName, pairedNameOf } from "./names.mjs";
+import { kernelNameOf } from "./kernel-team.mjs";   // a kernel row's name is Studio's own, never parsed
 import { shownAddress } from "./address.mjs";   // a network agent's address, its card's line
 import { signinLine, checkingLine, NOTES_WORDS, limitLine } from "./recovery.mjs";   // "stopped working" vs "isn't signed in"
 import { agoWords } from "../../shell/times.mjs";   // "just now", "2 minutes ago": the network side's age words
@@ -387,9 +388,12 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
   // A stale list: the network module's last good read, served when the hub can't be read (core.mjs lastGood), as of its time.
   const stale = net && net.stale === true && typeof net.asOf === "string" && Number.isFinite(Date.parse(net.asOf)) ? net.asOf : null;
   // Same-named network agents stay apart by when a disconnected one went, else the module's short id.
-  const nameCount = new Map(); for (const a of netAgents) { const k = splitRosterName(a?.name ?? "").name || String(a?.name ?? ""); nameCount.set(k, (nameCount.get(k) ?? 0) + 1); }
+  // A kernel row's name ("<Name> · <its machine>", the network module's kernelNetName) carries another person's machine name: kept whole and
+  // never read for whose it is or a label's parts. Its whose comes from the network's label, as for every agent (CodeRabbit on #5330).
+  const splitOf = (/** @type {any} */ a) => (kernelNameOf(String(a?.address ?? "")) ? { name: String(a?.name ?? ""), whose: splitRosterName(a?.label ?? "").whose ?? null, app: null } : splitRosterName(a?.name ?? ""));
+  const nameCount = new Map(); for (const a of netAgents) { const k = splitOf(a).name || String(a?.name ?? ""); nameCount.set(k, (nameCount.get(k) ?? 0) + 1); }
   for (const a of netAgents) {
-    const split = splitRosterName(a?.name ?? "");
+    const split = splitOf(a);
     const app = (a.app && String(a.app)) || split.app?.id || splitRosterName(a?.label ?? "").app?.id || "";
     const where = networkLocationOf(app), last = a.lastCallAt || a.checkedInAt || null;
     // The last good read's agents (the hub couldn't be read since): greyed, "Last seen <that read>", never live words.

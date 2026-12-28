@@ -3,7 +3,8 @@
 // "your"; and Apps' empty page asks the lead by its kernel name, as its sidebar does.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { networkAboutRows, netWhose } from "../web/places/agents/index.mjs";
+import { networkAboutRows, netWhose, netName } from "../web/places/agents/index.mjs";
+import { buildModel } from "../web/places/agents/locations.mjs";
 import { fromWords } from "../web/places/needs/index.mjs";
 import { emptyTpl } from "../web/places/apps/index.mjs";
 import { toHtml } from "./browser/tpl-string.mjs";
@@ -40,4 +41,18 @@ test("Apps' empty page asks the lead by its kernel name, as the sidebar does", (
   assert.match(html("queue-worker@kernel"), /Ask your Queue worker to build one/);
   assert.match(html("operator-agent@kernel"), /Ask your Operator to build one/);
   assert.match(html("dev-build@starter"), /Ask dev-build to build one/, "another lead by its seat, as before");
+});
+
+test("a kernel row's generated name is kept whole and never read for whose it is: the sidebar and the network name agree (CodeRabbit on #5330)", () => {
+  const owner = { id: "a1", address: "advisor-lead@kernel@host-5e6f7a8b", name: "Advisor · x (the network owner's agent)", label: "advisor-lead", app: "claude-code" };
+  const lead = { id: "a2", address: "operator-agent@kernel@host-5e6f7a8b", name: "Operator · Acme's OpenRig team lead (acme)", label: "operator-agent", app: "claude-code" };
+  assert.equal(netName(owner), "Advisor · x (the network owner's agent)"); assert.equal(netName(lead), "Operator · Acme's OpenRig team lead (acme)");
+  const rows = buildModel({ hereName: "Studio", net: { agents: [owner, lead] } }).locations.flatMap((l) => l.rows ?? []);
+  const r1 = rows.find((r) => r.id === "net:a1"), r2 = rows.find((r) => r.id === "net:a2");
+  assert.equal(r1?.name, owner.name); assert.equal(r2?.name, lead.name, "never cut to 'acme'");
+  assert.ok(![r1?.whose, r2?.whose].some((w) => w && w !== "yours"), `nobody's from a machine name: ${r1?.whose} ${r2?.whose}`);
+  // The network's own label is still read, for a kernel row too; and any other agent's name still is.
+  const labelled = buildModel({ hereName: "Studio", net: { agents: [{ ...owner, label: "advisor-lead (the network owner's agent)" }] } }).locations.flatMap((l) => l.rows ?? []);
+  assert.equal(labelled.find((r) => r.id === "net:a1")?.whose, "The network owner");
+  assert.equal(netName({ id: "a3", address: "pat-codex@chats@codex", name: "pat-codex (Pat's agent, invited)" }), "pat-codex");
 });
