@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
@@ -219,5 +219,24 @@ describe("/api/gateway/human/:id/notes", () => {
       expect((await (await withDb.request("/human/maya/notes")).json()).observedThrough).toBe(read.through);
       expect((await (await withDb.request("/human/maya/signals")).json()).cards.map((c: { title: string }) => c.title)).toEqual(["Came in while the distill was written"]);
     } finally { db.close(); }
+  });
+
+  // A person registry that's there but can't be read (its fragments' folder can't be listed) throws from the read; these routes say
+  // it can't be read, with the path and the fix, like the gateway's other routes, never an unhandled error. Skipped for uid 0.
+  it.skipIf(process.getuid?.() === 0)("notes and signals answer 503 with the fix when the person registry can't be read", async () => {
+    const withDb = new Hono();
+    withDb.use("*", async (c, next) => { c.set("db" as never, {} as never); await next(); });
+    withDb.route("/", gatewayRoutes({ home }));
+    const folder = join(home, "gateway", "humans");
+    chmodSync(folder, 0o300);
+    const [notes, signals] = await (async () => {
+      try { return [await app.request("/human/maya/notes"), await withDb.request("/human/maya/signals")]; } finally { chmodSync(folder, 0o755); }
+    })();
+    for (const [what, r] of [["notes", notes], ["signals", signals]] as const) {
+      expect(r.status, what).toBe(503);
+      const body = await r.json() as { error: string; message: string };
+      expect(body.error, what).toBe("human_registry_unavailable");
+      expect(body.message, what).toContain(`can't read the person registry at ${folder} (EACCES)`);
+    }
   });
 });

@@ -312,7 +312,7 @@ export function gatewayRoutes(opts: {
     async (c: import("hono").Context) => {
       const entityId = c.req.param("entityId") ?? "";
       const home = opts.home ?? OPENRIG_HOME;
-      const registry = loadHumanRegistry(home);
+      const registry = readRegistry(home);
       if (!registry.ok) return c.json({ error: "human_registry_unavailable", message: registry.error }, 503);
       if (!registry.entities.some((candidate) => candidate.entityId === entityId)) return c.json({ error: "human_not_found", entityId, message: notFoundWords(entityId) }, 404);
       if (c.req.method === "GET") {
@@ -374,7 +374,7 @@ export function gatewayRoutes(opts: {
     const db = c.get("db" as never) as Database.Database | undefined;
     if (!db) return c.json({ error: "signals_unavailable", message: "The daemon's database isn't available to this route." }, 503);
     const home = opts.home ?? OPENRIG_HOME;
-    const registry = loadHumanRegistry(home);
+    const registry = readRegistry(home);
     if (!registry.ok) return c.json({ error: "human_registry_unavailable", message: registry.error }, 503);
     if (!registry.entities.some((candidate) => candidate.entityId === entityId)) return c.json({ error: "human_not_found", entityId, message: notFoundWords(entityId) }, 404);
     const asked = c.req.query("since");
