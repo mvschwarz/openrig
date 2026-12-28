@@ -164,6 +164,8 @@ Root: `rig`; declared option: `-V, --version`.
 | `rig daemon start` | — | `--port <port>`<br>`--host <host>`<br>`--db <path>`<br>`--allow-db-conflict`<br>`--no-kernel`<br>`--wait-for-kernel`<br>`--wait-for-kernel-ms <ms>` |
 | `rig daemon stop` | — | — |
 | `rig daemon status` | — | — |
+| `rig daemon restart` | — | — |
+| `rig daemon startup` | `[on\|off]` | `--print` |
 | `rig daemon logs` | — | `--follow` |
 
 ### status
@@ -187,7 +189,15 @@ and `terminal` is `configured`, `operator`, `absent` or `unknown` (see
 [Bearer tokens](../reference/daemon-http-clients.md#bearer-tokens)). `rig daemon start` and `rig daemon status` print
 the same as one line. `rig daemon status` also prints the addresses the daemon listens on and its bind plan, and warns
 when a listener outside loopback and the tailnet has no operator or terminal bearer check, or when one is on a public
-address (with the fix); `rig doctor`'s `daemon_exposure` check gives the same public-address warning.
+address (with the fix); `rig doctor`'s `daemon_exposure` check gives the same public-address warning. `rig daemon status`
+ends with `Starts at login: yes/no/unknown`, which names the launchd agent or systemd user unit for this home and says
+whether it matches this install and this shell's environment. `rig daemon startup on` registers this home's daemon with the
+OS manager (a systemd user unit or a launchd agent, plus a private environment file) and hands it the running daemon;
+`rig daemon startup off` removes it and starts the daemon as `rig daemon start` does; `rig daemon startup --print` prints
+the unit or agent and writes and loads nothing, with `on` or `off` too. `rig destroy` removes this home's registration and
+its private file before it removes the state. Once it's on, `rig daemon start`, `stop` and `restart` (and the starts
+`rig up`, `rig start` and `rig context` make) go through the manager; `rig daemon restart` is a stop then a start without
+one (see [Run the daemon under a supervisor](../reference/getting-started.md#run-the-daemon-under-a-supervisor)).
 
 ### snapshot
 
