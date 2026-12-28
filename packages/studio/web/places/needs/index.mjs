@@ -324,7 +324,9 @@ export function pruneDrafts(now = Date.now()) {
 // confirm line is inline; there's no Undo (Core can't reopen an answered ask). Save for later stays view-only.
 export const WITHDRAW = { tell: (/** @type {string} */ asker) => `Decline it. Say why; we'll tell ${asker}.`,
   done: (/** @type {string} */ asker) => `Declined. ${asker} is told you won't answer this.`,
-  told: (/** @type {string} */ asker) => `${asker} is told you won't answer it.` };
+  told: (/** @type {string} */ asker) => `${asker} is told you won't answer it.`,
+  // Whoever asked has left (Item.senderGone): a Decline closes it and tells nobody, so the reason is the person's own note.
+  gone: (/** @type {string} */ asker) => `Decline it. ${asker} isn't on this network now, so it won't be told.`, note: "A note for yourself (optional)" };
 /** The page's names (Live's one rule), kept by the last render for what's drawn outside its card loop (a decided card's note, a decline's
  *  note). @type {((a: string) => string) | null} */
 let pageNamed = null;
@@ -334,7 +336,10 @@ export const needsNames = (page) => namesFor(page.flatMap((/** @type {any} */ i)
   i?.answeredIn?.by, i?.answeredIn?.decider, i?.resumed?.agent, i?.withdrawnBy, typeof i?.next?.asker === "string" ? i.next.asker : null]));
 /** A party's words on this page: its own plain words, or read apart from a namesake on the page. @param {any} w @param {any} named @param {string} plain */
 const nameIn = (w, named, plain) => { const a = partyAddress(w), n = a && named ? named(a) : ""; return n.includes(" · ") ? n : plain; };
-const withdrawWords = (/** @type {any} */ from, /** @type {any} */ named = pageNamed) => WITHDRAW.tell(nameIn(from, named, from?.kind === "agent" ? from.name ?? whoWords(from) : whoWords(from)));
+const withdrawWords = (/** @type {any} */ from, /** @type {any} */ named = pageNamed, gone = false) => {
+  const who = nameIn(from, named, from?.kind === "agent" ? from.name ?? whoWords(from) : whoWords(from));
+  return gone ? html`${WITHDRAW.gone(who)} <span data-wd-gone>${WITHDRAW.note}</span>` : WITHDRAW.tell(who);
+};
 const updateButtons = (i, size) => html`<button class="btn ghost ${size}" type="button" data-layer="later" data-id=${keyOf(i)}>Acknowledge</button><button class="btn ghost ${size}" type="button" data-layer="withdrawn" data-id=${keyOf(i)}>Hide</button>`;
 
 // Every queue card takes a reply, and the person sees whether it landed.
@@ -853,6 +858,7 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
       long ? html`<button class="lnk" type="button" data-full=${keyOf(i)} aria-expanded=${String(full)} style="align-self:flex-start">${full ? "Show less" : "Show all"}</button>` : nothing}${
       sp?.background ? html`<details class="nd-bg" .open=${bgOpen.has(keyOf(i))}><summary data-bg=${keyOf(i)}><span class="bgchev" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6 3.5 10.5 8 6 12.5"/></svg></span>Background <span class="sub" style="display:inline">· ${sp.folded.join(", ")}</span></summary><div class="why">${typeof sp.background === "string" ? trusted(sp.background) : sp.background}</div></details>` : nothing}` : nothing}${
     evidenceHtml ? html`<div class="why evidence">${typeof evidenceHtml === "string" ? trusted(evidenceHtml) : evidenceHtml}</div>` : nothing}${
+    i.senderGone?.note && !decided && i.open !== false ? html`<p class="muted" data-sender-gone>${i.senderGone.note}</p>` : nothing}${
     pathLine(i.path, true, named)}${mailLine(i)}${th?.open ? threadHtml(i, th, owner, ctx, String(notes.get(`tdraft:${keyOf(i)}`) ?? ""), notes.get("activity")?.get?.(owner.address) ?? null) : nothing}${
     decided ? html`${i.answeredIn ? conversationAnswerHtml(i, named) : recordedAnswerHtml(i, named)}${resumedHtml(i, ctx, named)}${workAtLink(i)}` : i.inTerminal ? inTerminalHtml(i, ctx) : link ? html`<p class="muted" data-link-request-note>${linkHref ? html`Accept or refuse this link on its own page, which says what the other Studio could then do on this machine. <a class="lnk" href=${linkHref} data-link-request>Open the link request →</a>`
       : `This link request is for ${i.machineName ?? i.machine}. Open ${i.machineName ?? i.machine}'s own Studio to accept or refuse it.`}</p>` : answerable ? html`${opts}${i.contextRepair ? nothing : html`<label class="own"><span class="sub">Or answer in your own words</span><textarea rows="1" data-keep=${keyOf(i)} data-own=${keyOf(i)} maxlength="4000" .value=${live(String(notes.get(`own:${keyOf(i)}`) ?? ""))}></textarea></label>`}${
@@ -874,12 +880,13 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
     // machine too). With conversations, another machine's agent is asked through the lead; only home's own agents are asked in the card.
     // With an owning agent, Ask opens the thread inside this card; without one it leaves for the lead's conversation, as before.
     // A context repair card: OpenRig asked it, so Ask would go to the lead, not the agent the repair is about.
-    link || i.contextRepair ? nothing : owner ? (th?.open ? nothing : html`<button class="btn ghost" type="button" data-tstart=${keyOf(i)}>Ask ${owner.name}</button>`)
+    // Whoever asked has left: there's no one to ask.
+    link || i.contextRepair || i.senderGone ? nothing : owner ? (th?.open ? nothing : html`<button class="btn ghost" type="button" data-tstart=${keyOf(i)}>Ask ${owner.name}</button>`)
     : (noNetwork && (decided || i.open === false)) ? nothing : html`<button class="btn ghost" type="button" data-focusreply=${noNetwork ? keyOf(i) : nothing} data-ask=${noNetwork ? nothing : keyOf(i)}>${noNetwork ? "Add a note" : `Ask ${from?.kind === "agent" && !i.machine ? nameIn(from, named, from.name) : ctx.lead ? ctx.lead.split("@")[0] : "your lead"} about this`}</button>`}${
     // The board: Decline sits apart at the row's end, in words; it opens the reason box (a Decline tells whoever asked).
     // A context repair card answers Accept or Not now only: no Decline.
     !link && canAct && canAnswer && r.layer === "current" && !i.inTerminal && !promptPick && !i.contextRepair ? html`<button class="or-act nd-withdraw" type="button" data-more=${keyOf(i)} aria-expanded="false">Decline</button>` : nothing}</div>${
-    !link && canAct && canAnswer && !i.inTerminal && !promptPick && !i.contextRepair ? html`<div class="withdraw" data-wd=${keyOf(i)} hidden><label><span class="sub">${withdrawWords(from, named)}</span><input type="text" maxlength="300" data-keep=${keyOf(i)} data-reason=${keyOf(i)}></label><div class="row"><button class="btn sec sm" type="button" data-withdraw=${keyOf(i)}>Decline</button></div></div>` : nothing}${
+    !link && canAct && canAnswer && !i.inTerminal && !promptPick && !i.contextRepair ? html`<div class="withdraw" data-wd=${keyOf(i)} hidden><label><span class="sub">${withdrawWords(from, named, !!i.senderGone)}</span><input type="text" maxlength="300" data-keep=${keyOf(i)} data-reason=${keyOf(i)}></label><div class="row"><button class="btn sec sm" type="button" data-withdraw=${keyOf(i)}>Decline</button></div></div>` : nothing}${
     // The sender's terminal: another way to answer, below the card's own (it used to sit between the reading and the answers).
     senderHref && !i.inTerminal && !promptTerminal ? html`<p class="muted nd-term" data-sender-terminal><a class="lnk" href=${senderHref}>${NWORDS.senderTerminal(agentName(from, named))}</a></p>` : nothing}</div>`;
   return html`<article class="ask-card open">${head}${heldRow}${body}</article>`;

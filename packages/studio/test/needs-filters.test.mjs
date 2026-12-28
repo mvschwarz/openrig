@@ -302,3 +302,20 @@ test("a card in two workstreams (the one rule's alsoIn) is under both: the filte
   const chips = Object.fromEntries(facets(items, {}, { streams: [{ id: "pay", name: "Payments" }, { id: "ops", name: "Ops" }] }).stream.map((x) => [x.key, x.count]));
   assert.deepEqual([chips.pay, chips.ops, chips.none], [1, 2, 1]);
 });
+
+test("an ask whose agent has left (Item.senderGone): the card says so, Decline says nobody is told and the reason is a note for yourself, and no Ask", () => withGlobals(async () => {
+  const { WITHDRAW } = await import("../web/places/needs/index.mjs");
+  const note = "harbor-lead was removed from Harbor, so it won't see an answer. Finish it or close it, as you see fit.";
+  const gone = el(), here = el();
+  await needs.main(gone, { layer: "current", stream: "all", open: "a" }, ctxOf([it("a", { senderGone: { note } })]), signal);
+  await needs.main(here, { layer: "current", stream: "all", open: "a" }, ctxOf([it("a")]), signal);
+  const g = gone.innerHTML, h = here.innerHTML;
+  assert.ok(g.includes(`data-sender-gone>${note}<`), "the server's words on the card");
+  assert.ok(g.includes(WITHDRAW.gone("harbor-lead")) && g.includes(`data-wd-gone>${WITHDRAW.note}<`), "Decline: nobody is told");
+  assert.ok(!g.includes(WITHDRAW.tell("harbor-lead")));
+  assert.doesNotMatch(g, />Ask harbor-lead/, "no one to ask");
+  // A present agent's card keeps its own words and Ask.
+  assert.ok(!h.includes("data-sender-gone") && h.includes(WITHDRAW.tell("harbor-lead")));
+  assert.match(h, />Ask harbor-lead/);
+  assert.equal(WITHDRAW.gone("harbor-lead"), "Decline it. harbor-lead isn't on this network now, so it won't be told.");
+}));
