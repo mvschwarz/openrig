@@ -46,7 +46,7 @@ import { zoneOf } from "./places/lib/press-read.mjs";
 import { protectedSeats, readProtected, watchFrame } from "./places/lib/protected-seats.mjs";
 import { wsInputFilter } from "./places/lib/ws-input-filter.mjs";
 import { studioServer } from "./http-server.mjs";
-import { kernelMember } from "../web/places/agents/kernel-team.mjs";
+import { kernelMember, kernelNameOf } from "../web/places/agents/kernel-team.mjs";
 import { createLiveHub, createLiveReads, serveLive } from "./live.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -1131,12 +1131,15 @@ export function deliveredBlocks(text, { person = null } = {}) {
     // Core's own wake notices (queue-repository: a resolved blocker, or a fired wake timer) are sent with the resolving SEAT as From:, but
     // the words are OpenRig's, so they read 'From OpenRig' too.
     // "Sent by OpenRig" counts only as the envelope's own footer line (its last), never words anywhere in the body.
-    const openrig = !seat || seat[2] === "kernel" || /^daemon$/i.test(seat[1]) || /\n\u21a9 Sent by OpenRig[^\n]*$/.test(m[0]) || CORE_WAKE.test(body);
+    // The kernel's own members (the Operator, the Advisor) are the person's team, named as Agents names them: "From Operator", never
+    // "From OpenRig" (a first build's Operator hand-offs read as OpenRig's). Only daemon@kernel, or a kernel seat Studio has no name for, is OpenRig.
+    const member = seat && seat[2] === "kernel" && !/^daemon$/i.test(seat[1]) ? kernelNameOf(m[1].trim()) : null;
+    const openrig = !seat || (seat[2] === "kernel" && !member) || /^daemon$/i.test(seat[1]) || /\n\u21a9 Sent by OpenRig[^\n]*$/.test(m[0]) || CORE_WAKE.test(body);
     const summary = (q ? q[2] : body.split("\n").find((l) => l.trim()) ?? "").trim().replace(/^From \S+ via network hub: /, "");
     // The whole body must be Core's nudge (never a relayed one: a network hub's prefix is someone else's words), and its original stays.
     const nudge = openrig && !q ? nudgeLine(body) : null;
     if (nudge) { out.push({ sender: "OpenRig", handoff: false, summary: nudge, event: true, original: m[0].replace(/^\n/, "") }); continue; }
-    out.push({ sender: openrig ? "OpenRig" : seat[1], ...(openrig ? {} : { address: m[1].trim() }), handoff: !!q, summary: summary.slice(0, 200), original: m[0].replace(/^\n/, "") });
+    out.push({ sender: openrig ? "OpenRig" : member ?? seat[1], ...(openrig ? {} : { address: m[1].trim() }), handoff: !!q, summary: summary.slice(0, 200), original: m[0].replace(/^\n/, "") });
   }
   if (!found) return null;
   textPart(t.slice(at));

@@ -57,7 +57,7 @@ test("the earlier session is its own list above the thread, read once per open; 
   assert.match(fn, /if \(!s \|\| s\.ok === false\) \{ render\(html`<p class="sub" role="status" data-earlier-cant>\$\{SESSION_WORDS\.cant\(a\.name\)\}/, "a failed sessions read is said, with Try again");
   assert.match(fn, /api\.earlier\(prev\.id, \{ signal \}\)/, "by the id Core listed for this agent");
   assert.match(src, /earlier: \([^)]*\) => ctx\.api\(`\$\{base\}\/earlier\?session=\$\{encA\(id\)\}`, o\)/, "a local agent's: Studio's own earlier route");
-  assert.match(fn, /got\.map\(row\)/);
+  assert.match(fn, /earlierTpl\(got\)/); assert.match(fn, /e\.m \? row\(e\.m\)/, "each message still its usual row, inside the same folds as the thread");
   assert.doesNotMatch(fn, /state\.echoes|echoCount|shown/, "never touches the send matching");
 });
 
