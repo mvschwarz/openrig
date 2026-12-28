@@ -24,15 +24,15 @@ function world(t, { items = [A], seat = { seat: SEAT, persons: 1 } } = {}) {
   t.after(() => { _closeStores(); fs.rmSync(dir, { recursive: true, force: true }); });
   const cfg = { dataDir: dir, workspace: "Rosa's machine" };
   const state = { items: [...items], rows: /** @type {Record<string, any>} */ ({
-    [A]: { humanQuestions: JSON.stringify(Q), body: "the conversation around it" },
-    [B]: { body: "Can I publish the menu? It's in /home/rosa/menu.md, token sk-xxxx" },
+    [A]: { summary: "Which opening day?", humanQuestions: JSON.stringify(Q), body: "the conversation around it" },
+    [B]: { summary: "Publish the menu?", body: "Can I publish the menu? It's in /home/rosa/menu.md, token sk-xxxx" },
     [C]: { humanQuestions: [...Q, { id: "and", question: "Publish too?", options: [{ id: "y", label: "Yes" }, { id: "n", label: "No" }] }] } }),
     asks: /** @type {any[]} */ ([]), posts: /** @type {any[]} */ ([]), ask: /** @type {any} */ ({ ok: true }), relay: /** @type {any} */ (null),
     summaries: /** @type {Record<string, string>} */ ({}), rewordAtWrite: /** @type {string | null} */ (null), gate: /** @type {any} */ (null) };
   const get = async (/** @type {string} */ p) => {
     const u = new URL(p, "http://d");
     if (u.pathname === "/api/attention" && !u.searchParams.get("view")) return { status: 200, body: { items: [], perspective: { actingAs: { person: "owner@external" } } } };
-    if (u.pathname === "/api/attention") return { status: 200, body: { items: state.items.map((id) => ({ kind: "action", id: `queue:${id}`, asker: "advisor-lead@kernel", summary: state.summaries[id] ?? (id === A ? "Which opening day?" : id === B ? "Publish the menu?" : "Day and publish?") })) } };
+    if (u.pathname === "/api/attention") return { status: 200, body: { items: state.items.map((id) => ({ kind: "action", id: `queue:${id}`, asker: "advisor-lead@kernel", summary: state.summaries[id] ?? (state.rows[id]?.summary || (id === A ? "Which opening day?" : id === B ? "Publish the menu?" : "Day and publish?")) })) } };
     const id = decodeURIComponent(u.pathname.split("/").pop() ?? "");
     // A card's own row: an open ask from the Advisor to this machine's person unless the test says otherwise (Core's relay takes only those).
     if (u.pathname.startsWith("/api/queue/") && state.rows[id]) return { status: 200, body: { qitemId: id, ...(state.items.includes(id) ? { state: "pending", destinationSession: "owner@external", sourceSession: "advisor-lead@kernel" } : {}), ...state.rows[id] } };
@@ -45,9 +45,9 @@ function world(t, { items = [A], seat = { seat: SEAT, persons: 1 } } = {}) {
     // state.gate: Studio's own write gate in front (host.mjs daemonPost answers a write no gate admits 403, and it never reaches Core).
     if (state.gate && !state.gate(p, b)) return { status: 403, body: { error: "not a write this machine makes" } };
     const id = decodeURIComponent(p.split("/")[3] ?? "");
-    if (state.rewordAtWrite && id) { state.summaries[id] = state.rewordAtWrite; state.rewordAtWrite = null; }
-    const current = state.summaries[id] ?? (id === A ? "Which opening day?" : id === B ? "Publish the menu?" : "Day and publish?");   // as the attention list says it
-    if (b?.expect && b.expect.summary !== current) return { status: 409, body: { error: "subject_changed" } };
+    if (state.rewordAtWrite && id) { state.summaries[id] = state.rewordAtWrite; if (state.rows[id]) state.rows[id].summary = state.rewordAtWrite; state.rewordAtWrite = null; }
+    // Core compares what it stores (the row's summary, "" when none), as writeRelayedAnswer does.
+    if (b?.expect && b.expect.summary !== (state.rows[id]?.summary ?? "")) return { status: 409, body: { error: "subject_changed" } };
     state.posts.push({ p, b }); return state.relay ?? (typeof b?.actor === "string" && b.actor ? { status: 200 } : { status: 400 });
   };
   const net = { ownerPersonSeat: async () => seat, boundSeat: async () => BOUND, askPerson: async (/** @type {any} */ x) => { state.asks.push(x); return state.ask; } };
@@ -544,7 +544,7 @@ test("an answer given on the network is never applied to a question that changed
   const w = world(t, { items: [B] }); await settled(w);
   assert.equal(w.state.asks[0].summary, "Publish the menu?");
   // The same card, still pending, now asks something else (a summary-only update keeps its id and state).
-  w.state.summaries[B] = "Publish the drinks list?";
+  w.state.summaries[B] = "Publish the drinks list?"; w.state.rows[B].summary = "Publish the drinks list?";
   w.state.rows[w.state.asks[0].requestId] = { state: "done", summary: "Answered: Publish the menu?", closureReason: "no-follow-on", resolution: "Yes", tsUpdated: "2026-12-23T04:09:00.000Z" };
   w.at(T0 + MIRROR_SETTLE_MS + 120_000);
   const r = await w.pass();
@@ -598,4 +598,55 @@ test("the relay's write, through Studio's own write gate as production sends it:
   w.at(T0 + MIRROR_SETTLE_MS + 120_000);
   assert.deepEqual((await w.pass()).relayed, [A], "the answer came back through the gate");
   assert.ok(w.state.posts[0].b.expect, "with its expect");
+});
+
+test("a card stored with a blank summary (listed under its body's first line): its unchanged question's answer comes back", async (t) => {
+  const w = world(t, { items: [B] });
+  w.state.rows[B].summary = "";   // Core stores "" for an ask filed with none; the list shows "Publish the menu?" for it
+  w.state.summaries[B] = "Publish the menu?";
+  await settled(w);
+  w.state.rows[w.state.asks[0].requestId] = { state: "done", summary: "Answered: Publish the menu?", closureReason: "no-follow-on", resolution: "Yes", tsUpdated: "2026-12-23T04:09:00.000Z" };
+  w.at(T0 + MIRROR_SETTLE_MS + 120_000);
+  assert.deepEqual((await w.pass()).relayed, [B], "not withheld as if it had changed");
+  assert.equal(w.state.posts[0].b.expect.summary, "", "Core is told the summary it stores");
+});
+
+test("a question that changes after its third copy still goes again: a changed question keeps its budget, and the new copy takes a new id", async (t) => {
+  const w = world(t, { items: [B] }); await settled(w);
+  // Two copies the network failed: each is sent again, as a new attempt, after the retry wait.
+  let at = T0 + MIRROR_SETTLE_MS;
+  for (let i = 1; i <= 2; i++) {
+    w.state.rows[w.state.asks.at(-1).requestId] = { state: "failed" };
+    at += 120_000; w.at(at); await w.pass();   // the failure is seen
+    at += MIRROR_RETRY_MS; w.at(at); await w.pass();   // and the card goes again after the retry wait
+  }
+  assert.equal(w.state.asks.length, 3, "the third copy is out");
+  assert.equal(w.state.asks[2].requestId, mirrorIdOf(B, 3));
+  w.state.summaries[B] = "Publish the drinks list?"; w.state.rows[B].summary = "Publish the drinks list?";
+  w.state.rows[w.state.asks[2].requestId] = { state: "done", summary: "Answered: Publish the menu?", closureReason: "no-follow-on", resolution: "Yes", tsUpdated: "2026-12-23T05:09:00.000Z" };
+  at += 120_000; w.at(at); await w.pass();
+  assert.deepEqual(w.state.posts, [], "the menu's 'Yes' isn't applied");
+  assert.equal(w.state.asks.length, 4, "the changed question goes again");
+  assert.equal(w.state.asks[3].requestId, mirrorIdOf(B, 4), "as a new copy with a new id");
+  assert.equal(w.state.asks[3].summary, "Publish the drinks list?");
+});
+
+test("a new copy starts its own relay tries: an old copy's refusals never end the new copy's answer", async (t) => {
+  const w = world(t, { items: [B] }); await settled(w);
+  // The first copy's answer is refused twice (Core refuses the relay: two of its three tries).
+  w.state.rows[w.state.asks[0].requestId] = { state: "done", summary: "Answered: Publish the menu?", closureReason: "no-follow-on", resolution: "Yes", tsUpdated: "2026-12-23T04:09:00.000Z" };
+  w.state.relay = { status: 409, body: { error: "relayed_answer_refused" } };
+  w.at(T0 + MIRROR_SETTLE_MS + 120_000); await w.pass(); await w.pass();
+  // Then the question changes: a new copy.
+  w.state.relay = null;
+  w.state.summaries[B] = "Publish the drinks list?"; w.state.rows[B].summary = "Publish the drinks list?";
+  w.at(T0 + MIRROR_SETTLE_MS + 240_000); await w.pass(); await w.pass();
+  assert.equal(w.state.asks.length, 2, "the new question went");
+  // Its answer meets one refusal, then goes through: it wasn't given up after that one.
+  w.state.rows[w.state.asks[1].requestId] = { state: "done", summary: "Answered: Publish the drinks list?", closureReason: "no-follow-on", resolution: "No", tsUpdated: "2026-12-23T04:19:00.000Z" };
+  w.state.relay = { status: 409, body: { error: "relayed_answer_refused" } };
+  w.at(T0 + MIRROR_SETTLE_MS + 360_000); await w.pass();
+  w.state.relay = null;
+  w.at(T0 + MIRROR_SETTLE_MS + 480_000);
+  assert.deepEqual((await w.pass()).relayed, [B], "the new copy's answer came back");
 });
