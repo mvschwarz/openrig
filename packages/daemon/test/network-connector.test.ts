@@ -3343,6 +3343,28 @@ describe("network connector", () => {
       const wakes = (id: string) => (db.prepare("SELECT outbox_id FROM outbox_entries WHERE audit_pointer = ?").all(id) as unknown[]).length;
       beforeEach(() => repo.attachOutbox(new OutboxHandler(db)));
 
+      // A caller that reads the request's own outcome (an app mirroring a question to a person) can file it without a
+      // continuation, so no seat holds a parked resume item for work it never asked for, and the answer wakes no one.
+      it("a request filed with continuation: false parks no continuation, and its answer wakes no one", async () => {
+        const b = bind();
+        const result = await originateNetworkRequest(deps, b, { peer: PEER, requestId: "req-no-follow", body: "Which day?", continuation: false });
+        expect(continuations("req-no-follow")).toHaveLength(0);
+        expect(result.continuationQitemId).toBeUndefined();
+        answer(result.hubQitemId, { state: "done", resolution: "Saturday" });
+        await runNetworkBindingPass(deps, b);
+        expect(repo.getById("req-no-follow")).toMatchObject({ state: "done", resolution: "Saturday" });
+        expect(continuations("req-no-follow")).toHaveLength(0);
+        expect(wakes("req-no-follow")).toBe(0);
+      });
+
+      // Only a literal false skips it: any other value (a string, a number, null, an object) keeps the default, a continuation as before.
+      it.each([["the string false", "false"], ["zero", 0], ["null", null], ["an object", { continuation: false }]])("continuation as %s keeps the default continuation", async (_label, value) => {
+        const b = bind(), id = `req-default-${String(_label).replace(/\W+/g, "-")}`;
+        const result = await originateNetworkRequest(deps, b, { peer: PEER, requestId: id, body: "Which day?", continuation: value });
+        expect(continuations(id)).toHaveLength(1);
+        expect(result.continuationQitemId).toBe(continuations(id)[0].qitemId);
+      });
+
       it("parks one continuation under the bound seat before dispatch, not the caller address", async () => {
         const b = bind();
         hub.afterCreate = () => {
@@ -4190,6 +4212,18 @@ describe("network connector", () => {
       expect(res.status).toBe(201);
       expect(await res.json()).toMatchObject({ localQitemId: "req-6", hubQitemId: networkHubRequestId(b, "req-6"), peer: PEER, state: "sent" });
       expect(hub.tokens.at(-1)).toBe("tok-1");
+      // The route passes continuation on: false files the request with no continuation; any other value keeps the default.
+      const bare = await app.request(`/api/network/bindings/${b.id}/requests`, { method: "POST",
+        headers: { "content-type": "application/json" }, body: JSON.stringify({ peer: PEER, requestId: "req-6b", body: "Which day?", continuation: false }) });
+      expect(bare.status).toBe(201);
+      expect((await bare.json()).continuationQitemId).toBeUndefined();
+      expect(repo.list({ limit: 500 }).filter(item => item.tags?.includes("network-request:req-6b"))).toHaveLength(0);
+      // Any value but a literal false keeps the default: the request is recorded with its continuation, as without the field.
+      const other = await app.request(`/api/network/bindings/${b.id}/requests`, { method: "POST",
+        headers: { "content-type": "application/json" }, body: JSON.stringify({ peer: PEER, requestId: "req-6c", body: "Which day?", continuation: "false" }) });
+      expect(other.status).toBe(201);
+      expect((await other.json()).continuationQitemId).toBeTruthy();
+      expect(repo.list({ limit: 500 }).filter(item => item.tags?.includes("network-request:req-6c"))).toHaveLength(1);
     });
 
     // The account gives a binding a new key as a new credential revision, and the earlier revision's file is removed.
