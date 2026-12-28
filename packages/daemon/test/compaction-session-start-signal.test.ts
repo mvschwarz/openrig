@@ -10,7 +10,7 @@ import {mkdirSync, writeFileSync, rmSync, mkdtempSync, readFileSync} from 'node:
 import {tmpdir} from 'node:os';
 import {join, dirname} from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {ClaudeCompactionEnforcer, COMPACT_SIGNAL_WAIT_MS_DEFAULT, LATE_COMPACT_SIGNAL_WATCH_MS_DEFAULT, COMPACT_RUN_GRACE_MS_DEFAULT, POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT, AUTO_PREP_WAIT_MS_DEFAULT, buildPostCompactTurnBoundaryPrompt, type CompactSignal} from '../src/domain/claude-compaction-enforcer.js';
+import {ClaudeCompactionEnforcer, COMPACT_SIGNAL_WAIT_MS_DEFAULT, LATE_COMPACT_SIGNAL_WATCH_MS_DEFAULT, COMPACT_RUN_GRACE_MS_DEFAULT, POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT, AUTO_PREP_WAIT_MS_DEFAULT, AUTO_RETRY_AFTER_STOP_MS_DEFAULT, buildPostCompactTurnBoundaryPrompt, type CompactSignal} from '../src/domain/claude-compaction-enforcer.js';
 import type {CompactTranscriptEvidence} from '../src/domain/compact-transcript-evidence.js';
 import {SessionTransport} from '../src/domain/session-transport.js';
 import {SeatDeliveryGuard} from '../src/domain/seat-delivery-guard.js';
@@ -407,13 +407,7 @@ it('an older attempt\'s late-report watch doesn\'t take the same report for a se
 });
 
 it('a held map, or an armed one, whose seat compacts on its own: the low sample that follows doesn\'t end it without its restore', async () => {
-  const low = {...high, usedPercentage: 20};
-  const f = fixture(); const e = f.daemon();
-  await e.maybeAutoCompact(high); const map = completeMap(e);
-  // The /compact is refused before input by a draft in the box: the attempt holds its completed map for a window (#2682).
-  vi.spyOn(f.transport, 'send').mockResolvedValueOnce({ok: false, reason: 'draft_input_busy', inputPhase: 'not_reached', sent: false} as any);
-  expect(await e.maybeAutoCompact(high)).toMatchObject({triggered: false, reason: 'prepared_awaiting_window'});
-  expect(e.getPreparationState(seat)).toMatchObject({status: 'waiting', prepared: true});
+  const f = fixture(); const {e, map} = await heldMap(f);
   // Claude Code compacts the seat on its own; the next fresh sample reads its context far below the threshold.
   f.advance(POLL); f.signals.push({observedAt: f.now(), generation: 'generation-one'});
   for (let i = 0; i < 4; i++) { f.advance(POLL); await e.maybeAutoCompact(low); }
@@ -431,6 +425,126 @@ it('a held map, or an armed one, whose seat compacts on its own: the low sample 
   expect(restores(g)).toHaveLength(1);
   expect(restores(g)[0]).toContain(names(gMap.mapPath));
   expect(compacts(g)).toHaveLength(0);
+});
+
+/** An automatic attempt whose completed map is held for a window (#2682): its /compact was refused before input by a draft. */
+async function heldMap(f: F) {
+  const e = f.daemon();
+  await e.maybeAutoCompact(high); const map = completeMap(e);
+  vi.spyOn(f.transport, 'send').mockResolvedValueOnce({ok: false, reason: 'draft_input_busy', inputPhase: 'not_reached', sent: false} as any);
+  expect(await e.maybeAutoCompact(high)).toMatchObject({triggered: false, reason: 'prepared_awaiting_window'});
+  expect(e.getPreparationState(seat)).toMatchObject({status: 'waiting', prepared: true});
+  return {e, map};
+}
+const low = {...high, usedPercentage: 20};
+
+it.each(['not recorded yet', 'its reader fails once'] as const)('a held map that a low sample ends before its seat\'s report can be read (%s): the next poll restores it once, naming that map', async (kind) => {
+  const f = fixture(); const {e, map} = await heldMap(f);
+  f.advance(POLL); const compactedAt = f.now();
+  if (kind === 'its reader fails once') {
+    f.signals.push({observedAt: compactedAt, generation: 'generation-one'});
+    f.since.mockImplementationOnce(() => { throw new Error('events table busy'); });
+  }
+  await e.maybeAutoCompact(low);
+  expect(e.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'below_threshold_while_prepared'});
+  if (kind === 'not recorded yet') f.signals.push({observedAt: compactedAt, generation: 'generation-one'});
+  for (let i = 0; i < 4; i++) { f.advance(POLL); await e.maybeAutoCompact(low); }
+  expect(restores(f)).toHaveLength(1);
+  expect(restores(f)[0]).toContain(names(map.mapPath));
+  expect(restores(f)[0]).toContain(OWN);
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+  expect(compacts(f)).toHaveLength(0);
+  expect(e.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'seat_compacted_on_its_own', compact: 'not_sent'});
+});
+
+it('a restart between the low sample that ended a held map and its report: the next daemon restores it once, naming that map', async () => {
+  const f = fixture(); const {e, map} = await heldMap(f);
+  f.advance(POLL); const compactedAt = f.now();
+  await e.maybeAutoCompact(low);
+  expect(e.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'below_threshold_while_prepared'});
+  const restarted = f.daemon();
+  f.signals.push({observedAt: compactedAt, generation: 'generation-one'});
+  for (let i = 0; i < 4; i++) { f.advance(POLL); await restarted.maybeAutoCompact(low); }
+  expect(restores(f)).toHaveLength(1);
+  expect(restores(f)[0]).toContain(names(map.mapPath));
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+  expect(compacts(f)).toHaveLength(0);
+  for (let i = 0; i < 3; i++) { f.advance(POLL); await tick(f.daemon()); }
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+});
+
+it('a held map a low sample ended stays ended after a cancel, for a new occupant, for a later compaction, and once the report\'s wait has passed', async () => {
+  const cases = [
+    ['cancel', (f: F, e: ClaudeCompactionEnforcer) => { e.cancelPreparation(seat); }],
+    ['new occupant', (f: F) => { f.generation('generation-two'); }],
+    ['a compaction after the stop', (f: F) => { f.advance(POLL); }],
+    ['past the wait', (f: F) => { f.advance(COMPACT_SIGNAL_WAIT_MS_DEFAULT); }],
+  ] as const;
+  for (const [name, step] of cases) {
+    const f = fixture(); const {e} = await heldMap(f);
+    f.advance(POLL); const compactedAt = f.now();
+    await e.maybeAutoCompact(low);
+    step(f, e);
+    f.signals.push({observedAt: name === 'a compaction after the stop' ? f.now() : compactedAt, generation: 'generation-one'});
+    for (let i = 0; i < 4; i++) { f.advance(POLL); await e.maybeAutoCompact(low); }
+    for (let i = 0; i < 3; i++) { f.advance(POLL); await tick(f.daemon()); }
+    expect(sequences(f), name).toEqual({boundaries: 0, restores: 0, audits: 0});
+    expect(compacts(f), name).toHaveLength(0);
+  }
+});
+
+it('a manual request whose map is complete, its seat never idle, and its own compaction reported before the deadline: not sent, and its restore follows', async () => {
+  const f = fixture(); const e = f.daemon();
+  const start = e.startManualCompact(high, {operatorInitiated: true});
+  if (!('completion' in start)) throw new Error('not admitted');
+  const map = completeMap(e);
+  f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  // The seat keeps working, so the wait for idle runs to the deadline (holdPrepared never holds a manual attempt).
+  const wait = f.transport.waitUntilIdle.bind(f.transport);
+  const busy = vi.spyOn(f.transport, 'waitUntilIdle').mockImplementation((async (session: string, ms: number, signal?: AbortSignal, opts?: any) => {
+    if (!opts?.onObservation) return wait(session, ms, signal, opts);
+    f.advance(ms);
+    return {ok: false, reason: 'wait_for_idle_timeout', activity: {state: 'running'}};
+  }) as any);
+  expect(await start.completion).toMatchObject({triggered: false, reason: 'seat_compacted_on_its_own', restoreOwed: true, preparation: {compact: 'not_sent'}});
+  busy.mockRestore();
+  const prompts = f.writes.filter((w) => w.includes('Write a restore map')).length;
+  for (let i = 0; i < 3; i++) await tick(e);
+  expect(restores(f)).toHaveLength(1);
+  expect(restores(f)[0]).toContain(names(map.mapPath));
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+  expect(compacts(f)).toHaveLength(0);
+  expect(f.writes.filter((w) => w.includes('Write a restore map'))).toHaveLength(prompts);
+});
+
+it('a ready automatic map that dipped, its own compaction reported after the last poll before the deadline: the deadline restores it instead of retiring it', async () => {
+  const f = fixture(); const e = f.daemon();
+  await e.maybeAutoCompact(high); const map = completeMap(e);
+  // A fresh low sample before any report: the dip is recorded, so this attempt is never held.
+  await e.maybeAutoCompact(low);
+  expect(e.getPreparationState(seat)).toMatchObject({status: 'waiting', compact: 'not_sent'});
+  expect(e.getPreparationState(seat)?.prepared).toBeUndefined();
+  // The report is recorded after that poll; the next poll comes after the deadline and its idle grace.
+  f.advance(POLL); f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  f.advance(AUTO_PREP_WAIT_MS_DEFAULT + AUTO_RETRY_AFTER_STOP_MS_DEFAULT);
+  for (let i = 0; i < 4; i++) { await e.maybeAutoCompact(low); f.advance(POLL); }
+  expect(restores(f)).toHaveLength(1);
+  expect(restores(f)[0]).toContain(names(map.mapPath));
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+  expect(compacts(f)).toHaveLength(0);
+  expect(f.writes.filter((w) => w.includes('Write a restore map'))).toHaveLength(1);
+  expect(e.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'seat_compacted_on_its_own', compact: 'not_sent'});
+
+  // The same deadline still retires the attempt when the seat's occupant changed first.
+  const g = fixture(); const ge = g.daemon();
+  await ge.maybeAutoCompact(high); completeMap(ge);
+  await ge.maybeAutoCompact(low);
+  g.advance(POLL); g.signals.push({observedAt: g.now(), generation: 'generation-one'});
+  g.generation('generation-two');
+  g.advance(AUTO_PREP_WAIT_MS_DEFAULT + AUTO_RETRY_AFTER_STOP_MS_DEFAULT);
+  for (let i = 0; i < 4; i++) { await ge.maybeAutoCompact(low); g.advance(POLL); }
+  expect(sequences(g)).toEqual({boundaries: 0, restores: 0, audits: 0});
+  expect(ge.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'stale_generation'});
 });
 
 it('a seat that compacts on its own before finishing its map: the attempt waits for the map, and its restore then names it; an unfinished one ends as before', async () => {

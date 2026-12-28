@@ -848,6 +848,30 @@ function cancelledUnconfirmedAttempt(record: CompactionRecord, now: number): Pre
   };
 }
 
+/** A held map that a fresh sample below the threshold ended (#2682), not a conversation change: on a held attempt only that
+ *  stop writes belowSince (holdPrepared holds none that has it), and the hold's preparedAt stays after the stop. */
+function endedHeldOnLowSample(attempt: PreparationAttempt): boolean {
+  return attempt.status === "stopped" && attempt.reason === "below_threshold_while_prepared" && attempt.mode === "automatic"
+    && attempt.compact === "not_sent" && !attempt.cancelled && attempt.preparedAt !== undefined && attempt.belowSince !== undefined
+    && attempt.stoppedAt !== undefined;
+}
+
+/** That attempt read back from its record after a restart, stopped as it was in memory. */
+function lowSampleEndedAttempt(record: CompactionRecord): PreparationAttempt {
+  return {
+    policyActor: { source: "openrig" }, attemptId: record.attemptId, occupantGeneration: record.occupantGeneration, mapPath: record.mapPath,
+    marker: record.marker, mode: record.mode, status: "stopped", reason: record.reason, compact: "not_sent", sends: record.sends,
+    delivery: record.delivery === "pending" ? "uncertain" : record.delivery, deadlineAt: record.deadlineAt, policyWasEnabled: true,
+    preparationRoot: record.preparationRoot, controller: new AbortController(), compactInstruction: record.compactInstruction,
+    ...(typeof record.startedAt === "number" && Number.isFinite(record.startedAt) ? { startedAt: record.startedAt } : {}),
+    ...(record.endedAt !== undefined ? { stoppedAt: record.endedAt } : {}),
+    ...(record.preparedAt !== undefined ? { preparedAt: record.preparedAt } : {}),
+    ...(record.belowSince !== undefined ? { belowSince: record.belowSince } : {}),
+    ...(record.mapReadyAt !== undefined ? { mapReadyAt: record.mapReadyAt } : {}),
+    ...(record.sessionId !== undefined ? { sessionId: record.sessionId } : {}),
+  };
+}
+
 /** Under --skip-map, a map the seat completed at the attempt path anyway, or null. Nothing publishes the .tmp under
  *  --skip-map, so the final path is checked first, then the .tmp, and whichever ends with the marker is named. */
 /** Reads a regular file's text without ever blocking on a FIFO, socket or other special file at `file` - the
@@ -1685,7 +1709,7 @@ export class ClaudeCompactionEnforcer {
         // A held map ends, as on a fresh dip. An attempt not held keeps its deadline (and a later fresh sample above may
         // still use its map), but a stale sample never compacts it.
         if (attempt.prepared) {
-          this.stopPreparation(input.sessionName, "below_threshold_while_prepared", attempt);
+          this.endHeldMapOnLowSample(input.sessionName, attempt);
           return { triggered: false, reason: "preparation_stopped" };
         }
         return { triggered: false, reason: "below_threshold" };
@@ -2226,7 +2250,7 @@ export class ClaudeCompactionEnforcer {
       // compaction or a person's /compact or /clear, so its map would restore a context that is gone. On any other armed
       // automatic attempt the dip is recorded, and such an attempt is never held later: it stops at its deadline as before.
       if (preparation?.prepared && preparation.status === "waiting" && !preparation.compactInFlight) {
-        this.stopPreparation(input.sessionName, "below_threshold_while_prepared", preparation);
+        this.endHeldMapOnLowSample(input.sessionName, preparation);
       } else if (preparation?.mode === "automatic" && preparation.status === "waiting" && preparation.compact === "not_sent"
         && preparation.belowSince === undefined) {
         preparation.belowSince = this.now();
@@ -2580,7 +2604,8 @@ export class ClaudeCompactionEnforcer {
       let idle;
       do {
         const remaining = attempt.deadlineAt! - this.now();
-        if (remaining <= 0) return ended(expired());
+        // The deadline is reconciled first, so a compaction the seat reported before it is read (reconcilePreparations).
+        if (remaining <= 0) { this.reconcilePreparations(); return ended(attempt.reason ?? expired()); }
         // The wait can run to the deadline. Each reading it completes reaches the attempt as it lands, so a --state read or
         // deadline reconciliation during the wait never takes an answered prompt for a current one.
         try { idle = await this.sessionTransport.waitUntilIdle(input.sessionName, remaining, attempt.controller.signal,
@@ -3333,19 +3358,38 @@ export class ClaudeCompactionEnforcer {
   /** An attempt whose map is complete, or that needs none (--skip-map), and whose seat has since compacted on its own ends
    *  at the next poll as it would at the send: no /compact goes, and its restore steps are owed. Read before the poll's usage
    *  bookkeeping, so a sample the compaction brought below the threshold neither ends a held map without its restore nor
-   *  leaves an armed one to its deadline. A map the seat is still writing keeps the attempt waiting for it, as before. */
-  private endOnOwnCompaction(session: string): void {
-    const attempt = this.pendingPreCompactPrep.get(session);
-    if (!attempt || attempt.status !== "waiting" || attempt.compact !== "not_sent" || attempt.compactInFlight || attempt.delivery === "pending"
-      || attempt.cancelled || attempt.controller.signal.aborted || this.pendingPostCompactRestore.has(session)) return;
+   *  leaves an armed one to its deadline, and before a deadline retires it. A map the seat is still writing keeps the attempt
+   *  waiting for it, as before. True when it ended the attempt.
+   *  A held map that a low sample already ended (endHeldMapOnLowSample) is read too, while its seat's report of a compaction
+   *  from before that stop may still come (the report wasn't recorded yet at that poll, or its reader failed once): for as
+   *  long as a /compact's report is waited for, from the stop, and only for the same occupant. Every other stop stands. */
+  private endOnOwnCompaction(session: string, attempt = this.pendingPreCompactPrep.get(session)): boolean {
+    if (!attempt || attempt.compact !== "not_sent" || attempt.compactInFlight || attempt.delivery === "pending" || attempt.cancelled
+      || this.pendingPostCompactRestore.has(session)) return false;
+    const late = endedHeldOnLowSample(attempt) && this.now() - attempt.stoppedAt! < this.compactSignalWaitMs
+      && attempt.occupantGeneration !== null && this.liveGeneration(session) === attempt.occupantGeneration;
+    if (!late && (attempt.status !== "waiting" || attempt.controller.signal.aborted)) return false;
     const skipMap = attempt.skipMap === true;
-    if (!skipMap && !this.mapReady(attempt)) return;
+    if (!skipMap && !this.mapReady(attempt)) return false;
     const signal = this.ownCompactionSince(session, attempt);
+    if (!signal || (late && signal.observedAt > attempt.stoppedAt!)) return false;
     // The map is published as the send's last check publishes it; one that can't be is left for the send's checks.
-    if (!signal || (!skipMap && !this.mapReady(attempt, true))) return;
+    if (!skipMap && !this.mapReady(attempt, true)) return false;
     const operatorInitiated = this.manualCompactionState.get(session)?.operatorInitiated;
-    this.stopPreparation(session, "seat_compacted_on_its_own", attempt);
+    if (late) {
+      attempt.reason = "seat_compacted_on_its_own";
+      this.persist(session, attempt.attemptId, { reason: attempt.reason });
+    } else this.stopPreparation(session, "seat_compacted_on_its_own", attempt);
     this.oweRestoreAfterOwnCompaction(session, attempt, signal, skipMap, operatorInitiated);
+    return true;
+  }
+
+  /** A held map ends on a fresh sample below the threshold (#2682). The dip is recorded on it (belowSince), which tells this
+   *  stop from a conversation change's: the report of the seat's own compaction may not be readable yet (endOnOwnCompaction). */
+  private endHeldMapOnLowSample(session: string, attempt: PreparationAttempt): void {
+    attempt.belowSince = this.now();
+    this.persist(session, attempt.attemptId, { belowSince: attempt.belowSince });
+    this.stopPreparation(session, "below_threshold_while_prepared", attempt);
   }
 
   /** #5084: the seat compacted on its own after the attempt began, before OpenRig wrote /compact. None is sent, and the
@@ -3426,7 +3470,10 @@ export class ClaudeCompactionEnforcer {
       // A held attempt's deadline has no effect: it ends only as above, on a fresh dip, a stale map or a cancel (#2682).
       else if (!attempt.prepared && attempt.deadlineAt !== null && this.now() >= this.compactDeadline(attempt)!) {
         const ready = this.mapReady(attempt);
-        if (!(ready && this.holdPrepared(session, attempt, "map_complete_seat_never_idle"))) {
+        // A seat that compacted on its own before this deadline, with its map complete (or none needed), ends with its restore
+        // owed instead of expiring (#5084). An unfinished map still expires.
+        if (this.endOnOwnCompaction(session, attempt)) { /* ended, its restore owed */ }
+        else if (!(ready && this.holdPrepared(session, attempt, "map_complete_seat_never_idle"))) {
           // A manual attempt whose latest reading is a prompt says so (only the manual wait records awaitingInput).
           this.stopPreparation(session, attempt.awaitingInput?.current ? "preparation_needs_input"
             : ready ? "map_complete_seat_never_idle" : "preparation_incomplete");
@@ -3638,6 +3685,12 @@ export class ClaudeCompactionEnforcer {
       }
       if (record.occupantGeneration !== null && live === record.occupantGeneration
         && this.now() - (record.endedAt ?? record.updatedAt) < this.restartRecoveryWindowMs) this.records.set(session, newest);
+      // A held map a low sample ended, its seat's report perhaps not readable yet: kept as the stopped attempt it was in memory,
+      // within that report's wait, so a poll can still restore it (endOnOwnCompaction).
+      if (this.compactSignalSince && !this.pendingPreCompactPrep.has(session) && this.records.get(session) === newest && record.mode === "automatic") {
+        const kept = lowSampleEndedAttempt(record);
+        if (endedHeldOnLowSample(kept) && this.now() - kept.stoppedAt! < this.compactSignalWaitMs) this.pendingPreCompactPrep.set(session, kept);
+      }
       // An ended automatic attempt of this occupant whose request was delivered and whose /compact was never sent keeps a
       // busy seat from a fresh request (#2682), as in memory. Only a stop writes endedAt; a /compact that was sent (and then
       // cancelled) never stopped, and one whose result was lost is marked uncertainCompact.
