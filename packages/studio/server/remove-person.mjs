@@ -14,8 +14,9 @@ export const REMOVE_WORDS = Object.freeze({
   unread: (/** @type {string} */ name) => `This machine's work couldn't be checked just now, so ${name} wasn't removed. Try again in a moment.`,
   // This Studio's settings named the person just removed: nobody here is them now, and the page asks who you are.
   wasConfigured: (/** @type {string} */ name) => `This Studio was set to act as ${name}, so choose who you are in Viewing as before you send anything.`,
-  // ...and they were the last person here: there's no one to choose, so what's sent goes as this machine's own person (Core's own rule).
-  wasConfiguredLast: (/** @type {string} */ name) => `This Studio was set to act as ${name}. No one is on this machine now, so what you send goes as this machine's own person until someone is added with rig gateway human add.`,
+  // ...and they were the last person here: no one is left to choose, so the line says how to have someone again. What's sent keeps working.
+  doneLast: (/** @type {string} */ name) => `Removed ${name}, the last person on this machine.`,
+  wasConfiguredLast: "To choose who you are in Viewing as again, add someone with rig gateway human add.",
   unknown: "That person isn't on this machine now.",
   failed: "That didn't work just now. Try again in a moment.",
 });

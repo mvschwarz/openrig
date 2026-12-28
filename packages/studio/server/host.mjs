@@ -2921,7 +2921,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const named = cfg.person === id || cfg.customer === `${id}@external`;
         // The config named them: choose who you are, or, when they were the last person here, no one is left to choose.
         const last = !list.some((x) => x.id !== id);
-        const said = [recorded ? REMOVE_WORDS.done(name) : REMOVE_WORDS.unrecorded(name), ...(named ? [last ? REMOVE_WORDS.wasConfiguredLast(name) : REMOVE_WORDS.wasConfigured(name)] : [])].join(" ");
+        const said = named && last ? [recorded ? REMOVE_WORDS.doneLast(name) : REMOVE_WORDS.unrecorded(name), REMOVE_WORDS.wasConfiguredLast].join(" ")
+          : [recorded ? REMOVE_WORDS.done(name) : REMOVE_WORDS.unrecorded(name), ...(named ? [REMOVE_WORDS.wasConfigured(name)] : [])].join(" ");
         return json(res, 200, { ok: true, person: id, said, ...(recorded ? {} : { recorded: false }), ...(named ? { configNames: true } : {}) });
       }
       if (p === "/api/studio/person" && req.method === "POST") {

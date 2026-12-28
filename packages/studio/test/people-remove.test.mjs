@@ -147,7 +147,7 @@ test("removing the last person, whom the config names: they stay gone though Cor
   assert.equal((await h.read()).person, "sam");
   const r = await h.remove("sam");
   assert.equal(r.status, 200);
-  assert.equal(r.body.said, `${REMOVE_WORDS.done("Sam")} ${REMOVE_WORDS.wasConfiguredLast("Sam")}`, "no one is left to choose in Viewing as");
+  assert.equal(r.body.said, "Removed Sam, the last person on this machine. To choose who you are in Viewing as again, add someone with rig gateway human add.", "no one is left to choose in Viewing as");
   assert.equal((await h.read()).person ?? null, null, "not 'you' though Core's list is empty now");
   // A restart: the history still says this Studio removed them.
   const again = await host(t, { humans: [], cfgMore: { person: "sam", customer: "sam@external" }, dir: h.dataDir });
