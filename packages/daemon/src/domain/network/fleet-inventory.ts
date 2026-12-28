@@ -376,7 +376,10 @@ export interface FleetInventoryDeps extends FleetInventoryReadDeps {
   /** Each enrollment's seat runtimes, sent on their own (no participant list) when they changed since this process last sent
    *  them (network-installations.ts refreshRuntimes). Checked every round, shared or not: what agent a connected seat runs
    *  is part of its listing, not of the fleet inventory. */
-  identities?: { refreshRuntimes(installation: NetworkInstallation): Promise<"sent" | "unchanged" | "busy" | "none" | "refused"> };
+  identities?: { refreshRuntimes(installation: NetworkInstallation): Promise<"sent" | "unchanged" | "busy" | "none" | "refused">;
+    /** List the enrollment's participants again (the full identities PUT). Called when the account's directory shows this computer under a
+     *  new name, so its agents' addresses follow a rename made on the account (the account names the location from the name). */
+    relist?(installation: NetworkInstallation): Promise<unknown> };
   /** Where each enrollment's machine directory is kept. With it, each round also reads the directory of every enrollment
    *  that's due, whether or not its inventory is shared: discovery doesn't depend on sharing. */
   directory?: MachineDirectory;
@@ -424,6 +427,8 @@ export class FleetInventoryExporter {
   private readonly due = new Map<string, Due>();
   /** When each enrollment's machine directory is read next, for the account installation it was read for. */
   private readonly directoryDue = new Map<string, { account: string; nextAt: number }>();
+  /** This computer's own name in each enrollment's last good directory read: a change means it was renamed on the account. */
+  private readonly selfNames = new Map<string, string>();
 
   constructor(private readonly deps: FleetInventoryDeps, private readonly opts: { startDelayMs?: number; tickMs?: number } = {}) {}
 
@@ -554,6 +559,7 @@ export class FleetInventoryExporter {
     if (!directory || !read) return;
     directory.retain(installations);
     for (const id of [...this.directoryDue.keys()]) if (!installations.some((i) => i.id === id)) this.directoryDue.delete(id);
+    for (const id of [...this.selfNames.keys()]) if (!installations.some((i) => i.id === id)) this.selfNames.delete(id);
     const report = { coreVersion: (this.deps.coreVersion ?? (() => BUILD_INFO.semver))(), capabilities: CORE_CAPABILITIES };
     for (const installation of installations) {
       if (this.stopRequested) return;
@@ -567,6 +573,27 @@ export class FleetInventoryExporter {
       }
       const waitMs = directory.record(installation, answer);
       this.directoryDue.set(installation.id, { account: installation.installationId, nextAt: this.now().getTime() + waitMs });
+      await this.followRename(installation, answer);
+    }
+  }
+
+  /** When the directory shows this computer under a different name than the last read did, it was renamed on the account: list the
+   *  participants again, so the addresses the account now gives (which carry the computer's location) reach this daemon. The first read
+   *  after start only remembers the name, since the start already listed. A failure is logged; the next rename or restart tries again. */
+  private async followRename(installation: NetworkInstallation, answer: { status: number; body: unknown } | { error: string }): Promise<void> {
+    if (!("status" in answer) || answer.status !== 200) return;
+    const machines = (answer.body as { machines?: unknown } | null)?.machines;
+    const self = Array.isArray(machines) ? machines.find((m) => !!m && typeof m === "object" && (m as { self?: unknown }).self === true) as { displayName?: unknown } | undefined : undefined;
+    const name = typeof self?.displayName === "string" ? self.displayName : null;
+    if (name === null) return;
+    const before = this.selfNames.get(installation.id);
+    this.selfNames.set(installation.id, name);
+    if (before === undefined || before === name || !this.deps.identities?.relist) return;
+    try {
+      await this.deps.identities.relist(installation);
+      this.deps.log?.(`network: ${installation.id} renamed on the account; its participants listed again`);
+    } catch (error) {
+      this.deps.log?.(`network: ${installation.id} renamed on the account; listing again failed (${error instanceof NetworkBindingError ? error.code : "local_error"})`);
     }
   }
 

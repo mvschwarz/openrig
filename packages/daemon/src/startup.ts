@@ -3795,7 +3795,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     deps.fleetInventory = new FleetInventoryExporter({
       installations: installationStore,
       // Each enrollment's seat runtimes, in the same rounds, shared or not: sent again only when they changed.
-      identities: { refreshRuntimes: (installation) => installationStore.refreshRuntimes(bindings, installation) },
+      identities: { refreshRuntimes: (installation) => installationStore.refreshRuntimes(bindings, installation),
+        // A rename on the account (seen in the directory read) lists the participants again, so their addresses follow it.
+        relist: (installation) => installationStore.resync(bindings, installation.id) },
       // Each enrollment's machine directory, read in the same rounds, shared or not; a provided directory file is read too.
       directory: new MachineDirectory(),
       activeBindings: () => bindings.active(),
