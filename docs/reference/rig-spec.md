@@ -2307,8 +2307,8 @@ automatic preparation attempts that end without `/compact` (three for one occupa
 request was never delivered or was delivered and no complete restore map followed) and repeated
 restore-delivery failures. The recipient order is: a delegating parent that can act; otherwise the
 seat's `escalates_to` destination, when it has a running or idle recorded session and passes the
-same checks as a parent (it is not the seat itself or a registered person, its rig accepts the
-notice, and it is not recorded as unable to act); otherwise the configured registered human
+same checks as a parent (it is not the seat itself, a registered person, or a bound terminal seat;
+its rig accepts the notice; and it is not recorded as unable to act); otherwise the configured registered human
 operator, or the default registered person when no operator is set; and then the receiving agent
 (`agents.operator_session`, else the kernel operator seat when this host has one), which is the
 receiver fallback rather than the person's selection. If no registered person can be selected and no
