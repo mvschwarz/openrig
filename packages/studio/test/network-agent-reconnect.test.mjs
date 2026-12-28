@@ -51,8 +51,8 @@ test("another member's agent: the words say who runs the command; no address: no
   const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
   const press = src.slice(src.indexOf("const pressReconnect"), src.indexOf("const reconnectTpl"));
   assert.match(press, /current\.owner\?\.role === "member"/, "the owner's name only for another member's agent");
-  assert.match(press, /seat \? html`<span>\$\{NWORDS\.bringBack\(name, owner\)\}/, "the paste only with an address to name");
-  assert.match(press, /: html`\$\{NWORDS\.comesBack\(name\)\}`/);
+  assert.match(press, /seat \? html`<span>\$\{NWORDS\.bringBack\(shown, owner\)\}/, "the paste only with an address to name");
+  assert.match(press, /: html`\$\{NWORDS\.comesBack\(shown\)\}`/);
   assert.match(press, /for \(const said of saids\)/, "the answer beside each button");
   const page = src.slice(src.indexOf("async function networkAgent("));
   assert.equal((page.match(/ data-net-reconnect-said hidden>/g) ?? []).length, 2, "two slots: the head's and the box's");
@@ -68,6 +68,8 @@ test("Reconnect: the buttons are always there, the answer uses the roster's late
   // The paste names the agent's address and owner as the roster has them now (renamed while the page was open).
   assert.match(follow, /current = now;/, "the latest row is kept");
   assert.match(press, /rigSeatOf\(current\.address\)/); assert.match(press, /current\.owner\?\.role === "member"/);
+  assert.match(press, /const shown = netName\(current\);/, "and its name: the paste's label follows a rename, like the command");
+  assert.doesNotMatch(press, /NWORDS\.(bringBack|bringBackPaste|comesBack)\(name\b/, "never the name the page opened with");
   assert.doesNotMatch(press, /rigSeatOf\(a\.address\)|a\.owner\?\.role/, "never the row the page opened with");
   // After a success the buttons are ready again (the roster alone hides or shows them), so a second hold in the same visit offers Reconnect.
   assert.match(press, /if \(r\?\.ok === true\) \{[\s\S]{0,200}b\.disabled = false; b\.textContent = NWORDS\.reconnect; b\.hidden = true;/);
