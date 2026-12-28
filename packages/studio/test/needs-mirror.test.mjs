@@ -28,7 +28,7 @@ function world(t, { items = [A], seat = { seat: SEAT, persons: 1 } } = {}) {
     [B]: { body: "Can I publish the menu? It's in /home/rosa/menu.md, token sk-xxxx" },
     [C]: { humanQuestions: [...Q, { id: "and", question: "Publish too?", options: [{ id: "y", label: "Yes" }, { id: "n", label: "No" }] }] } }),
     asks: /** @type {any[]} */ ([]), posts: /** @type {any[]} */ ([]), ask: /** @type {any} */ ({ ok: true }), relay: /** @type {any} */ (null),
-    summaries: /** @type {Record<string, string>} */ ({}) };
+    summaries: /** @type {Record<string, string>} */ ({}), rewordAtWrite: /** @type {string | null} */ (null) };
   const get = async (/** @type {string} */ p) => {
     const u = new URL(p, "http://d");
     if (u.pathname === "/api/attention" && !u.searchParams.get("view")) return { status: 200, body: { items: [], perspective: { actingAs: { person: "owner@external" } } } };
@@ -39,7 +39,15 @@ function world(t, { items = [A], seat = { seat: SEAT, persons: 1 } } = {}) {
     return { status: 404, body: null };
   };
   // Core's relayed-answer: no X-OpenRig-Session and no actor is its 400 (requireSenderIdentity).
-  const post = async (/** @type {string} */ p, /** @type {any} */ b) => { state.posts.push({ p, b }); return state.relay ?? (typeof b?.actor === "string" && b.actor ? { status: 200 } : { status: 400 }); };
+  // Core's relayed-answer, as it now is: an expect that no longer matches the card (reworded after the caller read it) is refused, 409
+  // subject_changed, and nothing is written. rewordAtWrite: the card is reworded just before the POST arrives (the race CodeRabbit named).
+  const post = async (/** @type {string} */ p, /** @type {any} */ b) => {
+    const id = decodeURIComponent(p.split("/")[3] ?? "");
+    if (state.rewordAtWrite && id) { state.summaries[id] = state.rewordAtWrite; state.rewordAtWrite = null; }
+    const current = state.summaries[id] ?? (id === A ? "Which opening day?" : id === B ? "Publish the menu?" : "Day and publish?");   // as the attention list says it
+    if (b?.expect && b.expect.summary !== current) return { status: 409, body: { error: "subject_changed" } };
+    state.posts.push({ p, b }); return state.relay ?? (typeof b?.actor === "string" && b.actor ? { status: 200 } : { status: 400 });
+  };
   const net = { ownerPersonSeat: async () => seat, boundSeat: async () => BOUND, askPerson: async (/** @type {any} */ x) => { state.asks.push(x); return state.ask; } };
   let now = T0;
   const pass = () => mirrorPass({ cfg, get, post, net, now: () => now, mirror: true });
@@ -70,7 +78,8 @@ test("the person's answer on the network is recorded on the box card as theirs, 
   w.state.rows[w.state.asks[0].requestId] = { state: "done", summary: "Answered: Which opening day?", closureReason: "no-follow-on", resolution: "Saturday", tsUpdated: "2026-12-23T04:09:00.000Z" };
   w.at(T0 + MIRROR_SETTLE_MS + 120_000);
   assert.deepEqual((await w.pass()).relayed, [A]);
-  assert.deepEqual(w.state.posts, [{ p: `/api/queue/${A}/relayed-answer`, b: { attributedTo: "owner@external", channel: "network-request", text: "Saturday", questionId: "day", optionId: "sat", answeredAt: "2026-12-23T04:09:00.000Z", actor: BOUND } }]);
+  assert.deepEqual(w.state.posts, [{ p: `/api/queue/${A}/relayed-answer`, b: { attributedTo: "owner@external", channel: "network-request", text: "Saturday", questionId: "day", optionId: "sat", answeredAt: "2026-12-23T04:09:00.000Z", actor: BOUND,
+    expect: { summary: "Which opening day?", humanQuestions: questionsOf(w.state.rows[A]) } } }]);
   await w.pass(); assert.equal(w.state.posts.length, 1, "recorded once");
 });
 
@@ -549,4 +558,27 @@ test("an unchanged question's answer still comes back (the subject the copy went
   w.state.rows[w.state.asks[0].requestId] = { state: "done", summary: "Answered: Publish the menu?", closureReason: "no-follow-on", resolution: "Yes", tsUpdated: "2026-12-23T04:09:00.000Z" };
   w.at(T0 + MIRROR_SETTLE_MS + 120_000);
   assert.deepEqual((await w.pass()).relayed, [B]);
+});
+
+test("a question reworded between the check and Core's write: Core refuses the answer, it stays on the network, the new question goes next pass", async (t) => {
+  const w = world(t, { items: [B] }); await settled(w);
+  w.state.rows[w.state.asks[0].requestId] = { state: "done", summary: "Answered: Publish the menu?", closureReason: "no-follow-on", resolution: "Yes", tsUpdated: "2026-12-23T04:09:00.000Z" };
+  w.state.rewordAtWrite = "Publish the drinks list?";   // lands after this pass read the card, before its write reaches Core
+  w.at(T0 + MIRROR_SETTLE_MS + 120_000);
+  const r = await w.pass();
+  assert.deepEqual(r.relayed, [], "the 'Yes' isn't recorded on the drinks list");
+  assert.deepEqual(w.state.posts, [], "Core wrote nothing");
+  assert.equal(w.state.asks.length, 1, "not re-asked from this pass's stale list");
+  w.at(T0 + MIRROR_SETTLE_MS + 180_000);
+  await w.pass();
+  assert.equal(w.state.asks.length, 2, "the next pass asks the new question");
+  assert.equal(w.state.asks[1].summary, "Publish the drinks list?");
+});
+
+test("the relay tells Core what it saw (expect), so Core can refuse a reworded card inside its write", async (t) => {
+  const w = world(t); await settled(w);
+  w.state.rows[w.state.asks[0].requestId] = { state: "done", summary: "Answered: Which opening day?", closureReason: "no-follow-on", resolution: "Saturday", tsUpdated: "2026-12-23T04:09:00.000Z" };
+  w.at(T0 + MIRROR_SETTLE_MS + 120_000);
+  assert.deepEqual((await w.pass()).relayed, [A]);
+  assert.deepEqual(w.state.posts[0].b.expect, { summary: "Which opening day?", humanQuestions: questionsOf(w.state.rows[A]) });
 });

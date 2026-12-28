@@ -441,6 +441,7 @@ export async function mirrorPass({ cfg, get, post, net, now = Date.now, store = 
     // What the copy asked must still be what the card asks: a pending card updated to a new question since keeps its id and state, and the
     // answer given on the network answered the old one. So it isn't applied; the new question goes to the network again, as a new copy, in
     // this pass. A copy recorded before this check has no subject: relayed as before. A card whose question can't be read now waits.
+    let seen = /** @type {{ summary: string, humanQuestions: any[] } | null} */ (null);
     if (c.sent.subject) {
       const summaryNow = typeof card.body?.summary === "string" ? card.body.summary : open.get(id)?.summary;
       if (typeof summaryNow !== "string") continue;
@@ -449,10 +450,20 @@ export async function mirrorPass({ cfg, get, post, net, now = Date.now, store = 
         once(`changed-${id}`, "studio-ui: a question changed after it went to the network's Needs you, so the answer given there wasn't applied here; the new question goes to the network again");
         continue;
       }
+      // What this pass saw, for Core to compare inside its write: a card reworded between this check and the write is refused there.
+      seen = { summary: summaryNow, humanQuestions: questionsOf(card.body) };
     }
     const relay = relayOf(words, questionsOf(card.body));
     const w = await post(`/api/queue/${encodeURIComponent(id)}/relayed-answer`, { attributedTo: `${person}@external`, channel: "network-request", ...relay,
-      ...(typeof row.tsUpdated === "string" && Number.isFinite(Date.parse(row.tsUpdated)) ? { answeredAt: row.tsUpdated } : {}), actor }).catch(() => null);
+      ...(typeof row.tsUpdated === "string" && Number.isFinite(Date.parse(row.tsUpdated)) ? { answeredAt: row.tsUpdated } : {}), actor,
+      ...(seen ? { expect: seen } : {}) }).catch(() => null);
+    // Reworded between the check above and Core's write: nothing was written, and the answer stays on the network. The new question goes again
+    // at the next pass, from a fresh read (this pass's list is from before the change).
+    if (w?.status === 409 && w.body?.error === "subject_changed") {
+      cards[id] = { ...c, sent: null, failed: c.sent.attempt ?? 1, retryAt: null, resent: { at: iso, why: "changed at write" } };
+      once(`changed-${id}`, "studio-ui: a question changed after it went to the network's Needs you, so the answer given there wasn't applied here; the new question goes to the network again");
+      continue;
+    }
     // The question moved on (handed to another seat) before the answer came back: Core keeps it in the moved card's history only, with no
     // reply to the asker. That isn't a delivered answer: said once, and the answer stays in the network's Work.
     if ((w?.status === 200 || w?.status === 201) && w.body?.historyOnly === true) {
@@ -483,6 +494,7 @@ export async function mirrorPass({ cfg, get, post, net, now = Date.now, store = 
   const due = /** @type {string[]} */ ([]);
   for (const id of open.keys()) { const c = cards[id];
     if (c.sent || c.done || ["later", "withdrawn"].includes(layers[id]?.layer)) continue;
+    if (c.resent?.why === "changed at write" && c.resent.at === iso) continue;   // its new words are read at the next pass
     if ((c.failed ?? 0) >= MIRROR_MAX_ATTEMPTS) continue;
     if (c.retryAt && t - Date.parse(c.retryAt) < MIRROR_RETRY_MS) continue;
     if (t - Date.parse(c.seen) >= MIRROR_SETTLE_MS) due.push(id); }
