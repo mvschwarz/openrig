@@ -1357,10 +1357,15 @@ export const ALREADY_DONE_WORDS = "Already done.";
  *  answered or corrected a question moves Core's revision without a new step's done (Studio may not even see it), so the tick then keeps
  *  the exact-revision check and a stale card is refused (CodeRabbit A on #5538). No seen (an older page): never.
  *  @param {any} seen @param {any} it */
+const sameAnswer = (/** @type {any} */ a, /** @type {any} */ b) => a === b || (a !== null && b !== null && typeof a === "object" && typeof b === "object" && canonical(a) === canonical(b));
+/** JSON with every object's keys in order, so two copies of one answer compare equal however their keys were written. @param {any} v @returns {string} */
+const canonical = (v) => Array.isArray(v) ? `[${v.map(canonical).join(",")}]`
+  : v && typeof v === "object" ? `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonical(v[k])}`).join(",")}}` : JSON.stringify(v) ?? "null";
 const sinceSeen = (seen, it) => {
   if (!seen || typeof seen !== "object" || Array.isArray(seen)) return false;
   const now = it?.ask?.answers ?? {}, qs = it?.ask?.questions ?? [];
-  for (const [q, o] of Object.entries(seen)) if (now[q] !== o) return false;
+  // By content: a typed answer is an object, and the page's copy of it is never the same object as Core's (CodeRabbit on #5538).
+  for (const [q, o] of Object.entries(seen)) if (!sameAnswer(now[q], o)) return false;
   let grew = false;
   for (const [q, o] of Object.entries(now)) {
     if (Object.hasOwn(seen, q)) continue;
@@ -1369,6 +1374,8 @@ const sinceSeen = (seen, it) => {
   }
   return grew;
 };
+/** An ask whose every question holds an answer but which is still open: Core saved the set and its return didn't finish. @param {any} it */
+const completeOpen = (it) => !!it?.open && (it.ask?.questions ?? []).length > 0 && (it.ask?.questions ?? []).every((/** @type {any} */ q) => (it.ask?.answers ?? {})[q.id] != null);
 /** A step: a question its asker files with an option of id "done", ticked on its own in Needs you. */
 const isStepQuestion = (/** @type {any} */ q) => Array.isArray(q?.options) && q.options.some((/** @type {any} */ o) => o?.id === "done");
 /** An ask of steps only isn't a decision, so its answers write no Decisions record. @param {any} it */
@@ -1498,8 +1505,8 @@ async function answer(c, body, { daemon, json, res }) {
     // A step's tick Core already holds, on an ask whose every question holds an answer but which is still open: Core saved the set and its
     // return didn't finish. Core's own resume (an answer with no choice) sends exactly those answers, so that's what goes (CodeRabbit D
     // on #5538), never a success on the stored choice alone.
-    const qsAll = it.ask?.questions ?? [];
-    if (!calls.length && stepTick && it.open && qsAll.length && qsAll.every((/** @type {any} */ q) => answered[q.id] != null)) calls.push({ op: `${operationId}-resume`, resume: true });
+    // On the shape match, not on what's new since the page drew it: a tick whose seen is already Core's whole set resumes it too.
+    if (!calls.length && stepShaped && answered[stepPick.id] === "done" && completeOpen(it)) calls.push({ op: `${operationId}-resume`, resume: true });
     else if (!calls.length) return json(res, 200, { ok: true, outcome: "already", item: it, sentTo: it.from?.address ?? null });
   } else if (typeof text === "string" && text.trim() && text.length <= 4000) {
     // The person's own words answer the whole ask. Since Core 0.7.28 typed words on an ask with several questions answer only the first
@@ -1528,7 +1535,11 @@ async function answer(c, body, { daemon, json, res }) {
       const ai = again.item, a = ai?.ask?.answers?.[call.questionId];
       if (ai?.open && ai.shape === it.shape && sinceSeen(body.seen, ai) && (a == null || a === "done")) {
         tries++;
-        if (a === "done") { last = { answer: { outcome: "recorded" } }; continue; }
+        if (a === "done") {
+          // Another tick stored it. If that completed the set and its return didn't finish, Core's resume closes it (CodeRabbit on #5538).
+          if (completeOpen(ai) && !calls.some((x) => x.resume)) { calls.push({ op: `${operationId}-resume`, resume: true }); rev = ai.revision; continue; }
+          last = { answer: { outcome: "recorded" } }; continue;
+        }
         rev = ai.revision; k--; continue;   // the same tick again, at the revision Core holds now
       }
     }
@@ -1581,13 +1592,16 @@ async function answer(c, body, { daemon, json, res }) {
   // and the person of that Decide, whether or not steps are still open; a step's tick, closing the card or not, saves nothing (CodeRabbit's
   // thread at :1647 and A3 on #5538: a later tick by someone else saved a default one-time record under their name). The record holds the
   // real questions' answers only, never a step's Done.
+  // The record holds what Core holds: the choices actually sent, over the answers Core already had. A pick on a question Core had answered
+  // isn't sent, so it never becomes the record's answer (CodeRabbit on #5538).
+  const sentChoices = Object.fromEntries(calls.filter((x) => typeof x.questionId === "string").map((x) => [x.questionId, x.optionId]));
   const realQs = (it.ask?.questions ?? []).filter((/** @type {any} */ q) => !isStepQuestion(q));
   const mixed = realQs.length > 0 && realQs.length < (it.ask?.questions?.length ?? 0);
   const decidedNow = mixed ? !stepTick && afterItem && realQs.every((/** @type {any} */ q) => (afterItem.ask?.answers ?? {})[q.id] != null || afterItem.open === false)
     && (calls.some((x) => realQs.some((/** @type {any} */ q) => q.id === x.questionId)) || calls.some((x) => typeof x.decision === "string"))
     : afterItem?.open === false;
   const saved = (outcome === "recorded" || (mixed && outcome === "partial")) && decidedNow && !machine && !judging && !alreadyDone && !stepsOnly(it) && !it?.contextRepair
-    ? await decide(c, daemon, mixed ? { ...it, ask: { ...it.ask, questions: realQs } } : it, body, actor) : null;
+    ? await decide(c, daemon, mixed ? { ...it, ask: { ...it.ask, questions: realQs } } : it, { ...body, choices: sentChoices }, actor) : null;
   // Where Core put the answer that closed the ask: back to the asker as a new row (delivered), or kept on the ask itself because this
   // OpenRig doesn't know the asker's rig. A receipt says "told" only when delivered (A2). Kept is Core's own word for it ("Your answer is
   // kept on …"), never its own id alone: a runner's permission request and a host pairing ask are answered in the ask too, read there by

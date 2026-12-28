@@ -166,3 +166,12 @@ test("a step's tick sends the answers the page drew beside its shape; a partial 
   await click(me, { decide: mixed.id }); await settle();
   assert.match(me.innerHTML, /Recorded\. The rest still waits on you\. This decision couldn't be saved to Decisions\./);
 });
+test("an unticked step offers its other options beside Done (Not yet), each sent as that step's answer; Not yet never reads as done (CodeRabbit on #5538)", async (t) => {
+  fake(t);
+  const id = "qitem-steps-notyet", s = studio("v-st13", [card(id, { shape: "a1:00000000000000cc" })]);
+  const e = await s.open({ open: id });
+  assert.match(e.innerHTML, /data-step-opt=[^>]*data-q="copy"[^>]*data-o="not-yet"[^>]*>Not yet</);
+  await click(e, { stepOpt: id, q: "copy", o: "not-yet" }); await settle();
+  assert.deepEqual(s.posts[0].choices, { copy: "not-yet" });
+  assert.doesNotMatch(e.innerHTML, /data-step-line="copy"><span class="chip ok">Done/, "Not yet is never shown as done");
+});

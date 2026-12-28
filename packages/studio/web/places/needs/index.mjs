@@ -776,7 +776,9 @@ function stepLine(i, q) {
   const mark = stepDone(i, q.id) ? html`<span class="chip ok">${NWORDS.done}</span>`
     : got != null ? html`<span class="chip">${q.options.find((/** @type {any} */ o) => o.id === got)?.label ?? NWORDS.answered}</span>`
     : held ? html`<span role="status" data-step-held=${q.id} data-answering=${hk} .textContent=${ANSWER_WORDS.marking(secondsLeft(held))}></span> <button class="or-link" type="button" data-undo=${hk}>${ANSWER_WORDS.undo}</button>`
-    : html`<button class="btn sec sm" type="button" data-step=${k} data-q=${q.id}>${NWORDS.done}</button>`;
+    : html`<button class="btn sec sm" type="button" data-step=${k} data-q=${q.id}>${NWORDS.done}</button>${
+      // The step's other options (its asker's Not yet), each sent as this step's answer at once (CodeRabbit on #5538).
+      q.options.filter((/** @type {any} */ o) => o.id !== "done").map((/** @type {any} */ o) => html` <button class="or-link" type="button" data-step-opt=${k} data-q=${q.id} data-o=${o.id}>${o.label}</button>`)}`;
   return html`<div class="nd-step row" data-step-line=${q.id}>${mark}<span class="nd-step-q">${q.question}</span></div>`;
 }
 export const answerableHere = (i, data, layer = "") => {
@@ -1684,7 +1686,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // count is read again on the next sidebar draw (the sidebar reads it only while it has none).
       if (closed && typeof body.text === "string" && body.text.trim()) { primingReplies = null; repliesCount = null; }
       // A step ticked (a partial answer): it reads Done at once, before the next read carries Core's answer.
-      if (!closed && step && res.ok) for (const q of Object.keys(body.choices ?? {})) ticked.add(`${keyOf(i)}\n${q}`);
+      // Only a Done ticks a step; its Not yet is that step's answer, shown as such.
+      if (!closed && step && res.ok) for (const [q, o] of Object.entries(body.choices ?? {})) if (o === "done") ticked.add(`${keyOf(i)}\n${q}`);
       notes.set(keyOf(i), was ? { outcome: "elsewhere", title: i.title, layer: r.layer, workstream: i.workstream, words: typeof was.words === "string" ? was.words : "",
           place: was.place, at: typeof was.at === "string" ? was.at : null, asker: agentName(i.asker ?? i.from, pageNamed),
           typed: typeof body.text === "string" && body.text.trim() ? body.text.trim() : (Object.keys(body.choices ?? {}).length ? words.replace(/\.$/, "") : "") }
@@ -1876,6 +1879,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
         const it = find(ds.step); if (!it || stepDone(it, ds.q)) return;
         if (holdAnswer(stepHold(keyOf(it), ds.q), () => inTurn(keyOf(it), () => act(async () => { const res = await answer(it, { choices: { [ds.q]: "done" } }, { quick: true, step: true }); return res; })), ANSWER_WORDS.marking)) draw();
         return;
+      }
+      if (ds.stepOpt && ds.q && ds.o) {
+        const it = find(ds.stepOpt); if (!it || stepDone(it, ds.q)) return;
+        pressed(t); await inTurn(keyOf(it), () => act(() => answer(it, { choices: { [ds.q]: ds.o } }, { quick: true, step: true }))); return;
       }
       if (ds.done) {
         const it = find(ds.done); if (!it) return;

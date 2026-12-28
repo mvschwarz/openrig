@@ -437,3 +437,43 @@ test("steps: the last tick Core already holds, on a complete set still open (its
   assert.equal(sent.length, 1, "one call: the resume"); assert.equal(sent[0].questionId, undefined); assert.equal(sent[0].optionId, undefined);
   assert.equal(r.body.outcome, "recorded", JSON.stringify(r.body)); assert.equal(f.laptop.get(ASK).state, "done");
 });
+
+// CodeRabbit's 16:28Z review of #5538.
+test("steps: an agent's relay on another question, beside a step newly done, keeps the tick on Core's revision check: the stale tick is refused", async () => {
+  const f = stepsFake(), cfg = cfgOf();
+  const it = await listed(f, cfg);
+  f.laptop.set(ASK, { ...f.laptop.get(ASK), humanAnswers: { check: "done" }, decisionRevision: "dr1-relay-and-step", tsUpdated: "2026-12-09T01:09:00Z",
+    relayedAnswers: { relays: [{ kind: "relay", questionId: "copy", optionId: "not-yet", by: "dev-build@team", at: "2026-12-09T01:08:00Z" }], corrections: [], returnId: null } });
+  const r = await call(f.d, cfg, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, shape: it.shape, seen: it.ask?.answers ?? {}, choices: { copy: "done" }, operationId: OP(80) } });
+  assert.equal(r.body.outcome, "changed", JSON.stringify(r.body)); assert.equal(f.posts.filter((b) => b.verb === "answer").length, 0, "nothing sent");
+});
+test("steps: a typed answer the page drew is the same answer when its contents are: the tick is still taken at Core's revision", async () => {
+  const f = stepsFake(), cfg = cfgOf();
+  f.laptop.set(ASK, { ...f.laptop.get(ASK), humanAnswers: { nas: { text: "Use the old one", placement: "typed" } } });
+  const it = await listed(f, cfg);
+  f.laptop.set(ASK, { ...f.laptop.get(ASK), humanAnswers: { nas: { text: "Use the old one", placement: "typed" }, check: "done" }, decisionRevision: "dr1-check", tsUpdated: "2026-12-09T01:09:00Z" });
+  const r = await call(f.d, cfg, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, shape: it.shape, seen: JSON.parse(JSON.stringify(it.ask?.answers ?? {})), choices: { copy: "done" }, operationId: OP(81) } });
+  assert.notEqual(r.body.outcome, "changed", JSON.stringify(r.body)); assert.equal(f.laptop.get(ASK).humanAnswers.copy, "done");
+});
+test("steps: a complete set still open is resumed when the tick's seen already matches Core, and when the retry finds it complete", async () => {
+  const resumeOn = (f) => { const post = f.d.post; f.d.post = async (p, b) => {
+    if (b.verb === "answer" && b.questionId === undefined && b.optionId === undefined && b.decision === undefined) {
+      f.posts.push(b); f.laptop.set(b.qitemId, { ...f.laptop.get(b.qitemId), state: "done" });
+      return { status: 200, body: { ok: true, createdQitemId: "qitem-20261209011000-reply0002", answer: { outcome: "answered", unanswered: [] } } };
+    }
+    return post(p, b); }; };
+  // Seen equals Core's whole map: nothing new, so no revision bypass, but the open complete set is still resumed.
+  const f = stepsFake(), cfg = cfgOf(); resumeOn(f);
+  f.laptop.set(ASK, { ...f.laptop.get(ASK), humanAnswers: { copy: "done", check: "done", nas: "done" }, decisionRevision: "dr1-all3" });
+  const it = await listed(f, cfg);
+  const r = await call(f.d, cfg, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, shape: it.shape, seen: it.ask?.answers ?? {}, choices: { nas: "done" }, operationId: OP(82) } });
+  assert.equal(f.posts.filter((b) => b.verb === "answer" && b.questionId === undefined).length, 1, JSON.stringify(r.body)); assert.equal(f.laptop.get(ASK).state, "done");
+  // Another request stores the last step (its return lost) after this one read the ask: Core refuses the old revision, the retry finds the
+  // set complete and open, and resumes it.
+  const g = stepsFake(), cfg2 = cfgOf(); resumeOn(g);
+  g.laptop.set(ASK, { ...g.laptop.get(ASK), humanAnswers: { copy: "done", check: "done" }, decisionRevision: "dr1-two" });
+  const it2 = await listed(g, cfg2);
+  g.laptop.set(ASK, { ...g.laptop.get(ASK), humanAnswers: { copy: "done", check: "done", nas: "done" }, decisionRevision: "dr1-three-open", tsUpdated: "2026-12-09T01:09:30Z" });
+  const r2 = await call(g.d, cfg2, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it2.revision, shape: it2.shape, seen: it2.ask?.answers ?? {}, choices: { nas: "done" }, operationId: OP(83) } });
+  assert.equal(g.posts.filter((b) => b.verb === "answer" && b.questionId === undefined).length, 1, JSON.stringify(r2.body)); assert.equal(g.laptop.get(ASK).state, "done");
+});

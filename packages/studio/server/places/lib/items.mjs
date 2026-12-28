@@ -22,8 +22,12 @@ export const REF = /^([A-Z]{2,4})-(\d{4,})$/;
  *  (cyrb53; plain JS, since the page imports this file). Core's revision moves with every answer, so a step's Done is taken at Core's
  *  current revision only while this is the one the person saw (CodeRabbit A1 on #5538); otherwise the tick keeps Core's revision check. */
 export function askShape(row) {
-  // The evidence pointer too: the card shows it, and Core's revision covers it (CodeRabbit on #5538).
-  const s = JSON.stringify([row?.summary ?? null, row?.body ?? null, row?.humanIntent ?? null, row?.humanQuestions ?? null, row?.humanDetail ?? null, row?.destinationSession ?? null, row?.evidenceRef ?? null]);
+  // The evidence pointer too: the card shows it, and Core's revision covers it (CodeRabbit on #5538). And the agents' relays on the ask:
+  // Core's revision covers them but the answers the page draws don't hold them, so a relay beside a step newly done would otherwise go
+  // unseen (CodeRabbit on #5538). Only the relays: a person's own direct answers and corrections are in the answers, compared by seen.
+  const relays = Array.isArray(row?.relayedAnswers?.relays) && row.relayedAnswers.relays.length ? row.relayedAnswers.relays : null;
+  const s = JSON.stringify([row?.summary ?? null, row?.body ?? null, row?.humanIntent ?? null, row?.humanQuestions ?? null, row?.humanDetail ?? null, row?.destinationSession ?? null, row?.evidenceRef ?? null,
+    ...(relays ? [relays] : [])]);
   let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
   for (let i = 0; i < s.length; i++) { const ch = s.charCodeAt(i); h1 = Math.imul(h1 ^ ch, 2654435761); h2 = Math.imul(h2 ^ ch, 1597334677); }
   h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);

@@ -874,3 +874,15 @@ test("a card read that failed once, then a Decide read that succeeds: Standing s
   const rec = JSON.parse(core.stream.find((s) => s.streamItemId === r.body.decision.id).body);
   assert.equal(rec.kind, "one-time");
 });
+
+test("a mixed Decide's record holds what Core holds: a real question Core already answered keeps that answer, never a different pick that wasn't sent (CodeRabbit on #5538)", async () => {
+  const core = mixedCore(), cfg = cfgOf(), r0 = core.rows.get(ASK);
+  const q2 = { id: "q2", question: "Where should the archive go?", options: [{ id: "a", label: "Archive share" }, { id: "b", label: "Backups share" }] };
+  core.rows.set(ASK, { ...r0, humanQuestions: [r0.humanQuestions[0], q2, r0.humanQuestions[1]], humanAnswers: { q1: "sqlite" } });
+  const it = (await call(needs, core.d, cfg, { p: "/items" })).body.items.find((i) => i.id === ASK);
+  const d = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, choices: { q1: "pg", q2: "a" }, operationId: "op-mixed-0101", viewKey: "maya", decision: { kind: "one-time" } } });
+  assert.equal(d.body.outcome, "partial", JSON.stringify(d.body)); assert.ok(d.body.decision?.id, JSON.stringify(d.body));
+  assert.deepEqual(core.posts.filter((x) => x.b?.verb === "answer").map((x) => x.b.questionId), ["q2"], "q1 isn't sent again");
+  const rec = JSON.parse(core.stream.find((s) => s.streamItemId === d.body.decision.id).body);
+  assert.match(rec.decision, /SQLite/); assert.doesNotMatch(rec.decision, /Postgres/);
+});
