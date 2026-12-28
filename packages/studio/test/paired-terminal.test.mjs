@@ -227,7 +227,7 @@ test("Needs you's machine names (handle.names) match the tree: the note's name, 
   const s = fresh(), m = createMachines({ now: () => s.t }), { get } = core(s);
   await m.machines(get);
   assert.equal(m.names(get).get("harbor"), "Harbor box", "a named machine: its name");
-  assert.equal(m.names(get).has("rosa"), false, "no name and nothing read yet: left out (the card says Unnamed / One of your machines)");
+  assert.equal(m.names(get).get("rosa"), "Computer 1", "no name and nothing read yet: the list's default, as the tree names it");
   await m.agents(get, "rosa");   // its one rig, 'team', is read now
   assert.equal(m.names(get).get("rosa"), "team", "the card reads 'on <rig>', as the tree does");
 });
@@ -235,7 +235,7 @@ test("Needs you's machine names (handle.names) match the tree: the note's name, 
 test("right after a restart, asking for the names reads an unnamed machine's agents in the background, so the next answer names it", async () => {
   const s = fresh(), m = createMachines({ now: () => s.t }), { get } = core(s);
   await m.machines(get);
-  assert.equal(m.names(get).has("rosa"), false, "nothing read yet: no name to give");
+  assert.equal(m.names(get).get("rosa"), "Computer 1", "nothing read yet: the list's default");
   await new Promise((r) => setTimeout(r, 20));   // the background read lands
   assert.equal(m.names(get).get("rosa"), "team", "the next answer names it by its one rig, with no Agents visit");
 });

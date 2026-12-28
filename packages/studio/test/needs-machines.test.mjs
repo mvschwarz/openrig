@@ -403,7 +403,7 @@ test("another machine reads by its noted name on cards, the 'may be missing' lin
   const r = await call(d, cfg, { p: "items" });
   const it = r.body.items.find((i) => i.id === REMOTE);
   assert.equal(it.machine, "laptop"); assert.equal(it.machineName, "Maya's laptop");
-  assert.match(r.body.partial ?? "", /^One of your machines couldn't be checked/, "no name noted: counted, never the id");
+  assert.match(r.body.partial ?? "", /^Computer 1 couldn't be checked/, "no name noted: the list's default, never the id");
   const sent = await call(d, cfg, { method: "POST", p: "reply", body: { viewKey: "maya", id: REMOTE, machine: "laptop", text: "Which one?", operationId: OP(77), revision: it.revision } });
   assert.equal(sent.body.outcome, "sent", JSON.stringify(sent.body));
   const mine = (await call(d, cfg, { p: "sent" })).body.items.find((x) => x.id === REMOTE);

@@ -106,17 +106,29 @@ export const NWORDS = {
   /** Paired machines that aren't connected (never yet, or not for a day), each said once: nothing from them is missing that we know of, so
    *  the count stands without them. @param {{ name: string | null, since: string | null }[]} off */
   notConnected: (off) => {
+    // One sentence: machines in the same state share a clause (never connected yet; not since the same day), the
+    // clauses joined, and one ending for all. Past three machines, two names and how many more. The day never breaks across a line.
+    const day = (/** @type {string} */ t) => new Date(t).toLocaleDateString("en-GB", { day: "numeric", month: "short" }).replace(" ", "\u00a0");
     const who = (/** @type {(string | null)[]} */ names) => {
       const named = names.filter(Boolean), rest = names.length - named.length;
-      const list = [...named, ...(rest ? [named.length ? `${rest} other ${rest === 1 ? "machine" : "machines"}` : rest === 1 ? "One of your machines" : `${rest} of your machines`] : [])];
+      const list = [...named, ...(rest ? [`${rest} ${named.length ? "other " : ""}${rest === 1 ? "machine" : "machines"}`] : [])];
       return list.length <= 1 ? String(list[0]) : `${list.slice(0, -1).join(", ")} and ${list[list.length - 1]}`;
     };
-    const day = (/** @type {string} */ t) => new Date(t).toLocaleDateString("en-GB", { day: "numeric", month: "short" });
-    const never = off.filter((m) => !m.since), gone = off.filter((m) => m.since);
-    const lines = [];
-    if (never.length) lines.push(`${who(never.map((m) => m.name))} ${never.length === 1 ? "isn't" : "aren't"} connected yet, so questions from ${never.length === 1 ? "its" : "their"} teams will show here once ${never.length === 1 ? "it is" : "they are"}.`);
-    for (const m of gone) lines.push(`${who([m.name])} hasn't been connected since ${day(/** @type {string} */ (m.since))}, so questions from its teams will show here once it's back.`);
-    return lines.join(" ");
+    const never = off.filter((m) => !m.since), days = new Map();
+    for (const m of off) if (m.since) { const d = day(m.since); days.set(d, [...(days.get(d) ?? []), m]); }
+    const one = off.length === 1, back = !never.length;
+    const end = `so questions from ${one ? "its" : "their"} teams show here once ${back ? (one ? "it's back" : "they're back") : one ? "it is" : "they are"}.`;
+    if (off.length > 3) {
+      const named = off.map((m) => m.name).filter(Boolean).slice(0, 2), more = off.length - named.length;
+      const lead = named.length ? `${named.join(", ")} and ${more} more` : `${more} of your machines`;
+      const state = !days.size ? "aren't connected yet" : !never.length && days.size === 1 ? `haven't been connected since ${[...days.keys()][0]}` : "aren't connected now";
+      return `${lead} ${state}, ${end}`;
+    }
+    const clauses = [];
+    if (never.length) clauses.push(`${who(never.map((m) => m.name))} ${never.length === 1 ? "isn't" : "aren't"} connected yet`);
+    for (const [d, ms] of days) clauses.push(`${who(ms.map((m) => m.name))} ${ms.length === 1 ? "hasn't" : "haven't"} been connected since ${d}`);
+    const said = clauses.length <= 1 ? clauses[0] : `${clauses.slice(0, -1).join(", ")}, and ${clauses[clauses.length - 1]}`;
+    return `${said}, ${end}`;
   },
   /** The machines Core's cross-machine read didn't ask, named (an unnamed one is counted): their teams' questions don't show here yet. */
   teamsOn: (/** @type {(string | null)[]} */ names) => {

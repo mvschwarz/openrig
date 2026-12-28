@@ -149,7 +149,7 @@ test("Needs you with paired machines its read didn't ask: the line, beside (neve
 test("Needs you with a paired machine that isn't connected: said once, never as 'may be incomplete'", async () => {
   const e = fakeEl({ innerHTML: "" });
   await needs.main(e, { layer: "current", stream: "all" }, needsCtx(needsBody({ machinesCovered: ["laptop", "m-dock"], machinesOff: [{ name: "Dock", since: null }] }), MACHINES), signal); await settle();
-  assert.equal((e.innerHTML.match(/Dock isn't connected yet, so questions from its teams will show here once it is\./g) ?? []).length, 1, e.innerHTML);
+  assert.equal((e.innerHTML.match(/Dock isn't connected yet, so questions from its teams show here once it is\./g) ?? []).length, 1, e.innerHTML);
   assert.doesNotMatch(e.innerHTML, /may be incomplete|couldn't be checked/);
 });
 

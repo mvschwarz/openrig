@@ -59,7 +59,7 @@ test("a paired machine that has never connected: the badge counts what it can re
   assert.equal(r.body.partial, null, "not 'couldn't be checked'");
   assert.deepEqual(r.body.machinesDown, []);
   assert.deepEqual(r.body.machinesOff, [{ name: "Mac-mini", since: null }]);
-  assert.equal(NWORDS.notConnected(r.body.machinesOff), "Mac-mini isn't connected yet, so questions from its teams will show here once it is.");
+  assert.equal(NWORDS.notConnected(r.body.machinesOff), "Mac-mini isn't connected yet, so questions from its teams show here once it is.");
 });
 
 test("a machine that stops answering is still a failure to check: '?'/'n+' stays, whether it dials in or is reached directly", async () => {
@@ -99,8 +99,8 @@ test("a machine not heard from for a day is off: said once with when it was last
   assert.equal(r.body.machinesOff.find((/** @type {any} */ m) => m.name === "Lab").since, twoDays);
   assert.match(r.body.partial ?? "", /^NAS couldn't be checked just now/, "heard from an hour ago: a failure, not off");
   assert.deepEqual((await call(d, cfg, "badge")).body, { count: 1, partial: true }, "NAS still makes it uncertain");
-  const day = new Date(twoDays).toLocaleDateString("en-GB", { day: "numeric", month: "short" });
-  assert.equal(NWORDS.notConnected([{ name: "Lab", since: twoDays }]), `Lab hasn't been connected since ${day}, so questions from its teams will show here once it's back.`);
+  const day = new Date(twoDays).toLocaleDateString("en-GB", { day: "numeric", month: "short" }).replace(" ", "\u00a0");   // kept together
+  assert.equal(NWORDS.notConnected([{ name: "Lab", since: twoDays }]), `Lab hasn't been connected since ${day}, so questions from its teams show here once it's back.`);
   assert.ok(OFF_MS === 86_400_000);
 });
 
@@ -111,9 +111,9 @@ test("a machine Studio knows nothing about (reached directly, never answered her
 });
 
 test("the words: unnamed machines are counted, several never-connected ones are said together", () => {
-  assert.equal(NWORDS.notConnected([{ name: null, since: null }]), "One of your machines isn't connected yet, so questions from its teams will show here once it is.");
-  assert.equal(NWORDS.notConnected([{ name: "Mac-mini", since: null }, { name: "Dock", since: null }]), "Mac-mini and Dock aren't connected yet, so questions from their teams will show here once they are.");
-  assert.equal(NWORDS.notConnected([{ name: "Mac-mini", since: null }, { name: null, since: null }]), "Mac-mini and 1 other machine aren't connected yet, so questions from their teams will show here once they are.");
+  assert.equal(NWORDS.notConnected([{ name: null, since: null }]), "1 machine isn't connected yet, so questions from its teams show here once it is.");
+  assert.equal(NWORDS.notConnected([{ name: "Mac-mini", since: null }, { name: "Dock", since: null }]), "Mac-mini and Dock aren't connected yet, so questions from their teams show here once they are.");
+  assert.equal(NWORDS.notConnected([{ name: "Mac-mini", since: null }, { name: null, since: null }]), "Mac-mini and 1 other machine aren't connected yet, so questions from their teams show here once they are.");
 });
 
 test("a forgotten machine whose subscription Core still reads isn't a paired machine: not 'couldn't be checked', not asked, not named 'Unnamed machine'", async () => {
@@ -150,4 +150,18 @@ test("right after Forget, before the list is read again, the forgotten machine's
   assert.deepEqual((await call(d, cfg, "badge")).body, { count: 1 }, "at once, not after the next list read");
   await new Promise((ok) => setTimeout(ok, 20));
   assert.deepEqual((await call(d, cfg, "badge")).body, { count: 1 });
+});
+test("the words, one sentence: a shared day is one clause, a mix is joined, past three it's two names and how many more", () => {
+  const d27 = "2026-12-27T09:00:00.000Z", d26 = "2026-12-26T09:00:00.000Z";
+  assert.equal(NWORDS.notConnected([{ name: "office", since: d27 }, { name: "studio2", since: d27 }]),
+    "office and studio2 haven't been connected since 27\u00a0Dec, so questions from their teams show here once they're back.");
+  assert.equal(NWORDS.notConnected([{ name: "Mac-mini", since: null }, { name: "office", since: d27 }, { name: "studio2", since: d27 }]),
+    "Mac-mini isn't connected yet, and office and studio2 haven't been connected since 27\u00a0Dec, so questions from their teams show here once they are.");
+  assert.equal(NWORDS.notConnected([{ name: "office", since: d26 }, { name: "studio2", since: d27 }]),
+    "office hasn't been connected since 26\u00a0Dec, and studio2 hasn't been connected since 27\u00a0Dec, so questions from their teams show here once they're back.");
+  const four = ["office", "studio2", "Lab", "Dock"];
+  assert.equal(NWORDS.notConnected(four.map((name) => ({ name, since: d27 }))), "office, studio2 and 2 more haven't been connected since 27\u00a0Dec, so questions from their teams show here once they're back.");
+  assert.equal(NWORDS.notConnected(four.map((name) => ({ name, since: null }))), "office, studio2 and 2 more aren't connected yet, so questions from their teams show here once they are.");
+  assert.equal(NWORDS.notConnected(four.map((name, i) => ({ name, since: i ? d27 : null }))), "office, studio2 and 2 more aren't connected now, so questions from their teams show here once they are.");
+  assert.doesNotMatch(NWORDS.notConnected([{ name: null, since: null }]), /One of your machines|Unnamed machine/);
 });

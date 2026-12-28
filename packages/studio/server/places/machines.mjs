@@ -316,6 +316,16 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       const count = new Map();
       for (const m of out) if (!m.unnamed) count.set(m.name.toLowerCase(), (count.get(m.name.toLowerCase()) ?? 0) + 1);
       for (const m of out) if (!m.unnamed && (count.get(m.name.toLowerCase()) ?? 0) > 1 && m.name !== m.id) m.name = `${m.name} (${m.id})`;
+      // A machine nothing names (no Core name, name note, kept name or one rig) gets a default no machine here uses, in the order Core
+      // lists them, as openrig.ai names a computer: "Computer 1", "Computer 2", ... (never "Unnamed machine" or
+      // "One of your machines"). One name on every surface that reads this list; unnamed stays on it, so a rig learned later still wins.
+      const taken = new Set(out.filter((m) => !m.unnamed).map((m) => m.name.toLowerCase()));
+      let free = 1;
+      for (const m of out) {
+        if (!m.unnamed) continue;
+        while (taken.has(`computer ${free}`)) free += 1;
+        m.name = `Computer ${free}`; taken.add(m.name.toLowerCase());
+      }
       // The network's Hosted machines, as Core's machine directory lists them on /api/hosts (directory records of kind "hosted"; Core keeps
       // no route addresses, so names only): a self-hosted Studio's add page points to the Hosted route with them.
       const dirs = r.body.hosts.flatMap((h) => (Array.isArray(h?.directory) ? h.directory.filter((d) => d && typeof d === "object").map((d) => ({ h, d })) : []));
@@ -409,10 +419,8 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     // Every machine by the name its pages use (names.mjs pairedNameOf: Core's or the note's, else its one rig as last read, else its id),
     // so Needs you's "on <machine>" matches the tree. The card's rule applies here too (#5104): a machine the card names - a
     // Core-reported name equal to the entry's id among them - is named, never "Unnamed machine" beside its named card.
-    // The bare id isn't a name to show here (a notice says "One of your machines…" instead), so a machine with neither a name nor one known
-    // rig is left out, as before.
-    return new Map((list?.value.machines ?? []).map((m) => [m, nameFor(m, byMachine.get(m.id)?.value.agents)])
-      .filter(([m, n]) => n !== m.id || given.has(m.id) || !m.unnamed).map(([m, n]) => [m.id, n]));
+    // A machine with neither a name nor one known rig reads by the list's default ("Computer 1"), as the list names it; the bare id never.
+    return new Map((list?.value.machines ?? []).map((m) => [m.id, ((n) => n !== m.id || given.has(m.id) || !m.unnamed ? n : m.name)(nameFor(m, byMachine.get(m.id)?.value.agents))]));
   };
   handle.agents = agents;
   /** The ids Core's registry holds, from the last good list WITHOUT waiting (names() refreshes it); null with no good list yet (unknown).
