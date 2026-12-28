@@ -41,7 +41,7 @@ interface Lease {
   admission?: AdmissionInput;
   /** This lease's own paste, when its Enter was withheld: the facts its receipt keeps. */
   withheld?: WithheldPaste;
-  /** The pane whose agent OpenRig's own exit step asked to exit, or found gone, under this lifecycle lease (noteAgentExit). */
+  /** The pane whose agent OpenRig's exit step saw gone, or found only its shell in, under this lifecycle lease (noteAgentExit). */
   agentExitPane?: string;
 }
 
@@ -695,10 +695,10 @@ export class SeatDeliveryGuard {
     if (lease.freshLifecyclePane === from) lease.freshLifecyclePane = to;
   }
 
-  /** #3901: `rig down`'s exit step asked the agent in `pane` to exit, or found it gone, under the seat's writing lifecycle
-   *  lease. The pane then shows the shell that agent left, which the input reader can't read, so the pane's close under
-   *  this lease stops only on text read in its input (beforeInput). Outside that lease nothing is recorded, and the close
-   *  is checked as before. */
+  /** #3901: `rig down`'s exit step saw the agent in `pane` gone (its process ended), or found only its shell there, under
+   *  the seat's writing lifecycle lease. The pane then shows that shell, which the input reader can't read, so the pane's
+   *  close under this lease stops only on text read in its input (beforeInput). An agent that may still be up isn't
+   *  noted, and outside that lease nothing is recorded: the close is then checked as before. */
   noteAgentExit(nodeId: string, pane: string): void {
     const lease = this.scope.getStore()?.get(nodeId);
     if (lease?.active && lease.lifecycle) lease.agentExitPane = pane;
@@ -754,8 +754,8 @@ export class SeatDeliveryGuard {
     };
     const unknown = (reading: ComposerInput | null) => new DeliveryGuardError("draft_input_unknown", "The current input cannot be read. Automatic delivery is held.", inputReadDiagnostic("draft-aware", reading));
     let input = await read();
-    // The close after OpenRig's own exit step for this pane's agent (noteAgentExit): the pane shows the shell that agent
-    // left, which doesn't read as an input, so only text read there (a draft, if the agent is still there) stops it.
+    // The close after OpenRig's own exit step saw this pane's agent gone (noteAgentExit): the pane shows the shell that agent
+    // left, which doesn't read as an input, so only text read there stops it.
     if (close && lease.agentExitPane === lease.target.pane) {
       if (input?.state === "text") throw new DeliveryGuardError("draft_input_busy", CLOSE_DRAFT_MESSAGE);
       return;
