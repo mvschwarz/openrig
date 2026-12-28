@@ -7,6 +7,7 @@ import type { EventBus } from "./event-bus.js";
 import { isBlockerLive, REOPEN_GUARDED_STATES, type QueueItem, type QueueRepository } from "./queue-repository.js";
 import { defaultResolveOrchestrator } from "./queue-owner.js";
 import { resolveEscalationOwner } from "./escalation-owner.js";
+import { isBoundTerminalSeat } from "./terminal-seat.js";
 import { describeDefaultReceiver, resolveDefaultReceiver } from "./default-receiver.js";
 import { WorkflowHumanDestinationError, workflowHumanDestination } from "./workflow-human-destination.js";
 import { physicalSessionName } from "./session-registry.js";
@@ -50,6 +51,8 @@ function recoveryRecipient(db: Database.Database, queue: QueueRepository, sessio
     const humans = queue.humanRegistry();
     if (humans.ok && resolveRegisteredHumanAddress(candidate, humans.entities))
       return `${candidate}, the receiving address, resolves to a registered person rather than an independent agent`;
+    if (isBoundTerminalSeat(db, candidate))
+      return `${candidate}, the receiving address, is a bound terminal seat rather than an agent that can act on it`;
     if (!queue.acceptsDestination(candidate)) return `${candidate} cannot hold this notice in its destination rig`;
     return null;
   };

@@ -272,6 +272,39 @@ it("keeps the person route when the escalates_to target has no running session",
   } finally { db.close(); }
 });
 
+it("keeps the person route when the escalates_to target is a bound terminal seat", async () => {
+  const db = createAllMigrationsTestDb();
+  try {
+    const human = { entityId: "alice", class: "human", displayName: "Owner", address: "alice@external",
+      connectorBindings: [], prefs: {}, subscriptions: [] } as unknown as HumanFragment;
+    vi.spyOn(humanSelection, "workflowHumanDestination").mockReturnValue(human.address);
+    const rigs = new RigRepository(db);
+    const sessions = new SessionRegistry(db);
+    const rigA = rigs.createRig("a");
+    const rigB = rigs.createRig("b");
+    const seat = (rig: string, name: string, session: string, runtime: string) => {
+      const node = rigs.addNode(rig.id, name, { runtime });
+      const row = sessions.registerSession(node.id, session);
+      sessions.updateBinding(node.id, { tmuxSession: session });
+      sessions.updateStatus(row.id, "running");
+      return node;
+    };
+    const writer = seat(rigA, "writer", "writer@a", "claude-code");
+    seat(rigB, "advisor", "advisor@b", "terminal");
+    rigs.addEdge(rigA.id, writer.id, "advisor@b", "escalates_to");
+    const queue = new QueueRepository(db, new EventBus(db), {
+      validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [human] }),
+    });
+    const unknown = { sessionName: "writer@a", attemptId: "esc-terminal", mapPath: "/maps/esc-terminal/RESTORE-MAP.md",
+      doneAt: "2026-12-18T00:00:00.000Z", waitedMinutes: 30 };
+    await reportRestoreUptakeUnknown(db, queue, unknown);
+    const row = queue.getById("qitem-compaction-uptake-esc-terminal")!;
+    expect(row.destinationSession).toBe("alice@external");
+    expect(row.body).toContain("bound terminal seat");
+    expect(row.body).toContain("the escalated owner advisor@b could not take the notice");
+  } finally { db.close(); }
+});
+
 it("tries a cross-rig escalates_to owner when the single delegates parent is rejected as unable", async () => {
   const db = createAllMigrationsTestDb();
   try {
