@@ -117,7 +117,7 @@ export class RigInstantiator {
     const instantiateWarnings: string[] = [];
     // 4. Atomic DB materialization: rig + nodes + edges
     let rigId: string;
-    const nodeIdMap: Record<string, string> = {}; // logicalId -> DB id
+    const nodeIdMap: Record<string, string> = Object.create(null); // logicalId -> DB id; no prototype, so any id is a plain key
     try {
       const txn = this.db.transaction(() => {
         const rig = this.rigRepo.createRig(spec.name);
