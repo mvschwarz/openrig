@@ -358,7 +358,7 @@ upRoutes.post("/", async (c) => {
   }
 
   try {
-    // A .rigbundle takes the install route's checks here too (sweep X1), so `rig up <file>`, `rig up --host` and MCP
+    // A .rigbundle takes the install route's checks here too, so `rig up <file>`, `rig up --host` and MCP
     // rig_up check it as `rig bundle install` does: manifest safety, compatibility and a running rig of that name.
     const cliVersion = typeof body["cliVersion"] === "string" ? body["cliVersion"] : undefined;
     let bundleMeta: { bundleManifest: Record<string, unknown>; rigName: string | undefined; warnings?: string[] } | undefined;

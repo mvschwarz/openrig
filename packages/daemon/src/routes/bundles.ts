@@ -74,10 +74,11 @@ interface CompatibilityFailure {
  * silently (pre-Item-2 CLIs don't send it; honest backward compat).
  */
 /** A launch door's words for one version shortfall: the declared minimum, the installed version, that compatibility isn't assured,
- *  and how to meet it. It never calls the launch checked-compatible. */
+ *  and how to meet it. It never says what the request did (a plan, a failed or blocked launch get it too): the result says that,
+ *  and it never calls a launch checked-compatible. */
 function versionShortfallWarning(f: CompatibilityFailure): string {
   const which = f.reason === "cli_version_mismatch" ? "CLI" : "daemon";
-  return `This bundle declares a minimum OpenRig ${which} version of ${f.required}, and this ${which} is ${f.actual}, so compatibility isn't assured; the launch went ahead anyway. To meet it, upgrade OpenRig to ${f.required} or later (npm i -g @openrig/cli@latest), then restart the daemon (rig daemon stop, then rig daemon start).`;
+  return `This bundle declares a minimum OpenRig ${which} version of ${f.required}, and this ${which} is ${f.actual}, so compatibility isn't assured. This version shortfall does not block this request. To meet it, upgrade OpenRig to ${f.required} or later (npm i -g @openrig/cli@latest), then restart the daemon (rig daemon stop, then rig daemon start).`;
 }
 
 function checkBundleCompatibility(
@@ -466,7 +467,7 @@ export function writeInstallAudit(opts: {
 }
 
 /**
- * The checks every door that installs a .rigbundle runs before it launches anything (sweep X1): the manifest's safety
+ * The checks every door that installs a .rigbundle runs before it launches anything: the manifest's safety
  * validation (always), the compatibility check (unless skipVersionCheck) and the running-rig conflict check (unless force).
  * POST /api/bundles/install and POST /api/up (a .rigbundle source, so `rig up <file>`, `rig up --host` and MCP rig_up)
  * both call it. rigName is the name the launch will take when it isn't the bundle's own (`rig up --name`).
@@ -474,7 +475,7 @@ export function writeInstallAudit(opts: {
 export async function bundleInstallChecks(bundlePath: string, opts: {
   skipVersionCheck?: boolean;
   /** A bundle whose declared minimum version is above the installed one: `refuse` (rig bundle install's contract, with its
-   *  --skip-version-check override) or `warn` (the launch doors X1 extended the check to: rig up of a local bundle, MCP rig_up,
+   *  --skip-version-check override) or `warn` (the doors that launch a .rigbundle directly: rig up of a local bundle, MCP rig_up,
    *  /api/up and /api/bootstrap/apply, which launch with a warning that names both versions). */
   onVersionShortfall?: "refuse" | "warn";
   force?: boolean;
@@ -558,7 +559,7 @@ export async function bundleInstallChecks(bundlePath: string, opts: {
   const compat = normalizeCompatibilityBlock(installMeta.bundleManifest["compatibility"]);
   const unreadable = ([["min_daemon_version", compat?.minDaemonVersion], ["min_cli_version", compat?.minCliVersion]] as const)
     .filter(([, v]) => typeof v === "string" && v.length > 0 && !/^\d+(?:\.\d+)*$/.test(v.trim()))
-    .map(([key, v]) => `bundle.yaml compatibility.${key} '${v}' isn't a version OpenRig can read (dotted numbers, such as 0.8.4), so it wasn't checked; the launch went ahead.`);
+    .map(([key, v]) => `bundle.yaml compatibility.${key} '${v}' isn't a version OpenRig can read (dotted numbers, such as 0.8.4), so it wasn't checked. It does not block this request.`);
   if (unreadable.length > 0 && !opts.skipVersionCheck) {
     return { ok: true, installMeta: { ...installMeta, warnings: [...(installMeta.warnings ?? []), ...unreadable] } };
   }

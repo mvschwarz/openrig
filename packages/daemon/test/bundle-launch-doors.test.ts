@@ -7,9 +7,9 @@ import { createFullTestDb, createTestApp, mockTmuxAdapter } from "./helpers/test
 import { pack } from "../src/domain/bundle-archive.js";
 import { computeIntegrity } from "../src/domain/bundle-integrity.js";
 
-// Sweep X1: a .rigbundle gets the same install checks whichever door launches it. `rig bundle install`, `rig bootstrap` and
+// A .rigbundle gets the same install checks whichever door launches it. `rig bundle install`, `rig bootstrap` and
 // `rig up <github link>` post /api/bundles/install; `rig up <file>`, `rig up --host` and MCP rig_up post /api/up.
-describe("a .rigbundle is checked the same through both launch routes (X1)", () => {
+describe("a .rigbundle is checked the same through both launch routes", () => {
   let root: string;
   let setup: ReturnType<typeof createTestApp>;
   let db: ReturnType<typeof createFullTestDb>;
@@ -71,7 +71,7 @@ describe("a .rigbundle is checked the same through both launch routes (X1)", () 
   const auditRecords = () => fs.existsSync(auditPath())
     ? fs.readFileSync(auditPath(), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>) : [];
 
-  // Root's O2: the explicit bundle install keeps its stop and override; the launch doors X1 extended the check to warn and launch.
+  // The explicit bundle install keeps its stop and override; the doors that launch a bundle directly warn and launch.
   it("rig bundle install (POST /api/bundles/install): a bundle that needs a newer daemon still stops before anything is written", async () => {
     const archive = await bundle("install-stops", { compatibility: { min_daemon_version: "99.0.0" } });
     const res = await launch("/api/bundles/install", archive);
@@ -93,12 +93,25 @@ describe("a .rigbundle is checked the same through both launch routes (X1)", () 
       expect(words).toContain(minimum === "min_cli_version" ? "this CLI is 0.8.5" : "this daemon is ");
       expect(words).toContain("compatibility isn't assured");
       expect(words).not.toMatch(/checked[- ]compatible|compatibility check passed/i);
+      // The warning says the shortfall doesn't block the request; whether anything launched is the result's to say.
+      expect(words).toContain("This version shortfall does not block this request.");
+      expect(words).not.toContain("went ahead");
       expect(auditRecords().some((r) => r["targetRigName"] === name && r["outcome"] === "success")).toBe(true);
     });
   }
 
+  it("a plan-only /api/up request with a version shortfall warns in the same neutral words, and launches nothing", async () => {
+    const archive = await bundle("plan-warns", { compatibility: { min_daemon_version: "99.0.0" } });
+    const res = await launch("/api/up", archive, { plan: true });
+    const words = JSON.stringify(res.body.warnings);
+    expect(words).toContain("declares a minimum OpenRig daemon version of 99.0.0");
+    expect(words).toContain("This version shortfall does not block this request.");
+    expect(words).not.toContain("went ahead");
+    expect(setup.rigRepo.findRigsByName("plan-warns")).toHaveLength(0);
+  });
+
   for (const { door, route } of routes) {
-    // Only the explicit install refuses a version shortfall (O2); the launch door's warning is covered above.
+    // Only the explicit install refuses a version shortfall; the launch door's warning is covered above.
     const refuses = route === "/api/bundles/install";
     if (refuses) it(`${door}: a bundle that needs a newer daemon is refused before anything is written or launched`, async () => {
       const archive = await bundle("needs-new-daemon", { compatibility: { min_daemon_version: "99.0.0" } });
@@ -173,6 +186,8 @@ describe("a .rigbundle is checked the same through both launch routes (X1)", () 
     const res = await launch("/api/up", archive);
     expect(res.body.error).not.toBe("Bundle compatibility check failed");
     expect(JSON.stringify(res.body.warnings ?? [])).toContain("compatibility.min_daemon_version 'v99' isn't a version OpenRig can read");
+    expect(JSON.stringify(res.body.warnings ?? [])).toContain("It does not block this request.");
+    expect(JSON.stringify(res.body.warnings ?? [])).not.toContain("went ahead");
   });
 
   // POST /api/bootstrap/apply with sourceKind rig_bundle launched an incompatible bundle unchecked (an adversarial review
@@ -185,7 +200,7 @@ describe("a .rigbundle is checked the same through both launch routes (X1)", () 
     };
     const runs = () => (db.prepare("SELECT COUNT(*) AS n FROM bootstrap_runs").get() as { n: number }).n;
 
-    it("a bundle that needs a newer daemon warns, names both versions and launches (O2), and is audited", async () => {
+    it("a bundle that needs a newer daemon warns, names both versions and launches, and is audited", async () => {
       const archive = await bundle("boot-new-daemon", { compatibility: { min_daemon_version: "99.0.0" } });
       const res = await apply(archive);
       expect(res.body.error).toBeUndefined();
@@ -193,6 +208,7 @@ describe("a .rigbundle is checked the same through both launch routes (X1)", () 
       const words = JSON.stringify(res.body.warnings);
       expect(words).toContain("declares a minimum OpenRig daemon version of 99.0.0");
       expect(words).toContain("compatibility isn't assured");
+      expect(words).not.toContain("went ahead");
       expect(auditRecords().some((r) => r["bundlePath"] === archive && r["outcome"] === "success")).toBe(true);
     });
 

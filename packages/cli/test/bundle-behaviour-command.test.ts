@@ -89,7 +89,7 @@ describe("bundle view at the real CLI command boundary", () => {
     } finally { process.exitCode = oldExit; }
   });
 
-  it("X1: a local bundle the daemon refuses on its install checks prints what failed and the fix, not a spec hint", async () => {
+  it("a local bundle the daemon refuses on its install checks prints what failed and the fix, not a spec hint", async () => {
     const errors: string[] = [];
     vi.spyOn(console, "log").mockImplementation(() => {});
     vi.spyOn(console, "error").mockImplementation((line: unknown) => { errors.push(String(line)); });
