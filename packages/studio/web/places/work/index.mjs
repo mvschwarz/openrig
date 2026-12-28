@@ -455,7 +455,7 @@ function projectMissionsHtml(plan, project, ctx, lw = /** @type {any} */ (null))
   // The project's work: Rows (the default), Board or Diagram, then its slices table, the live feed (five, then Show all).
   const v = lw ? shownView(lw.r, lw.views ?? viewsOf(lw.r)) : "rows", readable = (/** @type {any[]} */ ms) => ms.filter((m) => m.ok !== false);
   if (lw) setPlaces(readable(missions), project);
-  const visual = (/** @type {any[]} */ ms) => (v === "board" ? boardTpl({ missions: readable(ms), requests: lw.requests, project, r: lw.r, ctx, now: lw.now, all: lw.all, end: lw.end })
+  const visual = (/** @type {any[]} */ ms) => (v === "board" ? boardTpl({ missions: readable(ms), requests: lw.requests, project, r: lw.r, ctx, now: lw.now, all: lw.all, end: lw.end, everyMission: plan.missions })
     : v === "diagram" ? diagramTpl({ missions: readable(ms), requests: lw.requests, project, ctx, now: lw.now, r: lw.r })
     : v === "agents" ? agentsTpl({ requests: lw.requests, r: lw.r, ctx, now: lw.now, scope: new Set(readable(ms).flatMap((m) => [m.id, m.recordedId].filter(Boolean).map(String))), missions: readable(ms) })
     : rowsTpl({ missions: readable(ms), services: [], requests: lw.requests, project, r: lw.r, ctx, now: lw.now, everyMission: plan.missions }));

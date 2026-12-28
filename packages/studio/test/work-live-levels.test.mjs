@@ -515,3 +515,22 @@ test("Rows' unfiled row holds only requests outside every mission and service th
   // A request truly in none still shows, with its line, on the project page.
   assert.match(toHtml(rowsTpl({ missions: [site], services: [], requests: new Map([[loose.id, loose]]), project: "p", r: {}, ctx, everyMission: every })), /data-lw-unfiled-line/);
 });
+
+test("Board's folded view (five or more missions) counts a request as unfiled only outside every mission and service the project has", () => {
+  const now = Date.now();
+  const filed = { id: "qitem-s2", st: "waiting", since: now - 60_000, summary: "Help desk ask", mission: "help-desk", project: "p" };
+  const other = { id: "qitem-m2", st: "claimed", since: now - 60_000, summary: "Release work", mission: "launch", project: "p" };
+  const old = { id: "qitem-c2", st: "waiting", since: now - 60_000, summary: "Left in a closed mission", mission: "spring", project: "p" };
+  const requests = new Map([[filed.id, filed], [other.id, other], [old.id, old]]);
+  const drawn = ["a", "b", "c", "d", "e"].map((id) => ({ id, title: `Mission ${id}`, slices: [] }));
+  const every = [...drawn, { id: "help-desk", workshape: "service" }, { id: "launch", shape: { shape: "release" } }, { id: "spring", ended: true }];
+  const board = (o) => toHtml(boardTpl({ missions: drawn, requests, project: "p", r: {}, ctx, now, ...o }));
+  assert.match(board({}), /lw-wsv/, "five missions: the workspace's compact lines");
+  // Before: the fold knew only the drawn missions, so a service's, a release's and a closed mission's requests read as in no mission.
+  assert.match(board({}), /Not in a mission or service/);
+  // With the whole list, as the project page passes it (plan.missions), none of them is unfiled.
+  assert.doesNotMatch(board({ everyMission: every }), /Not in a mission or service|data-lw-unfiled-line/);
+  // A request truly in none still shows, with its line.
+  const loose = { id: "qitem-u3", st: "waiting", since: now - 60_000, summary: "One-off", project: "p" };
+  assert.match(toHtml(boardTpl({ missions: drawn, requests: new Map([...requests, [loose.id, loose]]), project: "p", r: {}, ctx, now, everyMission: every })), /data-lw-unfiled-line/);
+});

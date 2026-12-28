@@ -348,11 +348,13 @@ export function diagramTpl({ missions, requests, project = "", ctx, now = Date.n
 
 /**
  * Board (a project's): each mission a row of five step columns, its slices as small cards carrying their requests as pieces. A mission's own
- * page has today's step board (plan.mjs executionHtml) instead. @param {{ missions: any[], requests: Map<string, any>, project?: string, r: any, ctx: any, now?: number, all?: Map<string, any>, end?: number }} p
+ * page has today's step board (plan.mjs executionHtml) instead. everyMission names all the project's missions (releases, services and closed
+ * ones included, drawn or not), as for Rows, so the folded view's "Not in a mission or service" holds only requests truly in none.
+ * @param {{ missions: any[], requests: Map<string, any>, project?: string, r: any, ctx: any, now?: number, all?: Map<string, any>, end?: number, everyMission?: any[] }} p
  */
-export function boardTpl({ missions, requests, project = "", r, ctx, now = Date.now(), all = requests, end = now }) {
+export function boardTpl({ missions, requests, project = "", r, ctx, now = Date.now(), all = requests, end = now, everyMission = [] }) {
   // More than four missions: the workspace's compact lines (a block per slice on the five steps), not a card per slice.
-  if (missions.length > FOLD_MISSIONS) return workspaceTpl({ groups: [{ project, title: "", missions, services: [] }], requests, r, ctx, now, all, end });
+  if (missions.length > FOLD_MISSIONS) return workspaceTpl({ groups: [{ project, title: "", missions, services: [], everyMission }], requests, r, ctx, now, all, end });
   const keep = isLive(r) ? { live: true } : {};
   const named = levelNames(missions), ms = missions.map((m) => missionModel(m, named));
   return html`<section class="lw-bd">${legendTpl()}<div class="lw-cols" aria-hidden="true"><span></span><span class="lw-five">${headsTpl()}</span><span></span></div>
@@ -365,7 +367,8 @@ export function boardTpl({ missions, requests, project = "", r, ctx, now = Date.
  * The workspace (the sidebar's top row): everything at once. Each project a tile; each mission a line; each slice a block standing in its step;
  * the dots inside a block are its open requests (being worked on, waiting; a long wait warns). Services are lines of dots, work in no mission
  * or service one line. Built to stay smooth at a few hundred slices: one block per slice, a dot per open request, no per-request layout.
- * @param {{ groups: { project: string, title: string, missions: any[], services: any[] }[], requests: Map<string, any>, r: any, ctx: any, now?: number, all?: Map<string, any>, end?: number }} p
+ * A group's everyMission (the Board's fold) adds missions it knows but doesn't draw, so their requests aren't counted as in no mission.
+ * @param {{ groups: { project: string, title: string, missions: any[], services: any[], everyMission?: any[] }[], requests: Map<string, any>, r: any, ctx: any, now?: number, all?: Map<string, any>, end?: number }} p
  */
 export function workspaceTpl({ groups, requests, r, ctx, now = Date.now(), all = requests, end = now }) {
   const keep = isLive(r) ? { live: true } : {}, lateMs = 2 * 3_600_000;
@@ -376,7 +379,7 @@ export function workspaceTpl({ groups, requests, r, ctx, now = Date.now(), all =
     for (const ms of missionsOf(q)) { const k = placeKey({ ...q, mission: ms }); (q.slice ? bySlice : byMission).set(k, [...((q.slice ? bySlice : byMission).get(k) ?? []), q]); } }
   const of = (/** @type {Map<string, any[]>} */ m, /** @type {string[]} */ ms, /** @type {string[] | null} */ ss, /** @type {string} */ project) =>
     (ss ? ms.flatMap((a) => ss.flatMap((b) => placeKeys({ project, mission: a, slice: b }))) : ms.flatMap((a) => placeKeys({ project, mission: a }))).flatMap((k) => m.get(k) ?? []);
-  const known = new Set(groups.flatMap((g) => [...g.missions, ...g.services].flatMap((m) => [m.id, m.recordedId].filter(Boolean).flatMap((n) => placeKeys({ project: g.project, mission: n })))));
+  const known = new Set(groups.flatMap((g) => [...g.missions, ...g.services, ...(g.everyMission ?? [])].flatMap((m) => [m?.id, m?.recordedId, m?.key].filter(Boolean).map(String).flatMap((n) => placeKeys({ project: g.project, mission: n })))));
   const loose = [...requests.values()].filter((q) => q.st !== "done" && !missionsOf(q).some((ms) => known.has(placeKey({ ...q, mission: ms, slice: null }))));
   // Whether any mission here has work in no slice: then every line keeps a column for it, or the steps wouldn't line up with their headings.
   // In the replay (all: the whole log) the column is there from the start if the night had any such work, so nothing shifts when it comes up.
