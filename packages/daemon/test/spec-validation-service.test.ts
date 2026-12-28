@@ -101,6 +101,17 @@ ${closing}`;
       .toMatchObject({ valid: false, errors: ["Dependency cycle detected among nodes: a, b"] });
     expect(validateRigSpecImport(flat("")).valid).toBe(true);
   });
+
+  // T13: an id that names an Object.prototype property is an ordinary id
+  it("accepts a flat spec without a cycle whose node id is __proto__", () => {
+    expect(validateRigSpecImport(`
+version: "1.0"
+name: proto-rig
+nodes: [{ id: __proto__, runtime: claude-code }, { id: b, runtime: claude-code }]
+edges:
+  - { kind: delegates_to, from: __proto__, to: b }
+`)).toMatchObject({ valid: true, errors: [] });
+  });
 });
 
 describe("AgentSpec wrapper resolution during validation", () => {

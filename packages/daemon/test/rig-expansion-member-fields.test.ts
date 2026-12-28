@@ -164,6 +164,6 @@ describe("expansion member fidelity", () => {
     const result = await setup.rigExpansionService.expand({ rigId: rig.id, rigRoot: "/project/rig",
       pod: { id: "web", label: "Web", members: [member()], edges: [] },
       crossPodEdges: [{ from: "web.reviewer", to: "qa.terminal", kind }] });
-    expect(result.ok, JSON.stringify(result)).toBe(true);
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true, status: "ok", nodes: [{ logicalId: "web.reviewer", status: "launched" }] });
   });
 });

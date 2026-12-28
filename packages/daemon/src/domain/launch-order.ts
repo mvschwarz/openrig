@@ -16,12 +16,12 @@ export interface LaunchDependencyEdge {
  * source before target; `spawned_by` orders target (parent) before source (child). Throws the
  * error launch has always thrown when the edges form a cycle, naming the unsorted members. */
 export function computeLaunchOrder(ids: string[], edges: readonly LaunchDependencyEdge[]): string[] {
-  const inDegree: Record<string, number> = {};
-  const adjacency: Record<string, string[]> = {};
+  const inDegree = new Map<string, number>();
+  const adjacency = new Map<string, string[]>();
 
   for (const id of ids) {
-    inDegree[id] = 0;
-    adjacency[id] = [];
+    inDegree.set(id, 0);
+    adjacency.set(id, []);
   }
 
   for (const edge of edges) {
@@ -30,21 +30,22 @@ export function computeLaunchOrder(ids: string[], edges: readonly LaunchDependen
     const to = edge.kind === "delegates_to" ? edge.to : edge.from;
     // Count an edge only when both ends are in the spec: a fragment added to a running rig may
     // point at live seats outside it.
-    if (adjacency[from] && adjacency[to]) {
-      adjacency[from].push(to);
-      inDegree[to]! += 1;
+    if (adjacency.has(from) && adjacency.has(to)) {
+      adjacency.get(from)!.push(to);
+      inDegree.set(to, inDegree.get(to)! + 1);
     }
   }
 
   // Topological sort with alphabetical tiebreaker
-  const queue = ids.filter((id) => inDegree[id] === 0).sort();
+  const queue = ids.filter((id) => inDegree.get(id) === 0).sort();
   const order: string[] = [];
   while (queue.length > 0) {
     const current = queue.shift()!;
     order.push(current);
-    for (const neighbor of adjacency[current]!.sort()) {
-      inDegree[neighbor]! -= 1;
-      if (inDegree[neighbor] === 0) {
+    for (const neighbor of adjacency.get(current)!.sort()) {
+      const remaining = inDegree.get(neighbor)! - 1;
+      inDegree.set(neighbor, remaining);
+      if (remaining === 0) {
         // Insert sorted
         let inserted = false;
         for (let i = 0; i < queue.length; i++) {
