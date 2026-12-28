@@ -901,15 +901,17 @@ describe("SeatIdentityReconciler.reconcileAll", () => {
     db.close();
   });
 
-  it("keeps a released seat's recorded process through the prune, and still prunes a stopped one", async () => {
-    // rig unclaim leaves the latest row detached with origin claimed, and the process running. A fresh launch reads
-    // that process's record before reopening a tmux server, so the 5 s sweep mustn't drop it.
+  it("keeps a detached seat's recorded process through the prune, released or detached at boot, and still prunes a stopped one", async () => {
+    // rig unclaim leaves the latest row detached with origin claimed, and the process running; after a host restart the
+    // boot reconcile leaves a launched seat's latest row detached. A fresh launch, or a resume of a saved conversation,
+    // reads that process's record before launching where no tmux server answers, so the 5 s sweep mustn't drop it.
     const db = createFullTestDb();
     seedSeat(db, { nodeId: "n1", sessionName: "s1@rig", pane: "%1", status: "detached" });
     db.prepare("UPDATE sessions SET origin = 'claimed' WHERE node_id = 'n1'").run();
     seedSeat(db, { nodeId: "n2", sessionName: "s2@rig", pane: "%2", status: "exited" });
+    seedSeat(db, { nodeId: "n3", sessionName: "s3@rig", pane: "%3", status: "detached" });
     const store = new SeatIdentityStore(db);
-    for (const [nodeId, sessionName, pid] of [["n1", "s1@rig", 5151], ["n2", "s2@rig", 6161]] as const) {
+    for (const [nodeId, sessionName, pid] of [["n1", "s1@rig", 5151], ["n2", "s2@rig", 6161], ["n3", "s3@rig", 7171]] as const) {
       store.upsert({ nodeId, verdict: "verified", evidenceSource: null, reason: null,
         evidence: { registeredPane: "%1", observedPid: pid, observedPanePid: pid - 1, observedCommand: "claude", matchedLayer: 1 },
         sessionName, observedAt: NOW().toISOString() });
@@ -919,6 +921,7 @@ describe("SeatIdentityReconciler.reconcileAll", () => {
     await rec.reconcileAll();
 
     expect(store.getProcessEvidence("n1")).toEqual({ sessionName: "s1@rig", pid: 5151, panePid: 5150, observedAt: NOW().toISOString() });
+    expect(store.getProcessEvidence("n3")).toEqual({ sessionName: "s3@rig", pid: 7171, panePid: 7170, observedAt: NOW().toISOString() });
     expect(store.getForNode("n2")).toBeNull();
     db.close();
   });

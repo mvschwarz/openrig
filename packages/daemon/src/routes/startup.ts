@@ -18,7 +18,7 @@ import { restoreLaunchCwd, type RestoreOrchestrator } from "../domain/restore-or
 import type { RuntimeAdapter } from "../domain/runtime-adapter.js";
 import type { PodRigInstantiator } from "../domain/rigspec-instantiator.js";
 import type { ResumeMetadataRefresher } from "../domain/resume-metadata-refresher.js";
-import type { TmuxAdapter } from "../adapters/tmux.js";
+import { isMissingTmuxServer, type TmuxAdapter } from "../adapters/tmux.js";
 import type { Node, RigWithRelations, Snapshot, SnapshotData } from "../domain/types.js";
 import { defaultProbeRuntimes, prepareNewKernelCwd } from "../domain/kernel-boot.js";
 import { SettingsStore } from "../domain/user-settings/settings-store.js";
@@ -41,6 +41,8 @@ import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
 import { readFreshOccupantRelations } from "../domain/fresh-occupant-relation.js";
 import { CLAUDE_DEFAULT_MODE, NativePermissionStore } from "../domain/native-permission-store.js";
 import { readSeatEffort, resolveSeatEffort } from "../domain/seat-effort.js";
+import { recordedProcessEnded } from "../domain/reconciler.js";
+import { readProcessTableCensusNow } from "../domain/process-table.js";
 
 export const startupRoutes = new Hono();
 startupRoutes.use("*", async (c, next) => {
@@ -212,6 +214,16 @@ function seatRef(rig: RigWithRelations, node: Node) {
     : `${node.logicalId}@${rig.rig.name}`;
 }
 
+/** Whether the process recorded for the seat's latest session, under `sessionName`, is proven ended (recordedProcessEnded,
+ *  as the fresh launch reads it after a host restart). No evidence, a census that can't be read, or a latest session
+ *  under another name is no proof. */
+async function recordedSeatProcessEnded(c: Context, nodeId: string, sessionName: string): Promise<boolean> {
+  const latest = repo(c).db.prepare("SELECT session_name, created_at FROM sessions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT 1")
+    .get(nodeId) as { session_name: string; created_at: string } | undefined;
+  if (!latest || latest.session_name !== sessionName) return false;
+  return recordedProcessEnded(repo(c).db, { nodeId, sessionName, createdAt: latest.created_at }, () => readProcessTableCensusNow().catch(() => null));
+}
+
 async function observeSeat(c: Context, rig: RigWithRelations, node: Node) {
   const dot = node.logicalId.indexOf(".");
   // Where restore would launch the seat: its binding's name, else the name its newest OpenRig-launched session ran under
@@ -238,8 +250,16 @@ async function observeSeat(c: Context, rig: RigWithRelations, node: Node) {
     }
     const presence = await tmux(c).probeSession(name);
     if (presence.state === "absent") return { state: "stopped", detail: "No live terminal", sessionName: name };
-    if (presence.state === "transport_unavailable") return { state: "transport_unavailable",
-      detail: "The terminal server is unavailable. Start/resume can attempt atomic creation; it cannot overwrite an existing terminal.", sessionName: name };
+    // This seat has no open terminal only when tmux says no server answers at its socket (nothing listens on it, or it's
+    // gone, as after a reboot) and the seat's recorded process is proven ended, the fresh launch's proof. A server can
+    // lose its socket file and keep running (an age cleanup of /tmp, say); a launch then would start a second agent on the
+    // same conversation. After a reboot the recorded process is gone, or its pid belongs to a later process. Any other
+    // answer, a seat with no recorded process included, leaves it unknown.
+    if (presence.state === "transport_unavailable") return isMissingTmuxServer(presence) && await recordedSeatProcessEnded(c, node.id, name)
+      ? { state: "transport_unavailable", serverMissing: true as const, sessionName: name,
+        detail: "No terminal server answers at this seat's socket and its last recorded process has ended, so this seat has no open terminal. Start/resume can create one; it cannot overwrite an existing terminal." }
+      : { state: "transport_unavailable", sessionName: name,
+        detail: "The terminal server couldn't be reached, so whether this seat has an open terminal isn't known. Start/resume can attempt atomic creation; it cannot overwrite an existing terminal." };
     const pane = await observeSolePane(tmux(c), name);
     if (!pane.ok) return { state: "unverified", detail: pane.detail, sessionName: name };
     if (node.runtime === "terminal") return { state: "running", detail: "Terminal is available", sessionName: name };
@@ -402,13 +422,13 @@ const idFree = (text: string, banked: string) => (redactDiagnostic(text, [banked
  *  leave), and a present agent, behind a gate or not, is compared by its proved native identity. Only another
  *  conversation is `changed`; one that can't be established is `unknown`, reported, and never read as the banked one. */
 async function currentConversation(c: Context, rigName: string, node: Node, refs: HistoryRefs, snapshot: Snapshot,
-  observed: { state: string; sessionName: string; idleShell?: true }): Promise<CurrentConversation> {
+  observed: { state: string; sessionName: string; idleShell?: true; serverMissing?: true }): Promise<CurrentConversation> {
   const banked = snapshot.data.sessions.find(row => row.nodeId === node.id && row.id === refs.historySessionId)?.resumeToken ?? null;
   const recorded = currentOriginal(repo(c).db, node.id);
   if (recorded.original && recorded.original !== banked) return { state: "changed", message: recordChanged(rigName) };
-  // No agent of this seat is present in a stopped seat, a proved-idle shell, or a kept name another seat runs under: the
-  // record decides there.
-  if (observed.state === "stopped" || observed.state === "address_conflict" || observed.idleShell) return recorded.original && recorded.original === banked
+  // No agent of this seat is present in a stopped seat, a proved-idle shell, a kept name another seat runs under, or with
+  // no server at its socket and its recorded process ended (observeSeat): the record decides there.
+  if (observed.state === "stopped" || observed.state === "address_conflict" || observed.idleShell || observed.serverMissing) return recorded.original && recorded.original === banked
     ? { state: "same", basis: "record" }
     : { state: "unknown", reason: recorded.candidates
       ? "This seat's record names more than one current session, so which conversation it holds isn't established."
@@ -492,7 +512,7 @@ async function reviewSelectedHistory(c: Context, retained = false) {
   }
   return c.json({ ok: true, contract: "startup-history.v1", ...(retained ? { intent: "resume-original" } : {}), rigId, nodeId, logicalId: facts.node.logicalId,
     snapshotId: refs.snapshotId, historySessionId: refs.historySessionId, history: selection.histories[0],
-    forecast, observed: { state: observed.state, sessionName: observed.sessionName },
+    forecast, observed: { state: observed.state, sessionName: observed.sessionName, ...("serverMissing" in observed ? { serverMissing: true } : {}) },
     settingsSource: { model: refs.keepModel ? { value: refs.keepModel, source: "kept_for_this_launch", insteadOf: facts.node.model ?? null }
       : { value: retained ? facts.node.model : capturedNode?.model ?? null, source: retained ? "current_node" : "snapshot" },
       ...(retained ? { cwd: { value: facts.node.cwd, source: "current_node" },
@@ -611,8 +631,15 @@ async function applySelectedHistory(c: Context, original = false) {
     const homePlan = homeRuntime ? selectedHomePlan(repo(c).db, nodeId, homeRuntime, selectedToken) : null;
     const bound = { review: state.review, native: state.native };
     const observed = await observeSeat(c, facts.rig, facts.node);
-    const conflict = observed.state === "address_conflict" ? observed.detail : null;
-    if (observed.state !== "stopped") return original ? partial(observed.state, conflict ?? "The current occupant is not established as the expected original. It was left untouched.") : c.json({ ok: false, code: observed.state, message: conflict ?? "The selected seat is running or its terminal state is uncertain. No resume was started." }, 409);
+    // A seat with no open terminal launches as any start or resume does: tmux creates its session atomically, never over
+    // an existing one. That holds for a stopped seat and for one whose server is gone with its recorded process ended
+    // (observeSeat; after a reboot, say); a transport answer that doesn't show that, or a terminal that couldn't be
+    // checked, starts nothing, and says so without suggesting an occupant.
+    const noTerminal = observed.state === "stopped" || "serverMissing" in observed;
+    const said = observed.state === "address_conflict" ? observed.detail
+      : observed.state === "transport_unavailable" ? "The terminal server couldn't be reached, so whether this seat has an open terminal isn't known. No resume was started. Start the terminal server once the seat is known to be gone (t in rig tui's seat list, or POST /api/startup/terminal), then choose again."
+      : observed.state === "unverified" ? "This seat's terminal couldn't be checked, so whether an agent runs there isn't known. No resume was started." : null;
+    if (!noTerminal) return original ? partial(observed.state, said ?? "The current occupant is not established as the expected original. It was left untouched.") : c.json({ ok: false, code: observed.state, message: said ?? "The selected seat is running or its terminal state is uncertain. No resume was started." }, 409);
     // The ordinary path keeps its daemon-account prerequisite. Original-only resume uses
     // the selected seat home at the existing native adapter; no daemon login is represented as its account proof.
     if (!original) {

@@ -8,16 +8,23 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { verifyCodexPaneProcess, verifyPaneIdleShell } from "../src/domain/native-process-lineage.js";
+import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 vi.mock("../src/domain/native-process-lineage.js", async (original) => {
   const actual = await original<typeof import("../src/domain/native-process-lineage.js")>();
   return { ...actual, verifyCodexPaneProcess: vi.fn(actual.verifyCodexPaneProcess), verifyPaneIdleShell: vi.fn(actual.verifyPaneIdleShell) };
 });
 vi.mock("../src/domain/kernel-boot.js", async (original) => ({ ...await original<typeof import("../src/domain/kernel-boot.js")>(), defaultProbeRuntimes: vi.fn(async () => ({ codex: "ok", claudeCode: "ok" })) }));
+// The process table a test sets for proving the seat's recorded process ended; the real one otherwise.
+const census = vi.hoisted(() => ({ rows: null as Array<Record<string, unknown>> | null }));
+vi.mock("../src/domain/process-table.js", async (original) => {
+  const actual = await original<typeof import("../src/domain/process-table.js")>();
+  return { ...actual, readProcessTableCensusNow: vi.fn(async () => census.rows ? { rows: census.rows, permissionHiddenPids: [] } : actual.readProcessTableCensusNow()) };
+});
 
 describe("startup consent and effect boundary", () => {
   let db: ReturnType<typeof createFullTestDb>;
   let setup: ReturnType<typeof createTestApp>;
-  beforeEach(() => { db = createFullTestDb(); setup = createTestApp(db); vi.mocked(defaultProbeRuntimes).mockResolvedValue({ codex: "ok", claudeCode: "ok" }); });
+  beforeEach(() => { census.rows = null; db = createFullTestDb(); setup = createTestApp(db); vi.mocked(defaultProbeRuntimes).mockResolvedValue({ codex: "ok", claudeCode: "ok" }); });
   afterEach(() => { vi.restoreAllMocks(); db.close(); });
   function seat() {
     const rig = setup.rigRepo.createRig("selected");
@@ -329,6 +336,22 @@ describe("startup consent and effect boundary", () => {
     const response = await post(rig.id, startupRevision(db, node));
     expect(await response.json()).toMatchObject({ ok: false, code: "transport_unavailable" });
     expect(launch).not.toHaveBeenCalled();
+  });
+  const unknownTerminal = { detail: "The terminal server couldn't be reached, so whether this seat has an open terminal isn't known. Start/resume can attempt atomic creation; it cannot overwrite an existing terminal." };
+  it.each([
+    ["is gone and the seat's recorded process has ended", "error connecting to /tmp/tmux-1000/default (No such file or directory)", false,
+      { serverMissing: true, detail: "No terminal server answers at this seat's socket and its last recorded process has ended, so this seat has no open terminal. Start/resume can create one; it cannot overwrite an existing terminal." }],
+    ["is gone but the seat's recorded process still runs", "error connecting to /tmp/tmux-1000/default (No such file or directory)", true, unknownTerminal],
+    ["can't be read", "error connecting to /tmp/tmux-1000/default (Permission denied)", false, unknownTerminal],
+  ])("says in the seat list when the terminal server %s", async (_label, cause, stillRuns, said) => {
+    const { rig, node, session } = seat();
+    new SeatIdentityStore(db).upsert({ nodeId: node.id, verdict: "verified", evidenceSource: null, reason: null,
+      evidence: { registeredPane: "%1", observedPid: 6161, observedPanePid: 6160, observedCommand: "codex", matchedLayer: 1 },
+      sessionName: session.sessionName, observedAt: new Date().toISOString() });
+    census.rows = stillRuns ? [{ pid: 6160, ppid: 1, executableName: "zsh", startedAt: "Sat Jan  1 12:00:00 2000", command: "zsh" }] : [];
+    vi.mocked(setup.tmuxAdapter.probeSession).mockResolvedValue({ state: "transport_unavailable", cause });
+    const observed = (await (await setup.app.request(`/api/startup/${rig.id}`)).json()).seats[0].observed;
+    expect(observed).toEqual({ state: "transport_unavailable", sessionName: "operator-agent@selected", ...said });
   });
   it("serializes repeated fresh requests and passes exact scope to the existing lifecycle", async () => {
     const { rig, node } = seat(); const revision = startupRevision(db, node);

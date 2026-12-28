@@ -1142,6 +1142,19 @@ describe("snapshot hydration over the §4.A reads (Phase 2)", () => {
     });
   });
 
+  it.each([
+    { verdict: "pane_missing", reason: "pane_exited" },
+    { verdict: "mismatch", reason: "process_identity_mismatch" },
+  ])("shows a seat detached at boot as detached, not needing attention, while it keeps its last $verdict observation", async verdict => {
+    const base = (FIXTURES["/api/rigs/01JRIG/nodes"] as Array<Record<string, unknown>>)[0]!;
+    const nodes = [{ ...base, logicalId: "dev.rebooted", sessionStatus: "detached", startupStatus: "ready",
+      lifecycleState: "recoverable", terminalActive: null, identityVerdict: verdict }];
+    const snap = await hydrateSnapshot(fixtureClient({}, { "/api/rigs/01JRIG/nodes": nodes }));
+    const agent = myrig(snap).pods[0]!.agents.find((row) => row.name === "dev.rebooted");
+    expect(agent?.status).toBe("detached");
+    expect(agent?.canRun).toBe(true);
+  });
+
   it("joins Specs↔Topology over existing reads: rig agentRefs + agent usedByRigs", async () => {
     const snap = await hydrateSnapshot(fixtureClient());
     expect(snap.specs.find((s) => s.name === "myrig")?.agentRefs).toEqual(["implementer", "qa-agent"]);
