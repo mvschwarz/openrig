@@ -1,12 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 
-// A catalog that appears between two looks at it (the project-inference race control below). Armed for one path, the first look
-// at it (whichever call makes it) runs as usual, then the path appears; unarmed, every call is the real one, unchanged.
-const catalogRace = vi.hoisted(() => ({ path: "", appear: () => {} }));
+// A catalog that changes between two looks at it (the catalog-read race controls below). Armed for one path (and, if named, one
+// call), the first such look runs as usual, then the change is made; unarmed, every call is the real one, unchanged.
+const catalogRace = vi.hoisted(() => ({ path: "", on: "" as string, appear: () => {} }));
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
   const watched = <K extends "existsSync" | "lstatSync" | "statSync" | "openSync">(name: K) => vi.fn((...args: unknown[]) => {
-    const armed = catalogRace.path !== "" && args[0] === catalogRace.path;
+    const armed = catalogRace.path !== "" && args[0] === catalogRace.path && (!catalogRace.on || catalogRace.on === name);
     let result: unknown, failure: unknown, failed = false;
     try { result = (actual[name] as (...a: unknown[]) => unknown)(...args); } catch (error) { failure = error; failed = true; }
     if (armed) { catalogRace.path = ""; catalogRace.appear(); }
@@ -44,6 +44,8 @@ import { queueTargetRepoSchema } from "../src/db/migrations/039_queue_target_rep
 import { queueItemSummarySchema } from "../src/db/migrations/044_queue_item_summary.js";
 import { i3IdentityProvenanceSchema } from "../src/db/migrations/067_i3_identity_provenance.js";
 import { EventBus } from "../src/domain/event-bus.js";
+import { listProjects } from "../src/domain/workspace/project-read.js";
+import { ProjectReadError } from "../src/domain/workspace/project-catalog.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { InboxHandler } from "../src/domain/inbox-handler.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
@@ -4097,6 +4099,40 @@ describe("queue routes", () => {
         expect(await create()).toEqual(["mission:pottery-website"]);
         expect(fs.lstatSync(catalog).isSymbolicLink()).toBe(true);   // the race happened: the link appeared mid-read
       } finally { catalogRace.path = ""; }
+    });
+
+    // A catalog path through a regular file (ENOTDIR) isn't an absent catalog: inference adds nothing, and the write still lands.
+    it("a catalog path through a regular file adds no project", async () => {
+      temporaryWorkspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "openrig-project-from-mission-notdir-")));
+      fs.writeFileSync(path.join(temporaryWorkspace, "project.yaml"), "id: solo\n");
+      fs.mkdirSync(path.join(temporaryWorkspace, "missions", "pottery-website", "slices", "01-site"), { recursive: true });
+      fs.writeFileSync(path.join(temporaryWorkspace, "missions", "pottery-website", "SPEC.md"), "# Pottery website\n");
+      fs.writeFileSync(path.join(temporaryWorkspace, "settings"), "a plain file\n");
+      const catalog = path.join(temporaryWorkspace, "settings", "workspace.yaml");
+      app = buildApp({ eventBus: bus, queueRepo, inboxHandler: inbox, outboxHandler: outbox,
+        settingsStore: { resolveOne: (key) => ({ value: key === "workspace.root" ? temporaryWorkspace : key === "workspace.catalog_path" ? catalog : null }) } });
+      const res = await app.request("/api/queue/create", { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "lead@starter" },
+        body: JSON.stringify({ sourceSession: "lead@starter", destinationSession: "build@starter", body: "build v1", tags: ["mission:pottery-website"], nudge: false }) });
+      expect([200, 201]).toContain(res.status);
+      expect(queueRepo.getById(((await res.json()) as { qitemId: string }).qitemId)!.tags).toEqual(["mission:pottery-website"]);
+    });
+
+    // The default catalog read keeps its order: a catalog that's there and won't read is invalid, even if it's gone right after the
+    // failed read, never taken for no catalog (which would put the workspace in its place).
+    it.skipIf(process.platform === "win32")("a default catalog read that fails stays invalid when the catalog is removed right after", async () => {
+      temporaryWorkspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "openrig-catalog-read-then-gone-")));
+      fs.writeFileSync(path.join(temporaryWorkspace, "project.yaml"), "id: solo\n");
+      const catalog = path.join(temporaryWorkspace, "workspace.yaml");
+      execFileSync("mkfifo", [catalog]);   // there, but not a regular file: the read fails
+      const c = { get: () => ({ resolveOne: (key: string) => ({ value: key === "workspace.root" ? temporaryWorkspace : key === "workspace.catalog_path" ? catalog : null }) }) };
+      try {
+        catalogRace.path = catalog; catalogRace.on = "openSync";
+        catalogRace.appear = () => fs.rmSync(catalog);
+        let code = "";
+        try { listProjects(c as never); } catch (error) { code = (error as ProjectReadError).code; }
+        expect(code).toBe("workspace_catalog_invalid");
+        expect(fs.existsSync(catalog)).toBe(false);   // the removal happened, right after the open
+      } finally { catalogRace.path = ""; catalogRace.on = ""; }
     });
 
     it("selects the seat's project as work-install does, or says why none was selected (#3320)", async () => {

@@ -26,17 +26,20 @@ export function yamlObject(file: string, text?: string): Record<string, any> {
  *  absent, as it always has. A strict read (project inference) refuses it, so only a catalog that isn't there at all gets the
  *  uncatalogued fallback. */
 export type CatalogReadOptions = { strict?: boolean };
-const absentCodes = new Set(["ENOENT", "ENOTDIR"]);
-/** The catalog's text, or null for no catalog, decided by one open. Only when that open finds nothing does a strict read
- *  look at the path again: if something is there by then (a link to nothing, or a file that appeared after the open), the
- *  read is refused rather than taken for an absent catalog. Whatever happens after this read isn't seen, as for any read. */
+/** The catalog's text, or null for no catalog.
+ *  The default read keeps its order: a path existsSync calls absent is no catalog, and one that's there but won't read is invalid.
+ *  A strict read decides by one open instead. Only when that open finds nothing (ENOENT) does it look at the path again, and
+ *  only nothing there then is no catalog. Anything else, such as a link to nothing, a file that appeared after the open, or a path
+ *  through a regular file (ENOTDIR), is refused rather than taken for an absent catalog. What happens after the read isn't seen,
+ *  as for any read. */
 function catalogText(catalogPath: string, options: CatalogReadOptions = {}): string | null {
+  if (!options.strict) {
+    if (!fs.existsSync(catalogPath)) return null;
+    try { return readRegularText(catalogPath); } catch (error) { throw new ProjectReadError("workspace_catalog_invalid", `${catalogPath}: ${(error as Error).message}`); }
+  }
   try { return readRegularText(catalogPath); } catch (error) {
-    // The default read keeps its old rule: what existsSync calls absent is no catalog; anything else that won't read is invalid.
-    if (!options.strict) { if (!fs.existsSync(catalogPath)) return null; throw new ProjectReadError("workspace_catalog_invalid", `${catalogPath}: ${(error as Error).message}`); }
-    const code = (error as NodeJS.ErrnoException).code;
-    if (!code || !absentCodes.has(code)) throw new ProjectReadError("workspace_catalog_invalid", `${catalogPath}: ${(error as Error).message}`);
-    try { fs.lstatSync(catalogPath); } catch (again) { if (absentCodes.has((again as NodeJS.ErrnoException).code ?? "")) return null; }
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new ProjectReadError("workspace_catalog_unreadable", `${catalogPath}: ${(error as Error).message}`);
+    try { fs.lstatSync(catalogPath); } catch (again) { if ((again as NodeJS.ErrnoException).code === "ENOENT") return null; }
     throw new ProjectReadError("workspace_catalog_unreadable", `${catalogPath} is there but can't be read as a file`);
   }
 }
