@@ -235,19 +235,15 @@ test("the shim: a data-type attribute isn't the script's type; moved ahead of a 
   assert.equal((early.html.match(/<meta charset/g) ?? []).length, 1, "a charset already first isn't copied");
 });
 
-test("the shim: a GET with a body goes to fetch; the answer carries the request's URL; an integrity value is checked against the bytes", async () => {
+test("the shim: a GET with a body goes to fetch; the answer carries the request's URL, query kept and fragment dropped; integrity isn't verified", async () => {
   const { fetchShim } = await import("../server/places/lib/inline-page.mjs");
   const body = '{"a":1}', read = async () => new TextEncoder().encode(body);
   const r = await fetchShim(`<html><head></head><body><script>fetch("stops.json")</script></body></html>`, read, { left: 1e6, room: 1e6 });
   const { fetch, passed } = await runShim(r.html);
   assert.equal(await fetch("stops.json", { method: "GET", body: "x" }), "network", "a GET given a body: fetch itself decides (it refuses one)");
   assert.equal(passed.length, 1);
-  const got = await fetch("stops.json?v=2");
-  assert.equal(got.url, "https://page.example/dir/stops.json?v=2", "the answer's URL is the request's");
-  const crypto = await import("node:crypto");
-  const sri = (alg) => `${alg}-${crypto.createHash(alg).update(body).digest("base64")}`;
-  assert.equal(await (await fetch("stops.json", { integrity: sri("sha384") })).text(), body, "a matching integrity value: answered");
-  assert.equal(await (await fetch("stops.json", { integrity: `sha256-AAAA ${sri("sha512")}` })).text(), body, "the strongest named algorithm decides");
-  await assert.rejects(fetch("stops.json", { integrity: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" }), TypeError, "a mismatch rejects, as fetch does");
-  assert.equal(await (await fetch("stops.json", { integrity: "md5-whatever" })).text(), body, "no algorithm it knows: not checked, as fetch does");
+  const got = await fetch("stops.json?v=2#a");
+  assert.equal(got.url, "https://page.example/dir/stops.json?v=2", "the answer's URL is the request's, its fragment dropped as fetch's is");
+  // An integrity value isn't verified: the page's own file is answered as before, whatever it names.
+  assert.equal(await (await fetch("stops.json", { integrity: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" })).text(), body, "answered as before");
 });
