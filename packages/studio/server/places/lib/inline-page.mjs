@@ -413,12 +413,21 @@ export async function fetchShim(html, read, bounds) {
   if (!n) return null;
   // The script reads only its own map; a name is matched against the page's own address, so "stops.json", "./stops.json?x=1" and
   // new URL("stops.json", location) all answer. A request for anything else goes as it would, before its options are read; one that isn't
-  // a GET (by its init, else by the Request's own method) too; one whose signal is already aborted rejects, as fetch does.
+  // a GET (by its init, else by the Request's own method), or a GET given a body, goes there too (fetch itself refuses a GET with a body);
+  // one whose signal is already aborted rejects, as fetch does. The answer carries the request's URL, and an integrity value is checked
+  // against the embedded bytes (the strongest of sha256/384/512 named), rejecting on a mismatch as fetch does.
   const script = `<script>(()=>{const F=${JSON.stringify(files).replace(/</g, "\\u003c")};const at={};for(const k in F){try{at[new URL(k,document.baseURI).href]=F[k]}catch{}}`
-    + `const R=typeof Request==="function"?Request:null;const of=(i)=>{try{const u=new URL(R&&i instanceof R?i.url:String(i),document.baseURI);u.search="";u.hash="";return at[u.href]}catch{return undefined}};`
-    + `const go=window.fetch&&window.fetch.bind(window);window.fetch=(i,o)=>{const f=of(i);if(!f)return go(i,o);const q=R&&i instanceof R,m=String((o&&o.method)||(q?i.method:"GET")).toUpperCase();if(m!=="GET")return go(i,o);`
+    + `const R=typeof Request==="function"?Request:null;const full=(i)=>{try{return new URL(R&&i instanceof R?i.url:String(i),document.baseURI).href}catch{return ""}};`
+    + `const of=(i)=>{try{const u=new URL(full(i));u.search="";u.hash="";return at[u.href]}catch{return undefined}};`
+    + `const go=window.fetch&&window.fetch.bind(window);window.fetch=(i,o)=>{const f=of(i);if(!f)return go(i,o);const q=R&&i instanceof R,m=String((o&&o.method)||(q?i.method:"GET")).toUpperCase();if(m!=="GET"||(o&&o.body!=null))return go(i,o);`
     + `const g=(o&&o.signal)||(q?i.signal:null);if(g&&g.aborted)return Promise.reject(g.reason!==undefined?g.reason:new DOMException("The operation was aborted.","AbortError"));`
-    + `const s=atob(f[1]),b=new Uint8Array(s.length);for(let j=0;j<s.length;j++)b[j]=s.charCodeAt(j);return Promise.resolve(new Response(b,{status:200,headers:{"content-type":f[0]}}))}})();</script>`;
+    + `const s=atob(f[1]),b=new Uint8Array(s.length);for(let j=0;j<s.length;j++)b[j]=s.charCodeAt(j);`
+    + `const done=()=>{const r=new Response(b,{status:200,headers:{"content-type":f[0]}});try{Object.defineProperty(r,"url",{value:full(i)})}catch{}return r};`
+    + `const it=String((o&&o.integrity)||(q?i.integrity:"")||"").trim(),A=["sha256","sha384","sha512"];`
+    + `const w=it.split(/\\s+/).map((x)=>/^(sha256|sha384|sha512)-([A-Za-z0-9+/]+={0,2})/.exec(x)).filter(Boolean);if(!w.length)return Promise.resolve(done());`
+    + `const top=Math.max(...w.map((x)=>A.indexOf(x[1]))),use=w.filter((x)=>A.indexOf(x[1])===top),alg="SHA-"+A[top].slice(3);`
+    + `return crypto.subtle.digest(alg,b).then((d)=>{let t="";for(const c of new Uint8Array(d))t+=String.fromCharCode(c);const h=btoa(t);`
+    + `if(use.some((x)=>x[2]===h))return done();throw new TypeError("Failed to fetch: the integrity value doesn't match")})}})();</script>`;
   // At the top of <head> (else right after <html>, else at the start), found by the same scanner, so a <head> in a comment isn't it; after
   // the page's own charset declaration when it has one (<meta charset>, or the http-equiv form), so the charset stays where the browser
   // looks for it (its first 1024 bytes).

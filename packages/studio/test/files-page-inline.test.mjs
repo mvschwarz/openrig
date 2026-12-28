@@ -190,7 +190,7 @@ const runShim = async (html) => {
   const src = /<script>(\(\(\)=>\{const F=[\s\S]*?)<\/script>/.exec(html)[1];
   const passed = [];
   const win = { fetch: async (i, o) => { passed.push([i, o]); return "network"; } };
-  vm.runInNewContext(src, { window: win, document: { baseURI: "https://page.example/dir/index.html" }, URL, Request, Response, Uint8Array, atob, Promise, String, JSON, DOMException });
+  vm.runInNewContext(src, { window: win, document: { baseURI: "https://page.example/dir/index.html" }, URL, Request, Response, Uint8Array, atob, btoa, Promise, String, JSON, DOMException, TypeError, Math, crypto: globalThis.crypto, Object });
   return { fetch: win.fetch, passed };
 };
 
@@ -233,4 +233,21 @@ test("the shim: a data-type attribute isn't the script's type; moved ahead of a 
   assert.match(equiv.html, /^<html><head><meta http-equiv="Content-Type" content="text\/html; charset=utf-8"><script>\(\(\)=>/, "the http-equiv form too");
   const early = await fetchShim(`<html><head><meta charset="utf-8"><script>fetch("a.json")</script></head></html>`, read, { left: 1e6, room: 1e6 });
   assert.equal((early.html.match(/<meta charset/g) ?? []).length, 1, "a charset already first isn't copied");
+});
+
+test("the shim: a GET with a body goes to fetch; the answer carries the request's URL; an integrity value is checked against the bytes", async () => {
+  const { fetchShim } = await import("../server/places/lib/inline-page.mjs");
+  const body = '{"a":1}', read = async () => new TextEncoder().encode(body);
+  const r = await fetchShim(`<html><head></head><body><script>fetch("stops.json")</script></body></html>`, read, { left: 1e6, room: 1e6 });
+  const { fetch, passed } = await runShim(r.html);
+  assert.equal(await fetch("stops.json", { method: "GET", body: "x" }), "network", "a GET given a body: fetch itself decides (it refuses one)");
+  assert.equal(passed.length, 1);
+  const got = await fetch("stops.json?v=2");
+  assert.equal(got.url, "https://page.example/dir/stops.json?v=2", "the answer's URL is the request's");
+  const crypto = await import("node:crypto");
+  const sri = (alg) => `${alg}-${crypto.createHash(alg).update(body).digest("base64")}`;
+  assert.equal(await (await fetch("stops.json", { integrity: sri("sha384") })).text(), body, "a matching integrity value: answered");
+  assert.equal(await (await fetch("stops.json", { integrity: `sha256-AAAA ${sri("sha512")}` })).text(), body, "the strongest named algorithm decides");
+  await assert.rejects(fetch("stops.json", { integrity: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" }), TypeError, "a mismatch rejects, as fetch does");
+  assert.equal(await (await fetch("stops.json", { integrity: "md5-whatever" })).text(), body, "no algorithm it knows: not checked, as fetch does");
 });
