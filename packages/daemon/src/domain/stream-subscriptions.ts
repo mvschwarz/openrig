@@ -74,6 +74,15 @@ export function unsubscribe(db: Database.Database, reader: string): boolean {
   return db.prepare("DELETE FROM stream_subscriptions WHERE reader_session = ?").run(reader).changes > 0;
 }
 
+/** Rename only exact self-id filters; authored topics and the cursor remain the reader's own. */
+export function carrySubscription(db: Database.Database, from: string, to: string, oldLogical: string, newLogical: string): void {
+  const subscription = getSubscription(db, from);
+  if (!subscription) return;
+  const ids = new Map([[from, to], [from.split("@")[0]!, to.split("@")[0]!], [oldLogical, newLogical]]);
+  const tags = [...new Set(subscription.hintTags.map(tag => ids.get(tag) ?? tag))];
+  db.prepare("UPDATE stream_subscriptions SET reader_session=?, hint_tags=? WHERE reader_session=?").run(to, JSON.stringify(tags), from);
+}
+
 /** The subscription's match over unarchived items after a position. */
 function matching(s: StreamSubscription, after: Position): { where: string; params: unknown[] } {
   const parts: string[] = [];

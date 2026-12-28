@@ -29,7 +29,7 @@ import { whoamiRoutes } from "../src/routes/whoami.js";
 import { WhoamiService } from "../src/domain/whoami-service.js";
 import { TranscriptStore } from "../src/domain/transcript-store.js";
 import { subscribe, listSubscriptions } from "../src/domain/stream-subscriptions.js";
-import { DEFAULT_CONFIG, loadConfig, saveConfig } from "../src/domain/gateway/slack/config.js";
+import { DEFAULT_CONFIG, configPathFor, loadConfig, saveConfig } from "../src/domain/gateway/slack/config.js";
 import { applySeatRenameConfigMove } from "../src/domain/seat-rename-config.js";
 
 describe("the native rename API", () => {
@@ -96,6 +96,39 @@ describe("the native rename API", () => {
     expect(settings.resolveOne("agents.operator_session").value).toBe(destination);
     expect(loadConfig(home)).toMatchObject({inboundDestination:destination,channelMap:[{match:destination,channel:"C1",inbound:destination}],
       outboundDestinations:[destination,"dev-peer@demo"]});
+  });
+
+  it.each(["collision", "newer map field", "newer reactions", "newer unfurl"])("refuses unsavable Slack changes before committing: %s", async kind => {
+    const cfg = { ...DEFAULT_CONFIG, inboundDestination: source,
+      channelMap: [{ match: source, channel: "C1" }, ...(kind === "collision" ? [{ match: destination, channel: "C2" }] : [])],
+      ...(kind === "newer reactions" ? { reactions: "future" } : {}), ...(kind === "newer unfurl" ? { unfurl: "future" } : {}) };
+    if (kind === "newer map field") Object.assign(cfg.channelMap[0]!, { futurePolicy: true });
+    writeFileSync(configPathFor(home), JSON.stringify(cfg));
+    const before = readFileSync(configPathFor(home), "utf8");
+    const preview = await request({ source, to: "build.maker", dryRun: true });
+    expect(preview.status).toBe(200);
+    const plan = await preview.json();
+    expect(plan.readiness.canApply).toBe(false);
+    expect(plan.configurationBlocked).toEqual([expect.stringMatching(/Slack.*(two entries|futurePolicy|reactions|unfurl)/)]);
+    expect((await request({ source, to: "build.maker", renameId: "unsavable-slack", reason: "role", operator: "owner@demo" })).status).toBe(409);
+    expect(rigs.getRig(rigId)!.nodes.find(n => n.id === nodeId)?.logicalId).toBe("dev.maker");
+    expect(db.prepare("SELECT 1 FROM seat_renames").get()).toBeUndefined();
+    expect(readFileSync(configPathFor(home), "utf8")).toBe(before);
+  });
+
+  it.each(["tmux", "external_cli"] as const)("reserves the former session against %s claims until recovery finishes", async attachmentType => {
+    new SettingsStore(join(home, "config.json")).set("agents.operator_session", source);
+    const service = new SeatRenameLifecycle(db, new SeatAddressIdentity(db, queue, new WatchdogJobsRepository(db)),
+      tmux.deliveryGuard!, tmux, { native: { home, transcriptsRoot: join(home, "transcripts"), invalidate,
+        applyConfigMove: () => { throw new Error("interrupt-before-config"); } } });
+    await expect(service.apply({ renameId: "reserved-external", plan: await service.preview(nodeId, "build.maker"),
+      reason: "role", actor: "owner@demo" })).rejects.toThrow("interrupt-before-config");
+    const other = add("ops.imported", "ops-imported@demo");
+    sessions.updateBinding(other.id, { attachmentType, ...(attachmentType === "external_cli" ? { externalSessionName: "ops-imported@demo" } : {}) });
+    expect(() => sessions.registerClaimedSession(other.id, source)).toThrow(/unfinished rename/);
+    expect(sessions.getSessionsForRig(rigId).filter(s => s.nodeId === other.id).map(s => s.sessionName)).toEqual(["ops-imported@demo"]);
+    expect((await request({ source, to: "build.maker", renameId: "reserved-external", reason: "role", operator: "owner@demo" })).status).toBe(200);
+    expect(sessions.registerClaimedSession(other.id, source).sessionName).toBe(source);
   });
 
   it("names an external launch override in preview without changing it", async () => {

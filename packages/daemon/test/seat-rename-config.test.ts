@@ -98,6 +98,15 @@ describe("rename's native configuration moves", () => {
     expect(settings.explicitValues(key)).toEqual([]);
   });
 
+  it.each([["operator-agent@kernel", "agents.operator_session"], ["advisor-lead@kernel", "agents.advisor_session"],
+    ["queue-worker@kernel", "stream.intake"]] as const)("keeps a reset to the renamed default working: %s", (from, key) => {
+    settings.set(key, from);
+    const plan = preview(from);
+    settings.reset(key);
+    plan.moves.forEach(move => applySeatRenameConfigMove(move, from, next));
+    expect(settings.resolveOne(key).value).toBe(next);
+  });
+
   it("rejects unreadable native config and unrecognized recorded moves", () => {
     writeFileSync(configPathFor(home), "{broken");
     expect(() => preview()).toThrow(/Cannot inspect Slack settings/);

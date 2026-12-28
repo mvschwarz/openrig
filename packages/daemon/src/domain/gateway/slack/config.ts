@@ -113,7 +113,7 @@ function validateLevel(field: string, value: unknown): asserts value is OwnerNot
 
 /** `reading`: a channel-map entry field written by a newer OpenRig is ignored (and reported by
  *  staticReadiness and the gateway log) rather than failing the connector after a downgrade. */
-function validateConfig(cfg: SlackConnectorConfig, opts: { reading?: boolean } = {}): void {
+export function validateConfig(cfg: SlackConnectorConfig, opts: { reading?: boolean } = {}): void {
   validateLevel("minimumLevelThatPosts", cfg.minimumLevelThatPosts);
   validateLevel("minimumLevelThatInterrupts", cfg.minimumLevelThatInterrupts);
   validateChannelMap(cfg, { allowUnknownFields: opts.reading });

@@ -137,6 +137,27 @@ describe("#192 channel map through the real Slack wire", () => {
     expect(wire.seatRenameMoves!(from,to)).toEqual([]);
   });
 
+  it("refuses a running map collision before mutating the wire, even when the saved map was cleared", () => {
+    const from = "dev-maker@demo", to = "build-maker@demo";
+    rewire([{ match: from, channel: "C1" }, { match: to, channel: "C2" }]);
+    saveConfig({ ...DEFAULT_CONFIG }, home);
+    const plan = previewSeatRenameConfiguration(from, to, { home, liveSlack: (a, b) => wire.seatRenameMoves!(a, b) });
+    expect(plan.blocked).toEqual([expect.stringMatching(/Running Slack gateway.*two entries/)]);
+    expect(() => wire.applySeatRenameMove!({ kind: "gateway", key: "channelMap[0].match", from, to })).toThrow(/two entries/);
+    // No partial live mutation: changing a different field still sees the original named route.
+    expect(wire.seatRenameMoves!(from, "other-maker@demo")).toEqual([{ kind: "gateway", key: "channelMap[0].match", from, to: "other-maker@demo" }]);
+  });
+
+  it("carries the running default's same seat after the saved receiver changes", () => {
+    const from = "operator-agent@kernel", to = "ops-agent@kernel";
+    rewire(undefined);
+    const moves = wire.seatRenameMoves!(from, to);
+    expect(moves).toContainEqual({ kind: "gateway", key: "inbound", from, to });
+    new SettingsStore(join(home, "config.json")).set("agents.operator_session", "another-agent@kernel");
+    moves.forEach(move => wire.applySeatRenameMove!(move));
+    expect(wire.status!().inboundRouting).toMatchObject({ destination: to });
+  });
+
   it("a late post response keeps its admitted owner when the ask closes, its seat is renamed and the old name is reused", async () => {
     const rigs = new RigRepository(db), sessions = new SessionRegistry(db);
     const rig = rigs.createRig("rename-demo"), node = rigs.addNode(rig.id, "dev.maker", { runtime: "codex" });

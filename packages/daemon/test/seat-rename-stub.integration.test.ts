@@ -79,7 +79,12 @@ describe("a stopped stub seat's native rename journey", () => {
         expect(stored.prepare("SELECT COUNT(*) AS n FROM seat_renames WHERE rename_id='native-journey'").get()).toEqual({ n: 1 });
         expect(stored.prepare("SELECT destination_session,return_route FROM queue_items WHERE qitem_id=?").get(row.qitemId)).toEqual({ destination_session: to, return_route: to });
       } finally { stored.close(); }
-    } catch (error) { primaryFailure = error; throw error; }
+    } catch (error) {
+      primaryFailure = error;
+      const log = join(scaffold.openrigHome, "daemon.log");
+      if (existsSync(log)) console.error("Scenario daemon log before teardown:\n" + readFileSync(log, "utf8").slice(-16_000));
+      throw error;
+    }
     finally {
       try {
         if (up) {

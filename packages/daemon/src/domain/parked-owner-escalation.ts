@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
-import { isHandoffKeptState, isTerminalState, type QueueRepository } from "./queue-repository.js";
+import { isHandoffKeptState, isTerminalState, type QueueItem, type QueueRepository } from "./queue-repository.js";
 import { resolveSessionNodeId } from "./queue-owner.js";
 import { resolveEscalationOwner } from "./escalation-owner.js";
 import { resolveDefaultReceiver } from "./default-receiver.js";
@@ -17,8 +17,8 @@ const SOURCE_TAG = "parked-owner-source:";
 /** Who hears that a delivered reminder's row is still unclaimed: the row's creator when that is a local seat, else the
  *  parked seat's escalation owner, else the default receiver, else the registered person. Skip known terminal seats and the parked seat itself,
  *  under any of its addresses (its physical session or its derived sender address). */
-export function unclaimedReminderRecipient(db: Database.Database, queue: QueueRepository, seat: string, creator: string | null, qitemId?: string): string {
-  creator = creator === null ? null : queueCreatorAddress(db, creator, qitemId);
+export function unclaimedReminderRecipient(db: Database.Database, queue: QueueRepository, seat: string, row: Pick<QueueItem, "qitemId" | "sourceSession"> | null): string {
+  const creator = row === null ? null : queueCreatorAddress(db, row);
   const usable = (candidate: string | null | undefined): candidate is string => !!candidate && candidate !== seat
     && physicalSessionName(db, candidate) !== physicalSessionName(db, seat) && queue.acceptsDestination(candidate)
     && !isTerminalSeat(db, physicalSessionName(db, candidate));
@@ -39,7 +39,7 @@ export async function escalateUnclaimedReminder(db: Database.Database, queue: Qu
     const row = queue.getById(qitemId);
     // A notice like this one is never escalated in turn, so two idle seats can't pass notices back and forth.
     if (row?.tags?.includes(PARKED_UNCLAIMED_TAG)) continue;
-    const recipient = unclaimedReminderRecipient(db, queue, input.seat, row?.sourceSession ?? null, row?.qitemId);
+    const recipient = unclaimedReminderRecipient(db, queue, input.seat, row);
     byRecipient.set(recipient, [...(byRecipient.get(recipient) ?? []), qitemId]);
   }
   const seat = shellQuote(input.seat);

@@ -4484,7 +4484,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
       retryScrubbedLocal = verifyBeforeCreate?.() === "retry-scrubbed-local";
       const late = input.qitemId ? this.lateAnswerForDelivery(input.qitemId) : undefined;
       if (late && (input.identityProvenance !== "transport:v1" && input.identityProvenance !== "principal:v1"
-        || input.sourceSession !== late.lead || input.destinationSession !== late.recipient || input.humanIntent !== "update"
+        || input.sourceSession !== this.lateAnswerLead(late) || input.destinationSession !== late.recipient || input.humanIntent !== "update"
         || late.queued && !this.getById(late.delivery_id))) {
         throw new QueueRepositoryError("late_answer_refused", "Use this delivery id from the selected lead as an update to the recorded person.");
       }
@@ -4810,6 +4810,14 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     return this.db.prepare<[string], LateAnswerRecord>(`SELECT * FROM queue_late_answers WHERE ${key} = ?`).get(id);
   }
 
+  /** The question's recorded destination owns follow-ups, including after a staged delivery or a historical close. */
+  private lateAnswerLead(late: LateAnswerRecord): string {
+    const owner = detectTable(this.db, "queue_seat_owners") ? this.db.prepare(
+      "SELECT destination_node_id AS nodeId FROM queue_seat_owners WHERE qitem_id=?").get(late.question_id) as
+      { nodeId: string | null } | undefined : undefined;
+    return this.retainedSeatAddress(late.question_id, late.lead, owner, "destination");
+  }
+
   private lateAnswerForDelivery(id: string): LateAnswerRecord | undefined {
     return id.startsWith(LATE_ANSWER_PREFIX) ? this.lateAnswerRecord("delivery_id", id) : undefined;
   }
@@ -4870,7 +4878,8 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
   /** Read only words supplied by this close, checking lead provenance for late answers. No answer text is copied. */
   conversationAnswerResolution(item: QueueItem, closing: QueueTransition): string | null {
     const late = this.lateAnswerRecord("question_id", item.qitemId);
-    if (late && (item.destinationSession !== late.lead || closing.actorSession !== late.lead
+    const recordedLead = late?.answer_transition_id === closing.transitionId ? item.destinationSession : late?.lead;
+    if (late && (item.destinationSession !== recordedLead || closing.actorSession !== recordedLead
       || (closing.identityProvenance !== "transport:v1" && closing.identityProvenance !== "principal:v1"))) return null;
     const answer = this.db.prepare<[string, number], { answer_resolution_start: number; answer_resolution_end: number }>(`SELECT answer_resolution_start, answer_resolution_end
       FROM queue_answer_questions WHERE question_id = ? AND answer_transition_id = ?`).get(item.qitemId, closing.transitionId);
@@ -4905,7 +4914,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     const { queued, outcome } = this.lateAnswerDelivery(late, answer, recipient);
     const manual = (late.queued && (item.resolution !== null || !isBlockerLive(item.state)))
       || recipient !== "registered"
-      || (late.stopped && (!isBlockerLive(item.state) || item.destinationSession !== late.lead));
+      || (late.stopped && (!isBlockerLive(item.state) || item.destinationSession !== this.lateAnswerLead(late)));
     const state = queued ? "queued" : manual ? "manual-required" : late.stopped ? "waiting-for-answer" : "waiting";
     const followUp = this.lateAnswerFollowUp(late);
     return { deliveryId: late.delivery_id, recipient: late.recipient, state, hasAnswer: answer !== null,
@@ -4978,13 +4987,17 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
 
   private lateAnswerFollowUp(late: LateAnswerRecord): QueueItem | null {
     const followUp = this.getById(`${late.delivery_id}-follow-up`);
-    return followUp?.sourceSession === OPENRIG_SENDER && followUp.destinationSession === late.lead ? followUp : null;
+    if (followUp?.sourceSession !== OPENRIG_SENDER) return null;
+    const owner = this.db.prepare("SELECT destination_node_id AS nodeId FROM queue_seat_owners WHERE qitem_id=?")
+      .get(followUp.qitemId) as { nodeId: string | null } | undefined;
+    return this.retainedSeatAddress(followUp.qitemId, followUp.destinationSession, owner, "destination") === this.lateAnswerLead(late) ? followUp : null;
   }
 
   private createLateAnswerFollowUp(late: LateAnswerRecord): PersistedEvent | undefined {
     const id = `${late.delivery_id}-follow-up`;
-    if (this.getById(id) || !this.canRecordDestination(late.lead)) return undefined;
-    return this.createWithinTransaction({ qitemId: id, sourceSession: OPENRIG_SENDER, destinationSession: late.lead,
+    const lead = this.lateAnswerLead(late);
+    if (this.getById(id) || !this.canRecordDestination(lead)) return undefined;
+    return this.createWithinTransaction({ qitemId: id, sourceSession: OPENRIG_SENDER, destinationSession: lead,
       summary: "Follow up on a question after its caller stopped waiting",
       body: `Check the answer and delivery status for ${late.question_id}. Record an answer on the question as usual. To send its first update manually, use ${late.delivery_id}. If that update already holds earlier or different text, check its receipt before deciding how to send a correction.`,
       chainOfRecord: [late.question_id], nudge: false }).persistedEvent;
@@ -5059,10 +5072,11 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     const answer = this.authorizedLateAnswer(item, late);
     if (answer === null) return undefined;
     return this.db.transaction(() => {
-      const staged = this.createWithinTransaction({ qitemId: late.delivery_id, sourceSession: late.lead,
+      const lead = this.lateAnswerLead(late);
+      const staged = this.createWithinTransaction({ qitemId: late.delivery_id, sourceSession: lead,
         destinationSession: late.recipient, humanIntent: "update", body: answer, summary: "Answer to your question",
         chainOfRecord: [item.qitemId] });
-      this.stageWakeIntent(staged.qitemId, late.lead, late.recipient, null, undefined);
+      this.stageWakeIntent(staged.qitemId, lead, late.recipient, null, undefined);
       this.markLateAnswerQueued(late);
       return staged;
     })();
@@ -7027,7 +7041,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
       && input.closureReason === "no-follow-on" && input.actorSession === qitem.destinationSession
       && (input.identityProvenance === "transport:v1" || input.identityProvenance === "principal:v1")) {
       const late = this.lateAnswerRecord("question_id", qitem.qitemId);
-      if (late?.lead === input.actorSession) {
+      if (late && this.lateAnswerLead(late) === input.actorSession) {
         if (nextResolution !== null && qitem.resolution === null && late.answer_transition_id === null
           && this.originalLateAnswerClose(qitem.qitemId, transition.transitionId)) {
           this.db.prepare("UPDATE queue_late_answers SET answer_transition_id = ? WHERE question_id = ?").run(transition.transitionId, qitem.qitemId);

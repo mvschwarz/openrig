@@ -36,7 +36,8 @@ cutover. Preview exposes grant names and seat references; credential bytes and c
 If a later preflight fails, harmless identity pins can remain: they still name the same current seats.
 
 Every saved session row using a released source address moves to the new name; other old spellings stay with the seat and are not freed.
-Pending late-answer leads, stream subscriptions and unapplied stream dispositions follow the renamed seat.
+Late-answer readers resolve the question's recorded owner; saved lead and closing names stay historical, so existing answers remain readable.
+Stream subscriptions (including exact self-ID filter tags) and unapplied stream dispositions follow the renamed seat; other topic tags stay unchanged.
 Creator notices use the item's minting generation when known; an unknown released creator uses existing recovery recipients.
 
 Native host settings and Slack routes move through their existing writers. The same recorded list updates the running
@@ -44,6 +45,8 @@ gateway in place, without a connector or daemon restart. Built-in receiver defau
 The six host settings are `agents.operator_session`, `agents.advisor_session`, `workspace.operator_seat_name`, `acp.to`,
 `stream.intake` and `policies.idle_gate_qitem.opt_in_sessions`. Recovery replaces only references that still name the old
 seat, preserving other edits, added list members and shifted Slack map entries. Preview and result retain the recorded list.
+Resetting a renamed receiver to its default still follows that same seat, as does a running gateway that held its old name.
+Preview checks the proposed saved and running Slack configuration with the writer's strict validation; an unsavable map or newer-version field blocks the rename before it commits.
 
 The short file list uses rename on one filesystem: the public topology seat folder, OpenRig transcript log, current
 and legacy telemetry sidecars, default compaction history folders, the per-seat post-compaction instruction file,

@@ -11,6 +11,7 @@ import type { ClaudeLaunchedProcess, ClaudeResumeRotation } from "./native-proce
 import { parseClaudeLaunchRecord, type ClaudeLaunchRecord } from "./claude-launch-record.js";
 import { reusedStatement } from "../db/reused-statement.js";
 import { launchAttemptAt, readLaunchResult } from "./community-harness-launch-result.js";
+import { assertNoPendingSeatAddressReuse } from "./seat-rename-paths.js";
 import type { SessionContinuity, SessionRecap } from "./native-session-history.js";
 
 // GHOST-STAGE atom-B (P12 3548d8eb) — the occupant-generation tenure.
@@ -364,6 +365,7 @@ export class SessionRegistry {
       throw new SessionAddressConflict(logical);
     }
     const proposed = tmux ? [sessionName, logical] : [sessionName];
+    for (const address of proposed) assertNoPendingSeatAddressReuse(this.db, address);
     // b.* keeps registration valid before the optional external-CLI binding columns exist.
     const other = this.db.prepare(`SELECT r.*, n.id AS nodeId, n.logical_id AS logicalId,
         replace(n.logical_id, '.', '-') || '@' || r.name AS logicalAddress,

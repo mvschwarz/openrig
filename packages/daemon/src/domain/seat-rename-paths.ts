@@ -156,9 +156,14 @@ export function finishPendingSeatRenamePaths(db: Database.Database, nodeId: stri
 
 /** The former spelling cannot prime a tree while its predecessor's interrupted rename still owns that tree. */
 export function assertNoPendingSeatPathReuse(db: Database.Database, rigId: string, logicalId: string): void {
+  const rig = db.prepare("SELECT name FROM rigs WHERE id=?").get(rigId) as { name: string } | undefined;
+  if (rig) assertNoPendingSeatAddressReuse(db, `${logicalId.replaceAll(".", "-")}@${rig.name}`);
+}
+
+/** Includes claimed/external physical sessions, whose name need not match their node's logical id. */
+export function assertNoPendingSeatAddressReuse(db: Database.Database, address: string): void {
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='seat_renames'").get()) return;
-  if (db.prepare(`SELECT 1 FROM seat_renames r JOIN rigs g ON g.id=?
-    WHERE r.from_session=(replace(?,'.','-') || '@' || g.name) AND r.path_moves_pending=1`).get(rigId, logicalId)) {
+  if (db.prepare("SELECT 1 FROM seat_renames WHERE from_session=? AND path_moves_pending=1").get(address)) {
     throw new Error("The old seat path still belongs to an unfinished rename. Retry that rename or start its node before reusing the name.");
   }
 }

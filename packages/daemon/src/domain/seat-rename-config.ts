@@ -1,5 +1,5 @@
 import { dirname, isAbsolute, join } from "node:path";
-import { configPathFor, loadConfig, saveConfig, type SlackConnectorConfig } from "./gateway/slack/config.js";
+import { configPathFor, loadConfig, saveConfig, validateConfig, type SlackConnectorConfig } from "./gateway/slack/config.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { KERNEL_OPERATOR_SESSION } from "./default-receiver.js";
 import { STREAM_INTAKE_KERNEL_SEAT } from "./stream-intake.js";
@@ -29,12 +29,16 @@ function slackSlots(cfg: SlackConnectorConfig): Array<{ key: string; value: stri
 }
 
 export function previewSlackSeatRename(cfg: SlackConnectorConfig, from: string, to: string): GatewaySeatRenameMove[] {
+  applySlackSeatRename(structuredClone(cfg), { from, to });
   return slackSlots(cfg).filter(slot => slot.value === from).map(({ key }) => ({ kind: "gateway", key, from, to }));
 }
 export function applySlackSeatRename(cfg: SlackConnectorConfig, move: Pick<Reference, "from" | "to">): boolean {
-  const slots = slackSlots(cfg).filter(slot => slot.value === move.from);
+  const next = structuredClone(cfg), slots = slackSlots(next).filter(slot => slot.value === move.from);
+  if (!slots.length) return false;
   for (const slot of slots) slot.set(move.to);
-  return slots.length > 0;
+  validateConfig(next); // The same strict check as saveConfig, before changing a saved or running configuration.
+  Object.assign(cfg, next);
+  return true;
 }
 function carriedSetting(key: SettingKey, value: string, from: string, to: string): string {
   if (key === "policies.idle_gate_qitem.opt_in_sessions")
@@ -64,8 +68,11 @@ export function previewSeatRenameConfiguration(from: string, to: string, opts: {
     }
   }
   const cfg = loadConfig(opts.home, { strict: true });
-  moves.push(...previewSlackSeatRename(cfg, from, to).map(({ kind: _kind, ...entry }) => ({ ...entry, kind: "slack" as const, file: configPathFor(opts.home) })),
-    ...(opts.liveSlack?.(from, to) ?? []));
+  try {
+    moves.push(...previewSlackSeatRename(cfg, from, to).map(({ kind: _kind, ...entry }) => ({ ...entry, kind: "slack" as const, file: configPathFor(opts.home) })));
+  } catch (error) { blocked.push(`Slack settings: ${error instanceof Error ? error.message : String(error)}`); }
+  try { moves.push(...(opts.liveSlack?.(from, to) ?? [])); }
+  catch (error) { blocked.push(`Running Slack gateway: ${error instanceof Error ? error.message : String(error)}`); }
   return { moves, blocked };
 }
 

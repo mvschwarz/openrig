@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import { hasOtherSeatHistory, resolveCurrentSessionAddress, seatReleasedAddress } from "./session-registry.js";
-import type { QueueRepository } from "./queue-repository.js";
+import type { QueueItem, QueueRepository } from "./queue-repository.js";
 import type { WatchdogJobsRepository } from "./watchdog-jobs-repository.js";
 import { routeOnThisHost } from "./return-route.js";
+import { carrySubscription } from "./stream-subscriptions.js";
 
 const exists = (db: Database.Database, table: string) =>
   db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table) !== undefined;
@@ -12,16 +13,25 @@ const exists = (db: Database.Database, table: string) =>
  * Releases in schema 241/242 have no time, so a released creator spelling cannot prove which epoch made the row.
  * A minting generation proves its creator's node; otherwise refuse that spelling and retain recovery alternatives.
  * Unreleased names without a stamp are unchanged. */
-export function queueCreatorAddress(db: Database.Database, recorded: string, qitemId?: string): string | null {
+export function queueCreatorAddress(db: Database.Database, row: Pick<QueueItem, "qitemId" | "sourceSession">): string | null {
+  const recorded = row.sourceSession;
   const local = routeOnThisHost(recorded);
   if (local === null || !exists(db, "seat_address_releases")) return recorded;
-  if (qitemId && exists(db, "occupant_tenures")) {
+  if (exists(db, "occupant_tenures")) {
     const creator = db.prepare(`SELECT t.node_id FROM queue_items q JOIN occupant_tenures t
       ON t.generation_uuid=q.minting_generation_uuid WHERE q.qitem_id=? AND q.source_session=?`)
-      .get(qitemId, recorded) as { node_id: string } | undefined;
+      .get(row.qitemId, recorded) as { node_id: string } | undefined;
     if (creator) return addressOfSeatNode(db, creator.node_id);
   }
-  return db.prepare("SELECT 1 FROM seat_address_releases WHERE address=? LIMIT 1").get(local) ? null : recorded;
+  return unattributedSessionAddress(db, recorded);
+}
+
+/** A name without a source row has no minting identity. Only unreleased spellings can be retained. */
+export function unattributedSessionAddress(db: Database.Database, recorded: string | null): string | null {
+  if (recorded === null) return null;
+  const local = routeOnThisHost(recorded);
+  return local !== null && exists(db, "seat_address_releases")
+    && db.prepare("SELECT 1 FROM seat_address_releases WHERE address=? LIMIT 1").get(local) ? null : recorded;
 }
 
 /** Current local name ownership, including a stopped seat. A saved name that was explicitly freed cannot win.
@@ -85,7 +95,7 @@ export interface SeatIdentityWorkPlan {
   jobs: Array<{ jobId: string; digest: string }>;
   deliveries: Array<{ outboxId: string; digest: string; state: string }>;
   blocked: Array<{ kind: "delivery"; id: string; reason: string }>;
-  references: { readers: Array<{ id: string; digest: string }>; dispositions: Array<{ id: string; digest: string }>; lateAnswers: Array<{ id: string; digest: string }> };
+  references: { readers: Array<{ id: string; digest: string }>; dispositions: Array<{ id: string; digest: string }> };
   check: string;
 }
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -132,7 +142,6 @@ export class SeatAddressIdentity {
     const references = {
       readers: this.referenceRows("stream_subscriptions", "reader_session", "reader_session", addresses),
       dispositions: this.referenceRows("stream_dispositions", "stream_item_id", "effect_destination", addresses, "AND applied_at IS NULL"),
-      lateAnswers: this.referenceRows("queue_late_answers", "question_id", "lead", addresses, "AND queued=0"),
     };
     const facts = { nodeId, addresses, rows, jobs, deliveries, blocked, references };
     return { ...facts, check: digest(facts) };
@@ -164,11 +173,10 @@ export class SeatAddressIdentity {
       beforeCarry?.(); // Lifecycle preflight must see the original work and definition, before any carry writes.
       if (plan.references.readers.length && this.db.prepare("SELECT 1 FROM stream_subscriptions WHERE reader_session=?").get(destination))
         throw new Error("The target already has a stream subscription; nothing renamed");
-      for (const reader of plan.references.readers) this.db.prepare("UPDATE stream_subscriptions SET reader_session=? WHERE reader_session=?").run(destination, reader.id);
+      const oldLogical = (this.db.prepare("SELECT logical_id FROM nodes WHERE id=?").get(plan.nodeId) as { logical_id: string }).logical_id;
       for (const item of plan.references.dispositions) this.db.prepare(`UPDATE stream_dispositions SET effect_destination=?,
         owner_session=CASE WHEN owner_session IN (SELECT value FROM json_each(?)) THEN ? ELSE owner_session END WHERE stream_item_id=?`)
         .run(destination,JSON.stringify(plan.addresses),destination,item.id);
-      for (const answer of plan.references.lateAnswers) this.db.prepare("UPDATE queue_late_answers SET lead=? WHERE question_id=?").run(destination,answer.id);
       for (const row of plan.rows) {
         this.queue.carrySeatIdentity(row.qitemId, plan.nodeId, destination, renameId, row);
       }
@@ -181,6 +189,8 @@ export class SeatAddressIdentity {
           ON CONFLICT(outbox_id) DO UPDATE SET destination_node_id=excluded.destination_node_id`).run(delivery.outboxId, plan.nodeId);
       }
       changeIdentity();
+      const newLogical = (this.db.prepare("SELECT logical_id FROM nodes WHERE id=?").get(plan.nodeId) as { logical_id: string }).logical_id;
+      for (const reader of plan.references.readers) carrySubscription(this.db, reader.id, destination, oldLogical, newLogical);
       const after = this.preview(plan.nodeId);
       if (after.addresses.length !== 1 || after.addresses[0] !== destination) throw new Error("seat rename identity was not changed to the destination");
       for (const address of plan.addresses.filter(a => a !== destination)) {
