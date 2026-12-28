@@ -503,6 +503,13 @@ button.or-link { appearance: none; margin: 0; padding: 0; border: 0; background:
 .or-dot.connecting { box-sizing: border-box; background: none; border: 1.5px solid var(--or-control-ring, var(--or-line)); border-top-color: var(--or-signal);
   animation: or-btn-spin 900ms linear infinite; }
 @media (prefers-reduced-motion: reduce) { .or-dot.connecting { animation: none; } }
+/* An agent asleep (agent-state.mjs, 1.37.0): a crescent, its own mark, never the offline ring: Core stopped it while idle and new work wakes it.
+   Waking: the crescent pulses until the agent is up (still under reduced motion). */
+.or-dot:is(.asleep, .waking) { background: none; box-shadow: inset -2.5px -1px 0 0 var(--or-ready, var(--or-idle, var(--or-off))); }
+.or-dot.waking { animation: or-dot-wake 1.6s ease-in-out infinite; }
+@keyframes or-dot-wake { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .or-dot.waking { animation: none; } }
+.or-agent-card-state > .or-dot:is(.asleep, .waking) { background: none; }
 
 /* ---- Sidebar tree (app, the Agents, Home and Needs you sidebars): 13px rows 26px tall, 12px more indent per level (data-level="1".."6")
    with a 1px guide for each level above; a disclosure, an icon, the name, a right-aligned tabular count or a short tag, a status dot.

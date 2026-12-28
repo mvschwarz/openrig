@@ -34,6 +34,7 @@ const UNATTRIBUTED_PERSON = "human@host", UNATTRIBUTED_VIEW = "human";
 import createCoreNetwork, { ADDRESS as NETWORK_ADDRESS } from "../modules/network/core.mjs";
 import { readNetworkMessages } from "./places/lib/network-messages.mjs";   // a network agent's direct messages, for its Conversation
 import { MARK_FILES, MARK_HEAD, markBytes, markManifest } from "../web/kit/mark.mjs";
+import { GROUPS } from "../web/kit/topology.mjs";   // the five groups a network agent can sit in
 import { seatKnowledge, seatFile, filesRefOf } from "./places/lib/seatknow.mjs";
 import { seatCwdOf, storeFor } from "./places/lib/context.mjs";
 import { publishStreams } from "./places/lib/press-streams.mjs";   // at start: the workstreams' copy in this Studio's own Press, for a Studio showing it from another machine
@@ -781,6 +782,8 @@ export function projectNetworkAgents(list) {
     id: String(a.id), ...(shownAddress(a.address) ? { address: a.address } : {}), name: String(a.name ?? ""), app: typeof a.app === "string" && a.app ? a.app : null,
     // The computer it runs on, as its person named it (the hub's runsOn.machine), never an address or a customer id.
     ...(typeof a.place === "string" && a.place && !/@|\bcus-/.test(a.place) ? { place: a.place.slice(0, 80) } : {}),
+    // Its group, when the network names one of the kit's five (kit topology groupOf): a coding project's session sits with the coding agents.
+    ...(GROUPS.includes(a.group) ? { group: a.group } : {}),
     // Its owner's opaque id too when the network sends one, so two members with the same name stay two people.
     owner: a.owner && typeof a.owner.label === "string" && a.owner.label ? { label: a.owner.label, role: ["yours", "member", "shared"].includes(a.owner.role) ? a.owner.role : null,
       ...(typeof a.owner.id === "string" && /^[A-Za-z0-9_-]{1,80}$/.test(a.owner.id) ? { id: a.owner.id } : {}) } : null,

@@ -41,6 +41,11 @@ export const PERSONAL = new Set(["hermes", "openclaw"]);
  *  person's own computer): it runs on a computer on the network, never "on the internet". */
 export const placeOf = (/** @type {string | null | undefined} */ app) => (app && app in APPS ? "chat" : app && CODING.has(app) ? "coding" : app && PERSONAL.has(app) ? "personal"
   : app === "openrig" ? "elsewhere" : "internet");
+/** The five groups an agent of the network can sit in. */
+export const GROUPS = Object.freeze(["chat", "coding", "personal", "elsewhere", "internet"]);
+/** An agent's group: the one its network names for it (a session in a vendor's coding project comes through its chat app's door, yet it's a
+ *  coding agent), else its app's by placeOf. @param {{ app?: string | null, group?: string | null } | null | undefined} a */
+export const groupOf = (a) => (typeof a?.group === "string" && GROUPS.includes(a.group) ? a.group : placeOf(a?.app));
 /** What a person can do with a seat. Open works anywhere the seat is shown. Work and Ask need the machine's own Studio or the network
  *  (a seat that is on it); Talk, Terminal and Files need the machine's own Studio. */
 export const ACTIONS = Object.freeze(["Open", "Work", "Ask", "Talk", "Terminal", "Files"]);
@@ -197,7 +202,7 @@ export function buildTopology({ machines = [], apps = [], people = [], shared = 
   }
   // The viewer's own network agents, by where they run; another person's are among that person's agents.
   for (const [place, name] of /** @type {const} */ ([["chat", TWORDS.chatApps], ["coding", TWORDS.codingApps], ["personal", TWORDS.personal], ["elsewhere", TWORDS.elsewhere], ["internet", TWORDS.internet]])) {
-    const own = (Array.isArray(apps) ? apps : []).filter((a) => placeOf(a?.app) === place).map((a) => agentNode(a, null, "app")).filter((x) => !!x);
+    const own = (Array.isArray(apps) ? apps : []).filter((a) => groupOf(a) === place).map((a) => agentNode(a, null, "app")).filter((x) => !!x);
     if (own.length) nodes.push({ kind: "apps", id: `apps:${place}`, name, children: /** @type {TNode[]} */ (own).sort(byName) });
   }
   for (const p of [...(Array.isArray(people) ? people : [])].filter((p) => p && typeof p.id === "string").map((p) => ({ ...p, name: String(p.name || p.id) })).sort(byName)) {

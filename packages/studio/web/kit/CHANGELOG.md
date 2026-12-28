@@ -1,5 +1,34 @@
 # OpenRig UI kit: changelog
 
+## 1.37.4 (2026-12-28)
+
+- **The focused menu item shows the focus ring (`components.css`):** a menu item reached by keyboard draws `--or-focus` inside its edge
+  (outline-offset -2px), as well as the hover background. Hover alone draws no ring. Core made this fix in its own copy (its #5471);
+  it lives here now, so a re-pin keeps it.
+
+## 1.37.3 (2026-12-28)
+
+- **An agent's group can come from its network (topology.mjs `groupOf`, `GROUPS`):** `buildTopology` files each of the viewer's agents by
+  the `group` its network names for it (one of chat, coding, personal, elsewhere, internet), else by its app (`placeOf`). A session in a
+  vendor's coding project comes through its chat app's door, yet sits with the coding agents, as it does on the network's own pages.
+
+## 1.37.2 (2026-12-28)
+
+- **`agent-state.mjs`:** comments' wording only; no change in behaviour or words.
+
+## 1.37.1 (2026-12-28)
+
+- **`agent-state.mjs`:** a comment's wording only; no change in behaviour or words.
+
+## 1.37.0 (2026-12-27)
+
+- **An agent's real state (`agent-state.mjs`):** a seat Core stopped while idle, which new work wakes, reads asleep, never offline.
+  - `seatSleepOf` reads only Core's own fields: standbyStopped is asleep, and lifecycleState gives waking, waiting_for_capacity or
+    wake_failed, with the reason and the wake's times. It never reads asleep from a failure, an unknown state, a person's stop or a hub claim.
+  - One set of words for the Agents card (`sleepCard`), the conversation (`wakeLines`, the `wokeIn` fold, `lastWoke`), and the owner's
+    held-reply words (`heldWords`).
+  - `.or-dot.asleep` (a crescent) and `.or-dot.waking` (the crescent, pulsing).
+
 ## 1.36.7 (2026-12-27)
 
 - **With narrow-headless, Escape gives focus back to the button that opened the folded sidebar (openrig-shell.mjs):** the header isn't drawn

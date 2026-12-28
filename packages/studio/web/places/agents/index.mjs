@@ -20,7 +20,8 @@ import { headTpl, followCrumbs, NOW_READ, stateChip, needsSignIn, followConversa
 import { installCopy } from "../../kit/copy.mjs";
 import { AWORDS, TABS as VIEW_TABS, headerLine, KINDS } from "../../kit/agent-view.mjs";   // one agent view with the network
 import { networkAgentLink, networkAgentLinkHref } from "../../shell/crossing.mjs";   // the link back to this agent's page on the network
-import { asksFrom, hereSubOf, networkLocationOf, stateOf, agentsLink, scopeKey, NET_LOC, LWORDS, dayMonth, isUpkeepLine } from "./locations.mjs";
+import { groupOf } from "../../kit/topology.mjs";   // an agent's group: its network's, else its app's
+import { asksFrom, hereSubOf, stateOf, agentsLink, scopeKey, NET_LOC, LWORDS, dayMonth, isUpkeepLine } from "./locations.mjs";
 import { dayWords, dayClock, agoWords } from "../../shell/times.mjs";
 import { workTab } from "./agent-work.mjs";
 import { FALLBACK_GEOMETRY, geometryOf, fitTerminal, charRatio, MONO, TERM_THEME, FONT_READABLE } from "./term-fit.mjs";
@@ -1858,7 +1859,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   // Own-lead dedupe: done by the host (GET /api/studio/network drops the entry bound to this workspace's lead), never here by name.
   // The same frame as a machine's agent: breadcrumb (its network location), mark, name and the state chip in the network
   // side's words (stateOf: Active · t, Idle since, Disconnected, On), the line under it, and the kit's tabs.
-  const where = networkLocationOf(app?.id ?? a.app ?? null), st = stale ? stateOf({ kind: "", seen: true, seenAt: list.asOf })
+  const where = groupOf({ app: app?.id ?? a.app ?? null, group: a.group }), st = stale ? stateOf({ kind: "", seen: true, seenAt: list.asOf })
     : stateOf({ kind: "", last: a.lastCallAt || null, checkedIn: a.checkedInAt || null, net: true, connection: a.connection ?? null, app: a.app ?? null });
   // Its location: where the network's agents are listed.
   const crumbs = html`<nav class="or-crumbs v2a-crumbs" aria-label="Breadcrumb"><ol><li class="v2-phone-only"><a href="/agents">${PWORDS.agents}</a></li><li><a href=${agentsLink({ scope: scopeKey.loc(where) })}>${NET_LOC[where]}</a></li><li aria-current="page" data-crumb-agent>${name}</li></ol></nav>`;

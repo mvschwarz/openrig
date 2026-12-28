@@ -13,7 +13,7 @@ import { shownAddress } from "./address.mjs";   // a network agent's address, it
 import { signinLine, checkingLine, NOTES_WORDS, limitLine } from "./recovery.mjs";   // "stopped working" vs "isn't signed in"
 import { agoWords } from "../../shell/times.mjs";   // "just now", "2 minutes ago": the network side's age words
 import { NWORDS } from "./network-words.mjs";   // the network read's words
-import { buildTopology, placeOf as kitPlaceOf, APPS as KIT_APPS, CODING as KIT_CODING } from "../../kit/topology.mjs";   // the one tree the network's pages draw too, and its one rule for where an agent runs
+import { buildTopology, placeOf as kitPlaceOf, groupOf, APPS as KIT_APPS, CODING as KIT_CODING } from "../../kit/topology.mjs";   // the one tree the network's pages draw too, and its one rule for where an agent runs
 import { foldEntries, isOpenRigNotice, isOpenRigGuidance, isGuidanceNotice, NEWS } from "./fold.mjs";   // the Conversation's fold: upkeep never becomes the card line
 
 /** A chat agent is Active when it called the network within this long. */
@@ -391,7 +391,7 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
   for (const a of netAgents) {
     const split = splitRosterName(a?.name ?? "");
     const app = (a.app && String(a.app)) || split.app?.id || splitRosterName(a?.label ?? "").app?.id || "";
-    const where = networkLocationOf(app), last = a.lastCallAt || a.checkedInAt || null;
+    const where = groupOf({ app, group: a.group }), last = a.lastCallAt || a.checkedInAt || null;
     // The last good read's agents (the hub couldn't be read since): greyed, "Last seen <that read>", never live words.
     const st = stale ? stateOf({ kind: "", seen: true, seenAt: stale }) : stateOf({ kind: "", last: a.lastCallAt || null, checkedIn: a.checkedInAt || null, net: true, connection: a.connection ?? null, app });
     const labelWhose = (split.whose ?? "").replace(/'s$/, "");
@@ -469,7 +469,7 @@ export function topologyOf(model, { lead = null } = {}) {
         agents: l.rows.filter((x) => x.net).map((r) => ({ id: r.id, name: r.name, app: r.app, goneSince: r.goneSince ?? null, state: r })) });
       for (const x of l.reached ?? []) { byId.set(`x:${x.id}`, { far: x }); machines.push({ id: `x:${x.id}`, name: x.name, through: l.key, rigs: null }); }
     } else for (const r of l.rows) {
-      const a = { id: r.id, name: r.name, app: r.app, goneSince: r.goneSince ?? null, state: r };
+      const a = { id: r.id, name: r.name, app: r.app, group: r.loc, goneSince: r.goneSince ?? null, state: r };
       if (r.whose === "shared") shared.push(a);
       // A person by their id where the network gives one, else by name: two members with the same name stay two people.
       else if (r.whose && r.whose !== "yours") { const k = r.whoseId ? `id:${r.whoseId}` : r.whose; if (!people.has(k)) people.set(k, { name: r.whose, agents: [] }); people.get(k)?.agents.push(a); }
