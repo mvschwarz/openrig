@@ -1,0 +1,50 @@
+// A Needs you link that names a card's machine (lab/qitem-…) or a ref, opened while a machine isn't connected, through the page itself
+// (needs.main): a machine that wasn't read may hold the card, so the page says it couldn't be checked, never "isn't waiting on you any more".
+// Machines that were read, or are down, answer as before. Names are invented.
+import test, { beforeEach, afterEach } from "node:test";
+import assert from "node:assert/strict";
+import needs from "../web/places/needs/index.mjs";
+import { fakeEl } from "./browser/tpl-string.mjs";
+
+let saved;
+beforeEach(() => { saved = { document: globalThis.document, location: globalThis.location, CSS: globalThis.CSS };
+  globalThis.document = { querySelector: () => ({}) }; globalThis.location = { pathname: "/needs", search: "" }; globalThis.CSS = { escape: (s) => s }; });
+afterEach(() => { for (const [k, v] of Object.entries(saved)) if (v === undefined) delete globalThis[k]; else globalThis[k] = v; });
+
+const signal = new AbortController().signal;
+const other = { id: "qitem-other-1", title: "Something else", revision: "r1", layer: "current", open: true, assignee: { kind: "you", address: "maya@external" },
+  from: { kind: "agent", name: "impl", address: "impl@team" }, reference: { ref: "GEN-0001" }, ask: { intent: "fyi" } };
+const view = (extra) => ({ known: true, viewKey: "maya", items: [other], counts: { current: 1 }, workstreams: [], unregistered: [], none: 1, canWrite: true, canAnswer: true,
+  machinesCovered: ["home"], ...extra });
+const page = async (route, extra, find = { ok: true, found: false }) => {
+  const calls = [];
+  const ctx = { api: async (u) => { calls.push(u); return String(u).startsWith("/api/places/needs/find") ? find : view(extra); }, href: () => "/needs", badge() {}, go() {},
+    store: { get: () => null, set() {} } };
+  const e = fakeEl({ innerHTML: "", listeners: {}, contains: () => true, querySelector: () => null, addEventListener(t, fn) { this.listeners[t] = fn; } });
+  await needs.main(e, { layer: "current", stream: "all", ...route }, ctx, signal);
+  return { html: e.innerHTML, calls };
+};
+const GONE = /That item isn't waiting on you any more\./;
+
+test("a machine link to a machine that isn't connected says it couldn't be checked; a read machine, or another machine off, says it isn't waiting", async () => {
+  const off = await page({ open: "lab/qitem-x" }, { machinesOff: [{ id: "lab", name: "Lab" }] });
+  assert.match(off.html, /data-open-unread/, "lab wasn't read: the card may be there");
+  assert.doesNotMatch(off.html, GONE);
+  const read = await page({ open: "lab/qitem-x" }, { machinesCovered: ["home", "lab"] });
+  assert.match(read.html, GONE, "lab was read and the card isn't there");
+  assert.doesNotMatch(read.html, /data-open-unread/);
+  const elsewhere = await page({ open: "lab/qitem-x" }, { machinesCovered: ["home", "lab"], machinesOff: [{ id: "attic", name: "Attic" }] });
+  assert.match(elsewhere.html, GONE, "another machine being off says nothing about lab's card");
+  const down = await page({ open: "lab/qitem-x" }, { machinesDown: [{ id: "lab", name: "Lab" }], partial: true });
+  assert.match(down.html, /data-open-unread/, "a machine that's down, as before");
+});
+
+test("a ref link no view holds: couldn't be looked up while a machine isn't connected; 'No card has the ref' only when every machine was read", async () => {
+  const off = await page({ ref: "GEN-0042" }, { machinesOff: [{ id: "lab", name: "Lab" }] });
+  assert.match(off.html, /GEN-0042 couldn(’|'|&#39;)t be looked up right now/);
+  assert.doesNotMatch(off.html, /No card has the ref/);
+  const read = await page({ ref: "GEN-0042" }, {});
+  assert.match(read.html, /No card has the ref GEN-0042\./);
+  const said = await page({ ref: "GEN-0042" }, { machinesOff: [{ id: "lab", name: "Lab" }] }, { ok: true, found: false, why: "Nothing by that name was ever on this machine." });
+  assert.match(said.html, /Nothing by that name was ever on this machine\./, "find's own definite answer still stands");
+});

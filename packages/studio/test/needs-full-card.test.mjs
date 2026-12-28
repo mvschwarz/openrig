@@ -36,7 +36,7 @@ test("a bare id opens its card on another machine; a read that missed a machine 
   assert.match(src, /if \(s\.failed\) viewsUnread = true; else bareRef = r\.open;/, "a failed view: the unread note; in no view: find's fallback");
   assert.match(src, /\? \(viewsUnread \|\| incompleteRead\(d\)/, "a failed view is a read that may be missing it");
   assert.equal((src.match(/for \(const layer of \[r\.layer, \.\.\./g) ?? []).length, 1, "one copy of the view search");
-  assert.match(src, /\(viewsUnread \|\| incompleteRead\(d\)\n(\s+\/\/[^\n]*\n)+\s+\? html`<p class="sub" role="note" data-open-unread>\$\{NEXT_WORDS\.openUnread\}<\/p>`/);
+  assert.match(src, /\(viewsUnread \|\| incompleteRead\(d\) \|\| offMayHold\(d, r\.open\)\n(\s+\/\/[^\n]*\n)+\s+\? html`<p class="sub" role="note" data-open-unread>\$\{NEXT_WORDS\.openUnread\}<\/p>`/);
   assert.match(src, /export const incompleteRead = \(x\) => \(x\?\.machinesDown\?\.length \?\? 0\) > 0 \|\| !!x\?\.partial \|\| \(x\?\.unreadable \?\? 0\) > 0 \|\| !!x\?\.listBounded \|\| !!\(x\?\.servedFrom && x\?\.refresh === "failed"\);/);
 });
 

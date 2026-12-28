@@ -1010,12 +1010,13 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (s.item) { ctx.go(ctx.href({ needs: { layer: s.layer, open: keyOf(s.item) } }), { replace: true }); return; }
       if (s.failed) viewsUnread = true; else bareRef = r.open;
     }
-    let refMiss = "", pinned = /** @type {any} */ (null);   // a card find supplied: kept through every reread while it's open
+    let refMiss = "", pinned = /** @type {any} */ (null), refUnread = false;   // pinned: a card find supplied, kept through every reread while it's open
     if ((r.ref && !r.open) || bareRef) {
       const want = bareRef || r.ref;
       if (!bareRef) {   // a bare id has searched the views already
         const s = await searchViews(ctx, r, d, (items) => findRef(items, want), signal); if (!s) return;
         if (s.item) { ctx.go(ctx.href({ needs: { layer: s.layer, open: keyOf(s.item) } }), { replace: true }); return; }
+        refUnread = s.failed;   // a view couldn't be read, or a machine that isn't connected may hold it: not "No card has the ref"
       }
       // Not in any view (Decided holds the newest 50 of 14 days): ask for that one item, at any age. Answered,
       // it opens alone as Decided shows it; closed without an answer, the view says when; nothing by that name, the view says so.
@@ -1039,7 +1040,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         const definite = f?.found && f.closed ? NWORDS.closedOn(dayWords(f.closed.at)) : f?.ambiguous ? NWORDS.refAmbiguous(shown)
           : f && f.found === false && typeof f.why === "string" && f.why ? f.why : "";
         if (bareRef) { if (definite) { refMiss = definite; r = { ...r, open: "" }; } else if (!f || f.ok === false) viewsUnread = true; }
-        else refMiss = definite || (!f || f.ok === false ? NWORDS.refUnread(shown) : NWORDS.noRef(shown));
+        else refMiss = definite || (!f || f.ok === false || refUnread ? NWORDS.refUnread(shown) : NWORDS.noRef(shown));
       }
     }
     const url =`/api/places/needs/items${qs({ layer: r.layer === "current" ? "" : r.layer, window: r.window ?? "" })}`;
@@ -1282,9 +1283,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const notSent = [...notes.entries()].filter(([id, n]) => n.answerNotSent === true && n.layer === r.layer && inStream(n) && !items.some((i) => keyOf(i) === id));
       const elsewhere = [...notes.entries()].filter(([id, n]) => n.outcome === "elsewhere" && n.layer === r.layer && inStream(n) && !items.some((i) => keyOf(i) === id));
       // Never under a find notice (refMiss, e.g. a Press link's card not in the list yet): one line says where it stands.
-      const lost = r.open && !refMiss && !justDecided.length && notes.get("saved:last")?.key !== r.open && notes.get("declined:last")?.key !== r.open && notes.get("update:last")?.key !== r.open && !unconfirmed.some(([id]) => id === r.open) && !notSent.some(([id]) => id === r.open) && !elsewhere.some(([id]) => id === r.open) && !d.items.some((i) => keyOf(i) === r.open) ? (viewsUnread || incompleteRead(d)
+      const lost = r.open && !refMiss && !justDecided.length && notes.get("saved:last")?.key !== r.open && notes.get("declined:last")?.key !== r.open && notes.get("update:last")?.key !== r.open && !unconfirmed.some(([id]) => id === r.open) && !notSent.some(([id]) => id === r.open) && !elsewhere.some(([id]) => id === r.open) && !d.items.some((i) => keyOf(i) === r.open) ? (viewsUnread || incompleteRead(d) || offMayHold(d, r.open)
         // Any read that may be missing it (another machine unread, a partial or bounded list, items that couldn't be read, or a stale list
-        // whose refresh failed): the card may be there; never "not waiting" on a read that didn't reach it.
+        // whose refresh failed), or a machine link (lab/qitem-…) to a machine that isn't connected (offMayHold): the card may be there;
+        // never "not waiting" on a read that didn't reach it.
         ? html`<p class="sub" role="note" data-open-unread>${NEXT_WORDS.openUnread}</p>`
         : html`<p class="sub" role="note">That item isn't waiting on you any more.${String(r.open).includes("/") ? nothing : html` <a class="lnk" href=${ctx.href({ work: { item: r.open } })}>See it in Work →</a>`}</p>`) : nothing;   // Work is home's: another machine's item has no page there
       const empty = d.everyone ? (d.partial ? "Nothing is waiting in the part of the list that could be read." : NWORDS.everyoneNone) : r.layer === "decided" && d.recordedUnread ? "What you decided couldn’t be read." : { fyi: "Nothing for your information.", current: d.partial ? "Nothing is waiting in the part of the list that could be read." : d.conditionsRefreshing === true ? NWORDS.nothingSoFar : d.servedFrom ? `Nothing waiting on you, as of ${hhmm(d.servedFrom)}.${d.refresh === "failed" ? " The latest check failed, so there may be more now." : ""}` : r.stream === "all" ? "Nothing is waiting on you." : "Nothing waiting on you in this workstream.", later: "Nothing set aside here.", withdrawn: "Nothing withdrawn.", decided: "Nothing decided yet." }[r.layer];
