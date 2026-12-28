@@ -41,4 +41,17 @@ describe("psmux pane terminal", () => {
       argv.includes("display-message") ? `$7|4242|1700000000|${physical}\n` : "");
     expect(await tmux.paneTerminal("%1")).toEqual({ sessionId: "$7", sessionName: "dev:one@rig", server: { pid: "4242", start: "1700000000" } });
   });
+
+  // As on main, a marker that can't be read keeps the terminal under its encoded name, which matches no seat, so a
+  // successor launch still refuses it. Red when the failed read loses the terminal (null skips that check).
+  it("keeps the encoded name and the terminal when its marker can't be read", async () => {
+    const { physical } = bindNativeSessionName("dev:one@rig");
+    const tmux = new PsmuxAdapter(async () => "", undefined, async argv => {
+      if (argv.includes("show-options")) throw new Error("psmux: no server");
+      return "";
+    });
+    vi.spyOn(tmux as never as { run: (argv: string[]) => Promise<string> }, "run").mockImplementation(async (argv: string[]) =>
+      argv.includes("display-message") ? `$7|4242|1700000000|${physical}\n` : "");
+    expect(await tmux.paneTerminal("%1")).toEqual({ sessionId: "$7", sessionName: physical, server: { pid: "4242", start: "1700000000" } });
+  });
 });

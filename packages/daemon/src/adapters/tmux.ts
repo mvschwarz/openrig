@@ -3167,7 +3167,8 @@ export class TmuxAdapter {
   async paneTerminal(pane: string): Promise<PaneTerminal | null> {
     try {
       const terminal = await this.readPaneTerminal(exactTarget(pane));
-      return terminal && { ...terminal, sessionName: await this.observedSessionName(terminal.sessionName) };
+      // A failed lookup keeps the encoded name, as a missing marker does: it matches no seat.
+      return terminal && { ...terminal, sessionName: await this.observedSessionName(terminal.sessionName).catch(() => terminal.sessionName) };
     } catch { return null; }
   }
 
