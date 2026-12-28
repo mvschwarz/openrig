@@ -163,7 +163,8 @@ export async function noticeSeatFreshness(deps: {
   const lines = bodyOf(deps.lines);
   const { untold, stillTold } = untoldOf(record, lines, keys);
   if (untold.length === 0) {
-    if (stillTold.length !== record.told.length) writeFreshnessRecord(deps.paths, { told: stillTold, pending: record.pending });
+    // A compaction's pending lines and the skills key they were built with stay as they are.
+    if (stillTold.length !== record.told.length) writeFreshnessRecord(deps.paths, { ...record, told: stillTold });
     return lines.length === 0 ? "nothing" : "unchanged";
   }
   const body = [...noticeOf(untold), "", "Read what changed, adjust your work if it affects it, then mark this row done."].join("\n");
@@ -173,7 +174,7 @@ export async function noticeSeatFreshness(deps: {
   } catch { return "failed"; }
   // Read again: a compaction or a delivery for this seat may have written the record while the row was created.
   const now = readFreshnessRecord(deps.paths);
-  writeFreshnessRecord(deps.paths, { told: [...untoldOf(now, lines, keys).stillTold, ...untold.map((line) => lineKey(line, keys))], pending: now.pending });
+  writeFreshnessRecord(deps.paths, { ...now, told: [...untoldOf(now, lines, keys).stillTold, ...untold.map((line) => lineKey(line, keys))] });
   return "sent";
 }
 

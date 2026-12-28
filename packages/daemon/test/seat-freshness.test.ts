@@ -519,6 +519,33 @@ describe("seatFreshnessBeforeCompaction (a Claude seat's managed compaction)", (
     } finally { db.close(); }
   });
 
+  it("keeps a compaction's skills key when a restore's notice is written for the seat before that compaction's delivery", async () => {
+    const db = createFullTestDb();
+    try {
+      const s = claudeSeat(db);
+      const paths = seatSkillPaths({ rigId: s.rigId, logicalId: "impl", runtime: "claude-code" });
+      const source = path.join(s.root, "skills", "tdd", "SKILL.md");
+      const copy = path.join(paths.skillsRoot, "tdd", "SKILL.md");
+      const write = (file: string, text: string) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
+      write(source, "tdd v1"); write(copy, "tdd v1");
+      recordSeatSkillWrite(paths.skillsRoot, copy, source, "tdd v1");
+      write(source, "tdd v2");
+      const behind = "Skills whose source changed since OpenRig copied them for this seat: tdd";
+      const first = seatFreshnessBeforeCompaction(s.deps, s.seat);
+      expect(first).toContain(behind);
+      // An exact resume's notice row for the same seat is written while the compaction's lines are still pending.
+      const create = vi.fn(async () => ({ qitemId: "q" }));
+      expect(await noticeSeatFreshness({ lines: seatFreshnessLines({ codexBlocksFile: "/f.md" }, "impl@team"), destinationSession: "impl@team",
+        paths, create })).toBe("sent");
+      // Then an apply takes today's copy and the source moves on, before the compaction's request is delivered.
+      write(copy, "tdd v2");
+      recordSeatSkillWrite(paths.skillsRoot, copy, source, "tdd v2");
+      write(source, "tdd v3");
+      seatFreshnessDelivered({ db }, { nodeId: s.node.id }, first!);
+      expect(seatFreshnessBeforeCompaction(s.deps, s.seat)).toContain(behind);
+    } finally { db.close(); }
+  });
+
   it("carries an undelivered attempt's updated blocks, but not a line that stopped being true", () => {
     const db = createFullTestDb();
     try {
