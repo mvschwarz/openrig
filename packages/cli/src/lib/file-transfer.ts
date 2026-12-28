@@ -441,21 +441,31 @@ export interface FileCopyResult {
   filesTransferred?: number;
   hint?: string;
   warnings?: string[];
-  /** A paced copy that didn't finish: where rsync keeps interrupted data (`<host>:<folder>/.rig-partial`, or a local
-   *  folder), for the same copy run again to finish from. */
-  retainedPartial?: string;
+  /** A paced copy that didn't finish: the folder where rsync keeps data from an interrupted file, if any arrived
+   *  (`<host>:<folder>/.rig-partial`, or a local folder), for the same copy run again to finish from. Set only when that
+   *  folder is certain; the hint names both candidates when it isn't. */
+  partialFolder?: string;
 }
 
 type SpawnFn = typeof nodeSpawn;
 
-/** Where a paced copy's interrupted file waits: the .rig-partial folder in the destination's folder (in the destination
- *  itself when it names a folder with a trailing slash). A copy into a folder's subfolders keeps one in each. */
-export function retainedPartialLocation(plan: CopyPlan): string | null {
+/** Where a paced copy's interrupted file waits: the .rig-partial folder in the folder rsync receives into. That's the
+ *  destination when it's a folder (a trailing slash says so; a local one is checked), else the destination's folder. A
+ *  remote destination without a trailing slash may be either, so both are given, the destination's folder first. A copy
+ *  into a folder's subfolders keeps one in each. Null when the copy isn't paced. */
+export function partialFolders(plan: CopyPlan): string[] | null {
   if (pacedKib(plan) === null || plan.dryRun) return null;
   const dst = plan.dst;
-  const folder = dst.path.endsWith("/") ? dst.path.replace(/\/+$/, "") || "/" : path.posix.dirname(dst.path);
-  const where = path.posix.join(folder, PARTIAL_DIR);
-  return dst.kind === "remote" ? `${dst.host!.id}:${where}` : where;
+  const trimmed = dst.path.replace(/\/+$/, "") || "/";
+  const inside = path.posix.join(trimmed, PARTIAL_DIR), beside = path.posix.join(path.posix.dirname(trimmed), PARTIAL_DIR);
+  let folders: string[];
+  if (dst.path.endsWith("/")) folders = [inside];
+  else if (dst.kind === "local") {
+    let isFolder = false;
+    try { isFolder = lstatSync(dst.path).isDirectory(); } catch { /* not there yet: rsync creates the file beside */ }
+    folders = [isFolder ? inside : beside];
+  } else folders = [beside, inside];
+  return dst.kind === "remote" ? folders.map((folder) => `${dst.host!.id}:${folder}`) : folders;
 }
 
 const CANCEL_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
@@ -520,9 +530,10 @@ export async function runFileCopy(plan: CopyPlan, deps: { spawn?: SpawnFn; signa
   // its ssh, so no transfer runs on without it. Without this, a caller that ends only this process leaves rsync sending.
   // A second such signal, while rsync hasn't ended, sends SIGKILL, so a hung rsync can still be stopped from the keyboard.
   let cancelled: string | null = null;
+  let killedHard = false;
   const signals = deps.signals ?? process;
   const onSignal = (signal: string) => () => {
-    if (cancelled === null) { cancelled = signal; child.kill?.("SIGTERM"); } else child.kill?.("SIGKILL");
+    if (cancelled === null) { cancelled = signal; child.kill?.("SIGTERM"); } else { killedHard = true; child.kill?.("SIGKILL"); }
   };
   const handlers = CANCEL_SIGNALS.map(signal => [signal, onSignal(signal)] as const);
   for (const [signal, handler] of handlers) signals.on(signal, handler);
@@ -552,10 +563,16 @@ export async function runFileCopy(plan: CopyPlan, deps: { spawn?: SpawnFn; signa
 
   stdout += stdoutDecoder.end();
   stderr += stderrDecoder.end();
-  const partial = retainedPartialLocation(plan);
-  const keep = (result: FileCopyResult): FileCopyResult => result.ok || partial === null ? result : {
-    ...result, retainedPartial: partial,
-    hint: [result.hint, `Data from an interrupted file is kept in ${partial} (once the receiving rsync has ended), never over the destination; run the same copy again to finish from it.`].filter(Boolean).join(" "),
+  const folders = partialFolders(plan);
+  // Whether any data arrived isn't known here, and a killed rsync (a second stop) may not have kept what it had.
+  const killed = cancelled !== null && killedHard;
+  const keep = (result: FileCopyResult): FileCopyResult => {
+    if (result.ok || folders === null || folders.length === 0) return result;
+    const where = folders.length === 1 ? folders[0]! : `${folders[0]} (or ${folders[1]}, if the destination is a folder)`;
+    const said = killed
+      ? `rsync was killed, so data from an interrupted file may not have been kept; any that was is in ${where}, never over the destination.`
+      : `If any of an interrupted file arrived, it's kept in ${where} (once the receiving rsync has ended), never over the destination; run the same copy again to finish from it.`;
+    return { ...result, ...(folders.length === 1 && !killed ? { partialFolder: folders[0] } : {}), hint: [result.hint, said].filter(Boolean).join(" ") };
   };
   if (cancelled !== null) {
     return keep({ ok: false, failedStep: "cancelled", exitCode, stdout, stderr: stderr || `stopped by ${cancelled}; the rsync copy was stopped with it` });

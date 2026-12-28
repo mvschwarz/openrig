@@ -6,7 +6,7 @@ import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseCopyRate, formatCopyRate } from "../src/lib/copy-rate.js";
-import { planFileCopy, buildRsyncArgv, runFileCopy, pacedKib, retainedPartialLocation, type CopyPlan } from "../src/lib/file-transfer.js";
+import { planFileCopy, buildRsyncArgv, runFileCopy, pacedKib, partialFolders, type CopyPlan } from "../src/lib/file-transfer.js";
 import { validateHostRegistry, type SshHostEntry } from "../src/host-registry.js";
 import { fileCommand } from "../src/commands/file.js";
 
@@ -65,7 +65,7 @@ describe("the effective rate: the copy's flag, else the remote host's entry, els
     expect(local.plan.rateNotApplied).toMatch(/a rate limit applies to copies over ssh; this local copy runs unpaced/);
     expect(pacedKib(local.plan)).toBeNull();
     expect(buildRsyncArgv(local.plan)).toEqual(buildRsyncArgv(plan("/tmp/a", "/tmp/b")));
-    expect(retainedPartialLocation(local.plan)).toBeNull();
+    expect(partialFolders(local.plan)).toBeNull();
     // An explicit unlimited asks for nothing a local copy can't do.
     const unlimited = plan("/tmp/a", "/tmp/b", "unlimited");
     expect(unlimited.rateNotApplied).toBeUndefined();
@@ -82,7 +82,7 @@ describe("the effective rate: the copy's flag, else the remote host's entry, els
       expect(planned.plan.rateNotApplied).toMatch(/--rate-limit unlimited/);
       expect(planned.plan.rateNotApplied).toMatch(/copy_rate_limit on host 'slow-box'/);
       expect(pacedKib(planned.plan)).toBeNull();
-      expect(retainedPartialLocation(planned.plan)).toBeNull();
+      expect(partialFolders(planned.plan)).toBeNull();
       expect(planned.plan.expected).toBeUndefined();
     } finally { Object.defineProperty(process, "platform", platform); }
   });
@@ -157,7 +157,10 @@ describe("a paced copy that stops", () => {
     signals.emit("SIGTERM");
     const result = await running;
     expect(child.killed).toEqual(["SIGTERM"]);
-    expect(result).toMatchObject({ ok: false, failedStep: "cancelled", retainedPartial: "slow-box:/srv/.rig-partial" });
+    expect(result).toMatchObject({ ok: false, failedStep: "cancelled" });
+    // A remote destination without a trailing slash may be a folder: both places are named, and neither as certain.
+    expect(result.partialFolder).toBeUndefined();
+    expect(result.hint).toContain("If any of an interrupted file arrived, it's kept in slow-box:/srv/.rig-partial (or slow-box:/srv/a/.rig-partial, if the destination is a folder)");
     expect(signals.listenerCount("SIGTERM")).toBe(0);
   });
 
@@ -174,6 +177,9 @@ describe("a paced copy that stops", () => {
     const result = await running;
     expect(child.killed).toEqual(["SIGTERM", "SIGKILL"]);
     expect(result).toMatchObject({ ok: false, failedStep: "cancelled" });
+    // A killed rsync may not have kept what it had: said so, and no folder is given as holding it.
+    expect(result.partialFolder).toBeUndefined();
+    expect(result.hint).toContain("rsync was killed, so data from an interrupted file may not have been kept");
     expect(signals.listenerCount("SIGINT")).toBe(0);
   });
 
@@ -183,7 +189,9 @@ describe("a paced copy that stops", () => {
     child.stderr.emit("data", "rsync: connection unexpectedly closed\n");
     child.emit("close", 12);
     const result = await running;
-    expect(result).toMatchObject({ ok: false, failedStep: "ssh-unreachable", retainedPartial: "slow-box:/srv/dir/.rig-partial" });
+    expect(result).toMatchObject({ ok: false, failedStep: "ssh-unreachable", partialFolder: "slow-box:/srv/dir/.rig-partial" });
+    // Whether any data arrived isn't known: it's said as "if any", not as kept.
+    expect(result.hint).toContain("If any of an interrupted file arrived, it's kept in slow-box:/srv/dir/.rig-partial");
     expect(result.hint).toContain("run the same copy again");
   });
 
@@ -192,7 +200,7 @@ describe("a paced copy that stops", () => {
     const running = runFileCopy(plan("/tmp/a", "slow-box:/srv/a"), { spawn: (() => child) as never, signals: new EventEmitter() });
     child.stderr.emit("data", "Timeout, server 127.0.0.1 not responding.\r\nrsync: [sender] write error: Broken pipe (32)\nrsync error: error in socket IO (code 10)\n");
     child.emit("close", 10);
-    expect(await running).toMatchObject({ ok: false, failedStep: "ssh-unreachable", retainedPartial: "slow-box:/srv/.rig-partial" });
+    expect(await running).toMatchObject({ ok: false, failedStep: "ssh-unreachable", hint: expect.stringContaining("slow-box:/srv/.rig-partial (or slow-box:/srv/a/.rig-partial") });
   });
 
   it("progress lines reach the caller as they arrive", async () => {
@@ -249,5 +257,31 @@ describe("rig file copy output", () => {
     expect(paced.err).toMatch(/Copying at 64KiB\/s \(from host slow-box\): up to \d+ bytes, up to about \d+ s at that rate \(less for data the destination already has\), plus connection setup; a stalled link takes longer\./);
     const unset = await runCommand(["/etc/hostname", "fast-box:/srv/a", "--dry-run"]);
     expect(unset.out).toContain("rate: unlimited (not set)");
+  });
+});
+
+describe("#5725 review: where interrupted data is, and what a copy says", () => {
+  it("a local destination that's a folder receives into it; one that isn't, beside it", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "pace-dst-"));
+    mkdirSync(path.join(dir, "out"));
+    const planned = planFileCopy("slow-box:/srv/a", path.join(dir, "out"), { registryLoader, rateLimit: "64KiB/s" });
+    if (!planned.ok) throw new Error(planned.error);
+    expect(partialFolders(planned.plan)).toEqual([path.join(dir, "out", ".rig-partial")]);
+    const file = planFileCopy("slow-box:/srv/a", path.join(dir, "new.bin"), { registryLoader, rateLimit: "64KiB/s" });
+    if (!file.ok) throw new Error(file.error);
+    expect(partialFolders(file.plan)).toEqual([path.join(dir, ".rig-partial")]);
+  });
+
+  it("a remote destination without a trailing slash names both candidate folders", () => {
+    expect(partialFolders(plan("/tmp/a", "slow-box:/srv/out"))).toEqual(["slow-box:/srv/.rig-partial", "slow-box:/srv/out/.rig-partial"]);
+    expect(partialFolders(plan("/tmp/a", "slow-box:/srv/out/"))).toEqual(["slow-box:/srv/out/.rig-partial"]);
+  });
+
+  it("a rate that's a mapping is refused with the usual message, not a thrown error, by both validators' shared text", () => {
+    const bad = validateHostRegistry({ hosts: [{ id: "x", transport: "ssh", target: "x", copy_rate_limit: { toString: 64 } }] } as never);
+    expect(bad.ok).toBe(false);
+    if (!bad.ok) expect(bad.error).toContain("copy_rate_limit: A mapping isn't a rate OpenRig reads");
+    const list = validateHostRegistry({ hosts: [{ id: "x", transport: "ssh", target: "x", copy_rate_limit: ["64KiB/s"] }] } as never);
+    if (!list.ok) expect(list.error).toContain("copy_rate_limit: A list isn't a rate OpenRig reads");
   });
 });

@@ -117,6 +117,8 @@ const SHARED_FIXTURES: Array<{ label: string; parsed: unknown; ok: boolean }> = 
   { label: "valid: ssh entry with copy_rate_limit in MiB/s", parsed: { hosts: [{ id: "s", transport: "ssh", target: "s", copy_rate_limit: "2MiB/s" }] }, ok: true },
   { label: "invalid: copy_rate_limit without its unit", parsed: { hosts: [{ id: "s", transport: "ssh", target: "s", copy_rate_limit: "64" }] }, ok: false },
   { label: "invalid: copy_rate_limit as a number", parsed: { hosts: [{ id: "s", transport: "ssh", target: "s", copy_rate_limit: 64 }] }, ok: false },
+  { label: "invalid: copy_rate_limit as a mapping whose toString isn't callable", parsed: { hosts: [{ id: "s", transport: "ssh", target: "s", copy_rate_limit: { toString: 64 } }] }, ok: false },
+  { label: "invalid: copy_rate_limit as a list", parsed: { hosts: [{ id: "s", transport: "ssh", target: "s", copy_rate_limit: ["64KiB/s"] }] }, ok: false },
   { label: "invalid: copy_rate_limit in decimal kB", parsed: { hosts: [{ id: "s", transport: "ssh", target: "s", copy_rate_limit: "64KB/s" }] }, ok: false },
   { label: "invalid: copy_rate_limit unlimited (leave it out instead)", parsed: { hosts: [{ id: "s", transport: "ssh", target: "s", copy_rate_limit: "unlimited" }] }, ok: false },
   { label: "invalid: copy_rate_limit on an http entry", parsed: { hosts: [{ id: "h", transport: "http", url: "http://h", copy_rate_limit: "64KiB/s" }] }, ok: false },

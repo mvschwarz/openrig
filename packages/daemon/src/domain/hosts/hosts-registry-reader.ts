@@ -142,8 +142,10 @@ const PULL_SOURCE_QUEUE_FIELDS = ["queue_pull", "queue_pull_as"] as const;
  *  (packages/cli/src/lib/copy-rate.ts); the parity fixtures hold both to one verdict. */
 const COPY_RATE = /^([1-9][0-9]{0,8})(KiB|MiB)\/s$/;
 function copyRateProblem(value: unknown): string | null {
-  return typeof value === "string" && COPY_RATE.test(value.trim()) ? null
-    : `'${String(value)}' isn't a rate OpenRig reads: write a whole number and its unit, such as 64KiB/s or 2MiB/s. KiB is 1024 bytes.`;
+  if (typeof value === "string" && COPY_RATE.test(value.trim())) return null;
+  // A list or a mapping by its kind, never through its own toString (YAML can supply one). MIRRORS the CLI's shownRate.
+  const shown = value !== null && typeof value === "object" ? (Array.isArray(value) ? "A list" : "A mapping") : `'${String(value)}'`;
+  return `${shown} isn't a rate OpenRig reads: write a whole number and its unit, such as 64KiB/s or 2MiB/s. KiB is 1024 bytes.`;
 }
 
 /** #3269: an ssh or http entry's queue_pull and queue_pull_as, checked alike. MIRRORS the CLI twin (host-registry.ts). */

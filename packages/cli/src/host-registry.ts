@@ -464,7 +464,7 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       if (copyRate !== undefined) {
         // The daemon twin's copyRateProblem gives the same text.
         const parsedRate = typeof copyRate === "string" ? parseCopyRate(copyRate)
-          : { ok: false as const, error: `'${String(copyRate)}' isn't a rate OpenRig reads: write a whole number and its unit, such as 64KiB/s or 2MiB/s. KiB is 1024 bytes.` };
+          : { ok: false as const, error: `${shownRate(copyRate)} isn't a rate OpenRig reads: write a whole number and its unit, such as 64KiB/s or 2MiB/s. KiB is 1024 bytes.` };
         if (!parsedRate.ok) return { ok: false, error: `${prefix}.copy_rate_limit: ${parsedRate.error}` };
       }
       validated.push({
@@ -853,4 +853,11 @@ export function removeHostEntry(id: string, path: string = defaultHostRegistryPa
   const writeError = writeRegistryFile(path, allRegistryEntries(validated.registry));
   if (writeError) return { ok: false, error: writeError };
   return { ok: true, path, entry };
+}
+
+/** A copy_rate_limit that isn't text, as a message shows it: a list or a mapping by its kind (never through its own
+ *  toString, which YAML can supply), anything else as written. The daemon twin's copyRateProblem shows it the same way. */
+function shownRate(value: unknown): string {
+  if (value !== null && typeof value === "object") return Array.isArray(value) ? "A list" : "A mapping";
+  return `'${String(value)}'`;
 }

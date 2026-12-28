@@ -54,9 +54,9 @@ export function fileCommand(deps: FileCommandDeps = {}): Command {
     .addHelpText("after", `
 Pacing (POSIX rsync over ssh): a rate comes from --rate-limit, else the remote host's
 copy_rate_limit (rig host edit <id> --copy-rate-limit 64KiB/s), else none. It limits this
-one copy, not all traffic to the host. A paced copy keeps an interrupted file in a
-.rig-partial folder beside the destination, never over it: run the same copy again to
-finish from it. It shows progress, and ssh keepalives fail a dead link after about a
+one copy, not all traffic to the host. A paced copy keeps what arrived of an interrupted
+file in a .rig-partial folder in the folder it receives into, never over the destination:
+run the same copy again to finish from it. It shows progress, and ssh keepalives fail a dead link after about a
 minute; there is no overall time limit. Before a paced upload, it prints the expected
 duration from the local source's size. Local copies and native Windows SFTP can't be paced:
 a rate given for one isn't applied, and the copy says so before it starts and runs unpaced.
@@ -97,7 +97,7 @@ IPv6 targets when using rsync:
       if (paced && !plan.dryRun) {
         const bytes = plan.expected?.bytes ?? null, seconds = plan.expected?.seconds ?? null;
         console.error(bytes === null || seconds === null
-          ? `Copying at ${rateWords(plan)}: the size isn't known before the transfer (a remote source), so neither is its duration; progress follows.`
+          ? `Copying at ${rateWords(plan)}: the size isn't known before the transfer${plan.src.kind === "remote" ? " (a remote source)" : ""}, so neither is its duration; progress follows.`
           : `Copying at ${rateWords(plan)}: up to ${bytes} bytes, up to about ${seconds} s at that rate (less for data the destination already has), plus connection setup; a stalled link takes longer.`);
       }
       const result = await run(plan, ...(paced && !plan.dryRun ? [{ onProgress: (line: string) => console.error(`  ${line}`) }] : []));
@@ -115,7 +115,7 @@ IPv6 targets when using rsync:
             exitCode: result.exitCode,
             rate: rateJson(plan),
             expected: plan.expected ?? { bytes: null, seconds: null },
-            retainedPartial: result.retainedPartial ?? null,
+            partialFolder: result.partialFolder ?? null,
             error: result.ok ? null : result.stderr.trim() || `file copy failed (${result.failedStep})`,
             hint: result.hint ?? null,
             ...(result.warnings?.length ? { warnings: result.warnings } : {}),
