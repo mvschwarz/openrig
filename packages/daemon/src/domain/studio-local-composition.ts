@@ -27,6 +27,9 @@ export interface LocalStudioCompositionOptions {
   /** Root ids whose saves Studio keeps as Git versions (studio-host --versioned): only the writing folder Core made and put in
    *  Git (studioVersionedRoots). Absent or empty: no versioned roots. */
   versioned?: string[];
+  /** studio.json's mirrors of paired machines' folders ("m:<machine>:<folder>" -> a folder here), passed to the UI as they are: Studio
+   *  checks each entry (host.mjs mirrorsOf). Absent, or anything but an object with entries: none. */
+  mirrors?: unknown;
   /** The folders the person's teams work in (teamFolderRoots), as Files roots. Never saved in studio.json. */
   teamRoots?: readonly TeamFolder[];
   bearerToken: string | null;
@@ -67,6 +70,10 @@ export interface LocalStudioCompositionOptions {
   onError: (error: Error) => void;
 }
 
+/** An object with at least one entry (not an array): the only mirrors shape passed to the UI. */
+function isMirrorsObject(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === "object" && !Array.isArray(v) && Object.keys(v as object).length > 0;
+}
 /** Shipped apps need the catalog's explicit keep selection as well as SDK activation. This is a new Studio's
  *  configuration only: an existing Studio keeps its own app list. */
 export function localStudioInitialConfig(roots: Record<string, string>) {
@@ -194,6 +201,8 @@ export function localStudioComposition(options: LocalStudioCompositionOptions) {
     agentRigs: "all", writes: true, appsRoot: options.appsRoot,
     roots: studioFilesRoots(options.roots, options.teamRoots),
     ...(options.versioned?.length ? { versioned: options.versioned } : {}),
+    // Files serves a paired machine's same file from these copies (studio.json's mirrors, as its roots come from there).
+    ...(isMirrorsObject(options.mirrors) ? { mirrors: options.mirrors } : {}),
     studioDir: options.studioDir, sdkRuntime: sdkUrl,
     // The UI reads these at start, so a change restarts it (studioUiConfigChange). publicOrigins: the funneled ones the owner set
     // up; they aren't in origins.

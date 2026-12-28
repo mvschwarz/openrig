@@ -128,6 +128,20 @@ describe("an older Core over a Studio a newer Core upgraded", () => {
     expect(log.mock.calls[0]).toEqual([`[studio] rolled Studio back from ${NEWER} to ${OURS}, the kept release this Core ships`]);
   });
 
+  it("carries studio.json's mirrors into the UI's config, as it does its roots", async () => {
+    const studio = fixture({ payload: OURS, installed: OURS, answers: { inspect: [{ outcome: "observed", release: OURS }], plan: [{ supported: true, runtime: [] }],
+      apply: [{ outcome: "done", noop: true, release: OURS }] } });
+    const mirrors = { "m:laptop:writing": "/srv/media/writing" };
+    fs.writeFileSync(path.join(studio.workspace, "studio.json"), JSON.stringify({ appsRoot: path.join(root, "apps"), mirrors }));
+    // The SDK helper exits at once, after the UI's config is written.
+    fs.writeFileSync(path.join(studio.current, "studioSdk/tools/studio.mjs"), "process.exit(3);\n");
+    await startManagedStudio({ payload: { sdkRoot: studio.sdkRoot, uiEntry: path.join(root, "unused"), releaseDescriptor: studio.releaseDescriptor },
+      studioDir: studio.workspace, roots: {}, coreVersion: "0.7.22", environment: { ...process.env, FAKE_SDK: root }, signIn: {}, onError: () => {},
+    } as unknown as Parameters<typeof startManagedStudio>[0]).catch(() => null);
+    const ui = JSON.parse(fs.readFileSync(path.join(studio.workspace, ".runtime/core/studio-ui.json"), "utf8"));
+    expect(ui.mirrors).toEqual(mirrors);
+  });
+
   it.each([
     ["the kept generation is another release, one this Core upgrades from", { previous: OLDER, upgradeFrom: { [OURS]: [OLDER] } },
       { reason: `Studio here was upgraded to ${NEWER} by a newer OpenRig Core; this Core ships ${OURS} and does not downgrade it. Reinstall the newer Core, or roll Studio's code back one step, to ${OLDER}. Core keeps trying Studio, and then upgrades it to ${OURS} by itself.` }],
