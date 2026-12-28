@@ -1430,10 +1430,12 @@ export class StartupOrchestrator {
     // Finish awaited startup effects before observing the runtime this result certifies (#3578).
     // Held messages are never replayed, so a seat that starts with some is told once, as the launch is (#2431).
     const heldNotice = input.binding.tmuxSession ? heldMessagesNotice(this.db, input.nodeId, input.sessionName ?? input.binding.tmuxSession) : null;
+    let noticeTyped = false;
     if (heldNotice) {
       warnings.push(heldNotice);
       // For a fork reopen, report in the result without starting a native turn.
       if (!fork) {
+        noticeTyped = true;
         if (input.adapter.runtime === "omp-tui") {
           const failure = await this.sendInteractiveText(deliveryInput, heldNotice, "after_ready");
           if (failure) warnings.push(`Held-message notice submission unconfirmed: ${failure.error}`);
@@ -1497,7 +1499,10 @@ export class StartupOrchestrator {
           ...(deliveryInput.submissionDiagnostics.length ? { diagnostics: deliveryInput.submissionDiagnostics } : {}),
           ...(deliveryInput.stagedSubmissionWarning ? { warning: deliveryInput.stagedSubmissionWarning } : {}) }
       : undefined;
-    this.eventBus.emit({ type: "node.startup_ready", rigId: input.rigId, nodeId: input.nodeId, ...(submission ? { submission } : {}) });
+    // Whether this startup typed anything (each typed input counts in sendOrder) or passed it at launch: a seat that got no
+    // input begins no turn, so the hook bridge needn't wait for one.
+    const inputSent = deliveryInput.sendOrder > 0 || !!input.firstInputPassed || !!deliveryInput.firstInputPassed || noticeTyped;
+    this.eventBus.emit({ type: "node.startup_ready", rigId: input.rigId, nodeId: input.nodeId, inputSent, ...(submission ? { submission } : {}) });
 
     return { ok: true, startupStatus: "ready", continuityOutcome, ...(submission ? { submission } : {}), ...(routerLine ? { routerLine } : {}), ...(resumedProcess ? { resumedProcess } : {}) };
   }
