@@ -189,16 +189,28 @@ describe("rig agent-image create — --image-version flag", () => {
       }
     };
 
-    expect((await runCreate(["base,mid"], ["base", "mid"])).body?.lineage).toEqual(["base", "mid"]);
-    expect((await runCreate(["base, mid , ,leaf"], ["base", "mid", "leaf"])).body?.lineage).toEqual(["base", "mid", "leaf"]);
-    expect((await runCreate(["base", "mid"])).body?.lineage).toEqual(["base", "mid"]);
-    expect((await runCreate(["base,mid", "leaf"], ["base", "mid", "leaf"])).body?.lineage).toEqual(["base", "mid", "leaf"]);
-    expect((await runCreate([" , "])).body?.lineage).toBeUndefined();
+    const expectLineage = async (
+      lineageArgs: string[],
+      expected: string[] | undefined,
+      names: string[] = [],
+    ) => {
+      const res = await runCreate(lineageArgs, names);
+      expect(res.exitCode).toBeUndefined();
+      expect(res.stderr).toBe("");
+      expect(res.body).not.toBeNull();
+      expect(res.body!.lineage).toEqual(expected);
+    };
+
+    await expectLineage(["base,mid"], ["base", "mid"], ["base", "mid"]);
+    await expectLineage(["base, mid , ,leaf"], ["base", "mid", "leaf"], ["base", "mid", "leaf"]);
+    await expectLineage(["base", "mid"], ["base", "mid"]);
+    await expectLineage(["base,mid", "leaf"], ["base", "mid", "leaf"], ["base", "mid", "leaf"]);
+    await expectLineage([" , "], undefined);
 
     // Literal library names containing commas or outer whitespace stay verbatim so evidence-guard matches them.
-    expect((await runCreate(["base,mid"], ["base,mid"])).body?.lineage).toEqual(["base,mid"]);
-    expect((await runCreate([" base "], [" base "])).body?.lineage).toEqual([" base "]);
-    expect((await runCreate(["base,mid", "a,b"], ["base,mid", "a", "b"])).body?.lineage).toEqual(["base,mid", "a", "b"]);
+    await expectLineage(["base,mid"], ["base,mid"], ["base,mid"]);
+    await expectLineage([" base "], [" base "], [" base "]);
+    await expectLineage(["base,mid", "a,b"], ["base,mid", "a", "b"], ["base,mid", "a", "b"]);
 
     // If the library cannot be consulted to disambiguate a comma/whitespace entry, fail closed without capturing.
     const failed = await runCreate(["base,mid"], [], 503);
