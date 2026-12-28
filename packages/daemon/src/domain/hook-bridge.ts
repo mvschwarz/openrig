@@ -490,11 +490,21 @@ export class HookBridge {
    *  orchestrator's own, emitted before it types the seat's first input; ready or failed follows). None recorded, or one
    *  that can't be read, isn't. */
   private startupPending(nodeId: string): boolean {
+    return this.latestStartup(nodeId)?.type === "node.startup_pending";
+  }
+
+  /** Whether the node's latest startup is ready and says it typed nothing into the seat (`inputSent: false`). */
+  private startupEndedWithoutInput(nodeId: string): boolean {
+    const latest = this.latestStartup(nodeId);
+    if (latest?.type !== "node.startup_ready") return false;
+    try { return (JSON.parse(latest.payload) as { inputSent?: unknown }).inputSent === false; } catch { return false; }
+  }
+
+  private latestStartup(nodeId: string): { type: string; payload: string } | undefined {
     try {
-      const row = this.db.prepare(`SELECT type FROM events WHERE node_id = ?
-        AND type IN ('node.startup_pending', 'node.startup_ready', 'node.startup_failed') ORDER BY seq DESC LIMIT 1`).get(nodeId) as { type: string } | undefined;
-      return row?.type === "node.startup_pending";
-    } catch { return false; }
+      return this.db.prepare(`SELECT type, payload FROM events WHERE node_id = ?
+        AND type IN ('node.startup_pending', 'node.startup_ready', 'node.startup_failed') ORDER BY seq DESC LIMIT 1`).get(nodeId) as { type: string; payload: string } | undefined;
+    } catch { return undefined; }
   }
 
   /** #3766: an in-place restart is about to stop the seat's Claude: its waiter's arm ends here, in memory (the persisted
@@ -541,9 +551,10 @@ export class HookBridge {
         "the seat's typing guard held it after its waiter took it; it may or may not have reached the seat, and the bridge doesn't resend it");
       return { action: "wait" };
     }
-    // Held only for a startup still pending: once it's ready (or failed) with no prompt since, nothing was typed (an exact
-    // resume replays no startup input), so the seat is idle at its SessionStart.
-    if (seat.startupHeld && seat.turn === "unknown" && !this.startupPending(nodeId)) { seat.turn = "idle"; seat.startupHeld = false; }
+    // Held only until the startup positively typed nothing: an exact resume replays no startup input, so it begins no turn and
+    // the seat is idle at its SessionStart. A startup that typed input (its prompt report may be late or lost), failed, or
+    // doesn't say keeps the wait for that turn's Stop, with the turn bound behind it.
+    if (seat.startupHeld && seat.turn === "unknown" && this.startupEndedWithoutInput(nodeId)) { seat.turn = "idle"; seat.startupHeld = false; }
     if (seat.turn !== "idle") return { action: "wait" };
     const deliverable: QueuedRow[] = [];
     for (const row of this.current(nodeId)) {

@@ -29,8 +29,8 @@ describe("a seat's startup turn and the hook bridge", () => {
   });
   afterEach(() => db.close());
 
-  const startup = (type: "node.startup_pending" | "node.startup_ready" | "node.startup_failed") =>
-    new EventBus(db).emit({ type, rigId, nodeId } as never);
+  const startup = (type: "node.startup_pending" | "node.startup_ready" | "node.startup_failed", extra: Record<string, unknown> = {}) =>
+    new EventBus(db).emit({ type, rigId, nodeId, ...extra } as never);
   const queue = (text: string, id: string) =>
     bridge.deposit({ nodeId, session, occupant, pane: "%1" }, session, text, { actorSession: "daemon@kernel" }, [id]);
 
@@ -41,29 +41,42 @@ describe("a seat's startup turn and the hook bridge", () => {
     expect(bridge.poll(nodeId, first.armId)).toEqual({ action: "wait" });
     // OpenRig types the identity-only startup input; Claude reports it as a prompt, and the startup completes.
     bridge.turnStarted(nodeId, occupant);
-    startup("node.startup_ready");
+    startup("node.startup_ready", { inputSent: true });
     expect(bridge.poll(nodeId, first.armId)).toEqual({ action: "wait" });
     // The startup turn ends: its Stop re-arms the waiter at a real boundary, and the wake goes now, as its own turn.
     const after = bridge.arm({ nodeId, sessionName: session, generation: occupant, hookEvent: "Stop" });
     expect(bridge.poll(nodeId, after.armId)).toMatchObject({ action: "deliver", messages: [{ outboxId: "w1" }] });
   });
 
-  it("an exact resume types no startup input: once its startup is ready with no turn begun, a queued wake goes at once", () => {
+  it("an exact resume types no startup input: once its startup is ready and says so, a queued wake goes at once", () => {
     startup("node.startup_pending");
     const { armId } = bridge.arm({ nodeId, sessionName: session, generation: occupant, hookEvent: "SessionStart" });
     queue("Queue handoff: check your queue.", "w1");
     expect(bridge.poll(nodeId, armId)).toEqual({ action: "wait" });
-    // The resume completes without a prompt: no turnStarted, no Stop. The seat is idle at its SessionStart after all.
-    startup("node.startup_ready");
+    // The resume completes having typed nothing: no turnStarted, no Stop. The seat is idle at its SessionStart after all.
+    startup("node.startup_ready", { inputSent: false });
     expect(bridge.poll(nodeId, armId)).toMatchObject({ action: "deliver", messages: [{ outboxId: "w1" }] });
   });
 
-  it("a startup that failed before any input releases the hold too, as an idle SessionStart would", () => {
+  it("a fresh startup that typed its input keeps the wait even when its prompt report never arrived; its turn's Stop delivers", () => {
+    startup("node.startup_pending");
+    const first = bridge.arm({ nodeId, sessionName: session, generation: occupant, hookEvent: "SessionStart" });
+    queue("Queue handoff: check your queue.", "w1");
+    // The identity-only input is typed, but the UserPromptSubmit report is lost: no turnStarted. Startup still says it typed.
+    startup("node.startup_ready", { inputSent: true });
+    expect(bridge.poll(nodeId, first.armId)).toEqual({ action: "wait" });
+    const after = bridge.arm({ nodeId, sessionName: session, generation: occupant, hookEvent: "Stop" });
+    expect(bridge.poll(nodeId, after.armId)).toMatchObject({ action: "deliver", messages: [{ outboxId: "w1" }] });
+  });
+
+  it("a startup that failed, or whose ready doesn't say whether it typed, keeps the wait (the turn bound is the backstop)", () => {
     startup("node.startup_pending");
     const { armId } = bridge.arm({ nodeId, sessionName: session, generation: occupant, hookEvent: "SessionStart" });
     queue("Queue handoff: check your queue.", "w1");
     startup("node.startup_failed");
-    expect(bridge.poll(nodeId, armId)).toMatchObject({ action: "deliver" });
+    expect(bridge.poll(nodeId, armId)).toEqual({ action: "wait" });
+    startup("node.startup_ready");
+    expect(bridge.poll(nodeId, armId)).toEqual({ action: "wait" });
   });
 
   it("a seat whose startup is done is idle at SessionStart, as before", () => {
