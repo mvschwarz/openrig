@@ -262,4 +262,43 @@ describe("/api/context", () => {
     expect(explicitAcme.status).toBe(200);
     expect(((await explicitAcme.json()) as { seat: { rigId: string; logicalId: string } }).seat).toMatchObject({ rigId, logicalId: "dev1.impl" });
   });
+
+  it("prefers a newer adopted session in another live rig over an older exited registration in the suffix rig", async () => {
+    const repo = new RigRepository(db);
+    const acmeNode = db.prepare("SELECT id FROM nodes WHERE rig_id = ? AND logical_id = 'dev1.impl'").get(rigId) as { id: string };
+    db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s-acme-exited', ?, 'dev1-impl@acme', 'exited')").run(acmeNode.id);
+
+    const betaId = repo.createRig("beta").id;
+    const betaCwd = path.join(root, "work", "beta-adopted");
+    const supportNode = repo.addNode(betaId, "support.pm", { runtime: "claude-code", cwd: betaCwd });
+    write(path.join(betaCwd, "CLAUDE.md"), "# support-pm\n");
+    db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, ?, ?, ?)")
+      .run(supportNode.id, "[]", "[]", "[]", "claude-code");
+    db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s-beta-adopted', ?, 'dev1-impl@acme', 'running')").run(supportNode.id);
+
+    // Even when `acme` has a newer created_at than `beta`, the newer session registration (`s.rowid DESC`) wins.
+    db.prepare("UPDATE rigs SET created_at = '2026-12-27 10:00:00' WHERE id = ?").run(betaId);
+    db.prepare("UPDATE rigs SET created_at = '2026-12-27 12:00:00' WHERE id = ?").run(rigId);
+
+    const app = checkApp();
+
+    const seatRes = await app.request("/api/context/seat?seat=dev1-impl@acme");
+    expect(seatRes.status).toBe(200);
+    expect(((await seatRes.json()) as { seat: { rigId: string; logicalId: string } }).seat).toMatchObject({ rigId: betaId, logicalId: "support.pm" });
+
+    const checkRes = await app.request("/api/context/check", { method: "POST", body: JSON.stringify({ seat: "dev1-impl@acme" }), headers: { "content-type": "application/json" } });
+    expect(checkRes.status).toBe(200);
+    expect(await checkRes.json()).toMatchObject({ rig: { id: betaId, name: "beta" }, counts: { gaps: 0 } });
+
+    // Explicit `rig: "acme"` still scopes to `acme`.
+    const explicitAcme = await app.request("/api/context/seat?seat=dev1-impl@acme&rig=acme");
+    expect(explicitAcme.status).toBe(200);
+    expect(((await explicitAcme.json()) as { seat: { rigId: string; logicalId: string } }).seat).toMatchObject({ rigId, logicalId: "dev1.impl" });
+
+    // Once `acme` registers an even newer session under `dev1-impl@acme`, unqualified lookup resolves back to `acme`.
+    db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s-acme-restarted', ?, 'dev1-impl@acme', 'running')").run(acmeNode.id);
+    const restartedRes = await app.request("/api/context/seat?seat=dev1-impl@acme");
+    expect(restartedRes.status).toBe(200);
+    expect(((await restartedRes.json()) as { seat: { rigId: string; logicalId: string } }).seat).toMatchObject({ rigId, logicalId: "dev1.impl" });
+  });
 });

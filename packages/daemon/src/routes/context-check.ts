@@ -70,18 +70,14 @@ export function resolveSeatRef(db: Database.Database, seat: string, rig?: string
   const at = seat.lastIndexOf("@");
   const rigSuffix = at > 0 && at < seat.length - 1 ? seat.slice(at + 1) : null;
   const suffixRigId = rigSuffix ? liveRigIdByName(db, rigSuffix) : null;
-  // Exact stored session names win before derived matches (adopted seats keep their original name, #5439): check the newest live
-  // generation of `@<rig>` first, then other live rigs (excluding older shadowed generations of that same rig name), newest rig first.
-  if (suffixRigId) {
-    const storedInSuffix = storedSessionInRig(db, seat, suffixRigId);
-    if (storedInSuffix) return storedInSuffix;
-  }
+  // Exact stored session names win before derived matches (adopted seats keep their original name, #5439): search all live rigs,
+  // including the newest live generation of `@<rig>` and excluding only its older shadowed generations, newest registration first.
   const excludedRigName = suffixRigId ? rigSuffix : null;
   try {
     const stored = db.prepare(`SELECT n.rig_id AS rigId, n.logical_id AS logicalId
       FROM sessions s JOIN nodes n ON n.id = s.node_id JOIN rigs r ON r.id = n.rig_id
-      WHERE s.session_name = ? AND r.archived_at IS NULL AND (? IS NULL OR r.name != ?)
-      ORDER BY r.created_at DESC, r.rowid DESC, s.rowid DESC LIMIT 1`).get(seat, excludedRigName, excludedRigName) as { rigId: string; logicalId: string } | undefined;
+      WHERE s.session_name = ? AND r.archived_at IS NULL AND (? IS NULL OR r.name != ? OR r.id = ?)
+      ORDER BY s.rowid DESC LIMIT 1`).get(seat, excludedRigName, excludedRigName, suffixRigId) as { rigId: string; logicalId: string } | undefined;
     if (stored) return stored;
   } catch { /* a database without sessions */ }
   return suffixRigId ? derivedSeatInRig(db, seat, suffixRigId) : null;
