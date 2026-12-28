@@ -331,16 +331,16 @@ test("Forget on the page: offered to everyone admitted; the confirm says its lin
 
 test("Forget and an approved link drop the machines place's kept list, so Locations shows the change at once", async () => {
   const drops = [];
-  const machines = { drop: (id) => drops.push(id ?? null) };
+  const machines = { drop: (id) => drops.push(["forgot", id ?? null]), linked: (id) => drops.push(["linked", id ?? null]) };
   const hosts = { hosts: [{ id: "mac", transport: "http", url: "http://mac:7433", bearer_file: "/orh/secrets/host-mac.token" }] };
   const handle = createLink({ machines, removeFile: async () => {} });
   const daemon = { get: async (p) => (p === "/api/hosts" ? { status: 200, body: hosts } : p.startsWith("/api/hosts/pair/") ? { status: 200, body: { status: "approved", entry: { id: "mac" } } } : { status: 404 }),
     post: async () => ({ status: 200, body: { ok: true } }) };
   const cfg = { writes: true, openrigHome: "/orh", workspace: "Maya" }, viewer = { actorEntityId: "maya" };
   const f = await handle.forget(daemon, { id: "mac" }, viewer, cfg);
-  assert.equal(f.status, 200); assert.deepEqual(drops, ["mac"], "Forget drops the list and that machine's kept agents");
+  assert.equal(f.status, 200); assert.deepEqual(drops, [["forgot", "mac"]], "Forget drops the list and that machine's kept agents");
   await handle.status(daemon, "3f2b1c4d-1a2b-4c3d-8e9f-0a1b2c3d4e5f");
-  assert.deepEqual(drops, ["mac", "mac"], "an approved link drops the list and that id's kept name");
+  assert.deepEqual(drops, [["forgot", "mac"], ["linked", "mac"]], "an approved link reads the list again, as a join, never as a Forget");
   const { createMachines } = await import("../server/places/machines.mjs");
   let reads = 0; const m = createMachines(); const d = async () => { reads++; return { status: 200, body: { hosts: [] } }; };
   await m.machines(d); await m.machines(d); assert.equal(reads, 1, "the list is kept"); m.drop("mac"); await m.machines(d); assert.equal(reads, 2, "drop() makes the next read ask Core");
@@ -559,7 +559,7 @@ test("a machine that takes the link from its network at once: linked now, its qu
   const dropped = [];
   const answer = (extra = {}) => ({ status: 200, body: { pairId: PAIR, code: "123456", target: "mac-mini", status: "approved", entry: { id: "mac-mini" }, network: { accepted: true, net: "n1", target: "mac-mini" }, ...extra } });
   const posts = [];
-  const h = createLink({ machines: { drop: (id) => dropped.push(id) }, log: () => {}, fetchImpl: async () => { throw new Error("no network"); } });
+  const h = createLink({ machines: { drop: (id) => dropped.push(`forgot ${id}`), linked: (id) => dropped.push(id) }, log: () => {}, fetchImpl: async () => { throw new Error("no network"); } });
   const call = async (post) => { let out; await h({ method: "POST", headers: { host: "maya.openrig.ai" } }, null, { path: "/start", cfg: { writes: true, dataDir: "/data", workspace: "Maya" }, viewer: { actorEntityId: "maya" },
     daemon: { get: async () => ({ status: 404 }), post: async (p, b) => { posts.push([p, b]); return p === "/api/hosts/pair" ? post : { status: 200, body: {} }; } },
     readBody: async () => JSON.stringify({ url: "mac-mini:7433" }), json: (s, b) => { out = { status: s, body: b }; } }); return out; };
@@ -693,4 +693,23 @@ test("Forget: Core takes the machine's questions with its entry and says so; thi
     assert.equal(r.body.questionsOff, want, `Core said ${said}, its config answered ${configStatus}`);
     assert.equal(sent.length, posts, said === undefined ? "a Core that doesn't say: turned off here, for the id just removed" : "Core said: nothing more is sent");
   }
+});
+
+test("a machine linked through the approval path is uncertain until the registry is read again, never forgotten", async () => {
+  const { createMachines } = await import("../server/places/machines.mjs");
+  let t = Date.parse("2026-12-01T00:00:00Z");
+  const m = createMachines({ now: () => t });
+  const hosts = [{ id: "old", transport: "http", url: "http://old:7433", status: "reachable" }];
+  const reg = async () => ({ status: 200, body: { hosts: [...hosts] } });
+  await m.machinesOf(reg);                                  // the registry before the link
+  const handle = createLink({ machines: m, removeFile: async () => {} });
+  const daemon = { get: async (/** @type {string} */ p) => (p.startsWith("/api/hosts/pair/") ? { status: 200, body: { status: "approved", entry: { id: "fresh" } } } : { status: 404 }),
+    post: async () => ({ status: 200, body: { ok: true } }) };
+  t += 1000;
+  await handle.status(daemon, "3f2b1c4d-1a2b-4c3d-8e9f-0a1b2c3d4e5f");   // approved: the new machine's id comes back
+  hosts.push({ id: "fresh", transport: "http", url: "http://fresh:7433", status: "unreachable" });
+  // The aggregate names it before the list is read again: its failed read must count (uncertain), not vanish as a Forget would.
+  assert.equal(m.registered(reg, ["old", "fresh"])?.has("fresh") ?? true, true);
+  await m.machinesOf(reg); t += 60_000;
+  assert.equal(m.registered(reg, ["old", "fresh"])?.has("fresh"), true, "listed once read");
 });

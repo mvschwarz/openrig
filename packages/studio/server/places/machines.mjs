@@ -517,6 +517,14 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
   };
   // A machine left (Forget) or joined (a link approved): the next list read asks Core, and a forgotten machine's last agents aren't kept
   // (the 15 s list kept a forgotten machine in Locations after Forget, even across a reload).
+  // A machine joined (a link approved, an entry added): the next list read asks Core, and nothing about it is proven gone. A Forget of the
+  // same id before is undone, and earlier absences prove nothing (a machine linked since an older read is uncertain, never forgotten).
+  handle.linked = (/** @type {string | undefined} */ id) => {
+    afterForget = null; list = null; listFlight = null; listGen += 1;
+    unlistedSince.clear();
+    if (id) { forgotten.delete(id); byMachine.delete(id); flights.delete(id); nameTried.delete(id); }
+  };
+  /** A machine left (Forget): it's gone at once, before the next list read. With no id, the list is only read again. */
   handle.drop = (/** @type {string | undefined} */ id) => {
     const known = list?.value?.[ENTRIES] ?? afterForget?.entries, knownFrom = list ? list.from : afterForget?.from;
     afterForget = id && known && knownFrom !== undefined ? { entries: new Set([...known].filter((x) => x !== id)), from: knownFrom } : null;

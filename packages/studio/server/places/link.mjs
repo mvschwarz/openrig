@@ -190,7 +190,7 @@ export function createLink({ log = (/** @type {string} */ line) => console.error
     // answer names the stored entry, and the same machine already linked says already: true, which is linked too.
     if (r.status === 200 && typeof r.body?.pairId === "string" && r.body.status === "approved") {
       const h = typeof r.body?.entry?.id === "string" && HOST_ID.test(r.body.entry.id) ? r.body.entry.id : id;
-      machines?.drop?.(h); await feedOn(daemon, h);
+      machines?.linked?.(h); await feedOn(daemon, h);
       return { status: 200, body: { ok: true, pairId: r.body.pairId, status: "approved", machine, id: h, ...(r.body.already === true ? { already: true } : {}) } };
     }
     if (r.status === 200 && typeof r.body?.pairId === "string") return { status: 200, body: { ok: true, pairId: r.body.pairId, code: str(r.body.code, 6), machine, id } };
@@ -259,7 +259,7 @@ export function createLink({ log = (/** @type {string} */ line) => console.error
     const known = ["waiting-for-machine", "asking", "pending", "approved", "denied", "expired", "failed"];
     if (r.status !== 200 || !known.includes(s)) return { status: 503, body: { ok: false, why: WORDS.notNow } };
     // Shows in Locations at once; the id's kept name goes too (a different machine may be re-linked under an old id).
-    if (s === "approved") { const h = typeof r.body?.hostId === "string" ? r.body.hostId : undefined; machines?.drop?.(h); await feedOn(daemon, h); }
+    if (s === "approved") { const h = typeof r.body?.hostId === "string" ? r.body.hostId : undefined; machines?.linked?.(h); await feedOn(daemon, h); }
     // A failed or declined attempt says why, as Core recorded it on this home (e.g. "No person is registered on the target
     // host…"), never only "didn't finish". Core's own sentence, plain text, bounded.
     const reason = ["failed", "denied"].includes(s) ? str(r.body?.why, 400) : "";
@@ -271,7 +271,7 @@ export function createLink({ log = (/** @type {string} */ line) => console.error
     const r = await daemon.get(`/api/hosts/pair/${pairId}`);
     const s = String(r.body?.status ?? "");
     if (r.status === 200 && s === "approved") {   // shows at once; the id's kept name goes too; and its questions reach Needs you
-      const h = typeof r.body?.entry?.id === "string" ? r.body.entry.id : undefined; machines?.drop?.(h); await feedOn(daemon, h);
+      const h = typeof r.body?.entry?.id === "string" ? r.body.entry.id : undefined; machines?.linked?.(h); await feedOn(daemon, h);
     }
     if (r.status === 200 && ["pending", "approved", "denied", "expired"].includes(s)) return { status: 200, body: { ok: true, status: s, ...(s === "pending" && CODE.test(String(r.body?.code ?? "")) ? { code: r.body.code } : {}) } };
     if (r.status === 404) return { status: 404, body: { ok: false, why: WORDS.unknownLink } };
