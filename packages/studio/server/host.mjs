@@ -11,6 +11,7 @@ import path from "node:path";
 import { spawn, execFile } from "node:child_process";
 import { linkedViewer } from "./bind-people.mjs";
 import { SELF_WORDS, nameOf, idOfName, ownFullName } from "./add-self.mjs";
+import { REMOVE_WORDS, removeRefusal, recordRemoval } from "./remove-person.mjs";
 import { Readable, pipeline } from "node:stream";
 import net from "node:net";
 import { homedir } from "node:os";
@@ -1147,7 +1148,7 @@ export function deliveredBlocks(text, { person = null } = {}) {
 const LIVE_VIEWER_MS = 2_000;
 /** p, or fallback once ms pass (p goes on; a rejection is the fallback). */
 const soonOr = (p, ms, fallback) => { let timer; return Promise.race([Promise.resolve(p).catch(() => fallback), new Promise((ok) => { timer = setTimeout(ok, ms, fallback); })]).finally(() => clearTimeout(timer)); };
-export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files = null, network = undefined, places = null, now = Date.now, configFile = null, reloader = null, addHuman: addHumanOpt = null, onRoots = null, fullName: fullNameOpt = null } = {}) {
+export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files = null, network = undefined, places = null, now = Date.now, configFile = null, reloader = null, addHuman: addHumanOpt = null, removeHuman: removeHumanOpt = null, onRoots = null, fullName: fullNameOpt = null } = {}) {
   // A new lead, customer seat, owner or set of human principals in the config file applies without a restart (configReloader).
   const reloadConfig = reloader ?? configReloader(cfg, configFile, { onRoots });
   // This Studio has no sign-in: "desk" is its only mode. A config that names another one never gets here (loadConfig refuses it);
@@ -1868,6 +1869,13 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // Who is who: with no sign-in, every request that reaches this host is this computer's owner on its own page. There's no verified
   // e-mail; the configured person or Core's only person stands for them.
   // personOf: who this request is shown as (the person pick is a VIEW and may set it). actorOf: who it acts as.
+  // Core removes a person its own way (`rig gateway human remove`, never --force: it refuses while they have open conversations or rows).
+  // Never from a test, for the same reason as addHuman: a test passes its own removeHuman.
+  const removeHuman = (/** @type {string} */ id) => new Promise((resolve, reject) => {
+    if (process.env.NODE_TEST_CONTEXT) { reject(new Error("a test can't remove a person through the real rig: pass removeHuman")); return; }
+    execFile("rig", ["gateway", "human", "remove", id], { timeout: 20_000, env: process.env },
+      (err, _out, errOut) => (err ? reject(new Error(String(errOut || err.message).trim().split("\n").filter(Boolean).slice(0, 2).join(" ").slice(0, 300))) : resolve(undefined)));
+  });
   const actorOf = async (_req) => {
     const list = await humans();
     if (cfg.person) return { id: cfg.person, source: "config" };
@@ -2879,6 +2887,30 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         if (out.code !== 200) return json(res, out.code, out.body);
         await setPick(res, req, /** @type {string} */ (out.id));
         return res.end(JSON.stringify(out.body));
+      }
+      // Remove a person this machine holds (remove-person.mjs): anyone here, who did it recorded; never this machine's own person or the
+      // one this browser is viewing as. Core's refusal (open work, or work it couldn't check) is said as it is.
+      if (p === "/api/studio/people/remove" && req.method === "POST") {
+        let b; try { b = JSON.parse(await readBody(req) || "{}"); } catch { return json(res, 400, { ok: false, why: REMOVE_WORDS.unknown, reason: "bad_request" }); }
+        const id = typeof b?.person === "string" ? b.person : "";
+        humansCache.at = 0; const list = await humans();
+        if (!Array.isArray(list)) return json(res, 503, { ok: false, why: REMOVE_WORDS.failed, reason: "unread" });
+        const h = list.find((x) => x.id === id);
+        if (!h || cfg.hiddenPeople?.includes(id)) return json(res, 404, { ok: false, why: REMOVE_WORDS.unknown, reason: "unknown" });
+        const name = h.name || id, who = await personOf(req);
+        const customer = String(cfg.customer ?? "").split("@")[0];
+        if (customer && customer === id) return json(res, 409, { ok: false, why: REMOVE_WORDS.installed(name), reason: "installed" });
+        if (who?.id === id) return json(res, 409, { ok: false, why: REMOVE_WORDS.self, reason: "self" });
+        try { await (removeHumanOpt ?? removeHuman)(id); }
+        catch (e) {
+          const why = removeRefusal(String(/** @type {any} */ (e)?.message ?? ""));
+          if (why !== "gone") return json(res, why === "failed" ? 502 : 409, { ok: false, why: why === "busy" ? REMOVE_WORDS.busy(name) : why === "unread" ? REMOVE_WORDS.unread(name) : REMOVE_WORDS.failed, reason: why });
+        }
+        humansCache.at = 0;
+        const byName = who?.id ? (list.find((x) => x.id === who.id)?.name ?? who.id) : "";
+        recordRemoval(cfg.dataDir, { id, name, by: who?.id ?? "", byName, at: new Date(now()).toISOString() });
+        console.error(`studio-ui: ${byName || "someone"} removed ${name} (${id}) from this machine`);
+        return json(res, 200, { ok: true, person: id, said: REMOVE_WORDS.done(name) });
       }
       if (p === "/api/studio/person" && req.method === "POST") {
         let b; try { b = JSON.parse(await readBody(req) || "{}"); } catch { return json(res, 400, { ok: false, why: "Not a valid choice." }); }

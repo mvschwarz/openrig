@@ -42,6 +42,10 @@ export const PWORDS = Object.freeze({
   // The human bar: the Viewing as pointer only where there is a choice (two or more people); an empty machine list
   // never contradicts a person shown above it, so it says what the list is, not that no one is here.
   here: "On this machine", hereWhat: "The people who use this machine.", hereEmpty: "No one has been added to this machine yet.",
+  // Remove a person this machine holds (anyone here; the host records who). The host's answer is the line after.
+  remove: "Remove", removeYes: "Remove", removeNo: "Cancel", removing: "Removing…",
+  removeConfirm: (/** @type {string} */ name) => `Remove ${name} from this machine? Their questions stop coming here. If they can still open this Studio, signing in adds them again.`,
+  removeFailed: "That didn't work just now. Try again in a moment.",
   netLink: "See them on openrig.ai →",
   inNetwork: (/** @type {string} */ network) => `In ${network || "your network"}`,
   you: "You", youMark: (/** @type {string} */ name) => `${name} (you)`, viewingAs: "Viewing as",
@@ -130,11 +134,17 @@ export function personCard(p, ctx) {
 /** The people who use this machine (Core's people; the account menu's Viewing as list), the one being viewed as marked, each with their
  *  address under the name where the host sends it, or their id when two share a name (personSub: two people of one name read apart).
  *  @param {{ state: string, people: any[], bound?: string[] } | null} people @param {string | null} [viewing] @param {string} [empty] */
-export function machineList(people, viewing = null, empty = /** @type {string} */ (PEOPLE_WORDS.empty)) {
+/** @param {any} people @param {string | null} [viewing] @param {string} [empty]
+ *  @param {{ asking: string | null, busy: string | null } | null} [rm] Remove: the person being confirmed, the one being removed (none: no Remove) */
+export function machineList(people, viewing = null, empty = /** @type {string} */ (PEOPLE_WORDS.empty), rm = null) {
+  // Never on the person this browser is viewing as: the host refuses removing yourself.
+  const removeCell = (/** @type {any} */ p) => !rm || (viewing && p.id === viewing) ? nothing : rm.busy === p.id ? html` <span class="muted" data-person-removing>${PWORDS.removing}</span>`
+    : rm.asking === p.id ? html` <span class="pp-remove-ask" data-person-remove-ask=${p.id}><span>${PWORDS.removeConfirm(String(p.name || p.id))}</span> <button class="or-btn danger small" type="button" data-person-remove-yes=${p.id}>${PWORDS.removeYes}</button> <button class="or-btn small" type="button" data-person-remove-no>${PWORDS.removeNo}</button></span>`
+    : html` <button class="or-link" type="button" data-person-remove=${p.id}>${PWORDS.remove}</button>`;
   return !people ? html`<p class="v2-sub">${PEOPLE_WORDS.loading}</p>` : people.state === "failed" ? html`<p class="v2-sub">${PEOPLE_WORDS.failed}</p>`
     : people.people.length ? html`<div class="or-table-wrap"><table class="or-table dense"><tbody>${people.people.map((p) => html`<tr data-person=${`m:${p.id}`}><td><span class="v2-who"><span class="or-avatar" aria-hidden="true">${initial(p.name)}</span>${p.name}</span>${
       personSub(p, people.people, { ids: !!people.bound }) ? html`<span class="or-person-sub">${personSub(p, people.people, { ids: !!people.bound })}</span>` : nothing}</td><td class="actions">${
-      viewing && p.id === viewing ? html`<span class="or-chip">${PWORDS.viewingAs}</span>` : nothing}</td></tr>`)}</tbody></table></div>`
+      viewing && p.id === viewing ? html`<span class="or-chip">${PWORDS.viewingAs}</span>` : nothing}${removeCell(p)}</td></tr>`)}</tbody></table></div>`
     : html`<p class="v2-sub">${empty}</p>`;
 }
 
@@ -143,10 +153,11 @@ export const PEOPLE_POLL_MS = 30_000, PEOPLE_FRESH = "studio-people-fresh";
 /** The page, as a template.
  * @param {{ network: string, invite: string, people: { state: string, people: any[], addSelf?: { suggest: string } } | null, persons?: Person[] | null, notes?: string[],
  *   help?: string, viewing?: string | null, only?: string, ctx?: any,
- *   netLink?: string, addMe?: { adding: boolean, line: string }, added?: string, someone?: boolean }} o */
+ *   netLink?: string, addMe?: { adding: boolean, line: string }, added?: string, someone?: boolean,
+ *   remove?: { asking: string | null, busy: string | null, line: string, bad: boolean } | null }} o */
 // addMe: "Add me" on a local Studio with no one set up (the host's addSelf): { adding, line }; added: the name just added, for its line.
 export function peopleTpl({ network, invite, people, persons = null, notes = [], help = "", viewing = null, only = "", ctx = { href: () => "" }, netLink = "",
-  addMe = { adding: false, line: "" }, added = "", someone = false }) {
+  addMe = { adding: false, line: "" }, added = "", someone = false, remove = /** @type {{ asking: string | null, busy: string | null, line: string, bad: boolean } | null} */ (null) }) {
   const cards = persons ? persons.filter((p) => !only || p.key === only) : [];
   const one = (people?.people?.length ?? 0) === 1;
   const choice = (people?.people?.length ?? 0) >= 2;
@@ -155,7 +166,7 @@ export function peopleTpl({ network, invite, people, persons = null, notes = [],
   const machine = html`<section class="v2-panel"><h2 class="v2-panelh">${PWORDS.here}</h2>${added ? html`<p class="or-notice" role="status" data-add-me-done>${ADD_ME_WORDS.done(added)}</p>` : someone ? html`<p class="or-notice" role="status" data-add-me-someone>${ADD_ME_WORDS.someone}</p>` : nothing}${
     network ? html`<p class="v2-sub">${one ? PWORDS.ledeOne : PWORDS.hereWhat}</p>` : nothing}${
     asking ? addMeTpl({ suggest: people.addSelf.suggest ?? "", adding: addMe.adding, line: addMe.line })
-    : html`${choice ? html`<p class="v2-sub">${PWORDS.viewingHow}</p>` : nothing}${machineList(people, viewing, PWORDS.hereEmpty)}`}</section>`;
+    : html`${choice ? html`<p class="v2-sub">${PWORDS.viewingHow}</p>` : nothing}${remove?.line ? html`<p class=${remove.bad ? "or-notice bad" : "or-notice"} role=${remove.bad ? "alert" : "status"} data-person-removed>${remove.line}</p>` : nothing}${machineList(people, viewing, PWORDS.hereEmpty, remove)}`}</section>`;
   return html`<div class="v2-page pp-page" data-people><header class="v2-head"><div class="v2-headtext"><h1 class="v2-title">${PWORDS.title}</h1><p class="v2-sub">${network ? PWORDS.lede(network) : one ? PWORDS.ledeOne : PWORDS.ledeHere}</p></div>${
     invite ? html`<div class="v2-switches"><a class="or-btn primary" href=${invite} data-invite>${trusted(icon("add", { size: 14 }))}${PWORDS.invite}</a></div>` : nothing}</header>${
     // One notice for the page's status lines (four loose sentences read as a wall), with the way to the network's people.
@@ -254,14 +265,31 @@ export default /** @satisfies {import("../../types").Place} */ ({
     let people = /** @type {any} */ (null), roster = /** @type {any} */ (null), net = /** @type {any} */ (null), read = false;
     // "Add me" (a local Studio with no one set up): pressed, the host's refusal, and the name once added.
     const me = { adding: false, line: "", added: "", someone: false };
+    // Remove: the person being confirmed, the one being removed, and the host's line for the last one.
+    const rm = { asking: /** @type {string | null} */ (null), busy: /** @type {string | null} */ (null), line: "", bad: false };
     const draw = () => {
       if (signal.aborted) return;
       const now = read ? personsNow(ctx, roster, net) : null;
       const shownNet = now?.network || "";
       render(peopleTpl({ network: shownNet, invite: inviteFor(ctx), people, persons: now?.persons ?? null, notes: now?.notes ?? [],
         help: ctx.cloud?.help ?? "", viewing: ctx.person ?? null, only: route.who ?? "", ctx,
-        netLink: ctx.cloud?.site && ctx.cloud?.net ? `${ctx.cloud.site}/account?n=${encodeURIComponent(ctx.cloud.net)}&view=people` : "", addMe: me, added: me.added, someone: me.someone }), root);
+        netLink: ctx.cloud?.site && ctx.cloud?.net ? `${ctx.cloud.site}/account?n=${encodeURIComponent(ctx.cloud.net)}&view=people` : "", addMe: me, added: me.added, someone: me.someone, remove: rm }), root);
     };
+    root.addEventListener?.("click", async (e) => {
+      const t = /** @type {any} */ (e.target);
+      const ask = t?.closest?.("[data-person-remove]"), yes = t?.closest?.("[data-person-remove-yes]"), no = t?.closest?.("[data-person-remove-no]");
+      if (ask) { rm.asking = ask.getAttribute("data-person-remove"); rm.line = ""; draw(); return; }
+      if (no) { rm.asking = null; draw(); return; }
+      if (!yes || rm.busy) return;
+      const id = yes.getAttribute("data-person-remove-yes"); rm.asking = null; rm.busy = id; rm.line = ""; draw();
+      const r = await Promise.resolve(ctx.api("/api/studio/people/remove", { method: "POST", body: { person: id } })).catch(() => null);
+      rm.busy = null;
+      if (!r || r.ok === false) { rm.line = typeof r?.why === "string" && r.why ? r.why : PWORDS.removeFailed; rm.bad = true; draw(); return; }
+      rm.line = typeof r.said === "string" ? r.said : ""; rm.bad = false;
+      // Removed: People reads again, and the shell re-reads who's viewing.
+      globalThis.document?.dispatchEvent(new Event("studio-person-changed"));
+      d.again(); await refresh(); globalThis.document?.dispatchEvent(new Event(PEOPLE_FRESH));
+    }, { signal });
     // "Add me": the host adds the person in Core and makes them this browser's Viewing as; People reads again and the shell re-reads who's
     // viewing (the "studio-person-changed" event), so Needs you shows them.
     root.addEventListener?.("submit", async (e) => {
