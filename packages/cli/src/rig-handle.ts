@@ -18,8 +18,9 @@ export type HandleResolution =
   | { kind: "resolved"; id: string; byName: boolean }
   | { kind: "ambiguous"; name: string; ids: string[] }
   | { kind: "not_found"; handle: string }
-  // Summary unavailable (non-200 / fetch error): fall back to today's id-only
-  // behavior - POST the raw handle as the id and let the daemon resolve it by
+  // Summary unavailable (non-200 / fetch error), or the one active rig of that
+  // name has no id: fall back to today's id-only behavior - POST the raw
+  // handle as the id and let the daemon resolve it by
   // exact id (404 if absent). Safe: the daemon matches a single exact id, so a
   // name posted this way cannot reach the wrong rig.
   | { kind: "passthrough"; handle: string };
@@ -82,7 +83,9 @@ export async function resolveRigHandle(
   // 2. name-filter over ACTIVE (non-archived) rigs only, symmetric with `up`.
   const activeNameMatches = summaries.filter((r) => r?.name === handle && (opts.archived ? r?.archivedAt != null : r?.archivedAt == null));
   if (activeNameMatches.length === 1) {
-    return { kind: "resolved", id: activeNameMatches[0]!.id, byName: true };
+    const id = activeNameMatches[0]!.id;
+    // A row without an id is never a target: keep the raw handle.
+    return typeof id === "string" && id !== "" ? { kind: "resolved", id, byName: true } : { kind: "passthrough", handle };
   }
   if (activeNameMatches.length > 1) {
     return { kind: "ambiguous", name: handle, ids: activeNameMatches.map((r) => r.id) };

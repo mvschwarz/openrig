@@ -261,6 +261,27 @@ describe("a host's row without an id still counts toward a name, but is never a 
   }
 });
 
+// The local rig list too: a row without an id is never a target. A name only it carries keeps the raw handle (#4761's
+// follow-up), and beside a readable row of the same name it still makes that name ambiguous.
+describe("a local row without an id still counts toward a name, but is never a target", () => {
+  const ghost = { name: "alpha", archivedAt: null };
+  it("a name only an id-less row carries keeps the raw handle, even beside a null row", async () => {
+    const d = daemonWithRows([null, ghost]);
+    await launch(d, ["alpha", "worker"]);
+    expect(d.posts.map((p) => p.path)).toEqual(["/api/rigs/alpha/nodes/worker/launch"]);
+    expect(out.join("\n")).not.toContain("undefined");
+  });
+  for (const where of ["before", "after"] as const) {
+    it(`${where} a readable row of the same name, the name stays ambiguous and nothing is sent`, async () => {
+      const d = daemonWithRows(listWithBadRow(ghost, where, "summary"));
+      await launch(d, ["alpha", "worker"]);
+      expect(d.posts).toEqual([]);
+      expect(process.exitCode).toBe(1);
+      expect(err.join("\n")).toContain("'alpha' matches 2 rigs");
+    });
+  }
+});
+
 describe("remote rig lookup keeps rig down --host's results", () => {
   const remote = (lookup: Lookup) => deps(daemon(lookup, "ps").client) as never;
   it("distinguishes each outcome", async () => {
