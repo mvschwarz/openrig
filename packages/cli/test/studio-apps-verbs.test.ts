@@ -114,6 +114,20 @@ describe("rig studio drive|focus|annotate", () => {
     expect(body.records[0].anchor).toBeUndefined();
   });
 
+  // An agent reads a board's marks (a person's comment it answers, its own): annotate with no body, for --scope or the app's own board.
+  it("annotate with no body reads the board for --scope, or the app's own; --scope beside a body is refused", async () => {
+    const f = fake({ status: 200, data: { ok: true, scope: "files:home:plan.md", records: [{ id: "c1" }] } });
+    await run(f.client, "annotate", "files", "--scope", "files:home:plan.md");
+    await run(f.client, "annotate", "files");
+    expect(f.calls).toEqual([
+      { method: "GET", path: "/api/studio/apps/files/annotations?scope=files%3Ahome%3Aplan.md" },
+      { method: "GET", path: "/api/studio/apps/files/annotations" },
+    ]);
+    expect(JSON.parse(out.at(-1) ?? "{}")).toEqual({ ok: true, scope: "files:home:plan.md", records: [{ id: "c1" }] });
+    await run(f.client, "annotate", "files", '{"scope":"a","records":[]}', "--scope", "b");
+    expect([err.at(-1), process.exitCode, f.calls.length]).toEqual(["--scope is for a read; a write names its scope in its body.", 1, 2]);
+  });
+
   it("says a refusal in Studio's words and fails", async () => {
     await run(fake({ status: 403, data: { ok: false, why: "That isn't a live agent on this machine." } }).client, "drive", "quickstart", "{}");
     expect([err.at(-1), process.exitCode]).toEqual(["That isn't a live agent on this machine.", 1]);

@@ -25,6 +25,8 @@ export const ANNOTATE_EXAMPLE = `
 Mark an element, not a position: name it with a selector and the mark stays on it when the app's layout changes.
   rig studio annotate quickstart '{"scope":"quickstart","records":[{"id":"publish-label","selector":"#publish","shape":"rect","note":"Say Publish, not Submit","source":"agent","status":"anchored"}]}'
 Send the same id again to change that mark; leave one of your marks out to remove it. Marks a person or another agent made are kept.
+Read a board, everyone's marks on it, before you answer one:
+  rig studio annotate quickstart --scope quickstart
 `;
 
 export function studioCommand(client?: () => Promise<StudioClient>): Command {
@@ -85,10 +87,14 @@ export function studioCommand(client?: () => Promise<StudioClient>): Command {
       } catch (error) { console.error((error as Error).message); process.exitCode = 1; }
     });
   studio.command("annotate")
-    .description("Write this agent's marks on an app for one scope, as the app contract's { scope, records }; it replaces this agent's own marks in that scope and leaves everyone else's")
+    .description("Write this agent's marks on an app for one scope, as the app contract's { scope, records }; it replaces this agent's own marks in that scope and leaves everyone else's. With no body, read every mark on a board")
     .argument("<app>", "The app's id")
-    .argument("<body>", "The annotations body as JSON ({ scope, records }), or @file")
+    .argument("[body]", "The annotations body as JSON ({ scope, records }), or @file; omit it to read the board")
+    .option("--scope <scope>", "With no body: the board to read (the app contract's scope); without it, the app's own board")
     .addHelpText("after", ANNOTATE_EXAMPLE)
-    .action((app: string, body: string) => run(app, "annotations", body));
+    .action((app: string, body: string | undefined, opts: { scope?: string }) => {
+      if (body !== undefined && opts.scope !== undefined) { console.error("--scope is for a read; a write names its scope in its body."); process.exitCode = 1; return; }
+      return run(app, "annotations", body, body === undefined && opts.scope !== undefined ? `scope=${encodeURIComponent(opts.scope)}` : undefined);
+    });
   return studio;
 }

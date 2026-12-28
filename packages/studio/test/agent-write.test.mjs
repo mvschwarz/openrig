@@ -95,7 +95,7 @@ test("refused: no key or the wrong one, a browser's Origin, a seat that isn't li
   assert.deepEqual((await h.send(drive, { body: {}, seat: "gone@team" })).body, { ok: false, why: "That isn't a live agent on this machine." });
   assert.equal((await h.send(drive, { body: {}, seat: null })).status, 403, "no seat");
   assert.deepEqual((await h.send("/api/studio/agent-write/other/drive", { body: {} })).body, { ok: false, why: "That isn't one of this machine's apps." });
-  assert.equal((await h.send("/api/studio/agent-write/quickstart/annotations", { method: "GET" })).status, 404, "annotations are written, not read, here");
+  assert.equal((await h.send("/api/studio/agent-write/quickstart/annotations?scope=quickstart", { method: "GET", seat: "gone@team" })).status, 403, "a board is read by a live seat only");
   assert.equal((await h.send(drive, { body: [1, 2] })).status, 400, "the contract's body is an object");
   assert.deepEqual(h.seen, [], "nothing refused reaches the runtime");
   const keyless = await host(t, { daemonKey: "" });
@@ -104,6 +104,24 @@ test("refused: no key or the wrong one, a browser's Origin, a seat that isn't li
 
 // The project app's catalog id is local-preview, but its page polls drive under its own surface (environments.local.surface): a drive
 // with no surface goes there, whether the preview has its own address (surface) or only its frame (/surfaces/<surface>.html).
+// An agent reads a board as it writes one: through the daemon's key, as a live seat, for a registered app. It reads every mark on the
+// board (a person's, another agent's, its own): inside the room nothing is hidden, and an agent must see a person's comment to answer it.
+test("annotations: an agent reads a whole board by its scope, or its app's own board with none, up to a board's 4 MB", async (t) => {
+  const marks = [{ id: "c1", by: "owner", note: "Is this the final copy?" }, { id: "a1", by: "other@team", source: "agent" }, { id: "x1" }];
+  const h = await host(t, { board: marks });
+  const scope = "files:home:notes/plan.md";
+  const r = await h.send(`/api/studio/agent-write/quickstart/annotations?scope=${encodeURIComponent(scope)}`, { method: "GET" });
+  assert.deepEqual([r.status, r.body], [200, { ok: true, scope, records: marks }]);
+  assert.deepEqual([h.seen.at(-1).method, h.seen.at(-1).url], ["GET", `/api/annotations?scope=${encodeURIComponent(scope)}`]);
+  // No scope: the app's own board (its surface id, as the layer keys a board with no context), never the runtime's empty "no scope" list.
+  await h.send("/api/studio/agent-write/quickstart/annotations", { method: "GET" });
+  assert.equal(h.seen.at(-1).url, "/api/annotations?scope=quickstart");
+  // A board is carried whole up to 4 MB, as a write's answer is (other reads stop at 1 MB).
+  const big = await host(t, { board: [{ id: "long", note: "x".repeat(1.5 * 1024 * 1024) }] });
+  const b = await big.send("/api/studio/agent-write/quickstart/annotations?scope=quickstart", { method: "GET" });
+  assert.deepEqual([b.status, b.body?.records?.[0]?.id], [200, "long"]);
+});
+
 test("the project app's drive with no surface goes to its own surface, not its catalog id", async (t) => {
   const framed = await host(t, { apps: [{ id: "local-preview", frame: "/surfaces/board.html" }] });
   await framed.send("/api/studio/agent-write/local-preview/drive", { body: { say: "hi" } });

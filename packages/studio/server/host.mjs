@@ -3208,7 +3208,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (bad) return json(res, 403, { ok: false, why: bad });
     if (req.headers.origin !== undefined) return json(res, 403, { ok: false, why: "Use this machine's own page." });
     const m = AGENT_WRITE.exec(url.pathname);
-    if (!m || !(req.method === "POST" || (req.method === "GET" && m[2] !== "annotations"))) return json(res, 404, { ok: false, why: "An agent drives, focuses or annotates this machine's apps only." });
+    if (!m || !(req.method === "POST" || req.method === "GET")) return json(res, 404, { ok: false, why: "An agent drives, focuses or annotates this machine's apps only." });
     const seat = req.headers["x-openrig-session"];
     if (typeof seat !== "string" || !(await seatIsLive(seat))) return json(res, 403, { ok: false, why: "That isn't a live agent on this machine." });
     const [, app, verb] = m;
@@ -3285,14 +3285,18 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     } else {
       for (const [k, v] of url.searchParams) target.searchParams.set(k, v);
       if (verb === "drive" && !target.searchParams.has("surface")) target.searchParams.set("surface", surface);
+      // A board read: every mark on it, a person's and another agent's too (inside the room nothing is hidden, and an agent answering a
+      // person's comment has to read it). With no scope it's the app's own board, its surface id as the layer keys a board with no
+      // context, never the runtime's empty answer for no scope.
+      if (verb === "annotations" && !target.searchParams.get("scope")) target.searchParams.set("scope", surface);
     }
     /** The request to the runtime and its whole answer, or the 502 to give. */
     const forward = async (/** @type {string | undefined} */ sent) => {
       let r; try {
         r = await fetch(target, { method: req.method, headers: sent ? { "content-type": "application/json" } : {}, body: sent, redirect: "manual", signal: AbortSignal.timeout(15000) });
       } catch { return { fail: [502, "The apps runtime isn't answering."] }; }
-      // A board write's answer is the whole board: carried up to the size of a board a merge reads; any other answer up to 1 MB.
-      const max = merge ? AGENT_BOARD_MAX : AGENT_ANSWER_MAX;
+      // A board, read or answering a write, is carried up to the size of a board a merge reads (4 MB); any other answer up to 1 MB.
+      const max = merge || verb === "annotations" ? AGENT_BOARD_MAX : AGENT_ANSWER_MAX;
       let text; try { text = await readCapped(r.body, max); } catch { return { fail: [502, "The apps runtime didn't finish its answer."] }; }
       if (text === null) return { fail: [502, `The apps runtime's answer was too long to carry back (over ${max === AGENT_ANSWER_MAX ? "1" : "4"} MB).`] };
       return { status: r.status, type: r.headers.get("content-type") ?? "application/json", text };
