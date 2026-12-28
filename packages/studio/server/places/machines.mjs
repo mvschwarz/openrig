@@ -519,10 +519,15 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
   // (the 15 s list kept a forgotten machine in Locations after Forget, even across a reload).
   // A machine joined (a link approved, an entry added): the next list read asks Core, and nothing about it is proven gone. A Forget of the
   // same id before is undone, and earlier absences prove nothing (a machine linked since an older read is uncertain, never forgotten).
+  // The id's kept name and last answer go too: a different machine may be linked under an old id, and it's never the old one.
+  // A Forget's view of the registry (afterForget) stays until the list is read: the new machine isn't in it, so nothing is assumed.
   handle.linked = (/** @type {string | undefined} */ id) => {
-    afterForget = null; list = null; listFlight = null; listGen += 1;
+    list = null; listFlight = null; listGen += 1;
     unlistedSince.clear();
-    if (id) { forgotten.delete(id); byMachine.delete(id); flights.delete(id); nameTried.delete(id); }
+    if (id) {
+      forgotten.delete(id); byMachine.delete(id); flights.delete(id); nameTried.delete(id); given.delete(id); fallback.delete(id);
+      const had = heard.delete(id); answeredSaved.delete(id); restored.delete(id); if (keptNames().delete(id) || had) saveKept();
+    }
   };
   /** A machine left (Forget): it's gone at once, before the next list read. With no id, the list is only read again. */
   handle.drop = (/** @type {string | undefined} */ id) => {

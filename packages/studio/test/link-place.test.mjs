@@ -496,9 +496,11 @@ test("a machine's name becomes its link id: 'My VPS' -> my-vps; nothing usable l
 test("a failed attempt says why, in Core's own words from the home; an approved one carries no reason", async () => {
   const why = "No person is registered on the target host, so nobody there can be asked to approve pairing.";
   const mk = (body) => ({ get: async () => ({ status: 200, body }), post: async () => ({ status: 200, body: {} }) });
-  const h = createLink({ machines: { drop: () => {} }, log: () => {} });
+  const calls = [];
+  const h = createLink({ machines: { drop: (id) => calls.push(["forgot", id]), linked: (id) => calls.push(["linked", id]) }, log: () => {} });
   assert.deepEqual((await h.attemptStatus(mk({ status: "failed", why }), "a".repeat(22))).body, { ok: true, status: "failed", why });
   assert.deepEqual((await h.attemptStatus(mk({ status: "approved", hostId: "x", why: "ignored" }), "a".repeat(22))).body, { ok: true, status: "approved" });
+  assert.deepEqual(calls, [["linked", "x"]], "an approved dial-home is a join, never a Forget");
   assert.equal((await h.attemptStatus(mk({ status: "failed", why: "w".repeat(900) }), "a".repeat(22))).body.why.length, 400, "bounded");
 });
 
@@ -702,14 +704,17 @@ test("a machine linked through the approval path is uncertain until the registry
   const hosts = [{ id: "old", transport: "http", url: "http://old:7433", status: "reachable" }];
   const reg = async () => ({ status: 200, body: { hosts: [...hosts] } });
   await m.machinesOf(reg);                                  // the registry before the link
+  m.noteAnswered(["fresh"]);                                // an old machine once answered under this id
   const handle = createLink({ machines: m, removeFile: async () => {} });
   const daemon = { get: async (/** @type {string} */ p) => (p.startsWith("/api/hosts/pair/") ? { status: 200, body: { status: "approved", entry: { id: "fresh" } } } : { status: 404 }),
     post: async () => ({ status: 200, body: { ok: true } }) };
   t += 1000;
   await handle.status(daemon, "3f2b1c4d-1a2b-4c3d-8e9f-0a1b2c3d4e5f");   // approved: the new machine's id comes back
-  hosts.push({ id: "fresh", transport: "http", url: "http://fresh:7433", status: "unreachable" });
+  hosts.push({ id: "fresh", transport: "reverse", status: "unreachable", link: { state: "never-connected" } });
   // The aggregate names it before the list is read again: its failed read must count (uncertain), not vanish as a Forget would.
   assert.equal(m.registered(reg, ["old", "fresh"])?.has("fresh") ?? true, true);
   await m.machinesOf(reg); t += 60_000;
   assert.equal(m.registered(reg, ["old", "fresh"])?.has("fresh"), true, "listed once read");
+  // The id's last answer went with the approval: the new machine has never connected, never "the old one, last heard then".
+  assert.deepEqual(m.notConnected(reg).get("fresh"), { since: null });
 });
