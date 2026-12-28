@@ -2,7 +2,7 @@
 
 `rig seat rename <seat> --to <pod.member>` changes one managed seat's name within its current rig on this daemon.
 It keeps the node identity, open work, return routes, claim state, blockers, timers and conversation selection.
-It leaves the seat stopped. The old name is free after the recorded file moves finish, with no alias; a later seat
+It leaves the seat stopped. The old name is free after the recorded moves finish, with no alias; a later seat
 using that name does not acquire the renamed seat's work, grants or Slack conversations.
 If its original pod now has no members, use `rig add <rig> <original-pod> <member-file>` to add a later holder to that
 retained pod. `rig grow --new-pod` cannot recreate an already retained empty pod.
@@ -15,14 +15,16 @@ rig seat rename dev-maker@demo --to build.maker --reason 'new role name' --json
 ```
 
 The preview is read-only and lists readiness, each affected work/return row, watchdog job, retained delivery,
-binding and file pair, plus what stays unchanged. Apply takes a fresh preview under the native lifecycle lease;
+binding, file pair and configuration reference (old and new), plus what stays unchanged. Apply takes a fresh preview under the native lifecycle lease;
 the earlier dry run is advisory, not a reservation. Apply requires a reason and a managed sender, or `--operator`.
 The target is a same-rig logical name, not a cross-rig address. The source may also be an exact durable node ID.
 
 The CLI prints a rename ID before requesting apply. If the answer is lost, repeat exactly the same command with
 `--rename-id <that-id>`. Retry uses the receipt's node, even if another seat now owns the old name. It finishes an
-interrupted file move without moving new work or invalidating the later holder. An incomplete move also finishes
+interrupted file or configuration move without moving new work or invalidating the later holder. An incomplete move also finishes
 before that node's next native start; the old name cannot prime a seat folder while the move is unfinished.
+If the database rename committed but a move remains unfinished, HTTP returns `rename_committed_moves_pending`
+with the exact retry command. This differs from `rename_refused_or_incomplete`, where no committed rename is identified.
 
 ## What moves
 
@@ -34,6 +36,14 @@ cutover. Preview exposes grant names and seat references; credential bytes and c
 If a later preflight fails, harmless identity pins can remain: they still name the same current seats.
 
 Every saved session row using a released source address moves to the new name; other old spellings stay with the seat and are not freed.
+Pending late-answer leads, stream subscriptions and unapplied stream dispositions follow the renamed seat.
+Creator notices use the item's minting generation when known; an unknown released creator uses existing recovery recipients.
+
+Native host settings and Slack routes move through their existing writers. The same recorded list updates the running
+gateway in place, without a connector or daemon restart. Built-in receiver defaults become explicit native settings.
+The six host settings are `agents.operator_session`, `agents.advisor_session`, `workspace.operator_seat_name`, `acp.to`,
+`stream.intake` and `policies.idle_gate_qitem.opt_in_sessions`. Recovery replaces only references that still name the old
+seat, preserving other edits, added list members and shifted Slack map entries. Preview and result retain the recorded list.
 
 The short file list uses rename on one filesystem: the public topology seat folder, OpenRig transcript log, current
 and legacy telemetry sidecars, default compaction history folders, the per-seat post-compaction instruction file,
@@ -63,15 +73,21 @@ A packet build that outlasts its hook's wait can finish after rename and publish
 The renamed seat receives no packet notice from that build. A later holder with no known different conversation
 is refused a rename until its own compaction replaces that marker. Background packet builds are not moved or cancelled.
 
-Native host settings and Slack routes naming the seat are reported together with their exact command or file/key.
-Move those routes to another seat or remove them, then restart the affected connector or daemon to discard cached
-routes. Preview rechecks both saved and live configuration, including environment overrides. Set the routes to the
-new name after the renamed seat starts. The six host settings are `agents.operator_session`, `agents.advisor_session`,
-`workspace.operator_seat_name`, `acp.to`, `stream.intake` and `policies.idle_gate_qitem.opt_in_sessions`.
+An environment override naming the seat blocks apply. Preview names the launch variable and its replacement value:
+OpenRig does not own that environment, so change the daemon's launch environment and preview again.
+An existing stream subscription under the target name also blocks preview and apply; its read position is never overwritten.
+Unfinished moves prevent deletion or removal. A plain stop of the rig remains available.
 
 If the per-seat post-compaction instruction has a leading declaration naming the old seat, the preview asks you to
 name the new seat there first. If you abandon the rename, put the old declaration back: the old seat ignores that
 instruction meanwhile. Unlabelled instructions and a declaration already naming the target move unchanged.
+
+## Known limits
+
+Saved specs that name the old address as an escalation target are unchanged. A rig launched from one of those specs
+escalates to whoever holds that address then; edit the spec to use the new name before launching it again.
+Returns from another host addressed as `old@rig@thishost` can still land at the old name. Update those senders' return
+routes through their owning host; local rename does not rewrite another host's configuration.
 
 To return to the earlier name, stop the renamed seat and run a new preview and rename in the opposite direction.
 The earlier name must be free. If another seat has taken it, choose another free name or resolve that seat through
