@@ -14,11 +14,12 @@
 //  12. A unknown, its automatic check still being sent when Decide is clicked, the check confirmed first: no other card opens.
 //  13. A unknown, Decide clicked and still being sent when A's automatic check comes due: the check doesn't run, no other card opens.
 //  14. Undo refused by a passing failure, then the card saved again elsewhere: the retry names its own save, so it's refused, and ends.
-//  15. A card set aside on this visit, brought back elsewhere on a team view, opened by its bare id: the page settles, never going round.
+//  15. A card set aside on this visit, brought back elsewhere, opened by its bare id: the page settles, never going round, and it opens.
 //  16. A home card's link, the home card in Saved for later and another machine's card with the same id in Current: the home card opens.
 //  17. A card saved for later from Current, then Saved for later looked at: back in Current, its line is still where the card was.
 //  18. Leaving Needs you while a page's first read runs ends the visit too: the card opened before, opened on a new visit, is in view.
 //  19. Grouped by workstream, L or A on a card opens the next card as drawn (in its own group), not the next in the list's own order.
+//  20c. Thirteen cards, ten drawn: L on the tenth opens the eleventh, never the ninth.
 //  20. A card set aside, then changed in Core (a fresh look) or brought back elsewhere, is in Current again on the next read.
 //  21. A lands but comes back unknown; Decide (another option) is still being sent when A's check comes due, and comes back unknown too;
 //      Check then finds the card closed with A's answer: that's A landing, said with A's words, never "your answer wasn't sent".
@@ -291,7 +292,7 @@ window.harness.run = async () => {
   data.items = []; setAside.length = 0;
 
   scene();
-  // 15. Set aside on a team view (the next read still lists it), brought back elsewhere, then opened by its bare id.
+  // 15. Set aside (the next read still lists it), brought back elsewhere, then opened by its bare id: in a person's own view it opens.
   keepInCurrent = true;
   data.items = [card("qitem-lp-a", 1), card("qitem-lp-b", 2)];
   try {
@@ -303,6 +304,8 @@ window.harness.run = async () => {
     void open({ layer: "current", stream: "all", open: "qitem-lp-a" }); await wait(2500);
     const rounds = went.slice(g15).filter((u) => decodeURIComponent(u).includes('"open":"qitem-lp-a"')).length;
     check("a card set aside here, brought back elsewhere, opened by its bare id: the page settles", rounds <= 1, `went to it ${rounds} times`);
+    check("a card set aside here, brought back elsewhere, opened by its bare id: it opens (in a person's own view)",
+      current.layer === "current" && current.open === "qitem-lp-a" && !!head("qitem-lp-a"), `now ${current.layer} ${current.open}; shown ${!!head("qitem-lp-a")}`);
   } finally { keepInCurrent = false; findAnswer = null; data.items = []; setAside.length = 0; }
 
   scene();
@@ -381,6 +384,17 @@ window.harness.run = async () => {
   { const back = setAside.find((i) => i.id === "qitem-xt-a"); setAside.splice(setAside.indexOf(back), 1); data.items.push(back); }   // brought back elsewhere
   scene(); await open({ layer: "current", stream: "all", open: "" }); await wait(800);
   check("a card set aside, then brought back on another tab: it's in Current again on the next read", !!head("qitem-xt-a"), `shown ${!!head("qitem-xt-a")}`);
+  data.items = []; setAside.length = 0;
+
+  scene();
+  // 20c. Thirteen cards: only the first ten are drawn. L on the tenth opens the eleventh (the first undrawn), never the ninth.
+  data.items = Array.from({ length: 13 }, (_, n) => card(`qitem-pg-${String(n + 1).padStart(2, "0")}`, n + 1));
+  await open({ layer: "current", stream: "all", open: "qitem-pg-10" }); await wait(800);
+  { const drawn = host().querySelectorAll(".hd[data-open]").length;
+    head("qitem-pg-10")?.focus(); head("qitem-pg-10")?.dispatchEvent(new KeyboardEvent("keydown", { key: "l", bubbles: true }));
+    await wait(answerTiming.undoMs + 1500);
+    check("thirteen cards, ten drawn: L on the tenth opens the eleventh, the next card past the drawn page", current.open === "qitem-pg-11",
+      `open ${current.open}; drawn ${drawn}`); }
   data.items = []; setAside.length = 0;
 
   scene();

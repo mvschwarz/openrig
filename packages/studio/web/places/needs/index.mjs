@@ -1056,10 +1056,13 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // Still waiting, but the cached Current list doesn't hold it yet (a fresh Press page's ask): read Current again, then open it there.
         const cur = await Promise.resolve(ctx.api("/api/places/needs/items", { fresh: true })).catch(() => null); if (signal.aborted) return;
         if (cur?.known) settleAway(cur);
-        // A card set aside on this visit isn't in Current, however this read lists it: the link says it isn't there yet, rather than going
-        // to the same address again and again.
+        // A card set aside on this visit and now open again (Core's find says so, and this fresh read lists it): in a person's own view
+        // it was brought back elsewhere, so the set-aside mark goes and the link opens it. On the team view the read lists a card set aside
+        // anyway, so there the mark stays and the link says it isn't there yet, rather than going to the same address again and again.
         const awayCur = cur?.known ? viewState(cur.viewKey).away : null;
-        const hit = cur?.known ? (cur.items ?? []).find((i) => i.id === f.id && !i.machine && !awayCur?.has(keyOf(i))) : null;
+        const listed = cur?.known ? (cur.items ?? []).find((i) => i.id === f.id && !i.machine) : null;
+        if (listed && awayCur?.has(keyOf(listed)) && !cur.everyone) awayCur.delete(keyOf(listed));
+        const hit = listed && !awayCur?.has(keyOf(listed)) ? listed : null;
         if (hit) { memo.set(ctx, { key: "current|", p: Promise.resolve(cur) }); ctx.go(ctx.href({ needs: { layer: "current", open: keyOf(hit) } }), { replace: true }); return; }
         refMiss = NWORDS.refNotYet(shown);   // r.open stays: a later reread that brings the card in still opens it
       } else {
@@ -1629,9 +1632,12 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const pressed = (t) => { t.disabled = true; t.setAttribute?.("aria-busy", "true"); t.textContent = ANSWER_WORDS.sending; };
     const find = (id) => d.items.find((x) => keyOf(x) === id);
     // A card's place and the one after it as the person sees them: the last draw's order (Current groups by workstream), else the list's.
+    // A long list draws only its first cards, so the cards not drawn yet come after the drawn ones, in the list's order: the next card after
+    // the last drawn one is the first undrawn, never the one before it.
     const placeIn = (/** @type {string} */ id) => {
       const sh = lists().shown, drawn = viewState(d.viewKey).placed?.[r.layer]?.order;
-      const order = Array.isArray(drawn) && drawn.includes(id) ? drawn.map((k) => sh.find((x) => keyOf(x) === k)).filter(Boolean) : sh;
+      const order = Array.isArray(drawn) && drawn.includes(id)
+        ? [...drawn.map((k) => sh.find((x) => keyOf(x) === k)).filter(Boolean), ...sh.filter((x) => !drawn.includes(keyOf(x)))] : sh;
       const at = order.findIndex((x) => keyOf(x) === id);
       return { at0: sh.findIndex((x) => keyOf(x) === id), after0: at < 0 ? null : order[at + 1] ?? order[at - 1] ?? null };
     };
