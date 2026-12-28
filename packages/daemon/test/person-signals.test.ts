@@ -111,6 +111,25 @@ describe("a person's signals", () => {
     expect(read.counts.answered).toBe(0);
   });
 
+  it("an answer relayed from Slack is the person's only when it's attributed to them; someone else's is set apart", async () => {
+    const f = fixture();
+    const theirs = await f.ask("Ship the pricing page");
+    f.repo.writeRelayedAnswer({ qitemId: theirs, actorSession: ASKER, nudge: false,
+      relay: { attributedTo: "rosa@external", channel: "slack", questionId: "q1", optionId: "no", text: "Not yet" } });
+    const mine = await f.ask("Ship the docs page");
+    f.repo.writeRelayedAnswer({ qitemId: mine, actorSession: ASKER, nudge: false,
+      relay: { attributedTo: PERSON, channel: "slack", questionId: "q1", optionId: "yes", text: "Merge it" } });
+    const read = personSignals(f.db, "maya", { since: "2026-01-01T00:00:00.000Z", now: f.now });
+    if (!read.ok) throw new Error(read.error);
+    const other = read.cards.find((x) => x.title === "Ship the pricing page");
+    expect(other?.answer).toBeUndefined();
+    expect(other).toMatchObject({ answeredBySomeoneElse: true });
+    const theirOwn = read.cards.find((x) => x.title === "Ship the docs page");
+    expect(theirOwn?.answeredBySomeoneElse).toBeUndefined();
+    expect(theirOwn?.answer).toEqual({ choices: ["Merge it"] });
+    expect(read.counts.answered).toBe(1);
+  });
+
   it("an answer to an ask with no questions keeps the person's words", async () => {
     const f = fixture();
     const plain = (await f.repo.create({ sourceSession: ASKER, destinationSession: PERSON, body: "b", summary: "When should we ship?", humanIntent: "decision",

@@ -71,7 +71,7 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
   // `through` is never before `since` and the next read from it holds every card this one left out (a card created long ago and touched
   // now arrives now, not when it was created).
   const picked = db.prepare(`WITH touched AS (
-      SELECT qitem_id, summary, source_session, human_intent, human_questions, human_answers, tags, state, closure_reason, ts_created, ts_updated,
+      SELECT qitem_id, summary, source_session, human_intent, human_questions, human_answers, relayed_answers, tags, state, closure_reason, ts_created, ts_updated,
         MAX(COALESCE(ts_updated, ts_created), COALESCE((SELECT MAX(acted_at) FROM mission_control_actions m WHERE m.qitem_id = queue_items.qitem_id
           AND m.actor_session = ?), '')) AS touch
       FROM queue_items
@@ -133,9 +133,22 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
       const said = [...answering].reverse().map((a) => a.reason).find((t) => typeof t === "string" && t.trim() && !/^answered \S+$/.test(t.trim()));
       typed = words(said);
     }
-    // The answer is the person's when they answered; one someone else gave is set apart. With no record of who answered at all (an
-    // older card), it stays the person's.
-    const byOther = !answering.length && !!answeredByOther.get(id, address);
+    // Who answered, from every record of it: the acts (Studio, the CLI, a Slack reply bound to its sender) and the answer journal, where a
+    // relayed answer (an agent passing on what someone said in Slack) and a direct answer name who gave it. The answer is the person's
+    // when a record says they gave it; one only someone else gave is set apart. With no record of who answered at all (a card from
+    // before answers were recorded), it stays the person's.
+    const journal = parse<{ relays?: Array<{ by?: unknown; questionId?: unknown; optionId?: unknown; text?: unknown }>;
+      directAnswers?: Array<{ by?: unknown }>; corrections?: Array<{ by?: unknown }> }>(r.relayed_answers, {});
+    const said = [...(journal?.relays ?? []), ...(journal?.directAnswers ?? []), ...(journal?.corrections ?? [])].filter((e) => typeof e?.by === "string");
+    const saidByThem = said.some((e) => e.by === address), saidByOther = said.some((e) => e.by !== address);
+    // A relayed answer the person gave: its choice and words are theirs too (a relay keeps its answer in the journal, not on the row).
+    for (const e of journal?.relays ?? []) {
+      if (e?.by !== address) continue;
+      const label = typeof e.optionId === "string" ? questions.find((q) => q.id === e.questionId)?.options?.find((o) => o.id === e.optionId)?.label ?? e.optionId : undefined;
+      if (label && !choices.includes(label)) choices.push(label);
+      else if (!label) typed = words(e.text) ?? typed;
+    }
+    const byOther = !answering.length && !saidByThem && (saidByOther || !!answeredByOther.get(id, address));
     const answer = !byOther && (choices.length || typed) ? { ...(choices.length ? { choices } : {}), ...(typed ? { words: typed } : {}) } : undefined;
     const state = String(r.state);
     const open = OPEN_STATES.has(state);
@@ -153,7 +166,7 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
       stale: open && Number.isFinite(lastTouch) && now.getTime() - lastTouch >= STALE_AFTER_MS,
       ...(open ? {} : { closed: { state, as: closing?.closure_target ?? r.closure_reason ?? null, at: closing?.ts ?? String(r.ts_updated ?? created), by: closedBy } }),
       ...(answer ? { answer } : {}),
-      ...(byOther && (choices.length || typed) ? { answeredBySomeoneElse: true as const } : {}),
+      ...(byOther ? { answeredBySomeoneElse: true as const } : {}),
       ...(firstAct ? { answeredAfterSeconds: Math.max(0, Math.round((Date.parse(firstAct) - Date.parse(created)) / 1000)) } : {}),
       acts: did, signals,
     };
