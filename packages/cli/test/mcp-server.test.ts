@@ -9,6 +9,9 @@ import { DaemonClient, DaemonConnectionError, senderIdentityHeaders, type Daemon
 import type { HostRegistryLoadResult } from "../src/host-registry.js";
 import type { HostBindingsFile } from "../src/host-bindings.js";
 
+/** Server options shaped like the HTTP handler's: it passes each request's signal, which the stdio server never has. */
+const HTTP_SHAPED = { requestSignal: new AbortController().signal };
+
 function mockClient(overrides?: {
   get?: (path: string) => Promise<DaemonResponse>;
   post?: (path: string, body?: unknown, options?: { timeoutMs?: number }) => Promise<DaemonResponse>;
@@ -84,8 +87,9 @@ describe("MCP Server", () => {
   // T1: MCP server lists all 40 tools: the original 18, the five queue tools, the telemetry events read, restore status, whoami,
   // the team, slice, mission and two context reads, the artifact read, the decision room and delegated decision, the
   // worker's handoff and unclaim, the answer to a seat's permission ask, and the wait for new work
+  // Over HTTP (the handler passes each request's signal). On stdio, rig_environment_export isn't listed: see below.
   it("lists all 40 tools", async () => {
-    await setup();
+    await setup(undefined, HTTP_SHAPED);
     const result = await mcpClient.listTools();
     const names = result.tools.map((t) => t.name).sort();
     expect(names).toEqual([
@@ -276,7 +280,7 @@ describe("MCP Server", () => {
   });
 
   it("declares read and change hints on every tool, so a client can let the reads through once", async () => {
-    await setup();
+    await setup(undefined, HTTP_SHAPED);
     const { tools } = await mcpClient.listTools();
     const reads = ["rig_agent_validate", "rig_bundle_inspect", "rig_capture", "rig_chatroom_watch", "rig_ps", "rig_queue_list", "rig_queue_show", "rig_queue_wait",
       "rig_restore_status", "rig_rig_nodes", "rig_rig_validate", "rig_snapshot_list", "rig_status", "rig_telemetry_events", "rig_whoami",
@@ -490,20 +494,25 @@ describe("MCP Server", () => {
       expect(FRONT_DOOR_WORKFLOW).toContain("say in resolution that you decided under their instruction, not that they answered");
       // Nothing wakes a plain chat, so its next turn is when it hears the team, whatever the person writes about. A
       // scheduled run in an app that asks before each call shows only "Needs your input" until the person approves.
-      for (const part of ["start each of your turns by listing your items (rig_queue_list with owned set)", "whatever the person's message is about",
+      for (const part of ["check it whenever it could have moved: when the person comes back, asks about it or what's new, or starts related work",
+        "rig_queue_list, destination set to the returnRoute rig_queue_create gave, or owned with a seat",
         "tell them first about any question waiting for them", "an approval that lasts", "shows the person only 'Needs your input', not the team's question",
         "Don't promise that a wake will reach them by itself", "say a run can, not that it will",
-        "then answer what they wrote", "If their message answers that question, record it"]) expect(FRONT_DOOR_WORKFLOW).toContain(part);
-      for (const gone of ["when they ask or come back", "by itself until then"]) expect(FRONT_DOOR_WORKFLOW).not.toContain(gone);
+        "then answer what they wrote", "if their message answers that question, record it"]) expect(FRONT_DOOR_WORKFLOW).toContain(part);
+      // v9: the check is task-directed, not a list call on every turn (a person asking who's on their team paid for one), and a
+      // seatless front door lists by its returnRoute address, since owned needs a seat.
+      for (const gone of ["by itself until then", "start each of your turns", "whatever the person's message is about", "rig_queue_list with owned set"]) {
+        expect(FRONT_DOOR_WORKFLOW).not.toContain(gone);
+      }
       // It hands the team the person's work, so which assistant they mean is theirs to say when several fit. Its list shows
       // team seats and connected assistants: only a running team seat picks a request up on its own.
       // The front door says it in fewer words than an external connection does (it has to fit Claude Code's cut), with the same rules.
       for (const part of ["Before sending to another assistant, list the team's members.",
-        "ask which, by their names from the list (like \"Sam's Claude\") or plain words from what it says (like \"the Claude chat agent\"), never an address, and never from your own history or memory",
-        "If the chosen one is detached or stopped, or a connected assistant with no check-in yet or overdue, say so and ask whether to send anyway.",
-        "If its person has left the team, don't send, even if your person insists: requests to it are closed unanswered",
-        "a running team seat, on its own; a connected assistant, as the list says (when its person asks it, or on its check-in schedule), or that's unknown, with no promised time; one sent to anyway, when it's back",
-        "If your person names one clearly, or says to send anyway to one that isn't connected, go ahead without asking again."]) expect(FRONT_DOOR_WORKFLOW).toContain(part);
+        "ask which, by list names (like \"Sam's Claude\") or plain words (like \"the Claude chat agent\"), never an address or a guess from your own history",
+        "If it's detached or stopped, or a connected assistant with no check-in yet or overdue, say so and ask whether to send anyway.",
+        "If its person has left the team, don't send, even if asked: it would close unanswered",
+        "a running team seat, on its own; a connected assistant, as the list says, else unknown, with no promised time; one sent anyway, when it's back",
+        "If your person names one clearly, or says to send anyway, go ahead without asking again."]) expect(FRONT_DOOR_WORKFLOW).toContain(part);
       expect(FRONT_DOOR_WORKFLOW).not.toContain("<name>");
       // An agent told to say the words are the person's wrapped them as `The person's answer: "…"`, so the stored answer wasn't what they typed.
       expect(FRONT_DOOR_WORKFLOW).not.toContain("saying they're the person's");
@@ -569,7 +578,7 @@ describe("MCP Server", () => {
       expect(instructions.length).toBeLessThanOrEqual(4096);
       expect(instructions.split("\n")[0]!.length).toBeLessThanOrEqual(512);
       for (const [text, within] of [
-        ["start each of your turns by listing your items (rig_queue_list with owned set)", 512],
+        ["check it whenever it could have moved: when the person comes back, asks about it or what's new, or starts related work", 512],
         ["tell them once that an approval that lasts for OpenRig's read tools", 2048],
         ["Offer a wake only where their app has one", 2048],
         ["Claude Desktop enables phone push for scheduled tasks by default, and the task's chat card cannot change it.", 2048],
@@ -585,6 +594,55 @@ describe("MCP Server", () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it("is shorter than v8's 4,069 characters", async () => {
+    try {
+      vi.stubEnv("OPENRIG_SESSION_NAME", "claude-app@my-rig");
+      await setup({}, { frontDoor: true });
+      expect((mcpClient.getInstructions() ?? "").length).toBeLessThan(3900);
+      await cleanup();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("on stdio, lists no tool or argument only an authenticated HTTP caller can use; a stdio caller that sends one is still refused", async () => {
+    const post = vi.fn(async () => ({ status: 201, data: { qitemId: "q-1", state: "pending" } }));
+    await setup({ post });
+    const stdio = new Map((await mcpClient.listTools()).tools.map((tool) => [tool.name, tool]));
+    expect(stdio.has("rig_environment_export")).toBe(false);
+    expect(Object.keys(stdio.get("rig_queue_create")!.inputSchema.properties ?? {})).not.toEqual(expect.arrayContaining(["answerConversation"]));
+    for (const http of ["answerConversation", "lateAnswer"]) expect(stdio.get("rig_queue_create")!.inputSchema.properties).not.toHaveProperty(http);
+    for (const http of ["conversationId", "stop", "confirmedAnswerIds", "confirmedAttentionIds"]) expect(stdio.get("rig_queue_show")!.inputSchema.properties).not.toHaveProperty(http);
+    expect(stdio.get("rig_queue_show")!.description).not.toContain("Conversation mode");
+    // Unlisted is not silently dropped: the handler sees it and refuses as before, and nothing is created.
+    const refused = await mcpClient.callTool({ name: "rig_queue_create", arguments: { destination: "lead@my-rig", body: "x", answerConversation: { id: "c", position: 0 } } });
+    expect(refused).toMatchObject({ isError: true, structuredContent: { code: "answer_conversation_refused" } });
+    const late = await mcpClient.callTool({ name: "rig_queue_create", arguments: { destination: "lead@my-rig", body: "x", lateAnswer: true } });
+    expect(late).toMatchObject({ isError: true, structuredContent: { code: "late_answer_refused" } });
+    expect(post).not.toHaveBeenCalled();
+    await cleanup();
+    // Over HTTP they are all listed, as before.
+    await setup({ post }, HTTP_SHAPED);
+    const http = new Map((await mcpClient.listTools()).tools.map((tool) => [tool.name, tool]));
+    expect(http.has("rig_environment_export")).toBe(true);
+    for (const arg of ["answerConversation", "lateAnswer"]) expect(http.get("rig_queue_create")!.inputSchema.properties).toHaveProperty(arg);
+    for (const arg of ["conversationId", "stop", "confirmedAnswerIds", "confirmedAttentionIds"]) expect(http.get("rig_queue_show")!.inputSchema.properties).toHaveProperty(arg);
+    expect(http.get("rig_queue_show")!.description).toContain("Conversation mode");
+    await cleanup();
+  });
+
+  it("says who may name a host once, on the host argument, not in every description", async () => {
+    await setup();
+    const { tools } = await mcpClient.listTools();
+    const withHost = tools.filter((tool) => tool.inputSchema.properties && "host" in tool.inputSchema.properties);
+    expect(withHost.length).toBeGreaterThanOrEqual(8);
+    for (const tool of withHost) {
+      expect(tool.description, tool.name).not.toContain("host needs the daemon's owner");
+      expect(JSON.stringify(tool.inputSchema.properties!.host), tool.name).toContain("Needs this daemon's owner (the stdio server, an HTTP owner token or unauthenticated loopback), not a scoped grant");
+    }
+    await cleanup();
   });
 
   it("conditions hook delivery on an address issued to this conversation", () => {
@@ -1164,7 +1222,10 @@ describe("MCP Server", () => {
     if (offered.has("rig_queue_create")) expect(instructions).toContain(`${ASK_LISTED} ${ASK_CONNECTED_PICKUP} ${ASK_GO_AHEAD} ${ASK_REMOVED_FACT}`);
     // A grant that can send and read back what it sent carries the retry rule; one that only works its inbox doesn't.
     expect(instructions.includes(RETRY_RULE)).toBe(offered.has("rig_queue_create"));
-    expect(instructions.includes("inputSchema.properties.requesterOf")).toBe(offered.has("rig_queue_create"));
+    // Core's rig_queue_create never offers requesterOf, so the old "check tools/list for requesterOf" probe always ended in
+    // "unsupported" here: it's said directly now. (A hub's own list may offer it; Core's network connector checks that.)
+    expect(instructions).not.toContain("requesterOf");
+    expect(instructions.includes("asking the requester is unsupported here")).toBe(offered.has("rig_queue_create"));
     if (offered.has("rig_queue_create")) {
       expect(instructions).toContain("write no question or name-based fallback");
       expect(instructions).toContain("A person address is not a blocker this scoped connection may name");
@@ -1403,9 +1464,9 @@ describe("MCP Server", () => {
   it("transport connects and disconnects cleanly", async () => {
     await setup();
 
-    // Verify server is responsive
+    // Verify server is responsive: 39 on stdio, everything but the HTTP-only export
     const result = await mcpClient.listTools();
-    expect(result.tools.length).toBe(40);
+    expect(result.tools.length).toBe(39);
 
     // Clean disconnect
     await cleanup();
@@ -1419,7 +1480,7 @@ describe("MCP Server", () => {
     await client2.connect(ct2);
 
     const result2 = await client2.listTools();
-    expect(result2.tools.length).toBe(40);
+    expect(result2.tools.length).toBe(39);
 
     await client2.close();
     await server2.close();
