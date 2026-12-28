@@ -235,27 +235,8 @@ upRoutes.post("/", async (c) => {
     // Rig name: restore from latest auto-pre-down snapshot
     if (sourceKind === "rig_name") {
       const { rigRepo } = getDeps(c);
-      const rigs = rigRepo.findUnarchivedRigsByName(sourceRef);
-      // Never quietly restore an archived rig (sweep X2): the rule `rig up <name>` kept in the CLI, here so MCP rig_up, Studio and
-      // any HTTP client get it too. An archived rig is hidden from name resolution until it is unarchived, by its id.
-      if (rigs.length === 0) {
-        const archived = rigRepo.findRigsByName(sourceRef);
-        if (archived.length > 0) {
-          const ids = archived.map((r) => r.id);
-          return c.json({
-            code: "rig_archived", rig: sourceRef, archivedRigIds: ids,
-            error: {
-              fact: ids.length === 1
-                ? `Rig "${sourceRef}" is archived, so it is hidden from 'rig up' name resolution.`
-                : `${ids.length} archived rigs are named "${sourceRef}"; they are hidden from 'rig up' name resolution.`,
-              consequence: "Nothing was restored or launched.",
-              action: ids.length === 1
-                ? `Bring it back first with rig unarchive ${ids[0]}, then run rig up ${sourceRef}.`
-                : `Unarchive the one you want by id (${ids.join(", ")}) with rig unarchive <rigId>, then run rig up ${sourceRef}.`,
-            },
-          }, 409);
-        }
-      }
+      const activeRigs = rigRepo.findUnarchivedRigsByName(sourceRef);
+      const rigs = activeRigs.length > 0 ? activeRigs : rigRepo.findRigsByName(sourceRef);
       if (rigs.length === 0) {
         return c.json({ error: `No rig found named "${sourceRef}". Provide a .yaml spec path to create a new rig.`, code: "rig_not_found" }, 404);
       }
@@ -266,8 +247,29 @@ upRoutes.post("/", async (c) => {
       const freshLogicalIds = Array.isArray(body["freshLogicalIds"])
         ? (body["freshLogicalIds"] as unknown[]).filter((v): v is string => typeof v === "string")
         : undefined;
+      // #513: with no active rig of that name, a sole archived one is restored. Sweep X2: it is unarchived as it is restored, so the
+      // rig that is running again shows in rig ps, and the answer says so (a plan says it would). Every door gets this here.
+      const sole = rigs[0]!;
+      let answer: { json: (data: unknown, status?: number) => Response } = c;
+      if (activeRigs.length === 0) {
+        const note = plan
+          ? `Rig "${sourceRef}" is archived; restoring it by name would also unarchive it, so it shows in rig ps again.`
+          : `Rig "${sourceRef}" was archived; restoring it by name unarchived it, so it shows in rig ps again. To hide it again: rig archive ${sole.id}.`;
+        if (!plan) {
+          const eventBus = c.get("eventBus" as never) as EventBus;
+          const done = eventBus.db.transaction(() => {
+            const changed = rigRepo.unarchiveRig(sole.id);
+            return changed ? eventBus.persistWithinTransaction({ type: "rig.unarchived", rigId: sole.id }) : null;
+          })();
+          if (done) eventBus.notifySubscribers(done);
+        }
+        answer = { json: (data, status) => c.json(data && typeof data === "object" && !Array.isArray(data)
+          ? { ...(data as Record<string, unknown>), unarchived: { rigId: sole.id, applied: !plan },
+              warnings: [...(((data as Record<string, unknown>)["warnings"] as string[] | undefined) ?? []), note] }
+          : data, status as never) };
+      }
       // `rig up <rig> --existing --cwd <dir>`: the launch directory for every restored seat, this run only.
-      return restoreByRigId(rigs[0]!.id, sourceRef, getDeps(c), c, freshLogicalIds, plan, nonInterruptive, cwdOverride) as any;
+      return restoreByRigId(sole.id, sourceRef, getDeps(c), answer, freshLogicalIds, plan, nonInterruptive, cwdOverride) as any;
     }
 
     // File-based: resolve path now

@@ -97,10 +97,7 @@ describe("Up API route", () => {
     expect((await res.json()).code).toBe("no_snapshot");
   });
 
-  // Sweep X2: an archived rig is never restored by name, through any door (the CLI's rule since slice 19, now the route's). This
-  // replaces #513's sole-archived fallback; its main case, an archived duplicate beside an active rig, still resolves to the
-  // active one (the test above).
-  it("refuses a sole archived rig by name, naming its id and the unarchive step, and restores nothing", async () => {
+  it("restores the sole archived rig by name when no active rig has that name, and unarchives it", async () => {
     const rig = rigRepo.createRig("archived-restore");
     const node = rigRepo.addNode(rig.id, "worker", { role: "worker" });
     const session = sessionRegistry.registerSession(node.id, "worker@archived-restore");
@@ -117,19 +114,32 @@ describe("Up API route", () => {
       body: JSON.stringify({ sourceRef: "archived-restore" }),
     });
 
-    expect(res.status).toBe(409);
+    expect(res.status).toBe(200);
     const body = await res.json();
-    expect(body).toMatchObject({ code: "rig_archived", rig: "archived-restore", archivedRigIds: [rig.id] });
-    expect(body.error.action).toContain(`rig unarchive ${rig.id}`);
-    expect(db.prepare("SELECT status FROM sessions WHERE id = ?").get(session.id)).toMatchObject({ status: "exited" });
+    expect(body).toMatchObject({ status: "restored", rigId: rig.id, unarchived: { rigId: rig.id, applied: true } });
+    // Sweep X2: the rig running again isn't left hidden; the answer says it was unarchived, and rig ps lists it.
+    expect(body.warnings.join("\n")).toContain(`Rig "archived-restore" was archived; restoring it by name unarchived it`);
+    expect(db.prepare("SELECT archived_at FROM rigs WHERE id = ?").get(rig.id)).toMatchObject({ archived_at: null });
+    expect(rigRepo.findUnarchivedRigsByName("archived-restore").map((r) => r.id)).toEqual([rig.id]);
   });
 
-  it("names every id when several archived rigs share the name", async () => {
-    const one = rigRepo.createRig("twice-archived"), two = rigRepo.createRig("twice-archived");
-    rigRepo.archiveRig(one.id); rigRepo.archiveRig(two.id);
-    const res = await app.request("/api/up", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sourceRef: "twice-archived" }) });
-    expect(res.status).toBe(409);
-    expect((await res.json()).archivedRigIds.sort()).toEqual([one.id, two.id].sort());
+  it("a plan for a sole archived rig says it would unarchive it, and leaves it archived", async () => {
+    const rig = rigRepo.createRig("archived-plan");
+    rigRepo.addNode(rig.id, "worker", { role: "worker" });
+    rigRepo.archiveRig(rig.id);
+    const res = await app.request("/api/up", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sourceRef: "archived-plan", plan: true }) });
+    const body = await res.json();
+    expect(body).toMatchObject({ unarchived: { rigId: rig.id, applied: false } });
+    expect(body.warnings.join("\n")).toContain("would also unarchive it");
+    expect((db.prepare("SELECT archived_at FROM rigs WHERE id = ?").get(rig.id) as { archived_at: string | null }).archived_at).not.toBeNull();
+  });
+
+  it("an active rig of the name keeps its archived namesake archived", async () => {
+    const archived = rigRepo.createRig("kept-archived"); rigRepo.archiveRig(archived.id);
+    rigRepo.createRig("kept-archived");
+    await app.request("/api/up", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sourceRef: "kept-archived" }) });
+    expect((db.prepare("SELECT archived_at FROM rigs WHERE id = ?").get(archived.id) as { archived_at: string | null }).archived_at).not.toBeNull();
   });
 
   it("keeps two active rigs with the same name ambiguous", async () => {
