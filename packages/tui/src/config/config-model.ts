@@ -78,6 +78,7 @@ const LABELS: Record<string, string> = {
   "transport.verify_input_box": "Verify by input box (Claude Code, Codex)",
   "transport.draft_delivery": "Send to a seat with a draft at its prompt",
   "terminal.history_limit": "tmux scrollback rows",
+  "terminal.macos_app": "macOS terminal app",
   "ui.enabled": "Web UI",
   "press.enabled": "Studio Press",
   "health.context_pressure.warning_percent": "Context warning threshold",

@@ -5,6 +5,7 @@ import {
   EVENT_LOOP_LAG_UNHEALTHY_MS,
   LAST_TICK_STALE_MS,
 } from "../src/domain/event-loop-monitor.js";
+import { stepWallClock } from "./helpers/wall-step.js";
 
 // OPR.0.4.3.21 — the named thresholds are PROVEN here (no magic numbers): the
 // pure verdict is exercised at its exact boundaries, and the last-tick stall
@@ -308,4 +309,20 @@ describe("EventLoopMonitor — recent window (#4342)", () => {
     expect(performance.now() - t0).toBeLessThan(2_000);
     monitor.stop();
   });
+});
+
+it("a wall-clock step does not read as a stalled event loop", () => {
+  const wall = stepWallClock();
+  const monitor = new EventLoopMonitor({ autoStart: false });
+  try {
+    monitor.start();
+    monitor.recordTick();
+    wall.step();
+    const snap = monitor.snapshot();
+    expect(snap.lastTickAgeMs).toBeLessThan(LAST_TICK_STALE_MS);
+    expect(snap.healthy).toBe(true);
+  } finally {
+    vi.unstubAllGlobals();
+    monitor.stop();
+  }
 });
