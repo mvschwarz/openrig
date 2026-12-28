@@ -482,3 +482,17 @@ test("the page keeps an unconfirmed page at an edge only, never lets it go as a 
   assert.match(src, /if \(p\.unconfirmed\) \{ const rest = dropUnsure\("bottom"\); older\.pages = \[\.\.\.rest, mintUnsure\(w\.from, [^\n]+\)\]; older\.v\+\+; await draw\(\{ local: true \}\); return; \}/, "Show later: shown at the bottom, the windows below unchanged");
   assert.match(src, /keepCapped\(capPages\(\[page, \.\.\.dropUnsure\("top"\)\]/, "a real page read at the top replaces the unconfirmed one there");
 });
+
+test("addGap never joins real messages onto an unconfirmed page, so dropping that page later never takes them with it", async () => {
+  const { addGap } = await import("../web/places/agents/history-pages.mjs");
+  let id = 0; const mint = (from, to, messages) => ({ id: ++id, from, to, messages, v: 0 });
+  const unsure = { id: 100, from: 9000, to: 9000, messages: [{ id: "n1" }], v: 0, unconfirmed: true };
+  const r = addGap({ pages: [unsure], below: [] }, [{ from: 9000, to: 9500, messages: [{ id: "g1" }, { id: "g2" }] }], mint);
+  assert.equal(r.pages.length, 2, "the gap is its own page");
+  assert.deepEqual(r.pages[0], unsure, "the unconfirmed page is left as it was");
+  assert.deepEqual(r.pages[1].messages.map((m) => m.id), ["g1", "g2"]);
+  assert.equal(r.pages[1].unconfirmed, undefined, "the real page isn't marked unconfirmed");
+  // A real last page still grows, as before.
+  const real = addGap({ pages: [mint(8000, 9000, [{ id: "a" }])], below: [] }, [{ from: 9000, to: 9500, messages: [{ id: "b" }] }], mint);
+  assert.deepEqual(real.pages.map((p) => p.messages.length), [2]);
+});

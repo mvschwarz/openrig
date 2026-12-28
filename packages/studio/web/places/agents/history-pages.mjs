@@ -71,7 +71,9 @@ export function addGap(s, gap, mint, busy = null) {
   const pages = s.pages.slice();
   for (const g of gap) {
     const last = pages.at(-1);
-    if (last && last.to === g.from && last.messages.length + g.messages.length <= PAGE_MESSAGES) pages[pages.length - 1] = { ...last, to: g.to, messages: [...last.messages, ...g.messages], v: last.v + 1 };
+    // Never onto an unconfirmed page (one an older reader sent without saying where it belongs): it's dropped whole later, and real messages
+    // joined to it would go with it, a silent hole.
+    if (last && !last.unconfirmed && last.to === g.from && last.messages.length + g.messages.length <= PAGE_MESSAGES) pages[pages.length - 1] = { ...last, to: g.to, messages: [...last.messages, ...g.messages], v: last.v + 1 };
     else pages.push(mint(g.from, g.to, g.messages));
   }
   return { pages, below: s.below };
