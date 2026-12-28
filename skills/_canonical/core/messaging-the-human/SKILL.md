@@ -74,12 +74,14 @@ When the owner answers, their choice comes back to you. On **Approve**, send tho
 address, the update command above, then close their row; for a network request,
 `rig queue update <their row> --state done --closure-reason no-follow-on --resolution "$(cat <answer>)"`, which takes
 the words from the file, so a `$` or a backtick in them is sent as written. On **Decline**, or anything else, don't
-send them: tell the person you can't answer that, and close their row with `--closure-reason denied`. If the words
+send them: tell the person you can't answer that, and close their row with `--closure-reason denied`. A network
+request's close is the only thing its requester reads, so put that in it:
+`rig queue update <their row> --state done --closure-reason denied --resolution "$(cat <refusal>)"`. If the words
 change, cancel the old approval and ask again.
 
-A message typed into your own session by a person (Studio chat) is not a row. Tag the approval
-`held-reply,held-for:chat:<their address as you saw it>`, block nothing, and say in that conversation that the answer is
-waiting for your owner. On Approve, reply there with exactly those words.
+A message typed into your own session by a person (Studio chat) is not a row. Whatever has to wait, say so in that
+conversation and ask the owner without blocking anything. Tag a held answer's approval
+`held-reply,held-for:chat:<their address as you saw it>`. On Approve, reply there with exactly those words.
 
 ## Discover, check, send, inspect
 

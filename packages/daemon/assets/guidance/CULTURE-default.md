@@ -35,7 +35,8 @@ rig queue block <their row> --on <the new question id> --wake-after 4h
 If what you'd ask is whether to do something (make a refund), that's the ordinary owner question above, without the
 tag. Use `held-reply` only when the words are written and need a yes. On Approve send exactly those words and close
 their row; otherwise tell them you can't answer that (`messaging-the-human`). Someone who wrote to you in your own session
-(Studio chat) has no row: tag `held-for:chat:<their address>`, skip the block, and on Approve reply there.
+(Studio chat) has no row: tell them in that conversation what's waiting, ask the owner the same way, block nothing, tag
+a held answer `held-for:chat:<their address>`, and on Approve reply there.
 
 ## Ship good, working product
 
