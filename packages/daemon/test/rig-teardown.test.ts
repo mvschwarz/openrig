@@ -21,6 +21,7 @@ import { getNodeInventory } from "../src/domain/node-inventory.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { managedBlockText, mergeManagedBlock } from "../src/domain/managed-blocks.js";
+import { managedBlockRecords } from "../src/domain/managed-block-records.js";
 import { SEAT_SKILLS_BOOTSTRAP_LINE, seatSkillPaths } from "../src/domain/seat-skill-storage.js";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
 import { contextCollectorPath } from "../src/domain/telemetry-state-paths.js";
@@ -35,7 +36,7 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { setDaemonTmuxServer } from "../src/adapters/tmux-server.js";
 import { Pane, bash, claude, claudePane, codexPane, timing as exitTiming } from "./fixtures/runtime-exit-pane.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
-import { listNativeProcesses, type NativeProcessLister } from "../src/domain/native-process-lineage.js";
+import { listNativeProcesses, verifyClaudePaneRuntime, type NativeProcessLister } from "../src/domain/native-process-lineage.js";
 import { inspectComposerInput } from "../src/domain/session-transport.js";
 
 
@@ -825,6 +826,34 @@ describe("RigTeardownOrchestrator", () => {
         expect(result.keptGuidance, kind).toEqual([`${guidance}: openrig-seat-skills.md`]);
       }
     }
+  });
+
+  // a walk on a Linux test machine, 12-24: a person edited the CULTURE.md block in CLAUDE.md; check and repair work on it there because starts
+  // keep it (decideManagedBlock), but down took it out and up wrote the source's text back, so the edit and its repair were gone.
+  // Down keeps a block its write record says a person edited, and names it; a block that is still what OpenRig wrote goes.
+  it("keeps a block a person edited since OpenRig wrote it (its write record) and reports it; OpenRig's own blocks go", async () => {
+    const writer = { exists: (p: string) => fs.existsSync(p), readFile: (p: string) => fs.readFileSync(p, "utf-8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c) };
+    const records = managedBlockRecords(db);
+    const cwd = fs.mkdtempSync(path.join(tmpDir, "edited-"));
+    const guidance = path.join(cwd, "CLAUDE.md");
+    const personal = "# Personal instructions\n";
+    fs.writeFileSync(guidance, personal);
+    for (const [id, body] of [["CULTURE.md", "culture text"], ["openrig-start.md", "start text"]] as const) {
+      mergeManagedBlock(writer, guidance, id, body);
+      records.set(guidance, id, body);
+    }
+    fs.writeFileSync(guidance, fs.readFileSync(guidance, "utf-8").replace("culture text", "culture text\nBen's note: read ~/proj/guides/STYLE.md first."));
+    const rig = rigRepo.createRig("edited-block");
+    const node = rigRepo.addNode(rig.id, "dev", { runtime: "claude-code", cwd });
+    sessionRegistry.updateStatus(sessionRegistry.registerSession(node.id, "dev@edited-block").id, "running");
+
+    const result = await buildTeardown().teardown(rig.id);
+
+    const after = fs.readFileSync(guidance, "utf-8");
+    expect(after).toContain("<!-- BEGIN OpenRig MANAGED BLOCK: CULTURE.md -->\nculture text\nBen's note: read ~/proj/guides/STYLE.md first.\n");
+    expect(after).not.toContain("start text");
+    expect(after.startsWith(personal)).toBe(true);
+    expect(result.keptGuidance).toEqual([`${guidance}: CULTURE.md`]);
   });
 
   // Down takes out exactly what the writer added: a person's file is byte for byte what it was before the line went in,
@@ -1933,7 +1962,7 @@ describe.skipIf(process.platform === "win32")("rig down leaves a terminal it can
       tmuxAdapter: adapter, snapshotCapture: mockSnapshotCapture(db), releaseClaimedSession }).teardown(rig.id, { snapshot: false, ...opts });
     const alive = (name: string) => tmux("has-session", "-t", `=${name}`).then(() => true, () => false);
     const close = async () => { await tmux("kill-server").catch(() => {}); db.close(); fs.rmSync(home, { recursive: true, force: true }); };
-    return { tmux, home, node, bind, claim, teardown, alive, close, sessionRegistry, db };
+    return { tmux, home, node, bind, claim, teardown, alive, close, sessionRegistry, db, adapter };
   }
 
   // What's left after a refusal: the session row still running and its binding intact, so nothing reads as stopped.
@@ -2146,11 +2175,21 @@ describe.skipIf(process.platform === "win32")("rig down leaves a terminal it can
     const signalled: string[] = [];
     let replaced = false;
     let agent = "";
+    async function waitForAgent(): Promise<void> {
+      const pane = await h.tmux("display-message", "-p", "-t", `=${NAME}:`, "#{pane_id}");
+      const deadline = Date.now() + 5_000;
+      while (!await verifyClaudePaneRuntime({ target: pane, tmux: h.adapter })) {
+        if (Date.now() >= deadline) throw new Error("Fixture agent was not recognised");
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    }
     const h = await harness(async (argv, tmux) => {
       if (replaced || !argv.includes("show-environment")) return;
       replaced = true;
       await tmux("kill-server");
-      await tmux("new-session", "-d", "-s", NAME, `exec ${shellQuote(agent)} -e ${shellQuote("setTimeout(() => {}, 301000)")}`);
+      await tmux("new-session", "-d", "-s", NAME, `exec ${shellQuote(agent)} -e ${shellQuote("process.title='claude'; setTimeout(() => {}, 301000)")}`);
+      // Establish the runtime the exit path should recognise before it refuses the changed terminal.
+      await waitForAgent();
     }, async (command) => {
       signalled.push(command);
       return (await exec("/bin/sh", ["-c", command], { timeout: 5000 })).stdout;
@@ -2160,8 +2199,9 @@ describe.skipIf(process.platform === "win32")("rig down leaves a terminal it can
       agent = path.join(h.home, "claude");
       fs.copyFileSync(fs.realpathSync(process.execPath), agent);
       fs.chmodSync(agent, 0o755);
-      await h.tmux("new-session", "-d", "-s", NAME, "-e", `OPENRIG_NODE_ID=${h.node.id}`, `${shellQuote(agent)} -e ${shellQuote("setTimeout(() => {}, 300000)")}`);
+      await h.tmux("new-session", "-d", "-s", NAME, "-e", `OPENRIG_NODE_ID=${h.node.id}`, `${shellQuote(agent)} -e ${shellQuote("process.title='claude'; setTimeout(() => {}, 300000)")}`);
       await h.bind();
+      await waitForAgent();
       const result = await h.teardown();
       expect(replaced).toBe(true);
       expect(signalled).toEqual([]);
