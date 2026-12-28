@@ -540,6 +540,8 @@ not be complete. Check the queue and the slice, not only what the agent remember
   exists, in any state, without changing its state, claim or closure; an added `project:`,
   `mission:` or `slice:` tag reaches the scope views like a create-time tag. `--remove <filing tag>` with `--add`
   corrects where the row is filed on that same row, in one write; only `project:`, `mission:` and `slice:` tags can be removed.
+  `--expect-filing <id>` takes the `filingTransitionId` from the `rig queue show` you decided on, so a correction made since,
+  even one back to the same tags, means nothing is written.
   Since 0.7.28 `rig queue create --blocked-on <blocker> --wake-after <duration>` creates a row
   already parked on a named blocker, with a timer that wakes it. Not for a host that receives rows
   by pull: such a create is refused (`pull_park_unsupported`) and nothing is staged, so create it

@@ -2910,7 +2910,7 @@ export function queueRoutes(opts: {
   // and the change is recorded on one transition naming it.
   app.post("/:qitemId/tags", async (c) => {
     const qitemId = c.req.param("qitemId");
-    const body = await c.req.json<{ add?: unknown; remove?: unknown; actorSession?: string }>().catch(() => ({} as never));
+    const body = await c.req.json<{ add?: unknown; remove?: unknown; expectFilingTransitionId?: unknown; actorSession?: string }>().catch(() => ({} as never));
     const identity = requireSenderIdentity(c, { verb: "queue tag", bodyClaim: body.actorSession });
     if (!identity.ok) return identity.response;
     const actorSession = identity.session;
@@ -2920,10 +2920,17 @@ export function queueRoutes(opts: {
     if (!add || !remove || add.length + remove.length === 0) {
       return c.json({ error: "tags_required", message: "add or remove takes one or more non-blank tags; nothing was written" }, 400);
     }
+    // The caller's earlier view of the filing (the filingTransitionId it read; null when the row had no correction), as clear-timer
+    // takes its read of the park: checked inside the write, so a correction since, even one back to the same tags, writes nothing.
+    const expected = body.expectFilingTransitionId;
+    if (!(expected === undefined || expected === null || (typeof expected === "number" && Number.isSafeInteger(expected) && expected > 0))) {
+      return c.json({ error: "invalid_expectation", message: "expectFilingTransitionId is the filingTransitionId you read (a positive whole number), or null for a row with no correction yet; nothing was written" }, 400);
+    }
     try {
       // A conversation's key, from a caller it isn't kept from, adds nothing (and refuses nothing).
-      const { item, added, removed, changed } = getRepo(c).addTags({ qitemId, actorSession, tags: keptConversationKeys(c, add), remove, ...resolveQueueWriterIdentity(c, identity) });
-      return c.json({ ...item, added, ...(remove.length ? { removed, changed } : {}) });
+      const { item, added, removed, changed } = getRepo(c).addTags({ qitemId, actorSession, tags: keptConversationKeys(c, add), remove,
+        ...(expected !== undefined ? { expectFilingTransitionId: expected as number | null } : {}), ...resolveQueueWriterIdentity(c, identity) });
+      return c.json({ ...item, added, ...(remove.length ? { removed, changed } : {}), filingTransitionId: getRepo(c).filingTransitionId(item.qitemId) });
     } catch (err) {
       return errorResponse(c, err);
     }
@@ -3925,6 +3932,9 @@ export function queueRoutes(opts: {
       // #1933: a held row's current park wake (null when it has none), as the parked diagnosis reads it; what
       // `rig queue clear-timer` expects to clear.
       ...(item.state === "blocked" ? { parkWake: repo.getParkWakeStatus(qitemId) } : {}),
+      // The version of where it's filed (the transition that last changed its project, mission or slice; null for none since it was
+      // created): what `rig queue tag --expect-filing` and rig_queue_tag's expectFilingTransitionId take from this read.
+      filingTransitionId: repo.filingTransitionId(qitemId),
       // Unclaimed work: whether its seat is listening, and whether anything can hear it now. A failed read omits it.
       ...(item.state === "pending" ? (() => {
         try { const { code: _code, ...reachability } = destinationReachability(repo, item.destinationSession); return { reachability }; }

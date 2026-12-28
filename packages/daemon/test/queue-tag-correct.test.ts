@@ -93,6 +93,63 @@ describe("correcting where a queue row is filed", () => {
     expect(history(item.qitemId)).toHaveLength(before);
   });
 
+  const read = async (qitemId: string) =>
+    (await (await app.request(`/api/queue/${qitemId}`, { headers: { "X-OpenRig-Session": "builder@rig" } })).json()) as Record<string, any>;
+
+  it("a correction based on an earlier view never overwrites a newer one, even one back to the same tags (A to B to A)", async () => {
+    const item = await row(["project:p", "mission:a"]);
+    const view = (await read(item.qitemId)).filingTransitionId;                       // the earlier view: never corrected yet
+    expect(view).toBeNull();
+    expect((await change(item.qitemId, { remove: ["mission:a"], add: ["mission:b"] }, "lead@rig")).status).toBe(200);
+    expect((await change(item.qitemId, { remove: ["mission:b"], add: ["mission:a"] }, "lead@rig")).status).toBe(200);
+    const before = history(item.qitemId).length, events = updates(item.qitemId).length;
+    const stale = await change(item.qitemId, { remove: ["mission:a"], add: ["mission:c"], expectFilingTransitionId: view });
+    expect(stale.status).toBe(409);
+    const now = await read(item.qitemId);
+    expect(typeof now.filingTransitionId).toBe("number");
+    expect(await stale.json()).toMatchObject({ error: "tags_changed", tags: ["project:p", "mission:a"], filingTransitionId: now.filingTransitionId });
+    expect(tagsOf(item.qitemId)).toEqual(["project:p", "mission:a"]);
+    expect(history(item.qitemId)).toHaveLength(before);
+    expect(updates(item.qitemId)).toHaveLength(events);
+  });
+
+  it("the filing's version moves only with a filing change: a note, a claim or another tag leaves it, so a fresh correction goes through", async () => {
+    const item = await row(["mission:a"]);
+    expect((await change(item.qitemId, { remove: ["mission:a"], add: ["mission:b"] })).status).toBe(200);
+    const view = (await read(item.qitemId)).filingTransitionId;
+    expect(typeof view).toBe("number");
+    repo.claim({ qitemId: item.qitemId, destinationSession: "builder@rig" });
+    repo.update({ qitemId: item.qitemId, actorSession: "builder@rig", transitionNote: "working on it" });
+    expect((await change(item.qitemId, { add: ["review"] })).status).toBe(200);
+    expect((await read(item.qitemId)).filingTransitionId).toBe(view);
+    const fresh = await change(item.qitemId, { remove: ["mission:b"], add: ["mission:c"], expectFilingTransitionId: view });
+    expect(fresh.status).toBe(200);
+    const body = await fresh.json();
+    expect(body.filingTransitionId).toBe((await read(item.qitemId)).filingTransitionId);
+    expect(body.filingTransitionId).not.toBe(view);
+    expect(tagsOf(item.qitemId)).toEqual(["review", "mission:c"]);
+  });
+
+  it("a retry of a correction that landed, sent with the same earlier view, is answered as already in place, not as a conflict", async () => {
+    const item = await row(["mission:a"]);
+    expect((await change(item.qitemId, { remove: ["mission:a"], add: ["mission:c"], expectFilingTransitionId: null })).status).toBe(200);
+    const before = history(item.qitemId).length;
+    const again = await change(item.qitemId, { remove: ["mission:a"], add: ["mission:c"], expectFilingTransitionId: null });
+    expect(again.status).toBe(200);
+    expect(await again.json()).toMatchObject({ changed: false, added: [], removed: [] });
+    expect(history(item.qitemId)).toHaveLength(before);
+  });
+
+  it("an expectation that isn't a transition id or null is refused, and nothing is written", async () => {
+    const item = await row(["mission:a"]);
+    for (const bad of ["12", 0, -1, 1.5]) {
+      const res = await change(item.qitemId, { remove: ["mission:a"], add: ["mission:b"], expectFilingTransitionId: bad });
+      expect(res.status).toBe(400);
+      expect((await res.json()).error).toBe("invalid_expectation");
+    }
+    expect(tagsOf(item.qitemId)).toEqual(["mission:a"]);
+  });
+
   it("answers a retry of a correction already in place without writing it twice", async () => {
     const item = await row(["mission:a"]);
     expect((await change(item.qitemId, { remove: ["mission:a"], add: ["mission:b"] })).status).toBe(200);

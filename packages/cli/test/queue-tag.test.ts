@@ -55,6 +55,15 @@ describe("rig queue tag", () => {
     expect(out).toEqual(["Nothing added: qitem-1 already has pr-3279"]);
   });
 
+  it("sends --expect-filing as the earlier view's filing transition id (none for a row never corrected)", async () => {
+    const { deps, posts } = makeDeps({ status: 200, data: { qitemId: "qitem-1", added: ["mission:film"], removed: ["mission:release"], changed: true } });
+    await run(deps, "qitem-1", "--remove", "mission:release", "--add", "mission:film", "--expect-filing", "42");
+    await run(deps, "qitem-1", "--remove", "mission:release", "--add", "mission:film", "--expect-filing", "none");
+    expect(posts).toEqual([
+      { path: "/api/queue/qitem-1/tags", body: { add: ["mission:film"], remove: ["mission:release"], expectFilingTransitionId: 42 } },
+      { path: "/api/queue/qitem-1/tags", body: { add: ["mission:film"], remove: ["mission:release"], expectFilingTransitionId: null } }]);
+  });
+
   it("sends --remove with --add in one request, and says what changed", async () => {
     const { deps, posts } = makeDeps({ status: 200, data: { qitemId: "qitem-1", added: ["mission:film"], removed: ["mission:release"], changed: true } });
     await run(deps, "qitem-1", "--remove", "mission:release", "--add", "mission:film");

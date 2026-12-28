@@ -2574,11 +2574,12 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
 
   cmd
     .command("tag <qitemId>")
-    .description("Add tags to a qitem in any state, and correct where it's filed, changing nothing else: its other tags stay, a tag it already has adds nothing, and a closed row stays closed. --remove takes away a project:, mission: or slice: tag in the same write as --add (no other tag can be removed), so a misfiled row moves on that same row. If a tag you remove is already gone, its filing changed since you read it: nothing is written, and you're told its tags now. The change is recorded on the row's history with who made it.")
+    .description("Add tags to a qitem in any state, and correct where it's filed, changing nothing else: its other tags stay, a tag it already has adds nothing, and a closed row stays closed. --remove takes away a project:, mission: or slice: tag in the same write as --add (no other tag can be removed), so a misfiled row moves on that same row. If a tag you remove is already gone, its filing changed since you read it: nothing is written, and you're told its tags now. With --expect-filing (the filingTransitionId from your read), any filing change since that read is caught the same way, one back to the same tags included. The change is recorded on the row's history with who made it.")
     .option("--add <tag>", "A tag to add, exact and case-sensitive; repeat for several (commas are literal)", (value: string, previous: string[] = []) => [...previous, value], [] as string[])
     .option("--remove <tag>", "A project:, mission: or slice: tag to take away in the same write; repeat for several", (value: string, previous: string[] = []) => [...previous, value], [] as string[])
+    .option("--expect-filing <id>", "The filingTransitionId from the rig queue show you decided on (none for a row with no correction yet). With it, any change to the row's filing since that read, even one back to the same tags, means nothing is written; without it, only a removed tag that's already gone is caught")
     .option("--json", "JSON output for agents")
-    .action(async (qitemId: string, opts: { add: string[]; remove: string[]; json?: boolean }) => {
+    .action(async (qitemId: string, opts: { add: string[]; remove: string[]; expectFiling?: string; json?: boolean }) => {
       // The actor is the seat itself (X-OpenRig-Session, stamped by DaemonClient), as for update.
       if (!requireSeatSession("actor")) return;
       if (opts.add.length + opts.remove.length === 0) {
@@ -2586,10 +2587,17 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
         process.exitCode = 1;
         return;
       }
+      const expectFiling = opts.expectFiling === undefined ? undefined : opts.expectFiling === "none" ? null
+        : /^[1-9]\d*$/.test(opts.expectFiling) && Number.isSafeInteger(Number(opts.expectFiling)) ? Number(opts.expectFiling) : NaN;
+      if (Number.isNaN(expectFiling)) {
+        console.error("--expect-filing takes the filingTransitionId you read (a positive whole number), or none.");
+        process.exitCode = 1;
+        return;
+      }
       const deps = getDeps();
       await withClient(deps, async (client) => {
         const res = await client.post<{ added?: unknown; removed?: unknown; changed?: unknown }>(`/api/queue/${encodeURIComponent(qitemId)}/tags`,
-          { add: opts.add, ...(opts.remove.length ? { remove: opts.remove } : {}) });
+          { add: opts.add, ...(opts.remove.length ? { remove: opts.remove } : {}), ...(expectFiling !== undefined ? { expectFilingTransitionId: expectFiling } : {}) });
         const added = res.status < 400 && Array.isArray(res.data?.added) ? res.data.added as string[] : undefined;
         if (!added) return printQueueItemResult(client, qitemId, opts.json ?? false, res.data, res.status);
         if (opts.json) { console.log(JSON.stringify(res.data)); return; }

@@ -1032,6 +1032,10 @@ export interface QueueTagAddInput {
   tags: readonly string[];
   /** Filing tags to remove in the same write (project:, mission:, slice: only; see changeTags). */
   remove?: readonly string[];
+  /** The caller's earlier view of the row's filing: the filingTransitionId it read (null when no correction had been made). When
+   *  given and the row's filing changed since (even back to the same tags), a write that changes the filing fails with
+   *  `tags_changed`. Absent, only a removed tag that's already gone is caught. */
+  expectFilingTransitionId?: number | null;
   identityProvenance?: string | null;
   identityPrincipal?: string | null;
   writerRuntime?: string;
@@ -6336,6 +6340,23 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
    * removed tag the row doesn't have means the caller read an older filing: unless the whole change is already in place
    * (a retry), nothing is written and `tags_changed` says what the row has now, so a correction never overwrites a newer one.
    */
+  /** The transition that last changed this row's filing (a project:, mission: or slice: tag added or removed through tag), or null
+   *  when none has since it was created. It moves with every filing change, a change back to the same tags included, and not with
+   *  notes, state changes or other tags: the version a correction from an earlier view is checked against. */
+  filingTransitionId(qitemId: string): number | null {
+    const rows = this.db.prepare(
+      "SELECT transition_id, transition_note FROM queue_transitions WHERE qitem_id = ? AND (transition_note LIKE 'tags changed: %' OR transition_note LIKE 'tags added: %') ORDER BY transition_id DESC",
+    ).all(qitemId) as Array<{ transition_id: number; transition_note: string }>;
+    for (const row of rows) {
+      if (row.transition_note.startsWith("tags changed: ")) return row.transition_id;   // a correction always removes a filing tag
+      try {
+        const added: unknown = JSON.parse(row.transition_note.slice("tags added: ".length));
+        if (Array.isArray(added) && added.some((tag) => typeof tag === "string" && FILING_TAG.test(tag))) return row.transition_id;
+      } catch { /* a note that isn't the add's own record changes no filing */ }
+    }
+    return null;
+  }
+
   addTags(input: QueueTagAddInput): { item: QueueItem; added: string[]; removed: string[]; changed: boolean } {
     const result = this.db.transaction(() => this.addTagsWithinTransaction(input))();
     for (const event of result.persistedEvents) this.eventBus.notifySubscribers(event);
@@ -6366,10 +6387,20 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
       if (missing.length === toRemove.length && added.length === 0) return { added: [], removed: [], persistedEvents: [] };
       throw new QueueRepositoryError("tags_changed",
         `${input.qitemId} doesn't have ${missing.join(", ")} now, so its filing changed since you read it; nothing was written. Its tags now: ${JSON.stringify(existing)}.`,
-        { tags: existing, missing });
+        { tags: existing, missing, filingTransitionId: this.filingTransitionId(input.qitemId) });
     }
     const removed = toRemove;
     if (added.length === 0 && removed.length === 0) return { added, removed, persistedEvents: [] };
+    // From an earlier view: any filing change since it (one back to the same tags included) means this one is stale.
+    const filingChange = removed.length > 0 || added.some((tag) => FILING_TAG.test(tag));
+    if (input.expectFilingTransitionId !== undefined && filingChange) {
+      const now = this.filingTransitionId(input.qitemId);
+      if (now !== input.expectFilingTransitionId) {
+        throw new QueueRepositoryError("tags_changed",
+          `${input.qitemId}'s filing changed since the view you read (filingTransitionId ${input.expectFilingTransitionId ?? "none"}, now ${now ?? "none"}); nothing was written. Its tags now: ${JSON.stringify(existing)}.`,
+          { tags: existing, filingTransitionId: now });
+      }
+    }
     const after = [...existing.filter((tag) => !removed.includes(tag)), ...added];
     this.db.prepare("UPDATE queue_items SET tags = ? WHERE qitem_id = ?").run(JSON.stringify(after), input.qitemId);
     this.transitionLog.append({

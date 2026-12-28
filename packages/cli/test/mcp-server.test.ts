@@ -2095,9 +2095,14 @@ describe("MCP Server", () => {
       await setup({ post: postFn });
       await mcpClient.callTool({ name: "rig_queue_tag", arguments: { qitemId: "qitem-3", remove: ["mission:release"], add: ["mission:film"] } });
       await mcpClient.callTool({ name: "rig_queue_tag", arguments: { qitemId: "qitem-4", add: ["ref:X-1"] } });
+      await mcpClient.callTool({ name: "rig_queue_tag", arguments: { qitemId: "qitem-5", remove: ["mission:a"], add: ["mission:c"], expectFilingTransitionId: 7 } });
+      await mcpClient.callTool({ name: "rig_queue_tag", arguments: { qitemId: "qitem-6", remove: ["mission:a"], add: ["mission:c"], expectFilingTransitionId: null } });
       expect(postFn.mock.calls[0]?.[0]).toBe("/api/queue/qitem-3/tags");
       expect(postFn.mock.calls[0]?.[1]).toEqual({ add: ["mission:film"], remove: ["mission:release"] });
       expect(postFn.mock.calls[1]?.[1]).toEqual({ add: ["ref:X-1"] });
+      // The earlier view's filing transition id (null for a row never corrected), so a newer correction refuses this one.
+      expect(postFn.mock.calls[2]?.[1]).toEqual({ add: ["mission:c"], remove: ["mission:a"], expectFilingTransitionId: 7 });
+      expect(postFn.mock.calls[3]?.[1]).toEqual({ add: ["mission:c"], remove: ["mission:a"], expectFilingTransitionId: null });
       await cleanup();
     });
     it("rig_seat_decide_permission posts to the route rig seat decide-permission uses, with the relay and the person's words", async () => {
