@@ -9,10 +9,11 @@
 //    marked stale with honest last-success times — never a fresh-looking
 //    empty result.
 
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { aggregateFleetScopes } from "../src/domain/hosts/fleet-scopes.js";
 import type { FleetScopesDeps, FleetScopesPayload } from "../src/domain/hosts/fleet-scopes.js";
 import type { HostRegistry } from "../src/domain/hosts/hosts-registry-reader.js";
+import { stepWallClock } from "./helpers/wall-step.js";
 
 const REGISTRY: HostRegistry = {
   hosts: [
@@ -220,6 +221,38 @@ describe("the cache follows the resolved address, not the registry alias", () =>
     // The served rows carry the CURRENT id, so the view still groups them.
     expect(payload.missions.filter((m) => m.mission === "m-old").map((m) => m.hostId)).toEqual(["new-name"]);
     expect(payload.missions.filter((m) => m.mission === "m-old")[0]!.hostLabel).toBe("new-name");
+  });
+
+  it("a wall-clock step during one host's read doesn't skip the next host", async () => {
+    const wall = stepWallClock();
+    try {
+      const payload = await aggregateFleetScopes(deps({
+        concurrency: 1,
+        viewDeadlineMs: 1_500,
+        fetchImpl: (async (url: string | URL | Request) => {
+          if (String(url).includes("host-a")) wall.step();
+          return scopesCountsResponse([]);
+        }) as typeof fetch,
+      }));
+      expect(payload.hosts.find(okHost("host-a"))?.status).toBe("ok");
+      expect(payload.hosts.find(okHost("host-b"))?.status).toBe("ok");
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it("a host that times out on what's left of the view deadline reports whole milliseconds", async () => {
+    const payload = await aggregateFleetScopes(deps({
+      concurrency: 1,
+      timeoutMs: 5_000,
+      viewDeadlineMs: 200,
+      fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+        if (String(url).includes("host-a")) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          return scopesCountsResponse([]);
+        }
+        return new Promise<Response>((_resolve, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal!.reason)));
+      }) as typeof fetch,
+    }));
+    expect(payload.hosts.find(okHost("host-b"))?.error).toMatch(/^read timed out after \d+ms$/);
   });
 
   it("a deadline-skipped host finds its warm entry under the resolved address and re-stamps it", async () => {
