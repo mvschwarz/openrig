@@ -9,29 +9,36 @@ import { carrySubscription } from "./stream-subscriptions.js";
 const exists = (db: Database.Database, table: string) =>
   db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table) !== undefined;
 
+/** Only an explicit rename changes name-based replacement. A present null owner is recorded unbound intent;
+ * an absent owner has no identity proof once the spelling has been released. */
+export function recordedSeatAddress(db: Database.Database, recorded: string | null,
+  owner?: { nodeId: string | null }): string | null {
+  if (recorded === null || !exists(db, "seat_address_releases")) return recorded;
+  if (owner?.nodeId) return db.prepare("SELECT 1 FROM seat_address_releases WHERE node_id=? LIMIT 1").get(owner.nodeId)
+    ? addressOfSeatNode(db, owner.nodeId) : recorded;
+  const local = routeOnThisHost(recorded);
+  return !owner && local !== null && db.prepare("SELECT 1 FROM seat_address_releases WHERE address=? LIMIT 1").get(local)
+    ? null : recorded;
+}
+
 /** A Slack source pin denotes the agent side of a conversation, not necessarily a queue row's creator.
  * Releases in schema 241/242 have no time, so a released creator spelling cannot prove which epoch made the row.
  * A minting generation proves its creator's node; otherwise refuse that spelling and retain recovery alternatives.
  * Unreleased names without a stamp are unchanged. */
 export function queueCreatorAddress(db: Database.Database, row: Pick<QueueItem, "qitemId" | "sourceSession">): string | null {
   const recorded = row.sourceSession;
-  const local = routeOnThisHost(recorded);
-  if (local === null || !exists(db, "seat_address_releases")) return recorded;
   if (exists(db, "occupant_tenures")) {
     const creator = db.prepare(`SELECT t.node_id FROM queue_items q JOIN occupant_tenures t
       ON t.generation_uuid=q.minting_generation_uuid WHERE q.qitem_id=? AND q.source_session=?`)
       .get(row.qitemId, recorded) as { node_id: string } | undefined;
-    if (creator) return addressOfSeatNode(db, creator.node_id);
+    if (creator) return recordedSeatAddress(db, recorded, { nodeId: creator.node_id });
   }
-  return unattributedSessionAddress(db, recorded);
+  return recordedSeatAddress(db, recorded);
 }
 
 /** A name without a source row has no minting identity. Only unreleased spellings can be retained. */
 export function unattributedSessionAddress(db: Database.Database, recorded: string | null): string | null {
-  if (recorded === null) return null;
-  const local = routeOnThisHost(recorded);
-  return local !== null && exists(db, "seat_address_releases")
-    && db.prepare("SELECT 1 FROM seat_address_releases WHERE address=? LIMIT 1").get(local) ? null : recorded;
+  return recordedSeatAddress(db, recorded);
 }
 
 /** Current local name ownership, including a stopped seat. A saved name that was explicitly freed cannot win.

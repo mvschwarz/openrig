@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { getCompatibleOpenRigPath, getOpenRigHome } from "../openrig-compat.js";
 import { localSeatAddress, transportSenderSession } from "./require-sender-identity.js";
 import type { SeatResolution } from "../domain/seat-move-work.js";
-import { shellQuote } from "../adapters/shell-quote.js";
+import { seatRenameRetryCommand } from "../domain/seat-rename-paths.js";
 
 /** No caller-supplied filesystem paths or plan objects. The daemon previews and applies its own native facts. */
 export async function renameSeat(c: Context, resolveSeat: (ref: string) => SeatResolution) {
@@ -66,7 +66,7 @@ export async function renameSeat(c: Context, resolveSeat: (ref: string) => SeatR
     const sameRequest = recorded && [recorded.plan.nodeId,recorded.plan.from,recorded.plan.logicalId].includes(source)
       && recorded.plan.to===body.to && recorded.reason===reason && recorded.actor===actor;
     if (committed?.path_moves_pending && sameRequest) return c.json({ ok: false, code: "rename_committed_moves_pending", renameId,
-      retryCommand: `rig seat rename ${shellQuote(source)} --to ${shellQuote(body.to)} --rename-id ${shellQuote(renameId)} --reason ${shellQuote(reason)} --operator ${shellQuote(actor)}`,
+      retryCommand: seatRenameRetryCommand({ source, to: body.to, renameId, reason, actor }),
       message: `The seat was renamed; its recorded moves still need to finish. ${error instanceof Error ? error.message : "Retry the same rename."}` }, 409);
     return c.json({ ok: false, code: "rename_refused_or_incomplete", renameId: dryRun ? null : renameId,
       message: error instanceof Error ? error.message : "Rename did not complete; inspect or retry the same rename id." }, 409);

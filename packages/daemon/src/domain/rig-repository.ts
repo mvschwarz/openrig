@@ -1,5 +1,5 @@
 import { reserveSeatStorage } from "./seat-storage-key.js";
-import { assertNoPendingSeatPathReuse, hasPendingSeatRenamePaths } from "./seat-rename-paths.js";
+import { assertNoPendingSeatPathReuse, hasPendingSeatRenamePaths, pendingSeatRenameError } from "./seat-rename-paths.js";
 import { isEscalationTargetRef } from "./escalation-target-ref.js";
 import { validateClaudePermissionRules } from "./claude-permission-rules.js";
 import { validateClaudeAutoMode } from "./claude-auto-mode.js";
@@ -1407,12 +1407,13 @@ export class RigRepository {
   /** Do not delete the only recovery target or clear its files while a recorded rename is unfinished. */
   prepareNodeRemoval(nodeIds: readonly string[]): void {
     for (const nodeId of nodeIds) {
-      if (!hasPendingSeatRenamePaths(this.db, nodeId)) continue;
+      const pending = pendingSeatRenameError(this.db, nodeId);
+      if (!pending) continue;
       try {
         this.recoverSeatRename?.(nodeId);
         if (hasPendingSeatRenamePaths(this.db, nodeId)) throw new Error("Native rename recovery is unavailable");
       } catch (error) {
-        throw new Error(`Seat path move is unfinished for ${nodeId}; repeat rig seat rename with its recorded --rename-id, or start this node, before removal: ${error instanceof Error ? error.message : String(error)}`);
+        throw new Error(`Seat path move is unfinished for ${nodeId}; retry ${pending.retryCommand}, or start this node, before removal: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
   }

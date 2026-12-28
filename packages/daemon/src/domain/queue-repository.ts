@@ -11,7 +11,7 @@ import type Database from "better-sqlite3";
 import { cooperativeReadFile, readRowsCooperatively } from "./execution-candidate-reader.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes } from "node:crypto";
-import { addressOfSeatNode, pinQueueSeatOwners } from "./seat-address-identity.js";
+import { recordedSeatAddress, pinQueueSeatOwners } from "./seat-address-identity.js";
 import { slackSeatAddress, slackSeatNode } from "./gateway/slack/seat-identity.js";
 import { constants } from "node:os";
 import type { EventBus, NotifyRegister } from "./event-bus.js";
@@ -3947,14 +3947,16 @@ export class QueueRepository {
   /** Historical spelling is insufficient once the asker explicitly released it. Closed answers keep their text;
    * their recorded owner, or the legacy Slack conversation pin, identifies whom they answered. */
   private answerReturnsTo(ask: QueueItem, answerId: string): boolean {
+    const answer = this.getById(answerId);
+    if (!answer) return false;
+    const asker = slackSeatAddress(this.db, "source", ask.qitemId, ask.sourceSession);
     const nodeId = slackSeatNode(this.db, "source", ask.qitemId);
-    if (!nodeId || !detectTable(this.db, "seat_address_releases")
-      || !this.db.prepare("SELECT 1 FROM seat_address_releases WHERE node_id=? LIMIT 1").get(nodeId)) {
-      return this.getById(answerId)?.destinationSession === ask.sourceSession;
-    }
-    const owner = (this.db.prepare("SELECT destination_node_id FROM queue_seat_owners WHERE qitem_id=?").get(answerId) as
-      { destination_node_id: string | null } | undefined)?.destination_node_id ?? slackSeatNode(this.db, "source", answerId);
-    return owner === nodeId;
+    const slackOwner = slackSeatNode(this.db, "source", answerId);
+    const owner = (detectTable(this.db, "queue_seat_owners") ? this.db.prepare(
+      "SELECT destination_node_id AS nodeId FROM queue_seat_owners WHERE qitem_id=?").get(answerId) as
+      { nodeId: string | null } | undefined : undefined) ?? (slackOwner ? { nodeId: slackOwner } : undefined);
+    return asker !== null ? recordedSeatAddress(this.db, answer.destinationSession, owner) === asker
+      : nodeId !== null && owner?.nodeId === nodeId;
   }
 
   /** First committed return of a direct ask, including pre-shared-ID Slack replies. `primaryUser`: the actor is the
@@ -4815,7 +4817,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     const owner = detectTable(this.db, "queue_seat_owners") ? this.db.prepare(
       "SELECT destination_node_id AS nodeId FROM queue_seat_owners WHERE qitem_id=?").get(late.question_id) as
       { nodeId: string | null } | undefined : undefined;
-    return this.currentRecordedSeatAddress(late.lead, owner);
+    return recordedSeatAddress(this.db, late.lead, owner);
   }
 
   private lateAnswerForDelivery(id: string): LateAnswerRecord | undefined {
@@ -4991,9 +4993,9 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     const ownerOf = (id: string) => detectTable(this.db, "queue_seat_owners") ? this.db.prepare(
       "SELECT destination_node_id AS nodeId FROM queue_seat_owners WHERE qitem_id=?").get(id) as { nodeId: string | null } | undefined : undefined;
     const owner = ownerOf(followUp.qitemId), leadOwner = ownerOf(late.question_id);
-    if (owner?.nodeId && leadOwner?.nodeId) return owner.nodeId === leadOwner.nodeId ? followUp : null;
     const lead = this.lateAnswerLead(late);
-    return lead !== null && this.currentRecordedSeatAddress(followUp.destinationSession, owner) === lead ? followUp : null;
+    return (lead !== null ? recordedSeatAddress(this.db, followUp.destinationSession, owner) === lead
+      : !!leadOwner?.nodeId && owner?.nodeId === leadOwner.nodeId) ? followUp : null;
   }
 
   private createLateAnswerFollowUp(late: LateAnswerRecord): PersistedEvent | undefined {
@@ -11109,27 +11111,13 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     this.eventBus.registerPersistedWithinActiveEnvelope(event);
   }
 
-  /** Read-side absence is normal: a removed, archived or ambiguously named seat has no current recipient. */
-  private currentRecordedSeatAddress(address: string, owner: { nodeId: string | null } | undefined): string | null {
-    if (owner?.nodeId) {
-      if (!this.db.prepare("SELECT 1 FROM nodes n JOIN rigs r ON r.id=n.rig_id WHERE n.id=? AND r.archived_at IS NULL").get(owner.nodeId)) return null;
-      if (!detectTable(this.db, "seat_address_releases")
-        || !this.db.prepare("SELECT 1 FROM seat_address_releases WHERE node_id=? LIMIT 1").get(owner.nodeId)) return address;
-      return addressOfSeatNode(this.db, owner.nodeId);
-    }
-    if (!owner && detectTable(this.db, "seat_address_releases")
-      && this.db.prepare("SELECT 1 FROM seat_address_releases WHERE address=? LIMIT 1").get(address)) return null;
-    return address;
-  }
-
   /** Resolve only an explicit rename. Closed records stay historical until work becomes live again; an ordinary
    * rig replacement keeps main's route behavior. A present null pin is new unbound intent, not unknown legacy. */
   private retainedSeatAddress(qitemId: string, address: string, owner: { nodeId: string | null } | undefined,
     kind: "destination" | "return_route"): string {
     const recovery = ` Create a successor with rig queue create --destination <seat> --return-route <address> --body-file <file>; `
       + `verify its id, then if the old row is open supersede it with rig queue update ${qitemId} --state canceled --closure-reason superseded --closure-target <new-id>.`;
-    if (owner?.nodeId && !this.db.prepare("SELECT 1 FROM seat_address_releases WHERE node_id=? LIMIT 1").get(owner.nodeId)) return address;
-    const current = this.currentRecordedSeatAddress(address, owner);
+    const current = recordedSeatAddress(this.db, address, owner);
     if (current !== null) return current;
     throw new QueueRepositoryError(`${kind}_${owner?.nodeId ? "seat_unavailable" : "identity_unknown"}`,
       (owner?.nodeId ? `The recorded ${kind === "destination" ? "destination" : "return"} seat has no current address.`

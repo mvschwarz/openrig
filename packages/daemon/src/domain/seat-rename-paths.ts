@@ -127,6 +127,12 @@ export class SeatRenamePendingError extends Error {
   }
 }
 
+export function seatRenameRetryCommand(input: { source: string; to: string; renameId: string; reason?: string; actor?: string }): string {
+  const retry = `rig seat rename ${shellQuote(input.source)} --to ${shellQuote(input.to)} --rename-id ${shellQuote(input.renameId)}`;
+  return input.reason !== undefined && input.actor !== undefined
+    ? `${retry} --reason ${shellQuote(input.reason)} --operator ${shellQuote(input.actor)}` : retry;
+}
+
 /** Admission only; the native rename/start lifecycle owns finishing the recorded moves. */
 export function pendingSeatRenameError(db: Database.Database, nodeId: string, address?: string): SeatRenamePendingError | null {
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='seat_renames'").get()) return null;
@@ -136,10 +142,9 @@ export function pendingSeatRenameError(db: Database.Database, nodeId: string, ad
   if (!row) return null;
   let request: { reason?: unknown; actor?: unknown } = {};
   try { request = JSON.parse(row.request_json) ?? {}; } catch { /* The pending receipt still refuses admission. */ }
-  const retry = `rig seat rename ${shellQuote(row.from_session)} --to ${shellQuote(row.to_logical_id)} --rename-id ${shellQuote(row.rename_id)}`;
-  const audit = typeof request.reason === "string" && typeof request.actor === "string"
-    ? ` --reason ${shellQuote(request.reason)} --operator ${shellQuote(request.actor)}` : "";
-  return new SeatRenamePendingError(row.rename_id, retry + audit);
+  const audit = typeof request.reason === "string" && typeof request.actor === "string" ? { reason: request.reason, actor: request.actor } : {};
+  return new SeatRenamePendingError(row.rename_id, seatRenameRetryCommand({ source: row.from_session,
+    to: row.to_logical_id, renameId: row.rename_id, ...audit }));
 }
 
 /** The receipt commits first. Retry/start finishes the short list before a launch. If a move's acknowledgement was

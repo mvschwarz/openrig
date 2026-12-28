@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import { seatNodeAtAddress } from "../../seat-address-identity.js";
+import { recordedSeatAddress, seatNodeAtAddress } from "../../seat-address-identity.js";
 
 type Kind = "root" | "part" | "source";
 export const slackMessageReference = (channel: string, timestamp: string): string => JSON.stringify([channel, timestamp]);
@@ -23,10 +23,8 @@ export function slackSeatNode(db: Database.Database, kind: Kind, reference: stri
  * After a rename the node owns the conversation, including when it is later removed or archived. */
 export function slackSeatAddress(db: Database.Database, kind: Kind, reference: string, recorded: string): string | null {
   const nodeId = slackSeatNode(db, kind, reference);
-  if (!nodeId || !db.prepare("SELECT 1 FROM seat_address_releases WHERE node_id=? LIMIT 1").get(nodeId)) return recorded;
-  return (db.prepare(`SELECT s.session_name FROM sessions s JOIN nodes n ON n.id=s.node_id JOIN rigs r ON r.id=n.rig_id
-    WHERE n.id=? AND r.archived_at IS NULL ORDER BY s.id DESC LIMIT 1`).get(nodeId) as
-    { session_name: string } | undefined)?.session_name ?? null;
+  // An unpinned legacy Slack message still routes by its stored name. Preserve that connector contract.
+  return nodeId ? recordedSeatAddress(db, recorded, { nodeId }) : recorded;
 }
 
 /** Slack's projected source is the agent side: a human-bound ask's sender, otherwise the work item's owner. */

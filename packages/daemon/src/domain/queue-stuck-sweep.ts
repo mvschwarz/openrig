@@ -3228,7 +3228,8 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       if (openNotice) {
         const noticeRow = indexed(() => deps.queueRepo.getById(openNotice.qitemId, { waiting: false }));
         if (noticeRow && ["pending", "in-progress", "blocked"].includes(noticeRow.state)) {
-          const creatorChanged = reachableNoticeTarget(group.creator, group.destination)
+          const creatorChanged = unattributedSessionAddress(deps.db, group.source) === null
+            && reachableNoticeTarget(group.creator, group.destination)
             && (!noticeRow.handedOffFrom || noticeRow.sourceSession === "stuck-sweep@system")
             && noticeRow.destinationSession !== group.creator && !isHumanTarget(noticeRow.destinationSession)
             && ![(deps.resolveRecoveryAgentSeat ?? resolveRecoveryAgentSeat)(), (deps.resolveOperatorSeat ?? resolveOperatorSeat)()]
