@@ -17,10 +17,13 @@ async function fixture(t, all = false) {
   await new Promise((r) => server.listen(0, "127.0.0.1", r)); cfg.port = server.address().port;
   t.after(() => server.close());
   return {
-    read: async () => { const r = await fetch(`http://127.0.0.1:${cfg.port}/api/studio/agents/lead%40team/typing`); assert.equal(r.status, 200); return (await r.json()).typing; },
+    read: async (q = "") => { const r = await fetch(`http://127.0.0.1:${cfg.port}/api/studio/agents/lead%40team/typing${q}`); assert.equal(r.status, 200); return (await r.json()).typing; },
     unavailable: () => { readable = false; clock += 4000; },
     missing: () => { nodes = []; clock += 4000; },
     recover: () => { readable = true; clock += 4000; },
+    // The agent exits to its shell and Core says so, with no time passing: inside the 3 s a Core reading is kept for the polls.
+    exits: () => { nodes = [{ ...nodes[0], agentLiveness: { state: "not_verified", reason: "shell_foreground", command: "zsh" } }]; },
+    unreadNow: () => { readable = false; },
   };
 }
 
@@ -44,4 +47,16 @@ test("no shell: an all-rigs Studio does not use About's longer-lived running rea
   assert.equal(await f.read(), "on");
   f.unavailable();
   assert.equal(await f.read(), "unknown");
+});
+
+test("no shell: a fresh check (the input filter's, a Restart's look) never takes the polls' kept Core reading while the pane is unreadable", async (t) => {
+  const f = await fixture(t);
+  assert.equal(await f.read(), "on", "a poll reads Core (the pane is unreadable) and keeps that reading");
+  f.exits();
+  assert.equal(await f.read(), "on", "the polls still take the kept reading");
+  assert.equal(await f.read("?fresh=1"), "gone", "a fresh check asks Core again and sees the shell, so no key reaches it");
+  const g = await fixture(t);
+  assert.equal(await g.read(), "on");
+  g.unreadNow();
+  assert.equal(await g.read("?fresh=1"), "unknown", "Core unread on a fresh check: unknown, so keys are dropped, never the kept running reading");
 });

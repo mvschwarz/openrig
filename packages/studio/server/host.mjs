@@ -1827,8 +1827,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // Type would type into the shell meanwhile. The page's typing polls keep a pane reading PANE_TTL_MS; the terminal's input filter asks
   // fresh ({ fresh: true }), so a key in the second after the agent exits is never let through on an older pane reading. Reads of one seat's
   // pane already under way are shared (a burst across viewers, or a poll and a key together, costs one tmux call). Where the pane can't
-  // be read, ask Core freshly (kept GONE_TTL_MS), never About's older or partially kept nodes. An unread answer or an absent seat is
-  // unknown. cfg.paneCommand stands in for tmux in tests.
+  // be read, ask Core freshly (kept GONE_TTL_MS for the polls; a fresh check asks Core again each time, so it never takes an older Core
+  // reading either), never About's older or partially kept nodes. An unread answer or an absent seat is unknown. cfg.paneCommand stands
+  // in for tmux in tests.
   const goneSeats = new Map(), paneSeats = new Map(), paneReads = new Map(), GONE_TTL_MS = 3000, PANE_TTL_MS = 1000;
   const commandOfSeat = (/** @type {string} */ seat) => (typeof cfg.paneCommand === "function" ? cfg.paneCommand : paneCommand)(seat, { tmpdir: tmuxDir() });
   const readPane = (/** @type {string} */ seat) => {
@@ -1849,7 +1850,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       return shell;
     }
     const k = goneSeats.get(seat);
-    if (k && now() - k.at < GONE_TTL_MS) return k.gone;
+    if (!fresh && k && now() - k.at < GONE_TTL_MS) return k.gone;
     const rig = String(seat).split("@")[1];
     const nodes = rig ? await localNodes(new Set([rig]), { fresh: true, mark: false }).catch(() => null) : null;   // the shell's own check: never the roster's completeness reading
     // Neither source can establish this seat's current state: unknown, even after an earlier running reading expired.
@@ -2180,8 +2181,16 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const leadNet = refreshLeadNetwork(seats, leadConnections(b));
         const bySession = new Map(); for (const n of nodes ?? []) for (const k of [n.canonicalSessionName, n.sessionName]) if (typeof k === "string" && k && !bySession.has(k)) bySession.set(k, n);
         await memberLabels(r.agents.map((a) => a.id).filter((id) => { const n = bySession.get(id); return !n || !Object.prototype.hasOwnProperty.call(n, "label"); }));
+        const before = new Map((agentsServed.good?.agents ?? []).map((x) => [x.id, x.about]));
         const agents = r.agents.map((a, i) => {
           const raw = r.list[i], node = bySession.get(a.id), about = aboutOf(node, { logicalId: raw?.logicalId ?? null, networkAlias: a.id === cfg.lead ? seats[0] ?? null : null, network: a.id === cfg.lead ? leadNet : null, roots: files ? cfg.roots : null, current, noShell: cfg.noShell === true });
+          // A listed seat Core's enrichment didn't read this time is unknown, not back: it keeps the shell flags the last roster showed as
+          // true, so Not running and Restart stay. A seat Core read sets both itself (aboutOf), false included, so a real return clears them.
+          if (!node) {
+            const was = before.get(a.id);
+            if (was?.agentGone === true) about.agentGone = true;
+            if (was?.shellBlocked === true && cfg.noShell === true) about.shellBlocked = true;
+          }
           // Discovery refreshes activity without hiding a startup or provider sign-in request. A request read from Core
           // before discovery saw the agent working is over (it couldn't work while held), so a discovery 'working' newer than that node read
           // wins, request and all; otherwise a rig whose node read keeps failing would say "needs sign-in" for as long as it fails.
