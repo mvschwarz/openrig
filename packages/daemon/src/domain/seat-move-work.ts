@@ -219,7 +219,8 @@ export class SeatMoveWorkService {
     const history = [session, logical].find((address) => hasOtherSeatHistory(this.deps.db, address, nodeId));
     const conflict = history ? { code: "seat_address_conflict", message: history } : this.admissionConflict(nodeId, session);
     if (conflict) {
-      return { ok: false, code: conflict.code, message: `${side}: seat ${name}: ${conflict.message}; its work can't be told apart from another seat's, so nothing was moved` };
+      return { ok: false, code: conflict.code, message: `${side}: seat ${name}: ${conflict.message}; `
+        + (conflict.code === "rename_committed_moves_pending" ? "nothing was moved" : "its work can't be told apart from another seat's, so nothing was moved") };
     }
     // A watchdog timer and its parked row need the '<member>@<rig>' form; an adopted seat's session name may lack it.
     if (side === "destination" && !session.includes("@")) session = logical;

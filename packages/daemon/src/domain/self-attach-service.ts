@@ -1,4 +1,4 @@
-import { pendingSeatRenameError, SeatRenamePendingError } from "./seat-rename-paths.js";
+import { pendingSeatRenameError } from "./seat-rename-paths.js";
 import type Database from "better-sqlite3";
 import type { RigRepository } from "./rig-repository.js";
 import type { PodRepository } from "./pod-repository.js";
@@ -222,7 +222,6 @@ export class SelfAttachService {
       this.eventBus.notifySubscribers(result.event);
       return this.toSuccess(result.nodeId, result.logicalId, result.sessionId, result.sessionName, result.attachmentType, runtime);
     } catch (error) {
-      if (error instanceof SeatRenamePendingError) return { ok: false, code: error.code, error: error.message };
       if (error instanceof SessionAddressConflict) return { ok: false, code: error.code, error: error.message };
       return { ok: false, code: "duplicate_logical_id", error: (error as Error).message };
     }
@@ -262,7 +261,6 @@ export class SelfAttachService {
       const result = attachTx();
       return this.finalizeAttach(args.rigName, result, args.runtime, args.cwd);
     } catch (error) {
-      if (error instanceof SeatRenamePendingError) return { ok: false, code: error.code, error: error.message };
       if (error instanceof SessionAddressConflict) return { ok: false, code: error.code, error: error.message };
       return { ok: false, code: "already_bound", error: (error as Error).message };
     }
@@ -291,7 +289,6 @@ export class SelfAttachService {
       this.eventBus.notifySubscribers(result.event);
       return this.toSuccess(result.nodeId, result.logicalId, result.sessionId, result.sessionName, result.attachmentType, runtime);
     } catch (error) {
-      if (error instanceof SeatRenamePendingError) return { ok: false, code: error.code, error: error.message };
       if (error instanceof SessionAddressConflict) return { ok: false, code: error.code, error: error.message };
       return { ok: false, code: "already_bound", error: (error as Error).message };
     }

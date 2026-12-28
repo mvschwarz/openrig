@@ -1,5 +1,6 @@
 import type Database from "better-sqlite3";
 import { recordedSeatAddress, seatNodeAtAddress } from "../../seat-address-identity.js";
+import { seatReleasedAddress } from "../../session-registry.js";
 
 type Kind = "root" | "part" | "source";
 export const slackMessageReference = (channel: string, timestamp: string): string => JSON.stringify([channel, timestamp]);
@@ -62,13 +63,13 @@ export function pinRenamedSlackSeat(db: Database.Database, nodeId: string, from:
   // a prior owner's explicit release makes its existing pin immutable instead.
   const claim = (kind: Kind, reference: string) => db.prepare(`INSERT INTO slack_seat_owners(kind,reference,node_id) VALUES (?,?,?)
     ON CONFLICT(kind,reference) DO UPDATE SET node_id=excluded.node_id
-    WHERE NOT EXISTS (SELECT 1 FROM seat_address_releases r WHERE r.node_id=slack_seat_owners.node_id)`)
-    .run(kind, reference, nodeId);
+    WHERE NOT EXISTS (SELECT 1 FROM seat_address_releases r WHERE r.node_id=slack_seat_owners.node_id AND r.address=?)`)
+    .run(kind, reference, nodeId, from);
   for (const row of db.prepare(`SELECT q.qitem_id,q.source_session,q.destination_session,o.destination_node_id
     FROM queue_items q LEFT JOIN queue_seat_owners o ON o.qitem_id=q.qitem_id
     WHERE q.source_session=? OR q.destination_session=? OR o.destination_node_id=?`).all(from, from, nodeId) as
     Array<{ qitem_id: string; source_session: string; destination_session: string; destination_node_id: string | null }>) {
-    const renamedOwner = row.destination_node_id && db.prepare("SELECT 1 FROM seat_address_releases WHERE node_id=? LIMIT 1").get(row.destination_node_id);
+    const renamedOwner = row.destination_node_id && seatReleasedAddress(db, row.destination_node_id, row.destination_session);
     const owner = renamedOwner ? row.destination_node_id : seatNodeAtAddress(db, row.destination_session);
     if (owner === nodeId || (!owner && !row.destination_node_id && row.source_session === from)) claim("source", row.qitem_id);
   }
@@ -84,11 +85,11 @@ function renamedSlackMessages(db: Database.Database, nodeId: string, from: strin
   return {
     roots: db.prepare(`SELECT t.* FROM thread_seat_map t LEFT JOIN slack_seat_owners o
       ON o.kind='root' AND o.reference=json_array(t.channel,t.thread_ts)
-      WHERE o.node_id=? OR (t.seat=? AND NOT EXISTS (SELECT 1 FROM seat_address_releases r WHERE r.node_id=o.node_id))
+      WHERE o.node_id=? OR (t.seat=? AND NOT EXISTS (SELECT 1 FROM seat_address_releases r WHERE r.node_id=o.node_id AND r.address=t.seat))
       ORDER BY t.channel,t.thread_ts`).all(nodeId, from) as Array<{ channel: string; thread_ts: string }>,
     parts: db.prepare(`SELECT t.* FROM thread_part_map t LEFT JOIN slack_seat_owners o
       ON o.kind='part' AND o.reference=json_array(t.channel,t.message_ts)
-      WHERE o.node_id=? OR (t.seat=? AND NOT EXISTS (SELECT 1 FROM seat_address_releases r WHERE r.node_id=o.node_id))
+      WHERE o.node_id=? OR (t.seat=? AND NOT EXISTS (SELECT 1 FROM seat_address_releases r WHERE r.node_id=o.node_id AND r.address=t.seat))
       ORDER BY t.channel,t.message_ts`).all(nodeId, from) as Array<{ channel: string; message_ts: string }>,
   };
 }

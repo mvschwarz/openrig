@@ -14,7 +14,7 @@ const exists = (db: Database.Database, table: string) =>
 export function recordedSeatAddress(db: Database.Database, recorded: string | null,
   owner?: { nodeId: string | null }): string | null {
   if (recorded === null || !exists(db, "seat_address_releases")) return recorded;
-  if (owner?.nodeId) return db.prepare("SELECT 1 FROM seat_address_releases WHERE node_id=? AND address=? LIMIT 1").get(owner.nodeId, recorded)
+  if (owner?.nodeId) return seatReleasedAddress(db, owner.nodeId, recorded)
     ? addressOfSeatNode(db, owner.nodeId) : recorded;
   const local = routeOnThisHost(recorded);
   return !owner && local !== null && db.prepare("SELECT 1 FROM seat_address_releases WHERE address=? LIMIT 1").get(local)

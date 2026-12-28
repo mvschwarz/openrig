@@ -1,4 +1,4 @@
-import { pendingSeatRenameError, SeatRenamePendingError } from "./seat-rename-paths.js";
+import { pendingSeatRenameError } from "./seat-rename-paths.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 import { resumeTypeForRuntime, validateResumeToken } from "./resume-token-validation.js";
 import { OutboxHandler } from "./outbox-handler.js";
@@ -458,7 +458,6 @@ export class ClaimService {
 
       return { ok: true, nodeId, sessionId };
     } catch (err) {
-      if (err instanceof SeatRenamePendingError) return { ok: false, code: err.code, error: err.message };
       if (err instanceof SessionAddressConflict) return { ok: false, code: err.code, error: err.message };
       return { ok: false, code: "claim_error", error: (err as Error).message };
     }
@@ -694,7 +693,6 @@ export class ClaimService {
         },
       };
     } catch (err) {
-      if (err instanceof SeatRenamePendingError) return { ok: false, code: err.code, message: err.message };
       if (err instanceof SessionAddressConflict) return { ok: false, code: err.code, message: err.message };
       return { ok: false, code: "reconcile_error", message: (err as Error).message };
     }
@@ -910,7 +908,6 @@ export class ClaimService {
 
       return { ok: true, nodeId, sessionId };
     } catch (err) {
-      if (err instanceof SeatRenamePendingError) return { ok: false, code: err.code, error: err.message };
       if (err instanceof SessionAddressConflict) return { ok: false, code: err.code, error: err.message };
       return { ok: false, code: "claim_error", error: (err as Error).message };
     }

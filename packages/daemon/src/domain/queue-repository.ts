@@ -11094,6 +11094,8 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     fields: { destination: boolean; returns: boolean }): void {
     const row = this.getById(qitemId);
     if (!row || !["pending", "in-progress", "blocked"].includes(row.state)) throw new Error("seat rename row changed");
+    if (fields.destination && this.hasLateAnswers) this.db.prepare(`UPDATE queue_late_answers SET lead=?
+      WHERE question_id=? AND answer_transition_id IS NULL AND lead=?`).run(address, qitemId, row.destinationSession);
     this.db.prepare(`UPDATE queue_items SET destination_session=CASE WHEN ? THEN ? ELSE destination_session END,
       return_route=CASE WHEN ? THEN ? ELSE return_route END WHERE qitem_id=?`)
       .run(Number(fields.destination), address, Number(fields.returns), address, qitemId);

@@ -280,7 +280,10 @@ describe("the native rename API", () => {
     const response = await app.request("/api/seat/move-work", { method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ source, destination: "ops-imported@demo", operator: "owner@demo", dryRun: true }) });
     expect(response.status).toBe(409);
-    expect(await response.json()).toMatchObject({ ok: false, code: "rename_committed_moves_pending", message: expect.stringContaining("reserved") });
+    const refusal = await response.json();
+    expect(refusal).toMatchObject({ ok: false, code: "rename_committed_moves_pending", message: expect.stringContaining("reserved") });
+    expect(refusal.message).toContain("nothing was moved");
+    expect(refusal.message).not.toContain("can't be told apart");
     const launcher = new NodeLauncher({ db, rigRepo: rigs, sessionRegistry: sessions, eventBus: new EventBus(db), tmuxAdapter: tmux });
     const before = sessions.getSessionsForRig(rigId);
     const result = await launcher.launchNode(rigId, other.logicalId, { sessionName: destination });

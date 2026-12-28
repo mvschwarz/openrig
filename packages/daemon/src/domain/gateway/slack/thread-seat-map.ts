@@ -82,7 +82,7 @@ export class ThreadSeatMap {
 
   private seatMatch(): string {
     return this.hasSeatOwners ? `((seat=? AND NOT EXISTS (SELECT 1 FROM slack_seat_owners o WHERE o.kind='root' AND o.reference=json_array(t.channel,t.thread_ts)
-        AND EXISTS (SELECT 1 FROM seat_address_releases r WHERE r.node_id=o.node_id)))
+        AND EXISTS (SELECT 1 FROM seat_address_releases r WHERE r.node_id=o.node_id AND r.address=t.seat)))
       OR EXISTS (SELECT 1 FROM slack_seat_owners o WHERE o.kind='root' AND o.reference=json_array(t.channel,t.thread_ts) AND o.node_id=?))` : "seat=?";
   }
   private seatParameters(seat: string): Array<string | null> {

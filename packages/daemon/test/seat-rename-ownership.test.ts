@@ -24,7 +24,8 @@ import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delive
 import { eraseQueue } from "../src/domain/queue-erasure.js";
 import { stagePull } from "../src/domain/queue-pull.js";
 import { waitForInboxWork } from "../src/domain/queue-inbox-wait.js";
-import { pinSlackConversationOwner } from "../src/domain/gateway/slack/seat-identity.js";
+import { pinSlackConversationOwner, slackSeatNode, slackSeatBindingFacts } from "../src/domain/gateway/slack/seat-identity.js";
+import { ThreadSeatMap } from "../src/domain/gateway/slack/thread-seat-map.js";
 import { runStuckSweep, createStuckSweepStatus, STUCK_SWEEP_FINDING_TAG, findingDedupTag } from "../src/domain/queue-stuck-sweep.js";
 
 const OLD = "dev-maker@demo", NEW = "build-maker@demo", PEER = "dev-peer@other";
@@ -70,6 +71,67 @@ describe("rename preserves the owner of returns and publishes committed work", (
     return row;
   };
 
+  it("Slack current-name replacement agrees by thread, pair and conversation, then follows its own rename", async () => {
+    await rename();
+    const person = "alex@external", map = new ThreadSeatMap(db);
+    const ask = await queue.create({ sourceSession: NEW, destinationSession: person, body: "Which option?", nudge: false });
+    const inbound = await queue.create({ sourceSession: person, destinationSession: NEW, body: "Review this", nudge: false });
+    pinSlackConversationOwner(db, inbound.qitemId, NEW);
+    queue.update({ qitemId: inbound.qitemId, actorSession: NEW, state: "done", closureReason: "no-follow-on" });
+    map.open({ channel: "C1", threadTs: "100.1", human: person, seat: NEW, conversationId: ask.qitemId });
+    map.recordPart({ channel: "C1", threadTs: "100.1", messageTs: "100.2", seat: NEW, conversationId: ask.qitemId });
+    rigs.deleteNode(nodeId); const replacement = add("demo", "build.maker");
+    const three = (address: string) => [map.resolveByThread("100.1", "C1"), map.resolveOpenForPair(person, address),
+      map.resolveOpenForConversation(person, address, ask.qitemId)].map(row => row?.seat ?? null);
+    expect(three(NEW)).toEqual([NEW, NEW, NEW]);
+    expect(slackSeatBindingFacts(db, replacement.id, NEW)).toMatchObject({ roots: [expect.objectContaining({ thread_ts: "100.1" })],
+      parts: [expect.objectContaining({ message_ts: "100.2" })] });
+    await service.apply({ renameId: "replacement-renames", plan: await service.preview(replacement.id, "ops.maker"), reason: "role", actor: "operator@demo" });
+    const final = "ops-maker@demo";
+    expect(three(final)).toEqual([final, final, final]);
+    expect(slackSeatNode(db, "source", ask.qitemId)).toBe(replacement.id);
+    expect(slackSeatNode(db, "source", inbound.qitemId)).toBe(replacement.id);
+    expect(map.partOf("100.2", "C1")?.seat).toBe(final);
+    add("demo", "dev.maker"); add("demo", "build.maker");
+    for (const released of [OLD, NEW]) {
+      expect(map.resolveOpenForPair(person, released)).toBeNull();
+      expect(map.resolveOpenForConversation(person, released, ask.qitemId)).toBeNull();
+    }
+  });
+
+  it.each([false, true])("an unanswered question carried before replacement agrees with its conversation reader, late=%s", async late => {
+    const person = "alex@external";
+    const qa = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [
+      { entityId: "alex", class: "human", address: person, displayName: "Alex", connectorBindings: [], prefs: {} }] }) });
+    qa.attachOutbox(new OutboxHandler(db));
+    const question = await qa.create({ sourceSession: PEER, destinationSession: OLD, body: "Question", nudge: false,
+      identityProvenance: "principal:v1", identityPrincipal: "fixture", ...(late ? { lateAnswerRecipient: person } : {}),
+      answerConversation: { id: "carried-question", position: 0 } });
+    await rename(); rigs.deleteNode(nodeId); add("demo", "build.maker");
+    qa.claim({ qitemId: question.qitemId, destinationSession: NEW });
+    qa.update({ qitemId: question.qitemId, actorSession: NEW, identityProvenance: "transport:v1", state: "done",
+      closureReason: "no-follow-on", resolution: "The current seat's answer" });
+    const item = qa.getByIdOrThrow(question.qitemId), closing = qa.closingTransition(question.qitemId, "done")!;
+    expect(qa.conversationAnswerResolution(item, closing)).toBe("The current seat's answer");
+    if (late) expect(qa.lateAnswerStatus(item)).toMatchObject({ hasAnswer: true });
+  });
+
+  it.each(["other lead", "answered", "closed unanswered", "return only"])("does not carry late-answer metadata for %s", async kind => {
+    const row = await queue.create({ sourceSession: PEER, destinationSession: kind === "return only" ? PEER : OLD,
+      ...(kind === "return only" ? { returnRoute: OLD } : {}), body: "Question", nudge: false });
+    db.prepare("INSERT INTO queue_late_answers(question_id,delivery_id,principal,lead,recipient) VALUES (?,?,?,?,?)")
+      .run(row.qitemId, `delivery-${kind}`, "synthetic", kind === "other lead" ? PEER : OLD, "alex@external");
+    if (kind === "answered" || kind === "closed unanswered") queue.update({ qitemId: row.qitemId, actorSession: OLD,
+      identityProvenance: "transport:v1", state: "done", closureReason: "no-follow-on", ...(kind === "answered" ? { resolution: "Recorded answer" } : {}) });
+    if (kind === "answered") {
+      expect((db.prepare("SELECT answer_transition_id AS id FROM queue_late_answers WHERE question_id=?").get(row.qitemId) as { id: number | null }).id).not.toBeNull();
+      queue.update({ qitemId: row.qitemId, actorSession: OLD, state: "pending", reopen: true, transitionNote: "Resume the same question deliberately" });
+    }
+    const before = db.prepare("SELECT * FROM queue_late_answers WHERE question_id=?").get(row.qitemId);
+    await rename();
+    expect(db.prepare("SELECT * FROM queue_late_answers WHERE question_id=?").get(row.qitemId)).toEqual(before);
+  });
+
   it.each(["current", "released"])("only the released name is protected when a replacement takes the %s name", async name => {
     const person = "alex@external";
     const qa = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [
@@ -110,7 +172,7 @@ describe("rename preserves the owner of returns and publishes committed work", (
       .run(row.qitemId, "delivery-late", "synthetic", OLD, "alex@external");
     if(stopped) db.prepare("UPDATE queue_late_answers SET stopped=1 WHERE question_id=?").run(row.qitemId);
     await rename(); add("demo", "dev.maker");
-    expect(db.prepare("SELECT lead FROM queue_late_answers WHERE question_id=?").get(row.qitemId)).toEqual({ lead: OLD });
+    expect(db.prepare("SELECT lead FROM queue_late_answers WHERE question_id=?").get(row.qitemId)).toEqual({ lead: NEW });
     expect(queue.getById(row.qitemId)?.sourceSession).toBe(PEER);
     queue.stopLateAnswerWait(row.qitemId,PEER,"synthetic","alex@external");
     expect(queue.getById("delivery-late-follow-up")?.destinationSession).toBe(NEW);
@@ -146,7 +208,7 @@ describe("rename preserves the owner of returns and publishes committed work", (
     if (scenario === "answer after rename") close(NEW);
     const item = qa.getById(question.qitemId)!, closing = qa.closingTransition(question.qitemId, "done")!;
     expect(qa.conversationAnswerResolution(item, closing)).toBe(answer);
-    expect(db.prepare("SELECT lead FROM queue_late_answers WHERE question_id=?").get(question.qitemId)).toEqual({ lead: OLD });
+    expect(db.prepare("SELECT lead FROM queue_late_answers WHERE question_id=?").get(question.qitemId)).toEqual({ lead: scenario === "answer after rename" ? NEW : OLD });
     if (scenario.startsWith("queued")) {
       const deliveryId = qa.lateAnswerStatus(item)!.deliveryId;
       eligible = false;
