@@ -23,6 +23,8 @@ The CLI prints a rename ID before requesting apply. If the answer is lost, repea
 `--rename-id <that-id>`. Retry uses the receipt's node, even if another seat now owns the old name. It finishes an
 interrupted file or configuration move without moving new work or invalidating the later holder. An incomplete move also finishes
 before that node's next native start; the old name cannot prime a seat folder while the move is unfinished.
+Finish a pending move by explicitly starting that seat or retrying its rename. `rig up` leaves an intentionally stopped
+seat stopped, and a daemon restart alone does not finish pending moves.
 If the database rename committed but a move remains unfinished, HTTP returns `rename_committed_moves_pending`
 with the exact retry command. This differs from `rename_refused_or_incomplete`, where no committed rename is identified.
 
