@@ -3,6 +3,7 @@
 // (Media Session) follow the same list. A song is the audio kind. Run with a stand-in document and Media Session; invented songs only.
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 
 const take = (c, to) => { const was = c.parentNode; if (was && was !== to) was.children = was.children.filter((x) => x !== c); c.parentNode = to; };
 const el = () => {
@@ -72,10 +73,10 @@ test("Files' words for the music: Next, Previous, Play all and where a song sits
 // element waits in the document and plays on; if it doesn't, the music stops and the lock screen's buttons are cleared.
 const parked = (a) => [...document.body.children].some((d) => d.dataset?.filesMusicPark === "" && d.children.includes(a));
 // tap: opened by the person's tap (navigator.userActivation), as a song's page or a quick look is; false: a redraw with no tap.
-const opened = (track, url = `/raw/${track.path}`, { tap = true, go = () => {} } = {}) => {
+const opened = (track, url = `/raw/${track.path}`, { tap = true, go = () => {}, gained = undefined } = {}) => {
   const slot = el(), ctrl = new AbortController();
   navigator.userActivation = { isActive: tap };
-  const a = P.attachPlayer(slot, { track, url, urlOf: (t) => `/raw/${t.path}`, go, signal: ctrl.signal });
+  const a = P.attachPlayer(slot, { track, url, urlOf: (t) => `/raw/${t.path}`, go, signal: ctrl.signal, gained });
   navigator.userActivation = { isActive: false };
   return { slot, ctrl, a };
 };
@@ -215,29 +216,36 @@ test("a redraw of the page doesn't take the player from a quick look playing ano
   assert.deepEqual(look.slot.children, [look.a]);
   // The page redraws (no tap): its old view goes, a new one attaches for its own song.
   page.ctrl.abort();
-  const redrawn = opened(songs[1], undefined, { tap: false });
+  const pageGo = [], gained = [];
+  const redrawn = opened(songs[1], undefined, { tap: false, go: (t) => pageGo.push(t.name), gained: () => { gained.push("page"); P.setQueue(songs, "album", songs[1]); } });
   assert.equal(redrawn.a, null, "the redraw didn't take it");
   assert.deepEqual(look.slot.children, [look.a], "the quick look keeps its player");
   assert.equal(look.a.src, "/raw/other/x.mp3", "still playing x");
   const here = redrawn.slot.children[0];
   assert.equal(here.textContent, "Play this song instead");
-  assert.equal(here.attrs["aria-label"], "Play 2-noon instead", "its accessible name says which song");
-  navigator.userActivation = { isActive: true }; here.fire("click"); navigator.userActivation = { isActive: false };
-  assert.deepEqual(redrawn.slot.children, [look.a], "a tap on it takes it");
+  assert.equal(here.attrs["aria-label"], "Play this song instead: 2-noon", "its accessible name starts with its visible words, then which song");
+  // A click is a tap, even where the browser says nothing of one (no userActivation flag at all).
+  navigator.userActivation = undefined; here.fire("click"); navigator.userActivation = { isActive: false };
+  assert.deepEqual(redrawn.slot.children, [look.a], "a click on it takes it");
   assert.equal(look.a.src, "/raw/album/2-noon.m4a");
+  assert.deepEqual(gained, ["page"], "then the page's own queue and steps");
+  P.step(1);
+  assert.deepEqual(pageGo, ["3-dusk.flac"], "Next goes on in the page's folder");
 });
 
 test("closing a quick look that holds the player over its own song's page gives the player back to the page, with its Next", () => {
   P._resetPlayer();
   const pageGo = [], lookGo = [];
   globalThis.location.href = "http://studio.invalid/files/music/album/2-noon.m4a?peek=file:music:album/2-noon.m4a";
-  const page = opened(songs[1], undefined, { go: (t) => pageGo.push(t.name) });
+  const gained = [];
+  const page = opened(songs[1], undefined, { go: (t) => pageGo.push(t.name), gained: () => gained.push("page") });
   const look = opened(songs[1], undefined, { go: (t) => lookGo.push(t.name) });   // the same song: the quick look takes it
   assert.deepEqual(look.slot.children, [look.a]);
   P.setQueue(songs, "album");
   globalThis.location.href = "http://studio.invalid/files/music/album/2-noon.m4a";   // the quick look closes; the page stays
   look.ctrl.abort();
   assert.deepEqual(page.slot.children, [look.a], "back in the page's own slot, its controls showing");
+  assert.deepEqual(gained, ["page"], "and its Next and Previous drawn again (its queue step)");
   assert.equal(parked(look.a), false, "never parked unseen");
   P.step(1);
   assert.deepEqual(pageGo, ["3-dusk.flac"], "Next opens the page's next song");
@@ -254,6 +262,11 @@ test("a play event that arrives after the song was stopped never rebuilds its lo
   a.paused = true; a.fire("play");   // a late one, queued before the stop
   assert.equal(navigator.mediaSession.playbackState, "none");
   assert.equal(navigator.mediaSession.metadata, null);
+});
+
+test("Files' song view gives the player its own queue step, so a view that gets the player later gets its folder and its steps", () => {
+  const src = fs.readFileSync(new URL("../web/places/files/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /gained: \(\) => \{ void queueStep\(\); \} \}\);\s*await queueStep\(\);/, "run now, and again when it gets the player");
 });
 
 test.after(() => P._resetPlayer());

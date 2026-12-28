@@ -16,8 +16,8 @@ export const MUSIC_WORDS = {
   next: "Next",
   previous: "Previous",
   playInstead: "Play this song instead",
-  /** Its accessible name: which song plays. @param {string} song */
-  playInsteadName: (song) => `Play ${song} instead`,
+  /** Its accessible name: the visible words first, then which song plays. @param {string} song */
+  playInsteadName: (song) => `Play this song instead: ${song}`,
   playAll: "Play all",
   /** @param {number} n @param {number} m @param {string} folder */
   place: (n, m, folder) => `${n} of ${m} in ${folder}`,
@@ -131,7 +131,7 @@ function left(/** @type {HTMLElement} */ slot) {
   if (shown(S.cur)) {
     // Another live view of this same song (its page, under the quick look that just closed): the player goes back there, never parked unseen.
     for (const [s, v] of views) if (s !== slot && v.key === S.cur && liveView(v, s)) {
-      s.replaceChildren(a); holder = { slot: s, taken: v.taken, signal: v.signal }; S.go = v.go; S.urlOf = v.urlOf; unwatch(); return;
+      s.replaceChildren(a); holder = { slot: s, taken: v.taken, signal: v.signal }; S.go = v.go; S.urlOf = v.urlOf; unwatch(); v.gained?.(); return;
     }
     park(); return;
   }
@@ -155,18 +155,21 @@ export const isCurrent = (/** @type {{ root: string, path: string }} */ t) => ke
  * not); another song starts when opened by a tap, while that tap's activation is still live. Without a tap (a reload or a link
  * opened directly), it only loads. Returns the element, or null when another song plays in another live view and this is a redraw, not a
  * tap: the slot then offers Play this song instead.
- * @param {HTMLElement} slot @param {{ track: Track, url: string, urlOf: (t: Track) => string, go: (t: Track) => void, signal?: AbortSignal, taken?: () => void }} o
+ * @param {HTMLElement} slot @param {{ track: Track, url: string, urlOf: (t: Track) => string, go: (t: Track) => void, signal?: AbortSignal, taken?: () => void, gained?: () => void, tapped?: boolean }} o
+ *   gained: the view's own queue step, run when it gets the player later (a tap on Play this song instead, a hand-back); tapped: a click, so no
+ *   browser tap flag is asked
  */
-export function attachPlayer(slot, { track, url, urlOf, go, signal, taken }) {
-  views.set(slot, { key: keyOf(track), go, urlOf, taken, signal });
+export function attachPlayer(slot, { track, url, urlOf, go, signal, taken, gained, tapped = false }) {
+  views.set(slot, { key: keyOf(track), go, urlOf, taken, gained, signal });
   signal?.addEventListener("abort", () => { if (views.get(slot)?.signal === signal) views.delete(slot); }, { once: true });
   // Another song plays in another live view (a quick look beside this page): a redraw of this view doesn't take it. Only a tap does (the
   // person chose this song): "Play this song instead".
-  if (S.cur && S.cur !== keyOf(track) && holder && holder.slot !== slot && liveView(holder, holder.slot) && !globalThis.navigator?.userActivation?.isActive) {
+  if (!tapped && S.cur && S.cur !== keyOf(track) && holder && holder.slot !== slot && liveView(holder, holder.slot) && !globalThis.navigator?.userActivation?.isActive) {
     const b = document.createElement("button");
     b.className = "or-btn small"; b.type = "button"; b.dataset.musicPlayInstead = ""; b.textContent = MUSIC_WORDS.playInstead;
     b.setAttribute("aria-label", MUSIC_WORDS.playInsteadName(track.name.replace(/\.[^.]+$/, "")));
-    b.addEventListener("click", () => { attachPlayer(slot, { track, url, urlOf, go, signal, taken }); });
+    // A click is a tap (whatever the browser's own tap flag says): this view takes the player, then its folder's queue and steps (gained).
+    b.addEventListener("click", () => { if (attachPlayer(slot, { track, url, urlOf, go, signal, taken, gained, tapped: true })) gained?.(); });
     slot.replaceChildren(b);
     return null;
   }

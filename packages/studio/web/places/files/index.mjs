@@ -175,16 +175,21 @@ async function view(el, root, path, ctx, signal, { compact = false } = {}) {
     const open = (/** @type {{ root: string, path: string }} */ t) => ctx.go?.(compact ? songLook(ctx, t) : ctx.href({ file: { root: t.root, path: t.path } }));
     // Another view taking the player (a song's page and a quick look of another song) takes this view's Next and Previous with it.
     const taken = () => { const n = el.querySelector("[data-music-nav]"); if (n && !signal.aborted) draw(/** @type {HTMLElement} */ (n), nothing); };
-    attachPlayer(/** @type {HTMLElement} */ (el.querySelector("[data-music]")), { track: { root, path, name }, url: rawUrl(root, path), urlOf: (t) => rawUrl(t.root, t.path), go: open, signal, taken });
     // The folder's songs, in its order (as its page lists them): where this one sits, and Next and Previous. A folder that can't be read
-    // leaves the player as it is, with no steps.
-    const t = await ctx.api(filesUrl("tree", root, dir), { signal }); if (signal.aborted) return;
-    const list = Array.isArray(t?.entries) ? t.entries.filter((/** @type {any} */ e) => !e.dir && KIND(String(e.name)) === "audio")
-      .map((/** @type {any} */ e) => ({ root, path: dir ? `${dir}/${e.name}` : String(e.name), name: String(e.name) })) : [];
-    // Another view (the page beside a quick look) may have taken the player meanwhile: its queue and steps stay its own.
-    if (!setQueue(list, where, { root, path })) return;
-    const p = placeOf({ root, path }), nav = el.querySelector("[data-music-nav]");
-    if (p && p.m > 1 && nav) draw(/** @type {HTMLElement} */ (nav), html`<p class="sub fl-music-nav"><button class="or-btn small" type="button" data-music-prev ?disabled=${p.first} @click=${() => stepFor({ root, path }, -1)}>${MUSIC_WORDS.previous}</button> <button class="or-btn small" type="button" data-music-next ?disabled=${p.last} @click=${() => stepFor({ root, path }, 1)}>${MUSIC_WORDS.next}</button> <span data-music-place>${MUSIC_WORDS.place(p.n, p.m, where)}</span></p>`);
+    // leaves the player as it is, with no steps. Run once the view has the player: now, or later when it gets it (a tap on Play this song
+    // instead, or the player handed back from a quick look closed over this song's page: player.mjs gained).
+    const queueStep = async () => {
+      const t = await ctx.api(filesUrl("tree", root, dir), { signal }); if (signal.aborted) return;
+      const list = Array.isArray(t?.entries) ? t.entries.filter((/** @type {any} */ e) => !e.dir && KIND(String(e.name)) === "audio")
+        .map((/** @type {any} */ e) => ({ root, path: dir ? `${dir}/${e.name}` : String(e.name), name: String(e.name) })) : [];
+      // Another view (the page beside a quick look) may have taken the player meanwhile: its queue and steps stay its own.
+      if (!setQueue(list, where, { root, path })) return;
+      const p = placeOf({ root, path }), nav = el.querySelector("[data-music-nav]");
+      if (p && p.m > 1 && nav) draw(/** @type {HTMLElement} */ (nav), html`<p class="sub fl-music-nav"><button class="or-btn small" type="button" data-music-prev ?disabled=${p.first} @click=${() => stepFor({ root, path }, -1)}>${MUSIC_WORDS.previous}</button> <button class="or-btn small" type="button" data-music-next ?disabled=${p.last} @click=${() => stepFor({ root, path }, 1)}>${MUSIC_WORDS.next}</button> <span data-music-place>${MUSIC_WORDS.place(p.n, p.m, where)}</span></p>`);
+    };
+    attachPlayer(/** @type {HTMLElement} */ (el.querySelector("[data-music]")), { track: { root, path, name }, url: rawUrl(root, path), urlOf: (t) => rawUrl(t.root, t.path), go: open, signal, taken,
+      gained: () => { void queueStep(); } });
+    await queueStep();
     return;
   }
   if (k === "image" || k === "video") {
