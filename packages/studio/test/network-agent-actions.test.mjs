@@ -44,7 +44,9 @@ test("what a press answered, in the kit's words; a refusal says the host's why, 
 test("the page: the chat in the head, the actions in About; each press posts the host's path and re-reads the roster", () => {
   const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
   const page = src.slice(src.indexOf("async function networkAgent("));
-  assert.match(page, /reconnectTpl\("head", !canReconnect\(a\)\)\}<span data-net-chat-slot><\/span>/, "beside Reconnect in the head's actions");
+  assert.match(page, /reconnectTpl\("head", canReconnect\(a\)\)\}<span data-net-chat-slot><\/span>/, "beside Reconnect in the head's actions");
+  // About's re-read after a press waits out a read already in flight, as Reconnect's does, so it reads what the press changed.
+  assert.match(page, /reread: async \(\) => \{[\s\S]{0,260}if \(shared\?\.flight\) await shared\.flight\.catch\(\(\) => \{\}\);/);
   assert.match(page, /drawNetActions\(manage, a, ctx, signal, \{ nameOf: netName, network: networkName, reread:/, "About's actions");
   assert.match(page, /shared\.at = 0;\s*await followRoster\(\)/, "re-read now, not from the 15 s cache");
   const mod = fs.readFileSync(new URL("../web/places/agents/network-actions.mjs", import.meta.url), "utf8");
@@ -81,8 +83,8 @@ test("after a press, a read that failed keeps the actions and says it couldn't c
 test("after a rename or a disconnect the page follows the roster: its name everywhere, Reconnect when it's held, the head's chat link from the row alone", () => {
   const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
   const page = src.slice(src.indexOf("async function networkAgent("));
-  assert.match(page, /reconnectTpl\("head", !canReconnect\(a\)\)/, "Reconnect is always in the head, hidden until the roster offers it");
-  assert.match(page, /reconnectTpl\("composer", !canReconnect\(a\)\)/, "and under the box");
+  assert.match(page, /reconnectTpl\("head", canReconnect\(a\)\)/, "Reconnect is always in the head, hidden until the roster offers it");
+  assert.match(page, /reconnectTpl\("composer", canReconnect\(a\)\)/, "and under the box");
   assert.doesNotMatch(page, /\$\{back \|\| canReconnect\(a\) \? html`<div class="v2a-actions">/, "the head's actions area doesn't depend on the back link or Reconnect");
   assert.match(page, /const nameEl = el\.querySelector\("\.v2a-name"\); if \(nameEl\) nameEl\.textContent = netName\(now\);/, "its name in the head follows a rename");
   assert.match(page, /nameOf: netName,/, "About's actions name it from the row they read");
