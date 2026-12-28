@@ -761,7 +761,7 @@ test("an answer Core kept on the ask (the asker's rig unknown here) is said kept
   assert.equal(r.body.kept, true); assert.equal(r.body.delivered, undefined);
 });
 
-test("a runner's permission prompt answered in its ask (Core's own id, no kept message) is never said kept (dev60-review C1 on #5538)", async () => {
+test("a runner's permission prompt answered in its ask (Core's own id, no kept message) is never said kept (CodeRabbit A2 on #5538)", async () => {
   const core = mixedCore(), cfg = cfgOf(); core.ownAsk = true;
   core.rows.set(ASK, { ...core.rows.get(ASK), tags: [...(core.rows.get(ASK).tags ?? []), "runner-permission"], humanAnswers: { q1: "sqlite" } });
   const it = (await call(needs, core.d, cfg, { p: "/items" })).body.items.find((i) => i.id === ASK);

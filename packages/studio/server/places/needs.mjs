@@ -1565,7 +1565,7 @@ async function answer(c, body, { daemon, json, res }) {
   // Where Core put the answer that closed the ask: back to the asker as a new row (delivered), or kept on the ask itself because this
   // OpenRig doesn't know the asker's rig. A receipt says "told" only when delivered (A2). Kept is Core's own word for it ("Your answer is
   // kept on …"), never its own id alone: a runner's permission request and a host pairing ask are answered in the ask too, read there by
-  // their runner or poll, and those keep their sent-to line (createHumanAnswer; dev60-review's C1 on #5538).
+  // their runner or poll, and those keep their sent-to line (createHumanAnswer; CodeRabbit A2 on #5538).
   const keptSaid = typeof last?.answer?.message === "string" && /\bis kept on\b/.test(last.answer.message)
     && !(Array.isArray(now.row?.tags) && now.row.tags.includes("runner-permission"));
   const closedBy = afterItem?.open === false && typeof last?.createdQitemId === "string"
