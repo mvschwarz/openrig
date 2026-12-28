@@ -64,6 +64,10 @@ interface SeatState {
   arm: Arm | null; lastArmId: string | null; pendingLatest: PendingHookEvent | null;
   turn: Turn | null; turnGeneration: string | null; turnSince: number;
   wakes: number; expiredAt: number | null; wakePrompt: boolean;
+  /** The turn reads unknown only because a SessionStart armed while OpenRig's startup of the seat was pending. A prompt ends
+   *  it (the startup input started a real turn); a startup that ends with no prompt (an exact resume types none) leaves the
+   *  seat idle at that SessionStart after all. */
+  startupHeld?: boolean;
 }
 
 /** What the bridge recorded for a queued message, in its outbox row's guard_delivery. */
@@ -426,7 +430,7 @@ export class HookBridge {
     const previous = this.seats.get(input.nodeId);
     const seat = this.seat(input.nodeId);
     // Pending metadata alone is not an observed predecessor turn or a live predecessor waiter.
-    if (!previous) seat.turn = null;
+    if (!previous) { seat.turn = null; seat.startupHeld = false; }
     seat.pendingLatest = { generation: input.generation, event: input.event, armId: input.armId };
   }
 
@@ -438,7 +442,7 @@ export class HookBridge {
     if (!seat || !pending || pending.generation !== generation) return "unobserved";
     if (pending.event === "prompt") {
       if (seat.turnGeneration !== generation) {
-        seat.turn = "unknown"; seat.turnGeneration = generation; seat.turnSince = this.now(); seat.wakePrompt = false;
+        seat.turn = "unknown"; seat.turnGeneration = generation; seat.turnSince = this.now(); seat.wakePrompt = false; seat.startupHeld = false;
       }
       return "superseded";
     }
@@ -468,6 +472,7 @@ export class HookBridge {
       // (or typed, past the turn bound, as any unknown turn).
       const startupPending = input.hookEvent === "SessionStart" && this.startupPending(input.nodeId);
       seat.turn = boundary && observedBoundary && !startupPending ? "idle" : "unknown";
+      seat.startupHeld = boundary && observedBoundary && startupPending;
       seat.turnGeneration = input.generation;
       seat.turnSince = now;
       seat.wakePrompt = false;
@@ -508,6 +513,7 @@ export class HookBridge {
     if (seat.wakePrompt && seat.turn === "woken" && seat.turnGeneration === turnGeneration) { seat.wakePrompt = false; return; }
     seat.turnGeneration = turnGeneration;
     seat.wakePrompt = false;
+    seat.startupHeld = false;
     seat.turn = "user";
     seat.turnSince = this.now();
   }
@@ -535,6 +541,9 @@ export class HookBridge {
         "the seat's typing guard held it after its waiter took it; it may or may not have reached the seat, and the bridge doesn't resend it");
       return { action: "wait" };
     }
+    // Held only for a startup still pending: once it's ready (or failed) with no prompt since, nothing was typed (an exact
+    // resume replays no startup input), so the seat is idle at its SessionStart.
+    if (seat.startupHeld && seat.turn === "unknown" && !this.startupPending(nodeId)) { seat.turn = "idle"; seat.startupHeld = false; }
     if (seat.turn !== "idle") return { action: "wait" };
     const deliverable: QueuedRow[] = [];
     for (const row of this.current(nodeId)) {
@@ -603,6 +612,7 @@ export class HookBridge {
     const hookEvent = seat.arm?.hookEvent ?? "unknown";
     if (seat.arm?.armId === armId) seat.arm = null;
     seat.turn = "woken";
+    seat.startupHeld = false;
     seat.turnGeneration = generation;
     seat.turnSince = this.now();
     seat.wakePrompt = true;

@@ -48,6 +48,24 @@ describe("a seat's startup turn and the hook bridge", () => {
     expect(bridge.poll(nodeId, after.armId)).toMatchObject({ action: "deliver", messages: [{ outboxId: "w1" }] });
   });
 
+  it("an exact resume types no startup input: once its startup is ready with no turn begun, a queued wake goes at once", () => {
+    startup("node.startup_pending");
+    const { armId } = bridge.arm({ nodeId, sessionName: session, generation: occupant, hookEvent: "SessionStart" });
+    queue("Queue handoff: check your queue.", "w1");
+    expect(bridge.poll(nodeId, armId)).toEqual({ action: "wait" });
+    // The resume completes without a prompt: no turnStarted, no Stop. The seat is idle at its SessionStart after all.
+    startup("node.startup_ready");
+    expect(bridge.poll(nodeId, armId)).toMatchObject({ action: "deliver", messages: [{ outboxId: "w1" }] });
+  });
+
+  it("a startup that failed before any input releases the hold too, as an idle SessionStart would", () => {
+    startup("node.startup_pending");
+    const { armId } = bridge.arm({ nodeId, sessionName: session, generation: occupant, hookEvent: "SessionStart" });
+    queue("Queue handoff: check your queue.", "w1");
+    startup("node.startup_failed");
+    expect(bridge.poll(nodeId, armId)).toMatchObject({ action: "deliver" });
+  });
+
   it("a seat whose startup is done is idle at SessionStart, as before", () => {
     startup("node.startup_pending");
     startup("node.startup_ready");
