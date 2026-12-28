@@ -139,4 +139,41 @@ describe("a .rigbundle is checked the same through both launch routes (X1)", () 
     expect([200, 201]).toContain(response.status);
     expect(auditRecords()).toHaveLength(0);
   });
+
+  // POST /api/bootstrap/apply with sourceKind rig_bundle launched an incompatible bundle unchecked (an adversarial review
+  // found it); it takes the same shared checks.
+  describe("POST /api/bootstrap/apply with a .rigbundle", () => {
+    const apply = async (archive: string, extra: Record<string, unknown> = {}) => {
+      const response = await setup.app.request("/api/bootstrap/apply", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sourceRef: archive, sourceKind: "rig_bundle", autoApprove: true, ...extra }) });
+      return { status: response.status, body: await response.json() as Record<string, unknown> };
+    };
+    const runs = () => (db.prepare("SELECT COUNT(*) AS n FROM bootstrap_runs").get() as { n: number }).n;
+
+    it("a bundle that needs a newer daemon is refused before a run starts or a rig is made", async () => {
+      const archive = await bundle("boot-new-daemon", { compatibility: { min_daemon_version: "99.0.0" } });
+      const before = runs();
+      const res = await apply(archive);
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe("Bundle compatibility check failed");
+      expect((res.body.failures as Array<{ reason: string }>)[0]).toMatchObject({ reason: "daemon_version_mismatch" });
+      expect(runs()).toBe(before);
+      expect(setup.rigRepo.findRigsByName("boot-new-daemon")).toHaveLength(0);
+    });
+
+    it("skipVersionCheck is the same override here as on the other doors, and the launch is audited", async () => {
+      const archive = await bundle("boot-skip", { compatibility: { min_daemon_version: "99.0.0" } });
+      const res = await apply(archive, { skipVersionCheck: true });
+      expect(res.body.error).not.toBe("Bundle compatibility check failed");
+      expect(auditRecords().some((r) => r["bundlePath"] === archive)).toBe(true);
+    });
+
+    it("a running rig of the bundle's name is refused by the same conflict check", async () => {
+      seedRunning("boot-running");
+      const archive = await bundle("boot-running");
+      const res = await apply(archive);
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe("Bundle install conflict check failed");
+    });
+  });
 });

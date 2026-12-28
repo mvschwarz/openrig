@@ -3,6 +3,8 @@ import { Hono } from "hono";
 import type { BootstrapOrchestrator } from "../domain/bootstrap-orchestrator.js";
 import type { BootstrapRepository } from "../domain/bootstrap-repository.js";
 import type { EventBus } from "../domain/event-bus.js";
+import type { RigRepository } from "../domain/rig-repository.js";
+import { bundleInstallChecks, writeInstallAudit } from "./bundles.js";
 
 export const bootstrapRoutes = new Hono();
 
@@ -11,6 +13,7 @@ function getDeps(c: { get: (key: string) => unknown }) {
     bootstrapOrchestrator: c.get("bootstrapOrchestrator" as never) as BootstrapOrchestrator,
     bootstrapRepo: c.get("bootstrapRepo" as never) as BootstrapRepository,
     eventBus: c.get("eventBus" as never) as EventBus,
+    rigRepo: c.get("rigRepo" as never) as RigRepository | undefined,
   };
 }
 
@@ -75,7 +78,7 @@ bootstrapRoutes.post("/plan", async (c) => {
 
 // POST /api/bootstrap/apply
 bootstrapRoutes.post("/apply", async (c) => {
-  const { bootstrapOrchestrator, bootstrapRepo, eventBus } = getDeps(c);
+  const { bootstrapOrchestrator, bootstrapRepo, eventBus, rigRepo } = getDeps(c);
   const body: Record<string, unknown> = await c.req.json().catch(() => ({}));
   const sourceRef = typeof body["sourceRef"] === "string" ? body["sourceRef"] : "";
 
@@ -94,6 +97,20 @@ bootstrapRoutes.post("/apply", async (c) => {
   const approvedActionKeys = Array.isArray(body["approvedActionKeys"]) ? body["approvedActionKeys"] as string[] : undefined;
 
   try {
+    // A .rigbundle takes the install route's checks here too, as on every other door that launches one (rig up, MCP
+    // rig_up, POST /api/up): manifest safety, compatibility (with the same skipVersionCheck override) and a running rig of
+    // that name. A refusal starts no run.
+    const cliVersion = typeof body["cliVersion"] === "string" ? body["cliVersion"] : undefined;
+    let bundleMeta: { bundleManifest: Record<string, unknown>; rigName: string | undefined } | undefined;
+    if (sourceKind === "rig_bundle") {
+      const checked = await bundleInstallChecks(sourceRef, { skipVersionCheck: body["skipVersionCheck"] === true, force: body["force"] === true, cliVersion, rigRepo });
+      if (!checked.ok) return c.json(checked.body, checked.status);
+      bundleMeta = checked.installMeta;
+    }
+    const audit = (outcome: "success" | "failed" | "partial", rigId?: string) => {
+      if (bundleMeta) writeInstallAudit({ bundlePath: sourceRef, outcome, targetRigId: rigId, targetRigName: bundleMeta.rigName, cliVersion, bundleManifest: bundleMeta.bundleManifest });
+    };
+
     // Pre-create run + set running + emit started BEFORE orchestrator work
     const run = bootstrapRepo.createRun(sourceKind, sourceRef);
     bootstrapRepo.updateRunStatus(run.id, "running");
@@ -113,12 +130,14 @@ bootstrapRoutes.post("/apply", async (c) => {
     } catch (err) {
       // Exception boundary: update run to failed, emit failed event
       bootstrapRepo.updateRunStatus(run.id, "failed");
+      audit("failed");
       const errorMsg = (err as Error).message ?? "bootstrap failed";
       eventBus.emit({ type: "bootstrap.failed", runId: run.id, sourceRef, error: errorMsg });
       return c.json({ runId: run.id, status: "failed", error: errorMsg }, 500);
     }
 
     // Emit outcome event
+    audit(result.status === "completed" ? "success" : result.status === "partial" ? "partial" : "failed", result.rigId);
     if (result.status === "completed") {
       eventBus.emit({ type: "bootstrap.completed", runId: result.runId, rigId: result.rigId!, sourceRef });
       return c.json(result, 201);
