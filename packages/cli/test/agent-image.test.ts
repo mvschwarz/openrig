@@ -52,12 +52,25 @@ interface CapturedCall {
   body: string;
 }
 
-function createMockDaemon(captured: CapturedCall[]) {
+function createMockDaemon(
+  captured: CapturedCall[],
+  libraryState: { names: string[]; status?: number } = { names: [] },
+) {
   const server = http.createServer((req, res) => {
     const url = new URL(req.url!, "http://localhost");
     if (url.pathname === "/healthz") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ status: "ok" }));
+      return;
+    }
+    if (req.method === "GET" && url.pathname === "/api/agent-images/library") {
+      const status = libraryState.status ?? 200;
+      res.writeHead(status, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(
+        status === 200
+          ? libraryState.names.map((name) => ({ id: `agent-image:${name}:1`, name, version: "1" }))
+          : { error: "agent_image_library_unavailable" },
+      ));
       return;
     }
     if (req.method === "POST" && url.pathname === "/api/agent-images/snapshot") {
@@ -91,11 +104,12 @@ function createMockDaemon(captured: CapturedCall[]) {
 
 describe("rig agent-image create — --image-version flag", () => {
   const captured: CapturedCall[] = [];
+  const libraryState: { names: string[]; status?: number } = { names: [] };
   let srv: ReturnType<typeof createMockDaemon>;
   let port: number;
 
   beforeAll(async () => {
-    srv = createMockDaemon(captured);
+    srv = createMockDaemon(captured, libraryState);
     port = await srv.listen();
   });
   afterAll(async () => { await srv.close(); });
@@ -140,9 +154,11 @@ describe("rig agent-image create — --image-version flag", () => {
     expect(optionNames).not.toContain("--version");
   });
 
-  it("--lineage splits comma-separated parent names, trims blanks, and keeps variadic values", async () => {
-    const runCreate = async (lineageArgs: string[]) => {
+  it("--lineage splits comma-separated parent names, preserves exact library names verbatim, and fails closed if library lookup fails", async () => {
+    const runCreate = async (lineageArgs: string[], names: string[] = [], status = 200) => {
       captured.length = 0;
+      libraryState.names = names;
+      libraryState.status = status;
       const program = new Command();
       program.exitOverride();
       program.addCommand(agentImageCommand({
@@ -150,24 +166,45 @@ describe("rig agent-image create — --image-version flag", () => {
         clientFactory: (url) => new DaemonClient(url),
       }));
       const log = vi.spyOn(console, "log").mockImplementation(() => {});
+      const err = vi.spyOn(console, "error").mockImplementation(() => {});
+      const savedExit = process.exitCode;
+      process.exitCode = undefined;
       try {
         await program.parseAsync([
           "node", "rig", "agent-image", "create", "alice@rigA",
           "--name", "child",
           "--lineage", ...lineageArgs,
         ]);
+        return {
+          exitCode: process.exitCode,
+          stderr: err.mock.calls.flat().join(" "),
+          body: captured.length === 1 ? JSON.parse(captured[0]!.body) as { lineage?: string[] } : null,
+        };
       } finally {
         log.mockRestore();
+        err.mockRestore();
+        process.exitCode = savedExit;
+        libraryState.names = [];
+        libraryState.status = 200;
       }
-      expect(captured).toHaveLength(1);
-      return JSON.parse(captured[0]!.body) as { lineage?: string[] };
     };
 
-    expect((await runCreate(["base,mid"])).lineage).toEqual(["base", "mid"]);
-    expect((await runCreate(["base, mid , ,leaf"])).lineage).toEqual(["base", "mid", "leaf"]);
-    expect((await runCreate(["base", "mid"])).lineage).toEqual(["base", "mid"]);
-    expect((await runCreate(["base,mid", "leaf"])).lineage).toEqual(["base", "mid", "leaf"]);
-    expect((await runCreate([" , "])).lineage).toBeUndefined();
+    expect((await runCreate(["base,mid"], ["base", "mid"])).body?.lineage).toEqual(["base", "mid"]);
+    expect((await runCreate(["base, mid , ,leaf"], ["base", "mid", "leaf"])).body?.lineage).toEqual(["base", "mid", "leaf"]);
+    expect((await runCreate(["base", "mid"])).body?.lineage).toEqual(["base", "mid"]);
+    expect((await runCreate(["base,mid", "leaf"], ["base", "mid", "leaf"])).body?.lineage).toEqual(["base", "mid", "leaf"]);
+    expect((await runCreate([" , "])).body?.lineage).toBeUndefined();
+
+    // Literal library names containing commas or outer whitespace stay verbatim so evidence-guard matches them.
+    expect((await runCreate(["base,mid"], ["base,mid"])).body?.lineage).toEqual(["base,mid"]);
+    expect((await runCreate([" base "], [" base "])).body?.lineage).toEqual([" base "]);
+    expect((await runCreate(["base,mid", "a,b"], ["base,mid", "a", "b"])).body?.lineage).toEqual(["base,mid", "a", "b"]);
+
+    // If the library cannot be consulted to disambiguate a comma/whitespace entry, fail closed without capturing.
+    const failed = await runCreate(["base,mid"], [], 503);
+    expect(failed.exitCode).toBe(1);
+    expect(failed.body).toBeNull();
+    expect(failed.stderr).toContain("/api/agent-images/library");
   });
 });
 
