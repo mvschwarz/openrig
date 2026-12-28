@@ -4,6 +4,7 @@
 // "N new · Show", and the filters in the address. Honest data: Core has no approve or review kind, no deadline and no rank, so there's no
 // Approve or Review chip, no To approve or Overdue tile, and the important order uses the asker's priority alone.
 import test from "node:test";
+import fs from "node:fs";
 import assert from "node:assert/strict";
 import needs from "../web/places/needs/index.mjs";
 import { NWORDS, kindKey, sourceOf, streamKey, isNew, searchHit, passes, facets, sortItems, findRef, anyPriority, liveChips, rowWorthShowing, choseWords, unseen, activeFilters } from "../web/places/needs/filters.mjs";
@@ -315,6 +316,11 @@ test("a gone asker's card reads no earlier thread, offers no Ask, and no termina
   assert.doesNotMatch(gone.h, /data-sender-terminal/, "no terminal to open");
   assert.equal(gone.conv, 0, "the gone agent's conversation isn't read");
   assert.doesNotMatch(gone.h, /data-tq=|data-tsend=|data-tfollow=|Ask a follow-up/, "no Ask box, no follow-up");
+  // A thread already being read when its asker left stops at its next tick, rather than reading on unseen for up to ten minutes.
+  const src = fs.readFileSync(new URL("../web/places/needs/index.mjs", import.meta.url), "utf8");
+  const poll = src.slice(src.indexOf("const threadPoll = () => {"), src.indexOf("threadTimer?.unref?.();"));
+  assert.match(poll, /if \(d\?\.items\?\.find\(\(x\) => keyOf\(x\) === r\.open\)\?\.senderGone\) return;/, "the poll's tick checks senderGone");
+  assert.ok(poll.indexOf("senderGone) return;") < poll.indexOf("await threadRead("), "before it reads");
 }));
 
 test("a card in two workstreams (the one rule's alsoIn) is under both: the filter keeps it and both chips count it, as Work does", () => {

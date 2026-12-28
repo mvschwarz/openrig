@@ -1490,6 +1490,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       threadTimer = setTimeout(async () => {
         const k = `thread:${r.open}`, th = r.open ? notes.get(k) : null;
         if (signal.aborted || !th?.open) return;
+        // Its asker has left (a read since showed senderGone): nobody is there to answer, so a thread already being read stops now.
+        if (d?.items?.find((x) => keyOf(x) === r.open)?.senderGone) return;
         if (Date.now() > (th.until ?? 0)) { notes.set(k, { ...th, idle: true }); draw(); return; }
         if (globalThis.document?.visibilityState !== "hidden" && await threadRead(r.open) && !signal.aborted) draw();
         // The agent has replied and isn't still working or at a choice in its terminal: stop. A new question (or Check again) starts the
