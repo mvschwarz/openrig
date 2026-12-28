@@ -20,8 +20,7 @@ import { QueueRepositoryError, type KeptWake, type QueueItem, type QueueReposito
 import type { PersistedEvent } from "../types.js";
 import { isNetworkAddress, NetworkBindingError, readNetworkCredential, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
 import { connectMcpHub, HubError, teamYou, type HubCloseResult, type HubConnect, type HubItem, type HubSession } from "./hub-client.js";
-import { defaultReadLocalImage } from "../gateway/slack/slack-delivery.js";
-import { imageTypeOf } from "../files/image-type.js";
+import { filesWait, networkFileLines, networkInboundRoot, readNetworkSendFile, receiveNetworkFiles, NETWORK_FILE_KINDS_WORDS } from "./network-files.js";
 import type { AllowlistRoot } from "../files/path-safety.js";
 import { carriedRequesterWaitNote, carriedRequesterWaitVersion, networkRequestContinuation, noteEndedBindingRequests, reconcileNetworkRequests } from "./network-requests.js";
 import { resolveSessionNodeId } from "../queue-owner.js";
@@ -59,10 +58,6 @@ const INBOUND_CHECK_TIMEOUT_MS = 8_000;
 const INBOUND_CHECK_LIMIT = 5;
 /** How many signalled hub ids a binding's looks remember, newest kept: ten looks' worth. */
 const INBOUND_SEEN_LIMIT = 50;
-/** The file an answer may carry to a hub: the hub's own cap, and the kinds it keeps (images, which it types again by their
- *  first bytes). */
-const ANSWER_FILE_MAX_BYTES = 2 * 1024 * 1024;
-const ANSWER_FILE_EXT = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp"]);
 
 /** The local item for a new hub item, by what it is: the seat's node, the participant's connection and the hub item. A
  *  retry, a restart, a new binding for the same seat and connection, a rename, a location fix or a new front URL lands on
@@ -481,7 +476,21 @@ async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, 
   now: () => Date, live: () => boolean, instructions: string | null, takesFiles = false): Promise<boolean> {
   const localId = heldLocalId(deps.db, binding, item.qitemId);
   if (takeReceipt(deps.db, binding, localId)) return false;
-  const full = item.body == null ? await hub.show(item.qitemId) : item;
+  // A list row names how many files it has, not which: one with any is read whole, so its files are listed.
+  const shown = item.body == null || (item.attachments === undefined && (item.fileCount ?? 0) > 0) ? await hub.show(item.qitemId) : item;
+  const full = item.body == null ? shown : { ...item, attachments: shown.attachments };
+  if (!live()) return false;
+  // The request's files, saved here for the seat to open (network-files.ts), on a hub that hands them out one by one.
+  let fileLines: string[] = [];
+  if (full.attachments?.length) {
+    const received = await receiveNetworkFiles(hub, deps.home, { bindingId: binding.id, hubQitemId: full.qitemId }, full.attachments);
+    // A file the hub didn't answer for: this item waits for a later pass (filesWait), and the rest of this pass goes on.
+    if (filesWait(`${binding.id}\0${full.qitemId}`, received, now().getTime())) {
+      deps.log?.(`network ${binding.id}: a file of hub item ${full.qitemId} couldn't be read now; the item comes on a later pass`);
+      return false;
+    }
+    fileLines = networkFileLines(received, "Files with this request (saved on this machine: open them from these paths):");
+  }
   if (!live()) return false;
   let outcome: string | null = null;
   try {
@@ -497,6 +506,7 @@ async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, 
         `The requester knows this work as ${item.qitemId}: use that id when you mention it to them or anywhere outside this OpenRig, not ${localId}.`,
         "",
         full.body ?? "",
+        ...(fileLines.length ? ["", ...fileLines] : []),
         "",
         "---",
         // What leaves this install is what reportBack sends: the queued and pickup notes, then the result (closingWords),
@@ -508,7 +518,7 @@ async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, 
         instructions ? `Put in your answer only what this network's standing instructions allow: rig queue show ${instructions} reads them.`
           : "Put in your answer only what this seat's sharing instructions allow.",
         `Answer by closing this item with your result: rig queue update ${localId} --state done --closure-reason no-follow-on --resolution "<your answer>".`,
-        ...(takesFiles ? [`To send an image with your answer (PNG, JPEG, GIF or WebP, up to 2 MiB), add --evidence-ref <its absolute path> to that close. The file must be inside one of this OpenRig's shared roots (rig config get files.allowlist); copy it into one first if it isn't. OpenRig sends only a file the close itself names: evidence you set earlier (on a wait for your person, say) doesn't go unless you name it again on the close. It notes on this item whether the file went; when it doesn't, the requester reads why, with the file's name only.`] : []),
+        ...(takesFiles ? [`To send a file with your answer (${NETWORK_FILE_KINDS_WORDS}, up to 2 MiB), add --evidence-ref <its absolute path> to that close. The file must be inside one of this OpenRig's shared roots (rig config get files.allowlist); copy it into one first if it isn't. OpenRig sends only a file the close itself names: evidence you set earlier (on a wait for your person, say) doesn't go unless you name it again on the close. It notes on this item whether the file went; when it doesn't, the requester reads why, with the file's name only.`] : []),
         `This request comes from inside your network: your own team asked for it. Do it as you would a request from your own person, within ${instructions ? "those standing instructions" : "this seat's sharing instructions"}.`,
         `If you need a decision or an OK before you act (a commit, a change outside what was asked, anything you'd ask your person about), ask the requester: rig network request --requester-of ${localId} --id <question-id> --body-file <question-file>. Its person answers there; on a supporting hub this keeps this same work blocked on the question receipt. Never ask only in your own pane or a private note: nobody on the network sees those. An unsupported hub writes no question or wait; keep the work open and report that limit. Never substitute your own answer for the person's decision.`,
         "OpenRig returns the resolution to the hub item.",
@@ -642,45 +652,23 @@ type AnswerFile = { name: string; data: string; sha256: string } | { name: strin
 /** The file the close itself selected (--evidence-ref on the closing update, kept as closeEvidenceRef), never the item's
  *  evidenceRef: evidence an earlier update left (a wait on the seat's person, say) goes only if the close names it again,
  *  and a later evidence update never substitutes another. It's read inside the daemon's shared roots by the same contained
- *  reader Slack uses for an item's evidence (one open, no link followed out of a root, the size checked before the read). A
- *  writer whose evidence roots were recorded (a scoped grant) attaches only from those. Its bytes are typed as
- *  rig_artifact_read types them (imageTypeOf), so a file named .png that isn't an image is kept back here, with its reason,
- *  rather than sent for the hub to refuse. Null when the close named none, including a row closed before the close's own
- *  selection was kept. Nothing else is read. */
-function answerFile(deps: NetworkConnectorDeps, end: QueueItem, where: string): AnswerFile | null {
+ *  reader Slack uses for an item's evidence (network-files.ts readNetworkSendFile: one open, no link followed out of a root,
+ *  the size checked before the read), and may be any kind the hub keeps. A writer whose evidence roots were recorded (a scoped
+ *  grant) attaches only from those. A picture's bytes are typed here, so a file named .png that isn't an image is kept back,
+ *  with its reason, rather than sent for the hub to refuse. Null when the close named none, including a row closed before the
+ *  close's own selection was kept. Nothing else is read. */
+function answerFile(deps: NetworkConnectorDeps, end: QueueItem, where: string, bindingId: string): AnswerFile | null {
   // The reference as the close stored it, as Slack's read of an item's evidence takes it: trimmed, "chart.png " would name another
   // file. Only an empty one names none.
   const ref = end.closeEvidenceRef;
   if (!ref?.trim()) return null;
-  const name = path.basename(ref) || ref;
-  if (!path.isAbsolute(ref)) return { name, skipped: "it isn't an absolute path to a file on this machine", reader: null };
-  // The requester's line is one line, so the name is said on one: a file's name can hold a line break.
-  const said = oneLine(name);
-  if (!ANSWER_FILE_EXT.has(path.extname(ref).toLowerCase())) {
-    return { name, skipped: "only a PNG, JPEG, GIF or WebP image can go with an answer", reader: didntGo(said, "only PNG, JPEG, GIF and WebP images can travel with an answer") };
-  }
-  const unreadable = didntGo(said, `it couldn't be read on ${where}`);
   const shared = deps.filesAllowlist?.() ?? [];
   const written = end.closeEvidenceRefRoots;
-  const read = defaultReadLocalImage(ref, { roots: Array.isArray(written) ? shared.filter((root) => written.includes(root.name)) : shared }, ANSWER_FILE_MAX_BYTES);
-  if (!read) return { name, skipped: "it isn't a file that can go with an answer", reader: unreadable };
-  if ("skipped" in read) {
-    const outside = read.skipped.startsWith("outside the shared roots");
-    // The reader's size skip reads "<n> bytes is over the <cap>-byte attachment cap" (slack-delivery.ts); the requester
-    // hears the size in MB, rounded up so it never reads as within the cap.
-    const size = /^(\d+) bytes is over /.exec(read.skipped)?.[1];
-    return { name, skipped: outside ? "it isn't inside one of this OpenRig's shared roots (rig config get files.allowlist lists them)"
-      : read.skipped === "missing or unreadable" ? "it's missing or can't be read" : read.skipped,
-      reader: outside ? didntGo(said, `it isn't in a folder shared on ${where}`)
-        : size ? didntGo(said, `it's ${(Math.ceil(Number(size) / 104857.6) / 10).toFixed(1)} MB, and a file can travel with an answer up to 2 MB`)
-        : unreadable };
-  }
-  const bytes = Buffer.from(read.bytes);
-  if (!imageTypeOf(bytes)) {
-    return { name, skipped: "its contents aren't a PNG, JPEG, GIF or WebP image (an image is told by its first bytes, not its name)",
-      reader: didntGo(said, "it's named like an image, but it isn't a PNG, JPEG, GIF or WebP image") };
-  }
-  return { name: read.filename, data: bytes.toString("base64"), sha256: createHash("sha256").update(bytes).digest("hex") };
+  // A writer with no root grant may also send on a file the network brought here (networkInboundRoot), as it is.
+  const read = readNetworkSendFile(ref, Array.isArray(written) ? shared.filter((root) => written.includes(root.name)) : [...shared, networkInboundRoot(deps.home, bindingId)], where,
+    "an answer", Array.isArray(written) ? written : null);
+  // The requester's line is one line, so the name is said on one: a file's name can hold a line break.
+  return "skipped" in read ? { name: read.name, skipped: read.skipped, reader: read.reason ? didntGo(oneLine(read.name), read.reason) : null } : read;
 }
 
 /** What the seat hears about the file its close named, from the hub's own readback: kept (matched by sha256), or why
@@ -863,7 +851,7 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
       // The close this pass reads, taken before its file is: a reopen and a new close, even with the same words and path, is a
       // later close, whose file may have changed. A note added after the close isn't one.
       const closedBy = deps.queueRepo.closingTransition(end.qitemId, end.state)?.transitionId ?? null;
-      const file = answerFile(deps, end, machine);
+      const file = answerFile(deps, end, machine, binding.id);
       // Whether the hub keeps files: null when its tool list couldn't be read. Capability discovery can fail while show
       // and update still work, so the answer then goes without the file; it never stops this or any other result.
       let takesFiles: boolean | null = false;
