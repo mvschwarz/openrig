@@ -11,6 +11,12 @@ import { SeatDeliveryGuard } from "../src/domain/seat-delivery-guard.js";
 const DEADLINE_MS = 1_500;
 describe.skipIf(process.platform === "win32")("tmux execution deadline", () => {
 afterEach(() => setTmuxExecTimeoutMs());
+it("allows a non-tmux scope stop its own deadline without extending ordinary clients", async () => {
+  setTmuxExecTimeoutMs(20);
+  const command = `exec ${shellQuote(process.execPath)} -e 'setTimeout(() => process.stdout.write("finished"), 100)'`;
+  await expect(execTmuxCommand(command, { timeoutMs: 5_000 })).resolves.toBe("finished");
+  await expect(execTmuxCommand(command)).rejects.toThrow();
+});
 it("keeps kill on the shell builtin when PATH has no kill executable", async () => {
   const home = mkdtempSync(join(tmpdir(), "openrig-tmux-kill-builtin-"));
   vi.stubEnv("PATH", home);

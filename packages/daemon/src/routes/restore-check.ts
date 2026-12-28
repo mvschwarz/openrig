@@ -164,6 +164,7 @@ export function createRestoreCheckService(
   const written = piWrittenConversationForecast(rigRepo.db, runtimeAdapters);
   const serviceDeps: RestoreCheckDeps = {
     stateDir: OPENRIG_HOME,
+    getRecordedSpecSource: (rigId: string) => rigRepo.getRigSpecBootstrapSource(rigId),
     substrateRoot: dirname(resolveLegacyTopologyRigsRoot()),
     probeQueueStore: () => {
       try {
