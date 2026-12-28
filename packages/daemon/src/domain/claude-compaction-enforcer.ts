@@ -2524,14 +2524,18 @@ export class ClaudeCompactionEnforcer {
           ...(attempt.skipMap ? { skipMap: true as const } : {}), ...(attempt.latestReading ? { latestReading: { ...attempt.latestReading } } : {}) } };
     };
     await this.deliverPreparation(input, attempt);
+    // The latest reading the seat's reader gave, for the result and --state, timed when it completed. A wait's result that
+    // hands back the reading it already reported (its last one, at expiry) keeps that reading's time. A result with no
+    // completed reading in it (none completed in time, or the wait ended because this attempt stopped) is no reading.
+    let lastReading: object | undefined;
     // Manual preparation can pause for an ordinary approval, before or after the map is complete. OpenRig never answers
     // it. It keeps the latest completed reading of the seat on the attempt (awaitingInput), recorded before deadline
     // reconciliation, so --state and the expiry reason describe the seat now rather than an earlier prompt.
     const observe = (reading: { ok: boolean; reason?: string; activity?: { state?: string; reason?: string } } | null) => {
-      // The latest reading the seat's reader gave, for the result and --state. A wait that ended because this attempt
-      // stopped read nothing; a reading that couldn't complete in time says so (no_observation_in_time).
-      if (reading?.activity?.state && reading.reason !== "preparation_cancelled") {
-        attempt.latestReading = { state: reading.activity.state, reason: reading.activity.reason ?? "unknown", observedAt: this.now() };
+      const activity = reading?.activity;
+      if (activity?.state && activity !== lastReading && activity.reason !== "no_observation_in_time" && activity.reason !== "preparation_cancelled") {
+        lastReading = activity;
+        attempt.latestReading = { state: activity.state, reason: activity.reason ?? "unknown", observedAt: this.now() };
       }
       const state = reading === null ? "unknown" : reading.ok ? "idle"
         : reading.reason === "target_needs_input" ? "needs_input" : reading.activity?.state ?? "unknown";

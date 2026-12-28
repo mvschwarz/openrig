@@ -510,7 +510,7 @@ for(const pane of ['running','unknown'] as const)it(`a --skip-map request whose 
  expect(body.error).not.toContain('--skip-map once');
  expect(body.error).not.toContain('use --skip-map');
  expect(body.error).not.toContain('restore map was not completed');
- expect(body.error).toContain("ran with --skip-map, so it didn't wait for a restore map: it waited for the seat to read idle after its preparation turn");
+ expect(body.error).toContain("ran with --skip-map, so it didn't wait for a restore map: it waited for the seat to read idle after the preparation request");
  expect(body.error).toContain('/compact was not sent');
  expect(body.error).toContain(pane==='running'?'was still working (fixture_working)':"couldn't tell whether it was working or idle (no_activity_signal)");
  expect(body.error).toContain("--skip-map doesn't change this wait");
@@ -556,6 +556,65 @@ it('a completed map whose seat reads unknown to the end of the wait names that r
  expect(body.error).toContain(`rig send '${seat}' /compact --raw --verify`);
  expect(body.error).not.toContain('--skip-map');
  expect(body.preparation).toMatchObject({latestReading:{state:'unknown',reason:'no_activity_signal'}});
+ expect(compacts(f)).toHaveLength(0);
+});
+
+// The next three cases come from the independent code read of this change: a wait that runs out before the preparation
+// request is written, and a reading's time at the end of the wait.
+for(const skipMap of [true,false])it(`a ${skipMap?'--skip-map ':''}request whose wait runs out before its preparation request is written says nothing was sent, and never suggests --skip-map`,async()=>{
+ const f=fixture();
+ vi.spyOn(f.transport,'send').mockImplementationOnce(async(_session,_text,opts:any)=>{
+  f.advance(1000);
+  await opts.beforeWrite(); // Reconcile at the real write boundary: stopped, before any input.
+  throw new Error('unreachable after the stopped preparation');
+ });
+ const response=await routeFixture(f,undefined,skipMap?{skipMap:true}:{})();const body=await response.json();
+ expect(response.status).toBe(409);
+ expect(body.reason).toBe('preparation_incomplete');
+ expect(body.preparation).toMatchObject({delivery:'not_sent',compact:'not_sent'});
+ expect(body.preparation.skipMap).toBe(skipMap?true:undefined);
+ expect(body.error).not.toContain('--skip-map once');
+ expect(body.error).not.toContain('use --skip-map');
+ expect(body.error).not.toContain('restore map was not completed');
+ expect(body.error).not.toContain('Preparation was sent');
+ expect(body.error).toContain(`(attempt ${body.preparation.attemptId}): the 180-second wait ran out before its preparation request was written, so nothing was sent to the seat, neither the preparation request nor /compact`);
+ if(skipMap)expect(body.error).toContain('It ran with --skip-map, so no restore map was involved.');
+ else expect(body.error).not.toContain('--skip-map');
+ expect(body.error).toContain(`rig capture '${seat}'`);
+ expect(compacts(f)).toHaveLength(0);expect(f.writes).toHaveLength(0);
+});
+
+it('the wait handing back its last reading at the deadline keeps the time that reading completed',async()=>{
+ const f=fixture();let observedAt=0;
+ vi.spyOn(f.transport,'waitUntilIdle').mockImplementationOnce(async(_session,remaining,_signal,opts:any)=>{
+  observedAt=f.clock();
+  const activity={state:'running',reason:'fixture_working',evidenceSource:'fixture'} as any;
+  opts.onObservation(activity);
+  expect(f.e.getPreparationState(seat)?.latestReading?.observedAt).toBe(observedAt);
+  f.advance(remaining);
+  return{ok:false,reason:'wait_for_idle_timeout',error:'fixture timeout',activity,waitedMs:remaining,attempts:1};
+ });
+ const response=await routeFixture(f,undefined,{skipMap:true})();const body=await response.json();
+ expect(body.reason).toBe('preparation_incomplete');
+ expect(body.preparation.latestReading).toMatchObject({state:'running',reason:'fixture_working',observedAt});
+ expect(f.e.getPreparationState(seat)?.latestReading?.observedAt).toBe(observedAt);
+ expect(body.error).toContain(`OpenRig's latest reading of the seat, at ${new Date(observedAt).toISOString()}, was still working (fixture_working).`);
+ expect(compacts(f)).toHaveLength(0);
+});
+
+it('a wait in which no reading completed says so, and never reads as an unreadable seat',async()=>{
+ const f=fixture();
+ vi.spyOn(f.transport,'waitUntilIdle').mockImplementationOnce(async(_session,remaining)=>{
+  f.advance(remaining);
+  // What the transport hands back when no observation completed within the wait.
+  return{ok:false,reason:'target_activity_unknown',error:'fixture timeout',waitedMs:remaining,attempts:1,
+   activity:{state:'unknown',reason:'no_observation_in_time',evidenceSource:'pane_heuristic',sampledAt:new Date(f.clock()).toISOString(),evidence:null}} as any;
+ });
+ const response=await routeFixture(f,undefined,{skipMap:true})();const body=await response.json();
+ expect(body.reason).toBe('preparation_incomplete');
+ expect(body.preparation.latestReading).toBeUndefined();
+ expect(body.error).toContain('No reading of the seat completed during the wait.');
+ expect(body.error).not.toContain('unreadable');
  expect(compacts(f)).toHaveLength(0);
 });
 

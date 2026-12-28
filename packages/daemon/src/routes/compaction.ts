@@ -330,6 +330,8 @@ function resolveSeatNode(db: Database.Database, session: string) {
 
 function manualOutcomeMessage(sessionName: string, outcome: Extract<ManualCompactionOutcome, { triggered: false }>): string {
   const prep = outcome.preparation;
+  // The wait ran out before the preparation request was written: nothing reached the seat, and the result says so.
+  if (prep?.delivery === "not_sent" && outcome.reason === "preparation_incomplete") return waitEndedMessage(sessionName, outcome.reason, prep);
   if (!prep || prep.delivery === "not_sent") return manualReasonMessage(sessionName, outcome.reason);
   const effect = prep.delivery === "delivered" ? "Preparation was sent" : "Preparation may have reached the seat (delivery is unconfirmed)";
   // A wait that ended without /compact says what it waited for, what OpenRig last read of the seat, and what to do for the
@@ -406,14 +408,21 @@ function manualReasonMessage(sessionName: string, reason: string): string {
 /** A manual request's bounded wait ended without /compact (preparation_incomplete or map_complete_seat_never_idle): what it
  *  waited for, OpenRig's latest reading of the seat when the attempt has one, and what to do. Under --skip-map no map was
  *  needed, so the wait was for an idle seat alone, and the advice never suggests --skip-map again. Either way the reading
- *  can't say why a seat that looks idle didn't read idle, so the advice covers both a working seat and an unreadable one. */
-function waitEndedMessage(sessionName: string, reason: string, prep?: Pick<PreparationState, "skipMap" | "latestReading">): string {
+ *  can't say why a seat that looks idle didn't read idle, so the advice covers both a working seat and an unreadable one.
+ *  A wait that ran out before the preparation request was written sent nothing at all, and says that instead. */
+function waitEndedMessage(sessionName: string, reason: string,
+  prep?: Partial<Pick<PreparationState, "attemptId" | "delivery" | "skipMap" | "latestReading">>): string {
   const seat = shellQuote(sessionName);
   const skipped = prep?.skipMap === true;
+  if (prep?.delivery === "not_sent") return [
+    `Compaction for '${sessionName}'${prep.attemptId ? ` (attempt ${prep.attemptId})` : ""}: the 180-second wait ran out before its preparation request was written, so nothing was sent to the seat, neither the preparation request nor /compact, and managed compaction is disarmed.`,
+    skipped ? "It ran with --skip-map, so no restore map was involved." : "",
+    `Look at the seat before a retry: rig capture ${seat}. Once it's at its prompt with an empty input box, retry the same request; rig compact ${seat} --state shows this attempt.`,
+  ].filter(Boolean).join(" ");
   const what = reason === "map_complete_seat_never_idle"
     ? `Compaction for '${sessionName}': map complete, seat never idle within the bounded wait; managed compaction is disarmed.`
     : skipped
-      ? `Compaction for '${sessionName}' ran with --skip-map, so it didn't wait for a restore map: it waited for the seat to read idle after its preparation turn, and that didn't happen within the 180-second wait, so /compact was not sent and managed compaction is disarmed.`
+      ? `Compaction for '${sessionName}' ran with --skip-map, so it didn't wait for a restore map: it waited for the seat to read idle after the preparation request, and that didn't happen within the 180-second wait, so /compact was not sent and managed compaction is disarmed.`
       : `The restore map was not completed in time for '${sessionName}'; managed compaction is disarmed.`;
   const reading = prep?.latestReading;
   const seen = !prep ? ""
