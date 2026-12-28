@@ -481,11 +481,13 @@ rigsRoutes.post("/:id/archive", async (c) => {
       ? "attention_required"
       : entry.lifecycleState
   ));
-  if ((lifecycleState === "running" || lifecycleState === "degraded") && !force) {
+  if ((lifecycleState === "running" || lifecycleState === "degraded" || lifecycleState === "not_answering") && !force) {
     return c.json({
       error: {
-        fact: `Rig '${rig.rig.name}' is ${lifecycleState} (it has live sessions).`,
-        consequence: "Archiving it would hide a rig with running seats from the default view.",
+        fact: lifecycleState === "not_answering" ? `Rig '${rig.rig.name}' is not answering (its sessions are recorded running).`
+          : `Rig '${rig.rig.name}' is ${lifecycleState} (it has live sessions).`,
+        consequence: lifecycleState === "not_answering" ? "Archiving it would hide a rig whose seats are recorded running from the default view."
+          : "Archiving it would hide a rig with running seats from the default view.",
         action: `Stop it first ('rig down ${rigId}'), or re-run with --force to archive anyway.`,
       },
     }, 409);
