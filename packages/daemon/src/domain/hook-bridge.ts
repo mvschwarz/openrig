@@ -16,7 +16,7 @@ import { execFile } from "node:child_process";
 import { statSync } from "node:fs";
 import { delimiter, isAbsolute, join } from "node:path";
 import type Database from "better-sqlite3";
-import { OutboxHandler } from "./outbox-handler.js";
+import { OutboxHandler, WAKE_INTENT_PREFIX } from "./outbox-handler.js";
 import type { RigEvent } from "./types.js";
 import type { AdmissionInput } from "./seat-delivery-guard.js";
 import type { QueueWakeFacts } from "./draft-aware-delivery.js";
@@ -298,7 +298,9 @@ export class HookBridge {
       const receipt = JSON.parse(r.guard_delivery) as BridgeReceipt;
       return { outboxId: r.outbox_id, body: r.body, senderSession: r.sender_session, sessionName: r.destination_session, auditPointer: r.audit_pointer, queuedAt: receipt.queuedAt,
         occupant: (JSON.parse(r.guard_binding) as HookBridgeTarget).occupant ?? null, admission: receipt.admission ?? null, automatic: receipt.automatic === true,
-        queueWake: receipt.queueWake === true || receipt.automatic === true, heldRetry: receipt.heldRetry === true };
+        // A queue wake queued before receipts said so (an explicit, drain-exempt one has neither flag) is still a wake: its
+        // durable id says so.
+        queueWake: receipt.queueWake === true || receipt.automatic === true || r.outbox_id.startsWith(WAKE_INTENT_PREFIX), heldRetry: receipt.heldRetry === true };
     });
   }
 
