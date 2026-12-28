@@ -403,7 +403,7 @@ export interface AppDeps {
   shippedStudioApps?: () => import("./domain/studio-enable-app.js").ShippedApp[] | null;
   /** Turn on an app the Studio ships (domain/studio-enable-app.ts): resolves once it's checked (rejects on a refusal: nothing changed) with
    *  the app and `done`, the Studio's restart with it on, and the runtime's report on it. */
-  enableStudioApp?: (id: string, opts?: { startAfterMs?: number }) => Promise<{ app: import("./domain/studio-enable-app.js").ShippedApp; done: Promise<import("./domain/studio-enable-app.js").StudioAppEnable> }>;
+  enableStudioApp?: (id: string) => Promise<{ app: import("./domain/studio-enable-app.js").ShippedApp; done: Promise<import("./domain/studio-enable-app.js").StudioAppEnable> }>;
   /** Add an app to the running Studio (domain/studio-install-app.ts): its own SDK installer, then the runtime's report. */
   installStudioApp?: (source: string, opts?: { provider?: string; replace?: boolean }) => Promise<import("./domain/studio-install-app.js").StudioAppInstall>;
   /** This machine's own extra names for the /api browser boundary (createDaemon wires the
@@ -1088,7 +1088,7 @@ export function createApp(deps: AppDeps): Hono {
         : named(error) === "StudioRestartUnsupported" ? c.json({ error: "restart_unsupported", message: message(error) }, 409)
         : c.json({ error: "studio_app_enable_failed", message: message(error) }, 500);
       let started;
-      try { started = await deps.enableStudioApp(id, body?.wait === false ? { startAfterMs: 1_000 } : undefined); } catch (error) { return failed(error); }
+      try { started = await deps.enableStudioApp(id); } catch (error) { return failed(error); }
       if (body?.wait === false) {
         started.done.catch((error) => console.error(`[studio] turning on ${id}:`, error instanceof Error ? error.message : error));
         // Already on: the runtime's own report (immediate: it doesn't wait), so an app that's on but failing says so.

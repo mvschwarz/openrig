@@ -38,9 +38,9 @@ export const LWORDS = Object.freeze({
   allSub: (/** @type {number} */ n, /** @type {number} */ l, /** @type {number} */ w) => `${n} agent${n === 1 ? "" : "s"} in ${l} location${l === 1 ? "" : "s"} · ${w} working now`,
   needsLook: (/** @type {number} */ n) => `Needs a look · ${n}`, always: "always first, whatever location",
   // The quiet group at the end.
-  // The kernel is the person's own team: its rig's name, "Kernel (Manager)", and the one
-  // teaching line, open on this browser's first look and folded after.
-  kernelGroup: "Kernel (Manager)",
+  // The kernel is the person's own team: one name for it wherever a person reads it, "Advisor and Operator", and
+  // the one teaching line, open on this browser's first look and folded after.
+  kernelGroup: "Advisor and Operator",
   kernelTeachSummary: "What are they?",
   kernelTeach: "They come with OpenRig. Add more agents, or whole teams, any time.",
   // All agents' one first action: the lead of the team with the most recent activity, or adding a team.
@@ -319,6 +319,10 @@ const introOnly = (/** @type {string} */ s) => {
   return !!first && rest.join("").trim() === "";
 };
 
+/** A row's team as a person reads it: its spec's own name where it has one (rigLabel), else its rig name. @param {any} r */
+export const teamOf = (r) => (typeof r?.rigLabel === "string" && r.rigLabel) || String(r?.rig ?? "");
+/** The teams these rows are in, each once, as a location's line names them ("2 agents · Build and check"); the kernel has its own heading. */
+export const teamsOf = (/** @type {any[]} */ rows) => [...new Set(rows.filter((r) => r?.rig && r.rig !== KERNEL_RIG).map(teamOf))];
 /** A note under the locations: its words, or words with one step (a link). @typedef {string | { words: string, href: string, go: string }} Note */
 /**
  * The whole model.
@@ -343,6 +347,8 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
     const held = signin === "claude" || signin === "codex" || st.kind === "prompt";
     const ask = held && !(open && r.last && Date.parse(String(open.at ?? "")) >= Date.parse(r.last)) ? undefined : open;
     return { id, name: String(a.name ?? a.seat ?? id), app: String(a.app ?? ""), rig: String(a.rig ?? ""), pod: String(a.pod ?? ""), loc, kind: st.kind,
+      // Its team's own name where its rig's spec gives one (Core's node rigLabel, which the host passes on): Agents names the team by it.
+      ...(typeof a.rigLabel === "string" && a.rigLabel.trim() ? { rigLabel: a.rigLabel.trim() } : {}),
       cls: st.cls, words: st.words, ...(st.detail ? { detail: st.detail } : {}), line: st.line, needsMe: r.needsMe, stuck: false,
       // Core's current sign-in requirement takes precedence over an older conversation line, for home and paired agents alike.
       says: signin === "claude" || signin === "codex" ? ((a.signinChecking ?? a.about?.signinChecking) === true ? checkingLine(signin, where.machine) : signinLine(signin, (a.signinLost ?? a.about?.signinLost) === true))

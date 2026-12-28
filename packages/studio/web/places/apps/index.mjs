@@ -57,12 +57,14 @@ async function list(ctx, signal) {
   if (r.status) console.warn(`studio-ui: apps read failed (${r.status})`);
   return { ...r, apps: [], why: LOAD_FAILED, failed: true };
 }
-/** The apps this Studio ships that are off and not already listed: [{ id, name }]. Any failed read is none (the place stays as it was). */
+/** The apps this Studio ships that are off and not already listed: [{ id, name, summary? }], summary the app's own one line (its manifest's).
+ *  Any failed read is none (the place stays as it was). */
 async function offApps(ctx, signal, apps) {
   const r = await Promise.resolve(ctx.api("/api/studio/apps/shipped", { signal })).catch(() => null);
   if (!r || r.ok === false || !Array.isArray(r.apps)) return [];
   const listed = new Set((apps ?? []).map((a) => a.id));
-  return r.apps.filter((a) => a && typeof a.id === "string" && a.on !== true && !listed.has(a.id)).map((a) => ({ id: a.id, name: typeof a.name === "string" && a.name ? a.name : a.id }));
+  return r.apps.filter((a) => a && typeof a.id === "string" && a.on !== true && !listed.has(a.id)).map((a) => ({ id: a.id, name: typeof a.name === "string" && a.name ? a.name : a.id,
+    ...(typeof a.summary === "string" && a.summary.trim() ? { summary: a.summary.trim() } : {}) }));
 }
 /** How long Turn on waits for Studio to come back from its restart with the app listed: a read every pollMs, for up to limitMs. */
 export const TURN_ON = { pollMs: 2000, limitMs: 120_000, finalMs: 10_000 };
@@ -106,8 +108,8 @@ function offSection(slot, off, ctx, signal, { heading = true, open = (/** @type 
     else st.set(a.id, { msg: typeof r?.why === "string" && r.why ? r.why : AWORDS.turnUnknown });
     draw();
   };
-  const row = (/** @type {{ id: string, name: string }} */ a) => { const s = st.get(a.id) ?? {};
-    return html`<li class="ap-offrow" data-app-off=${a.id}><span class="ap-offname">${a.name}</span>${s.done ? nothing : html`<button class="or-btn small" type="button" data-turn-on=${a.id} aria-disabled=${s.busy ? "true" : nothing} @click=${() => turn(a)}>${s.busy ? AWORDS.turningOn : AWORDS.turnOn}</button>`}<span class="ap-msg" role="status">${s.msg ?? ""}</span></li>`; };
+  const row = (/** @type {{ id: string, name: string, summary?: string }} */ a) => { const s = st.get(a.id) ?? {};
+    return html`<li class="ap-offrow" data-app-off=${a.id}><span class="ap-offtext"><span class="ap-offname">${a.name}</span>${a.summary ? html`<span class="ap-offsum">${a.summary}</span>` : nothing}</span>${s.done ? nothing : html`<button class="or-btn small" type="button" data-turn-on=${a.id} aria-disabled=${s.busy ? "true" : nothing} @click=${() => turn(a)}>${s.busy ? AWORDS.turningOn : AWORDS.turnOn}</button>`}<span class="ap-msg" role="status">${s.msg ?? ""}</span></li>`; };
   const draw = () => { if (!signal.aborted) show(slot, html`${heading ? html`<div class="v2-sec"><h2 class="v2-sech"><b>${AWORDS.offTitle}</b></h2></div><p class="v2-sub">${AWORDS.offLede}</p>` : nothing}<ul class="ap-offlist">${repeat(off, (a) => a.id, row)}</ul>`); };
   draw();
 }

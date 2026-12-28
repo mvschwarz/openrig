@@ -11,7 +11,7 @@ import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's):
 import { icon } from "../../kit/icons.mjs";
 import { kindOf } from "../../kit/agent-view.mjs";   // About's Kind: the kit's one word per app, as on the network
 import { rowOf, sayOf } from "./everything.mjs";
-import { stateOf, agentsLink, hereSubOf, hereLocationOf, scopeKey, agoShort, saysOf, isUpkeepLine } from "./locations.mjs";
+import { stateOf, agentsLink, hereSubOf, hereLocationOf, scopeKey, agoShort, saysOf, isUpkeepLine, KERNEL_RIG, LWORDS } from "./locations.mjs";
 import { hereName } from "./machines.mjs";
 import { dayClock } from "../../shell/times.mjs";
 import { SIGNIN_CHANNEL, SIGNIN_KEY } from "./signin-banner.mjs";
@@ -141,8 +141,11 @@ export function answersTo(a, lead) {
 export function subline(a, { APP, machine = "" }) {
   const rig = rigOf(a), app = a?.about?.runtime || a?.app || "";
   // A machine's name as the Agents tree says it, its host in brackets kept: two machines can share a name (two "Computer 1").
-  return [APP[app] ?? app, rig && rig !== HOSTED_RIG ? rig : "", machine].filter(Boolean).join(" · ");
+  return [APP[app] ?? app, rig && rig !== HOSTED_RIG ? teamWords(a) : "", machine].filter(Boolean).join(" · ");
 }
+/** An agent's team as a person reads it, as Agents' tree says it: the kernel team by its one name ("Advisor and Operator"), any other by
+ *  its spec's own name where Core reports one (rigLabel, "Build and check"), else its rig name. @param {any} a */
+const teamWords = (a) => { const rig = rigOf(a); return rig === KERNEL_RIG ? LWORDS.kernelGroup : (typeof a?.rigLabel === "string" && a.rigLabel) || rig; };
 /** The rig name a Hosted box gives its team: generic, never the team's own name. */
 export const HOSTED_RIG = "hosted";
 
@@ -182,9 +185,10 @@ export function crumbsOf(a, ctx) {
     // A Hosted box's generic rig ("hosted") isn't a name: the location before it already names the machine (it read:
     // "General team · OpenRig hosts › hosted › workshop"). Its pod keeps its link, scoped under that rig.
     // Once the location is "Hosted machine <n>", its generic rig reads as its team, as in the tree: "Hosted machine 1 › General team".
-    ...(rig && rig !== HOSTED_RIG ? [{ label: rig, href: agentsLink({ scope: scopeKey.rig("here", rig) }), cls: "" }]
+    ...(rig && rig !== HOSTED_RIG ? [{ label: teamWords(a), href: agentsLink({ scope: scopeKey.rig("here", rig) }), cls: "" }]
       : rig === HOSTED_RIG && place !== name ? [{ label: name, href: agentsLink({ scope: scopeKey.rig("here", rig) }), cls: "" }] : []),
-    ...(rig && pod ? [{ label: pod, href: agentsLink({ scope: scopeKey.pod("here", rig, pod) }), cls: "" }] : [])];
+    // The kernel's pods each hold one agent, whom the page's title already names ("Advisor"): no pod crumb repeating it as "advisor".
+    ...(rig && pod && rig !== KERNEL_RIG ? [{ label: pod, href: agentsLink({ scope: scopeKey.pod("here", rig, pod) }), cls: "" }] : [])];
   return html`<nav class="or-crumbs v2a-crumbs" aria-label="Breadcrumb"><ol>${items.map((c) => html`<li class=${c.cls || nothing}><a href=${c.href}>${c.label}</a></li>`)}</ol></nav>`;
 }
 

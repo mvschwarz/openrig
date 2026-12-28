@@ -2138,7 +2138,11 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const kernel = kernelMember(a.rig, about.logicalId);
           const name = kernel?.name ?? label;
           const whatFor = str(typeof node?.agentSummary === "string" ? node.agentSummary.trim() : null, 300) ?? kernel?.whatFor ?? null;
-          return { ...a, ...(name ? { name, seatName: a.name } : {}), about: { ...about, ...(whatFor ? { whatFor } : {}) } };
+          // Its team's readable name, where its rig's spec gives one: Core's rigLabel on the node (beside its rigName), which both roster
+          // paths carry (box-chat's shared discovery hands over Core's raw nodes), so it costs no read of its own. Agents' tree and the
+          // agent's page read the team by it; a Core without it leaves every team its rig name.
+          const rigLabel = typeof node?.rigLabel === "string" ? str(node.rigLabel.trim(), 80) : null;
+          return { ...a, ...(name ? { name, seatName: a.name } : {}), ...(rigLabel ? { rigLabel } : {}), about: { ...about, ...(whatFor ? { whatFor } : {}) } };
         });
     // server side only: the wall's batched read needs each agent's conversation id; never sent to the page. A complete roster is authoritative,
     // so a binding it no longer lists drops its kept read here, even if no wall read runs while the agent is away.
@@ -2434,11 +2438,16 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const sendsAs = new Map();
   // The one viewer here (no sign-in): "local".
   const viewerKey = async (_req) => "local";
-  const labelsFor = async (key) => {
+  const labelsFor = async (key, req = null) => {
     let hs = null; try { hs = await humans(); } catch {}
     // A person's name by the address their sends are made as: Core's own address for them, or <entityId>@external.
     const nameOf = (addr) => { const a = String(addr), [id, dom] = a.split("@"); return (hs ?? []).find((h) => h.address === a || (dom === "external" && h.id === id))?.name ?? null; };
-    return { mine: key ? sendsAs.get(key) ?? null : null, nameOf };
+    // With no sign-in, everyone at this port acts as the configured person or Core's only person (actorOf), so that person's sends are this
+    // viewer's "You" even when box-chat named no binding for the viewer: a fresh Core's installing person read as their login name
+    // ("jdoe"). With several people and no configured one, nobody is assumed: each reads as their name, as before.
+    let mine = key ? sendsAs.get(key) ?? null : null;
+    if (!mine && req) { const act = await actorOf(req); if (act.id) mine = (hs ?? []).find((h) => h.id === act.id)?.address ?? `${act.id}@external`; }
+    return { mine, nameOf };
   };
 
   // The Agents wall's batched read (in this host over box-chat's
@@ -3039,7 +3048,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       if (p === "/api/studio/apps/shipped" && req.method === "GET") {
         const r = await daemon("/api/studio/apps/shipped");
         if (r.status === 200 && Array.isArray(r.body?.apps)) return json(res, 200, { apps: r.body.apps.filter((a) => typeof a?.id === "string" && APP_ID.test(a.id))
-          .map((a) => ({ id: a.id, name: typeof a.name === "string" && a.name ? a.name : a.id, on: a.on === true })) });
+          // Each app's own one line (its manifest's summary, as Core reads it), for Apps' "Ready to turn on" rows: text, at most 200 characters.
+          .map((a) => ({ id: a.id, name: typeof a.name === "string" && a.name ? a.name : a.id, on: a.on === true,
+            ...(typeof a.summary === "string" && a.summary.trim() ? { summary: a.summary.trim().slice(0, 200) } : {}) })) });
         return json(res, 200, { apps: [], why: typeof r.body?.message === "string" && r.body.message ? r.body.message : "The apps this Studio ships couldn't be read just now." });
       }
       if (p === "/api/studio/apps/turn-on" && req.method === "POST") {
@@ -3161,7 +3172,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const ids = list("ids").map((x) => { try { return decodeURIComponent(x).trim(); } catch { return ""; } }).filter((x) => /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(x));
         if (!ids.length) return json(res, 400, { ok: false, why: "No agents were asked for." });
         // The wall's reads are shared by every view; "You" and names are this viewer's labels, applied per request.
-        const body = await latestRead(viewer, ids, list("c").map((x) => { try { return decodeURIComponent(x); } catch { return ""; } }), await labelsFor(await viewerKey(req)));
+        const body = await latestRead(viewer, ids, list("c").map((x) => { try { return decodeURIComponent(x); } catch { return ""; } }), await labelsFor(await viewerKey(req), req));
         res.setHeader("server-timing", `latest;dur=${(performance.now() - t0).toFixed(1)};desc="${ids.length} agents"`);
         return json(res, 200, body);
       }
@@ -3524,7 +3535,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const key = await viewerKey(req), va = typeof c?.viewer?.address === "string" ? c.viewer.address : "";
           const trusted = !!va && !!c.viewer.human?.address && c.viewer.human.address === va;
           if (key) { if (trusted) sendsAs.set(key, va); else sendsAs.delete(key); }
-          return json(res, 200, { canSend: cfg.writes, ...(cfg.writes ? {} : { why: "Sending to agents isn't turned on for this machine." }), messages: chatMessages(c.messages, await labelsFor(key)) });
+          return json(res, 200, { canSend: cfg.writes, ...(cfg.writes ? {} : { why: "Sending to agents isn't turned on for this machine." }), messages: chatMessages(c.messages, await labelsFor(key, req)) });
         }
         // Conversation continuity (Core's reads through box-chat): the boundary facts for this agent's Conversation, and
         // one earlier session's messages, read on request and kept apart from the current thread (the page's send matching never sees them).

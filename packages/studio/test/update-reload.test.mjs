@@ -6,7 +6,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { updateWatch, versionOf, carriesTyped, carries, typedBoxes, snapshotTyped, restoreTyped, reloadKeepingTyped, resumeCarry, onReach, CARRY_KEY,
-  AWAY_CHECK_MS, QUIET_CHECK_MS, UPDATE_WORDS } from "../web/shell/update.mjs";
+  AWAY_CHECK_MS, QUIET_CHECK_MS, UPDATE_WORDS, TURN_ON_WORDS, TURNING_FRESH_MS, turningOf, bandOf } from "../web/shell/update.mjs";
 import { api } from "../web/shell/api.mjs";
 
 const v1 = { uiVersion: "0.4.0", uiCommit: "f2efc38f" }, v2 = { uiVersion: "0.4.0", uiCommit: "c0ffee12" };
@@ -168,8 +168,6 @@ test("the shell: one band in place (away, then updated with Reload), the watcher
   const src = readFileSync(new URL("../web/shell/app.mjs", import.meta.url), "utf8");
   assert.match(src, /onReach\(\(status\) => upd\.noteAnswer\(status\)\)/);
   assert.match(src, /upd\.start\(S\.info\)/);
-  assert.match(src, /updatedWords\(\) : UPDATE_WORDS\.away/);
-  assert.match(src, /upd\.carries \? UPDATE_WORDS\.updated : UPDATE_WORDS\.updatedNoCarry/);
   assert.match(src, /data-update-reload/);
   assert.match(src, /\$\{wipBand\(\)\}\$\{updateBand\(\)\}<div class="vmain"/, "drawn when the shell is first built too )");
   assert.match(src, /upd\.recheck\(\)\.then\(\(\) => \{\n\s+if \(upd\.state !== "updated"\) return;\n\s+if \(upd\.carries\) reloadKeepingTyped\(\{[^}]*\}\); else location\.reload\(\);/,
@@ -239,4 +237,48 @@ test("an answer with no version keeps 'updated'; recheck asks now, replacing the
   assert.equal(w.state, "updated"); assert.equal(w.carries, false, "the carry answer is the version's now, not a minute old");
   assert.equal(t.q.length, 1, "one check scheduled, not two");
   answer = v1; await w.recheck(); assert.equal(w.state, "ok", "changed back meanwhile: no reload");
+});
+
+// A turn-on restarts Studio for a few seconds. Core says so on its event stream a moment before Studio
+// stops (studio.app_turning_on), so every open page says what it is instead of "isn't answering", and offers the app once it's back.
+test("turningOf: Core's word that a turn-on is about to restart Studio, as {id, name}; anything else is null", () => {
+  assert.deepEqual(turningOf({ type: "studio.app_turning_on", id: "observatory", name: "Observatory", seq: 9 }), { id: "observatory", name: "Observatory" });
+  for (const e of [null, {}, { type: "queue.created", id: "x", name: "X" }, { type: "studio.app_turning_on", id: "../x", name: "X" },
+    { type: "studio.app_turning_on", id: "observatory", name: "" }, { type: "studio.app_turning_on", id: "observatory", name: 7 },
+    { type: "studio.app_turning_on", id: "observatory", name: "x".repeat(81) }]) assert.equal(turningOf(e), null, JSON.stringify(e));
+});
+
+test("bandOf: restarting words while away just after a turn-on; the plain away words otherwise; 'is on' with Open once it's back", () => {
+  const now = 1_000_000, turning = { id: "observatory", name: "Observatory", at: now - 2_000 }, added = { id: "observatory", name: "Observatory" };
+  assert.equal(bandOf({ state: "ok", now }), null);
+  assert.deepEqual(bandOf({ state: "away", turning, now }), { tone: "warn", text: "Studio is restarting to add Observatory. It's back in a few seconds." });
+  assert.equal(TURN_ON_WORDS.restarting("Observatory"), "Studio is restarting to add Observatory. It's back in a few seconds.");
+  // Long after the notice, a page that can't reach Studio says only what it knows.
+  assert.deepEqual(bandOf({ state: "away", turning: { ...turning, at: now - TURNING_FRESH_MS }, now }), { tone: "warn", text: UPDATE_WORDS.away });
+  assert.deepEqual(bandOf({ state: "away", now }), { tone: "warn", text: UPDATE_WORDS.away });
+  assert.deepEqual(bandOf({ state: "updated", carries: true, now }), { tone: "accent", text: UPDATE_WORDS.updated, reload: true });
+  assert.deepEqual(bandOf({ state: "updated", carries: false, added, now }), { tone: "accent", text: UPDATE_WORDS.updatedNoCarry, reload: true }, "a new version's Reload comes first");
+  assert.deepEqual(bandOf({ state: "ok", added, now }), { tone: "accent", text: "Observatory is on.", open: added });
+  assert.equal(TURN_ON_WORDS.open("Observatory"), "Open Observatory");
+});
+
+test("the watcher: expectAway (Core said Studio is about to restart) is away at once and checks again soon", async () => {
+  const t = timers(); let answer = v1;
+  const w = updateWatch({ readInfo: async () => answer, setTimer: t.setTimer, clearTimer: t.clearTimer });
+  w.start(v1);
+  w.expectAway();
+  assert.equal(w.state, "away");
+  assert.deepEqual(t.q.map((x) => x.ms), [AWAY_CHECK_MS]);
+  answer = away; await t.fire(); assert.equal(w.state, "away", "down for the restart");
+  answer = v1; await t.fire(); assert.equal(w.state, "ok", "back on the same version: nothing to reload");
+});
+
+test("the shell: it hears Core's turn-on word on the page's one live client, says it in the one band, and offers the app once Apps lists it", () => {
+  const src = readFileSync(new URL("../web/shell/app.mjs", import.meta.url), "utf8");
+  assert.match(src, /import \{ liveClient \} from "\.\.\/live\.mjs";/);
+  assert.match(src, /turningOf\(e\)/);
+  assert.match(src, /upd\.expectAway\(\)/);
+  assert.match(src, /bandOf\(\{ state: upd\.state, carries: upd\.carries, turning: turnOn\.turning, added: turnOn\.added, now: Date\.now\(\) \}\)/);
+  assert.match(src, /api\("\/api\/studio\/apps"\)/, "it's offered only once Apps lists it");
+  assert.match(src, /data-turned-open/); assert.match(src, /data-turned-dismiss/);
 });

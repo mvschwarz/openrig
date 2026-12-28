@@ -8,7 +8,8 @@ import { esc } from "./html.mjs";
 import { api } from "./api.mjs";
 import { peopleOutcome } from "./people.mjs";
 import { swrCache, busyTyping } from "./cache.mjs";
-import { updateWatch, onReach, UPDATE_WORDS, reloadKeepingTyped, resumeCarry } from "./update.mjs";
+import { updateWatch, onReach, UPDATE_WORDS, TURN_ON_WORDS, turningOf, bandOf, reloadKeepingTyped, resumeCarry } from "./update.mjs";
+import { liveClient } from "../live.mjs";
 import "../kit/or-icon.mjs";   // <or-icon>: the rail's icons, by name from the UI kit's registry
 import "./openrig-shell.mjs";
 import { wipBand, installWip } from "./wip.mjs";   // the work-in-progress line until launch (one switch there)  // <openrig-shell>: the one Studio shell's frame (header, switcher, tool strip, sidebar, drawer, phone bar)
@@ -348,15 +349,37 @@ const onInfo = (/** @type {any} */ next) => {
 };
 const upd = updateWatch({ readInfo: () => api("/api/studio/info"), visible: () => document.visibilityState !== "hidden", onInfo });
 onReach((status) => upd.noteAnswer(status));
+// A turn-on restarting Studio (Apps' Turn on, or an agent's rig ui enable-app): Core says so on its event stream a moment before Studio
+// stops, heard here on the page's one live client, so the band says "Studio is restarting to add <app>" rather than "isn't answering".
+// Back, once Apps lists it, the band offers it ("<app> is on." Open), until it's opened or dismissed; a page already on it never shows that.
+const turnOn = { turning: /** @type {{ id: string, name: string, at: number } | null} */ (null), added: /** @type {{ id: string, name: string } | null} */ (null) };
+const onAppPage = (/** @type {string} */ id) => location.pathname === `/apps/${encodeURIComponent(id)}`;
+liveClient(window)?.listen((m) => {
+  for (const e of m.events ?? []) {
+    const t = turningOf(e); if (!t) continue;
+    turnOn.turning = { ...t, at: Date.now() }; turnOn.added = null;
+    upd.expectAway(); drawUpdate();
+  }
+});
 // "updated" promises typed words only when the version a Reload goes to says it puts them back (upd.carries); "away" never offers Reload.
-const updatedWords = () => (upd.carries ? UPDATE_WORDS.updated : UPDATE_WORDS.updatedNoCarry);
-const updateBand = () => (upd.state === "ok" ? "" : `<div class="or-notice ${upd.state === "updated" ? "accent" : "warn"} band upd" role="status"><p>${esc(upd.state === "updated" ? updatedWords() : UPDATE_WORDS.away)}</p>${upd.state === "updated" ? `<button class="or-btn small" type="button" data-update-reload>${esc(UPDATE_WORDS.reload)}</button>` : ""}</div>`);
+const updateBand = () => { const b = bandOf({ state: upd.state, carries: upd.carries, turning: turnOn.turning, added: turnOn.added, now: Date.now() }); return !b ? ""
+  : `<div class="or-notice ${b.tone} band upd" role="status"><p>${esc(b.text)}</p>${b.reload ? `<button class="or-btn small" type="button" data-update-reload>${esc(UPDATE_WORDS.reload)}</button>` : ""}${
+    b.open ? `<a class="or-btn small" href="/apps/${encodeURIComponent(b.open.id)}" data-turned-open>${esc(TURN_ON_WORDS.open(b.open.name))}</a><button class="or-btn small ghost" type="button" data-turned-dismiss>${esc(TURN_ON_WORDS.dismiss)}</button>` : ""}</div>`; };
 function drawUpdate() {
   const sh = app.querySelector(":scope > openrig-shell"); if (!sh) return;
   sh.querySelector(":scope > .upd")?.remove();
-  if (upd.state !== "ok") sh.querySelector(":scope > .vmain")?.insertAdjacentHTML("beforebegin", updateBand());
+  const band = updateBand(); if (band) sh.querySelector(":scope > .vmain")?.insertAdjacentHTML("beforebegin", band);
 }
-upd.events.addEventListener("change", drawUpdate);
+upd.events.addEventListener("change", () => {
+  // Back after a turn-on's restart: offered only once Apps lists it (a turn-on that failed offers nothing; the Apps row or the agent says
+  // why). Not listed yet (the restart hasn't started), the restart's words stay for the next time it's away.
+  const t = turnOn.turning;
+  if (upd.state === "ok" && t) api("/api/studio/apps").then((r) => {
+    if (turnOn.turning !== t || !Array.isArray(r?.apps) || !r.apps.some((/** @type {any} */ a) => a?.id === t.id)) return;
+    turnOn.turning = null; turnOn.added = onAppPage(t.id) ? null : { id: t.id, name: t.name }; drawUpdate();
+  });
+  drawUpdate();
+});
 installWip();
 
 // The sidebar column (column.mjs): the person's collapse choice (S.col) and the route's own "no sidebar" (S.sideless, ctx.sideless).
@@ -367,6 +390,8 @@ export async function render({ soft = false } = {}) {
   // A place this Studio doesn't show isn't reachable by its URL either: it opens Home instead.
   if (!shownPlaces().includes(place)) { history.replaceState(null, "", landing()); return render(); }
   S.ctrl?.abort(); S.ctrl = new AbortController(); const signal = S.ctrl.signal;
+  // The turn-on band's app opened by any route (Apps opens it itself after its own Turn on): its offer is done.
+  if (turnOn.added && onAppPage(turnOn.added.id)) { turnOn.added = null; drawUpdate(); }
   const t0 = performance.now();
   // A redraw keeps where the person was scrolled.
   const scrolls = soft ? [...app.querySelectorAll(".vmain, .vside")].map((el) => el.scrollTop) : null;
@@ -465,6 +490,8 @@ document.addEventListener("click", (e) => {
     });
     return;
   }
+  // The turn-on band's Open (a link, followed below) and Dismiss: either way it's done.
+  if (t.dataset.turnedOpen !== undefined || t.dataset.turnedDismiss !== undefined) { turnOn.added = null; drawUpdate(); if (t.dataset.turnedDismiss !== undefined) return; }
   if (t.dataset.sidebar) { toggleSidebar(t); return; }
   if (t.id === "vx") { go(withPeek(null), { replace: true }); return; }
   if (t.dataset.peopleRetry) { loadPeople(); drawYouMenu(); return; }

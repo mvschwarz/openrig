@@ -23,6 +23,33 @@ export const UPDATE_WORDS = Object.freeze({
   reload: "Reload",
 });
 
+/** A turn-on restarts Studio for a few seconds (Core's rig ui enable-app, Apps' Turn on). Core says so on its event stream a moment before
+ *  Studio stops (studio.app_turning_on), so every open page says what it is, and once it's back, offers the app. */
+export const TURN_ON_WORDS = Object.freeze({
+  restarting: (/** @type {string} */ name) => `Studio is restarting to add ${name}. It's back in a few seconds.`,
+  added: (/** @type {string} */ name) => `${name} is on.`,
+  open: (/** @type {string} */ name) => `Open ${name}`,
+  dismiss: "Dismiss",
+});
+/** How long after Core's word an unreached Studio still reads as that restart; after it, the page says only what it knows. */
+export const TURNING_FRESH_MS = 60_000;
+/** Core's word that a turn-on is about to restart Studio: { id, name }, or null for anything else. @param {any} e */
+export function turningOf(e) {
+  if (!e || typeof e !== "object" || e.type !== "studio.app_turning_on") return null;
+  const id = typeof e.id === "string" ? e.id : "", name = typeof e.name === "string" ? e.name.trim() : "";
+  return /^[a-z0-9][a-z0-9._-]{0,63}$/i.test(id) && name && name.length <= 80 ? { id, name } : null;
+}
+/**
+ * The one band's words: null (none), or { tone, text, reload?, open? }. A new version's Reload comes first; while unreached, the restart's
+ * own words if a turn-on said so moments ago, else the plain away words; back, "<app> is on." with Open, until opened or dismissed.
+ * @param {{ state: string, carries?: boolean, turning?: { id: string, name: string, at: number } | null, added?: { id: string, name: string } | null, now: number }} o
+ */
+export function bandOf({ state, carries = false, turning = null, added = null, now }) {
+  if (state === "updated") return { tone: "accent", text: carries ? UPDATE_WORDS.updated : UPDATE_WORDS.updatedNoCarry, reload: true };
+  if (state === "away") return { tone: "warn", text: turning && now - turning.at < TURNING_FRESH_MS ? TURN_ON_WORDS.restarting(turning.name) : UPDATE_WORDS.away };
+  return added ? { tone: "accent", text: TURN_ON_WORDS.added(added.name), open: added } : null;
+}
+
 /** api.mjs reports every answer's status here (0: the request never reached this Studio's server); the shell's watcher listens. */
 let reachHook = /** @type {((status: number) => void) | null} */ (null);
 export const noteReach = (/** @type {number} */ status) => { try { reachHook?.(status); } catch { /* a watcher's fault never breaks a request */ } };
@@ -95,6 +122,8 @@ export function updateWatch({ readInfo, setTimer = (fn, ms) => setTimeout(fn, ms
       else if (status !== 0 && state === "away") check();
     },
     check,
+    /** Core said this Studio is about to restart (a turn-on): away now, checking again soon, as for an unreached request. */
+    expectAway() { set("away"); schedule(); },
     /** A check now, replacing the scheduled one: Reload asks first, so its carry answer is the current version's, not up to a minute
      *  old (a rollback right after a forward). */
     recheck() { if (timer) clearTimer(timer); timer = null; return check(); },

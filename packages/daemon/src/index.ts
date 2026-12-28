@@ -11,7 +11,7 @@ import { studioFilesRoots, studioOwner, studioOwnerTimeZone, studioUiConfigChang
 import { NO_SERVED_ORIGINS, serveWatch, tailscaleCli, type ServedOrigins } from "./domain/studio-origins.js";
 import { StudioCleanupPending, type StudioRuntime } from "./domain/studio-runtime.js";
 import { installStudioApp, runtimeReport } from "./domain/studio-install-app.js";
-import { checkShippedAppPage, readStudioConfig, restartRefusal, shippedStudioApp, shippedStudioApps, StudioRestartUnsupported, turnOnInStudioConfig } from "./domain/studio-enable-app.js";
+import { announceTurningOn, checkShippedAppPage, readStudioConfig, restartRefusal, shippedStudioApp, shippedStudioApps, StudioRestartUnsupported, turnOnInStudioConfig } from "./domain/studio-enable-app.js";
 import { formatDaemonHostForUrl } from "./domain/daemon-url.js";
 import { getDaemonVersion } from "./domain/daemon-version.js";
 import { launchExecutable } from "./domain/seat-launch-environment.js";
@@ -781,7 +781,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
     // above restarts it. An app that brings a provider can only be activated by a Studio start. The answer is the runtime's report on it.
     const studioWorkspace = () => process.env.OPENRIG_STUDIO_DIR || path.join(OPENRIG_HOME, "studio");
     deps.shippedStudioApps = () => shippedStudioApps(studioWorkspace());
-    deps.enableStudioApp = async (id, opts) => {
+    deps.enableStudioApp = async (id) => {
       const workspace = studioWorkspace(), app = shippedStudioApp(workspace, id);
       // Only a report the current Studio wrote counts (since its start began, by default): a repeat ask never takes a previous
       // runtime's "active". A failed Studio can't write one: Core's known failure wins, in curated words (the raw error is in the log).
@@ -791,19 +791,24 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         if (entry?.state !== "ready") return { state: "pending" as const };
         return runtimeReport({ workspace, id, waitMs, pollMs: 250, sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)), since });
       };
-      if (app.on) return { app, done: report(0).then((r) => ({ id, name: app.name, ...r, already: true as const })) };
+      // Studio's address with every answer, so `rig ui enable-app` can give the app's own link.
+      const at = () => typeof deps.studioEntry?.url === "string" ? { url: deps.studioEntry.url } : {};
+      if (app.on) return { app, done: report(0).then((r) => ({ id, name: app.name, ...r, already: true as const, ...at() })) };
       // Refused before anything is queued or stopped: an app whose page isn't in the release, and a restart this platform can't confirm.
       checkShippedAppPage(workspace, id);
       const refusal = restartRefusal(process.platform, app.name);
       if (refusal) throw new StudioRestartUnsupported(refusal);
-      // A background ask (the Studio host's) restarts a moment after it's answered, so that answer reaches the page before the host stops.
-      const done = studioRepair.then(() => opts?.startAfterMs ? new Promise((resolve) => setTimeout(resolve, opts.startAfterMs)) : undefined).then(async () => {
+      const done = studioRepair.then(async () => {
         studioAbort.signal.throwIfAborted();
         // Checked again in the queue, before the Studio is stopped: an ask that came twice (the CLI and a page) finds it on and restarts
         // nothing, and a studio.json that can't be changed is refused in plain words with no restart.
-        if (shippedStudioApp(workspace, id).on) return { id, name: app.name, ...(await report(0)), already: true as const };
+        if (shippedStudioApp(workspace, id).on) return { id, name: app.name, ...(await report(0)), already: true as const, ...at() };
         readStudioConfig(workspace);
         if (!studioEndpoint) throw new Error("Studio has no bound Core endpoint yet.");
+        // Every open Studio page hears that it's restarting, and why, before it stops (this wait also lets the host's own 202 reach the
+        // page that asked).
+        await announceTurningOn(app, (event) => deps.eventBus.emit(event), (ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+        studioAbort.signal.throwIfAborted();
         studioRepairing = true;
         if (studioRetry) { clearTimeout(studioRetry); studioRetry = undefined; }
         try {

@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { checkShippedAppPage, readStudioConfig, restartRefusal, shippedStudioApp, shippedStudioApps, StudioAppIncomplete, StudioAppNotShipped, turnOnInStudioConfig } from "../src/domain/studio-enable-app.js";
+import { announceTurningOn, checkShippedAppPage, readStudioConfig, TURN_ON_NOTICE_MS, restartRefusal, shippedStudioApp, shippedStudioApps, StudioAppIncomplete, StudioAppNotShipped, turnOnInStudioConfig } from "../src/domain/studio-enable-app.js";
 import { runtimeReport } from "../src/domain/studio-install-app.js";
 
 const dirs: string[] = [];
@@ -120,5 +120,34 @@ describe("checks before a turn-on stops anything (CodeRabbit round 1 on #5681)",
     expect(restartRefusal("win32", "Observatory")).toBe("Turning Observatory on needs Studio to restart, which OpenRig can't do safely on Windows yet. Nothing was changed.");
     expect(restartRefusal("linux", "Observatory")).toBeNull();
     expect(restartRefusal("darwin", "Observatory")).toBeNull();
+  });
+});
+
+describe("what a person sees while a turn-on restarts Studio", () => {
+  it("lists each app's own one-line summary when its manifest has one, and none when it doesn't", () => {
+    const workspace = studio({
+      observatory: { id: "observatory", name: "Observatory", summary: "Watch a team of agents work, live.", surface: { entry: "index.html" } },
+      herdr: { id: "herdr", name: "Herdr", summary: "  ", surface: { entry: "index.html" } },
+      notes: { id: "notes", name: "Notes", summary: 7, surface: { entry: "index.html" } },
+    }, { apps: [], profileKeep: [] });
+    expect(shippedStudioApps(workspace)).toEqual([
+      { id: "herdr", name: "Herdr", on: false },
+      { id: "notes", name: "Notes", on: false },
+      { id: "observatory", name: "Observatory", on: false, summary: "Watch a team of agents work, live." },
+    ]);
+  });
+  it("says a turn-on is about to restart Studio, on the event stream open pages hear, then waits so they hear it before Studio stops", async () => {
+    const order: string[] = [];
+    const emitted: unknown[] = [];
+    await announceTurningOn({ id: "observatory", name: "Observatory", on: false },
+      (event) => { emitted.push(event); order.push("emit"); },
+      async (ms) => { order.push(`wait ${ms}`); });
+    expect(emitted).toEqual([{ type: "studio.app_turning_on", id: "observatory", name: "Observatory" }]);
+    expect(order).toEqual(["emit", `wait ${TURN_ON_NOTICE_MS}`]);
+    expect(TURN_ON_NOTICE_MS).toBe(1_000);
+    // An event that can't be recorded never stops the turn-on: the pages then say only that Studio isn't answering.
+    order.length = 0;
+    await announceTurningOn({ id: "observatory", name: "Observatory", on: false }, () => { throw new Error("db busy"); }, async (ms) => { order.push(`wait ${ms}`); });
+    expect(order).toEqual([`wait ${TURN_ON_NOTICE_MS}`]);
   });
 });

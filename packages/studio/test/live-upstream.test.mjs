@@ -4,7 +4,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
-import { createLiveHub, parseSse, serveLive, LIVE_TYPES } from "../server/live.mjs";
+import { createLiveHub, parseSse, serveLive, LIVE_TYPES, STREAM_TYPES } from "../server/live.mjs";
 
 /** A fake daemon: each fetch opens a stream the test writes SSE text into. */
 function fakeDaemon() {
@@ -39,7 +39,10 @@ test("nobody subscribed: the daemon is never asked; one upstream for any number 
   assert.equal(d.opened.length, 1, "one upstream, three pages");
   const u = new URL(d.opened[0].url);
   assert.equal(u.pathname, "/api/events");
-  assert.equal(u.searchParams.get("types"), LIVE_TYPES.join(","));
+  // Live's types, plus Core's word that a turn-on is about to restart Studio (every open page says so; never in Live's replayed history).
+  assert.equal(u.searchParams.get("types"), STREAM_TYPES.join(","));
+  assert.deepEqual(STREAM_TYPES, [...LIVE_TYPES, "studio.app_turning_on"]);
+  assert.ok(!LIVE_TYPES.includes("studio.app_turning_on"));
   assert.equal(u.searchParams.get("replay"), "0");
   assert.equal(d.opened[0].init.headers.authorization, "Bearer tok");
   d.opened[0].write(ev(1) + ev(2)); await tick();

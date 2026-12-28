@@ -50,6 +50,9 @@ export { STUCK_WORK, earlierAsks, foldEntries, guidanceWords, isGuidanceNotice, 
 import { STUCK_WORK, earlierAsks, foldEntries, guidanceWords, isGuidanceNotice, isOpenRigGuidance, isOpenRigNotice, isStuckWorkCheck, onlyRepeats, skillOf, stuckWorkWords } from "./fold.mjs";
 /** A socket path asking Core for the pane's size frames (?geometry=1), kept beside any query it already has. @param {string} p */
 const withGeometry = (p) => `${p}${p.includes("?") ? "&" : "?"}geometry=1`;
+/** The conversation read's line under the thread. A read that never reached Studio (status 0, or a gateway answering for it) says nothing:
+ *  the shell's one band says what's happening (a restart to add an app, an update, Studio away), and the thread stays as it was. */
+export const readLine = (/** @type {any} */ r) => r?.ok === false ? (r.status === 0 || r.unreached === true ? "" : `The conversation couldn't be read: ${r.why}`) : r?.why || "";
 export const chatLabel = (m, name, mine = "You") => m.from === "me" ? (m.by === "you" ? "You" : m.byName ? m.byName : mine) : m.from === "other" ? `${m.handoff ? "Handoff from" : "From"} ${m.sender}` : name;
 export const when = (iso, now = new Date()) => {
   const d = new Date(iso); if (Number.isNaN(d.getTime())) return "";
@@ -1059,7 +1062,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     // Terminal, where its work shows. The link only where the agent HAS a Terminal tab (tabsFor); otherwise the sentence alone.
     render(r.ok === false && r.terminal === true
       ? html`${r.why}${a.capabilities?.terminal ? html` <a class="lnk" href=${ctx.href({ agent: a.id, tab: "term" })}>Terminal →</a>` : nothing}`
-      : (r.ok === false ? `The conversation couldn't be read: ${r.why}` : r.why || ""), readStatus);
+      : readLine(r), readStatus);
     }
     controls();
     if (r.ok === false) { if (previous === null && !opts.seedHtml) { unread = true; unreadView(); } return; }

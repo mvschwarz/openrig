@@ -1,0 +1,43 @@
+// One name per team in Agents: a rig whose spec names its team (Core's node rigLabel, which the host gives each agent as rigLabel) reads
+// by that name in the tree, the cards, the location's line and the first action, never by its rig name. The agents go through the real
+// model (locations.mjs buildModel), which rebuilds each row from its own field list: a hand-made row carrying the agent passed while the
+// page still said "starter".
+import test from "node:test";
+import assert from "node:assert/strict";
+import { buildModel, LWORDS, teamsOf } from "../web/places/agents/locations.mjs";
+import { rigName, cardMeta, firstAction } from "../web/places/agents/views.mjs";
+import { rigSections } from "../web/places/agents/wall.mjs";
+
+// As GET /api/studio/agents answers them (host.mjs: name from the node's label, rigLabel from its rigLabel).
+const agent = (id, name, app, extra = {}) => ({ id, seat: id, name, seatName: id.split("@")[0], rig: "starter", pod: "dev", app, state: "running", available: true,
+  capabilities: { conversation: true, terminal: true }, rigLabel: "Build and check", about: { activity: "idle", lastActivity: new Date().toISOString() }, ...extra });
+const agents = [agent("dev-build@starter", "Builder", "claude-code"), agent("dev-review@starter", "Checker", "codex")];
+
+test("the model's rows carry the team's name, and every place Agents names the team reads it", () => {
+  const model = buildModel({ hereName: "Office server", agents });
+  const here = model.locations[0];
+  assert.deepEqual(model.rows.map((r) => [r.name, r.rigLabel ?? null]), [["Builder", "Build and check"], ["Checker", "Build and check"]]);
+  assert.equal(rigName("starter", here), "Build and check", "the tree's team row and the pinned agent's line");
+  assert.equal(cardMeta(model.rows[0], "Office server").includes("Build and check"), true, cardMeta(model.rows[0], "Office server"));
+  assert.equal(cardMeta(model.rows[0], "Office server").includes("starter"), false);
+  assert.deepEqual(teamsOf(here.rows), ["Build and check"], "the location's line: '2 agents · Build and check'");
+  const fa = firstAction(model, "dev-build@starter");
+  assert.equal(LWORDS.talkTo(fa.name, fa.team, fa.rig), "Talk to Builder, your Build and check team's lead →", "a team's own name, not 'the starter rig'");
+});
+
+test("a rig with no team name reads as before; the kernel always by its one name", () => {
+  const plain = agents.map((a) => { const { rigLabel, ...rest } = a; return rest; });
+  const model = buildModel({ hereName: "Office server", agents: plain });
+  assert.equal(rigName("starter", model.locations[0]), "starter");
+  assert.deepEqual(teamsOf(model.locations[0].rows), ["starter"]);
+  const fa = firstAction(model, "dev-build@starter");
+  assert.equal(LWORDS.talkTo(fa.name, fa.team, fa.rig), "Talk to Builder, the starter rig's lead →");
+  const kernel = buildModel({ hereName: "Office server", agents: [{ ...agents[0], id: "advisor-lead@kernel", rig: "kernel", pod: "advisor", rigLabel: "Kernel" }] });
+  assert.equal(rigName("kernel", kernel.locations[0]), "Advisor and Operator");
+  assert.deepEqual(teamsOf(kernel.locations[0].rows), [], "the kernel has its own heading, never in the line");
+});
+
+test("the wall's team heading reads the team's own name too", () => {
+  const titles = rigSections(agents).map((x) => x.title);
+  assert.ok(titles.some((t) => t.includes("Build and check")) && !titles.some((t) => t.includes("starter")), JSON.stringify(titles));
+});

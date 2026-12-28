@@ -1,5 +1,5 @@
 // The kernel IS the person's own team. On All agents its group comes first in its location,
-// open, headed "Kernel (Manager)" with one teaching line that folds after the first look.
+// open, headed "Advisor and Operator" with one teaching line that folds after the first look.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { toHtml } from "./browser/tpl-string.mjs";
@@ -13,7 +13,8 @@ const ROSTER = [agent("advisor-lead", KERNEL_RIG, "advisor"), agent("operator-ag
 const ctx = { lead: "dev-build@starter", href: (t) => (t.agent ? `/agents/${encodeURIComponent(t.agent)}` : "/"), has: () => false, store: { get: (_k, d) => d, set() {} } };
 
 test("the words", () => {
-  assert.equal(LWORDS.kernelGroup, "Kernel (Manager)");
+  // One name per team: the kernel team is "Advisor and Operator" wherever a person reads it.
+  assert.equal(LWORDS.kernelGroup, "Advisor and Operator");
   assert.equal(LWORDS.kernelTeach, "They come with OpenRig. Add more agents, or whole teams, any time.");
   assert.equal(LWORDS.talkTo("workshop-lead", "General team"), "Talk to workshop-lead, your General team's lead →");
   assert.equal(LWORDS.talkTo("dev-build", "starter", true), "Talk to dev-build, the starter rig's lead →", "a local rig by the product's word");
@@ -25,7 +26,7 @@ test("the words", () => {
 test("the same team keeps its names in the sidebar, first action and card details", () => {
   const m = buildModel({ hereName: "Rowan", agents: ROSTER.slice(0, 3) });
   const h = toHtml(treeTpl(m, {}, { ...ctx, lead: "advisor-lead@kernel" }));
-  assert.match(h, /Kernel \(Manager\)/);
+  assert.match(h, /Advisor and Operator/);
   assert.doesNotMatch(h, />kernel<|or-tree-meta">lead</);
   assert.equal(cardMeta(m.rows[0], "Rowan"), "Claude Code · Rowan");
 });
@@ -35,7 +36,7 @@ test("All agents: the kernel is the person's own team, first in its location and
   const h = toHtml(cardsTpl(m, m.rows, parseScope(""), ctx, "default"));
   const group = h.indexOf("data-kernel-team"), team = h.indexOf("dev-build");
   assert.ok(group > 0 && team > group, "the Advisor and Operator first, then the other teams' agents");
-  assert.match(h, /<div class="v2-kernel" data-kernel-team="3"><p class="v2-sub v2-kernel-head">Kernel \(Manager\)<\/p><details class="v2-teach" data-kernel-teach[^>]*><summary>What are they\?<\/summary><p>They come with OpenRig\. Add more agents, or whole teams, any time\.<\/p><\/details>/);
+  assert.match(h, /<div class="v2-kernel" data-kernel-team="3"><p class="v2-sub v2-kernel-head">Advisor and Operator<\/p><details class="v2-teach" data-kernel-teach[^>]*><summary>What are they\?<\/summary><p>They come with OpenRig\. Add more agents, or whole teams, any time\.<\/p><\/details>/);
   for (const n of ["advisor-lead", "operator-agent", "queue-worker"]) assert.ok(h.indexOf(n) > group && h.indexOf(n) < team, `${n} is in the group`);
   assert.doesNotMatch(h, /keep your rigs running/, "the teaching line says what they are, never how they work");
 });

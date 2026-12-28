@@ -295,8 +295,7 @@ describe("web UI default off (ui.enabled)", () => {
     const seen: string[] = [];
     deps.shippedStudioApps = () => [{ id: "files", name: "Files", on: true }, { id: "observatory", name: "Observatory", on: false }];
     let restarted: (v: { id: string; name: string; state: "active" }) => void = () => {};
-    const asked: unknown[] = [];
-    deps.enableStudioApp = async (id, opts) => { seen.push(id); asked.push(opts); return { app: { id, name: "Observatory", on: false }, done: new Promise((resolve) => { restarted = resolve; }) }; };
+    deps.enableStudioApp = async (id) => { seen.push(id); return { app: { id, name: "Observatory", on: false }, done: new Promise((resolve) => { restarted = resolve; }) }; };
     const auth = { Authorization: `Bearer ${TOKEN}` };
     expect((await app.request("http://127.0.0.1/api/studio/apps/shipped")).status).toBe(401);
     const listed = await app.request("http://127.0.0.1/api/studio/apps/shipped", { headers: auth });
@@ -323,8 +322,8 @@ describe("web UI default off (ui.enabled)", () => {
     expect(accepted.status).toBe(202);
     expect(await accepted.json()).toEqual({ id: "observatory", name: "Observatory", state: "restarting" });
     expect(seen).toEqual(["observatory", "observatory"]);
-    // The host's ask restarts a moment after it's answered, so the answer reaches the page before the host stops; the CLI's starts at once.
-    expect(asked).toEqual([undefined, { startAfterMs: 1_000 }]);
+    // Both asks are the same turn-on: Core says it's restarting on its event stream and waits a moment before Studio stops
+    // (announceTurningOn), which also lets the host's 202 reach its page.
     // Already on: the runtime's own report on it, even to a background ask (here it's on but failing), never an assumed "active".
     const report = { id: "files", name: "Files", state: "failed" as const, error: "files: surface entry missing (files.html)", already: true as const };
     deps.enableStudioApp = async (id) => ({ app: { id, name: "Files", on: true }, done: Promise.resolve(report) });

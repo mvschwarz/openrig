@@ -19,7 +19,7 @@ import { HOSTED_RIG } from "./agent-page.mjs";
 import { herdrAppHref } from "./agent-page.mjs";
 import { EWORDS } from "./everything.mjs";
 import { announceSignIn } from "./signin-banner.mjs";
-import { dayMonth, KERNEL_RIG, LWORDS, FILTERS, FILTER_WORDS, buildModel, rigsOf, podsOf, inFilter, needsLook, quietOffline, worstOf, stateCounts, rowsIn, parseScope, scopeKey, search, saysOf, agentsLink, hereSubOf, hereLocationOf, asksFrom, topologyOf } from "./locations.mjs";
+import { dayMonth, KERNEL_RIG, LWORDS, FILTERS, FILTER_WORDS, buildModel, rigsOf, podsOf, inFilter, needsLook, quietOffline, worstOf, stateCounts, rowsIn, parseScope, scopeKey, search, saysOf, agentsLink, hereSubOf, hereLocationOf, asksFrom, topologyOf, teamOf, teamsOf } from "./locations.mjs";
 import { cardAddress } from "./address-view.mjs";   // a network agent's card: its address under the name
 import { notesAction } from "./setup-notes.mjs";   // an agent that started without its setup notes: its card's one action
 import { walkTopology, TWORDS, studioPath } from "../../kit/topology.mjs";
@@ -433,7 +433,11 @@ function drillRows(model) {
 }
 /** A Hosted box's generic rig (agent-page.mjs HOSTED_RIG, "hosted") is never shown as a name: it reads as its machine's ("General team").
  *  @param {string} rig @param {any} l */
-const rigName = (rig, l) => rig === KERNEL_RIG ? LWORDS.kernelGroup : (rig === HOSTED_RIG && (l?.team || l?.name) ? String(l.team || l.name) : rig);
+/** A team as a person reads it: the kernel by its one name; a Hosted box's generic rig by its machine's team; any other by its spec's own
+ *  name where Core reports one (its rows' rigLabel, "Build and check"), else its rig name. l: the location its agents are under. */
+export const rigName = (/** @type {string} */ rig, /** @type {any} */ l) => rig === KERNEL_RIG ? LWORDS.kernelGroup
+  : rig === HOSTED_RIG && (l?.team || l?.name) ? String(l.team || l.name)
+  : (Array.isArray(l?.rows) ? l.rows.find((/** @type {any} */ r) => r?.rig === rig && typeof r?.rigLabel === "string" && r.rigLabel)?.rigLabel : null) || rig;
 /** An added machine's own page (the host's onMachinePage): it adds no location of its own. @param {any} ctx */
 const onMachinePage = (ctx) => typeof ctx?.has === "function" && ctx.has("onMachinePage");
 export function drillTop(/** @type {any} */ model, /** @type {string[]} */ pins, onMachine = false) {
@@ -456,7 +460,8 @@ const headTpl = (/** @type {{ crumbs?: any, kicker?: string, ic?: any, title: an
 export function firstAction(model, lead) {
   /** @type {{ r: any, team: string, rig: boolean }[]} */ const leads = [];
   for (const l of model?.locations ?? []) for (const r of l.rows ?? []) {
-    if (lead && r.id === lead && !r.net) leads.push({ r, team: String(r.rig || l.team || l.name || ""), rig: !!r.rig });
+    // A team with its own name is "your Build and check team"; only a bare rig name reads as "the starter rig".
+    if (lead && r.id === lead && !r.net) leads.push({ r, team: String(r.rigLabel || r.rig || l.team || l.name || ""), rig: !!r.rig && !r.rigLabel });
   }
   if (!leads.length) return { kind: "add" };
   const t = (/** @type {any} */ x) => { const v = Date.parse(x ?? ""); return Number.isFinite(v) ? v : -Infinity; };
@@ -468,7 +473,7 @@ export function firstAction(model, lead) {
 export function cardMeta(/** @type {import("./locations.mjs").Row} */ r, /** @type {string} */ locName) {
   const app = appName(r.app);
   // A view-only agent: "<App> · <rig> · <its machine>" (a machine its primary reaches names that machine, not the primary).
-  if (r.viewOnly) return [app, r.rig === KERNEL_RIG ? "" : r.rig, r.machine || locName].filter(Boolean).join(" · ");
+  if (r.viewOnly) return [app, r.rig === KERNEL_RIG ? "" : teamOf(r), r.machine || locName].filter(Boolean).join(" · ");
   // A network agent placed under the machine it runs on: "<App> · <that machine>", never "on the internet" under a machine.
   if (r.net && /^[rh]:/.test(r.loc)) return [app, locName].filter(Boolean).join(" · ");
   if (r.net) {
@@ -478,7 +483,7 @@ export function cardMeta(/** @type {import("./locations.mjs").Row} */ r, /** @ty
   }
   // A Hosted box's generic rig ("hosted") is left out, and so is its pod: the location's name says which team (e.g. "Claude Code ·
   // hosted · General team" on the card while the header read "Claude Code · General team").
-  return [app, r.rig === HOSTED_RIG || r.rig === KERNEL_RIG ? "" : r.rig || r.pod, locName].filter(Boolean).join(" · ");
+  return [app, r.rig === HOSTED_RIG || r.rig === KERNEL_RIG ? "" : teamOf(r) || r.pod, locName].filter(Boolean).join(" · ");
 }
 /** A network location's section line (e.g. "Chat apps · 1 · <person>'s ChatGPT"): whose each agent is and its app, each pair once
  *  ("Rosa's ChatGPT", "your Claude", "shared ChatGPT"). Left out past three pairs, where a short line would leave some out. */
@@ -541,7 +546,7 @@ export function cardsTpl(/** @type {any} */ model, /** @type {import("./location
   if (scope.kind === "all" || scope.kind === "pinned") {
     for (const l of model.locations) {
       const here = rest.filter((r) => r.loc === l.key); if (!here.length) continue;
-      // On All agents, the kernel is the person's own team: "Kernel (Manager)" comes first in its location, open,
+      // On All agents, the kernel is the person's own team: "Advisor and Operator" comes first in its location, open,
       // with one teaching line that folds after the first look. Pinned shows what the person pinned; a kernel agent that needs a look is
       // already up in "Needs a look".
       const kernel = scope.kind === "all" ? here.filter((r) => r.rig === KERNEL_RIG) : [];
@@ -552,7 +557,7 @@ export function cardsTpl(/** @type {any} */ model, /** @type {import("./location
       // network location's whose and app ("Rosa's ChatGPT"), never "0 working" (a chat agent is Active, not Working); a machine's own page
       // ("Open its page") when its cards all show here. The location's own count only for All agents unfiltered; Pinned or a filter counts
       // the cards this section shows, and its rigs and working count with them (never "12 agents" above one card).
-      const counted = scope.kind === "all" && whole ? l.rows : here, rigs = [...new Set(counted.map((/** @type {any} */ r) => r.rig).filter((r) => r && r !== KERNEL_RIG))];
+      const counted = scope.kind === "all" && whole ? l.rows : here, rigs = teamsOf(counted);
       const meta = [more ? `${mine.length - cap} more` : LWORDS.agents(counted.length), machine ? rigs.join(", ") : netWhoseApps(counted), machine ? LWORDS.working(stateCounts(counted).working) : ""].filter(Boolean).join(" · ");
       const link = more ? LWORDS.showAll(l.rows.length) : machine && scope.kind === "all" ? LWORDS.openPage : "";
       const team = kernel.length ? html`<div class="v2-kernel" data-kernel-team=${kernel.length}><p class="v2-sub v2-kernel-head">${LWORDS.kernelGroup}</p>${teachKernel()}${gridTpl(kernel, ctx, locName, size)}</div>` : nothing;
@@ -605,7 +610,7 @@ export function graphTpl(/** @type {any} */ model, /** @type {import("./location
   const side = model.locations.filter((/** @type {any} */ l) => mine(l).length ? !isMachine(l) : empties && scope.kind === "all" && !l.rows.length);
   if (!machines.length && !side.length) return html`<p class="v2-none">${scope.kind === "pinned" ? VWORDS.pinnedNone : VWORDS.noneMatch}</p>`;
   const byKey = new Map(model.locations.map((/** @type {any} */ l) => [l.key, l]));
-  const regions = [...machines.map((/** @type {any} */ l) => ({ key: l.key, title: l.name, sub: l.sub ?? "", rigs: rigsOf(mine(l), ctx.lead).map((g) => ({ key: `${l.key}|${g.rig}`, name: g.rig || "—", rows: g.rows })) })),
+  const regions = [...machines.map((/** @type {any} */ l) => ({ key: l.key, title: l.name, sub: l.sub ?? "", rigs: rigsOf(mine(l), ctx.lead).map((g) => ({ key: `${l.key}|${g.rig}`, name: rigName(g.rig, l) || "—", rows: g.rows })) })),
     ...side.map((/** @type {any} */ l) => ({ key: l.key, title: l.name, sub: l.sub ?? "", rigs: [], loose: mine(l) }))];
   const lay = layoutGraph(regions, ctx.lead);
   const px = (/** @type {{ x: number, y: number, w?: number, h?: number }} */ b) => `left:${Math.round(b.x)}px;top:${Math.round(b.y)}px${b.w ? `;width:${Math.round(b.w)}px` : ""}${b.h ? `;height:${Math.round(b.h)}px` : ""}`;

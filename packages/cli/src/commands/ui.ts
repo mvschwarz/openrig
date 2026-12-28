@@ -271,6 +271,11 @@ export function uiCommand(depsOverride?: UiDeps): Command {
       }
     });
 
+  /** " Open it: <Studio>/apps/<id>", or nothing when Core gave no plain http(s) address for Studio. */
+  const appLink = (url: unknown, id: string) => {
+    let base: URL; try { base = new URL(String(url ?? "")); } catch { return ""; }
+    return /^https?:$/.test(base.protocol) ? ` Open it: ${base.origin}${base.pathname.replace(/\/+$/, "")}/apps/${encodeURIComponent(id)}` : "";
+  };
   // Turn on an app the Studio already ships (Observatory and Herdr ship off): the daemon restarts the Studio with it on (an app that
   // brings a provider only starts with the Studio), and the answer is the Studio's report on it, as install-app's is.
   cmd.command("enable-app <id>")
@@ -283,7 +288,7 @@ export function uiCommand(depsOverride?: UiDeps): Command {
       try {
         const client = new DaemonClient(getDaemonUrl(status));
         await client.assertLocalOwner();
-        const response = await client.post<{ id?: string; name?: string; state?: "active" | "failed" | "pending"; error?: string; missing?: string[]; already?: boolean; message?: string }>(
+        const response = await client.post<{ id?: string; name?: string; state?: "active" | "failed" | "pending"; error?: string; missing?: string[]; already?: boolean; message?: string; url?: string }>(
           "/api/studio/apps/enable", { id }, { headers: operatorAuthHeaders(), timeoutMs: 180_000 });
         const data = response.data;
         if (response.status !== 200 || !data?.state) {
@@ -294,8 +299,9 @@ export function uiCommand(depsOverride?: UiDeps): Command {
           + (data.missing?.length ? ` (missing: ${data.missing.join(", ")})` : "") + ".");
         // Configured but not confirmed by the running Studio (still starting, or no fresh report yet): never "already on".
         else if (data.state === "pending") console.log(`${data.name} is on, but Studio hasn't confirmed it's running yet. Open Apps in a moment.`);
-        else if (data.already) console.log(`${data.name} is already on in Studio's Apps.`);
-        else console.log(`${data.name} is on in Studio's Apps. Studio restarted to start it; open pages reconnect by themselves.`);
+        // The app's own link, when Core gives Studio's address: an agent hands it to the person ("Open it: …/apps/observatory").
+        else if (data.already) console.log(`${data.name} is already on in Studio's Apps.${appLink(data.url, data.id ?? id)}`);
+        else console.log(`${data.name} is on in Studio's Apps. Studio restarted to start it; open pages reconnect by themselves.${appLink(data.url, data.id ?? id)}`);
         if (data.state === "failed") process.exitCode = 1;
       } catch (error) {
         if (options.json && renderCaughtTransportError(error, true)) { process.exitCode = 1; return; }
