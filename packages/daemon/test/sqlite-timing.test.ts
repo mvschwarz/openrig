@@ -149,8 +149,8 @@ describe("SQLite timing spans", () => {
   it("does not mark a slow read with .main_file_changed for a checkpoint just before it", () => {
     const d = db(true);
     d.prepare("INSERT INTO t (v) VALUES (?)").run("x");
-    record();
     d.pragma("wal_checkpoint(TRUNCATE)");   // writes the main file now, right before the slow read
+    record();   // observe the read, not the setup checkpoint, which can itself be slow
     d.prepare("SELECT hold_ms(260)").get();
     expect(spans.map((s) => s.site)).toEqual(["sqlite.get.select"]);
     d.close();

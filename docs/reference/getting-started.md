@@ -225,15 +225,15 @@ agent doing the setup. These use this release's tag:
 
 ```sh
 # Claude Code
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.8.4/skills/rigs" --skill rigs --agent claude-code
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.8.5/skills/rigs" --skill rigs --agent claude-code
 
 # Codex
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.8.4/skills/rigs" --skill rigs --agent codex
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.8.5/skills/rigs" --skill rigs --agent codex
 # OMP (Oh My Pi): the pi target installs to .agents/skills, which OMP reads
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.8.4/skills/rigs" --skill rigs --agent pi
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.8.5/skills/rigs" --skill rigs --agent pi
 ```
 
-**OMP:** this pin installs the shared skill only. The `v0.8.4` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
+**OMP:** this pin installs the shared skill only. The `v0.8.5` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
 but complete setup from OMP has not been verified. OMP isn't a kernel provider; Claude Code or Codex must still be
 signed in. To invoke the skill in OMP, type `/skill:rigs`; if OMP was already open when you installed it, type
 `/reload-plugins` first.
@@ -262,11 +262,11 @@ You can also read [`skills/rigs/SKILL.md`](../../skills/rigs/SKILL.md) directly.
 preview prints what the script will do and changes nothing:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.4/scripts/install.sh | sh -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.5/scripts/install.sh | sh -s -- --dry-run
 ```
 
 The same command without `--dry-run`,
-`curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.4/scripts/install.sh | sh`, installs the
+`curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.5/scripts/install.sh | sh`, installs the
 latest published `@openrig/cli` with `npm install -g`, runs the Node.js and SQLite check if the installed checker is
 present (otherwise it reports the check skipped), then runs `rig setup --dry-run` and `rig setup`. On its own,
 `rig setup` checks both Claude Code and Codex and may install a missing one, as described below. To set up only the
@@ -1137,6 +1137,27 @@ the lifecycle API without booting a new kernel, then stop the remaining rigs.
 | OpenRig's home moved (a new `HOME`, account or machine), and restoring an existing rig reports that no rig was found | A shell that exports `OPENRIG_HOME` (legacy `RIGGED_HOME`) or `OPENRIG_DB` still points `rig` and any daemon it starts at the old home, and a daemon started there makes an empty home at that path. Run `rig daemon stop` from that shell first. Then point `OPENRIG_HOME` at the new home folder and `OPENRIG_DB` at the database file in it, or unset them (an unset `OPENRIG_HOME` follows `HOME`), and start the daemon again. A seat whose saved folder isn't on this machine starts in another folder, which the restore names when it can read the seat's terminal; to choose the folder, run `rig up <rig> --existing --cwd <dir>`. |
 | Launch reports no usable snapshot | Inspect the existing rig and retained project files, then follow the same-seat recovery below. |
 | Work is waiting on a prompt or decision | Read the row, transition and named prompt; preserve the obligation until the missing decision arrives. |
+
+**After a hard kill** (the machine lost power, or every process was killed): bring the seats back on the safe path first.
+
+1. `rig up <rig> --existing`. It restores the rig as a whole from its latest usable snapshot, resuming each seat's
+   conversation where its restore policy allows: `resume_if_possible`, an agent seat's default. A seat set to
+   `relaunch_fresh` or `checkpoint_only` starts fresh without trying.
+2. For any seat it can't bring back, `rig launch <rig> <seat>`, one seat per command. It resumes that seat's current
+   recorded conversation under the same policy; after a hard kill, the same conversations came back. It needs a
+   usable snapshot too: if the rig has none, take one with `rig snapshot <rig>` first (launch's refusal says the same).
+3. Only for a seat with no conversation to resume: `rig seat launch <seat> --fresh --recap --reason "<why>"`, which starts a new
+   conversation. It needs the seat's saved startup context and refuses without it; then the original session has to be
+   restored by hand. `--recap` adds a recap of the seat's earlier session when its record can be read (Claude Code and Codex);
+   when it can't, the seat still starts fresh, with a warning that no recap was sent.
+
+None of these starts a second copy of a seat that's still running. `rig up --existing` refuses a rig with live sessions
+("has live sessions"), `rig launch` leaves a running seat as it is, and `rig seat launch --fresh` refuses a live seat
+unless you add `--stop`.
+
+A fresh Claude seat on the same home and folder can still recall things on its own: Claude Code keeps an automatic
+memory per project folder (under `~/.claude/projects/<folder>/memory/`, as Claude Code 2.1.330 does), apart from the
+recap OpenRig gives it. What it recalls from there may be older than the recap.
 
 **When the shared kernel dashboard is missing.** The dashboard runs in the
 kernel's `operator.human` terminal seat. Restoring the Operator, your Advisor and

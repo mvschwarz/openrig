@@ -25,7 +25,7 @@ import { isAbsolute, join } from "node:path";
 import { hostname as osHostname, userInfo } from "node:os";
 import { connect } from "node:net";
 import { getOpenRigHome, normalizeOpenRigUrl, readOpenRigUrl } from "../openrig-compat.js";
-import { addHostEntry, allRegistryEntries, updateHostEntry, removeHostEntry, removePairingTokenFile, recordPairingTokenFile, undoPairingTokenFile, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, hostDisplayTarget, resolveHost, resolveRemoteBearer, hostRequestHeaders, isPullReceiverEntry, isReverseEntry, type HostEntry, type HttpHostEntry, type RegistryEntry, type ReverseHostEntry } from "../host-registry.js";
+import { addHostEntry, allRegistryEntries, selectableHostEntries, updateHostEntry, removeHostEntry, removePairingTokenFile, recordPairingTokenFile, undoPairingTokenFile, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, hostDisplayTarget, resolveHost, resolveRemoteBearer, hostRequestHeaders, isPullReceiverEntry, isReverseEntry, type HostEntry, type HttpHostEntry, type RegistryEntry, type ReverseHostEntry } from "../host-registry.js";
 import { headersFileOpenToOthers, readHostHeaders, redirectNotFollowed } from "@openrig/daemon/host-headers";
 import { runCrossHostCommand, type CrossHostResult } from "../cross-host-executor.js";
 import { recordHostObservation, loadHostBindings, describeBindingConflict, defaultHostBindingsPath, type HostObservationOutcome } from "../host-bindings.js";
@@ -741,7 +741,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
           process.exitCode = 1;
           return;
         }
-        const ids = loaded.registry.hosts.map((h) => h.id);
+        const ids = selectableHostEntries(loaded.registry).map((h) => h.id);
         if (!ids.includes(id)) {
           console.error(
             `cannot select '${id}': not a registered host id. Registered: ${ids.length > 0 ? ids.join(", ") : "(none)"}. Add it first: rig host add --id ${id} --transport <ssh|http> ... (or select 'local').`,
@@ -1295,6 +1295,10 @@ A create whose outcome was unknown is retried only with the --id it printed, nev
             else console.error(outcome === "denied" ? "The pairing was denied on this machine. Nothing was handed over."
               : outcome === "expired" ? "The attempt expired before it was approved. Make a new one on the home machine."
               : outcome === "unknown" ? "This link's outcome isn't known. Check rig host dial-home --status before trying again."
+              // The connection never opened: what answered instead, and that the link command wasn't used (nothing reached the home).
+              : outcome === "unreached" && st.lastLink?.why
+                ? `The link didn't start: ${st.lastLink.why}`
+              : outcome === "not-opened" && st.lastLink?.why ? `The link didn't start: ${st.lastLink.why}`
               : st.lastLink?.attempt === opts.attempt.trim() && st.lastLink.why
                 ? `The link didn't complete (${outcome}): this machine refused the pairing. ${st.lastLink.why} Then make a new link command on the home machine: this one was used.`
                 : `The link didn't complete (${outcome}). If the attempt is still open on the home machine, try again; otherwise make a new one there.`);
