@@ -27,6 +27,7 @@ const ctx = {
     H.reads++;
     const snapshot = H.messages.slice(), failing = H.fail, hold = H.hold; H.hold = null;
     if (hold) await hold;
+    if (H.holdAll) await H.holdAll;   // holdAll: every read waits until it's released (a page's first read, with whatever reads open with it)
     if (failing) return { ok: false, why: "Core isn't answering." };
     // readOnce: the next read answers ok with this record instead (a short or empty answer).
     const once = H.readOnce; H.readOnce = null; if (once) return { ok: true, canSend: H.canSend, messages: once(snapshot) };
@@ -219,6 +220,26 @@ window.harness.run = async () => {
   const sentBeforeReq = H.sent.length; h.ta().value = "Please look at the label"; h.ta().dispatchEvent(new Event("input")); sendBtn().click(); await h.wait(50);
   check("typing off: Send goes as a request, never into the conversation", H.requests.at(-1) === "Please look at the label" && H.sent.length === sentBeforeReq && h.ta().value === "", `${JSON.stringify(H.requests)} ${H.sent.length - sentBeforeReq}`);
   check("typing off: still ticked and locked after a send", req()?.checked && req()?.disabled);
+  // Send fails open. A caller that doesn't know yet (another machine's page passes no canSend): while the first read is out the box is never
+  // request-only, and Send works, as a plain message; only a successful read saying the agent can't take one makes it request-only. A read
+  // that fails never turns Send off or drops a submit.
+  { let release = () => {}; H.canSend = true; h.leave(); _forgetConversations(); await h.wait(30); H.holdAll = new Promise((r) => { release = r; });
+    const readsB = H.reads, opening = h.open({ request, canSend: undefined }); await h.wait(60);
+    const sentB = H.sent.length, reqB = H.requests.length; h.ta().value = "quick words"; h.ta().dispatchEvent(new Event("input")); sendBtn()?.click(); await h.wait(60);
+    check("while it's read: unticked, and Send sends the words as a message, never a request", H.reads > readsB && !!req() && !req().checked && !req().disabled && H.sent.at(-1) === "quick words" && H.sent.length === sentB + 1 && H.requests.length === reqB && h.ta().value === "", `reads ${H.reads - readsB} ${req()?.checked} ${H.sent.length - sentB} ${H.requests.length - reqB} ${h.ta().value}`);
+    H.holdAll = null; release(); await opening; await h.wait(60);
+    check("once read (it takes messages): still unticked, and Send is free", !req().checked && sendBtn()?.disabled === false, `${req()?.checked} ${sendBtn()?.disabled}`); }
+  { let release = () => {}; H.canSend = false; h.leave(); _forgetConversations(); await h.wait(30); H.holdAll = new Promise((r) => { release = r; });
+    const opening = h.open({ request, canSend: undefined }); await h.wait(60);
+    check("a caller that doesn't know: unticked and Send on while it reads", !!req() && !req().checked && sendBtn()?.disabled === false, `${req()?.checked} ${sendBtn()?.disabled}`);
+    H.holdAll = null; release(); await opening; await h.wait(60);
+    check("only a read saying it can't take a message makes the box request-only", req()?.checked && req()?.disabled && sendBtn()?.disabled === false, `${req()?.checked} ${sendBtn()?.disabled}`); }
+  { H.canSend = true; H.fail = true; h.leave(); _forgetConversations(); await h.open({ request, canSend: undefined }); await h.wait(60);
+    const sentB = H.sent.length, reqB = H.requests.length; h.ta().value = "still goes"; h.ta().dispatchEvent(new Event("input"));
+    check("a read that fails: Send stays on", sendBtn()?.disabled === false && !h.ta().disabled, `${sendBtn()?.disabled} ${h.ta().disabled}`);
+    sendBtn()?.click(); await h.wait(60);
+    check("a read that fails: the words go as a message, never dropped", H.sent.at(-1) === "still goes" && H.sent.length === sentB + 1 && H.requests.length === reqB, `${H.sent.length - sentB} ${H.requests.length - reqB}`);
+    H.fail = false; }
   H.canSend = true; h.leave(); _forgetConversations(); await h.open({ request });
   check("typing on: 'Send as a queue request' is there, unticked and free", !!req() && !req().checked && !req().disabled);
   const reqBefore = H.requests.length; h.ta().value = "plain hello"; h.ta().dispatchEvent(new Event("input")); sendBtn().click(); await h.wait(50);

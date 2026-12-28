@@ -33,7 +33,7 @@ test("the page: Conversation is the same conversation() as a local agent's, Work
   const fn = page.slice(page.indexOf("export async function machineAgent("), page.indexOf("\n}\n", page.indexOf("export async function machineAgent(")));
   // One Conversation: the local conversation(), its reads and send through home's Core; the gap line and the command where
   // that machine's OpenRig can't serve it.
-  assert.match(fn, /if \(tab === "conv"\) \{[\s\S]*?if \(!probe \|\| probe\.ok === false \|\| probe\.supported !== true \|\| typeof ui\?\.conversation !== "function"\) \{ gap\(\); return; \}[\s\S]*?return ui\.conversation\(slot, \{ \.\.\.a, id: route\.agent, seat \}, route, ctx, signal, \{ canSend: false, api: pairedConversationApi\(ctx, who, \{ onSession \}\), request \}\);/,
+  assert.match(fn, /if \(tab === "conv"\) \{[\s\S]*?if \(!probe \|\| probe\.ok === false \|\| probe\.supported !== true \|\| typeof ui\?\.conversation !== "function"\) \{ gap\(\); return; \}[\s\S]*?return ui\.conversation\(slot, \{ \.\.\.a, id: route\.agent, seat \}, route, ctx, signal, \{ api: pairedConversationApi\(ctx, who, \{ onSession \}\), request \}\);/,
     "the same Conversation as a local agent's, else the gap line and the command");
   assert.doesNotMatch(fn, /drawSeatTalk|drawPairedCurrent/, "no separate log card or Talk form");
   assert.match(fn, /if \(tab === "work"\) return drawSeatWork\(el\.querySelector\("\[data-seat-work-slot\]"\), who, ctx, signal\);/);
