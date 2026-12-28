@@ -4,7 +4,7 @@
     "openrig": {
       "type": "stdio",
       "command": "rig",
-      "args": ["mcp", "serve", "--front-door"]
+      "args": ["mcp", "serve", "--front-door", "--tool-profile", "lean"]
     }
   }
 }

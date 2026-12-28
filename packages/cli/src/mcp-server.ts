@@ -960,7 +960,11 @@ function externalTools(external: NonNullable<McpAccess["external"]>): Set<string
  *  credential that names several seats, and it calls no daemon route (it lists the seats and signs a handle). */
 export const MCP_OPERATIONS: ReadonlyArray<{ tool: string; routes: readonly string[]; effect: "read" | "additive" | "destructive"; access: McpAccessClass;
   /** Callable only over authenticated HTTP: the stdio server would always refuse it, so it doesn't list it. */
-  httpOnly?: true }> = [
+  httpOnly?: true;
+  /** In the lean tool profile (rig mcp serve --tool-profile lean): what a person's own assistant uses to hand the team work,
+   *  follow it, read what it returns, answer the team's questions and a seat's permission ask, and message a seat or a rig's
+   *  chat without a seat of its own. */
+  lean?: true }> = [
   { tool: "rig_up", routes: ["POST /api/up"], effect: "destructive", access: "owner" },
   { tool: "rig_down", routes: ["POST /api/down"], effect: "destructive", access: "owner" },
   { tool: "rig_ps", routes: ["GET /api/ps"], effect: "read", access: "work" },
@@ -975,36 +979,43 @@ export const MCP_OPERATIONS: ReadonlyArray<{ tool: string; routes: readonly stri
   { tool: "rig_agent_validate", routes: ["POST /api/agents/validate"], effect: "read", access: "owner" },
   { tool: "rig_rig_validate", routes: ["POST /api/rigs/import/validate"], effect: "read", access: "owner" },
   { tool: "rig_rig_nodes", routes: ["GET /api/rigs/:rigId/nodes"], effect: "read", access: "work" },
-  { tool: "rig_send", routes: ["POST /api/transport/send"], effect: "destructive", access: "work" },
+  { tool: "rig_send", routes: ["POST /api/transport/send"], effect: "destructive", access: "work", lean: true },
   { tool: "rig_capture", routes: ["POST /api/transport/capture"], effect: "read", access: "work" },
-  { tool: "rig_chatroom_send", routes: ["POST /api/rigs/:rigId/chat/send"], effect: "additive", access: "work" },
+  { tool: "rig_chatroom_send", routes: ["POST /api/rigs/:rigId/chat/send"], effect: "additive", access: "work", lean: true },
   { tool: "rig_chatroom_watch", routes: ["GET /api/rigs/:rigId/chat/history"], effect: "read", access: "work" },
   { tool: "rig_add", routes: ["POST /api/rigs/:rigId/pods/:podNamespace/members"], effect: "additive", access: "owner" },
   { tool: "rig_network_request", routes: ["GET /api/network/bindings", "POST /api/network/bindings/:id/requests"], effect: "additive", access: "work" },
-  { tool: "rig_queue_create", routes: ["POST /api/queue/create", "GET /api/queue/:qitemId", "GET /api/attention"], effect: "additive", access: "work" },
-  { tool: "rig_queue_show", routes: ["GET /api/queue/:qitemId", "GET /api/queue/:qitemId/transitions", "GET /api/queue/list", "GET /api/config/:key", "POST /api/queue/answer-conversations/:conversationId/:action"], effect: "read", access: "work" },
-  { tool: "rig_queue_list", routes: ["GET /api/queue/list"], effect: "read", access: "work" },
+  { tool: "rig_queue_create", routes: ["POST /api/queue/create", "GET /api/queue/:qitemId", "GET /api/attention"], effect: "additive", access: "work", lean: true },
+  { tool: "rig_queue_show", routes: ["GET /api/queue/:qitemId", "GET /api/queue/:qitemId/transitions", "GET /api/queue/list", "GET /api/config/:key", "POST /api/queue/answer-conversations/:conversationId/:action"], effect: "read", access: "work", lean: true },
+  { tool: "rig_queue_list", routes: ["GET /api/queue/list"], effect: "read", access: "work", lean: true },
   { tool: "rig_queue_wait", routes: ["GET /api/queue/wait"], effect: "read", access: "work" },
-  { tool: "rig_queue_claim", routes: ["POST /api/queue/:qitemId/claim"], effect: "destructive", access: "work" },
-  { tool: "rig_queue_update", routes: ["POST /api/queue/:qitemId/update"], effect: "destructive", access: "work" },
+  { tool: "rig_queue_claim", routes: ["POST /api/queue/:qitemId/claim"], effect: "destructive", access: "work", lean: true },
+  { tool: "rig_queue_update", routes: ["POST /api/queue/:qitemId/update"], effect: "destructive", access: "work", lean: true },
   { tool: "rig_environment_export", routes: ["GET /api/queue/:qitemId", "POST /api/environments/:bindingId/export"], effect: "additive", access: "work", httpOnly: true },
   { tool: "rig_startup_proof_submit", routes: ["POST /api/activity/hooks"], effect: "additive", access: "grant" },
   { tool: "rig_telemetry_events", routes: ["GET /api/telemetry/v1/events"], effect: "read", access: "owner" },
-  { tool: "rig_whoami", routes: ["GET /api/whoami"], effect: "read", access: "work" },
-  { tool: "rig_team", routes: ["GET /api/rigs/:rigId", "GET /api/rigs/:rigId/nodes", "GET /healthz", "GET /api/queue/hosted-members"], effect: "read", access: "work" },
+  { tool: "rig_whoami", routes: ["GET /api/whoami"], effect: "read", access: "work", lean: true },
+  { tool: "rig_team", routes: ["GET /api/rigs/:rigId", "GET /api/rigs/:rigId/nodes", "GET /healthz", "GET /api/queue/hosted-members"], effect: "read", access: "work", lean: true },
   { tool: "rig_slices", routes: ["GET /api/slices"], effect: "read", access: "workspace" },
   { tool: "rig_mission", routes: ["GET /api/missions/:missionId"], effect: "read", access: "workspace" },
   { tool: "rig_context_pack", routes: ["GET /api/context-packs/library/by-ref"], effect: "read", access: "workspace" },
   { tool: "rig_context_get", routes: ["GET /api/context-packs/library/resolve-address"], effect: "read", access: "workspace" },
-  { tool: "rig_artifact_read", routes: ["GET /api/queue/:qitemId", "GET /api/files/roots", "GET /api/files/read", "GET /api/files/asset"], effect: "read", access: "work" },
+  { tool: "rig_artifact_read", routes: ["GET /api/queue/:qitemId", "GET /api/files/roots", "GET /api/files/read", "GET /api/files/asset"], effect: "read", access: "work", lean: true },
   { tool: "rig_question_list", routes: ["GET /api/attention", "GET /api/queue/:qitemId"], effect: "read", access: "person" },
   { tool: "rig_question_answer", routes: ["GET /api/attention", "GET /api/queue/:qitemId", "POST /api/mission-control/action"], effect: "destructive", access: "person" },
   { tool: "rig_human_decision_room", routes: ["GET /api/queue/:qitemId", "GET /api/gateway/human/:entityId/decision-room"], effect: "read", access: "work" },
   { tool: "rig_queue_decide", routes: ["POST /api/queue/:qitemId/delegated-decision"], effect: "destructive", access: "work" },
   { tool: "rig_queue_handoff", routes: ["POST /api/queue/:qitemId/handoff", "GET /api/attention"], effect: "destructive", access: "work" },
   { tool: "rig_queue_unclaim", routes: ["POST /api/queue/:qitemId/unclaim"], effect: "destructive", access: "work" },
-  { tool: "rig_seat_decide_permission", routes: ["POST /api/activity/permission-requests/:askId/decide"], effect: "destructive", access: "work" },
+  { tool: "rig_seat_decide_permission", routes: ["POST /api/activity/permission-requests/:askId/decide"], effect: "destructive", access: "work", lean: true },
 ];
+
+/** The stdio server's tool profiles. full lists every tool its connection may use; lean lists only the operations marked
+ *  lean. A profile chooses what's listed, never what's authorized, and it's independent of --front-door, which chooses
+ *  the instructions. Over HTTP the grant decides, and the profile isn't applied. */
+export const MCP_TOOL_PROFILES = ["full", "lean"] as const;
+export type McpToolProfile = typeof MCP_TOOL_PROFILES[number];
+const LEAN_PROFILE_NOTE = "This server lists OpenRig's lean tool set; rig mcp serve --tool-profile full lists every tool.";
 
 /** How a member works its inbox, and asks a person while keeping the work: one versioned text, carried in this server's
  *  instructions and quoted in docs/reference/hosted-members.md. Change it here, bump the version, and update the quote. */
@@ -1157,8 +1168,15 @@ function offeredTools(access: McpAccess | undefined): (tool: string) => boolean 
   };
 }
 
-function instructionsFor(access: McpAccess | undefined, frontDoor = false): string {
+function instructionsFor(access: McpAccess | undefined, frontDoor = false, lean = false): string {
   if (access?.readOnly) return ["This connection offers read operations only.", ...sharedInstructions(offeredTools(access))].join("\n");
+  if (lean) {
+    // The lean set has no handoff, wait or decision tools, so the member's lines name only what it lists.
+    const has = (tool: string) => MCP_OPERATIONS.some((op) => op.tool === tool && op.lean);
+    const base = frontDoor ? FRONT_DOOR_INSTRUCTIONS
+      : [...sharedInstructions(has), MEMBER_WORKFLOW.replace(", or hand it on (rig_queue_handoff)", "")].join("\n");
+    return `${base}\n${LEAN_PROFILE_NOTE}`;
+  }
   if (!access?.external) {
     const base = frontDoor ? FRONT_DOOR_INSTRUCTIONS : INSTRUCTIONS;
     if (access?.room) return `${base}\n${ROOM_INSTRUCTION}`;
@@ -1357,8 +1375,11 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   seats?: readonly string[];
   /** The credential's secret that rig_join's handles are signed with, so a handle verifies only for the credential that was
    *  given it: an HTTP grant's token digest. Without it, the stdio server uses this home's terminal token. */
-  handleKey?: string } = {}): McpServer {
-  const coreInstructions = instructionsFor(options.access, options.frontDoor === true);
+  handleKey?: string;
+  /** The stdio server's tool profile (rig mcp serve --tool-profile; default full). Not applied over HTTP or to a grant. */
+  toolProfile?: McpToolProfile } = {}): McpServer {
+  const leanProfile = options.toolProfile === "lean" && options.requestSignal === undefined && !options.access;
+  const coreInstructions = instructionsFor(options.access, options.frontDoor === true, leanProfile);
   const introduction = options.instructions?.introduction;
   const server = new McpServer({
     name: "openrig",
@@ -1485,7 +1506,8 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   const overHttp = options.requestSignal !== undefined;
   const granted = offeredTools(access);
   const httpOnlyTools = new Set(MCP_OPERATIONS.filter((op) => op.httpOnly).map((op) => op.tool));
-  const offered = (tool: string): boolean => granted(tool) && (overHttp || !httpOnlyTools.has(tool));
+  const leanTools = new Set(MCP_OPERATIONS.filter((op) => op.lean).map((op) => op.tool));
+  const offered = (tool: string): boolean => granted(tool) && (overHttp || !httpOnlyTools.has(tool)) && (!leanProfile || leanTools.has(tool));
   /** A tool's arguments with its HTTP-only ones (`http`) listed only over HTTP. On stdio the schema is loose instead, so an
    *  HTTP-only argument a caller still sends reaches the handler and is refused as before, never silently dropped. */
   const withHttpArgs = <S extends z.ZodRawShape, H extends z.ZodRawShape>(shape: S, http: H) => {
