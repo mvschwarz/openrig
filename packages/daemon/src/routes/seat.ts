@@ -624,7 +624,7 @@ function seatLifecycleStatus(code: string): 400 | 404 | 409 | 422 | 500 | 502 {
     || code === "missing_home" || code === "invalid_home" || code === "missing_expectation" || code === "invalid_operation_id"
     || code === "plan_required" || code === "missing_env" || code === "invalid_env") return 400;
   if (code === "seat_not_found") return 404;
-  if (code === "tmux_probe_failed") return 502;
+  if (code === "tmux_probe_failed" || code === "scope_stop_failed") return 502;
   // #3253: a seat whose process limit can't be applied; only an unverified check may pass on retry (409).
   if (code === "process_limits_unsupported" || code === "process_limits_setup" || code === "process_limits_invalid") return 422;
   if (code === "launch_unavailable" || code === "runtime_adapter_missing" || code === "launch_failed" || code === "startup_failed"
@@ -982,13 +982,14 @@ export function fleetDeps(c: { get(key: never): unknown }): FleetDeps {
       const readPane = () => transport.waitUntilIdle(sessionName, 5_000, opts.signal,
         { singleObservation: true, ...(opts.paneOnly ? { readinessFromPaneOnly: true as const } : {}) });
       const read = await readPane();
-      if (!read.ok) return { state: read.activity.state, detail: read.error };
+      if (!read.ok) return { state: read.activity.state, detail: read.error,
+        ...(read.activity.reason === "no_observation_in_time" ? { timedOut: true as const } : {}) };
       // Under the lease, idle also needs the input box itself to read empty: the pane can read idle from its mode footer
       // with a draft in the box above it. Then the pane once more: a prompt submitted between the two readings leaves an
       // empty box while its turn runs, and that turn shows in the pane's frame or in its fresh runtime hook.
       if (opts.paneOnly) {
         const box = await transport.claudeComposerEmpty(sessionName);
-        if (!box.empty) return { state: "draft", detail: box.detail };
+        if (!box.empty) return { state: "draft", detail: box.detail, ...(box.unrecordedVersion ? { unrecordedVersion: box.unrecordedVersion } : {}) };
         const again = await readPane();
         if (!again.ok) return { state: again.activity.state, detail: again.error };
       }
@@ -1083,6 +1084,7 @@ seatRoutes.post("/stop/:seatRef", async (c) => {
     seatRef: c.req.param("seatRef")!,
     reason: typeof body["reason"] === "string" ? body["reason"] : "",
     operator,
+    ...(body["stopScopes"] === true ? { stopScopes: true } : {}),
     ...(Object.prototype.hasOwnProperty.call(body, "expected") ? { expected: body["expected"] } : {}),
   });
   if (result.ok) return c.json(result);

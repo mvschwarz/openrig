@@ -229,10 +229,9 @@ rig gateway default alice
 ### Step 3: Activate Daemon
 When bindings or secrets files change, restart the daemon process:
 ```bash
-rig daemon stop
-rig daemon start
+rig daemon restart
 ```
-*(OpenRig does not provide a `rig daemon restart` command).*
+It goes through the OS manager when `rig daemon startup on` registered the daemon, and is a stop then a start otherwise.
 
 ### Step 4: Verify Readiness & Status
 ```bash
