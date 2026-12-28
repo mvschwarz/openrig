@@ -231,7 +231,7 @@ describe("restoring a recorded same-node rename from an older snapshot", () => {
     }
   });
 
-  it.each(["node", "pod", "down", "delete", "release"] as const)("%s preserves pending-rename recovery when its files conflict", async operation => {
+  it.each(["node", "pod", "down", "delete", "release"] as const)("%s preserves recovery and the stop-or-remove contract when files conflict", async operation => {
     const f = await setup("codex", true, true);
     mkdirSync(f.tree("build-worker"));
     writeFileSync(join(f.tree("build-worker"), "RECAP.md"), "conflicting tree\n");
@@ -240,13 +240,14 @@ describe("restoring a recorded same-node rename from an older snapshot", () => {
       : operation === "pod" ? await f.lifecycle.shrinkPod(f.rig.id, "build")
       : operation === "release" ? await f.lifecycle.releaseRig(f.rig.id, { delete: true })
       : await f.teardown.teardown(f.rig.id, { delete: operation === "delete", snapshot: false, force: true });
-    expect(JSON.stringify(result)).toContain("Seat path move is unfinished");
+    if (operation === "down") expect(result).toMatchObject({ errors: [], deleted: false });
+    else expect(JSON.stringify(result)).toContain("Seat path move is unfinished");
     expect(f.rigRepo.getRig(f.rig.id)?.nodes.map(node => node.id)).toContain(f.node.id);
     expect(db.prepare("SELECT path_moves_pending AS pending FROM seat_renames").get()).toEqual({ pending: 1 });
     expect(readFileSync(join(f.tree("dev-worker"), "RECAP.md"), "utf8")).toBe("earned position decisions\n");
   });
 
-  it.each(["node", "pod", "down", "delete", "release"] as const)("%s finishes pending moves under the lifecycle lease before removal", async operation => {
+  it.each(["node", "pod", "down", "delete", "release"] as const)("%s keeps pending moves for a stop and finishes them before removal", async operation => {
     const f = await setup("codex", true, true);
     if (operation === "release") db.prepare("UPDATE sessions SET origin='claimed' WHERE node_id=?").run(f.node.id);
     const result = operation === "node" ? await f.lifecycle.removeNode(f.rig.id, "build.worker")
@@ -254,10 +255,18 @@ describe("restoring a recorded same-node rename from an older snapshot", () => {
       : operation === "release" ? await f.lifecycle.releaseRig(f.rig.id, { delete: true })
       : await f.teardown.teardown(f.rig.id, { delete: operation === "delete", snapshot: false, force: true });
     expect(JSON.stringify(result)).not.toContain("Seat path move is unfinished");
+    if (operation === "down") {
+      expect(result).toMatchObject({ errors: [], deleted: false });
+      expect(db.prepare("SELECT path_moves_pending AS pending FROM seat_renames").get()).toEqual({ pending: 1 });
+      expect(readFileSync(join(f.tree("dev-worker"), "RECAP.md"), "utf8")).toBe("earned position decisions\n");
+      expect(existsSync(f.tree("build-worker"))).toBe(false);
+      expect(f.rigRepo.getRig(f.rig.id)?.nodes.map(node => node.id)).toContain(f.node.id);
+      return;
+    }
     expect(db.prepare("SELECT path_moves_pending AS pending FROM seat_renames").get()).toEqual({ pending: 0 });
     expect(existsSync(f.tree("dev-worker"))).toBe(false);
     expect(readFileSync(join(f.tree("build-worker"), "RECAP.md"), "utf8")).toBe("earned position decisions\n");
-    if (operation !== "down") expect(f.rigRepo.getRig(f.rig.id)?.nodes.map(node => node.id) ?? []).not.toContain(f.node.id);
+    expect(f.rigRepo.getRig(f.rig.id)?.nodes.map(node => node.id) ?? []).not.toContain(f.node.id);
     if (operation === "delete" || operation === "release") {
       const replacementRig = f.rigRepo.createRig(f.rig.name);
       expect(() => f.rigRepo.addNode(replacementRig.id, "dev.worker", { runtime: "codex" })).not.toThrow();
