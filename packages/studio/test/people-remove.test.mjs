@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHost, attachHost } from "../server/host.mjs";
-import { REMOVE_WORDS, removeRefusal } from "../server/remove-person.mjs";
+import { REMOVE_WORDS, removeRefusal, configuredCustomer, recordRemoval } from "../server/remove-person.mjs";
 import { machineList, peopleTpl, PWORDS } from "../web/places/people/index.mjs";
 import { toHtml } from "./browser/tpl-string.mjs";
 
@@ -48,7 +48,8 @@ test("anyone here removes a person: Core removes them, People no longer lists th
 test("Core's refusals are said as they are, and nothing is removed: open work, work it couldn't check, a rig failure", async (t) => {
   for (const [refuse, status, why] of [
     ['refused: refusing to remove "sam" — 1 in-flight item(s) would be orphaned:', 409, REMOVE_WORDS.busy("Sam")],
-    ["refused: the queue could not be checked for non-terminal rows addressed to sam@external (fetch failed)", 409, REMOVE_WORDS.unread("Sam")],
+    // Core's whole line (cli gateway human remove), which also says "would be orphaned": it couldn't check, it isn't open work.
+    ["refused: the queue could not be checked for non-terminal rows addressed to sam@external (fetch failed) — remove needs a reachable daemon to prove nothing would be orphaned; --force does not override an unchecked board.", 409, REMOVE_WORDS.unread("Sam")],
     ["rig: command not found", 502, REMOVE_WORDS.failed]]) {
     const h = await host(t, { humans: two(), refuse });
     const r = await h.remove("sam");
@@ -87,6 +88,7 @@ test("a removal this Studio can't note in its history still stands, and says it 
 test("Core's words: what each refusal is", () => {
   assert.equal(removeRefusal('refusing to remove "sam" — 2 in-flight item(s) would be orphaned'), "busy");
   assert.equal(removeRefusal("the queue could not be checked for non-terminal rows"), "unread");
+  assert.equal(removeRefusal("refused: the queue could not be checked for non-terminal rows addressed to sam@external (fetch failed) — remove needs a reachable daemon to prove nothing would be orphaned; --force does not override an unchecked board."), "unread", "Core's whole line: unread, though it says 'would be orphaned'");
   assert.equal(removeRefusal('no human "sam" is registered — known humans: (none)'), "gone");
   assert.equal(removeRefusal("spawn rig ENOENT"), "failed");
 });
@@ -106,4 +108,35 @@ test("the page: Remove on each person here, a confirm in place, the host's line 
   assert.equal(PWORDS.removeConfirm("Sam"), REMOVE_WORDS.confirm("Sam"), "one wording for the confirm");
   assert.doesNotMatch(PWORDS.removeConfirm("Sam"), /sign/i, "no sign-in here: the confirm names Core's own way back");
   assert.match(PWORDS.removeConfirm("Sam"), /rig gateway human add/);
+});
+
+test("removing the person the config names: nobody is 'you' afterwards until a person is chosen, and the answer says the settings still name them", async (t) => {
+  const h = await host(t, { humans: two(), cfgMore: { person: "sam" } });
+  assert.equal((await h.read()).person, "sam", "the config's person, while Core lists them");
+  const r = await h.remove("sam");
+  assert.equal(r.status, 200);
+  assert.equal(r.body.said, `${REMOVE_WORDS.done("Sam")} ${REMOVE_WORDS.wasConfigured("Sam")}`);
+  assert.equal(r.body.configNames, true);
+  const after = await h.read();
+  assert.equal(after.person ?? null, null, "not 'you' any more: Core refuses writes from a person it doesn't list");
+  assert.deepEqual(after.people.map((/** @type {any} */ p) => p.id), ["rosa"]);
+});
+
+test("a configured customer who is a removed person records nothing; any other customer stands, and an unread list proves nothing", () => {
+  const listed = [{ id: "rosa" }];
+  assert.equal(configuredCustomer("sam@external", listed), null, "removed here: Core would refuse them");
+  assert.equal(configuredCustomer("rosa@external", listed), "rosa@external");
+  assert.equal(configuredCustomer("human@host", listed), "human@host", "not a person's address: as before");
+  assert.equal(configuredCustomer("sam@external", null), "sam@external", "the list couldn't be read: unknown, kept");
+  assert.equal(configuredCustomer("sam@external", []), "sam@external", "no one registered: the machine's own person, as before");
+});
+
+test("a removal history that isn't a list is kept aside, never replaced", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "removed-history-")); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, "removed-people.json"), '{"hand":"edited"}');
+  assert.equal(recordRemoval(dir, { id: "sam", name: "Sam", viewingAs: null, at: "2026-12-28T00:00:00.000Z" }), true);
+  const kept = fs.readdirSync(dir).filter((f) => f.startsWith("removed-people.json.unreadable-"));
+  assert.equal(kept.length, 1, "the earlier history, beside the new one");
+  assert.equal(fs.readFileSync(path.join(dir, kept[0]), "utf8"), '{"hand":"edited"}');
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "removed-people.json"), "utf8")).map((/** @type {any} */ x) => x.id), ["sam"]);
 });

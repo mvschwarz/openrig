@@ -42,7 +42,7 @@ export const PWORDS = Object.freeze({
   // The human bar: the Viewing as pointer only where there is a choice (two or more people); an empty machine list
   // never contradicts a person shown above it, so it says what the list is, not that no one is here.
   here: "On this machine", hereWhat: "The people who use this machine.", hereEmpty: "No one has been added to this machine yet.",
-  // Remove a person this machine holds (anyone here; the host records who). The host's answer is the line after.
+  // Remove a person this machine holds (anyone here; the host notes when and whom the page was viewing as). The host's answer is the line after.
   remove: "Remove", removeYes: "Remove", removeNo: "Keep them", removing: "Removing…",
   removeConfirm: (/** @type {string} */ name) => `Remove ${name} from this machine? Agents here can't reach them, and nothing they send gets through. Adding them back later means setting them up again with rig gateway human add.`,
   removeFailed: "That didn't work just now. Try again in a moment.",

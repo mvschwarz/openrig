@@ -12,6 +12,8 @@ export const REMOVE_WORDS = Object.freeze({
   unrecorded: (/** @type {string} */ name) => `Removed ${name}, but this Studio couldn't add that to its history.`,
   busy: (/** @type {string} */ name) => `${name} still has questions or work open here, so they weren't removed. Close those first.`,
   unread: (/** @type {string} */ name) => `This machine's work couldn't be checked just now, so ${name} wasn't removed. Try again in a moment.`,
+  // This Studio's settings named the person just removed: nobody here is them now, and the page asks who you are.
+  wasConfigured: (/** @type {string} */ name) => `This Studio's settings still name ${name}, so choose who you are in Viewing as.`,
   unknown: "That person isn't on this machine now.",
   failed: "That didn't work just now. Try again in a moment.",
 });
@@ -19,8 +21,10 @@ export const REMOVE_WORDS = Object.freeze({
 /** What Core's `rig gateway human remove` said when it refused, from its last line. -> "busy" | "unread" | "gone" | "failed" @param {string} text */
 export const removeRefusal = (text) => {
   const t = String(text ?? "");
-  if (/in-flight item|would be orphaned/i.test(t)) return "busy";
+  // Couldn't check first: Core's whole line for it also says "would be orphaned" ("... needs a reachable daemon to prove nothing would be
+  // orphaned"), which isn't open work.
   if (/could not be checked|unreachable board|needs a reachable daemon/i.test(t)) return "unread";
+  if (/in-flight item|would be orphaned/i.test(t)) return "busy";
   // Core's own words for a person it doesn't hold (human-registry unknownHumanError), never a loose "not found" (a missing rig says that).
   if (/no human "[^"]*" is registered/i.test(t)) return "gone";
   return "failed";
@@ -33,7 +37,9 @@ export function recordRemoval(dataDir, rec) {
   if (!dataDir) return false;
   const file = path.join(dataDir, "removed-people.json");
   let list = [];
-  try { const j = JSON.parse(fs.readFileSync(file, "utf8")); if (Array.isArray(j)) list = j; } catch { list = []; }
+  // A history that can't be read as a list (hand-edited, cut short) is kept beside it, never replaced: the new one starts from this removal.
+  try { const j = JSON.parse(fs.readFileSync(file, "utf8")); if (Array.isArray(j)) list = j; else throw new Error("not a list"); }
+  catch (e) { if (/** @type {any} */ (e)?.code !== "ENOENT") { try { fs.renameSync(file, `${file}.unreadable-${Date.now()}`); } catch { /* kept as is */ } } }
   list = [...list, rec].slice(-200);
   try {
     fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
@@ -43,3 +49,15 @@ export function recordRemoval(dataDir, rec) {
     return true;
   } catch { return false; }
 }
+
+/** Whether the config's person (an entity id) is one Core no longer lists: removed here, so not "you" and not an actor any more. A list that
+ *  couldn't be read (not an array) or is empty (no one registered: the machine's own person) proves nothing.
+ *  @param {any[] | null | undefined} list Core's people as the host reads them ({ id }) @param {string | null | undefined} id */
+export const configGone = (list, id) => !!id && Array.isArray(list) && list.length > 0 && !list.some((h) => h?.id === id);
+
+/** The configured customer seat a local request records as, or null when it names a person Core no longer lists (Core would refuse them).
+ *  @param {string | null | undefined} customer @param {any[] | null | undefined} list */
+export const configuredCustomer = (customer, list) => {
+  const c = /^[a-z0-9][a-z0-9._-]{0,79}@[a-z0-9][a-z0-9-]{0,79}$/.test(String(customer ?? "")) ? String(customer) : null;
+  return c && c.endsWith("@external") && configGone(list, c.slice(0, -"@external".length)) ? null : c;
+};
