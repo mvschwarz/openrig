@@ -75,7 +75,7 @@ function fixture() {
     expect(keys.length).toBeGreaterThan(0);
     for (const key of keys) setField(key, "enabled", on ? undefined : false);
   };
-  return { adapter, states, owned, setField, turnActivity, file, home };
+  return { adapter, states, owned, setField, turnActivity, file, home, cache };
 }
 
 /** OpenRig's activity hooks in place, then the plugin installed or reconciled. */
@@ -122,6 +122,23 @@ describe("P1: the plugin relay mirrors the person's activity-hook choice", () =>
     f.turnActivity("Stop", false);
     await f.adapter().ensureCodexCorePlugin(undefined, { upgradeOnly: true });
     expect(f.states()[relayKey("Stop")]).toMatchObject({ enabled: false });
+  });
+
+  it("#5255: a restore with an old cache and the plugin entry removed still mirrors the activity-hook choice", async () => {
+    const f = fixture();
+    await withActivityHooks(f);
+    await f.adapter().ensureCodexCorePlugin();
+    fs.renameSync(f.cache, path.join(path.dirname(f.cache), "0.0.1"));
+    fs.writeFileSync(f.file, fs.readFileSync(f.file, "utf8").replace('[plugins."openrig-core@openrig"]\nenabled = true\n', ""));
+    f.turnActivity("Stop", false);
+
+    expect(await f.adapter().ensureCodexCorePlugin(undefined, { upgradeOnly: true })).toEqual({
+      outcome: "skipped", reason: "no openrig-core upgrade waits in this Codex home",
+    });
+    expect(fs.readdirSync(path.dirname(f.cache))).toEqual(["0.0.1"]);
+    expect(parse(fs.readFileSync(f.file, "utf8"))).not.toHaveProperty("plugins");
+    expect(f.states()[relayKey("Stop")]).toMatchObject({ trusted_hash: HASH[relayKey("Stop")], enabled: false });
+    expect(f.owned()?.mirrors).toEqual({ [relayKey("Stop")]: "Stop" });
   });
 
   it("a relay disable the person wrote before any grant is theirs: never recorded as a mirror, never turned on", async () => {

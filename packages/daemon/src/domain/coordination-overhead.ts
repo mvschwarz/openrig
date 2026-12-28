@@ -84,7 +84,7 @@ const GH_READ_SUB = words("view list diff checks status search browse");
 const PROD_WORDS = words(`npm pnpm yarn bun npx node pytest vitest jest cargo go make tsc uv pip pip3 brew launchctl systemctl docker podman
 open kill pkill killall mkdir cp mv rm touch chmod chown ln tee install tar unzip zip gzip gunzip rsync scp xcodebuild swift swiftc
 tmux screen osascript defaults plutil codesign hdiutil diskutil mount umount cloudflared wrangler vercel supabase terraform kubectl
-helm ansible ffmpeg magick convert sips patch dd truncate base64 gpg openssl security`);
+helm ansible ffmpeg magick convert sips patch apply_patch applypatch dd truncate base64 gpg openssl security`);
 const SCRIPT_WORDS = words("python python3 ruby perl bash sh zsh deno lua php java");
 const COORD_MSG_Q = words("create handoff handoff-and-complete update block resolve claim unclaim reply ack route forward close done");
 const COORD_ORIENT = words("whoami context skill compact-plan config help version doctor recap");
@@ -111,14 +111,79 @@ export function cutHeredoc(cmd: string): string {
   return out.join("\n");
 }
 
-const ORIENT_PATH = /RESTOR|RECAP|LEARNED|MEMORY|\/memory\/|HANDOVER|\.md\.tmp|compaction|PROGRESS-NOTE/i;
 const SCRATCH_PATH = /^(\/private)?\/tmp\/|^\$\{?TMPDIR|scratchpad|(^|\/)(body|msg|message|handoff|reply|summary|draft|row|post|send|note|payload)[\w.-]*\.(txt|md|json)$|(^|\/)to-[\w.-]+\.(txt|md)$|\$[A-Z_]*(BODY|MSG|F|B|S)\b/i;
 
-/** Where a file write goes: restore/recap/memory notes (orientation), message bodies and temp files (scratch), else production. */
+// Rules v2: orientation and scratch are decided on orientation documents and message paths only, never on source trees or code
+// files (a source file named memory/store.ts or compaction-service.ts is work, and so is a source handoff.json).
+const SOURCE_TREE = /(^|\/)(src|packages|lib|crates|apps?|tests?)\//;
+const CODE_EXT = /\.(ts|tsx|js|jsx|mjs|cjs|py|rs|go|java|kt|swift|c|h|cc|cpp|rb|sh|sql|css|html|toml|ya?ml)$/i;
+const ORIENT_PATH = /(^|\/)(RESTORE[-_]?MAP|RESTORED|RECAP|LEARNED|MEMORY|HANDOVER|PROGRESS-NOTE)[^/]*\.(md|txt|json)(\.tmp)?$|\/memory\/|\/compaction\/(preparation|restore)|\.md\.tmp$/i;
+
+/** Where a file write goes: anything under a source tree is production; else restore/recap/memory documents (orientation, never a
+ *  code file), message bodies and temp files (scratch), else production. */
 export function writeTargetKind(path: string): "orient" | "scratch" | "prod" {
-  if (ORIENT_PATH.test(path)) return "orient";
+  if (SOURCE_TREE.test(path)) return "prod";
+  if (!CODE_EXT.test(path) && ORIENT_PATH.test(path)) return "orient";
   if (SCRATCH_PATH.test(path)) return "scratch";
   return "prod";
+}
+
+// git's global options, some taking a value, before its subcommand: `git -C <dir> commit` is a commit, not a read (rules v2). Read by a
+// linear scan, never a regex: the earlier one (`^git(\s+(-[Cc]\s+VALUE|--(git-dir|work-tree|namespace)(=|\s+)VALUE|--no-pager|
+// --no-optional-locks|-P))+(?=\s|$)`, VALUE `"[^"]*"|'[^']*'|\S+`) was flagged by code scanning as exponential backtracking, and
+// overhead reads every command line in the seats' transcripts. Same results: an option, and a value, ends at whitespace or the line's end; a quoted value
+// is taken only when whitespace or the end follows its closing quote, else the value is the run of non-space characters; the strip ends
+// after the last option that reads whole.
+const isWs = (c: string | undefined) => c !== undefined && /\s/.test(c);
+const GIT_FLAGS = ["--no-pager", "--no-optional-locks", "-P"];
+const GIT_VALUED = ["--git-dir", "--work-tree", "--namespace"];
+
+/** The end of the value starting at `i` (it ends at whitespace or the line's end), or -1 when there's none. */
+function gitValueEnd(s: string, i: number): number {
+  if (i >= s.length || isWs(s[i])) return -1;
+  const q = s[i];
+  if (q === '"' || q === "'") {
+    const close = s.indexOf(q, i + 1);
+    if (close >= 0 && (close + 1 === s.length || isWs(s[close + 1]))) return close + 1;
+  }
+  let j = i;
+  while (j < s.length && !isWs(s[j])) j++;
+  return j;
+}
+
+/** The end of the global option starting at `i` (and its value), ending at whitespace or the line's end, or -1. */
+function gitOptionEnd(s: string, i: number): number {
+  const endsHere = (j: number) => j === s.length || isWs(s[j]);
+  for (const f of GIT_FLAGS) if (s.startsWith(f, i) && endsHere(i + f.length)) return i + f.length;
+  if (s[i] === "-" && (s[i + 1] === "C" || s[i + 1] === "c") && isWs(s[i + 2])) {
+    let j = i + 2;
+    while (isWs(s[j])) j++;
+    return gitValueEnd(s, j);
+  }
+  for (const f of GIT_VALUED) {
+    if (!s.startsWith(f, i)) continue;
+    let j = i + f.length;
+    if (s[j] === "=") return gitValueEnd(s, j + 1);
+    if (!isWs(s[j])) return -1;
+    while (isWs(s[j])) j++;
+    return gitValueEnd(s, j);
+  }
+  return -1;
+}
+
+/** `git <global options> <rest>` -> `git <rest>`; any other line unchanged. Linear in the line's length. */
+export function stripGitGlobals(s: string): string {
+  if (!s.startsWith("git")) return s;
+  let end = -1, i = 3;
+  while (isWs(s[i])) {
+    let j = i;
+    while (isWs(s[j])) j++;
+    const k = gitOptionEnd(s, j);
+    if (k < 0) break;
+    end = k;
+    i = k;
+  }
+  return end < 0 ? s : `git${s.slice(end)}`;
 }
 
 const REDIR_TARGET = /(?<![<>\d&=-])>>?\s*(?!&|\/dev\/null)([^\s;&|<>()]+)/g;
@@ -138,6 +203,7 @@ function segKind(seg: string): SegKind | null {
   if (!s || startsWithAny(s, SEG_SKIP_PREFIXES)) {
     if (!startsWithAny(s, SEG_LOOP_PREFIXES)) return null;
   }
+  s = stripGitGlobals(s);
   const toks = splitWs(s);
   if (toks.length === 0) return null;
   const w0 = basename(stripQuotes(toks[0]!));
@@ -183,7 +249,7 @@ function segKind(seg: string): SegKind | null {
 
 const RIG_MSG_RE = /\brig\s+(send|broadcast|queue\s+(create|handoff|handoff-and-complete|update|claim|block|resolve|unclaim)|stream\s+emit)/;
 const RIG_BOARD_RE = /\brig\s+(queue|capture|seat|stream|watchdog|ps|status|view|health|parked|network|telemetry|events|usage|provider)\b|qitem-|\/api\/queue|queue_items|outbox|queue_transitions|watchdog_history/;
-const WRITE_RE = new RegExp(String.raw`open\([^)]*,\s*['"][wa]b?\+?['"]|write_text|write_bytes|\.write\(|shutil\.|os\.(replace|rename|remove|unlink|makedirs)|git\s+(commit|push|add|merge|checkout|rebase)`
+const WRITE_RE = new RegExp(String.raw`open\([^)]*,\s*['"][wa]b?\+?['"]|write_text|write_bytes|\.write\(|shutil\.|os\.(replace|rename|remove|unlink|makedirs)|git(\s+-[Cc]\s+\S+)*\s+(commit|push|add|merge|checkout|rebase)`
   + String.raw`|sed\s+-i|tee\s|json\.dump\(|rm\s+-|\bmv\s|\bcp\s|launchctl|systemctl|docker|podman|\bnpm\s|pytest|vitest|kill\s|os\.system|subprocess\.(run|call|Popen)\(\s*\[?\s*['"](git|npm|node|launchctl|kill|rm|mv|cp|ssh)`
   + String.raw`|curl\s+[^\n]*(-X\s*(POST|PUT|PATCH|DELETE)|\s-d\s)|(^|[\s;|&])\d?>>?\s*[~/\w.$"']`, "m");
 const READ_NAME_RE = /check|status|show|list|read|report|audit|scan|probe|inspect|verify|diff|count|stat|get|dump|summar|analy|query|find|search|grep|print|view|tail|watch|poll|monitor|measure/i;
@@ -333,8 +399,32 @@ function codexExecCmds(code: string): string[] {
   return out;
 }
 
+// Rules v2.1: a Codex shell call is read by its command, the same way as a Claude Bash command.
+const CODEX_SHELL_NAMES = new Set(["exec_command", "shell", "shell_command", "container.exec", "local_shell"]);
+/** Python's shlex.quote for an argument that holds whitespace (the reference joins an argument list this way). */
+const shQuote = (x: string) => `'${x.replaceAll("'", `'"'"'`)}'`;
+/** The command of a Codex shell call: {"cmd": "..."} or {"command": "..." | ["bash", "-lc", "..."]}, as JSON text or an object. */
+export function codexShellCommand(args: unknown): string {
+  let a: unknown;
+  try { a = typeof args === "string" ? JSON.parse(args) : (args ?? {}); } catch { return ""; }
+  if (!a || typeof a !== "object" || Array.isArray(a)) return "";
+  const o = a as Record<string, unknown>;
+  const c = o.cmd || o.command || "";
+  if (Array.isArray(c)) {
+    const xs = c.map((x) => String(x));
+    if (xs.length >= 3 && ["bash", "sh", "zsh"].includes(basename(xs[0]!)) && xs[1]!.startsWith("-") && xs[1]!.includes("c")) return xs[2]!;
+    return xs.map((x) => (/\s/.test(x) ? shQuote(x) : x)).join(" ");
+  }
+  return String(c);
+}
+
 function codexItemKinds(p: Record<string, unknown>): ToolKind[] {
   const t = p.type, name = String(p.name ?? "");
+  if (t === "local_shell_call" || (t === "function_call" && CODEX_SHELL_NAMES.has(name))) {
+    const cmd = codexShellCommand(t === "local_shell_call" ? p.action : p.arguments);
+    const ks = cmd ? bashKinds(cmd) : [];
+    return ks.length ? ks : ["script_read"];
+  }
   if (t === "custom_tool_call") {
     if (name === "exec") {
       const ks: ToolKind[] = [];
@@ -385,7 +475,7 @@ export function createCodexRolloutParser(): TranscriptParser {
         pending = [];
         return;
       }
-      if (t === "response_item" && (pt === "custom_tool_call" || pt === "function_call")) { pending.push(...codexItemKinds(p)); return; }
+      if (t === "response_item" && (pt === "custom_tool_call" || pt === "function_call" || pt === "local_shell_call")) { pending.push(...codexItemKinds(p)); return; }
       if (t === "event_msg" && pt === "token_count") {
         const info = rec(p.info), lu = rec(info.last_token_usage), tot = rec(info.total_token_usage).total_tokens;
         if (Object.keys(lu).length === 0 || tot === undefined || tot === null || tot === lastTotal) return;

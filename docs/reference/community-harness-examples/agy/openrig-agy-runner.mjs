@@ -16,7 +16,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { accessSync, constants, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
@@ -257,8 +257,17 @@ async function selectedMcpServers(file, capabilities, helperDeadline) {
         const command = expand(server.command);
         if (!command || (server.args !== undefined && !Array.isArray(server.args))) return invalid("invalid stdio command or args");
         // ACP v1 describes command as absolute; Claude configs also permit PATH executables.
+        // A path, absolute or with a / or \, is used as written. On Windows a bare name is looked up as OpenRig's
+        // findWindowsExecutable does: PATH folders may be quoted, and a name without a known extension (npx, node, uvx)
+        // takes each PATHEXT extension, folder by folder, never bare. The extensionless sh script npm puts beside npx.cmd
+        // is a file, but Windows can't start it.
+        const windows = process.platform === "win32";
+        const pathExt = (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean);
+        const named = [".exe", ".com", ".bat", ".cmd", ...pathExt.map((extension) => extension.toLowerCase())].includes(extname(command).toLowerCase());
+        const extensions = !windows || named ? [""] : pathExt;
         const candidates = isAbsolute(command) ? [command] : command.includes("/") || command.includes("\\")
-          ? [resolve(dirname(file), command)] : (process.env.PATH ?? "").split(delimiter).filter(Boolean).map((dir) => resolve(dir, command));
+          ? [resolve(dirname(file), command)] : (process.env.PATH ?? "").split(delimiter).map((dir) => (windows ? dir.replace(/^"(.*)"$/, "$1") : dir))
+            .filter(Boolean).flatMap((dir) => extensions.map((extension) => resolve(dir, command + extension)));
         const executable = candidates.find((path) => { try { if (!statSync(path).isFile()) return false; accessSync(path, constants.X_OK); return true; } catch { return false; } });
         if (!executable) return omit(name, "stdio executable is unavailable");
         return [{ name, command: executable, args: (server.args ?? []).map(expand), env: pairs(server.env === undefined ? {} : server.env) }];
@@ -411,7 +420,7 @@ async function main() {
   }
   const requestedModel = argValue("--model");
   const rigPath = argValue("--rig-path");
-  if (rigPath) agentEnv.PATH = `${rigPath}:${env.PATH ?? ""}`; // so the agent can run `rig`
+  if (rigPath) agentEnv.PATH = [rigPath, env.PATH].filter(Boolean).join(delimiter); // so the agent can run `rig`
 
   // --agy, or OPENRIG_AGY, names the agy executable; otherwise `agy` on the pane's PATH.
   const bin = argValue("--agy") || env.OPENRIG_AGY || "agy";
@@ -778,6 +787,7 @@ async function main() {
   try {
     init = await peer.request("initialize", { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "openrig-agy-runner", version: "1" } });
   } catch (error) {
+    say(`[openrig-agy] version check: ${version ? `answered ${version}` : "no version reported"}`);
     return fatal(`agy didn't complete the ACP handshake (${error.message})`, 1);
   }
   const capabilities = init?.agentCapabilities ?? {};
