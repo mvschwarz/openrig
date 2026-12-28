@@ -246,8 +246,7 @@ export function registerTerminalWs(
           const reason = failure?.code;
           const code = typeof reason === "string" && /^[a-z0-9_]+$/.test(reason) ? reason : "terminal_input_failed";
           // A failed native Windows text (cancelQueued) may already be in the console.
-          const status = failure?.cancelQueued && failure.inputIssued ? "may have been typed. Check the pane"
-            : code === "codex_reader_unverified" ? "was not sent. Could not verify Codex. Check the pane and retry manually" : "was not sent";
+          const status = failure?.cancelQueued && failure.inputIssued ? "may have been typed. Check the pane" : "was not sent";
           // Terminal frames are text, written directly by every viewer. Report to this sender only, without echoing input.
           try { subscriber?.send(`\r\n[OpenRig: terminal input ${status} (${code}).]\r\n`); } catch { /* disconnected */ }
         }

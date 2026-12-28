@@ -8,7 +8,6 @@ import { isProcessAlive } from "../domain/crash-cart-probes.js";
 import { observeCodexConsoleReader } from "../domain/native-process-lineage.js";
 import { readPlatformEnv } from "../domain/platform-env.js";
 import { createPrivateTextFileAsync } from "../domain/private-text-file.js";
-import { DeliveryGuardError } from "../domain/seat-delivery-guard.js";
 import { psmuxDataDir } from "../domain/tmux-server-selection.js";
 import { bindNativeSessionName, isEncodedNativeSessionName, logicalNameFromNativeBinding, nativeSessionNameMayBeLegacy, resolveNativeSessionName, NATIVE_LOGICAL_SESSION_OPTION } from "../domain/terminal/native-session-name.js";
 import { parentSessionEnvKeys } from "../domain/parent-session-env.js";
@@ -53,6 +52,7 @@ export function defaultPsmuxFileOps(): PsmuxFileOps {
 const SCOPED_TARGET = /^psmux:[A-Za-z0-9_-]+:[%$@]\d+$/;
 /** Codex 0.177.3 took 28.3 s for 61,283 characters. Allow about four times that per character. */
 const CONSOLE_INPUT_MS_PER_CHARACTER = 2;
+const UNCONFIRMED_CODEX_READER = "Typed into the Codex pane on the existing Windows path; OpenRig couldn't confirm which process read the input.";
 const CONSOLE_INPUT = () => pathJoin(import.meta.dirname, "../../assets/windows-console-input.ps1");
 
 /** This OpenRig home's names for its psmux switch holds. */
@@ -495,15 +495,12 @@ export class PsmuxAdapter extends TmuxAdapter {
     const runtime = await this.getSessionEnv(target, "OPENRIG_RUNTIME").catch(() => undefined);
     const otherAgent = !!runtime && !["codex", "terminal", "human"].includes(runtime);
     const windowsCodex = otherAgent ? null : await observeCodexConsoleReader({ target, tmux: this });
-    if (!windowsCodex) {
-      // A pane showing Codex with no Codex found: an Enter after an unwatched paste could submit part of it, or run it in
-      // the pane's shell. Any other pane takes main's path.
-      if (!otherAgent && ["codex", "codex-code-mode-host"].includes(windowsCommand)) {
-        throw new DeliveryGuardError("codex_reader_unverified",
-          "Windows Codex process unavailable; no payload submitted. OpenRig couldn't verify which process would receive the text. Check the pane and retry manually.");
-      }
-      if (!windowsCommand || ["pwsh", "powershell"].includes(windowsCommand)) return null;
-    }
+    // No Codex found isn't a shell found: the lookup also comes back empty when a process can't be read or Codex was
+    // started by a bare name. A pane showing Codex then gets main's Codex mode, chosen by its name, with nothing to
+    // watch, and the result says so. Any other pane takes main's path.
+    const unconfirmedCodex = !windowsCodex && !otherAgent && ["codex", "codex-code-mode-host"].includes(windowsCommand);
+    if (!windowsCodex && !unconfirmedCodex && (!windowsCommand || ["pwsh", "powershell"].includes(windowsCommand))) return null;
+    const codexMode = !!windowsCodex || unconfirmedCodex;
     const pid = await this.getPanePid(target);
     if (!pid || (windowsCodex && pid !== windowsCodex.panePid)) throw new Error("Windows pane process unavailable; no payload submitted");
     if (policy) await policy.beforePaste();
@@ -511,7 +508,7 @@ export class PsmuxAdapter extends TmuxAdapter {
     try {
       await execFileAsync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", CONSOLE_INPUT(),
         "-TargetPid", String(pid), ...(windowsCodex ? ["-WatchPid", String(windowsCodex.process.pid)] : []), "-PayloadFile", path,
-        "-Mode", windowsCodex ? "codex" : "bracketed"], { windowsHide: true, timeout: 15000 + (windowsCodex ? length * CONSOLE_INPUT_MS_PER_CHARACTER : 0) });
+        "-Mode", codexMode ? "codex" : "bracketed"], { windowsHide: true, timeout: 15000 + (codexMode ? length * CONSOLE_INPUT_MS_PER_CHARACTER : 0) });
     } catch (error) {
       const failure = error as { stderr?: string; code?: number };
       const phase = /failed at (read|compile|attach|open|write|drain|exited);/.exec(String(failure.stderr ?? ""))?.[1];
@@ -521,7 +518,7 @@ export class PsmuxAdapter extends TmuxAdapter {
     }
     onDispatch();
     if (policy) await policy.afterPaste();
-    return { ok: true };
+    return unconfirmedCodex ? { ok: true, warnings: [UNCONFIRMED_CODEX_READER] } : { ok: true };
   }
 
   /** Launch through a private script the pane's own shell (PowerShell, cmd or a POSIX shell) reads and removes. */

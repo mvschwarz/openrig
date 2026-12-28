@@ -375,6 +375,24 @@ describe("StartupOrchestrator", () => {
       expect(orchestrator.canContinueStartup(seed.nodeId, seed.sessionId)).toBe(false);
     });
 
+  // Red when the adapter's note on a startup text it delivered (psmux: a Windows Codex pane whose reader it couldn't
+  // confirm) doesn't reach the startup's warnings.
+  it("reports the adapter's warning on a delivered Windows Codex startup text", async () => {
+    const seed = seedSession();
+    db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(seed.nodeId);
+    tmux = mockTmux({ isNativeWindows: true });
+    const native = new CodexRuntimeAdapter({ tmux, sleep: async () => {},
+      fsOps: { readFile: path => path, exists: () => false, writeFile: () => {}, mkdirp: () => {} } });
+    vi.mocked(tmux.sendText).mockResolvedValueOnce({ ok: true, warnings: ["reader not confirmed"] });
+    const result = await createOrchestrator().startNode(makeInput(seed, {
+      adapter: mockAdapter({ runtime: "codex", deliverStartup: native.deliverStartup.bind(native) }),
+      resolvedStartupFiles: [{ path: "role.md", absolutePath: "role.md", ownerRoot: ".", deliveryHint: "send_text", required: true,
+        appliesOn: ["fresh_start"] }],
+    }));
+    expect(vi.mocked(tmux.sendText).mock.calls.map(call => call[1])).toEqual(["role.md"]);
+    expect(result).toMatchObject({ ok: true, warnings: expect.arrayContaining(["reader not confirmed"]) });
+  });
+
   // Red when the person isn't told which required files Codex didn't get, or reads that nothing at all was sent.
   it("names the required startup files a Windows Codex did not get", async () => {
     const seed = seedSession();

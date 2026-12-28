@@ -935,33 +935,6 @@ describe("terminal WebSocket send-at-open buffering (initialText race)", () => {
       served.close();
     }
   }, 10000);
-
-  it("tells the sender to retry by hand when the Windows Codex reader can't be verified", async () => {
-    const served = await serveCounted({
-      isNativeWindows: true,
-      hasSession: async () => true,
-      setWindowOption: async () => ({ ok: true }),
-      resizeWindow: async () => ({ ok: true }),
-      startPipePane: async () => ({ ok: true }),
-      stopPipePane: async () => ({ ok: true }),
-      sendKeys: async () => ({ ok: true }),
-      sendText: async () => ({ ok: false, code: "codex_reader_unverified", message: "no reader", inputIssued: false }),
-      capturePaneScreen: async () => null,
-      getPaneCursorPosition: async () => null,
-    });
-    const ws = served.open("windows-no-reader");
-    const messages: string[] = [];
-    ws.onmessage = (event) => { messages.push(String(event.data)); };
-    try {
-      ws.onopen = () => { ws.send(JSON.stringify({ type: "text", text: "private input" })); };
-      await vi.waitFor(() => { expect(messages.join("")).toContain("codex_reader_unverified"); }, { timeout: 2000 });
-      expect(messages.join("")).toContain("was not sent. Could not verify Codex. Check the pane and retry manually");
-      expect(messages.join("")).not.toContain("private input");
-    } finally {
-      ws.close();
-      served.close();
-    }
-  }, 10000);
 });
 
 // Exercise the real WebSocket callback: node-ws does not await async onOpen.

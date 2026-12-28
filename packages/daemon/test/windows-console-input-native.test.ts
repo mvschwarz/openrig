@@ -123,9 +123,9 @@ exit $LASTEXITCODE
   expect(existsSync(files.lastRead)).toBe(false);
 }, 90_000);
 
-// A reader that takes 4 s, longer than the 3 s the script allows without progress: it waits while keys are being read.
+// A reader that takes 7 s, longer than the 6 s the script allows without progress: it waits while keys are being read.
 it.runIf(process.platform === "win32")("Codex mode returns only after the pane read every typed key, then a quiet period", async () => {
-  const text = `${"x".repeat(39)}Z`;
+  const text = `${"x".repeat(69)}Z`;
   const { pid, files } = await startReader(text.length, 100);
   writeFileSync(files.payload, text);
   await deliver(pid, files.payload);
@@ -142,8 +142,8 @@ it.runIf(process.platform === "win32")("Codex mode fails, so no Enter follows, w
   writeFileSync(files.payload, "never read");
   const started = Date.now();
   await expect(deliver(pid, files.payload)).rejects.toMatchObject({ stderr: expect.stringContaining("failed at drain;") });
-  // 3 s with no progress, plus Windows PowerShell's start and Add-Type compile.
-  expect(Date.now() - started).toBeLessThan(8_000);
+  // 6 s with no progress, plus Windows PowerShell's start and Add-Type compile.
+  expect(Date.now() - started).toBeLessThan(11_000);
 }, 90_000);
 
 // The keys it left would be read by the pane's shell, and an Enter after them would run them as a command.

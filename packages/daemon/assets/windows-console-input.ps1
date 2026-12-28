@@ -80,7 +80,7 @@ public static class OpenRigConsoleInput {
         if ($left -eq 0) { break }
         if (-not (Test-Reader)) { $phase = 'exited'; throw 'Target exited' }
         if ($left -lt $fewest) { $fewest = $left; $progress = $reading.ElapsedMilliseconds }
-        if ($reading.ElapsedMilliseconds - $progress -gt 3000) { throw 'Target stopped reading' }
+        if ($reading.ElapsedMilliseconds - $progress -gt 6000) { throw 'Target stopped reading' }
         Start-Sleep -Milliseconds 20
       }
     }

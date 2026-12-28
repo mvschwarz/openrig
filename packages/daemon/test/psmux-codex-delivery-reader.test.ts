@@ -32,29 +32,37 @@ beforeEach(() => {
 // When Codex exits, the pane's shell reads the keys it left, and the Enter after them would run them as a command.
 // The typing script can see that only by watching Codex itself (windows-console-input-native.test.ts).
 describe("psmux native delivery to Codex: the script watches Codex, not the pane's shell", () => {
+  // Red when a watched Codex's write also carries the unconfirmed-reader warning.
   it("passes Codex's process as -WatchPid and the pane's as -TargetPid", async () => {
     mocks.observe.mockResolvedValue({ panePid: 4100, process: { pid: 7100 }, fingerprint: "f" });
-    await deliver(adapter("codex.exe"));
+    expect(await deliver(adapter("codex.exe"))).toEqual({ ok: true });
     expect(after(scriptArgs(), "-Mode")).toBe("codex");
     expect(after(scriptArgs(), "-TargetPid")).toBe("4100");
     expect(after(scriptArgs(), "-WatchPid")).toBe("7100");
   });
 
-  it.each(["codex.exe", "CODEX.EXE", "C:\\bin\\codex.exe", "C:\\bin\\codex-code-mode-host.exe"])("types nothing into a %s pane when Codex's process can't be found", async command => {
+  // Not finding Codex isn't finding a shell: the lookup also comes back empty when a process can't be read or Codex was
+  // started by a bare name. As on main, a pane showing Codex gets the helper's Codex mode, by its name, with nothing to
+  // watch, and the result says the reader wasn't confirmed. Red when such a pane is refused, typed bracketed or watched,
+  // or the warning is left out.
+  it.each(["codex.exe", "CODEX.EXE", "C:\\bin\\codex.exe", "C:\\bin\\codex-code-mode-host.exe"])("types to a %s pane in Codex mode, unwatched, with a warning, when Codex's process can't be found", async command => {
     mocks.observe.mockResolvedValue(null);
     const wrote = vi.fn();
-    await expect(deliver(adapter(command), wrote)).rejects.toThrow("Windows Codex process unavailable; no payload submitted");
-    expect(mocks.execFile).not.toHaveBeenCalled();
-    expect(wrote).not.toHaveBeenCalled();
+    const result = await deliver(adapter(command), wrote);
+    expect(after(scriptArgs(), "-Mode")).toBe("codex");
+    expect(after(scriptArgs(), "-TargetPid")).toBe("4100");
+    expect(scriptArgs()).not.toContain("-WatchPid");
+    expect(wrote).toHaveBeenCalled();
+    expect(result).toEqual({ ok: true, warnings: [expect.stringMatching(/existing Windows path.*couldn't confirm which process read/)] });
   });
 
-  it("reports an unverified Codex reader to the sender without retrying", async () => {
+  // Red when the warning stops at the native step instead of reaching sendText's caller, or the lookup is repeated.
+  it("returns the delivered text with the unconfirmed reader, looking for Codex once", async () => {
     mocks.observe.mockResolvedValue(null);
     const result = await adapter("codex").sendText("%1", "private input");
-    expect(result).toMatchObject({ ok: false, inputIssued: false, code: "codex_reader_unverified",
-      message: expect.stringMatching(/Codex.*check the pane.*retry manually/i) });
+    expect(result).toEqual({ ok: true, warnings: [expect.stringMatching(/existing Windows path.*couldn't confirm which process read/)] });
     expect(mocks.observe).toHaveBeenCalledTimes(1);
-    expect(mocks.execFile.mock.calls.some(([, args]) => args.includes("-PayloadFile"))).toBe(false);
+    expect(mocks.execFile.mock.calls.filter(([, args]) => args.includes("-PayloadFile"))).toHaveLength(1);
   });
 
   // Red when an unreadable pane command refuses a Codex that was found.
@@ -181,10 +189,11 @@ describe("psmux native delivery to Codex: the script watches Codex, not the pane
   });
 
   // Two Codexes on separate chains: either could be reading. Red when one of them is watched, as the shallower was.
-  it("types nothing into a codex pane with two unrelated Codex chains", async () => {
+  it("watches neither of two unrelated Codex chains in a codex pane, and says so", async () => {
     await readerFrom([...npmCodex(), row(7300, 4100, "codex.exe", " -C C:\\other")]);
-    await expect(deliver(adapter("codex.exe"))).rejects.toMatchObject({ code: "codex_reader_unverified" });
-    expect(mocks.execFile).not.toHaveBeenCalled();
+    expect(await deliver(adapter("codex.exe"))).toEqual({ ok: true, warnings: [expect.stringMatching(/existing Windows path.*couldn't confirm which process read/)] });
+    expect(after(scriptArgs(), "-Mode")).toBe("codex");
+    expect(scriptArgs()).not.toContain("-WatchPid");
   });
 
   // A seat launched as another runtime is never typed to as Codex: a Codex MCP server in its pane isn't its reader, and
@@ -205,16 +214,18 @@ describe("psmux native delivery to Codex: the script watches Codex, not the pane
   it.each([["unset", async () => undefined], ["codex", async () => "codex"], ["terminal", async () => "terminal"],
     ["human", async () => "human"],
     ["a failed read", async () => { throw new Error("Cannot read the session's launch environment."); }]] as const)(
-    "with the seat's runtime %s, watches Codex and refuses a codex pane with none", async (_name, read) => {
+    "with the seat's runtime %s, watches Codex, and types unwatched to a codex pane with none", async (_name, read) => {
       await readerFrom(npmCodex());
       const npm = adapter("node.exe");
       vi.spyOn(npm, "getSessionEnv").mockImplementation(read);
       await deliver(npm);
       expect(after(scriptArgs(), "-WatchPid")).toBe("7100");
       mocks.observe.mockReset().mockResolvedValue(null);
+      mocks.execFile.mockClear();
       const codex = adapter("codex.exe");
       vi.spyOn(codex, "getSessionEnv").mockImplementation(read);
-      await expect(deliver(codex)).rejects.toMatchObject({ code: "codex_reader_unverified" });
+      expect(await deliver(codex)).toEqual({ ok: true, warnings: [expect.stringMatching(/existing Windows path.*couldn't confirm which process read/)] });
+      expect(scriptArgs()).not.toContain("-WatchPid");
     });
 
   // As on main, a pane showing another program (here its shell) needs Codex in the pane's console. Red when that check
@@ -252,8 +263,9 @@ describe("psmux native delivery to Codex: the script watches Codex, not the pane
     };
     expect(await limit("x".repeat(61_283))).toBeGreaterThan(2 * 28_300);
     expect(await limit("hello")).toBeLessThan(16_000);
-    // Only Codex's text is waited on until it's read; any other program's is written and left.
+    // Only Codex's text is waited on until it's read, watched or not; any other program's is written and left.
     mocks.observe.mockResolvedValue(null);
+    expect(await limit("x".repeat(61_283))).toBeGreaterThan(2 * 28_300);
     expect(await limit("x".repeat(61_283), adapter("cmd.exe"))).toBe(15_000);
   });
 });

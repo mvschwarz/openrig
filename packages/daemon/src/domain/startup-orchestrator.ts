@@ -2066,6 +2066,7 @@ export class StartupOrchestrator {
           ? `${error} Input may be staged; inspect it before retrying.` : `${error} This text was not sent.`;
         return { error: input.inputDeliveryFailure ?? error };
       }
+      input.warnings.push(...(textResult.warnings ?? []));
       if (received) {
         const warning = await received();
         if (warning) input.warnings.push(warning);
