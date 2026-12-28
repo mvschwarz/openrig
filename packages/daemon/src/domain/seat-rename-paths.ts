@@ -3,6 +3,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import type Database from "better-sqlite3";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { parseSessionName } from "./session-name.js";
+import { applySeatRenameConfigMove, readSeatRenameConfigMove, type SeatRenameConfigMove } from "./seat-rename-config.js";
 
 export interface SeatRenamePath {
   from: string;
@@ -13,6 +14,8 @@ export interface SeatRenamePath {
   source: { device: string; inode: string } | null;
 }
 type PathPair = Pick<SeatRenamePath, "from" | "to" | "kind" | "root">;
+export type SeatRenameMove = SeatRenamePath | SeatRenameConfigMove;
+export const isSeatRenamePath = (move: SeatRenameMove): move is SeatRenamePath => move.kind === "directory" || move.kind === "file";
 /** Only a placement root's trailing slash is spelling, not a different path. Refuse every other unresolved form. */
 function resolvedPair(pair: PathPair): PathPair {
   for (const path of [pair.from, pair.to]) {
@@ -85,12 +88,14 @@ export function previewSeatTopologyMove(from: string, to: string,
   return previewSeatRenamePaths([{ from: join(parent, before.member), to: join(parent, after.member), kind: "directory", root }]);
 }
 
-function readMoves(request: string): SeatRenamePath[] {
+function readMoves(request: string): SeatRenameMove[] {
   const raw: unknown = JSON.parse(request);
   const plan = raw && typeof raw === "object" && "plan" in raw ? raw.plan : null;
   const moves = plan && typeof plan === "object" && "moves" in plan ? plan.moves : null;
   if (!Array.isArray(moves)) throw new Error("Pending seat path move has an unreadable recorded list; nothing launched");
   return moves.map((value: unknown) => {
+    if (value && typeof value === "object" && "kind" in value && ["setting", "slack", "gateway"].includes(String(value.kind)))
+      return readSeatRenameConfigMove(value as Record<string, unknown>);
     if (!value || typeof value !== "object" || !("from" in value) || typeof value.from !== "string" || !isAbsolute(value.from)
       || !("to" in value) || typeof value.to !== "string" || !isAbsolute(value.to) || dirname(value.from) !== dirname(value.to) || value.from === value.to
       || !("kind" in value) || (value.kind !== "directory" && value.kind !== "file") || !("source" in value)) throw new Error("Pending seat path move has an unreadable recorded pair; nothing launched");
@@ -118,15 +123,16 @@ export function hasPendingSeatRenamePaths(db: Database.Database, nodeId: string)
  * lost, its destination's exact recorded identity proves completion; no artifact is moved twice or silently replaced. */
 export function finishPendingSeatRenamePaths(db: Database.Database, nodeId: string,
   move: (from: string, to: string) => void = renameSync, completed?: (from: string, to: string) => void,
-  beforeMove?: (from: string) => void): void {
+  beforeMove?: (from: string) => void, configuration: (move: SeatRenameConfigMove, from: string, to: string) => void = applySeatRenameConfigMove): void {
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='seat_renames'").get()) return;
   const pending = db.prepare("SELECT rename_id,request_json,from_session,to_session FROM seat_renames WHERE node_id=? AND path_moves_pending=1 ORDER BY seq")
     .all(nodeId) as Array<{ rename_id: string; request_json: string; from_session: string; to_session: string }>;
   for (const row of pending) {
     const moves = readMoves(row.request_json);
-    for (const pair of moves) assertOrdinaryAncestors(dirname(pair.to), pair.root);
+    for (const pair of moves.filter(isSeatRenamePath)) assertOrdinaryAncestors(dirname(pair.to), pair.root);
     beforeMove?.(row.from_session);
     for (const pair of moves) {
+      if (!isSeatRenamePath(pair)) { configuration(pair, row.from_session, row.to_session); continue; }
       if (!pair.source) continue; // Nothing existed to carry at acceptance.
       assertOrdinaryAncestors(dirname(pair.to), pair.root);
       const parent = stat(dirname(pair.to));

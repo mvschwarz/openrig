@@ -23,7 +23,7 @@ import { DeclaredWatchdogs } from "../src/domain/declared-watchdogs.js";
 import { RigSpecExporter } from "../src/domain/rigspec-exporter.js";
 import { parse as parseYaml } from "yaml";
 import { ThreadSeatMap, formatPostedStamp } from "../src/domain/gateway/slack/thread-seat-map.js";
-import { seatRenameConfigConflicts } from "../src/domain/seat-rename-config.js";
+import { previewSeatRenameConfiguration } from "../src/domain/seat-rename-config.js";
 import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
 import { NetworkBindingStore } from "../src/domain/network/network-bindings.js";
 import { makeThreadRouteResolver } from "../src/domain/gateway/slack/thread-routing.js";
@@ -73,7 +73,7 @@ describe("same-node rename lifecycle and immutable seat storage", () => {
     during = undefined;
     probe = async () => { await during?.(); return { state: "absent" }; };
     service = new SeatRenameLifecycle(db, identity, new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name)),
-      { probeSession: name => probe(name) }, { configConflicts: () => [], topologyRoot: () => join(home, "topology") });
+      { probeSession: name => probe(name) }, { topologyRoot: () => join(home, "topology") });
   });
   afterEach(() => { db.close(); rmSync(home, { recursive: true, force: true }); });
 
@@ -203,11 +203,11 @@ describe("same-node rename lifecycle and immutable seat storage", () => {
     const settings = new SettingsStore(join(home, "config.json"));
     service = new SeatRenameLifecycle(db, identity, new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name)),
       { probeSession: name => probe(name) }, { topologyRoot: () => join(home, "topology"),
-        configConflicts: session => seatRenameConfigConflicts(session, { home, settings }) });
+        configuration: (from, to) => previewSeatRenameConfiguration(from, to, { home, settings }) });
     const plan = await service.preview(nodeId, "build.maker");
     during = async () => { settings.set(key, original); };
     await expect(service.apply({ renameId: "settings-drift", plan, actor: "operator@demo", reason: "role" }))
-      .rejects.toThrow(key);
+      .rejects.toThrow(/configuration changed/i);
     expect(seatNodeAtAddress(db, original)).toBe(nodeId);
     expect(db.prepare("SELECT * FROM seat_renames").all()).toEqual([]);
   });
@@ -258,7 +258,7 @@ describe("same-node rename lifecycle and immutable seat storage", () => {
     expect(saved.rigSpec.pods.find(p => p.id === "dev")!.members.map(m => m.id)).toEqual(["peer"]);
     // Replay uses the accepted node even though the caller's former spelling now denotes another seat.
     service = new SeatRenameLifecycle(db, identity, new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name)),
-      { probeSession: name => probe(name) }, { configConflicts: () => [], topologyRoot: () => join(home, "topology") });
+      { probeSession: name => probe(name) }, { topologyRoot: () => join(home, "topology") });
     expect(await service.apply({ renameId: "rename-one", plan, actor: "operator@demo", reason: "new role name" })).toEqual(done);
   });
 
@@ -279,7 +279,7 @@ describe("same-node rename lifecycle and immutable seat storage", () => {
     const before = join(home, "topology", "rigs", "demo", "seats", "dev-maker");
     mkdirSync(before, { recursive: true }); writeFileSync(join(before, "RECAP.md"), "same earned work");
     service = new SeatRenameLifecycle(db, identity, new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name)),
-      { probeSession: name => probe(name) }, { configConflicts: () => [], topologyRoot: () => join(home, "topology"),
+      { probeSession: name => probe(name) }, { topologyRoot: () => join(home, "topology"),
         move: (from, to) => { renameSync(from, to); throw new Error("move acknowledgment lost"); } });
     await expect(apply()).rejects.toThrow("move acknowledgment lost");
     const later = add("dev.peer", "dev-peer@demo");
@@ -294,7 +294,7 @@ describe("same-node rename lifecycle and immutable seat storage", () => {
     writeFileSync(join(preparation(original), "final.json"), "original record");
     let failMoves = false;
     service = new SeatRenameLifecycle(db, identity, new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name)),
-      { probeSession: name => probe(name) }, { configConflicts: () => [], topologyRoot: () => join(home, "topology"),
+      { probeSession: name => probe(name) }, { topologyRoot: () => join(home, "topology"),
         native: { home, transcriptsRoot: join(home, "transcripts"), invalidate: () => {},
           beforeMove: from => writeFileSync(join(preparation(from), "final.json"), `final record for ${from}`) },
         move: (from, to) => { if (failMoves) throw new Error("second move interrupted"); renameSync(from, to); } });
@@ -510,14 +510,14 @@ describe("same-node rename lifecycle and immutable seat storage", () => {
       throw new Error("lost folder acknowledgement");
     };
     service = new SeatRenameLifecycle(db, identity, new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name)),
-      { probeSession: name => probe(name) }, { configConflicts: () => [], topologyRoot: () => join(home, "topology"), move: mover });
+      { probeSession: name => probe(name) }, { topologyRoot: () => join(home, "topology"), move: mover });
     const request = { renameId: "folder-interrupt", plan: await service.preview(nodeId, "build.maker"), actor: "operator", reason: "rename" };
     await expect(service.apply(request)).rejects.toThrow(/lost folder acknowledgement/);
     expect(folderPending().pending).toBe(1);
     expect(seatNodeAtAddress(db, renamed)).toBe(nodeId);
     expect(() => add("dev.maker", original)).toThrow(/unfinished rename/);
     service = new SeatRenameLifecycle(db, identity, new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name)),
-      { probeSession: name => probe(name) }, { configConflicts: () => [], topologyRoot: () => join(home, "topology") });
+      { probeSession: name => probe(name) }, { topologyRoot: () => join(home, "topology") });
     expect(await service.apply(request)).toMatchObject({ state: "complete" });
     expect(calls).toBe(1);
     expect(folderPending().pending).toBe(0);
@@ -528,7 +528,7 @@ describe("same-node rename lifecycle and immutable seat storage", () => {
   it("preserves both trees when completion finds a destination created after the database commit", async () => {
     recap();
     service = new SeatRenameLifecycle(db, identity, new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name)),
-      { probeSession: name => probe(name) }, { configConflicts: () => [], topologyRoot: () => join(home, "topology"), move: () => { throw new Error("interrupted"); } });
+      { probeSession: name => probe(name) }, { topologyRoot: () => join(home, "topology"), move: () => { throw new Error("interrupted"); } });
     await expect(apply()).rejects.toThrow(/interrupted/);
     recap("build-maker", "someone else's folder\n");
     expect(() => finishPendingSeatRenamePaths(db, nodeId)).toThrow(/will not be overwritten/);

@@ -53,7 +53,7 @@ describe("rename preserves the owner of returns and publishes committed work", (
       resolveSessionAddresses: address => sessions.sessionAddresses(address) });
     identity = new SeatAddressIdentity(db, queue, new WatchdogJobsRepository(db));
     service = new SeatRenameLifecycle(db, identity, new SeatDeliveryGuard(db, address => resolveGuardTarget(db, address)),
-      { probeSession: async () => ({ state: "absent" }) }, { configConflicts: () => [], topologyRoot: () => join(home, "topology") });
+      { probeSession: async () => ({ state: "absent" }) }, { topologyRoot: () => join(home, "topology") });
   });
   afterEach(() => { db.close(); rmSync(home, { recursive: true, force: true }); });
   const rename = async () => service.apply({ renameId: "rename-owner", plan: await service.preview(nodeId, "build.maker"),

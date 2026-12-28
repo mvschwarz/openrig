@@ -49,7 +49,7 @@ describe("current readers after renaming a seat with several saved sessions", ()
       new SeatAddressIdentity(db, queue, new WatchdogJobsRepository(db)),
       new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name)),
       { probeSession: async () => ({ state: "absent" }) },
-      { configConflicts: () => [], topologyRoot: () => join(home, "topology") });
+      { topologyRoot: () => join(home, "topology") });
   }
   function add(member: string) {
     const rigName = rigs.getRig(rigId)!.rig.name;
@@ -252,7 +252,7 @@ describe("current readers after renaming a seat with several saved sessions", ()
     writeFileSync(join(transcriptsRoot, "demo", "dev-pinned@demo.log"), "physical-name history\n");
     rename = new SeatRenameLifecycle(db, new SeatAddressIdentity(db, queue, new WatchdogJobsRepository(db)),
       new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name)), { probeSession: async () => ({ state: "absent" }) },
-      { configConflicts: () => [], topologyRoot: () => join(home, "topology"),
+      { topologyRoot: () => join(home, "topology"),
         native: { home, transcriptsRoot, invalidate: () => {} } });
     const plan = await rename.preview(alpha.nodeId, "dev.beta");
     const pinned = sessions.registerSession(alpha.nodeId, "dev-pinned@demo");

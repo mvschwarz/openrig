@@ -29,6 +29,8 @@ import { whoamiRoutes } from "../src/routes/whoami.js";
 import { WhoamiService } from "../src/domain/whoami-service.js";
 import { TranscriptStore } from "../src/domain/transcript-store.js";
 import { subscribe, listSubscriptions } from "../src/domain/stream-subscriptions.js";
+import { DEFAULT_CONFIG, loadConfig, saveConfig } from "../src/domain/gateway/slack/config.js";
+import { applySeatRenameConfigMove } from "../src/domain/seat-rename-config.js";
 
 describe("the native rename API", () => {
   let db: Database.Database, home: string, rigId: string, nodeId: string;
@@ -73,6 +75,38 @@ describe("the native rename API", () => {
     expect(preview.status).toBe(200);
     expect(db.prepare("SELECT COUNT(*) AS n FROM seat_renames").get()).toEqual({ n: 0 });
     expect((await request({ source, to: "build.maker", renameId: "missing-actor", reason: "role" })).status).toBe(400);
+  });
+
+  it("previews and carries saved settings and Slack routes through their native writers", async () => {
+    const settings=new SettingsStore(join(home,"config.json"));
+    settings.set("agents.operator_session",source);
+    saveConfig({...DEFAULT_CONFIG,inboundDestination:source,channelMap:[{match:source,channel:"C1",inbound:source}],
+      outboundDestinations:[source,"dev-peer@demo"]},home);
+    const preview=await request({source,to:"build.maker",dryRun:true});
+    expect(preview.status).toBe(200);
+    const plan=await preview.json();
+    expect(plan.readiness.canApply).toBe(true);
+    expect(plan.moves).toEqual(expect.arrayContaining([
+      expect.objectContaining({kind:"setting",key:"agents.operator_session",from:source,to:destination}),
+      expect.objectContaining({kind:"slack",key:"channelMap[0].inbound",from:source,to:destination})]));
+    expect(settings.resolveOne("agents.operator_session").value).toBe(source);
+    const result=await request({source,to:"build.maker",renameId:"config-carry",reason:"role",operator:"owner@demo"});
+    expect(result.status).toBe(200);
+    expect((await result.json()).moves).toEqual(plan.moves);
+    expect(settings.resolveOne("agents.operator_session").value).toBe(destination);
+    expect(loadConfig(home)).toMatchObject({inboundDestination:destination,channelMap:[{match:destination,channel:"C1",inbound:destination}],
+      outboundDestinations:[destination,"dev-peer@demo"]});
+  });
+
+  it("names an external launch override in preview without changing it", async () => {
+    vi.stubEnv("OPENRIG_AGENTS_OPERATOR_SESSION",source);
+    const response=await request({source,to:"build.maker",dryRun:true});
+    expect(response.status).toBe(200);
+    const plan=await response.json();
+    expect(plan.readiness.canApply).toBe(false);
+    expect(plan.configurationBlocked).toEqual([expect.stringContaining("OPENRIG_AGENTS_OPERATOR_SESSION")]);
+    expect(plan.configurationBlocked[0]).toContain(destination);
+    expect(process.env.OPENRIG_AGENTS_OPERATOR_SESSION).toBe(source);
   });
 
   it.each(["Saved specs that name this seat's old address as an escalation target", "Returns from other hosts addressed to the released name on this host"])("names a retained limitation in the preview: %s", async limitation => {
@@ -160,9 +194,11 @@ describe("the native rename API", () => {
   });
 
   it("native start finishes interrupted moves and invalidates the old occupant before launch", async () => {
+    const settings=new SettingsStore(join(home,"config.json")); settings.set("agents.operator_session",source);
+    saveConfig({...DEFAULT_CONFIG,inboundDestination:source},home);
     const tree = join(home, "topology", "rigs", "demo", "seats", "dev-maker"); mkdirSync(tree, { recursive: true });
     const service = new SeatRenameLifecycle(db, new SeatAddressIdentity(db, queue, new WatchdogJobsRepository(db)), tmux.deliveryGuard!, tmux,
-      { topologyRoot: () => join(home, "topology"), configConflicts: () => [], move: () => { throw new Error("interrupted"); },
+      { topologyRoot: () => join(home, "topology"), move: () => { throw new Error("interrupted"); },
         native: { home, transcriptsRoot: join(home, "transcripts"), invalidate } });
     await expect(service.apply({ renameId: "start-recovery", plan: await service.preview(nodeId, "build.maker"), actor: "owner", reason: "role" })).rejects.toThrow("interrupted");
     expect(invalidate).not.toHaveBeenCalled();
@@ -172,7 +208,56 @@ describe("the native rename API", () => {
     await launcher.launchNode(rigId, "build.maker", { sessionName: destination });
     expect(invalidate).toHaveBeenCalledExactlyOnceWith(source, destination);
     expect(db.prepare("SELECT path_moves_pending AS n FROM seat_renames WHERE node_id=?").get(nodeId)).toEqual({ n: 0 });
+    expect(settings.resolveOne("agents.operator_session").value).toBe(destination);
+    expect(loadConfig(home).inboundDestination).toBe(destination);
   });
+
+  it("an exact retry finishes the same list after a setting was written but its acknowledgement was lost", async () => {
+    const settings=new SettingsStore(join(home,"config.json")); settings.set("agents.operator_session",source);
+    saveConfig({...DEFAULT_CONFIG,inboundDestination:source},home);
+    const service=new SeatRenameLifecycle(db,new SeatAddressIdentity(db,queue,new WatchdogJobsRepository(db)),tmux.deliveryGuard!,tmux,
+      {topologyRoot:()=>join(home,"topology"),native:{home,transcriptsRoot:join(home,"transcripts"),invalidate,
+        applyConfigMove:(move,from,to)=>{applySeatRenameConfigMove(move,from,to);if(move.kind==="setting")throw new Error("lost-setting-ack");}}});
+    const plan=await service.preview(nodeId,"build.maker");
+    await expect(service.apply({renameId:"config-ack",plan,reason:"role",actor:"owner@demo"})).rejects.toThrow("lost-setting-ack");
+    expect(rigs.getNode(nodeId)?.logicalId).toBe("build.maker");
+    expect(settings.resolveOne("agents.operator_session").value).toBe(destination);
+    expect(loadConfig(home).inboundDestination).toBe(source);
+    const result=await request({source,to:"build.maker",renameId:"config-ack",reason:"role",operator:"owner@demo"});
+    expect(result.status).toBe(200);
+    expect((await result.json()).moves).toEqual(plan.moves);
+    expect(loadConfig(home).inboundDestination).toBe(destination);
+    expect(db.prepare("SELECT path_moves_pending AS pending FROM seat_renames WHERE rename_id='config-ack'").get()).toEqual({pending:0});
+  });
+
+  it.each(["retry","start"].flatMap(recovery=>["receiver","list","map"].map(edit=>({recovery,edit}))))(
+    "carries remaining references after a concurrent $edit edit through $recovery", async ({recovery,edit}) => {
+      const settings=new SettingsStore(join(home,"config.json")), listKey="policies.idle_gate_qitem.opt_in_sessions";
+      if(edit==="receiver") settings.set("agents.operator_session",source);
+      if(edit==="list") settings.set(listKey,`dev-peer@demo, ${source}`);
+      if(edit==="map") saveConfig({...DEFAULT_CONFIG,channelMap:[{match:source,channel:"C_OLD"}]},home);
+      mkdirSync(join(home,"topology","rigs","demo","seats","dev-maker"),{recursive:true});
+      const service=new SeatRenameLifecycle(db,new SeatAddressIdentity(db,queue,new WatchdogJobsRepository(db)),tmux.deliveryGuard!,tmux,
+        {topologyRoot:()=>join(home,"topology"),move:()=>{throw new Error("interrupt-before-config");},native:{home,transcriptsRoot:join(home,"transcripts"),invalidate}});
+      const plan=await service.preview(nodeId,"build.maker");
+      await expect(service.apply({renameId:"concurrent-config",plan,reason:"role",actor:"owner@demo"})).rejects.toThrow("interrupt-before-config");
+      if(edit==="receiver") settings.set("agents.operator_session","another@demo");
+      if(edit==="list") settings.set(listKey,`dev-peer@demo, ${source}, late@demo`);
+      if(edit==="map") saveConfig({...DEFAULT_CONFIG,channelMap:[{match:"another@demo",channel:"C_PREFIX"},{match:source,channel:"C_OLD"}]},home);
+      if(recovery==="retry") {
+        const result=await request({source,to:"build.maker",renameId:"concurrent-config",reason:"role",operator:"owner@demo"});
+        expect(result.status).toBe(200);
+        expect((await result.json()).moves).toEqual(plan.moves);
+      } else {
+        vi.spyOn(tmux,"createSession").mockResolvedValue({ok:false,error:"fixture stops after recovery"});
+        const launcher=new NodeLauncher({db,rigRepo:rigs,sessionRegistry:sessions,eventBus:new EventBus(db),tmuxAdapter:tmux,onSeatRenameComplete:invalidate});
+        await launcher.launchNode(rigId,"build.maker",{sessionName:destination});
+      }
+      if(edit==="receiver") expect(settings.resolveOne("agents.operator_session").value).toBe("another@demo");
+      if(edit==="list") expect(settings.resolveOne(listKey).value).toBe(`dev-peer@demo, ${destination}, late@demo`);
+      if(edit==="map") expect(loadConfig(home).channelMap).toEqual([{match:"another@demo",channel:"C_PREFIX"},{match:destination,channel:"C_OLD"}]);
+      expect(db.prepare("SELECT path_moves_pending AS pending FROM seat_renames WHERE rename_id='concurrent-config'").get()).toEqual({pending:0});
+    });
 
   it("previews without writing, pins grants before release, moves files and retries by identity after reuse", async () => {
     const row = await queue.create({ sourceSession: "human@people", destinationSession: source, returnRoute: source, body: "kept", nudge: false });
@@ -210,7 +295,7 @@ describe("the native rename API", () => {
   it("does not release a name when an exact native setting still refers to it", async () => {
     vi.stubEnv("OPENRIG_ACP_TO", source);
     const result = await request({ source, to: "build.maker", dryRun: true, operator: "owner@demo" });
-    expect((await result.json()).message).toContain("OPENRIG_ACP_TO");
+    expect((await result.json()).readiness).toMatchObject({canApply:false,message:expect.stringContaining("OPENRIG_ACP_TO")});
     expect(db.prepare("SELECT logical_id FROM nodes WHERE id=?").get(nodeId)).toEqual({ logical_id: "dev.maker" });
   });
 
@@ -273,7 +358,7 @@ describe("the native rename API", () => {
 
   it("refuses a changed private grant check without printing credential bytes or hashes", async () => {
     const service = new SeatRenameLifecycle(db, new SeatAddressIdentity(db, queue, new WatchdogJobsRepository(db)), tmux.deliveryGuard!, tmux,
-      { topologyRoot: () => join(home, "topology"), configConflicts: () => [], native: { home, transcriptsRoot: join(home, "transcripts"),
+      { topologyRoot: () => join(home, "topology"), native: { home, transcriptsRoot: join(home, "transcripts"),
         invalidate } });
     const plan = await service.preview(nodeId, "build.maker");
     const changed = fakeGrants(); changed.principals[0]!.roots = ["/changed"];
@@ -366,7 +451,7 @@ describe("the native rename API", () => {
       else if (phase === "ended") expect(old.getPreparationState(before)).toMatchObject({ status: "stopped", reason: "compaction_cancelled" });
       if (rename) {
         const service = new SeatRenameLifecycle(db, new SeatAddressIdentity(db, queue, new WatchdogJobsRepository(db)), tmux.deliveryGuard!, tmux,
-          { topologyRoot: () => join(home, "topology"), configConflicts: () => [], native: { home, transcriptsRoot: join(home, "transcripts"),
+          { topologyRoot: () => join(home, "topology"), native: { home, transcriptsRoot: join(home, "transcripts"),
             beforeMove: name => old.invalidateOccupant(name), invalidate: () => {} } });
         await service.apply({ renameId: `comparison-${phase}`, plan: await service.preview(id, "build.maker"), reason: "fixture", actor: "owner@demo" });
         expect(existsSync(join(home, "compaction", "preparation", before))).toBe(false);

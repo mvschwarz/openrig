@@ -17,6 +17,7 @@
 import { DispatchBuffer } from "./dispatch-buffer.js";
 import { GatewayDispatcher, type DispatchResult } from "./dispatcher.js";
 import type { OutboundDecision } from "./protocol.js";
+import type { GatewaySeatRenameMove } from "../seat-rename-config.js";
 
 /** The in-process delivery outcome (mirrors the retired connector's DeliveryOutcome shape so
  *  the slice-11 delivery semantics carry over verbatim at cutover). */
@@ -36,8 +37,8 @@ export interface GatewayWire {
   acceptForwarded?(env: never): Promise<{ status: string; reason?: string }>;
   /** Release the outbound driver's in-memory poll guard when a pull-outbox delivery is acknowledged. */
   releaseOutboundKey?(key: string): void;
-  /** Read-only rename preflight over this wire's cached routes; no transport or credential reads. */
-  seatRenameConflicts?(session: string): string[];
+  seatRenameMoves?(from: string, to: string): GatewaySeatRenameMove[];
+  applySeatRenameMove?(move: GatewaySeatRenameMove): void;
 }
 
 export interface InProcessWireOpts {
@@ -185,8 +186,11 @@ export class GatewaySubsystem {
     this.wireHandle?.releaseOutboundKey?.(key);
   }
 
-  seatRenameConflicts(session: string): string[] {
-    return this.wireHandle?.seatRenameConflicts?.(session) ?? [];
+  seatRenameMoves(from: string, to: string): GatewaySeatRenameMove[] {
+    return this.wireHandle?.seatRenameMoves?.(from, to) ?? [];
+  }
+  applySeatRenameMove(move: GatewaySeatRenameMove): void {
+    this.wireHandle?.applySeatRenameMove?.(move);
   }
 
   /** Snapshot only: no dispatch-buffer scan, network or recovery work. The connector's

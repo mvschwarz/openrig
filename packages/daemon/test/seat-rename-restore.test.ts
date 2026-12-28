@@ -105,7 +105,7 @@ describe("restoring a recorded same-node rename from an older snapshot", () => {
       writeFileSync(join(preparation(oldName), "final.json"), "before native cleanup");
     }
     const rename = new SeatRenameLifecycle(db, new SeatAddressIdentity(db, queue, new WatchdogJobsRepository(db)),
-      guard, tmux, { configConflicts: () => [], topologyRoot: () => join(home, "topology"),
+      guard, tmux, { topologyRoot: () => join(home, "topology"),
         ...(nativeFiles ? { native: { home, transcriptsRoot: transcriptRoot, beforeMove, invalidate: () => {} } } : {}),
         ...(interruptedFolder ? { move: () => { throw new Error("interrupted after database commit"); } } : {}) });
     if (recorded) {

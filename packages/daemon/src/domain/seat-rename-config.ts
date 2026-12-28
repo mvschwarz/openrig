@@ -1,62 +1,99 @@
-import { configPathFor, loadConfig, type SlackConnectorConfig } from "./gateway/slack/config.js";
+import { dirname, isAbsolute, join } from "node:path";
+import { configPathFor, loadConfig, saveConfig, type SlackConnectorConfig } from "./gateway/slack/config.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { KERNEL_OPERATOR_SESSION } from "./default-receiver.js";
 import { STREAM_INTAKE_KERNEL_SEAT } from "./stream-intake.js";
 
-// Audited against both native key registries and their consumers: only these host settings select a seat or seat list.
+// Only native fields that select a seat; never arbitrary labels, credentials or authored specs.
 const HOST_SEAT_SETTINGS = ["agents.operator_session", "agents.advisor_session", "workspace.operator_seat_name",
   "acp.to", "stream.intake", "policies.idle_gate_qitem.opt_in_sessions"] as const;
+type SettingKey = typeof HOST_SEAT_SETTINGS[number];
+type Reference = { key: string; from: string; to: string };
+export type SeatRenameConfigMove =
+  | (Reference & { kind: "setting"; key: SettingKey; file: string; source: "file" | "default" })
+  | (Reference & { kind: "slack"; file: string })
+  | (Reference & { kind: "gateway" });
+export type GatewaySeatRenameMove = Extract<SeatRenameConfigMove, { kind: "gateway" }>;
+export interface SeatRenameConfiguration { moves: SeatRenameConfigMove[]; blocked: string[] }
 
-/** Names in authored configuration are not aliases. List every explicit reference, without reading credentials. */
-export function slackSeatRenameReferences(cfg: SlackConnectorConfig, session: string, file: string): string[] {
-  const keys: string[] = [];
-  if (cfg.inboundDestination === session) keys.push("inboundDestination");
+function slackSlots(cfg: SlackConnectorConfig): Array<{ key: string; value: string; set: (value: string) => void }> {
+  const slots = [{ key: "inboundDestination", value: cfg.inboundDestination, set: (v: string) => { cfg.inboundDestination = v; } }];
   for (const [i, entry] of (cfg.channelMap ?? []).entries()) {
-    if (entry.match === session) keys.push(`channelMap[${i}].match`);
-    if (entry.inbound === session) keys.push(`channelMap[${i}].inbound`);
+    slots.push({ key: `channelMap[${i}].match`, value: entry.match, set: v => { entry.match = v; } });
+    if (entry.inbound !== undefined) slots.push({ key: `channelMap[${i}].inbound`, value: entry.inbound, set: v => { entry.inbound = v; } });
   }
-  if (cfg.botInbox?.destination === session) keys.push("botInbox.destination");
-  for (const [i, address] of cfg.outboundDestinations.entries()) if (address === session) keys.push(`outboundDestinations[${i}]`);
-  return keys.map(key => `${file}: ${key}`);
+  const inbox = cfg.botInbox;
+  if (inbox) slots.push({ key: "botInbox.destination", value: inbox.destination, set: v => { inbox.destination = v; } });
+  for (const [i, value] of cfg.outboundDestinations.entries()) slots.push({ key: `outboundDestinations[${i}]`, value, set: v => { cfg.outboundDestinations[i] = v; } });
+  return slots;
 }
 
-/** Native settings only. A caller must also supply the live gateway's cached configuration references. */
-export function seatRenameConfigConflicts(session: string, opts: {
-  home?: string;
-  settings?: SettingsStore;
-  liveSlack?: (session: string) => string[];
-} = {}): string[] {
-  const settings = opts.settings ?? new SettingsStore();
-  const setting = settings.resolveOne("agents.operator_session");
-  const slack = slackSeatRenameReferences(loadConfig(opts.home, { strict: true }), session, configPathFor(opts.home));
-  const conflicts: string[] = [];
+export function previewSlackSeatRename(cfg: SlackConnectorConfig, from: string, to: string): GatewaySeatRenameMove[] {
+  return slackSlots(cfg).filter(slot => slot.value === from).map(({ key }) => ({ kind: "gateway", key, from, to }));
+}
+export function applySlackSeatRename(cfg: SlackConnectorConfig, move: Pick<Reference, "from" | "to">): boolean {
+  const slots = slackSlots(cfg).filter(slot => slot.value === move.from);
+  for (const slot of slots) slot.set(move.to);
+  return slots.length > 0;
+}
+function carriedSetting(key: SettingKey, value: string, from: string, to: string): string {
+  if (key === "policies.idle_gate_qitem.opt_in_sessions")
+    return value.split(",").map(part => part.trim() === from ? part.replace(from, to) : part).join(",");
+  const streamSeat = `${STREAM_INTAKE_KERNEL_SEAT.logicalId.replace(".", "-")}@${STREAM_INTAKE_KERNEL_SEAT.rig}`;
+  return value.trim() === from || key === "stream.intake" && value.trim() === STREAM_INTAKE_KERNEL_SEAT.logicalId && from === streamSeat
+    || key === "agents.operator_session" && from === KERNEL_OPERATOR_SESSION && !value.trim() ? to : value;
+}
+
+/** Preview is read-only, including values hidden by an environment override. Defaults become explicit native settings. */
+export function previewSeatRenameConfiguration(from: string, to: string, opts: {
+  home: string; settings?: SettingsStore; liveSlack?: (from: string, to: string) => GatewaySeatRenameMove[];
+}): SeatRenameConfiguration {
+  const settings = opts.settings ?? new SettingsStore(join(opts.home, "config.json"));
+  const moves: SeatRenameConfigMove[] = [], blocked: string[] = [];
   for (const key of HOST_SEAT_SETTINGS) {
-    const resolved = settings.resolveOne(key);
-    const list = key === "policies.idle_gate_qitem.opt_in_sessions";
-    const streamDefaultSeat = `${STREAM_INTAKE_KERNEL_SEAT.logicalId.replace(".", "-")}@${STREAM_INTAKE_KERNEL_SEAT.rig}`;
-    const matches = (value: unknown) => typeof value === "string" && (list
-      ? value.split(",").map(s => s.trim()).includes(session)
-      : value.trim() === session || (key === "stream.intake" && value.trim() === STREAM_INTAKE_KERNEL_SEAT.logicalId && session === streamDefaultSeat));
-    const removal = key === "stream.intake" ? `rig config set ${key} <another-seat> (or off) before renaming`
-      : matches(resolved.defaultValue) ? `rig config set ${key} <another-seat> before renaming`
-        : `rig config reset ${key}`;
-    const envRemoval = list ? "remove this seat from the environment override in the daemon launch"
-      : "remove this environment override from the daemon launch";
-    for (const explicit of settings.explicitValues(key)) {
-      if (matches(explicit.value)) conflicts.push(explicit.source === "env"
-        ? `${explicit.location}: ${envRemoval}`
-        : list ? `${explicit.location} (${key}): remove ${session} from the comma-separated list`
-          : `${key}: ${removal}`);
+    const resolved = settings.resolveOne(key), explicit = settings.explicitValues(key);
+    for (const entry of explicit) {
+      const value = String(entry.value), next = carriedSetting(key, value, from, to);
+      if (next === value) continue;
+      if (entry.source === "env") blocked.push(`${entry.location}: change ${from} to ${to} in the daemon launch; OpenRig cannot rewrite this environment override`);
+      else moves.push({ kind: "setting", key, from: value, to: next, file: settings.configPath, source: "file" });
     }
-    if (resolved.source === "default" && matches(resolved.value)) conflicts.push(`${key}: ${removal}`);
+    if (resolved.source === "default") {
+      const value = String(resolved.value ?? ""), next = carriedSetting(key, value, from, to);
+      if (next !== value) moves.push({ kind: "setting", key, from: value, to: next, file: settings.configPath, source: "default" });
+    }
   }
-  if (session === KERNEL_OPERATOR_SESSION && !String(setting.value ?? "").trim()) conflicts.unshift(
-    "built-in kernel receiving agent: rig config set agents.operator_session <another-seat> before renaming");
-  return [...new Set([...conflicts, ...slack, ...(opts.liveSlack?.(session) ?? [])])];
+  const cfg = loadConfig(opts.home, { strict: true });
+  moves.push(...previewSlackSeatRename(cfg, from, to).map(({ kind: _kind, ...entry }) => ({ ...entry, kind: "slack" as const, file: configPathFor(opts.home) })),
+    ...(opts.liveSlack?.(from, to) ?? []));
+  return { moves, blocked };
 }
 
-export function assertSeatRenameConfigClear(session: string, conflicts: readonly string[]): void {
-  if (conflicts.length) throw new Error(`Cannot rename ${session}; these configured or built-in routes name it:\n${conflicts.map(c => `- ${c}`).join("\n")}\n` +
-    "Remove these references with the named command or file/key, then restart the connector or daemon to discard cached routes. " +
-    "Preview again. After starting the renamed seat, set the bindings again with its new name. Nothing renamed.");
+/** Decode the existing receipt's move list; older receipts contain only file/directory entries. */
+export function readSeatRenameConfigMove(value: Record<string, unknown>): SeatRenameConfigMove {
+  if (typeof value.key !== "string" || typeof value.from !== "string" || typeof value.to !== "string" || value.from === value.to)
+    throw new Error("Pending seat configuration move is unreadable; nothing launched");
+  const ref = { key: value.key, from: value.from, to: value.to };
+  const slackKey = /^(inboundDestination|botInbox\.destination|channelMap\[\d+\]\.(match|inbound)|outboundDestinations\[\d+\])$/.test(ref.key);
+  if (value.kind === "gateway" && (slackKey || ref.key === "inbound")) return { ...ref, kind: "gateway" };
+  if (typeof value.file !== "string" || !isAbsolute(value.file)) throw new Error("Pending seat configuration file is unreadable; nothing launched");
+  if (value.kind === "slack" && slackKey && configPathFor(dirname(value.file)) === value.file) return { ...ref, kind: "slack", file: value.file };
+  const key = HOST_SEAT_SETTINGS.find(key => key === ref.key);
+  if (value.kind === "setting" && key && (value.source === "file" || value.source === "default"))
+    return { ...ref, key, kind: "setting", file: value.file, source: value.source };
+  throw new Error("Pending seat configuration move is unreadable; nothing launched");
+}
+
+/** While recovery reserves the old name, every remaining reference to it still belongs to this seat. Preserve other edits. */
+export function applySeatRenameConfigMove(move: SeatRenameConfigMove, from: string, to: string, gateway?: (move: GatewaySeatRenameMove) => void): void {
+  if (move.kind === "gateway") { gateway?.(move); return; } // No live wire: its next construction reads the carried native files.
+  if (move.kind === "slack") {
+    const home = dirname(move.file), cfg = loadConfig(home, { strict: true });
+    if (applySlackSeatRename(cfg, { from, to })) saveConfig(cfg, home); return;
+  }
+  const settings = new SettingsStore(move.file), explicit = settings.explicitValues(move.key).find(entry => entry.source === "file");
+  const current = String(explicit?.value ?? settings.resolveOne(move.key).defaultValue ?? ""), next = carriedSetting(move.key, current, from, to);
+  if (current === next) return;
+  if (next === settings.resolveOne(move.key).defaultValue) settings.reset(move.key);
+  else settings.set(move.key, next);
 }

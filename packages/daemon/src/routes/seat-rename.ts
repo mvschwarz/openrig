@@ -10,7 +10,8 @@ import type { ClaudeCompactionEnforcer } from "../domain/claude-compaction-enfor
 import type { OccupantInvalidator } from "../domain/occupant-invalidator.js";
 import type { TranscriptStore } from "../domain/transcript-store.js";
 import { SettingsStore } from "../domain/user-settings/settings-store.js";
-import { seatRenameConfigConflicts } from "../domain/seat-rename-config.js";
+import { previewSeatRenameConfiguration, applySeatRenameConfigMove } from "../domain/seat-rename-config.js";
+import { join } from "node:path";
 import { getCompatibleOpenRigPath, getOpenRigHome } from "../openrig-compat.js";
 import { localSeatAddress, transportSenderSession } from "./require-sender-identity.js";
 import type { SeatResolution } from "../domain/seat-move-work.js";
@@ -37,11 +38,12 @@ export async function renameSeat(c: Context, resolveSeat: (ref: string) => SeatR
   const gateway = c.get("gatewaySubsystem" as never) as GatewaySubsystem | undefined;
   const transcripts = c.get("transcriptStore" as never) as TranscriptStore | undefined;
   if (!queue || !tmux.deliveryGuard || !enforcer || !invalidator) return c.json({ ok: false, code: "rename_unavailable", message: "The native queue, delivery guard, compaction controller and occupant invalidator must be available; nothing renamed." }, 503);
-  const settings = new SettingsStore(), home = getOpenRigHome();
+  const home = getOpenRigHome(), settings = new SettingsStore(join(home, "config.json"));
   const service = new SeatRenameLifecycle(repo.db, new SeatAddressIdentity(repo.db, queue, new WatchdogJobsRepository(repo.db)), tmux.deliveryGuard, tmux, {
     topologyRoot: () => String(settings.resolveOne("topology.root").value),
-    configConflicts: session => seatRenameConfigConflicts(session, { home, settings, liveSlack: current => gateway?.seatRenameConflicts(current) ?? [] }),
+    configuration: (from, to) => previewSeatRenameConfiguration(from, to, { home, settings, liveSlack: (from, to) => gateway?.seatRenameMoves(from, to) ?? [] }),
     native: { home, transcriptsRoot: transcripts?.transcriptsRoot ?? getCompatibleOpenRigPath("transcripts"),
+      applyConfigMove: (move, from, to) => applySeatRenameConfigMove(move, from, to, entry => gateway?.applySeatRenameMove(entry)),
       beforeMove: from => enforcer.invalidateOccupant(from),
       invalidate: (from, to) => invalidator.invalidateRetiringOccupant({ retiringSessionName: from, successorSessionName: to }) },
   });

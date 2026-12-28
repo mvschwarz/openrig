@@ -1,5 +1,6 @@
 import { isAbsolute } from "node:path";
 import { finishPendingSeatRenamePaths } from "./seat-rename-paths.js";
+import type { SeatRenameConfigMove } from "./seat-rename-config.js";
 import { listNamedSessionPanes } from "../adapters/session-pane-lookup.js";
 import type Database from "better-sqlite3";
 import type { RigRepository } from "./rig-repository.js";
@@ -86,6 +87,7 @@ interface LaunchOpts {
 interface NodeLauncherDeps {
   onSeatRenameBeforeMove?: (from: string) => void;
   onSeatRenameComplete?: (from: string, to: string) => void;
+  onSeatRenameConfigMove?: (move: SeatRenameConfigMove, from: string, to: string) => void;
   db: Database.Database;
   rigRepo: RigRepository;
   sessionRegistry: SessionRegistry;
@@ -155,6 +157,7 @@ export class NodeLauncher {
   private paneExit: PaneCutoverTiming;
   private listProcesses?: NativeProcessLister;
   private onSeatRenameComplete?: (from: string, to: string) => void;
+  private onSeatRenameConfigMove?: (move: SeatRenameConfigMove, from: string, to: string) => void;
   private onSeatRenameBeforeMove?: (from: string) => void;
 
   constructor(deps: NodeLauncherDeps) {
@@ -177,6 +180,7 @@ export class NodeLauncher {
     this.tmuxAdapter = deps.tmuxAdapter;
     this.listProcesses = deps.listProcesses;
     this.onSeatRenameComplete = deps.onSeatRenameComplete;
+    this.onSeatRenameConfigMove = deps.onSeatRenameConfigMove;
     this.onSeatRenameBeforeMove = deps.onSeatRenameBeforeMove;
     this.transcriptStore = deps.transcriptStore ?? null;
     this.sessionEnv = compactEnv(deps.sessionEnv ?? {});
@@ -192,7 +196,7 @@ export class NodeLauncher {
   finishPendingSeatRename(nodeId: string): void {
     const guard = this.tmuxAdapter.deliveryGuard;
     if (guard && !guard.ownsLifecycle(nodeId)) throw new Error("Seat rename recovery requires its lifecycle lease");
-    finishPendingSeatRenamePaths(this.db, nodeId, undefined, this.onSeatRenameComplete, this.onSeatRenameBeforeMove);
+    finishPendingSeatRenamePaths(this.db, nodeId, undefined, this.onSeatRenameComplete, this.onSeatRenameBeforeMove, this.onSeatRenameConfigMove);
   }
 
   async launchNode(

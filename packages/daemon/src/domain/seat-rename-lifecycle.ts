@@ -7,9 +7,9 @@ import { renameAddress, renamedRigSpec, renameSeatDefinition } from "./seat-rena
 import { RigRepository } from "./rig-repository.js";
 import { PodRepository } from "./pod-repository.js";
 import { slackSeatBindingFacts } from "./gateway/slack/seat-identity.js";
-import { assertSeatRenameConfigClear } from "./seat-rename-config.js";
+import { previewSeatRenameConfiguration, type SeatRenameConfiguration, type SeatRenameConfigMove } from "./seat-rename-config.js";
 import type { SeatDeliveryGuard } from "./seat-delivery-guard.js";
-import { finishPendingSeatRenamePaths, assertNoPendingSeatPathReuse, previewSeatTopologyMove, previewSeatRenamePaths, type SeatRenamePath } from "./seat-rename-paths.js";
+import { finishPendingSeatRenamePaths, assertNoPendingSeatPathReuse, previewSeatTopologyMove, previewSeatRenamePaths, isSeatRenamePath, type SeatRenameMove } from "./seat-rename-paths.js";
 import { assertNoPendingSeatCompaction, previewSeatOwnedFiles } from "./seat-rename-files.js";
 import { mcpTokenFilePath, pinGrantSeatIdentities, previewGrantSeatIdentities } from "./mcp-grant-store.js";
 
@@ -24,7 +24,8 @@ export interface SeatRenameLifecyclePlan {
   runtime: string;
   definitionCheck: string;
   readiness: { canApply: boolean; message: string };
-  moves: SeatRenamePath[];
+  moves: SeatRenameMove[];
+  configurationBlocked?: string[];
   work: SeatIdentityWorkPlan;
   bindings?: {
     grants: ReturnType<typeof previewGrantSeatIdentities>["grants"];
@@ -39,6 +40,7 @@ export interface SeatRenameLifecycleResult {
   from: string;
   to: string;
   state: "complete";
+  moves?: SeatRenameMove[];
 }
 const json = (value: unknown) => JSON.stringify(value);
 const digest = (value: unknown) => createHash("sha256").update(json(value)).digest("hex");
@@ -50,8 +52,9 @@ export class SeatRenameLifecycle {
   constructor(private readonly db: Database.Database, private readonly identity: SeatAddressIdentity,
     private readonly guard: SeatDeliveryGuard, private readonly tmux: Pick<TmuxAdapter, "probeSession">,
     private readonly folders: { topologyRoot?: () => string; move?: (from: string, to: string) => void;
-      configConflicts: (session: string) => string[];
+      configuration?: (from: string, to: string) => SeatRenameConfiguration;
       native?: { home: string; transcriptsRoot: string;
+        applyConfigMove?: (move: SeatRenameConfigMove, from: string, to: string) => void;
         beforeMove?: (from: string) => void;
         invalidate: (from: string, to: string) => void } }) {}
 
@@ -70,10 +73,10 @@ export class SeatRenameLifecycle {
     const ownAddress = renameAddress(node.logical_id, rig.name).session;
     if (session.session_name !== ownAddress) throw new Error(`Seat rename is unsupported in this version: saved session '${session.session_name}' differs from this seat's address '${ownAddress}'.`);
     this.assertInboxClear(ownAddress);
-    assertSeatRenameConfigClear(session.session_name, this.folders.configConflicts(session.session_name));
     if (seatNodeAtAddress(this.db, session.session_name) !== nodeId) throw new Error("source name no longer denotes this seat alone");
     if (to === node.logical_id) throw new Error("target is already this seat's name");
     const next = renameAddress(to, rig.name);
+    const configuration = this.configuration(session.session_name, next.session);
     assertNoPendingSeatPathReuse(this.db, node.rig_id, to);
     if (next.session === session.session_name) throw new Error("target logical name produces the same session address; choose a distinct name");
     const occupied = seatNodeAtAddress(this.db, next.session);
@@ -107,9 +110,10 @@ export class SeatRenameLifecycle {
     }
     if (work.references.readers.length && this.db.prepare("SELECT 1 FROM stream_subscriptions WHERE reader_session=?").get(next.session))
       readiness = { canApply: false, message: "The target already has a stream subscription; nothing renamed" };
+    if (configuration.blocked.length) readiness = { canApply: false, message: configuration.blocked.join("\n") };
     const moves = [...previewSeatTopologyMove(session.session_name, next.session, this.folders.topologyRoot?.()),
       ...(this.folders.native ? previewSeatOwnedFiles({ home: this.folders.native.home, transcriptsRoot: this.folders.native.transcriptsRoot,
-        from: session.session_name, to: next.session, rig: rig.name, cwd: node.cwd }) : [])];
+        from: session.session_name, to: next.session, rig: rig.name, cwd: node.cwd }) : []), ...configuration.moves];
     if (this.folders.native) {
       assertNoPendingSeatCompaction({ home: this.folders.native.home, session: session.session_name, conversationId: this.savedClaudeConversation(session.id) });
     }
@@ -119,7 +123,7 @@ export class SeatRenameLifecycle {
       catch { throw new Error("Local MCP token grants cannot be read; inspect them with the native owner tools. Nothing renamed."); }
     }
     const plan: SeatRenameLifecyclePlan = { version: 1, nodeId, sessionId: session.id, from: session.session_name, logicalId: node.logical_id,
-      to, nextSession: next.session, runtime: node.runtime, definitionCheck, readiness, moves, work };
+      to, nextSession: next.session, runtime: node.runtime, definitionCheck, readiness, moves, work, configurationBlocked: configuration.blocked };
     if (grants) {
       const slack = slackSeatBindingFacts(this.db, nodeId, plan.from);
       this.grantChecks.set(plan, grants.check);
@@ -143,7 +147,7 @@ export class SeatRenameLifecycle {
         { request_json: string; result_json: string } | undefined;
       if (prior) {
         if (prior.request_json !== request) throw new Error("rename id reused for a different request");
-        finishPendingSeatRenamePaths(this.db, input.plan.nodeId, this.folders.move, this.folders.native?.invalidate, this.folders.native?.beforeMove);
+        finishPendingSeatRenamePaths(this.db, input.plan.nodeId, this.folders.move, this.folders.native?.invalidate, this.folders.native?.beforeMove, this.folders.native?.applyConfigMove);
         return JSON.parse(prior.result_json) as SeatRenameLifecycleResult;
       }
       const plan = input.plan;
@@ -152,7 +156,7 @@ export class SeatRenameLifecycle {
       if (json(observed) !== json(plan)) throw new Error("rename preview changed; preview again before applying");
       if (this.folders.native && (this.grantChecks.get(plan) === undefined || this.grantChecks.get(plan) !== this.grantChecks.get(observed)))
         throw new Error("Local MCP token grants changed since preview; preview again. Nothing renamed.");
-      const result: SeatRenameLifecycleResult = { renameId: input.renameId, nodeId: plan.nodeId, from: plan.from, to: plan.nextSession, state: "complete" };
+      const result: SeatRenameLifecycleResult = { renameId: input.renameId, nodeId: plan.nodeId, from: plan.from, to: plan.nextSession, state: "complete", moves: plan.moves };
       const commit = () => {
         const native = this.folders.native;
         if (native) {
@@ -160,14 +164,16 @@ export class SeatRenameLifecycle {
           previewSeatOwnedFiles({ home: native.home, transcriptsRoot: native.transcriptsRoot, from: plan.from, to: plan.nextSession, rig: node.name, cwd: node.cwd });
           assertNoPendingSeatCompaction({ home: native.home, session: plan.from, conversationId: this.savedClaudeConversation(plan.sessionId) });
         }
-        if (json(previewSeatRenamePaths(plan.moves)) !== json(plan.moves)) throw new Error("Seat files changed since preview; nothing renamed");
+        const paths = plan.moves.filter(isSeatRenamePath);
+        if (json(previewSeatRenamePaths(paths)) !== json(paths)) throw new Error("Seat files changed since preview; nothing renamed");
         this.identity.carry(plan.work, plan.nextSession, input.renameId, () => {
           renameSeatDefinition(this.db, plan.nodeId, plan.to, plan.sessionId);
           this.db.prepare(`INSERT INTO seat_renames(rename_id,node_id,from_logical_id,to_logical_id,from_session,to_session,request_json,result_json,path_moves_pending)
-            VALUES (?,?,?,?,?,?,?,?,?)`).run(input.renameId, plan.nodeId, plan.logicalId, plan.to, plan.from, plan.nextSession, request, json(result), this.folders.native || plan.moves.some(path => path.source) ? 1 : 0);
+            VALUES (?,?,?,?,?,?,?,?,?)`).run(input.renameId, plan.nodeId, plan.logicalId, plan.to, plan.from, plan.nextSession, request, json(result), this.folders.native || plan.moves.some(move => !isSeatRenamePath(move) || move.source) ? 1 : 0);
         }, () => {
           this.assertInboxClear(plan.from);
-          assertSeatRenameConfigClear(plan.from, this.folders.configConflicts(plan.from));
+          if (json(this.configuration(plan.from, plan.nextSession)) !== json({ moves: plan.moves.filter(move => !isSeatRenamePath(move)), blocked: plan.configurationBlocked ?? [] }))
+            throw new Error("Seat configuration changed since preview; nothing renamed");
           const rig = this.db.prepare("SELECT rig_id FROM nodes WHERE id=?").get(plan.nodeId) as { rig_id: string };
           assertNoPendingSeatPathReuse(this.db, rig.rig_id, plan.to);
           if (this.definitionCheck(plan.nodeId) !== plan.definitionCheck) throw new Error("seat definition changed during preflight");
@@ -175,7 +181,7 @@ export class SeatRenameLifecycle {
         this.guard.rebindLifecycle(plan.nodeId);
         // Native invalidation may persist its final history record. Do that while its old folder still exists;
         // otherwise it could recreate the old folder after the move. No live holder can reuse the name yet.
-        finishPendingSeatRenamePaths(this.db, plan.nodeId, this.folders.move, this.folders.native?.invalidate, this.folders.native?.beforeMove);
+        finishPendingSeatRenamePaths(this.db, plan.nodeId, this.folders.move, this.folders.native?.invalidate, this.folders.native?.beforeMove, this.folders.native?.applyConfigMove);
       };
       if (this.folders.native) {
         let enteredCommit = false;
@@ -190,6 +196,11 @@ export class SeatRenameLifecycle {
       } else commit();
       return result;
     });
+  }
+
+  private configuration(from: string, to: string): SeatRenameConfiguration {
+    return this.folders.configuration?.(from, to) ?? (this.folders.native
+      ? previewSeatRenameConfiguration(from, to, { home: this.folders.native.home }) : { moves: [], blocked: [] });
   }
 
   /** A lost answer is recovered by its recorded identity, even after another seat takes the old spelling. */

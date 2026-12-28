@@ -1,4 +1,5 @@
 import { coreLeaveOutSkills } from "./domain/plugin-vendor-service.js";
+import { applySeatRenameConfigMove } from "./domain/seat-rename-config.js";
 import { HookBridge } from "./domain/hook-bridge.js";
 import { durableNodeExecutable } from "./domain/durable-node-executable.js";
 import { ompSeatLocation } from "./domain/omp-seat-location.js";
@@ -985,6 +986,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       : seatAccountHome(db, nodeId, runtime));
   const detectCodexVersion = createCodexVersionDetector({ seatLaunchEnvironment, launchPath: process.env.PATH, codexHome: configuredCodexHome });
   const nodeLauncher = new NodeLauncher({
+    onSeatRenameConfigMove: (move, from, to) => applySeatRenameConfigMove(move, from, to, entry => deps.gatewaySubsystem?.applySeatRenameMove(entry)),
     onSeatRenameBeforeMove: from => deps.compactionEnforcer?.invalidateOccupant(from),
     onSeatRenameComplete: (from, to) => {
       if (!deps.occupantInvalidator) throw new Error("Seat rename recovery needs the native occupant invalidator");
