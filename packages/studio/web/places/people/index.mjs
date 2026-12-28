@@ -140,7 +140,8 @@ export function personCard(p, ctx) {
  *  address under the name where the host sends it, or their id when two share a name (personSub: two people of one name read apart).
  *  @param {{ state: string, people: any[], bound?: string[] } | null} people @param {string | null} [viewing] @param {string} [empty] */
 /** @param {any} people @param {string | null} [viewing] @param {string} [empty]
- *  @param {{ asking: string | null, busy: string | null } | null} [rm] Remove: the person being confirmed, the one being removed (none: no Remove) */
+ *  @param {{ asking: string | null, askName?: string | null, busy: string | null } | null} [rm] Remove: the person being confirmed and the
+ *  name it asks about, the one being removed (none: no Remove) */
 export function machineList(people, viewing = null, empty = /** @type {string} */ (PEOPLE_WORDS.empty), rm = null) {
   // On everyone this machine holds, the person viewed as too (no guards; Core's own remove decides).
   // Each Remove names whom it removes; while one removal runs, the others wait (disabled). Being confirmed: its question is its own row below.
@@ -148,8 +149,9 @@ export function machineList(people, viewing = null, empty = /** @type {string} *
     : rm.asking === p.id ? nothing
     : html` <button class="or-link" type="button" data-person-remove=${p.id} aria-label=${PWORDS.removeName(String(p.name || p.id))} ?disabled=${!!rm.busy}>${PWORDS.remove}</button>`;
   // The confirm, its own full-width row under the person (in the actions cell its long line squeezed every name out of view), one group a
-  // screen reader reads with its question. The way out first, the red verb last, which names whom it removes.
-  const askRow = (/** @type {any} */ p) => !rm || rm.asking !== p.id ? nothing : html`<tr class="pp-remove-row"><td class="wrap" colspan="2"><div class="pp-remove-ask" role="group" aria-labelledby=${`pp-remove-q-${p.id}`} data-person-remove-ask=${p.id}><span id=${`pp-remove-q-${p.id}`}>${PWORDS.removeConfirm(String(p.name || p.id))}</span> <button class="or-btn small" type="button" data-person-remove-no=${p.id}>${PWORDS.removeNo}</button> <button class="or-btn danger small" type="button" data-person-remove-yes=${p.id} aria-label=${PWORDS.removeName(String(p.name || p.id))}>${PWORDS.removeYes}</button></div></td></tr>`;
+  // screen reader reads with its question. The way out first, the red verb last, which names whom it removes: the name it asked about
+  // when it opened, so a refresh meanwhile can't change whom it names.
+  const askRow = (/** @type {any} */ p) => !rm || rm.asking !== p.id ? nothing : ((/** @type {string} */ asked) => html`<tr class="pp-remove-row"><td class="wrap" colspan="2"><div class="pp-remove-ask" role="group" aria-labelledby=${`pp-remove-q-${p.id}`} data-person-remove-ask=${p.id}><span id=${`pp-remove-q-${p.id}`}>${PWORDS.removeConfirm(asked)}</span> <button class="or-btn small" type="button" data-person-remove-no=${p.id}>${PWORDS.removeNo}</button> <button class="or-btn danger small" type="button" data-person-remove-yes=${p.id} aria-label=${PWORDS.removeName(asked)}>${PWORDS.removeYes}</button></div></td></tr>`)(String(rm.askName || p.name || p.id));
   return !people ? html`<p class="v2-sub">${PEOPLE_WORDS.loading}</p>` : people.state === "failed" ? html`<p class="v2-sub">${PEOPLE_WORDS.failed}</p>`
     : people.people.length ? html`<div class="or-table-wrap"><table class="or-table dense"><tbody>${people.people.map((p) => html`<tr data-person=${`m:${p.id}`}><td><span class="v2-who"><span class="or-avatar" aria-hidden="true">${initial(p.name)}</span>${p.name}</span>${
       personSub(p, people.people, { ids: !!people.bound }) ? html`<span class="or-person-sub">${personSub(p, people.people, { ids: !!people.bound })}</span>` : nothing}</td><td class="actions">${
@@ -275,8 +277,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
     let people = /** @type {any} */ (null), roster = /** @type {any} */ (null), net = /** @type {any} */ (null), read = false;
     // "Add me" (a local Studio with no one set up): pressed, the host's refusal, and the name once added.
     const me = { adding: false, line: "", added: "", someone: false };
-    // Remove: the person being confirmed, the one being removed, and the host's line for the last one.
-    const rm = { asking: /** @type {string | null} */ (null), busy: /** @type {string | null} */ (null), line: "", bad: false };
+    // Remove: the person being confirmed and the name it asks about, the one being removed, and the host's line for the last one.
+    const rm = { asking: /** @type {string | null} */ (null), askName: /** @type {string | null} */ (null), busy: /** @type {string | null} */ (null), line: "", bad: false };
     const draw = () => {
       if (signal.aborted) return;
       const now = read ? personsNow(ctx, roster, net) : null;
@@ -291,13 +293,12 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // Focus follows the confirm: into it on Remove, back to that person's Remove on Keep them, to the host's line once it answers.
       const focus = (/** @type {string} */ sel) => /** @type {HTMLElement | null} */ (root.querySelector?.(sel) ?? null)?.focus?.();
       const esc = (/** @type {string} */ v) => (globalThis.CSS?.escape ? CSS.escape(v) : v.replace(/["\\]/g, "\\$&"));
-      if (ask) { if (rm.busy) return; const id = ask.getAttribute("data-person-remove"); rm.asking = id; rm.line = ""; draw(); focus(`[data-person-remove-no="${esc(id)}"]`); return; }
-      if (no) { const id = no.getAttribute("data-person-remove-no"); rm.asking = null; draw(); focus(`[data-person-remove="${esc(id)}"]`); return; }
+      // The name is taken as the confirm opens: Yes sends the person it asked about, and the host refuses anyone else listed under that id.
+      if (ask) { if (rm.busy) return; const id = ask.getAttribute("data-person-remove"); rm.asking = id; rm.askName = String(/** @type {any} */ (people)?.people?.find?.((/** @type {any} */ p) => p?.id === id)?.name || id); rm.line = ""; draw(); focus(`[data-person-remove-no="${esc(id)}"]`); return; }
+      if (no) { const id = no.getAttribute("data-person-remove-no"); rm.asking = null; rm.askName = null; draw(); focus(`[data-person-remove="${esc(id)}"]`); return; }
       if (!yes || rm.busy) return;
-      const id = yes.getAttribute("data-person-remove-yes"); rm.asking = null; rm.busy = id; rm.line = ""; draw();
-      // Whom the confirm named, so a person added again under that id meanwhile isn't removed unconfirmed.
-      const nameOf = (/** @type {string} */ x) => /** @type {any} */ (people)?.people?.find?.((/** @type {any} */ p) => p?.id === x)?.name;
-      const r = await Promise.resolve(ctx.api("/api/studio/people/remove", { method: "POST", body: { person: id, name: nameOf(id) } })).catch(() => null);
+      const id = yes.getAttribute("data-person-remove-yes"), name = rm.askName; rm.asking = null; rm.askName = null; rm.busy = id; rm.line = ""; draw();
+      const r = await Promise.resolve(ctx.api("/api/studio/people/remove", { method: "POST", body: { person: id, name } })).catch(() => null);
       rm.busy = null;
       if (!r || r.ok === false) {
         rm.line = typeof r?.why === "string" && r.why ? r.why : PWORDS.removeFailed; rm.bad = true;
@@ -315,7 +316,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     root.addEventListener?.("keydown", (e) => {
       const ask = /** @type {any} */ (e).key === "Escape" ? /** @type {any} */ (e.target)?.closest?.("[data-person-remove-ask]") : null;
       if (!ask || rm.busy) return;
-      const id = ask.getAttribute("data-person-remove-ask"); rm.asking = null; draw();
+      const id = ask.getAttribute("data-person-remove-ask"); rm.asking = null; rm.askName = null; draw();
       /** @type {HTMLElement | null} */ (root.querySelector?.(`[data-person-remove="${globalThis.CSS?.escape ? CSS.escape(id) : id}"]`) ?? null)?.focus?.();
     }, { signal });
     // "Add me": the host adds the person in Core and makes them this browser's Viewing as; People reads again and the shell re-reads who's

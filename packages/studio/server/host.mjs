@@ -1800,7 +1800,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const humans = async () => {
     if (Date.now() - humansCache.at < 30e3 && humansCache.list) return humansCache.list;
     const g = await daemon("/api/gateway/connections");
-    const list = Array.isArray(g.body?.humans) ? g.body.humans.filter((h) => typeof h?.entityId === "string" && h.entityId).map((h) => ({ id: h.entityId, name: String(h.displayName ?? h.name ?? h.label ?? h.entityId), ...(typeof h.email === "string" ? { email: h.email } : {}), ...(typeof h.address === "string" && h.address ? { address: h.address } : {}) })) : null;
+    // Core lists no one when it can't read its people (registry unavailable): that's unknown, never "nobody", so it proves no one gone.
+    const list = g.body?.registry?.state !== "unavailable" && Array.isArray(g.body?.humans) ? g.body.humans.filter((h) => typeof h?.entityId === "string" && h.entityId).map((h) => ({ id: h.entityId, name: String(h.displayName ?? h.name ?? h.label ?? h.entityId), ...(typeof h.email === "string" ? { email: h.email } : {}), ...(typeof h.address === "string" && h.address ? { address: h.address } : {}) })) : null;
     humansCache = { at: Date.now(), list }; return list;
   };
   // Core's person through `rig gateway human add`, as this host's own user (People's Add me).

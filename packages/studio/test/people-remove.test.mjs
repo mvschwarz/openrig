@@ -1,7 +1,7 @@
 // Remove a person this machine holds (People, "On this machine": there was no way to). Anyone here may; the host removes them through
 // Core's own `rig gateway human remove` (a test passes its own) and says Core's refusal as it is. No guards: this Studio has no sign-in, so
 // it notes when and whom the page viewed as, never who acted, and says so when it can't note it.
-import test from "node:test";
+import test, { mock } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import fs from "node:fs";
@@ -9,16 +9,18 @@ import os from "node:os";
 import path from "node:path";
 import { createHost, attachHost } from "../server/host.mjs";
 import { REMOVE_WORDS, removeRefusal, refusalText, refusalError, configuredCustomer, configGone, recordRemoval, removedIds } from "../server/remove-person.mjs";
-import { machineList, peopleTpl, PWORDS, goneAlready } from "../web/places/people/index.mjs";
-import { toHtml } from "./browser/tpl-string.mjs";
+import people, { machineList, peopleTpl, PWORDS, goneAlready, PEOPLE_POLL_MS } from "../web/places/people/index.mjs";
+import { toHtml, fakeEl } from "./browser/tpl-string.mjs";
 
 /** A host over Core's people (`humans`), with the removeHuman stand-in (`refuse`: what Core says instead of removing). */
 async function host(t, { humans, refuse = "", cfgMore = {}, dir = "" } = /** @type {any} */ ({})) {
   const dataDir = dir || fs.mkdtempSync(path.join(os.tmpdir(), "people-remove-")); if (!dir) t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
-  const removed = [];
-  const fetchImpl = async (/** @type {any} */ u) => String(u).endsWith("/api/gateway/connections") ? new Response(JSON.stringify({ humans }), { headers: { "content-type": "application/json" } })
+  const removed = [], registry = { state: "available" };
+  // Core's answer when its people can't be read: the registry says unavailable, and the list is empty (connections-projection).
+  const fetchImpl = async (/** @type {any} */ u) => String(u).endsWith("/api/gateway/connections") ? new Response(JSON.stringify({ registry: { ...registry }, humans: registry.state === "unavailable" ? [] : humans }), { headers: { "content-type": "application/json" } })
     : new Response("{}", { status: 404 });
   const removeHuman = async (/** @type {string} */ id) => {
+    if (refuse === "rig failed, then people unreadable") { registry.state = "unavailable"; throw new Error("Error: timed out"); }
     if (refuse === "archived, then projection failed") { removed.push(id); throw refusalError('refused: fragment archived to /home/x/.openrig/humans/.archive/sam.2026.yaml but re-projection failed: EACCES'); }
     if (refuse === "removed, then rig failed") { removed.push(id); humans.splice(humans.findIndex((h) => h.entityId === id), 1); throw new Error("Error: timed out"); }
     if (refuse) throw new Error(refuse);
@@ -33,7 +35,7 @@ async function host(t, { humans, refuse = "", cfgMore = {}, dir = "" } = /** @ty
     return { status: r.status, body: await r.json() }; };
   const read = async () => (await fetch(origin + "/api/studio/people", { headers })).json();
   const info = async () => (await fetch(origin + "/api/studio/info", { headers })).json();
-  return { remove, read, info, removed, dataDir };
+  return { remove, read, info, removed, dataDir, registry };
 }
 const two = () => [{ entityId: "rosa", displayName: "Rosa" }, { entityId: "sam", displayName: "Sam" }];
 
@@ -257,8 +259,6 @@ test("the confirm is for the person it named: someone re-added under that id sin
   assert.deepEqual(h.removed, [], "nobody removed");
   assert.equal(goneAlready({ ok: false, status: 409, why: r.body.why, code: "changed" }), true, "the page reads the list again");
   assert.equal((await h.remove("sam", { name: "Sam Lee" })).status, 200, "the name it confirmed: removed");
-  const src = fs.readFileSync(new URL("../web/places/people/index.mjs", import.meta.url), "utf8");
-  assert.match(src, /body: \{ person: id, name: nameOf\(id\) \}/, "the page sends whom it confirmed");
 });
 
 test("rig fails after Core already removed them: that's said as removed, not as a failure", async (t) => {
@@ -306,4 +306,54 @@ test("who acts after removing a person the settings name is said as it is, in ea
   r = await (await host(t, { humans: three(), cfgMore: { person: "sam", customer: "sam@external" } })).remove("sam");
   assert.equal(r.body.said, `${REMOVE_WORDS.done("Sam")} ${REMOVE_WORDS.wasConfigured("Sam")}`);
   assert.match(REMOVE_WORDS.wasConfigured("Sam"), /a question an agent asked in its conversation, for no one person, goes as the person you're viewing as/);
+});
+
+test("people Core couldn't read prove nothing: a failed removal then an unreadable list isn't said as removed, while a list read empty is", async (t) => {
+  const h = await host(t, { humans: two(), refuse: "rig failed, then people unreadable" });
+  const r = await h.remove("sam");
+  assert.deepEqual([r.status, r.body.ok, r.body.why, r.body.reason], [502, false, REMOVE_WORDS.failed, "failed"], "couldn't confirm: not Removed");
+  assert.equal(fs.existsSync(path.join(h.dataDir, "removed-people.json")), false, "nothing noted");
+  // Unreadable before anything is tried: nothing is removed, and it's said it couldn't be read.
+  const before = await host(t, { humans: two() }); before.registry.state = "unavailable";
+  const b = await before.remove("sam");
+  assert.deepEqual([b.status, b.body.reason], [503, "unread"]);
+  assert.deepEqual(before.removed, []);
+  // Read, and empty: that is Core saying nobody is left, so a removal rig failed to report stands.
+  const last = await host(t, { humans: [{ entityId: "sam", displayName: "Sam" }], refuse: "removed, then rig failed" });
+  const l = await last.remove("sam");
+  assert.equal(l.status, 200);
+  assert.equal(l.body.said, REMOVE_WORDS.doneLast("Sam"));
+});
+
+test("Yes sends the name the confirm asked about: a refresh while it's open can't swap in whoever Core lists under that id now", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const prev = globalThis.document;
+  globalThis.document = /** @type {any} */ ({ visibilityState: "visible", addEventListener() {}, dispatchEvent() { return true; } });
+  try {
+    let listed = [{ id: "rosa", name: "Rosa" }, { id: "sam", name: "Sam" }];
+    const sent = /** @type {any[]} */ ([]);
+    const ctx = { href: () => "/", has: () => false, cloud: {}, viewer: {},
+      api: async (/** @type {string} */ p, /** @type {any} */ o) => {
+        if (p === "/api/studio/people") return { people: listed.map((x) => ({ ...x })) };
+        if (p === "/api/studio/people/remove") { sent.push(o.body); return { ok: false, status: 409, code: "changed", why: REMOVE_WORDS.changed }; }
+        return { ok: false };
+      } };
+    const listeners = /** @type {Record<string, Function>} */ ({});
+    const main = fakeEl({});
+    const made = main.ownerDocument.createElement;
+    main.ownerDocument.createElement = () => Object.assign(made(), { addEventListener: (/** @type {string} */ k, /** @type {Function} */ f) => { listeners[k] = f; }, querySelector: () => null });
+    const ac = new AbortController();
+    await people.main(main, {}, ctx, ac.signal);
+    const hit = (/** @type {string} */ attr) => ({ target: { closest: (/** @type {string} */ sel) => sel === `[${attr}]` ? { getAttribute: () => "sam" } : null } });
+    await listeners.click(hit("data-person-remove"));
+    assert.ok(main.innerHTML.includes(PWORDS.removeConfirm("Sam")), "asks about Sam");
+    // Meanwhile Sam was removed elsewhere and someone else added under that id; the 30 s refresh redraws the open confirm.
+    listed = [{ id: "rosa", name: "Rosa" }, { id: "sam", name: "Sam Lee" }];
+    mock.timers.tick(PEOPLE_POLL_MS); for (let i = 0; i < 4; i++) await new Promise((r) => setImmediate(r));
+    assert.ok(main.innerHTML.includes("Sam Lee"), "the list shows whom Core lists now");
+    assert.ok(main.innerHTML.includes(PWORDS.removeConfirm("Sam")) && !main.innerHTML.includes(PWORDS.removeConfirm("Sam Lee")), "the question still names whom it asked about");
+    await listeners.click(hit("data-person-remove-yes"));
+    assert.deepEqual(sent, [{ person: "sam", name: "Sam" }], "Yes sends the name confirmed, so the host refuses the replacement");
+    ac.abort();
+  } finally { mock.timers.reset(); globalThis.document = prev; }
 });
