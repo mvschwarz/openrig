@@ -33,11 +33,6 @@ export function splitRosterName(text) {
   return withApp({ name: t, whose: null });
 }
 
-/** A paired machine's name (Core names it by its configured name, else its hostname, else its rig name; never
- *  "Unnamed machine"). The name Studio's machine list carries when it has one; where it has none yet (Core's host entry names no machine),
- *  the one rig its agents run in, the last of Core's own fallbacks; else its id in home's registry, the name it was paired under. One rule
- *  for the Agents tree and the server's agent reads, so a machine has one name on every surface.
- *  @param {string | null | undefined} name Studio's name for it ("Unnamed machine" counts as none) @param {string} id @param {any[] | undefined} agents */
 /** A network agent's name as Studio shows it, by its address: a kernel agent's name is Studio's own ("<Name> · <its machine>", the network
  *  module's kernelNetName), with another person's machine name in it, so it's kept whole; any other agent's loses the network's label suffix.
  *  The one rule the page (netName, the agents tree) and the server (Work's titles, the sent list) name an agent by. */
@@ -45,6 +40,12 @@ export const listedName = (name, address) => {
   const n = typeof name === "string" ? name : name == null ? "" : String(name);
   return kernelNameOf(String(address ?? "")) ? n : splitRosterName(n).name || n;
 };
+
+/** A paired machine's name (Core names it by its configured name, else its hostname, else its rig name; never
+ *  "Unnamed machine"). The name Studio's machine list carries when it has one; where it has none yet (Core's host entry names no machine),
+ *  the one rig its agents run in, the last of Core's own fallbacks; else its id in home's registry, the name it was paired under. One rule
+ *  for the Agents tree and the server's agent reads, so a machine has one name on every surface.
+ *  @param {string | null | undefined} name Studio's name for it ("Unnamed machine" counts as none) @param {string} id @param {any[] | undefined} agents */
 export function pairedNameOf(name, id, agents) {
   const n = String(name ?? "").trim();
   if (n && n !== "Unnamed machine") return n;
