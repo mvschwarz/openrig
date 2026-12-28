@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DaemonClient } from "../src/client.js";
 import { terminalCommand, type TerminalDeps } from "../src/commands/terminal.js";
-import { openOrcaView, orcaHostSupported, type OrcaDeps } from "../src/terminal-orca.js";
+import { openOrcaView, type OrcaDeps } from "../src/terminal-orca.js";
 
 vi.mock("../src/daemon-lifecycle.js", async importOriginal => ({
   ...await importOriginal<typeof import("../src/daemon-lifecycle.js")>(),
@@ -352,18 +352,6 @@ describe("Orca tab reveal", () => {
 });
 
 describe("Orca provider preflight", () => {
-  it.each([{ WSL_DISTRO_NAME: "Ubuntu" }, { WSL_INTEROP: "/run/WSL/1_interop" }])("treats WSL as unsupported on linux (%j)", async wsl => {
-    const f = fixture({ platform: "linux", env: { ORCA_WORKTREE_ID: workspaceId, ORCA_TERMINAL_HANDLE: originHandle, TERM_PROGRAM: "Orca", ...wsl } });
-    await expect(openOrcaView(f.client, "demo", undefined, f.deps)).resolves.toMatchObject({ ok: false, code: "orca_unsupported_platform" });
-    expect(f.exec).not.toHaveBeenCalled();
-  });
-
-  it("recognizes a WSL kernel even without WSL variables", () => {
-    expect(orcaHostSupported("linux", {}, "5.15.167.4-microsoft-standard-WSL2")).toBe(false);
-    expect(orcaHostSupported("linux", {}, "6.8.0-generic")).toBe(true);
-    expect(orcaHostSupported("darwin", {}, "24.1.0")).toBe(true);
-  });
-
   it.each(["win32", "freebsd"] as const)("does not run Orca or contact the daemon on %s", async platform => {
     const f = fixture({ platform });
     await expect(openOrcaView(f.client, "demo", undefined, f.deps)).resolves.toMatchObject({ ok: false, code: "orca_unsupported_platform" });

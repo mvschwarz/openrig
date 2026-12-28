@@ -45,7 +45,7 @@ console.log(${JSON.stringify(JSON.stringify(result))});process.exitCode=${exitCo
 
 beforeEach(() => {
   Object.defineProperty(process, "platform", { value: "darwin" });
-  for (const key of ["TMUX", "TMUX_PANE", "HERDR_ENV", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "REX_SESSION", "REX_BLOCK", "REX_SERVER", "CMUX_SOCKET_PATH", "CMUX_SURFACE_ID", "ORCA_WORKTREE_ID", "WSL_DISTRO_NAME", "WSL_INTEROP"]) vi.stubEnv(key, undefined);
+  for (const key of ["TMUX", "TMUX_PANE", "HERDR_ENV", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "REX_SESSION", "REX_BLOCK", "REX_SERVER", "CMUX_SOCKET_PATH", "CMUX_SURFACE_ID", "ORCA_WORKTREE_ID"]) vi.stubEnv(key, undefined);
   vi.stubEnv("TERM_PROGRAM", "Orca");
   vi.stubEnv("ORCA_TERMINAL_HANDLE", "term_fixture");
   vi.stubEnv("ORCA_WORKSPACE_ID", workspace);
@@ -76,12 +76,9 @@ describe("TUI Orca placement", () => {
       expect(await windowTarget(viewer)).toEqual({ provider: "herdr" });
     });
 
-  it("detects a direct Orca terminal on Linux, but not in WSL or on Windows", async () => {
+  it("detects a direct Orca terminal on Linux, but not on Windows", async () => {
     Object.defineProperty(process, "platform", { value: "linux" });
     expect(await windowTarget(viewer)).toEqual({ provider: "orca" });
-    vi.stubEnv("WSL_DISTRO_NAME", "Ubuntu");
-    expect(await windowTarget(viewer)).toEqual({ provider: "herdr" });
-    vi.stubEnv("WSL_DISTRO_NAME", undefined);
     Object.defineProperty(process, "platform", { value: "win32" });
     expect(await windowTarget(viewer)).toEqual({ provider: "herdr" });
   });
@@ -165,7 +162,7 @@ describe("TUI Orca placement", () => {
     const lines = terminalLines(terminalState(), { ...demoSnapshot(), terminals }, 300);
     const open = lines.findIndex(line => line.action?.type === "act");
     expect(open).toBeGreaterThanOrEqual(0);
-    expect(lines[open + 1]?.text).toContain("Click the tab's × to close it. Cmd+W closes only the focused pane.");
+    expect(lines[open + 1]?.text).toContain("Click the tab's × to close it. On macOS, Cmd+W closes only the focused pane.");
   });
 
   it("does not offer Open for an all-remote view or a view with no confirmed plan", async () => {

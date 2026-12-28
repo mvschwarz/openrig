@@ -269,8 +269,8 @@ rig terminal open saved:kernel --provider orca
 rig terminal open future-rig --provider orca --orca-workspace 'path:/path/to/worktree' --json
 ```
 
-This experimental provider supports macOS and Linux; Windows and WSL2 are not
-supported. It was tested on macOS with **Orca 1.4.263**, and on one Linux setup
+This experimental provider supports macOS and Linux. WSL2 is untested, and
+native Windows is not supported. It was tested on macOS with **Orca 1.4.263**, and on one Linux setup
 (Pop!_OS 24.04, the Orca 1.4.304 AppImage).
 Run it on the same machine and under the same account as the running OpenRig daemon
 and Orca desktop. Register the [Orca CLI](https://orca.dev/docs/cli/reference)
