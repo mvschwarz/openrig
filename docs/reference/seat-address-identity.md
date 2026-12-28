@@ -32,9 +32,10 @@ Local HTTP token grants can pin their explicit acting, further-acting and peer-s
 `pinGrantSeatIdentities` uses the existing token-file writer lock and can require that preview's digest. It changes no
 token or scope. A reference already pinned to another node stays with that node when a later holder of the spelling
 is renamed; unpinned grants for the later holder can be pinned independently. Pins can be written before the database cutover: if cutover fails, they still name the same seats.
-The HTTP adapter resolves pins on each request, including calls in an initialized conversation; an unavailable or
-malformed pin refuses the call instead of using the old address. Roots, rigs, object permissions, person binding,
-owner/read-only flags and throttles stay as authored.
+The HTTP adapter resolves pins on each request, including calls in an initialized conversation. An unavailable acting
+seat refuses the call; an unavailable peer is omitted with a server log note. A malformed `seatNodes` map refuses only
+its grant and names it in the log; other malformed required grant fields still fail the file load. No pin falls back
+to its old address. Roots, rigs, object permissions, person binding, owner/read-only flags and throttles stay as authored.
 
 The lifecycle coordinator must still cover native continuity, filesystem storage, pre-cutover/in-flight requests and
 connector publication before exposing a complete rename. The focused database and HTTP tests exercise this module's
