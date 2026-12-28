@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { describe, expect, it } from "vitest";
 import { localStudioComposition, localStudioInitialConfig, studioFilesRoots, studioUiConfigChange, type LocalStudioCompositionOptions } from "../src/domain/studio-local-composition.js";
 
@@ -32,6 +33,14 @@ describe("local Studio composition", () => {
     expect(localStudioComposition({ ...options(), versioned: [] }).uiConfig).not.toHaveProperty("versioned");
     expect(localStudioComposition({ ...options(), roots: { project: "/work", writing: "/studio/data/writing" }, versioned: ["writing"] }).uiConfig)
       .toMatchObject({ versioned: ["writing"], roots: { project: "/work", writing: "/studio/data/writing" } });
+  });
+
+  it("starts the SDK naming who each request is shown to by the one header Studio's host sets (x-openrig-person)", () => {
+    const { runtime } = localStudioComposition(options());
+    expect(runtime.sdkEnvironment).toMatchObject({ OPENRIG_STUDIO_IDENTITY_HEADER: "x-openrig-person" });
+    // The same name the host writes (packages/studio/server/host.mjs PERSON_HEADER): two places, one header.
+    const host = fs.readFileSync(new URL("../../studio/server/host.mjs", import.meta.url), "utf8");
+    expect(host).toContain('export const PERSON_HEADER = "x-openrig-person";');
   });
 
   it("tells the SDK's providers which daemon is this box's own, and leaves Tailscale sign-in to the owner", () => {

@@ -2769,7 +2769,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       if (p.startsWith("/surfaces/") && !(registeredApps(cfg) ?? cfg.apps ?? []).some((a) => a?.frame === p)) return json(res, 404, { ok: false, why: "That page isn't one of this machine's apps." });
       // Herdr in the browser (the SDK's /team/): only where this host can also carry its socket (herdrForwarded).
       if (p.startsWith("/team/") && !herdrForwarded(cfg)) return json(res, 404, { ok: false, why: "Side-by-side terminals aren't available on this machine yet." });
-      return sdkProxy(req, res, cfg, url, viewerOf(req, cfg));
+      return sdkProxy(req, res, cfg, url, { ...viewerOf(req, cfg), person: (await actorOf(req)).id });
     }
     if (!p.startsWith("/api/")) {
       const bad = requestGuard(req, cfg);
@@ -3667,6 +3667,11 @@ export const SDK_ROOT_FILES = Object.freeze(["/signal.js", "/file-viewer.js", "/
 // /api/places/* and Live's /api/live/* (answered below the SDK check, so they must never match it).
 export const SDK_PATH = /^\/(team\/|terminal\/|surfaces\/[A-Za-z0-9._-]+\.html|vendor\/|[a-z0-9-]+-assets\/|api\/(?:studio\/place$|(?!(?:studio|places|live)\/))|(?:signal|file-viewer)\.js$|(?:surfaces|canvas-license)\.json$)/;
 // Request headers a forward may carry: plain request metadata only. x-openrig-conversation is a conversation key, not an identity.
+// Who an app is being shown to: the person this request acts as (actorOf: the configured person, else Core's only person; a door's signed-in
+// person where there is one), sent to the SDK on every request it passes there and never taken from the browser (SDK_FORWARD leaves it
+// out, so a browser's copy never passes). Core starts the SDK with this name as its identity header, so an app's GET /api/context names
+// them. Percent-encoded, since header values are bytes. It names; it grants nothing: the SDK's port is reachable by local processes too.
+export const PERSON_HEADER = "x-openrig-person";
 export const SDK_FORWARD = ["accept", "accept-language", "content-type", "range", "if-none-match", "if-modified-since", "origin", "x-openrig-conversation"];
 /** Headers for a forward, from an allowlist: one string value per allowed name (a repeated header is dropped, never joined). */
 export function forwardHeaders(req, allow) {
@@ -3713,6 +3718,8 @@ async function sdkProxy(req, res, cfg, url, viewer, guard = (r, o) => requestGua
   // Built from an allowlist: nothing identity-shaped from the client passes, and no cookie at all. Our loopback owner is never an SDK
   // sign-in.
   const headers = forwardHeaders(req, SDK_FORWARD);
+  const person = typeof viewer?.person === "string" && viewer.person ? viewer.person : null;
+  if (person) headers[PERSON_HEADER] = encodeURIComponent(person);
   const body = req.method === "GET" || req.method === "HEAD" ? undefined : await readBody(req, 4 * 1024 * 1024).catch(() => null);
   if (body === null) return json(res, 413, { ok: false, why: "That request is too large." });
   let r; try {

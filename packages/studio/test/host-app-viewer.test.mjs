@@ -1,0 +1,48 @@
+// An app this Studio frames can ask the Studio SDK who it's being shown to (GET /api/context). The SDK reads that from one header the
+// host sets on every request it passes to the SDK: the person this request acts as (actorOf: the configured person, else Core's only
+// person), never the "Viewing as" pick (a view), and never anything the browser sent. With no one to name, the header is absent.
+// It names; it grants nothing.
+import test from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import { createHost, PERSON_HEADER } from "../server/host.mjs";
+
+const people = (list) => async (u) => String(u).includes("/api/gateway/connections") ? Response.json({ humans: list }) : new Response("{}", { status: 404 });
+
+async function host(t, humans, extra = {}) {
+  const seen = [];
+  const sdk = http.createServer((req, res) => { seen.push({ url: req.url, person: req.headers[PERSON_HEADER] ?? null }); res.writeHead(200, { "content-type": "application/json" }); res.end("{}"); });
+  await new Promise((r) => sdk.listen(0, "127.0.0.1", r)); t.after(() => sdk.close());
+  const cfg = { port: 0, daemon: "http://daemon.invalid", bearer: "", workspace: "Harbor", lead: null, owner: { name: "Owner" }, writes: false, appsRoot: null,
+    roots: {}, origins: [], dataDir: null, sdkRuntime: `http://127.0.0.1:${sdk.address().port}`, ...extra };
+  const h = await createHost(cfg, { fetchImpl: people(humans) }); const s = http.createServer(h);
+  await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => s.close()); cfg.port = s.address().port;
+  const get = async (p, headers = {}) => { await fetch(`http://127.0.0.1:${cfg.port}${p}`, { headers }); return seen.at(-1); };
+  return { get, seen };
+}
+
+test("the header's name is the one Core starts the SDK with", () => {
+  assert.equal(PERSON_HEADER, "x-openrig-person");
+});
+
+test("Core's only person is named on every request to the SDK, whatever the browser sends", async (t) => {
+  const h = await host(t, [{ entityId: "owner", displayName: "jdoe", address: "owner@external" }], { apps: [{ id: "observatory", name: "Observatory", frame: "/surfaces/observatory.html" }] });
+  assert.deepEqual(await h.get("/api/context"), { url: "/api/context", person: "owner" });
+  assert.deepEqual(await h.get("/api/context", { [PERSON_HEADER]: "someone-else" }), { url: "/api/context", person: "owner" }, "a browser's copy never passes");
+  // The "Viewing as" pick is a view of someone else's queue, never who is looking.
+  assert.deepEqual(await h.get("/api/context", { cookie: "studio_person=sam" }), { url: "/api/context", person: "owner" });
+  assert.deepEqual(await h.get("/surfaces/observatory.html"), { url: "/surfaces/observatory.html", person: "owner" }, "an app's page too, not only its API reads");
+});
+
+test("the configured person stands for this port's owner; several people and none configured names no one", async (t) => {
+  const two = [{ entityId: "owner", displayName: "jdoe" }, { entityId: "sam", displayName: "Sam" }];
+  assert.equal((await (await host(t, two, { person: "sam" })).get("/api/context")).person, "sam");
+  const none = await host(t, two);
+  assert.equal((await none.get("/api/context")).person, null, "nobody assumed");
+  assert.equal((await none.get("/api/context", { [PERSON_HEADER]: "owner" })).person, null, "and a browser can't fill the gap");
+});
+
+test("an id that isn't plain ASCII is sent percent-encoded (header values are bytes)", async (t) => {
+  const h = await host(t, [{ entityId: "renée", displayName: "Renée" }]);
+  assert.equal((await h.get("/api/context")).person, "ren%C3%A9e");
+});

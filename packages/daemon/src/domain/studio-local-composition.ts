@@ -224,6 +224,9 @@ export function localStudioComposition(options: LocalStudioCompositionOptions) {
     sdkEnvironment: {
       OPENRIG_AUTH_BEARER_TOKEN: undefined, OPENRIG_TERMINAL_BEARER_TOKEN: undefined, OPENRIG_STUDIO_DAEMON_KEY: undefined,
       STUDIO_PROFILE: "", STUDIO_LOCAL_OWNER: "1",
+      // Who each app request is shown to: Studio's host sets this header from the person the request acts as (host.mjs PERSON_HEADER),
+      // and the SDK reads it as its identity header (an app's GET /api/context, and focus.by).
+      OPENRIG_STUDIO_IDENTITY_HEADER: "x-openrig-person",
       // The hosts provider (Connections, live state) needs to know which daemon is this box's own.
       STUDIO_HOSTS_DAEMON: options.daemonUrl,
       // STUDIO_ALLOWED_ORIGINS, the SDK's own check on writes and sockets through the UI's proxy, gets the whole list.
