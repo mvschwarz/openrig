@@ -940,6 +940,17 @@ function seatRetired(db: Database.Database, nodeId: string): boolean {
   return !row || row.archivedAt !== null;
 }
 
+/** What `rig network status` says under an active binding whose seat was removed or archived here (rig down and up, or rig
+ *  shrink), until it's carried or ended: nobody here works its network requests, which wait at that seat. Null otherwise. */
+export function retiredSeatNote(db: Database.Database, binding: Pick<NetworkBinding, "id" | "state" | "nodeId" | "localSession" | "installationId">): string | null {
+  if (binding.state !== "active" || !seatRetired(db, binding.nodeId)) return null;
+  const seat = binding.localSession;
+  if (!binding.installationId) {
+    return `${seat} was removed or archived here, so nobody works this binding's network requests. A binding connected with --hub isn't carried: end it with rig network disconnect ${binding.id}, then connect the seat that replaced it.`;
+  }
+  return `${seat} was removed or archived here, so nobody works this binding's network requests: they wait at ${seat} until the binding is carried. If you renamed it, carry the binding: rig network connect <new seat> --binding ${binding.id}. To end it instead: rig network disconnect ${binding.id}.`;
+}
+
 /** `rig network connect <seat> --binding <id>`: the person carries a binding the network holds (its seat's name breaks the
  *  network's rule), or one whose seat is gone or archived, to the seat a rename in the rig spec made. The person names both;
  *  no successor is guessed. The binding keeps its id, connection, receipts, requests and history.
@@ -987,7 +998,7 @@ export async function carryHeldBinding(deps: NetworkConnectorDeps & { installati
   }
   const was = networkLocalOf(db, binding.nodeId);
   if (was.ok && !seatRetired(db, binding.nodeId)) {
-    throw new NetworkBindingError("binding_not_held", `${binding.id} isn't held: its seat ${was.local} keeps the network's name rule and is current here, so its work stays with it. Only a binding the network holds by its seat's name, or one whose seat is gone or archived, is carried.`, 409);
+    throw new NetworkBindingError("binding_not_held", `${binding.id} isn't held: its seat ${was.local} keeps the network's name rule and is still current here, so its work stays with it. Take ${was.local} away first (rig shrink, or rig down and up), then run this again.`, 409);
   }
   if (!named.ok) throw new NetworkBindingError("seat_name_not_allowed", named.message, 400);
   if (seatRetired(db, to)) throw new NetworkBindingError("seat_not_current", `${session} is in an archived rig. Name the seat the rename made, in the rig that's current now.`, 409);

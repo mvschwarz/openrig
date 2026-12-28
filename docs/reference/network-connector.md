@@ -59,6 +59,14 @@ sends that participant runs on your seat, under your accounts, and the result go
     then. Running the command again is always safe.
   - Only a held binding, or one whose seat is gone or archived, can be carried. Other work addressed to the held seat
     isn't moved by the carry.
+- **Renaming a connected seat:** to rename a connected seat, take its old seat away first (`rig down` and `rig up` the
+  renamed spec, which archives the old rig; or `rig expand` the new pod and `rig shrink` the old one), then carry the
+  binding: `rig network connect <new seat> --binding <id>`. The network keeps the same connection, issues a new key, and
+  moves the seat's open network work. Don't `rig network disconnect` the old seat: that ends the binding instead of
+  renaming it. A carry while the old seat is still current is refused (`binding_not_held`).
+  - Between taking the old seat away and the carry, `rig network status` says the seat was removed or archived and names
+    both commands. Nobody works the binding's network requests then: new ones wait at the old seat, and the carry moves
+    them to the new one.
 
 ## Enroll in an account, then connect a seat
 
@@ -246,8 +254,9 @@ how to ask the network for help, and the network owner's guidance for sharing ou
 hub offers it. A hub that doesn't offer that guidance is said in the notice. Each request the connector brings the seat
 then names the notice, and `rig whoami` names it too, so the seat can read it again.
 
-- **A retry, a restart, a rename or the owner's Reconnect gives nothing again;** a later binding, another connection or
-  another network gets its own notice.
+- **A retry, a restart or the owner's Reconnect gives nothing again;** a later binding, another connection or another
+  network gets its own notice. So does the seat a binding is carried to (`rig network connect <new seat> --binding <id>`):
+  it's a new seat at a new address, which hasn't been given them. The old seat's notice stays where it was.
 - **When a binding ends, its open notice is closed** as canceled, with a note that its connection ended: on
   `rig network disconnect`, when the hub refuses a hub-URL binding's key, or when the account can't keep the seat. A
   later binding for the seat gets its own notice, on the same connection too. A binding waiting for its owner's
