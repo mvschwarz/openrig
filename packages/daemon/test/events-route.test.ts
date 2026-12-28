@@ -73,6 +73,15 @@ describe("SSE events route", () => {
     db.close();
   });
 
+  it.each(["live", "replay"])("keeps historical conversation stop metadata out of the global %s stream", async mode => {
+    if (mode === "replay") eventBus.emit({ type: "queue.answer_conversation_stopped", conversationKey: "private-history", summary: null });
+    const res = await app.request("/api/events?replay=all");
+    if (mode === "live") eventBus.emit({ type: "queue.answer_conversation_stopped", conversationKey: "private-live", summary: null });
+    const visible = eventBus.emit({ type: "rig.created", rigId: "visible" });
+    const events = await readSSEEvents(res, 1);
+    expect(events.map(event => JSON.parse(event.data))).toEqual([expect.objectContaining({ type: "rig.created", seq: visible.seq })]);
+  });
+
   it("connect to SSE -> receives content-type text/event-stream", async () => {
     const rig = rigRepo.createRig("r01");
     const res = await app.request(`/api/events?rigId=${rig.id}`);
@@ -436,5 +445,23 @@ describe("SSE events route", () => {
     res.body?.cancel();
 
     prodDb.close();
+  });
+
+  it("?types= keeps only the named types (exact, or a prefix ending in '.'), live and replayed; the rest are never sent", async () => {
+    const rig = rigRepo.createRig("r01");
+    const e1 = eventBus.emit({ type: "rig.created", rigId: rig.id });
+    eventBus.emit({ type: "node.added", rigId: rig.id, nodeId: "n1", logicalId: "worker" });
+    const res = await app.request(`/api/events?rigId=${rig.id}&types=node.,queue.created`, { headers: { "Last-Event-ID": String(e1.seq - 1) } });
+    setTimeout(() => { eventBus.emit({ type: "rig.created", rigId: rig.id }); eventBus.emit({ type: "node.added", rigId: rig.id, nodeId: "n2", logicalId: "worker2" }); }, 10);
+    const events = await readSSEEvents(res, 3, 400);
+    expect(events.map((e) => JSON.parse(e.data).type)).toEqual(["node.added", "node.added"]);
+  });
+
+  it("typesFilter ignores junk and keeps every type when nothing valid is named", async () => {
+    const { typesFilter } = await import("../src/routes/events.js");
+    expect(typesFilter(undefined)).toBeNull();
+    expect(typesFilter(" ,;DROP")).toBeNull();
+    const f = typesFilter("queue.,chat.message")!;
+    expect([f("queue.created"), f("chat.message"), f("chat.messages"), f("rig.created")]).toEqual([true, true, false, false]);
   });
 });

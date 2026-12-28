@@ -628,6 +628,18 @@ describe("round 3: every rendered field checked, failures kept to their host, a 
   ];
   const REASON = { rows: "this host served usage rows in a shape this daemon doesn't recognize", seats: "this host served seat accounts in a shape this daemon doesn't recognize" };
 
+  it("a Claude token-probe row, whose identity is a credential label, is a usage row; a malformed credential label is not", () => {
+    const probe: ProviderUsageAllowance = {
+      ...claudeRow("org-1", "dev@example.com"),
+      identity: { source: "configured credential label", credentialLabel: "team-a", credentialRef: "/tokens/team-a", limitId: "provider-reported windows" },
+      source: { kind: "claude_token_probe", host: "local" },
+    };
+    expect(isUsageRow(probe)).toBe(true);
+    expect(isUsageRow({ ...probe, identity: { ...(probe.identity as object), credentialLabel: 5 } })).toBe(false);
+    // A token row is never linked to another host's allowance: it stays its own entry.
+    expect(groupUsageAcrossHosts([obs("a", probe), obs("b", probe)]).map((g) => [g.key, g.linkage])).toEqual([[null, "unknown"], [null, "unknown"]]);
+  });
+
   it("#3625: a host's seats carry its assignment verbatim; a host from before assignments still reads", async () => {
     const assignment = { provider: "codex", state: "follows", intended: { label: "team", reference: "the login team saved in /h", requestedBy: "lead@r", at: "t" },
       applied: { kind: "switched", label: "team", detail: "restarted in place", at: "t" } };
@@ -765,5 +777,55 @@ describe("round 4: the identity keys the label reads, from either provider", () 
     await refreshDirect(extra, "codex");
     const hub = await host("hub", { registry: [extra.entry()] });
     expect((await view(hub)).body.hosts.find((h) => h.hostId === "extra")).toMatchObject({ usage: "served" });
+  });
+});
+
+describe("#5537: a Claude row's paid-use fact from another host", () => {
+  it("is accepted with the fact or without it (an older daemon), and not with a malformed one", () => {
+    const older = claudeRow("org-1", "dev@example.com");
+    const claudeCredits = { observedAt: NOW, freshness: "fresh", creditAvailability: "available", availabilityReason: "the provider reports overage allowed (overageStatus: allowed)" };
+    expect(isUsageRow(older)).toBe(true);
+    expect(isUsageRow({ ...older, claudeCredits })).toBe(true);
+    expect(isUsageRow({ ...older, claudeCredits: { ...claudeCredits, creditAvailability: "yes" } })).toBe(false);
+    expect(isUsageRow({ ...older, claudeCredits: { ...claudeCredits, observedAt: undefined } })).toBe(false);
+  });
+});
+
+describe("#5203: Codex credit facts through the served HTTP path", () => {
+  it("each host's row carries its own facts, verbatim, beside its own read time; none are merged, summed or borrowed", async () => {
+    const a = await host("a", { now: () => NOW, codex: { credits: { hasCredits: true, unlimited: false, balance: "12.50" }, spendControlReached: false } });
+    const b = await host("b", { now: () => NOW, codex: { accountId: "acct-2" } });
+    const c = await host("c", { now: () => NOW, codex: { credits: { hasCredits: false, unlimited: false, balance: "0" }, spendControlReached: true } });
+    for (const h of [a, b, c]) await refreshDirect(h);
+    const hub = await host("hub", { registry: [a.entry(), b.entry(), c.entry()] });
+    const { status, body } = await view(hub);
+    expect(status).toBe(200);
+    // a and c report the same account: one allowance, each host's observation with its own facts.
+    const [same] = groupFor(body, "codex:account:acct-1:codex");
+    const byHost = Object.fromEntries(same!.observations.map((o) => [o.hostId, o.row]));
+    expect(byHost["a"]).toEqual((await servedRows(a)).find((r) => r.provider === "codex"));
+    expect(byHost["a"]!.codexCredits).toMatchObject({ credits: { hasCredits: true, unlimited: false, balance: "12.50" }, spendControlReached: false, observedAt: NOW, freshness: "fresh", creditAvailability: "available" });
+    expect(byHost["c"]!.codexCredits).toMatchObject({ credits: { hasCredits: false, unlimited: false, balance: "0" }, spendControlReached: true, creditAvailability: "unavailable" });
+    // b's account didn't report credits: unknown on b's own row, never filled from another host.
+    const [other] = groupFor(body, "codex:account:acct-2:codex");
+    expect(other!.observations.map((o) => [o.hostId, o.row.codexCredits?.credits, o.row.codexCredits?.creditAvailability]))
+      .toEqual([["b", null, "unknown"]]);
+  });
+
+  it("a host serving a malformed credit fact is unavailable as a whole, with the reason; the others are served", async () => {
+    const good = await host("good", { codex: { credits: { hasCredits: true, unlimited: false, balance: "1" } } });
+    const bad = await host("badcredits", { codex: { credits: { hasCredits: true, unlimited: false, balance: "1" } },
+      rewrite: (p, b) => p === "/api/provider/status"
+        ? { ...(b as object), usage: ((b as { usage: Array<Record<string, unknown>> }).usage).map((r) => r["provider"] === "codex"
+          ? { ...r, codexCredits: { ...(r["codexCredits"] as object), credits: { hasCredits: "yes", unlimited: false, balance: "1" } } } : r) }
+        : b });
+    for (const h of [good, bad]) await refreshDirect(h);
+    const hub = await host("hub", { registry: [good.entry(), bad.entry()] });
+    const { status, body } = await view(hub);
+    expect(status).toBe(200);
+    expect(body.hosts.map((h) => [h.hostId, h.usage, h.usageReason ?? null])).toEqual([
+      ["local", "served", null], ["good", "served", null],
+      ["badcredits", "unavailable", "this host served usage rows in a shape this daemon doesn't recognize"],
+    ]);
   });
 });

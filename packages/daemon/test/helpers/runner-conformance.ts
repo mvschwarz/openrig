@@ -1,7 +1,7 @@
-import { execFile, spawnSync } from "node:child_process";
+import { execFile, spawnSync, type ChildProcess } from "node:child_process";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
-import { expect } from "vitest";
+import { afterAll, expect } from "vitest";
 import { shellQuote } from "../../src/adapters/shell-quote.js";
 
 // The runner conformance check that ships in docs/reference, run against a test double that keeps the contract, and
@@ -14,6 +14,27 @@ export const LATE_TIMERS = resolve(__dirname, "../fixtures/runner-conformance/la
 export const SCALED_CLOCK = resolve(__dirname, "../fixtures/runner-conformance/scaled-clock.cjs");
 export const hasTmux = spawnSync("tmux", ["-V"]).status === 0;
 
+// A test that times out leaves its check running, and a stopped run would leave it too. Stopping it by SIGTERM lets the
+// check end its tmux server and the runners in it: after each test file, and when the worker itself ends.
+const liveChecks = new Set<ChildProcess>();
+// A check ends its own tmux calls within seconds. One that hasn't gone by `escalateAfterMs` is stuck, and is killed: its
+// tmux server is then ended by the next test setup's sweep, which names it for the check's pid.
+export async function stopLiveChecks(escalateAfterMs = 10_000): Promise<void> {
+  await Promise.all([...liveChecks].map((child) => new Promise<void>((done) => {
+    if (child.exitCode !== null || child.signalCode !== null) return done();
+    const escalate = setTimeout(() => child.kill("SIGKILL"), escalateAfterMs);
+    child.once("exit", () => { clearTimeout(escalate); done(); });
+    child.kill("SIGTERM");
+  })));
+}
+afterAll(() => stopLiveChecks());
+const signalLiveChecks = () => { for (const child of liveChecks) child.kill("SIGTERM"); };
+process.once("exit", signalLiveChecks);
+for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const) {
+  // Ahead of the setup's handlers: a stopping worker may be killed while one of those is still cleaning up.
+  process.prependOnceListener(signal, () => { signalLiveChecks(); process.kill(process.pid, signal); });
+}
+
 type Check = { name: string; ok: boolean; detail?: string };
 type Result = { id: string; status: "pass" | "fail" | "skip" | "advisory"; met?: boolean; checks: Check[]; reason?: string };
 type Report = { results: Result[]; summary: { pass: number; fail: number; skip: number; advisory: number } };
@@ -21,7 +42,10 @@ type Report = { results: Result[]; summary: { pass: number; fail: number; skip: 
 export async function check(args: string[], runnerFlags = "", nodeArgs: string[] = [], timeoutMs = 90_000, env?: NodeJS.ProcessEnv, runnerPrefix = ""): Promise<{ code: number; report: Report }> {
   const runner = `${runnerPrefix}${shellQuote(process.execPath)} ${shellQuote(RUNNER)} --agent {agent}${runnerFlags}`;
   try {
-    const { stdout } = await promisify(execFile)(process.execPath, [...nodeArgs, CHECK, "--runner", runner, "--name", "minimal", "--json", ...args], { timeout: timeoutMs, env });
+    const running = promisify(execFile)(process.execPath, [...nodeArgs, CHECK, "--runner", runner, "--name", "minimal", "--json", ...args], { timeout: timeoutMs, env });
+    liveChecks.add(running.child);
+    running.child.once("exit", () => liveChecks.delete(running.child));
+    const { stdout } = await running;
     return { code: 0, report: JSON.parse(stdout) };
   } catch (error) {
     const failed = error as { code?: number; stdout?: string; stderr?: string };
