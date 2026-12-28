@@ -379,7 +379,7 @@ export interface FleetInventoryDeps extends FleetInventoryReadDeps {
   identities?: { refreshRuntimes(installation: NetworkInstallation): Promise<"sent" | "unchanged" | "busy" | "none" | "refused">;
     /** List the enrollment's participants again (the full identities PUT). Called when the account's directory shows this computer under a
      *  new name, so its agents' addresses follow a rename made on the account (the account names the location from the name). */
-    relist?(installation: NetworkInstallation): Promise<unknown> };
+    relist?(installation: NetworkInstallation): Promise<{ resynced: string[]; problems: string[] }> };
   /** Where each enrollment's machine directory is kept. With it, each round also reads the directory of every enrollment
    *  that's due, whether or not its inventory is shared: discovery doesn't depend on sharing. */
   directory?: MachineDirectory;
@@ -579,7 +579,7 @@ export class FleetInventoryExporter {
 
   /** When the directory shows this computer under a different name than the last read did, it was renamed on the account: list the
    *  participants again, so the addresses the account now gives (which carry the computer's location) reach this daemon. The first read
-   *  after start only remembers the name, since the start already listed. A failure is logged; the next rename or restart tries again. */
+   *  after start only remembers the name, since the start already listed. An unconfirmed relist keeps the old name and retries on the next read. */
   private async followRename(installation: NetworkInstallation, answer: { status: number; body: unknown } | { error: string }): Promise<void> {
     if (!("status" in answer) || answer.status !== 200) return;
     const machines = (answer.body as { machines?: unknown } | null)?.machines;
@@ -587,10 +587,16 @@ export class FleetInventoryExporter {
     const name = typeof self?.displayName === "string" ? self.displayName : null;
     if (name === null) return;
     const before = this.selfNames.get(installation.id);
-    this.selfNames.set(installation.id, name);
-    if (before === undefined || before === name || !this.deps.identities?.relist) return;
+    if (before === undefined) { this.selfNames.set(installation.id, name); return; }
+    if (before === name || !this.deps.identities?.relist) return;
     try {
-      await this.deps.identities.relist(installation);
+      const listed = await this.deps.identities.relist(installation);
+      const problem = listed.problems.find((p) => p === installation.id || p.startsWith(`${installation.id} `));
+      if (!listed.resynced.includes(installation.id) || problem) {
+        this.deps.log?.(`network: ${installation.id} renamed on the account; listing again unconfirmed (${problem || "the account did not confirm this installation"})`);
+        return;
+      }
+      this.selfNames.set(installation.id, name);
       this.deps.log?.(`network: ${installation.id} renamed on the account; its participants listed again`);
     } catch (error) {
       this.deps.log?.(`network: ${installation.id} renamed on the account; listing again failed (${error instanceof NetworkBindingError ? error.code : "local_error"})`);
