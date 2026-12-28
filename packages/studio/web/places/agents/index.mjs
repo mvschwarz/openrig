@@ -1092,7 +1092,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   const olderSync = (/** @type {any} */ r) => {
     olderSyncStep(r);
     older.loaded = true;
-    if (waitingHit) { const h = waitingHit; waitingHit = null; setTimeout(() => { if (!signal.aborted) jumpTo(h); }, 0); }
+    if (waitingHit && !older.filling) { const h = waitingHit; waitingHit = null; setTimeout(() => { if (!signal.aborted) jumpTo(h); }, 0); }
   };
   const olderSyncStep = (/** @type {any} */ r) => {
     const from = Number.isSafeInteger(r.olderFrom) ? r.olderFrom : undefined, gen = typeof r.generation === "string" ? r.generation : "";
@@ -1110,7 +1110,9 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
       const gap = await gapPages((page) => api.older?.(page, { signal }), { before: target, after: stop, ...(gen ? { generation: gen } : {}) });
       if (signal.aborted) return;
       older.filling = false;
-      if (epoch !== older.epoch) { older.next = null; return; }
+      // Its result is thrown away (the epoch moved), but the page still redraws: a Back drawn disabled while it read comes back, and a hit
+      // that waited for it opens (review on #5312's fold 7).
+      if (epoch !== older.epoch) { older.next = null; if (!signal.aborted) void draw({ local: true }); return; }
       // A newest window that moved on again while this gap was read (queued in older.next): taken now, before a reset below could clear it,
       // and synced after, so the stretch between the two windows is read too, whether this gap was read or not.
       const again = older.next; older.next = null;
@@ -1261,8 +1263,9 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   const remark = () => { if (marked && search.hitId === (marked.id ?? "") && cv.querySelector(".v2a-hit mark[data-hit]") === null) markHit(marked, false); };
   const jumpTo = async (/** @type {any} */ hit) => {
     if (!searching) return;
-    // Before the first read, or while one is in flight (the first page's fill, a press): opened once it lands.
-    if (!older.loaded || older.busy) { waitingHit = hit; search.err = ""; renderSearch(); return; }
+    // Before the first read, or while one is in flight (the first page's fill, a press, a gap fill): opened once it lands. Opened mid-fill,
+    // it would move the epoch and throw the fill's stretch away (review on #5312's fold 7).
+    if (!older.loaded || older.busy || older.filling) { waitingHit = hit; search.err = ""; renderSearch(); return; }
     if (search.gen && older.gen && search.gen !== older.gen) { searchEnded(); return; }   // found in a record that's since been replaced
     waitingHit = null;
     // Loaded with no place further back: the whole conversation is on the page, so the hit is already there.
@@ -1571,7 +1574,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     if (searchBusy !== (!!older.busy || !!older.filling)) renderSearch();
     remark();
     // A hit that waited for a read in flight opens now that the paging is idle again.
-    if (waitingHit && older.loaded && !older.busy) { const h = waitingHit; waitingHit = null; setTimeout(() => { if (!signal.aborted) jumpTo(h); }, 0); }
+    if (waitingHit && older.loaded && !older.busy && !older.filling) { const h = waitingHit; waitingHit = null; setTimeout(() => { if (!signal.aborted) jumpTo(h); }, 0); }
     render(view.length || state.echoes.length || flow.some((e) => e.ask) ? html`${echo}${working}`
       : hello === nothing && !(paging && (older.from !== undefined || older.above.length)) ? html`<p class="muted small">No conversation with ${a.name} yet.</p>` : nothing, f.tail);
     previous = next;

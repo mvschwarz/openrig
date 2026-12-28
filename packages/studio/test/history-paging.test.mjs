@@ -227,12 +227,12 @@ test("the page: Show earlier messages above the earlier session and the paired t
   assert.match(sync, /if \(older\.filling\) \{ older\.next = r; return; \}/, "kept while a gap is read");
   // Taken before a reset could clear it, and synced whether the gap was read or not (a failed gap read kept it too).
   assert.match(sync, /const again = older\.next; older\.next = null;\s*\/\/[^\n]*\n\s*if \(!gap\.ok \|\| older\.frontier !== stop\) olderReset\(target, gen\);[\s\S]{0,600}?if \(again\) olderSync\(again\);/, "synced when it lands, even after a failed gap read");
-  assert.match(sync, /if \(epoch !== older\.epoch\) \{ older\.next = null; return; \}/, "dropped when the paging started again");
+  assert.match(sync, /if \(epoch !== older\.epoch\) \{ older\.next = null; if \(!signal\.aborted\) void draw\(\{ local: true \}\); return; \}/, "dropped when the paging started again (and the page redraws)");
   // Nothing folds or continues across the unread stretch that pages let go below the loaded run leave before the newest window.
   assert.match(draw, /const gap = older\.below\.length && loaded\.length \? loaded\.length : 0, gapAt = gap \? view\[gap\] : null;\s*const entries = foldThread\(view, keys, gap\);/);
   assert.match(draw, /if \(p && m && m !== gapAt && p\.from === "agent"/, "a reply after the gap never reads as continuing the one before it");
   assert.match(sync, /if \(step\.kind === "reset"\) \{ olderReset\(from, gen, r\.messages \?\? \[\]\); return; \}/, "a new record starts again (syncStep; widening-window retention is exercised in the browser)");
-  assert.match(sync, /olderSyncStep\(r\);\s*older\.loaded = true;\s*if \(waitingHit\) \{/, "after any read (with or without olderFrom), a hit that waited opens");
+  assert.match(sync, /olderSyncStep\(r\);\s*older\.loaded = true;\s*if \(waitingHit && !older\.filling\) \{/, "after any read (with or without olderFrom), a hit that waited opens, unless a gap fill is pending (it opens when that ends)");
   // This machine's agents page back through Studio's own conversation route; only the full Conversation does (a wall's tile doesn't).
   assert.match(src, /older: \/\*\* @type \{null \| \(\(page: any, o: any\) => Promise<any>\)\} \*\/ \(\(page, o\) => ctx\.api\(`\$\{base\}\/conversation\?\$\{pageQuery\(page\)\}`, o\)\),/);
   assert.match(src, /const paging = v2 && typeof api\.older === "function";/);
@@ -447,10 +447,16 @@ test("a paired press whose record read hangs ends at its deadline as too slow", 
 // Back while a gap fill is pending would restore the saved pages without the stretch it's reading and move the epoch, so the fill's result
 // and the newer window queued behind it would be thrown away (CodeRabbit on #5312). Back waits for the fill, as it waits for a press, and the
 // search bar redraws when either ends.
-test("Back waits for a pending gap fill as for a press, and its bar redraws once both are idle", async () => {
+test("Back and opening a hit wait for a pending gap fill as for a press, and the page redraws when the fill ends either way", async () => {
   const src = (await import("node:fs")).readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
   assert.match(src, /const was = search\.saved; if \(!was \|\| older\.busy \|\| older\.filling\) return;/);
   assert.equal((src.match(/data-search-back \?disabled=\$\{!!older\.busy \|\| !!older\.filling\}/g) ?? []).length, 2, "both Back buttons wait for it");
   assert.match(src, /searchBusy = !!older\.busy \|\| !!older\.filling;/);
   assert.match(src, /if \(searchBusy !== \(!!older\.busy \|\| !!older\.filling\)\) renderSearch\(\);/);
+  // A fill whose result is thrown away still redraws (its Back drawn disabled comes back; a waiting hit opens), and opening a hit waits for a
+  // pending fill as for a press, on every path a waiting hit is opened.
+  assert.match(src, /if \(epoch !== older\.epoch\) \{ older\.next = null; if \(!signal\.aborted\) void draw\(\{ local: true \}\); return; \}/);
+  assert.match(src, /if \(!older\.loaded \|\| older\.busy \|\| older\.filling\) \{ waitingHit = hit;/);
+  assert.match(src, /if \(waitingHit && !older\.filling\) \{ const h = waitingHit;/);
+  assert.match(src, /if \(waitingHit && older\.loaded && !older\.busy && !older\.filling\) \{ const h = waitingHit;/);
 });
