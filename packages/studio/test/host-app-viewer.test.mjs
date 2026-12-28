@@ -53,7 +53,8 @@ test("an id that isn't plain ASCII is sent percent-encoded (header values are by
   assert.equal((await h.get("/api/context")).person, "ren%C3%A9e");
 });
 
-test("an app's request never waits on Core's people read: a hung read sends it on at once, naming no one yet; a configured person reads nothing", async (t) => {
+// The fake's people read never settles: with a timeout, a host that waited on it fails here instead of hanging the run.
+test("an app's request never waits on Core's people read: a hung read sends it on at once, naming no one yet; a configured person reads nothing", { timeout: 5000 }, async (t) => {
   const hung = await host(t, "hang");
   const t0 = Date.now();
   assert.deepEqual(await hung.get("/api/context"), { url: "/api/context", person: null });

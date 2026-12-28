@@ -1875,8 +1875,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     return { id: null, source: null };
   };
   // The person an app's API read is shown to, as actorOf decides it, without making app requests wait on Core's people read: the configured
-  // person at once (no read); otherwise the last list Core gave, refreshed in the background, and the very first read waited on at most
-  // ACTOR_WAIT_MS. While nothing is known yet, no one is named (the app reads null), never a guess.
+  // person at once (no read); otherwise the last list Core gave, refreshed in the background. Until Core's people list has been read once, an
+  // app's API request waits for it at most ACTOR_WAIT_MS (each such request, while Core can't be read) and names no one: the app reads null.
   const ACTOR_WAIT_MS = 250;
   let peopleKnown = /** @type {any[] | null} */ (null), peopleFlight = /** @type {Promise<void> | null} */ (null);
   const appViewer = async () => {
