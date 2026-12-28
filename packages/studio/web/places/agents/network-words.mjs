@@ -32,6 +32,35 @@ export const NWORDS = Object.freeze({
   /** After Reconnect, for a row with no network address to name the command by: what happens, with no paste. */
   comesBack: (/** @type {string} */ agent) => `${agent} comes back with its history the next time its computer connects to the network.`,
   bringBackPaste: (/** @type {string} */ agent, /** @type {string} */ seat) => `Reconnect ${agent} to my OpenRig network and keep its history. Run on this computer: rig network connect ${seat}`,
+  // A network agent's own actions (the host lists each in row.actions only where it works): the head's chat link, and About's Name, What it's
+  // for, Its chat, and its actions row (Disconnect for a computer's seat, Remove for a chat or a direct agent, "This is…" for a chat), each
+  // confirming in place where it can't be undone. The words /account and the help already use.
+  openChat: "Open its chat ↗",
+  nameRow: "Name", purposeRow: "What it's for", chatRow: "Its chat",
+  rename: "Rename", edit: "Edit", save: "Save", cancel: "Cancel", saving: "Saving…",
+  namedOnComputer: (/** @type {string} */ computer) => (computer ? `Rename it on ${computer}.` : "Rename it on its computer."),
+  purposeNone: "Not said yet",
+  purposeHint: "One line on what it does for the team",
+  addChat: "Add its chat's link", changeChat: "Change", chatHint: "The chat's address, as your browser shows it",
+  disconnect: "Disconnect", remove: (/** @type {string} */ network) => (network ? `Remove from ${network}` : "Remove"), keep: "Keep it",
+  disconnectTitle: (/** @type {string} */ agent) => `Disconnect ${agent}?`,
+  disconnectBody: (/** @type {string} */ computer, /** @type {string} */ network) => `It stays on ${computer || "its computer"}, off ${network || "the network"} until you connect it again.`,
+  removeTitle: (/** @type {string} */ agent, /** @type {string} */ network) => `Remove ${agent} from ${network || "the network"}?`,
+  removeBody: "Its open requests close as not answered. Its finished work keeps its name. To come back, it joins again as a new agent.",
+  takeOverLine: "Is this the same chat as an older one?", takeOver: "This is…",
+  takeOverTitle: "Which agent was it?",
+  takeOverBody: (/** @type {string} */ old, /** @type {string} */ agent) => `This chat takes over ${old}: its name, its requests and its history. The name ${agent} goes.`,
+  takeOverGo: (/** @type {string} */ old) => `Take over ${old}`,
+  /** After a press: what happened, in the page's words (the roster then says the rest). */
+  done: Object.freeze({
+    disconnected: (/** @type {string} */ agent) => `${agent} is disconnected.`,
+    disconnecting: (/** @type {string} */ agent) => `${agent} is disconnecting. It stops everywhere within a minute.`,
+    removed: (/** @type {string} */ agent) => `${agent} is removed.`,
+    removing: (/** @type {string} */ agent) => `${agent} is removed. It leaves everywhere within a minute.`,
+    takenOver: (/** @type {string} */ old) => `This chat is now ${old}.`,
+    saved: "Saved.", savedPending: "Saved. The network catches up in a moment.",
+  }),
+  actionFailed: (/** @type {string} */ why) => why || "That didn't go through. Try again in a moment.",
   /** A read that failed after a good one: the last view, as of then. */
   // The composer when the network can't be reached: "Not sent" with its reason.
   notSentUnreachable: (/** @type {string} */ network) => `Not sent. ${network || "The network"} can't be reached right now. Your message is still here, so try again.`,

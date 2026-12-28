@@ -1,0 +1,69 @@
+// A network agent's own actions on its page in the Studio a network serves (network-actions.mjs): only what the host lists in row.actions.
+// The head opens its chat; About names it (Rename, or "set on its computer"), says what it's for, keeps its chat's link, and holds Disconnect,
+// Remove and "This is an older chat", each confirming in place. A press posts the host's path and reads the roster again before saying more.
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { canDo, chatUrlOf, shownOf, doneWords } from "../web/places/agents/network-actions.mjs";
+import { NWORDS } from "../web/places/agents/network-words.mjs";
+
+const CODER = { id: "a1", actions: ["remove", "rename", "describe"] };
+const SEAT = { id: "a2", actions: ["disconnect", "describe"] };
+const CHAT = { id: "a3", actions: ["remove", "rename", "describe", "chat-link", "take-over"], takeOver: [{ name: "Pug chat", id: "x9" }], chatUrl: "https://claude.ai/chat/abc" };
+
+test("About shows only what the host lists, in one order", () => {
+  assert.deepEqual(shownOf(CODER), { rows: ["name", "purpose"], buttons: ["remove"] }, "a direct agent: Remove, never Disconnect");
+  assert.deepEqual(shownOf(SEAT), { rows: ["name-on-computer", "purpose"], buttons: ["disconnect"] }, "a rig's seat: its name is set on its computer");
+  assert.deepEqual(shownOf(CHAT), { rows: ["name", "purpose", "chat"], buttons: ["take-over", "remove"] });
+  assert.deepEqual(shownOf({ actions: ["remove"] }), { rows: [], buttons: ["remove"] }, "disconnected: Remove only");
+  assert.deepEqual(shownOf({ actions: ["remove"], purpose: "Runs the nightly builds" }), { rows: ["purpose"], buttons: ["remove"] }, "what it's for still shows, without Edit");
+  assert.deepEqual(shownOf({ actions: ["take-over"] }), { rows: [], buttons: [] }, "take over needs its choices");
+  assert.deepEqual(shownOf({}), { rows: [], buttons: [] }, "an older host sends no actions: nothing");
+  assert.equal(canDo({ actions: ["reconnect"] }, "disconnect"), false);
+});
+
+test("the chat's link only as an https address", () => {
+  assert.equal(chatUrlOf(CHAT), "https://claude.ai/chat/abc");
+  for (const bad of ["javascript:alert(1)", "http://claude.ai/x", "https://a b", "", null]) assert.equal(chatUrlOf({ chatUrl: bad }), "", String(bad));
+});
+
+test("what a press answered, in the kit's words; a refusal says the host's why, or the kit's", () => {
+  assert.equal(doneWords("disconnect", { ok: true, state: "disconnected" }, "coder"), "coder is disconnected.");
+  assert.equal(doneWords("disconnect", { ok: true, state: "disconnecting" }, "coder"), NWORDS.done.disconnecting("coder"));
+  assert.equal(doneWords("disconnect", { ok: true, state: "removed" }, "Pug chat"), "Pug chat is removed.", "a chat's Disconnect is its removal");
+  assert.equal(doneWords("remove", { ok: true, state: "removing" }, "coder"), NWORDS.done.removing("coder"));
+  assert.equal(doneWords("take-over", { ok: true, name: "Pug chat" }, "New chat"), "This chat is now Pug chat.");
+  assert.equal(doneWords("rename", { ok: true }, "x"), "Saved."); assert.equal(doneWords("rename", { ok: true, pending: true }, "x"), NWORDS.done.savedPending);
+  assert.equal(doneWords("remove", { ok: false, why: "Disconnect it first." }, "x"), "Disconnect it first.");
+  assert.equal(doneWords("remove", null, "x"), "That didn't go through. Try again in a moment.");
+});
+
+test("the page: the chat in the head, the actions in About; each press posts the host's path and re-reads the roster", () => {
+  const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
+  const page = src.slice(src.indexOf("async function networkAgent("));
+  assert.match(page, /reconnectTpl\("head"\) : nothing\}\$\{chatHeadTpl\(a, name\)\}/, "beside Reconnect in the head's actions");
+  assert.match(page, /drawNetActions\(manage, a, ctx, signal, \{ name, network: networkName, reread:/, "About's actions");
+  assert.match(page, /shared\.at = 0;\s*await followRoster\(\)/, "re-read now, not from the 15 s cache");
+  const mod = fs.readFileSync(new URL("../web/places/agents/network-actions.mjs", import.meta.url), "utf8");
+  assert.match(mod, /ctx\.api\(`\/api\/studio\/network\/\$\{encodeURIComponent\(row\.id\)\}\/\$\{verb\}`, \{ method: "POST", body \}\)/);
+  assert.match(mod, /act\("rename", \{ purpose: field\("describe"\) \}\)/, "What it's for goes through Rename's path, purpose only");
+  assert.match(mod, /const now = await reread\(\)/, "the roster after every press");
+  for (const k of ["disconnect", "remove", "take-over"]) assert.match(mod, new RegExp(`role="alertdialog" aria-labelledby="nq" data-confirm="${k}"`), `${k} confirms in place`);
+  assert.doesNotMatch(mod, /connectionId|connection_id/, "never a connection id");
+});
+
+test("the kit's words for the confirms say what stops and what stays", () => {
+  assert.equal(NWORDS.disconnectTitle("coder"), "Disconnect coder?");
+  assert.equal(NWORDS.disconnectBody("Lab box", "Maya's team"), "It stays on Lab box, off Maya's team until you connect it again.");
+  assert.equal(NWORDS.removeBody, "Its open requests close as not answered. Its finished work keeps its name. To come back, it joins again as a new agent.");
+  assert.equal(NWORDS.namedOnComputer("Lab box"), "Rename it on Lab box.");
+  assert.equal(NWORDS.removeTitle("coder", "Maya's team"), "Remove coder from Maya's team?");
+  assert.equal(NWORDS.takeOverBody("Pug chat", "New chat"), "This chat takes over Pug chat: its name, its requests and its history. The name New chat goes.");
+  assert.equal(NWORDS.takeOverGo("Pug chat"), "Take over Pug chat"); assert.equal(NWORDS.takeOverTitle, "Which agent was it?");
+  assert.equal(NWORDS.openChat, "Open its chat ↗");
+});
+
+test("a network agent's card says what it's for, through the machine agents' whatFor", async () => {
+  const src = fs.readFileSync(new URL("../web/places/agents/locations.mjs", import.meta.url), "utf8");
+  assert.match(src, /typeof a\.purpose === "string" && a\.purpose \? \{ whatFor: a\.purpose \} : \{\}/);
+});

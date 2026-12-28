@@ -404,7 +404,9 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
       cls: st.cls, words: st.words, line: st.line, needsMe: false, stuck: false, says: "", log: [], ask: "", askText: "", terminal: false, conversation: true, net: true, whose, last,
       // While it's disconnected, since when (the kit folds it into Not connected a week later).
       ...(a.connection === "disconnected" || a.connection === "removed" ? { goneSince: typeof (a.disconnectedAt ?? last) === "string" ? (a.disconnectedAt ?? last) : null } : {}),
-      ...(typeof a.owner?.id === "string" && a.owner.id && whose !== "yours" && whose !== "shared" ? { whoseId: a.owner.id } : {}) };
+      ...(typeof a.owner?.id === "string" && a.owner.id && whose !== "yours" && whose !== "shared" ? { whoseId: a.owner.id } : {}),
+      // What it's for, as its network keeps it (anyone admitted sets it there): the card's line, as a machine agent's whatFor is.
+      ...(typeof a.purpose === "string" && a.purpose ? { whatFor: a.purpose } : {}) };
     netRows[where].push(r);
   }
   // Where those greyed agents are, "<name> · not reachable · as of <time>".

@@ -32,6 +32,7 @@ import { toldView } from "./told.mjs";   // the What it was told tab
 import { isNotSignedInBanner, SIGNIN_HINT, signedInNow, bannerWords } from "./signin-banner.mjs";   // the Conversation points to Accounts under that banner
 import { signinLine, signinEvidence, signinLostWithAccount, checkingLine, followLimit } from "./recovery.mjs";
 import { NWORDS } from "./network-words.mjs";   // the network through Core's binding (who a send is from, the wrong network)
+import { drawNetActions, chatHeadTpl } from "./network-actions.mjs";   // a network agent's own actions (row.actions)
 import { threadEntries, threadMessage, dmsLine, dmsOf, dmsAnsweredNone, UNREAD_DMS, READING_DMS } from "./network-messages.mjs";
 import { ADDRESS_WORDS, shownAddress } from "./address.mjs";   // a network agent's address: its key and the one name a person sees for it
 import { addressLine, addressField } from "./address-view.mjs";   // its direct messages with other agents, in its Conversation
@@ -1833,7 +1834,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   const reconnectTpl = (/** @type {string} */ where) => html`<button class="or-btn small" type="button" data-net-reconnect=${where} @click=${pressReconnect}>${NWORDS.reconnect}</button>`;
   // The page names the agent by its address (data-agent-page; its state stays keyed by its id), and its head shows the address under the
   // title, muted monospace.
-  render(html`<div class="agentview v2a" data-agent-page=${a.address ?? id}><header class="v2a-head"><div class="v2a-headtext">${crumbs}${title}${addressLine(a.address)}<p class="v2a-sub" data-subline>${sub.charAt(0).toUpperCase() + sub.slice(1)}</p>${html`<p class="v2a-note" role="status" data-stale ?hidden=${!stale}>${stale ? NWORDS.asOf(String(list.why), list.asOf ? hhmm(list.asOf) : "") : ""}</p>`}<p class="v2a-note" role="status" data-net-reconnect-said hidden></p></div>${back || canReconnect(a) ? html`<div class="v2a-actions">${canReconnect(a) ? reconnectTpl("head") : nothing}${back ? trusted(back) : nothing}</div>` : nothing}</header><nav class="or-tabs v2a-tabs" aria-label=${PWORDS.tabs}>${netTabs}</nav><div id="nb" class="v2a-body"></div></div>`, mount(el));
+  render(html`<div class="agentview v2a" data-agent-page=${a.address ?? id}><header class="v2a-head"><div class="v2a-headtext">${crumbs}${title}${addressLine(a.address)}<p class="v2a-sub" data-subline>${sub.charAt(0).toUpperCase() + sub.slice(1)}</p>${html`<p class="v2a-note" role="status" data-stale ?hidden=${!stale}>${stale ? NWORDS.asOf(String(list.why), list.asOf ? hhmm(list.asOf) : "") : ""}</p>`}<p class="v2a-note" role="status" data-net-reconnect-said hidden></p></div>${back || canReconnect(a) ? html`<div class="v2a-actions">${canReconnect(a) ? reconnectTpl("head") : nothing}${chatHeadTpl(a, name)}${back ? trusted(back) : nothing}</div>` : nothing}</header><nav class="or-tabs v2a-tabs" aria-label=${PWORDS.tabs}>${netTabs}</nav><div id="nb" class="v2a-body"></div></div>`, mount(el));
   // The page follows the roster while it's open, on every tab: the head's stale note and state chip ("Disconnected" stayed 80 s after the
   // agent reconnected and answered) and, renamed, everything that names it by its address (followAddress). networkList is the page's
   // shared read, re-read at most every 15 s, so this adds no extra load. Conversation also updates its own lines from the same read
@@ -1865,7 +1866,19 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   let headTimer; const followHead = async () => { if (signal.aborted) return; await followRoster().catch(() => {}); if (!signal.aborted) headTimer = setTimeout(followHead, 2000); };
   headTimer = setTimeout(followHead, 2000); signal.addEventListener("abort", () => clearTimeout(headTimer), { once: true });
   const body = el.querySelector("#nb");
-  if (tab === "about") { render(aboutTable(networkAboutRows(a, { network: networkName }), name), body); return; }
+  if (tab === "about") {
+    // Then its own actions (network-actions.mjs): only those its host lists. After a press the roster is read afresh, so About and the
+    // head follow what the network now says.
+    render(html`${aboutTable(networkAboutRows(a, { network: networkName }), name)}<div data-net-manage></div>`, body);
+    const manage = /** @type {HTMLElement | null} */ (body.querySelector("[data-net-manage]"));
+    if (manage) drawNetActions(manage, a, ctx, signal, { name, network: networkName, reread: async () => {
+      const shared = netShared.get(ctx.api); if (shared) shared.at = 0;
+      await followRoster().catch(() => {});
+      const l = await networkList(ctx);
+      return Array.isArray(l?.agents) ? l.agents.find((/** @type {any} */ x) => x.id === id) ?? null : null;
+    } });
+    return;
+  }
   if (tab === "work") {
     const rows = netReadOf(reqs).rows ? (reqs.requests ?? []).filter((q) => q.direction === "sent") : [];
     render(html`<div class="pad"><div class="card tblw"><table class="tbl qtbl"><thead><tr><th>Item</th><th>State</th><th class="hide-p">Sent</th></tr></thead><tbody>${
