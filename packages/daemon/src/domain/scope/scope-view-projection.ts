@@ -198,7 +198,10 @@ function specShaFromLockedArtifacts(fs: ScopeFsDeps, sliceDir: string, fm: strin
   closeEntry();
   if (!candidate) candidate = firstPath;
   if (!candidate) candidate = "SPEC.md";
-  const p = path.join(sliceDir, candidate);
+  const baseDir = path.resolve(sliceDir);
+  const p = path.resolve(baseDir, candidate);
+  const rel = path.relative(baseDir, p);
+  if (path.isAbsolute(rel) || rel === ".." || rel.startsWith(`..${path.sep}`)) return null;
   const bytes = fs.exists(p) ? fs.readFile(p) : null;
   if (bytes === null) return null;
   return createHash("sha256").update(bytes).digest("hex").slice(0, 8);

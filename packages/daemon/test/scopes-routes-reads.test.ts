@@ -91,6 +91,51 @@ describe("/api/scopes reads only what the view returns", () => {
     };
     expect(byName(byName(body.missions, "mission", "release-x").slices, "dirName", "01-thing")).toMatchObject({ narrative: "narrative only", intent: "Do it." });
   });
+
+  it("never opens files outside missionsRoot through symlinks or frontmatter escapes during projection or readiness", async () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "scopes-outside-"));
+    try {
+      const outsideReal = fs.realpathSync.native(outside);
+      fs.writeFileSync(path.join(outside, "secret-qa.md"), "---\nartifact_type: qa\nverdict: PASS\nevidences:\n  - \"1\"\n---\nx");
+      fs.writeFileSync(path.join(outside, "secret-prd.md"), "# PRD\n\n## Proof contract\n\n- [ ] Secret\n");
+      fs.writeFileSync(path.join(outside, "secret-mission.yaml"), "metadata:\n  status: active\nslices: []\n");
+      fs.writeFileSync(path.join(outside, "secret-progress.md"), "secret progress");
+
+      const escapeSlice = path.join(root, "release-x", "slices", "03-escape");
+      fs.mkdirSync(path.join(escapeSlice, "proof"), { recursive: true });
+      fs.writeFileSync(
+        path.join(escapeSlice, "SPEC.md"),
+        `---\nid: OPR.ESC\nlocked-artifacts:\n  - kind: spec\n    path: ${path.relative(escapeSlice, path.join(outside, "secret-prd.md"))}\n---\n\n# Esc\n`,
+      );
+      fs.symlinkSync(path.join(outside, "secret-qa.md"), path.join(escapeSlice, "proof", "qa.md"));
+      fs.symlinkSync(path.join(outside, "secret-prd.md"), path.join(escapeSlice, "IMPLEMENTATION-PRD.md"));
+      fs.symlinkSync(path.join(outside, "secret-progress.md"), path.join(escapeSlice, "PROGRESS.md"));
+      fs.symlinkSync(path.join(outside, "secret-mission.yaml"), path.join(root, "release-x", "mission.yaml"));
+
+      reads.length = 0;
+      const app = appWith(root, { registry: { ok: true, registry: { hosts: [] } } });
+      await app.request("/api/scopes?detail=1");
+      await app.request("/api/scopes?mission=release-x");
+      await app.request("/api/scopes/slice?mission=release-x&slice=03-escape");
+      await app.request("/api/scopes/narrative?mission=release-x&slice=03-escape");
+      await app.request("/api/scopes?counts=1");
+      await app.request("/api/scopes/fleet");
+
+      const leakedReads = reads.filter((p) => {
+        const resolved = path.resolve(p);
+        if (resolved.startsWith(outside) || resolved.startsWith(outsideReal)) return true;
+        try {
+          const canonical = fs.realpathSync.native(p);
+          return canonical.startsWith(outsideReal);
+        } catch {
+          return false;
+        }
+      });
+      expect(leakedReads).toEqual([]);
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
 });
 
 // #3093 — the fleet Projects view's route: the LOCAL leg is the same counts projection the

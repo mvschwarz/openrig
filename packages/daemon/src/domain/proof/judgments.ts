@@ -492,7 +492,7 @@ export function readMissionReadiness(missionDir: string, readPolicy: ProofPolicy
     // anything else stays an unknown dependency.
     const declared = new Map<MissionReadiness["slices"][number], string | null>();
     const resolve = (name: string) => resolveSliceDependency(name, slices, x => x.id, x => {
-      if (!declared.has(x)) declared.set(x, declaredNodeId(dirs.get(x)!));
+      if (!declared.has(x)) declared.set(x, declaredNodeId(dirs.get(x)!, io));
       return declared.get(x)!;
     });
     const memo = new Map<string, boolean | null>();
@@ -546,9 +546,9 @@ export function resolveSliceDependency<T>(name: string, members: readonly T[], i
 }
 
 /** The SPEC id a work node declares in its node file's frontmatter, read the way the execution view reads it. */
-export function declaredNodeId(dir: string): string | null {
+export function declaredNodeId(dir: string, io: ScopeFsDeps = proofFs): string | null {
   try {
-    const node = resolveNodeFileVia(dir, p => proofFs.readFile(p));
+    const node = resolveNodeFileVia(dir, p => io.readFile(p));
     const id = node ? parseFrontmatter(node.content)["id"] : undefined;
     return typeof id === "string" && id.length > 0 ? id : null;
   } catch {
