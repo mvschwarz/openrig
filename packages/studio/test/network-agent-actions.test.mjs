@@ -4,7 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { canDo, chatUrlOf, shownOf, doneWords, afterReread } from "../web/places/agents/network-actions.mjs";
+import { canDo, chatUrlOf, shownOf, doneWords, afterReread, rowFromList } from "../web/places/agents/network-actions.mjs";
 import { NWORDS } from "../web/places/agents/network-words.mjs";
 
 const CODER = { id: "a1", actions: ["remove", "rename", "describe"] };
@@ -85,5 +85,20 @@ test("after a rename or a disconnect the page follows the roster: its name every
   assert.match(page, /nameOf: netName,/, "About's actions name it from the row they read");
   const mod = fs.readFileSync(new URL("../web/places/agents/network-actions.mjs", import.meta.url), "utf8");
   assert.match(mod, /const name = \(\) => nameOf\(row\)/, "every word that names it reads the current row");
-  assert.match(mod, /\/\^https:\\\/\\\/\/\.test\(value\)/, "a chat link that isn't https is refused before it's posted");
+  assert.match(mod, /if \(!chatUrlOf\(\{ chatUrl: value \}\)\)/, "a chat link that isn't https is refused before it's posted, by the display's own rule");
+  assert.match(page, /const crumb = el\.querySelector\("\[data-crumb-agent\]"\); if \(crumb\) crumb\.textContent = netName\(now\);/, "the breadcrumb follows a rename");
+  assert.match(page, /const note = el\.querySelector\("\[data-about-note\]"\); if \(note\) note\.textContent = AWORDS\.aboutNote\(netName\(now\)\);/, "and About's note line");
+});
+
+test("after a press, a roster the hub couldn't give (stale: the last good read) says nothing about this agent: the page says it couldn't check", () => {
+  const row = { id: "a1", name: "builder" };
+  // What Studio's roster answers when the hub can't be read: HTTP 200 with the last good read, marked stale.
+  assert.equal(rowFromList({ why: "The network can't be reached right now.", stale: true, asOf: "2026-12-28T02:40:00.000Z", agents: [{ id: "a1", name: "coder" }] }, "a1"), undefined);
+  assert.equal(rowFromList({ ok: false, why: "x" }, "a1"), undefined);
+  assert.equal(rowFromList({ why: "x", agents: [] }, "a1"), undefined, "a refusal with a why");
+  assert.equal(rowFromList(null, "a1"), undefined);
+  assert.equal(rowFromList({ agents: [{ id: "b2" }] }, "a1"), null, "read, and not listed any more");
+  assert.deepEqual(rowFromList({ agents: [row] }, "a1"), row);
+  const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /return rowFromList\(await networkList\(ctx\)\.catch\(\(\) => null\), id\);/, "the page's re-read uses it");
 });

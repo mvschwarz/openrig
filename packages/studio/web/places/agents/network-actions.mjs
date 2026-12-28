@@ -38,6 +38,11 @@ export function doneWords(verb, r, name) {
   return r.pending ? NWORDS.done.savedPending : NWORDS.done.saved;
 }
 
+/** The agent's row from a roster read: undefined when the read says nothing about it (failed, refused, or stale: the hub couldn't be read and
+ *  Studio answered its last good read), null when it was read and the agent isn't listed, else its row. @param {any} l @param {string} id */
+export const rowFromList = (l, id) => (!l || l.ok === false || l.stale === true || l.why || !Array.isArray(l.agents) ? undefined
+  : l.agents.find((/** @type {any} */ x) => x?.id === id) ?? null);
+
 /** After a press, the roster read again: the fresh row; a row no longer listed (removed, or moved by a take-over) has nothing left to do
  *  here; a read that failed keeps the row's actions and says it couldn't check. @param {any} row @param {any} now the row, null, or undefined */
 export const afterReread = (row, now) => (now === undefined ? { row, note: NWORDS.couldNotCheck } : now === null ? { row: { ...row, actions: [] }, note: "" } : { row: now, note: "" });
@@ -91,7 +96,7 @@ export function drawNetActions(host, a, ctx, signal, { nameOf, network, reread }
     }
     if (canDo(row, "chat-link")) {
       const url = chatUrlOf(row);
-      out.push([NWORDS.chatRow, editing === "chat" ? editor("chat", url, NWORDS.chatHint, () => (() => { const value = field("chat").trim(); if (!/^https:\/\//.test(value)) { said = NWORDS.chatNotHttps; draw(); return; } act("chat-link", { chatUrl: value }); })())
+      out.push([NWORDS.chatRow, editing === "chat" ? editor("chat", url, NWORDS.chatHint, () => (() => { const value = field("chat").trim(); if (!chatUrlOf({ chatUrl: value })) { said = NWORDS.chatNotHttps; draw(); return; } act("chat-link", { chatUrl: value }); })())
         : html`${url ? html`<a class="or-link" href=${url} target="_blank" rel="noopener noreferrer">${NWORDS.openChat}</a> ` : nothing}${small(url ? NWORDS.changeChat : NWORDS.addChat, open("chat"), "chat")}`]);
     }
     return out;

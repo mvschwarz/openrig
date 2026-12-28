@@ -32,7 +32,7 @@ import { toldView } from "./told.mjs";   // the What it was told tab
 import { isNotSignedInBanner, SIGNIN_HINT, signedInNow, bannerWords } from "./signin-banner.mjs";   // the Conversation points to Accounts under that banner
 import { signinLine, signinEvidence, signinLostWithAccount, checkingLine, followLimit } from "./recovery.mjs";
 import { NWORDS } from "./network-words.mjs";   // the network through Core's binding (who a send is from, the wrong network)
-import { drawNetActions, chatHeadTpl } from "./network-actions.mjs";   // a network agent's own actions (row.actions)
+import { drawNetActions, chatHeadTpl, rowFromList } from "./network-actions.mjs";   // a network agent's own actions (row.actions)
 import { threadEntries, threadMessage, dmsLine, dmsOf, dmsAnsweredNone, UNREAD_DMS, READING_DMS } from "./network-messages.mjs";
 import { ADDRESS_WORDS, shownAddress } from "./address.mjs";   // a network agent's address: its key and the one name a person sees for it
 import { addressLine, addressField } from "./address-view.mjs";   // its direct messages with other agents, in its Conversation
@@ -129,7 +129,7 @@ const NOT_KNOWN = AWORDS.notKnown, NOT_SHARED = AWORDS.notShared;
 const missing = (w) => html`<span class="muted">${w}</span>`;
 const withSub = (main, sub) => html`${main}${sub ? html`<span class="sub">${sub}</span>` : nothing}`;
 const aboutTable = (rows, name) => html`<div class="pad"><div class="card tblw"><table class="tbl"><tbody>${rows.map(([k, v]) => html`<tr><td class="muted" style="width:176px;white-space:nowrap">${k}</td><td>${v}</td></tr>`)}</tbody></table></div>${
-  html`<p class="sub" style="margin-top:8px">${AWORDS.aboutNote(name)}</p>`}</div>`;
+  html`<p class="sub" style="margin-top:8px" data-about-note>${AWORDS.aboutNote(name)}</p>`}</div>`;
 
 // Local About: only what Core records; a missing fact reads "Not known".
 export function localAboutRows(a, { lead = null, leadAlias = null, workspace = "" } = {}) {
@@ -1851,6 +1851,8 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     for (const b of el.querySelectorAll("[data-net-reconnect]")) if (!b.disabled) b.hidden = !canReconnect(now);
     // Renamed here or elsewhere: its name in the head follows (drawn once, so updated in place, as the state chip is).
     const nameEl = el.querySelector(".v2a-name"); if (nameEl) nameEl.textContent = netName(now);
+    const crumb = el.querySelector("[data-crumb-agent]"); if (crumb) crumb.textContent = netName(now);
+    const note = el.querySelector("[data-about-note]"); if (note) note.textContent = AWORDS.aboutNote(netName(now));
     // Renamed while the page is open: the same agent (its id, so its thread, drafts and sends stay), shown and linked at its new address.
     followAddress(el, now.address, { tabHref: (t) => ctx.href({ agent: `net:${now.address}`, tab: t }),
       refHref: (ref) => ctx.href({ agent: `net:${now.address}`, tab: "conv", ref }),
@@ -1877,10 +1879,9 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     if (manage) drawNetActions(manage, a, ctx, signal, { nameOf: netName, network: networkName, reread: async () => {
       const shared = netShared.get(ctx.api); if (shared) shared.at = 0;
       await followRoster().catch(() => {});
-      const l = await networkList(ctx).catch(() => null);
-      // A read that failed (or a stale list) says nothing about this agent: undefined, so the actions stay and the page says it couldn't check.
-      if (!l || l.ok === false || (l.why && l.stale !== true) || !Array.isArray(l.agents)) return undefined;
-      return l.agents.find((/** @type {any} */ x) => x.id === id) ?? null;
+      // A read that failed, or a stale list (the hub out of reach: Studio's last good read), says nothing about this agent: undefined, so the
+      // actions stay and the page says it couldn't check (rowFromList).
+      return rowFromList(await networkList(ctx).catch(() => null), id);
     } });
     return;
   }
