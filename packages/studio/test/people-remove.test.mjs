@@ -110,7 +110,7 @@ test("the page: Remove on each person here, a confirm in place, the host's line 
   assert.match(PWORDS.removeConfirm("Sam"), /rig gateway human add/);
 });
 
-test("removing the person the config names: nobody is 'you' afterwards until a person is chosen, and the answer says the settings still name them", async (t) => {
+test("removing the person the config names: nobody is 'you' afterwards until a person is chosen, and the answer says to choose who you are before sending", async (t) => {
   const h = await host(t, { humans: two(), cfgMore: { person: "sam" } });
   assert.equal((await h.read()).person, "sam", "the config's person, while Core lists them");
   const r = await h.remove("sam");

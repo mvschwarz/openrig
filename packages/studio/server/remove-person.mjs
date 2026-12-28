@@ -13,7 +13,7 @@ export const REMOVE_WORDS = Object.freeze({
   busy: (/** @type {string} */ name) => `${name} still has questions or work open here, so they weren't removed. Close those first.`,
   unread: (/** @type {string} */ name) => `This machine's work couldn't be checked just now, so ${name} wasn't removed. Try again in a moment.`,
   // This Studio's settings named the person just removed: nobody here is them now, and the page asks who you are.
-  wasConfigured: (/** @type {string} */ name) => `This Studio's settings still name ${name}, so choose who you are in Viewing as.`,
+  wasConfigured: (/** @type {string} */ name) => `This Studio was set to act as ${name}, so choose who you are in Viewing as before you send anything.`,
   unknown: "That person isn't on this machine now.",
   failed: "That didn't work just now. Try again in a moment.",
 });
