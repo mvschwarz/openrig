@@ -301,6 +301,24 @@ describe("proof ordering and failure controls", () => {
     expect(persisted).toEqual([w.seats[0]!.nodeId, w.seats[2]!.nodeId, w.seats[3]!.nodeId]);
   });
 
+  it("a seat changed while its read-ahead still runs: the poll waits for that read before the next batch and before it ends", async () => {
+    const w = world(9, { homeMs: seat => seat === 1 ? 3000 : seat === 2 ? 20_000 : 50 });
+    const read = w.store.readObservedCodexAndNormalize.bind(w.store);
+    let inFlight = 0, maxInFlight = 0, seat2SettledAt = 0;
+    vi.spyOn(w.store, "readObservedCodexAndNormalize").mockImplementation(async (input, pass) => {
+      inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
+      try { return await read(input, pass); }
+      finally { inFlight--; if (input.sessionName === "reader2@fixture") seat2SettledAt = Date.now(); }
+    });
+    // While the loop waits on seat 1, seat 2 changes; its read, begun in the first batch, is still running.
+    setTimeout(() => w.registry.updateBinding(w.seats[1]!.nodeId, { tmuxPane: "%9" }), 1000);
+    const t0 = Date.now();
+    const { ms } = await w.poll();
+    expect(maxInFlight).toBeLessThanOrEqual(4);
+    expect(seat2SettledAt).toBeGreaterThan(0);
+    expect(t0 + ms).toBeGreaterThanOrEqual(seat2SettledAt);
+  });
+
   it.each(["binding", "session"])("a gathered poll: seat 1's %s replaced during its home read reads unknown, others unaffected", async change => {
     const w = world(4, { homeMs: seat => seat === 1 ? 500 : 50 });
     setTimeout(() => {
@@ -427,7 +445,7 @@ describe("proof ordering and failure controls", () => {
       expect(u.availability).toBe("known");
       expect(u.input).toBe(1000 * u.seat);
       expect(u.source).toBe({ codex: "codex_token_count_jsonl", "claude-code": "claude_statusline_json", pi: "pi_usage_entries" }[u.runtime]);
-      if (u.runtime === "codex") expect(u.transcript).toBe(`<state>/homes/${5000 + u.seat}/sessions/thread-${u.seat}.jsonl`);
+      if (u.runtime === "codex") expect(u.transcript).toBe(join("<state>", "homes", String(5000 + u.seat), "sessions", `thread-${u.seat}.jsonl`));
     }
   });
 });

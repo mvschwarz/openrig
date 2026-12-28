@@ -117,7 +117,12 @@ export class ContextMonitor {
     const pass = new ObservationPass();
     const codexReads = new Map<EligibleSession, Promise<CodexRead>>();
     for (const [index, session] of sessions.entries()) {
-      if (!this.isCurrentSession(session, true)) continue;
+      if (!this.isCurrentSession(session, true)) {
+        // A read this seat's batch already began is waited for and its result dropped, so the next batch never runs
+        // beside it and the poll never ends before it.
+        await codexReads.get(session);
+        continue;
+      }
       if (codexCanRead(session) && !codexReads.has(session)) this.startCodexBatch(sessions, index, pass, codexReads);
       let observed: ContextUsage | null = null;
       let sampleAccepted = false;
