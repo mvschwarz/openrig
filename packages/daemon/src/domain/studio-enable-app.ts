@@ -89,9 +89,10 @@ export function readStudioConfig(workspace: string): Record<string, unknown> {
   for (const key of ["apps", "profileKeep"]) {
     const list = (config as Record<string, unknown>)[key];
     if (key in config && !Array.isArray(list)) throw new Error(`studio.json's ${key} isn't a list, so nothing was changed.`);
-    // Each entry is an app id (the SDK makes a folder path of it), so an entry that isn't one would break the Studio's next start:
-    // refused here, before anything stops (CodeRabbit round 2 on #5681).
-    if (Array.isArray(list) && list.some((x) => typeof x !== "string" || !x)) throw new Error(`studio.json's ${key} has an entry that isn't an app id, so nothing was changed.`);
+    // An apps entry that isn't a string crashes the Studio's next start (the SDK makes a folder path of each one), so it's refused here,
+    // before anything stops (CodeRabbit round 2 on #5681). Only that: an empty string starts (reported as an app with no app.json), and the
+    // SDK never reads profileKeep (Studio's host keeps its strings), so neither is refused, and both stay as they are.
+    if (key === "apps" && Array.isArray(list) && list.some((x) => typeof x !== "string")) throw new Error("studio.json's apps has an entry that isn't a string, so nothing was changed.");
   }
   return config as Record<string, unknown>;
 }

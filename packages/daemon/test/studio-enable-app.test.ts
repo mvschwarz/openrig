@@ -127,13 +127,23 @@ describe("checks before a turn-on stops anything (CodeRabbit round 1 on #5681)",
 // CodeRabbit round 2 on #5681 (09:55Z at f68fa6d9c5). Loaded from the module (enableApp.*) so each test fails on its own assertion before
 // the function exists.
 describe("checks before a turn-on is queued, and the report while it runs (CodeRabbit round 2 on #5681)", () => {
-  it("a list entry that isn't an app id is refused before anything stops, with the file unchanged", () => {
-    for (const [key, list] of [["apps", ["files", null]], ["profileKeep", [""]], ["apps", ["files", { id: "x" }]]] as const) {
-      const workspace = studio(SHIPPED, { ...BASE, [key]: list });
+  it("an apps entry that isn't a string (it would crash Studio's start) is refused before anything stops, with the file unchanged", () => {
+    for (const list of [["files", null], ["files", { id: "x" }], ["files", 7]]) {
+      const workspace = studio(SHIPPED, { ...BASE, apps: list });
       const before = fs.readFileSync(path.join(workspace, "studio.json"), "utf8");
-      expect(() => readStudioConfig(workspace), `${key}: ${JSON.stringify(list)}`).toThrow(`studio.json's ${key} has an entry that isn't an app id, so nothing was changed.`);
-      expect(() => turnOnInStudioConfig(workspace, "observatory")).toThrow("has an entry that isn't an app id");
+      expect(() => readStudioConfig(workspace), JSON.stringify(list)).toThrow("studio.json's apps has an entry that isn't a string, so nothing was changed.");
+      expect(() => turnOnInStudioConfig(workspace, "observatory")).toThrow("apps has an entry that isn't a string");
       expect(fs.readFileSync(path.join(workspace, "studio.json"), "utf8")).toBe(before);
+    }
+  });
+  it("only that: an empty apps entry (Studio starts and reports it) and any profileKeep entry (the SDK never reads it) still turn on, kept as they are", () => {
+    for (const config of [{ ...BASE, apps: ["files", "", "accounts"] }, { ...BASE, profileKeep: ["files", null, 3, ""] }]) {
+      const workspace = studio(SHIPPED, config);
+      expect(() => readStudioConfig(workspace), JSON.stringify(config)).not.toThrow();
+      expect(turnOnInStudioConfig(workspace, "observatory")).toBe(true);
+      const after = readJson(path.join(workspace, "studio.json"));
+      expect(after.apps).toEqual([...config.apps, "observatory"]);
+      expect(after.profileKeep).toEqual([...config.profileKeep, "observatory"]);
     }
   });
   it("checkTurnOn refuses, before anything is queued, an app with no page, a studio.json a turn-on can't change, and Windows; a good one passes", () => {
