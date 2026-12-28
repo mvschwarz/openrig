@@ -63,8 +63,8 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
   const since = new Date(opts.since).toISOString();
   const now = opts.now ?? new Date();
   const address = `${personId}@external`;
-  // An open card untouched since before `since` that went stale after it is news too (a weak "didn't need this"): its last change fell
-  // in the week before `since`, or later, and at least a week before now.
+  // An open card untouched since before `since` that went stale after it is news too (a weak "didn't need this"): its last touch (its last
+  // change, or the person's last act on it) fell in the week before `since`, or later, and at least a week before now.
   const staleFrom = new Date(Date.parse(since) - STALE_AFTER_MS).toISOString(), staleTo = new Date(now.getTime() - STALE_AFTER_MS).toISOString();
   // Each card is placed by the activity that brought it in (arrival): the latest of its last change, the person's last act on it, and, for
   // an open card, the moment it went stale when that's passed. The read is sorted and cut by it, and `through` is the last held card's, so
@@ -79,10 +79,11 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
         AND (tags IS NULL OR (tags NOT LIKE '%"person-notes"%' AND tags NOT LIKE '%"stuck-sweep-finding"%'))
         AND (ts_created >= ? OR ts_updated >= ?
         OR qitem_id IN (SELECT qitem_id FROM mission_control_actions WHERE actor_session = ? AND acted_at >= ?)
-        OR (state IN ('pending', 'in-progress', 'blocked') AND ts_updated >= ? AND ts_updated <= ?)))
+        OR (state IN ('pending', 'in-progress', 'blocked') AND MAX(COALESCE(ts_updated, ts_created), COALESCE((SELECT MAX(acted_at)
+          FROM mission_control_actions m2 WHERE m2.qitem_id = queue_items.qitem_id AND m2.actor_session = ?), '')) BETWEEN ? AND ?)))
     SELECT *, MAX(touch, CASE WHEN state IN ('pending', 'in-progress', 'blocked')
         AND strftime('%Y-%m-%dT%H:%M:%fZ', touch, '+7 days') <= ? THEN strftime('%Y-%m-%dT%H:%M:%fZ', touch, '+7 days') ELSE '' END) AS arrival
-    FROM touched ORDER BY arrival ASC, qitem_id ASC LIMIT ?`).all(address, address, address, since, since, address, since, staleFrom, staleTo, now.toISOString(),
+    FROM touched ORDER BY arrival ASC, qitem_id ASC LIMIT ?`).all(address, address, address, since, since, address, since, address, staleFrom, staleTo, now.toISOString(),
     CARD_LIMIT + 1) as Array<Record<string, string | null>>;
   const truncated = picked.length > CARD_LIMIT;
   const rows = picked.slice(0, CARD_LIMIT).reverse();

@@ -31,6 +31,7 @@ window.harness = { run: async () => {
       const again = $(sel), row = again?.closest('p');
       check(`${what}: a failure says why`, /QA: not recorded just now\./.test(text(row)), text(row));
       check(`${what}: and its button works again`, !!again && !again.disabled, again ? `disabled=${again.disabled}` : 'no button');
+      check(`${what}: the same button, kept by lit`, again === b, 'a new element: this case no longer proves the re-enable');
       fail = false; again?.click(); await wait(120);
       check(`${what}: pressed again, it goes`, posts.length === 2 && done.test(text($('#main'))) && !$(sel), `posts=${posts.join(',')} ${text($(sel)?.closest('p'))}`);
     }

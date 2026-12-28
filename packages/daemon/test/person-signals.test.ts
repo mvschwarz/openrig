@@ -193,5 +193,45 @@ describe("a person's signals", () => {
     expect(seen.has("New card")).toBe(true);
     expect(seen.size).toBe(601);
   });
+  // An open card the person acted on (feedback, Later) without the card changing: its touch is the act, for the stale arm as for its
+  // arrival, so a read never skips it and never goes back before `since` for it.
+  const cardsAt = (f: ReturnType<typeof fixture>) => ({
+    insert: f.db.prepare(`INSERT INTO queue_items (qitem_id, ts_created, ts_updated, source_session, destination_session, state, priority, body, summary, human_intent)
+      VALUES (?, ?, ?, ?, ?, ?, 'routine', 'b', ?, 'update')`),
+    act: f.db.prepare(`INSERT INTO mission_control_actions (action_id, action_verb, qitem_id, actor_session, acted_at, audit_notes_json) VALUES (?, ?, ?, ?, ?, ?)`),
+  });
+  it("an old open card the person gave feedback on after `since`, cut behind 500 later cards, is reached by the next read once it's stale", () => {
+    const f = fixture(new Date("2026-12-29T00:00:00.000Z")), { insert, act } = cardsAt(f), since = "2026-12-20T00:00:00.000Z";
+    insert.run("q-fed", "2026-12-10T00:00:00.000Z", "2026-12-10T00:00:00.000Z", ASKER, PERSON, "pending", "Fewer like this one");
+    act.run("a-fed", "feedback", "q-fed", PERSON, "2026-12-21T00:00:00.000Z", '{"signal":"less"}');
+    for (let n = 0; n < 500; n++) {
+      const at = new Date(Date.parse("2026-12-22T00:00:00.000Z") + n * 60_000).toISOString();
+      insert.run(`q-c-${n}`, at, at, ASKER, PERSON, "done", `Closed ${n}`);
+    }
+    const first = personSignals(f.db, "maya", { since, now: f.now });
+    if (!first.ok) throw new Error(first.error);
+    expect(first.truncated).toBe(true);
+    expect(first.cards.some((c) => c.title === "Fewer like this one")).toBe(false);   // it arrives when it went stale, 12-28
+    let at = first.through, seen = new Set(first.cards.map((c) => c.title));
+    for (let i = 0; i < 3 && !seen.has("Fewer like this one"); i++) {
+      const next = personSignals(f.db, "maya", { since: at, now: f.now });
+      if (!next.ok) throw new Error(next.error);
+      expect(next.through >= at).toBe(true);
+      for (const c of next.cards) seen.add(c.title);
+      at = next.through;
+    }
+    expect(seen.has("Fewer like this one")).toBe(true);
+  });
+  it("open cards changed before `since` and put off (Later) before it aren't read again by the stale arm, and `through` never goes back", () => {
+    const f = fixture(new Date("2026-12-25T00:00:00.000Z")), { insert, act } = cardsAt(f), since = "2026-12-20T00:00:00.000Z";
+    for (let n = 0; n < 501; n++) {
+      insert.run(`q-l-${n}`, "2026-12-17T00:00:00.000Z", "2026-12-17T00:00:00.000Z", ASKER, PERSON, "pending", `Later ${n}`);
+      act.run(`a-l-${n}`, "later", `q-l-${n}`, PERSON, new Date(Date.parse("2026-12-19T00:00:00.000Z") + n * 1000).toISOString(), null);
+    }
+    const read = personSignals(f.db, "maya", { since, now: f.now });
+    if (!read.ok) throw new Error(read.error);
+    expect(read.through >= since).toBe(true);
+    expect(read.cards).toEqual([]);   // touched 12-19, before since; stale only from 12-26, after now
+  });
 
 });
