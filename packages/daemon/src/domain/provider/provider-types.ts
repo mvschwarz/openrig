@@ -241,6 +241,15 @@ export interface FourBlockReadModel {
   /** Slice 01 — each live seat's CONFIGURED account and its source, kept apart from observed allowances
    *  (never linked to a usage row). ADDITIVE and present only while `provider.usage_windows` is on. */
   seatAccounts?: SeatConfiguredAccount[];
+  /** #2771: present only on a view asked for one rig (?rig=), naming the scope actually applied. */
+  scope?: ProviderRigScope;
+}
+
+/** #2771: the rig a view was narrowed to. It limits what the caller is shown; it isn't a security boundary. */
+export interface ProviderRigScope {
+  rigId: string;
+  rigName: string;
+  note: string;
 }
 
 /** Slice 01 — where a seat's account configuration comes from. A registry row is metadata: it doesn't prove

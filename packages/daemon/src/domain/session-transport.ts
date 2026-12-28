@@ -1078,13 +1078,18 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
   const permissionPromptEvidence = findPatternEvidence(promptScanLines, PERMISSION_PROMPT_PATTERNS);
   // A complete later empty composer with a recognized Claude bar makes the preceding question history.
   // Keep draft handling and selectors without this dialog boundary unchanged.
-  const selectionLines = claudeComposer?.framed &&
+  const claudeHistoryQuestion = claudeComposer?.framed &&
       CLAUDE_ANCHORED_MODE_FOOTER.test(claudeComposer.bar) &&
       IDLE_PROMPT_PATTERNS.some(pattern => pattern.test(claudeComposer.text)) &&
-      oldQuestionEnd >= 0 && oldQuestionEnd < promptScanLines.length - 1
+      oldQuestionEnd >= 0 && oldQuestionEnd < promptScanLines.length - 1;
+  const codexSelectionLines = !claudeHistoryQuestion && options.runtime === "codex" && !permissionPromptEvidence
+    ? codexCurrentSelectionLines(paneContent) : null;
+  // #5088: an empty Codex box with no turn-status line has nothing current, so a numbered choice in history is
+  // neither a live selection nor mid-work evidence below.
+  const codexNoCurrentChoice = codexSelectionLines !== null && codexSelectionLines.length === 0;
+  const selectionLines = claudeHistoryQuestion
     ? promptScanLines.slice(oldQuestionEnd + 1)
-    : options.runtime === "codex" && !permissionPromptEvidence
-      ? codexCurrentSelectionLines(paneContent) ?? promptScanLines : promptScanLines;
+    : codexSelectionLines ?? promptScanLines;
   const currentComposer = options.currentClaudeDialogueOnly && options.runtime === "claude-code"
     ? composerRegion(paneContent, "claude-code")
     : null;
@@ -1180,7 +1185,8 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
   }
 
   const midWorkEvidence = findPatternEvidence(recentLines, [
-    ...(idlePromptLine ? MID_WORK_PATTERNS_UNDER_IDLE_PROMPT : MID_WORK_PATTERNS),
+    ...(idlePromptLine ? MID_WORK_PATTERNS_UNDER_IDLE_PROMPT : MID_WORK_PATTERNS)
+      .filter(pattern => !(codexNoCurrentChoice && pattern === COMPOSER_SELECTION_SCAN_PATTERN)),
     CLAUDE_LIVE_STATUS_PATTERN,
     ...(options.timerlessStatusIsLive ? [CLAUDE_TIMERLESS_STATUS_PATTERN] : []),
   ]);
@@ -1932,14 +1938,20 @@ function codexTurnStatusAt(box: { lines: string[]; inputAt: number }): number {
 
 /** Codex 0.160.0's parent bottom-pane renderer replaces the normal composer for a modal; inline choices and
  *  previews follow the running status. Only scope generic selector history at this adjacent normal-frame slot.
- *  A draft, queued input, different visible version, missing footer or intervening content keeps the full scan.
+ *  Above an empty normal composer with no turn-status line anywhere above it, nothing is current, so the generic
+ *  selector scans nothing (#5088: a numbered choice quoted in an earlier reply read as a live selection_prompt).
+ *  A status line above the box that isn't adjacent to it (an inline choice or other content between them) keeps the
+ *  full scan, as do a draft, queued input, different visible version and missing footer.
  *  Source: openai/codex a956835d, tui/src/bottom_pane/mod.rs:2164-2310. Permission detectors keep their own scan. */
 function codexCurrentSelectionLines(pane: string): string[] | null {
   if (readInputBox(pane, "codex", "") !== "empty") return null;
   const box = codexInputBox(pane)!;
   let status = box.frameAt - 1;
   while (status >= 0 && !box.lines[status]!.trim()) status--;
-  if (status < 0 || !CODEX_TURN_STATUS_PATTERN.test(box.lines[status]!)) return null;
+  if (status < 0 || !CODEX_TURN_STATUS_PATTERN.test(box.lines[status]!)) {
+    const statusAbove = box.lines.slice(0, box.frameAt).some(line => CODEX_TURN_STATUS_PATTERN.test(line));
+    return statusAbove ? null : [];
+  }
   return trimPaneLines(box.lines.slice(status).join("\n"));
 }
 
@@ -2236,10 +2248,15 @@ const VISIBLE_CLIENT_VERSION: Record<"claude-code" | "codex", RegExp[]> = {
   codex: [/OpenAI Codex \(v(\d[\w.+-]*)\)/g, /Update available! (\d[\w.+-]*) -> /g],
 };
 
+/** The client versions a frame visibly names, other than the recorded ones (see RECORDED_CLIENT_VERSIONS). */
+function otherClientVersions(pane: string, runtime: "claude-code" | "codex"): string[] {
+  return VISIBLE_CLIENT_VERSION[runtime].flatMap((pattern) => [...pane.matchAll(pattern)].map((match) => match[1]!))
+    .filter((version) => !RECORDED_CLIENT_VERSIONS[runtime].test(version));
+}
+
 /** Whether a frame visibly names a client version other than the recorded ones (see RECORDED_CLIENT_VERSIONS). */
 export function namesAnotherClientVersion(pane: string, runtime: "claude-code" | "codex"): boolean {
-  return VISIBLE_CLIENT_VERSION[runtime].some((pattern) =>
-    [...pane.matchAll(pattern)].some((match) => !RECORDED_CLIENT_VERSIONS[runtime].test(match[1]!)));
+  return otherClientVersions(pane, runtime).length > 0;
 }
 
 /** The seat before the paste (see SeatReading), read from the capture the transport already takes before it.
@@ -2656,6 +2673,9 @@ interface SessionTransportDeps {
   /** Slice 13: an opted-in Claude seat's hook bridge. Absent, every seat gets typed delivery as before. */
   hookBridge?: HookBridge;
   now?: () => Date;
+  /** Milliseconds for send, idle-wait and capture-read budgets. Defaults to the monotonic clock: a wall-clock step must
+   *  not end a wait early or stretch it. Times that are shown or stored use `now`. */
+  monotonicNow?: () => number;
   sleep?: (ms: number) => Promise<void>;
   waitForIdlePollMs?: number;
   // OPR.0.4.1.10 — send-readiness freshness override (default SEND_READINESS_FRESHNESS_MS). Test seam.
@@ -2723,6 +2743,7 @@ export class SessionTransport {
   private hookBridgeSweep: Promise<Array<{ outboxId: string; result: SendResult }>> | null = null;
   private hookBridgeSweepAgain = false;
   private now: () => Date;
+  private monotonicNow: () => number;
   private sleep: (ms: number) => Promise<void>;
   private waitForIdlePollMs: number;
   private sendReadinessFreshnessMs: number;
@@ -2752,6 +2773,7 @@ export class SessionTransport {
     this.eventBus = deps.eventBus;
     this.hookBridge = deps.hookBridge;
     this.now = deps.now ?? (() => new Date());
+    this.monotonicNow = deps.monotonicNow ?? (() => performance.now());
     this.sleep = deps.sleep ?? delay;
     this.waitForIdlePollMs = deps.waitForIdlePollMs ?? 500;
     this.sendReadinessFreshnessMs = deps.sendReadinessFreshnessMs ?? SEND_READINESS_FRESHNESS_MS;
@@ -4108,7 +4130,7 @@ export class SessionTransport {
         sent: false, inputPhase: "not_reached",
       } };
     }
-    const deadlineAt = Date.now() + timeoutMs;
+    const deadlineAt = this.monotonicNow() + timeoutMs;
     const preWait = await this.waitForIdle({
       sessionName,
       runtime: meta.runtime,
@@ -4584,7 +4606,7 @@ export class SessionTransport {
       // an idle seat at a dead budget still sends instead of losing a race
       // against a zero timer.
       const preEvidence = opts.preWaitedIdle;
-      const deadlineRemainingMs = preEvidence.deadlineAt - Date.now();
+      const deadlineRemainingMs = Math.round(preEvidence.deadlineAt - this.monotonicNow());
       if (deadlineRemainingMs > this.waitForIdlePollMs) {
         const rewait = await this.waitForIdle({
           sessionName,
@@ -5419,23 +5441,29 @@ export class SessionTransport {
   /** #3766 fleet, under a seat's lease: whether Claude's input box reads empty, as positive evidence. The pane classifier
    *  can read a pane idle from its mode footer with a draft in the box above it; this reads the box itself. Claude's faint
    *  prompt suggestion is an empty box (one capture with styling, as the classifier reads it); a typed, unreadable or
-   *  unrecognised box is not empty. Used by the fleet's idle check only: sends classify as before. */
-  async claudeComposerEmpty(sessionName: string): Promise<{ empty: boolean; detail: string }> {
+   *  unrecognised box is not empty. Used by the fleet's idle check and the continuation after a sign-in: sends classify as
+   *  before. `unrecordedVersion` is the Claude version the pane names when that's why the box wasn't read (#5480): the lowest
+   *  one in view that isn't recorded, without punctuation the text put after it. */
+  async claudeComposerEmpty(sessionName: string): Promise<{ empty: boolean; detail: string; unrecordedVersion?: string }> {
     const meta = this.getSessionMeta(sessionName);
     const target = meta.pane ?? sessionName;
     const plain = await this.tmuxAdapter.capturePaneContent(target, 20).catch(() => null);
-    let reading = fleetComposerReading(plain);
+    let frame = plain;
+    let reading = fleetComposerReading(frame);
     if (reading !== "empty" && reading !== "unavailable" && reading !== "unrecognized") {
       const styled = await this.tmuxAdapter.capturePaneContent(target, 20, { escapeSequences: true }).catch(() => null);
       if (styled && promptTextIsFaint(styled)) {
         const lines = styledLines(styled).map((cells) => cells.map((cell) => cell.ch).join(""));
         const last = lastPromptLine(lines);
         lines[last] = /^\s*[❯›]/.exec(lines[last]!)![0];
-        reading = fleetComposerReading(lines.join("\n"));
+        frame = lines.join("\n");
+        reading = fleetComposerReading(frame);
       }
     }
-    return reading === "empty" ? { empty: true, detail: "the input box reads empty" }
-      : { empty: false, detail: `the input box doesn't read empty (${reading})` };
+    if (reading === "empty") return { empty: true, detail: "the input box reads empty" };
+    const unrecordedVersion = otherClientVersions(frame ?? "", "claude-code").map((version) => version.replace(/[.+-]+$/, ""))
+      .filter((version) => !RECORDED_CLIENT_VERSIONS["claude-code"].test(version)).at(-1);
+    return { empty: false, detail: `the input box doesn't read empty (${reading})`, ...(unrecordedVersion ? { unrecordedVersion } : {}) };
   }
 
   /** Wait on the existing classifier without occupying the input/lifecycle lease. With `singleObservation`, one
@@ -5484,7 +5512,7 @@ export class SessionTransport {
     // against the time left, and one that completes after the deadline is discarded, so a late idle
     // can never lead to input. At expiry the result names the last observation that completed in
     // time; waitedMs is the wait itself.
-    const deadline = Date.now() + input.timeoutMs;
+    const deadline = this.monotonicNow() + input.timeoutMs;
     let attempts = 0;
     let last: AgentActivity | null = null;
     const labelMs = input.timeoutLabelMs ?? input.timeoutMs;
@@ -5523,26 +5551,26 @@ export class SessionTransport {
         state: "unknown" as const, reason: cancelReason, evidenceSource: "pane_heuristic" as const,
         sampledAt: this.now().toISOString(), evidence: null,
       },
-      waitedMs: Math.max(0, Math.min(input.timeoutMs, input.timeoutMs - (deadline - Date.now()))),
+      waitedMs: Math.max(0, Math.min(input.timeoutMs, Math.round(input.timeoutMs - (deadline - this.monotonicNow())))),
       attempts,
     });
 
     while (true) {
       if (input.signal?.aborted) return cancelled();
-      if (attempts > 0 && Date.now() > deadline) return expire();
+      if (attempts > 0 && this.monotonicNow() > deadline) return expire();
       attempts++;
       // A caller's cancellation also ends a pending observation (the abandoned read is ignored, never delivered on).
       // Managed preparation's wait keeps its own behaviour: it doesn't race the read against its signal.
-      const activity = await this.observeReadinessWithin(input, deadline - Date.now(), input.cancelledBy === "caller" ? input.signal : undefined);
+      const activity = await this.observeReadinessWithin(input, deadline - this.monotonicNow(), input.cancelledBy === "caller" ? input.signal : undefined);
       if (input.signal?.aborted) return cancelled();
-      if (activity === null || Date.now() > deadline) {
+      if (activity === null || this.monotonicNow() > deadline) {
         // A late positive observation still vetoes the explicit unknown-only restore fallback.
         if (input.allowUnknown && activity) last = activity;
         return expire();
       }
       last = activity;
       input.onObservation?.(activity);
-      const waitedMs = input.timeoutMs - (deadline - Date.now());
+      const waitedMs = Math.max(0, Math.round(input.timeoutMs - (deadline - this.monotonicNow())));
 
       if (activity.state === "idle" || (input.allowUnknown && activity.state === "unknown") || (input.allowDraft && this.deliversOverDraft(activity))) {
         return { ok: true, activity, waitedMs, attempts };
@@ -5562,7 +5590,7 @@ export class SessionTransport {
       if (input.deliverNowOrNotAtAll) return { ok: false,
         reason: activity.state === "unknown" ? "target_activity_unknown" : "mid_work",
         error: `Delivery would have to wait for idle (${activity.reason}). No text was sent or retained.`, activity, waitedMs, attempts };
-      const remainingMs = deadline - Date.now();
+      const remainingMs = deadline - this.monotonicNow();
       if (remainingMs <= 0 || input.singleObservation) return expire();
       await this.sleep(Math.min(this.waitForIdlePollMs, remainingMs));
     }
@@ -6141,11 +6169,11 @@ export class SessionTransport {
    */
   private async readAtReadableSize<T>(sessionName: string, size: { width: number; height: number }, budget: ReadableBudget,
     read: () => Promise<T>): Promise<{ value: T; readable: NonNullable<CaptureResult["readable"]> }> {
-    const started = this.now().getTime();
+    const started = this.monotonicNow();
     const deadline = started + budget.remainingMs;
     const asItIs = async (reason: string) => ({ value: await read(), readable: { resized: false as const, reason } });
     const spent = `this capture's ${CAPTURE_READABLE_BUDGET_MS / 1000} s for readable reads ran out`;
-    const late = () => deadline - this.now().getTime() < READABLE_MIN_REMAINING_MS;
+    const late = () => deadline - this.monotonicNow() < READABLE_MIN_REMAINING_MS;
     try {
       // Spent: no readable setup at all (no queue wait or sizing reads), so a long fan-out still returns in time.
       if (late()) return await asItIs(spent);
@@ -6214,7 +6242,7 @@ export class SessionTransport {
       }
       return { value, readable: readable! };
     } finally {
-      budget.remainingMs = Math.max(0, budget.remainingMs - (this.now().getTime() - started));
+      budget.remainingMs = Math.max(0, budget.remainingMs - (this.monotonicNow() - started));
     }
   }
 
@@ -6222,7 +6250,7 @@ export class SessionTransport {
    *  past `deadline`. */
   private async settleRedraw(sessionName: string, deadline: number): Promise<void> {
     let last: string | null = null;
-    for (let look = 0; look < 12 && this.now().getTime() + 150 <= deadline; look++) {
+    for (let look = 0; look < 12 && this.monotonicNow() + 150 <= deadline; look++) {
       await this.sleep(150);
       const screen = await captureNamedSessionScreen(this.tmuxAdapter, sessionName).catch(() => null);
       if (screen !== null && screen === last) return;
@@ -6247,7 +6275,7 @@ export class SessionTransport {
    *  still pending then settles on its own, unused. */
   private async captureInputBox(target: string, runtime: "claude-code" | "codex", budget: InputBoxBudget, bound = false): Promise<InputBoxAnnotation> {
     if (budget.remainingMs <= 0) return annotateInputBox(null, null, runtime, { budgetSpent: true });
-    const started = this.now().getTime();
+    const started = this.monotonicNow();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const late = new Promise<InputBoxAnnotation>((resolve) => {
       timer = setTimeout(() => resolve(annotateInputBox(null, null, runtime, { timedOut: true })), budget.remainingMs);
@@ -6256,7 +6284,7 @@ export class SessionTransport {
       return await Promise.race([this.readInputBoxAnnotation(target, runtime, bound), late]);
     } finally {
       clearTimeout(timer);
-      budget.remainingMs -= this.now().getTime() - started;
+      budget.remainingMs -= this.monotonicNow() - started;
     }
   }
 
