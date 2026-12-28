@@ -122,8 +122,6 @@ export async function saveNetworkFiles(hub: Pick<HubSession, "file">, home: stri
       if (bytes.length > NETWORK_FILE_MAX_BYTES) { failed.push({ name, error: `it came as ${bytes.length} bytes, over the ${NETWORK_FILE_MAX_BYTES}-byte cap` }); continue; }
       if (sha !== file.sha256 || read.sha256 !== file.sha256) { failed.push({ name, error: "its bytes didn't match the sha256 the hub listed it with, so it wasn't kept" }); continue; }
       fs.mkdirSync(path.dirname(localPath), { recursive: true, mode: 0o700 });
-      // Every folder from the daemon's own down to the file's is a real folder: one put there as a link never takes the write elsewhere.
-      if (!unlinkedBelow(path.join(home, "state", "network-inbound-files"), path.dirname(localPath))) { failed.push({ name, error: "a folder where it would be kept is a link, so it wasn't kept" }); continue; }
       writePrivate(localPath, bytes);
       stored.push({ name, localPath, mimeType: read.mimeType || file.mimeType, bytes: bytes.length, ...side });
     } catch (error) {
@@ -176,14 +174,6 @@ export function networkFileLines(result: NetworkFilesResult, heading: string): s
   ];
 }
 
-/** Whether `dir`, at or under `base`, is reached with no link on the way: its real path is the one its name gives. */
-function unlinkedBelow(base: string, dir: string): boolean {
-  try {
-    const rel = path.relative(base, dir);
-    if (rel.startsWith("..") || path.isAbsolute(rel)) return false;
-    return fs.realpathSync(dir) === path.join(fs.realpathSync(base), rel);
-  } catch { return false; }
-}
 
 /** A binding's own folder of files its network brought (saveNetworkFiles), a root a file may be sent on from as it is: a seat
  *  hands a file it received on without copying it into a shared root first. Only that binding's: a file one network brought
@@ -265,9 +255,6 @@ export function readNetworkSendFile(ref: string, roots: AllowlistRoot[], where: 
         : size ? `it's ${(Math.ceil(Number(size) / 104857.6) / 10).toFixed(1)} MB, and a file can travel with ${withWhat} up to 2 MB`
         : unreadable };
   }
-  // A file with another name elsewhere (a hard link) could be any file of this user's, whatever root it's named in: it doesn't go.
-  try { if (fs.statSync(ref).nlink > 1) return { name, skipped: "it has another name elsewhere on this machine (a hard link), so it can't be told to be the shared root's", reason: unreadable }; }
-  catch { return { name, skipped: "it's missing or can't be read", reason: unreadable }; }
   const bytes = Buffer.from(read.bytes);
   if (IMAGE_EXT.has(ext) && !imageTypeOf(bytes)) {
     return { name, skipped: "its contents aren't a PNG, JPEG, GIF or WebP image (an image is told by its first bytes, not its name)",

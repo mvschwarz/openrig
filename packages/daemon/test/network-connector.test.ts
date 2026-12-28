@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
-import { readdirSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { readdirSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -1293,6 +1293,33 @@ describe("network connector", () => {
       expect(sent.message).toMatch(/plan\.csv didn't go with this request: it changed after it was checked\. Nothing was sent/);
       expect(hub.creates).toBe(0);
       expect(repo.getById("qitem-toctou")).toMatchObject({ state: "failed" });
+    });
+
+    it("a file the owner linked into a shared root is that root's file, and goes, a hard link included", async () => {
+      const b = bind();
+      const elsewhere = realpathSync(mkdtempSync(join(tmpdir(), "openrig-files-linked-")));
+      try {
+        writeFileSync(join(elsewhere, "plan.csv"), CSV);
+        linkSync(join(elsewhere, "plan.csv"), join(root, "plan.csv"));
+        const sent = await originateNetworkRequest(deps, b, { peer: PEER, requestId: "qitem-hardlink", body: "Read this.", file: join(root, "plan.csv") });
+        expect(hub.createFiles.get(sent.hubQitemId)?.map((f) => f.name)).toEqual(["plan.csv"]);
+      } finally { rmSync(elsewhere, { recursive: true, force: true }); }
+    });
+
+    it("a request's files are saved through a storage link the owner set on the daemon's folder, not refused", async () => {
+      const b = bind();
+      const storage = realpathSync(mkdtempSync(join(tmpdir(), "openrig-files-storage-")));
+      try {
+        // The binding's own folder is a link to storage the owner chose.
+        mkdirSync(join(home, "state", "network-inbound-files"), { recursive: true });
+        symlinkSync(storage, join(home, "state", "network-inbound-files", b.id));
+        hub.add("hub-linked");
+        hub.attach("hub-linked", "totals.csv", CSV, "text/csv", "request");
+        await pass(b.id);
+        const [local] = runs("hub-linked");
+        expect(local!.body).not.toContain("FILE TRANSFER FAILED");
+        expect(readFileSync(savedPaths(local!.body)[0]!, "utf8")).toBe(CSV);
+      } finally { rmSync(storage, { recursive: true, force: true }); }
     });
 
     it("a hub whose create doesn't take a file refuses the request before anything is recorded, instead of dropping the file", async () => {
