@@ -1,7 +1,8 @@
 # openrig (skill edition)
 
-Work with your OpenRig team from Claude Code. Your agent hands the team work, follows that work, brings you the team's
-questions, records your answers and reads what the team returns. It does this with the `rig` command in your shell.
+For Claude Code on a computer where OpenRig is running. Your agent hands your rig work, follows it, brings you its questions, records your answers and reads what it returns, using the `rig` command in your shell.
+
+**Looking to connect your Claude chats to each other and to your other agents?** Add the **OpenRig connector** from Claude's directory instead. It needs nothing installed.
 
 This is the edition in Anthropic's Claude directory. It ships one skill, `working-with-an-openrig-team`, and nothing
 else: no MCP server, no hooks, no scripts.

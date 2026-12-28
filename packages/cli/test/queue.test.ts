@@ -3030,7 +3030,8 @@ describe("rig queue CLI", () => {
     });
 
     it("previewCutMarker quotes the row id for the shell", () => {
-      expect(previewCutMarker("qitem-it's", 512, 3983)).toBe(`…[cut at 512 of 3983 chars; rig queue show 'qitem-it'\\''s' --full]`);
+      const id = process.platform === "win32" ? "'qitem-it''s'" : "'qitem-it'\\''s'";
+      expect(previewCutMarker("qitem-it's", 512, 3983)).toBe(`…[cut at 512 of 3983 chars; rig queue show ${id} --full]`);
     });
 
     it("show --full --json: byte-identical COMPLETE item body (compatibility contract — no preview fields)", async () => {
@@ -3120,6 +3121,14 @@ describe("rig queue CLI", () => {
       const help = program.commands.find((c) => c.name() === "queue")!.commands.find((c) => c.name() === "update")!.helpInformation().replace(/\s+/g, " ");
       expect(help).toContain("To cancel a row: --state done --closure-reason canceled");
       expect(help).toContain("--state canceled takes no reason, except 'superseded'");
+    });
+
+    it("resolve --help names a wait on another host's item among the gates it ends, and update --help says the wait follows a handoff", async () => {
+      const { deps } = makeDeps();
+      const program = createProgram({ queueDeps: deps });
+      const help = (name: string) => program.commands.find((c) => c.name() === "queue")!.commands.find((c) => c.name() === name)!.helpInformation().replace(/\s+/g, " ");
+      expect(help("resolve")).toContain("(external:, fold:, auth:, or host:<host>/<qitem-id>, an item on another host)");
+      expect(help("update")).toContain("or moves the wait to its successor when it was handed off");
     });
 
     it("update without --resolution sends no resolution", async () => {

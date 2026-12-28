@@ -37,6 +37,9 @@ export interface CodexPlan {
   delayMs?: number;
   /** Never answer until the host closes. */
   hang?: boolean;
+  /** #5203: the bucket's `credits` and `spendControlReached`, sent only when set (the answer is unchanged otherwise). */
+  credits?: unknown;
+  spendControlReached?: unknown;
 }
 
 export interface ClaudePlan {
@@ -136,6 +139,8 @@ export class UsageHost {
           limitId,
           primary: { usedPercent: plan.primaryUsed ?? 10, windowDurationMins: 300, resetsAt: toEpoch("2026-10-14T05:00:00.000Z") },
           secondary: { usedPercent: plan.secondaryUsed ?? 40, windowDurationMins: 10080, resetsAt: toEpoch(plan.secondaryResetsAt ?? DEFAULT_RESET) },
+          ...(plan.credits !== undefined ? { credits: plan.credits } : {}),
+          ...(plan.spendControlReached !== undefined ? { spendControlReached: plan.spendControlReached } : {}),
         },
       },
     };

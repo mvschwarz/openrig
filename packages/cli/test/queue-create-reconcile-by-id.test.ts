@@ -471,7 +471,8 @@ describe("a queue create that got no answer is read back once by its ID", () => 
       const { calls } = await run("dev@rig-b@vps-b", [FORWARD_UNKNOWN], { [`${LOCAL}/healthz`]: health });
       expect(calls.filter((call) => call.method === "post")).toHaveLength(1);
       const all = stderr.join("\n");
-      expect(all).toContain("couldn't read the row back from host 'vps-b'");
+      // A location no registry entry names may be a machine on the network, so it isn't called a host. Red before: "from host 'vps-b' (it isn't in this CLI's host registry)".
+      expect(all).toContain("couldn't read the row back from 'vps-b', which isn't in this CLI's host registry");
       expect(all).toContain("a retry may deliver it again: check that host first");
       expect(all).not.toContain("Retry with the same --id");
       expect(JSON.parse(stdout.join("\n")).recovery).toContain(`check that host first, then retry with the same --id '${ID}' only if it isn't there`);
@@ -481,7 +482,7 @@ describe("a queue create that got no answer is read back once by its ID", () => 
       fs.rmSync(path.join(home, "hosts.yaml"), { force: true });
       await run("dev@rig-b@vps-b", [FORWARD_UNKNOWN], { [`${LOCAL}/healthz`]: { status: 200, data: { selfHostId: "host-a" } } });
       const all = stderr.join("\n");
-      expect(all).toContain("couldn't read the row back from host 'vps-b'");
+      expect(all).toContain("couldn't read the row back from 'vps-b', which isn't in this CLI's host registry");
       expect(all).toContain(`Retry with the same --id '${ID}'.`);
       expect(all).not.toContain("check that host first");
       expect(JSON.parse(stdout.join("\n")).recovery).not.toContain("check that host first");
@@ -626,7 +627,7 @@ describe("a queue create that got no answer is read back once by its ID", () => 
     expect(posts(calls)).toHaveLength(1);
     expect(plainReads(calls)).toHaveLength(0);
     const all = stderr.join("\n");
-    expect(all).toContain("couldn't read the row back from host 'vps-b'");
+    expect(all).toContain("couldn't read the row back from 'vps-b', which isn't in this CLI's host registry");
     expect(all).toContain("The write outcome is INDETERMINATE");
     expect(process.exitCode).toBe(2);
   });

@@ -66,8 +66,9 @@ const ON_MACHINE = new Set(["Talk", "Terminal", "Files"]), VIA_NETWORK = new Set
  *   line?: string, state?: any, goneSince?: string, alias?: string, note?: string, detail?: string, here?: true, service?: true, lead?: true, actions?: Record<string, Reach>,
  *   machine?: Machine, children?: TNode[] }} TNode */
 
+const compareNames = new Intl.Collator(undefined, { sensitivity: "base", numeric: true }).compare;
 const byName = (/** @type {{ name: string, id: string }} */ a, /** @type {{ name: string, id: string }} */ b) =>
-  a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true }) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  compareNames(a.name, b.name) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
 /** A pod member's id: a pod member's logical id is always `<pod>.<member>`; a seat in no pod is its logical id. @param {Seat} s */
 export function memberOf(s) {

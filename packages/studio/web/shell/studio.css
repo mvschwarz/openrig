@@ -184,7 +184,8 @@ a.tg{border-radius:var(--r4)} a.tg:hover,a.tg[aria-current="true"]{background:va
 
 
 
-.msg{display:flex;flex-direction:column;gap:8px;max-width:min(620px,100%)}
+/* position: each message holds its own hidden name (.vh). Without it the names stretch the page under an open earlier session. */
+.msg{position:relative;display:flex;flex-direction:column;gap:8px;max-width:min(620px,100%)}
 .show-p{display:none}   /* shown only where .hide-p hides (the phone layouts below) */
 .msg.me{align-self:flex-end}
 .bub{padding:12px 16px;border-radius:var(--r4);background:var(--panel);box-shadow:inset 0 0 0 1px var(--edge);font-size:16px;line-height:24px}
@@ -444,6 +445,7 @@ a{color:inherit;text-decoration:none}
 :is(.why,.bub,.qbody,.st-viewer) .markdown :is(h1,h2){font:500 18px/28px var(--sans);letter-spacing:normal}
 :is(.why,.bub,.qbody,.st-viewer) .markdown :is(h3,h4,h5,h6){font:500 16px/24px var(--sans);letter-spacing:normal}
 .markdown pre { max-width: 100%; overflow-x: auto; white-space: pre; }
+.markdown .md-diff .add{color:var(--or-ok)} .markdown .md-diff .del{color:var(--or-danger)}
 .md-table { max-width: 100%; overflow-x: auto; overscroll-behavior-inline: contain; margin: 16px 0; }
 .md-table table { border-collapse: collapse; width: max-content; min-width: 100%; }
 .md-table th, .md-table td { border-bottom: 0; box-shadow: inset 0 -1px 0 var(--edge); padding: 8px 12px; text-align: left; vertical-align: top; max-width: 54ch; }
@@ -696,6 +698,11 @@ openrig-shell:not([narrow]) .v2a-crumbs li.v2-phone-only + li::before{content:no
 /* The header's state reads as the card's state line (a dot and words at the meta size), never the name's size beside it. */
 .v2a-short{color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans);letter-spacing:0}
 .v2a-sub{margin:0;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+/* A network agent's address (pod-seat@rig@location): muted monospace, byte-exact, broken anywhere so a long one never widens the page.
+   The head's line under the title, a card's line under the name, and after a name in Work's drawer and Needs you. */
+.or-address{color:var(--or-muted);font:400 var(--or-tag-size,12px)/var(--or-tag-lh,18px) var(--or-mono);overflow-wrap:anywhere}
+.v2a-address{margin:2px 0 0}
+.or-agent-card-address{grid-column:1/-1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .v2a-now{margin:0;color:var(--or-text-2);font:400 var(--or-label-size)/var(--or-label-lh) var(--or-sans);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .v2a-now:empty{display:none}
 .v2a-note{margin:0;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
@@ -782,6 +789,27 @@ openrig-shell:not([narrow]) .v2a-crumbs li.v2-phone-only + li::before{content:no
 .v2a-kdoc{overflow-wrap:anywhere;color:var(--or-text-2)}
 .v2a-kdoc :is(h1,h2,h3){margin:12px 0 4px;color:var(--or-text);font:600 var(--or-label-size)/var(--or-label-lh) var(--or-sans);letter-spacing:0}
 .v2a-kdoc > :first-child{margin-top:0}
+/* What it was told (places/agents/told.mjs): the same list and detail as What it knows; a piece's source under its title, its notes
+   flagged, and the check's gaps above the list, each with its one-line fix as a diff. */
+.v2a-tsource{margin:0 0 4px;color:var(--or-text-2)}
+.v2a-tnote{margin:6px 0;padding:6px 12px;border-left:2px solid var(--or-wait);color:var(--or-text-2)}
+.v2a-tcheck{display:grid;gap:12px;margin:0 0 16px}
+.v2a-tcheck > .v2a-khead{margin:0;justify-content:flex-start;flex-wrap:wrap}
+.v2a-tcheck > .v2a-khead > button{margin-left:auto}
+.v2a-tstart{display:flex;flex-wrap:wrap;align-items:center}
+.v2a-tfound{margin:0;color:var(--or-text);font:600 var(--or-list-title-size)/var(--or-list-title-lh) var(--or-sans)}
+.v2a-tread{margin:0 0 16px;color:var(--or-text-2)}
+.v2a-tread summary{cursor:pointer;color:var(--or-muted)}
+.v2a-tfind{padding:12px;border:1px solid var(--or-line);border-radius:var(--or-radius)}
+.v2a-tfind[data-severity=gap]{border-left:3px solid var(--or-danger)}
+.v2a-tfind[data-severity=note]{border-left:3px solid var(--or-muted)}
+.v2a-tmsg{margin:0 0 4px;color:var(--or-text)}
+.v2a-trepair{display:grid;gap:6px;margin-top:8px}
+.v2a-trepair > p{margin:0}
+.v2a-trepair > :is(button,a){justify-self:start}
+.v2a-tdiff{margin:0;padding:12px;font:400 var(--or-meta-size)/1.6 var(--or-mono);background:var(--or-raised);border-radius:var(--or-radius-control);white-space:pre-wrap;overflow-wrap:anywhere}
+.v2a-tdiff .add{color:var(--or-ok)}
+.v2a-tdiff .del{color:var(--or-danger)}
 .v2a-back{margin-bottom:8px}
 /* About: two columns of label and value, each row on a line; then the actions, Remove apart. */
 .v2a-cols{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 32px;align-items:start}
@@ -808,12 +836,20 @@ openrig-shell[narrow] .v2a-cols{grid-template-columns:minmax(0,1fr)}
 openrig-shell[narrow] .v2a-remove{margin-left:0}
 /* A short page (a laptop's browser window at 300-520 px; index.mjs marks it data-short as it measures the page): the header keeps the
    name, its state and the tabs, and the terminal's frame tightens, so its prompt row stays in view (checked at every box height).
-   After the rules it narrows. (Not a size container: on a phone the page's height comes from its content.) */
-.agentview.v2a[data-short] :is(.v2a-crumbs,.v2a-sub,.v2a-now,.v2a-note:not([data-stopped]):not([data-signin-hint]):not([data-kept-draft-view]),.v2a-break,.v2a-short){display:none}
+   After the rules it narrows. */
+.agentview.v2a[data-short] :is(.v2a-crumbs,.v2a-sub,.v2a-now,.v2a-note:not([data-stopped]):not([data-signin-hint]):not([data-kept-draft-view]):not([data-stale]),.v2a-break,.v2a-short){display:none}
 .agentview.v2a[data-short] .v2a-head{padding-bottom:4px}
 .agentview.v2a[data-short] .v2a-term{margin:8px 16px;padding:8px 12px;min-height:0}
 .agentview.v2a[data-short] .v2a-termbar{margin-bottom:4px}
 .agentview.v2a[data-short] .v2a-term .in{padding-top:4px}
+/* A short page's Conversation scrolls with the page (.vmain): scrolled on its own, it got only what the header, tabs and composer left,
+   three lines at 200% zoom and none at 400%. index.mjs scrollViewport finds which box scrolls. */
+.agentview.v2a[data-short]:has(.conv-b),.agentview.v2a[data-short] :is(.v2a-body:has(.conv-b),.conv-b){flex:1 0 auto;overflow:visible}
+/* Its tabs stay in reach as it scrolls, while the window can spare them (at 300% zoom it can't). */
+@media (min-height:360px){
+  .agentview.v2a[data-short]:has(.conv-b) > .v2a-tabs{position:sticky;top:0;z-index:1;background:var(--bg)}
+  .vmain:has(.agentview.v2a[data-short] .conv-b){scroll-padding-top:40px}
+}
 /* The account menu: who, the links, Viewing as, Your mode, Sign out. */
 .st-acct .or-menu-panel{width:300px;max-width:calc(100vw - 24px);background:var(--or-popover);box-shadow:0 0 0 1px var(--or-selected-ring),0 14px 40px var(--or-scrim)}
 .st-mhead{display:flex;align-items:center;gap:8px;padding:8px 8px 12px}

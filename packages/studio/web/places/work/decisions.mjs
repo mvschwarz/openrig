@@ -4,6 +4,7 @@
 // the asker. No "Cited in" (it isn't built). Reads /api/places/decisions; any admitted person may change or retire one, always attributed.
 import { html, nothing, render, mount } from "../../shell/tpl.mjs";
 import { keyed, styles } from "./view.mjs";
+import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's)
 import { dayWords, dayClock } from "../../shell/times.mjs";
 import { installCopy } from "../../kit/copy.mjs";
 import { pairedNow } from "../../shell/paired.mjs";   // other machines paired: an empty view here isn't the fleet's, so no empty-success line
@@ -17,8 +18,8 @@ export const WORDS = {
   meta: (d) => [`Decided by ${decider(d)}`, dayWords(d.at)].filter(Boolean).join(" · "),
   chip: { active: "DECIDED", changed: "CHANGED", retired: "RETIRED" },
   // The board: "Asked by ada-lead · came up through alex-lead → maya-lead · decided by Rosa …", day first.
-  origin: (d) => [d.askedBy ? `Asked by ${short(d.askedBy)}` : null, d.path?.length > 1 ? `came up through ${d.path.map(short).join(" → ")}` : null,
-    `decided by ${decider(d)}`, dayClock(d.at) || null].filter(Boolean).join(" · ").replace(/^decided/, "Decided"),
+  origin: (d) => { const nm = namesOf(partiesOfDecision(d)); return [d.askedBy ? `Asked by ${nm(d.askedBy)}` : null, d.path?.length > 1 ? `came up through ${d.path.map(nm).join(" → ")}` : null,
+    `decided by ${decider(d)}`, dayClock(d.at) || null].filter(Boolean).join(" · ").replace(/^decided/, "Decided"); },
   copy: (id) => `Copy ${id}`,
   weighed: "What was weighed", chosen: "Chosen",
   whyHead: "Why", said: (d) => `${d.decidedBy?.you ? "You" : d.decidedBy?.name ?? "Someone"}: “${d.reason}”`,
@@ -40,7 +41,9 @@ export const WORDS = {
   unreadable: "Decisions can't be read right now.",
   noneShown: "None of the loaded decisions is this kind.",
 };
-const short = (s) => String(s ?? "").split("@")[0];
+/** One decision's agents (its asker and the path it came up through), named by Live's one rule: two with one short name read apart.
+ *  @param {any} d */
+const partiesOfDecision = (d) => [d?.askedBy, ...(Array.isArray(d?.path) ? d.path : [])].filter((a) => typeof a === "string" && a);
 
 const roots = new WeakMap();
 const draw = (el, tpl) => { let r = roots.get(el); if (!r || r.parentNode !== el) { r = mount(el); roots.set(el, r); } render(tpl, r); };
@@ -121,7 +124,7 @@ export function detail(d, ctx, state, act) {
   const askIt = () => ctx.askAbout?.({ item: d.source?.qitemId ?? null, agent: asker, ref: null, title: d.title });
   const acts = state.mode === "peek" ? [] : [
     d.status === "active" && state.mode !== "change" ? html`<button class="or-act main" type="button" ?disabled=${state.busy} @click=${() => act("open-change")}>${WORDS.change}</button>` : nothing,
-    asker && ctx.askAbout ? html`<button class="or-act" type="button" data-ask-asker @click=${askIt}>${WORDS.ask(short(asker))}</button>` : nothing,
+    asker && ctx.askAbout ? html`<button class="or-act" type="button" data-ask-asker @click=${askIt}>${WORDS.ask(namesOf(partiesOfDecision(d))(asker))}</button>` : nothing,
     // Retire is the red one, last on the card (red only for Remove/Retire-type actions; kit .or-act.danger).
     d.status === "active" && state.mode !== "change" ? html`<button class="or-act danger" type="button" ?disabled=${state.busy} @click=${() => act("retire")}>${WORDS.retire}</button>` : nothing].filter((x) => x !== nothing);
   return html`<div class="dec-top"><span class="or-chip mono ${d.status === "active" ? "ok" : ""}" data-status="${d.status}">${WORDS.chip[d.status] ?? d.status}</span>${

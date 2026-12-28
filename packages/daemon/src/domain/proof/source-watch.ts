@@ -91,6 +91,7 @@ export async function watchProofSources(missionsRoot: string, invalidate: () => 
       exists: (p) => proofFs.exists(note(p)),
       readFile: (p) => proofFs.readFile(note(p)),
       ...(proofFs.readBytes ? { readBytes: (p: string) => proofFs.readBytes!(note(p)) } : {}),
+      ...(proofFs.hashFile ? { hashFile: (p: string) => proofFs.hashFile!(note(p)) } : {}),
       listDir: (p) => proofFs.listDir(note(p)),
       isDirectory: (p) => proofFs.isDirectory(note(p)),
     };

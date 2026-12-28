@@ -10,7 +10,7 @@ import { shellQuote } from "../adapters/shell-quote.js";
 import { getOpenRigHome } from "../openrig-compat.js";
 import type { CodexRigReachPaths } from "./codex-member-permissions.js";
 import { SEAT_NODE_ENV, SEAT_PROJECT_DIR_ENV } from "./claude-core-plugin-env.js";
-import { parseLiteralLaunchWords, powershellQuote, renderWindowsLaunch, renderWindowsArgvForwarder } from "../adapters/windows-launch.js";
+import { parseLiteralLaunchWords, powershellQuote, renderWindowsLaunch, renderWindowsLaunchArgv, renderWindowsArgvForwarder } from "../adapters/windows-launch.js";
 import { resolveWindowsProviderCommand } from "./windows-provider-command.js";
 import { resolveWindowsCommand } from "./windows-command.js";
 import { buildWindowsOmpLaunch, type OmpLaunchOpts } from "../adapters/omp-seat-protocol.js";
@@ -158,27 +158,65 @@ function rigAliasDirectory(home: string, cli: string, cwd = process.cwd(), platf
   return path.resolve(cwd, home, "run", "seat-bin", identity.digest("hex"));
 }
 
+/** Only this error's pre-sanitized reason may cross the launch refusal boundary. Never include the rest of the file,
+ *  env arguments or assignments: even the first line can contain credentials. Name only a short, single interpreter. */
+export class UnsupportedCodexEnvShebangError extends Error {
+  readonly reason: string;
+  constructor(firstLine: string, completeFirstLine: boolean) {
+    const match = /^#![ \t]*\/usr\/bin\/env[ \t]+([A-Za-z0-9][A-Za-z0-9._+-]{0,31})[ \t]*\r?$/.exec(firstLine);
+    // `$` can match before a final line terminator; require the whole line, including any unusual bytes, to match.
+    // A line truncated by the bounded read may hide arguments after the padding, so only name the
+    // interpreter when a newline or EOF establishes that the first line is complete.
+    const interpreter = completeFirstLine && match?.[0] === firstLine && match[1] !== "node" ? match[1] : undefined;
+    const reason = `Codex env shebang${interpreter ? ` for ${interpreter}` : ""} is unsupported; use a native binary, a direct interpreter shebang (e.g. #!/bin/bash), or #!/usr/bin/env node.`;
+    super(reason);
+    this.reason = reason;
+  }
+}
+/** A launch refusal whose message is safe to surface as-is: the fixed refusal text plus, when the entry point was
+ *  positively identified as unsupported, that error's pre-sanitized reason. Nothing read from the pane, the session
+ *  or the entry file is in it, so a caller that would otherwise report a generic refusal may carry it through. */
+export class SeatLaunchRefusalError extends Error {}
+
+/** Resolve Codex's POSIX executable (and pinned Node interpreter for `#!/usr/bin/env node`) on `searchPath`. */
+export function resolveCodexPosixArgv(searchPath: string, cwd: string): string[] {
+  const executable = launchExecutable("codex", searchPath, cwd, false);
+  const fd = openSync(executable, "r");
+  let firstLine: string, completeFirstLine: boolean;
+  try {
+    const bytes = Buffer.alloc(512);
+    const read = readSync(fd, bytes, 0, bytes.length, 0);
+    const head = bytes.subarray(0, read).toString("utf8");
+    firstLine = head.split("\n")[0]!;
+    completeFirstLine = head.includes("\n") || read < bytes.length;
+  } finally { closeSync(fd); }
+  if (/^#!\s*\/usr\/bin\/env(?:\s|$)/.test(firstLine)) {
+    if (/^#![ \t]*\/usr\/bin\/env[ \t]+node[ \t]*\r?$/.test(firstLine)) {
+      // A first line too long for the bounded read may hide an argument after the padding, but it may equally be
+      // the supported `env node` entry padded past the read. Refusing it would break a launch that works today,
+      // so only a form positively identified as unsupported refuses; launch as before when it can't tell.
+      return [launchExecutable("node", searchPath, cwd), executable];
+    }
+    if (!completeFirstLine && /^#![ \t]*\/usr\/bin\/env(?:[ \t]+(?:n|no|nod)?)?$/.test(firstLine)) {
+      // Truncated before the interpreter token is visible or complete: it may yet be `env node`, so don't refuse
+      // on suspicion either. Run the entry as an ordinary launch would and let its shebang decide.
+      return [executable];
+    }
+    throw new UnsupportedCodexEnvShebangError(firstLine, completeFirstLine);
+  }
+  return [executable];
+}
+
 /** Pin npm Codex's interpreter as well as its entry file to the probe PATH.
- * Child tools still inherit the pane PATH. Unrecognised env shebang syntax
- * falls back to the old literal-PATH command instead of guessing its meaning.
+ * Child tools still inherit the pane PATH. Unrecognised env shebang syntax refuses isolated launches with a safe
+ * reason; best-effort launches keep the old literal-PATH command instead of guessing its meaning.
  */
 function codexEntry(searchPath: string, cwd: string, windows = false, env: Readonly<Record<string, string | undefined>> = {}): string {
   if (windows) {
     const selected = resolveWindowsProviderCommand("codex", { ...env, PATH: searchPath }, cwd);
     return [selected.command, ...selected.prefix].map(shellQuote).join(" ");
   }
-  const executable = launchExecutable("codex", searchPath, cwd, windows);
-  const fd = openSync(executable, "r");
-  let firstLine: string;
-  try {
-    const bytes = Buffer.alloc(512);
-    firstLine = bytes.subarray(0, readSync(fd, bytes, 0, bytes.length, 0)).toString("utf8").split("\n")[0]!;
-  } finally { closeSync(fd); }
-  if (/^#!\s*\/usr\/bin\/env(?:\s|$)/.test(firstLine)) {
-    if (!/^#![ \t]*\/usr\/bin\/env[ \t]+node[ \t]*\r?$/.test(firstLine)) throw new Error("Unsupported env shebang");
-    return `${shellQuote(launchExecutable("node", searchPath, cwd))} ${shellQuote(executable)}`;
-  }
-  return shellQuote(executable);
+  return resolveCodexPosixArgv(searchPath, cwd).map(shellQuote).join(" ");
 }
 
 /** Resolve exactly on the daemon launch PATH, without consulting the pane rc. */
@@ -278,6 +316,18 @@ export class SeatLaunchEnvironment {
   resolveLaunchWrapper(wrapper: readonly string[]): string[] {
     const platform = this.launchPlatform === "win32" ? "win32" : "linux";
     return resolveLaunchWrapperArgv(wrapper, readPlatformEnv(this.sessionEnv, "PATH", platform) ?? "", this.daemonCwd, platform);
+  }
+
+  /** Launch environment defaults for probing the Codex binary this seat launches (#5016). */
+  codexProbeContext(): { searchPath?: string; daemonCwd: string; codexHome?: string; platform: NodeJS.Platform; baseEnv: Readonly<Record<string, string | undefined>> } {
+    const platform: NodeJS.Platform = this.launchPlatform === "win32" ? "win32" : "linux";
+    return {
+      searchPath: readPlatformEnv(this.sessionEnv, "PATH", platform),
+      daemonCwd: this.daemonCwd,
+      codexHome: this.codexHome,
+      platform,
+      baseEnv: this.sessionEnv,
+    };
   }
 
   /** The persisted account selection, also used to decide whether a bare launch fallback is safe. */
@@ -422,6 +472,27 @@ export class SeatLaunchEnvironment {
           return buildWindowsOmpLaunch(target.nativeOmp, { searchPath, pathExt: readPlatformEnv(this.sessionEnv, "PATHEXT", platform),
             resolveCwd: this.daemonCwd, seatEnv: env, wrapper: wrapperArgv, prependPath: binDir });
         }
+        if (target.launcherPrefix) {
+          // The community adapter emits nested /usr/bin/env calls. Apply their
+          // assignments and removals to the native child instead.
+          const words = parseLiteralLaunchWords(target.launcherPrefix);
+          const remove: string[] = accountHome ? [...scrub] : [];
+          for (let i = 0; i < words.length; i++) {
+            const word = words[i]!;
+            if (word === "/usr/bin/env") continue;
+            if (word === "-u") {
+              const key = words[++i]!;
+              delete env[key];
+              remove.push(key);
+            } else {
+              const equals = word.indexOf("=");
+              env[word.slice(0, equals)] = word.slice(equals + 1);
+            }
+          }
+          const argv = resolveWindowsCommand(parseLiteralLaunchWords(command), `${binDir}${path.delimiter}${searchPath}`,
+            readPlatformEnv(this.sessionEnv, "PATHEXT", platform), target.cwd);
+          return renderWindowsLaunchArgv([...wrapperArgv, ...argv], env, { prependPath: binDir, remove });
+        }
         env.PATH = `${binDir}${path.delimiter}${searchPath}`;
         // Classic Claude prefixes command-scoped assignments (renderer, resume
         // marker, compaction packet root), and the native Pi runner command its
@@ -517,8 +588,10 @@ export class SeatLaunchEnvironment {
         return `/usr/bin/env ${unset.map((name) => `-u ${name}`).join(" ")} ${assignments.join(" ")} PATH=${shellQuote(binDir)}:"$PATH" ${target.launcherPrefix ?? ""}${prefix}${command}`;
       }
       return `${accountStep}/usr/bin/env ${assignments.join(" ")} PATH=${shellQuote(binDir)}:"$PATH" ${target.launcherPrefix ?? ""}${prefix}${command}`;
-    } catch {
+    } catch (error) {
       if (this.launchPlatform === "win32") throw new Error("Experimental Windows launch environment could not be prepared; no POSIX fallback was typed.");
+      const reason = error instanceof UnsupportedCodexEnvShebangError ? error.reason : undefined;
+      const detail = reason ? ` ${reason}` : "";
       // #3703 (Root, 12-08): a legacy Codex resume warns and starts. Inherited provider keys are still removed, Codex reads the
       // selected account's home (never the daemon's or the pane's), and the warning says the session identity wasn't added.
       // A wrapper that can't be resolved keeps the refusal below; that check isn't the correction.
@@ -530,22 +603,22 @@ export class SeatLaunchEnvironment {
           const posix = !["nu", "nu.exe"].includes(shell) && ["bash", "zsh", "sh", "dash", "ksh", "mksh"].includes(shell);
           // The pane's command is whatever tmux reports, so only a fixed label for a shell OpenRig recognises is named (#3703 r2 F1).
           const label = SHELL_LABELS.get(shell);
-          const why = !posix ? (label ? `the pane's shell (${label}) isn't one OpenRig corrects a launch in` : "the pane's shell is an unsupported or unreadable one")
-            : !identityProven ? unproven : "the launch environment couldn't be prepared";
+          const why = reason ?? (!posix ? (label ? `the pane's shell (${label}) isn't one OpenRig corrects a launch in` : "the pane's shell is an unsupported or unreadable one")
+            : !identityProven ? unproven : "the launch environment couldn't be prepared");
           const kept = [accountHome ? "on the selected account's home (CODEX_HOME) with inherited provider keys removed" : "",
             wrapped ? "through its launch wrapper" : ""].filter(Boolean).join(", ");
-          console.warn("[seat launch] Environment correction unavailable; legacy Codex resume started with a warning.");
+          console.warn("[seat launch] Environment correction unavailable; legacy Codex resume started with a warning." + detail);
           target.startOnFailedCorrection(`${session}: OpenRig couldn't correct this Codex resume's launch environment (${why}), so it started without OpenRig's session identity and rig commands, ${kept}.`);
           const unset = accountHome ? scrub.map((name) => `-u ${name} `).join("") : "";
           return `env ${unset}${codexEnv.join(" ")} ${wrapper}${program}`;
         }
       }
-      // This best-effort correction is not a new launch admission gate. Do not
-      // include error details: transport errors may contain environment values.
-      console.warn(wrapped || target.failClosed ? "[seat launch] launch_wrapper unavailable; no agent started."
+      // This best-effort correction is not a new launch admission gate. Only codexEntry's branded reason is safe to
+      // surface; transport and other errors may contain environment values.
+      console.warn((wrapped || target.failClosed ? "[seat launch] launch_wrapper unavailable; no agent started."
         : accountHome || clearing ? "[seat launch] Isolated account launch unavailable; no agent started."
-        : "[seat launch] Environment correction unavailable; using the previous launch command.");
-      if (target.launchShell !== undefined || target.failClosed) throw new Error("launch_wrapper unavailable; no agent started.");
+        : "[seat launch] Environment correction unavailable; using the previous launch command.") + detail);
+      if (target.launchShell !== undefined || target.failClosed) throw new SeatLaunchRefusalError("launch_wrapper unavailable; no agent started." + detail);
       // The seat's token step doesn't depend on a correction that failed once the session proved it's this seat's, so
       // the previous command keeps it. A session that didn't prove that (no OpenRig identity, or another node's) gets
       // the previous command without it, as before.
@@ -555,8 +628,8 @@ export class SeatLaunchEnvironment {
       if (!wrapped && !accountHome && !clearing && target.runtime === "claude-code" && target.claudeTokenStep && !token) {
         target.onClaudeTokenOmitted?.(["fish", "nu", "nu.exe"].includes(shell) ? shellCantRunTokenStep(shell) : unproven);
       }
-      return wrapped ? "printf '%s\\n' 'OpenRig: launch_wrapper unavailable; no agent started.' >&2; false"
-        : accountHome || clearing ? "printf '%s\\n' 'OpenRig: isolated account launch unavailable; no agent started.' >&2; false"
+      return wrapped ? `printf '%s\\n' ${shellQuote("OpenRig: launch_wrapper unavailable; no agent started." + detail)} >&2; false`
+        : accountHome || clearing ? `printf '%s\\n' ${shellQuote("OpenRig: isolated account launch unavailable; no agent started." + detail)} >&2; false`
         : token + fallback;
     }
   }

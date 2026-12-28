@@ -308,7 +308,7 @@ export interface RuntimeAdapter {
   readonly runtime: string;
   /** Check launch preconditions before an in-place handover ends the predecessor.
    * A concrete conflict refuses; an inconclusive check may allow launch with a warning. */
-  preflightLaunch?(binding: NodeBinding): Promise<{ ok: true; warnings?: string[] } | { ok: false; error: string }>;
+  preflightLaunch?(binding: NodeBinding, opts?: { forkSource?: ForkSource }): Promise<{ ok: true; warnings?: string[] } | { ok: false; error: string }>;
   /** Native input acknowledgement, when supported. Preparation must precede the paste it acknowledges. */
   prepareInput?(sessionName: string, text: string): PreparedInput;
   /** The file an adapter's project() writes for a skill when it lives outside

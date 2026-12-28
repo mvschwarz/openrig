@@ -70,6 +70,25 @@ test("a matching title and id without Core's roster markers stays real open work
   assert.equal(cards[0].item, work.qitemId);
 });
 
+// A network's standing-instructions notice is the seat's to read, not work: Work's fold uses the same Core markers.
+const instructions = {
+  qitemId: "qitem-network-instructions-0123456789abcdef-01234567", sourceSession: "daemon@kernel", destinationSession: seat,
+  state: "pending", tags: ["openrig-notice:network-instructions", "network-binding:netb-00000000000000000001", "network-guidance-words:0a1b2c3d"],
+  summary: "OpenRig: your standing instructions for the network Acme (acme)",
+};
+
+test("a network's standing-instructions notice alone never asks the person to restart a deliberately stopped agent", async (t) => {
+  assert.deepEqual(await readConditions(t, [instructions]), []);
+});
+
+test("real open work behind a standing-instructions notice is the work its Restart card names", async (t) => {
+  const work = { qitemId: "qitem-real-label-change", sourceSession: "operator@team", destinationSession: seat,
+    state: "pending", summary: "Widen the date blank", tags: [] };
+  const cards = await readConditions(t, [instructions, work]);
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].item, work.qitemId);
+});
+
 test("real open work after several roster receipts is still found", async (t) => {
   const notices = Array.from({ length: 6 }, (_, i) => ({ ...notice, qitemId: `qitem-roster-ready-${String(i).repeat(20)}` }));
   const work = { qitemId: "qitem-real-after-receipts", sourceSession: "operator@team", destinationSession: seat,

@@ -14,9 +14,9 @@ import fs from "node:fs";
 test.afterEach(() => { _closeStores(); _resetAgents(); });
 
 const NET = "qitem-net-00000000000000000002", NEXT = "qitem-20261125000500-0123456789abcdef";
-const HUB = "cus-example0000001-northwind-helper@n-cus-example0000001";
+const HUB = "northwind-helper@northwind@host-1a2b3c4d", OURS = "workshop-lead@nwx@host-abcd1234";
 // Core's connector body (network-connector.ts), as the team's lead received it.
-const coreBody = [`From ${HUB} through the network hub https://network-mcp.openrig.ai/n/example01/mcp, as workshop-lead@n-cus-example0000001 (hub item qitem-20261125000300-0123456789abcdef).`,
+const coreBody = [`From ${HUB} through the network hub https://hub.example.net/n/example01/mcp, as ${OURS} (hub item qitem-20261125000300-0123456789abcdef).`,
   "", "What's the status of the sample trip zine, and when will the reviewer look at it?", "", "---",
   "The requester gets back only this item's progress (queued, picked up, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. Nothing else from here goes to the hub: no other notes, items or files.",
   "Put in your answer only what this seat's sharing instructions allow.",
@@ -41,8 +41,11 @@ test("the item page's read carries how it ended, with the whole answer (not cut 
   assert.equal(b.ending.reason, "no-follow-on");
   assert.ok(b.ending.resolution.startsWith("Answered: the sample trip zine is made"));
   assert.ok(b.ending.resolution.length > 600, "the item page has room for the whole answer");
-  assert.ok(!JSON.stringify(b).includes("n-cus-"), "no hub address anywhere in the read");
-  assert.ok(b.ending.resolution.endsWith("Sent to a network agent."));
+  // The sender's address rides beside its name (item.network.fromAddress, shown muted or in a tooltip); never in the words or the answer.
+  assert.equal(b.item.network.fromAddress, HUB);
+  const { network: _n, ...words } = b.item;
+  assert.ok(!JSON.stringify({ ...b, item: words }).includes(HUB) && !JSON.stringify(b).includes(OURS), "no network address in the read's words");
+  assert.ok(b.ending.resolution.endsWith("Sent to northwind-helper."), "an address in the answer reads as its pod-seat");
   // An answer past the page's 20,000 characters says it was cut.
   const cut = await item(row({ resolution: "x".repeat(20050) }));
   assert.ok(cut.ending.resolution.endsWith(" …") && cut.ending.resolution.length < 20010, cut.ending.resolution.slice(-10));
@@ -83,7 +86,7 @@ test("the page draws 'How it ended', the line, then the whole answer as text", (
   const opened = toHtml(itemEndingHtml({ reason: "no-follow-on", resolution: ANSWER }, ctx, textHtml, { open: true }));
   assert.doesNotMatch(opened, /qbody clip/); assert.match(opened, />Show less</);
   assert.ok(src.includes("data-full-answer"), "the page toggles it");
-  assert.ok(src.includes("d.ending ? legacy(itemEndingHtml(d.ending, ctx, (t) => (endingMd != null ? trusted(endingMd) : textHtml(t)), "), "the item page draws it, as Markdown when it can");
+  assert.ok(src.includes("s.ending ? legacy(itemEndingHtml(s.ending, ctx, (t) => (endingMd != null ? trusted(endingMd) : textHtml(t)), "), "the item page draws it, as Markdown when it can");
   assert.ok(src.includes("markdown(d.ending.resolution, { ctx, signal, studioFallback: true })"), "with Studio paths as links where no file matches");
 });
 
