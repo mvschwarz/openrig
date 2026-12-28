@@ -27,11 +27,12 @@ function world(t, { items = [A], seat = { seat: SEAT, persons: 1 } } = {}) {
     [A]: { humanQuestions: JSON.stringify(Q), body: "the conversation around it" },
     [B]: { body: "Can I publish the menu? It's in /home/rosa/menu.md, token sk-xxxx" },
     [C]: { humanQuestions: [...Q, { id: "and", question: "Publish too?", options: [{ id: "y", label: "Yes" }, { id: "n", label: "No" }] }] } }),
-    asks: /** @type {any[]} */ ([]), posts: /** @type {any[]} */ ([]), ask: /** @type {any} */ ({ ok: true }), relay: /** @type {any} */ (null) };
+    asks: /** @type {any[]} */ ([]), posts: /** @type {any[]} */ ([]), ask: /** @type {any} */ ({ ok: true }), relay: /** @type {any} */ (null),
+    summaries: /** @type {Record<string, string>} */ ({}) };
   const get = async (/** @type {string} */ p) => {
     const u = new URL(p, "http://d");
     if (u.pathname === "/api/attention" && !u.searchParams.get("view")) return { status: 200, body: { items: [], perspective: { actingAs: { person: "owner@external" } } } };
-    if (u.pathname === "/api/attention") return { status: 200, body: { items: state.items.map((id) => ({ kind: "action", id: `queue:${id}`, asker: "advisor-lead@kernel", summary: id === A ? "Which opening day?" : id === B ? "Publish the menu?" : "Day and publish?" })) } };
+    if (u.pathname === "/api/attention") return { status: 200, body: { items: state.items.map((id) => ({ kind: "action", id: `queue:${id}`, asker: "advisor-lead@kernel", summary: state.summaries[id] ?? (id === A ? "Which opening day?" : id === B ? "Publish the menu?" : "Day and publish?") })) } };
     const id = decodeURIComponent(u.pathname.split("/").pop() ?? "");
     // A card's own row: an open ask from the Advisor to this machine's person unless the test says otherwise (Core's relay takes only those).
     if (u.pathname.startsWith("/api/queue/") && state.rows[id]) return { status: 200, body: { qitemId: id, ...(state.items.includes(id) ? { state: "pending", destinationSession: "owner@external", sourceSession: "advisor-lead@kernel" } : {}), ...state.rows[id] } };
@@ -923,4 +924,26 @@ test("recording a send keeps every trimmed card's request ids, before the pass's
   assert.ok(atAsk, "a copy was asked for");
   const kept = new Set([...(atAsk.reqs ?? []), ...Object.values(atAsk.cards).flatMap((c) => c?.reqs ?? [])]);
   assert.deepEqual(olds.filter((r) => !kept.has(r)), [], "no earlier attempt's id is lost");
+});
+
+test("an answer given on the network is never applied to a question that changed after its copy went: the new question goes again", async (t) => {
+  const w = world(t, { items: [B] }); await settled(w);
+  assert.equal(w.state.asks[0].summary, "Publish the menu?");
+  // The same card, still pending, now asks something else (a summary-only update keeps its id and state).
+  w.state.summaries[B] = "Publish the drinks list?";
+  w.state.rows[w.state.asks[0].requestId] = { state: "done", summary: "Answered: Publish the menu?", closureReason: "no-follow-on", resolution: "Yes", tsUpdated: "2026-12-23T04:09:00.000Z" };
+  w.at(T0 + MIRROR_SETTLE_MS + 120_000);
+  const r = await w.pass();
+  assert.deepEqual(r.relayed, [], "the 'Yes' answered the menu, not the drinks list");
+  assert.deepEqual(w.state.posts, [], "nothing recorded on the card");
+  assert.equal(w.state.asks.length, 2, "the changed question goes to the network again");
+  assert.equal(w.state.asks[1].summary, "Publish the drinks list?");
+  assert.equal(w.state.asks[1].requestId, mirrorIdOf(B, 2), "as a new copy");
+});
+
+test("an unchanged question's answer still comes back (the subject the copy went with matches)", async (t) => {
+  const w = world(t, { items: [B] }); await settled(w);
+  w.state.rows[w.state.asks[0].requestId] = { state: "done", summary: "Answered: Publish the menu?", closureReason: "no-follow-on", resolution: "Yes", tsUpdated: "2026-12-23T04:09:00.000Z" };
+  w.at(T0 + MIRROR_SETTLE_MS + 120_000);
+  assert.deepEqual((await w.pass()).relayed, [B]);
 });
