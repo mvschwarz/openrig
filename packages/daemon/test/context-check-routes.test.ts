@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
-import { contextCheckRoutes } from "../src/routes/context-check.js";
+import { contextCheckRoutes, resolveSeatRef } from "../src/routes/context-check.js";
 
 function write(p: string, text: string) { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, text); return p; }
 
@@ -300,5 +300,29 @@ describe("/api/context", () => {
     const restartedRes = await app.request("/api/context/seat?seat=dev1-impl@acme");
     expect(restartedRes.status).toBe(200);
     expect(((await restartedRes.json()) as { seat: { rigId: string; logicalId: string } }).seat).toMatchObject({ rigId, logicalId: "dev1.impl" });
+  });
+
+  it("rethrows unexpected database errors from the stored-session query instead of silently falling back", () => {
+    const failingDb = {
+      prepare(sql: string) {
+        if (sql.includes("FROM sessions")) {
+          return { get() { throw new Error("SQLITE_BUSY: database is locked"); } };
+        }
+        return db.prepare(sql);
+      },
+    } as unknown as Database.Database;
+    expect(() => resolveSeatRef(failingDb, "dev1-impl@acme")).toThrow("SQLITE_BUSY");
+    expect(() => resolveSeatRef(failingDb, "dev1-impl@acme", "acme")).toThrow("SQLITE_BUSY");
+
+    const missingTableDb = {
+      prepare(sql: string) {
+        if (sql.includes("FROM sessions")) {
+          return { get() { throw new Error("no such table: sessions"); } };
+        }
+        return db.prepare(sql);
+      },
+    } as unknown as Database.Database;
+    expect(resolveSeatRef(missingTableDb, "dev1-impl@acme")).toEqual({ rigId, logicalId: "dev1.impl" });
+    expect(resolveSeatRef(missingTableDb, "dev1-impl@acme", "acme")).toEqual({ rigId, logicalId: "dev1.impl" });
   });
 });

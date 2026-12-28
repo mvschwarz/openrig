@@ -39,6 +39,10 @@ function liveRigIdByName(db: Database.Database, name: string): string | null {
   return row?.id ?? null;
 }
 
+function isMissingSessionsTable(err: unknown): boolean {
+  return err instanceof Error && /no such table:\s*sessions\b/i.test(err.message);
+}
+
 function storedSessionInRig(db: Database.Database, seat: string, rigId: string): { rigId: string; logicalId: string } | null {
   try {
     const stored = db.prepare(`SELECT n.rig_id AS rigId, n.logical_id AS logicalId
@@ -46,8 +50,9 @@ function storedSessionInRig(db: Database.Database, seat: string, rigId: string):
       WHERE s.session_name = ? AND n.rig_id = ?
       ORDER BY s.rowid DESC LIMIT 1`).get(seat, rigId) as { rigId: string; logicalId: string } | undefined;
     return stored ?? null;
-  } catch {
-    return null; /* a database without sessions: the names below */
+  } catch (err) {
+    if (isMissingSessionsTable(err)) return null; /* a database without sessions: the names below */
+    throw err;
   }
 }
 
@@ -79,7 +84,9 @@ export function resolveSeatRef(db: Database.Database, seat: string, rig?: string
       WHERE s.session_name = ? AND r.archived_at IS NULL AND (? IS NULL OR r.name != ? OR r.id = ?)
       ORDER BY s.rowid DESC LIMIT 1`).get(seat, excludedRigName, excludedRigName, suffixRigId) as { rigId: string; logicalId: string } | undefined;
     if (stored) return stored;
-  } catch { /* a database without sessions */ }
+  } catch (err) {
+    if (!isMissingSessionsTable(err)) throw err; /* a database without sessions */
+  }
   return suffixRigId ? derivedSeatInRig(db, seat, suffixRigId) : null;
 }
 function canonical(logicalId: string, rigName: string): string {
