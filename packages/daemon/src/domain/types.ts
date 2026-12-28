@@ -365,8 +365,10 @@ export type RigEvent =
       /** #2456: the required startup files the successor started without (a start would have failed), and that successor's
        *  session. The seat list marks the seat while this session is its current one. */
       startedWithoutRequired?: string[]; successorSessionId?: string;
-      /** #2985: the handover adopted the running successor of an earlier failed one (`rig seat handover --recover`). */
-      recoveredFrom?: { attemptId: string; failedStep: string; failureCode: string; failedAt: string };
+      /** #2985: the handover adopted the running successor of an earlier failed one (`rig seat handover --recover`). One
+       *  that left no record (`evidence: "live_process"`, a Codex successor proven from its process) has no attempt, and
+       *  its step, code and time are unknown (null). */
+      recoveredFrom?: { attemptId: string | null; failedStep: string | null; failureCode: string | null; failedAt: string | null; evidence?: "live_process" };
       /** #3218 item 6: the recovery recorded the conversation its launch named because the successor's current one could
        *  not be read (Claude's session file for its process); the warning the command printed, kept in the history. */
       conversationUnconfirmed?: string }

@@ -50,7 +50,8 @@ import { deferredCoreSkillCopyNoteForNode, retireSeatCoreSkillCopiesForNode, sea
 import { recordConversationPromptForNode, recordForkConversationPromptForNode, seatLaunchAdditionsForLaunch } from "./seat-launch-additions.js";
 import { inspectStartupStagedText, startupNoInputLine, startupOwnCollapsedPaste, STARTUP_UNCONFIRMED_REASON } from "./startup-submission-evidence.js";
 import { abandonOpenHandoverAttempt, closeHandoverAttempt, openHandoverAttempt, recordFailedHandoverAttempt, type SeatHandoverAttempt } from "./seat-handover-attempts.js";
-import { mergeNativeProcessEvidence, nativeProcessEvidence, claudeCommandForkParent, explainNativeRejection, listNativeProcesses, nativeCandidateCount, observeClaudePaneProcess, observeClaudePaneRuntime, unwitnessedClaudeRow, verifyClaudePaneProcess, type NativeProcessLister } from "./native-process-lineage.js";
+import { mergeNativeProcessEvidence, nativeProcessEvidence, claudeCommandForkParent, codexProcessNamesConversation, explainNativeRejection, listNativeProcesses, nativeCandidateCount, observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, unwitnessedClaudeRow, verifyClaudePaneProcess, verifyCodexPaneProcess, type CodexProcessObservation, type NativeProcessLister } from "./native-process-lineage.js";
+import { readNativeProcessLaunch, type NativeProcessLaunch } from "./native-process-arguments.js";
 import { readClaudePidSessionId } from "./resume-metadata-refresher.js";
 import { claudeConfigRootFor } from "./seat-runtime-home.js";
 import nodePath from "node:path";
@@ -131,6 +132,14 @@ function isSelfFork(db: Database.Database, forkRef: string, attempt: SeatHandove
 }
 
 const UNREAD_CURRENT_CONVERSATION = "The conversation the successor's process holds now couldn't be read (Claude's session file for it is missing, older than the process, or of another session), so the one its launch named is recorded as the seat's resume target; a /clear before the recovery would make it stale.";
+
+/** A Codex launch names no conversation, so a Codex successor is proven by the occupant generation its handover reserved,
+ *  which the respawned pane's environment passed to it. The limit, said on every Codex recovery. */
+const CODEX_GENERATION_PROOF = "The successor was proven by the occupant generation the failed handover reserved for it, which its Codex process carries in its environment. A Codex started by hand in that pane's shell would carry it too, so that this is the launch's own process isn't recorded.";
+/** A Codex recovery whose successor's conversation no launch capture or read named. */
+const CODEX_CONVERSATION_UNREAD = "The successor's conversation couldn't be read from Codex's records, so no resume target is recorded for it yet. Its identity hooks record it at its next turn; until then a restore starts a new conversation.";
+/** A Codex recovery built from the pane's live process: the failed handover left no record. */
+const CODEX_ATTEMPT_UNRECORDED = "The failed handover left no record (OpenRig recorded none for a Codex successor then), so its source, the step it failed at, why, and whether its context packet was delivered are unknown, and the seat's continuity is left unknown.";
 
 /** #2985: the commit of a recovery found that another occupant took the seat since its checks (rolled back). */
 class RecoveryAttemptSuperseded extends Error {}
@@ -231,8 +240,10 @@ export interface SeatHandoverMutationResult {
   /** #3253: the handover went ahead without the seat's requested process limit (the request stays stored). */
   processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice;
   /** #2985: this handover adopted the running successor of an earlier failed one (`--recover`). Nothing was typed into
-   *  its pane; a context or priming packet the failed handover didn't deliver was not delivered either. */
-  recoveredFrom?: { attemptId: string; failedStep: string; failureCode: string; failedAt: string };
+   *  its pane; a context or priming packet the failed handover didn't deliver was not delivered either. A recovery of a
+   *  failed handover that left no record (`evidence: "live_process"`) has no attempt, and its step, code and time are
+   *  unknown (null). */
+  recoveredFrom?: { attemptId: string | null; failedStep: string | null; failureCode: string | null; failedAt: string | null; evidence?: "live_process" };
 }
 
 type OccupantComparison = { expected: string; current: string; matches: boolean };
@@ -355,6 +366,9 @@ interface SeatHandoverServiceDeps {
   sleep?: (ms: number) => Promise<void>;
   /** #2985: the process table a recovery reads to prove the pane's successor (tests inject it). */
   listProcesses?: NativeProcessLister;
+  /** A process's launch environment, read transiently and never stored (a Codex recovery reads the successor's reserved
+   *  generation from it; tests inject it). */
+  readProcessLaunch?: (pid: number) => Promise<NativeProcessLaunch | null>;
   /**
    * OPR.0.4.6.02 S1 — the SHARED tmux option-defaults applier, threaded into
    * the successor launcher so a FRESH handover successor gets the same
@@ -435,6 +449,7 @@ export class SeatHandoverService {
   private listProcesses: NativeProcessLister;
   /** The process lister a caller injected (tests), which then wins over a per-launch listing. */
   private injectedListProcesses: NativeProcessLister | undefined;
+  private readProcessLaunch: (pid: number) => Promise<NativeProcessLaunch | null>;
 
   constructor(deps: SeatHandoverServiceDeps) {
     if (deps.db !== deps.rigRepo.db) throw new Error("SeatHandoverService: rigRepo must share the same db handle");
@@ -461,6 +476,7 @@ export class SeatHandoverService {
     this.now = deps.now ?? (() => new Date());
     this.listProcesses = deps.listProcesses ?? (() => listNativeProcesses());
     this.injectedListProcesses = deps.listProcesses;
+    this.readProcessLaunch = deps.readProcessLaunch ?? readNativeProcessLaunch;
     this.pluginsDir = deps.pluginsDir;
     this.statusService = new SeatStatusService({ rigRepo: deps.rigRepo });
     this.planner = new SeatHandoverPlanner({ rigRepo: deps.rigRepo });
@@ -1427,6 +1443,9 @@ export class SeatHandoverService {
    * Claude, in two samples, is exactly that launch; then it commits the handover with the reserved generation, so the
    * successor's identity hooks are accepted from then on. It types nothing into the pane, respawns nothing and kills
    * nothing: a packet the failed handover didn't deliver is not delivered here, and the result says so.
+   * A Codex successor is proven by the reserved generation its launch environment carries (a Codex launch names no
+   * conversation). A Codex seat whose failed handover left no record (an older OpenRig recorded none) is recovered from
+   * that evidence alone, with the facts only the record held said as unknown.
    */
   async recover(input: { seatRef: string; reason?: string | null; operator?: string | null; expectOccupant?: string }): Promise<SeatHandoverResult> {
     if (input.expectOccupant !== undefined) {
@@ -1445,23 +1464,36 @@ export class SeatHandoverService {
       return guard.lifecycle([node.id], () => this.recover(input));
     }
     const quotedSeat = shellQuote(input.seatRef);
-    const attempt = openHandoverAttempt(this.db, node.id);
+    let attempt = openHandoverAttempt(this.db, node.id);
+    // A Codex seat whose failed handover left no record (OpenRig recorded none for a Codex successor before): the attempt
+    // is read from the pane's live process, which carries the occupant generation that handover reserved.
+    if (!attempt && node.runtime === "codex") {
+      const found = await this.codexUnrecordedAttempt(node, input.seatRef, reason, input.operator?.trim() || null);
+      if (found && "result" in found) return found.result;
+      attempt = found?.attempt ?? null;
+    }
     if (!attempt) {
       return { ok: false, code: "no_handover_to_recover",
-        message: `Seat "${input.seatRef}" has no failed handover whose successor could be adopted.`,
+        message: node.runtime === "codex"
+          ? `Seat "${input.seatRef}" has no failed handover whose successor could be adopted: none is recorded, and its pane holds no Codex carrying the occupant generation of a handover that never committed.`
+          : `Seat "${input.seatRef}" has no failed handover whose successor could be adopted.`,
         guidance: `Only a handover that failed after launching its successor in the seat's pane leaves one to adopt (its failure says so). Inspect the seat with: rig seat status ${quotedSeat}` };
     }
     const latestSession = this.lookupLatestSession(node.id);
     if (!latestSession || !this.attemptStillCurrent(node.id, attempt)) {
-      closeHandoverAttempt(this.db, attempt.id, "abandoned", "another occupant took the seat after the failed handover");
+      if (!attempt.evidence) closeHandoverAttempt(this.db, attempt.id, "abandoned", "another occupant took the seat after the failed handover");
       return { ok: false, code: "handover_attempt_superseded",
         message: `The failed handover of "${input.seatRef}" no longer replaces the seat's current occupant: another occupant took the seat after it.`,
         guidance: `Nothing was adopted, and the attempt is closed. Inspect the seat with: rig seat status ${quotedSeat}` };
     }
-    if (node.runtime !== "claude-code" || attempt.runtime !== node.runtime) {
+    if ((node.runtime !== "claude-code" && node.runtime !== "codex") || attempt.runtime !== node.runtime) {
       return { ok: false, code: "recover_runtime_unsupported",
-        message: `Recovery adopts a Claude Code successor; this seat's runtime is "${node.runtime ?? "unknown"}".`,
+        message: `Recovery adopts a Claude Code or Codex successor of the seat's own runtime; this seat's runtime is "${node.runtime ?? "unknown"}", and the failed handover launched "${attempt.runtime ?? "unknown"}".`,
         guidance: `Nothing was changed. Look at the pane before acting: rig capture ${quotedSeat}` };
+    }
+    if (node.runtime === "codex") {
+      return this.recoverCodexSuccessor({ seatRef: input.seatRef, status: statusResult.status, node, latestSession, attempt, reason,
+        operator: input.operator?.trim() || null });
     }
     const proof = await this.proveAttemptSuccessor(attempt, node.cwd ?? null);
     if (!proof.ok) {
@@ -1539,6 +1571,142 @@ export class SeatHandoverService {
     });
   }
 
+  /** A Codex successor: proven by the generation its launch environment carries (proveCodexSuccessor), then committed
+   *  through the same path as a Claude recovery, typing nothing into the pane. Its conversation is the one the failed
+   *  launch captured, else read after the commit (finalizeWithDiscovered), else said unread. */
+  private async recoverCodexSuccessor(input: { seatRef: string; status: SeatStatus; node: NodeRow; latestSession: SessionRow;
+    attempt: SeatHandoverAttempt; reason: string; operator: string | null }): Promise<SeatHandoverResult> {
+    const { attempt, node } = input;
+    const quotedSeat = shellQuote(input.seatRef);
+    const proof = await this.proveCodexSuccessor(attempt);
+    if (!proof.ok) {
+      return { ok: false, code: "successor_identity_unproven", message: proof.message,
+        guidance: `Nothing was changed. Look at the pane: rig capture ${quotedSeat}. If the successor is still starting, run the recovery again in a moment; another handover ends whatever runs there.` };
+    }
+    const parsed = parseHandoverSource(attempt.sourceRaw);
+    // A recovery with no record reports the source the live process shows (a launch naming no conversation) and keeps the
+    // record's own word, "unrecorded", as the source it was given.
+    const reportedSource: SeatHandoverSource = parsed.ok ? parsed.source : { mode: "fresh", ref: null, raw: attempt.sourceRaw, defaulted: false };
+    const priorDiscovery = this.discoveryRepo.getByTmuxIdentity(attempt.canonicalSession, attempt.pane);
+    const discovered = this.discoveryRepo.upsertDiscoveredSession({ tmuxSession: attempt.canonicalSession, tmuxPane: attempt.pane,
+      runtimeHint: "codex" as RuntimeHint, confidence: "high", cwd: node.cwd ?? undefined });
+    const revived = !priorDiscovery || priorDiscovery.status === "vanished";
+    return this.finalizeWithDiscovered({
+      seatRef: input.seatRef,
+      status: input.status,
+      node,
+      latestSession: input.latestSession,
+      discoveredRef: discovered.id,
+      reportedSource,
+      reason: input.reason,
+      operator: input.operator,
+      contextDelivered: attempt.contextDelivery === "delivered",
+      ...(attempt.contextDelivery === "unconfirmed"
+        ? { restorePacket: { status: "unconfirmed" as const, reason: "the failed handover sent the context packet but couldn't confirm it landed" } } : {}),
+      departingProcess: attempt.departingProcess,
+      launchToken: attempt.resumeToken ? { token: attempt.resumeToken, resumeType: attempt.resumeType ?? "codex_id" } : null,
+      launchWarnings: [CODEX_GENERATION_PROOF, ...(attempt.evidence ? [CODEX_ATTEMPT_UNRECORDED] : [])],
+      occupantGeneration: attempt.successorGeneration,
+      appliedLaunch: attempt.appliedLaunch,
+      ...(attempt.sourceOutcome ? { sourceOutcome: attempt.sourceOutcome } : {}),
+      launchAdditionNotes: attempt.launchAdditionNotes,
+      startedWithoutRequired: attempt.startedWithoutRequired,
+      cleanup: revived ? async () => { this.discoveryRepo.markVanished([discovered.id]); } : null,
+      recovered: { attempt },
+    });
+  }
+
+  /** The pane's one foreground Codex, the same in two samples and again after its environment is read, in the only pane of
+   *  the seat session's current window, carries in its own launch environment the generation the attempt reserved for its
+   *  successor and the seat's node id. A Codex launch names no conversation, so that environment is its link to the
+   *  launch. Reads only. */
+  private async proveCodexSuccessor(attempt: SeatHandoverAttempt): Promise<{ ok: true } | { ok: false; message: string }> {
+    const where = `Pane "${attempt.pane}" of ${attempt.canonicalSession}`;
+    const input = { target: attempt.pane, tmux: this.tmuxAdapter, listProcesses: this.listProcesses };
+    try {
+      if (!await this.attemptPaneIsOnlyPane(attempt)) return { ok: false, message: await this.attemptPaneNotOnlyMessage(attempt) };
+      const native = await verifyCodexPaneProcess(input);
+      if (!native) return { ok: false, message: `${where} is not proven to run the failed handover's successor: it does not hold exactly one Codex in the foreground, the same in two samples.` };
+      const linked = await this.codexCarriesAttempt(native, attempt);
+      if (linked !== true) return { ok: false, message: `${where} is not proven to run the failed handover's successor: ${linked}.` };
+      const again = await observeCodexPaneProcess(input);
+      if (again?.fingerprint !== native.fingerprint || !await this.attemptPaneIsOnlyPane(attempt)
+        || await this.tmuxAdapter.getPanePid(attempt.pane) !== native.panePid) {
+        return { ok: false, message: `${where} changed while its successor was being proven.` };
+      }
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, message: `Could not inspect pane "${attempt.pane}": ${err instanceof Error ? err.message : String(err)}` };
+    }
+  }
+
+  /** Whether the observed Codex's launch environment names the attempt's reserved generation and the seat; else why not. */
+  private async codexCarriesAttempt(native: CodexProcessObservation, attempt: SeatHandoverAttempt): Promise<true | string> {
+    const env = (await this.readProcessLaunch(native.process.pid).catch(() => null))?.env;
+    if (!env) return "its Codex process's environment couldn't be read";
+    if (env["OPENRIG_OCCUPANT_GENERATION"] !== attempt.successorGeneration) return "its Codex doesn't carry the occupant generation the failed handover reserved for its successor";
+    if (env["OPENRIG_NODE_ID"] !== attempt.nodeId) return "its Codex was launched for another seat";
+    return true;
+  }
+
+  /** A Codex seat whose failed handover left no record: the attempt, built from the seat's pane, when its one foreground
+   *  Codex carries an occupant generation that was never registered for the seat. A launch registers its generation before
+   *  its agent starts (node-launcher.ts, registerSession, before the harness launch), and a handover registers it only at its
+   *  commit, so an unregistered one in the seat's own pane comes from a handover that never committed, or from an unfinished
+   *  runtime switch, which is refused to its own --recover. The attempt is never stored, and the facts only a record would hold
+   *  (the step, the failure, what became of the context packet, how the predecessor ended) stay unknown. Null when there
+   *  is nothing to recover: no Codex there, or one whose generation is registered (the seat's occupant) or absent. */
+  private async codexUnrecordedAttempt(node: NodeRow, seatRef: string, reason: string, operator: string | null):
+    Promise<{ attempt: SeatHandoverAttempt } | { result: SeatHandoverResult } | null> {
+    const latest = this.lookupLatestSession(node.id);
+    const pane = this.sessionRegistry.getBindingForNode(node.id)?.tmuxPane;
+    if (!latest || !pane) return null;
+    const native = await verifyCodexPaneProcess({ target: pane, tmux: this.tmuxAdapter, listProcesses: this.listProcesses, requireArgv: true });
+    if (!native) return null;
+    const unproven = (why: string): { result: SeatHandoverResult } => ({ result: { ok: false, code: "successor_identity_unproven",
+      message: `Pane "${pane}" of ${latest.session_name} runs a Codex that may be the successor of a handover that left no record, but ${why}.`,
+      guidance: `Nothing was changed. Look at the pane: rig capture ${shellQuote(seatRef)}.` } });
+    const env = (await this.readProcessLaunch(native.process.pid).catch(() => null))?.env;
+    if (!env) return unproven("its process's environment couldn't be read");
+    const generation = env["OPENRIG_OCCUPANT_GENERATION"]?.trim();
+    if (!generation || this.sessionRegistry.isOccupantGenerationRegistered(node.id, generation)) return null;
+    // A runtime switch also reserves a generation it registers only at its commit, and a Codex seat can switch to Codex (a new
+    // account home). One whose commit and swap back both failed leaves its successor in this pane: that's the switch's to finish
+    // (rig seat set-runtime --recover), never a handover's, so two recoveries never own one pane.
+    const switching = this.db.prepare(`SELECT 1 FROM seat_runtime_switches WHERE node_id = ? AND successor_generation = ?
+      AND (phase IN ('preparing', 'confirmed', 'committed') OR attention IS NOT NULL) LIMIT 1`).get(node.id, generation);
+    if (switching) {
+      return { result: { ok: false, code: "no_handover_to_recover",
+        message: `Seat "${seatRef}" has no failed handover to recover: the Codex in pane "${pane}" is the successor of an unfinished runtime switch.`,
+        guidance: `Finish the switch with: rig seat set-runtime ${shellQuote(seatRef)} --recover` } };
+    }
+    if (env["OPENRIG_NODE_ID"] !== node.id || env["OPENRIG_SESSION_NAME"] !== latest.session_name) return unproven("its environment names another seat");
+    if (codexProcessNamesConversation(native.process) !== false) {
+      return unproven("its launch names a conversation to resume or fork, so without the handover's record its source can't be told");
+    }
+    return { attempt: { id: "", evidence: "live_process", nodeId: node.id, canonicalSession: latest.session_name, pane, runtime: "codex",
+      successorGeneration: generation, predecessorGeneration: this.sessionRegistry.currentOccupantTenure(node.id)?.generationUuid ?? null,
+      predecessorSessionId: latest.id, sourceRaw: "unrecorded", reason, operator, resumeType: null, resumeToken: null,
+      contextDelivery: "unknown", departingProcess: "unknown", launchAdditionNotes: [], startedWithoutRequired: [], appliedLaunch: null,
+      sourceOutcome: null, executable: null, executableIsScript: false, failedStep: "", failureCode: "", createdAt: "" } };
+  }
+
+  /** The launch's own rule: the successor is the only pane of the session's current window (tmux list-panes without -s),
+   *  the window a send to the session's name reaches and the readiness check reads. Other windows don't count. */
+  private async attemptPaneIsOnlyPane(attempt: SeatHandoverAttempt): Promise<boolean> {
+    const panes = await this.tmuxAdapter.listPanes(attempt.canonicalSession);
+    return panes.length === 1 && panes[0]?.id === attempt.pane;
+  }
+
+  /** Why not: a successor alone in a window that isn't the current one is still there, and selecting it is the person's. */
+  private async attemptPaneNotOnlyMessage(attempt: SeatHandoverAttempt): Promise<string> {
+    const inSession = (await this.tmuxAdapter.listPanes(attempt.canonicalSession, true)).some((pane) => pane.id === attempt.pane);
+    const ownWindow = inSession ? await this.tmuxAdapter.listPanes(attempt.pane) : [];
+    return ownWindow.length === 1 && ownWindow[0]?.id === attempt.pane
+      ? `Pane "${attempt.pane}" of ${attempt.canonicalSession} is alone in its window, but that window isn't the session's current window, where sends to the seat and the readiness check go. In tmux, select the successor's window, then run the recovery again.`
+      : `Pane "${attempt.pane}" is no longer the only pane of ${attempt.canonicalSession}'s current window, where the failed handover launched its successor.`;
+  }
+
   /** #2985: the attempt still replaces the seat's current occupant: no launch or handover took the seat since (an
    *  occupant followed only by no-launch adoptions, such as a reconcile of the same process, is still current, as the
    *  identity hooks read it), and the successor's reserved generation is unregistered. */
@@ -1577,20 +1745,8 @@ export class SeatHandoverService {
   private async proveAttemptSuccessorOnce(attempt: SeatHandoverAttempt, cwd: string | null): Promise<{ ok: true; currentToken?: string; launchForkParent?: string; currentUnread?: true; onLaunchConversation?: true } | { ok: false; message: string; unprovable?: undefined } | { ok: false; message: string; unprovable: true; foreground: string }> {
     const token = attempt.resumeToken?.trim();
     if (!token) return { ok: false, message: "The failed handover did not capture its successor's session id, so the pane's process can't be proven to be that successor." };
-    // The launch's own rule: the successor is the only pane of the session's current window (tmux list-panes without -s),
-    // the window a send to the session's name reaches and the readiness check reads. Other windows don't count.
-    const onlyPane = async () => {
-      const panes = await this.tmuxAdapter.listPanes(attempt.canonicalSession);
-      return panes.length === 1 && panes[0]?.id === attempt.pane;
-    };
-    // Why not: a successor alone in a window that isn't the current one is still there, and selecting it is the person's.
-    const notOnlyPane = async () => {
-      const inSession = (await this.tmuxAdapter.listPanes(attempt.canonicalSession, true)).some((pane) => pane.id === attempt.pane);
-      const ownWindow = inSession ? await this.tmuxAdapter.listPanes(attempt.pane) : [];
-      return ownWindow.length === 1 && ownWindow[0]?.id === attempt.pane
-        ? `Pane "${attempt.pane}" of ${attempt.canonicalSession} is alone in its window, but that window isn't the session's current window, where sends to the seat and the readiness check go. In tmux, select the successor's window, then run the recovery again.`
-        : `Pane "${attempt.pane}" is no longer the only pane of ${attempt.canonicalSession}'s current window, where the failed handover launched its successor.`;
-    };
+    const onlyPane = () => this.attemptPaneIsOnlyPane(attempt);
+    const notOnlyPane = () => this.attemptPaneNotOnlyMessage(attempt);
     // #3044 review S1: proven as the adapter's readiness proves the launch (claude-code-adapter assessManagedProbe): with
     // its frozen executable and, for a #! wrapper that starts Claude without exec (#2341), as the script's child.
     const selectedExecutable = attempt.executable ?? undefined;
@@ -1800,19 +1956,22 @@ export class SeatHandoverService {
   private recordUnadoptedSuccessor(input: {
     node: NodeRow; latestSession: SessionRow; occupantGeneration: string | null; predecessorGeneration: string | undefined;
     sourceRaw: string; reason: string; operator: string | null; pane: string;
-    launchToken: { token: string; resumeType?: string } | null; contextDelivery: SeatHandoverAttempt["contextDelivery"];
+    launchToken: { token: string; resumeType?: string } | null; contextDelivery: "delivered" | "unconfirmed" | "not_sent";
     departingProcess: "ended-graceful" | "ended-forced"; launchAdditionNotes: string[]; startedWithoutRequired: string[];
     appliedLaunch: AppliedLaunchObservation | null; launchedExecutable: { path: string; isScript: boolean } | null;
     sourceOutcome?: SeatHandoverMutationResult["sourceOutcome"]; failedStep: string; failureCode: string;
   }): boolean {
-    // Only what `--recover` can adopt is recorded (and offered): a Claude successor whose launch named its session id.
-    if (!input.occupantGeneration || input.node.runtime !== "claude-code" || !input.launchToken?.token) return false;
+    // Only what `--recover` can adopt is recorded (and offered): a Claude successor whose launch named its session id, or a
+    // Codex successor, which its reserved generation proves (its thread, when the launch captured one, is kept too).
+    const runtime = input.node.runtime;
+    if (!input.occupantGeneration || (runtime !== "claude-code" && runtime !== "codex")
+      || (runtime === "claude-code" && !input.launchToken?.token)) return false;
     try {
       recordFailedHandoverAttempt(this.db, {
         nodeId: input.node.id, canonicalSession: input.latestSession.session_name, pane: input.pane, runtime: input.node.runtime,
         successorGeneration: input.occupantGeneration, predecessorGeneration: input.predecessorGeneration ?? null,
         predecessorSessionId: input.latestSession.id, sourceRaw: input.sourceRaw, reason: input.reason, operator: input.operator,
-        resumeType: input.launchToken.resumeType ?? null, resumeToken: input.launchToken.token,
+        resumeType: input.launchToken?.resumeType ?? null, resumeToken: input.launchToken?.token ?? null,
         contextDelivery: input.contextDelivery, departingProcess: input.departingProcess,
         launchAdditionNotes: input.launchAdditionNotes, startedWithoutRequired: input.startedWithoutRequired,
         appliedLaunch: input.appliedLaunch, sourceOutcome: input.sourceOutcome ?? null, executable: input.launchedExecutable?.path ?? null,
@@ -1825,6 +1984,7 @@ export class SeatHandoverService {
   }
 
   private recoveredFrom(attempt: SeatHandoverAttempt): NonNullable<SeatHandoverMutationResult["recoveredFrom"]> {
+    if (attempt.evidence) return { attemptId: null, failedStep: null, failureCode: null, failedAt: null, evidence: attempt.evidence };
     return { attemptId: attempt.id, failedStep: attempt.failedStep, failureCode: attempt.failureCode, failedAt: attempt.createdAt };
   }
 
@@ -2071,8 +2231,12 @@ export class SeatHandoverService {
     // right after handover can still resume (the window FR-3 closes elsewhere).
     // Post-commit + non-blocking (mirrors FR-3): the async derivation cannot run
     // inside better-sqlite3's synchronous transaction. Never logs the token.
-    if (input.reportedSource.mode === "discovered" && "result" in committed) {
-      await this.captureDiscoveredResumeToken({
+    // A Codex recovery whose failed launch captured no conversation reads the successor's the same way, now that it is the
+    // seat's occupant; one that still can't be read is said.
+    const codexUnread = !!input.recovered && !input.launchToken && input.node.runtime === "codex";
+    let conversationWarning: string | undefined;
+    if ((input.reportedSource.mode === "discovered" || codexUnread) && "result" in committed) {
+      const read = await this.captureDiscoveredResumeToken({
         rigId: input.status.rig_id,
         nodeId: input.node.id,
         sessionId: committed.result.newSessionId,
@@ -2080,6 +2244,7 @@ export class SeatHandoverService {
         runtime: input.node.runtime,
         cwd: input.node.cwd,
       });
+      if (codexUnread && !read) conversationWarning = CODEX_CONVERSATION_UNREAD;
     }
     // #4551: a launcher that names its conversation at its first prompt may have written its record after the launch wait.
     // Read that attempt now, so the snapshot below carries it, as a runtime switch's commit does. Best-effort.
@@ -2118,6 +2283,7 @@ export class SeatHandoverService {
     if (sessionEnvWarning && "result" in committed) committed.result.warnings = [...(committed.result.warnings ?? []), sessionEnvWarning];
     if (folderEnvWarning && "result" in committed) committed.result.warnings = [...(committed.result.warnings ?? []), folderEnvWarning];
     if (snapshotWarning && "result" in committed) committed.result.warnings = [...(committed.result.warnings ?? []), snapshotWarning];
+    if (conversationWarning && "result" in committed) committed.result.warnings = [...(committed.result.warnings ?? []), conversationWarning];
     if (input.processLimits && "result" in committed) committed.result.processLimits = input.processLimits;
     return committed;
   }
@@ -2128,21 +2294,22 @@ export class SeatHandoverService {
    * provenance "adoption" (the rank guard governs clobber), and emits the same
    * captured/preserved/skipped events FR-3 uses. Honest failure = persist
    * nothing + a redacted skip event. NEVER throws, never logs the token.
+   * Returns whether the session now holds a token from it.
    */
   private async captureDiscoveredResumeToken(input: {
     rigId: string; nodeId: string; sessionId: string; sessionName: string; runtime: string | null; cwd: string | null;
-  }): Promise<void> {
+  }): Promise<boolean> {
     try {
       // The seat's own directory, as adoption passes it: a relative Claude config dir resolves there, not in the daemon's.
       const derived = await deriveResumeToken(
         { runtime: input.runtime, sessionName: input.sessionName, nodeId: input.nodeId, cwd: input.cwd ?? undefined },
         this.captureDeps,
       );
-      if (derived.outcome === "exempt" || derived.outcome === "noop") return;
+      if (derived.outcome === "exempt" || derived.outcome === "noop") return false;
       const runtime = input.runtime as string; // non-null past exempt
       if (derived.outcome === "skipped") {
         this.emitCaptureSkip(input, runtime, derived.reason);
-        return;
+        return false;
       }
       const wrote = this.sessionRegistry.updateResumeToken(input.sessionId, derived.resumeType, derived.token, "adoption");
       try {
@@ -2158,8 +2325,11 @@ export class SeatHandoverService {
               runtime, outcome: "preserved", resumeType: derived.resumeType, reason: "higher_rank_present", redacted: true,
             });
       } catch { /* best-effort */ }
+      // Preserved: the session already holds a token of a higher rank.
+      return true;
     } catch {
       // best-effort — capture never fails or blocks the handover
+      return false;
     }
   }
 
@@ -2535,8 +2705,10 @@ export class SeatHandoverService {
       // #2985: the recovery's checks ran before its proof's awaits; a writer outside the lease could have taken the seat
       // since. Checked again where it commits, after every refusal above (a refusal returns, and the transaction keeps
       // what it wrote), and the attempt must still be open.
+      // An attempt read from the live process has no record to close: its reserved generation, registered below, is what
+      // a repeated recovery finds taken.
       if (input.recovered && (!this.attemptStillCurrent(input.node.id, input.recovered.attempt)
-        || !closeHandoverAttempt(this.db, input.recovered.attempt.id, "adopted", `adopted by a recovery: ${input.reason}`))) {
+        || (!input.recovered.attempt.evidence && !closeHandoverAttempt(this.db, input.recovered.attempt.id, "adopted", `adopted by a recovery: ${input.reason}`)))) {
         throw new RecoveryAttemptSuperseded();
       }
       const rows = this.db.prepare(
@@ -2639,7 +2811,8 @@ export class SeatHandoverService {
       // (the startup-orchestrator set): fresh->fresh, fork->forked,
       // rebuild->rebuilt; discovered stays null (continuity unknown to us).
       // #2985: an adopted rebuild successor whose priming packet never reached it is a fresh conversation.
-      const continuityOutcome = input.recovered?.continuity ?? (input.reportedSource.mode === "fresh" ? "fresh"
+      // A recovery with no record doesn't know how its successor started (fresh or rebuilt): unknown, as a discovered one's.
+      const continuityOutcome = input.recovered?.attempt.evidence ? null : input.recovered?.continuity ?? (input.reportedSource.mode === "fresh" ? "fresh"
         : input.reportedSource.mode === "fork" ? "forked"
         : input.reportedSource.mode === "rebuild" ? (input.recovered?.attempt.contextDelivery === "not_sent" ? "fresh" : "rebuilt")
         : null);
@@ -2716,7 +2889,7 @@ export class SeatHandoverService {
       committed = outcome;
     } catch (err) {
       if (err instanceof RecoveryAttemptSuperseded && input.recovered) {
-        closeHandoverAttempt(this.db, input.recovered.attempt.id, "abandoned", "another occupant took the seat during the recovery");
+        if (!input.recovered.attempt.evidence) closeHandoverAttempt(this.db, input.recovered.attempt.id, "abandoned", "another occupant took the seat during the recovery");
         return { ok: false, code: "handover_attempt_superseded",
           message: "Another occupant took the seat while the recovery was proving the successor; nothing was adopted.",
           guidance: `Inspect the seat with: rig seat status ${shellQuote(input.seatRef)}` };
