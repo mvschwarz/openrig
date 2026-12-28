@@ -35,8 +35,10 @@ export const AWORDS = Object.freeze({
   turnOn: "Turn on", turningOn: "Turning on…", offHere: (/** @type {string} */ name) => `${name} is off on this computer.`,
   restarting: (/** @type {string} */ name) => `Turning on ${name}. Studio restarts for a moment, then it opens here.`,
   notListed: (/** @type {string} */ name) => `${name} is on, but Studio hasn't listed it yet. Check Apps again in a moment.`,
-  notTurnedOn: (/** @type {string} */ name) => `${name} isn't on: turning it on didn't finish. Try again.`,
-  turnUnchecked: (/** @type {string} */ name) => `Studio couldn't check whether ${name} is on. Check Apps again in a moment.`,
+  // What the page last read, never a verdict: Core's queued turn-on has no deadline (it waits behind a Studio repair or start), so it can
+  // still finish after this wait ends (CodeRabbit on #5681).
+  notTurnedOn: (/** @type {string} */ name) => `Studio's list shows ${name} off right now. If the turn-on is still under way, check Apps in a moment.`,
+  turnUnchecked: (/** @type {string} */ name) => `Studio couldn't read whether ${name} is on just now. If the turn-on is still under way, check Apps in a moment.`,
   turnedPending: (/** @type {string} */ name) => `${name} is on. It shows up here in a moment.`,
   turnedFailed: (/** @type {string} */ name, /** @type {string} */ why) => `${name} was turned on but didn't start: ${why}`,
   turnUnknown: "It couldn’t be turned on just now.",

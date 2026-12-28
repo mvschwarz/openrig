@@ -12,7 +12,7 @@ const $ = (id) => document.getElementById(id);
 const clean = (el) => el.innerHTML.replace(/<!--[\s\S]*?-->/g, "");   // the template layer's markers aren't part of the markup
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const fresh = (id) => { const old = $(id), el = document.createElement("div"); el.id = id; old.replaceWith(el); return el; };
-const H = { reads: 0, gate: null, posts: [], bodies: [], went: [], refreshed: 0, shipped: { apps: [] }, turnOn: null, turnGate: null };
+const H = { reads: 0, gate: null, posts: [], bodies: [], went: [], refreshed: 0, shipped: { apps: [] }, shippedReads: 0, turnOn: null, turnGate: null };
 // ctx: list is what /api/studio/apps answers (a function of the read count, or a value); kept is the place's session store.
 // H.shipped is what /api/studio/apps/shipped answers (the apps this Studio ships, on or off), H.turnOn what Turn on's POST answers.
 const ctxOf = (list, kept = {}, lead = null) => ({
@@ -22,7 +22,7 @@ const ctxOf = (list, kept = {}, lead = null) => ({
   api: async (p, o = {}) => {
     if (o.method === "POST" && p === "/api/studio/apps/turn-on") { H.posts.push(p); H.bodies.push(o.body); if (H.turnGate) await H.turnGate; return H.turnOn; }
     if (o.method === "POST") { H.posts.push(p); return { ok: true, archived: /\/archive$/.test(p) }; }
-    if (p === "/api/studio/apps/shipped") return H.shipped;
+    if (p === "/api/studio/apps/shipped") { H.shippedReads++; return H.shipped; }
     H.reads++; if (H.gate) await H.gate;
     return typeof list === "function" ? list(H.reads) : list;
   },
@@ -277,14 +277,14 @@ window.harness.run = async () => {
   // The background turn-on failed after its answer (nothing written): Core's list still reads it off, so it says it isn't on and Turn on is back.
   H.shipped = SHIP; H.went = []; main = fresh("main"); await apps.main(main, { app: "" }, ctxOf(reg), sig());
   turn("observatory").click(); await wait(1500);
-  check("…and if it isn't listed and Core's list says it's off, it says it isn't on, with Turn on back", rowMsg("observatory") === "Observatory isn't on: turning it on didn't finish. Try again."
+  check("…and if it isn't listed and Core's list says it's off, it says it isn't on, with Turn on back", rowMsg("observatory") === "Studio's list shows Observatory off right now. If the turn-on is still under way, check Apps in a moment."
     && turn("observatory")?.textContent === "Turn on" && turn("observatory")?.getAttribute("aria-disabled") !== "true" && H.went.length === 0, `${rowMsg("observatory")} ${turn("observatory")?.textContent}`);
   // A failed restart can leave the Studio itself down. A failed or incomplete final read cannot establish that the app is off.
   for (const unreadable of [{ ok: false, status: 503, why: "Studio isn't answering." }, { apps: [] }, { apps: [{ id: "observatory" }] }]) {
     H.shipped = SHIP; H.went = []; main = fresh("main"); await apps.main(main, { app: "" }, ctxOf(reg), sig());
     H.shipped = unreadable;
     turn("observatory").click(); await wait(1500);
-    check("…an unreadable or incomplete final list leaves its state unknown, never off", rowMsg("observatory") === "Studio couldn't check whether Observatory is on. Check Apps again in a moment."
+    check("…an unreadable or incomplete final list leaves its state unknown, never off", rowMsg("observatory") === "Studio couldn't read whether Observatory is on just now. If the turn-on is still under way, check Apps in a moment."
       && turn("observatory")?.getAttribute("aria-disabled") !== "true" && H.went.length === 0, `${JSON.stringify(unreadable)} ${rowMsg("observatory")}`);
   }
   H.shipped = SHIP;
@@ -303,7 +303,7 @@ window.harness.run = async () => {
     ctx.api = (p, o) => { if (o?.method === "POST") started = true; return started && (p === "/api/studio/apps" || p === "/api/studio/apps/shipped") ? never : api(p, o); };
     main = fresh("main"); await apps.main(main, { app: "" }, ctx, sig());
     turn("observatory").click(); await wait(600);
-    check("…a read that stalls: the wait still ends, unconfirmed, with Turn on back", rowMsg("observatory") === "Studio couldn't check whether Observatory is on. Check Apps again in a moment."
+    check("…a read that stalls: the wait still ends, unconfirmed, with Turn on back", rowMsg("observatory") === "Studio couldn't read whether Observatory is on just now. If the turn-on is still under way, check Apps in a moment."
       && turn("observatory")?.getAttribute("aria-disabled") !== "true" && H.went.length === 0, `${rowMsg("observatory")} ${turn("observatory")?.getAttribute("aria-disabled")}`);
     TURN_ON.finalMs = 10_000; }
   // No answer at all (the restart took this machine's answer with it): it waits the same way and opens the app once it's listed.
@@ -335,10 +335,13 @@ window.harness.run = async () => {
   { const keep = { ...TURN_ON }; Object.assign(TURN_ON, { answerMs: 40, limitMs: 60, finalMs: 60, pollMs: 20 });
     H.shipped = SHIP; H.turnGate = new Promise(() => {}); H.went = [];
     main = fresh("main"); await apps.main(main, { app: "" }, ctxOf(reg), sig());
+    const shippedAt = H.shippedReads;   // the off list's own read is before the click
     turn("observatory").click(); await wait(400);
-    check("a Turn on whose ask never answers: it isn't left on Turning on…, and Turn on comes back when Core says it's still off",
-      turn("observatory")?.textContent === "Turn on" && turn("observatory")?.getAttribute("aria-disabled") !== "true" && H.went.length === 0 && rowMsg("observatory") !== "",
-      `${turn("observatory")?.textContent} ${turn("observatory")?.getAttribute("aria-disabled")} ${rowMsg("observatory")}`);
+    // Only the timer's "unknown" leads to the wait and the final read of Core's list; any other answer (a generic failure) skips both.
+    check("a Turn on whose ask never answers: it isn't left on Turning on…, it reads Core's list at the end, and says it shows the app off, with Turn on back",
+      turn("observatory")?.textContent === "Turn on" && turn("observatory")?.getAttribute("aria-disabled") !== "true" && H.went.length === 0
+        && H.shippedReads > shippedAt && rowMsg("observatory") === "Studio's list shows Observatory off right now. If the turn-on is still under way, check Apps in a moment.",
+      `${turn("observatory")?.textContent} ${turn("observatory")?.getAttribute("aria-disabled")} reads ${H.shippedReads - shippedAt} ${rowMsg("observatory")}`);
     H.turnGate = null; Object.assign(TURN_ON, keep); }
   H.shipped = { apps: [] }; H.turnOn = null;
   fresh("main"); fresh("side");
