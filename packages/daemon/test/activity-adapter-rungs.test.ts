@@ -10,7 +10,7 @@ import {
   PI_ACTIVITY_RUNG_INVENTORY,
   runtimeRungInventory,
 } from "../src/domain/activity-taxonomy.js";
-import { readClaudeSelfReportEvidence, verifiedSelfReportPid, type ClaudeSelfReportRead } from "../src/adapters/claude-code-adapter.js";
+import { readClaudeSelfReportEvidence, sharedClaudeSelfReportRead, verifiedSelfReportPid, type ClaudeSelfReportRead } from "../src/adapters/claude-code-adapter.js";
 import { SeatActivityService } from "../src/domain/seat-activity-service.js";
 
 // OPR.0.5.5.19 A5 — per-harness rung inventories + the Claude self-report rung (r3) +
@@ -53,6 +53,7 @@ describe("S19 A5 — readClaudeSelfReportEvidence: the pid.json rung, undocument
   const readOf = (files: Record<string, string>, throwOnList = false): ClaudeSelfReportRead => ({
     listFiles: () => { if (throwOnList) throw new Error("ENOENT"); return Object.keys(files); },
     readFile: (p) => { const f = p.split("/").pop()!; if (f in files) return files[f]!; throw new Error("ENOENT"); },
+    isAlive: () => true,
   });
   const input = (read: ClaudeSelfReportRead) => ({ sessionsDir: "/cfg/sessions", sessionName: NAME, seatNodeId: SEAT, read });
 
@@ -98,6 +99,18 @@ describe("S19 A5 — readClaudeSelfReportEvidence: the pid.json rung, undocument
     expect(readClaudeSelfReportEvidence({ ...input(running(renamed, [])), pid: 123 })).toBeNull(); // not running
     const other = running(readOf({ "124.json": record({ pid: 999, name: "Some Title" }) }), [124]);
     expect(readClaudeSelfReportEvidence({ ...input(other), pid: 124 })).toBeNull(); // the file names another process
+  });
+
+  it("#5684: the name match leaves an ended process's <pid>.json unread", () => {
+    const files = readOf({
+      "101.json": record({ status: "busy", statusUpdatedAt: 1_787_787_999_000 }), // ended
+      "102.json": record({ status: "idle" }),
+    });
+    const opened: string[] = [];
+    const ev = readClaudeSelfReportEvidence(input({ ...files, isAlive: (pid) => pid === 102,
+      readFile: (p) => { opened.push(p.split("/").pop()!); return files.readFile(p); } }))!;
+    expect(opened).toEqual(["102.json"]);
+    expect(ev.activity).toBe("idle-at-prompt");
   });
 
   it("#3605: the PID comes only from a verified verdict for this same session", () => {
@@ -245,6 +258,36 @@ describe("S19 A5 — production wiring: the sweep auto-declares, consults self-r
     clock.now += 1_000; await svc.pollAllRunningTmuxSeats(db);
     expect(svc.getSeatState(SEAT)!.decidedBy).not.toBe("self-report");
     expect(svc.getSeatState(SEAT)!.activity).not.toBe("working");
+  });
+
+  it("#5684: the seats of one sweep list the folder, check each PID and read each file once between them", async () => {
+    const files: Record<string, string> = {
+      "101.json": JSON.stringify({ name: "a@rig", status: "busy", statusUpdatedAt: 1 }),
+      "102.json": JSON.stringify({ name: "b@rig", status: "busy", statusUpdatedAt: 1 }),
+      "103.json": "", // ended
+    };
+    const calls: string[] = [];
+    const read: ClaudeSelfReportRead = {
+      listFiles: () => { calls.push("list"); return Object.keys(files); },
+      readFile: (p) => { const f = p.split("/").pop()!; calls.push(`read ${f}`); return files[f]!; },
+      isAlive: (pid) => { calls.push(`alive ${pid}`); return pid !== 103; },
+    };
+    const seats = ["a@rig", "b@rig"].map((name) => ({ session_name: name, node_id: `node-${name}`, runtime: "claude-code", attachment_type: "tmux" }));
+    const reader = (shared: ClaudeSelfReportRead) => (sessionName: string, seatNodeId: string) =>
+      readClaudeSelfReportEvidence({ sessionsDir: "/cfg/sessions", sessionName, seatNodeId, read: shared });
+    const svc = new SeatActivityService({
+      tmux: { readPaneLastActivity: async () => 1 }, defaultWindowSeconds: 3,
+      selfReportReader: reader(read),
+      selfReportSweepReader: () => reader(sharedClaudeSelfReportRead(read)),
+    });
+    const db = { prepare: () => ({ all: () => seats }) } as unknown as Database.Database;
+    const once = ["alive 101", "alive 102", "alive 103", "list", "read 101.json", "read 102.json"];
+    for (const sweep of [1, 2]) { // nothing is kept for the next sweep
+      calls.length = 0;
+      await svc.pollAllRunningTmuxSeats(db);
+      expect([...calls].sort(), `sweep ${sweep}`).toEqual(once);
+    }
+    expect(seats.map((seat) => svc.getSeatState(seat.node_id)!.decidedBy)).toEqual(["self-report", "self-report"]);
   });
 
   it("a codex seat never consults self-report (rung absent by inventory) and shows the honest rung set", async () => {

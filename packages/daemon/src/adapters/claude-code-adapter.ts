@@ -2270,6 +2270,19 @@ const defaultSelfReportRead: ClaudeSelfReportRead = {
   isAlive: (pid) => { try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; } },
 };
 
+/** A reader that lists a folder, reads a file and checks a PID once, however many seats ask: make one per sweep, never
+ *  keep it. A read that throws isn't kept. */
+export function sharedClaudeSelfReportRead(read: ClaudeSelfReportRead = defaultSelfReportRead): ClaudeSelfReportRead {
+  const once = <K, V>(get: (key: K) => V): ((key: K) => V) => {
+    const seen = new Map<K, V>();
+    return (key) => {
+      if (!seen.has(key)) seen.set(key, get(key));
+      return seen.get(key)!;
+    };
+  };
+  return { listFiles: once(read.listFiles), readFile: once(read.readFile), isAlive: once(read.isAlive ?? defaultSelfReportRead.isAlive!) };
+}
+
 /** The seat's verified native Claude PID for the self-report read: only from a verified verdict for this same session.
  *  It names the last verified process, until the next completed reconciliation. The reconciler polls every 5 s but runs
  *  one pass at a time, so a slow pass leaves the stored verdict older than that. Until then the reader checks only that
@@ -2296,9 +2309,10 @@ export function readClaudeSelfReportEvidence(input: {
   read?: ClaudeSelfReportRead;
 }): import("../domain/activity-taxonomy.js").ActivityEvidence | null {
   const read = input.read ?? defaultSelfReportRead;
+  const isAlive = read.isAlive ?? defaultSelfReportRead.isAlive!;
   try {
     let best: { status: string; statusUpdatedAt: number; file: string } | null = null;
-    if (input.pid !== undefined && (read.isAlive ?? defaultSelfReportRead.isAlive!)(input.pid)) {
+    if (input.pid !== undefined && isAlive(input.pid)) {
       try {
         const record = JSON.parse(read.readFile(nodePath.join(input.sessionsDir, `${input.pid}.json`))) as
           { pid?: unknown; status?: unknown; statusUpdatedAt?: unknown };
@@ -2309,6 +2323,9 @@ export function readClaudeSelfReportEvidence(input: {
     }
     for (const file of best ? [] : read.listFiles(input.sessionsDir)) {
       if (!file.endsWith(".json")) continue;
+      // Ended processes' files pile up: don't open theirs.
+      const filePid = /^(\d+)\.json$/.exec(file)?.[1];
+      if (filePid && !isAlive(Number(filePid))) continue;
       let record: { name?: unknown; status?: unknown; statusUpdatedAt?: unknown };
       try {
         record = JSON.parse(read.readFile(nodePath.join(input.sessionsDir, file))) as typeof record;

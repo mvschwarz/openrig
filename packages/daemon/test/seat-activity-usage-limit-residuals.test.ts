@@ -85,7 +85,7 @@ function fixture() {
   function claudeStatus(status: "busy" | "waiting", at: number) {
     const file = JSON.stringify({ name: claudeSession, status, statusUpdatedAt: at });
     const evidence = readClaudeSelfReportEvidence({ sessionsDir: "/sessions", sessionName: claudeSession, seatNodeId: claude.id,
-      read: { listFiles: () => ["1.json"], readFile: () => file } });
+      read: { listFiles: () => ["1.json"], readFile: () => file, isAlive: () => true } });
     if (evidence) oracle.reportEvidence(evidence);
   }
   function idleSample(nodeId: string, sessionName: string) {
