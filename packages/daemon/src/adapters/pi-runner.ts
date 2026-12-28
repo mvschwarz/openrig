@@ -1015,7 +1015,7 @@ export function readSessionTailEntryId(
 interface PiManagedEntry {
   frame: PiManagedRequest; acceptance?: Promise<void>; state: "accepting" | "queued" | "writing" | "submitted" | "terminal" | "unavailable";
   reports: Promise<unknown>; nativeAccepted?: boolean; terminalResult?: Record<string, unknown>; wakeOpened?: boolean; contaminated?: boolean; answer?: string[]; stopReason?: string;
-  disposition?: string; preDispositionEvents?: boolean; nativeTerminal?: boolean; retryPending?: boolean;
+  disposition?: string; preDispositionEvents?: boolean; nativeTerminal?: boolean; retryPending?: boolean; retryAnswerStart?: number;
   acceptedTurnId?: string; nativeTurnId?: string;
 }
 
@@ -1536,7 +1536,7 @@ export class RunnerCore {
     const ownershipUnknown = !["started", "handled"].includes(entry.disposition ?? "") || entry.preDispositionEvents === true;
     if (ownershipUnknown) this.managedQuarantined = true;
     const completion = ownershipUnknown || forced && !entry.nativeAccepted ? "unknown" : forced ?? (entry.contaminated || !entry.wakeOpened ? "unknown"
-      : entry.stopReason === "stop" && entry.answer?.some(text => text.length > 0) ? "completed" : entry.stopReason === "aborted" ? "interrupted" : entry.stopReason === "error" ? "failed" : "unknown");
+      : entry.stopReason === "stop" && entry.answer?.slice(entry.retryAnswerStart).some(text => text.length > 0) ? "completed" : entry.stopReason === "aborted" ? "interrupted" : entry.stopReason === "error" ? "failed" : "unknown");
     entry.state = "terminal";
     entry.terminalResult = { kind: "wake", ...(entry.nativeTurnId ? { nativeTurnId: entry.nativeTurnId } : {}),
       completion, answer: completion === "completed" ? entry.answer?.join("\n") ?? "" : null,
@@ -2553,6 +2553,8 @@ export class RunnerCore {
     if (event.type === "agent_start" && wake) {
       // Pi's own automatic retry reopens the same invocation.
       if (wake.wakeOpened && !wake.retryPending) wake.contaminated = true;
+      // Earlier commentary stays in the answer, but the retried run has to add its own text to complete.
+      if (wake.retryPending) wake.retryAnswerStart = wake.answer!.length;
       wake.wakeOpened = true;
       wake.retryPending = false;
     }
