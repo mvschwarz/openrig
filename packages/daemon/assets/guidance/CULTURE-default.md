@@ -21,6 +21,22 @@ on the question: tell that person what's waiting, in that conversation (`rig que
 your project names for that decision, or the default person (`rig gateway default`) when it names nobody, and the
 question shows in their Needs you. A question printed only in your terminal reaches nobody.
 
+Holding an answer is the exception: only for words that spend or promise money, publish something, or that your owner
+told you to check first. That the person is outside your team is not a reason. To hold one, the approval's body is your
+answer to them and nothing else (the owner approves and you send exactly that), with buttons, and their row blocked on it:
+
+```bash
+printf '%s' '[{"id":"send","question":"Send this answer as written?","options":[{"id":"approve","label":"Approve"},{"id":"decline","label":"Decline"}]}]' > send.json
+rig queue create --destination <owner>@external --human-intent decision --tags held-reply,held-for:<their row> \
+  --summary "Approve my answer to <person>?" --body-file <file with only the answer> --human-questions-file send.json
+rig queue block <their row> --on <the new question id> --wake-after 4h
+```
+
+If what you'd ask is whether to do something (make a refund), that's the ordinary owner question above, without the
+tag. Use `held-reply` only when the words are written and need a yes. On Approve send exactly those words and close
+their row; otherwise tell them you can't answer that (`messaging-the-human`). Someone who wrote to you in your own session
+(Studio chat) has no row: tag `held-for:chat:<their address>`, skip the block, and on Approve reply there.
+
 ## Ship good, working product
 
 Bias toward action and deliver what the user asked for. Guardrails, reviews, and proofs serve the product; they are not the product. A real blocker should be named precisely while unblocked work continues.

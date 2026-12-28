@@ -52,6 +52,33 @@ If something does have to wait (the request needs an authority you don't have), 
 
 Never wait only in your terminal: nobody is watching it.
 
+### When it's your answer that needs a yes
+
+Rare: the words spend or promise money, publish something, or your owner told you to check first. That the asker is
+outside your team is not a reason. One approval per answer, so the owner approves exactly what they read. The body is
+the answer exactly as you'd send it:
+
+```bash
+printf '%s' '[{"id":"send","question":"Send this answer as written?","options":[{"id":"approve","label":"Approve"},{"id":"decline","label":"Decline"}]}]' > send.json
+rig queue create --destination <owner-id>@external --human-intent decision --tags held-reply,held-for:<their row> \
+  --summary "Approve my answer to <person>?" --body-file <answer> --human-questions-file send.json
+rig queue block <their row> --on <question id> --wake-after 4h
+```
+
+Then tell the person it's waiting (`--human-intent update --reply-to <their row>`). A request that came over the network
+(its body names the network hub) has no notice route: the person sees nothing until you close the row, so don't close it early.
+
+When the owner answers, their choice comes back to you. On **Approve**, send those exact words: to an `@external`
+address, the update command above, then close their row; for a network request,
+`rig queue update <their row> --state done --closure-reason no-follow-on --resolution "$(cat <answer>)"`, which takes
+the words from the file, so a `$` or a backtick in them is sent as written. On **Decline**, or anything else, don't
+send them: tell the person you can't answer that, and close their row with `--closure-reason denied`. If the words
+change, cancel the old approval and ask again.
+
+A message typed into your own session by a person (Studio chat) is not a row. Tag the approval
+`held-reply,held-for:chat:<their address as you saw it>`, block nothing, and say in that conversation that the answer is
+waiting for your owner. On Approve, reply there with exactly those words.
+
 ## Discover, check, send, inspect
 
 Discover the registered participants and inspect the chosen human:
