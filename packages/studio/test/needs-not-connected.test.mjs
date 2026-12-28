@@ -135,3 +135,19 @@ test("a forgotten machine whose subscription Core still reads isn't a paired mac
   assert.deepEqual(r.body.machinesCovered, ["laptop-f"]);
   assert.deepEqual(r.body.machinesDown, []); assert.deepEqual(r.body.machinesOff, []);
 });
+
+test("right after Forget, before the list is read again, the forgotten machine's failed read doesn't make the badge uncertain", async () => {
+  let forgotten = false;
+  const d0 = fake([{ id: "laptop-g", name: "Laptop", status: "ok" }, { id: "gone-g", name: "Old Mac", status: "unreachable" }]);
+  const d = Object.assign(async (/** @type {string} */ p) => {
+    const r = await d0(p);
+    return p === "/api/hosts" && forgotten ? { status: 200, body: { hosts: r.body.hosts.filter((/** @type {any} */ h) => h.id !== "gone-g") } } : r;
+  }, { post: d0.post });
+  const cfg = cfgOf();
+  await warm(d, cfg);
+  assert.deepEqual((await call(d, cfg, "badge")).body, { count: 1, partial: true }, "paired and not answering: uncertain");
+  forgotten = true; machinesPlace.drop("gone-g");   // Forget: Core's entry is gone, the list is cleared
+  assert.deepEqual((await call(d, cfg, "badge")).body, { count: 1 }, "at once, not after the next list read");
+  await new Promise((ok) => setTimeout(ok, 20));
+  assert.deepEqual((await call(d, cfg, "badge")).body, { count: 1 });
+});

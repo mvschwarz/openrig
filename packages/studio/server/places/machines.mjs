@@ -214,6 +214,8 @@ export function agentOf(n, machineId) {
 
 export function createMachines({ now = Date.now, keepFile = null } = {}) {
   let list = null, listFlight = null;
+  /** The registry as last read, less a machine just forgotten: stands in until the list is read again (handle.registered). */
+  let afterForget = /** @type {Set<string> | null} */ (null);
   const byMachine = new Map(), flights = new Map(), nameTried = new Map();   // nameTried: when names() last started a background read
 
   // One machine, one name. A name the person gave always wins, in every state: a machine linked without Tailscale
@@ -417,7 +419,9 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
    *  @returns {Set<string> | null} */
   handle.registered = (daemon) => {
     if (!list || now() - list.at >= LIST_MS) machines(daemon).catch(() => {});
-    return list?.value?.[ENTRIES] ?? null;
+    // Just after a Forget the list is cleared until Core is read again: the registry as last read, less what was forgotten, so the
+    // forgotten machine's failed read never counts as "couldn't be checked" in between (the badge read 2+ for a few seconds).
+    return list?.value?.[ENTRIES] ?? afterForget ?? null;
   };
   /** These paired machines answered just now (Needs you's cross-machine read): written down, at most every ANSWERED_SAVE_MS each.
    *  @param {string[]} ids */
@@ -468,6 +472,8 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
   // A machine left (Forget) or joined (a link approved): the next list read asks Core, and a forgotten machine's last agents aren't kept
   // (the 15 s list kept a forgotten machine in Locations after Forget, even across a reload).
   handle.drop = (/** @type {string | undefined} */ id) => {
+    const known = list?.value?.[ENTRIES] ?? afterForget;
+    afterForget = id && known ? new Set([...known].filter((x) => x !== id)) : null;
     list = null; listFlight = null;
     if (id) { byMachine.delete(id); flights.delete(id); nameTried.delete(id); given.delete(id); fallback.delete(id); const had = heard.delete(id); if (keptNames().delete(id) || had) saveKept(); }
   };
