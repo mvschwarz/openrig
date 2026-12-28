@@ -222,6 +222,7 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
       const identity = derived.ok ? derived : { ok: true as const, session: issued ?? target.localSession, provenance: "claimed:v1" as const };
       const result = await originateNetworkRequest(deps, target, {
         peer: body.peer, peerConnection: body.peerConnection, requesterOf: body.requesterOf, requestId: body.requestId, body: body.body, summary: body.summary,
+        continuation: body.continuation,
         caller: { sourceSession: identity.session, ...resolveQueueWriterIdentity(c, identity), tags,
           ...(issued ? { returnRoute: issued, returnRouteBasis: derived.ok ? "issued" : "issued-actor" } : {}) },
       });

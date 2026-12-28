@@ -1356,7 +1356,8 @@ async function submitPermission(c: Context, installTokenAccepted: boolean): Prom
   // Claimed tags remain deny-only withdrawal hints, never positive native-turn authority.
   const correlation = correlationUnverified ? { correlation: "unverified", warning: "Native turn correlation is unavailable; this ask is uncorrelated." } : {};
   const result = await ctx.permissions.submit(seat, parsed.request);
-  if (!result.ok) return c.json({ ok: false, code: result.code, error: result.message,
+  const diagnostic = result.policyReadFailed ? { policyReadFailed: true } : {};
+  if (!result.ok) return c.json({ ok: false, code: result.code, error: result.message, ...diagnostic,
     ...("refusalSource" in result ? { refusalSource: result.refusalSource } : {}) }, PERMISSION_REFUSAL_STATUS[result.code] ?? 409);
   // No one to ask: permitted at once with the agent's own allow. Nothing waits on a person, so nothing reads needs input.
   if ("state" in result) return c.json({ ...result, ...correlation });
@@ -1372,7 +1373,7 @@ async function submitPermission(c: Context, installTokenAccepted: boolean): Prom
       sessionName: seat.sessionName, nodeId: seat.nodeId, generation: seat.generation, hookEvent: "Notification",
       subtype: "permission_prompt", turnId: parsed.request.turnId, occurredAt: stringOrNull(body.occurredAt) ?? new Date().toISOString() });
   }
-  return c.json({ ok: true, askId: result.askId, created: result.created, ...correlation });
+  return c.json({ ok: true, askId: result.askId, created: result.created, ...correlation, ...diagnostic });
 }
 
 /** Read the one answer for this seat's own request, waiting up to 25 seconds for it to change. A grant reads only its

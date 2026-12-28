@@ -101,7 +101,8 @@ test("a first read still reading the team's conditions isn't finished: the cards
   const src = (await import("node:fs")).readFileSync(new URL("../web/places/needs/index.mjs", import.meta.url), "utf8");
   assert.match(src, /function unfinished\(\/\*\* @type \{any\} \*\/ x\) \{ return x\?\.refresh === "running" \|\| x\?\.refreshing === true \|\| x\?\.conditionsRefreshing === true; \}/,
     "one test for an unfinished read: its own refresh or the team's conditions still running");
-  assert.match(src, /if \(unfinished\(d\)\) for \(const ms of \[4000, 9000, 15000\]\)/, "the same test schedules the rereads");
+  assert.match(src, /if \(unfinished\(d\)\) for \(const ms of REREAD_MS\)/, "the same test schedules the rereads");
+  assert.match(src, /export const REREAD_MS = \[4000, 9000, 15000\];/, "at 4, 9 and 15 s (the badge's rereads use the same schedule)");
   assert.match(src, /settling = unfinished\(d\);\n/, "the first read marks itself unfinished when it says so");
   assert.match(src, /if \(settling\) \{ for \(const i of d\.items \?\? \[\]\) seen\.add\(keyOf\(i\)\); settling = unfinished\(d\); return; \}/,
     "while settling, a reread's cards join what's shown (so the heading, tiles and badge count the same), until a read finishes them");
