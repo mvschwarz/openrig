@@ -11,7 +11,7 @@ import { studioFilesRoots, studioOwner, studioOwnerTimeZone, studioUiConfigChang
 import { NO_SERVED_ORIGINS, serveWatch, tailscaleCli, type ServedOrigins } from "./domain/studio-origins.js";
 import { StudioCleanupPending, type StudioRuntime } from "./domain/studio-runtime.js";
 import { installStudioApp, runtimeReport } from "./domain/studio-install-app.js";
-import { checkShippedAppPage, readStudioConfig, restartRefusal, shippedStudioApp, shippedStudioApps, StudioRestartUnsupported, turnOnInStudioConfig } from "./domain/studio-enable-app.js";
+import { checkTurnOn, readStudioConfig, reportWhileStudioRuns, shippedStudioApp, shippedStudioApps, turnOnInStudioConfig } from "./domain/studio-enable-app.js";
 import { formatDaemonHostForUrl } from "./domain/daemon-url.js";
 import { getDaemonVersion } from "./domain/daemon-version.js";
 import { launchExecutable } from "./domain/seat-launch-environment.js";
@@ -784,18 +784,14 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
     deps.enableStudioApp = async (id, opts) => {
       const workspace = studioWorkspace(), app = shippedStudioApp(workspace, id);
       // Only a report the current Studio wrote counts (since its start began, by default): a repeat ask never takes a previous
-      // runtime's "active". A failed Studio can't write one: Core's known failure wins, in curated words (the raw error is in the log).
-      const report = async (waitMs: number, since = studioStartedAt) => {
-        const entry = deps.studioEntry;
-        if (entry?.state === "failed") return { state: "failed" as const, error: entry.reason ?? "Studio couldn't start; the OpenRig daemon's log says why." };
-        if (entry?.state !== "ready") return { state: "pending" as const };
-        return runtimeReport({ workspace, id, waitMs, pollMs: 250, sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)), since });
-      };
+      // runtime's "active". A failed Studio can't write one: Core's known failure wins, before the runtime is asked and after (a helper
+      // that exits while it's polled), in curated words (the raw error is in the log).
+      const report = (waitMs: number, since = studioStartedAt) => reportWhileStudioRuns(() => deps.studioEntry,
+        () => runtimeReport({ workspace, id, waitMs, pollMs: 250, sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)), since }));
       if (app.on) return { app, done: report(0).then((r) => ({ id, name: app.name, ...r, already: true as const })) };
-      // Refused before anything is queued or stopped: an app whose page isn't in the release, and a restart this platform can't confirm.
-      checkShippedAppPage(workspace, id);
-      const refusal = restartRefusal(process.platform, app.name);
-      if (refusal) throw new StudioRestartUnsupported(refusal);
+      // Refused before anything is queued or stopped, so a page's ask is never answered "restarting" first: an app whose page isn't in
+      // the release, a studio.json a turn-on can't change, and a restart this platform can't confirm.
+      checkTurnOn(workspace, id, app.name);
       // A background ask (the Studio host's) restarts a moment after it's answered, so that answer reaches the page before the host stops.
       const done = studioRepair.then(() => opts?.startAfterMs ? new Promise((resolve) => setTimeout(resolve, opts.startAfterMs)) : undefined).then(async () => {
         studioAbort.signal.throwIfAborted();

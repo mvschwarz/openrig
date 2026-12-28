@@ -86,8 +86,33 @@ export function readStudioConfig(workspace: string): Record<string, unknown> {
   try { config = JSON.parse(fs.readFileSync(path.join(workspace, "studio.json"), "utf8")); }
   catch { throw new Error("studio.json couldn't be read as settings, so nothing was changed."); }
   if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("studio.json isn't a settings object, so nothing was changed.");
-  for (const key of ["apps", "profileKeep"]) if (key in config && !Array.isArray((config as Record<string, unknown>)[key])) throw new Error(`studio.json's ${key} isn't a list, so nothing was changed.`);
+  for (const key of ["apps", "profileKeep"]) {
+    const list = (config as Record<string, unknown>)[key];
+    if (key in config && !Array.isArray(list)) throw new Error(`studio.json's ${key} isn't a list, so nothing was changed.`);
+    // Each entry is an app id (the SDK makes a folder path of it), so an entry that isn't one would break the Studio's next start:
+    // refused here, before anything stops (CodeRabbit round 2 on #5681).
+    if (Array.isArray(list) && list.some((x) => typeof x !== "string" || !x)) throw new Error(`studio.json's ${key} has an entry that isn't an app id, so nothing was changed.`);
+  }
   return config as Record<string, unknown>;
+}
+/** Every check a turn-on makes before it's queued, in the order a person meets them: the app's page is in the release, studio.json is
+ *  settings a turn-on can change, and this platform can restart Studio safely. Throws the refusal in plain words; nothing is changed
+ *  (CodeRabbit round 2 on #5681: a malformed studio.json was refused only after a page's ask had been answered "restarting"). */
+export function checkTurnOn(workspace: string, id: string, name: string, platform: NodeJS.Platform = process.platform): void {
+  checkShippedAppPage(workspace, id);
+  readStudioConfig(workspace);
+  const refusal = restartRefusal(platform, name);
+  if (refusal) throw new StudioRestartUnsupported(refusal);
+}
+/** The report on a turn-on while the Studio runs: Core's known failure wins, before the runtime is asked and again after (a Studio helper
+ *  that exits while the report is polled sets the entry to failed: CodeRabbit round 2 on #5681), in curated words. */
+export async function reportWhileStudioRuns<R extends { state: string }>(entry: () => { state?: string; reason?: string } | undefined, poll: () => Promise<R>):
+  Promise<R | { state: "failed"; error: string } | { state: "pending" }> {
+  const failed = () => { const e = entry(); return e?.state === "failed" ? { state: "failed" as const, error: e.reason ?? "Studio couldn't start; the OpenRig daemon's log says why." } : null; };
+  const before = failed(); if (before) return before;
+  if (entry()?.state !== "ready") return { state: "pending" };
+  const r = await poll();
+  return failed() ?? r;
 }
 /** Add `id` to studio.json's apps and profileKeep, each only where it's missing; every other key, and the order of both lists, as they
  *  were. The file is replaced whole (written beside its real target with its mode, then renamed onto it), so a reader never sees half of

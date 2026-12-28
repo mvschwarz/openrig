@@ -322,6 +322,24 @@ window.harness.run = async () => {
   check("…the old off statement is gone as soon as turning on begins", !/Observatory is off on this computer\./.test(main.textContent), main.textContent.slice(0, 200));
   await wait(30);
   check("…and Turn on there opens it", JSON.stringify(H.went) === JSON.stringify([["/apps/observatory", true]]), JSON.stringify(H.went));
+
+  // CodeRabbit round 2 on #5681. A deep link to an off app keeps its place: turned on, it opens at the link's #… (an app reads it).
+  { const was = location.pathname + location.search + location.hash; history.replaceState(null, "", `${location.pathname}${location.search}#rig=pm&seat=build`);
+    H.turnOn = { id: "observatory", name: "Observatory", state: "active" }; H.went = [];
+    main = fresh("main"); await apps.main(main, { app: "observatory" }, ctxOf(reg), sig());
+    turn("observatory").click(); await wait(30);
+    check("a deep link to an off app: turned on, it opens at the link's own #…", JSON.stringify(H.went) === JSON.stringify([["/apps/observatory#rig=pm&seat=build", true]]), JSON.stringify(H.went));
+    history.replaceState(null, "", was); }
+  // The ask itself is bounded: a Turn on whose POST never answers doesn't stay on "Turning on…"; it waits as for a lost answer, then says
+  // what Core's list shows (here: still off, so Turn on comes back).
+  { const keep = { ...TURN_ON }; Object.assign(TURN_ON, { answerMs: 40, limitMs: 60, finalMs: 60, pollMs: 20 });
+    H.shipped = SHIP; H.turnGate = new Promise(() => {}); H.went = [];
+    main = fresh("main"); await apps.main(main, { app: "" }, ctxOf(reg), sig());
+    turn("observatory").click(); await wait(400);
+    check("a Turn on whose ask never answers: it isn't left on Turning on…, and Turn on comes back when Core says it's still off",
+      turn("observatory")?.textContent === "Turn on" && turn("observatory")?.getAttribute("aria-disabled") !== "true" && H.went.length === 0 && rowMsg("observatory") !== "",
+      `${turn("observatory")?.textContent} ${turn("observatory")?.getAttribute("aria-disabled")} ${rowMsg("observatory")}`);
+    H.turnGate = null; Object.assign(TURN_ON, keep); }
   H.shipped = { apps: [] }; H.turnOn = null;
   fresh("main"); fresh("side");
   return out;

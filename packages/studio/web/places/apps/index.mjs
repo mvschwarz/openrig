@@ -65,7 +65,7 @@ async function offApps(ctx, signal, apps) {
   return r.apps.filter((a) => a && typeof a.id === "string" && a.on !== true && !listed.has(a.id)).map((a) => ({ id: a.id, name: typeof a.name === "string" && a.name ? a.name : a.id }));
 }
 /** How long Turn on waits for Studio to come back from its restart with the app listed: a read every pollMs, for up to limitMs. */
-export const TURN_ON = { pollMs: 2000, limitMs: 120_000, finalMs: 10_000 };
+export const TURN_ON = { pollMs: 2000, limitMs: 120_000, finalMs: 10_000, answerMs: 30_000 };
 /** p's answer, or null if it hasn't come within ms (a stalled read never holds the wait). */
 const within = (/** @type {any} */ p, /** @type {number} */ ms) => Promise.race([Promise.resolve(p).catch(() => null), new Promise((resolve) => setTimeout(() => resolve(null), Math.max(0, ms)))]);
 /** Off apps, each with Turn on, drawn into `slot` and redrawn as each one turns on. On, an app opens here (`open`); not yet reported,
@@ -78,7 +78,10 @@ function offSection(slot, off, ctx, signal, { heading = true, open = (/** @type 
     // A direct link's initial "is off" read is no longer current once a turn-on begins. Its result is reported beside the button.
     slot.parentElement?.querySelector("[data-app-off-intro]")?.remove();
     st.set(a.id, { busy: true }); draw();
-    const r = await Promise.resolve(ctx.api("/api/studio/apps/turn-on", { method: "POST", body: { id: a.id } })).catch(() => null);
+    // The ask itself is bounded too (CodeRabbit round 2 on #5681): no answer in TURN_ON.answerMs means the turn-on may be under way, so it
+    // waits for Apps to list the app, as for an answer lost on the way, rather than staying on "Turning on…".
+    const r = await Promise.race([Promise.resolve(ctx.api("/api/studio/apps/turn-on", { method: "POST", body: { id: a.id } })).catch(() => null),
+      new Promise((resolve) => setTimeout(() => resolve({ state: "unknown" }), TURN_ON.answerMs))]);
     if (signal.aborted) return;
     const name = typeof r?.name === "string" && r.name ? r.name : a.name;
     if (r?.state === "active") { st.set(a.id, { done: true }); ctx.refreshSidebar?.(); open(a.id); return; }
@@ -286,7 +289,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const off = (await offApps(ctx, signal, apps)).find((x) => x.id === route.app); if (signal.aborted) return;
       fresh(el, html`<div class="v2-page ap-page">${head}<p class="v2-sub" data-app-off-intro>${off ? AWORDS.offHere(off.name) : why || AWORDS.gone}</p>${off ? html`<div class="ap-offsec" data-apps-off></div>` : nothing}</div>`);
       const slot = off ? el.querySelector("[data-apps-off]") : null;
-      if (off && slot) offSection(/** @type {HTMLElement} */ (slot), [off], ctx, signal, { heading: false, open: (id) => ctx.go(ctx.href({ app: id }), { replace: true }) });
+      // Turned on, it opens at the link's own place: the page's #… (an app's deep link, /apps/herdr#rig=pm&seat=build) goes with it.
+      if (off && slot) offSection(/** @type {HTMLElement} */ (slot), [off], ctx, signal, { heading: false, open: (id) => ctx.go(ctx.href({ app: id }) + (typeof location === "object" ? location.hash : ""), { replace: true }) });
       return;
     }
     // A project app on its own origin can't finish its sign-in inside the frame (a blank frame used to show until
