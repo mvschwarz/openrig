@@ -162,6 +162,53 @@ describe("structured human questions (#193)", () => {
       expect(await bad.json()).toMatchObject({ error: "invalid_human_questions" });
     });
 
+    it("over HTTP, a then that was cut or left out is created with a note beside the receipt saying so; a plain one has no note", async () => {
+      const app = new Hono();
+      app.use("*", async (c, next) => { (c.set as (k: string, v: unknown) => void)("queueRepo", repo); await next(); });
+      app.route("/api/queue", queueRoutes());
+      const create = (value: unknown) => app.request("/api/queue/create", { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": request.sourceSession }, body: JSON.stringify(value) });
+      const changed = await create({ ...request, humanIntent: "decision", humanQuestions: [{ ...questions[0]!, options: [
+        { id: "a", label: "A", then: "word ".repeat(40) }, { id: "b", label: "B", then: 7 }] }] });
+      expect(changed.status).toBe(201);
+      const body = await changed.json() as { advisories?: Array<{ code: string; message: string }> };
+      const note = body.advisories?.find((a) => a.code === "human_question_then_changed");
+      expect(note?.message).toMatch(/question 1 option 1: then was over 160 characters, so it was cut to "word word .*…"\. question 1 option 2: then wasn't text, so it was left out\./);
+      const plain = await (await create({ ...request, humanIntent: "decision", humanQuestions: questions })).json() as { advisories?: Array<{ code: string }> };
+      expect(plain.advisories?.some((a) => a.code === "human_question_then_changed") ?? false).toBe(false);
+    });
+
+    it("over HTTP, a same-id retry with an over-long then keeps the stored questions and says nothing about a cut it never saved", async () => {
+      const app = new Hono();
+      app.use("*", async (c, next) => { (c.set as (k: string, v: unknown) => void)("queueRepo", repo); await next(); });
+      app.route("/api/queue", queueRoutes());
+      const create = (value: unknown) => app.request("/api/queue/create", { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": request.sourceSession }, body: JSON.stringify(value) });
+      const first = await create({ ...request, qitemId: "qitem-then-retry-1", humanIntent: "decision", humanQuestions: questions });
+      expect(first.status).toBe(201);
+      const retry = await create({ ...request, qitemId: "qitem-then-retry-1", humanIntent: "decision", humanQuestions: [{ ...questions[0]!, options: [
+        { id: "pg", label: "Postgres", then: "word ".repeat(40) }, { id: "sqlite", label: "SQLite", then: 7 }] }] });
+      expect(retry.status).toBeLessThan(300);
+      expect(retry.headers.get("X-OpenRig-Queue-Created")).toBe("0");
+      const body = await retry.json() as { advisories?: Array<{ code: string }> };
+      expect(body.advisories?.some((a) => a.code === "human_question_then_changed") ?? false).toBe(false);
+      expect(repo.getById("qitem-then-retry-1")?.humanQuestions).toEqual(questions);
+    });
+
+    it("keeps each option's then as one line of text; an empty one is the same as none, and an option without one is as before", async () => {
+      const withThen = [{ id: "db", question: "Which database?", options: [
+        { id: "pg", label: "Postgres", recommended: true, then: "  Moves the queue to Postgres;\n  a one-time copy  runs first. " },
+        { id: "sqlite", label: "SQLite", then: "   " },
+        { id: "later", label: "Decide later" },
+      ] }];
+      const created = await repo.create({ ...request, humanIntent: "decision", humanQuestions: withThen });
+      expect(repo.getById(created.qitemId)?.humanQuestions).toEqual([{ id: "db", question: "Which database?", options: [
+        { id: "pg", label: "Postgres", recommended: true, then: "Moves the queue to Postgres; a one-time copy runs first." },
+        { id: "sqlite", label: "SQLite" },
+        { id: "later", label: "Decide later" },
+      ] }]);
+      const atCap = await repo.create({ ...request, humanIntent: "decision", humanQuestions: [{ ...withThen[0]!, options: [{ id: "a", label: "A", then: "y".repeat(160) }, { id: "b", label: "B" }] }] });
+      expect(repo.getById(atCap.qitemId)?.humanQuestions?.[0]?.options[0]?.then).toBe("y".repeat(160));
+    });
+
     it("refuses questions on an update", async () => {
       await expect(repo.create({ ...request, humanIntent: "update", humanQuestions: questions })).rejects.toMatchObject({ code: "invalid_human_questions" });
     });
@@ -173,6 +220,36 @@ describe("structured human questions (#193)", () => {
     it("accepts questions when the intent is omitted: that is a decision (the CLI's documented default)", async () => {
       const created = await repo.create({ ...request, humanQuestions: questions });
       expect(repo.getById(created.qitemId)?.humanQuestions).toEqual(questions);
+    });
+
+    it("a then over 160 characters is cut at a word, and one that isn't text is left out: the question is still created", async () => {
+      const long = `Ships to everyone on the list ${"and then some more words ".repeat(8)}only if the photos arrive first.`;
+      const created = await repo.create({ ...request, humanIntent: "decision", humanQuestions: [{ ...questions[0]!, options: [
+        { id: "a", label: "A", then: long }, { id: "b", label: "B", then: { say: "x" } as never }, { id: "c", label: "C", then: 7 as never }] }] });
+      const options = repo.getById(created.qitemId)?.humanQuestions?.[0]?.options ?? [];
+      expect(options.map((o) => o.id)).toEqual(["a", "b", "c"]);
+      const cut = options[0]!.then!;
+      expect(cut.length).toBeLessThanOrEqual(160);
+      expect(cut.endsWith("…")).toBe(true);
+      expect(long.startsWith(cut.slice(0, -1))).toBe(true);
+      expect(long[cut.length - 1]).toBe(" ");   // cut at a word, never inside one
+      expect(options[1]).toEqual({ id: "b", label: "B" });
+      expect(options[2]).toEqual({ id: "c", label: "C" });
+    });
+
+    it("a then whose room ends where a word does keeps that word whole", async () => {
+      const text = `${"a".repeat(80)} ${"b".repeat(78)} tail`;
+      const created = await repo.create({ ...request, humanIntent: "decision", humanQuestions: [{ ...questions[0]!, options: [{ id: "a", label: "A", then: text }, { id: "b", label: "B" }] }] });
+      expect(repo.getById(created.qitemId)?.humanQuestions?.[0]?.options[0]?.then).toBe(`${"a".repeat(80)} ${"b".repeat(78)}…`);
+    });
+
+    it("a then with no space to cut at is cut inside the word, never splitting a character", async () => {
+      const created = await repo.create({ ...request, humanIntent: "decision", humanQuestions: [{ ...questions[0]!, options: [
+        { id: "a", label: "A", then: `${"x".repeat(158)}\u{1F9EA}y` }, { id: "b", label: "B" }] }] });
+      const then = repo.getById(created.qitemId)?.humanQuestions?.[0]?.options[0]?.then ?? "";
+      expect(then).toBe(`${"x".repeat(158)}…`);
+      expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(then)).toBe(false);
+      expect(then.isWellFormed()).toBe(true);
     });
 
     it.each([
@@ -359,6 +436,29 @@ describe("structured human questions (#193)", () => {
       expect(JSON.stringify(render().blocks)).toContain("A typed reply submits your answer without waiting for every question");
     });
 
+    it("long thens never keep a question from posting: its options take as many sections as they need, each under the cap", () => {
+      const q = { id: "q1", question: "Which?", options: ["A", "B", "C", "D"].map((l) => ({ id: l.toLowerCase(), label: l, then: "&".repeat(160) })) };
+      for (const sharedChannel of [false, true]) {
+        const { blocks } = buildOutboundMessage({ qitemId: "q", humanQuestions: [q], sharedChannel }, { sourceLabel: "proof" });
+        const lists = (blocks as Block[]).filter((b) => b.type === "section" && b.text?.text.startsWith("• "));
+        expect(lists.length).toBeGreaterThan(1);
+        for (const s of lists) expect(s.text!.text.length).toBeLessThanOrEqual(3000);
+        expect(lists.map((s) => s.text!.text).join("\n").split("&amp;").length - 1).toBe(640);   // every then, whole
+      }
+    });
+
+    it("thens that would push the complete fallback over its limit stay in the option sections, and the fallback lists the options without them", () => {
+      const qs = [0, 1, 2, 3].map((n) => ({ id: `q${n}`, question: `${"Q".repeat(490)} ${n}?`, options: ["A", "B", "C", "D"].map((l) => ({ id: `${l}${n}`, label: l, then: `${n}${"w".repeat(159)}` })) }));
+      const { text, blocks } = buildOutboundMessage({ qitemId: "q", humanQuestions: qs }, { sourceLabel: "proof" });
+      expect(text.length).toBeLessThanOrEqual(3900);
+      for (const q of qs) expect(text).toContain(q.question);
+      expect(text).toContain("• A");
+      expect(text).not.toContain("w".repeat(159));
+      for (const n of [0, 1, 2, 3]) expect(JSON.stringify(blocks).split(`${n}${"w".repeat(159)}`).length - 1).toBe(4);
+      // A fallback with room keeps them.
+      expect(buildOutboundMessage({ qitemId: "q", humanQuestions: [qs[0]!] }, { sourceLabel: "proof" }).text).toContain(`0${"w".repeat(159)}`);
+    });
+
     it("escapes question and option text like any other queue-authored field", () => {
       const { blocks } = buildOutboundMessage({ qitemId: "q", humanQuestions: [{ id: "a", question: "Ping <!channel>?", options: [{ id: "x", label: "<@U1>" }, { id: "y", label: "B" }] }] }, { sourceLabel: "proof" });
       const json = JSON.stringify(blocks);
@@ -382,6 +482,28 @@ describe("structured human questions (#193)", () => {
         expect(hasButtons).toBe(!sharedChannel);
         expect(open.text).toMatch(/reply in this thread/i);
       }
+    });
+
+    it("an option's then follows its label, after the question and before the buttons, and in the fallback; the buttons keep the label alone", () => {
+      const thens = [{ id: "db", question: "Which database?", options: [
+        { id: "pg", label: "Postgres", recommended: true, then: "Moves the queue to Postgres <!here>." },
+        { id: "sqlite", label: "SQLite" },
+      ] }];
+      const msg = buildOutboundMessage({ qitemId: "q", summary: "S", body: "B", humanQuestions: thens }, { sourceLabel: "proof" });
+      const blocks = msg.blocks as Block[];
+      const row = blocks.findIndex((b) => b.block_id === "or-q:db");
+      expect(blocks[row - 2]?.text?.text).toContain("Which database?");
+      expect(blocks[row - 1]?.text?.text).toBe("• Postgres (recommended): Moves the queue to Postgres &lt;!here&gt;.\n• SQLite");
+      expect(blocks[row]!.elements!.map((e) => e.text.text)).toEqual(["Postgres", "SQLite"]);
+      expect(msg.text).toContain("• Postgres (recommended): Moves the queue to Postgres &lt;!here&gt;.");
+      expect(JSON.stringify(blocks)).not.toContain("<!here>");
+    });
+
+    it("questions whose options carry no then render exactly as before: the question, then its buttons", () => {
+      const blocks = render().blocks as Block[];
+      const row = blocks.findIndex((b) => b.block_id === "or-q:db");
+      expect(blocks[row - 1]?.text?.text).toBe("*Which database?*");
+      expect(render().text).not.toContain("Postgres (recommended):");
     });
 
     it("renders a plain decision exactly as before", () => {

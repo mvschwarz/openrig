@@ -113,6 +113,18 @@ window.harness.run = async () => {
     check("left alone, it answers once, after the navigation, and the page shows it answered", answers === 1
       && [...host().querySelectorAll(".ask-card")].some((c) => /Answered/.test(c.textContent) && /just now/.test(c.textContent) && /third colour/.test(c.textContent)), `${answers}`);
   } finally { answerTiming.undoMs = was; }
+  // 4. An option's then with a long unbroken run (a path, a link) on a narrow phone: it wraps inside its option, never past the edge.
+  leave(); CTX = { ...ctx };
+  const ID3 = data.items[2].id, PATH = "Deletes /home/maya/projects/newsletter-2027-01/drafts/final-final-v12/attachments/header-photo-large.png";
+  Object.assign(data.items[2], { parked: false, inTerminal: false, readOnly: false, ask: { intent: "decision", questions: [{ id: "q1", question: "Clean up the drafts?",
+    options: [{ id: "del", label: "Delete it", then: PATH }, { id: "keep", label: "Keep it" }] }] } });
+  host().style.width = "300px";
+  try {
+    await open(ID3); await wait(300);
+    const opt = host().querySelector(`[data-opt="${ID3}"][data-o="del"]`), res = opt?.querySelector("[data-opt-result]");
+    check("a long unbroken then wraps inside its option at 300 px", !!res && res.getBoundingClientRect().right <= opt.getBoundingClientRect().right + 0.5 && opt.scrollWidth <= opt.clientWidth + 1,
+      res ? `then right ${Math.round(res.getBoundingClientRect().right)}, option right ${Math.round(opt.getBoundingClientRect().right)}, scroll ${opt.scrollWidth}/${opt.clientWidth} wrap=${getComputedStyle(res).overflowWrap} disp=${getComputedStyle(res).display} optdisp=${getComputedStyle(opt).display} span=${Math.round(res.parentElement.getBoundingClientRect().width)}` : "no then");
+  } finally { host().style.width = ""; }
   leave();
   return out;
 };

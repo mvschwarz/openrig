@@ -860,9 +860,11 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
   // The text as card-parts.mjs splits it: read open (main), background folded, each option's result; else the whole text as one.
   const sp = rendered && typeof rendered === "object" && "mainText" in rendered ? /** @type {any} */ (rendered) : null;
   const mainHtml = sp ? sp.main : rendered, results = sp?.results && qsList?.length === 1 ? sp.results : null;
+  // What an option leads to, under its label: the option's own then (the asking agent's one line) wins over the card text's line.
+  const resultOf = (/** @type {{ id: string, then?: string }} */ o) => (typeof o.then === "string" && o.then.trim()) || results?.get(o.id) || null;
   const opts = qsList === null ? html`<p class="muted">This item's options can't be read. You can still answer in your own words.</p>`
     : qsList.map((q) => html`${qsList.length > 1 ? html`<span class="lab">${q.question}</span>` : nothing}<div class="opts" role="group" aria-label=${q.question ?? ""}>${q.options.map((o) => html`<button class="opt" type="button" data-opt=${keyOf(i)} data-q=${q.id} data-o=${o.id} aria-pressed=${String(ch[q.id] === o.id)}><span class="radio"></span><span><b>${o.label}</b>${o.recommended ? html`<span class="rec">Recommended</span>` : nothing}${
-      results?.get(o.id) ? html`<span class="opt-res" data-opt-result>${results.get(o.id)}</span>` : nothing}</span></button>`)}</div>`);
+      resultOf(o) ? html`<span class="opt-res" data-opt-result>${resultOf(o)}</span>` : nothing}</span></button>`)}</div>`);
   // A parked item is an agent's row waiting on the person: it has no answer of its own here; the person replies in that agent's
   // conversation.
   const answered = !!i.ask?.recorded || !!qsList?.length && qsList.every((q) => !!i.ask?.answers?.[q.id]);

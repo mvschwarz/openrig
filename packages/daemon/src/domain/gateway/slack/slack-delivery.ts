@@ -643,7 +643,7 @@ function partIdFor(decisionId: string, count: number, index: number): string {
 }
 
 /** Render one part exactly as deliverSinglePart will, throwing HumanMessageShapeError if it can't. */
-function renderPart(opts: SubsystemSlackDeliveryOpts, q: DeliveryPart, part: DeliveryPart, index: number, partId: string) {
+function renderPart(opts: SubsystemSlackDeliveryOpts, q: DeliveryPart, part: DeliveryPart, index: number, partId: string, thensInFallback = true) {
   const partEvidence = evidenceAttachment(part.media, part.evidenceRef);
   return buildOutboundMessage(part, {
     sourceLabel: opts.sourceLabel,
@@ -654,6 +654,7 @@ function renderPart(opts: SubsystemSlackDeliveryOpts, q: DeliveryPart, part: Del
     reconcileMarker: reconcileToken(partId),
     mediaRefs: partEvidence.mediaRefs,
     evidenceLink: partEvidence.evidenceLink,
+    thensInFallback,
   });
 }
 
@@ -664,9 +665,16 @@ function splitIntoParts(opts: SubsystemSlackDeliveryOpts, q: DeliveryPart, decis
   const reply = (summary: string): DeliveryPart => ({ ...q, humanDetail: undefined, humanQuestions: undefined, summary, media: [], evidenceRef: null });
   const widest = `${MAX_HUMAN_MESSAGE_PARTS} of ${MAX_HUMAN_MESSAGE_PARTS}`;
   // A part's room is what its subject, options, evidence, sender and marker leave of both limits.
+  // An option's then is supplementary in the fallback (every one stays whole in its option sections): where the fallback's limit, not
+  // the section's, bounds a part's text, the frame is sized without them, so a then never takes the room the author's text needs. The part
+  // itself then leaves them out of its fallback when it wouldn't fit with them.
   const roomFor = (part: DeliveryPart, index: number, reserve = 0): number => {
-    const frame = renderPart(opts, q, { ...part, body: "" }, index, partIdFor(decisionId, 2, index));
-    return Math.min(SLACK_SECTION_CAP, SLACK_TEXT_CAP - frame.text.length - 1) - reserve - CODE_FENCE_ROOM;
+    const room = (thens: boolean) => {
+      const frame = renderPart(opts, q, { ...part, body: "" }, index, partIdFor(decisionId, 2, index), thens);
+      return Math.min(SLACK_SECTION_CAP, SLACK_TEXT_CAP - frame.text.length - 1) - reserve - CODE_FENCE_ROOM;
+    };
+    const withThens = room(true);
+    return part.humanQuestions?.some((hq) => hq.options.some((o) => o.then)) ? Math.max(withThens, room(false)) : withThens;
   };
   const primary: DeliveryPart = { ...q, humanDetail: undefined };
   // A retry replays its first attempt's cuts, so no piece moves between the parts already posted and the rest.

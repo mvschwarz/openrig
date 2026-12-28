@@ -84,6 +84,9 @@ export interface OutboundMessageOpts {
   mentionUserId?: string;
   /** Stable decision/part identity. Included in the complete fallback budget. */
   reconcileMarker?: string;
+  /** false: the complete fallback lists the options without their thens (a multipart frame sized for the author's text); they stay in
+   *  the option sections either way. */
+  thensInFallback?: boolean;
   /** A retry that couldn't confirm whether an earlier attempt landed says so in one context line, left out when it
    *  doesn't fit. */
   possibleRepeat?: boolean;
@@ -168,19 +171,25 @@ export function recommendationLabel(label: string, recommended = false): string 
 /** #193 — the questions as blocks (a section, then a button row, per question) plus the
  *  complete text they must also appear as in the accessible fallback. Without buttons (a shared channel, where a click
  *  records nothing), each question's options are a list and the reader is asked to reply in the thread. */
-function buildQuestionBlocks(questions: readonly HumanQuestion[], buttons = true, resolved = false): { blocks: unknown[]; text: string } {
+function buildQuestionBlocks(questions: readonly HumanQuestion[], buttons = true, resolved = false): { blocks: unknown[]; text: string; textWithoutThens: string } {
   const blocks: unknown[] = [];
-  const lines: string[] = [];
+  const lines: string[] = [], plain: string[] = [];
+  // A question's options as sections, as many as their lines need under the section cap (thens can make one list longer than a section).
+  const optionSections = (options: string[]) => {
+    const out: string[] = [];
+    for (const line of options) { const last = out.at(-1); if (last !== undefined && last.length + 1 + line.length <= SLACK_SECTION_CAP) out[out.length - 1] = `${last}\n${line}`; else out.push(line); }
+    for (const t of out) blocks.push({ type: "section", text: { type: "mrkdwn", text: bounded(t, SLACK_SECTION_CAP, "options") } });
+  };
   for (const q of questions) {
     const question = bounded(`*${inert(q.question)}*`, SLACK_SECTION_CAP, "question");
-    const options = q.options.map((o) => `• ${recommendationLabel(inert(o.label), o.recommended)}`);
+    // An option's then (what happens if it's picked) follows its label; a button has room only for the label.
+    const options = q.options.map((o) => `• ${recommendationLabel(inert(o.label), o.recommended)}${o.then ? `: ${inert(o.then)}` : ""}`);
     blocks.push({ type: "section", text: { type: "mrkdwn", text: question } });
     lines.push(question, ...options);
+    plain.push(question, ...q.options.map((o) => `• ${recommendationLabel(inert(o.label), o.recommended)}`));
+    if (buttons && !resolved && q.options.some((o) => o.then)) optionSections(options);
     // A resolved decision keeps its questions as history: options as text, no live buttons, no reply hint.
-    if (!buttons || resolved) {
-      blocks.push({ type: "section", text: { type: "mrkdwn", text: bounded(options.join("\n"), SLACK_SECTION_CAP, "options") } });
-      continue;
-    }
+    if (!buttons || resolved) { optionSections(options); continue; }
     blocks.push({
       type: "actions",
       block_id: `${QUESTION_BLOCK_PREFIX}${q.id}`,
@@ -193,11 +202,11 @@ function buildQuestionBlocks(questions: readonly HumanQuestion[], buttons = true
       })),
     });
   }
-  if (resolved) return { blocks, text: lines.join("\n") };
+  if (resolved) return { blocks, text: lines.join("\n"), textWithoutThens: plain.join("\n") };
   const hint = buttons ? TYPED_REPLY_HINT : CHANNEL_REPLY_HINT;
   blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: hint }] });
-  lines.push(hint);
-  return { blocks, text: lines.join("\n") };
+  lines.push(hint); plain.push(hint);
+  return { blocks, text: lines.join("\n"), textWithoutThens: plain.join("\n") };
 }
 
 // Secret-looking patterns we refuse to forward (item 7 defense-in-depth).
@@ -650,13 +659,13 @@ export function buildOutboundMessage(q: QitemLike, opts: OutboundMessageOpts): S
   // when the complete fallback overflows the text cap even though the sender
   // line fits, the tail is recomputed once with the durable host ID, keeping
   // the chosen label whenever it fits.
-  const computeTail = (machineValue: string | undefined) => {
+  const computeTail = (machineValue: string | undefined, questionText = opts.thensInFallback === false ? questionParts?.textWithoutThens : questionParts?.text) => {
     let machine = machineSeg(machineValue);
     if (sender.length + machine.length > 2000 && machine && opts.machineFallback) machine = machineSeg(opts.machineFallback);
     const attrFor = bounded(`${sender}${machine}`, 2000, "sender");
     const fallback = (context: string | null, repeat: string | null = null) => {
       const render = (evidenceText?: string) =>
-        [attrFor, headline, statusNote, repeat, context, body, questionParts?.text, replyHint, evidenceText, attachmentText, opts.reconcileMarker]
+        [attrFor, headline, statusNote, repeat, context, body, questionText, replyHint, evidenceText, attachmentText, opts.reconcileMarker]
           .filter(Boolean).join("\n");
       const text = render(evidence?.text);
       return evidence && text.length > SLACK_TEXT_CAP ? render(evidence.compactText) : text;
@@ -681,6 +690,16 @@ export function buildOutboundMessage(q: QitemLike, opts: OutboundMessageOpts): S
   // anything refuses, and the chosen label stays whenever it fits.
   let tail = computeTail(opts.machine);
   if (tail.text.length > SLACK_TEXT_CAP && opts.machineFallback) tail = computeTail(opts.machineFallback);
+  // The options' thens are supplementary in the complete fallback: every one stays in full in the message's own option sections, and
+  // the fallback lists the options without them rather than refusing a question they would push over its limit, or rather than
+  // losing OpenRig's own context (the gate's instance line, the repeat and state notes) that fits without them: the asker's words
+  // never cost the person the line that says which instance or whether the ask is still open.
+  if (questionParts && questionParts.textWithoutThens !== questionParts.text && opts.thensInFallback !== false) {
+    let lean = computeTail(opts.machine, questionParts.textWithoutThens);
+    if (lean.text.length > SLACK_TEXT_CAP && opts.machineFallback) lean = computeTail(opts.machineFallback, questionParts.textWithoutThens);
+    const keepsMore = (lean.shownContext ?? "").length > (tail.shownContext ?? "").length || (lean.shownRepeat ?? "").length > (tail.shownRepeat ?? "").length;
+    if (tail.text.length > SLACK_TEXT_CAP || (lean.text.length <= SLACK_TEXT_CAP && keepsMore)) tail = lean;
+  }
   const { attr, shownContext, shownRepeat } = tail;
   const text = bounded(tail.text, SLACK_TEXT_CAP, "complete fallback");
   const blocks: unknown[] = [{ type: "context", elements: [{ type: "mrkdwn", text: attr }] }, { type: "section", text: { type: "mrkdwn", text: headline } }];

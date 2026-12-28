@@ -372,6 +372,25 @@ describe("rig acp serve", () => {
     expect((result.content as Array<{ content: { text: string } }>)[0]!.content.text).toBe("You answered: SQLite. former@team gets it as your answer.");
   });
 
+  it("what each choice leads to goes with the question, in the form's message and the call's text; the choices keep their labels", async () => {
+    const { client, updates } = connect({}, "thens@team");
+    const asked: Array<Record<string, any>> = [];
+    client.onRequest("elicitation/create", async (params) => { asked.push(params as Record<string, any>); return { action: "accept", content: { q1: "SQLite (recommended)" } }; });
+    const sessionId = await open(client, { elicitation: { form: {} } });
+    const turn = client.request("session/prompt", prompt(sessionId, "Pick a store"));
+    const task = await until(() => rowsTo("thens@team")[0], "the work row");
+    await move("thens@team", `/api/queue/${task.qitem_id}/claim`, {});
+    await move("thens@team", "/api/queue/create", { qitemId: "qitem-form-then", destinationSession: CALLER, body: "Pick one.", summary: "Which store?", nudge: false,
+      tags: [`acp-session:${sessionId}`], humanQuestions: [{ id: "q1", question: "Which store?", options: [{ id: "a", label: "Redis", then: "A new service to run." }, { id: "b", label: "SQLite", recommended: true }] }] });
+    await until(() => (db.prepare("SELECT human_answers FROM queue_items WHERE qitem_id = 'qitem-form-then'").get() as { human_answers: string | null }).human_answers ?? undefined, "the recorded answer");
+    await move("thens@team", `/api/queue/${task.qitem_id}/update`, { state: "done", closureReason: "no-follow-on", resolution: "SQLite." });
+    expect(await turn).toEqual({ stopReason: "end_turn" });
+    expect(asked[0]!.message).toBe("thens@team asks: Which store?\n- Redis: A new service to run.\n- SQLite (recommended)");
+    expect(asked[0]!.requestedSchema.properties.q1.enum).toEqual(["Redis", "SQLite (recommended)"]);
+    const call = updates.find((u) => u.toolCallId === "qitem-form-then#q1" && u.sessionUpdate === "tool_call")!;
+    expect((call.content as Array<{ content: { text: string } }>)[0]!.content.text).toBe("Pick one.\n\n- Redis: A new service to run.\n- SQLite (recommended)");
+  });
+
   it("#2708 choices whose labels repeat carry their ids, so the answer names one choice", async () => {
     const { client } = connect({}, "twins@team");
     const asked: Array<Record<string, any>> = [];
@@ -381,12 +400,14 @@ describe("rig acp serve", () => {
     const task = await until(() => rowsTo("twins@team")[0], "the work row");
     await move("twins@team", `/api/queue/${task.qitem_id}/claim`, {});
     await move("twins@team", "/api/queue/create", { qitemId: "qitem-form-twins", destinationSession: CALLER, body: "Twins", summary: "Which?", nudge: false,
-      tags: [`acp-session:${sessionId}`], humanQuestions: [{ id: "q1", question: "Which?", options: [{ id: "a", label: "Same" }, { id: "b", label: "Same" }] }] });
+      tags: [`acp-session:${sessionId}`], humanQuestions: [{ id: "q1", question: "Which?", options: [{ id: "a", label: "Same", then: "Keeps it." }, { id: "b", label: "Same", then: "Drops it." }] }] });
     const answered = await until(() => {
       const row = db.prepare("SELECT human_answers FROM queue_items WHERE qitem_id = 'qitem-form-twins'").get() as { human_answers: string | null };
       return row.human_answers ? JSON.parse(row.human_answers) : undefined;
     }, "the recorded answer");
     expect(asked[0]!.requestedSchema.properties.q1.enum).toEqual(["Same (a)", "Same (b)"]);
+    // What each leads to names the same choice the form offers.
+    expect(asked[0]!.message).toBe("twins@team asks: Which?\n- Same (a): Keeps it.\n- Same (b): Drops it.");
     expect(JSON.stringify(answered)).toContain('"b"');
     client.notify("session/cancel", { sessionId });
     expect(await turn).toEqual({ stopReason: "cancelled" });

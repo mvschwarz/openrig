@@ -7,6 +7,8 @@ export interface HumanQuestionOption {
   id: string;
   label: string;
   recommended?: boolean;
+  /** What happens if this option is picked, in one line of plain text: shown under its label (muted), and after it in Slack. */
+  then?: string;
 }
 
 export interface HumanQuestion {
@@ -42,10 +44,23 @@ export const MIN_OPTIONS = 2;
 export const MAX_OPTIONS = 4;
 export const MAX_OPTION_LABEL = 75; // Slack button text limit
 export const MAX_QUESTION_TEXT = 500;
+export const MAX_OPTION_THEN = 160;
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,40}$/;
 const ID_RULE = 'id must be 1–40 letters, digits, "-" or "_".';
 
-export type HumanQuestionsParse = { ok: true; questions: HumanQuestion[] } | { ok: false; error: string };
+/** notes: what the parse changed in optional display text (a then cut or dropped), for the writer; the question is kept. */
+export type HumanQuestionsParse = { ok: true; questions: HumanQuestion[]; notes?: string[] } | { ok: false; error: string };
+
+/** A then over MAX_OPTION_THEN, cut at the last word that fits (or inside a long word when none ends past halfway), never splitting a
+ *  character, ending in "…" so it reads as cut. */
+export function cutOptionThen(text: string): string {
+  if (text.length <= MAX_OPTION_THEN) return text;
+  let room = text.slice(0, MAX_OPTION_THEN - 1);
+  if (/[\uD800-\uDBFF]$/.test(room)) room = room.slice(0, -1);   // half of a character outside the BMP (an emoji): drop it whole
+  if (text[room.length] === " ") return `${room.trimEnd()}…`;   // the room ends where a word does: every word in it is whole
+  const space = room.lastIndexOf(" ");
+  return `${(space >= MAX_OPTION_THEN / 2 ? room.slice(0, space) : room).trimEnd()}…`;
+}
 
 /** Validate an authored questions value. Returns a normalized copy (only known fields kept). */
 export function parseHumanQuestions(value: unknown): HumanQuestionsParse {
@@ -54,6 +69,7 @@ export function parseHumanQuestions(value: unknown): HumanQuestionsParse {
   if (value.length < 1 || value.length > MAX_HUMAN_QUESTIONS) return fail(`Ask 1 to ${MAX_HUMAN_QUESTIONS} questions (got ${value.length}).`);
   const questionIds = new Set<string>();
   const questions: HumanQuestion[] = [];
+  const notes: string[] = [];
   for (const [questionIndex, raw] of value.entries()) {
     const q = (raw ?? {}) as Record<string, unknown>;
     const where = `question ${questionIndex + 1}`;
@@ -78,12 +94,18 @@ export function parseHumanQuestions(value: unknown): HumanQuestionsParse {
       if (o.label.length > MAX_OPTION_LABEL) return fail(`${optionWhere}: label is over Slack's ${MAX_OPTION_LABEL}-character button limit.`);
       if (o.recommended != null && typeof o.recommended !== "boolean") return fail(`${optionWhere}: recommended must be true or false.`);
       if (o.recommended) recommended++;
-      options.push(o.recommended ? { id: o.id, label: o.label, recommended: true } : { id: o.id, label: o.label });
+      // then: optional display text, one line. Line breaks and runs of spaces become one space; empty is the same as none. It never
+      // stops the question: a then that isn't text is left out, and one over MAX_OPTION_THEN is cut, each with a note for the writer.
+      if (o.then != null && typeof o.then !== "string") notes.push(`${optionWhere}: then wasn't text, so it was left out.`);
+      const whole = typeof o.then === "string" ? o.then.replace(/\s+/g, " ").trim() : "";
+      const then = cutOptionThen(whole);
+      if (then !== whole) notes.push(`${optionWhere}: then was over ${MAX_OPTION_THEN} characters, so it was cut to "${then}".`);
+      options.push({ id: o.id, label: o.label, ...(o.recommended ? { recommended: true } : {}), ...(then ? { then } : {}) });
     }
     if (recommended > 1) return fail(`${where}: mark at most one option as recommended.`);
     questions.push({ id: q.id, question: q.question, options });
   }
-  return { ok: true, questions };
+  return { ok: true, questions, ...(notes.length ? { notes } : {}) };
 }
 
 /** The recorded answer for a question. Own keys only: a question id like "constructor" must

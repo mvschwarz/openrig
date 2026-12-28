@@ -113,7 +113,7 @@ export interface Item {
   reference: { ref: string; [k: string]: unknown } | null;
   ask: {
     intent: "decision" | "update" | null;
-    questions: { id: string; question: string; options: { id: string; label: string; recommended: boolean }[] }[] | null;
+    questions: { id: string; question: string; options: { id: string; label: string; recommended: boolean; then?: string }[] }[] | null;
     answers: Record<string, unknown> | null;
     detail: string | null;
     recorded: { text: string; at: string | null; by: Who; provenance: string | null; reply: string | null; via?: string } | null;

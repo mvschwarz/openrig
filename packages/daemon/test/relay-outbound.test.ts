@@ -270,7 +270,7 @@ describe("Capability 3 — relay-outbound protocol v1, replyRef, and pure transp
             question: "Which target?",
             options: [
               { id: "staging", label: "Staging", recommended: true },
-              { id: "prod", label: "Production" },
+              { id: "prod", label: "Production", then: "Everyone gets it at once." },
             ],
           },
         ],
@@ -294,7 +294,8 @@ describe("Capability 3 — relay-outbound protocol v1, replyRef, and pure transp
     expect(envPark.body).toContain("[redacted-secret]");
     expect(envPark.body).not.toContain("xoxb-1234567890-abcdef");
     expect(envPark.body).toContain("Which target?");
-    expect(envPark.body).toContain("Staging (recommended)");
+    expect(envPark.body).toContain("- Staging (recommended)\n");
+    expect(envPark.body).toContain("- Production: Everyone gets it at once.");
     expect(envPark.body).toContain("Extra detail line.");
     expect(envPark.replyRef).not.toBeNull();
     const decodedRef = decodeRelayReplyRef(envPark.replyRef!);

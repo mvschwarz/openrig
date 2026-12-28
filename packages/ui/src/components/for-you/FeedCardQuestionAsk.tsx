@@ -22,6 +22,7 @@ export interface HumanQuestionOptionItem {
   id: string;
   label: string;
   recommended?: boolean;
+  then?: string;
 }
 export interface HumanQuestionItem {
   id: string;
@@ -61,7 +62,7 @@ export function normalizeHumanQuestions(raw: unknown): HumanQuestionItem[] {
     const options: HumanQuestionOptionItem[] = [];
     for (const opt of entry.options) {
       if (!isRecord(opt) || typeof opt.id !== "string" || typeof opt.label !== "string") return [];
-      options.push({ id: opt.id, label: opt.label, ...(opt.recommended === true ? { recommended: true } : {}) });
+      options.push({ id: opt.id, label: opt.label, ...(opt.recommended === true ? { recommended: true } : {}), ...(typeof opt.then === "string" && opt.then.trim() ? { then: opt.then.trim() } : {}) });
     }
     out.push({ id: entry.id, question: entry.question, options });
   }
@@ -706,6 +707,11 @@ export function FeedCardQuestionAsk({
                       {isSelected ? "■ " : ""}
                       {opt.label}
                       {opt.recommended ? " · RECOMMENDED" : ""}
+                      {opt.then ? (
+                        <span data-testid="option-then" className={cn("block text-[10px] font-normal", isSelected ? "opacity-80" : "text-on-surface-variant")}>
+                          {opt.then}
+                        </span>
+                      ) : null}
                     </button>
                   );
                 })}
