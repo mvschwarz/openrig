@@ -505,7 +505,7 @@ export async function bundleInstallChecks(bundlePath: string, opts: {
         resolutions: [
           "upgrade the affected runtime to the required version (recommended)",
           "use a bundle with relaxed minimum requirements",
-          "pass --skip-version-check to bypass for an operator-explicit override (NOT recommended for routine use)",
+          "pass --skip-version-check (rig up, rig bundle install, rig bootstrap) or skipVersionCheck: true (MCP rig_up, the API) to bypass for an operator-explicit override (NOT recommended for routine use)",
         ],
       } };
     }

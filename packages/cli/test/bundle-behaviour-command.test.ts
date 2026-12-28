@@ -75,10 +75,11 @@ describe("bundle view at the real CLI command boundary", () => {
     const oldExit = process.exitCode;
     process.exitCode = undefined;
     try {
-      await program.parseAsync(["node", "rig", "up", "/tmp/example.rigbundle", "--json", ...(plan ? ["--plan"] : [])]);
+      await program.parseAsync(["node", "rig", "up", "/tmp/example.rigbundle", "--json", "--skip-version-check", ...(plan ? ["--plan"] : [])]);
       expect(events).toEqual(["/api/bundles/inspect", "header", "/api/up"]);
+      // --skip-version-check is the same override as rig bundle install's, sent to /api/up as skipVersionCheck.
       expect(post.mock.calls[1]).toEqual([
-        "/api/up", expect.objectContaining({ sourceRef: "/tmp/example.rigbundle", plan, cliVersion: expect.stringMatching(/^\d+\.\d+\.\d+/) }),
+        "/api/up", expect.objectContaining({ sourceRef: "/tmp/example.rigbundle", plan, cliVersion: expect.stringMatching(/^\d+\.\d+\.\d+/), skipVersionCheck: true }),
         { timeoutMs: 120_000 },
       ]);
       expect(process.exitCode).toBe(1);

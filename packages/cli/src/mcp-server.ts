@@ -1710,15 +1710,17 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         ).optional().describe("Environment variables for a new launch from one rig spec or bundle, not saved with the rig (as rig up --env NAME=value). A .rigtopology or a restore by name doesn't use them."),
         rigName: z.string().min(1).optional().describe("A new launch's rig name instead of the spec's (as rig up --name)"),
         fresh: z.array(z.string()).optional().describe("When restoring an existing rig: the seats (logical ids, e.g. dev.impl) to start fresh instead of resuming (as rig up --fresh)"),
+        skipVersionCheck: z.boolean().optional().describe("For a .rigbundle: override its install-time compatibility check (as rig up --skip-version-check); not for routine use"),
       }),
       annotations: DESTRUCTIVE,
     },
-    async ({ sourceRef, plan, autoApprove, targetRoot, cwd, env, rigName, fresh }) => {
+    async ({ sourceRef, plan, autoApprove, targetRoot, cwd, env, rigName, fresh, skipVersionCheck }) => {
       try {
         const res = await client.post(
           "/api/up",
           // cliVersion: a .rigbundle is checked on the daemon as rig bundle install checks it, minimum CLI version included.
-          { sourceRef, plan: plan ?? false, autoApprove: autoApprove ?? false, targetRoot, cwdOverride: cwd, envOverride: env, rigName, freshLogicalIds: fresh, cliVersion: getCliVersion() },
+          { sourceRef, plan: plan ?? false, autoApprove: autoApprove ?? false, targetRoot, cwdOverride: cwd, envOverride: env, rigName, freshLogicalIds: fresh, cliVersion: getCliVersion(),
+            ...(skipVersionCheck ? { skipVersionCheck: true } : {}) },
           plan ? undefined : { timeoutMs: LONG_RUNNING_UP_TIMEOUT_MS },
         );
         return mapResult(res);

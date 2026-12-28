@@ -159,10 +159,11 @@ wait expires, check rig ps before deciding what to do next.
     .option("--preset <name>", "For a GitHub bundle link, choose a declared configuration")
     .option("--seat <member=runtime>", "For a GitHub bundle link, choose a declared seat runtime; repeatable", (v: string, all: string[]) => [...all, v], [] as string[])
     .option("--existing", "Treat <source> as an existing rig name; bypass library-spec name resolution")
+    .option("--skip-version-check", "For a .rigbundle: override its install-time compatibility check, as rig bundle install --skip-version-check does (not for routine use)")
     .option("--fresh <seats...>", "Deliberately fresh-prime the named seats (logical ids) instead of resuming their original sessions (operation B; reported as fresh-primed)")
     .option("--json", "JSON output for agents")
     .option("--host <id>", "Run on a remote host declared in ~/.openrig/hosts.yaml")
-    .action(async (source: string, opts: { nonInterruptive?: boolean; plan?: boolean; yes?: boolean; timeout?: string; cwd?: string; env?: string[]; name?: string; target?: string; existing?: boolean; fresh?: string[]; json?: boolean; host?: string; preset?: string; seat?: string[] }) => {
+    .action(async (source: string, opts: { nonInterruptive?: boolean; plan?: boolean; yes?: boolean; timeout?: string; cwd?: string; env?: string[]; name?: string; target?: string; existing?: boolean; fresh?: string[]; json?: boolean; host?: string; preset?: string; seat?: string[]; skipVersionCheck?: boolean }) => {
       const timeoutSeconds = Number(opts.timeout ?? LONG_RUNNING_UP_TIMEOUT_MS / 1000);
       const timeoutMs = timeoutSeconds * 1000;
       if (!Number.isSafeInteger(timeoutSeconds) || timeoutSeconds <= 0 || timeoutMs > MAX_UP_TIMEOUT_MS) {
@@ -234,6 +235,7 @@ wait expires, check rig ps before deciding what to do next.
               cwdOverride: opts.cwd ? nodePath.resolve(opts.cwd) : undefined,
               envOverride: envOverrideBody,
               cliVersion: getCliVersion(),
+              ...(opts.skipVersionCheck ? { skipVersionCheck: true } : {}),
             }, { timeoutMs });
           } catch {
             throw new Error(`Bundle install outcome is unknown. Archive retained at ${imported.bundlePath}; check rig ps and rig bundle history before retrying.`);
@@ -294,6 +296,7 @@ wait expires, check rig ps before deciding what to do next.
           freshLogicalIds: opts.fresh,
           // A .rigbundle is checked against its minimum CLI version on the daemon, as rig bundle install is.
           cliVersion: getCliVersion(),
+          ...(opts.skipVersionCheck ? { skipVersionCheck: true } : {}),
         };
         const behaviour = /\.rigbundle$/i.test(source) && !opts.existing
           ? await showBundleBehaviourBeforeAction(async () => {
@@ -608,6 +611,7 @@ wait expires, check rig ps before deciding what to do next.
           // OPR.0.3.4.2 — operation B opt-in seats (deliberate fresh-prime).
           freshLogicalIds: opts.fresh,
           cliVersion: getCliVersion(),
+          ...(opts.skipVersionCheck ? { skipVersionCheck: true } : {}),
         }, { timeoutMs }); // #1654: a plan runs an apply's preflight, Codex profile probes included
       } catch (err) {
         if (err instanceof DaemonConnectionError && !opts.plan) {

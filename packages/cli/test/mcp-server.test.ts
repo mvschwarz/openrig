@@ -249,6 +249,10 @@ describe("MCP Server", () => {
     const parsed = JSON.parse(content[0].text);
     expect(parsed.status).toBe("completed");
     expect(result.isError).toBeFalsy();
+    // One version-check override on every door: rig_up's skipVersionCheck reaches /api/up as rig up --skip-version-check does.
+    postFn.mockClear();
+    await mcpClient.callTool({ name: "rig_up", arguments: { sourceRef: "/tmp/b.rigbundle", skipVersionCheck: true } });
+    expect(postFn).toHaveBeenCalledWith("/api/up", expect.objectContaining({ sourceRef: "/tmp/b.rigbundle", skipVersionCheck: true }), { timeoutMs: 120_000 });
     await cleanup();
   });
 
