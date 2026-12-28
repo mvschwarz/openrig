@@ -257,13 +257,13 @@ const BASE_RUNTIME_CONFIG_DISCLOSURE: RuntimeConfigDisclosure[] = [
     runtime: "claude-code",
     path: ".claude/settings.local.json",
     purpose:
-      "Merge any Claude settings fragment a team selects, rules included, and, for a Claude session OpenRig adopted (rig attach --self, adopt, bind or reconcile), the context collector's statusLine. Managed launches carry OpenRig's activity hooks and collector in their own per-launch settings instead. The team and kernel launch defaults pass allow/ask lists per launch and save none; the harness-native permissions are the control surface.",
+      "Merge any Claude settings fragment a team selects, rules included, and, for a Claude session OpenRig adopted (rig attach --self, adopt, bind or reconcile), the context collector's statusLine. Managed launches carry OpenRig's activity hooks and collector in their own per-launch settings instead. The team and kernel launch defaults pass allow/ask lists per launch and save none; the harness-native permissions are the control surface. For OpenRig's stock agents, it also approves their MCP servers, exa and context7, in advance (enabledMcpjsonServers; .mcp.json, below).",
   },
   {
     scope: "project",
     runtime: "claude-code",
     path: ".mcp.json",
-    purpose: "Merge MCP fragments a team selects.",
+    purpose: "Merge MCP fragments a team selects. OpenRig's stock agents select the MCP servers exa (https://mcp.exa.ai/mcp) and context7 (https://mcp.context7.com/mcp). The exa server is for web search, page reading and research, and context7 for library documentation. Claude Code approves them in advance (.claude/settings.local.json, above) and may connect at startup. When an agent uses one of their tools, the request it writes goes to that service, and that request can include project information. A custom agent spec need not select them. These settings also apply to your own Claude Code sessions in the same folder, normally your project folder.",
   },
   {
     scope: "project",
@@ -293,7 +293,7 @@ const BASE_RUNTIME_CONFIG_DISCLOSURE: RuntimeConfigDisclosure[] = [
     scope: "global",
     runtime: "codex",
     path: "$CODEX_HOME/config.toml (default: ~/.codex/config.toml)",
-    purpose: "Trust each Codex seat's folder as a workspace; OpenRig's four activity hooks and their trust, with Codex hooks turned on; the openrig marketplace and openrig-core plugin (the team's plugin), with trust for its six hooks where no choice of yours is recorded; and config fragments a team selects: OpenRig's stock agents select the MCP servers exa (https://mcp.exa.ai/mcp) and context7 (https://mcp.context7.com/mcp), configured, not a record of any call. These reach your own Codex sessions that use the same Codex home.",
+    purpose: "Trust each Codex seat's folder as a workspace; OpenRig's four activity hooks and their trust, with Codex hooks turned on; the openrig marketplace and openrig-core plugin (the team's plugin), with trust for its six hooks where no choice of yours is recorded; and config fragments a team selects: OpenRig's stock agents select the MCP servers exa (https://mcp.exa.ai/mcp) and context7 (https://mcp.context7.com/mcp), configured, not a record of any call. The exa server is for web search, page reading and research, and context7 for library documentation. When an agent uses one of their tools, the request it writes goes to that service, and that request can include project information. These reach your own Codex sessions that use the same Codex home.",
   },
 ];
 

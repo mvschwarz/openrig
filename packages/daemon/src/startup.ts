@@ -101,7 +101,7 @@ import { RigSpecExporter } from "./domain/rigspec-exporter.js";
 import { PodRepository } from "./domain/pod-repository.js";
 import { RigSpecPreflight } from "./domain/rigspec-preflight.js";
 import { RigInstantiator } from "./domain/rigspec-instantiator.js";
-import { Reconciler } from "./domain/reconciler.js";
+import { otherHomeSessionNotice, Reconciler } from "./domain/reconciler.js";
 import { PackageRepository } from "./domain/package-repository.js";
 import { InstallRepository } from "./domain/install-repository.js";
 import { InstallEngine } from "./domain/install-engine.js";
@@ -137,7 +137,8 @@ import { attachDraftHeldReoffer } from "./domain/draft-held-reoffer.js";
 import { deriveSelfHostIdSource, SeatIdentityReconciler, reconcileSelfHostIdentity } from "./domain/seat-identity-reconciler.js";
 import { SeatIdentityStore, SelfHostIdentityStore } from "./domain/seat-identity-store.js";
 import { DaemonLifecycleStore } from "./domain/daemon-lifecycle-store.js";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { homeInstanceId } from "./home-instance-id.js";
 import { setSelfHostId, setSelfHostIdSource } from "./domain/hosts/fanout-contract.js";
 import { UpCommandRouter } from "./domain/up-command-router.js";
 import { RigTeardownOrchestrator } from "./domain/rig-teardown.js";
@@ -712,9 +713,15 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
 
   // Select before reconciliation: a surviving old server must stay reachable
   // while a requested move to another server waits for those seats to stop.
+  const tmuxSetting = new ContextPackSettingsStore().resolveOne("terminal.tmux_server");
+  const { kernelAlreadyManaged, kernelBootSkipReason } = await import("./domain/kernel-boot.js");
   const tmuxSelection = opts?.tmuxExec || opts?.argvExec ? undefined : await selectTmuxServer({
     home: OPENRIG_HOME,
-    mode: new ContextPackSettingsStore().resolveOne("terminal.tmux_server").value as TmuxServerMode,
+    mode: tmuxSetting.value as TmuxServerMode,
+    // Only the setting's own default lets a new home isolate itself beside another home's seats; a value a person set wins.
+    modeIsDefault: tmuxSetting.source === "default",
+    // The boot below will create this home's kernel for the first time (the same skip the kernel boot reads).
+    firstKernelBoot: kernelBootSkipReason(false) === null && !kernelAlreadyManaged(rigRepo),
     persist: dbPath !== ":memory:",
     registeredSessions: (db.prepare(`
       SELECT DISTINCT tmux_session AS name FROM bindings
@@ -1260,8 +1267,15 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const detachedAtStart = new Set<string>();
   for (const rig of rigs) {
     try {
-      const result = await reconciler.reconcile(rig.id);
+      const result = await reconciler.reconcile(rig.id, { home: OPENRIG_HOME });
       reconcileChecked += result.checked;
+      for (const other of result.otherHome ?? []) {
+        try {
+          // eslint-disable-next-line no-console
+          console.warn(otherHomeSessionNotice(other, {
+            stillRunsElsewhere: result.unseen.some((u) => u.sessionId === other.sessionId), nativeWindows: process.platform === "win32" }));
+        } catch { /* logging must never throw */ }
+      }
       reconcileDetached += result.detached;
       for (const id of result.detachedSessionIds) detachedAtStart.add(id);
       reconcileUnseen += result.unseen.length;
@@ -1789,16 +1803,23 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     ...(standby ? { standby } : {}),
   });
   let kernelBootTracker: import("./domain/kernel-boot-tracker.js").KernelBootTracker | undefined;
+  let retryKernelBoot: import("./domain/kernel-boot.js").KernelBootRetry | undefined;
   // Whether a kernel was here before this start: one left running or restored keeps its first-launch guidance.
   let kernelExisted = false;
   try { kernelExisted = rigRepo.findUnarchivedRigsByName("kernel").length > 0; } catch { /* read as new: the guidance is only recorded */ }
   try {
-    const { bootKernelIfNeeded } = await import("./domain/kernel-boot.js");
+    const { bootKernelIfNeeded, kernelBootRetry } = await import("./domain/kernel-boot.js");
+    const { KernelBootTracker } = await import("./domain/kernel-boot-tracker.js");
     const degradedRaw = readOpenRigEnv("OPENRIG_KERNEL_DEGRADED_MS");
     const degradedTimeoutMs = degradedRaw && /^\d+$/.test(degradedRaw)
       ? parseInt(degradedRaw, 10)
       : undefined;
-    kernelBootTracker = await bootKernelIfNeeded({
+    // One tracker for the daemon's life: a boot that stopped at auth_blocked runs again on it (retryKernelBoot, with these
+    // same deps), so every status reader sees it move.
+    const kernelBootDeps: import("./domain/kernel-boot.js").KernelBootDeps & { tracker: import("./domain/kernel-boot-tracker.js").KernelBootTracker } = {
+      // The daemon's one tracker carries why this home's seats run on a tmux server of its own (the boot no longer makes it).
+      tracker: new KernelBootTracker({ eventBus, sessionRegistry, rigRepo, degradedTimeoutMs,
+        ...(tmuxSelection?.automatic && tmuxSelection.note ? { tmuxServerNote: tmuxSelection.note } : {}) }),
       rigRepo,
       sessionRegistry,
       eventBus,
@@ -1818,7 +1839,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         restoreExistingRigUnattended({ rigRepo, snapshotRepo, snapshotCapture, restoreOrchestrator, runtimeAdapters: runtimeAdaptersMap, tmuxAdapter }, rigId, (p) => fs.existsSync(p), interrupted),
       probeKernelSession: (name) => tmuxAdapter.probeSession(name),
       detachedAtStart,
-    });
+      ...(tmuxSelection?.automatic && tmuxSelection.note ? { tmuxServerNote: tmuxSelection.note } : {}),
+    };
+    kernelBootTracker = await bootKernelIfNeeded(kernelBootDeps);
+    retryKernelBoot = kernelBootRetry(kernelBootDeps);
     try {
       // eslint-disable-next-line no-console
       console.log(`kernel-boot: tracker-state=${kernelBootTracker.getStatus().kernelState}`);
@@ -1890,13 +1914,15 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     codexHome: configuredCodexHome,
     resolveCodexObservationHome: (sessionName, pass) => {
       // One lister per seat; share the adapter's base identity so home and readiness checks
-      // can reuse a table while every post-capture recheck still starts a later observation.
+      // can reuse a table. The post-read recheck takes only a table begun after its own call, so after the home read and
+      // its second pane lookup; in a gathered poll the seats waiting at that point share one such table.
       const listProcesses = pass?.lister(defaultListProcessesOrThrow);
       return codexObservationHomeForSession(db, sessionName, {
         cache: codexObservationHomes,
         observe: async (target, fresh) => {
           const observed = await observeCodexPaneProcess({ target, tmux: tmuxAdapter,
-            listProcesses: listProcesses ?? (() => fresh ? modelCensus.listFresh() : modelCensus.list()) });
+            listProcesses: listProcesses ? () => listProcesses({ begunAfterCall: fresh === true })
+              : () => fresh ? modelCensus.listFresh() : modelCensus.list() });
           return observed ? { pid: observed.process.pid, fingerprint: observed.fingerprint } : null;
         },
         readHome: async pid => (await readRunningCodexHomes([pid])).get(pid),
@@ -2290,6 +2316,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     serviceOrchestrator,
     composeAdapter,
     kernelBootTracker,
+    retryKernelBoot,
     specReviewService,
     specLibraryService: (() => {
       const userSpecsRoot = userSpecLibraryRoot;
@@ -2787,7 +2814,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     const herdrAppHcEnv = hcEnv();
     const herdrApp = await createHerdrAppProviders({
       herdrAppDir,
-      daemonInstance: createHash("sha256").update(nodePath.resolve(OPENRIG_HOME)).digest("hex").slice(0, 12),
+      daemonInstance: homeInstanceId(OPENRIG_HOME),
       hcEnv: herdrAppHcEnv,
       hc: createHcRunner({ env: herdrAppHcEnv }),
       defaultAppHome: () => resolveHerdrAppHome(process.env),

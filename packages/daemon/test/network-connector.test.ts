@@ -380,7 +380,7 @@ describe("network connector", () => {
     expect(after).toEqual([
       "The requester gets back only this item's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. The connector does not copy other notes, unrelated items or files to the hub.",
       `Put in your answer only what this network's standing instructions allow: rig queue show ${instructions} reads them.`,
-      `Answer by closing this item with your result: rig queue update ${local!.qitemId} --state done --closure-reason no-follow-on --resolution "<your answer>".`,
+      `Answer by closing this item with your result: write it to a file (not through a shell), then run rig queue update ${local!.qitemId} --state done --closure-reason no-follow-on --resolution-file <that file>. The file is read as written, so nothing in your answer is run or changed. If that rig has no --resolution-file, put the answer in single quotes after --resolution instead, writing each ' in it as '\\''.`,
       "This request comes from inside your network: your own team asked for it. Do it as you would a request from your own person, within those standing instructions.",
       `If you need a decision or an OK before you act (a commit, a change outside what was asked, anything you'd ask your person about), ask the requester: rig network request --requester-of ${local!.qitemId} --id <question-id> --body-file <question-file>. Its person answers there; on a supporting hub this keeps this same work blocked on the question receipt. Never ask only in your own pane or a private note: nobody on the network sees those. An unsupported hub writes no question or wait; keep the work open and report that limit. Never substitute your own answer for the person's decision.`,
       "OpenRig returns the resolution to the hub item.",
@@ -3313,6 +3313,28 @@ describe("network connector", () => {
       const wakes = (id: string) => (db.prepare("SELECT outbox_id FROM outbox_entries WHERE audit_pointer = ?").all(id) as unknown[]).length;
       beforeEach(() => repo.attachOutbox(new OutboxHandler(db)));
 
+      // A caller that reads the request's own outcome (an app mirroring a question to a person) can file it without a
+      // continuation, so no seat holds a parked resume item for work it never asked for, and the answer wakes no one.
+      it("a request filed with continuation: false parks no continuation, and its answer wakes no one", async () => {
+        const b = bind();
+        const result = await originateNetworkRequest(deps, b, { peer: PEER, requestId: "req-no-follow", body: "Which day?", continuation: false });
+        expect(continuations("req-no-follow")).toHaveLength(0);
+        expect(result.continuationQitemId).toBeUndefined();
+        answer(result.hubQitemId, { state: "done", resolution: "Saturday" });
+        await runNetworkBindingPass(deps, b);
+        expect(repo.getById("req-no-follow")).toMatchObject({ state: "done", resolution: "Saturday" });
+        expect(continuations("req-no-follow")).toHaveLength(0);
+        expect(wakes("req-no-follow")).toBe(0);
+      });
+
+      // Only a literal false skips it: any other value (a string, a number, null, an object) keeps the default, a continuation as before.
+      it.each([["the string false", "false"], ["zero", 0], ["null", null], ["an object", { continuation: false }]])("continuation as %s keeps the default continuation", async (_label, value) => {
+        const b = bind(), id = `req-default-${String(_label).replace(/\W+/g, "-")}`;
+        const result = await originateNetworkRequest(deps, b, { peer: PEER, requestId: id, body: "Which day?", continuation: value });
+        expect(continuations(id)).toHaveLength(1);
+        expect(result.continuationQitemId).toBe(continuations(id)[0].qitemId);
+      });
+
       it("parks one continuation under the bound seat before dispatch, not the caller address", async () => {
         const b = bind();
         hub.afterCreate = () => {
@@ -4160,6 +4182,18 @@ describe("network connector", () => {
       expect(res.status).toBe(201);
       expect(await res.json()).toMatchObject({ localQitemId: "req-6", hubQitemId: networkHubRequestId(b, "req-6"), peer: PEER, state: "sent" });
       expect(hub.tokens.at(-1)).toBe("tok-1");
+      // The route passes continuation on: false files the request with no continuation; any other value keeps the default.
+      const bare = await app.request(`/api/network/bindings/${b.id}/requests`, { method: "POST",
+        headers: { "content-type": "application/json" }, body: JSON.stringify({ peer: PEER, requestId: "req-6b", body: "Which day?", continuation: false }) });
+      expect(bare.status).toBe(201);
+      expect((await bare.json()).continuationQitemId).toBeUndefined();
+      expect(repo.list({ limit: 500 }).filter(item => item.tags?.includes("network-request:req-6b"))).toHaveLength(0);
+      // Any value but a literal false keeps the default: the request is recorded with its continuation, as without the field.
+      const other = await app.request(`/api/network/bindings/${b.id}/requests`, { method: "POST",
+        headers: { "content-type": "application/json" }, body: JSON.stringify({ peer: PEER, requestId: "req-6c", body: "Which day?", continuation: "false" }) });
+      expect(other.status).toBe(201);
+      expect((await other.json()).continuationQitemId).toBeTruthy();
+      expect(repo.list({ limit: 500 }).filter(item => item.tags?.includes("network-request:req-6c"))).toHaveLength(1);
     });
 
     // The account gives a binding a new key as a new credential revision, and the earlier revision's file is removed.
