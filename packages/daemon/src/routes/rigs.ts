@@ -625,6 +625,7 @@ rigsRoutes.post("/:id/attach-self", async (c) => {
       return c.json(result, 404);
     case "runtime_required":
       return c.json(result, 400);
+    case "rename_committed_moves_pending":
     case "address_conflict":
     case "already_bound":
     case "duplicate_logical_id":

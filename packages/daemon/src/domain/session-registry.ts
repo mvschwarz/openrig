@@ -11,7 +11,7 @@ import type { ClaudeLaunchedProcess, ClaudeResumeRotation } from "./native-proce
 import { parseClaudeLaunchRecord, type ClaudeLaunchRecord } from "./claude-launch-record.js";
 import { reusedStatement } from "../db/reused-statement.js";
 import { launchAttemptAt, readLaunchResult } from "./community-harness-launch-result.js";
-import { assertNoPendingSeatAddressReuse } from "./seat-rename-paths.js";
+import { assertNoPendingSeatAddressReuse, pendingSeatRenameError } from "./seat-rename-paths.js";
 import type { SessionContinuity, SessionRecap } from "./native-session-history.js";
 
 // GHOST-STAGE atom-B (P12 3548d8eb) — the occupant-generation tenure.
@@ -353,6 +353,8 @@ export class SessionRegistry {
    * cannot race two launches into advertising the same address. Reconnecting
    * this same node is not a clash. No binding or record is renamed here. */
   assertAddressAvailable(nodeId: string, sessionName: string, tmux = true): void {
+    const pending = pendingSeatRenameError(this.db, nodeId, sessionName);
+    if (pending) throw pending;
     const node = this.db.prepare(`SELECT n.logical_id, r.name FROM nodes n JOIN rigs r ON r.id=n.rig_id WHERE n.id=?`)
       .get(nodeId) as { logical_id: string; name: string } | undefined;
     if (!node) return; // the existing FK/registration error owns an unknown node

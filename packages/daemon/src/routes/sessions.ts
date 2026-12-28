@@ -781,6 +781,7 @@ sessionAdminRoutes.post("/:sessionName/reconcile", terminalAuthGuard(), async (c
       case "node_not_found":
       case "rig_not_found":
         return c.json(outcome, 404);
+      case "rename_committed_moves_pending":
       case "node_mismatch":
         return c.json(outcome, 409);
       default:

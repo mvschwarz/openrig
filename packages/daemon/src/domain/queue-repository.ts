@@ -4811,11 +4811,11 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
   }
 
   /** The question's recorded destination owns follow-ups, including after a staged delivery or a historical close. */
-  private lateAnswerLead(late: LateAnswerRecord): string {
+  private lateAnswerLead(late: LateAnswerRecord): string | null {
     const owner = detectTable(this.db, "queue_seat_owners") ? this.db.prepare(
       "SELECT destination_node_id AS nodeId FROM queue_seat_owners WHERE qitem_id=?").get(late.question_id) as
       { nodeId: string | null } | undefined : undefined;
-    return this.retainedSeatAddress(late.question_id, late.lead, owner, "destination");
+    return this.currentRecordedSeatAddress(late.lead, owner);
   }
 
   private lateAnswerForDelivery(id: string): LateAnswerRecord | undefined {
@@ -4988,15 +4988,18 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
   private lateAnswerFollowUp(late: LateAnswerRecord): QueueItem | null {
     const followUp = this.getById(`${late.delivery_id}-follow-up`);
     if (followUp?.sourceSession !== OPENRIG_SENDER) return null;
-    const owner = this.db.prepare("SELECT destination_node_id AS nodeId FROM queue_seat_owners WHERE qitem_id=?")
-      .get(followUp.qitemId) as { nodeId: string | null } | undefined;
-    return this.retainedSeatAddress(followUp.qitemId, followUp.destinationSession, owner, "destination") === this.lateAnswerLead(late) ? followUp : null;
+    const ownerOf = (id: string) => detectTable(this.db, "queue_seat_owners") ? this.db.prepare(
+      "SELECT destination_node_id AS nodeId FROM queue_seat_owners WHERE qitem_id=?").get(id) as { nodeId: string | null } | undefined : undefined;
+    const owner = ownerOf(followUp.qitemId), leadOwner = ownerOf(late.question_id);
+    if (owner?.nodeId && leadOwner?.nodeId) return owner.nodeId === leadOwner.nodeId ? followUp : null;
+    const lead = this.lateAnswerLead(late);
+    return lead !== null && this.currentRecordedSeatAddress(followUp.destinationSession, owner) === lead ? followUp : null;
   }
 
   private createLateAnswerFollowUp(late: LateAnswerRecord): PersistedEvent | undefined {
     const id = `${late.delivery_id}-follow-up`;
     const lead = this.lateAnswerLead(late);
-    if (this.getById(id) || !this.canRecordDestination(lead)) return undefined;
+    if (this.getById(id) || lead === null || !this.canRecordDestination(lead)) return undefined;
     return this.createWithinTransaction({ qitemId: id, sourceSession: OPENRIG_SENDER, destinationSession: lead,
       summary: "Follow up on a question after its caller stopped waiting",
       body: `Check the answer and delivery status for ${late.question_id}. Record an answer on the question as usual. To send its first update manually, use ${late.delivery_id}. If that update already holds earlier or different text, check its receipt before deciding how to send a correction.`,
@@ -5040,6 +5043,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
       return event ? [event] : [];
     }
     if (!reopenSettled || !late.queued || followUp.state !== "done") return [];
+    if (this.lateAnswerLead(late) === null) return []; // Absence is normal for automatic recovery; never reactivate a missing owner.
     // Recovery can reopen our own automatic close. A lead who later finished the manual follow-up owns that decision.
     if (recipient !== "registered" && this.closingTransition(followUp.qitemId, "done")?.actorSession !== OPENRIG_SENDER) return [];
     return this.updateInTransactionalContext({ qitemId: followUp.qitemId, actorSession: OPENRIG_SENDER,
@@ -5073,6 +5077,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     if (answer === null) return undefined;
     return this.db.transaction(() => {
       const lead = this.lateAnswerLead(late);
+      if (lead === null) return undefined;
       const staged = this.createWithinTransaction({ qitemId: late.delivery_id, sourceSession: lead,
         destinationSession: late.recipient, humanIntent: "update", body: answer, summary: "Answer to your question",
         chainOfRecord: [item.qitemId] });
@@ -11104,22 +11109,31 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     this.eventBus.registerPersistedWithinActiveEnvelope(event);
   }
 
+  /** Read-side absence is normal: a removed, archived or ambiguously named seat has no current recipient. */
+  private currentRecordedSeatAddress(address: string, owner: { nodeId: string | null } | undefined): string | null {
+    if (owner?.nodeId) {
+      if (!this.db.prepare("SELECT 1 FROM nodes n JOIN rigs r ON r.id=n.rig_id WHERE n.id=? AND r.archived_at IS NULL").get(owner.nodeId)) return null;
+      if (!detectTable(this.db, "seat_address_releases")
+        || !this.db.prepare("SELECT 1 FROM seat_address_releases WHERE node_id=? LIMIT 1").get(owner.nodeId)) return address;
+      return addressOfSeatNode(this.db, owner.nodeId);
+    }
+    if (!owner && detectTable(this.db, "seat_address_releases")
+      && this.db.prepare("SELECT 1 FROM seat_address_releases WHERE address=? LIMIT 1").get(address)) return null;
+    return address;
+  }
+
   /** Resolve only an explicit rename. Closed records stay historical until work becomes live again; an ordinary
    * rig replacement keeps main's route behavior. A present null pin is new unbound intent, not unknown legacy. */
   private retainedSeatAddress(qitemId: string, address: string, owner: { nodeId: string | null } | undefined,
     kind: "destination" | "return_route"): string {
     const recovery = ` Create a successor with rig queue create --destination <seat> --return-route <address> --body-file <file>; `
       + `verify its id, then if the old row is open supersede it with rig queue update ${qitemId} --state canceled --closure-reason superseded --closure-target <new-id>.`;
-    if (owner?.nodeId) {
-      if (!this.db.prepare("SELECT 1 FROM seat_address_releases WHERE node_id=? LIMIT 1").get(owner.nodeId)) return address;
-      const current = addressOfSeatNode(this.db, owner.nodeId);
-      if (!current) throw new QueueRepositoryError(`${kind}_seat_unavailable`, `The recorded ${kind === "destination" ? "destination" : "return"} seat has no current address.` + recovery);
-      return current;
-    }
-    if (!owner && this.db.prepare("SELECT 1 FROM seat_address_releases WHERE address=? LIMIT 1").get(address)) {
-      throw new QueueRepositoryError(`${kind}_identity_unknown`, "This legacy name was released and its owner is unknown." + recovery);
-    }
-    return address;
+    if (owner?.nodeId && !this.db.prepare("SELECT 1 FROM seat_address_releases WHERE node_id=? LIMIT 1").get(owner.nodeId)) return address;
+    const current = this.currentRecordedSeatAddress(address, owner);
+    if (current !== null) return current;
+    throw new QueueRepositoryError(`${kind}_${owner?.nodeId ? "seat_unavailable" : "identity_unknown"}`,
+      (owner?.nodeId ? `The recorded ${kind === "destination" ? "destination" : "return"} seat has no current address.`
+        : "This legacy name was released and its owner is unknown.") + recovery);
   }
 
   /** A historical source keeps its display spelling; its successor inherits the recorded identity. */

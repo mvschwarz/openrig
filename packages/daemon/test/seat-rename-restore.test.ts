@@ -41,7 +41,7 @@ describe("restoring a recorded same-node rename from an older snapshot", () => {
   afterEach(() => { clearAllTranscriptRotationsForTest(); db.close(); rmSync(home, { recursive: true, force: true }); });
 
   async function setup(runtime: "claude-code" | "codex", recorded = true, interruptedFolder = false, nativeFiles = false,
-    options: { companions?: boolean; unchanged?: boolean } = {}) {
+    options: { companions?: boolean; unchanged?: boolean; retainedEarlierSession?: boolean } = {}) {
     const rigRepo = new RigRepository(db), sessionRegistry = new SessionRegistry(db), eventBus = new EventBus(db);
     const snapshotRepo = new SnapshotRepository(db), checkpointStore = new CheckpointStore(db);
     const rig = rigRepo.createRig("rename-test");
@@ -64,6 +64,11 @@ describe("restoring a recorded same-node rename from an older snapshot", () => {
       return { node: current, session: occupant };
     }) : [];
     const saved = rigRepo.getRig(rig.id)!;
+    const retainedEarlierSession = options.retainedEarlierSession ? sessionRegistry.registerSession(node.id, "dev-worker@rename-test") : undefined;
+    if (retainedEarlierSession) {
+      sessionRegistry.updateResumeToken(retainedEarlierSession.id, "codex_id", "current-conversation");
+      sessionRegistry.markIntentionallyStopped(retainedEarlierSession.id);
+    }
     const snapshot = snapshotRepo.createSnapshot(rig.id, "manual", { rig: saved.rig, nodes: saved.nodes, edges: saved.edges,
       sessions: sessionRegistry.getSessionsForRig(rig.id), checkpoints: {}, nodeStartupContext: {
         [node.id]: { runtime, projectionEntries: [], resolvedStartupFiles: [], startupActions: [
@@ -129,7 +134,7 @@ describe("restoring a recorded same-node rename from an older snapshot", () => {
     const teardown = new RigTeardownOrchestrator({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux, snapshotCapture });
     const restore = new RestoreOrchestrator({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, snapshotCapture,
       checkpointStore, nodeLauncher, tmuxAdapter: tmux, claudeResume, codexResume, transcriptStore, listProcesses: async () => [] });
-    return { rig, node, session, resumeType, snapshot, snapshotRepo, sessionRegistry, rigRepo, restore, resume, tmux, adapter, tree, snapshotCapture,
+    return { rig, node, session, retainedEarlierSession, resumeType, snapshot, snapshotRepo, sessionRegistry, rigRepo, restore, resume, tmux, adapter, tree, snapshotCapture,
       nodeLauncher, preparation, oldName, newName, transcriptRoot, guard, lifecycle, teardown, queue, companions, rename };
   }
 
@@ -486,11 +491,9 @@ describe("restoring a recorded same-node rename from an older snapshot", () => {
   });
 
   it.each([false, true])("failed recovery leaves earlier detached sessions and kernel-clear events untouched, kernel=%s", async kernel => {
-    const f = await setup("codex", true, true);
+    const f = await setup("codex", true, true, false, { retainedEarlierSession: true });
     f.sessionRegistry.updateStatus(f.session.id, "detached");
-    const latest = f.sessionRegistry.registerSession(f.node.id, f.newName);
-    f.sessionRegistry.updateResumeToken(latest.id, "codex_id", "current-conversation");
-    f.sessionRegistry.markIntentionallyStopped(latest.id);
+    const latest = f.retainedEarlierSession!;
     mkdirSync(f.tree("build-worker"));
     const sessionsBefore = db.prepare("SELECT * FROM sessions ORDER BY id").all();
     const eventsBefore = db.prepare("SELECT * FROM events ORDER BY seq").all();

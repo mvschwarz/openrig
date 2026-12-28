@@ -3150,7 +3150,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
             qitemId: noticeRow.qitemId,
             fromSession: "stuck-sweep@system",
             toSession: target,
-            body: `${noticeRow.body}\n\nOriginal notice destination ${noticeRow.destinationSession} references a missing rig. This notice was handed off to ${target}.`,
+            body: `${noticeRow.body}\n\nOriginal notice destination ${noticeRow.destinationSession} no longer receives this group's notice. This notice was handed off to ${target}.`,
             summary: noticeRow.summary,
             evidenceRef: noticeRow.evidenceRef,
           });
@@ -3228,8 +3228,13 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       if (openNotice) {
         const noticeRow = indexed(() => deps.queueRepo.getById(openNotice.qitemId, { waiting: false }));
         if (noticeRow && ["pending", "in-progress", "blocked"].includes(noticeRow.state)) {
+          const creatorChanged = reachableNoticeTarget(group.creator, group.destination)
+            && (!noticeRow.handedOffFrom || noticeRow.sourceSession === "stuck-sweep@system")
+            && noticeRow.destinationSession !== group.creator && !isHumanTarget(noticeRow.destinationSession)
+            && ![(deps.resolveRecoveryAgentSeat ?? resolveRecoveryAgentSeat)(), (deps.resolveOperatorSeat ?? resolveOperatorSeat)()]
+              .includes(noticeRow.destinationSession);
           if (noticeRow.state === "pending" && !noticeRow.claimedAt
-            && missingRig(noticeRow.destinationSession) && !deliveryHeld(noticeRow)) {
+            && (missingRig(noticeRow.destinationSession) || creatorChanged) && !deliveryHeld(noticeRow)) {
             await recoverOrphanedUnroutableNotice(noticeRow, group.source, group.destination, groupKey, tag, group.creator, true);
             continue;
           }

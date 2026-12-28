@@ -1,3 +1,4 @@
+import { pendingSeatRenameError, SeatRenamePendingError } from "./seat-rename-paths.js";
 import type Database from "better-sqlite3";
 import type { RigRepository } from "./rig-repository.js";
 import type { PodRepository } from "./pod-repository.js";
@@ -38,7 +39,8 @@ export type SelfAttachFailureCode =
   | "runtime_required"
   | "runtime_mismatch"
   | "tmux_server_mismatch"
-  | "address_conflict";
+  | "address_conflict"
+  | "rename_committed_moves_pending";
 
 export type SelfAttachResult =
   | SelfAttachSuccess
@@ -142,6 +144,8 @@ export class SelfAttachService {
       return { ok: false, code: "node_not_found", error: `Logical ID '${opts.logicalId}' does not exist in rig` };
     }
 
+    const pending = pendingSeatRenameError(this.db, node.id);
+    if (pending) return { ok: false, code: pending.code, error: pending.message };
     const existingBinding = this.sessionRegistry.getBindingForNode(node.id);
     if (existingBinding) {
       return { ok: false, code: "already_bound", error: `Logical ID '${opts.logicalId}' is already bound` };
@@ -218,6 +222,7 @@ export class SelfAttachService {
       this.eventBus.notifySubscribers(result.event);
       return this.toSuccess(result.nodeId, result.logicalId, result.sessionId, result.sessionName, result.attachmentType, runtime);
     } catch (error) {
+      if (error instanceof SeatRenamePendingError) return { ok: false, code: error.code, error: error.message };
       if (error instanceof SessionAddressConflict) return { ok: false, code: "address_conflict", error: error.message };
       return { ok: false, code: "duplicate_logical_id", error: (error as Error).message };
     }
@@ -257,6 +262,7 @@ export class SelfAttachService {
       const result = attachTx();
       return this.finalizeAttach(args.rigName, result, args.runtime, args.cwd);
     } catch (error) {
+      if (error instanceof SeatRenamePendingError) return { ok: false, code: error.code, error: error.message };
       if (error instanceof SessionAddressConflict) return { ok: false, code: "address_conflict", error: error.message };
       return { ok: false, code: "already_bound", error: (error as Error).message };
     }
@@ -285,6 +291,7 @@ export class SelfAttachService {
       this.eventBus.notifySubscribers(result.event);
       return this.toSuccess(result.nodeId, result.logicalId, result.sessionId, result.sessionName, result.attachmentType, runtime);
     } catch (error) {
+      if (error instanceof SeatRenamePendingError) return { ok: false, code: error.code, error: error.message };
       if (error instanceof SessionAddressConflict) return { ok: false, code: "address_conflict", error: error.message };
       return { ok: false, code: "already_bound", error: (error as Error).message };
     }

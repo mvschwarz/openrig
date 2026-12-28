@@ -1,6 +1,7 @@
 import { lstatSync, renameSync, openSync, fsyncSync, closeSync, accessSync, constants, type Stats } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import type Database from "better-sqlite3";
+import { shellQuote } from "../adapters/shell-quote.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { parseSessionName } from "./session-name.js";
 import { applySeatRenameConfigMove, readSeatRenameConfigMove, type SeatRenameConfigMove } from "./seat-rename-config.js";
@@ -119,6 +120,28 @@ export function hasPendingSeatRenamePaths(db: Database.Database, nodeId: string)
     && !!db.prepare("SELECT 1 FROM seat_renames WHERE node_id=? AND path_moves_pending=1").get(nodeId);
 }
 
+export class SeatRenamePendingError extends Error {
+  readonly code = "rename_committed_moves_pending";
+  constructor(readonly renameId: string, readonly retryCommand: string) {
+    super(`The seat has an unfinished rename (${renameId}); its recorded moves must finish before attaching or starting it. Retry: ${retryCommand}`);
+  }
+}
+
+/** Admission only; the native rename/start lifecycle owns finishing the recorded moves. */
+export function pendingSeatRenameError(db: Database.Database, nodeId: string, address?: string): SeatRenamePendingError | null {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='seat_renames'").get()) return null;
+  const row = db.prepare(`SELECT rename_id,from_session,to_logical_id,request_json FROM seat_renames
+    WHERE path_moves_pending=1 AND (node_id=? OR from_session=? OR to_session=?) ORDER BY seq LIMIT 1`)
+    .get(nodeId, address ?? null, address ?? null) as { rename_id: string; from_session: string; to_logical_id: string; request_json: string } | undefined;
+  if (!row) return null;
+  let request: { reason?: unknown; actor?: unknown } = {};
+  try { request = JSON.parse(row.request_json) ?? {}; } catch { /* The pending receipt still refuses admission. */ }
+  const retry = `rig seat rename ${shellQuote(row.from_session)} --to ${shellQuote(row.to_logical_id)} --rename-id ${shellQuote(row.rename_id)}`;
+  const audit = typeof request.reason === "string" && typeof request.actor === "string"
+    ? ` --reason ${shellQuote(request.reason)} --operator ${shellQuote(request.actor)}` : "";
+  return new SeatRenamePendingError(row.rename_id, retry + audit);
+}
+
 /** The receipt commits first. Retry/start finishes the short list before a launch. If a move's acknowledgement was
  * lost, its destination's exact recorded identity proves completion; no artifact is moved twice or silently replaced. */
 export function finishPendingSeatRenamePaths(db: Database.Database, nodeId: string,
@@ -162,8 +185,6 @@ export function assertNoPendingSeatPathReuse(db: Database.Database, rigId: strin
 
 /** Includes claimed/external physical sessions, whose name need not match their node's logical id. */
 export function assertNoPendingSeatAddressReuse(db: Database.Database, address: string): void {
-  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='seat_renames'").get()) return;
-  if (db.prepare("SELECT 1 FROM seat_renames WHERE from_session=? AND path_moves_pending=1").get(address)) {
-    throw new Error("The old seat path still belongs to an unfinished rename. Retry that rename or start its node before reusing the name.");
-  }
+  const pending = pendingSeatRenameError(db, "", address);
+  if (pending) throw pending;
 }

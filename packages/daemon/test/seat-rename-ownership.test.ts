@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { Hono } from "hono";
+import { queueRoutes } from "../src/routes/queue.js";
 import type Database from "better-sqlite3";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -126,6 +128,50 @@ describe("rename preserves the owner of returns and publishes committed work", (
       expect(qa.getById(status.deliveryId)).toMatchObject({ sourceSession: NEW, body: answer });
     }
   });
+
+  it.each(["removed", "archived", "legacy", "old schema"].flatMap(gone => [false, true].map(priorFollowUp => ({ gone, priorFollowUp }))))(
+    "keeps reads, stops and the whole sweep usable with no current lead: $gone / prior=$priorFollowUp", async ({gone, priorFollowUp}) => {
+      const person = "alex@external";
+      let eligible = true;
+      const qa = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: eligible ? [
+        { entityId: "alex", class: "human" as const, address: person, displayName: "Alex", connectorBindings: [], prefs: {} }
+      ] : [] }) });
+      qa.attachOutbox(new OutboxHandler(db));
+      const question = await qa.create({ sourceSession: PEER, destinationSession: OLD, body: "Question", nudge: false,
+        identityProvenance: "principal:v1", identityPrincipal: "fixture", lateAnswerRecipient: person, answerConversation: { id: "fixture", position: 0 } });
+      const stop = () => qa.stopLateAnswerWait(question.qitemId, PEER, "fixture", person);
+      if (priorFollowUp) stop();
+      qa.update({ qitemId: question.qitemId, actorSession: OLD, identityProvenance: "transport:v1", state: "done",
+        closureReason: "no-follow-on", resolution: "Recorded answer" });
+      const { delivery_id: deliveryId } = db.prepare("SELECT delivery_id FROM queue_late_answers WHERE question_id=?").get(question.qitemId) as { delivery_id: string };
+      await rename();
+      if (gone === "removed") rigs.deleteNode(nodeId);
+      else if (gone === "archived") rigs.archiveRig(rigId);
+      else if (gone === "old schema") db.exec("DROP TABLE queue_seat_owners");
+      else db.prepare("DELETE FROM queue_seat_owners WHERE qitem_id IN (?,?)").run(question.qitemId, `${deliveryId}-follow-up`);
+      eligible = false;
+      const app = new Hono();
+      app.use("*", async (c, next) => { c.set("queueRepo" as never, qa); c.set("eventBus" as never, bus); await next(); });
+      app.route("/api/queue", queueRoutes());
+      const response = await app.request(`/api/queue/${question.qitemId}`);
+      expect(response.status).toBe(200);
+      expect((await response.json()).lateAnswer).toMatchObject({ state: "manual-required", hasAnswer: true });
+      expect(stop()).toMatchObject({ state: "manual-required" });
+      const key = (db.prepare("SELECT conversation_key FROM queue_answer_questions WHERE question_id=?").get(question.qitemId) as { conversation_key: string }).conversation_key;
+      expect(qa.stopAnswerConversation(key, { id: "fixture", principal: "fixture", caller: PEER }, person, () => {})).toEqual([{ qitemId: question.qitemId, followUp: "recorded" }]);
+      expect(db.prepare("SELECT stopped FROM queue_late_answers WHERE question_id=?").get(question.qitemId)).toEqual({ stopped: 1 });
+      const peer = sessions.getSessionsForRig(rigs.findRigsByName("other")[0]!.id)[0]!;
+      sessions.updateStatus(peer.id, "running");
+      sessions.updateBinding(peer.nodeId, { tmuxSession: PEER, tmuxPane: "%healthy" });
+      const healthy = await qa.create({ sourceSession: PEER, destinationSession: PEER, body: "Other owed work", nudge: false });
+      const result = await runStuckSweep({ db, queueRepo: qa, status: createStuckSweepStatus(), now: new Date(Date.now() + 90 * 60_000),
+        isRegisteredHost: () => false, resolveRecoveryAgentSeat: () => PEER, resolveOperatorSeat: () => null, log: () => {} });
+      expect(result.outcome, JSON.stringify(result)).not.toBe("failed");
+      expect(result.findings.some(f => f.action === "created")).toBe(true);
+      expect(qa.list({ limit: 100 }).some(row => row.tags?.includes(STUCK_SWEEP_FINDING_TAG) && (row.body.includes(healthy.qitemId) || row.body.includes("worker@gone"))),
+        JSON.stringify({ result, notices: qa.list({ limit: 100 }).filter(row => row.tags?.includes(STUCK_SWEEP_FINDING_TAG)).map(row => ({ id: row.qitemId, body: row.body })) })).toBe(true);
+      expect(qa.getById(`${deliveryId}-follow-up`)?.state ?? null).toBe(priorFollowUp ? "done" : null);
+    });
 
   it.each(["reader", "disposition"])("carries the stream %s by identity while preserving applied history", async kind => {
     subscribe(db, { readerSession: OLD, hintTags: ["ci"], actor: OLD }, "2026-12-01T00:00:00Z");
@@ -405,6 +451,37 @@ describe("rename preserves the owner of returns and publishes committed work", (
       expect(queue.getById(notice!.qitemId)!.body).toContain(other.qitemId);
     }
     if (originalNotice) expect(queue.getById(originalNotice)!.state).toBe("done");
+  });
+
+  it.each(["unclaimed", "claimed", "operator", "person"])("keeps a standing unreachable notice with the current creator unless held: %s", async held => {
+    const first = await queue.create({ sourceSession: OLD, destinationSession: "worker@gone", body: "First obligation", nudge: false });
+    stampCreator(first.qitemId, nodeId, "first-notice-generation");
+    await rename();
+    const later = add("demo", "dev.maker");
+    for (const rig of rigs.listRigs()) for (const session of sessions.getSessionsForRig(rig.id)) {
+      sessions.updateStatus(session.id, "running");
+      sessions.updateBinding(session.nodeId, { tmuxSession: session.sessionName, tmuxPane: `%${session.nodeId}` });
+    }
+    const sweepQueue = new QueueRepository(db, bus, { validateRig: name => name !== "gone",
+      resolveSessionAddresses: address => sessions.sessionAddresses(address) });
+    sweepQueue.attachOutbox(new OutboxHandler(db));
+    const sweep = () => runStuckSweep({ db, queueRepo: sweepQueue, status: createStuckSweepStatus(), now: new Date(Date.now() + 90 * 60_000),
+      isRegisteredHost: () => false, resolveRecoveryAgentSeat: () => PEER, resolveOperatorSeat: () => held === "operator" ? NEW : null, log: () => {} });
+    expect((await sweep()).outcome).not.toBe("failed");
+    const original = queue.list({ limit: 100 }).find(row => row.tags?.includes(STUCK_SWEEP_FINDING_TAG) && row.destinationSession === NEW)!;
+    expect(original).toBeDefined();
+    if (held === "claimed") queue.update({ qitemId: original.qitemId, actorSession: NEW, state: "in-progress" });
+    if (held === "person") db.prepare("UPDATE queue_items SET destination_session='human@kernel' WHERE qitem_id=?").run(original.qitemId);
+    queue.update({ qitemId: first.qitemId, actorSession: NEW, state: "done", closureReason: "no-follow-on" });
+    const second = await queue.create({ sourceSession: OLD, destinationSession: "worker@gone", body: "Later holder obligation", nudge: false });
+    stampCreator(second.qitemId, later.id, "later-notice-generation");
+    const result = await sweep();
+    expect(result.outcome, JSON.stringify(result)).not.toBe("failed");
+    if (held === "unclaimed") {
+      expect(queue.getById(original.qitemId)?.state).toBe("handed-off");
+      expect(queue.list({ limit: 100 }).find(row => row.handedOffFrom === original.qitemId)).toMatchObject({ destinationSession: OLD, state: "pending" });
+    } else expect(queue.getById(original.qitemId)).toMatchObject({ state: held === "claimed" ? "in-progress" : "pending",
+      destinationSession: held === "person" ? "human@kernel" : NEW });
   });
 
   it.each([false, true])("account erasure removes a surviving released return before deleting its releases, removed node=%s", async removed => {

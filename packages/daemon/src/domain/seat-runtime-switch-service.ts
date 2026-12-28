@@ -1,3 +1,4 @@
+import { pendingSeatRenameError, SeatRenamePendingError } from "./seat-rename-paths.js";
 import { ActivityGrantStore } from "./activity-grants.js";
 import { openStagedAsk, withdrawStagedSuccessorAsks } from "./runner-permissions.js";
 import { isHumanSeatSessionRef } from "./session-name.js";
@@ -320,6 +321,8 @@ export class SeatRuntimeSwitchService {
     // The seat's address (pod-member@rig): every direction below names it, and seat status resolves it to this node. No other
     // seat can hold it as a tmux name (registration refuses that), unlike the dotted logical-id spelling.
     const seatRef = `${node.logicalId.replace(/\./g, "-")}@${status.status.rig_name}`;
+    const pending = pendingSeatRenameError(db, node.id);
+    if (pending) return refuse(pending.code, pending.message);
     const open = this.openSwitch(node.id);
     if (open) {
       return { ...refuse("runtime_switch_pending",
@@ -796,7 +799,8 @@ export class SeatRuntimeSwitchService {
           `The ${node.runtime} occupant still holds ${ctx.seatRef} by record. Recover with rig seat set-runtime ${ctx.seatRef} --recover.`), switchId: id, recoveryPending: true,
           ...(warnings.length ? { warnings } : {}), ...(stagedLimits ? { processLimits: stagedLimits } : {}) };
       }
-      return abandon(`The commit failed: ${(error as Error).message}.`);
+      const abandoned = await abandon(`The commit failed: ${(error as Error).message}.`);
+      return error instanceof SeatRenamePendingError ? { ...abandoned, code: error.code, message: error.message } : abandoned;
     }
     tmux.deliveryGuard?.rebindLifecycle(node.id);
     // psmux addresses a pane by its session's name: the renamed successor keeps the fresh standing its launch noted,

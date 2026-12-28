@@ -1,3 +1,4 @@
+import { pendingSeatRenameError, SeatRenamePendingError } from "./seat-rename-paths.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 import { resumeTypeForRuntime, validateResumeToken } from "./resume-token-validation.js";
 import { OutboxHandler } from "./outbox-handler.js";
@@ -375,6 +376,8 @@ export class ClaimService {
 
     const guard = this.tmuxAdapter?.deliveryGuard;
     if (guard && !guard.ownsLifecycle(node.id)) return guard.lifecycle([node.id], () => this.bind(opts));
+    const pending = pendingSeatRenameError(this.db, node.id);
+    if (pending) return { ok: false, code: pending.code, error: pending.message };
     const existingBinding = this.sessionRegistry.getBindingForNode(node.id);
     if (existingBinding?.tmuxSession) {
       return { ok: false, code: "already_bound", error: `Logical ID '${opts.logicalId}' is already bound` };
@@ -455,6 +458,7 @@ export class ClaimService {
 
       return { ok: true, nodeId, sessionId };
     } catch (err) {
+      if (err instanceof SeatRenamePendingError) return { ok: false, code: err.code, error: err.message };
       if (err instanceof SessionAddressConflict) return { ok: false, code: "address_conflict", error: err.message };
       return { ok: false, code: "claim_error", error: (err as Error).message };
     }
@@ -558,6 +562,9 @@ export class ClaimService {
     if (!rig) {
       return { ok: false, code: "rig_not_found", message: `Rig for node "${nodeRow.logical_id}" no longer exists.` };
     }
+
+    const pending = pendingSeatRenameError(this.db, nodeRow.id);
+    if (pending) return { ok: false, code: pending.code, message: pending.message };
 
     // 2. Verify a LIVE tmux session with the canonical name exists (read-only).
     if (!this.tmuxAdapter) {
@@ -687,6 +694,7 @@ export class ClaimService {
         },
       };
     } catch (err) {
+      if (err instanceof SeatRenamePendingError) return { ok: false, code: err.code, message: err.message };
       if (err instanceof SessionAddressConflict) return { ok: false, code: "address_conflict", message: err.message };
       return { ok: false, code: "reconcile_error", message: (err as Error).message };
     }
@@ -902,6 +910,7 @@ export class ClaimService {
 
       return { ok: true, nodeId, sessionId };
     } catch (err) {
+      if (err instanceof SeatRenamePendingError) return { ok: false, code: err.code, error: err.message };
       if (err instanceof SessionAddressConflict) return { ok: false, code: "address_conflict", error: err.message };
       return { ok: false, code: "claim_error", error: (err as Error).message };
     }

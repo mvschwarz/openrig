@@ -1,3 +1,4 @@
+import { pendingSeatRenameError, SeatRenamePendingError } from "./seat-rename-paths.js";
 import { contextSampleOwnership } from "./context-sample-ownership.js";
 import { z } from "zod";
 import { DeliveryGuardError } from "./seat-delivery-guard.js";
@@ -138,7 +139,7 @@ class RecoveryAttemptSuperseded extends Error {}
 /** #2861 item 2: finalization refusals after the successor is ready that can change (an owner or a session going away, a
  *  transient tmux probe or commit failure), so the attempt is recorded for `--recover`; the others would refuse it again.
  *  Not successor_tmux_absent: the seat's session is gone, so there is no successor left to adopt. */
-const RECOVERABLE_FINALIZE_CODES = new Set(["discovered_not_active", "successor_already_managed", "address_conflict",
+const RECOVERABLE_FINALIZE_CODES = new Set(["rename_committed_moves_pending", "discovered_not_active", "successor_already_managed", "address_conflict",
   "tmux_probe_failed", "handover_commit_failed"]);
 
 /** A bounded labeled-from-record recap of the predecessor's last exchanges + the record path,
@@ -242,6 +243,7 @@ const occupantGeneration = z.uuid();
 
 export type SeatHandoverResult =
   | OccupantCheckFailure
+  | { ok: false; code: "rename_committed_moves_pending"; message: string; guidance?: string; warnings?: string[] }
   | { ok: true; plan: SeatHandoverPlan }
   | { ok: true; result: SeatHandoverMutationResult }
   | { ok: false; code: "missing_reason" | "invalid_source" | "successor_creation_not_implemented" | "source_not_supported" | "resume_token_unavailable" | "fork_source_not_found"; message: string; guidance: string }
@@ -629,6 +631,8 @@ export class SeatHandoverService {
     if (guard && !guard.ownsLifecycle(node.id)) {
       return guard.lifecycle([node.id], () => this.handover(input));
     }
+    const pending = pendingSeatRenameError(this.db, node.id);
+    if (pending) return { ok: false, code: pending.code, message: pending.message };
     const latestSession = this.lookupLatestSession(node.id);
     if (!latestSession) {
       return {
@@ -647,6 +651,7 @@ export class SeatHandoverService {
         guidance: "Use an unclaimed discovered successor session." };
       try { this.sessionRegistry.assertAddressAvailable(node.id, latestSession.session_name); }
       catch (error) {
+        if (error instanceof SeatRenamePendingError) return { ok: false, code: error.code, message: error.message };
         if (!(error instanceof SessionAddressConflict)) throw error;
         return { ok: false, code: "address_conflict", message: error.message, guidance: "Choose another member name; no successor was started." };
       }
@@ -1980,6 +1985,7 @@ export class SeatHandoverService {
 
     try { this.sessionRegistry.assertAddressAvailable(input.node.id, discovered.tmuxSession); }
     catch (error) {
+      if (error instanceof SeatRenamePendingError) return fail({ ok: false, code: error.code, message: error.message });
       if (!(error instanceof SessionAddressConflict)) throw error;
       return fail({ ok: false, code: "address_conflict", message: error.message, guidance: "Choose another member name; this discovered session was not bound." });
     }
@@ -2715,6 +2721,7 @@ export class SeatHandoverService {
       }
       committed = outcome;
     } catch (err) {
+      if (err instanceof SeatRenamePendingError) return { ok: false, code: err.code, message: err.message };
       if (err instanceof RecoveryAttemptSuperseded && input.recovered) {
         closeHandoverAttempt(this.db, input.recovered.attempt.id, "abandoned", "another occupant took the seat during the recovery");
         return { ok: false, code: "handover_attempt_superseded",
