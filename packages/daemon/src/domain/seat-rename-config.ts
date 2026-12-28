@@ -2,7 +2,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { configPathFor, loadConfig, saveConfig, validateConfig, type SlackConnectorConfig } from "./gateway/slack/config.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { KERNEL_OPERATOR_SESSION } from "./default-receiver.js";
-import { STREAM_INTAKE_KERNEL_SEAT } from "./stream-intake.js";
+import { STREAM_INTAKE_KERNEL_SEAT } from "./stream-intake-target.js";
 
 // Only native fields that select a seat; never arbitrary labels, credentials or authored specs.
 const HOST_SEAT_SETTINGS = ["agents.operator_session", "agents.advisor_session", "workspace.operator_seat_name",

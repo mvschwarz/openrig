@@ -1,5 +1,5 @@
 import type { Context } from "hono";
-import { SeatRenameLifecycle } from "../domain/seat-rename-lifecycle.js";
+import { SeatRenameLifecycle, matchesSeatRenameRequest } from "../domain/seat-rename-lifecycle.js";
 import { SeatAddressIdentity } from "../domain/seat-address-identity.js";
 import type { RigRepository } from "../domain/rig-repository.js";
 import type { QueueRepository } from "../domain/queue-repository.js";
@@ -8,6 +8,7 @@ import type { TmuxAdapter } from "../adapters/tmux.js";
 import type { GatewaySubsystem } from "../domain/gateway/gateway-subsystem.js";
 import type { ClaudeCompactionEnforcer } from "../domain/claude-compaction-enforcer.js";
 import type { OccupantInvalidator } from "../domain/occupant-invalidator.js";
+import type { MissionControlReadLayer } from "../domain/mission-control/mission-control-read-layer.js";
 import type { TranscriptStore } from "../domain/transcript-store.js";
 import { SettingsStore } from "../domain/user-settings/settings-store.js";
 import { previewSeatRenameConfiguration, applySeatRenameConfigMove } from "../domain/seat-rename-config.js";
@@ -45,7 +46,10 @@ export async function renameSeat(c: Context, resolveSeat: (ref: string) => SeatR
     native: { home, transcriptsRoot: transcripts?.transcriptsRoot ?? getCompatibleOpenRigPath("transcripts"),
       applyConfigMove: (move, from, to) => applySeatRenameConfigMove(move, from, to, entry => gateway?.applySeatRenameMove(entry)),
       beforeMove: from => enforcer.invalidateOccupant(from),
-      invalidate: (from, to) => invalidator.invalidateRetiringOccupant({ retiringSessionName: from, successorSessionName: to }) },
+      invalidate: (from, to) => {
+        invalidator.invalidateRetiringOccupant({ retiringSessionName: from, successorSessionName: to });
+        (c.get("missionControlReadLayer" as never) as MissionControlReadLayer | undefined)?.applySeatRenameMove(from, to);
+      } },
   });
   try {
     const retried = !dryRun ? await service.retry({ renameId, source, to: body.to, reason, actor }) : null;
@@ -63,8 +67,7 @@ export async function renameSeat(c: Context, resolveSeat: (ref: string) => SeatR
   } catch (error) {
     const committed = dryRun ? undefined : repo.db.prepare("SELECT request_json,path_moves_pending FROM seat_renames WHERE rename_id=?").get(renameId) as { request_json: string; path_moves_pending: number } | undefined;
     const recorded = committed ? JSON.parse(committed.request_json) as Parameters<SeatRenameLifecycle["apply"]>[0] : undefined;
-    const sameRequest = recorded && [recorded.plan.nodeId,recorded.plan.from,recorded.plan.logicalId].includes(source)
-      && recorded.plan.to===body.to && recorded.reason===reason && recorded.actor===actor;
+    const sameRequest = recorded && matchesSeatRenameRequest(recorded, { source, to: body.to, reason, actor });
     if (committed?.path_moves_pending && sameRequest) return c.json({ ok: false, code: "rename_committed_moves_pending", renameId,
       retryCommand: seatRenameRetryCommand({ source, to: body.to, renameId, reason, actor }),
       message: `The seat was renamed; its recorded moves still need to finish. ${error instanceof Error ? error.message : "Retry the same rename."}` }, 409);

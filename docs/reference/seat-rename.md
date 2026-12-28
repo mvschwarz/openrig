@@ -42,15 +42,17 @@ If a later preflight fails, harmless identity pins can remain: they still name t
 Every saved session row using a released source address moves to the new name; other old spellings stay with the seat and are not freed.
 An open unanswered question carries its lead when that lead was its destination. Other leads, answered or closed questions, and historical closing names stay as written, so existing answers remain readable.
 Only a name the recorded node gave up in a rename follows that node. Other recorded names keep ordinary replacement behavior, including a renamed seat's current name after its node or rig is replaced.
-Stream subscriptions (including exact self-ID filter tags) and unapplied stream dispositions follow the renamed seat; other topic tags stay unchanged.
+Work inherited from a same-name predecessor also moves, unless that predecessor explicitly released that name.
+Stream subscriptions (including exact self-ID filter tags) and unapplied stream dispositions follow the renamed seat; other topic tags stay unchanged. Unread items that matched before the rename remain readable once, in order; later items sent to the old name belong to its next holder.
 Creator notices use the item's minting generation when known; an unknown released creator uses existing recovery recipients.
 
 Native host settings and Slack routes move through their existing writers. The same recorded list updates the running
-gateway in place, without a connector or daemon restart. Built-in receiver defaults become explicit native settings.
+gateway and Mission Control operator binding in place, without a connector or daemon restart. Built-in receiver defaults become explicit native settings.
 The six host settings are `agents.operator_session`, `agents.advisor_session`, `workspace.operator_seat_name`, `acp.to`,
 `stream.intake` and `policies.idle_gate_qitem.opt_in_sessions`. Recovery replaces only references that still name the old
 seat, preserving other edits, added list members and shifted Slack map entries. Preview and result retain the recorded list.
 Resetting a renamed receiver to its default still follows that same seat, as does a running gateway that held its old name.
+Slack settings publish through the same complete-file writer as native host settings, following file links and preserving owner and permissions. A failed Slack write keeps the prior usable file for retry.
 Preview checks the proposed saved and running Slack configuration with the writer's strict validation; an unsavable map or newer-version field blocks the rename before it commits.
 
 The short file list uses rename on one filesystem: the public topology seat folder, OpenRig transcript log, current

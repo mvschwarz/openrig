@@ -156,6 +156,7 @@ describe("#192 channel map through the real Slack wire", () => {
     new SettingsStore(join(home, "config.json")).set("agents.operator_session", "another-agent@kernel");
     moves.forEach(move => wire.applySeatRenameMove!(move));
     expect(wire.status!().inboundRouting).toMatchObject({ destination: to });
+    expect(JSON.stringify(wire.status!().inboundRouting)).not.toContain(from);
   });
 
   it("a late post response keeps its admitted owner when the ask closes, its seat is renamed and the old name is reused", async () => {

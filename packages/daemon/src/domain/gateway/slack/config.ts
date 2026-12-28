@@ -1,3 +1,4 @@
+import { writeConfigFile } from "../../../lib/write-config-file.js";
 // Slice-11 slack-connector — first-class connector config (item 5 + T1075).
 //
 // Config is a first-class JSON file (NOT env-only): inbound destination,
@@ -153,7 +154,7 @@ export function saveConfig(cfg: SlackConnectorConfig, home?: string): string {
   fs.mkdirSync(path.dirname(p), { recursive: true });
   // An inherited destination is left out of the file, so the file records only a destination someone chose.
   const { inboundDestination, ...rest } = cfg;
-  fs.writeFileSync(p, JSON.stringify(inboundDestination === INHERIT_INBOUND_DESTINATION ? rest : cfg, null, 2) + "\n");
+  writeConfigFile(p, JSON.stringify(inboundDestination === INHERIT_INBOUND_DESTINATION ? rest : cfg, null, 2) + "\n", false);
   return p;
 }
 

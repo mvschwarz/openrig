@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
-import { hasOtherSeatHistory, resolveCurrentSessionAddress, seatReleasedAddress } from "./session-registry.js";
+import { hasOtherSeatHistory, resolveCurrentSessionAddress, seatReleasedAddress } from "./session-address-resolution.js";
 import type { QueueItem, QueueRepository } from "./queue-repository.js";
 import type { WatchdogJobsRepository } from "./watchdog-jobs-repository.js";
 import { routeOnThisHost } from "./return-route.js";
@@ -123,26 +123,35 @@ export class SeatAddressIdentity {
     for (const address of addresses) {
       if (hasOtherSeatHistory(this.db, address, nodeId)) throw new Error(`seat_address_conflict: ${address} has ambiguous historical ownership`);
     }
-    const rows = (this.db.prepare(`SELECT q.*,o.destination_node_id,o.return_node_id FROM queue_items q
+    // Candidate names narrow the scan; the same recorded-address rule used by readers decides ownership.
+    const belongs = (name: unknown, owner: unknown, pin: unknown): boolean => {
+      const address = recordedSeatAddress(this.db, typeof name === "string" ? name : null,
+        pin == null ? undefined : { nodeId: typeof owner === "string" ? owner : null });
+      return address !== null && addresses.includes(address);
+    };
+    const names = JSON.stringify(addresses);
+    const rows = (this.db.prepare(`SELECT q.*,o.qitem_id AS owner_pin,o.destination_node_id,o.return_node_id FROM queue_items q
       LEFT JOIN queue_seat_owners o ON o.qitem_id=q.qitem_id WHERE q.state IN ('pending','in-progress','blocked')
       AND (o.destination_node_id=? OR o.return_node_id=?
-        OR (o.destination_node_id IS NULL AND q.destination_session IN (SELECT value FROM json_each(?)))
-        OR (o.return_node_id IS NULL AND q.return_route IN (SELECT value FROM json_each(?)))) ORDER BY q.qitem_id`)
-      .all(nodeId, nodeId, JSON.stringify(addresses), JSON.stringify(addresses)) as Array<Record<string, unknown>>).map(row => ({
+        OR q.destination_session IN (SELECT value FROM json_each(?))
+        OR q.return_route IN (SELECT value FROM json_each(?))) ORDER BY q.qitem_id`)
+      .all(nodeId, nodeId, names, names) as Array<Record<string, unknown>>).map(row => ({
         qitemId: String(row.qitem_id),
-        destination: row.destination_node_id === nodeId || row.destination_node_id == null && addresses.includes(String(row.destination_session)),
-        returns: row.return_node_id === nodeId || row.return_node_id == null && addresses.includes(String(row.return_route)),
+        destination: belongs(row.destination_session, row.destination_node_id, row.owner_pin),
+        returns: belongs(row.return_route, row.return_node_id, row.owner_pin),
         digest: digest(row),
-      }));
-    const jobs = (this.db.prepare(`SELECT j.*,o.target_node_id FROM watchdog_jobs j
+      })).filter(row => row.destination || row.returns);
+    const jobs = (this.db.prepare(`SELECT j.*,o.job_id AS owner_pin,o.target_node_id FROM watchdog_jobs j
       LEFT JOIN watchdog_seat_owners o ON o.job_id=j.job_id WHERE j.state IN ('active','stopped')
-      AND (o.target_node_id=? OR (o.target_node_id IS NULL AND j.target_session IN (SELECT value FROM json_each(?)))) ORDER BY j.job_id`)
-      .all(nodeId, JSON.stringify(addresses)) as Array<Record<string, unknown>>)
+      AND (o.target_node_id=? OR j.target_session IN (SELECT value FROM json_each(?))) ORDER BY j.job_id`)
+      .all(nodeId, names) as Array<Record<string, unknown>>)
+      .filter(job => belongs(job.target_session, job.target_node_id, job.owner_pin))
       .map(job => ({ jobId: String(job.job_id), digest: digest(job) }));
-    const deliveries = (this.db.prepare(`SELECT o.*,s.destination_node_id FROM outbox_entries o
+    const deliveries = (this.db.prepare(`SELECT o.*,s.outbox_id AS owner_pin,s.destination_node_id FROM outbox_entries o
       LEFT JOIN outbox_seat_owners s ON s.outbox_id=o.outbox_id WHERE o.delivery_state NOT IN ('delivered','retired')
-      AND (s.destination_node_id=? OR (s.destination_node_id IS NULL AND o.destination_session IN (SELECT value FROM json_each(?)))) ORDER BY o.outbox_id`)
-      .all(nodeId, JSON.stringify(addresses)) as Array<Record<string, unknown>>)
+      AND (s.destination_node_id=? OR o.destination_session IN (SELECT value FROM json_each(?))) ORDER BY o.outbox_id`)
+      .all(nodeId, names) as Array<Record<string, unknown>>)
+      .filter(row => belongs(row.destination_session, row.destination_node_id, row.owner_pin))
       .map(row => ({ outboxId: String(row.outbox_id), digest: digest(row), state: String(row.delivery_state) }));
     const blocked = deliveries.filter(d => !["pending", "retained"].includes(d.state))
       .map(d => ({ kind: "delivery" as const, id: d.outboxId, reason: `delivery is ${d.state}; settle its existing receipt before renaming` }));

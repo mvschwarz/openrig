@@ -924,6 +924,8 @@ function sideEffectProvenance(provenance: string | null | undefined): string | n
 }
 
 export interface QueueCreateInput {
+  /** In-process derived work preserves its original creator stamp, including an unknown one; never accepted from a wire. */
+  creatorQitemId?: string;
   /** Internal: a row OpenRig creates itself (a sweep finding, a health notice, a mode-end notice) wakes as OpenRig's own
    *  message at the destination's interruption level. Queue create and the cross-host forward never take it from a request. */
   wakeTrigger?: WakeTrigger;
@@ -3955,8 +3957,12 @@ export class QueueRepository {
     const owner = (detectTable(this.db, "queue_seat_owners") ? this.db.prepare(
       "SELECT destination_node_id AS nodeId FROM queue_seat_owners WHERE qitem_id=?").get(answerId) as
       { nodeId: string | null } | undefined : undefined) ?? (slackOwner ? { nodeId: slackOwner } : undefined);
-    return asker !== null ? recordedSeatAddress(this.db, answer.destinationSession, owner) === asker
-      : nodeId !== null && owner?.nodeId === nodeId;
+    const recorded = recordedSeatAddress(this.db, answer.destinationSession, owner);
+    // A replacement can inherit a closed answer by name. Its conversation pin records that inheritance at rename;
+    // a predecessor's explicit release still wins, and a later holder's reply has a different conversation pin.
+    const inherited = recorded === answer.destinationSession && nodeId !== null && slackOwner === nodeId
+      ? recordedSeatAddress(this.db, answer.destinationSession, { nodeId }) : recorded;
+    return asker !== null ? inherited === asker : nodeId !== null && owner?.nodeId === nodeId;
   }
 
   /** First committed return of a direct ask, including pre-shared-ID Slack replies. `primaryUser`: the actor is the
@@ -4773,7 +4779,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
       input.returnRoute ? input.returnRouteBasis ?? null : replaced?.returnRouteBasis ?? null);
     if (input.lateAnswerRecipient !== undefined) this.registerLateAnswer(id, input, input.lateAnswerRecipient);
     registerAnswerQuestion(this.db, id, input);
-    this.persistMintingGeneration(id, input.sourceSession);
+    this.persistMintingGeneration(id, input.sourceSession, input.creatorQitemId);
     const notification = this.classifyOwnerNotification({
       action: "create",
       humanIntent: input.humanIntent,
@@ -11158,10 +11164,12 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
   /** GHOST-STAGE (e/Class-B) — persist the MINTING occupant-generation additively (same degrade
    *  contract as persistSummary; NULL when unresolved/pre-063). Forensic provenance of the creator;
    *  the RELEASE discriminator is claimed_by_generation_uuid (stamped at claim), not this. */
-  private persistMintingGeneration(qitemId: string, sourceSession: string): void {
+  private persistMintingGeneration(qitemId: string, sourceSession: string, creatorQitemId?: string): void {
     pinQueueSeatOwners(this.db, qitemId);
     if (!this.hasMintingGenColumn) return;
-    const gen = this.resolveOccupantGeneration?.(sourceSession) ?? null;
+    const gen = creatorQitemId === undefined ? this.resolveOccupantGeneration?.(sourceSession) ?? null
+      : (this.db.prepare("SELECT minting_generation_uuid AS gen FROM queue_items WHERE qitem_id=? AND source_session=?")
+        .get(creatorQitemId, sourceSession) as { gen: string | null } | undefined)?.gen ?? null;
     if (gen === null) return;
     this.db.prepare("UPDATE queue_items SET minting_generation_uuid = ? WHERE qitem_id = ?").run(gen, qitemId);
   }

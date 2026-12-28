@@ -992,6 +992,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     onSeatRenameComplete: (from, to) => {
       if (!deps.occupantInvalidator) throw new Error("Seat rename recovery needs the native occupant invalidator");
       deps.occupantInvalidator.invalidateRetiringOccupant({ retiringSessionName: from, successorSessionName: to });
+      deps.missionControlReadLayer?.applySeatRenameMove(from, to);
     },
     db,
     rigRepo,
@@ -2549,7 +2550,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       viewProjector: deps.viewProjector,
       streamStore: deps.streamStore,
       fleetCliCapability: mcFleetCliCapability,
-      defaultOperatorSession: runtimeSettings.workspaceOperatorSeatName,
+      defaultOperatorSession: String(new ContextPackSettingsStore().resolveOne("workspace.operator_seat_name").value),
     });
     deps.missionControlActionLog = mcActionLog;
     deps.missionControlWriteContract = mcWriteContract;

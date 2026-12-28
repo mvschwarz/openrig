@@ -1,5 +1,5 @@
 import { reserveSeatStorage } from "./seat-storage-key.js";
-import { assertNoPendingSeatPathReuse, hasPendingSeatRenamePaths, pendingSeatRenameError } from "./seat-rename-paths.js";
+import { assertNoPendingSeatPathReuse, hasPendingSeatRenamePaths, pendingSeatRenameError } from "./seat-rename-pending.js";
 import { isEscalationTargetRef } from "./escalation-target-ref.js";
 import { validateClaudePermissionRules } from "./claude-permission-rules.js";
 import { validateClaudeAutoMode } from "./claude-auto-mode.js";
@@ -11,7 +11,7 @@ import { parseStoredPoolBlock, storedPoolText, type SeatPoolNodeBlock, type Stor
 import { validateCodexMemberPermissions } from "./codex-member-permissions.js";
 import type Database from "better-sqlite3";
 import { resolveActiveOccupantRow } from "./active-occupant.js";
-import { completeOccupantResumeIds, decodeStoredSnapshotData } from "./snapshot-repository.js";
+import { completeOccupantResumeIds, decodeStoredSnapshotData } from "./snapshot-data.js";
 import { posix, resolve } from "node:path";
 import { ulid } from "ulid";
 import { deriveComposeProjectName } from "./compose-project-name.js";

@@ -1,3 +1,6 @@
+import { MissionControlReadLayer } from "../src/domain/mission-control/mission-control-read-layer.js";
+import { MissionControlFleetCliCapability } from "../src/domain/mission-control/mission-control-fleet-cli-capability.js";
+import { ViewProjector } from "../src/domain/view-projector.js";
 import { writeSeatRecapAt } from "../src/domain/context-packs/seat-recap-store.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
@@ -37,6 +40,7 @@ import { applySeatRenameConfigMove } from "../src/domain/seat-rename-config.js";
 describe("the native rename API", () => {
   let db: Database.Database, home: string, rigId: string, nodeId: string;
   let rigs: RigRepository, sessions: SessionRegistry, queue: QueueRepository, tmux: TmuxAdapter, app: Hono;
+  let mcReadLayer: MissionControlReadLayer;
   const invalidate = vi.fn(), beforeMove = vi.fn(), pending = vi.fn(() => null);
   const source = "dev-maker@demo", destination = "build-maker@demo";
   const add = (id: string, address: string) => {
@@ -58,6 +62,8 @@ describe("the native rename API", () => {
     db = cloneAllMigrationsTestDb(); rigs = new RigRepository(db); sessions = new SessionRegistry(db);
     const eventBus = new EventBus(db); queue = new QueueRepository(db, eventBus, { validateRig: () => true });
     rigId = rigs.createRig("demo").id; nodeId = add("dev.maker", source).id;
+    mcReadLayer = new MissionControlReadLayer({db,queueRepo:queue,viewProjector:new ViewProjector(db,eventBus),
+      fleetCliCapability:new MissionControlFleetCliCapability({db,eventBus,rigRepo:rigs}),defaultOperatorSession:source});
     tmux = new TmuxAdapter(async () => { throw new Error("No real process is used"); });
     tmux.deliveryGuard = new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name));
     vi.spyOn(tmux, "probeSession").mockResolvedValue({ state: "absent" });
@@ -65,12 +71,23 @@ describe("the native rename API", () => {
     app = new Hono(); app.use("*", async (c, next) => {
       for (const [key, value] of Object.entries({ rigRepo: rigs, sessionRegistry: sessions, queueRepo: queue, eventBus, tmuxAdapter: tmux,
         compactionEnforcer: { getOwedRestore: pending, getPreparationState: () => null, invalidateOccupant: beforeMove },
-        occupantInvalidator: { invalidateRetiringOccupant: invalidate } })) c.set(key as never, value);
+        missionControlReadLayer: mcReadLayer, occupantInvalidator: { invalidateRetiringOccupant: invalidate } })) c.set(key as never, value);
       await next();
     }); app.route("/api/seat", seatRoutes);
     writeFileSync(mcpTokenFilePath(home), JSON.stringify(fakeGrants()));
   });
   afterEach(() => { setSelfHostId(null); db.close(); vi.unstubAllEnvs(); vi.restoreAllMocks(); rmSync(home, { recursive: true, force: true }); });
+
+  it("carries Mission Control's running operator binding while ordinary setting edits keep main's cached behavior", async () => {
+    const settings=new SettingsStore(join(home,"config.json"));settings.set("workspace.operator_seat_name",source);
+    const row=await queue.create({sourceSession:"dev-peer@demo",destinationSession:source,body:"Needs operator",summary:"Choose a role",evidenceRef:"https://example.test/role",tier:"human-gate",nudge:false});
+    expect((await mcReadLayer.readView("my-queue")).rows.map(row=>row.qitemId)).toContain(row.qitemId);
+    expect((await request({source,to:"build.maker",renameId:"live-mc",reason:"role",operator:"owner@demo"})).status).toBe(200);
+    expect(mcReadLayer.getDefaultOperatorSession()).toBe(destination);
+    expect((await mcReadLayer.readView("my-queue")).rows.map(row=>row.qitemId)).toContain(row.qitemId);
+    settings.set("workspace.operator_seat_name","another@demo");
+    expect(mcReadLayer.getDefaultOperatorSession()).toBe(destination);
+  });
 
   it("allows an actor-free read-only preview while apply still needs an actor", async () => {
     const preview = await request({ source, to: "build.maker", dryRun: true });
@@ -148,6 +165,13 @@ describe("the native rename API", () => {
     const response=await request({source,to:"build.maker",dryRun:true});
     expect(response.status).toBe(200);
     expect((await response.json()).bindings.leftUnchanged).toContain(limitation);
+  });
+
+  it.each(["dev.maker@demo", "dev.maker", "dev-maker@demo"])("retries a qualified logical spelling against the recorded seat: %s", async spelling => {
+    const body={source:spelling,to:"build.maker",renameId:"source-spelling",reason:"role",operator:"owner@demo"};
+    expect((await request(body)).status).toBe(200);
+    add("dev.maker",source);
+    expect(await (await request(body)).json()).toMatchObject({ok:true,nodeId});
   });
 
   it("normalizes a self-host full address on preview, apply and exact retry", async () => {
@@ -485,14 +509,15 @@ describe("the native rename API", () => {
     expect(invalidate).toHaveBeenCalledOnce(); expect(beforeMove).toHaveBeenCalledTimes(2);
   });
 
-  it("reports a committed rename with pending moves separately from an unchanged refusal", async () => {
+  it.each(["dev-maker@demo", "dev.maker@demo"])("reports a committed rename with pending moves separately from an unchanged refusal: %s", async spelling => {
     const tree = join(home,"topology","rigs","demo","seats","dev-maker"); mkdirSync(tree,{recursive:true});
     beforeMove.mockImplementationOnce(() => { throw new Error("move interrupted"); });
-    const body = { source,to:"build.maker",renameId:"committed-pending",reason:"role",operator:"owner@demo" };
+    const body = { source:spelling,to:"build.maker",renameId:"committed-pending",reason:"role",operator:"owner@demo" };
     const response = await request(body);
     expect(response.status).toBe(409);
     expect(await response.json()).toMatchObject({ok:false,code:"rename_committed_moves_pending",renameId:body.renameId,retryCommand:expect.stringContaining(body.renameId)});
     expect(rigs.getRig(rigId)?.nodes.find(n=>n.id===nodeId)?.logicalId).toBe("build.maker");
+    expect(await (await request(body)).json()).toMatchObject({ok:true,nodeId,state:"complete"});
   });
 
   it("a held native grant-writer lock refuses without releasing the name or changing its token file", async () => {

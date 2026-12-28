@@ -71,6 +71,69 @@ describe("rename preserves the owner of returns and publishes committed work", (
     return row;
   };
 
+  it.each(["predecessor", "unbound", "no pin", "released"])("keeps a closed answer reachable for its replacement asker: %s", async kind => {
+    const person = "alex@external", original = nodeId;
+    if (kind === "released") await rename();
+    rigs.deleteNode(original); const replacement = add("demo", "dev.maker");
+    const qa = new QueueRepository(db,bus,{validateRig:()=>true,loadHumanRegistry:()=>({ok:true,entities:[
+      {entityId:"alex",class:"human",address:person,displayName:"Alex",connectorBindings:[],prefs:{}}]})});
+    const ask = await qa.create({sourceSession:OLD,destinationSession:person,body:"Pick one",nudge:false});
+    const answer = await qa.createHumanAnswer({sourceSession:person,destinationSession:OLD,body:"Small option",inboundReplyTo:ask.qitemId,nudge:false});
+    db.prepare("UPDATE queue_seat_owners SET destination_node_id=? WHERE qitem_id=?").run(kind === "unbound" ? null : original,answer.qitemId);
+    if (kind === "no pin") db.prepare("DELETE FROM queue_seat_owners WHERE qitem_id=?").run(answer.qitemId);
+    qa.update({qitemId:answer.qitemId,actorSession:OLD,state:"done",closureReason:"no-follow-on"});
+    const historical = db.prepare("SELECT * FROM queue_items WHERE qitem_id=?").get(answer.qitemId);
+    await service.apply({renameId:"replacement-answer",plan:await service.preview(replacement.id,"ops.maker"),reason:"role",actor:"operator@demo"});
+    expect(qa.getHumanAnswer(ask.qitemId,person)?.body ?? null).toBe(kind === "released" ? null : "Small option");
+    if (kind !== "released") {
+      expect(qa.listHumanAnswers(ask.qitemId,person).map(row=>row.qitemId)).toContain(answer.qitemId);
+    }
+    add("demo","dev.maker");
+    const unrelated = await qa.create({sourceSession:person,destinationSession:OLD,body:"For the later holder",inboundReplyTo:ask.qitemId,tags:["human-answer"],nudge:false});
+    expect(qa.answersForAsk(ask.qitemId).map(row=>row.qitemId)).not.toContain(unrelated.qitemId);
+    expect(db.prepare("SELECT * FROM queue_items WHERE qitem_id=?").get(answer.qitemId)).toEqual(historical);
+  });
+
+  it("keeps pre-rename unread stream matches once in order across two renames without claiming later old-name items", async () => {
+    subscribe(db,{readerSession:OLD,actor:OLD},"2020-01-01T00:00:00.000Z");
+    const stream = new StreamStore(db,bus);
+    stream.emit({streamItemId:"already-read",sourceSession:PEER,body:"read",hintDestination:OLD});
+    expect(readPage(db,OLD)!.items.map(item=>item.streamItemId)).toEqual(["already-read"]);
+    stream.emit({streamItemId:"before-addressed",sourceSession:PEER,body:"first unread",hintDestination:OLD});
+    stream.emit({streamItemId:"before-tagged",sourceSession:PEER,body:"second unread",hintTags:["dev.maker"]});
+    const historical = db.prepare("SELECT * FROM stream_items ORDER BY rowid").all();
+    await rename(); add("demo","dev.maker");
+    stream.emit({streamItemId:"later-old",sourceSession:PEER,body:"next holder",hintDestination:OLD});
+    stream.emit({streamItemId:"middle",sourceSession:PEER,body:"third unread",hintDestination:NEW});
+    await service.apply({renameId:"reader-again",plan:await service.preview(nodeId,"ops.maker"),reason:"role",actor:"operator@demo"});
+    const current="ops-maker@demo";
+    expect(listSubscriptions(db).find(item=>item.readerSession===current)?.unread.items).toBe(3);
+    expect(readPage(db,current,{limit:1})!.items.map(item=>item.streamItemId)).toEqual(["before-addressed"]);
+    expect(readPage(db,current)!.items.map(item=>item.streamItemId)).toEqual(["before-tagged","middle"]);
+    expect(readPage(db,current)!.items).toEqual([]);
+    subscribe(db,{readerSession:OLD,actor:OLD},"2020-01-01T00:00:00.000Z");
+    expect(readPage(db,OLD)!.items.map(item=>item.streamItemId)).toContain("later-old");
+    expect(db.prepare("SELECT * FROM stream_items ORDER BY rowid LIMIT 3").all()).toEqual(historical);
+  });
+
+  it("a generated stuck finding keeps the original creator generation after old-name reuse", async () => {
+    const original = await queue.create({sourceSession:OLD,destinationSession:PEER,body:"unclaimed original",nudge:false});
+    stampCreator(original.qitemId,nodeId,"original-generation");
+    await rename(); const later=add("demo","dev.maker");
+    stampCreator((await queue.create({sourceSession:OLD,destinationSession:PEER,body:"later work",nudge:false})).qitemId,later.id,"later-generation");
+    const sweepQueue = new QueueRepository(db,bus,{validateRig:()=>true,
+      resolveOccupantGeneration:address=>address===OLD ? "later-generation" : null});
+    add("other","dev.orch");
+    const result=await runStuckSweep({db,queueRepo:sweepQueue,status:createStuckSweepStatus(),now:new Date(Date.now()+120*60_000),
+      resolveOrchestrator:()=>"dev-orch@other",isRegisteredHost:()=>false,log:()=>{}});
+    expect(result.outcome,result.error).not.toBe("failed");
+    const finding=sweepQueue.list({limit:100}).find(row=>row.tags?.includes(findingDedupTag("unclaimed-obligation",original.qitemId)));
+    expect(finding,JSON.stringify(result)).toBeDefined();
+    expect(queueCreatorAddress(db,finding!)).toBe(NEW);
+    expect(db.prepare("SELECT minting_generation_uuid AS generation FROM queue_items WHERE qitem_id=?").get(finding!.qitemId))
+      .toEqual({generation:"original-generation"});
+  });
+
   it("Slack current-name replacement agrees by thread, pair and conversation, then follows its own rename", async () => {
     await rename();
     const person = "alex@external", map = new ThreadSeatMap(db);

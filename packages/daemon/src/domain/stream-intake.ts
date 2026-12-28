@@ -9,8 +9,8 @@ import { RUNNER_PERMIT_TAG } from "./runner-permissions.js";
 import { OPENRIG_SENDER } from "../lib/pane-envelope.js";
 
 export const STREAM_INTAKE_TAG = "stream-subscription";
-/** The native logical selector's owner; rename preflight shares this binding rather than guessing a receiver. */
-export const STREAM_INTAKE_KERNEL_SEAT = { rig: "kernel", logicalId: "queue.worker" } as const;
+import { STREAM_INTAKE_KERNEL_SEAT } from "./stream-intake-target.js";
+export { STREAM_INTAKE_KERNEL_SEAT } from "./stream-intake-target.js";
 
 /**
  * Derives a deterministic idempotent qitemId from the first stream item in an intake batch.

@@ -2569,6 +2569,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
           // The detector is machinery, not a seat: the obligation's own creator is the
           // finding's source (the workflow-exception precedent), except on a person's notice about their own row.
           sourceSession: personNotice ? STUCK_SWEEP_SESSION : c.row.sourceSession,
+          ...(!personNotice ? { creatorQitemId: c.row.qitemId } : {}),
           destinationSession: noticeTo ?? now_.route,
           body: evidenceBody(deps.db, now_, personNotice, seatEvidenceLines(now_.row.destinationSession, deps.seatEvidence, now), guidanceFor(now_))
             + (routeNotes.has(c.row.qitemId) ? `\nescalation route: ${routeNotes.get(c.row.qitemId)}` : ""),

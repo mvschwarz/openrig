@@ -405,6 +405,7 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
     }
     if (inbound.destination !== move.from) return;
     inbound.destination = move.to; inboundRouting.destination = move.to;
+    inboundRouting.destinationNote = inbound.from === "config" ? undefined : `Unrouted messages follow the renamed receiving seat ${move.to}.`;
   };
   const dead = new DeadLetterStore<SlackEvent>(path.join(stateDir(opts.home), "slack-inbound-deadletter.jsonl"));
   const deadActions = new DeadLetterStore<SlackBlockActions>(path.join(stateDir(opts.home), "slack-inbound-action-deadletter.jsonl"));

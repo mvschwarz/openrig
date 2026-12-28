@@ -5,6 +5,7 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
+import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { escalateUnclaimedReminder } from "../src/domain/parked-owner-escalation.js";
 import { runWakeLadderTick } from "../src/domain/queue-wake-ladder.js";
@@ -56,6 +57,20 @@ describe.each(["seat replaced", "rig recreated", "rig archived", "stopped predec
     db.prepare("UPDATE queue_items SET minting_generation_uuid=? WHERE qitem_id=?").run(generation, row.qitemId);
     return row;
   }
+
+  it("keeps inherited rows, returns, timers and deliveries usable by their unchanged name", async () => {
+    const row=await queue.create({sourceSession:peer,destinationSession:seat,returnRoute:seat,body:"Still owned by name",nudge:false});
+    const jobs=new WatchdogJobsRepository(db), job=jobs.register({policy:"workflow-keepalive",specYaml:`policy: workflow-keepalive\ntarget: ${seat}\n`,
+      targetSession:seat,intervalSeconds:60,registeredBySession:seat});
+    const outbox=new OutboxHandler(db),delivery=outbox.record({senderSession:peer,destinationSession:seat,body:"Still addressed"});
+    replace();
+    expect(queue.list({destinationSession:seat}).map(item=>item.qitemId)).toContain(row.qitemId);
+    expect(jobs.getByIdOrThrow(job.jobId).targetSession).toBe(seat);
+    expect(outbox.getById(delivery.outboxId)?.destinationSession).toBe(seat);
+    queue.claim({qitemId:row.qitemId,destinationSession:seat});
+    const handed=await queue.handoff({qitemId:row.qitemId,fromSession:seat,toSession:peer,nudge:false});
+    expect(handed.created.returnRoute).toBe(seat);
+  });
 
   it.each([false, true])("finds and automatically closes an old question's follow-up, stopped before replacement=%s", async stoppedBefore => {
     const question = await queue.create({ sourceSession: peer, destinationSession: seat, body: "Question", nudge: false,

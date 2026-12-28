@@ -62,6 +62,34 @@ describe("seat identity carries work while a released name belongs to its next h
     sessions.updateBinding(nodeId, { tmuxSession: NEW });
   }
 
+  it.each([false, true])("inherits name-based rows, returns, timers and deliveries unless the predecessor released it: %s", async released => {
+    const own = await create(OLD), away = await create(OTHER, OLD);
+    const job = jobs.register({ policy: "workflow-keepalive", specYaml: `policy: workflow-keepalive\ntarget: ${OLD}\n`,
+      targetSession: OLD, intervalSeconds: 60, registeredBySession: OLD });
+    const outbox = new OutboxHandler(db), delivery = outbox.record({ senderSession: OTHER, destinationSession: OLD, body: "still owed" });
+    const original = nodeId;
+    if (released) identity.carry(identity.preview(original), NEW, "predecessor-release", changeName);
+    rigs.deleteNode(original);
+    nodeId = seat("demo", "dev.maker", OLD).id;
+    if (released) {
+      // Retained references to the released spelling still record A, never its later holder B.
+      db.prepare("UPDATE queue_items SET destination_session=? WHERE qitem_id=?").run(OLD,own.qitemId);
+      db.prepare("UPDATE queue_items SET return_route=? WHERE qitem_id=?").run(OLD,away.qitemId);
+      db.prepare("UPDATE watchdog_jobs SET target_session=? WHERE job_id=?").run(OLD,job.jobId);
+      db.prepare("UPDATE outbox_entries SET destination_session=? WHERE outbox_id=?").run(OLD,delivery.outboxId);
+    }
+    if (!released) expect(queue.list({ destinationSession: OLD }).map(row=>row.qitemId)).toContain(own.qitemId);
+    const plan = identity.preview(nodeId);
+    expect(plan.rows.map(row => row.qitemId).sort()).toEqual(released ? [] : [own.qitemId,away.qitemId].sort());
+    expect(plan.jobs.map(row => row.jobId)).toEqual(released ? [] : [job.jobId]);
+    expect(plan.deliveries.map(row => row.outboxId)).toEqual(released ? [] : [delivery.outboxId]);
+    identity.carry(plan, NEW, "replacement-release", changeName);
+    expect(queue.getById(own.qitemId)?.destinationSession).toBe(released ? OLD : NEW);
+    expect(queue.getById(away.qitemId)?.returnRoute).toBe(released ? OLD : NEW);
+    expect(jobs.getByIdOrThrow(job.jobId).targetSession).toBe(released ? OLD : NEW);
+    expect(outbox.getById(delivery.outboxId)?.destinationSession).toBe(released ? OLD : NEW);
+  });
+
   it("previews without writes, preserves claims and cross-rig returns, and frees the spelling without an alias", async () => {
     const own = await create(OLD);
     queue.claim({ qitemId: own.qitemId, destinationSession: OLD });

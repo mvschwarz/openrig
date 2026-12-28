@@ -3,7 +3,7 @@ import { RigRepository } from "./rig-repository.js";
 import { PodRepository } from "./pod-repository.js";
 import { renameAddress } from "./seat-rename-definition.js";
 import type { SnapshotData } from "./types.js";
-import { isRestoreUsableSnapshotData } from "./snapshot-repository.js";
+import { isRestoreUsableSnapshotData } from "./snapshot-data.js";
 
 /** A rename changes the current name, not the saved conversation or the snapshot format. Only committed same-node
  * rename history may explain a name mismatch; an unrecorded edit keeps restore's existing refusal. */

@@ -208,8 +208,7 @@ export class SeatRenameLifecycle {
     const row = this.db.prepare("SELECT request_json FROM seat_renames WHERE rename_id=?").get(input.renameId) as { request_json: string } | undefined;
     if (!row) return null;
     const request = JSON.parse(row.request_json) as Parameters<SeatRenameLifecycle["apply"]>[0];
-    if (![request.plan.nodeId, request.plan.from, request.plan.logicalId].includes(input.source)
-      || request.plan.to !== input.to || request.reason !== input.reason || request.actor !== input.actor) throw new Error("rename id reused for a different request");
+    if (!matchesSeatRenameRequest(request, input)) throw new Error("rename id reused for a different request");
     return this.apply(request);
   }
 
@@ -241,4 +240,12 @@ export class SeatRenameLifecycle {
       pods: this.db.prepare("SELECT * FROM pods WHERE rig_id=? ORDER BY id").all(node.rig_id),
       edges: this.db.prepare("SELECT * FROM edges WHERE rig_id=? OR target_ref IN (SELECT session_name FROM sessions WHERE node_id=?) ORDER BY id").all(node.rig_id, nodeId) });
   }
+}
+
+/** Retry names the recorded seat, including the rig-qualified logical spelling accepted on first resolution. */
+export function matchesSeatRenameRequest(request: Parameters<SeatRenameLifecycle["apply"]>[0],
+  input: { source: string; to: string; reason: string; actor: string }): boolean {
+  const rig = request.plan.from.split("@")[1];
+  return [request.plan.nodeId, request.plan.from, request.plan.logicalId, `${request.plan.logicalId}@${rig}`].includes(input.source)
+    && request.plan.to === input.to && request.reason === input.reason && request.actor === input.actor;
 }

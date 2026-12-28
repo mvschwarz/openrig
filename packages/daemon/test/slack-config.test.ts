@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -12,6 +12,32 @@ describe("Slice-11 config — first-class + honest unconfigured (item 5)", () =>
   });
   afterEach(() => {
     fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  it("retains the complete Slack file after a partial data-write failure", () => {
+    const file=saveConfig({...DEFAULT_CONFIG,channel:"C_OLD"},home), before=fs.readFileSync(file,"utf8");
+    const write=fs.writeFileSync.bind(fs);
+    const fault=vi.spyOn(fs,"writeFileSync").mockImplementation((target,data,options)=>{
+      write(target,String(data).slice(0,5),options);
+      throw Object.assign(new Error("disk full"),{code:"ENOSPC"});
+    });
+    try { expect(()=>saveConfig({...DEFAULT_CONFIG,channel:"C_NEW"},home)).toThrow("disk full"); }
+    finally { fault.mockRestore(); }
+    expect(fs.readFileSync(file,"utf8")).toBe(before);
+    expect(loadConfig(home,{strict:true}).channel).toBe("C_OLD");
+    expect(fs.readdirSync(home)).toEqual(["slack-connector.json"]);
+  });
+
+  it.skipIf(process.platform === "win32")("follows a Slack file link and preserves its owner and permissions", () => {
+    const target=path.join(home,"target.json"),file=path.join(home,"slack-connector.json");
+    fs.writeFileSync(target,"{}");fs.chmodSync(target,0o640);fs.symlinkSync(target,file);
+    const before=fs.statSync(target);
+    saveConfig({...DEFAULT_CONFIG,channel:"C_LINK"},home);
+    const after=fs.statSync(target);
+    expect(fs.lstatSync(file).isSymbolicLink()).toBe(true);
+    expect(after.mode&0o777).toBe(0o640);
+    expect([after.uid,after.gid]).toEqual([before.uid,before.gid]);
+    expect(JSON.parse(fs.readFileSync(target,"utf8")).channel).toBe("C_LINK");
   });
 
   it("keeps human-row previews off by default and accepts an explicit choice", () => {
