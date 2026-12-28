@@ -352,6 +352,33 @@ describeFr10("FR-10 backstops (OPR.0.4.4.19)", () => {
     expectFr10(good.findings.some((f) => f.kind === "proof_artifact_c1_invalid")).toBe(false);
   });
 
+  itFr10("C1: a proof with no candidate_sha has no code subject, so it needs no money_evidence and is not flagged", () => {
+    const observed = classifyScopeItem({
+      ...base,
+      implementationPrdExists: true,
+      proofArtifacts: [{
+        path: "/w/.../proof/observed.md",
+        frontmatterRaw: "slice: OPR.X.19\nartifact_type: qa\nverdict: PASS\nobserved_client: Example CLI\nobserved_version: 2.1.3\nevidence_files:\n  - run-log.txt\nnot_covered: Windows hosts",
+      }, {
+        path: "/w/.../proof/bare.md",
+        frontmatterRaw: "slice: OPR.X.19\nartifact_type: qa\nverdict: PASS",
+      }],
+    });
+    expectFr10(observed.findings.filter((f) => f.kind === "proof_artifact_c1_invalid")).toEqual([]);
+  });
+
+  itFr10("C1: a proof of code (candidate_sha named) still needs money_evidence, as before", () => {
+    const code = classifyScopeItem({
+      ...base,
+      implementationPrdExists: true,
+      proofArtifacts: [{ path: "/w/.../proof/code.md", frontmatterRaw: "slice: OPR.X.19\ncandidate_sha: abc\nartifact_type: qa\nverdict: CLEAR" }],
+    });
+    const finding = code.findings.find((f) => f.kind === "proof_artifact_c1_invalid");
+    expectFr10(finding).toBeDefined();
+    expectFr10(finding!.severity).toBe("medium");
+    expectFr10(finding!.message).toContain("missing field(s): money_evidence.");
+  });
+
   itFr10("C7 retired: a current authored node never requires IMPLEMENTATION-PRD.md", () => {
     const result = classifyScopeItem({ ...base, implementationPrdExists: false });
     expectFr10(result.findings.some((f) => f.kind === "missing_impl_prd")).toBe(false);

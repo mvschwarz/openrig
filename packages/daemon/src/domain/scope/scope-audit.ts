@@ -216,6 +216,8 @@ function statusRequiresProof(status: string | null | undefined): boolean {
 // self-contained + byte-identical. Extending the sets is a pm-lead
 // convention change, made in BOTH places).
 const C1_REQUIRED_FIELDS = ["slice", "candidate_sha", "artifact_type", "verdict", "money_evidence"] as const;
+// A proof that names no candidate_sha has no code subject (a native run of a product, research), so it needs neither.
+const C1_CODE_FIELDS: readonly string[] = ["candidate_sha", "money_evidence"];
 const C1_ARTIFACT_TYPES = ["guard", "qa", "rev1-r1", "rev1-r2", "adjudication"] as const;
 const C1_VERDICTS = ["CLEAR", "BLOCKING", "CONCERNING", "PASS", "NOT-CLEAR"] as const;
 
@@ -223,7 +225,7 @@ const C1_VERDICTS = ["CLEAR", "BLOCKING", "CONCERNING", "PASS", "NOT-CLEAR"] as 
  *  Returns null when valid; else the human-readable problem list. */
 function c1ArtifactProblems(frontmatterRaw: string | null): string[] | null {
   if (frontmatterRaw === null) {
-    return [`no frontmatter header at all (required C1 fields: ${C1_REQUIRED_FIELDS.join(", ")})`];
+    return [`no frontmatter header at all (C1 fields: ${C1_REQUIRED_FIELDS.join(", ")}; ${C1_CODE_FIELDS.join(" and ")} only for a proof of code)`];
   }
   let parsed: unknown = null;
   try {
@@ -235,7 +237,9 @@ function c1ArtifactProblems(frontmatterRaw: string | null): string[] | null {
     ? parsed as Record<string, unknown>
     : {};
   const problems: string[] = [];
-  const missing = C1_REQUIRED_FIELDS.filter((f) => typeof fm[f] !== "string" || (fm[f] as string).trim().length === 0);
+  const codeProof = typeof fm.candidate_sha === "string" ? fm.candidate_sha.trim().length > 0 : fm.candidate_sha != null;
+  const missing = C1_REQUIRED_FIELDS.filter((f) => (codeProof || !C1_CODE_FIELDS.includes(f))
+    && (typeof fm[f] !== "string" || (fm[f] as string).trim().length === 0));
   if (missing.length > 0) problems.push(`missing field(s): ${missing.join(", ")}`);
   if (typeof fm.artifact_type === "string" && !(C1_ARTIFACT_TYPES as readonly string[]).includes(fm.artifact_type)) {
     problems.push(`artifact_type '${fm.artifact_type}' not in closed set (${C1_ARTIFACT_TYPES.join(" | ")})`);
@@ -443,7 +447,7 @@ export function classifyScopeItem(input: ScopeAuditInput): ScopeAuditResult {
           severity: "medium",
           path: artifact.path,
           message: `Proof artifact violates the C1 header contract: ${problems.join("; ")}.`,
-          remediation: `Re-drop via: rig proof add <slice> --artifact-type <${C1_ARTIFACT_TYPES.join("|")}> --verdict <${C1_VERDICTS.join("|")}> --candidate-sha <sha> --money-evidence "<line>" — or add the missing frontmatter fields in place.`,
+          remediation: `Re-drop via: rig proof add <slice> --artifact-type <${C1_ARTIFACT_TYPES.join("|")}> --verdict <${C1_VERDICTS.join("|")}> (a proof of code adds --candidate-sha <sha> --money-evidence "<line>") — or add the missing frontmatter fields in place.`,
         });
       }
     }

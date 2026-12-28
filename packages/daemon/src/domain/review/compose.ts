@@ -156,7 +156,9 @@ export function parseC1Header(content: string, relPath: string, droppedAtIso: st
   } catch {
     return out;
   }
-  const str = (v: unknown): string | null => (typeof v === "string" && v.trim() ? v.trim() : v != null && typeof v !== "object" ? String(v) : null);
+  // A blank or whitespace value reads as absent: a hand-edited `candidate_sha: "   "` would otherwise become the candidate and hide
+  // every verdict on the real commit.
+  const str = (v: unknown): string | null => (typeof v === "string" ? v.trim() || null : v != null && typeof v !== "object" ? String(v) : null);
   out.slice = str(fm["slice"]);
   out.candidateSha = str(fm["candidate_sha"]);
   const at = str(fm["artifact_type"]);
