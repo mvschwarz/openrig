@@ -1526,7 +1526,7 @@ describe("Up CLI", () => {
     ["fresh alias", [], [], false, 0, "first-project"],
     ["existing starter", [{ id: "new-rig", name: "starter" }], [], false, 1, "first-project"],
     ["existing old name", [{ id: "old-rig", name: "first-project" }], [], false, 1, "first-project"],
-    // Sweep X2 review: a library name launches the library fresh even when an archived rig has the name (or the alias's canonical
+    // A library name launches the library fresh even when an archived rig has the name (or the alias's canonical
     // name), and names the archived rig with the way to bring it back.
     ["archived starter", [], [{ id: "archived-new", name: "starter" }], false, 0, "first-project"],
     ["archived old name", [], [{ id: "archived-old", name: "first-project" }], false, 0, "first-project"],
@@ -1781,7 +1781,7 @@ describe("Up CLI", () => {
     expect(() => JSON.parse(joined)).not.toThrow();
   });
 
-  // Sweep X2 (orch-advisor 11:35Z, a behaviour change from OPR.0.3.3.19 AC-7): a name matching ONLY an archived rig is restored by
+  // A behaviour change from the CLI's earlier archived-name refusal: a name matching ONLY an archived rig is restored by
   // name, as /api/up does since #513; the daemon unarchives it and its answer says so, which rig up prints.
   const archivedServer = (archived: Array<{ id: string; name: string }>, posts: Array<Record<string, unknown>>) =>
     async (req: http.IncomingMessage, res: http.ServerResponse) => {

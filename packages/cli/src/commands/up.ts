@@ -405,7 +405,7 @@ wait expires, check rig ps before deciding what to do next.
         return rigSummariesCache;
       };
       // The archived rigs named <name> when no active rig has that name. A name that isn't a library spec restores such a rig, as
-      // /api/up does (#513, sweep X2: the daemon unarchives it and says so); a library name launches fresh and names them.
+      // /api/up does (#513: the daemon unarchives it and says so); a library name launches fresh and names them.
       const archivedOnly = async (name: string): Promise<string[]> => {
         if ((await fetchRigSummaries()).some((r) => r.name === name)) return [];
         try {
@@ -456,7 +456,7 @@ wait expires, check rig ps before deciding what to do next.
           if (!opts.cwd && entry.kind === "rig" && entry.sourceType === "builtin") {
             defaultLibraryCwdOverride = process.cwd();
           }
-          // A library name launches that library fresh, even when an archived rig has the name (orch-advisor, X2 review): someone
+          // A library name launches that library fresh, even when an archived rig has the name: someone
           // typing a library name expects the library. The archived one is named, with the way to bring it back instead.
           const names = launchingUnderNewName ? [] : [...new Set([source, resolvedName])];
           for (const name of names) {

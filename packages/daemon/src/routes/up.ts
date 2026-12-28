@@ -249,7 +249,7 @@ upRoutes.post("/", async (c) => {
     sourceKind = route.sourceKind;
 
     // A bare name with no active rig of that name that names a library rig spec launches that spec fresh, as `rig up <name>`
-    // does (X2 review): someone naming a library spec expects the library, so an archived rig of that name is named in the
+    // does: someone naming a library spec expects the library, so an archived rig of that name is named in the
     // answer, with the way to bring it back, and is not restored. With rigName the launch is under the new name.
     let libraryNotes: string[] = [];
     if (sourceKind === "rig_name") {
@@ -297,7 +297,7 @@ upRoutes.post("/", async (c) => {
       const freshLogicalIds = Array.isArray(body["freshLogicalIds"])
         ? (body["freshLogicalIds"] as unknown[]).filter((v): v is string => typeof v === "string")
         : undefined;
-      // #513: with no active rig of that name, a sole archived one is restored. Sweep X2: it is unarchived as it is restored, so the
+      // #513: with no active rig of that name, a sole archived one is restored. It is unarchived as it is restored, so the
       // rig that is running again shows in rig ps, and the answer says so (a plan says it would). Every door gets this here.
       const sole = rigs[0]!;
       let answer: { json: (data: unknown, status?: number) => Response } = c;

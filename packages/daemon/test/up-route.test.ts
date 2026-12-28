@@ -117,7 +117,7 @@ describe("Up API route", () => {
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body).toMatchObject({ status: "restored", rigId: rig.id, unarchived: { rigId: rig.id, applied: true } });
-    // Sweep X2: the rig running again isn't left hidden; the answer says it was unarchived, and rig ps lists it.
+    // The rig running again isn't left hidden; the answer says it was unarchived, and rig ps lists it.
     expect(body.warnings.join("\n")).toContain(`Rig "archived-restore" was archived; restoring it by name unarchived it`);
     expect(db.prepare("SELECT archived_at FROM rigs WHERE id = ?").get(rig.id)).toMatchObject({ archived_at: null });
     expect(rigRepo.findUnarchivedRigsByName("archived-restore").map((r) => r.id)).toEqual([rig.id]);
