@@ -133,6 +133,10 @@ test("isShellCommand and paneCommand: Core's shells (a login shell's '-' taken o
   // reads the registered pane) rather than allowing or refusing typing by the wrong pane.
   assert.equal(await paneCommand("lead@team", { run: run("zsh\nclaude\n") }), null, "two panes: none read");
   assert.equal(await paneCommand("lead@team", { run: run("claude\nzsh\n") }), null, "either order");
+  // A tmux that answers as a real one would for a window with two panes: display-message names the active pane alone, list-panes names
+  // both. Reading the active pane says "zsh" (a shell, by the wrong pane); this read sees two panes and reads none.
+  const twoPanes = (_cmd, args, _o, cb) => { cb(null, args[0] === "display-message" ? "zsh\n" : args[0] === "list-panes" ? "zsh\nclaude\n" : "", ""); return args; };
+  assert.equal(await paneCommand("lead@team", { run: twoPanes }), null, "two panes: not the active pane's command");
   assert.equal(asked.env.TMUX_TMPDIR, "/tmp/core-tmux"); assert.equal(asked.env.TMUX, undefined, "never $TMUX");
 });
 
