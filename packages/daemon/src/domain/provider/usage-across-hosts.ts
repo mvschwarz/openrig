@@ -298,6 +298,9 @@ const codexIdentity = record({
 const claudeIdentity = record({
   orgId: nullable(str), limitId: str, email: nullable(str), orgName: nullable(str), subscriptionType: nullable(str), source: str,
 });
+const claudeTokenIdentity = record({
+  source: oneOf("configured credential label"), credentialLabel: str, credentialRef: str, limitId: str,
+});
 /** The views' identity label reads keys of both providers' identities, whatever the row's provider, so every one of
  *  them is checked on every identity: absent, or the type the label expects. */
 const anyIdentityKeys = record({
@@ -343,7 +346,9 @@ const usageRowFields = {
 /** A served row with every field the grouping and the views read, typed as provider-types.ts says. */
 export function isUsageRow(v: unknown): v is ProviderUsageAllowance {
   if (!isRecord(v) || (v["provider"] !== "codex" && v["provider"] !== "claude")) return false;
-  const identity = v["provider"] === "codex" ? codexIdentity : claudeIdentity;
+  // A Claude token probe's identity is the operator's credential label, not the account `claude auth status` reports.
+  const tokenProbe = isRecord(v["source"]) && v["source"]["kind"] === "claude_token_probe";
+  const identity = v["provider"] === "codex" ? codexIdentity : tokenProbe ? claudeTokenIdentity : claudeIdentity;
   return nullable((id) => identity(id) && anyIdentityKeys(id))(v["identity"]) && record(usageRowFields)(v);
 }
 

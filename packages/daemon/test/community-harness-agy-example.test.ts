@@ -28,7 +28,10 @@ import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 const log = (entry) => appendFileSync(process.env.FAKE_LOG, JSON.stringify(entry) + "\\n");
 const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
-if (process.argv.includes("--version")) { process.stdout.write("1.5.13\\n"); process.exit(0); }
+if (process.argv.includes("--version")) {
+  if (process.env.FAKE_VERSION_FAIL) { process.stderr.write(process.env.GEMINI_API_KEY ?? ""); process.exit(1); }
+  process.stdout.write("1.5.13\\n"); process.exit(0);
+}
 log({ start: { argv: process.argv.slice(2), HOME: process.env.HOME ?? null, GEMINI_API_KEY: process.env.GEMINI_API_KEY ?? null,
   token: "OPENRIG_ACTIVITY_HOOK_TOKEN" in process.env } });
 if (process.env.FAKE_INSPECT_ENV) log({ environment: process.env });
@@ -44,7 +47,13 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   const reply = (result) => send({ id: message.id, result });
   const fail = (code, text) => send({ id: message.id, error: { code, message: text } });
   switch (message.method) {
-    case "initialize": return reply({ protocolVersion: 1, agentCapabilities: JSON.parse(process.env.FAKE_CAPS ?? "{}"), agentInfo: { name: "agy" } });
+    case "initialize":
+      if (process.env.FAKE_INITIALIZE_EXIT) {
+        process.stderr.write(process.env.GEMINI_API_KEY ?? "");
+        process.stdout.write("private-before-handshake-marker");
+        process.exit(1);
+      }
+      return reply({ protocolVersion: 1, agentCapabilities: JSON.parse(process.env.FAKE_CAPS ?? "{}"), agentInfo: { name: "agy" } });
     case "session/new": if (process.env.FAKE_ECHO_MCP_FAIL) { process.stderr.write(JSON.stringify(message.params)); return fail(-32603, JSON.stringify(message.params)); } session = "sess-new-1"; return reply({ sessionId: session, models: { currentModelId: "gemini-3.1-pro-low" } });
     case "session/set_model": return reply({});
     // agy 1.5.13: session/resume of an unknown id fails; session/load of one succeeds silently.
@@ -737,6 +746,18 @@ describe("the documented agy example runner", () => {
     ] });
   });
 
+  it.each([false, true])("reports the version probe after an exit before handshake (version unavailable: %s)", async (versionFail) => {
+    const seat = start({ url: "http://127.0.0.1:1" }, { env: {
+      FAKE_INITIALIZE_EXIT: "1", ...(versionFail ? { FAKE_VERSION_FAIL: "1" } : {}),
+    }, mcp: () => ({ mcpServers: {} }) });
+    await waitFor(() => seat.out().includes("didn't complete the ACP handshake"), "the handshake failure");
+    expect(await seat.exited).toBe(1);
+    expect(seat.out()).toContain(versionFail ? "version check: no version reported" : "version check: answered 1.5.13");
+    expect(seat.out()).not.toContain(KEY);
+    expect(seat.out()).not.toContain("private-before-handshake-marker");
+    expect(seat.launch()).toBeUndefined();
+  });
+
   it("withholds native session diagnostics that reflect connector headers", async () => {
     const secret = "fake-reflected-credential";
     const seat = start({ url: "http://127.0.0.1:1" }, { env: { FAKE_ECHO_MCP_FAIL: "1", FAKE_CAPS: JSON.stringify({ mcpCapabilities: { http: true } }) },
@@ -745,6 +766,7 @@ describe("the documented agy example runner", () => {
     expect(seat.out()).toContain("diagnostics withheld");
     expect(seat.out()).toContain("rerun without --mcp-config to see agy's output");
     expect(seat.out()).not.toContain(secret);
+    expect(seat.out()).not.toContain("version check:");
     expect(seat.launch()).toBeUndefined();
   });
 
