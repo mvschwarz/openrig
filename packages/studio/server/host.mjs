@@ -1874,6 +1874,17 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (list && list.length === 1) return { id: list[0].id, source: "only" };
     return { id: null, source: null };
   };
+  // The person an app's API read is shown to, as actorOf decides it, without making app requests wait on Core's people read: the configured
+  // person at once (no read); otherwise the last list Core gave, refreshed in the background, and the very first read waited on at most
+  // ACTOR_WAIT_MS. While nothing is known yet, no one is named (the app reads null), never a guess.
+  const ACTOR_WAIT_MS = 250;
+  let peopleKnown = /** @type {any[] | null} */ (null), peopleFlight = /** @type {Promise<void> | null} */ (null);
+  const appViewer = async () => {
+    if (cfg.person) return String(cfg.person);
+    peopleFlight ??= Promise.resolve().then(() => humans()).then((l) => { if (Array.isArray(l)) peopleKnown = l; }, () => {}).finally(() => { peopleFlight = null; });
+    if (!peopleKnown) await Promise.race([peopleFlight, new Promise((ok) => setTimeout(ok, ACTOR_WAIT_MS))]);
+    return peopleKnown && peopleKnown.length === 1 && typeof peopleKnown[0]?.id === "string" ? peopleKnown[0].id : null;
+  };
   // A pick carries a short tag ("local": the one local viewer) and applies only under that tag; an older untagged pick applies too.
   const PICK_TAG = createHash("sha256").update("studio-pick\nlocal").digest("hex").slice(0, 16);
   /** This browser's Viewing as pick (the view cookie), or back to its default (null): the one place the cookie is written (People's Add me
@@ -2705,7 +2716,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       if (verb === "drive" && !target.searchParams.has("surface")) target.searchParams.set("surface", surface);
     }
     let r; try {
-      r = await fetch(target, { method: req.method, headers: body ? { "content-type": "application/json" } : {}, body, redirect: "manual", signal: AbortSignal.timeout(15000) });
+      // The seat as the apps runtime's identity header (PERSON_HEADER): Core starts it with that header verified, which wins over the body's
+      // `by`, and with none the runtime records no one. Percent-encoded (a seat has an "@"); the runtime decodes it back.
+      r = await fetch(target, { method: req.method, headers: { ...(body ? { "content-type": "application/json" } : {}), [PERSON_HEADER]: encodeURIComponent(seat) }, body, redirect: "manual", signal: AbortSignal.timeout(15000) });
     } catch { return json(res, 502, { ok: false, why: "The apps runtime isn't answering." }); }
     let text; try { text = await readCapped(r.body, AGENT_ANSWER_MAX); } catch { return json(res, 502, { ok: false, why: "The apps runtime didn't finish its answer." }); }
     if (text === null) return json(res, 502, { ok: false, why: "The apps runtime's answer was too long to carry back (over 1 MB)." });
@@ -2769,7 +2782,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       if (p.startsWith("/surfaces/") && !(registeredApps(cfg) ?? cfg.apps ?? []).some((a) => a?.frame === p)) return json(res, 404, { ok: false, why: "That page isn't one of this machine's apps." });
       // Herdr in the browser (the SDK's /team/): only where this host can also carry its socket (herdrForwarded).
       if (p.startsWith("/team/") && !herdrForwarded(cfg)) return json(res, 404, { ok: false, why: "Side-by-side terminals aren't available on this machine yet." });
-      return sdkProxy(req, res, cfg, url, { ...viewerOf(req, cfg), person: (await actorOf(req)).id });
+      return sdkProxy(req, res, cfg, url, { ...viewerOf(req, cfg), ...(p.startsWith("/api/") ? { person: await appViewer() } : {}) });
     }
     if (!p.startsWith("/api/")) {
       const bad = requestGuard(req, cfg);
@@ -3667,9 +3680,9 @@ export const SDK_ROOT_FILES = Object.freeze(["/signal.js", "/file-viewer.js", "/
 // /api/places/* and Live's /api/live/* (answered below the SDK check, so they must never match it).
 export const SDK_PATH = /^\/(team\/|terminal\/|surfaces\/[A-Za-z0-9._-]+\.html|vendor\/|[a-z0-9-]+-assets\/|api\/(?:studio\/place$|(?!(?:studio|places|live)\/))|(?:signal|file-viewer)\.js$|(?:surfaces|canvas-license)\.json$)/;
 // Request headers a forward may carry: plain request metadata only. x-openrig-conversation is a conversation key, not an identity.
-// Who an app is being shown to: the person this request acts as (actorOf: the configured person, else Core's only person; a door's signed-in
-// person where there is one), sent to the SDK on every request it passes there and never taken from the browser (SDK_FORWARD leaves it
-// out, so a browser's copy never passes). Core starts the SDK with this name as its identity header, so an app's GET /api/context names
+// Who an app is being shown to: the person this request acts as (the configured person, else Core's only person), sent to the SDK on an
+// app's API reads (never its pages or assets, which don't read it) and never taken from the browser (SDK_FORWARD leaves it out, so a
+// browser's copy never passes). An agent's write through agentWrite carries its checked seat here instead. Core starts the SDK with this name as its identity header, so an app's GET /api/context names
 // them. Percent-encoded, since header values are bytes. It names; it grants nothing: the SDK's port is reachable by local processes too.
 export const PERSON_HEADER = "x-openrig-person";
 export const SDK_FORWARD = ["accept", "accept-language", "content-type", "range", "if-none-match", "if-modified-since", "origin", "x-openrig-conversation"];
