@@ -703,6 +703,10 @@ export function queueRoutes(opts: {
         : err.code === "relayed_answer_refused" ? 409
         // An update's expected state (--expect-state) no longer matches the row; nothing was written.
         : err.code === "qitem_state_changed" ? 409
+        // A filing correction: a tag that isn't a filing tag, or one named both ways, is the caller's to fix; a removed tag
+        // the row no longer has means its filing changed since the caller read it (the body carries its tags now).
+        : err.code === "tag_not_removable" || err.code === "tag_add_and_remove" ? 400
+        : err.code === "tags_changed" ? 409
         // OPR.0.4.6.MH3 Q-a: same minted id, different destination/source =
         // caller id-reuse (a bug, not an idempotent retry) — surface as a
         // conflict, never overwrite.
@@ -2900,24 +2904,26 @@ export function queueRoutes(opts: {
     }
   });
 
-  // POST /:qitemId/tags — add tags to a row, in any state ({ add: [...] }). Add-only: existing tags stay, a tag the
-  // row already has adds nothing, and nothing else about the row changes. The actor is the transport-derived sender,
-  // as for update, and the tags added are recorded on a transition naming it.
+  // POST /:qitemId/tags — add tags to a row, in any state ({ add: [...] }), and correct where it's filed ({ remove: [...] },
+  // project:, mission: and slice: tags only, in the same write). Existing tags stay unless removed, a tag the row already
+  // has adds nothing, and nothing else about the row changes. The actor is the transport-derived sender, as for update,
+  // and the change is recorded on one transition naming it.
   app.post("/:qitemId/tags", async (c) => {
     const qitemId = c.req.param("qitemId");
-    const body = await c.req.json<{ add?: unknown; actorSession?: string }>().catch(() => ({} as never));
+    const body = await c.req.json<{ add?: unknown; remove?: unknown; actorSession?: string }>().catch(() => ({} as never));
     const identity = requireSenderIdentity(c, { verb: "queue tag", bodyClaim: body.actorSession });
     if (!identity.ok) return identity.response;
     const actorSession = identity.session;
     { const held = switchCustody(c, actorSession); if (held) return held; }
-    const add = body.add;
-    if (!Array.isArray(add) || add.length === 0 || !add.every((tag) => typeof tag === "string" && tag.trim().length > 0)) {
-      return c.json({ error: "tags_required", message: "add takes one or more non-blank tags; nothing was written" }, 400);
+    const list = (v: unknown) => v === undefined ? [] : Array.isArray(v) && v.every((tag) => typeof tag === "string" && tag.trim().length > 0) ? v as string[] : null;
+    const add = list(body.add), remove = list(body.remove);
+    if (!add || !remove || add.length + remove.length === 0) {
+      return c.json({ error: "tags_required", message: "add or remove takes one or more non-blank tags; nothing was written" }, 400);
     }
     try {
       // A conversation's key, from a caller it isn't kept from, adds nothing (and refuses nothing).
-      const { item, added } = getRepo(c).addTags({ qitemId, actorSession, tags: keptConversationKeys(c, add as string[]), ...resolveQueueWriterIdentity(c, identity) });
-      return c.json({ ...item, added });
+      const { item, added, removed, changed } = getRepo(c).addTags({ qitemId, actorSession, tags: keptConversationKeys(c, add), remove, ...resolveQueueWriterIdentity(c, identity) });
+      return c.json({ ...item, added, ...(remove.length ? { removed, changed } : {}) });
     } catch (err) {
       return errorResponse(c, err);
     }

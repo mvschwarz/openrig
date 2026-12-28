@@ -437,7 +437,9 @@ export type RigEvent =
   // closure transitions, etc.). Lets the view-event-bridge wake SSE
   // consumers on /api/views/:name/sse when ANY queue state mutation
   // changes a view result-set, not just create/handoff/claim/unclaim.
-  | { type: "queue.updated"; qitemId: string; fromState: string; toState: string; closureReason: string | null; closureTarget: string | null; actorSession: string; summary: string | null; project?: string | null; mission?: string | null; slice?: string | null; missions?: string[]; filedFrom?: FiledFrom; gates?: string[] }
+  | { type: "queue.updated"; qitemId: string; fromState: string; toState: string; closureReason: string | null; closureTarget: string | null; actorSession: string; summary: string | null; project?: string | null; mission?: string | null; slice?: string | null; missions?: string[]; filedFrom?: FiledFrom; gates?: string[];
+      /** A filing correction (queue tag --remove): what it took away and added, so a log reader rebuilds the tags. */
+      tagsRemoved?: string[]; tagsAdded?: string[] }
   // A person's clicked answer recorded on an ask with questions: `answered` of `questions` now have an answer, and
   // `complete` says whether that's all of them. A partial set is a change to the ask, not its answer: the ask stays open
   // until the set is complete and returned.

@@ -999,6 +999,7 @@ export const MCP_OPERATIONS: ReadonlyArray<{ tool: string; routes: readonly stri
   { tool: "rig_queue_decide", routes: ["POST /api/queue/:qitemId/delegated-decision"], effect: "destructive", access: "work" },
   { tool: "rig_queue_handoff", routes: ["POST /api/queue/:qitemId/handoff", "GET /api/attention"], effect: "destructive", access: "work" },
   { tool: "rig_queue_unclaim", routes: ["POST /api/queue/:qitemId/unclaim"], effect: "destructive", access: "work" },
+  { tool: "rig_queue_tag", routes: ["POST /api/queue/:qitemId/tags"], effect: "destructive", access: "work" },
   { tool: "rig_seat_decide_permission", routes: ["POST /api/activity/permission-requests/:askId/decide"], effect: "destructive", access: "work" },
 ];
 
@@ -3908,6 +3909,29 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const denied = await itemOutOfScope(qitemId, "owner");
         if (denied) return denied;
         return mapResult(await client.post(`/api/queue/${encodeURIComponent(qitemId)}/unclaim`, { reason }), undefined, { structured: true });
+      } catch (err) {
+        return caught(err);
+      }
+    },
+  );
+
+  // 36a. rig_queue_tag — add tags to an item, and correct where it's filed, as rig queue tag does
+  if (offered("rig_queue_tag")) server.registerTool(
+    "rig_queue_tag",
+    {
+      description: "Add tags to a queue item in any state, and correct where it's filed, as rig queue tag does. remove takes away project:, mission: or slice: tags in the same write as add, on this same item (no other tag can be removed), so a misfiled item moves without a second create. Its state, claim and return route stay, and a closed item stays closed. If a tag you remove is already gone, its filing changed since you read it: nothing is written, and the error carries its tags now. A retry of a correction already in place changes nothing (changed: false).",
+      inputSchema: z.object({
+        qitemId: z.string().describe("The queue item to tag or correct"),
+        add: z.array(z.string()).optional().describe("Exact tags to add, such as mission:<id>"),
+        remove: z.array(z.string()).optional().describe("project:, mission: or slice: tags to take away in the same write"),
+      }),
+      annotations: DESTRUCTIVE,
+    },
+    async ({ qitemId, add, remove }) => {
+      try {
+        const denied = await itemOutOfScope(qitemId);
+        if (denied) return denied;
+        return mapResult(await client.post(`/api/queue/${encodeURIComponent(qitemId)}/tags`, { add: add ?? [], ...(remove?.length ? { remove } : {}) }), undefined, { structured: true });
       } catch (err) {
         return caught(err);
       }

@@ -1,0 +1,141 @@
+// `POST /api/queue/:id/tags` with `remove`: an agent corrects where a row is filed on that same row. Only project:, mission:
+// and slice: tags can be removed, together with the tags added, in one write and one history line; everything else about
+// the row stays. A removed tag the row no longer has means the caller read an older filing: nothing is written, unless the
+// whole correction is already in place (its retry).
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { Hono } from "hono";
+import type Database from "better-sqlite3";
+import { createDb } from "../src/db/connection.js";
+import { migrate } from "../src/db/migrate.js";
+import { coreSchema } from "../src/db/migrations/001_core_schema.js";
+import { eventsSchema } from "../src/db/migrations/003_events.js";
+import { streamItemsSchema } from "../src/db/migrations/023_stream_items.js";
+import { queueItemsSchema } from "../src/db/migrations/024_queue_items.js";
+import { queueTransitionsSchema } from "../src/db/migrations/025_queue_transitions.js";
+import { inboxEntriesSchema } from "../src/db/migrations/026_inbox_entries.js";
+import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
+import { queueTargetRepoSchema } from "../src/db/migrations/039_queue_target_repo.js";
+import { i3IdentityProvenanceSchema } from "../src/db/migrations/067_i3_identity_provenance.js";
+import { EventBus } from "../src/domain/event-bus.js";
+import { QueueRepository } from "../src/domain/queue-repository.js";
+import { queueRoutes } from "../src/routes/queue.js";
+import { trackJsonBodyParseErrors } from "../src/middleware/json-body-error.js";
+
+describe("correcting where a queue row is filed", () => {
+  let db: Database.Database;
+  let repo: QueueRepository;
+  let app: Hono;
+
+  beforeEach(() => {
+    db = createDb();
+    migrate(db, [coreSchema, eventsSchema, streamItemsSchema, queueItemsSchema, queueTransitionsSchema, inboxEntriesSchema,
+      outboxEntriesSchema, queueTargetRepoSchema, i3IdentityProvenanceSchema]);
+    const bus = new EventBus(db);
+    repo = new QueueRepository(db, bus);
+    app = new Hono();
+    app.use("*", trackJsonBodyParseErrors);
+    app.use("*", async (c, next) => { c.set("eventBus" as never, bus); c.set("queueRepo" as never, repo); await next(); });
+    app.route("/api/queue", queueRoutes());
+  });
+  afterEach(() => db.close());
+
+  const row = (tags: string[]) => repo.create({ sourceSession: "desk@rig", destinationSession: "builder@rig", body: "Work", tags, nudge: false });
+  const change = (qitemId: string, body: Record<string, unknown>, session = "builder@rig") => app.request(`/api/queue/${qitemId}/tags`, {
+    method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": session }, body: JSON.stringify(body),
+  });
+  const history = (qitemId: string) => repo.transitionLog.listForQitem(qitemId);
+  const tagsOf = (qitemId: string) => repo.getById(qitemId)!.tags;
+  const updates = (qitemId: string) => (db.prepare("SELECT payload FROM events WHERE type = 'queue.updated'").all() as Array<{ payload: string }>)
+    .map((r) => JSON.parse(r.payload)).filter((p) => p.qitemId === qitemId);
+
+  it("moves a row from one mission to another on the same row, in one write, keeping its other tags, state and claim", async () => {
+    const item = await row(["project:p", "mission:release", "slice:notes", "pr-42"]);
+    repo.claim({ qitemId: item.qitemId, destinationSession: "builder@rig" });
+    const before = history(item.qitemId).length;
+    const res = await change(item.qitemId, { remove: ["mission:release", "slice:notes"], add: ["mission:film"] });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body).toMatchObject({ qitemId: item.qitemId, state: "in-progress", removed: ["mission:release", "slice:notes"], added: ["mission:film"], changed: true });
+    expect(tagsOf(item.qitemId)).toEqual(["project:p", "pr-42", "mission:film"]);
+    const after = history(item.qitemId);
+    expect(after).toHaveLength(before + 1);
+    expect(after.at(-1)).toMatchObject({ state: "in-progress", actorSession: "builder@rig",
+      transitionNote: 'tags changed: removed ["mission:release","slice:notes"]; added ["mission:film"]' });
+    expect(repo.getById(item.qitemId)).toMatchObject({ state: "in-progress", destinationSession: "builder@rig" });
+    expect(updates(item.qitemId).at(-1)).toMatchObject({ tagsRemoved: ["mission:release", "slice:notes"], tagsAdded: ["mission:film"],
+      mission: "film", missions: ["film"], filedFrom: { project: "p", mission: "release", slice: "notes" } });
+  });
+
+  it("A to B to A really restores A, and records both corrections", async () => {
+    const item = await row(["mission:a"]);
+    expect((await change(item.qitemId, { remove: ["mission:a"], add: ["mission:b"] })).status).toBe(200);
+    expect(tagsOf(item.qitemId)).toEqual(["mission:b"]);
+    expect((await change(item.qitemId, { remove: ["mission:b"], add: ["mission:a"] })).status).toBe(200);
+    expect(tagsOf(item.qitemId)).toEqual(["mission:a"]);
+    expect(history(item.qitemId).filter((t) => t.transitionNote?.startsWith("tags changed:")).map((t) => t.transitionNote)).toEqual([
+      'tags changed: removed ["mission:a"]; added ["mission:b"]', 'tags changed: removed ["mission:b"]; added ["mission:a"]']);
+  });
+
+  it("removes a wrong service home and keeps the mission and slice it was filed under beside it", async () => {
+    const item = await row(["project:p", "mission:launch", "mission:ops", "slice:checkout"]);
+    expect((await change(item.qitemId, { remove: ["mission:ops"] })).status).toBe(200);
+    expect(tagsOf(item.qitemId)).toEqual(["project:p", "mission:launch", "slice:checkout"]);
+  });
+
+  it("never overwrites a newer correction: a stale one writes nothing and says what the row has now", async () => {
+    const item = await row(["mission:a"]);
+    expect((await change(item.qitemId, { remove: ["mission:a"], add: ["mission:c"] }, "lead@rig")).status).toBe(200);   // the newer one
+    const before = history(item.qitemId).length;
+    const stale = await change(item.qitemId, { remove: ["mission:a"], add: ["mission:b"] });   // read when it still had mission:a
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toMatchObject({ error: "tags_changed", tags: ["mission:c"], missing: ["mission:a"] });
+    expect(tagsOf(item.qitemId)).toEqual(["mission:c"]);
+    expect(history(item.qitemId)).toHaveLength(before);
+  });
+
+  it("answers a retry of a correction already in place without writing it twice", async () => {
+    const item = await row(["mission:a"]);
+    expect((await change(item.qitemId, { remove: ["mission:a"], add: ["mission:b"] })).status).toBe(200);
+    const before = history(item.qitemId).length, events = updates(item.qitemId).length;
+    const again = await change(item.qitemId, { remove: ["mission:a"], add: ["mission:b"] });
+    expect(again.status).toBe(200);
+    expect(await again.json()).toMatchObject({ removed: [], added: [], changed: false });
+    expect(history(item.qitemId)).toHaveLength(before);
+    expect(updates(item.qitemId)).toHaveLength(events);
+  });
+
+  it("corrects a closed row and leaves it closed", async () => {
+    const item = await row(["mission:a"]);
+    repo.claim({ qitemId: item.qitemId, destinationSession: "builder@rig" });
+    repo.update({ qitemId: item.qitemId, actorSession: "builder@rig", state: "done", closureReason: "no-follow-on", transitionNote: "done" });
+    expect((await change(item.qitemId, { remove: ["mission:a"], add: ["mission:b"] })).status).toBe(200);
+    expect(repo.getById(item.qitemId)).toMatchObject({ state: "done", tags: ["mission:b"] });
+  });
+
+  it("removes only filing tags, refuses a tag named both ways and an empty change, and writes nothing then", async () => {
+    const item = await row(["mission:a", "gate:review", "cross-host"]);
+    const before = history(item.qitemId).length;
+    for (const [body, error] of [
+      [{ remove: ["gate:review"] }, "tag_not_removable"],
+      [{ remove: ["cross-host"], add: ["mission:b"] }, "tag_not_removable"],
+      [{ remove: ["mission:a"], add: ["mission:a"] }, "tag_add_and_remove"],
+      [{ remove: [] }, "tags_required"],
+      [{ remove: ["  "] }, "tags_required"],
+    ] as const) {
+      const res = await change(item.qitemId, body);
+      expect(res.status, JSON.stringify(body)).toBe(400);
+      expect((await res.json()).error).toBe(error);
+    }
+    expect(tagsOf(item.qitemId)).toEqual(["mission:a", "gate:review", "cross-host"]);
+    expect(history(item.qitemId)).toHaveLength(before);
+  });
+
+  it("keeps add-only as it was: no removed or changed fields, and the same history line", async () => {
+    const item = await row(["mission:a"]);
+    const res = await change(item.qitemId, { add: ["ref:X-1"] });
+    const body = await res.json();
+    expect(body.added).toEqual(["ref:X-1"]); expect(body.removed).toBeUndefined(); expect(body.changed).toBeUndefined();
+    expect(history(item.qitemId).at(-1)?.transitionNote).toBe('tags added: ["ref:X-1"]');
+    expect(updates(item.qitemId).at(-1)?.tagsRemoved).toBeUndefined();
+  });
+});

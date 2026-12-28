@@ -81,10 +81,10 @@ describe("MCP Server", () => {
     if (cleanup) await cleanup();
   });
 
-  // T1: MCP server lists all 40 tools: the original 18, the five queue tools, the telemetry events read, restore status, whoami,
+  // T1: MCP server lists all 41 tools: the original 18, the five queue tools, the telemetry events read, restore status, whoami,
   // the team, slice, mission and two context reads, the artifact read, the decision room and delegated decision, the
-  // worker's handoff and unclaim, the answer to a seat's permission ask, and the wait for new work
-  it("lists all 40 tools", async () => {
+  // worker's handoff and unclaim, the filing correction (tag), the answer to a seat's permission ask, and the wait for new work
+  it("lists all 41 tools", async () => {
     await setup();
     const result = await mcpClient.listTools();
     const names = result.tools.map((t) => t.name).sort();
@@ -112,6 +112,7 @@ describe("MCP Server", () => {
       "rig_queue_handoff",
       "rig_queue_list",
       "rig_queue_show",
+      "rig_queue_tag",
       "rig_queue_unclaim",
       "rig_queue_update",
       "rig_queue_wait",
@@ -285,7 +286,7 @@ describe("MCP Server", () => {
     // Discover refreshes and retires discovered facts; claim ends a blocked row's wait. Both change existing state.
     // A delegated decision closes the person's ask; a handoff closes the item passed on; an unclaim ends a claim; a
     // permission answer decides a seat's ask.
-    const destructive = ["rig_bind", "rig_discover", "rig_down", "rig_queue_claim", "rig_queue_decide", "rig_queue_handoff", "rig_queue_unclaim",
+    const destructive = ["rig_bind", "rig_discover", "rig_down", "rig_queue_claim", "rig_queue_decide", "rig_queue_handoff", "rig_queue_tag", "rig_queue_unclaim",
       "rig_queue_update", "rig_restore", "rig_seat_decide_permission", "rig_send", "rig_up"];
     // A title is a display name, not a hint (the plain-wording test checks it).
     const hints = Object.fromEntries(tools.map((tool) => [tool.name, { ...tool.annotations, title: undefined }]));
@@ -1405,7 +1406,7 @@ describe("MCP Server", () => {
 
     // Verify server is responsive
     const result = await mcpClient.listTools();
-    expect(result.tools.length).toBe(40);
+    expect(result.tools.length).toBe(41);
 
     // Clean disconnect
     await cleanup();
@@ -1419,7 +1420,7 @@ describe("MCP Server", () => {
     await client2.connect(ct2);
 
     const result2 = await client2.listTools();
-    expect(result2.tools.length).toBe(40);
+    expect(result2.tools.length).toBe(41);
 
     await client2.close();
     await server2.close();
@@ -2087,6 +2088,16 @@ describe("MCP Server", () => {
       expect(postFn.mock.calls[0]?.[1]).toMatchObject({ toSession: "qa@team", transitionNote: "needs a check" });
       expect(postFn.mock.calls[1]?.[0]).toBe("/api/queue/qitem-2/unclaim");
       expect(postFn.mock.calls[1]?.[1]).toEqual({ reason: "no capacity" });
+      await cleanup();
+    });
+    it("rig_queue_tag posts a filing correction to the item's tags route, remove beside add, as rig queue tag does", async () => {
+      const postFn = vi.fn(async () => ({ status: 200, data: { qitemId: "qitem-3", added: ["mission:film"], removed: ["mission:release"], changed: true } }));
+      await setup({ post: postFn });
+      await mcpClient.callTool({ name: "rig_queue_tag", arguments: { qitemId: "qitem-3", remove: ["mission:release"], add: ["mission:film"] } });
+      await mcpClient.callTool({ name: "rig_queue_tag", arguments: { qitemId: "qitem-4", add: ["ref:X-1"] } });
+      expect(postFn.mock.calls[0]?.[0]).toBe("/api/queue/qitem-3/tags");
+      expect(postFn.mock.calls[0]?.[1]).toEqual({ add: ["mission:film"], remove: ["mission:release"] });
+      expect(postFn.mock.calls[1]?.[1]).toEqual({ add: ["ref:X-1"] });
       await cleanup();
     });
     it("rig_seat_decide_permission posts to the route rig seat decide-permission uses, with the relay and the person's words", async () => {

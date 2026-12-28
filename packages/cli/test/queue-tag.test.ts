@@ -55,6 +55,31 @@ describe("rig queue tag", () => {
     expect(out).toEqual(["Nothing added: qitem-1 already has pr-3279"]);
   });
 
+  it("sends --remove with --add in one request, and says what changed", async () => {
+    const { deps, posts } = makeDeps({ status: 200, data: { qitemId: "qitem-1", added: ["mission:film"], removed: ["mission:release"], changed: true } });
+    await run(deps, "qitem-1", "--remove", "mission:release", "--add", "mission:film");
+    expect(posts).toEqual([{ path: "/api/queue/qitem-1/tags", body: { add: ["mission:film"], remove: ["mission:release"] } }]);
+    expect(out).toEqual(["Changed qitem-1: removed mission:release; added mission:film"]);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it("says a correction is already in place, and asks for a tag when given neither flag", async () => {
+    const { deps } = makeDeps({ status: 200, data: { qitemId: "qitem-1", added: [], removed: [], changed: false } });
+    await run(deps, "qitem-1", "--remove", "mission:release", "--add", "mission:film");
+    expect(out).toEqual(["Already so: qitem-1 has mission:film and none of mission:release"]);
+    const { deps: none, posts } = makeDeps({ status: 200, data: {} });
+    await run(none, "qitem-1");
+    expect(posts).toEqual([]); expect(process.exitCode).toBe(1);
+    expect(errors.join("\n")).toContain("Give --add <tag>, --remove <tag>, or both.");
+  });
+
+  it("fails with the row's current tags when its filing changed since it was read", async () => {
+    const { deps } = makeDeps({ status: 409, data: { error: "tags_changed", message: "qitem-1 doesn't have mission:a now, so its filing changed since you read it; nothing was written. Its tags now: [\"mission:c\"].", tags: ["mission:c"] } });
+    await run(deps, "qitem-1", "--remove", "mission:a", "--add", "mission:b");
+    expect(process.exitCode).toBe(1);
+    expect([...out, ...errors].join("\n")).toContain("mission:c");
+  });
+
   it("fails with the daemon's error when the row isn't there", async () => {
     const { deps } = makeDeps({ status: 404, data: { error: "qitem_not_found", message: "qitem qitem-9 not found" } });
     await run(deps, "qitem-9", "--add", "pr-1");

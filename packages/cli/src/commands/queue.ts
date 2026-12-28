@@ -2574,19 +2574,33 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
 
   cmd
     .command("tag <qitemId>")
-    .description("Add tags to a qitem in any state, changing nothing else: its existing tags stay, a tag it already has adds nothing, and a closed row stays closed. The tags added are recorded on the row's history with who added them. Tags are never removed or rewritten.")
-    .requiredOption("--add <tag>", "A tag to add, exact and case-sensitive; repeat for several (commas are literal)", (value: string, previous: string[] = []) => [...previous, value], [] as string[])
+    .description("Add tags to a qitem in any state, and correct where it's filed, changing nothing else: its other tags stay, a tag it already has adds nothing, and a closed row stays closed. --remove takes away a project:, mission: or slice: tag in the same write as --add (no other tag can be removed), so a misfiled row moves on that same row. If a tag you remove is already gone, its filing changed since you read it: nothing is written, and you're told its tags now. The change is recorded on the row's history with who made it.")
+    .option("--add <tag>", "A tag to add, exact and case-sensitive; repeat for several (commas are literal)", (value: string, previous: string[] = []) => [...previous, value], [] as string[])
+    .option("--remove <tag>", "A project:, mission: or slice: tag to take away in the same write; repeat for several", (value: string, previous: string[] = []) => [...previous, value], [] as string[])
     .option("--json", "JSON output for agents")
-    .action(async (qitemId: string, opts: { add: string[]; json?: boolean }) => {
+    .action(async (qitemId: string, opts: { add: string[]; remove: string[]; json?: boolean }) => {
       // The actor is the seat itself (X-OpenRig-Session, stamped by DaemonClient), as for update.
       if (!requireSeatSession("actor")) return;
+      if (opts.add.length + opts.remove.length === 0) {
+        console.error("Give --add <tag>, --remove <tag>, or both.");
+        process.exitCode = 1;
+        return;
+      }
       const deps = getDeps();
       await withClient(deps, async (client) => {
-        const res = await client.post<{ added?: unknown }>(`/api/queue/${encodeURIComponent(qitemId)}/tags`, { add: opts.add });
+        const res = await client.post<{ added?: unknown; removed?: unknown; changed?: unknown }>(`/api/queue/${encodeURIComponent(qitemId)}/tags`,
+          { add: opts.add, ...(opts.remove.length ? { remove: opts.remove } : {}) });
         const added = res.status < 400 && Array.isArray(res.data?.added) ? res.data.added as string[] : undefined;
         if (!added) return printQueueItemResult(client, qitemId, opts.json ?? false, res.data, res.status);
-        if (opts.json) console.log(JSON.stringify(res.data));
-        else console.log(added.length > 0
+        if (opts.json) { console.log(JSON.stringify(res.data)); return; }
+        if (opts.remove.length) {
+          const removed = Array.isArray(res.data?.removed) ? res.data.removed as string[] : [];
+          console.log(res.data?.changed === false
+            ? `Already so: ${qitemId} has ${opts.add.length ? [...new Set(opts.add)].join(", ") : "none of the removed tags"}${opts.add.length ? ` and none of ${[...new Set(opts.remove)].join(", ")}` : ""}`
+            : `Changed ${qitemId}: removed ${removed.join(", ") || "nothing"}; added ${added.join(", ") || "nothing"}`);
+          return;
+        }
+        console.log(added.length > 0
           ? `Added to ${qitemId}: ${added.join(", ")}`
           : `Nothing added: ${qitemId} already has ${[...new Set(opts.add)].join(", ")}`);
       });
