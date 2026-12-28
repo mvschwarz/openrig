@@ -1,3 +1,4 @@
+import { writeSeatRecapAt } from "../src/domain/context-packs/seat-recap-store.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import { spawnSync } from "node:child_process";
@@ -224,6 +225,32 @@ describe("the native rename API", () => {
     await request({ source: destination, to: "ops.maker", renameId: "slack-two", reason: "role", operator: "owner@demo" });
     expect(map.resolveByThread("1.0", "C1")?.seat).toBe("ops-maker@demo");
     expect(map.partOf("1.1", "C1")?.seat).toBe("ops-maker@demo");
+  });
+
+  it("keeps a newly written recap intact until its target folder is moved aside and the exact rename retried", async () => {
+    const root = join(home, "topology"), parent = join(root, "rigs", "demo", "seats");
+    const oldFolder = join(parent, "dev-maker"), newFolder = join(parent, "build-maker"), aside = join(parent, "build-maker-aside");
+    mkdirSync(oldFolder, { recursive: true });
+    writeFileSync(join(oldFolder, "RECAP.md"), "earned original recap\n");
+    const service = new SeatRenameLifecycle(db, new SeatAddressIdentity(db, queue, new WatchdogJobsRepository(db)), tmux.deliveryGuard!, tmux,
+      { topologyRoot: () => root, move: () => { throw new Error("interrupted"); },
+        native: { home, transcriptsRoot: join(home, "transcripts"), invalidate } });
+    const body = { source, to: "build.maker", renameId: "recap-collision", reason: "role", operator: "owner@demo" };
+    await expect(service.apply({ renameId: body.renameId, plan: await service.preview(nodeId, body.to), actor: body.operator, reason: body.reason })).rejects.toThrow("interrupted");
+    const content = "# Recap\n\n## Decisions\n\nManually written while the move waits.\n";
+    await writeSeatRecapAt({ topologyRoot: root, rig: "demo", seat: "build-maker", content });
+    const bytes = readFileSync(join(newFolder, "RECAP.md"), "utf8");
+    const blocked = await request(body);
+    expect(blocked.status).toBe(409);
+    expect(await blocked.json()).toMatchObject({ code: "rename_committed_moves_pending", message: expect.stringContaining(newFolder) });
+    expect(readFileSync(join(newFolder, "RECAP.md"), "utf8")).toBe(bytes);
+    expect(readFileSync(join(oldFolder, "RECAP.md"), "utf8")).toBe("earned original recap\n");
+    renameSync(newFolder, aside);
+    expect((await request(body)).status).toBe(200);
+    expect(readFileSync(join(newFolder, "RECAP.md"), "utf8")).toBe("earned original recap\n");
+    expect(readFileSync(join(aside, "RECAP.md"), "utf8")).toBe(bytes);
+    expect(existsSync(oldFolder)).toBe(false);
+    expect(db.prepare("SELECT path_moves_pending AS pending FROM seat_renames WHERE rename_id=?").get(body.renameId)).toEqual({ pending: 0 });
   });
 
   it("native start finishes interrupted moves and invalidates the old occupant before launch", async () => {

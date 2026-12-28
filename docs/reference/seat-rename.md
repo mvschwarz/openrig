@@ -27,6 +27,8 @@ Finish a pending move by explicitly starting that seat or retrying its rename. `
 seat stopped, and a daemon restart alone does not finish pending moves.
 If the database rename committed but a move remains unfinished, HTTP returns `rename_committed_moves_pending`
 with the exact retry command. This differs from `rename_refused_or_incomplete`, where no committed rename is identified.
+An outside claim, self-attach, handover or runtime switch refuses with the same code until the moves finish.
+If someone writes a recap under the new name before the files have moved, finishing the rename stops and names that folder. Move it aside and retry.
 
 ## What moves
 
