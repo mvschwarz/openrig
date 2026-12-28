@@ -323,6 +323,26 @@ test("a gone asker's card reads no earlier thread, offers no Ask, and no termina
   assert.ok(poll.indexOf("senderGone) return;") < poll.indexOf("await threadRead("), "before it reads");
 }));
 
+test("a thread restored on opening a card isn't, when its asker left while the conversation was read", () => withGlobals(async () => {
+  const open = async (id, leaves) => {
+    const e = el(), item = it(id);
+    let release; const held = new Promise((r) => { release = r; });
+    const c = ctxOf([item]), list = c.api; let reads = 0;
+    c.api = async (u, o) => String(u).includes("/conversation") ? (reads++, held) : list(u, o);
+    await needs.main(e, { layer: "current", stream: "all", open: item.id }, c, signal);
+    await new Promise((r) => setTimeout(r, 5));
+    if (leaves) item.senderGone = { note: "harbor-lead was removed from Harbor." };   // a newer read marks the card while the conversation is read
+    release({ messages: [{ from: "me", about: { item: item.id }, text: "Is Friday fine?" }, { from: "agent", text: "Yes." }] });
+    await new Promise((r) => setTimeout(r, 20));
+    return { h: e.innerHTML, reads };
+  };
+  const stays = await open("thread-stays", false), left = await open("thread-left", true);
+  assert.match(stays.h, /Is Friday fine/, "an agent still here: its thread comes back");
+  assert.ok(stays.reads >= 2, "and it's read on, as an open thread is");
+  assert.doesNotMatch(left.h, /Is Friday fine|Ask a follow-up/, "an agent that left meanwhile: no thread comes back");
+  assert.equal(left.reads, 1, "and its conversation isn't read again: the thread isn't opened");
+}));
+
 test("a card in two workstreams (the one rule's alsoIn) is under both: the filter keeps it and both chips count it, as Work does", () => {
   const items = [it("a", { workstream: "pay", alsoIn: ["ops"] }), it("b", { workstream: "ops" }), it("c")];
   assert.deepEqual(items.filter((i) => passes(i, { stream: "ops" })).map((i) => i.id), ["a", "b"]);

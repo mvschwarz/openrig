@@ -275,7 +275,8 @@ export const byOpenId = (open) => (/** @type {any[]} */ items) => items.find((i)
   ?? ((m) => (m.length === 1 ? m[0] : null))(items.filter((i) => i.id === open && i.machine));
 /** The agent that sent a card when it's on this machine, so its terminal opens here: the asker, else the sender. A person, a
  *  conversation address or another machine's agent is null. The open card's link and the Answered receipt's both read it. */
-export const localAgentSender = (/** @type {any} */ i) => { const f = i?.asker ?? i?.from; return !i?.machine && f?.kind === "agent" && typeof f.address === "string" && f.address ? f : null; };
+// An agent that has left (senderGone) is no one to reach: its terminal link shows neither on the card nor on the answer's receipt.
+export const localAgentSender = (/** @type {any} */ i) => { const f = i?.asker ?? i?.from; return !i?.machine && !i?.senderGone && f?.kind === "agent" && typeof f.address === "string" && f.address ? f : null; };
 // Never lose the words: an answer being written
 // (the own-words text and the options chosen) is kept in this browser as it's written, so a reload, a sign-in round trip or a refused send
 // gives it back. One localStorage entry per card, keyed by this Studio's origin and the card's key on this page (keyOf: another machine's
@@ -1539,6 +1540,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const res = await Promise.resolve(ctx.api(`/api/studio/agents/${encodeURIComponent(o.address)}/conversation`, { signal })).catch(() => null);
       if (signal.aborted || !res || res.ok === false || notes.get(`thread:${id}`)) return;
       if (!threadOf(res.messages, i.id).length) return;   // never asked about here: nothing to show, and no box is opened
+      // Its asker may have left while the conversation was read (a newer read marks the card): no thread to restore then.
+      if (!find(id) || find(id).senderGone) return;
       threadGo(id);
     };
     if (r.open && notes.get(`thread:${r.open}`)?.open && !find(r.open)?.senderGone) threadGo(r.open, { resume: true });   // the card's thread stays open across a re-entry (a decision, a read)
