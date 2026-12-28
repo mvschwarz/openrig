@@ -89,9 +89,11 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
   const rows = picked.slice(0, CARD_LIMIT).reverse();
   const actsOf = db.prepare(`SELECT action_verb, acted_at, reason, annotation, audit_notes_json FROM mission_control_actions
     WHERE qitem_id = ? AND actor_session = ? ORDER BY acted_at, rowid`);
-  // Whether anyone else answered the card: a teammate may answer another person's ask as themselves.
-  const answeredByOther = db.prepare(`SELECT 1 FROM mission_control_actions WHERE qitem_id = ? AND actor_session != ?
-    AND action_verb IN ('answer', 'approve', 'deny') LIMIT 1`);
+  // Who answered the card, from every record of an answer: Needs you's and the CLI's acts (answer, approve, deny), a Slack reply's
+  // (resolve), and a Slack click's recorded answer (a human-answer-recorded transition, by the clicker). A teammate may answer another
+  // person's ask as themselves.
+  const answerBy = db.prepare(`SELECT actor_session AS who FROM mission_control_actions WHERE qitem_id = ? AND action_verb IN ('answer', 'approve', 'deny', 'resolve')
+    UNION SELECT actor_session AS who FROM queue_transitions WHERE qitem_id = ? AND transition_note LIKE 'human-answer-recorded:%'`);
   const closingOf = db.prepare(`SELECT ts, state, closure_target, actor_session FROM queue_transitions
     WHERE qitem_id = ? AND state IN ('done', 'failed', 'handed-off', 'denied', 'canceled') ORDER BY transition_id DESC LIMIT 1`);
   const firstByPerson = db.prepare("SELECT MIN(ts) AS ts FROM queue_transitions WHERE qitem_id = ? AND actor_session = ? AND transition_note != 'created'");
@@ -128,7 +130,7 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
       }
     }
     // An ask with no questions keeps no structured answer: the person's words are on their answer itself.
-    const answering = acts.filter((a) => a.action_verb === "answer" || a.action_verb === "approve" || a.action_verb === "deny");
+    const answering = acts.filter((a) => a.action_verb === "answer" || a.action_verb === "approve" || a.action_verb === "deny" || a.action_verb === "resolve");
     if (!choices.length && !typed && !questions.length) {
       const said = [...answering].reverse().map((a) => a.reason).find((t) => typeof t === "string" && t.trim() && !/^answered \S+$/.test(t.trim()));
       typed = words(said);
@@ -140,7 +142,9 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
     const journal = parse<{ relays?: Array<{ by?: unknown; questionId?: unknown; optionId?: unknown; text?: unknown }>;
       directAnswers?: Array<{ by?: unknown }>; corrections?: Array<{ by?: unknown }> }>(r.relayed_answers, {});
     const said = [...(journal?.relays ?? []), ...(journal?.directAnswers ?? []), ...(journal?.corrections ?? [])].filter((e) => typeof e?.by === "string");
-    const saidByThem = said.some((e) => e.by === address), saidByOther = said.some((e) => e.by !== address);
+    const recorded = (answerBy.all(id, id) as Array<{ who: string | null }>).map((x) => x.who).filter((w): w is string => typeof w === "string");
+    const saidByThem = said.some((e) => e.by === address) || recorded.includes(address);
+    const saidByOther = said.some((e) => e.by !== address) || recorded.some((w) => w !== address);
     // A relayed answer the person gave: its choice and words are theirs too (a relay keeps its answer in the journal, not on the row).
     for (const e of journal?.relays ?? []) {
       if (e?.by !== address) continue;
@@ -148,7 +152,7 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
       if (label && !choices.includes(label)) choices.push(label);
       else if (!label) typed = words(e.text) ?? typed;
     }
-    const byOther = !answering.length && !saidByThem && (saidByOther || !!answeredByOther.get(id, address));
+    const byOther = !answering.length && !saidByThem && saidByOther;
     const answer = !byOther && (choices.length || typed) ? { ...(choices.length ? { choices } : {}), ...(typed ? { words: typed } : {}) } : undefined;
     const state = String(r.state);
     const open = OPEN_STATES.has(state);
