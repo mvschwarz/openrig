@@ -2354,6 +2354,11 @@ export function capturelessSeatActivity(input: {
   const withMotion = (activity: AgentActivity, currentIdleFrame = false): AgentActivity => {
     if (!motionRunning || activity.reason === "unrecognized_client_version" || (currentIdleFrame && activity.state === "idle")) return activity;
     if (activity.state !== "idle" && activity.state !== "unknown") return activity;
+    // A confirmed exit is newer than output from before it. window_activity has second precision,
+    // so output in the exit's second cannot establish that the seat ran after the exit either.
+    if (activity.rawEvent === "Stop" && isRunnerExit(activity.rawSubtype, runtime ?? null)
+      && activity.generationProvenance === "resolved" && activity.stale !== true
+      && !(Math.floor(Date.parse(motion?.lastActivityAt ?? "") / 1000) > Math.floor(Date.parse(activity.eventAt ?? "") / 1000))) return activity;
     return {
       state: "running",
       reason: "window_activity_motion",

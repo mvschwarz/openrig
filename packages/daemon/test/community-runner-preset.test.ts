@@ -23,7 +23,7 @@ import {
 } from "../src/domain/activity-taxonomy.js";
 import { createFullTestDb, migrationsForFullTestDb } from "./helpers/test-app.js";
 import type { NodeBinding } from "../src/domain/runtime-adapter.js";
-import type { AgentActivity } from "../src/domain/types.js";
+import type { AgentActivity, SeatActivity } from "../src/domain/types.js";
 
 // A community preset whose command is an OpenRig-aware runner (`runner: true`): its seat's activity follows the hooks
 // its runner posts, decided by what that occupant's launch declared, never by a later preset edit. Every other seat,
@@ -171,9 +171,10 @@ function fixture(runner: boolean | undefined, activityHooks?: readonly string[])
   }
   const state = () => oracle.getSeatState(node.id);
   const latest = () => store.getLatestForNode({ nodeId: node.id, sessionName: session.sessionName });
-  const inventory = async (structural?: object) => (await attachAgentActivity(getNodeInventory(db, rig.id), {
+  const inventory = async (structural?: object, motion?: SeatActivity) => (await attachAgentActivity(getNodeInventory(db, rig.id), {
     tmuxAdapter: { hasSession: async () => false } as never, activityStore: store, now: new Date(clock.now),
     ...(structural ? { structuralActivity: { getStructuralActivity: () => structural } as never } : {}),
+    ...(motion ? { seatActivity: { getSeatActivity: () => motion } } : {}),
   })).find(entry => entry.nodeId === node.id);
   const generation = () => sessions.currentOccupantTenure(node.id)!.generationUuid;
   const adopt = () => sessions.mintOccupantTenure(node.id, "adopt");
@@ -229,6 +230,19 @@ describe("a runner seat's activity follows its hooks", () => {
 });
 
 describe("a community seat's exit never reads idle", () => {
+  it("does not lift an exact exit with terminal output from before it", async () => {
+    const seat = fixture(false, ["UserPromptSubmit", "Stop"]);
+    await seat.post("Stop", "synth_exited");
+    const motion = (lastActivityAt: string, lastObservedAt: string): SeatActivity => ({
+      paneId: "dev-a@runner-preset", isActiveWithinWindow: true, silenceWindowSeconds: 30,
+      lastActivityAt, lastObservedAt,
+    });
+    expect((await seat.inventory(undefined, motion("2026-10-28T12:00:00.000Z", "2026-10-28T12:00:01.000Z")))?.agentActivity?.state).toBe("unknown");
+    expect((await seat.inventory(undefined, motion("2026-10-28T12:00:01.000Z", "2026-10-28T12:00:01.000Z")))?.agentActivity?.state).toBe("unknown");
+    seat.later(2000);
+    expect((await seat.inventory(undefined, motion("2026-10-28T12:00:02.000Z", "2026-10-28T12:00:03.000Z")))?.agentActivity?.state).toBe("running");
+  });
+
   it("prefers the successor's same-time work over the predecessor's higher counter", async () => {
     const seat = fixture(false);
     const prior = seat.generation();
