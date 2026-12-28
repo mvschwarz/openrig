@@ -310,6 +310,10 @@ it("tailBytes leaves an entry still being written for the next read, which gets 
   // A window holding only the unfinished entry's start: no whole lines, and both offsets name where that entry starts.
   const only = await (await f.request(`/generation-record?tailBytes=${cut + 3}`)).json() as Tail;
   expect([only.suffix, only.startBytes, only.endBytes, only.totalBytes]).toEqual(["", whole.length, whole.length, total]);
+  // A window wholly inside that unfinished entry has no line boundary to name: it answers as a daemon without tailBytes does (identity
+  // and size, no suffix or offsets), so a reader falls back to its ordinary reads rather than reading on from inside the entry.
+  const inside = await (await f.request(`/generation-record?tailBytes=${cut - 2}`)).json() as Partial<Tail>;
+  expect([inside.totalBytes, inside.suffix, inside.startBytes, inside.endBytes]).toEqual([total, undefined, undefined, undefined]);
   // The write finishes; the read from endBytes gets the entry whole.
   appendFileSync(file, entry.subarray(cut));
   const next = await (await f.request(`/generation-record?sinceBytes=${whole.length}`)).json() as { suffix: string };

@@ -986,13 +986,16 @@ function serveNativeRecord(c: Context, o: {
       // the last line that has its newline (endBytes). A record is appended while it's read, so its final entry can still be
       // unfinished at totalBytes, even inside a multibyte character: it isn't served, and the next sinceBytes read from endBytes
       // gets it whole. Both ends are line boundaries, so the served bytes decode cleanly. With no whole line in the window,
-      // nothing is served and startBytes equals endBytes; a larger tailBytes reads it.
+      // nothing is served and startBytes equals endBytes, the line boundary the window shows; a larger tailBytes reads it. A
+      // window with no line boundary at all (wholly inside one line still being written) answers as a daemon without tailBytes
+      // does, identity and size only, so a reader falls back to its ordinary reads rather than reading on from inside that line.
       const from = Math.max(0, totalBytes - o.tail);
       const lookback = from > 0 ? 1 : 0; // the byte before `from` says whether `from` already starts a line
       const buf = Buffer.alloc(totalBytes - from + lookback);
       const read = fs.readSync(fd, buf, 0, buf.length, from - lookback);
       if (read < buf.length) return c.json({ error: "record_truncated", message: "Generation record shrank while it was read." }, 409);
       const newline = lookback ? buf.indexOf(0x0a) : -1;
+      if (lookback && newline < 0) return c.json({ generationId, sessionId: o.sessionId, runtime: o.runtime, totalBytes, ...o.receipt });
       const start = lookback ? (newline < 0 ? buf.length : newline + 1) : 0;
       const end = Math.max(start, buf.lastIndexOf(0x0a) + 1);
       return c.json({ generationId, sessionId: o.sessionId, runtime: o.runtime, totalBytes, ...o.receipt,

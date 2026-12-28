@@ -615,7 +615,8 @@ Detail reads remain separate; clients need not fetch every body just to label co
   line served and `endBytes` the offset just after the last, and a later `sinceBytes` read from `endBytes` continues after
   them. A final line still being written (no newline yet) isn't served; that later read gets it whole. `totalBytes` is the
   record's size, which can be past `endBytes`. When no whole line fits in n bytes, no lines are served and `startBytes`
-  equals `endBytes`; ask again with a larger n. `generation-record` and
+  equals `endBytes`; ask again with a larger n. When the last n bytes are all inside one line still being written, the
+  answer has identity and size only, as from a daemon without `tailBytes`; read on as you would from one. `generation-record` and
   `generation-record-expected` take `tailBytes` too. A daemon from before `tailBytes` ignores it and answers with identity
   and size only, with no `suffix`.
 - **A seat's new work:** since 0.7.31, `GET /api/queue/wait?seat=<session>&since=<cursor>&waitSeconds=<0-50>` returns
