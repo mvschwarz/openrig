@@ -11,7 +11,7 @@ import { DaemonClient, remoteDaemonClient, type DaemonResponse } from "../client
 import { getDaemonStatus, getDaemonUrl, resolveOriginSelfHostId, type LifecycleDeps, type DaemonStatus, daemonStatusGuard, terminalsDegradedLine } from "../daemon-lifecycle.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
-import { loadHostRegistry, resolveHost, hostDisplayTarget, hostRequestHeaders, classifyHttpFailedStep, classifyHttpError, type HttpHostEntry } from "../host-registry.js";
+import { loadHostRegistry, resolveHost, selectableHostEntries, reverseViaLocalDaemon, hostDisplayTarget, hostRequestHeaders, classifyHttpFailedStep, classifyHttpError, type HttpHostEntry } from "../host-registry.js";
 import { runCrossHostCommand, type RunCrossHostCommandOpts } from "../cross-host-executor.js";
 import { emitCrossHostError, emitCrossHostFailure } from "../cross-host-cli-helpers.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
@@ -2102,7 +2102,7 @@ async function runFanOutPs(
     return;
   }
 
-  const allHosts = registry.registry.hosts;
+  const allHosts = selectableHostEntries(registry.registry);
   let targetIds: string[];
   if (opts.hosts) {
     targetIds = opts.hosts.split(",").map((s) => s.trim()).filter(Boolean);
@@ -2126,13 +2126,18 @@ async function runFanOutPs(
     targetIds.map(async (id): Promise<FanOutHostResult> => {
       const host = allHosts.find((h) => h.id === id);
       if (!host) return { host: id, ok: false, failedStep: "remote-daemon-unreachable", error: `unknown host ${id}` };
-      if (host.transport !== "http") {
+      if (host.transport !== "http" && host.transport !== "reverse") {
         // R15-2 (shared contract): an SSH-declared host is a STRUCTURED
         // unsupported-transport status — never prose-only, never silently
         // thinner output.
         return { host: id, ok: false, failedStep: "unsupported-transport", error: `host ${id} uses transport ${host.transport}; HTTP fan-out requires transport: http` };
       }
-      const httpHost = host as HttpHostEntry;
+      let httpHost: HttpHostEntry;
+      try {
+        httpHost = host.transport === "reverse" ? reverseViaLocalDaemon(host) : host;
+      } catch (err) {
+        return { host: id, ok: false, failedStep: classifyHttpError(err), error: (err as Error).message };
+      }
       const bearerResult = hostRequestHeaders(httpHost);
       if (!bearerResult.ok) {
         return { host: id, ok: false, failedStep: bearerResult.failedStep, error: bearerResult.error };
