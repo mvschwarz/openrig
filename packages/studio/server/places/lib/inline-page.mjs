@@ -360,5 +360,56 @@ export async function inlinePage(html, read) {
   parts.push(page.slice(at)); size += page.length - at;
   // What's added was charged as it was kept; the page as built is checked once more before it's joined.
   if (size > page.length + INLINE_OUTPUT_MAX) return { html: page, inlined: 0 };
-  return { html: inlined ? parts.join("") : page, inlined };
+  const built = inlined ? parts.join("") : page;
+  // The data files the page's own scripts fetch (its fetch("stops.json")), answered from the page itself (fetchShim), within what's left.
+  const shim = await fetchShim(built, read, { left: INLINE_TOTAL_MAX - total, room: INLINE_OUTPUT_MAX - added });
+  return shim ? { html: shim.html, inlined: inlined + shim.n } : { html: built, inlined };
+}
+
+// A sandboxed page's fetch of its own data file (fetch("stops.json")) goes from an opaque origin: without Studio's sign-in, and refused as
+// cross-origin, so a page that reads its own data said it couldn't. Opening the sandbox (Access-Control-Allow-Origin: null) would let any
+// sandboxed page anywhere read this machine's files. Instead the data files the page's own script code names in quotes (relative, in its
+// folder or below, of the types below, within the bounds) are put into the page itself, and a small script at its top answers the page's
+// fetch of exactly those files from them. Anything else it fetches goes as it would have. Only fetch(), not XMLHttpRequest.
+// What that gives the page, said plainly: its own scripts can read those data files, and, since it can reach the network, send them on,
+// as they already can with its inlined stylesheets, scripts and images. A name in a link or in the page's text isn't read.
+const DATA_TYPES = /** @type {Record<string, string>} */ (Object.freeze({
+  json: "application/json", geojson: "application/geo+json", txt: "text/plain", csv: "text/csv", tsv: "text/tab-separated-values", md: "text/markdown", xml: "application/xml",
+}));
+/** At most this many data files are answered for one page (only files actually read count), from at most INLINE_REFS_MAX names. */
+export const SHIM_FILES_MAX = 16;
+const DATA_REF = /["'`]((?:\.\/)?[A-Za-z0-9_][A-Za-z0-9_\-./%]{0,150}\.(?:json|geojson|txt|csv|tsv|md|xml))(?:\?[^"'`]{0,80})?["'`]/g;
+/**
+ * The page with a fetch answer for the data files its script code names, or null when it names none that can be read within the bounds.
+ * @param {string} html @param {(path: string, max: number) => Promise<Uint8Array | null>} read @param {{ left: number, room: number }} bounds
+ * @returns {Promise<{ html: string, n: number } | null>}
+ */
+export async function fetchShim(html, read, bounds) {
+  const page = String(html), tags = scanTags(page);
+  // Only script code: the bodies of the page's <script> elements (an inlined script's code is one of them by now).
+  const code = tags.filter((t) => t.name === "script" && t.body).map((t) => page.slice(t.body.from, t.body.to)).join("\n");
+  const want = new Set();
+  for (const m of code.matchAll(DATA_REF)) { const p = inlineRef(m[1].replace(/^\.\//, "")); if (p) want.add(p); if (want.size >= INLINE_REFS_MAX) break; }
+  if (!want.size) return null;
+  const files = /** @type {Record<string, [string, string]>} */ ({}); let left = bounds.left, n = 0;
+  for (const p of want) {
+    if (left <= 0 || n >= SHIM_FILES_MAX) break;
+    let b = null; try { b = await read(p, Math.min(INLINE_FILE_MAX, left)); } catch { b = null; }
+    if (!b || b.byteLength > INLINE_FILE_MAX || b.byteLength > left) continue;
+    left -= b.byteLength; files[p] = [DATA_TYPES[p.split(".").pop()?.toLowerCase() ?? ""] ?? "application/octet-stream", Buffer.from(b).toString("base64")]; n++;
+  }
+  if (!n) return null;
+  // The script reads only its own map; a path is matched against the page's own address, so "stops.json", "./stops.json?x=1" and
+  // new URL("stops.json", location) all answer. A request that isn't a GET (by its init, else by the Request's own method) goes as it would.
+  const script = `<script>(()=>{const F=${JSON.stringify(files).replace(/</g, "\\u003c")};const at={};for(const k in F){try{at[new URL(k,document.baseURI).href]=F[k]}catch{}}`
+    + `const R=typeof Request==="function"?Request:null;const of=(i)=>{try{const u=new URL(R&&i instanceof R?i.url:String(i),document.baseURI);u.search="";u.hash="";return at[u.href]}catch{return undefined}};`
+    + `const go=window.fetch&&window.fetch.bind(window);window.fetch=(i,o)=>{const f=of(i),m=String((o&&o.method)||(R&&i instanceof R?i.method:"GET")).toUpperCase();if(!f||m!=="GET")return go(i,o);`
+    + `const s=atob(f[1]),b=new Uint8Array(s.length);for(let j=0;j<s.length;j++)b[j]=s.charCodeAt(j);return Promise.resolve(new Response(b,{status:200,headers:{"content-type":f[0]}}))}})();</script>`;
+  if (script.length > bounds.room) return null;
+  // At the top of <head> (else right after <html>, else at the start), found by the same scanner, so a <head> in a comment isn't it; after
+  // the page's own <meta charset> when it has one, so the charset stays where the browser looks for it (its first 1024 bytes).
+  const head = tags.find((t) => t.name === "head"), root = tags.find((t) => t.name === "html");
+  const charset = tags.find((t) => t.name === "meta" && /\bcharset\s*=/i.test(page.slice(t.at, t.end)));
+  const pos = charset ? charset.end : head ? head.end : root ? root.end : (/^\s*<!doctype[^>]*>/i.exec(page)?.[0].length ?? 0);
+  return { html: page.slice(0, pos) + script + page.slice(pos), n };
 }
