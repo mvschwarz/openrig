@@ -83,8 +83,10 @@ export async function remoteAsks(c, daemon, agg = null) {
   if (agg.status === 404) return { known: true, items: [], note: null, down: [], off: [], covered: [] };
   if (agg.status !== 200 || !Array.isArray(agg.body?.items)) return { known: false, items: [], note: MACHINES_WORDS.unread, down: [], off: [], covered: null };
   // A subscription Core still reads for a machine its registry no longer holds (Forget on a Studio that left the subscription on) isn't a
-  // paired machine: nothing of its can be missing, so it's neither asked nor down. Unknown (no good list yet): counted, as before.
-  const registered = machinesPlace.registered?.(daemon) ?? null;
+  // paired machine: nothing of its can be missing, so it's neither asked nor down. Unknown (no good list yet), or a machine only an older
+  // read leaves out (linked since): counted, as before.
+  const aggIds = (Array.isArray(agg.body.hosts) ? agg.body.hosts : []).map((h) => h?.hostId).filter((id) => typeof id === "string" && HOST_ID.test(id));
+  const registered = machinesPlace.registered?.(daemon, aggIds) ?? null;
   const hostsRead = (Array.isArray(agg.body.hosts) ? agg.body.hosts : []).filter((h) => h && typeof h.hostId === "string" && h.hostId !== "local"
     && (h.status === "ok" || !registered || registered.has(h.hostId)));
   const covered = hostsRead.filter((h) => HOST_ID.test(h.hostId)).map((h) => h.hostId).slice(0, 100);
@@ -135,7 +137,8 @@ export async function remoteAsks(c, daemon, agg = null) {
     else keptAsks.delete(kk(id));
   }
   const down = [...downNamed, ...Array(downUnnamed).fill(UNNAMED_MACHINE)];
-  const off = unanswered.filter((id) => notConnected.has(id)).map((id) => ({ name: names.get(id) ?? null, since: notConnected.get(id)?.since ?? null }));
+  // Its id too: a card looked up there wasn't read, so the page says it couldn't be checked rather than that it isn't waiting.
+  const off = unanswered.filter((id) => notConnected.has(id)).map((id) => ({ id, name: names.get(id) ?? null, since: notConnected.get(id)?.since ?? null }));
   return { known: true, items, note: down.length ? MACHINES_WORDS.down(downNamed, downUnnamed) : null, down, off, covered };
 }
 /** Each other machine's last good asks, by Studio and host id, for KEPT_ASKS_MS (the same window Work keeps a machine's list). */

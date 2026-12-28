@@ -341,12 +341,22 @@ export function createLink({ log = (/** @type {string} */ line) => console.error
     const entry = hosts.body.hosts.find((/** @type {any} */ h) => h && h.id === id);
     if (!entry) return { status: 404, body: { ok: false, why: WORDS.notLinked, reason: "not_linked" } };
     const r = await daemon.post("/api/hosts/remove", { id });
+    /** Whether its questions stopped being read: true, false (still subscribed), or null (not known). */
+    let questionsOff = /** @type {boolean | null} */ (null);
     if (r.status === 200 && r.body?.ok === true) {
       machines?.drop?.(id); noteWho(`forgot ${id}`, viewer);   // Locations reads the list fresh, without this machine
-      // Its questions stop being read too: Core's remove leaves the feed subscription, and its aggregate then kept asking a machine it no longer
-      // has (Needs you said "Unnamed machine couldn't be checked" after Forget). A failure is logged; Needs you leaves such a machine out anyway.
-      const off = await daemon.post(`/api/config/feed.subscriptions.${id}.enabled`, { value: "false" }).catch(() => ({ status: 0 }));
-      if (off.status !== 200) log(`studio-ui link: ${id}'s questions are still subscribed after Forget (Core answered ${off.status})`);
+      // Its questions stop being read too. Core's remove takes the machine's feed subscription with its entry, in the same step, and says
+      // so (feedSubscriptionRemoved). A Core that doesn't say left it, and its aggregate kept asking a machine it no longer has (Needs you
+      // said "Unnamed machine couldn't be checked" after Forget): this place turns it off then, at once, for the id just removed.
+      // Not off: logged, and Needs you leaves a machine the registry no longer holds out anyway (needs.mjs remoteAsks).
+      if (typeof r.body.feedSubscriptionRemoved === "boolean") {
+        questionsOff = r.body.feedSubscriptionRemoved;
+        if (!questionsOff) log(`studio-ui link: ${id}'s questions are still subscribed after Forget (Core couldn't remove its subscription)`);
+      } else {
+        const off = await daemon.post(`/api/config/feed.subscriptions.${id}.enabled`, { value: "false" }).catch(() => ({ status: 0 }));
+        questionsOff = off.status === 200;
+        if (!questionsOff) log(`studio-ui link: ${id}'s questions are still subscribed after Forget (Core answered ${off.status})`);
+      }
     }
     if (!(r.status === 200 && r.body?.ok === true)) {
       if (r.status === 403 && r.body?.error === "not a write this machine makes") return { status: 403, body: { ok: false, why: WORDS.noWrites, reason: "no_writes" } };
@@ -354,13 +364,13 @@ export function createLink({ log = (/** @type {string} */ line) => console.error
       return { status: 503, body: { ok: false, why: WORDS.notNow, reason: String(r.body?.error ?? "unavailable") } };
     }
     // A Core that deletes the key file pairing wrote says so (tokenFileRemoved); an older one leaves it to this place, as before.
-    if (typeof r.body?.tokenFileRemoved === "boolean") return { status: 200, body: { ok: true, id, keyRemoved: r.body.tokenFileRemoved } };
+    if (typeof r.body?.tokenFileRemoved === "boolean") return { status: 200, body: { ok: true, id, keyRemoved: r.body.tokenFileRemoved, questionsOff } };
     const own = path.join(cfg?.openrigHome || process.env.OPENRIG_HOME || path.join(homedir(), ".openrig"), "secrets", `host-${id}.token`);
-    if (entry.bearer_file !== own) return { status: 200, body: { ok: true, id, keyRemoved: null } };
+    if (entry.bearer_file !== own) return { status: 200, body: { ok: true, id, keyRemoved: null, questionsOff } };
     try { await removeFile(own); } catch (e) {
-      if (/** @type {any} */ (e)?.code !== "ENOENT") return { status: 200, body: { ok: true, id, keyRemoved: false, why: WORDS.keyLeft(own) } };
+      if (/** @type {any} */ (e)?.code !== "ENOENT") return { status: 200, body: { ok: true, id, keyRemoved: false, why: WORDS.keyLeft(own), questionsOff } };
     }
-    return { status: 200, body: { ok: true, id, keyRemoved: true } };
+    return { status: 200, body: { ok: true, id, keyRemoved: true, questionsOff } };
   }
 
   async function handle(req, res, { path: p, json, daemon, viewer, cfg, readBody }) {

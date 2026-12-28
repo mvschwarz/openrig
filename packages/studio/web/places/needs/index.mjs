@@ -257,6 +257,14 @@ const SEARCH_ORDER = ["current", "later", "withdrawn", "fyi", "decided"];
  *  (incompleteRead), so a miss isn't "not waiting";
  *  null when the page moved on meanwhile. @param {any} ctx @param {any} r @param {any} d the view on screen, already read
  *  @param {(items: any[]) => any} match @param {AbortSignal} signal */
+/** A machine that isn't connected wasn't read, so a card that may be there isn't missing: one whose key names that machine, or a
+ *  bare id or reference (any machine's) while any machine is off. @param {any} x a view as read @param {string | null | undefined} open */
+export const offMayHold = (x, open) => {
+  const off = Array.isArray(x?.machinesOff) ? x.machinesOff : [];
+  if (!off.length) return false;
+  const at = typeof open === "string" && open.includes("/") ? open.slice(0, open.indexOf("/")) : null;
+  return at === null || off.some((/** @type {any} */ m) => m?.id === at);
+};
 export async function searchViews(ctx, r, d, match, signal) {
   let failed = false;
   for (const layer of [r.layer, ...SEARCH_ORDER.filter((l) => l !== r.layer)]) {
@@ -265,7 +273,7 @@ export async function searchViews(ctx, r, d, match, signal) {
     if (!x?.known) { failed = true; continue; }
     const item = match(x.items ?? []);
     if (item) return { layer, item };
-    if (incompleteRead(x)) failed = true;   // read, but it may be missing the card
+    if (incompleteRead(x) || offMayHold(x, r.open)) failed = true;   // read, but it may be missing the card
   }
   return { failed };
 }

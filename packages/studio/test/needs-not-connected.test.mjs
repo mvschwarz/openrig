@@ -58,7 +58,8 @@ test("a paired machine that has never connected: the badge counts what it can re
   const r = await call(d, cfg, "items");
   assert.equal(r.body.partial, null, "not 'couldn't be checked'");
   assert.deepEqual(r.body.machinesDown, []);
-  assert.deepEqual(r.body.machinesOff, [{ name: "Mac-mini", since: null }]);
+  assert.deepEqual(r.body.machinesOff.map((/** @type {any} */ m) => ({ name: m.name, since: m.since })), [{ name: "Mac-mini", since: null }]);
+  assert.equal(typeof r.body.machinesOff[0].id, "string", "its id, so a card looked up there reads as not checked");
   assert.equal(NWORDS.notConnected(r.body.machinesOff), "Mac-mini isn't connected yet, so questions from its teams show here once it is.");
 });
 
@@ -152,7 +153,8 @@ test("right after Forget, before the list is read again, the forgotten machine's
   assert.deepEqual((await call(d, cfg, "badge")).body, { count: 1 });
 });
 test("the words, one sentence: a shared day is one clause, a mix is joined, past three it's two names and how many more", () => {
-  const d27 = "2026-12-27T09:00:00.000Z", d26 = "2026-12-26T09:00:00.000Z";
+  // Local noon, so the day reads the same in every timezone the tests run in.
+  const d27 = new Date(2026, 11, 27, 12).toISOString(), d26 = new Date(2026, 11, 26, 12).toISOString();
   assert.equal(NWORDS.notConnected([{ name: "office", since: d27 }, { name: "studio2", since: d27 }]),
     "office and studio2 haven't been connected since 27\u00a0Dec, so questions from their teams show here once they're back.");
   assert.equal(NWORDS.notConnected([{ name: "Mac-mini", since: null }, { name: "office", since: d27 }, { name: "studio2", since: d27 }]),
@@ -164,6 +166,10 @@ test("the words, one sentence: a shared day is one clause, a mix is joined, past
   assert.equal(NWORDS.notConnected(four.map((name) => ({ name, since: null }))), "office, studio2 and 2 more aren't connected yet, so questions from their teams show here once they are.");
   assert.equal(NWORDS.notConnected(four.map((name, i) => ({ name, since: i ? d27 : null }))), "office, studio2 and 2 more aren't connected now, so questions from their teams show here once they are.");
   assert.doesNotMatch(NWORDS.notConnected([{ name: null, since: null }]), /One of your machines|Unnamed machine/);
+  // The same day a year apart is two days, and a day from another year says its year.
+  const lastYear = new Date(2025, 11, 27, 12).toISOString(), now = new Date(2026, 11, 28, 12).getTime();
+  assert.equal(NWORDS.notConnected([{ name: "office", since: lastYear }, { name: "studio2", since: d27 }], now),
+    "office hasn't been connected since 27\u00a0Dec\u00a02025, and studio2 hasn't been connected since 27\u00a0Dec, so questions from their teams show here once they're back.");
 });
 
 test("a machine that answers every minute is still written down every ten, so after a restart it isn't read as off (and every ten minutes, as before)", async () => {
@@ -184,4 +190,73 @@ test("a machine that answers every minute is still written down every ten, so af
     assert.equal(again.notConnected(daemon).has("lab"), false, `every ${every} min: not off after a restart`);
   }
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("after a restart, a machine's last answer read back from the file gets the ten minutes it may have been written early", async () => {
+  const { createMachines } = await import("../server/places/machines.mjs");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "answered-grace-"));
+  const daemon = async () => ({ status: 200, body: { hosts: [{ id: "lab", name: "Lab", transport: "http", url: "http://127.0.0.1:9999", status: "unreachable" }] } });
+  const keepFile = path.join(dir, "names.json"), start = Date.parse("2026-12-01T00:00:00Z");
+  let t = start;
+  const m = createMachines({ now: () => t, keepFile });
+  await m.machinesOf(daemon); m.noteAnswered(["lab"]);                 // written down at start
+  t = start + 9 * 60_000; m.noteAnswered(["lab"]);                     // its real last answer: not written down (within ten minutes)
+  // Restarted just under a day after its real last answer: it hasn't been a day, so it isn't off.
+  t = start + 9 * 60_000 + OFF_MS - 60_000;
+  const again = createMachines({ now: () => t, keepFile });
+  await again.machinesOf(daemon);
+  assert.equal(again.notConnected(daemon).has("lab"), false, "not off a few minutes early");
+  t = start + OFF_MS + 10 * 60_000;
+  assert.equal(again.notConnected(daemon).has("lab"), true, "off once the grace has passed too");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("a list read in flight when a machine is forgotten doesn't bring it back", async () => {
+  const { createMachines } = await import("../server/places/machines.mjs");
+  let release = () => {}, slow = true;
+  const hosts = [{ id: "keep-h", name: "Keep", transport: "http", url: "http://127.0.0.1:9998", status: "reachable" },
+    { id: "gone-h", name: "Old", transport: "http", url: "http://127.0.0.1:9997", status: "reachable" }];
+  let forgotten = false;
+  const daemon = async () => {
+    const body = { hosts: forgotten ? hosts.filter((h) => h.id !== "gone-h") : hosts };
+    if (slow) { slow = false; await new Promise((ok) => { release = ok; }); }
+    return { status: 200, body: { hosts: body.hosts } };
+  };
+  const m = createMachines({ now: () => Date.now() });
+  const inFlight = m.machinesOf(daemon);                 // read the registry as it was: with the machine about to be forgotten
+  await new Promise((ok) => setTimeout(ok, 5));
+  forgotten = true; m.drop("gone-h");                    // Forget, while that read is out
+  release();
+  await inFlight;
+  const now = await m.machinesOf(daemon);
+  assert.deepEqual(now.machines.map((x) => x.id), ["keep-h"], "the list kept is read after the Forget");
+  assert.equal(m.registered(daemon)?.has("gone-h"), false);
+});
+
+test("a machine linked since the registry was last read is uncertain, not gone, until a read that began after it was named", async () => {
+  const { createMachines } = await import("../server/places/machines.mjs");
+  let t = Date.parse("2026-12-01T00:00:00Z");
+  const hosts = [{ id: "old-h", name: "Old", transport: "http", url: "http://127.0.0.1:9996", status: "reachable" }];
+  const daemon = async () => ({ status: 200, body: { hosts: [...hosts] } });
+  const m = createMachines({ now: () => t });
+  await m.machinesOf(daemon);                            // the registry before the new machine was linked
+  t += 1000; hosts.push({ id: "new-h", name: "New", transport: "http", url: "http://127.0.0.1:9995", status: "unreachable" });
+  // The aggregate names it now; the list kept is older: its absence there proves nothing.
+  assert.equal(m.registered(daemon, ["old-h", "new-h"])?.has("new-h"), true, "uncertain, so its failed read counts");
+  t += 60_000; await m.machinesOf(daemon);               // read again, after it was named: it's listed
+  assert.equal(m.registered(daemon, ["old-h", "new-h"])?.has("new-h"), true);
+  // One the aggregate names that a later registry read still doesn't hold (a subscription left on after Forget) is gone.
+  t += 1000;
+  assert.equal(m.registered(daemon, ["stale-h"])?.has("stale-h"), true, "first named: not proof yet");
+  t += 60_000; await m.machinesOf(daemon);
+  assert.equal(m.registered(daemon, ["stale-h"])?.has("stale-h"), false, "unlisted by a read that began after: gone");
+});
+
+test("a card looked up on a machine that isn't connected couldn't be checked: it isn't 'not waiting'", async () => {
+  const { offMayHold } = await import("../web/places/needs/index.mjs");
+  const x = { machinesOff: [{ id: "lab", name: "Lab", since: null }] };
+  assert.equal(offMayHold(x, "lab/qitem-20261227000000-aaaaaaaa"), true, "its key names the machine that's off");
+  assert.equal(offMayHold(x, "dock/qitem-20261227000000-aaaaaaaa"), false, "another machine, read: a miss there is a miss");
+  assert.equal(offMayHold(x, "qitem-20261227000000-aaaaaaaa"), true, "a bare id may be on any machine");
+  assert.equal(offMayHold({ machinesOff: [] }, "qitem-20261227000000-aaaaaaaa"), false, "nothing off: a miss is a miss");
 });

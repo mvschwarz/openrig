@@ -53,7 +53,7 @@ test("the machines list passes Core's terminal capability through: terminal: tru
 test("the host's check: an id home lists now with terminal: true, and a seat that machine lists now", async () => {
   const s = fresh(), m = createMachines({ now: () => s.t }), { get } = core(s);
   for (const id of ["nobody", "-bad", "local", "", "shell"]) assert.equal((await m.terminalSeat(get, id, "builder@team")).status, 404, `unknown id ${id}`);
-  assert.deepEqual(await m.terminalSeat(get, "rosa", "builder@team"), { ok: false, status: 409, why: WORDS.noTerminal("rosa") }, "terminal: false");
+  assert.deepEqual(await m.terminalSeat(get, "rosa", "builder@team"), { ok: false, status: 409, why: WORDS.noTerminal("Computer 1") }, "terminal: false, said by the name its list gives it");
   assert.equal((await m.terminalSeat(get, "elder", "builder@team")).status, 409, "an older Core says nothing: no terminal");
   assert.deepEqual(await m.terminalSeat(get, "harbor", "ghost@team"), { ok: false, status: 409, why: WORDS.notNow("Harbor box") }, "a seat it doesn't list");
   assert.equal((await m.terminalSeat(get, "harbor", "not a seat")).status, 409);
@@ -114,7 +114,7 @@ test("its info route names the machine's socket (no screen text, no size); refus
   const w = await world(t);
   const good = await w.get(pairedTermInfo("harbor", "builder@team"));
   assert.deepEqual(good, { status: 200, body: { watch: true, type: true, ws: WS("harbor", "builder@team"), session: "builder@team", text: "" } });
-  assert.deepEqual(await w.get(pairedTermInfo("rosa", "builder@team")), { status: 409, body: { ok: false, why: WORDS.noTerminal("rosa") } });
+  assert.deepEqual(await w.get(pairedTermInfo("rosa", "builder@team")), { status: 409, body: { ok: false, why: WORDS.noTerminal("Computer 1") } });
   assert.deepEqual(await w.get(pairedTermInfo("harbor", "ghost@team")), { status: 409, body: { ok: false, why: WORDS.notNow("Harbor box") } });
   assert.equal((await w.get(pairedTermInfo("nobody", "builder@team"))).status, 404);
   assert.equal((await w.get("/api/studio/info")).body.terminalWs, true);

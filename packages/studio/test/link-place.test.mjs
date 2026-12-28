@@ -264,20 +264,20 @@ test("the confirm links the lock-down guide as 'How to limit who reaches this ma
 const HOSTS = (entries) => async (p) => (p === "/api/hosts" ? { status: 200, body: { hosts: entries } } : { status: 404, body: null });
 test("Forget: Core's remove with exactly { id }, then the pairing's own key file; a key file placed elsewhere stays", async () => {
   const w = world({ get: HOSTS([{ id: "mac-mini", transport: "http", url: "http://mac-mini:7433", bearer_file: "/orh/secrets/host-mac-mini.token" }]), post: async () => ({ status: 200, body: { ok: true } }) });
-  assert.deepEqual(await w.call("/forget", { method: "POST", body: { id: "mac-mini" } }), { status: 200, body: { ok: true, id: "mac-mini", keyRemoved: true } });
+  assert.deepEqual(await w.call("/forget", { method: "POST", body: { id: "mac-mini" } }), { status: 200, body: { ok: true, id: "mac-mini", keyRemoved: true, questionsOff: true } });
   // Then its questions stop being read: Core's remove leaves the feed subscription on.
   assert.deepEqual(w.posts, [["/api/hosts/remove", { id: "mac-mini" }], ["/api/config/feed.subscriptions.mac-mini.enabled", { value: "false" }]]);
   assert.deepEqual(w.removed, ["/orh/secrets/host-mac-mini.token"]);
   const hand = world({ get: HOSTS([{ id: "lab", transport: "http", url: "http://lab:7433", bearer_file: "/home/maya/keys/lab.token" }]), post: async () => ({ status: 200, body: { ok: true } }) });
-  assert.deepEqual(await hand.call("/forget", { method: "POST", body: { id: "lab" } }), { status: 200, body: { ok: true, id: "lab", keyRemoved: null } });
+  assert.deepEqual(await hand.call("/forget", { method: "POST", body: { id: "lab" } }), { status: 200, body: { ok: true, id: "lab", keyRemoved: null, questionsOff: true } });
   assert.deepEqual(hand.removed, [], "a key the person placed by hand isn't touched");
   const gone = world({ get: HOSTS([{ id: "mac-mini", bearer_file: "/orh/secrets/host-mac-mini.token" }]), post: async () => ({ status: 200, body: { ok: true } }), removeFile: async () => { throw Object.assign(new Error("x"), { code: "ENOENT" }); } });
   assert.equal((await gone.call("/forget", { method: "POST", body: { id: "mac-mini" } })).body.keyRemoved, true, "already gone counts as removed");
   const stuck = world({ get: HOSTS([{ id: "mac-mini", bearer_file: "/orh/secrets/host-mac-mini.token" }]), post: async () => ({ status: 200, body: { ok: true } }), removeFile: async () => { throw Object.assign(new Error("x"), { code: "EACCES" }); } });
-  assert.deepEqual((await stuck.call("/forget", { method: "POST", body: { id: "mac-mini" } })).body, { ok: true, id: "mac-mini", keyRemoved: false, why: WORDS.keyLeft("/orh/secrets/host-mac-mini.token") });
+  assert.deepEqual((await stuck.call("/forget", { method: "POST", body: { id: "mac-mini" } })).body, { ok: true, id: "mac-mini", keyRemoved: false, why: WORDS.keyLeft("/orh/secrets/host-mac-mini.token"), questionsOff: true });
   // Someone other than the owner forgets a dead machine: it goes, and who did it is recorded.
   const theo = world({ get: HOSTS([{ id: "mac-mini", bearer_file: "/orh/secrets/host-mac-mini.token" }]), post: async () => ({ status: 200, body: { ok: true } }), viewer: { admittedEmail: "theo@example.com" } });
-  assert.deepEqual((await theo.call("/forget", { method: "POST", body: { id: "mac-mini" } })).body, { ok: true, id: "mac-mini", keyRemoved: true });
+  assert.deepEqual((await theo.call("/forget", { method: "POST", body: { id: "mac-mini" } })).body, { ok: true, id: "mac-mini", keyRemoved: true, questionsOff: true });
   assert.deepEqual(theo.posts[0], ["/api/hosts/remove", { id: "mac-mini" }]); assert.deepEqual(theo.logged, ["studio-ui link: forgot mac-mini, by theo@example.com"]);
   // A subscription Core won't turn off doesn't undo the Forget: it's done, and the log says the subscription is left.
   const half = world({ get: HOSTS([{ id: "mac-mini", bearer_file: "/orh/secrets/host-mac-mini.token" }]), post: async (/** @type {string} */ p) => (p === "/api/hosts/remove" ? { status: 200, body: { ok: true } } : { status: 503, body: null }) });
@@ -430,7 +430,7 @@ test("following the attempt: the code once the machine asks, approved drops the 
 test("Forget with a Core that deletes the key itself: its answer is the one reported, and this place deletes nothing", async () => {
   const w = world({ get: async () => ({ status: 200, body: { hosts: [{ id: "office-mini", transport: "reverse", bearer_file: "/orh/secrets/host-office-mini.token" }] } }),
     post: async () => ({ status: 200, body: { ok: true, tokenFileRemoved: true } }) });
-  assert.deepEqual((await w.call("forget", { method: "POST", body: { id: "office-mini" } })).body, { ok: true, id: "office-mini", keyRemoved: true });
+  assert.deepEqual((await w.call("forget", { method: "POST", body: { id: "office-mini" } })).body, { ok: true, id: "office-mini", keyRemoved: true, questionsOff: true });
   assert.deepEqual(w.removed, []);
 });
 
@@ -681,4 +681,16 @@ test("a failed switch click says why; a Studio that makes no changes offers no s
   const src = fs.readFileSync(new URL("../web/places/agents/link.mjs", import.meta.url), "utf8");
   assert.match(src, /if \(a && a\.ok !== false\) redraw\(\); else if \(out\) render\(html` <span class="warn" role="status">\$\{why\(a, KWORDS\.lost\)\}<\/span>`, out\);/, "the switch says why");
   assert.equal((src.match(/else markSaid\(e, a\);/g) ?? []).length, 2, "both mark clicks say why");
+});
+
+test("Forget: Core takes the machine's questions with its entry and says so; this place turns them off only for a Core that doesn't say", async () => {
+  const entry = [{ id: "mac-mini", transport: "http", url: "http://mac-mini:7433" }];
+  for (const [said, configStatus, want, posts] of [[true, 200, true, 1], [false, 200, false, 1], [undefined, 200, true, 2], [undefined, 500, false, 2]]) {
+    const sent = [];
+    const w = world({ get: HOSTS(entry), post: async (p, b) => { sent.push(p);
+      return p === "/api/hosts/remove" ? { status: 200, body: { ok: true, tokenFileRemoved: true, ...(said === undefined ? {} : { feedSubscriptionRemoved: said }) } } : { status: configStatus, body: {} }; } });
+    const r = await w.call("/forget", { method: "POST", body: { id: "mac-mini" } });
+    assert.equal(r.body.questionsOff, want, `Core said ${said}, its config answered ${configStatus}`);
+    assert.equal(sent.length, posts, said === undefined ? "a Core that doesn't say: turned off here, for the id just removed" : "Core said: nothing more is sent");
+  }
 });

@@ -105,28 +105,31 @@ export const NWORDS = {
   teamsElsewhere: "Prompts from your agents show here. Questions your teams ask you don't reach this Studio yet.",
   /** Paired machines that aren't connected (never yet, or not for a day), each said once: nothing from them is missing that we know of, so
    *  the count stands without them. @param {{ name: string | null, since: string | null }[]} off */
-  notConnected: (off) => {
+  notConnected: (off, now = Date.now()) => {
     // One sentence: machines in the same state share a clause (never connected yet; not since the same day), the
     // clauses joined, and one ending for all. Past three machines, two names and how many more. The day never breaks across a line.
-    const day = (/** @type {string} */ t) => new Date(t).toLocaleDateString("en-GB", { day: "numeric", month: "short" }).replace(" ", "\u00a0");
+    // A day is grouped by its whole local date, year included (27 Dec last year isn't 27 Dec this year), and says its year when
+    // it isn't this one.
+    const keyOf = (/** @type {string} */ t) => { const d = new Date(t); return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`; };
+    const day = (/** @type {string} */ t) => new Date(t).toLocaleDateString("en-GB", { day: "numeric", month: "short", ...(new Date(t).getFullYear() !== new Date(now).getFullYear() ? { year: "numeric" } : {}) }).replace(/ /g, "\u00a0");
     const who = (/** @type {(string | null)[]} */ names) => {
       const named = names.filter(Boolean), rest = names.length - named.length;
       const list = [...named, ...(rest ? [`${rest} ${named.length ? "other " : ""}${rest === 1 ? "machine" : "machines"}`] : [])];
       return list.length <= 1 ? String(list[0]) : `${list.slice(0, -1).join(", ")} and ${list[list.length - 1]}`;
     };
     const never = off.filter((m) => !m.since), days = new Map();
-    for (const m of off) if (m.since) { const d = day(m.since); days.set(d, [...(days.get(d) ?? []), m]); }
+    for (const m of off) if (m.since) { const k = keyOf(m.since), had = days.get(k); days.set(k, { said: had?.said ?? day(m.since), ms: [...(had?.ms ?? []), m] }); }
     const one = off.length === 1, back = !never.length;
     const end = `so questions from ${one ? "its" : "their"} teams show here once ${back ? (one ? "it's back" : "they're back") : one ? "it is" : "they are"}.`;
     if (off.length > 3) {
       const named = off.map((m) => m.name).filter(Boolean).slice(0, 2), more = off.length - named.length;
       const lead = named.length ? `${named.join(", ")} and ${more} more` : `${more} of your machines`;
-      const state = !days.size ? "aren't connected yet" : !never.length && days.size === 1 ? `haven't been connected since ${[...days.keys()][0]}` : "aren't connected now";
+      const state = !days.size ? "aren't connected yet" : !never.length && days.size === 1 ? `haven't been connected since ${[...days.values()][0].said}` : "aren't connected now";
       return `${lead} ${state}, ${end}`;
     }
     const clauses = [];
     if (never.length) clauses.push(`${who(never.map((m) => m.name))} ${never.length === 1 ? "isn't" : "aren't"} connected yet`);
-    for (const [d, ms] of days) clauses.push(`${who(ms.map((m) => m.name))} ${ms.length === 1 ? "hasn't" : "haven't"} been connected since ${d}`);
+    for (const { said, ms } of days.values()) clauses.push(`${who(ms.map((m) => m.name))} ${ms.length === 1 ? "hasn't" : "haven't"} been connected since ${said}`);
     const said = clauses.length <= 1 ? clauses[0] : `${clauses.slice(0, -1).join(", ")}, and ${clauses[clauses.length - 1]}`;
     return `${said}, ${end}`;
   },

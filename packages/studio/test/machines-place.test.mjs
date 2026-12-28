@@ -85,7 +85,7 @@ test("a machine's agents through the read-through: each rig's nodes, agents only
   const s = state(), { get, seen } = await serve(t, s);
   const r = await get("/api/places/machines/laptop/agents");
   assert.equal(r.status, 200);
-  assert.deepEqual(r.body.machine, { id: "laptop", name: "laptop" }, "no name from Core and two rigs: the id it was paired under, as the Agents tree names it");
+  assert.deepEqual(r.body.machine, { id: "laptop", name: "Computer 1" }, "no name from Core and two rigs: the list's default, as Locations and Needs you name it, never the bare id");
   assert.deepEqual(r.body.agents.map((a) => [a.id, a.name, a.rig, a.app, a.state]), [
     ["m:laptop:builder@team", "builder", "team", "claude-code", "running"],
     ["m:laptop:checker@team", "checker", "team", "codex", "detached"],
@@ -105,10 +105,10 @@ test("an unreachable machine: its last good agents for 10 minutes, marked; then 
   await get("/api/places/machines/laptop/agents");
   s.down.add("laptop"); s.t += AGENTS_MS + 1;
   const a = await get("/api/places/machines/laptop/agents");
-  assert.equal(a.body.agents.length, 3); assert.equal(a.body.why, WORDS.lastSeen("laptop"), "the tree's name for it, never 'That machine'"); assert.match(a.body.readAt, /^\d{4}-\d\d-\d\dT/);
+  assert.equal(a.body.agents.length, 3); assert.equal(a.body.why, WORDS.lastSeen("Computer 1"), "the list's name for it, never 'That machine' or its id"); assert.match(a.body.readAt, /^\d{4}-\d\d-\d\dT/);
   s.t += KEEP_MS;
   const b = await get("/api/places/machines/laptop/agents");
-  assert.deepEqual(b.body.agents, []); assert.equal(b.body.why, WORDS.unreachable("laptop"));
+  assert.deepEqual(b.body.agents, []); assert.equal(b.body.why, WORDS.unreachable("Computer 1"));
   s.down.clear(); s.badRig = "r1"; s.t += AGENTS_MS + 1;
   const c = await get("/api/places/machines/laptop/agents");
   assert.deepEqual(c.body.agents.map((x) => x.name), ["scout"]); assert.deepEqual(c.body.unreadRigs, ["team"]);
@@ -154,7 +154,7 @@ test("a machine's own page: an https origin from the entry's notes, and nothing 
   assert.equal(r.body.machines.find((m) => m.id === "hosted-2").page, undefined, "a note without a page is never shown");
   assert.doesNotMatch(JSON.stringify(r.body), /private note|order job|d-added/);
   const a = await get("/api/places/machines/added-1/agents");
-  assert.deepEqual(a.body.machine, { id: "added-1", name: "added-1", page: "https://added.example.test" });
+  assert.deepEqual(a.body.machine, { id: "added-1", name: "Computer 3", page: "https://added.example.test" }, "its page names it as the list does");
 });
 
 test("Core's own name for a machine (hosts[].name) comes first; then the note; a blank or control-only name counts as none", async (t) => {
