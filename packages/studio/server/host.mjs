@@ -2897,20 +2897,21 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         if (!Array.isArray(list)) return json(res, 503, { ok: false, why: REMOVE_WORDS.failed, reason: "unread" });
         const h = list.find((x) => x.id === id);
         if (!h || cfg.hiddenPeople?.includes(id)) return json(res, 404, { ok: false, why: REMOVE_WORDS.unknown, reason: "unknown" });
+        // No guards: this Studio has no sign-in, so the person it views as proves nothing about who acted, and Core's own remove (not forced)
+        // decides, refusing while they have open work or it can't check. A removed person this browser viewed as falls back to its default view.
         const name = h.name || id, who = await personOf(req);
-        const customer = String(cfg.customer ?? "").split("@")[0];
-        if (customer && customer === id) return json(res, 409, { ok: false, why: REMOVE_WORDS.installed(name), reason: "installed" });
-        if (who?.id === id) return json(res, 409, { ok: false, why: REMOVE_WORDS.self, reason: "self" });
         try { await (removeHumanOpt ?? removeHuman)(id); }
         catch (e) {
           const why = removeRefusal(String(/** @type {any} */ (e)?.message ?? ""));
           if (why !== "gone") return json(res, why === "failed" ? 502 : 409, { ok: false, why: why === "busy" ? REMOVE_WORDS.busy(name) : why === "unread" ? REMOVE_WORDS.unread(name) : REMOVE_WORDS.failed, reason: why });
         }
         humansCache.at = 0;
-        const byName = who?.id ? (list.find((x) => x.id === who.id)?.name ?? who.id) : "";
-        recordRemoval(cfg.dataDir, { id, name, by: who?.id ?? "", byName, at: new Date(now()).toISOString() });
-        console.error(`studio-ui: ${byName || "someone"} removed ${name} (${id}) from this machine`);
-        return json(res, 200, { ok: true, person: id, said: REMOVE_WORDS.done(name) });
+        // What this Studio knows: when, and whom the page was viewing as (a view, not who acted). A history that can't be written doesn't undo
+        // the removal: it's said.
+        const viewingAs = who?.id ? (list.find((x) => x.id === who.id)?.name ?? who.id) : null;
+        const recorded = recordRemoval(cfg.dataDir, { id, name, viewingAs, at: new Date(now()).toISOString() });
+        console.error(`studio-ui: removed ${name} (${id}) from this machine${viewingAs ? ` (the page was viewing as ${viewingAs})` : ""}${recorded ? "" : "; not noted in removed-people.json"}`);
+        return json(res, 200, { ok: true, person: id, said: recorded ? REMOVE_WORDS.done(name) : REMOVE_WORDS.unrecorded(name), ...(recorded ? {} : { recorded: false }) });
       }
       if (p === "/api/studio/person" && req.method === "POST") {
         let b; try { b = JSON.parse(await readBody(req) || "{}"); } catch { return json(res, 400, { ok: false, why: "Not a valid choice." }); }

@@ -44,7 +44,7 @@ export const PWORDS = Object.freeze({
   here: "On this machine", hereWhat: "The people who use this machine.", hereEmpty: "No one has been added to this machine yet.",
   // Remove a person this machine holds (anyone here; the host records who). The host's answer is the line after.
   remove: "Remove", removeYes: "Remove", removeNo: "Keep them", removing: "Removing…",
-  removeConfirm: (/** @type {string} */ name) => `Remove ${name} from this machine? Their questions stop coming here. If they can still open this Studio, signing in adds them again.`,
+  removeConfirm: (/** @type {string} */ name) => `Remove ${name} from this machine? Their questions stop coming here. To add them again, run rig gateway human add.`,
   removeFailed: "That didn't work just now. Try again in a moment.",
   netLink: "See them on openrig.ai →",
   inNetwork: (/** @type {string} */ network) => `In ${network || "your network"}`,
@@ -137,8 +137,8 @@ export function personCard(p, ctx) {
 /** @param {any} people @param {string | null} [viewing] @param {string} [empty]
  *  @param {{ asking: string | null, busy: string | null } | null} [rm] Remove: the person being confirmed, the one being removed (none: no Remove) */
 export function machineList(people, viewing = null, empty = /** @type {string} */ (PEOPLE_WORDS.empty), rm = null) {
-  // Never on the person this browser is viewing as: the host refuses removing yourself.
-  const removeCell = (/** @type {any} */ p) => !rm || (viewing && p.id === viewing) ? nothing : rm.busy === p.id ? html` <span class="muted" data-person-removing>${PWORDS.removing}</span>`
+  // On everyone this machine holds, the person viewed as too (no guards; Core's own remove decides).
+  const removeCell = (/** @type {any} */ p) => !rm ? nothing : rm.busy === p.id ? html` <span class="muted" data-person-removing>${PWORDS.removing}</span>`
     : rm.asking === p.id ? html` <span class="pp-remove-ask" data-person-remove-ask=${p.id}><span>${PWORDS.removeConfirm(String(p.name || p.id))}</span> <button class="or-btn danger small" type="button" data-person-remove-yes=${p.id}>${PWORDS.removeYes}</button> <button class="or-btn small" type="button" data-person-remove-no>${PWORDS.removeNo}</button></span>`
     : html` <button class="or-link" type="button" data-person-remove=${p.id}>${PWORDS.remove}</button>`;
   return !people ? html`<p class="v2-sub">${PEOPLE_WORDS.loading}</p>` : people.state === "failed" ? html`<p class="v2-sub">${PEOPLE_WORDS.failed}</p>`

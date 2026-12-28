@@ -1,6 +1,6 @@
 // Remove a person this machine holds (People, "On this machine": there was no way to). Anyone here may; the host removes them through
-// Core's own `rig gateway human remove` (a test passes its own), says Core's refusal as it is, and records who did it. Never this machine's
-// own person or the one asking.
+// Core's own `rig gateway human remove` (a test passes its own) and says Core's refusal as it is. No guards: this Studio has no sign-in, so
+// it notes when and whom the page viewed as, never who acted, and says so when it can't note it.
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -34,7 +34,7 @@ async function host(t, { humans, refuse = "", cfgMore = {} } = /** @type {any} *
 }
 const two = () => [{ entityId: "rosa", displayName: "Rosa" }, { entityId: "sam", displayName: "Sam" }];
 
-test("anyone here removes a person: Core removes them, People no longer lists them, and who did it is recorded", async (t) => {
+test("anyone here removes a person: Core removes them, People no longer lists them, and it's noted with the view, not as who acted", async (t) => {
   const h = await host(t, { humans: two() });
   const r = await h.remove("sam");
   assert.deepEqual([r.status, r.body], [200, { ok: true, person: "sam", said: "Removed Sam." }]);
@@ -42,7 +42,7 @@ test("anyone here removes a person: Core removes them, People no longer lists th
   assert.deepEqual((await h.read()).people.map((/** @type {any} */ p) => p.id), ["rosa"]);
   const rec = JSON.parse(fs.readFileSync(path.join(h.dataDir, "removed-people.json"), "utf8"));
   assert.deepEqual(rec.map((/** @type {any} */ x) => [x.id, x.name]), [["sam", "Sam"]]);
-  assert.ok(typeof rec[0].at === "string" && "by" in rec[0], "when, and by whom (the local page with no one picked: none named)");
+  assert.ok(typeof rec[0].at === "string" && "viewingAs" in rec[0] && !("by" in rec[0]), "when, and the view; never a claim of who acted");
 });
 
 test("Core's refusals are said as they are, and nothing is removed: open work, work it couldn't check, a rig failure", async (t) => {
@@ -61,14 +61,27 @@ test("Core's refusals are said as they are, and nothing is removed: open work, w
   assert.equal((await gone.remove("sam")).status, 200);
 });
 
-test("never this machine's own person, the one asking, or someone who isn't here", async (t) => {
-  const own = await host(t, { humans: two(), cfgMore: { customer: "sam@external" } });
-  assert.deepEqual([(await own.remove("sam")).status, (await own.remove("sam")).body.why], [409, REMOVE_WORDS.installed("Sam")]);
-  const self = await host(t, { humans: two(), cfgMore: { person: "sam" } });
-  assert.deepEqual([(await self.remove("sam")).status, (await self.remove("sam")).body.why], [409, REMOVE_WORDS.self]);
+test("no guards: this machine's own person and the person the page views as are removed like anyone; someone not here isn't", async (t) => {
+  for (const cfgMore of [{ customer: "sam@external" }, { person: "sam" }]) {
+    const h = await host(t, { humans: two(), cfgMore });
+    assert.deepEqual([(await h.remove("sam")).status, h.removed], [200, ["sam"]], JSON.stringify(cfgMore));
+    // The view that named them falls back to this browser's default: People lists only who's left.
+    assert.deepEqual((await h.read()).people.map((/** @type {any} */ p) => p.id), ["rosa"]);
+  }
   const unknown = await host(t, { humans: two() });
   assert.deepEqual([(await unknown.remove("kai")).status, (await unknown.remove("kai")).body.why], [404, REMOVE_WORDS.unknown]);
-  assert.deepEqual([...own.removed, ...self.removed, ...unknown.removed], [], "no one removed");
+  assert.deepEqual(unknown.removed, [], "no one removed");
+});
+
+test("a removal this Studio can't note in its history still stands, and says it wasn't noted", async (t) => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "people-remove-file-")), "not-a-folder");
+  fs.writeFileSync(file, "");
+  t.after(() => fs.rmSync(path.dirname(file), { recursive: true, force: true }));
+  const { recordRemoval } = await import("../server/remove-person.mjs");
+  assert.equal(recordRemoval(file, { id: "sam", name: "Sam", viewingAs: null, at: "2026-12-28T00:00:00Z" }), false, "a data folder that can't hold it");
+  assert.equal(recordRemoval(null, { id: "sam", name: "Sam", viewingAs: null, at: "2026-12-28T00:00:00Z" }), false, "no data folder");
+  const r = await (await host(t, { humans: two(), cfgMore: { dataDir: file } })).remove("sam");
+  assert.deepEqual([r.status, r.body.ok, r.body.said, r.body.recorded], [200, true, REMOVE_WORDS.unrecorded("Sam"), false]);
 });
 
 test("Core's words: what each refusal is", () => {
@@ -81,8 +94,8 @@ test("Core's words: what each refusal is", () => {
 test("the page: Remove on each person here, a confirm in place, the host's line above the list", () => {
   const people = { state: "ok", people: [{ id: "rosa", name: "Rosa" }, { id: "sam", name: "Sam" }] };
   const plain = toHtml(machineList(people, "rosa", "", { asking: null, busy: null }));
-  assert.equal((plain.match(/data-person-remove="/g) ?? []).length, 1, plain);
-  assert.ok(plain.includes('data-person-remove="sam"') && !plain.includes('data-person-remove="rosa"'), "not on the person viewed as");
+  assert.equal((plain.match(/data-person-remove="/g) ?? []).length, 2, plain);
+  assert.ok(plain.includes('data-person-remove="sam"') && plain.includes('data-person-remove="rosa"'), "on everyone, the person viewed as too");
   assert.equal((toHtml(machineList(people, "rosa")).match(/data-person-remove=/g) ?? []).length, 0, "no Remove offered: none drawn");
   const asking = toHtml(machineList(people, "rosa", "", { asking: "sam", busy: null }));
   assert.ok(asking.includes(PWORDS.removeConfirm("Sam")) && asking.includes('data-person-remove-yes="sam"') && asking.includes("data-person-remove-no"), asking);
@@ -91,4 +104,6 @@ test("the page: Remove on each person here, a confirm in place, the host's line 
   const page = toHtml(peopleTpl({ network: "", invite: "", people, remove: { asking: null, busy: null, line: "Removed Sam.", bad: false } }));
   assert.match(page, /role="status" data-person-removed>Removed Sam\.</);
   assert.equal(PWORDS.removeConfirm("Sam"), REMOVE_WORDS.confirm("Sam"), "one wording for the confirm");
+  assert.doesNotMatch(PWORDS.removeConfirm("Sam"), /sign/i, "no sign-in here: the confirm names Core's own way back");
+  assert.match(PWORDS.removeConfirm("Sam"), /rig gateway human add/);
 });

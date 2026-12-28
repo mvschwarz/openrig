@@ -1,18 +1,17 @@
-// Remove a person this machine holds (People, "On this machine"): anyone here may, and who did it is recorded. Core removes them its own way
+// Remove a person this machine holds (People, "On this machine"): anyone here may, anyone this machine holds. Core removes them its own way
 // (`rig gateway human remove`: their record is archived, never deleted, and it refuses while they still have open conversations or open
-// rows, or while the queue can't be checked). Never this machine's own person or the one asking. Removing someone from a network is the
-// network's own, and stays with its owner.
+// rows, or while the queue can't be checked). This Studio has no sign-in, so it notes when, and whom the page was viewing as, never who
+// acted. `rig gateway human add` adds them again. Removing someone from a network is the network's own, and stays with its owner.
 import fs from "node:fs";
 import path from "node:path";
 
 export const REMOVE_WORDS = Object.freeze({
   remove: "Remove",
-  confirm: (/** @type {string} */ name) => `Remove ${name} from this machine? Their questions stop coming here. If they can still open this Studio, signing in adds them again.`,
+  confirm: (/** @type {string} */ name) => `Remove ${name} from this machine? Their questions stop coming here. To add them again, run rig gateway human add.`,
   done: (/** @type {string} */ name) => `Removed ${name}.`,
+  unrecorded: (/** @type {string} */ name) => `Removed ${name}. This Studio couldn't note it in its history.`,
   busy: (/** @type {string} */ name) => `${name} still has questions or work open here, so they weren't removed. Close those first.`,
   unread: (/** @type {string} */ name) => `This machine's work couldn't be checked just now, so ${name} wasn't removed. Try again in a moment.`,
-  installed: (/** @type {string} */ name) => `${name} was set up with this machine, so they stay.`,
-  self: "You can't remove yourself here.",
   unknown: "That person isn't on this machine now.",
   failed: "That didn't work just now. Try again in a moment.",
 });
@@ -27,8 +26,9 @@ export const removeRefusal = (text) => {
   return "failed";
 };
 
-/** Who removed whom, kept in the Studio's data folder (removed-people.json, newest last, at most 200): attribution only, never access.
- *  @param {string | null | undefined} dataDir @param {{ id: string, name: string, by: string, byName: string, at: string }} rec */
+/** Whom this Studio removed, and when, kept in its data folder (removed-people.json, newest last, at most 200): a note, never access.
+ *  viewingAs: whom the page was viewing as, which isn't who acted (there's no sign-in). -> false when it couldn't be written (no data folder).
+ *  @param {string | null | undefined} dataDir @param {{ id: string, name: string, viewingAs: string | null, at: string }} rec */
 export function recordRemoval(dataDir, rec) {
   if (!dataDir) return false;
   const file = path.join(dataDir, "removed-people.json");
