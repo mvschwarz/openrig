@@ -31,8 +31,12 @@ async function studio(t, { coreDelayMs = 0 } = {}) {
     // s.paired: one paired machine, box2, that the queue's aggregate asked and that answered ok with nothing waiting. Its own reads:
     // "ok" (no rigs), "fail" (its agents can't be read), "rigs" (a rig of it can't be read), "list" (home's machine list fails).
     if (s.paired) {
-      if (p === "/api/hosts") return s.paired === "list" ? new Response("{}", { status: 503 }) : new Response(JSON.stringify({ hosts: [{ id: "box2", transport: "http", url: "http://box2.invalid", status: "reachable", name: "Box 2" }] }), { status: 200 });
-      if (p === "/api/queue/attention-aggregate") return new Response(JSON.stringify({ items: [], hosts: [{ hostId: "box2", status: "ok" }] }), { status: 200 });
+      // "never": box2 is paired but has never connected (it dials in, and its channel never came up); every read of it fails.
+      if (p === "/api/hosts") return s.paired === "list" ? new Response("{}", { status: 503 })
+        : new Response(JSON.stringify({ hosts: [s.paired === "never" ? { id: "box2", transport: "reverse", status: "unreachable", name: "Box 2", link: { state: "never-connected" } }
+          : { id: "box2", transport: "http", url: "http://box2.invalid", status: "reachable", name: "Box 2" }] }), { status: 200 });
+      if (p === "/api/queue/attention-aggregate") return new Response(JSON.stringify({ items: [], hosts: [{ hostId: "box2", status: s.paired === "never" ? "unreachable" : "ok" }] }), { status: 200 });
+      if (s.paired === "never" && u.searchParams.get("host") === "box2") return new Response("{}", { status: 503 });
       if (u.searchParams.get("host") === "box2") {
         if (p === "/api/ps") return s.paired === "fail" ? new Response("{}", { status: 503 }) : new Response(JSON.stringify(s.paired === "rigs" ? [{ rigId: "r1", rigName: "r1" }] : []), { status: 200 });
         if (p === "/api/rigs/r1/nodes") return new Response("{}", { status: 503 });
@@ -363,4 +367,13 @@ test("the kernel still starting: an unread reading says refreshing; once it's up
   up = true; clock = T0 + 20_000;
   await badge(); await settle();
   assert.deepEqual(await badge(), { count: 0 }, "up and listed: a sure 0");
+});
+
+test("a paired machine that has never connected doesn't make the team's conditions unread: the badge is a sure count, not n+", async (t) => {
+  const s = await studio(t); s.paired = "never";
+  await s.warm(); await settle();
+  await s.badge(); await settle();
+  s.clock = T0 + 20_000;
+  const b = await s.badge();
+  assert.deepEqual(b, { count: 0 }, `an off machine is said in Needs you, never counted as couldn't be checked: ${JSON.stringify(b)}`);
 });

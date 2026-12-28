@@ -48,3 +48,15 @@ test("a ref link no view holds: couldn't be looked up while a machine isn't conn
   const said = await page({ ref: "GEN-0042" }, { machinesOff: [{ id: "lab", name: "Lab" }] }, { ok: true, found: false, why: "Nothing by that name was ever on this machine." });
   assert.match(said.html, /Nothing by that name was ever on this machine\./, "find's own definite answer still stands");
 });
+
+test("a bare id no view holds, while another machine is off: find's answer on this machine still opens it; with none, it couldn't be checked", async () => {
+  const old = { ...other, id: "qitem-old-1", title: "Ship the March report", layer: "decided", open: false, reference: { ref: "GEN-0007" } };
+  const off = { machinesOff: [{ id: "lab", name: "Lab" }] };
+  const found = await page({ open: "qitem-old-1" }, off, { ok: true, found: true, item: old });
+  assert.ok(found.calls.some((u) => String(u).startsWith("/api/places/needs/find")), "this machine's answer is looked up");
+  assert.match(found.html, /Ship the March report/, "and the answered card opens");
+  assert.doesNotMatch(found.html, /data-open-unread/);
+  const none = await page({ open: "qitem-old-1" }, off, { ok: true, found: false, why: "Nothing by that name was ever on this machine." });
+  assert.match(none.html, /data-open-unread/, "not on this machine, and Lab wasn't read: couldn't be checked");
+  assert.doesNotMatch(none.html, GONE);
+});

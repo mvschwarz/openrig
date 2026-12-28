@@ -224,7 +224,9 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
   let afterForget = /** @type {{ entries: Set<string>, from: number } | null} */ (null);
   // Absence from a registry read proves a machine gone only when it was forgotten here, or when that read began after the machine was
   // first named (by the aggregate) while unlisted: a machine linked a moment ago is absent from the read before, and is only uncertain.
+  // Which came first is kept as an order, not a time: a read and a naming in the same millisecond are still told apart.
   const forgotten = /** @type {Set<string>} */ (new Set()), unlistedSince = /** @type {Map<string, number>} */ (new Map());
+  let order = 0;
   const byMachine = new Map(), flights = new Map(), nameTried = new Map();   // nameTried: when names() last started a background read
 
   // One machine, one name. A name the person gave always wins, in every state: a machine linked without Tailscale
@@ -297,7 +299,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
 
   async function machines(daemon) {
     if (list && now() - list.at < LIST_MS) return list.value;
-    const gen = listGen, from = now();
+    const gen = listGen, from = ++order;
     const flight = (listFlight ??= (async () => {
       const r = await daemon("/api/hosts").catch(() => ({ status: 0, body: null }));
       // Forgotten meanwhile: this answer may still hold that machine, and reading it would keep its name again. Read afresh.
@@ -359,8 +361,9 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       const nets = new Set(dirs.map(({ d }) => d.networkId).filter((n) => typeof n === "string" && n));
       const recs = dirs.filter(({ d }) => d.kind === "hosted").map(({ h, d }) => ({ net: typeof d.networkId === "string" ? d.networkId : null, name: String(d.displayName || h.name || "").trim() })).filter((x) => x.name);
       const hostedInNetwork = hostedNames(recs, nets, null);
-      // Every id Core's registry holds, whatever its transport: a feed subscription to an id not among them is to a machine that was forgotten.
-      const entries = new Set(r.body.hosts.map((h) => h?.id).filter((id) => typeof id === "string"));
+      // Every id Core's registry holds, whatever its transport, and the host id an entry declares (Core resolves an entry by either): a feed
+      // subscription to an id not among them is to a machine that was forgotten.
+      const entries = new Set(r.body.hosts.flatMap((h) => [h?.id, h?.hostId]).filter((id) => typeof id === "string" && id));
       const value = { machines: out, ...(hostedInNetwork.length ? { hostedInNetwork } : {}), [HOSTED]: recs, [NETS]: nets, [ENTRIES]: entries };
       for (const id of forgotten) if (entries.has(id)) forgotten.delete(id);   // added again since
       if (gen === listGen) list = { at: now(), from, value };
@@ -403,10 +406,13 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     // Its shell connection too (ssh, from the entry's notes): the agent page's exact step reads this machine object, never the list's.
     const machineOf = (/** @type {any[] | undefined} */ list, keep = false) => ({ id: m.id, name: shownName(m, list, keep), ...(m.page ? { page: m.page } : {}), ...(m.ssh ? { ssh: m.ssh } : {}), ...terminalOf(m), ...(m.link ? { link: m.link } : {}) });
     if (kept && now() - kept.at < AGENTS_MS) return { status: 200, body: { machine: machineOf(kept.value.agents), ...kept.value } };
+    const gen = listGen;
     let flight = flights.get(id);
-    if (!flight) { flight = readAgents(daemon, m).finally(() => flights.delete(id)); flights.set(id, flight); }
+    if (!flight) { const f = readAgents(daemon, m).finally(() => { if (flights.get(id) === f) flights.delete(id); }); flight = f; flights.set(id, f); }
     const got = await flight;
-    if (got) { byMachine.set(id, { at: now(), value: got }); return { status: 200, body: { machine: machineOf(got.agents, true), ...got } }; }
+    // Read before a link or Forget: its agents may be the old machine's. They answer this caller, but nothing is stored or kept (its name).
+    const stale = gen !== listGen;
+    if (got) { if (!stale) byMachine.set(id, { at: now(), value: got }); return { status: 200, body: { machine: machineOf(got.agents, !stale), ...got } }; }
     if (kept && now() - kept.at < KEEP_MS) { const machine = machineOf(kept.value.agents); return { status: 200, body: { machine, ...kept.value, readAt: new Date(kept.at).toISOString(), why: WORDS.lastSeen(machine.name) } }; }
     const machine = machineOf([]);
     return { status: 200, body: { machine, agents: [], why: WORDS.unreachable(machine.name) } };
@@ -458,7 +464,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
   handle.registered = (daemon, /** @type {string[]} */ named = []) => {
     // The machines the aggregate names now: each one unlisted is noted first, so a registry read started from here on can prove it gone.
     const listed = list?.value?.[ENTRIES];
-    for (const id of named) if (!listed?.has(id) && !unlistedSince.has(id) && unlistedSince.size < 200) unlistedSince.set(id, now());
+    for (const id of named) if (!listed?.has(id) && !unlistedSince.has(id) && unlistedSince.size < 200) unlistedSince.set(id, ++order);
     if (!list || now() - list.at >= LIST_MS) machines(daemon).catch(() => {});
     // Just after a Forget the list is cleared until Core is read again: the registry as last read, less what was forgotten, so the
     // forgotten machine's failed read never counts as "couldn't be checked" in between (the badge read 2+ for a few seconds).
@@ -468,8 +474,8 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       if (entries.has(id)) { unlistedSince.delete(id); return true; }
       if (forgotten.has(id)) return false;
       const first = unlistedSince.get(id);
-      if (first === undefined) { if (unlistedSince.size < 200) unlistedSince.set(id, now()); return true; }
-      return from < first;   // read before it was first named unlisted: not proof yet
+      if (first === undefined) { if (unlistedSince.size < 200) unlistedSince.set(id, ++order); return true; }
+      return from < first;   // read begun before it was first named unlisted: not proof yet
     } };
   };
   /** These paired machines answered just now (Needs you's cross-machine read): written down, at most every ANSWERED_SAVE_MS each.

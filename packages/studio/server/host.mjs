@@ -2373,6 +2373,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       // the list's order, so the cards and their keys come out as before. A failed or slow machine is machineRead(m, null): its unknown keys
       // keep its cards as they were.
       const ms = (list?.machines ?? []).slice(0, 20), reads = new Array(ms.length);
+      // A machine that isn't connected (never connected, or not heard from for a day: machines.mjs notConnected) is said in Needs you as
+      // off, and its questions show once it's back: its failed read keeps its cards as they were (its unknown keys) but doesn't make the
+      // read unread. One that answered lately and fails now still does.
+      const off = (() => { try { return machinesPlace.notConnected?.(daemon) ?? new Map(); } catch { return new Map(); } })();
       let next = 0;
       await Promise.all(Array.from({ length: Math.min(RECOVERY_AT_ONCE, ms.length) }, async () => {
         for (;;) { const at = next++; if (at >= ms.length) return; reads[at] = await Promise.resolve(machinesPlace.agentsOf?.(daemon, ms[at].id)).catch(() => null); }
@@ -2383,7 +2387,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         if (got.machine) machines.push(got.machine);
         unknown.push(...got.unknown);
         const lostRigs = reads[at]?.body?.unreadRigs;
-        if (!got.machine || got.machine.stale || (Array.isArray(lostRigs) && lostRigs.length > 0)) remoteUnread = true;
+        if (!off.has(m.id) && (!got.machine || got.machine.stale || (Array.isArray(lostRigs) && lostRigs.length > 0))) remoteUnread = true;
       });
       const before = unknown.length;
       const cards = await conditionsOf({ here: { name: cfg.workspace || "This machine", agents }, machines, openOf, unknown });

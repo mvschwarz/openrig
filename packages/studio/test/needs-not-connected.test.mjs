@@ -155,19 +155,21 @@ test("right after Forget, before the list is read again, the forgotten machine's
 test("the words, one sentence: a shared day is one clause, a mix is joined, past three it's two names and how many more", () => {
   // Local noon, so the day reads the same in every timezone the tests run in.
   const d27 = new Date(2026, 11, 27, 12).toISOString(), d26 = new Date(2026, 11, 26, 12).toISOString();
-  assert.equal(NWORDS.notConnected([{ name: "office", since: d27 }, { name: "studio2", since: d27 }]),
+  // A fixed now in 2026: the days are this year's whenever the tests run (from 1 Jan 2027 they'd say their year).
+  const now = new Date(2026, 11, 28, 12).getTime();
+  assert.equal(NWORDS.notConnected([{ name: "office", since: d27 }, { name: "studio2", since: d27 }], now),
     "office and studio2 haven't been connected since 27\u00a0Dec, so questions from their teams show here once they're back.");
-  assert.equal(NWORDS.notConnected([{ name: "Mac-mini", since: null }, { name: "office", since: d27 }, { name: "studio2", since: d27 }]),
+  assert.equal(NWORDS.notConnected([{ name: "Mac-mini", since: null }, { name: "office", since: d27 }, { name: "studio2", since: d27 }], now),
     "Mac-mini isn't connected yet, and office and studio2 haven't been connected since 27\u00a0Dec, so questions from their teams show here once they are.");
-  assert.equal(NWORDS.notConnected([{ name: "office", since: d26 }, { name: "studio2", since: d27 }]),
+  assert.equal(NWORDS.notConnected([{ name: "office", since: d26 }, { name: "studio2", since: d27 }], now),
     "office hasn't been connected since 26\u00a0Dec, and studio2 hasn't been connected since 27\u00a0Dec, so questions from their teams show here once they're back.");
   const four = ["office", "studio2", "Lab", "Dock"];
-  assert.equal(NWORDS.notConnected(four.map((name) => ({ name, since: d27 }))), "office, studio2 and 2 more haven't been connected since 27\u00a0Dec, so questions from their teams show here once they're back.");
-  assert.equal(NWORDS.notConnected(four.map((name) => ({ name, since: null }))), "office, studio2 and 2 more aren't connected yet, so questions from their teams show here once they are.");
-  assert.equal(NWORDS.notConnected(four.map((name, i) => ({ name, since: i ? d27 : null }))), "office, studio2 and 2 more aren't connected now, so questions from their teams show here once they are.");
-  assert.doesNotMatch(NWORDS.notConnected([{ name: null, since: null }]), /One of your machines|Unnamed machine/);
+  assert.equal(NWORDS.notConnected(four.map((name) => ({ name, since: d27 })), now), "office, studio2 and 2 more haven't been connected since 27\u00a0Dec, so questions from their teams show here once they're back.");
+  assert.equal(NWORDS.notConnected(four.map((name) => ({ name, since: null })), now), "office, studio2 and 2 more aren't connected yet, so questions from their teams show here once they are.");
+  assert.equal(NWORDS.notConnected(four.map((name, i) => ({ name, since: i ? d27 : null })), now), "office, studio2 and 2 more aren't connected now, so questions from their teams show here once they are.");
+  assert.doesNotMatch(NWORDS.notConnected([{ name: null, since: null }], now), /One of your machines|Unnamed machine/);
   // The same day a year apart is two days, and a day from another year says its year.
-  const lastYear = new Date(2025, 11, 27, 12).toISOString(), now = new Date(2026, 11, 28, 12).getTime();
+  const lastYear = new Date(2025, 11, 27, 12).toISOString();
   assert.equal(NWORDS.notConnected([{ name: "office", since: lastYear }, { name: "studio2", since: d27 }], now),
     "office hasn't been connected since 27\u00a0Dec\u00a02025, and studio2 hasn't been connected since 27\u00a0Dec, so questions from their teams show here once they're back.");
 });
@@ -259,4 +261,55 @@ test("a card looked up on a machine that isn't connected couldn't be checked: it
   assert.equal(offMayHold(x, "dock/qitem-20261227000000-aaaaaaaa"), false, "another machine, read: a miss there is a miss");
   assert.equal(offMayHold(x, "qitem-20261227000000-aaaaaaaa"), true, "a bare id may be on any machine");
   assert.equal(offMayHold({ machinesOff: [] }, "qitem-20261227000000-aaaaaaaa"), false, "nothing off: a miss is a miss");
+});
+
+test("in the same millisecond, a registry read begun before a machine was named isn't proof it's gone; one begun after it is", async () => {
+  const { createMachines } = await import("../server/places/machines.mjs");
+  const t = Date.parse("2026-12-01T00:00:00Z");   // one moment throughout: only the order tells them apart
+  let release = () => {};
+  const hosts = { status: 200, body: { hosts: [{ id: "old-h", name: "Old", transport: "http", url: "http://127.0.0.1:9996", status: "reachable" }] } };
+  let held = true;
+  const daemon = async () => { if (held) { held = false; await new Promise((r) => { release = () => r(undefined); }); } return hosts; };
+  const m = createMachines({ now: () => t });
+  const early = m.machinesOf(daemon);               // a registry read begins
+  await new Promise((r) => setTimeout(r, 5));
+  m.registered(daemon, ["eq-h"]);                   // then the aggregate names eq-h, unlisted
+  release(); await early;
+  assert.equal(m.registered(daemon, ["eq-h"])?.has("eq-h"), true, "the read began before it was named: not proof yet");
+  // A machine named first, then a read begun after it at the same moment: that read is proof.
+  const m2 = createMachines({ now: () => t });
+  assert.equal(m2.registered(daemon, ["eq2-h"]), null, "no list yet (and a read begins, after the naming)");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(m2.registered(daemon, ["eq2-h"])?.has("eq2-h"), false, "the read began after it was named: gone");
+});
+
+test("a machine subscribed by the host id its registry entry declares is a registered machine, never taken for one forgotten", async () => {
+  const { createMachines } = await import("../server/places/machines.mjs");
+  let t = Date.parse("2026-12-01T00:00:00Z");
+  const daemon = async () => ({ status: 200, body: { hosts: [{ id: "alias-box", hostId: "self-box", name: "Box", transport: "http", url: "http://127.0.0.1:9994", status: "unreachable" }] } });
+  const m = createMachines({ now: () => t });
+  await m.machinesOf(daemon);
+  t += 1000; assert.equal(m.registered(daemon, ["self-box"])?.has("self-box"), true);
+  t += 60_000; await m.machinesOf(daemon);   // a read that began after it was named: the declared id is Core's own name for the entry
+  assert.equal(m.registered(daemon, ["self-box"])?.has("self-box"), true, "Core resolves an entry by its declared hostId too");
+  assert.equal(m.registered(daemon, ["alias-box"])?.has("alias-box"), true);
+});
+
+test("an agents read begun before a machine is linked under the same id answers its own caller, but nothing of it is kept for the new one", async () => {
+  const { createMachines } = await import("../server/places/machines.mjs");
+  let t = Date.parse("2026-12-01T00:00:00Z"), psReads = 0, release = () => {}, hold = true;
+  const daemon = async (/** @type {string} */ p) => {
+    if (p === "/api/hosts") return { status: 200, body: { hosts: [{ id: "box", name: "Box", transport: "http", url: "http://127.0.0.1:9993", status: "reachable" }] } };
+    if (p.startsWith("/api/ps?")) { psReads++; if (hold) { hold = false; await new Promise((r) => { release = () => r(undefined); }); } return { status: 200, body: [] }; }
+    return { status: 404, body: null };
+  };
+  const m = createMachines({ now: () => t });
+  await m.machinesOf(daemon);
+  const early = m.agents(daemon, "box");      // the old machine's agents are being read
+  await new Promise((r) => setTimeout(r, 5));
+  m.linked("box");                            // a different machine is linked under the same id
+  release();
+  assert.equal((await early).status, 200, "the early read still answers its own caller");
+  await m.agents(daemon, "box");
+  assert.equal(psReads, 2, "the next read asks the new machine; the old machine's answer wasn't kept for it");
 });

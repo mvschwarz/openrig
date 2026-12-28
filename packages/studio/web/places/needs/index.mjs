@@ -1042,11 +1042,13 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // (cards can live on another machine of home's, keyed <machine>/<id>, so the bare id said "isn't waiting on you any more").
     // Not in this view: every view (searchViews), and in none of them, find's fallback as a ref's link has (older than History holds). Filters
     // are cleared, as a ref's link does. A view that couldn't be read says so, never "isn't waiting".
-    let viewsUnread = false, bareRef = "";
+    let viewsUnread = false, bareRef = "", bareViewsFailed = false;
     if (r.open && !String(r.open).includes("/") && d?.known && !(d.items ?? []).some((i) => keyOf(i) === r.open)) {
       const s = await searchViews(ctx, r, d, byOpenId(r.open), signal); if (!s) return;
       if (s.item) { ctx.go(ctx.href({ needs: { layer: s.layer, open: keyOf(s.item) } }), { replace: true }); return; }
-      if (s.failed) viewsUnread = true; else bareRef = r.open;
+      // Not in a view: this machine's own lookup (find) still runs, even when a view couldn't be read or a machine that isn't connected may
+      // hold it; with views not read whole, only find's card or its closed or ambiguous answer is definite, never its "not here".
+      bareRef = r.open; bareViewsFailed = s.failed;
     }
     let refMiss = "", pinned = /** @type {any} */ (null), refUnread = false;   // pinned: a card find supplied, kept through every reread while it's open
     if ((r.ref && !r.open) || bareRef) {
@@ -1077,7 +1079,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // waiting on you any more · See it in Work", or the unread note), never a dead-end "No card" (find only knows this person's rows on home).
         const definite = f?.found && f.closed ? NWORDS.closedOn(dayWords(f.closed.at)) : f?.ambiguous ? NWORDS.refAmbiguous(shown)
           : f && f.found === false && typeof f.why === "string" && f.why ? f.why : "";
-        if (bareRef) { if (definite) { refMiss = definite; r = { ...r, open: "" }; } else if (!f || f.ok === false) viewsUnread = true; }
+        const sure = definite && !(bareViewsFailed && f?.found === false);
+        if (bareRef) { if (sure) { refMiss = definite; r = { ...r, open: "" }; } else if (!f || f.ok === false || bareViewsFailed) viewsUnread = true; }
         else refMiss = definite || (!f || f.ok === false || refUnread ? NWORDS.refUnread(shown) : NWORDS.noRef(shown));
       }
     }
