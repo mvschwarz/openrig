@@ -299,7 +299,7 @@ test("the owner notice's summary: 'asker=<name>' for one, 'count=<n>' and one na
 
 // A seat stuck at a terminal prompt waits on the person too (a seat sat at a permission prompt for
 // 3 h and nothing was mailed, because the pass read only Core's queued asks). Core's own node shape: activityState.display needs-input.
-import { promptsOf } from "../server/places/needs-notify.mjs";
+import { promptsOf, questionsOf } from "../server/places/needs-notify.mjs";
 test("a seat at a terminal prompt is mailed like a question: kind=prompt, since, the link is Needs you; a sign-in hold isn't one; a cleared prompt can mail again", async (t) => {
   const nodes = [
     { canonicalSessionName: "dev-build@starter", activityState: { display: "needs-input", needsInput: { count: 1, reason: "permission_prompt" }, lastSwap: "2026-12-13T06:00:04Z" } },
@@ -528,4 +528,14 @@ test("the write gate: a person's network seat is a request's peer; a relayed ans
   for (const bad of [(({ actor, ...x }) => x)(ok), { ...ok, actor: "no-at-sign" }, { ...ok, channel: "slack" }, { ...ok, channel: "network" }, { ...ok, attributedTo: "lead@team" }, { ...ok, text: "" }, { ...ok, extra: 1 }, { ...ok, optionId: "a b" }, { ...ok, answeredAt: "soon" }])
     assert.equal(relayedAnswer(P, bad), false, JSON.stringify(bad));
   assert.equal(relayedAnswer("/api/queue/qitem-20261223040300-aaaaaaaaaaaaaaaa/answer", ok), false, "only the relayed-answer route");
+  // What the relay says it saw (expect: the card's summary and questions, as mirrorPass reads them with questionsOf), for Core's check inside
+  // its write. The exact body the relay builds crosses; a loose or oversized one doesn't.
+  const card = { humanQuestions: JSON.stringify([{ id: "day", question: "Which day?", options: [{ id: "sat", label: "Saturday" }, { id: "sun", label: "Sunday", recommended: true }] }]) };
+  const seen = { summary: "Which day?", humanQuestions: questionsOf(card) };
+  assert.equal(relayedAnswer(P, { ...ok, expect: seen }), true, "the relay's own expect, as mirrorPass builds it");
+  assert.equal(relayedAnswer(P, { ...ok, expect: { summary: "Publish the menu?", humanQuestions: [] } }), true, "a plain ask's");
+  for (const bad of [{ summary: 3, humanQuestions: [] }, { summary: "x" }, { summary: "x", humanQuestions: "no" }, { summary: "x", humanQuestions: [], extra: 1 },
+    { summary: "x".repeat(4001), humanQuestions: [] }, { summary: "x", humanQuestions: Array.from({ length: 5 }, () => seen.humanQuestions[0]) },
+    { summary: "x", humanQuestions: [{ ...seen.humanQuestions[0], body: "y" }] }, { summary: "x", humanQuestions: [{ ...seen.humanQuestions[0], options: [{ id: "a", label: 3 }] }] }, "seen", null])
+    assert.equal(relayedAnswer(P, { ...ok, expect: bad }), false, JSON.stringify(bad));
 });

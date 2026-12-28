@@ -1328,7 +1328,16 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // A person's answer given on the network to a box question mirrored there (needs-notify mirrorPass): Core's relayed answer, exactly
   // { attributedTo: <that person>@external, channel: "network-request", text, questionId?, optionId?, answeredAt? }, on one queue item.
   // actor: the bound seat that relays it (Core records a relay's writer; with no session header, its body claim, verified as Core does).
-  const RELAY_FIELDS = new Set(["attributedTo", "channel", "text", "questionId", "optionId", "answeredAt", "actor"]);
+  const RELAY_FIELDS = new Set(["attributedTo", "channel", "text", "questionId", "optionId", "answeredAt", "actor", "expect"]);
+  // What the relay says it saw (needs-notify.mjs mirrorPass: the card's summary and its questions as questionsOf reads them), for Core to
+  // compare inside its write (queue-repository writeRelayedAnswer, 409 subject_changed). Exactly that shape, bounded: one summary, at most
+  // four questions, each with its id, words and options (id and label only).
+  const onlyKeys = (/** @type {any} */ o, /** @type {string[]} */ ks) => !!o && typeof o === "object" && !Array.isArray(o) && Object.keys(o).every((k) => ks.includes(k));
+  const relayExpect = (/** @type {any} */ e) => onlyKeys(e, ["summary", "humanQuestions"]) && typeof e.summary === "string" && e.summary.length <= 4000
+    && Array.isArray(e.humanQuestions) && e.humanQuestions.length <= 4
+    && e.humanQuestions.every((/** @type {any} */ q) => onlyKeys(q, ["id", "question", "options"]) && typeof q.id === "string" && q.id.length <= 40
+      && typeof q.question === "string" && q.question.length <= 4000 && Array.isArray(q.options) && q.options.length <= 12
+      && q.options.every((/** @type {any} */ o) => onlyKeys(o, ["id", "label"]) && typeof o.id === "string" && o.id.length <= 40 && typeof o.label === "string" && o.label.length <= 1000));
   // Studio's bound for a relayed answer, well past a send's 4,000: 65,536 characters, the number the network module also shortens an answer
   // to for display (core.mjs ANSWER_MAX). Core's route sets no length of its own. A longer answer is refused here, so the relay gives up after
   // its tries and the answer stays on the network.
@@ -1339,7 +1348,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     && typeof b.text === "string" && b.text.trim().length >= 1 && b.text.length <= RELAY_TEXT_MAX
     && ["questionId", "optionId"].every((k) => b[k] === undefined || (typeof b[k] === "string" && /^[A-Za-z0-9_-]{1,40}$/.test(b[k])))
     && (b.answeredAt === undefined || (typeof b.answeredAt === "string" && Number.isFinite(Date.parse(b.answeredAt))))
-    && typeof b.actor === "string" && /^[A-Za-z0-9][\w.-]{0,80}@[A-Za-z0-9][\w.-]{0,80}$/.test(b.actor);
+    && typeof b.actor === "string" && /^[A-Za-z0-9][\w.-]{0,80}@[A-Za-z0-9][\w.-]{0,80}$/.test(b.actor)
+    && (b.expect === undefined || relayExpect(b.expect));
   // Context Architect (places/agents/told.mjs): Core's check of one agent, exactly { seat }, and putting one of its repairs in front of one
   // person, exactly { person }. The check keeps the repairs it finds; the propose files a Needs you card. Neither changes a file: the
   // person's Accept on that card does, in Core.

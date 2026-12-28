@@ -28,7 +28,7 @@ function world(t, { items = [A], seat = { seat: SEAT, persons: 1 } } = {}) {
     [B]: { body: "Can I publish the menu? It's in /home/rosa/menu.md, token sk-xxxx" },
     [C]: { humanQuestions: [...Q, { id: "and", question: "Publish too?", options: [{ id: "y", label: "Yes" }, { id: "n", label: "No" }] }] } }),
     asks: /** @type {any[]} */ ([]), posts: /** @type {any[]} */ ([]), ask: /** @type {any} */ ({ ok: true }), relay: /** @type {any} */ (null),
-    summaries: /** @type {Record<string, string>} */ ({}), rewordAtWrite: /** @type {string | null} */ (null) };
+    summaries: /** @type {Record<string, string>} */ ({}), rewordAtWrite: /** @type {string | null} */ (null), gate: /** @type {any} */ (null) };
   const get = async (/** @type {string} */ p) => {
     const u = new URL(p, "http://d");
     if (u.pathname === "/api/attention" && !u.searchParams.get("view")) return { status: 200, body: { items: [], perspective: { actingAs: { person: "owner@external" } } } };
@@ -42,6 +42,8 @@ function world(t, { items = [A], seat = { seat: SEAT, persons: 1 } } = {}) {
   // Core's relayed-answer, as it now is: an expect that no longer matches the card (reworded after the caller read it) is refused, 409
   // subject_changed, and nothing is written. rewordAtWrite: the card is reworded just before the POST arrives (the race CodeRabbit named).
   const post = async (/** @type {string} */ p, /** @type {any} */ b) => {
+    // state.gate: Studio's own write gate in front (host.mjs daemonPost answers a write no gate admits 403, and it never reaches Core).
+    if (state.gate && !state.gate(p, b)) return { status: 403, body: { error: "not a write this machine makes" } };
     const id = decodeURIComponent(p.split("/")[3] ?? "");
     if (state.rewordAtWrite && id) { state.summaries[id] = state.rewordAtWrite; state.rewordAtWrite = null; }
     const current = state.summaries[id] ?? (id === A ? "Which opening day?" : id === B ? "Publish the menu?" : "Day and publish?");   // as the attention list says it
@@ -581,4 +583,19 @@ test("the relay tells Core what it saw (expect), so Core can refuse a reworded c
   w.at(T0 + MIRROR_SETTLE_MS + 120_000);
   assert.deepEqual((await w.pass()).relayed, [A]);
   assert.deepEqual(w.state.posts[0].b.expect, { summary: "Which opening day?", humanQuestions: questionsOf(w.state.rows[A]) });
+});
+
+test("the relay's write, through Studio's own write gate as production sends it: a copy's answer with expect crosses the gate", async (t) => {
+  // host.mjs's gate (relayedAnswer), extracted as the gate's own test does, in front of the stand-in Core: a body the gate refuses never
+  // reaches Core, as daemonPost answers it 403. (The mirror's other tests post straight to the stand-in.)
+  const src = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
+  const def = src.slice(src.indexOf("const NET_REQUEST_FIELDS"), src.indexOf("const daemonPost"));
+  const gate = new Function("OWNER_NOTICE", "NETWORK_ADDRESS", "PERSON_SEAT", `${def}; return relayedAnswer;`)(OWNER_NOTICE, ADDRESS, PERSON_SEAT);
+  const w = world(t);
+  w.state.gate = gate;
+  await settled(w);
+  w.state.rows[w.state.asks[0].requestId] = { state: "done", summary: "Answered: Which opening day?", closureReason: "no-follow-on", resolution: "Saturday", tsUpdated: "2026-12-23T04:09:00.000Z" };
+  w.at(T0 + MIRROR_SETTLE_MS + 120_000);
+  assert.deepEqual((await w.pass()).relayed, [A], "the answer came back through the gate");
+  assert.ok(w.state.posts[0].b.expect, "with its expect");
 });
