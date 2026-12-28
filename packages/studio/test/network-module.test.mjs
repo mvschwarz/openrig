@@ -902,3 +902,18 @@ test("Sent: a request recorded with this workspace's own seat's connection, at a
     ["to-twin", "lead on the second computer", twin, false],
   ]);
 });
+
+test("a kernel member's label is read for its name here too, so its whose never rides along in the Agents list, titles or Sent (#5330)", async () => {
+  const KOP = `operator-agent@kernel@${AT}`;
+  const team = { ...TEAM, seats: [...TEAM.seats, { session: KOP, logicalId: "kernel.operator", runtime: "terminal", kind: "agent", sessionStatus: "running", activity: {},
+    label: "Night shift (Sam's agent, invited)" }] };
+  const rows = [{ qitemId: "qitem-sent-kop", sourceSession: ME, destinationSession: KOP, state: "pending", tsCreated: "2026-11-16T03:00:00Z", tsUpdated: "2026-11-16T03:00:00Z",
+    summary: "Ask the night shift", fieldsElided: ["body"] }];
+  const hub = fakeHub({ tools: { rig_team: ok(team), rig_queue_list: () => ok(rows) } });
+  const net = createNetwork({}, { binding: binding(), fetchImpl: hub.fetchImpl, log: () => {} });
+  const agents = (await net.agents()).agents, k = agents.find((a) => a.address === KOP);
+  assert.equal(k?.name, "Night shift"); assert.equal(k.label, "Night shift (Sam's agent, invited)", "the label itself stays verbatim, for whose");
+  assert.equal(net.nameFor(KOP), "Night shift");
+  assert.equal((await net.sent()).sent.find((q) => q.summary === "Ask the night shift")?.agentName, "Night shift");
+  assert.equal(agents.find((a) => a.address === TOMAS)?.name, "tomas-claude (Tomas's assistant, invited)", "any other member's name is as before");
+});
