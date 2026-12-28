@@ -295,7 +295,8 @@ describe("what OpenRig wrote to the Codex config waits for the person's conversa
     const told = changes.take()!;
     expect(told).toContain(`OpenRig changed ${config}, which every Codex session using that Codex home reads: `);
     for (const item of ["turned Codex hooks on (features.hooks = true)",
-      "added OpenRig's activity hooks for SessionStart, UserPromptSubmit, Stop and PermissionRequest", "added trust for 4 activity hooks",
+      "added OpenRig's activity hooks for SessionStart, UserPromptSubmit, Stop, PermissionRequest and PostToolUse",
+      "added trust for 5 activity hooks",
       "added the plugin marketplace openrig", "enabled the plugin openrig-core@openrig", "added trust for 6 hooks of openrig-core@openrig"]) {
       expect(told).toContain(item);
     }

@@ -13,8 +13,9 @@ const HOME = "/home/test/.codex";
 const CONFIG = `${HOME}/config.toml`;
 const HOOKS = `${HOME}/hooks.json`;
 const DISABLES = `${HOME}/.openrig-activity-hook-disables.json`;
-const EVENTS = ["SessionStart", "UserPromptSubmit", "Stop", "PermissionRequest"] as const;
-const LABEL = { SessionStart: "session_start", UserPromptSubmit: "user_prompt_submit", Stop: "stop", PermissionRequest: "permission_request" };
+const EVENTS = ["SessionStart", "UserPromptSubmit", "Stop", "PermissionRequest", "PostToolUse"] as const;
+const LABEL = { SessionStart: "session_start", UserPromptSubmit: "user_prompt_submit", Stop: "stop", PermissionRequest: "permission_request",
+  PostToolUse: "post_tool_use" };
 const USER_GROUP = { matcher: "startup", hooks: [{ type: "command", command: "echo hello", timeout: 10 }] };
 
 function mockCodexFs(files?: Record<string, string>) {
@@ -54,7 +55,7 @@ describe("Codex activity hooks with an existing hooks.json", () => {
 
     const hooks = JSON.parse(m.store[HOOKS]!).hooks;
     expect(hooks.SessionStart).toEqual([USER_GROUP, ours()]);
-    for (const event of ["UserPromptSubmit", "Stop", "PermissionRequest"] as const) expect(hooks[event]).toEqual([ours()]);
+    for (const event of ["UserPromptSubmit", "Stop", "PermissionRequest", "PostToolUse"] as const) expect(hooks[event]).toEqual([ours()]);
     const config = m.store[CONFIG]!;
     expect(config).not.toContain("# BEGIN OPENRIG MANAGED ACTIVITY HOOKS");
     expect(config).not.toContain("[[hooks.");
@@ -765,7 +766,7 @@ describe("static hook key spellings", () => {
 
 
 describe("partial unmarked inline activity hooks", () => {
-  it.each([false, true])("fills all four events before moving JSON (disabled Stop: %s)", disabled => {
+  it.each([false, true])("fills every activity event before moving JSON (disabled Stop: %s)", disabled => {
     const person = '[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "echo person"\ntimeout = 10\n';
     const partial = `\n[[hooks.SessionStart]]\n[[hooks.SessionStart.hooks]]\ntype = "command"\ncommand = 'node "${RELAY}"'\ntimeout = 5\n`;
     const choice = disabled ? `\n[hooks.state."${HOOKS}:stop:0:0"]\nenabled = false\n` : "";

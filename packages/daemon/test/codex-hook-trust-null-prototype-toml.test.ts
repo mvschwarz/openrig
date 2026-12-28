@@ -23,7 +23,7 @@ const RELAY = "/daemon/assets/plugins/openrig-core/hooks/scripts/activity-relay.
 const HOME = "/home/test/.codex";
 const CONFIG = `${HOME}/config.toml`;
 const HOOKS = `${HOME}/hooks.json`;
-const EVENTS = ["SessionStart", "UserPromptSubmit", "Stop", "PermissionRequest"] as const;
+const EVENTS = ["SessionStart", "UserPromptSubmit", "Stop", "PermissionRequest", "PostToolUse"] as const;
 const USER_GROUP = { matcher: "startup", hooks: [{ type: "command", command: "echo hello", timeout: 10 }] };
 const ours = { hooks: [{ type: "command", command: `node "${RELAY}"`, timeout: 5, statusMessage: "OpenRig activity" }] };
 

@@ -27,7 +27,7 @@ import type { TmuxAdapter } from "../src/adapters/tmux.js";
 const RELAY = "/daemon/assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs";
 const CONFIG = nodePath.join("/home/test", ".codex", "config.toml");
 const COMMAND = `node "${RELAY}"`;
-const EVENTS = ["SessionStart", "UserPromptSubmit", "Stop", "PermissionRequest"] as const;
+const EVENTS = ["SessionStart", "UserPromptSubmit", "Stop", "PermissionRequest", "PostToolUse"] as const;
 
 // PIN TO VM READ-BACK (qa gate) — PROVISIONAL from open-source reproduction (PR #20321 / commits
 // 0452dca, ffcc9cc; codex-rs fingerprint.rs version_for_toml). The fixture's keySource is the plain mock
@@ -51,6 +51,10 @@ const PROVISIONAL_FIXTURE: Record<(typeof EVENTS)[number], { key: string; hash: 
     key: `${CONFIG}:permission_request:0:0`,
     hash: "sha256:f3e7b08eef7376efd47d8cd066a2d7284d5ee12b54c7bac2d484b8bbe6ab803c",
   },
+  PostToolUse: {
+    key: `${CONFIG}:post_tool_use:0:0`,
+    hash: "sha256:5a2aa586c0ef74f5c53e1e1b9ad7f1cb4743ba81f176526539e3f6ae3952d6b3",
+  },
 };
 
 function mockCodexFs(files?: Record<string, string>): CodexAdapterFsOps & { _store: Record<string, string> } {
@@ -70,11 +74,28 @@ function mockTmux(): TmuxAdapter {
 }
 
 describe("OPR.0.4.3.33 — computeCodexHookTrust (key + hash derivation)", () => {
-  it("reproduces the PROVISIONAL (PIN-TO-VM) key + trusted_hash for all four authored hooks", () => {
+  it("reproduces the PROVISIONAL (PIN-TO-VM) key + trusted_hash for every authored hook", () => {
     for (const ev of EVENTS) {
       const got = computeCodexHookTrust(ev, { keySource: CONFIG, command: COMMAND, timeoutSec: 5 });
       expect(got).toEqual(PROVISIONAL_FIXTURE[ev]);
       expect(got.hash).toMatch(/^sha256:[0-9a-f]{64}$/);
+    }
+  });
+
+  // #896: read back from a real Codex 0.171.0 on Linux, with CODEX_HOME=/tmp/codex-home. A config.toml with inline hooks
+  // for these events (and PreToolUse, which OpenRig doesn't author) and no trust records showed "Hooks need review";
+  // "Trust all" then wrote these keys and hashes.
+  it("matches the keys and hashes Codex 0.171.0 wrote for its own Trust all, PostToolUse included", () => {
+    const keySource = "/tmp/codex-home/config.toml";
+    const command = 'node "/tmp/hooklog.cjs"';
+    const written = [
+      ["UserPromptSubmit", "user_prompt_submit", "sha256:7ad09f12e984deac1183883741aa877b5991eb3070d992c78388424e155c0858"],
+      ["PermissionRequest", "permission_request", "sha256:7e7827bdd1bba27ab1e47457456c38db82eb4a63b41fe47c7ca4fa2e6cbef1d3"],
+      ["PostToolUse", "post_tool_use", "sha256:7ebcdcd92507d1a6108006070190c3540d4c8025654d66e95ad932b648ae90c9"],
+      ["Stop", "stop", "sha256:2c05aacfcda1488720af4254ea435f97ca248a1dce2ba673afc1224e9a3ccc2c"],
+    ] as const;
+    for (const [event, label, hash] of written) {
+      expect(computeCodexHookTrust(event, { keySource, command, timeoutSec: 5 })).toEqual({ key: `${keySource}:${label}:0:0`, hash });
     }
   });
 
@@ -284,7 +305,7 @@ describe("OPR.0.4.3.33 — provisioning-seam coupling (ensureCodexActivityHooks 
     return new CodexRuntimeAdapter({ tmux: mockTmux(), fsOps: fs, activityRelayPath: RELAY });
   }
 
-  it("emits BOTH the managed hook block AND exactly the 4 [hooks.state] trust records", () => {
+  it("emits BOTH the managed hook block AND exactly one [hooks.state] trust record per authored hook", () => {
     const fs = mockCodexFs({ [RELAY]: "// relay" });
     makeAdapter(fs).ensureCodexActivityHooks();
     const cfg = fs._store[CONFIG]!;
@@ -292,15 +313,15 @@ describe("OPR.0.4.3.33 — provisioning-seam coupling (ensureCodexActivityHooks 
     // the managed hook block is present
     expect(cfg).toContain("# BEGIN OPENRIG MANAGED ACTIVITY HOOKS");
     for (const ev of EVENTS) expect(cfg).toContain(`[[hooks.${ev}]]`);
-    // and exactly the 4 trust state entries (keySource falls back to the plain config path
+    // and exactly one trust state entry per hook (keySource falls back to the plain config path
     // because the mock fs never lands the file on the real disk for realpathSync)
     for (const ev of EVENTS) {
       const { key, hash } = PROVISIONAL_FIXTURE[ev];
       expect(cfg).toContain(`[hooks.state.${JSON.stringify(key)}]`);
       expect(cfg).toContain(`trusted_hash = ${JSON.stringify(hash)}`);
     }
-    // scope: exactly 4 hooks.state tables, no more, no wildcard/blanket entry
-    expect(cfg.match(/^\[hooks\.state\./gm)?.length).toBe(4);
+    // scope: exactly one hooks.state table per hook, no more, no wildcard/blanket entry
+    expect(cfg.match(/^\[hooks\.state\./gm)?.length).toBe(EVENTS.length);
     expect(cfg).not.toContain('[hooks.state."*"]');
   });
 
@@ -313,7 +334,7 @@ describe("OPR.0.4.3.33 — provisioning-seam coupling (ensureCodexActivityHooks 
     const cfg = fs._store[CONFIG]!;
     const parsed = parseToml(cfg) as { hooks: { state: Record<string, { trusted_hash: string }> } };
     for (const ev of EVENTS) expect(parsed.hooks.state[PROVISIONAL_FIXTURE[ev].key]!.trusted_hash).toBe(PROVISIONAL_FIXTURE[ev].hash);
-    expect(cfg.match(/^\[hooks\.state\./gm)?.length).toBe(4);
+    expect(cfg.match(/^\[hooks\.state\./gm)?.length).toBe(EVENTS.length);
   });
 
   it.each(EVENTS)("trusts the authored %s group at its real position without changing a person's trust", (event) => {
@@ -403,7 +424,7 @@ describe("OPR.0.4.3.33 — provisioning-seam coupling (ensureCodexActivityHooks 
       // choices under other spellings stay as they are, untrusted.
       expect(Reflect.get(state, `${CONFIG}:stop:0:0`)).toEqual({ enabled: true });
       expect(Reflect.get(state, `${parentSource}:stop:0:0`)).toEqual({ enabled: false });
-      expect(Object.keys(state)).toHaveLength(6);
+      expect(Object.keys(state)).toHaveLength(EVENTS.length + 2);
       adapter.ensureCodexActivityHooks();
       expect(fakeFs._store[CONFIG]).toBe(config);
     } finally {
@@ -440,7 +461,7 @@ describe("OPR.0.4.3.33 — provisioning-seam coupling (ensureCodexActivityHooks 
       // One key per hook: the file's resolved path, whichever of these layouts reaches it.
       const sources = [nodeFs.realpathSync.native(file)];
       expect(Object.keys(states).sort()).toEqual(sources.flatMap(source =>
-        ["permission_request", "session_start", "stop", "user_prompt_submit"].map(event => `${source}:${event}:0:0`)).sort());
+        ["permission_request", "post_tool_use", "session_start", "stop", "user_prompt_submit"].map(event => `${source}:${event}:0:0`)).sort());
       expect(nodeFs.lstatSync(nodePath.join(home, "config.toml")).isSymbolicLink()).toBe(true);
       if (json) expect(nodeFs.lstatSync(file).isSymbolicLink()).toBe(true);
       if (linkedHome) expect(nodeFs.lstatSync(selectedHome).isSymbolicLink()).toBe(true);
@@ -455,7 +476,21 @@ describe("OPR.0.4.3.33 — provisioning-seam coupling (ensureCodexActivityHooks 
     adapter.ensureCodexActivityHooks();
     const second = fs._store[CONFIG]!;
     expect(second).toBe(first);
-    expect(second.match(/^\[hooks\.state\./gm)?.length).toBe(4);
+    expect(second.match(/^\[hooks\.state\./gm)?.length).toBe(EVENTS.length);
+  });
+
+  it("#896: an install with the earlier four hooks gains PostToolUse and its trust at the next write, keeping the four as they were", () => {
+    const four = EVENTS.filter(ev => ev !== "PostToolUse");
+    const stanzas = four.map(ev => `[[hooks.${ev}]]\n[[hooks.${ev}.hooks]]\ntype = "command"\ncommand = '${COMMAND}'\ntimeout = 5`);
+    const trust = four.map(ev => `[hooks.state.${JSON.stringify(PROVISIONAL_FIXTURE[ev].key)}]\ntrusted_hash = ${JSON.stringify(PROVISIONAL_FIXTURE[ev].hash)}\n`);
+    const before = `[features]\nhooks = true\n\n# BEGIN OPENRIG MANAGED ACTIVITY HOOKS\n${stanzas.join("\n\n")}\n# END OPENRIG MANAGED ACTIVITY HOOKS\n\n${trust.join("\n")}`;
+    const fs = mockCodexFs({ [RELAY]: "// relay", [CONFIG]: before });
+    makeAdapter(fs).ensureCodexActivityHooks();
+    const cfg = fs._store[CONFIG]!;
+    const state = (parseToml(cfg) as { hooks: { state: Record<string, unknown> } }).hooks.state;
+    for (const ev of EVENTS) expect([ev, state[PROVISIONAL_FIXTURE[ev].key]]).toEqual([ev, { trusted_hash: PROVISIONAL_FIXTURE[ev].hash }]);
+    expect(Object.keys(state)).toHaveLength(EVENTS.length);
+    for (const ev of EVENTS) expect(cfg.split("\n").filter(line => line === `[[hooks.${ev}]]`)).toHaveLength(1);
   });
 
   it("preserves a pre-existing [projects] trust entry through the hook + trust write", () => {
@@ -468,7 +503,7 @@ describe("OPR.0.4.3.33 — provisioning-seam coupling (ensureCodexActivityHooks 
     expect(cfg).toContain('[projects."/some/project"]');
     expect(cfg).toContain('trust_level = "trusted"');
     expect(cfg).toContain("# BEGIN OPENRIG MANAGED ACTIVITY HOOKS");
-    expect(cfg.match(/^\[hooks\.state\./gm)?.length).toBe(4);
+    expect(cfg.match(/^\[hooks\.state\./gm)?.length).toBe(EVENTS.length);
   });
 });
 
