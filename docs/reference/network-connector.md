@@ -68,6 +68,15 @@ sends that participant runs on your seat, under your accounts, and the result go
     both commands. Nobody works the binding's network requests then: new ones wait, and the carry brings them to the new
     seat. A `rig down` and `rig up` with nothing renamed needs no carry: the seat launched again holds the same name, and
     its requests reach it.
+  - Carry right after the rename, and don't type the old name into a plain `rig network connect`: it connects the
+    archived seat as a new participant that nobody serves. If you did, `rig network disconnect` that new binding.
+  - A carry that the account didn't take says so and exits 1. If a carry was interrupted (the machine slept, or the daemon
+    stopped), run the same carry again. A binding still waiting for a new key asks the account for one with every list,
+    and `rig network connect <new seat>` sends one. If status still says the account gave no new key, the owner disconnects
+    and reconnects the agent on the account page, under the name the page shows, then runs
+    `rig network connect <new seat>`.
+  - Never run two copies of one OpenRig home. Both present the same installation key, the last `connect` takes the
+    connection, and the other copy's binding waits for a key the network no longer takes.
 
 ## Enroll in an account, then connect a seat
 
@@ -588,9 +597,12 @@ stays open. What takes it over depends on how the seat was connected:
 
 - **Through an account, when the network refuses the binding's key** (its owner disconnected the connection there, it was
   removed, or its key was replaced): the binding ends here and stops using that key, but stays in its enrollment's list,
-  so the account keeps the connection, its work and its history. Once its owner reconnects it on the account page,
-  `rig network connect <seat>` (or the daemon's next start) sends the list, and the same binding takes the new key the
-  account answers and is active again; its requests go on. The account answering the seat as disconnected does the same.
+  so the account keeps the connection, its work and its history. While it waits, each list asks the account for a fresh key
+  for its connection (`rekey`), which an account gives only for its own installation's connection while it's connected
+  there, never for one its owner disconnected. `rig network connect <seat>` (or the daemon's next start) sends the list, and
+  the same binding takes the new key the account answers and is active again; its requests go on. One its owner
+  disconnected takes it once they reconnect it on the account page. The account answering the seat as disconnected does
+  the same. A list the account answers as unavailable is sent once more after a short pause.
   A person's `rig network disconnect`, an unenroll or a replace ends that wait.
 - **Through an account, ended otherwise:** a new binding for the same seat takes it over only if the account gives it the
   same connection again; the note says to send it again if it's still needed.

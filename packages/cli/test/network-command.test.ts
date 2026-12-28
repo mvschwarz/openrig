@@ -1003,14 +1003,16 @@ it("connect --binding carries a held seat's binding to the named seat through th
   posts.length = 0;
 
   // Red before: the words promised the connector's next pass, which never runs for a binding waiting for its key.
+  // Red before: it said "Carried" and exited 0, though the network didn't list it under the new seat's name.
   await cli().parseAsync(["node", "rig", "network", "connect", "dev-researcher@lab", "--binding", held.id]);
-  expect(process.exitCode).toBeUndefined();
+  expect(process.exitCode).toBe(1);
+  process.exitCode = undefined;
   expect(posts.map((p) => p.url)).toEqual(["/api/network/bindings"]);
   expect(posts[0]!.timeoutMs).toBeGreaterThanOrEqual(45_000);
   const waiting = String(out.mock.calls.at(-1)?.[0]).split("\n");
-  expect(waiting[0]).toBe(`Carried ${held.id}  dev-researcher@lab -> dev-research-helper@lab@host-a at https://account.example/mcp  in ${LAB_NETWORK.id}  disconnected (Carried to dev-researcher@lab. Its held key isn't used again, so it takes no network work until the account gives it a new key for dev-researcher@lab: run rig network connect dev-researcher@lab --binding ${held.id} again, or restart this daemon.)`);
+  expect(waiting[0]).toBe(`Moved here, but not on the network under dev-researcher@lab yet: ${held.id}  dev-researcher@lab -> dev-research-helper@lab@host-a at https://account.example/mcp  in ${LAB_NETWORK.id}  disconnected (Carried to dev-researcher@lab. Its held key isn't used again, so it takes no network work until the account gives it a new key for dev-researcher@lab: run rig network connect dev-researcher@lab --binding ${held.id} again, or restart this daemon.)`);
   expect(waiting[1]).toBe("It had no open work at dev-research-helper@lab to move.");
-  expect(waiting[2]).toMatch(/^The account didn't give it a new key yet \(neti-[0-9a-f]{20} \(network not yet known\): The account at https:\/\/account\.example\/ couldn't be reached: connect ECONNREFUSED\.\), so it takes no network work, and its held key isn't used\. Run this command again once the account answers, or restart the daemon: either lists it again\.$/);
+  expect(waiting[2]).toMatch(/^The account didn't give it a new key yet \(neti-[0-9a-f]{20} \(network not yet known\): The account at https:\/\/account\.example\/ couldn't be reached: connect ECONNREFUSED\.\), so it takes no network work, and its earlier key isn't used\. Run this command again once the account can answer, or restart the daemon: either lists it again\.$/);
   expect(waiting).toHaveLength(3);
 
   // The account answers: the same command lists it by its new name, with its connection, and it takes its new key.
@@ -1019,7 +1021,8 @@ it("connect --binding carries a held seat's binding to the named seat through th
   expect(process.exitCode).toBeUndefined();
   expect(new NetworkBindingStore(db, home).get(held.id)).toMatchObject({ nodeId: renamed.id, localSession: "dev-researcher@lab", connectionId: "con_held",
     participantName: "dev-researcher@lab", state: "active", credentialRevision: 1 });
-  expect(identityPuts.at(-1)!.participants).toEqual([{ local: "dev-researcher@lab", connection: "con_held" }]);
+  // Waiting for its new key, it's listed asking for one (rekey).
+  expect(identityPuts.at(-1)!.participants).toEqual([{ local: "dev-researcher@lab", connection: "con_held", rekey: true }]);
   const said = String(out.mock.calls.at(-1)?.[0]).split("\n");
   expect(said[0]).toBe(`Carried ${held.id}  dev-researcher@lab -> dev-researcher@lab@host-a at https://account.example/mcp  in Lab (labnet)  no contact yet`);
   expect(said.slice(1)).toEqual([

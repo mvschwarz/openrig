@@ -387,9 +387,10 @@ export class NetworkBindingStore {
    *  retry from it reads the request it recorded. The error it showed was about the seat it left, so it's cleared.
    *  `heldKey`, for a binding whose seat the network held (which revoked its key
    *  there), says why it waits: in the same write it ends here as waiting for a new key for its connection, as
-   *  awaitReconnect leaves one, still listed with its account, and its key is removed, so it's never sent again. Refused,
+   *  awaitReconnect leaves one, still listed with its account, and its key is removed, so it's never sent again. `waiting`
+   *  replaces the words of one already waiting for a new key, which named the seat it left. Refused,
    *  changing nothing, when the seat has an active binding, or the binding left `from` or ended meanwhile. */
-  carry(id: string, from: string, toSession: unknown, heldKey?: string): NetworkBinding {
+  carry(id: string, from: string, toSession: unknown, heldKey?: string, waiting?: string): NetworkBinding {
     const { session, nodeId } = this.freeSeat(toSession);
     this.db.transaction(() => {
       const at = this.now().toISOString();
@@ -399,6 +400,9 @@ export class NetworkBindingStore {
       if (heldKey) {
         this.db.prepare(`UPDATE network_bindings SET state = 'disconnected', state_reason = ?, awaiting_reconnect_at = COALESCE(awaiting_reconnect_at, ?),
           credential_cleanup_pending = 1 WHERE id = ?`).run(heldKey, at, id);
+      } else if (waiting) {
+        // Already waiting for a new key: its words named the seat it left, so they're replaced with ones that name this one.
+        this.db.prepare("UPDATE network_bindings SET state_reason = ? WHERE id = ? AND state <> 'active' AND awaiting_reconnect_at IS NOT NULL").run(waiting, id);
       }
       this.db.prepare("UPDATE network_requests SET node_id = ? WHERE binding_id = ?").run(nodeId, id);
     })();

@@ -4674,8 +4674,11 @@ describe("network connector", () => {
       expect((await send(b.id, "req-before-refusal")).state).toBe("sent");
       hub.revoked = true;
       expect(await pass(b.id)).toMatchObject({ error: "revoked" });
-      const why = `The network refused this connection's key (The hub refused this participant's credential.). It takes no network work here, and its key isn't used. `
-        + `OpenRig keeps it listed with the account, so the connection keeps its work and history: once its owner reconnects it on the account page, run rig network connect ${session} (or restart this daemon) and it takes its new key.`;
+      // Red before: it said its owner reconnecting it was the way back, as if its owner had disconnected it, which nobody may have done.
+      const why = `The network refused this connection's key (The hub refused this participant's credential.). Its owner may have disconnected it on the account page, `
+        + `another copy of this OpenRig home may have taken its connection, or a new key was lost before it was stored (a stop during a carry). It takes no network work here, `
+        + `and its key isn't used. OpenRig keeps it listed with the account, so the connection keeps its work and history. Run rig network connect ${session}: it asks the account `
+        + `for a new key. If it still has none after that, its owner disconnects it and reconnects it on the account page, under the name the page shows, then runs rig network connect ${session} again.`;
       // Red before: revoked and dropped from the list, so the enrollment's next list told the account to drop the connection its owner held.
       expect(bindings.get(b.id)).toMatchObject({ state: "disconnected", stateReason: why, awaitingReconnectAt: expect.any(String), connectionId: CONNECTION });
       expect(bindings.listed().map((x) => x.id)).toEqual([b.id]);
@@ -5705,6 +5708,8 @@ describe("network connector", () => {
         /** Runs while a list waits on the account, before it answers; the list waits for what it returns. */
         duringList: (() => Promise<void>) | null = null;
         down = false;
+        /** How many lists to answer unavailable (503), as the account does when a key it issued was replaced meanwhile. */
+        unavailable = 0;
         private minted = 0;
         readonly fetch: AccountFetch = async (url, init) => {
           if (this.down) throw new Error("connect ECONNREFUSED");
@@ -5716,6 +5721,7 @@ describe("network connector", () => {
           if (path !== "/api/connector/identities" || !body.participants) return reply(404, { error: "not_found" });
           this.lists.push(body.participants);
           await this.duringList?.();
+          if (this.unavailable > 0) { this.unavailable -= 1; return reply(503, { error: "unavailable", message: "The account can't answer right now. Try again in a minute." }); }
           const participants = body.participants.map((entry) => {
             if (entry.local && this.refuses.has(entry.local)) {
               return { local: entry.local, connection: entry.connection, refused: "address_taken", message: "Another participant holds this address." };
@@ -5727,6 +5733,14 @@ describe("network connector", () => {
               return { held: "name_rule", connection: entry.connection };
             }
             const listed = { local: entry.local, hubSeat: `${entry.local}@${body.host}`, connection: entry.connection, state: "connected" };
+            // rekey: a fresh key for a connection Core holds without its current key; never for one held there.
+            if (entry.rekey && !this.held.has(entry.connection)) {
+              const old = this.keys.get(entry.connection);
+              if (old) this.revoked.add(old);
+              const bearer = `tok-rekey-${++this.minted}`;
+              this.keys.set(entry.connection, bearer);
+              return { ...listed, bearer };
+            }
             if (!this.held.delete(entry.connection)) return listed;
             const bearer = `tok-renamed-${++this.minted}`;
             this.keys.set(entry.connection, bearer);
@@ -5842,7 +5856,8 @@ describe("network connector", () => {
         // One whole list: the enrollment's other seat as it was, and the carried seat by its new name with the held connection.
         expect(account.lists.slice(lists)).toHaveLength(1);
         expect(account.lists.at(-1)).toHaveLength(2);
-        expect(account.lists.at(-1)).toEqual(expect.arrayContaining([{ local: NEW, connection: HELD }, { local: "dev-alex@crew", connection: OTHER }]));
+        // The carried binding waits for its new key, so it's listed asking for one (rekey); the account gives it by the move anyway.
+        expect(account.lists.at(-1)).toEqual(expect.arrayContaining([{ local: NEW, connection: HELD, rekey: true }, { local: "dev-alex@crew", connection: OTHER }]));
         // The held work is handed to the new seat, with a note naming the carry, and the new seat is woken for it.
         const successor = carried.body.carried.moved[0]!.to;
         expect(carried.body.carried).toEqual({ from: OLD, moved: [{ from: local, to: successor }], listed: true, problem: null });
@@ -5896,6 +5911,46 @@ describe("network connector", () => {
         await pass(held.id);
         expect(repo.getById("req-before-hold")).toMatchObject({ state: "done", resolution: "Looks good." });
         expect(repo.getById(waitId)).toMatchObject({ state: "pending", destinationSession: NEW });
+      });
+
+      // Red before: nothing asked the account for a new key, so a key lost before it was stored waited for a Reconnect the
+      // account refused (it held the connection as connected), until the owner disconnected and reconnected it.
+      it("a binding whose new key was lost asks the account for a fresh one on its next list (rekey), and a list answered unavailable is sent once more", async () => {
+        await heldSeat();
+        const other = bindings.list().find((b) => b.localSession === "dev-alex@crew")!;
+        // The account issued a new key for its connection, which never reached this daemon (a stop during a carry): the
+        // network refuses the one it holds.
+        account.revoked.add("tok-other");
+        account.keys.set(OTHER, "tok-lost");
+        expect(await pass(other.id)).toMatchObject({ error: "revoked" });
+        expect(bindings.get(other.id)).toMatchObject({ state: "disconnected", awaitingReconnectAt: expect.any(String) });
+        account.unavailable = 1;
+        const lists = account.lists.length;
+        const back = await store.connect(bindings, { session: "dev-alex@crew" });
+        expect(back).toMatchObject({ id: other.id, state: "active", connectionId: OTHER, credentialRevision: other.credentialRevision + 1 });
+        expect(readNetworkCredential(home, other.id, other.credentialRevision + 1)).toBe("tok-rekey-1");
+        // Two lists: the one answered unavailable, then the same list again, each asking for the waiting binding's new key.
+        expect(account.lists.slice(lists)).toHaveLength(2);
+        for (const list of account.lists.slice(lists)) expect(list).toContainEqual({ local: "dev-alex@crew", connection: OTHER, rekey: true });
+        // Active again, it asks for nothing more.
+        await store.resync(bindings);
+        expect(account.lists.at(-1)).toContainEqual({ local: "dev-alex@crew", connection: OTHER });
+      });
+
+      // Red before: its words still named the seat it left, and following them connected that gone seat as a new participant.
+      it("a binding waiting for a new key, carried to a renamed seat, names that seat and the account page's name for the way back", async () => {
+        await heldSeat();
+        const other = bindings.list().find((b) => b.localSession === "dev-alex@crew")!;
+        bindings.awaitReconnect(other.id, "The account has dev-alex@crew disconnected: its owner holds it there.");
+        const rigs = new RigRepository(db);
+        rigs.archiveRig(rigs.listRigs().find((r) => r.name === "crew")!.id);
+        const renamed = seatIn(rigs.createRig("crew").id, "ash", "crew");
+        account.down = true;
+        const carried = await carry(renamed.session, other.id);
+        expect(carried.status).toBe(200);
+        expect(carried.body).toMatchObject({ id: other.id, localSession: renamed.session, state: "disconnected",
+          stateReason: `Carried to ${renamed.session} while it waited for a new key, so it takes no network work yet. The account page shows it as dev-alex@crew. If its owner disconnected it there, they reconnect dev-alex@crew on the account page; then run rig network connect ${renamed.session}, and it takes its new key.` });
+        expect(carried.body.carried.listed).toBe(false);
       });
 
       // Red before: status read such a binding as active under the old seat, with nothing saying its requests went unworked.

@@ -25,7 +25,7 @@ import { imageTypeOf } from "../files/image-type.js";
 import type { AllowlistRoot } from "../files/path-safety.js";
 import { carriedRequesterWaitNote, carriedRequesterWaitVersion, networkRequestContinuation, noteEndedBindingRequests, reconcileNetworkRequests } from "./network-requests.js";
 import { resolveSessionNodeId } from "../queue-owner.js";
-import { awaitingReconnectWords, networkLocalOf, type NetworkInstallationStore } from "./network-installations.js";
+import { keyRefusedWords, networkLocalOf, type NetworkInstallationStore } from "./network-installations.js";
 import { giveNetworkInstructions } from "./network-instructions.js";
 
 /** OpenRig's own sender: the connector creates the local item for the hub's requester, who is named first in it. */
@@ -445,7 +445,7 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
       const named = networkLocalOf(deps.db, binding.nodeId);
       const local = named.ok ? named.local : binding.participantName ?? binding.localSession;
       try {
-        if (binding.installationId) deps.bindings.awaitReconnect(binding.id, awaitingReconnectWords(local, `The network refused this connection's key (${error.message}).`));
+        if (binding.installationId) deps.bindings.awaitReconnect(binding.id, keyRefusedWords(local, `The network refused this connection's key (${error.message}).`));
         else deps.bindings.markRevoked(binding.id, error.message);
       } catch (cleanup) {
         // The binding is revoked either way; only its credential's removal failed, and the error says how that's retried.
@@ -1019,8 +1019,12 @@ export async function carryHeldBinding(deps: NetworkConnectorDeps & { installati
   oldNames.delete(session);
   const { moved } = carryOwedWork(deps, { binding, to, session, note, from, oldNames });
   // A seat the network held had its key revoked there: after the move the binding waits for its new key, never using that one.
+  // One waiting for a new key (its owner disconnected it, or the network refused its key) still shows on the account page by
+  // the name the account last listed: its words name that page name, and the seat it's on now for the connect.
+  const page = binding.participantName ?? from ?? binding.localSession;
   bindings.carry(binding.id, binding.nodeId, session, was.ok ? undefined
-    : `Carried to ${session}. Its held key isn't used again, so it takes no network work until the account gives it a new key for ${named.local}: run rig network connect ${session} --binding ${binding.id} again, or restart this daemon.`);
+    : `Carried to ${session}. Its held key isn't used again, so it takes no network work until the account gives it a new key for ${named.local}: run rig network connect ${session} --binding ${binding.id} again, or restart this daemon.`,
+    `Carried to ${session} while it waited for a new key, so it takes no network work yet. The account page shows it as ${page}. If its owner disconnected it there, they reconnect ${page} on the account page; then run rig network connect ${session}, and it takes its new key.`);
   return { ...(await listCarried(deps, binding.id, named.local)), from, moved };
 }
 

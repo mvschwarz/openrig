@@ -355,12 +355,15 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
         if (!daemon) return;
         const res = await daemon.post<Record<string, unknown>>("/api/network/bindings", { session: seat, binding: opts.binding },
           { headers: operatorAuthHeaders(), timeoutMs: ACCOUNT_WRITE_TIMEOUT_MS });
+        type Carry = { from: string | null; moved?: Array<{ from: string; to: string; wake?: string }>; listed?: boolean; problem?: string | null };
+        // A carry the account didn't take isn't done: it moved here, but the network doesn't list it under this seat's name
+        // yet, so it says so and exits 1, in text and JSON alike.
+        const unlisted = res.status < 400 && (res.data as { carried?: Carry } | undefined)?.carried?.listed !== true;
         finish(res.status, res.data, opts.json, (raw) => {
-          type Carry = { from: string | null; moved?: Array<{ from: string; to: string; wake?: string }>; listed?: boolean; problem?: string | null };
           const b = raw as unknown as Binding & { carried?: Carry };
           const carried: Carry = b.carried ?? { from: null };
           const moved = carried.moved ?? [];
-          const lines = [`Carried ${line(b)}`];
+          const lines = [carried.listed ? `Carried ${line(b)}` : `Moved here, but not on the network under ${seat} yet: ${line(b)}`];
           if (carried.from === null) lines.push(`It was on ${seat} already, so nothing moved.`);
           else lines.push(moved.length
             ? `Its open work moved from ${carried.from}: ${moved.map((m) => `${m.from === m.to ? `${m.from} (still waiting)` : `${m.from} is ${m.to} now`}${m.wake ? ` (${m.wake})` : ""}`).join(", ")}.`
@@ -371,9 +374,11 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
             ? `The network lists it as ${b.hubSeat}, on the same connection: its work goes on from ${seat}.`
             : b.state === "active"
               ? `The account didn't confirm it under ${seat}'s name yet (${carried.problem ?? "no answer"}). It keeps working with its key; run this command again to list it.`
-              : `The account didn't give it a new key yet (${carried.problem ?? "no answer"}), so it takes no network work, and its held key isn't used. Run this command again once the account answers, or restart the daemon: either lists it again.`);
+              : `The account didn't give it a new key yet (${carried.problem ?? "no answer"}), so it takes no network work, and its earlier key isn't used.${
+                carried.problem?.includes("rig network connect") ? "" : ` Run this command again once the account can answer, or restart the daemon: either lists it again.`}`);
           return lines.join("\n");
         });
+        if (unlisted) process.exitCode = 1;
         return;
       }
       if (!opts.hub !== !opts.tokenFile) {
