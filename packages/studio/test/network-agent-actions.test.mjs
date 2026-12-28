@@ -4,7 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { canDo, chatUrlOf, shownOf, doneWords } from "../web/places/agents/network-actions.mjs";
+import { canDo, chatUrlOf, shownOf, doneWords, afterReread } from "../web/places/agents/network-actions.mjs";
 import { NWORDS } from "../web/places/agents/network-words.mjs";
 
 const CODER = { id: "a1", actions: ["remove", "rename", "describe"] };
@@ -41,8 +41,8 @@ test("what a press answered, in the kit's words; a refusal says the host's why, 
 test("the page: the chat in the head, the actions in About; each press posts the host's path and re-reads the roster", () => {
   const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
   const page = src.slice(src.indexOf("async function networkAgent("));
-  assert.match(page, /reconnectTpl\("head"\) : nothing\}\$\{chatHeadTpl\(a, name\)\}/, "beside Reconnect in the head's actions");
-  assert.match(page, /drawNetActions\(manage, a, ctx, signal, \{ name, network: networkName, reread:/, "About's actions");
+  assert.match(page, /reconnectTpl\("head", !canReconnect\(a\)\)\}\$\{chatHeadTpl\(a, name\)\}/, "beside Reconnect in the head's actions");
+  assert.match(page, /drawNetActions\(manage, a, ctx, signal, \{ nameOf: netName, network: networkName, reread:/, "About's actions");
   assert.match(page, /shared\.at = 0;\s*await followRoster\(\)/, "re-read now, not from the 15 s cache");
   const mod = fs.readFileSync(new URL("../web/places/agents/network-actions.mjs", import.meta.url), "utf8");
   assert.match(mod, /ctx\.api\(`\/api\/studio\/network\/\$\{encodeURIComponent\(row\.id\)\}\/\$\{verb\}`, \{ method: "POST", body \}\)/);
@@ -66,4 +66,24 @@ test("the kit's words for the confirms say what stops and what stays", () => {
 test("a network agent's card says what it's for, through the machine agents' whatFor", async () => {
   const src = fs.readFileSync(new URL("../web/places/agents/locations.mjs", import.meta.url), "utf8");
   assert.match(src, /typeof a\.purpose === "string" && a\.purpose \? \{ whatFor: a\.purpose \} : \{\}/);
+});
+
+test("after a press, a read that failed keeps the actions and says it couldn't check; only a row no longer listed loses them", () => {
+  const row = { id: "a1", actions: ["remove"], name: "coder" };
+  assert.deepEqual(afterReread(row, { id: "a1", actions: ["rename"], name: "builder" }), { row: { id: "a1", actions: ["rename"], name: "builder" }, note: "" }, "the fresh row");
+  assert.deepEqual(afterReread(row, null), { row: { ...row, actions: [] }, note: "" }, "not listed any more: nothing left to do here");
+  assert.deepEqual(afterReread(row, undefined), { row, note: NWORDS.couldNotCheck }, "couldn't read: the actions stay, and it says so");
+});
+
+test("after a rename or a disconnect the page follows the roster: its name everywhere, Reconnect when it's held, the head's chat link from the row alone", () => {
+  const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
+  const page = src.slice(src.indexOf("async function networkAgent("));
+  assert.match(page, /reconnectTpl\("head", !canReconnect\(a\)\)/, "Reconnect is always in the head, hidden until the roster offers it");
+  assert.match(page, /reconnectTpl\("composer", !canReconnect\(a\)\)/, "and under the box");
+  assert.doesNotMatch(page, /\$\{back \|\| canReconnect\(a\) \? html`<div class="v2a-actions">/, "the head's actions area doesn't depend on the back link or Reconnect");
+  assert.match(page, /const nameEl = el\.querySelector\("\.v2a-name"\); if \(nameEl\) nameEl\.textContent = netName\(now\);/, "its name in the head follows a rename");
+  assert.match(page, /nameOf: netName,/, "About's actions name it from the row they read");
+  const mod = fs.readFileSync(new URL("../web/places/agents/network-actions.mjs", import.meta.url), "utf8");
+  assert.match(mod, /const name = \(\) => nameOf\(row\)/, "every word that names it reads the current row");
+  assert.match(mod, /\/\^https:\\\/\\\/\/\.test\(value\)/, "a chat link that isn't https is refused before it's posted");
 });

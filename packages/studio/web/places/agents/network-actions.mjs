@@ -38,28 +38,36 @@ export function doneWords(verb, r, name) {
   return r.pending ? NWORDS.done.savedPending : NWORDS.done.saved;
 }
 
+/** After a press, the roster read again: the fresh row; a row no longer listed (removed, or moved by a take-over) has nothing left to do
+ *  here; a read that failed keeps the row's actions and says it couldn't check. @param {any} row @param {any} now the row, null, or undefined */
+export const afterReread = (row, now) => (now === undefined ? { row, note: NWORDS.couldNotCheck } : now === null ? { row: { ...row, actions: [] }, note: "" } : { row: now, note: "" });
+
 /**
  * About's part for the agent's actions, drawn into host and redrawn as it changes. reread() reads the roster afresh and gives this agent's
- * row now (null when it isn't listed any more: removed, or moved by a take-over).
+ * row now (null when it isn't listed any more: removed, or moved by a take-over; undefined when the read failed). nameOf names it from a row,
+ * so every word follows a rename.
  * @param {HTMLElement} host @param {any} a its roster row @param {any} ctx @param {AbortSignal} signal
- * @param {{ name: string, network: string, reread: () => Promise<any> }} o
+ * @param {{ nameOf: (row: any) => string, network: string, reread: () => Promise<any> }} o
  */
-export function drawNetActions(host, a, ctx, signal, { name, network, reread }) {
+export function drawNetActions(host, a, ctx, signal, { nameOf, network, reread }) {
   let row = a, editing = /** @type {"" | "rename" | "describe" | "chat"} */ (""), ask = /** @type {"" | "disconnect" | "remove" | "take-over"} */ (""),
     busy = false, said = "", pick = String(a?.takeOver?.[0]?.id ?? "");
+  const name = () => nameOf(row);
   const post = (/** @type {string} */ verb, /** @type {any} */ body = {}) => ctx.api(`/api/studio/network/${encodeURIComponent(row.id)}/${verb}`, { method: "POST", body }).catch(() => null);
   async function act(/** @type {string} */ verb, /** @type {any} */ body = {}) {
     busy = true; draw();
     const r = await post(verb, body); if (signal.aborted) return;
-    busy = false; said = doneWords(verb, r, name);
+    busy = false; said = doneWords(verb, r, name());
     if (r?.ok === true) {
       editing = ""; ask = "";
       // The old agent moved into this chat: its own page is where it is now.
       if (verb === "take-over" && pick) { ctx.go?.(ctx.href({ agent: `net:${pick}`, tab: "about" })); return; }
-      const now = await reread().catch(() => null); if (signal.aborted) return;
-      if (now) row = now;
-      else row = { ...row, actions: [] };   // not listed any more (removed): nothing left to do here
     }
+    // The roster afresh after every press, a refused one too (its answer may have been lost after it went through).
+    const now = await reread().catch(() => undefined); if (signal.aborted) return;
+    const next = afterReread(row, now);
+    if (r?.ok === true || now) row = next.row;
+    if (next.note) said = `${said} ${next.note}`;
     draw();
   }
   const field = (/** @type {string} */ k) => /** @type {HTMLInputElement | null} */ (host.querySelector(`[data-net-field=${k}]`))?.value ?? "";
@@ -73,8 +81,8 @@ export function drawNetActions(host, a, ctx, signal, { name, network, reread }) 
     const out = [];
     const renames = canDo(row, "rename"), describes = canDo(row, "describe");
     if (renames || describes) {
-      out.push([NWORDS.nameRow, editing === "rename" ? editor("rename", name, NWORDS.nameRow, () => act("rename", { title: field("rename") }))
-        : html`${name} ${renames ? small(NWORDS.rename, open("rename"), "rename") : html`<span class="muted">· ${NWORDS.namedOnComputer(typeof row.place === "string" ? row.place : "")}</span>`}`]);
+      out.push([NWORDS.nameRow, editing === "rename" ? editor("rename", name(), NWORDS.nameRow, () => act("rename", { title: field("rename") }))
+        : html`${name()} ${renames ? small(NWORDS.rename, open("rename"), "rename") : html`<span class="muted">· ${NWORDS.namedOnComputer(typeof row.place === "string" ? row.place : "")}</span>`}`]);
     }
     const purpose = typeof row.purpose === "string" ? row.purpose : "";
     if (describes || purpose) {
@@ -83,7 +91,7 @@ export function drawNetActions(host, a, ctx, signal, { name, network, reread }) 
     }
     if (canDo(row, "chat-link")) {
       const url = chatUrlOf(row);
-      out.push([NWORDS.chatRow, editing === "chat" ? editor("chat", url, NWORDS.chatHint, () => act("chat-link", { chatUrl: field("chat") }))
+      out.push([NWORDS.chatRow, editing === "chat" ? editor("chat", url, NWORDS.chatHint, () => (() => { const value = field("chat").trim(); if (!/^https:\/\//.test(value)) { said = NWORDS.chatNotHttps; draw(); return; } act("chat-link", { chatUrl: value }); })())
         : html`${url ? html`<a class="or-link" href=${url} target="_blank" rel="noopener noreferrer">${NWORDS.openChat}</a> ` : nothing}${small(url ? NWORDS.changeChat : NWORDS.addChat, open("chat"), "chat")}`]);
     }
     return out;
@@ -91,15 +99,15 @@ export function drawNetActions(host, a, ctx, signal, { name, network, reread }) 
   const confirmTpl = () => {
     const btn = (/** @type {string} */ cls, /** @type {string} */ words, /** @type {() => void} */ go, go2 = false) => html`<button class=${`or-btn small${cls ? ` ${cls}` : ""}`} type="button" ?data-confirm-go=${go2} ?disabled=${busy} @click=${go}>${words}</button>`;
     const keep = btn("", NWORDS.keep, () => { ask = ""; draw(); });
-    if (ask === "disconnect") return html`<div class="or-notice confirm v2a-confirm" role="alertdialog" aria-labelledby="nq" data-confirm="disconnect"><b id="nq">${NWORDS.disconnectTitle(name)}</b>
+    if (ask === "disconnect") return html`<div class="or-notice confirm v2a-confirm" role="alertdialog" aria-labelledby="nq" data-confirm="disconnect"><b id="nq">${NWORDS.disconnectTitle(name())}</b>
       <p>${NWORDS.disconnectBody(typeof row.place === "string" ? row.place : "", network)}</p><div class="v2a-row">${btn("danger", NWORDS.disconnect, () => act("disconnect"), true)}${keep}</div></div>`;
-    if (ask === "remove") return html`<div class="or-notice confirm v2a-confirm" role="alertdialog" aria-labelledby="nq" data-confirm="remove"><b id="nq">${NWORDS.removeTitle(name, network)}</b>
+    if (ask === "remove") return html`<div class="or-notice confirm v2a-confirm" role="alertdialog" aria-labelledby="nq" data-confirm="remove"><b id="nq">${NWORDS.removeTitle(name(), network)}</b>
       <p>${NWORDS.removeBody}</p><div class="v2a-row">${btn("danger", NWORDS.remove(network), () => act("remove"), true)}${keep}</div></div>`;
     const choices = Array.isArray(row.takeOver) ? row.takeOver : [];
     const old = choices.find((/** @type {any} */ c) => c.id === pick) ?? choices[0];
     return html`<div class="or-notice confirm v2a-confirm" role="alertdialog" aria-labelledby="nq" data-confirm="take-over"><b id="nq">${NWORDS.takeOverTitle}</b>
       ${choices.length > 1 ? html`<p><select class="or-input" data-net-take aria-label=${NWORDS.takeOverTitle} @change=${(/** @type {any} */ e) => { pick = e.target.value; draw(); }}>${choices.map((/** @type {any} */ c) => html`<option value=${c.id} ?selected=${c.id === old?.id}>${c.name}</option>`)}</select></p>` : nothing}
-      <p>${NWORDS.takeOverBody(String(old?.name ?? ""), name)}</p><div class="v2a-row">${btn("", NWORDS.takeOverGo(String(old?.name ?? "")), () => { pick = String(old?.id ?? ""); act("take-over", { takes: pick }); }, true)}${keep}</div></div>`;
+      <p>${NWORDS.takeOverBody(String(old?.name ?? ""), name())}</p><div class="v2a-row">${btn("", NWORDS.takeOverGo(String(old?.name ?? "")), () => { pick = String(old?.id ?? ""); act("take-over", { takes: pick }); }, true)}${keep}</div></div>`;
   };
   const actionsTpl = () => {
     const ask1 = (/** @type {typeof ask} */ k) => () => { ask = k; editing = ""; said = ""; draw(); };

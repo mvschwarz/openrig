@@ -36,8 +36,8 @@ test("the paste for the agent's computer names its pod-seat@rig, never the host"
 test("the network agent's page: Reconnect in the head and under the box, one press to the host's path, the roster re-read after", () => {
   const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
   const page = src.slice(src.indexOf("async function networkAgent("));
-  assert.match(page, /canReconnect\(a\) \? reconnectTpl\("head"\)/, "in the head's actions");
-  assert.match(page, /canReconnect\(a\) \? html`<span class="sub">\$\{reconnectTpl\("composer"\)\}<\/span>/, "under the box");
+  assert.match(page, /reconnectTpl\("head", !canReconnect\(a\)\)/, "in the head's actions, hidden until the roster offers it");
+  assert.match(page, /<span class="sub">\$\{reconnectTpl\("composer", !canReconnect\(a\)\)\}<\/span>/, "under the box, the same");
   assert.match(page, /ctx\.api\(`\/api\/studio\/network\/\$\{encodeURIComponent\(id\)\}\/reconnect`, \{ method: "POST", body: \{\} \}\)/);
   assert.match(page, /shared\.at = 0;[\s\S]{0,80}await followRoster\(\)/, "the roster is read again now, not from the 15 s cache");
   assert.match(page, /b\.hidden = !canReconnect\(now\)/, "the buttons follow the roster");

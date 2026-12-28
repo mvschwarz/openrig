@@ -61,6 +61,10 @@ export const NWORDS = Object.freeze({
     saved: "Saved.", savedPending: "Saved. The network catches up in a moment.",
   }),
   actionFailed: (/** @type {string} */ why) => why || "That didn't go through. Try again in a moment.",
+  /** After a press, when the network couldn't be read again to show the change. */
+  couldNotCheck: "Studio couldn't read the network just now to show it here. Look again in a moment.",
+  /** A chat's link has to be its own https address. */
+  chatNotHttps: "That isn't a chat's own address. Copy it from the chat as your browser shows it.",
   /** A read that failed after a good one: the last view, as of then. */
   // The composer when the network can't be reached: "Not sent" with its reason.
   notSentUnreachable: (/** @type {string} */ network) => `Not sent. ${network || "The network"} can't be reached right now. Your message is still here, so try again.`,
