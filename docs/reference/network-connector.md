@@ -40,8 +40,19 @@ sends that participant runs on your seat, under your accounts, and the result go
   - The binding keeps its id, its connection, its history and its record of each piece of network work. Its open network
     work at the held seat is handed to the new seat, with a note naming the carry. The new seat closes it as usual, and
     the result goes back to the original request on the network. To ask that request's requester, the new seat uses the
-    new item's id (`rig network request --requester-of <id>`); work waiting on such a question keeps waiting for its answer.
-    A wait for the answer to a request the held seat sent moves to the new seat too, answered or not.
+    new item's id (`rig network request --requester-of <id>`). Work that was blocked on an item or a question stays blocked
+    at the new seat, on the same item or question, with its `--wake-after` timer due when it was. The new seat isn't woken
+    for it then: it's woken when what the work waits on closes, or its timer fires. Work parked on a timer alone, with no
+    blocker, is handed over pending and wakes the new seat at once. Two carried items where one waits on the other are the
+    exception: the queue's own rule still releases the waiter, or, when the item it waits on moves first, keeps the wait
+    without its `--wake-after` timer. A wake that can't move as it is (one already on its way to the
+    held seat, one that went off there with nobody taking it up, or a watchdog attached to the work) gets an ordinary timer
+    for the new seat in its place, due when it was (at once, for one that already went off), and the command's output says
+    so for that item. Work waiting on a person's answer keeps its id: the question they were asked stays open where they
+    saw it, nothing is asked again, and their answer resumes the work at the new seat. A wait for the answer to a request
+    the held seat sent moves to the new seat too, answered or not, with its timer. A request sent through the binding while
+    it's being carried is recorded for the new seat. Each item moves whole or not at all, so a carry that stops partway
+    leaves the rest where it was; running the same command again moves it.
   - The account then lists the new seat on the same connection, and the network gives it a new key. The held seat's key
     is never used again. If the account can't be reached, the binding waits on the new seat with no key and takes no
     network work: run the same command again once the account answers, or restart the daemon, and it takes its new key
@@ -253,6 +264,9 @@ then names the notice, and `rig whoami` names it too, so the seat can read it ag
 - **A notice that can't be written now** is the binding's last error, and the next pass tries again. Work still comes in
   meanwhile.
 - **OpenRig records delivery, not reading:** a notice counts as read only once the seat claims it or closes it itself.
+- **The notice is information, not work,** so the stuck sweep files no finding about it, however long it waits unread,
+  and `rig queue show` promises no sweep for it. A seat that runs only while its person is in it can leave it for that
+  person's next visit. Requests from the network, and any other work the seat is given, still get their findings.
 
 1. It lists the participant's own items on the hub, claims each pending one, and creates a local queue item for the
    seat's current address. The local item comes from OpenRig itself, and it says where the work came from first: its
@@ -291,6 +305,55 @@ To answer, close the local item with your result:
 ```bash
 rig queue update <local item> --state done --closure-reason no-follow-on --resolution "<your answer>"
 ```
+
+### A file with an answer
+
+On a hub whose `rig_queue_update` declares `attachments`, the seat can send one image back with its answer, and the
+requester reads it with the request. Each request the connector brings the seat says how.
+- **Name the file on the close:** add `--evidence-ref <absolute path>` to the close above. The connector reads that one
+  file and sends it in the close's `attachments`. Nothing else on this machine is sent, and the model never carries the
+  bytes.
+- **Only the close's own choice goes.** The queue keeps what the closing update named (`closeEvidenceRef` on the item)
+  apart from the item's evidence, which any update may set. A close that names no file sends none, even when an earlier
+  update, such as a wait on the seat's person, left evidence on the item; name it again on the close to send it. A later
+  evidence update doesn't change what the close chose, and a retry sends the same file. An item closed before this
+  version sends none.
+- **Which files can go:**
+  - one PNG, JPEG, GIF or WebP image, up to 2 MiB;
+  - inside one of this OpenRig's shared roots (`rig config get files.allowlist`; the workspace root by default). A writer
+    whose evidence roots were recorded (a scoped grant) attaches only from those.
+  - It's read the way Slack reads an item's evidence: one open, no link followed out of a root, and the size checked
+    before the read. Copy a file into a shared root first if it lives elsewhere.
+- **The answer goes whatever becomes of the file.** A file that can't go (outside the shared roots, not an image, too
+  large, missing, or refused by the hub), a hub that doesn't take files, or a hub whose tool list can't be read never
+  holds the answer back, or any other answer. The connector checks the file's type by its first bytes before sending
+  it, as `rig_artifact_read` does, so a text file named `.png` is kept back with its reason. The hub checks the type
+  again and keeps its own limits.
+- **The seat hears what happened:** once the result is settled, the connector notes on the local item either "<name>
+  went with the answer (<type>, <size> bytes, <id>)", matched by sha256 against the hub's own copy, or why it didn't
+  go, in the hub's words when the hub refused it. On a hub that doesn't take files, only an image that could have gone
+  (readable, an image by its bytes, inside the shared roots and under the cap) gets that note.
+- **The requester hears why a file didn't come:** on a hub that takes files, when the file the close names won't go,
+  the answer the hub item carries ends with one line saying why, with the file's name only, never its path. For
+  example, "chart.png didn't go: it couldn't be read on <the network's name for this computer>. The answer went without
+  it." It's in the answer itself because a chat client's read of a closed request shows the answer, not the item's
+  notes. A file the hub itself refuses is the hub's to explain.
+- **On a hub that doesn't take files,** the requester's answer is the seat's own words, with no line about a file: the
+  seat there was told files don't go. When the hub's tool list can't be read at the close, the answer still carries a
+  line about the file, even if the seat was given that hub's older words when the request arrived, because what a hub
+  offered then isn't kept per item.
+- A retry after a lost answer is read back from the hub, so a file isn't sent twice. If the file is gone or changed by
+  then (unreadable, no longer an image, or other bytes), the seat's note says what the hub lists under its name and that
+  this OpenRig couldn't check that it's the file it sent, whether or not the hub's tool list can be read on the retry.
+- A close that changes while a pass waits on the hub (reopened and closed again, even with the same words and file path)
+  isn't sent. The next pass sends the close as it stands, with its own file. A note added after the close isn't a change.
+
+A client connected straight to this OpenRig (`rig mcp serve`) reads the same images itself: `rig_artifact_read`
+returns an image in a shared root, up to 2 MiB, as MCP image content beside its text answer, typed by its first bytes.
+A network room member reading a room item's evidence through that item gets the same image content, read only from
+where the item's writer could attach it. For a relative evidence path the caller names the shared folder, as for text,
+so when more than one folder the writer may attach from holds that name, the image can come from a different one than
+the writer meant; an absolute path has no such choice. A file whose bytes aren't a PNG, JPEG, GIF or WebP stays text only.
 
 ## Retries, restarts and unknown outcomes
 

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
 import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
@@ -1465,6 +1465,45 @@ describe("RestoreCheckService", () => {
     const readiness = result.checks.find((entry: { check: string }) => entry.check === "seat.dev-impl@test-rig.readiness");
     expect(readiness).toMatchObject({ status: "red", evidence: expect.not.stringContaining("brings it back") });
     expect(result.verdict).toBe("not_restorable");
+  });
+
+  it("forecasts a tokenless Pi seat whose own launch named a written session file as restore resumes it (#5224)", () => {
+    const seat = claudeNode({ runtime: "pi", sessionStatus: "detached", startupStatus: "ready", tmuxAttachCommand: null });
+    const written = vi.fn(() => true);
+    const resumed = new RestoreCheckService(mockDeps({ getNodeInventory: () => [seat], writtenPiConversation: written }))
+      .check({ noQueue: true, noHooks: true }) as any;
+    expect(resumed.checks.find((entry: { check: string }) => entry.check === "seat.dev-impl@test-rig.readiness"))
+      .toMatchObject({ status: "yellow", evidence: expect.stringContaining("restore resumes the session file Pi wrote") });
+    expect(written).toHaveBeenCalledWith(expect.objectContaining({ runtime: "pi" }));
+    // No such evidence: restore's own stop, red as before.
+    const stopped = new RestoreCheckService(mockDeps({ getNodeInventory: () => [seat], writtenPiConversation: () => false }))
+      .check({ noQueue: true, noHooks: true }) as any;
+    expect(stopped.checks.find((entry: { check: string }) => entry.check === "seat.dev-impl@test-rig.readiness"))
+      .toMatchObject({ status: "red", evidence: expect.not.stringContaining("brings it back") });
+  });
+
+  it("reads that seat's missing startup context as restore does, resuming the written file with no saved plan (#5224)", () => {
+    const seat = claudeNode({ runtime: "pi", sessionStatus: "detached", startupStatus: "ready", tmuxAttachCommand: null });
+    const startupCheck = (written: boolean) => (new RestoreCheckService(mockDeps({ getNodeInventory: () => [seat],
+      getStartupContext: () => startupContextProbe({ status: "missing", evidence: "Persisted startup context missing" }),
+      writtenPiConversation: () => written })).check({ noQueue: true, noHooks: true }) as any)
+      .checks.find((entry: { check: string }) => entry.check === "seat.dev-impl@test-rig.startup-context");
+    expect(startupCheck(true)).toMatchObject({ status: "yellow",
+      evidence: expect.stringContaining("Restore resumes the session file Pi wrote for dev-impl@test-rig, though no resume token was recorded, without replaying a saved startup plan") });
+    // No written file (or one another launch named): restore's own stop, as before.
+    expect(startupCheck(false).status).toBe("red");
+  });
+
+  it.each(["relaunch_fresh", "checkpoint_only"])("doesn't read a %s seat's missing startup context as resuming its written file: restore resumes it only under the resume policy (#5224)", policy => {
+    const seat = claudeNode({ runtime: "pi", sessionStatus: "detached", startupStatus: "ready", tmuxAttachCommand: null, restorePolicy: policy });
+    const written = vi.fn(() => true);
+    const check = (new RestoreCheckService(mockDeps({ getNodeInventory: () => [seat],
+      getStartupContext: () => startupContextProbe({ status: "missing", evidence: "Persisted startup context missing" }),
+      writtenPiConversation: written })).check({ noQueue: true, noHooks: true }) as any)
+      .checks.find((entry: { check: string }) => entry.check === "seat.dev-impl@test-rig.startup-context");
+    expect(check.evidence).not.toContain("resumes the session file Pi wrote");
+    expect(check.status).toBe("red");
+    expect(written).not.toHaveBeenCalled();
   });
 
   it("preserves independent red and unknown causes alongside a stale selection", () => {

@@ -61,7 +61,10 @@ function scopedShellChild(rows: ProcessRow[], pane: ProcessRow): ProcessRow | nu
   if (!Number.isFinite(start) || children.length!==1 || !Number.isFinite(Date.parse(children[0]!.startedAt??""))
     || Date.parse(children[0]!.startedAt!)<start) return null;
   const shell=children[0]!;
-  return ["powershell","pwsh","cmd","bash","sh","dash","zsh","ksh"].some(name=>executable(shell,name)) ? shell : null;
+  // By its program only: the loader starts the shell as default-shell names it, so its first word may be a bare name
+  // PATH resolved. The idle-shell read (observedIdleShellRoot) checks that word against the program.
+  const image=shell.platform==="win32"&&shell.executablePath?path.win32.basename(shell.executablePath).toLowerCase():"";
+  return ["powershell","pwsh","cmd","bash","sh","dash","zsh","ksh"].some(name=>image===`${name}.exe`) ? shell : null;
 }
 
 /** Only the canonical bootstrap is transparent to idle-shell observation.
