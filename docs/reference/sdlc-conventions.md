@@ -269,6 +269,8 @@ reports `unknown`, never a positive result or an assertion that no judgments exi
 A bound member's real directory and `slice.yaml` must still match their recorded
 paths; a missing or linked manifest, or a changed location, reports unknown even
 when it remains within the mission.
+A bound member whose parent is not `slices` can be read with judgments it already
+holds, but `rig proof judge` cannot record a new one there (`slice_required`).
 
 The existing workflow projection response and frontier inspection add
 `proofSubject` only for an opted-in step. The read reuses that slice's readiness:

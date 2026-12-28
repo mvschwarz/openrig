@@ -386,15 +386,17 @@ export function readProofSubject(scopeDir: string, ref: string): ProofSubjectRea
   let dir = scopeDir;
   const unknown = (reason: string): ProofSubjectRead => ({ ref, scope: dir, state: "unknown", reason, judgment: null });
   try {
+    // Keep the written scope's project boundary before resolving a link to its actual owning project.
+    const selectedRoot = resolveProjectRoot(dir);
+    dir = resolveProofScope(selectedRoot, dir);
     const root = resolveProjectRoot(dir);
-    dir = resolveProofScope(root, dir);
     if (path.basename(path.dirname(dir)) !== "slices" && manifest(proofFs, path.join(dir, "slice.yaml"))?.kind !== "slice")
       return unknown("Proof subject scope must be a slice directory");
     // existsSync alone hides EACCES as absence. Prove the selected directory/ledger can be enumerated first.
     fs.readdirSync(dir);
     try { fs.readdirSync(contained(root, path.join(dir, "proof", "judgments"))); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-    const subject = subjectFile(root, ref), readiness = readSliceReadiness(dir);
+    const subject = subjectFile(root, ref), readiness = readSliceReadiness(dir, proofFs, defaultPolicyRead, root);
     if (readiness.issues.length || readiness.state === "legacy" || readiness.items.length === 0)
       return unknown(readiness.issues.join("; ") || "No readable slice proof contract");
     const matched = readiness.items.filter(item => {

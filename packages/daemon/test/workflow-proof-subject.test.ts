@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { WorkflowRuntime } from "../src/domain/workflow-runtime.js";
-import { proofFs, readSliceReadiness, recordJudgment, type JudgmentVerdict } from "../src/domain/proof/judgments.js";
+import { proofFs, readProofSubject, readSliceReadiness, recordJudgment, type JudgmentVerdict } from "../src/domain/proof/judgments.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const fault = vi.hoisted(() => ({ ledger: null as string | null }));
@@ -55,7 +55,57 @@ function fixture() {
   return { root, mission, slice, page, runtime, db, write, start, judge, project, acceptance, subject };
 }
 
+function nestedProject(f: ReturnType<typeof fixture>) {
+  const root = join(f.root, "nested"), mission = join(root, "missions/trial"), slice = join(mission, "slices/01-build");
+  const page = join(root, "artifacts/page.html"), alias = join(f.root, "slice-alias");
+  f.write(join(root, "project.yaml"), { kind: "project", metadata: { id: "nested" }, proofPolicy: { judges: ["judge@rig"] } });
+  f.write(join(mission, "mission.yaml"), { kind: "mission", metadata: { name: "trial" } });
+  f.write(join(slice, "slice.yaml"), { kind: "slice", metadata: { id: "review" } });
+  f.write(join(slice, "SPEC.md"), "## Proof contract\n- [ ] The page is usable.\n");
+  f.write(join(slice, "proof/review.md"), "Observed the nested project's page.");
+  f.write(page, "<h1>Different nested page</h1>");
+  const item = readSliceReadiness(slice).items[0]!;
+  const judgment = recordJudgment(join(root, "missions"), { scope: "trial/slices/01-build", item: item.id, verdict: "accept",
+    subject: { kind: "artifact", ref: "artifacts/page.html" }, evidence: ["proof/review.md"], reason: "Observed nested page",
+    expectedRevision: item.revision, expectedPrevious: null }, "judge@rig", "transport:v1").judgment;
+  fs.symlinkSync(slice, alias, "junction");
+  return { root, slice, page, alias, judgment };
+}
+
 describe("workflow acceptance proof subject (advisory)", () => {
+  it("uses the resolved scope's project for both the subject and its judgment", () => {
+    const f = fixture(), nested = nestedProject(f);
+    expect(fs.readFileSync(f.page, "utf8")).not.toBe(fs.readFileSync(nested.page, "utf8"));
+    expect(readProofSubject(nested.slice, f.page)).toMatchObject({ state: "unknown", judgment: null });
+    expect(readProofSubject(nested.slice, nested.page)).toMatchObject({ state: "covered", judgment: nested.judgment });
+    expect(readProofSubject(nested.alias, f.page)).toMatchObject({ state: "unknown", judgment: null });
+    expect(readProofSubject(nested.alias, nested.page)).toMatchObject({ state: "covered", judgment: nested.judgment });
+  });
+
+  it.each(["parent", "nested"])("keeps linked nested-project coverage advisory for the %s subject", async subject => {
+    const f = fixture(), nested = nestedProject(f), receipt = join(nested.slice, "proof/judgments/00000001.md");
+    const before = fs.readFileSync(receipt, "utf8");
+    const run = await f.start({ ref: subject === "parent" ? f.page : nested.page, scope: nested.alias });
+    const expected = subject === "parent" ? { state: "unknown", judgment: null }
+      : { state: "covered", judgment: nested.judgment, readiness: "accepted" };
+    expect(f.runtime.inspect(run.instance.instanceId).frontier[0]!.proofSubject).toMatchObject(expected);
+    expect(await f.project(run)).toMatchObject({ instance: { status: "completed" }, proofSubject: expected });
+    expect(fs.readFileSync(receipt, "utf8")).toBe(before);
+    expect(readSliceReadiness(nested.slice).items[0]).toMatchObject({ state: "accepted", judgment: nested.judgment });
+  });
+
+  it.each(["parent", "nested"])("keeps a scope link leaving the %s project unknown", async origin => {
+    const f = fixture(), nested = nestedProject(f), other = fixture();
+    const target = origin === "parent" ? other : f, original = target.judge().judgment;
+    const alias = join(origin === "parent" ? f.root : nested.root, "outward-slice-alias");
+    fs.symlinkSync(target.slice, alias, "junction");
+    expect(readProofSubject(target.slice, target.page)).toMatchObject({ state: "covered", judgment: original });
+    expect(readProofSubject(alias, target.page)).toMatchObject({ state: "unknown", judgment: null });
+    const run = await f.start({ ref: target.page, scope: alias });
+    expect(f.runtime.inspect(run.instance.instanceId).frontier[0]!.proofSubject).toMatchObject({ state: "unknown", judgment: null });
+    expect(await f.project(run)).toMatchObject({ instance: { status: "completed" }, proofSubject: { state: "unknown", judgment: null } });
+  });
+
   it.each([false, true])("rereads bytes and advances with the original verdict on the graph=%s path", async graph => {
     const f = fixture(), original = f.judge().judgment, run = await f.start(f.subject, graph);
     const receipt = join(f.slice, "proof/judgments/00000001.md"), before = fs.readFileSync(receipt, "utf8");
