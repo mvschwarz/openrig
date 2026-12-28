@@ -45,4 +45,3 @@ export function assertNoPendingSeatPathReuse(db: Database.Database, rigId: strin
   const rig = db.prepare("SELECT name FROM rigs WHERE id=?").get(rigId) as { name: string } | undefined;
   if (rig) assertNoPendingSeatAddressReuse(db, `${logicalId.replaceAll(".", "-")}@${rig.name}`);
 }
-

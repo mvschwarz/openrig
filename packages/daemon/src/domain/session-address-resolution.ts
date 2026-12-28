@@ -95,4 +95,3 @@ export function seatReleasedAddress(db: Database.Database, nodeId: string, addre
   return reusedStatement(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='seat_address_releases'").get() !== undefined
     && reusedStatement(db, "SELECT 1 FROM seat_address_releases WHERE node_id=? AND address=?").get(nodeId, address) !== undefined;
 }
-
