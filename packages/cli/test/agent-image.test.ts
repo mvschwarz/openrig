@@ -141,6 +141,46 @@ describe("rig agent-image create — --image-version flag", () => {
   });
 });
 
+describe("rig agent-image list runtime filter", () => {
+  it("refuses an unknown runtime instead of reporting an empty image library", async () => {
+    const get = vi.fn(async () => ({ status: 200, data: [{ name: "saved", runtime: "claude-code" }] }));
+    const client = { get } as unknown as DaemonClient;
+    const program = new Command().addCommand(agentImageCommand({ lifecycleDeps: runningLifecycleDeps(1), clientFactory: () => client }));
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await program.parseAsync(["node", "rig", "agent-image", "list", "--runtime", "codxe"]);
+      expect(process.exitCode).toBe(1);
+      expect(error.mock.calls.join("\n")).toContain("claude-code | codex");
+      expect(log).not.toHaveBeenCalled();
+      expect(get).not.toHaveBeenCalled();
+    } finally {
+      log.mockRestore();
+      error.mockRestore();
+      process.exitCode = undefined;
+    }
+  });
+
+  it("keeps filtering valid runtimes in JSON output", async () => {
+    const get = vi.fn(async () => ({ status: 200, data: [
+      { name: "first", runtime: "claude-code" },
+      { name: "second", runtime: "codex" },
+    ] }));
+    const client = { get } as unknown as DaemonClient;
+    const program = new Command().addCommand(agentImageCommand({ lifecycleDeps: runningLifecycleDeps(1), clientFactory: () => client }));
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      await program.parseAsync(["node", "rig", "agent-image", "list", "--runtime", "codex", "--json"]);
+      expect(get).toHaveBeenCalledWith("/api/agent-images/library");
+      expect(JSON.parse(String(log.mock.calls[0]?.[0]))).toEqual([{ name: "second", runtime: "codex" }]);
+      expect(process.exitCode).toBeUndefined();
+    } finally {
+      log.mockRestore();
+      process.exitCode = undefined;
+    }
+  });
+});
+
 describe("rig agent-image prune", () => {
   async function prune(...flags: string[]): Promise<{ sent: unknown; output: string }> {
     let sent: unknown;
