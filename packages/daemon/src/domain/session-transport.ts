@@ -6195,7 +6195,10 @@ export class SessionTransport {
     if (latest.stale === true) {
       return withEnv(`producer link STALE — the last activity hook arrived ${ageText} (beyond the store window); the seat has gone quiet or its hooks stopped firing`);
     }
-    return `a recent activity hook exists but the live pane probe could not confirm idle (possible identity mismatch between the seat env, the DB, and the stored payload)`;
+    // A recent hook with no generation verdict. Say what it shows: its state and the age of its event (the producer's
+    // time). Nothing here compared identities, and the readiness may come from this hook rather than from the pane.
+    const eventAge = !Number.isFinite(ageMs) ? "at an unknown time" : ageMs < 0 ? "ahead of this daemon's clock" : `${Math.round(ageMs / 1000)}s ago`;
+    return `hook received — the latest activity hook reports state ${latest.state} for an event ${eventAge}`;
   }
 
   // Record actor/reason with the actual readiness, never a fabricated prompt classification.
