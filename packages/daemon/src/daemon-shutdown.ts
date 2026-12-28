@@ -27,6 +27,10 @@ export const daemonStopping: Promise<void> = new Promise((resolve) => { markDaem
 // `OPENRIG_LISTEN_FAILED <errno> <host:port> <guidance>` line, so a supervisor can tell a failed bind, which needs a
 // look before another start, from a crash. It skips the shutdown: no shutdown receipt and no recorded stop.
 export const DAEMON_LISTEN_FAILED_EXIT_CODE = 69;
+/** The supervisor that runs the daemon entry, set in that supervisor's own job definition. `launchd`, the only value read:
+ *  a launchd agent's KeepAlive can't leave one exit status unrestarted (systemd has RestartPreventExitStatus=69 for it), so
+ *  under launchd a failed bind ends with 0, which KeepAlive's SuccessfulExit false doesn't restart. */
+export const DAEMON_SUPERVISOR_ENV = "OPENRIG_DAEMON_SUPERVISOR";
 /** Set by `rig daemon start` in its child's environment: that launcher publishes daemon.json once it has verified the
  *  child ready. A daemon run as the entry without it (a supervisor's foreground daemon) publishes its own (#4101). */
 export const DAEMON_STATE_BY_LAUNCHER_ENV = "OPENRIG_DAEMON_STATE_BY_LAUNCHER";

@@ -921,9 +921,11 @@ export function lastGood(waitMs) {
 // the original text stays as 'original' for 'Show details'. Anything else stays the person's own message. The sender is the envelope's own
 // From: line (content, not a verified field). Core 0.7.58 (#4882) adds a 'Requester: <hub seat> (via network hub)' line after To: on an
 // incoming network request (pane-envelope.ts:137-138); it's part of the envelope, never the person's words.
-const ENVELOPE = /(?:^|\n)(?:Urgent \(marked by [^)\n]{1,120}\):\n)?From: ([^\n]{1,200})\nTo: [^\n]*\n(?:Requester: [^\n]{1,300}\n)?(?:Sent: [^\n]*\n)?---\n([\s\S]*?)\n---\n\u21a9 (?:Reply\b|Sent by OpenRig|No reply\b|Answer here, in this conversation\b|[^\s@]{1,120}@\S{1,200} names no person:)[^\n]*/g;
+const ENVELOPE = /(?:^|\n)(?:Urgent \(marked by [^)\n]{1,120}\):\n)?From: ([^\n]{1,200})\nTo: [^\n]*\n(?:Requester: [^\n]{1,300}\n)?(?:Sent: [^\n]*\n)?---\n([\s\S]*?)\n---\n\u21a9 (?:Reply\b|Sent by OpenRig|Sent from a plain shell, so there's no sender to reply to\.|No reply\b|Answer here, in this conversation\b|[^\s@]{1,120}@\S{1,200} names no person:)[^\n]*/g;
 // Core ends every delivery with ONE '\u21a9 ' line: 'Reply: …', 'Reply if needed …', 'Sent by OpenRig …', and also 'No reply route …',
-// 'No reply by rig send …', '<address> names no person: …' or 'Answer here, in this conversation …' (pane-envelope.ts, reply-route-hint.ts).
+// 'No reply by rig send …', '<address> names no person: …', 'Answer here, in this conversation …' or, from a plain shell, its whole fixed
+// opening 'Sent from a plain shell, so there's no sender to reply to.' (then its default return route, or why there's none), so a
+// person's own line that merely starts 'Sent from a plain shell' stays theirs (pane-envelope.ts, reply-route-hint.ts).
 // Each of those, and only those, closes the envelope; without them a paired seat's Talk send, From human@host@<host>, read as the person's words with Core's plumbing inside.
 // An operator's notice sent from a non-seat shell ends '\u21a9 Reply if needed: ...',
 // which the footer above didn't accept (only 'Reply:'), so the envelope read as the owner's words. Any '\u21a9 Reply...' footer folds now.
@@ -1022,7 +1024,7 @@ export function plumbingOf(text) {
 // the sticky envelope start only where a candidate first letter sits after it; each try reads at most a header's length.
 const ENVELOPE_START = /(?:Urgent \(marked by [^)\n]{1,120}\):\n)?From: [^\n]{1,200}\nTo: |\[OpenRig [^\]\n]{1,200}\]\n/y;
 const PERSON_FROM = /^(?:human@host|[^\s@]{1,120}@external)(?:@[^\s@]{1,200})?$/;
-const FOOTER = /\u21a9 (?:Reply\b|Sent by OpenRig|No reply\b|Answer here, in this conversation\b|[^\s@]{1,120}@\S{1,200} names no person:)/;
+const FOOTER = /\u21a9 (?:Reply\b|Sent by OpenRig|Sent from a plain shell, so there's no sender to reply to\.|No reply\b|Answer here, in this conversation\b|[^\s@]{1,120}@\S{1,200} names no person:)/;
 function splitBatchedFooters(t) {
   if (!t.includes("\u21a9")) return t;
   let out = "", i = 0;
@@ -1114,7 +1116,7 @@ export function deliveredBlocks(text, { person = null } = {}) {
   const textPart = (s) => {
     const x = s.trim(); if (!x) return;
     if (/^\[OpenRig [^\]\n]{1,200}\]\n/.test(x)) { out.push(openrigBlock(x)); return; }
-    if (/^(?:---[ \t]*\r?\n)?\u21a9 (?:Reply\b|Sent by OpenRig)[^\n]*$/.test(x)) return;
+    if (/^(?:---[ \t]*\r?\n)?\u21a9 (?:Reply\b|Sent by OpenRig|Sent from a plain shell, so there's no sender to reply to\.)[^\n]*$/.test(x)) return;
     out.push({ person: true, summary: x });
   };
   for (let m; (m = ENVELOPE.exec(t));) {
@@ -2333,21 +2335,41 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (recoveryKept && now() - recoveryKept.at < RECOVERY_MS) return recoveryKept.value;
     return (recoveryFlight ??= (async () => {
       // A roster no older than these conditions' own window: one read converges.
-      const served = await servedAgents(viewer, undefined, { maxAge: RECOVERY_MS }).catch(() => null), agents = served?.body?.agents;
-      if (!Array.isArray(agents)) return null;
+      const served = await servedAgents(viewer, undefined, { maxAge: RECOVERY_MS }).catch(() => null);
+      // No team on this machine: no lead configured, no agent in the last good roster, and Core lists no rigs (read now, and read well).
+      // Nothing here can need recovering, so
+      // this machine's half is a known, empty reading, whatever the roster said, and it's kept like any reading (the badge's sure 0 at once,
+      // as before 0.8.5). A Core read that fails isn't that: unknown, as before.
+      const noTeam = !cfg.lead && !(agentsServed.good?.agents?.length > 0) && await daemon("/api/ps", 3000).then((r) => r?.status === 200 && Array.isArray(r.body) && !r.body.some((e) => typeof e?.rigId === "string" && e.rigId), () => false);
+      const body = noTeam ? { agents: [] } : served?.body;
+      // The kernel still starting (Core's own status): a reading that isn't whole now is settling, so the badge's reader reads again until it
+      // is (needs.mjs refreshing), rather than keeping an n+ the team's start will clear.
+      const settling = async () => kernelStarting((await kernelReadiness()).state) === true;
+      if (!Array.isArray(body?.agents)) {
+        if (!(await settling())) return null;
+        const value = { current: [], cleared: [], unread: true, settling: true };
+        recoveryKept = { at: now(), value };
+        return value;
+      }
+      const agents = body.agents;
       // A cause that couldn't be read this time keeps its card as it was (never "Cleared", then back with a new Since):
       // this machine's when its roster read says why (failed, or not every rig read), another machine's when the list or its agents
       // weren't read, a stopped agent's when its open work wasn't.
-      /** @type {string[]} */ const unknown = served.body.why ? ["recovery:signin:here:", "recovery:stopped:", "recovery:prompt:here:"] : served.body.activityUnread ? ["recovery:prompt:here:"] : [];
+      /** @type {string[]} */ const unknown = body.why ? ["recovery:signin:here:", "recovery:stopped:", "recovery:prompt:here:"] : body.activityUnread ? ["recovery:prompt:here:"] : [];
       // A rig the roster couldn't read this time (all rigs: unreadRigs): its agents' cards stay as they were, never Cleared on a carried
       // reading, and this machine's sign-in cards too (they group agents of every rig by provider).
-      const lostRigs = new Set((Array.isArray(served.body.unreadRigs) ? served.body.unreadRigs : []).map((u) => String(u?.rig ?? "")).filter(Boolean));
+      const lostRigs = new Set((Array.isArray(body.unreadRigs) ? body.unreadRigs : []).map((u) => String(u?.rig ?? "")).filter(Boolean));
       if (lostRigs.size) {
         unknown.push("recovery:signin:here:");
         for (const a of agents) if (lostRigs.has(String(a?.rig ?? String(a?.id ?? "").split("@")[1] ?? ""))) unknown.push(`recovery:prompt:here:${a.id}`, `recovery:stopped:${a.id}`);
       }
       const list = await machinesPlace.machinesOf?.(daemon).catch(() => null);
-      if (!Array.isArray(list?.machines)) unknown.push("recovery:signin:", "recovery:prompt:");
+      // The paired machines' half isn't whole when their list failed, or a machine's agents couldn't be read now (failed or unreachable, or
+      // only as last seen), or a rig of one couldn't be read: the read is unread (the badge n+, never a sure 0) and their cards keep their
+      // state. A Core with no list (404) and a machine read whole and empty are known; so is a Studio with no paired machines.
+      const listFailed = !Array.isArray(list?.machines) || machinesPlace.listFailed?.(list) === true;
+      if (listFailed) unknown.push("recovery:signin:", "recovery:prompt:");
+      let remoteUnread = listFailed;
       const machines = [];
       // Each machine's agents, at most RECOVERY_AT_ONCE at a time (one after another is too slow on a machine with many paired), then taken in
       // the list's order, so the cards and their keys come out as before. A failed or slow machine is machineRead(m, null): its unknown keys
@@ -2362,14 +2384,21 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const got = machineRead(m, reads[at] ?? null);
         if (got.machine) machines.push(got.machine);
         unknown.push(...got.unknown);
+        const lostRigs = reads[at]?.body?.unreadRigs;
+        if (!got.machine || got.machine.stale || (Array.isArray(lostRigs) && lostRigs.length > 0)) remoteUnread = true;
       });
+      const before = unknown.length;
       const cards = await conditionsOf({ here: { name: cfg.workspace || "This machine", agents }, machines, openOf, unknown });
+      // A stopped agent whose open work couldn't be read (conditionsOf lists it as unknown and makes no card): not knowing isn't "nothing
+      // open", so the read is unread too, and a kept copy of it answers n+, never a sure 0.
+      const workUnread = unknown.slice(before).some((k) => k.startsWith("recovery:stopped:"));
       // unread: this machine's roster (or a rig of it), or its agents' activity from Core, couldn't be read this time, so no count built on it is a sure one
       // (the badge says n+). A Studio with no lead of its own answers its roster with the chat provider's "isn't configured" why on every
       // read (the agents route's noLead: its agents are on paired machines). That's how it's set up, not a failed read, so it never makes
       // the badge n+; a read that failed (readFailed, answered from the kept roster) is unread on any Studio.
-      const rosterUnread = !!served.body.readFailed || !!served.body.rosterFailed || (!!served.body.why && !!cfg.lead);
-      const value = { ...conditionHistory.note(cards, unknown), ...(rosterUnread || served.body.activityUnread || lostRigs.size ? { unread: true } : {}) };
+      const rosterUnread = !!body.readFailed || !!body.rosterFailed || (!!body.why && !!cfg.lead);
+      const unread = rosterUnread || body.activityUnread || lostRigs.size || workUnread || remoteUnread;
+      const value = { ...conditionHistory.note(cards, unknown), ...(unread ? { unread: true, ...((await settling()) ? { settling: true } : {}) } : {}) };
       recoveryKept = { at: now(), value };
       return value;
     })().finally(() => { recoveryFlight = null; }));

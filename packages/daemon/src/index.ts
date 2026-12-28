@@ -18,7 +18,7 @@ import path from "node:path";
 import { networkInterfaces } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { endProbeGroupsOnStartupSignal, stopRuntimeProbes } from "./adapters/bounded-probe-exec.js";
-import { closeHttpServer, createDaemonShutdown, DAEMON_SHUTDOWN_RECEIPT, DAEMON_STATE_BY_LAUNCHER_ENV, trackHttpServerResponses, startWindowsDaemonControl, DAEMON_LISTEN_FAILED_EXIT_CODE, occupiedPortGuidance } from "./daemon-shutdown.js";
+import { closeHttpServer, createDaemonShutdown, DAEMON_SHUTDOWN_RECEIPT, DAEMON_STATE_BY_LAUNCHER_ENV, trackHttpServerResponses, startWindowsDaemonControl, DAEMON_LISTEN_FAILED_EXIT_CODE, DAEMON_SUPERVISOR_ENV, occupiedPortGuidance } from "./daemon-shutdown.js";
 import { entryListenEndpoints, listenerPortHeld, listenerTally, ownPidNamespace, publishDaemonState, removeOwnDaemonState } from "./daemon-state-record.js";
 import { readOpenRigEnv, OPENRIG_HOME } from "./openrig-compat.js";
 import { makeOperatorDeliveryEngine } from "./domain/gateway/operator-delivery-engine.js";
@@ -29,6 +29,7 @@ import { createDaemon } from "./startup.js";
 import { startLifecycleHeartbeat, type LifecycleHeartbeat } from "./db/heartbeat-worker.js";
 import { recordLaunchingSessionEnv, removeParentSessionEnv } from "./domain/parent-session-env.js";
 import { exposureLogLine, resolveBindPlan } from "./domain/bind-plan.js";
+import { watchForTailnet } from "./domain/tailnet-listener-watch.js";
 import { getSelfHostId, getSelfHostIdSource } from "./domain/hosts/fanout-contract.js";
 import { runQueueRetentionSweep, RETENTION_DEFAULTS, type RetentionSweepSummary } from "./domain/queue-retention.js";
 import { answerOpenQueueWaits } from "./domain/queue-read-wait.js";
@@ -358,15 +359,24 @@ export function startWakeLadderScheduler(deps: {
   return scheduler;
 }
 
+/** Whether a launchd agent runs this entry (DAEMON_SUPERVISOR_ENV), read once by startServer. */
+let underLaunchd = false;
+
 /** A listener that fails to bind ends the process cleanly: one `OPENRIG_LISTEN_FAILED` line and the distinct exit
  *  code, without the shutdown, so it writes no shutdown receipt and records no stop. In a multi-bind, a listener
  *  that came up first may have started the monitors; the exit ends them, as the unhandled error did before. Once a
- *  listener is up, its later server errors keep their usual path. */
+ *  listener is up, its later server errors keep their usual path. Under launchd the code is 0: its KeepAlive restarts
+ *  every other status, and a failed bind needs a look before another start. */
 function exitListenFailed(code: string, host: string, port: number, guidance: string): never {
   const address = host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
   // Synchronous: the process exits next, and a supervisor's stderr can be an asynchronous pipe.
-  try { fs.writeSync(2, `OPENRIG_LISTEN_FAILED ${code} ${address} ${guidance}\n`); } catch { /* the exit code still says it */ }
-  process.exit(DAEMON_LISTEN_FAILED_EXIT_CODE);
+  try {
+    fs.writeSync(2, `OPENRIG_LISTEN_FAILED ${code} ${address} ${guidance}\n`);
+    // launchd names the job in its environment (XPC_SERVICE_NAME), so the line can give the exact command.
+    if (underLaunchd) fs.writeSync(2, `[openrig] Exiting 0, not ${DAEMON_LISTEN_FAILED_EXIT_CODE}: launchd starts this agent again after any other exit status. `
+      + `Once the port is free, start it again with: launchctl kickstart gui/${process.getuid?.() ?? "$(id -u)"}/${process.env.XPC_SERVICE_NAME || "<its label>"}\n`);
+  } catch { /* the exit code still says it */ }
+  process.exit(underLaunchd ? 0 : DAEMON_LISTEN_FAILED_EXIT_CODE);
 }
 
 function exitOnListenFailure(server: ServerType, host: string, port: number, portHint: boolean): void {
@@ -383,8 +393,10 @@ function exitOnListenFailure(server: ServerType, host: string, port: number, por
  *  once every listener is up. A caller that imports startServer keeps its own record. */
 export async function startServer(port?: number, options: { asEntry?: boolean } = {}) {
   const launcherPublishes = process.env[DAEMON_STATE_BY_LAUNCHER_ENV] === "1";
-  // Seats start from this daemon's environment; a daemon one of them runs must not read this launcher's marker.
+  underLaunchd = options.asEntry === true && process.env[DAEMON_SUPERVISOR_ENV] === "launchd";
+  // Seats start from this daemon's environment; a daemon one of them runs must not read this launcher's or supervisor's marker.
   delete process.env[DAEMON_STATE_BY_LAUNCHER_ENV];
+  delete process.env[DAEMON_SUPERVISOR_ENV];
   const p = port ?? parseInt(readOpenRigEnv("OPENRIG_PORT", "RIGGED_PORT") ?? "7433", 10);
   const guestPort = process.env.OPENRIG_GUEST_ACTIVITY_PORT ? Number(process.env.OPENRIG_GUEST_ACTIVITY_PORT) : undefined;
   if (guestPort !== undefined && (!Number.isInteger(guestPort) || guestPort < 1 || guestPort > 65535 || guestPort === p))
@@ -909,6 +921,31 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
     trackHttpServerResponses(srv, deps.requestPhaseObserver?.observeRequest);
     servers.push(srv);
   }
+  // A default bind that found no Tailscale address at start (a daemon an OS manager started at boot, before Tailscale) adds
+  // the tailnet listener once one appears, through the same serve() as above, and /healthz's bind then names it. A failure
+  // to bind it is logged and tried again; it never ends a daemon that already serves on loopback.
+  const tailnetWatch = bindPlan.mode === "default" && !bindPlan.tailscaleDetected ? watchForTailnet({
+    detect: detectTailscaleInterface,
+    log: (line) => console.warn(line),
+    listen: (host) => new Promise<void>((resolve, reject) => {
+      const port = deps.boundListeners?.()[0]?.port ?? p;
+      const srv = serve({ fetch: app.fetch, port, hostname: host }, (info) => {
+        srv.off("error", failed);
+        console.log(`OpenRig daemon listening on http://${host}:${info.port} (the tailnet address appeared after the daemon started)`);
+        const exposure = exposureLogLine("The daemon", info.address, info.port, networkInterfaces(),
+          "OPENRIG_BIND_HOST where the daemon starts, or daemon.host in OpenRig's config file");
+        if (exposure) console.warn(exposure);
+        bindPlan.hosts.push(host);
+        bindPlan.tailscaleDetected = true;
+        servers.push(srv);
+        resolve();
+      });
+      const failed = (error: Error) => { srv.close(); reject(error); };
+      srv.once("error", failed);
+      injectWebSocket(srv);
+      trackHttpServerResponses(srv, deps.requestPhaseObserver?.observeRequest);
+    }),
+  }) : undefined;
 
   // PL-004 Phase C: graceful shutdown — stop scheduler before process
   // exit so any in-flight policy evaluation completes (or is awaited).
@@ -945,6 +982,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["rex-status", () => deps.rexStatusRelay?.stop()],
       ["windows-control", () => closeWindowsControl?.()],
       ["timers", async () => {
+        tailnetWatch?.stop();
         deps.resumeMetadataRefresher?.stop();
         if (retentionTimer) clearInterval(retentionTimer);
         if (stuckSweepTimer) stuckSweepTimer.stop();
