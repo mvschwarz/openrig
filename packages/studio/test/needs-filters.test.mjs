@@ -4,6 +4,7 @@
 // "N new · Show", and the filters in the address. Honest data: Core has no approve or review kind, no deadline and no rank, so there's no
 // Approve or Review chip, no To approve or Overdue tile, and the important order uses the asker's priority alone.
 import test from "node:test";
+import fs from "node:fs";
 import assert from "node:assert/strict";
 import needs from "../web/places/needs/index.mjs";
 import { NWORDS, kindKey, sourceOf, streamKey, isNew, searchHit, passes, facets, sortItems, findRef, anyPriority, liveChips, rowWorthShowing, choseWords, unseen, activeFilters } from "../web/places/needs/filters.mjs";
@@ -296,6 +297,53 @@ test("an open card links down to the terminal of the agent that sent it; not for
   assert.doesNotMatch(await draw(it("t", { inTerminal: true })), /data-sender-terminal/, "an ask raised in the terminal already links it");
 }));
 
+// A gone asker's card: no thread from before they left is read or offered (no Ask box, no Ask a follow-up), and no link
+// to their terminal. The same card from a present agent reopens its thread and links its terminal.
+test("a gone asker's card reads no earlier thread, offers no Ask, and no terminal link", () => withGlobals(async () => {
+  const draw = async (item) => {
+    const e = el(), c = ctxOf([item]), needsHref = c.href, reads = [];
+    c.href = (t) => (t.agent ? `/agents?agent=${encodeURIComponent(t.agent)}&tab=${t.tab ?? ""}` : needsHref(t));
+    const list = c.api;
+    c.api = async (u, o) => { reads.push(String(u));
+      return String(u).includes("/conversation") ? { messages: [{ from: "me", about: { item: item.id }, text: "Is Friday fine?" }, { from: "agent", text: "Yes." }] } : list(u, o); };
+    await needs.main(e, { layer: "current", stream: "all", open: item.id }, c, signal);
+    await new Promise((r) => setTimeout(r, 20));
+    return { h: e.innerHTML, conv: reads.filter((u) => u.includes("/conversation")).length };
+  };
+  const here = await draw(it("thread-here"));
+  assert.match(here.h, /data-sender-terminal/, "a present agent: its terminal");
+  assert.ok(here.conv >= 1, "and its earlier thread is read");
+  const gone = await draw(it("thread-gone", { senderGone: { note: "harbor-lead was removed from Harbor." } }));
+  assert.doesNotMatch(gone.h, /data-sender-terminal/, "no terminal to open");
+  assert.equal(gone.conv, 0, "the gone agent's conversation isn't read");
+  assert.doesNotMatch(gone.h, /data-tq=|data-tsend=|data-tfollow=|Ask a follow-up/, "no Ask box, no follow-up");
+  // A thread already being read when its asker left stops at its next tick, rather than reading on unseen for up to ten minutes.
+  const src = fs.readFileSync(new URL("../web/places/needs/index.mjs", import.meta.url), "utf8");
+  const poll = src.slice(src.indexOf("const threadPoll = () => {"), src.indexOf("threadTimer?.unref?.();"));
+  assert.match(poll, /if \(d\?\.items\?\.find\(\(x\) => keyOf\(x\) === r\.open\)\?\.senderGone\) return;/, "the poll's tick checks senderGone");
+  assert.ok(poll.indexOf("senderGone) return;") < poll.indexOf("await threadRead("), "before it reads");
+}));
+
+test("a thread restored on opening a card isn't, when its asker left while the conversation was read", () => withGlobals(async () => {
+  const open = async (id, leaves) => {
+    const e = el(), item = it(id);
+    let release; const held = new Promise((r) => { release = r; });
+    const c = ctxOf([item]), list = c.api; let reads = 0;
+    c.api = async (u, o) => String(u).includes("/conversation") ? (reads++, held) : list(u, o);
+    await needs.main(e, { layer: "current", stream: "all", open: item.id }, c, signal);
+    await new Promise((r) => setTimeout(r, 5));
+    if (leaves) item.senderGone = { note: "harbor-lead was removed from Harbor." };   // a newer read marks the card while the conversation is read
+    release({ messages: [{ from: "me", about: { item: item.id }, text: "Is Friday fine?" }, { from: "agent", text: "Yes." }] });
+    await new Promise((r) => setTimeout(r, 20));
+    return { h: e.innerHTML, reads };
+  };
+  const stays = await open("thread-stays", false), left = await open("thread-left", true);
+  assert.match(stays.h, /Is Friday fine/, "an agent still here: its thread comes back");
+  assert.ok(stays.reads >= 2, "and it's read on, as an open thread is");
+  assert.doesNotMatch(left.h, /Is Friday fine|Ask a follow-up/, "an agent that left meanwhile: no thread comes back");
+  assert.equal(left.reads, 1, "and its conversation isn't read again: the thread isn't opened");
+}));
+
 test("a card in two workstreams (the one rule's alsoIn) is under both: the filter keeps it and both chips count it, as Work does", () => {
   const items = [it("a", { workstream: "pay", alsoIn: ["ops"] }), it("b", { workstream: "ops" }), it("c")];
   assert.deepEqual(items.filter((i) => passes(i, { stream: "ops" })).map((i) => i.id), ["a", "b"]);
@@ -303,3 +351,21 @@ test("a card in two workstreams (the one rule's alsoIn) is under both: the filte
   const chips = Object.fromEntries(facets(items, {}, { streams: [{ id: "pay", name: "Payments" }, { id: "ops", name: "Ops" }] }).stream.map((x) => [x.key, x.count]));
   assert.deepEqual([chips.pay, chips.ops, chips.none], [1, 2, 1]);
 });
+
+test("an ask whose agent has left (Item.senderGone): the card says so, Decline says nobody is told and the reason is a note for yourself, and no Ask", () => withGlobals(async () => {
+  const { WITHDRAW } = await import("../web/places/needs/index.mjs");
+  const note = "harbor-lead was removed from Harbor, so it won't see an answer. Finish it or close it, as you see fit.";
+  const gone = el(), here = el();
+  await needs.main(gone, { layer: "current", stream: "all", open: "a" }, ctxOf([it("a", { senderGone: { note } })]), signal);
+  await needs.main(here, { layer: "current", stream: "all", open: "a" }, ctxOf([it("a")]), signal);
+  const g = gone.innerHTML, h = here.innerHTML;
+  assert.ok(g.includes(`data-sender-gone>${note}<`), "the server's words on the card");
+  assert.ok(g.includes(WITHDRAW.gone("harbor-lead")) && g.includes(`data-wd-gone>${WITHDRAW.note}<`), "Decline: nobody is told");
+  assert.equal(WITHDRAW.note, "A note for yourself", "true on either server: Core's route wants a reason");
+  assert.ok(!g.includes(WITHDRAW.tell("harbor-lead")));
+  assert.doesNotMatch(g, />Ask harbor-lead/, "no one to ask");
+  // A present agent's card keeps its own words and Ask.
+  assert.ok(!h.includes("data-sender-gone") && h.includes(WITHDRAW.tell("harbor-lead")));
+  assert.match(h, />Ask harbor-lead/);
+  assert.equal(WITHDRAW.gone("harbor-lead"), "Decline it. harbor-lead isn't here now, so it won't be told.");
+}));
