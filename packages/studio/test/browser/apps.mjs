@@ -336,11 +336,14 @@ window.harness.run = async () => {
     H.shipped = SHIP; H.turnGate = new Promise(() => {}); H.went = [];
     main = fresh("main"); await apps.main(main, { app: "" }, ctxOf(reg), sig());
     const shippedAt = H.shippedReads;   // the off list's own read is before the click
-    turn("observatory").click(); await wait(400);
+    const offNow = "Studio's list shows Observatory off right now. If the turn-on is still under way, check Apps in a moment.";
+    // Polled, not a fixed wait: the POST's timeout starts a second wait, and a paused event loop can run past both (CodeRabbit on #5681).
+    turn("observatory").click();
+    for (const end = Date.now() + 5000; Date.now() < end && !(rowMsg("observatory") === offNow && H.shippedReads > shippedAt);) await wait(20);
     // Only the timer's "unknown" leads to the wait and the final read of Core's list; any other answer (a generic failure) skips both.
     check("a Turn on whose ask never answers: it isn't left on Turning on…, it reads Core's list at the end, and says it shows the app off, with Turn on back",
       turn("observatory")?.textContent === "Turn on" && turn("observatory")?.getAttribute("aria-disabled") !== "true" && H.went.length === 0
-        && H.shippedReads > shippedAt && rowMsg("observatory") === "Studio's list shows Observatory off right now. If the turn-on is still under way, check Apps in a moment.",
+        && H.shippedReads > shippedAt && rowMsg("observatory") === offNow,
       `${turn("observatory")?.textContent} ${turn("observatory")?.getAttribute("aria-disabled")} reads ${H.shippedReads - shippedAt} ${rowMsg("observatory")}`);
     H.turnGate = null; Object.assign(TURN_ON, keep); }
   H.shipped = { apps: [] }; H.turnOn = null;
