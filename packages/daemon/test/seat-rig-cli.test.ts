@@ -251,6 +251,24 @@ describe.skipIf(process.platform === "win32")("the rig on a process's own PATH",
     expect(seatRigCliFromEnv(PATHS(path.dirname(first), path.dirname(second)), home)).toEqual({ via: "seat-link", rig: first, cli: OLD });
   });
 
+  it("reads a seat link through an alias as the CLI it ends at, keeping the link's own path, and one to a removed file as written", () => {
+    const { root, home, NEW } = fixture();
+    const alias = path.join(root, "alias-rig");
+    fs.symlinkSync(NEW, alias);
+    const at = seatRigLinkPath(home, NEW);
+    fs.mkdirSync(path.dirname(at), { recursive: true });
+    fs.symlinkSync(alias, at);
+    const read = seatRigCliFromEnv(PATHS(path.dirname(at)), home);
+    expect(read).toEqual({ via: "seat-link", rig: at, cli: NEW });
+    // What a launch records, so a later notice compares the CLI itself with the daemon's, not the alias's path.
+    expect(launchRigOf(read)).toEqual({ rigCli: NEW, rigVia: "seat-link", rigPath: at });
+    // A link to a file that's gone keeps the path it names: the seat's rig reads broken, as before.
+    const gone = path.join(root, "removed", "dist", "index.js");
+    fs.unlinkSync(at);
+    fs.symlinkSync(gone, at);
+    expect(seatRigCliFromEnv(PATHS(path.dirname(at)), home)).toEqual({ via: "seat-link", rig: at, cli: gone });
+  });
+
   it("is the first PATH entry with a rig: a seat link before an ordinary bin wins, and an ordinary bin before a seat link wins too", () => {
     const { home, OLD, NEW, link, bin } = fixture();
     const seatLink = link(OLD);

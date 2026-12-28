@@ -64,7 +64,8 @@ export type SeatRigRead =
 /**
  * The `rig` a process runs, from its own environment: its absolute PATH entries in order, the first that has a `rig`.
  * - A folder of `<openrigHome>/run/seat-bin/` is a seat link: taken while the link is there, even when the file it points
- *   to is gone (that reads broken), and `cli` is the link's target made absolute.
+ *   to is gone (that reads broken), and `cli` is the file the link ends at (its real path, through an alias too), or the
+ *   link's target made absolute when that file is gone.
  * - Any other folder counts when its `rig` leads to an executable file, as a shell's lookup takes one (a link that leads
  *   nowhere is passed over, as the shell passes over it), and `cli` is that file's real path.
  * Nothing is executed. A relative or empty PATH entry before any `rig` reads none (unreadable): a shell looks it up from
@@ -89,7 +90,13 @@ export function seatRigCliFromEnv(env: Readonly<Record<string, string | undefine
     const parent = path.dirname(dir);
     if (parent === root || parent === realRoot) {
       // Not a link (someone put a file there): read it below as the shell runs it.
-      try { return { via: "seat-link", rig, cli: path.resolve(dir, ops.readlink(rig)) }; } catch { /* read below */ }
+      let target: string | undefined;
+      try { target = path.resolve(dir, ops.readlink(rig)); } catch { /* read below */ }
+      if (target !== undefined) {
+        // The file it ends at, through an alias too, so a launch records the CLI itself; a target that's gone is kept as
+        // written, and the seat's rig reads broken.
+        try { return { via: "seat-link", rig, cli: ops.realpath(target) }; } catch { return { via: "seat-link", rig, cli: target }; }
+      }
     }
     if (!ops.executable(rig)) continue;
     try { return { via: "path", rig, cli: ops.realpath(rig) }; }

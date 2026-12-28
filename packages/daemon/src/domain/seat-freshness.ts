@@ -19,7 +19,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type Database from "better-sqlite3";
-import { lstatLinkInfo, putBackSeatGuidance, readNodeStartupSnapshot, seatGuidance } from "./restore-guidance.js";
+import { applySeatSkillsLineRule, lstatLinkInfo, putBackSeatGuidance, readNodeStartupSnapshot, seatGuidance } from "./restore-guidance.js";
 import type { NodeStartupSnapshot } from "./types.js";
 import { daemonRigCli, seatRigCliState } from "./seat-rig-cli.js";
 import { managedBlockRecords } from "./managed-block-records.js";
@@ -145,7 +145,7 @@ export function markSeatFreshnessTold(paths: Pick<SeatSkillPaths, "root">, lines
  * Tell a seat what changed as a queue row from OpenRig with the queue's own durable wake: only the lines it wasn't told
  * already, and nothing when there are none. The lines are recorded only after the row exists, so when it can't be created
  * the lines still true are tried again at the next restore; an updated-blocks line isn't, since the blocks are current by
- * then. Never throws.
+ * then. A told line that stopped being true is forgotten either way, so it's news when it comes back. Never throws.
  */
 export async function noticeSeatFreshness(deps: {
   lines: string[];
@@ -171,7 +171,14 @@ export async function noticeSeatFreshness(deps: {
   try {
     await deps.create({ sourceSession: OPENRIG_SENDER, destinationSession: deps.destinationSession, summary: SEAT_FRESHNESS_LINE,
       body, tags: [SEAT_FRESHNESS_TAG], wakeTrigger: "openrig" });
-  } catch { return "failed"; }
+  } catch {
+    // Nothing new is told, but the told lines that stopped being true are forgotten as on success, read again as below; a
+    // compaction's pending lines and their skills key stay as they are.
+    const now = readFreshnessRecord(deps.paths);
+    const { stillTold: kept } = untoldOf(now, lines, keys);
+    if (kept.length !== now.told.length) writeFreshnessRecord(deps.paths, { ...now, told: kept });
+    return "failed";
+  }
   // Read again: a compaction or a delivery for this seat may have written the record while the row was created.
   const now = readFreshnessRecord(deps.paths);
   writeFreshnessRecord(deps.paths, { ...now, told: [...untoldOf(now, lines, keys).stillTold, ...untold.map((line) => lineKey(line, keys))] });
@@ -185,14 +192,16 @@ export function codexSeatBlocksPath(paths: Pick<SeatSkillPaths, "root">): string
 
 /**
  * Write OpenRig's current blocks for a Codex seat to its own storage: each managed block its saved startup selection names,
- * from the source as it reads now (re-anchored to the running install), in OpenRig's markers. Returns the file and a digest
- * of what it holds, or null when there's no saved selection or no block reads. Never throws.
+ * from the source as it reads now (re-anchored to the running install), in OpenRig's markers. The seat-skills line's block
+ * only with the person's yes (`seatSkillsLineYes`), as a restore puts it back. Returns the file and a digest of what it
+ * holds, or null when there's no saved selection or no block reads. Never throws.
  */
 export function writeCodexSeatBlocks(input: { startupCtx: NodeStartupSnapshot | null; cwd: string | null | undefined;
-  paths: Pick<SeatSkillPaths, "root"> }): { file: string; sha256: string } | null {
+  paths: Pick<SeatSkillPaths, "root">; seatSkillsLineYes?: boolean }): { file: string; sha256: string } | null {
   try {
-    const guidance = seatGuidance(input.startupCtx, input.cwd, null, fs.existsSync, (file) => fs.readFileSync(file, "utf8"));
-    if (!guidance) return null;
+    const selected = seatGuidance(input.startupCtx, input.cwd, null, fs.existsSync, (file) => fs.readFileSync(file, "utf8"));
+    if (!selected) return null;
+    const guidance = applySeatSkillsLineRule(selected, input.seatSkillsLineYes === true).guidance;
     const blocks = guidance.items.flatMap((item) => {
       if (item.unresolved) return [];
       try { return [managedBlockText(item.blockId, fs.readFileSync(item.sourcePath, "utf8"))]; } catch { return []; }
@@ -258,11 +267,14 @@ export async function tellRestoredSeat(deps: {
    *  resumed process's own, which already names the daemon's CLI. */
   claudeLaunch?: (nodeId: string, launchedSessionId?: string) => { rigCli?: string | null; rigVia?: string | null; rigPath?: string | null } | null | undefined;
 }, input: { rigId: string; nodeId: string; logicalId: string; runtime: string | null; sessionName: string; startupCtx: NodeStartupSnapshot | null;
-  cwd: string | null | undefined; guidance?: SeatFreshnessChange["guidance"]; launchedSessionId?: string }): Promise<SeatFreshnessNotice | "skipped"> {
+  cwd: string | null | undefined; guidance?: SeatFreshnessChange["guidance"]; launchedSessionId?: string;
+  /** Whether the person answered yes to the seat-skills line (the Codex blocks file holds its block only then). */
+  seatSkillsLineYes?: boolean }): Promise<SeatFreshnessNotice | "skipped"> {
   try {
     if (input.runtime !== "claude-code" && input.runtime !== "codex") return "skipped";
     const paths = seatSkillPaths({ rigId: input.rigId, logicalId: input.logicalId, runtime: input.runtime });
-    const codex = input.runtime === "codex" ? writeCodexSeatBlocks({ startupCtx: input.startupCtx, cwd: input.cwd, paths }) : null;
+    const codex = input.runtime === "codex"
+      ? writeCodexSeatBlocks({ startupCtx: input.startupCtx, cwd: input.cwd, paths, seatSkillsLineYes: input.seatSkillsLineYes }) : null;
     const skillsBehind = seatSkillsBehindSource(paths);
     const lines = seatFreshnessLines({
       ...(input.guidance ? { guidance: input.guidance } : {}),

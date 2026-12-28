@@ -45,12 +45,22 @@ export const realSeatRigLinkOps: SeatRigLinkOps = {
 };
 
 /** What happened to one seat rig folder: already the CLI, pointed at it, left as it was (not OpenRig's to change), or not
- *  pointed because a write failed. */
+ *  pointed because a write failed. `scan`: `folder` is the `seat-bin` folder itself, which couldn't be read, so none of its
+ *  links was checked. */
 export type SeatRigLinkResult =
   | { folder: string; outcome: "current"; cli: string }
   | { folder: string; outcome: "pointed"; from: string; to: string }
   | { folder: string; outcome: "kept"; why: string }
-  | { folder: string; outcome: "failed"; why: string };
+  | { folder: string; outcome: "failed"; why: string; scan?: true };
+
+/** The names in a home's `seat-bin`: none when it doesn't exist (no seat was launched with a link there), and why not when it
+ *  can't be read, which is never read as nothing there. */
+function seatRigFolderNames(root: string, ops: SeatRigLinkOps): { names: string[] } | { unreadable: string } {
+  try { return { names: ops.readdir(root).sort() }; }
+  catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? { names: [] } : { unreadable: `it can't be read (${(error as Error).message})` };
+  }
+}
 
 /** The record of the links OpenRig pointed at a CLI other than the one their folder is named for, by folder name. It sits
  *  beside `seat-bin`, not in a folder, so every folder stays rig-only. */
@@ -123,15 +133,17 @@ function scratchPath(home: string, what: string): string {
  * Point every seat rig link in `home` that OpenRig can identify as its own at `cli` (a real path), or only the one in folder
  * `only`. A link already leading there is left as it is. The record of where OpenRig pointed links is written first, so a
  * link it points is never left unidentifiable: when the record can't be written, nothing is pointed that needs it.
- * Returns one result per folder, in name order. Nothing on Windows.
+ * Returns one result per folder, in name order, or one failed result for `seat-bin` itself when it can't be read (nothing is
+ * changed then). Nothing on Windows.
  */
 export function pointSeatRigLinks(home: string, cli: string,
   opts: { only?: string; ops?: SeatRigLinkOps; platform?: NodeJS.Platform } = {}): SeatRigLinkResult[] {
   if ((opts.platform ?? process.platform) === "win32") return [];
   const ops = opts.ops ?? realSeatRigLinkOps;
   const root = path.join(home, "run", "seat-bin");
-  let names: string[];
-  try { names = ops.readdir(root).sort(); } catch { return []; }
+  const listed = seatRigFolderNames(root, ops);
+  if ("unreadable" in listed) return [{ folder: root, outcome: "failed", scan: true, why: listed.unreadable }];
+  let names = listed.names;
   if (opts.only) {
     const only = path.resolve(opts.only);
     names = names.filter((name) => path.join(root, name) === only);
@@ -207,14 +219,16 @@ export function pointSeatRigLinks(home: string, cli: string,
 }
 
 /** Every seat rig folder in `home`, in name order: where its `rig` leads (null when it has no readable link) and whether
- *  OpenRig can change it, with why not. Nothing is written. Empty on Windows. */
+ *  OpenRig can change it, with why not. When `seat-bin` itself can't be read, it is the one entry, with why. Nothing is
+ *  written. Empty on Windows. */
 export function listSeatRigLinks(home: string, opts: { ops?: SeatRigLinkOps; platform?: NodeJS.Platform } = {}):
   Array<{ folder: string; target: string | null; owned: boolean; why?: string }> {
   if ((opts.platform ?? process.platform) === "win32") return [];
   const ops = opts.ops ?? realSeatRigLinkOps;
   const root = path.join(home, "run", "seat-bin");
-  let names: string[];
-  try { names = ops.readdir(root).sort(); } catch { return []; }
+  const listed = seatRigFolderNames(root, ops);
+  if ("unreadable" in listed) return [{ folder: root, target: null, owned: false, why: `${listed.unreadable}, so its links can't be listed` }];
+  const names = listed.names;
   const { pointed, previous } = readPointed(home, ops);
   return names.flatMap((name) => {
     const folder = path.join(root, name);
@@ -256,7 +270,9 @@ export function seatRigLinkLines(results: readonly SeatRigLinkResult[]): string[
   return results.flatMap((result) => {
     if (result.outcome === "pointed") return [`pointed ${result.folder}/rig at ${result.to} (it led to ${result.from})`];
     if (result.outcome === "kept") return [`left ${result.folder} as it is: ${result.why}`];
-    if (result.outcome === "failed") return [`couldn't point ${result.folder}/rig: ${result.why}`];
+    if (result.outcome === "failed") {
+      return [result.scan ? `couldn't check the seat rig links in ${result.folder}: ${result.why}` : `couldn't point ${result.folder}/rig: ${result.why}`];
+    }
     return [];
   });
 }

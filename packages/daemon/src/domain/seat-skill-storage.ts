@@ -290,6 +290,15 @@ const sourceHasRecordedBytes = (entry: { sha256: string; source: string }): bool
   try { return sha256(fs.readFileSync(entry.source)) === entry.sha256; } catch { return false; }
 };
 
+/** Whether a recorded copy's source can now be run by someone the mode OpenRig recorded writing didn't let run it, or the
+ *  other way round (its execute bits changed): a script made executable since it was copied. Only the execute bits, since
+ *  a copy written without its source's mode carries the writer's umask otherwise. An older record without a mode can't
+ *  tell, and Windows has no such bits. */
+const sourceRunBitsChanged = (entry: { source: string; mode?: number }): boolean => {
+  if (entry.mode === undefined || process.platform === "win32") return false;
+  try { return (fs.statSync(entry.source).mode & 0o111) !== (entry.mode & 0o111); } catch { return false; }
+};
+
 /**
  * Put back the seat's selected skills from what its manifest recorded, before a restore relaunches it. The saved
  * selection is kept (nothing is re-resolved). A missing file comes back only from its recorded source, and only when
@@ -1127,9 +1136,10 @@ function recordedSeatSkillFiles(paths: Pick<SeatSkillPaths, "root" | "skillsRoot
 }
 
 /** The seat's skill folders (by name under its skills root) holding a copy OpenRig wrote that is still as it wrote it
- *  while its source has moved on (a file OpenRig copied now reads otherwise there, or the source has a file OpenRig didn't
- *  copy): saved copies a restore keeps (on_restore keep_saved), which `rig skill loadout --seat <seat> --apply` can bring
- *  up to today's. An edited or unrecorded copy isn't listed. Reads only, each folder once. */
+ *  while its source has moved on (a file OpenRig copied now reads otherwise there or became runnable or not, or the source
+ *  has a file OpenRig didn't copy): saved copies a restore keeps (on_restore keep_saved), which
+ *  `rig skill loadout --seat <seat> --apply` can bring up to today's. An edited or unrecorded copy isn't listed. Reads only,
+ *  each folder once. */
 export function seatSkillsBehindSource(paths: SeatSkillPaths): string[] {
   const recorded = recordedSeatSkillFiles(paths);
   const files = Object.fromEntries(recorded);
@@ -1146,7 +1156,7 @@ export function seatSkillsBehindSource(paths: SeatSkillPaths): string[] {
     try {
       const asWritten = held.filter(({ file, entry }) => lexists(file) && matchesRecordedFile(file, entry));
       if (asWritten.length === 0) continue;
-      const moved = asWritten.some(({ entry }) => !sourceHasRecordedBytes(entry))
+      const moved = asWritten.some(({ entry }) => !sourceHasRecordedBytes(entry) || sourceRunBitsChanged(entry))
         || sourceGainedFile(copiedWhole.get(nodePath.resolve(paths.skillsRoot, folder)), held);
       // The ownership check reads the whole copy, so it runs once per folder, and only for one whose source moved.
       if (moved && !seatSkillCopyNotOurs(paths, nodePath.join(paths.skillsRoot, folder), files)) behind.push(folder);
@@ -1182,13 +1192,14 @@ function sourceGainedFile(source: string | undefined, held: ReadonlyArray<{ rel:
   return filesBelow(source).some((rel) => !isGitMetadataPath(rel) && !copied.has(rel));
 }
 
-/** What the seat holds of `folders` (skill folders behind their source): a digest of OpenRig's recorded copies in them,
- *  which changes when the seat takes today's copy of one. Keys the notice's skills line (seat-freshness). */
+/** What the seat holds of `folders` (skill folders behind their source): a digest of OpenRig's recorded copies in them, bytes
+ *  and recorded modes, which changes when the seat takes today's copy of one. Keys the notice's skills line (seat-freshness). */
 export function seatSkillsHeldDigest(paths: SeatSkillPaths, folders: readonly string[]): string {
   const wanted = new Set(folders);
   const held = [...recordedSeatSkillFiles(paths)].flatMap(([file, entry]) => {
     const relative = nodePath.relative(paths.skillsRoot, file);
-    return !relative.startsWith("..") && !nodePath.isAbsolute(relative) && wanted.has(relative.split(nodePath.sep)[0]!) ? [`${relative}\0${entry.sha256}`] : [];
+    return !relative.startsWith("..") && !nodePath.isAbsolute(relative) && wanted.has(relative.split(nodePath.sep)[0]!)
+      ? [`${relative}\0${entry.sha256}\0${entry.mode ?? ""}`] : [];
   });
   return sha256(Buffer.from(held.sort().join("\n")));
 }

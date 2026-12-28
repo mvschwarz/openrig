@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { tmpdir } from "node:os";
-import { ownedSeatRigLink, pointSeatRigLinks, seatRigLinksRecordPath, realSeatRigLinkOps } from "../src/domain/seat-rig-links.js";
+import { listSeatRigLinks, ownedSeatRigLink, pointSeatRigLinks, seatRigLinkLines, seatRigLinksRecordPath, realSeatRigLinkOps } from "../src/domain/seat-rig-links.js";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -219,6 +219,22 @@ describe("pointSeatRigLinks: a home's seat rig links follow the daemon's CLI", (
     const f = fixture();
     rmSync(f.seatBin, { recursive: true });
     expect(pointSeatRigLinks(f.home, f.newCli)).toEqual([]);
+    expect(listSeatRigLinks(f.home)).toEqual([]);
+  });
+
+  it("reports a seat-bin folder it can't read, never nothing to do, and changes nothing", () => {
+    const f = fixture();
+    const folder = f.launchFolder(f.oldCli);
+    const denied = { ...realSeatRigLinkOps, readdir: (dir: string) => {
+      if (dir === f.seatBin) throw Object.assign(new Error(`EACCES: permission denied, scandir '${dir}'`), { code: "EACCES" });
+      return realSeatRigLinkOps.readdir(dir);
+    } };
+    const why = `it can't be read (EACCES: permission denied, scandir '${f.seatBin}')`;
+    const results = pointSeatRigLinks(f.home, f.newCli, { ops: denied });
+    expect(results).toEqual([{ folder: f.seatBin, outcome: "failed", scan: true, why }]);
+    expect(seatRigLinkLines(results)).toEqual([`couldn't check the seat rig links in ${f.seatBin}: ${why}`]);
+    expect(readlinkSync(path.join(folder, "rig"))).toBe(f.oldCli);
+    expect(listSeatRigLinks(f.home, { ops: denied })).toEqual([{ folder: f.seatBin, target: null, owned: false, why: `${why}, so its links can't be listed` }]);
   });
 });
 

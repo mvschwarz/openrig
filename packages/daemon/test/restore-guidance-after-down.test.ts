@@ -304,6 +304,8 @@ describe("a seat's guidance across rig down then rig up --existing (exact resume
       guidance: { file: guidanceFile, updated: ["SOP.md"], kept: [] } }));
     // The resumed session is named, so the notice reads the seat's launch from before it (its rig command then).
     expect(seatFreshness).toHaveBeenCalledWith(expect.objectContaining({ launchedSessionId: expect.any(String) }));
+    // The person's answer to the seat-skills line goes with it, so a Codex seat's blocks file follows the same rule.
+    expect(seatFreshness).toHaveBeenCalledWith(expect.objectContaining({ seatSkillsLineYes: expect.any(Boolean) }));
     expect(fs.readFileSync(guidanceFile, "utf-8")).toContain("How work flows here, after the upgrade.");
     // A second down and up with nothing changed: the blocks come back as they were, which isn't news.
     const unchanged = vi.fn(async () => "unchanged");

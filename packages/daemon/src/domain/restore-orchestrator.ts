@@ -371,6 +371,8 @@ export interface RestoreOrchestratorDeps {
   seatFreshness?: (input: { rigId: string; nodeId: string; logicalId: string; runtime: string | null; sessionName: string;
     startupCtx: NodeStartupSnapshot | null; cwd: string | null | undefined;
     guidance?: { file: string; updated: string[]; kept: string[] };
+    /** Whether the person answered yes to the seat-skills line, as the restore's own guidance repair reads it. */
+    seatSkillsLineYes?: boolean;
     /** The session the resume launched: its own launch record already names the daemon's CLI, so the seat's rig command
      *  before the resume is the launch before it. */
     launchedSessionId?: string }) => Promise<unknown>;
@@ -2533,7 +2535,7 @@ export class RestoreOrchestrator {
     try {
       void this.seatFreshness({ rigId, nodeId: result.nodeId, logicalId: node.logicalId, runtime: live?.runtime ?? node.runtime ?? null, sessionName,
         startupCtx: data.nodeStartupContext?.[node.id] ?? null, cwd: node.cwd ?? live?.cwd, ...(guidance ? { guidance } : {}),
-        ...(launchedSessionId ? { launchedSessionId } : {}) })
+        ...(launchedSessionId ? { launchedSessionId } : {}), seatSkillsLineYes: this.routerLineAnsweredYes() })
         .catch(() => { /* a notice never fails a restore */ });
     } catch { /* a notice never fails a restore */ }
   }

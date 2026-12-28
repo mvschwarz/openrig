@@ -9,7 +9,7 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { mergeManagedBlock, MANAGED_BLOCK_START, stripManagedBlocks, type ManagedBlockMergeFsOps } from "../src/domain/managed-blocks.js";
 import { managedBlockBodyHash, managedBlockRecords, type ManagedBlockRecords } from "../src/domain/managed-block-records.js";
 import { putBackSeatGuidance } from "../src/domain/restore-guidance.js";
-import { ensureSeatSkillPlugin, followSeatSkills, recordSeatSkillWrite, seatSkillPaths, seatSkillsBehindSource } from "../src/domain/seat-skill-storage.js";
+import { ensureSeatSkillPlugin, followSeatSkills, recordSeatSkillWrite, seatSkillPaths, seatSkillsBehindSource, seatSkillsHeldDigest } from "../src/domain/seat-skill-storage.js";
 import { setDaemonRigCliForTest } from "../src/domain/seat-rig-cli.js";
 import { seatRigLinkPath } from "../src/domain/seat-launch-environment.js";
 import {
@@ -87,6 +87,27 @@ describe("noticeSeatFreshness: a row from OpenRig, once per change", () => {
     expect(await noticeSeatFreshness({ lines, destinationSession: "s@r", paths, create: failing })).toBe("failed");
     const create = vi.fn(async () => ({ qitemId: "q2" }));
     expect(await noticeSeatFreshness({ lines, destinationSession: "s@r", paths, create })).toBe("sent");
+  });
+
+  it("forgets a line that stopped being true even when another line's row can't be created, so it's news when it comes back", async () => {
+    const paths = { root: path.join(tmp(), "seat") };
+    const create = vi.fn(async (_row: { body: string }) => ({ qitemId: "q" }));
+    const failing = vi.fn(async () => { throw new Error("queue unavailable"); });
+    expect(await noticeSeatFreshness({ lines: seatFreshnessLines({ skillsBehind: ["tdd"] }, "s@r"), destinationSession: "s@r", paths, create })).toBe("sent");
+    // A compaction's lines wait in the record meanwhile.
+    const waiting = "- OpenRig updated its blocks RULES.md in /w/CLAUDE.md to the OpenRig installed now; read them there.";
+    const record = JSON.parse(fs.readFileSync(seatFreshnessRecordPath(paths), "utf8"));
+    fs.writeFileSync(seatFreshnessRecordPath(paths), JSON.stringify({ ...record, pending: [waiting], pendingSkills: "held v1" }));
+    // The seat took today's copy (the skill line is gone), and a new line's row can't be created.
+    expect(await noticeSeatFreshness({ lines: seatFreshnessLines({ codexBlocksFile: "/f.md" }, "s@r"), destinationSession: "s@r", paths, create: failing })).toBe("failed");
+    const after = JSON.parse(fs.readFileSync(seatFreshnessRecordPath(paths), "utf8"));
+    expect(after.told).toEqual([]);
+    expect(after).toMatchObject({ pending: [waiting], pendingSkills: "held v1" });
+    // The skill is behind again and the file's line was never delivered: both are told.
+    expect(await noticeSeatFreshness({ lines: seatFreshnessLines({ codexBlocksFile: "/f.md", skillsBehind: ["tdd"] }, "s@r"), destinationSession: "s@r", paths, create })).toBe("sent");
+    const body = create.mock.calls[1]![0].body;
+    expect(body).toContain("Skills whose source changed since OpenRig copied them for this seat: tdd");
+    expect(body).toContain("OpenRig's current blocks for this seat are in /f.md");
   });
 
   it("tells each line once: a line that stays true isn't sent again, and something new is sent alone", async () => {
@@ -171,6 +192,21 @@ describe("writeCodexSeatBlocks", () => {
     expect(written!.sha256).toMatch(/^[0-9a-f]{64}$/);
     expect(writeCodexSeatBlocks({ startupCtx: null, cwd, paths })).toBeNull();
   });
+
+  it("leaves out the seat-skills block unless the person answered yes to it, as a restore does", () => {
+    const root = tmp(), spec = path.join(root, "spec"), cwd = path.join(root, "work");
+    fs.mkdirSync(spec); fs.mkdirSync(cwd);
+    fs.writeFileSync(path.join(spec, "SOP.md"), "How work flows here, today.");
+    fs.writeFileSync(path.join(spec, "openrig-seat-skills.md"), "Read your seat's skills first.");
+    const paths = { root: path.join(root, "seat") };
+    const startupCtx = startupWithSop(spec, "codex", ["SOP.md", "openrig-seat-skills.md"]);
+    const without = fs.readFileSync(writeCodexSeatBlocks({ startupCtx, cwd, paths })!.file, "utf8");
+    expect(without).toContain(MANAGED_BLOCK_START("SOP.md"));
+    expect(without).not.toContain(MANAGED_BLOCK_START("openrig-seat-skills.md"));
+    expect(without).not.toContain("Read your seat's skills first.");
+    const withYes = fs.readFileSync(writeCodexSeatBlocks({ startupCtx, cwd, paths, seatSkillsLineYes: true })!.file, "utf8");
+    expect(withYes).toContain(MANAGED_BLOCK_START("openrig-seat-skills.md"));
+  });
 });
 
 describe("putBackSeatGuidance names the blocks that hold other text than OpenRig last wrote", () => {
@@ -233,6 +269,43 @@ describe("seatSkillsBehindSource", () => {
     expect(seatSkillsBehindSource(paths)).toEqual([]);
     write(path.join(source, "reference.md"), "a new reference");
     expect(seatSkillsBehindSource(paths)).toEqual(["tdd"]);
+  });
+
+  it.skipIf(process.platform === "win32")("names a skill whose script's source became executable since OpenRig copied it, and keys the held copies by mode", () => {
+    const home = tmp();
+    const paths = seatSkillPaths({ rigId: "rig-1", logicalId: "impl", runtime: "claude-code" }, home);
+    ensureSeatSkillPlugin(paths);
+    const source = path.join(home, "skills", "tdd"), script = path.join(source, "check.sh");
+    write(path.join(source, "SKILL.md"), "tdd v1");
+    write(script, "#!/bin/sh\necho check\n");
+    fs.chmodSync(script, 0o644);
+    followSeatSkills(paths, { selected: new Set(["tdd"]), following: [{ id: "tdd", source }] }, { declaredOnly: true });
+    expect(seatSkillsBehindSource(paths)).toEqual([]);
+    // Only the source's permissions change: the saved script can't run while the source's can.
+    fs.chmodSync(script, 0o755);
+    expect(seatSkillsBehindSource(paths)).toEqual(["tdd"]);
+    const heldBefore = seatSkillsHeldDigest(paths, ["tdd"]);
+    // The seat takes today's copy: the same bytes at the new mode, a copy it holds now.
+    followSeatSkills(paths, { selected: new Set(["tdd"]), following: [{ id: "tdd", source }] }, { declaredOnly: true });
+    expect(fs.statSync(path.join(paths.skillsRoot, "tdd", "check.sh")).mode & 0o777).toBe(0o755);
+    expect(seatSkillsBehindSource(paths)).toEqual([]);
+    expect(seatSkillsHeldDigest(paths, ["tdd"])).not.toBe(heldBefore);
+  });
+
+  it.skipIf(process.platform === "win32")("doesn't name a copy for its source's permissions when its record has no mode (an older record)", () => {
+    const home = tmp();
+    const paths = seatSkillPaths({ rigId: "rig-1", logicalId: "impl", runtime: "claude-code" }, home);
+    ensureSeatSkillPlugin(paths);
+    const source = path.join(home, "skills", "tdd"), script = path.join(source, "check.sh");
+    write(path.join(source, "SKILL.md"), "tdd v1");
+    write(script, "#!/bin/sh\necho check\n");
+    fs.chmodSync(script, 0o644);
+    followSeatSkills(paths, { selected: new Set(["tdd"]), following: [{ id: "tdd", source }] }, { declaredOnly: true });
+    const record = JSON.parse(fs.readFileSync(paths.projectionsPath, "utf8"));
+    for (const entry of Object.values(record.files) as Array<{ mode?: number }>) delete entry.mode;
+    fs.writeFileSync(paths.projectionsPath, JSON.stringify(record));
+    fs.chmodSync(script, 0o755);
+    expect(seatSkillsBehindSource(paths)).toEqual([]);
   });
 
   it("drops the whole-copy mark when the same folder is later installed as a single SKILL.md", () => {
@@ -342,6 +415,21 @@ describe("tellRestoredSeat: two exact resumes after one upgrade tell what change
     expect(third).toContain("OpenRig's current blocks for this seat are in");
     expect(third).not.toContain("OpenRig updated its blocks");
     expect(create).toHaveBeenCalledTimes(2);
+  });
+
+  it("Codex: the blocks file holds the seat-skills block only with the person's yes", async () => {
+    const root = tmp(), spec = path.join(root, "spec");
+    fs.mkdirSync(spec); fs.mkdirSync(path.join(root, "work"));
+    fs.writeFileSync(path.join(spec, "SOP.md"), "sop");
+    fs.writeFileSync(path.join(spec, "openrig-seat-skills.md"), "Read your seat's skills first.");
+    const seat = { rigId: `rig-${path.basename(root)}`, nodeId: "n1", logicalId: "dev.impl", runtime: "codex", sessionName: "dev-impl@team",
+      startupCtx: startupWithSop(spec, "codex", ["SOP.md", "openrig-seat-skills.md"]), cwd: path.join(root, "work") };
+    const file = codexSeatBlocksPath(seatSkillPaths({ rigId: seat.rigId, logicalId: seat.logicalId, runtime: "codex" }));
+    const create = vi.fn(async () => ({ qitemId: "q" }));
+    await tellRestoredSeat({ create }, { ...seat, seatSkillsLineYes: false });
+    expect(fs.readFileSync(file, "utf8")).not.toContain(MANAGED_BLOCK_START("openrig-seat-skills.md"));
+    await tellRestoredSeat({ create }, { ...seat, seatSkillsLineYes: true });
+    expect(fs.readFileSync(file, "utf8")).toContain(MANAGED_BLOCK_START("openrig-seat-skills.md"));
   });
 });
 
