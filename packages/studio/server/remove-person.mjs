@@ -21,6 +21,10 @@ export const REMOVE_WORDS = Object.freeze({
   failed: "That didn't work just now. Try again in a moment.",
 });
 
+/** What rig printed when it refused, as removeRefusal reads it: its LAST two lines (its daemon retries and "Gave up…" come first, the refusal
+ *  itself last), at most 400 characters. @param {unknown} errOut */
+export const refusalText = (errOut) => String(errOut ?? "").split("\n").map((l) => l.trim()).filter(Boolean).slice(-2).join(" ").slice(0, 400);
+
 /** What Core's `rig gateway human remove` said when it refused, from its last line. -> "busy" | "unread" | "gone" | "failed" @param {string} text */
 export const removeRefusal = (text) => {
   const t = String(text ?? "");

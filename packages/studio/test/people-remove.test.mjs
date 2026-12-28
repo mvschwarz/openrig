@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHost, attachHost } from "../server/host.mjs";
-import { REMOVE_WORDS, removeRefusal, configuredCustomer, recordRemoval, removedIds } from "../server/remove-person.mjs";
+import { REMOVE_WORDS, removeRefusal, refusalText, configuredCustomer, recordRemoval, removedIds } from "../server/remove-person.mjs";
 import { machineList, peopleTpl, PWORDS } from "../web/places/people/index.mjs";
 import { toHtml } from "./browser/tpl-string.mjs";
 
@@ -30,7 +30,8 @@ async function host(t, { humans, refuse = "", cfgMore = {}, dir = "" } = /** @ty
   const remove = async (/** @type {any} */ person) => { const r = await fetch(origin + "/api/studio/people/remove", { method: "POST", headers: { ...headers, origin, "content-type": "application/json" }, body: JSON.stringify({ person }) });
     return { status: r.status, body: await r.json() }; };
   const read = async () => (await fetch(origin + "/api/studio/people", { headers })).json();
-  return { remove, read, removed, dataDir };
+  const info = async () => (await fetch(origin + "/api/studio/info", { headers })).json();
+  return { remove, read, info, removed, dataDir };
 }
 const two = () => [{ entityId: "rosa", displayName: "Rosa" }, { entityId: "sam", displayName: "Sam" }];
 
@@ -104,7 +105,7 @@ test("the page: Remove on each person here, a confirm in place, the host's line 
   assert.ok(toHtml(machineList(people, "rosa", "", { asking: null, busy: "sam" })).includes(PWORDS.removing));
   assert.ok(asking.includes(">Keep them<"), "the way out keeps them");
   const page = toHtml(peopleTpl({ network: "", invite: "", people, remove: { asking: null, busy: null, line: "Removed Sam.", bad: false } }));
-  assert.match(page, /role="status" data-person-removed>Removed Sam\.</);
+  assert.match(page, /role="status" tabindex="-1" data-person-removed>Removed Sam\.</);
   assert.equal(PWORDS.removeConfirm("Sam"), REMOVE_WORDS.confirm("Sam"), "one wording for the confirm");
   assert.doesNotMatch(PWORDS.removeConfirm("Sam"), /sign/i, "no sign-in here: the confirm names Core's own way back");
   assert.match(PWORDS.removeConfirm("Sam"), /rig gateway human add/);
@@ -120,6 +121,17 @@ test("removing the person the config names: nobody is 'you' afterwards until a p
   const after = await h.read();
   assert.equal(after.person ?? null, null, "not 'you' any more: Core refuses writes from a person it doesn't list");
   assert.deepEqual(after.people.map((/** @type {any} */ p) => p.id), ["rosa"]);
+  // The answer says to choose in Viewing as, so the account menu offers it even with one person left (seen in a browser: two
+  // people, the configured one removed, and Viewing as, shown only with two or more, wasn't there to choose in).
+  const info = await h.info();
+  assert.equal(info.person ?? null, null);
+  assert.equal(info.choosable, true, "nobody is you: Viewing as is offered, with Rosa in it");
+});
+
+test("one person and nobody else: they're you and there's nothing to choose, as before", async (t) => {
+  const h = await host(t, { humans: [{ entityId: "rosa", displayName: "Rosa" }] });
+  const info = await h.info();
+  assert.equal(info.person?.id, "rosa"); assert.equal(info.choosable, false);
 });
 
 test("a configured customer who is a removed person records nothing; any other customer stands, and an unread list proves nothing", () => {
@@ -169,4 +181,30 @@ test("an empty list proves a configured person or customer gone only when this S
   assert.equal(configuredCustomer("sam@external", null, gone), "sam@external", "unread: unknown, kept");
   fs.writeFileSync(path.join(dir, "removed-people.json"), "{not json");
   assert.deepEqual([...removedIds(dir)], [], "an unreadable history: no one");
+});
+
+test("Core's refusal is read from the end of what rig printed: its daemon retries come first, and 'couldn't check' is still 'couldn't check'", () => {
+  // Seen in a browser: with the queue unreachable, rig printed three retry lines and then its refusal last; reading the first two
+  // lines gave "failed" ("That didn't work just now") in place of REMOVE_WORDS.unread.
+  const stderr = ["[openrig] Daemon request retry: attempt 2/6, waiting 193ms.", "[openrig] Daemon request retry: attempt 3/6, waiting 1820ms.",
+    "[openrig] Daemon request retry: attempt 4/6, waiting 2898ms.", "[openrig] Gave up after 3 attempts over 5s; the last error follows.",
+    "refused: the queue could not be checked for non-terminal rows addressed to rosa@external (Cannot connect to the OpenRig daemon at http://127.0.0.1:44999: fetch failed (ECONNREFUSED)) — remove needs a reachable daemon to prove nothing would be orphaned; --force does not override an unchecked board.", ""].join("\n");
+  assert.equal(removeRefusal(refusalText(stderr)), "unread");
+  assert.equal(removeRefusal(refusalText("refused: rosa has 1 in-flight item(s); closing them first\n")), "busy");
+  assert.ok(refusalText("x".repeat(2000)).length <= 400, "kept short");
+});
+
+test("the page: each Remove names whom, Keep them comes first, the confirm is its own wrapping row read as one group, and one removal at a time", () => {
+  const people = { state: "ok", people: [{ id: "rosa", name: "Rosa Diaz" }, { id: "sam", name: "Sam Okafor" }] };
+  const plain = toHtml(machineList(people, "rosa", "", { asking: null, busy: null }));
+  assert.match(plain, /data-person-remove="sam"[^>]*aria-label="Remove Sam Okafor"/, plain);
+  const asking = toHtml(machineList(people, "rosa", "", { asking: "sam", busy: null }));
+  const rows = asking.split("<tr").slice(1);
+  assert.equal(rows.length, 3, asking);
+  assert.match(rows[1], />Sam Okafor</); assert.doesNotMatch(rows[1], /data-person-remove-yes/, "not squeezed into his actions cell");
+  assert.match(rows[2], /<td class="wrap" colspan="2">/); assert.match(rows[2], /role="group" aria-labelledby="pp-remove-q-sam"/); assert.match(rows[2], /id="pp-remove-q-sam"/);
+  assert.ok(rows[2].indexOf('data-person-remove-no="sam"') > 0 && rows[2].indexOf('data-person-remove-no="sam"') < rows[2].indexOf("data-person-remove-yes"), "Keep them first, the red Remove last");
+  assert.match(rows[2], /data-person-remove-yes="sam"[^>]*aria-label="Remove Sam Okafor"/);
+  assert.match(toHtml(machineList(people, "rosa", "", { asking: null, busy: "sam" })), /data-person-remove="rosa"[^>]*disabled/, "one removal at a time");
+  assert.match(toHtml(peopleTpl({ network: "", invite: "", people, remove: { asking: null, busy: null, line: "Removed Sam Okafor.", bad: false } })), /role="status" tabindex="-1" data-person-removed>/);
 });

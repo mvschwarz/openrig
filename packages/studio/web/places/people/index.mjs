@@ -43,7 +43,7 @@ export const PWORDS = Object.freeze({
   // never contradicts a person shown above it, so it says what the list is, not that no one is here.
   here: "On this machine", hereWhat: "The people who use this machine.", hereEmpty: "No one has been added to this machine yet.",
   // Remove a person this machine holds (anyone here; the host notes when and whom the page was viewing as). The host's answer is the line after.
-  remove: "Remove", removeYes: "Remove", removeNo: "Keep them", removing: "Removing…",
+  remove: "Remove", removeYes: "Remove", removeNo: "Keep them", removing: "Removing…", removeName: (/** @type {string} */ name) => `Remove ${name}`,
   removeConfirm: (/** @type {string} */ name) => `Remove ${name} from this machine? Agents here can't reach them, and nothing they send gets through. Adding them back later means setting them up again with rig gateway human add.`,
   removeFailed: "That didn't work just now. Try again in a moment.",
   netLink: "See them on openrig.ai →",
@@ -138,13 +138,17 @@ export function personCard(p, ctx) {
  *  @param {{ asking: string | null, busy: string | null } | null} [rm] Remove: the person being confirmed, the one being removed (none: no Remove) */
 export function machineList(people, viewing = null, empty = /** @type {string} */ (PEOPLE_WORDS.empty), rm = null) {
   // On everyone this machine holds, the person viewed as too (no guards; Core's own remove decides).
+  // Each Remove names whom it removes; while one removal runs, the others wait (disabled). Being confirmed: its question is its own row below.
   const removeCell = (/** @type {any} */ p) => !rm ? nothing : rm.busy === p.id ? html` <span class="muted" data-person-removing>${PWORDS.removing}</span>`
-    : rm.asking === p.id ? html` <span class="pp-remove-ask" data-person-remove-ask=${p.id}><span>${PWORDS.removeConfirm(String(p.name || p.id))}</span> <button class="or-btn danger small" type="button" data-person-remove-yes=${p.id}>${PWORDS.removeYes}</button> <button class="or-btn small" type="button" data-person-remove-no>${PWORDS.removeNo}</button></span>`
-    : html` <button class="or-link" type="button" data-person-remove=${p.id}>${PWORDS.remove}</button>`;
+    : rm.asking === p.id ? nothing
+    : html` <button class="or-link" type="button" data-person-remove=${p.id} aria-label=${PWORDS.removeName(String(p.name || p.id))} ?disabled=${!!rm.busy}>${PWORDS.remove}</button>`;
+  // The confirm, its own full-width row under the person (in the actions cell its long line squeezed every name out of view), one group a
+  // screen reader reads with its question. The way out first, the red verb last, which names whom it removes.
+  const askRow = (/** @type {any} */ p) => !rm || rm.asking !== p.id ? nothing : html`<tr class="pp-remove-row"><td class="wrap" colspan="2"><div class="pp-remove-ask" role="group" aria-labelledby=${`pp-remove-q-${p.id}`} data-person-remove-ask=${p.id}><span id=${`pp-remove-q-${p.id}`}>${PWORDS.removeConfirm(String(p.name || p.id))}</span> <button class="or-btn small" type="button" data-person-remove-no=${p.id}>${PWORDS.removeNo}</button> <button class="or-btn danger small" type="button" data-person-remove-yes=${p.id} aria-label=${PWORDS.removeName(String(p.name || p.id))}>${PWORDS.removeYes}</button></div></td></tr>`;
   return !people ? html`<p class="v2-sub">${PEOPLE_WORDS.loading}</p>` : people.state === "failed" ? html`<p class="v2-sub">${PEOPLE_WORDS.failed}</p>`
     : people.people.length ? html`<div class="or-table-wrap"><table class="or-table dense"><tbody>${people.people.map((p) => html`<tr data-person=${`m:${p.id}`}><td><span class="v2-who"><span class="or-avatar" aria-hidden="true">${initial(p.name)}</span>${p.name}</span>${
       personSub(p, people.people, { ids: !!people.bound }) ? html`<span class="or-person-sub">${personSub(p, people.people, { ids: !!people.bound })}</span>` : nothing}</td><td class="actions">${
-      viewing && p.id === viewing ? html`<span class="or-chip">${PWORDS.viewingAs}</span>` : nothing}${removeCell(p)}</td></tr>`)}</tbody></table></div>`
+      viewing && p.id === viewing ? html`<span class="or-chip">${PWORDS.viewingAs}</span>` : nothing}${removeCell(p)}</td></tr>${askRow(p)}`)}</tbody></table></div>`
     : html`<p class="v2-sub">${empty}</p>`;
 }
 
@@ -166,7 +170,7 @@ export function peopleTpl({ network, invite, people, persons = null, notes = [],
   const machine = html`<section class="v2-panel"><h2 class="v2-panelh">${PWORDS.here}</h2>${added ? html`<p class="or-notice" role="status" data-add-me-done>${ADD_ME_WORDS.done(added)}</p>` : someone ? html`<p class="or-notice" role="status" data-add-me-someone>${ADD_ME_WORDS.someone}</p>` : nothing}${
     network ? html`<p class="v2-sub">${one ? PWORDS.ledeOne : PWORDS.hereWhat}</p>` : nothing}${
     asking ? addMeTpl({ suggest: people.addSelf.suggest ?? "", adding: addMe.adding, line: addMe.line })
-    : html`${choice ? html`<p class="v2-sub">${PWORDS.viewingHow}</p>` : nothing}${remove?.line ? html`<p class=${remove.bad ? "or-notice bad" : "or-notice"} role=${remove.bad ? "alert" : "status"} data-person-removed>${remove.line}</p>` : nothing}${machineList(people, viewing, PWORDS.hereEmpty, remove)}`}</section>`;
+    : html`${choice ? html`<p class="v2-sub">${PWORDS.viewingHow}</p>` : nothing}${remove?.line ? html`<p class=${remove.bad ? "or-notice bad" : "or-notice"} role=${remove.bad ? "alert" : "status"} tabindex="-1" data-person-removed>${remove.line}</p>` : nothing}${machineList(people, viewing, PWORDS.hereEmpty, remove)}`}</section>`;
   return html`<div class="v2-page pp-page" data-people><header class="v2-head"><div class="v2-headtext"><h1 class="v2-title">${PWORDS.title}</h1><p class="v2-sub">${network ? PWORDS.lede(network) : one ? PWORDS.ledeOne : PWORDS.ledeHere}</p></div>${
     invite ? html`<div class="v2-switches"><a class="or-btn primary" href=${invite} data-invite>${trusted(icon("add", { size: 14 }))}${PWORDS.invite}</a></div>` : nothing}</header>${
     // One notice for the page's status lines (four loose sentences read as a wall), with the way to the network's people.
@@ -278,17 +282,28 @@ export default /** @satisfies {import("../../types").Place} */ ({
     root.addEventListener?.("click", async (e) => {
       const t = /** @type {any} */ (e.target);
       const ask = t?.closest?.("[data-person-remove]"), yes = t?.closest?.("[data-person-remove-yes]"), no = t?.closest?.("[data-person-remove-no]");
-      if (ask) { rm.asking = ask.getAttribute("data-person-remove"); rm.line = ""; draw(); return; }
-      if (no) { rm.asking = null; draw(); return; }
+      // Focus follows the confirm: into it on Remove, back to that person's Remove on Keep them, to the host's line once it answers.
+      const focus = (/** @type {string} */ sel) => /** @type {HTMLElement | null} */ (root.querySelector?.(sel) ?? null)?.focus?.();
+      const esc = (/** @type {string} */ v) => (globalThis.CSS?.escape ? CSS.escape(v) : v.replace(/["\\]/g, "\\$&"));
+      if (ask) { if (rm.busy) return; const id = ask.getAttribute("data-person-remove"); rm.asking = id; rm.line = ""; draw(); focus(`[data-person-remove-no="${esc(id)}"]`); return; }
+      if (no) { const id = no.getAttribute("data-person-remove-no"); rm.asking = null; draw(); focus(`[data-person-remove="${esc(id)}"]`); return; }
       if (!yes || rm.busy) return;
       const id = yes.getAttribute("data-person-remove-yes"); rm.asking = null; rm.busy = id; rm.line = ""; draw();
       const r = await Promise.resolve(ctx.api("/api/studio/people/remove", { method: "POST", body: { person: id } })).catch(() => null);
       rm.busy = null;
-      if (!r || r.ok === false) { rm.line = typeof r?.why === "string" && r.why ? r.why : PWORDS.removeFailed; rm.bad = true; draw(); return; }
+      if (!r || r.ok === false) { rm.line = typeof r?.why === "string" && r.why ? r.why : PWORDS.removeFailed; rm.bad = true; draw(); focus("[data-person-removed]"); return; }
       rm.line = typeof r.said === "string" ? r.said : ""; rm.bad = false;
       // Removed: People reads again, and the shell re-reads who's viewing.
       globalThis.document?.dispatchEvent(new Event("studio-person-changed"));
       d.again(); await refresh(); globalThis.document?.dispatchEvent(new Event(PEOPLE_FRESH));
+      focus("[data-person-removed]");
+    }, { signal });
+    // Escape in the confirm is Keep them: it closes, and focus goes back to that person's Remove.
+    root.addEventListener?.("keydown", (e) => {
+      const ask = /** @type {any} */ (e).key === "Escape" ? /** @type {any} */ (e.target)?.closest?.("[data-person-remove-ask]") : null;
+      if (!ask || rm.busy) return;
+      const id = ask.getAttribute("data-person-remove-ask"); rm.asking = null; draw();
+      /** @type {HTMLElement | null} */ (root.querySelector?.(`[data-person-remove="${globalThis.CSS?.escape ? CSS.escape(id) : id}"]`) ?? null)?.focus?.();
     }, { signal });
     // "Add me": the host adds the person in Core and makes them this browser's Viewing as; People reads again and the shell re-reads who's
     // viewing (the "studio-person-changed" event), so Needs you shows them.
