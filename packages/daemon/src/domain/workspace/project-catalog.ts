@@ -15,16 +15,35 @@ export function readRegularText(file: string): string {
     return fs.readFileSync(fd, "utf8");
   } finally { fs.closeSync(fd); }
 }
-export function yamlObject(file: string): Record<string, any> {
+export function yamlObject(file: string, text?: string): Record<string, any> {
   try {
-    const value = parse(readRegularText(file));
+    const value = parse(text ?? readRegularText(file));
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("expected a YAML object");
     return value;
   } catch (err) { throw new ProjectReadError("workspace_catalog_invalid", `${file}: ${(err as Error).message}`); }
 }
-function readCatalogRows(catalogPath: string, warnings?: string[]): Array<{ id: string; root: string; rigs?: unknown }> | null {
-  if (!fs.existsSync(catalogPath)) return null;
-  const entries = yamlObject(catalogPath).projects;
+/** How a catalog read treats a catalog that's there but can't be opened as a file (a link to nothing). By default it reads as
+ *  absent, as it always has. A strict read (project inference) refuses it, so only a catalog that isn't there at all gets the
+ *  uncatalogued fallback. */
+export type CatalogReadOptions = { strict?: boolean };
+const absentCodes = new Set(["ENOENT", "ENOTDIR"]);
+/** The catalog's text, or null for no catalog, decided by one open. Only when that open finds nothing does a strict read
+ *  look at the path again: if something is there by then (a link to nothing, or a file that appeared after the open), the
+ *  read is refused rather than taken for an absent catalog. Whatever happens after this read isn't seen, as for any read. */
+function catalogText(catalogPath: string, options: CatalogReadOptions = {}): string | null {
+  try { return readRegularText(catalogPath); } catch (error) {
+    // The default read keeps its old rule: what existsSync calls absent is no catalog; anything else that won't read is invalid.
+    if (!options.strict) { if (!fs.existsSync(catalogPath)) return null; throw new ProjectReadError("workspace_catalog_invalid", `${catalogPath}: ${(error as Error).message}`); }
+    const code = (error as NodeJS.ErrnoException).code;
+    if (!code || !absentCodes.has(code)) throw new ProjectReadError("workspace_catalog_invalid", `${catalogPath}: ${(error as Error).message}`);
+    try { fs.lstatSync(catalogPath); } catch (again) { if (absentCodes.has((again as NodeJS.ErrnoException).code ?? "")) return null; }
+    throw new ProjectReadError("workspace_catalog_unreadable", `${catalogPath} is there but can't be read as a file`);
+  }
+}
+function readCatalogRows(catalogPath: string, warnings?: string[], options?: CatalogReadOptions): Array<{ id: string; root: string; rigs?: unknown }> | null {
+  const text = catalogText(catalogPath, options);
+  if (text === null) return null;
+  const entries = yamlObject(catalogPath, text).projects;
   if (!Array.isArray(entries) || entries.some(e => !e || typeof e.id !== "string" || typeof e.root !== "string"))
     throw new ProjectReadError("workspace_catalog_invalid", `${catalogPath} projects must each declare string id and root values`);
   const usable = entries.filter((entry, index) => {
@@ -46,8 +65,8 @@ export function readProjectCatalog(catalogPath: string, warnings?: string[]): Ar
 }
 
 /** Catalog declarations, independent of whether a named rig is currently running. */
-export function readProjectCatalogWithRigs(catalogPath: string): Array<{ id: string; root: string; rigs: string[] | null; rigsError?: string }> | null {
-  const entries = readCatalogRows(catalogPath);
+export function readProjectCatalogWithRigs(catalogPath: string, options?: CatalogReadOptions): Array<{ id: string; root: string; rigs: string[] | null; rigsError?: string }> | null {
+  const entries = readCatalogRows(catalogPath, undefined, options);
   if (!entries) return null;
   return entries.map(entry => {
     if (entry.rigs === undefined) return { id: entry.id, root: entry.root, rigs: [] };

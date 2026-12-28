@@ -1,4 +1,20 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+
+// A catalog that appears between two looks at it (the project-inference race control below). Armed for one path, the first look
+// at it (whichever call makes it) runs as usual, then the path appears; unarmed, every call is the real one, unchanged.
+const catalogRace = vi.hoisted(() => ({ path: "", appear: () => {} }));
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  const watched = <K extends "existsSync" | "lstatSync" | "statSync" | "openSync">(name: K) => vi.fn((...args: unknown[]) => {
+    const armed = catalogRace.path !== "" && args[0] === catalogRace.path;
+    let result: unknown, failure: unknown, failed = false;
+    try { result = (actual[name] as (...a: unknown[]) => unknown)(...args); } catch (error) { failure = error; failed = true; }
+    if (armed) { catalogRace.path = ""; catalogRace.appear(); }
+    if (failed) throw failure;
+    return result;
+  });
+  return { ...actual, existsSync: watched("existsSync"), lstatSync: watched("lstatSync"), statSync: watched("statSync"), openSync: watched("openSync") };
+});
 import { Hono } from "hono";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -4057,6 +4073,30 @@ describe("queue routes", () => {
       fs.writeFileSync(path.join(temporaryWorkspace, "alpha", "project.yaml"), "id: alpha\n");
       fs.writeFileSync(path.join(temporaryWorkspace, "gone.yaml"), "projects:\n  - id: alpha\n    root: alpha\n");
       expect(await create()).toEqual(["mission:pottery-website", "project:alpha"]);
+    });
+
+    // The race the static control can't show: the catalog is absent at the first look and a link to nothing by the next. The
+    // catalog read decides absent-or-unreadable once, by its own open, so the fallback is never taken for a catalog that's there.
+    it.skipIf(process.platform === "win32")("a catalog that appears as a link to nothing between two looks at it adds no project", async () => {
+      temporaryWorkspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "openrig-project-from-mission-race-")));
+      fs.writeFileSync(path.join(temporaryWorkspace, "project.yaml"), "id: solo\n");
+      fs.mkdirSync(path.join(temporaryWorkspace, "missions", "pottery-website", "slices", "01-site"), { recursive: true });
+      fs.writeFileSync(path.join(temporaryWorkspace, "missions", "pottery-website", "SPEC.md"), "# Pottery website\n");
+      const catalog = path.join(temporaryWorkspace, "workspace.yaml");
+      app = buildApp({ eventBus: bus, queueRepo, inboxHandler: inbox, outboxHandler: outbox,
+        settingsStore: { resolveOne: (key) => ({ value: key === "workspace.root" ? temporaryWorkspace : key === "workspace.catalog_path" ? catalog : null }) } });
+      const create = async () => {
+        const res = await app.request("/api/queue/create", { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "lead@starter" },
+          body: JSON.stringify({ sourceSession: "lead@starter", destinationSession: "build@starter", body: "build v1", tags: ["mission:pottery-website"], nudge: false }) });
+        expect([200, 201]).toContain(res.status);
+        return queueRepo.getById(((await res.json()) as { qitemId: string }).qitemId)!.tags;
+      };
+      try {
+        catalogRace.path = catalog;
+        catalogRace.appear = () => fs.symlinkSync(path.join(temporaryWorkspace!, "gone.yaml"), catalog);
+        expect(await create()).toEqual(["mission:pottery-website"]);
+        expect(fs.lstatSync(catalog).isSymbolicLink()).toBe(true);   // the race happened: the link appeared mid-read
+      } finally { catalogRace.path = ""; }
     });
 
     it("selects the seat's project as work-install does, or says why none was selected (#3320)", async () => {

@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { parse, YAMLParseError } from "yaml";
 import type { SettingsStore } from "../user-settings/settings-store.js";
 import { NODE_FILE_PRECEDENCE } from "../scope/node-file.js";
-import { inferCatalogProject, readProjectCatalog, readProjectCatalogWithRigs, readCatalogAliasReport, readRegularText, rigFromSession, selectCatalogProject, workspaceAliases, yamlObject, ProjectReadError, type IgnoredAlias } from "./project-catalog.js";
+import { type CatalogReadOptions, inferCatalogProject, readProjectCatalog, readProjectCatalogWithRigs, readCatalogAliasReport, readRegularText, rigFromSession, selectCatalogProject, workspaceAliases, yamlObject, ProjectReadError, type IgnoredAlias } from "./project-catalog.js";
 
 /** `aliases` are the former ids the project declares in its project.yaml; rows tagged with one are still this project's.
  *  `aliasWarnings` name the ones it declares that can't apply, and why (#3261). */
@@ -195,9 +195,11 @@ export function seatMissionsRoot(input: { workspaceRoot: string; catalogPath?: s
     return resolvesInside(real, missionsRoot) ? missionsRoot : null;
   } catch { return null; }
 }
-export function listProjects(c: Pick<ReadContext, "get">): { catalogPath: string; projects: ProjectRead[] } {
+/** The workspace's projects: its catalog's, or with no catalog at all, the workspace itself. A strict read refuses a catalog
+ *  that's there but can't be read as a file, instead of falling back (CatalogReadOptions). */
+export function listProjects(c: Pick<ReadContext, "get">, options?: CatalogReadOptions): { catalogPath: string; projects: ProjectRead[] } {
   const { workspace, catalog } = projectCatalogPaths(c);
-  const entries = readProjectCatalogWithRigs(catalog);
+  const entries = readProjectCatalogWithRigs(catalog, options);
   if (entries) {
     const report = readCatalogAliasReport(catalog);
     return { catalogPath: catalog, projects: entries.map(e => ({ ...projectEntry(e.id, path.resolve(path.dirname(catalog), e.root), aliasesOf(report.aliases, e.id), aliasWarningsOf(report.ignored, e.id)), rigs: e.rigs, ...(e.rigsError ? { rigsError: e.rigsError } : {}) })) };

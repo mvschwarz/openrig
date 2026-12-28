@@ -63,7 +63,6 @@ import {
   type MissionsRootResolver,
   type RoleOrientation,
 } from "../domain/current-work.js";
-import { lstatSync, statSync } from "node:fs";
 import { listProjects, namesProject, projectCatalogPaths, projectIds as projectIdsOf } from "../domain/workspace/project-read.js";
 import { catalogRigClaims, inferCatalogProject, ProjectReadError, readProjectCatalog, rigFromSession, selectCatalogProject } from "../domain/workspace/project-catalog.js";
 import { physicalSessionName } from "../domain/session-registry.js";
@@ -86,13 +85,6 @@ import { waitForAnswerConversation, waitForQueueItem } from "../domain/queue-rea
 import { destinationReachability, waitForInboxWork } from "../domain/queue-inbox-wait.js";
 import { exemptSlowOpRequest } from "../domain/slow-op-recorder.js";
 import { conversationPluginOffer, type CodexConfigChanges } from "../domain/codex-config-changes.js";
-
-/** Whether a path is absent (nothing there at all) or reads as a regular file, through a link or not. A link to nothing, a
- *  folder or anything else that's there is neither. */
-function absentOrFile(file: string): boolean {
-  try { if (lstatSync(file).isFile()) return true; } catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT"; }
-  try { return statSync(file).isFile(); } catch { return false; }
-}
 
 /**
  * Coordination L3 — Queue HTTP routes (PL-004 Phase A).
@@ -429,10 +421,9 @@ export function queueRoutes(opts: {
       const missions = [...new Set(flat.filter((tag) => tag.startsWith("mission:")).map((tag) => tag.slice("mission:".length).trim()).filter(Boolean))];
       if (missions.length !== 1) return null;
       const mission = missions[0]!, found = new Set<string>();
-      // A catalog that's there but can't be read as a file (a link to nothing, say) isn't the uncatalogued workspace that
-      // listProjects falls back to for an absent one: nothing is added. Only a catalog that isn't there at all keeps that fallback.
-      if (!absentOrFile(projectCatalogPaths(c as never).catalog)) return null;
-      for (const project of listProjects(c as never).projects) {
+      // Read strictly: a catalog that's there but can't be read as a file (a link to nothing) throws, so nothing is added; only a
+      // catalog that isn't there at all keeps the uncatalogued fallback.
+      for (const project of listProjects(c as never, { strict: true }).projects) {
         // A project whose identity or missions root couldn't be read (an unreadable or conflicting project.yaml) might hold this
         // mission where its default folder can't show it: nothing is added. One that read with a later error (no work source, say)
         // still has its missions folder: one that holds this mission too makes it ambiguous, never a reason to pick the other project.
