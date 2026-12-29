@@ -9,7 +9,7 @@ const SIGNOFF = { id: "local-preview", name: "Signoff", own: true, url: "https:/
 const TRIP = "https://harbor-app.openrig.ai/_openrig/auth-return?studio=https%3A%2F%2Fharbor.openrig.ai%2F%3Fs%3Dsignoff";
 async function draw(route, list, { kept = {}, session } = {}) {
   const went = [], assigned = [], el = fakeEl({ innerHTML: "" });
-  const stub = () => ({ addEventListener() {}, hidden: false, disabled: false, textContent: "", title: "" });
+  const stub = () => ({ addEventListener() {}, setAttribute() {}, getAttribute: () => null, hidden: false, disabled: false, textContent: "", title: "" });   // Archive is a menu item (aria-disabled)
   el.querySelector = (sel) => (sel === "iframe" || sel === "[data-app-reload]" ? null : stub());
   const ctx = { api: async () => ({ apps: list, archive: { state: "available" } }), href: (r) => `/apps/${r.app}`, go: (u, o) => went.push([u, o?.replace === true]), lead: null,
     store: { get: (k, d = null) => (k in kept ? kept[k] : d), set: (k, v) => { kept[k] = v; } } };
@@ -46,7 +46,7 @@ test("the preview's note shows above the app when the host passes one, escaped; 
 });
 test("sessionStorage present but no location.assign: no trip, no throw, the frame draws", async () => {
   const went = [], el = fakeEl({ innerHTML: "" });
-  el.querySelector = (sel) => (sel === "iframe" || sel === "[data-app-reload]" ? null : { addEventListener() {}, hidden: false, disabled: false, textContent: "", title: "" });
+  el.querySelector = (sel) => (sel === "iframe" || sel === "[data-app-reload]" ? null : { addEventListener() {}, setAttribute() {}, getAttribute: () => null, hidden: false, disabled: false, textContent: "", title: "" });
   const ctx = { api: async () => ({ apps: [SIGNOFF], archive: { state: "available" } }), href: (r) => `/apps/${r.app}`, go: (u, o) => went.push([u, o?.replace === true]), lead: null,
     store: { get: (k, d = null) => d, set: () => {} } };
   globalThis.location = { origin: "https://harbor.openrig.ai", pathname: "/apps", search: "" }; globalThis.sessionStorage = store();
