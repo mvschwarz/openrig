@@ -19,7 +19,8 @@ const BEARER = "test-operator-bearer";
 class FakeAccount {
   readonly invites: Array<{ url: URL; auth: string | undefined; body: Record<string, unknown> }> = [];
   mode: "ok" | "used" | "full" | "no_inviter" | "older" | "down" | "escapes" | "only_escapes"
-    | "echo_plain" | "echo_encoded" | "echo_long" | "echo_conflict" | "down_echo" | "down_echo_long" = "ok";
+    | "echo_plain" | "echo_encoded" | "echo_long" | "echo_conflict" | "down_echo" | "down_echo_long"
+    | "link_escapes" | "link_c1" | "link_bidi" | "field_escapes" = "ok";
   readonly fetch: AccountFetch = async (url, init) => {
     const u = new URL(url);
     const reply = (status: number, json: unknown) => ({ status, json: async () => json });
@@ -44,6 +45,13 @@ class FakeAccount {
       if (this.mode === "full") return reply(409, { error: "too_many_pending", message: "This network already has 25 invitations waiting." });
       if (this.mode === "no_inviter") return reply(403, { error: "no_inviter", message: "The person who connected this computer isn't in the network any more." });
       if (this.mode === "used") return reply(200, { state: "joined", member: "mem1", network: { id: "net-one", name: "The team" }, message: "They already joined." });
+      const invited = { state: "invited", member: "mem1", expiresAt: "2027-01-03T18:00:00.000Z", network: { id: "net-one", name: "The team" }, agent: body.agent ?? "", already: false };
+      if (this.mode === "link_escapes") return reply(200, { ...invited, link: "https://account.example/join#t=mi2.tok\u001b[2J\u001b[H" });
+      if (this.mode === "link_c1") return reply(200, { ...invited, link: "https://account.example/join#t=mi2.tok\u009b2J" });
+      if (this.mode === "link_bidi") return reply(200, { ...invited, link: "https://account.example/join#t=mi2.\u202etok" });
+      if (this.mode === "field_escapes") {
+        return reply(200, { ...invited, link: `https://account.example/join#t=mi2.${body.op_id}.sig`, agent: "chatgpt\u001b[2J", expiresAt: "soon\u001b[H\u0007" });
+      }
       const again = this.invites.filter((x) => x.body.op_id === body.op_id).length > 1;
       return reply(200, { state: "invited", link: `https://account.example/join#t=mi2.${body.op_id}.sig`, member: "mem1", expiresAt: "2027-01-03T18:00:00.000Z",
         network: { id: "net-one", name: "The team" }, agent: body.agent ?? "", already: again });
@@ -119,6 +127,28 @@ describe("an invitation from this computer, through the enrolled account", () =>
     expect((await invite({ name: "Dana", opId: "d1" })).data).toMatchObject({ error: "refused", message: "Replacement output" });
     account.mode = "only_escapes";
     expect((await invite({ name: "Dana", opId: "d2" })).data).toMatchObject({ error: "refused", message: "The account refused the invitation." });
+  });
+
+  it("a link with characters a terminal acts on (controls, C1, direction marks) is never shown: the person is told to ask again with the same id", async () => {
+    await enroll();
+    for (const mode of ["link_escapes", "link_c1", "link_bidi"] as const) {
+      account.mode = mode;
+      const r = await invite({ name: "Dana", opId: `l-${mode}` });
+      expect(r.status).toBe(503);
+      expect(r.data.error).toBe("unavailable");
+      expect(r.data.message).toMatch(/isn't shown.*same invitation id/);
+      expect(JSON.stringify(r.data)).not.toMatch(/join#t|\\u001b|[\u0080-\u009f\u202e]/i);
+    }
+  });
+
+  it("the account's agent and expiry reach the answer only as an agent kind and a plain time; anything else is dropped", async () => {
+    await enroll();
+    account.mode = "field_escapes";
+    const r = await invite({ name: "Dana", opId: "f1" });
+    expect(r.status).toBe(200);
+    expect(r.data).toMatchObject({ state: "invited", link: "https://account.example/join#t=mi2.f1.sig", agent: "", expiresAt: null });
+    const named = await invite({ name: "Dana", opId: "f2", agent: "codex" });
+    expect(named.data).toMatchObject({ state: "invited", agent: "codex", expiresAt: null });
   });
 
   it("the account's refusals in its own words; an account without the route, or down, says so", async () => {

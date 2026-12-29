@@ -15,7 +15,7 @@ import path from "node:path";
 import { QueueRepositoryError, type QueueItem, type QueueRepository } from "../queue-repository.js";
 import { OPENRIG_SENDER } from "../../lib/pane-envelope.js";
 import { NetworkBindingError, readNetworkCredential, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
-import { connectMcpHub, HubError, teamMembers, type HubAttachmentInput, type HubCloseResult, type HubConnect, type HubItem, type HubSession, type HubTeam } from "./hub-client.js";
+import { connectMcpHub, HubError, shownHubUrl, teamMembers, type HubAttachmentInput, type HubCloseResult, type HubConnect, type HubItem, type HubSession, type HubTeam } from "./hub-client.js";
 import type { NetworkWait } from "../queue-waiting.js";
 import { networkContinuationBlocker } from "./network-continuation-blocker.js";
 import { networkLocalOf, type NetworkInstallationStore } from "./network-installations.js";
@@ -320,21 +320,8 @@ function onThisNetwork(peer: string, binding: NetworkBinding, requester: boolean
 const sha256 = (value: string): string => createHash("sha256").update(value).digest("hex");
 const capitalized = (words: string): string => words.charAt(0).toUpperCase() + words.slice(1);
 
-/** A hub URL as queue text and whoami show it. A query string or a fragment can carry a credential the person pasted, so
- *  both are hidden there, as rig network status hides them; the full URL stays only in the binding, the connection and
- *  the receipt. A URL with only a query reads as it always has, so request items recorded before still match. */
-export function shownHubUrl(hubUrl: string): string {
-  try {
-    const url = new URL(hubUrl);
-    const hidden = [url.search && "query", url.hash && "fragment"].filter(Boolean).join(" and ");
-    if (!hidden) return hubUrl;
-    url.search = "";
-    url.hash = "";
-    return `${url.toString()} (${hidden} hidden)`;
-  } catch {
-    return hubUrl;
-  }
-}
+/** A hub URL as queue text and whoami show it (hub-client.ts, where a first contact's reason uses it too). */
+export { shownHubUrl };
 
 /** How a hub URL was shown before fragments were hidden: the query hidden, a fragment left in. Request items recorded
  *  then carry it in their head, and still read back; nothing new is written this way. */

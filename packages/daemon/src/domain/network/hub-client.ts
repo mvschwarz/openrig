@@ -159,24 +159,36 @@ export async function hubFirstContact(connect: HubConnect, hubUrl: string, token
   const deadline = AbortSignal.timeout(timeoutMs);
   let hub: HubSession;
   try { hub = await connect(hubUrl, token, deadline); }
-  catch (error) { return contactFailure(error, token); }
+  catch (error) { return contactFailure(error, token, hubUrl); }
   try { return (await hub.offers("rig_team")) ? { result: "hub", why: "" } : { result: "unexpected", why: "it doesn't offer rig_team" }; }
-  catch (error) { return contactFailure(error, token); }
+  catch (error) { return contactFailure(error, token, hubUrl); }
   finally { await hub.end().catch(() => {}); }
 }
 
-/** A pattern for the token as sent and as a URL may spell it: each character itself, or its UTF-8 bytes as percent escapes in either
- *  case of hex ("%2B" or "%2b"; mixed spellings and partly escaped text too). The token's own letters keep their case. null for no token.
+/** A JSON string's short escapes, for the characters that have one. */
+const JSON_SHORT_ESCAPE: Record<string, string> = { '"': '\\"', "\\": "\\\\", "/": "\\/", "\b": "\\b", "\f": "\\f", "\n": "\\n", "\r": "\\r", "\t": "\\t" };
+/** A pattern for the token as sent, as a URL may spell it and as JSON may: each character itself, its UTF-8 bytes as percent escapes in
+ *  either case of hex ("%2B" or "%2b"; mixed spellings and partly escaped text too), or, for a character a JSON body escapes (a quote, a
+ *  backslash or a slash; a control character or one past ASCII, which an encoder may write as \uXXXX), that escape. A token may hold
+ *  any of them, as a binding admits any token with no whitespace. The token's own letters keep their case. null for no token.
  *  Total for any string a binding admits: TextEncoder never throws (a lone surrogate encodes as U+FFFD), so the warning never fails. */
 function tokenPattern(token: string): RegExp | null {
   if (!token) return null;
   const bytes = new TextEncoder();
-  const hex = (b: number) => b.toString(16).toUpperCase().padStart(2, "0").replace(/[A-F]/g, (d) => `[${d}${d.toLowerCase()}]`);
+  const literal = (text: string) => text.replace(/[.*+?^${}()|[\]\\\/]/g, "\\$&");
+  const hex = (n: number, width: number) => n.toString(16).toUpperCase().padStart(width, "0").replace(/[A-F]/g, (d) => `[${d}${d.toLowerCase()}]`);
   const parts: string[] = [];
-  for (const ch of token) parts.push(`(?:${ch.replace(/[.*+?^${}()|[\]\\\/]/g, "\\$&")}|${[...bytes.encode(ch)].map((b) => `%${hex(b)}`).join("")})`);
+  for (const ch of token) {
+    const spellings = [literal(ch), [...bytes.encode(ch)].map((b) => `%${hex(b, 2)}`).join("")];
+    const short = JSON_SHORT_ESCAPE[ch];
+    if (short) spellings.push(literal(short));
+    const code = ch.codePointAt(0)!;
+    if (code < 0x20 || code > 0x7e) spellings.push([...Array(ch.length).keys()].map((i) => `\\\\u${hex(ch.charCodeAt(i), 4)}`).join(""));
+    parts.push(`(?:${spellings.join("|")})`);
+  }
   try { return new RegExp(parts.join(""), "g"); } catch { return null; }
 }
-/** text with every copy of the token taken out, as sent or as a URL spells it. Run before any shortening, so a cut can't leave part of it.
+/** text with every copy of the token taken out, as sent, as a URL spells it or as JSON does. Run before any shortening, so a cut can't leave part of it.
  *  Text shorter than the token's characters can't hold it. A long token's pattern can fail as it runs (V8 compiles it then, and a
  *  long one overflows its stack): the words are then withheld whole, so the warning still comes back and never carries the token. */
 export function withoutToken(text: string, token: string): string {
@@ -188,6 +200,34 @@ export function withoutToken(text: string, token: string): string {
     return "[its words are withheld: they couldn't be checked for the token]";
   }
 }
+/** A hub URL as queue text, whoami and a first contact's reason show it. A query string or a fragment can carry a credential the person
+ *  pasted, so both are hidden there, as rig network status hides them; the full URL stays only in the binding, the connection and
+ *  the receipt. A URL with only a query reads as it always has, so request items recorded before still match. */
+export function shownHubUrl(hubUrl: string): string {
+  try {
+    const url = new URL(hubUrl);
+    const hidden = [url.search && "query", url.hash && "fragment"].filter(Boolean).join(" and ");
+    if (!hidden) return hubUrl;
+    url.search = "";
+    url.hash = "";
+    return `${url.toString()} (${hidden} hidden)`;
+  } catch {
+    return hubUrl;
+  }
+}
+/** text with the hub URL's query and fragment taken out wherever the hub's words echo them: the URL itself (as given, as URL spells it,
+ *  or as sent, without its fragment) reads as shownHubUrl shows it, and a query or fragment left on its own comes out. Run before any
+ *  shortening, as withoutToken is. A URL with neither, or one that isn't a URL, leaves the text as it is. */
+export function withoutHiddenUrlParts(text: string, hubUrl: string): string {
+  let url: URL;
+  try { url = new URL(hubUrl); } catch { return text; }
+  if (!url.search && !url.hash) return text;
+  const sent = new URL(url); sent.hash = "";
+  let out = text;
+  for (const whole of [...new Set([hubUrl, url.href, sent.href])].sort((a, b) => b.length - a.length)) out = out.split(whole).join(shownHubUrl(hubUrl));
+  for (const part of [url.search, url.hash]) if (part.length > 1) out = out.split(part).join("");
+  return out;
+}
 /** An answer marked as JSON that isn't (the body's own parse throws a SyntaxError, whose words quote the body's start) or isn't an MCP
  *  message (the SDK's shape check throws a ZodError, whose words can quote its values). The hub's URL answered, so it isn't one that
  *  couldn't be reached; and neither error's words are shown, as they can carry part of what the hub echoed. */
@@ -196,13 +236,13 @@ function unreadableAnswer(error: unknown): boolean {
 }
 const UNREADABLE_ANSWER = "its answer, sent as JSON, isn't an MCP message";
 /** A first contact's failure, sorted, from what connectMcpHub throws (a HubError keeping what the hub answered) or the SDK's own error. */
-function contactFailure(error: unknown, token = ""): { result: "unexpected" | "refused" | "unreachable"; why: string } {
+function contactFailure(error: unknown, token = "", hubUrl = ""): { result: "unexpected" | "refused" | "unreachable"; why: string } {
   const status = error instanceof StreamableHTTPError && typeof error.code === "number" ? error.code : error instanceof HubError ? error.answered?.status : undefined;
   const mcpError = error instanceof McpError ? error.code !== ErrorCode.ConnectionClosed && error.code !== ErrorCode.RequestTimeout
     : error instanceof HubError && error.answered?.mcpError === true;
-  // The hub's own words can echo what it was sent: the token comes out before the text is cut short or returned, so it never reaches the
-  // answer's firstContact or the CLI's warning.
-  const message = withoutToken(error instanceof Error ? error.message : String(error), token);
+  // The hub's own words can echo what it was sent: the token, and the URL's query and fragment, come out before the text is cut short or
+  // returned, so neither reaches the answer's firstContact or the CLI's warning.
+  const message = withoutHiddenUrlParts(withoutToken(error instanceof Error ? error.message : String(error), token), hubUrl);
   if (status === 401 || (error instanceof HubError && error.kind === "revoked")) return { result: "refused", why: "it refused this token" };
   if (unreadableAnswer(error)) return { result: "unexpected", why: `it answered, but not with MCP (${UNREADABLE_ANSWER})` };
   // The SDK's -1: an answer that isn't MCP (a web page's 200, say).
@@ -220,11 +260,11 @@ export type HubConnect = (hubUrl: string, token: string, signal?: AbortSignal) =
 
 /** A failure, sorted. The hub's own MCP endpoint answers 401 for an unknown or revoked credential and 503 when its grant
  *  authority can't answer (`packages/cli/src/mcp-http.ts`). */
-export function hubFailure(error: unknown, token = ""): HubError {
+export function hubFailure(error: unknown, token = "", hubUrl = ""): HubError {
   if (error instanceof HubError) return error;
-  // The hub's words can echo what it was sent: the token comes out here, before any message below is cut short, so a 500- or
-  // 300-character cut can never leave the start of a long token behind.
-  const said = withoutToken(error instanceof Error ? error.message : String(error), token);
+  // The hub's words can echo what it was sent: the token, and the URL's query and fragment, come out here, before any message below
+  // is cut short, so a 500- or 300-character cut can never leave the start of either behind.
+  const said = withoutHiddenUrlParts(withoutToken(error instanceof Error ? error.message : String(error), token), hubUrl);
   if (error instanceof StreamableHTTPError && error.code === 401) {
     return new HubError("revoked", "The hub refused this participant's credential: it's unknown there or was revoked.");
   }
@@ -334,13 +374,13 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
   } catch (error) {
     signal?.removeEventListener("abort", close);
     await client.close().catch(() => {});
-    throw hubFailure(error, token);
+    throw hubFailure(error, token, hubUrl);
   }
   const call = async (name: string, args: Record<string, unknown>): Promise<unknown> => {
     try {
       return parseHubToolResult(await client.callTool({ name, arguments: args }) as { isError?: boolean; content?: unknown; structuredContent?: unknown });
     } catch (error) {
-      throw hubFailure(error, token);
+      throw hubFailure(error, token, hubUrl);
     }
   };
   return {
@@ -408,7 +448,7 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
         }
       } catch (error) {
         if (catalog === pages) catalog = null;
-        throw hubFailure(error, token);
+        throw hubFailure(error, token, hubUrl);
       }
     },
     end: async () => { signal?.removeEventListener("abort", close); await client.close().catch(() => {}); },

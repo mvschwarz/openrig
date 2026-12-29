@@ -2,7 +2,7 @@
 // a URL the binding refuses (plain http without --allow-http) never receives the token; then one bounded contact sorts what came back,
 // and the binding is saved whatever it was (save and warn), with the problem as firstContact.
 // The failures are thrown as connectMcpHub throws them: every one sorted into a HubError by hubFailure.
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { Hono } from "hono";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -15,8 +15,8 @@ import { hubFailure, hubFirstContact, type HubConnect, type HubSession } from ".
 import { networkRoutes } from "../src/routes/network.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
-/** A connect that fails as connectMcpHub does: the raw failure, sorted by hubFailure with the token it was given. */
-const failing = (raw: unknown): HubConnect => async (_url, token) => { throw hubFailure(raw, token); };
+/** A connect that fails as connectMcpHub does: the raw failure, sorted by hubFailure with the token and the hub URL it was given. */
+const failing = (raw: unknown): HubConnect => async (url, token) => { throw hubFailure(raw, token, url); };
 /** A connect that answers: a session that offers rig_team or doesn't. */
 const answering = (offersTeam: boolean): HubConnect => async () => ({ offers: async () => offersTeam, end: async () => {} } as unknown as HubSession);
 
@@ -97,10 +97,60 @@ describe("the first contact sorts what connectMcpHub throws", () => {
     const HUB = "https://hub.invented.example/mcp";
     expect(await hubFirstContact(failing(new TypeError("fetch failed")), HUB, T)).toEqual({ result: "unreachable", why: "fetch failed" });
     const listing = (raw: unknown): HubConnect => async (_url, token) => ({ offers: async () => { throw hubFailure(raw, token); }, end: async () => {} } as unknown as HubSession);
+    // Whether V8 can run a pattern this long depends on its stack (--stack-size, the Node version): either the token is taken out, or
+    // the words are withheld whole. Both are safe; the token never shows.
     for (const contact of [failing(new TypeError(`fetch failed for ${T}`)), listing(new TypeError(`fetch failed for ${T}`))]) {
       const at = await hubFirstContact(contact, HUB, T);
-      expect(at.result).toBe("unreachable"); expect(at.why).not.toMatch(/aaaaaaaa/); expect(at.why).toContain("couldn't be checked for the token");
+      expect(at.result).toBe("unreachable"); expect(at.why).not.toMatch(/aaaaaaaa/);
+      expect(["fetch failed for [token removed]", "[its words are withheld: they couldn't be checked for the token]"]).toContain(at.why);
     }
+  });
+
+  it("a pattern that fails as it runs withholds the words whole: the warning still comes back, without the token", async () => {
+    const T = "tok-secret-456";
+    const run = RegExp.prototype[Symbol.replace];
+    // The token's pattern is the only one with its escapes; it fails as V8's stack overflowing would make it fail.
+    const spy = vi.spyOn(RegExp.prototype, Symbol.replace).mockImplementation(function (this: RegExp, ...args: [string, string]) {
+      if (this.source.includes("%")) throw new RangeError("Maximum call stack size exceeded");
+      return run.apply(this, args);
+    });
+    try {
+      for (const contact of [failing(new TypeError(`fetch failed for ${T}`)), failing(new McpError(ErrorCode.InvalidRequest, `bad credential ${T}`))]) {
+        const at = await hubFirstContact(contact, "https://hub.example/mcp", T);
+        expect(at.why).not.toContain(T); expect(at.why).toContain("[its words are withheld: they couldn't be checked for the token]");
+      }
+    } finally { spy.mockRestore(); }
+  });
+
+  it("a token with characters JSON escapes is taken out of a JSON body's words too, and the rest of the body stays", async () => {
+    const T = "tok\"en\\x\u0001\u00e9/9";   // a quote, a backslash, a control character, a non-ASCII letter, a slash
+    const bodies = [
+      JSON.stringify({ credential: T }),
+      // An encoder that escapes non-ASCII and the slash too, in either case of hex.
+      `{"credential":"tok\\"en\\\\x\\u0001\\u00E9\\/9"}`,
+    ];
+    for (const body of bodies) {
+      for (const raw of [new StreamableHTTPError(503, `Error POSTing to endpoint: ${body}`), new McpError(ErrorCode.InvalidRequest, `bad credential ${body}`)]) {
+        const at = await hubFirstContact(failing(raw), "https://hub.example/mcp", T);
+        expect(at.why).toContain('{"credential":"[token removed]"}');
+        expect(at.why).not.toContain("tok\\");
+      }
+    }
+  });
+
+  it("a hub URL's query and fragment never reach the reason when the hub echoes the URL, before the cut or past it", async () => {
+    const HUB = "https://hub.example/mcp?key=query-secret-77#frag-secret-88";
+    const sent = "https://hub.example/mcp?key=query-secret-77";
+    for (const raw of [new StreamableHTTPError(503, `Error POSTing to endpoint: no route for ${sent}`), new TypeError(`fetch failed for ${HUB}`),
+      new McpError(ErrorCode.InvalidRequest, `unknown path /mcp?key=query-secret-77`), new TypeError(`fetch failed: ${"x".repeat(270)} ${sent}`)]) {
+      const at = await hubFirstContact(failing(raw), HUB, "tok");
+      expect(at.why).not.toContain("query-secret"); expect(at.why).not.toContain("frag-secret"); expect(at.why).not.toMatch(/key=/);
+    }
+    const shown = await hubFirstContact(failing(new StreamableHTTPError(503, `no route for ${sent}`)), HUB, "tok");
+    expect(shown).toEqual({ result: "unreachable", why: "Streamable HTTP error: no route for https://hub.example/mcp (query and fragment hidden)" });
+    // A URL with neither leaves the words as they are.
+    expect(await hubFirstContact(failing(new TypeError("fetch failed for https://hub.example/mcp")), "https://hub.example/mcp", "tok"))
+      .toEqual({ result: "unreachable", why: "fetch failed for https://hub.example/mcp" });
   });
 
   it("a 200 marked JSON that isn't JSON, or isn't an MCP message, answered: unexpected, with a fixed reason that quotes none of the body", async () => {
