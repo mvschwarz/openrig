@@ -463,6 +463,22 @@ roles:
     expect(fs.existsSync(skillPath)).toBe(false);
   });
 
+  it("returns a conflict when a skill has changed since installation", async () => {
+    writePkg(pkgDir, VALID_MANIFEST_YAML, { "skills/helper/SKILL.md": SKILL_CONTENT });
+    const install = await app.request("/api/packages/install", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sourceRef: pkgDir, targetRoot: targetDir, runtime: "claude-code" }),
+    });
+    const { installId } = await install.json();
+    const skillPath = path.join(targetDir, ".claude", "skills", "helper", "SKILL.md");
+    fs.appendFileSync(skillPath, "\nMy edits");
+
+    const res = await app.request(`/api/packages/${installId}/rollback`, { method: "POST" });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ code: "rollback_conflict", error: expect.stringContaining(skillPath) });
+  });
+
   // --- Test 11: POST /rollback not found → 404 ---
   it("POST /api/packages/:installId/rollback not found → 404", async () => {
     const res = await app.request("/api/packages/nonexistent-id/rollback", {

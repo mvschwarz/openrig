@@ -292,6 +292,43 @@ describe("InstallEngine", () => {
     expect(fs.readFileSync(result.applied[0]!.backupPath!, "utf-8")).toBe("Original content");
   });
 
+  it.each(["new guidance", "merged guidance", "missing backup", "edited skill"])(
+    "leaves the install intact when rollback would lose data: %s",
+    (scenario) => {
+      const pkg = seedPackage();
+      const skill = scenario === "edited skill";
+      const targetPath = path.join(repoRoot, skill ? "SKILL.md" : "AGENTS.md");
+      const sourcePath = writeSource("input.md", "Package notes");
+      if (scenario === "merged guidance" || scenario === "missing backup") fs.writeFileSync(targetPath, "Original");
+      const entry = makeEntry({ exportType: skill ? "skill" : "guidance", targetPath, sourcePath });
+      const other = makeEntry({ targetPath: path.join(repoRoot, "other.md"), sourcePath });
+      const entries = [entry, other];
+      const engine = new InstallEngine(installRepo, realFs(tmpDir));
+      const install = engine.apply(makePolicy(entries), makePlan(entries), pkg.id, repoRoot);
+      if (scenario === "missing backup") fs.unlinkSync(install.applied[0]!.backupPath!);
+      else fs.appendFileSync(targetPath, "\nMy notes");
+      const before = fs.readFileSync(targetPath, "utf-8");
+
+      expect(() => engine.rollback(install.installId)).toThrow(targetPath);
+      expect(fs.readFileSync(targetPath, "utf-8")).toBe(before);
+      expect(fs.existsSync(other.targetPath)).toBe(true);
+      expect(installRepo.getInstall(install.installId)?.status).toBe("applied");
+    },
+  );
+
+  it("rolls back an install that wrote one file twice", () => {
+    const pkg = seedPackage();
+    const targetPath = path.join(repoRoot, "AGENTS.md");
+    fs.writeFileSync(targetPath, "Original");
+    const entries = ["First notes", "Second notes"].map((text, i) =>
+      makeEntry({ exportType: "guidance", targetPath, sourcePath: writeSource(`input-${i}.md`, text) }));
+    const engine = new InstallEngine(installRepo, realFs(tmpDir));
+    const install = engine.apply(makePolicy(entries), makePlan(entries), pkg.id, repoRoot);
+
+    expect(engine.rollback(install.installId).restored).toContain(targetPath);
+    expect(installRepo.getInstall(install.installId)?.status).toBe("rolled_back");
+  });
+
   // Test 8: Rollback restores from backup
   it("rollback restores original files from backup", () => {
     const pkg = seedPackage();

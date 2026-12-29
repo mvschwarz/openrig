@@ -3,7 +3,7 @@ import nodePath from "node:path";
 import { Hono } from "hono";
 import type { PackageRepository } from "../domain/package-repository.js";
 import type { InstallRepository } from "../domain/install-repository.js";
-import type { InstallEngine } from "../domain/install-engine.js";
+import { type InstallEngine, RollbackConflictError } from "../domain/install-engine.js";
 import type { InstallVerifier } from "../domain/install-verifier.js";
 import { InstallPlanner } from "../domain/install-planner.js";
 import { detectConflicts } from "../domain/conflict-detector.js";
@@ -329,6 +329,9 @@ packagesRoutes.post("/:installId/rollback", async (c) => {
     eventBus.emit({ type: "package.rolledback", installId, restored: result.restored.length });
     return c.json(result);
   } catch (err) {
+    if (err instanceof RollbackConflictError) {
+      return c.json({ error: err.message, code: "rollback_conflict" }, 409);
+    }
     return c.json({ error: (err as Error).message }, 500);
   }
 });

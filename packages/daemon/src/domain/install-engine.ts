@@ -37,6 +37,8 @@ function hashContent(content: string): string {
   return createHash("sha256").update(content).digest("hex");
 }
 
+export class RollbackConflictError extends Error {}
+
 export class InstallEngine {
   private installRepo: InstallRepository;
   private fs: EngineFsOps;
@@ -140,6 +142,18 @@ export class InstallEngine {
   rollback(installId: string): RollbackResult {
     const entries = this.installRepo.getJournalEntries(installId);
     const applyEntries = entries.filter((e) => e.action !== "rollback");
+    // Check the entire install before undoing any of it. The journal records
+    // whole files, so even edits outside a managed block need to be kept.
+    // Two entries can write the same file: only the last one says what the install left there.
+    const lastEntries = new Map(applyEntries.map((entry) => [entry.targetPath, entry])).values();
+    for (const entry of lastEntries) {
+      if (entry.backupPath && !this.fs.exists(entry.backupPath)) {
+        throw new RollbackConflictError(`Cannot roll back ${entry.targetPath}: missing backup ${entry.backupPath}`);
+      }
+      if (entry.afterHash && this.fs.exists(entry.targetPath) && hashContent(this.fs.readFile(entry.targetPath)) !== entry.afterHash) {
+        throw new RollbackConflictError(`Cannot roll back ${entry.targetPath}: file changed since install`);
+      }
+    }
     const { restored, deleted } = this.rollbackEntries(installId, applyEntries);
     this.installRepo.updateInstallStatus(installId, "rolled_back");
     return { installId, restored, deleted };
