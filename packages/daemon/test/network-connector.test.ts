@@ -2713,6 +2713,20 @@ describe("network connector", () => {
     expect(hub.items.get("hub-sleep")).toMatchObject({ state: "done", resolution: "Answered after the wake." });
   });
 
+  // The wall clock passed the deadline while a hub call was answering, before the deadline's next check ran: the answer is late, so the
+  // pass reports its deadline, as a closed connection does, and records no contact.
+  it("a pass whose answer comes back after the deadline passed on the wall clock reports the deadline, not contact", async () => {
+    const b = bind();
+    const clock = { ms: Date.now() };
+    const awake = { ...deps, now: () => new Date(clock.ms), passTimeoutMs: 60_000, deadlineCheckMs: 600_000 };
+    hub.add("hub-late-answer");
+    hub.duringShow = () => { clock.ms += 10 * 60_000; };
+    expect(await runNetworkBindingPass(awake, bindings.get(b.id)!)).toMatchObject({ error: "unavailable" });
+    expect(bindings.get(b.id)).toMatchObject({ lastContactAt: null,
+      lastError: "This pass took longer than 60 s, so its connection to the hub was closed. The next pass tries again." });
+    hub.duringShow = null;
+  });
+
   it("an initialize the hub answers but a stalled initialized notification is closed at the deadline, and stop doesn't wait for a pass", async () => {
     const { createServer } = await import("node:http");
     const waiting: Array<() => void> = [];

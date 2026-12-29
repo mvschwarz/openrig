@@ -1383,7 +1383,11 @@ export class NetworkInstallationStore {
       throw new NetworkBindingError("account_unavailable", `The account at ${site} couldn't be reached: ${(error as Error).message.slice(0, 200)}.`, 503);
     }
     let body: unknown = null;
-    try { body = await res.json(); } catch { /* no JSON body */ }
+    try { body = await res.json(); } catch (error) {
+      // Cut off by the deadline mid-answer: the account may have acted, so it's unreachable (its outcome unknown), not an
+      // answer without a body. A body that just isn't JSON is read as none, as before.
+      if (signal.aborted) throw new NetworkBindingError("account_unavailable", `The account at ${site} stopped answering before its answer was read: ${(error as Error).message.slice(0, 200)}.`, 503);
+    }
     // Whole seconds only; an HTTP date or anything else reads as no hint.
     const retryAfter = res.headers?.get("retry-after")?.trim() ?? "";
     return { status: res.status, body, retryAfterSeconds: /^\d{1,6}$/.test(retryAfter) ? Number(retryAfter) : null };

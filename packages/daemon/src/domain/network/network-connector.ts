@@ -287,6 +287,13 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
   };
   // New work is claimed only before intake's share of the deadline; an item already claimed still becomes local work.
   const taking = () => live() && used() < timeoutMs * INTAKE_SHARE;
+  // A pass its deadline ended, by its timer or by the wall clock before its timer has noticed: said once, the same way either way.
+  const endedByDeadline = (): NetworkPassResult => {
+    deps.bindings.recordError(binding.id, opts.signal?.aborted
+      ? "The connector stopped during this pass and closed its connection to the hub."
+      : `This pass took longer than ${timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)} s` : `${timeoutMs} ms`}, so its connection to the hub was closed. The next pass tries again.`);
+    return { ...result, error: "unavailable" };
+  };
 
   let hub: HubSession | null = null;
   try {
@@ -388,6 +395,8 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
     // `live()` includes the credential revision, so a replaced credential stops this between requests.
     const unread = live() ? await reconcileNetworkRequests(deps, binding, hub, now, live) : null;
     if (!currentRevision()) return { ...result, error: "credential_changed" };
+    // An answer that came back after the deadline passed (the wall clock moved on before the timer noticed) is no contact.
+    if (deadline.expired()) return endedByDeadline();
     deps.bindings.recordContact(binding.id, now());
     if (instructionsProblem) deps.bindings.recordError(binding.id, instructionsProblem);
     // The hub stopped answering while requests were read: the work done stands, and the pass reads unavailable, so the
@@ -416,12 +425,7 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
   } catch (error) {
     // A late failure belongs to the credential used by this pass, never its replacement.
     if (!currentRevision()) return { ...result, error: "credential_changed" };
-    if (deadline.signal.aborted) {
-      deps.bindings.recordError(binding.id, opts.signal?.aborted
-        ? "The connector stopped during this pass and closed its connection to the hub."
-        : `This pass took longer than ${timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)} s` : `${timeoutMs} ms`}, so its connection to the hub was closed. The next pass tries again.`);
-      return { ...result, error: "unavailable" };
-    }
+    if (deadline.expired()) return endedByDeadline();
     // Only the hub session's own failures are the hub's (it reports them as HubError); anything else happened here.
     if (!(error instanceof HubError)) {
       deps.bindings.recordError(binding.id, `A local error stopped this pass: ${error instanceof Error ? error.message : String(error)}`);
