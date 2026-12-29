@@ -60,6 +60,7 @@ import {
   selectProofContractBody,
 } from "../scope/scaffold-placeholder.js";
 import { parseLogicalCheckboxes, type LogicalCheckboxItem } from "../scope/logical-checkbox.js";
+import { markdownSectionBody } from "../scope/markdown-section.js";
 
 // --- Fixed, visible v1 thresholds (markdown-steered tuning is a named fast-follow) ---
 export const IDLE_WITH_WORK_THRESHOLD_MIN = 30;
@@ -331,14 +332,8 @@ export function composeRecordedGreenForSlice(artifacts: ProofArtifact[]): Record
 /** Extracts a `## <heading>` section body, verbatim (character-identical). */
 export function extractSection(markdown: string | null, heading: string): string | null {
   if (!markdown) return null;
-  const re = new RegExp(`^##\\s+${heading}\\s*$`, "im");
-  const m = re.exec(markdown);
-  if (!m) return null;
-  const start = m.index + m[0].length;
-  const rest = markdown.slice(start);
-  const next = rest.search(/^##?\s/m);
-  const body = next === -1 ? rest : rest.slice(0, next);
-  return body.replace(/^\n+/, "").replace(/\s+$/, "");
+  const body = markdownSectionBody(markdown, new RegExp(`^##\\s+${heading}\\s*$`, "i"));
+  return body === null ? null : body.replace(/^(?:\r?\n)+/, "").replace(/\s+$/, "");
 }
 
 /** The pinned mini-requirements tier at the PRD top (plan.concise.text). */

@@ -52,6 +52,7 @@ function privateNotesReaderLines(content: string): string[] {
 }
 
 const CLASSIFIER_FILES = [
+  { cli: "packages/cli/src/lib/scope/markdown-section.ts", daemon: "packages/daemon/src/domain/scope/markdown-section.ts" },
   { cli: "packages/cli/src/lib/scope/scope-audit.ts", daemon: "packages/daemon/src/domain/scope/scope-audit.ts" },
   { cli: "packages/cli/src/lib/scope/dot-id.ts", daemon: "packages/daemon/src/domain/scope/dot-id.ts" },
   { cli: "packages/cli/src/lib/scope/types.ts", daemon: "packages/daemon/src/domain/scope/types.ts" },

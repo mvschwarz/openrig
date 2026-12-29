@@ -4,6 +4,12 @@ import { parseLogicalCheckboxes } from "../src/lib/scope/logical-checkbox.js";
 import { parseProofContract } from "../src/commands/proof.js";
 
 describe("proof-contract fenced examples", () => {
+  it.each(["```", "~~~"])("selects the authored contract around %s example headings", marker => {
+    const document = [`${marker}md`, "## Proof contract", "- [ ] example", marker,
+      "## Proof contract", "- [ ] first", `${marker}md`, "## Nested example", "- [ ] example", marker,
+      "- [ ] second", "## Next", "- [ ] unrelated"].join("\n");
+    expect(parseProofContract(document)).toEqual(["first", "second"]);
+  });
   it.each(["```", "~~~"])("excludes examples inside %s fences and keeps source lines", (marker) => {
     const block = [
       "- [ ] first promise",
