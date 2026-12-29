@@ -93,6 +93,9 @@ export interface Item {
   /** Core's permission ask: "<agent> asks to run:" and its command, drawn as code on the card. */
   permission?: { lead: string; command: string };
   network?: { from: string | null; fromId?: string; to?: string | null; toId?: string };
+  /** Whoever asked has left (a network agent removed from its network, say): the server's words for the card's note. A Decline then tells
+   *  nobody, and there's no one to ask. */
+  senderGone?: { note: string };
   body: string | null;
   evidence: string | null;
   state: string;
@@ -116,7 +119,7 @@ export interface Item {
     questions: { id: string; question: string; options: { id: string; label: string; recommended: boolean }[] }[] | null;
     answers: Record<string, unknown> | null;
     detail: string | null;
-    recorded: { text: string; at: string | null; by: Who; provenance: string | null; reply: string | null; via?: string } | null;
+    recorded: { text: string; at: string | null; by: Who | null; provenance: string | null; reply: string | null; via?: string; networkName?: string } | null;
   };
   delegatedDecision: { applicationId: unknown; by: Who; at: string | null; reason: string | null; choices: { question: string; chosen: string; options: { id: string; label: string }[] }[] } | null;
   revision: string | null;

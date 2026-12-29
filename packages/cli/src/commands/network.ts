@@ -237,7 +237,7 @@ const READABLE_REFUSALS = new Set(["seat_already_connected", "participant_alread
 
 export function networkCommand(depsOverride?: NetworkDeps): Command {
   const cmd = new Command("network")
-    .description("Connect selected local seats to a remote hub, see their status, and disconnect them. Experimental and unsupported: use it only if you choose to, at your own risk");
+    .description("Connect selected local seats to a network, see where each stands, and disconnect them");
   const getDeps = (): NetworkDeps => depsOverride ?? { lifecycleDeps: realDeps(), clientFactory: (url: string) => new DaemonClient(url) };
 
   const client = async () => {
