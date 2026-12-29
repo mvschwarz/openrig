@@ -2411,15 +2411,16 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       return value;
     })().finally(() => { recoveryFlight = null; }));
   };
-  // Every answer handed out, fresh or kept: a machine its read excused as off that has been heard from since isn't off any more, so its failed
-  // read makes this answer unread (the badge n+), never a sure count. When that can't be told, it's unread too.
-  const recoveryFor = async (/** @type {any} */ viewer, /** @type {any} */ o) => {
-    const value = await recoveryRead(viewer, o);
+  // An answer, checked now: a machine its read excused as off that has been heard from since isn't off any more, so its failed read makes the
+  // answer unread (the badge n+), never a sure count. When that can't be told, it's unread too. Run on every answer handed out, fresh or
+  // kept, and again by Needs you once the queue's own read (which may hear that machine) is in.
+  const recoveryCheck = (/** @type {any} */ value) => {
     const ex = value?.[EXCUSED];
     if (!ex?.length || value.unread === true) return value;
     const off = offNow(null);
     return off && ex.every((/** @type {string} */ id) => off.has(id)) ? value : { ...value, unread: true };
   };
+  const recoveryFor = async (/** @type {any} */ viewer, /** @type {any} */ o) => recoveryCheck(await recoveryRead(viewer, o));
   const freshenAgent = async (id, rigId, logical) => {
     const r = await daemon(`/api/rigs/${encodeURIComponent(rigId)}/nodes`, 5000);
     const n = r.status === 200 && Array.isArray(r.body) ? r.body.find((x) => x && typeof x === "object" && x.logicalId === logical) : null;
@@ -2975,7 +2976,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const id = /** @type {any} */ (r)?.network?.id;
           return typeof id === "string" && /^[a-z0-9][a-z0-9-]{1,62}$/.test(id) ? id : null;
         };
-        const done = await handle(req, res, { path: pm[2] ?? "/", viewer: v, netName, netId, netAddress, daemon: pm[1] === "settings" ? settingsCore : { get: daemon, post: daemonPost }, protect, ...(pm[1] === "machines" ? { deskNetwork } : {}), ...(pm[1] === "work" ? { stuckRead: () => liveReads.stuck() } : {}), ...(pm[1] === "needs" ? { recovery: (/** @type {any} */ _c, /** @type {{ keptOnly?: boolean }} */ o = {}) => recoveryFor(viewer, o),
+        const done = await handle(req, res, { path: pm[2] ?? "/", viewer: v, netName, netId, netAddress, daemon: pm[1] === "settings" ? settingsCore : { get: daemon, post: daemonPost }, protect, ...(pm[1] === "machines" ? { deskNetwork } : {}), ...(pm[1] === "work" ? { stuckRead: () => liveReads.stuck() } : {}), ...(pm[1] === "needs" ? { recovery: (/** @type {any} */ _c, /** @type {{ keptOnly?: boolean }} */ o = {}) => recoveryFor(viewer, o), recoveryCheck,
           dismissRecovery: (/** @type {string} */ id, /** @type {string | null} */ by) => { const r = conditionHistory.dismiss(id, by); if (r.ok) recoveryKept = null; return r; } } : {}), ...(pm[1] === "home" ? { pressDue: () => duties.firstDue(), pressMissed: () => duties.missed(), pressOff: () => duties.off(), canTurnOn: cfg.writes === true } : {}), json: (code, obj) => {
           if (pm[1] === "needs" && pm[2] === "/items" && Array.isArray(obj?.items)) {
             const addresses = obj.items.filter((x) => x.layer === "current").flatMap((x) => [x.from, x.asker]).filter((x) => x?.kind === "agent" && typeof x.address === "string").map((x) => x.address);
