@@ -31,7 +31,7 @@ import { SettingsStore, resolveLegacyTopologyRigsRoot } from "../domain/user-set
 import { traceTopologyChain } from "../domain/topology-trace.js";
 import { RecapWriteError, writeSeatRecapAt } from "../domain/context-packs/seat-recap-store.js";
 import { resolveLibraryAddress } from "../domain/context-packs/library-address.js";
-import { inferCatalogProject, ProjectReadError, selectCatalogProject } from "../domain/workspace/project-catalog.js";
+import { catalogRigClaims, ProjectReadError, selectCatalogProject } from "../domain/workspace/project-catalog.js";
 import { declaredMissionsRoot } from "../domain/workspace/project-read.js";
 
 interface ComposeBody {
@@ -398,8 +398,8 @@ export function contextPacksRoutes(): Hono {
       }];
       workMeta.set("profile-seat-learned", { altitude: "seat", source: "default" });
     }
-    // Catalog selection uses the shared project selector. Uncatalogued callers
-    // retain workspace.slices_root; naming a mission grants that directory subtree.
+    // Only an explicit project or a unique rig binding selects the catalog.
+    // Other callers keep workspace.slices_root; naming a mission grants that subtree.
     const mission = c.req.query("mission");
     const slice = c.req.query("slice");
     const project = c.req.query("project");
@@ -432,15 +432,15 @@ export function contextPacksRoutes(): Hono {
         install?: { intent?: unknown; context?: unknown } } | null;
       let projectRoot: string;
       try {
-        try {
-          selected = selectCatalogProject(catalogPath, project);
-        } catch (err) {
-          if (!(err instanceof ProjectReadError) || err.code !== "project_required" || project !== undefined) throw err;
-          selected = inferCatalogProject(catalogPath, err, { rigName: rig }, warnings);
-        }
+        const rigProjects = project === undefined && rig
+          ? [...catalogRigClaims(catalogPath, warnings).claims].filter(([, rigs]) => rigs.includes(rig))
+          : [];
+        const projectId = project ?? (rigProjects.length === 1 ? rigProjects[0]![0] : undefined);
+        selected = projectId === undefined ? null : selectCatalogProject(catalogPath, projectId);
         projectRoot = selected?.root ?? workspaceRoot;
         const projectManifestPath = join(projectRoot, "project.yaml");
-        projectManifest = existsSync(projectManifestPath) ? parseYaml(readFileSync(projectManifestPath, "utf-8")) : null;
+        projectManifest = (selected !== null || project !== undefined || slice !== undefined) && existsSync(projectManifestPath)
+          ? parseYaml(readFileSync(projectManifestPath, "utf-8")) : null;
         const declaredId = projectManifest?.id ?? projectManifest?.metadata?.id;
         if (declaredId && (selected?.id ?? project) && declaredId !== (selected?.id ?? project)) {
           throw new ProjectReadError("project_identity_conflict", `Selected project conflicts with project.yaml identity '${declaredId}'`);

@@ -368,6 +368,43 @@ profiles:
     }
   });
 
+  it.each([
+    ["several projects with an unlisted rig", "projects:\n  - { id: alpha, root: ., rigs: [other] }\n  - { id: beta, root: ., rigs: [another] }\n"],
+    ["a scaffolded single-project catalog", "projects:\n  - { id: local, root: . }\n"],
+    ["workspace.yaml without projects", "version: 1\n"],
+    ["an empty catalog", "projects: []\n"],
+    ["several bindings for the same rig", "projects:\n  - { id: alpha, root: ., rigs: [walk] }\n  - { id: beta, root: ., rigs: [walk] }\n"],
+  ])("keeps workspace.slices_root for a mission atom with %s", async (_name, catalog) => {
+    const savedWorkspace = process.env["OPENRIG_WORKSPACE_ROOT"];
+    const savedSlices = process.env["OPENRIG_WORKSPACE_SLICES_ROOT"];
+    const savedCatalog = process.env["OPENRIG_WORKSPACE_CATALOG_PATH"];
+    try {
+      const workspace = join(tmp, "workspace");
+      const mission = join(workspace, "custom-missions", "release-x");
+      mkdirSync(mission, { recursive: true });
+      writeFileSync(join(workspace, "workspace.yaml"), catalog);
+      writeFileSync(join(mission, "NOTES.md"), "# Custom mission\nUse the configured slices root");
+      writeFileSync(join(libRoot, "packs", "world", "manifest.yaml"), MANIFEST + `  - { id: custom-mission, address: "mission:NOTES.md", taxonomy: mission, situations: [fresh], purpose: width, order: 50, priority: core }\n`);
+      process.env["OPENRIG_WORKSPACE_ROOT"] = workspace;
+      process.env["OPENRIG_WORKSPACE_SLICES_ROOT"] = join(workspace, "custom-missions");
+      process.env["OPENRIG_WORKSPACE_CATALOG_PATH"] = join(workspace, "workspace.yaml");
+      const res = await app.request(url("situation=fresh&runtime=codex&rig=walk&seat=s1&mission=release-x"));
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.pieces.find((piece: { atomId: string }) => piece.atomId === "custom-mission")).toMatchObject({
+        text: "# Custom mission\nUse the configured slices root",
+        provenance: { nominalPath: join(mission, "NOTES.md") },
+      });
+    } finally {
+      if (savedWorkspace === undefined) delete process.env["OPENRIG_WORKSPACE_ROOT"];
+      else process.env["OPENRIG_WORKSPACE_ROOT"] = savedWorkspace;
+      if (savedSlices === undefined) delete process.env["OPENRIG_WORKSPACE_SLICES_ROOT"];
+      else process.env["OPENRIG_WORKSPACE_SLICES_ROOT"] = savedSlices;
+      if (savedCatalog === undefined) delete process.env["OPENRIG_WORKSPACE_CATALOG_PATH"];
+      else process.env["OPENRIG_WORKSPACE_CATALOG_PATH"] = savedCatalog;
+    }
+  });
+
   it("Story 1: an explicit legacy mission/slice adds the conventional project -> mission -> slice SPEC walk with default provenance", async () => {
     const savedWorkspace = process.env["OPENRIG_WORKSPACE_ROOT"];
     const savedSlices = process.env["OPENRIG_WORKSPACE_SLICES_ROOT"];
@@ -422,6 +459,7 @@ profiles:
 
   it.each(["claude", "codex"])("composes %s work from the selected catalog project instead of the workspace's missions", async runtime => {
     const savedWorkspace = process.env["OPENRIG_WORKSPACE_ROOT"];
+    const savedSlices = process.env["OPENRIG_WORKSPACE_SLICES_ROOT"];
     const savedCatalog = process.env["OPENRIG_WORKSPACE_CATALOG_PATH"];
     try {
       const workspace = join(tmp, "workspace");
@@ -430,6 +468,12 @@ profiles:
       const slice = join(mission, "slices", "10-work-install");
       mkdirSync(workspace, { recursive: true });
       mkdirSync(slice, { recursive: true });
+      const legacyMission = join(workspace, "missions", "release-x");
+      const legacySlice = join(legacyMission, "slices", "10-work-install");
+      mkdirSync(legacySlice, { recursive: true });
+      writeFileSync(join(workspace, "SPEC.md"), "# Legacy project");
+      writeFileSync(join(legacyMission, "SPEC.md"), "# Legacy mission");
+      writeFileSync(join(legacySlice, "SPEC.md"), "# Legacy slice");
       writeFileSync(join(workspace, "workspace.yaml"), `projects:\n  - id: selected\n    root: ${project}\n    rigs: [r1]\n  - id: other\n    root: ${workspace}\n    rigs: [other]\n`);
       writeFileSync(join(project, "project.yaml"), "metadata: { id: selected }\ninstall: { intent: README.md }\nmissions: { root: work }\n");
       writeFileSync(join(project, "README.md"), "# Selected project");
@@ -448,6 +492,7 @@ profiles:
 `);
       lib.scan();
       process.env["OPENRIG_WORKSPACE_ROOT"] = workspace;
+      process.env["OPENRIG_WORKSPACE_SLICES_ROOT"] = join(workspace, "missions");
       process.env["OPENRIG_WORKSPACE_CATALOG_PATH"] = join(workspace, "workspace.yaml");
       for (const selection of ["project=selected", "rig=r1&seat=s1"]) {
         const res = await app.request(url(`situation=fresh&runtime=${runtime}&profile=work&mission=release-x&slice=10-work-install&${selection}`));
@@ -459,12 +504,18 @@ profiles:
           join(project, "README.md"), join(mission, "SPEC.md"), join(slice, "SPEC.md"),
         ]);
       }
-      const ambiguous = await app.request(url(`situation=fresh&runtime=${runtime}&mission=release-x&slice=10-work-install`));
-      expect(ambiguous.status).toBe(422);
-      expect(await ambiguous.json()).toMatchObject({ error: "project_required" });
+      const legacy = await app.request(url(`situation=fresh&runtime=${runtime}&mission=release-x&slice=10-work-install`));
+      expect(legacy.status).toBe(200);
+      const body = await legacy.json();
+      expect(body.pieces.filter((piece: { atomId: string }) => piece.atomId.startsWith("legacy-default-")).map((piece: { text: string }) => piece.text)).toEqual(["# Legacy project", "# Legacy mission", "# Legacy slice"]);
+      const missing = await app.request(url(`situation=fresh&runtime=${runtime}&mission=release-x&slice=10-work-install&project=absent`));
+      expect(missing.status).toBe(422);
+      expect(await missing.json()).toMatchObject({ error: "project_not_found" });
     } finally {
       if (savedWorkspace === undefined) delete process.env["OPENRIG_WORKSPACE_ROOT"];
       else process.env["OPENRIG_WORKSPACE_ROOT"] = savedWorkspace;
+      if (savedSlices === undefined) delete process.env["OPENRIG_WORKSPACE_SLICES_ROOT"];
+      else process.env["OPENRIG_WORKSPACE_SLICES_ROOT"] = savedSlices;
       if (savedCatalog === undefined) delete process.env["OPENRIG_WORKSPACE_CATALOG_PATH"];
       else process.env["OPENRIG_WORKSPACE_CATALOG_PATH"] = savedCatalog;
     }
