@@ -47,6 +47,7 @@ import { getSelfHostId } from "./hosts/fanout-contract.js";
 import { stagedPullGroups } from "./queue-pull.js";
 import { describeCheckIn, readWakeOutcome, type MemberCheckIn } from "./connection-contract.js";
 import { isHumanSeatSessionRef, parseSessionName } from "./session-name.js";
+import { workflowHumanDestination, type WorkflowHumanDestination } from "./workflow-human-destination.js";
 import type { SeatEvidence } from "./seat-evidence.js";
 
 export const STUCK_SWEEP_INTERVAL_KEY = "queue.stuck_sweep_interval_seconds";
@@ -475,6 +476,9 @@ export interface StuckSweepDeps {
   /** The agent a confirmed-missing session's finding goes to first. Injectable for tests;
    *  default reads agents.operator_session. */
   resolveRecoveryAgentSeat?: () => string | null;
+  /** The registered person a finding goes to when nobody in a seat's own line can take it (workflowHumanDestination, as a
+   *  compaction recovery notice's fallback uses). Injectable for tests; default reads the workspace's person. */
+  resolvePerson?: WorkflowHumanDestination;
   /** Where that finding goes next, before the stuck row's creator: the wake ladder's own
    *  floor. Injectable for tests; default reads workspace.operator_seat_name. */
   resolveOperatorSeat?: () => string | null;
@@ -2291,7 +2295,19 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       const chosen = choices.findIndex((seat) => !!seat && seat !== c.route && !isMachinerySession(seat)
         && !sessionMissing(seat) && deps.queueRepo.acceptsDestination(seat) && !isBoundTerminalSeat(deps.db, seat));
       if (chosen < 0) {
-        c.why += `; ${c.route} declares no delegation parent or escalates_to, and its creator and the operator agent (agents.operator_session) are each unset, missing, this seat, OpenRig's own machinery, a terminal seat or not an address this queue takes, so this finding stays addressed to it`;
+        const nobody = `; ${c.route} declares no delegation parent or escalates_to, and its creator and the operator agent (agents.operator_session) are each unset, missing, this seat, OpenRig's own machinery, a terminal seat or not an address this queue takes`;
+        // Nobody in the seat's own line can act on it, so its person can, as a compaction recovery notice falls through to the
+        // registered person (#5110), by the same resolution. Only when the person can't be resolved does it stay with the seat.
+        let person: string | null = null;
+        let unresolved = "";
+        try { person = workflowHumanDestination(deps.resolvePerson); }
+        catch (error) { unresolved = error instanceof Error ? error.message : String(error); }
+        if (person && person !== c.route && deps.queueRepo.acceptsDestination(person)) {
+          c.why += `${nobody}, so this finding goes to the registered person, ${person}`;
+          c.route = person;
+          return;
+        }
+        c.why += `${nobody}, and the registered person ${person ? `(${person}) isn't an address this queue takes` : `couldn't be resolved${unresolved ? ` (${unresolved})` : ""}`}, so this finding stays addressed to it`;
         return;
       }
       c.why += `; ${c.route} declares no delegation parent or escalates_to, so this finding goes to ${choices[chosen]}, ${FAILED_WAKE_ROUTE_RULES[chosen]}`;
