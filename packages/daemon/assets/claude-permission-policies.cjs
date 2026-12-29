@@ -48,7 +48,7 @@ const RECEIVING_AGENT_NO_ASK = ["Bash(rig seat decide-permission:*)"];
 // command's options that take no value. The argument walk skips values of all other options, including a value that
 // looks like the read flag (`--reason --plan`), and accepts joined values (`--reason=why --plan`).
 const LIFECYCLE_READ_FLAGS = {
-  "up": { read: "--plan", flags: ["--non-interruptive", "--no-non-interruptive", "--yes", "--existing", "--json"] },
+  "up": { read: "--plan", flags: ["--non-interruptive", "--no-non-interruptive", "--yes", "--existing", "--skip-version-check", "--json"] },
   "launch": { read: "--plan", flags: ["--json"] },
   "bootstrap": { read: "--plan", flags: ["--yes", "--skip-version-check", "--force", "--json"] },
   "bundle install": { read: "--plan", flags: ["--non-interruptive", "--no-non-interruptive", "--yes", "--skip-version-check", "--force", "--json"] },

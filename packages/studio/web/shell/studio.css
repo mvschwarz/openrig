@@ -890,6 +890,13 @@ openrig-shell[narrow] .fl-table .fl-changed{display:none}
 .ap-thumb .ap-initial{color:var(--or-muted);font-weight:400}
 .ap-section + .ap-section{margin-top:8px}
 .ap-section .ap-cat{display:none}   /* the heading says it */
+/* Apps this Studio ships that are off: one row each, its name, Turn on, and what happened beside it. */
+.ap-offsec{margin-top:24px}
+.ap-offlist{list-style:none;margin:8px 0 0;padding:0;display:flex;flex-direction:column;gap:6px}
+.ap-offrow{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:8px 12px;border:1px solid var(--or-line);border-radius:var(--or-radius-card)}
+.ap-offname{flex:1 1 12ch;min-width:0;font-weight:600}
+.ap-offrow > .ap-msg{flex-basis:100%}
+.ap-offrow .or-btn[aria-disabled="true"]{opacity:.6;cursor:progress}
 .ap-cardhead{display:flex;align-items:baseline;justify-content:space-between;gap:8px;min-width:0}
 .ap-name{margin:0;min-width:0;font:500 var(--or-list-title-size)/var(--or-list-title-lh) var(--or-sans);overflow-wrap:anywhere}
 .ap-cat{flex:none;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}

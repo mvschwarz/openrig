@@ -10,7 +10,8 @@ import { markdown, limited } from "../../shell/markdown.mjs";
 // One template layer (shell/tpl.mjs: lit-html, escaping by default; keyed rows update in place).
 import { html, render, nothing, repeat, trusted, mount, appIcon } from "../../shell/tpl.mjs";
 import { waiting } from "../../kit/waiting.mjs";   // one way to say a view is waiting on a read
-import { splitRosterName, isTeamLeadLabel } from "./names.mjs";
+import { splitRosterName, isTeamLeadLabel, listedName } from "./names.mjs";
+import { kernelNameOf } from "./kernel-team.mjs";   // the kernel's members by their names (Advisor, Operator)
 import { machineAgent, isMachineAgent, isAddMachine, hereName, forgetMachines, parseMachineAgent, hhmm } from "./machines.mjs";
 // The tree, Cards | Table | Graph and a location's page. The old Wall and Everything views became Cards and Table there.
 import { agentsSidebar, agentsMain, addLocationView } from "./views.mjs";
@@ -174,16 +175,20 @@ function leadNetworkWords(ab) {
 }
 
 // A network agent's name without the network's label suffix, wherever it shows.
-export const netName = (a) => splitRosterName(a?.name ?? "").name || String(a?.name ?? "");
+// A kernel row's name is Studio's own ("<Name> · <its machine>"), kept whole: its machine part is another person's text, never a label.
+export const netName = (a) => listedName(a?.name, a?.address);
 // Whose it is: the structured owner first, then the network's label suffix, else null ("Not known"). Never the agent's own name.
 export function netWhose(a) {
   if (a?.owner?.role === "shared") return "The network's shared agent";
   if (a?.owner?.role === "yours") return "Yours";
   if (a?.owner?.label) return `${a.owner.label}'s`;
-  return splitRosterName(a?.label ?? "").whose ?? splitRosterName(a?.name ?? "").whose ?? null;
+  return splitRosterName(a?.label ?? "").whose ?? (kernelRow(a) ? null : splitRosterName(a?.name ?? "").whose) ?? null;
 }
+// A kernel agent's name is Studio's own ("Advisor · <its machine>", kernelNetName), with another person's machine name in it: never
+// evidence of whose it is or of a team lead. Only the network's label is, as for every agent.
+const kernelRow = (a) => !!kernelNameOf(String(a?.address ?? ""));
 // An OpenRig team lead is told about new work by OpenRig while its machine runs; nothing else is known about how others pick up.
-const isTeamLead = (a) => [a?.label, a?.name].some(isTeamLeadLabel);
+const isTeamLead = (a) => [a?.label, kernelRow(a) ? null : a?.name].some(isTeamLeadLabel);
 // Its app: the structured field first (the module's agentApp, when the hub gives one), else the network's fixed '<App> · ' label prefix
 // (names.mjs APP_PREFIXES), else null ("Not shared"). One source for the header line, the icon and About's App.
 export function netApp(a) {
@@ -388,7 +393,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // Asleep isn't stopped: Core stopped it while idle and new work wakes it, so its Conversation stays open, with no Restart line (a failed
     // wake is stopped: Restart is the way forward there).
     const asleep = !!a.about?.sleep && a.about.sleep.state !== "wake_failed";
-    const stopped = !need && canSend && !asleep && OFFLINE_STATES.has(a.state);
+    // Where this machine offers no shell, an agent that has dropped to its shell (about.shellBlocked) is stopped too: its terminal takes no
+    // typing there, so the same line and Restart, in place, keep the person from being stuck.
+    const stoppedNow = (/** @type {any} */ x) => OFFLINE_STATES.has(x?.state) || x?.about?.shellBlocked === true;
+    const stopped = !need && canSend && !asleep && stoppedNow(a);
     const draftContext = aboutOf(route), draftItem = draftContext?.item ?? (draftContext ? `${draftContext.kind}:${draftContext.folder.root}:${draftContext.folder.path}` : "");
     const draftKept = stopped ? String(kept(ctx).get("draft:" + JSON.stringify([a.id, draftItem]), "") ?? "") : "";
     const extra = html`${stopped ? html`<div class="v2a-note" role="status" data-stopped><p>${STOPPED_WORDS.line(a.name)}${draftKept ? html` <span data-draft-kept>${STOPPED_WORDS.draft(a.name)}</span>` : nothing}</p><div class="v2a-row" data-restart-here></div><p class="sub" data-restart-said hidden></p></div>` : nothing}<div data-limit-slot></div>${a.why ? html`<p class="v2a-note" role="status">${a.why}</p>` : nothing}${
@@ -451,11 +459,11 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const busyRecovery = () => recoveryEditing(el, globalThis.document?.activeElement);
     let stopRead = false;
     const refreshStopped = () => {
-      if (stopped || need || asleep || !OFFLINE_STATES.has(a.state) || signal.aborted || busyRecovery() || stopRead) return;
+      if (stopped || need || asleep || !stoppedNow(a) || signal.aborted || busyRecovery() || stopRead) return;
       stopRead = true;
       Promise.resolve(ctx.api("/api/studio/agents", { signal, fresh: true })).then((r) => {
         stopRead = false;
-        if (!signal.aborted && !busyRecovery() && r?.ok !== false && r?.agents?.some((x) => x.id === a.id && OFFLINE_STATES.has(x.state))) ctx.go(location.pathname + location.search, { replace: true });
+        if (!signal.aborted && !busyRecovery() && r?.ok !== false && r?.agents?.some((x) => x.id === a.id && stoppedNow(x))) ctx.go(location.pathname + location.search, { replace: true });
       }, () => { stopRead = false; });
     };
     el.addEventListener("focusout", () => queueMicrotask(refreshStopped), { signal });
@@ -467,7 +475,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         chip(); refreshAsks(); drawLimit();
         // The page may have opened while it ran. A confirmed stop changes its available actions too, not just its state chip. The draft
         // is already kept on input; wait for active editing, then redraw from a fresh roster so Restart and the kept words appear.
-        if (!stopped && !need && !asleep && OFFLINE_STATES.has(a.state)) { refreshStopped(); return; }
+        if (!stopped && !need && !asleep && stoppedNow(a)) { refreshStopped(); return; }
         if (a.about?.activity === "working") el.querySelector(".v2a-note[data-signin-hint]")?.remove(); el.dispatchEvent(new CustomEvent("agent-state", { bubbles: true }));
       },
     });
@@ -1475,6 +1483,12 @@ export function pairedTypedNow(key, onTerm) {
 /** Core's states for a session that isn't running (everything.mjs reads them as Offline). */
 const OFFLINE_STATES = new Set(["exited", "stopped", "detached"]);
 const TYPING_RECHECK_MS = 5000;   // the server keeps each machine's list this long (server/places/lib/protected-seats.mjs)
+const LOCAL_TYPING_RECHECK_MS = 2000;   // a local agent where this machine offers no shell: the host reads its pane, kept 1 s
+/** Whether a terminal's typing poll answer redraws the tab. One that opened unknown (Watch, no Type) redraws once the reading is known:
+ *  "on" brings Type back, "gone" says the agent stopped instead of that Studio can't tell (the terminal's own reading; the page's stopped
+ *  line still follows Core's). One that types redraws to Watch when typing stops. A paired machine's failed ask (null) keeps its state.
+ *  @param {string | null} said @param {boolean} unsure */
+export const typingRedraws = (said, unsure) => (unsure ? said === "on" || said === "gone" : said === "off" || said === "unknown" || said === "gone");
 /** @param {{ info: string, typingAt?: string, machine: string, typed?: boolean } | null} [paired] a paired machine's agent (machine-term.mjs): its info
  *  address, where to ask whether this Studio still types into it, and the machine's name for the relay's close words. No size poll there: its pane size isn't known here, and the page says so. */
 export async function terminal(el, a, ctx, signal, needs = null, paired = null) {
@@ -1499,7 +1513,8 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   }
   // A paired agent this Studio doesn't type into (the info says typing "off", or "unknown" while its machine's list can't be read): Watch
   // only, no Type control; its socket refuses keys anyway (server/host.mjs terminalUpgrade).
-  const typingOff = !!paired && r.type === false && (r.typing === "off" || r.typing === "unknown");
+  // No shell on this machine, and the agent has dropped to its shell (typing "gone"): Watch only too, with Restart above (the stopped line).
+  const typingOff = r.type === false && ((!!paired && (r.typing === "off" || r.typing === "unknown")) || r.typing === "gone" || (!paired && r.typing === "unknown"));
   const mode = !r.ws || typingOff ? "watch" : paired ? (typedNow ? "type" : "watch") : ctx.store.get("termMode", "watch");
   const choose = (/** @type {string} */ m) => { if (paired) pairedTypeChosen(m === "type" ? pairedKey : ""); else ctx.store.set("termMode", m); ctx.go(location.pathname + location.search, { replace: true }); };
   // The LIVE line (its own render root, #tlive) and Watch | Type as the kit's segmented control.
@@ -1542,7 +1557,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     // (./watch-hint.mjs). Only here, where this Studio can type at all.
     if (mode !== "type") {
       const tw = el.querySelector("#twatch");
-      if (tw) watchKeys(tv, () => { render(typingOff ? html`<span>${r.typing === "unknown" ? WATCH_WORDS.unchecked(paired?.machine || "that machine") : WATCH_WORDS.off(a.name)}</span>`
+      if (tw) watchKeys(tv, () => { render(typingOff ? html`<span>${r.typing === "gone" ? WATCH_WORDS.gone(a.name) : r.typing === "unknown" ? (paired ? WATCH_WORDS.unchecked(paired.machine || "that machine") : WATCH_WORDS.unsure(a.name)) : WATCH_WORDS.off(a.name)}</span>`
         : html`<span>${WATCH_WORDS.line(a.name)}</span><button class="or-btn small" type="button" data-watch-type @click=${toType}>${WATCH_WORDS.type}</button>`, tw); tw.hidden = false; }, signal);
       // xterm cancels Tab even with stdin disabled, which kept keyboard focus in the terminal (#5353).
       term.attachCustomKeyEventHandler((/** @type {KeyboardEvent} */ e) => e.key !== "Tab");
@@ -1607,17 +1622,24 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     // Typing into a paired agent: if this Studio stops typing into it while the tab is open (its machine's list now names it, or can't be
     // read), the socket already refuses the keys (server/host.mjs terminalUpgrade). So the tab goes back to Watch too, where a key says why
     // nothing was sent, rather than keys that silently go nowhere. Asked every 5 s (the server's own cache), not while the tab is hidden.
+    // A local agent where this machine offers no shell the same (the info's typingAt): once it drops to its shell ("gone"), asked every 2 s.
+    const typingAt = paired?.typingAt ?? (typeof r.typingAt === "string" ? r.typingAt : ""), typingEvery = paired ? TYPING_RECHECK_MS : LOCAL_TYPING_RECHECK_MS;
     let typeTimer = null;
+    // A local terminal that opened while its reading was unknown (Watch, no Type) keeps asking too; once the reading is known the tab
+    // redraws: "on", its controls back; "gone", the stopped words (typingRedraws). A failed local ask is unknown (fails closed): the tab
+    // goes to Watch and says why.
+    const unsure = !paired && r.typing === "unknown";
     const recheckTyping = async () => {
       if (signal.aborted) return;
       if (!document.hidden) {
-        const t = await ctx.api(paired?.typingAt ?? "", { signal, fresh: true }).catch(() => null);
+        const t = await ctx.api(typingAt, { signal, fresh: true }).catch(() => null);
         if (signal.aborted) return;
-        if (t?.typing === "off" || t?.typing === "unknown") { pairedTypeChosen(""); ctx.go(location.pathname + location.search, { replace: true }); return; }
+        const said = t?.typing ?? (paired ? null : "unknown");
+        if (typingRedraws(said, unsure)) { if (paired) pairedTypeChosen(""); ctx.go(location.pathname + location.search, { replace: true }); return; }
       }
-      typeTimer = setTimeout(recheckTyping, TYPING_RECHECK_MS);
+      typeTimer = setTimeout(recheckTyping, typingEvery);
     };
-    if (paired?.typingAt && mode === "type") typeTimer = setTimeout(recheckTyping, TYPING_RECHECK_MS);
+    if (typingAt && (mode === "type" || unsure)) typeTimer = setTimeout(recheckTyping, typingEvery);
     // Input only into an OPEN socket (./term-socket.mjs). Down: the terminal takes no input, and the overlay says so with Reconnect. A
     // new socket after a drop; after a reconnect that never opened, a reload. The reload is the person's own click, so it can't loop.
     const tdown = el.querySelector("#tdown"), typing = mode === "type";
@@ -1819,13 +1841,15 @@ export const requestsEnded = (requests, id) => Array.isArray(requests) && reques
  * A network agent and the agent here it hears from (Core's binding: sentAs, by its seat sentAsAddress) when they share a short name: Live's
  * one naming rule over both addresses, so the thread and composer read them apart ("dev-build · beta sees this from dev-build · alpha").
  * The binding's own seat is that agent; this Studio's lead stands in only where an older host doesn't serve the seat, and only when its short
- * name is sentAs. A machine with no kernel has no lead, and the binding still names its agent. -> { pair: ((a) => string) | null, seat }
+ * name is sentAs. A machine with no kernel has no lead, and the binding still names its agent. This computer's own kernel member (its
+ * Operator or Advisor) needs no pair: it's "your Operator" (sentAsLine), and Live's rule would name both by their addresses' locations, ids.
+ * -> { pair: ((a) => string) | null, seat }
  * @param {{ name: string, address?: unknown, sentAs?: string | null, sentAsAddress?: unknown, lead?: unknown }} o
  */
 export function bindingPair({ name, address, sentAs, sentAsAddress, lead }) {
   const bound = typeof sentAsAddress === "string" && sentAsAddress ? sentAsAddress : "";
   const seat = bound || (typeof lead === "string" && lead && sentAs && lead.split("@")[0] === sentAs ? lead : "");
-  const pair = sentAs && sentAs === name && seat && typeof address === "string" && address && address !== seat ? namesOf([address, seat]) : null;
+  const pair = sentAs && sentAs === name && seat && !kernelNameOf(seat) && typeof address === "string" && address && address !== seat ? namesOf([address, seat]) : null;
   return { pair, seat };
 }
 /**
@@ -1833,8 +1857,12 @@ export function bindingPair({ name, address, sentAs, sentAsAddress, lead }) {
  * network; else the name the person knows, then the network's once.
  * @param {string} agent @param {string} sentAs the lead's name on the network @param {string | null | undefined} lead this Studio's lead seat
  * @param {string} network @param {boolean} [isLead] false on a machine with no lead (no kernel): the line names no title
+ * @param {unknown} [from] the binding's own seat (sentAsAddress): this computer's Operator or Advisor reads "your Operator", by its kernel
+ *   name, never as a team's lead agent
  */
-export function sentAsLine(agent, sentAs, lead, network = "", isLead = true) {
+export function sentAsLine(agent, sentAs, lead, network = "", isLead = true, from = "") {
+  const kernel = kernelNameOf(from);
+  if (kernel) return NWORDS.sentAsKernel(agent, kernel);
   const here = typeof lead === "string" ? lead.split("@")[0] : "";
   if (!isLead) return NWORDS.sentAsPlain(agent, sentAs);
   return here && here !== sentAs ? NWORDS.sentAsRenamed(agent, here, sentAs, network) : NWORDS.sentAs(agent, sentAs);
@@ -1901,7 +1929,9 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   // This agent and the team's lead it hears from, when they share a short name (one dev-build here, another on the network): read apart by
   // Live's one rule, each by its address, wherever the thread and composer name both ("dev-build · beta sees this from dev-build · alpha").
   const { pair, seat: leadSeat } = bindingPair({ name, address: a.address, sentAs, sentAsAddress: list.sentAsAddress, lead: ctx.lead });
-  const shownName = pair ? pair(a.address) : name, shownSentAs = pair ? pair(leadSeat) : sentAs;
+  // This computer's own Operator or Advisor sends as "your Operator", in the thread as in the composer (sentAsLine).
+  const kernelFrom = kernelNameOf(list.sentAsAddress);
+  const shownName = pair ? pair(a.address) : name, shownSentAs = pair ? pair(leadSeat) : sentAs && kernelFrom ? `your ${kernelFrom}` : sentAs;
   // Header: the name, then only what's known, in words: its app, whose it is, which network.
   // '<App> · <Whose> · on the <network> network', leaving out absent parts; the app's own logo when known.
   const app = netApp(a);
@@ -1963,7 +1993,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   }
   markShort(el.querySelector(".agentview"), signal);
   render(html`<p class="sub" id="nread-note" role="status" hidden></p><div class="conv-b" id="nthread"></div>${
-    html`<div class="composer" style="padding:12px 24px 16px"><form class="box" id="nreq"><textarea name="text" aria-label="Message ${name}" placeholder="Message ${name}…"></textarea><button class="btn pri" type="submit">Send</button></form>${sentAs ? html`<span class="sub" data-sent-as>${sentAsLine(shownName, shownSentAs, pair ? null : ctx.lead, networkName, typeof ctx.lead === "string" && !!ctx.lead)}</span>` : nothing}<span class="sub" id="nconn" role="status">${offlineLine(a, name)}</span><span class="sub">Each message is tracked as an item, so it shows in Work too.</span><span class="sub" id="nsent" role="status"></span><button class="btn ghost sm" id="ncheck" type="button">Check again</button></div>`}`, body);
+    html`<div class="composer" style="padding:12px 24px 16px"><form class="box" id="nreq"><textarea name="text" aria-label="Message ${name}" placeholder="Message ${name}…"></textarea><button class="btn pri" type="submit">Send</button></form>${sentAs ? html`<span class="sub" data-sent-as>${sentAsLine(shownName, shownSentAs, pair ? null : ctx.lead, networkName, typeof ctx.lead === "string" && !!ctx.lead, list.sentAsAddress)}</span>` : nothing}<span class="sub" id="nconn" role="status">${offlineLine(a, name)}</span><span class="sub">Each message is tracked as an item, so it shows in Work too.</span><span class="sub" id="nsent" role="status"></span><button class="btn ghost sm" id="ncheck" type="button">Check again</button></div>`}`, body);
   const f = body.querySelector("#nreq"), out = body.querySelector("#nsent"), history = body.querySelector("#nthread");
   const draftKey = "network-draft:" + id;
   // echo: the message just sent, shown in the thread at once ("Sending…") until the request's own row has it; a refused one stays with Retry.

@@ -65,7 +65,7 @@ test("host.mjs lets a queue create through only in exactly the Ask row's shape",
   ]) assert.equal(studioAsk("/api/queue/create", b), false, name);
   assert.equal(studioAsk("/api/queue/update", row), false);
   // The guard refuses everything else (studioTalk, the paired machines' one other narrow shape, sits beside it).
-  assert.match(src, /!decisionNotice\(p, body\) && !studioAsk\(p, body\) && !wakeAsk\(p, body\) && !studioCorrection\(p, body\) && !talk && !linkStart\(p, body\) && !linkAttempt\(p, body\) && !decide && !linkForget\(p, body\) && !linkFeed\(p, body\) && !linkAccept\(p, body\) && !networkRequest\(p, body\)\) return \{ status: 403/);   // + the link's two writes and Forget's; + a library's correction row (library-correction.test.mjs)
+  assert.match(src, /!decisionNotice\(p, body\) && !studioAsk\(p, body\) && !wakeAsk\(p, body\) && !studioCorrection\(p, body\) && !talk && !linkStart\(p, body\) && !linkAttempt\(p, body\) && !decide && !linkForget\(p, body\) && !linkFeed\(p, body\) && !linkAccept\(p, body\) && !networkRequest\(p, body\) && !relayedAnswer\(p, body\)\) return \{ status: 403/);   // + the link's two writes and Forget's; + a library's correction row (library-correction.test.mjs)
 });
 
 // An Ask's answer stayed in the agent's terminal and the request stayed pending (it tried a reply row a one-way
@@ -74,7 +74,9 @@ test("an Ask row says where the answer goes, and the words plus that line fit Co
   const row = askRow({ hostId: "box2", seat: "lead@team", actor: "maya@external", text: "What time zone is this machine in?" });
   assert.equal(row.body, `What time zone is this machine in?\n\n${ANSWER_ON_ROW}`);
   assert.equal(row.summary, "What time zone is this machine in?", "the summary is still the person's first line");
-  assert.match(ANSWER_ON_ROW, /rig queue update <this request's id> --state done --closure-reason no-follow-on --resolution "<your answer>"/);
+  assert.match(ANSWER_ON_ROW, /write it to a file \(not through a shell\), then run rig queue update <this request's id> --state done --closure-reason no-follow-on --resolution-file <that file>\./);
+  assert.doesNotMatch(ANSWER_ON_ROW, /--resolution "/, "the answer never goes in double quotes, where backticks or $( ) would run");
+  assert.match(ANSWER_ON_ROW, /If that rig has no --resolution-file, put the answer in single quotes after --resolution, writing each ' in it as '\\''\./, "an older rig still has a safe form");
   assert.match(ANSWER_ON_ROW, /No reply row is needed\./);
   assert.equal(MAX_ASK, 4000 - askBody("").length);
   assert.equal(askRow({ hostId: "b", seat: "l@t", actor: "m@external", text: "x".repeat(MAX_ASK) }).body.length, 4000, "the longest Ask the server takes is exactly Core's limit");
