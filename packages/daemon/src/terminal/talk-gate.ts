@@ -39,8 +39,9 @@ export interface TalkProbe {
   /** The pane's visible screen, or null when it can't be read. */
   screen(): Promise<string | null>;
   /** The agent's composer input as Core's composer reader sees it (session-transport inspectComposerInput: the input box at the cursor,
-   *  a dim suggestion left out): "" when it's empty, its text, or null when it can't be read. Optional: without it, "unknown". */
-  composer?(): Promise<string | null>;
+   *  a dim suggestion left out): "" when it's empty, its text, or null when it can't be read. Optional: without it, "unknown". With the
+   *  text, `at` is where the cursor sits in it (where typing lands), or null when that can't be read; a bare string is the text alone. */
+  composer?(): Promise<string | { text: string; at: number | null } | null>;
   /** When the pane last wrote output to this viewer on its own (ms, the broker's stream; OutputClock leaves out the echo of this viewer's
    *  own input), or null when unknown. Optional: a Codex answer streaming draws no "esc to interrupt" row after its first moments, so
    *  recent output is how Talk knows it's working. */
@@ -169,9 +170,17 @@ export class TalkGate {
   }
 
   private async screen(): Promise<string | null> { return this.probe.screen().catch(() => null); }
-  private async composer(): Promise<string | null> {
+  /** The composer as read, untrimmed, with its cursor (null when that can't be read). */
+  private async composerRead(): Promise<{ text: string; at: number | null } | null> {
     const t = await (this.probe.composer?.() ?? Promise.resolve(null)).catch(() => null);
-    return t === null ? null : t.trim();
+    if (t === null || t === undefined) return null;
+    if (typeof t === "string") return { text: t, at: null };
+    const at = Number.isInteger(t.at) && t.at! >= 0 && t.at! <= t.text.length ? t.at : null;
+    return { text: String(t.text), at };
+  }
+  private async composer(): Promise<string | null> {
+    const r = await this.composerRead();
+    return r === null ? null : r.text.trim();
   }
 
   private async enter(line: string | null): Promise<TalkDecision> {
@@ -295,11 +304,14 @@ export class TalkGate {
         if (line === null && unknownHere) return { ok: false, why: "unchecked" };
         let submits = line;
         if (line === null && tail !== "") {
-          // The composer before this frame, with what this frame typed after it. Unreadable, it's never taken as known empty: Enter checks what
-          // the screen shows (enter(null)), as before the fold, so ordinary words still go (fail open). Only the
-          // leave and suspend keys and shell input are refused, and a known composer still catches "/exit" typed after it.
-          const base = (await this.composer()) ?? promptRowText(await this.screen());
-          submits = base === null ? null : base + tail;
+          // The composer before this frame, with what this frame typed put where it lands: at the cursor when the reader says where that is
+          // ("ls", Home, "!" submits "!ls"; CodeRabbit on #5770), else at its end, as before. Unreadable, it's never taken as known empty:
+          // Enter checks what the screen shows (enter(null)), so ordinary words still go (fail open). Built from the untrimmed text ("/ " then
+          // "exit" is "/ exit"), and only its start is trimmed to judge it, as the composer read was.
+          const read = await this.composerRead();
+          const base = read?.text ?? promptRowText(await this.screen());
+          const at = read?.at ?? base?.length ?? 0;
+          submits = base === null ? null : (base.slice(0, at) + tail + base.slice(at)).trimStart();
         }
         const d = await this.enter(submits);
         tail = "";

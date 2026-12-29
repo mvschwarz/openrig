@@ -323,7 +323,8 @@ export function registerTerminalWs(
             composer: async () => {
               if (typeof tmux.captureSessionComposerSnapshot !== "function") return null;
               const input = inspectComposerInput(await tmux.captureSessionComposerSnapshot(sessionName));
-              return input.state === "empty" ? "" : input.state === "text" ? input.rows.join("\n") : null;
+              // With where its cursor is, so Talk checks a frame's text where it lands (CodeRabbit on #5770).
+              return input.state === "empty" ? { text: "", at: 0 } : input.state === "text" ? { text: input.rows.join("\n"), at: input.cursorIndex ?? null } : null;
             },
           });
           let b: TerminalSessionBroker;

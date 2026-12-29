@@ -184,6 +184,8 @@ export interface ComposerInput {
   /** Conservative visible capacity of the recognized Codex fullscreen composer. */
   pasteViewport?: { columns: number; rows: number };
   cursor?: ComposerSnapshot["cursor"];
+  /** Where the cursor sits in `rows.join("\n")`: where typing lands. Absent when it can't be placed (a cursor inside a wide character). */
+  cursorIndex?: number;
   unknownReason?: string;
   suggestionRows?: string[];
   frame?: string;

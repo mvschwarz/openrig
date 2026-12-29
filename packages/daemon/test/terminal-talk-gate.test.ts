@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { describe, expect, it } from "vitest";
 import { OutputClock, TalkGate, TALK_WORDS, talkLine, type TalkProbe } from "../src/terminal/talk-gate.js";
 import { composerShellMode } from "../src/domain/composer-prompts.js";
+import { inspectComposerInput } from "../src/domain/session-transport.js";
 import { readTerminalMode, writeTerminalMode } from "../src/domain/terminal/terminal-mode.js";
 
 // Claude Code's composer as tmux captures it (Claude Code 2.1.356): the input line between two rules, a footer under them.
@@ -555,6 +556,50 @@ describe("CodeRabbit on #5770", () => {
     expect((await g.admit({ type: "text", text: "a" })).ok).toBe(false);   // held
     g.bypassed();
     expect(await g.admit({ type: "text", text: "hello" })).toEqual({ ok: true });
+  });
+});
+
+describe("TalkGate: typing after an unknown line lands at the composer's cursor (CodeRabbit on #5770, second round)", () => {
+  it("with the cursor read, what a frame types is checked where it lands: ls, Home, ! is !ls; /xit, Home, Right, e is /exit", async () => {
+    const g = new TalkGate({ ...probe({ screen: composer("❯ ls") }), composer: async () => ({ text: "ls", at: 0 }) });
+    expect(await g.admit({ type: "keys", keys: ["Home"] })).toEqual({ ok: true });   // the cursor moved: this viewer's line is unknown
+    expect(await g.admit({ type: "text", text: "!\r" })).toEqual({ ok: false, why: "bang" });
+    const h = new TalkGate({ ...probe({ screen: composer("❯ /xit") }), composer: async () => ({ text: "/xit", at: 1 }) });
+    expect(await h.admit({ type: "keys", keys: ["Home"] })).toEqual({ ok: true });
+    expect(await h.admit({ type: "keys", keys: ["Right"] })).toEqual({ ok: true });
+    expect(await h.admit({ type: "text", text: "e\r" })).toEqual({ ok: false, why: "leave", key: "/exit" });
+    // Ordinary words typed mid-line still go.
+    const k = new TalkGate({ ...probe({ screen: composer("❯ fix tests") }), composer: async () => ({ text: "fix tests", at: 4 }) });
+    expect(await k.admit({ type: "keys", keys: ["Left"] })).toEqual({ ok: true });
+    expect(await k.admit({ type: "text", text: "the \r" })).toEqual({ ok: true });
+  });
+
+  it("Core's composer reader says where the cursor is in the text: the start, mid-line, the end", () => {
+    const at = (x: number) => inspectComposerInput({ screen: composer("❯ /xit"), cursor: { x, y: 3, width: 80, height: 24 }, inMode: false }, "claude-code");
+    expect(at(2)).toMatchObject({ state: "text", rows: ["/xit"], cursorIndex: 0 });
+    expect(at(3)).toMatchObject({ state: "text", rows: ["/xit"], cursorIndex: 1 });
+    expect(at(6)).toMatchObject({ state: "text", rows: ["/xit"], cursorIndex: 4, cursorAtEnd: true });
+  });
+
+  it("with the cursor unreadable, it's checked at the composer's end as before: ordinary words go, a known /exit is still caught", async () => {
+    const g = new TalkGate({ ...probe({ screen: composer("❯ ls") }), composer: async () => ({ text: "ls", at: null }) });
+    expect(await g.admit({ type: "keys", keys: ["Home"] })).toEqual({ ok: true });
+    expect(await g.admit({ type: "text", text: "!\r" })).toEqual({ ok: true });   // never a refusal for what can't be read
+    const h = new TalkGate({ ...probe({ screen: composer("❯ ") }), composer: async () => "" });
+    expect(await h.admit({ type: "keys", keys: ["Up"] })).toEqual({ ok: true });
+    expect(await h.admit({ type: "keys", keys: ["/", "e", "x", "i", "t", "Enter"] })).toEqual({ ok: false, why: "leave", key: "/exit" });
+  });
+
+  it("the composer's own spaces stay in the line: '/ ' then exit is '/ exit', not /exit", async () => {
+    const g = new TalkGate({ ...probe({ screen: composer("❯ / ") }), composer: async () => "/ " });
+    expect(await g.admit({ type: "keys", keys: ["Up"] })).toEqual({ ok: true });
+    expect(await g.admit({ type: "keys", keys: ["exit", "Enter"] })).toEqual({ ok: true });
+    // Leading spaces are still judged as the line's start: "  " then !ls is refused, as it was.
+    const h = new TalkGate({ ...probe({ screen: composer("❯   ") }), composer: async () => ({ text: "  ", at: 2 }) });
+    expect(await h.admit({ type: "keys", keys: ["Up"] })).toEqual({ ok: true });
+    expect(await h.admit({ type: "keys", keys: ["!", "l", "s", "Enter"] })).toEqual({ ok: false, why: "bang" });
+    expect(await h.admit({ type: "keys", keys: ["Up"] })).toEqual({ ok: true });
+    expect(await h.admit({ type: "keys", keys: ["a", "Enter"] })).toEqual({ ok: true });
   });
 });
 
