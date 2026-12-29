@@ -595,7 +595,7 @@ export function tableTpl(/** @type {any} */ model, /** @type {import("./location
   const who = (/** @type {any} */ r) => html`<span class="v2-who">${cardMark(r.app)}${r.viewOnly ? html`<span data-view-only title=${LWORDS.seenThrough}>${r.name}</span>` : html`<a class="or-row-link" href=${agentHref(ctx, r.id)}>${r.name}</a>`}</span>`;
   const byPod = scope.kind === "rig" || scope.kind === "pod";
   const body = byPod ? podsOf(rows, ctx.lead).flatMap((p) => p.rows.map((r, i) => html`<tr data-agent=${r.id}><td class="v2-pod">${i === 0 ? html`${p.pod || "—"} <span class="v2-dim">${p.rows.length}</span>` : nothing}</td><td>${who(r)}</td><td>${state(r)}</td><td class="v2-doing">${r.says}</td></tr>`))
-    : rows.map((r) => { const l = byKey.get(r.loc); return html`<tr data-agent=${r.id}><td>${who(r)}</td><td class="v2-where">${[r.rig === KERNEL_RIG ? "" : r.rig, r.viewOnly ? r.machine || l?.name : l?.name].filter(Boolean).join(" · ")}</td><td>${state(r)}</td><td class="v2-doing">${r.says}</td></tr>`; });
+    : rows.map((r) => { const l = byKey.get(r.loc); return html`<tr data-agent=${r.id}><td>${who(r)}</td><td class="v2-where">${[r.rig === KERNEL_RIG ? "" : r.rig === HOSTED_RIG ? r.rig : rigName(r.rig, l), r.viewOnly ? r.machine || l?.name : l?.name].filter(Boolean).join(" · ")}</td><td>${state(r)}</td><td class="v2-doing">${r.says}</td></tr>`; });
   return html`<div class="or-table-wrap"><table class="or-table dense v2-table"><thead><tr>${byPod ? html`<th class="v2-pod">${VWORDS.pod}</th><th>${VWORDS.seat}</th>` : html`<th>${VWORDS.agent}</th><th class="v2-where">${VWORDS.where}</th>`}<th>${VWORDS.state}</th><th class="v2-doing">${VWORDS.doing}</th></tr></thead><tbody>${body}</tbody></table></div>`;
 }
 

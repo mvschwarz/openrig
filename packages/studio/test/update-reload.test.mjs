@@ -313,4 +313,6 @@ test("the shell: the restart's words are redrawn at their deadline, and Apps is 
   const src = readFileSync(new URL("../web/shell/app.mjs", import.meta.url), "utf8");
   assert.match(src, /clearTimeout\(turnOn\.expires\); turnOn\.expires = setTimeout\(drawUpdate, TURNING_FRESH_MS\);/);
   assert.match(src, /watchAdded\(\{ t, current: \(x\) => turnOn\.turning === x && upd\.state === "ok", list: \(\) => api\("\/api\/studio\/apps"\),/);
+  // Its app opened while Studio answers (any route): the restart is over, so a later check doesn't offer it again.
+  assert.match(src, /if \(turnOn\.turning && upd\.state === "ok" && onAppPage\(turnOn\.turning\.id\)\) turnOn\.turning = null;/);
 });

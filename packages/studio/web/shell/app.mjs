@@ -391,6 +391,8 @@ export async function render({ soft = false } = {}) {
   S.ctrl?.abort(); S.ctrl = new AbortController(); const signal = S.ctrl.signal;
   // The turn-on band's app opened by any route (Apps opens it itself after its own Turn on): its offer is done.
   if (turnOn.added && onAppPage(turnOn.added.id)) { turnOn.added = null; drawUpdate(); }
+  // Its app opened while Studio answers: the restart is over, so a later check doesn't offer it again.
+  if (turnOn.turning && upd.state === "ok" && onAppPage(turnOn.turning.id)) turnOn.turning = null;
   const t0 = performance.now();
   // A redraw keeps where the person was scrolled.
   const scrolls = soft ? [...app.querySelectorAll(".vmain, .vside")].map((el) => el.scrollTop) : null;

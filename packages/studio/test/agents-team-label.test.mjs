@@ -52,3 +52,26 @@ test("search finds a team by the name the tree shows, and by its rig", async () 
     assert.deepEqual(rigs.map((f) => f.rig), ["starter"], q);
   }
 });
+
+// The kernel's team reads "Advisor and Operator" in the tree (rigName), so searching that finds it; "kernel" still does.
+test("search finds the kernel's team by the name the tree shows", async () => {
+  const { search } = await import("../web/places/agents/locations.mjs");
+  const kernel = [agent("advisor-lead@kernel", "Advisor", "claude-code", { rig: "kernel", pod: "advisor", rigLabel: undefined })];
+  const model = buildModel({ hereName: "Office server", agents: kernel });
+  for (const q of [LWORDS.kernelGroup, "advisor and", "kernel"]) {
+    assert.deepEqual((search(model, q) ?? []).filter((f) => f.type === "rig").map((f) => f.rig), ["kernel"], q);
+  }
+});
+
+// The Table view's Where column names the team as the tree and cards do; a Hosted box's generic rig stays as it is there.
+test("the Table view's Where column reads the team's name, and keeps a Hosted box's rig raw", async () => {
+  const { tableTpl } = await import("../web/places/agents/views.mjs");
+  const { parseScope } = await import("../web/places/agents/locations.mjs");
+  const { toHtml } = await import("./browser/tpl-string.mjs");
+  const model = buildModel({ hereName: "Office server", agents });
+  const ctx = { lead: null, href: () => "/", store: { get: (_k, d) => d, set() {} }, has: () => false };
+  const where = toHtml(tableTpl(model, model.rows, parseScope(""), ctx));
+  assert.match(where, /<td class="v2-where">Build and check · Office server<\/td>/); assert.doesNotMatch(where, /v2-where">starter/);
+  const hosted = buildModel({ hereName: "General team", hereLocation: "Hosted machine 1", agents: [agent("lead@hosted", "Lead", "claude-code", { rig: "hosted", rigLabel: undefined })] });
+  assert.match(toHtml(tableTpl(hosted, hosted.rows, parseScope(""), ctx)), /<td class="v2-where">hosted · /, "never 'General team · General team'");
+});

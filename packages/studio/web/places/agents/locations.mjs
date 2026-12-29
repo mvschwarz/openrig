@@ -188,7 +188,7 @@ export function stateOf(s, now = Date.now()) {
  *   whatFor?: string, needsMe: boolean, stuck: boolean, gone?: boolean, line: string, says: string, log: { at: string, text: string }[], ask: string, askText: string, terminal: boolean, conversation: boolean,
  *   net: boolean, address?: string, whose: string, whoseId?: string, last: string | null, goneSince?: string | null, place?: string, viewOnly?: boolean, machine?: string, seat?: string,
  *   studio?: { page?: string, reachId?: string, hostId?: string, name: string } | null,
- *   notes?: { continuable: boolean, here: boolean, why?: string } }} Row  viewOnly: an agent the network lists on a machine this Studio
+ *   rigLabel?: string, notes?: { continuable: boolean, here: boolean, why?: string } }} Row  viewOnly: an agent the network lists on a machine this Studio
  *   isn't connected to (its own Studio holds its conversation): shown, never opened here. studio: where its machine's own Studio is (a Hosted
  *   machine's page, a rig's reach check, or the primary that reaches it, by hostId), for the row's one way in. notes: started without its
  *   setup notes (Core never delivered its held startup)
@@ -559,8 +559,9 @@ export function search(model, q) {
   const out = [];
   for (const l of model.locations) {
     if (hit(`${l.name} ${l.sub}`)) out.push({ type: "loc", loc: l });
-    // A team by the name the tree shows (its rows' rigLabel) or by its rig; the result keeps the rig for its key and link.
-    for (const g of rigsOf(l.rows)) if (g.rig && hit(`${g.rig} ${g.rows.find((r) => r.rigLabel)?.rigLabel ?? ""}`)) out.push({ type: "rig", loc: l, rig: g.rig, rows: g.rows });
+    // A team by the name the tree shows (the kernel's "Advisor and Operator", else its rows' rigLabel) or by its rig; the result keeps the
+    // rig for its key and link.
+    for (const g of rigsOf(l.rows)) if (g.rig && hit(`${g.rig} ${g.rig === KERNEL_RIG ? LWORDS.kernelGroup : g.rows.find((r) => r.rigLabel)?.rigLabel ?? ""}`)) out.push({ type: "rig", loc: l, rig: g.rig, rows: g.rows });
     for (const r of l.rows) if (hit(`${r.name} ${r.id}`)) out.push({ type: "seat", loc: l, row: r });
   }
   return out;
