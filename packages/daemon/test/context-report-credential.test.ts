@@ -922,6 +922,7 @@ describe("context-report grant scope", () => {
     const wrapped = launch.wrap("ctx-launch");
     expect(wrapped).toContain(marker);
     // The acknowledgement write belongs to the SUCCESS branch.
+    expect(wrapped).toContain("else printf");
     const successBranch = wrapped.slice(0, wrapped.indexOf("else printf"));
     expect(successBranch).toContain(`${marker} 1`);
     // The failure branch must not claim a delivery.
