@@ -774,7 +774,7 @@ function lastTransitionLine(db: Database.Database, qitemId: string): string {
   const row = db
     .prepare(
       `SELECT ts, transition_note FROM queue_transitions
-        WHERE qitem_id = ? AND actor_session NOT IN ('watchdog@system', 'wake-ladder@system', 'daemon@kernel', 'daemon@system')
+        WHERE qitem_id = ? AND actor_session NOT IN ('watchdog@system', 'wake-ladder@system', 'daemon@kernel', 'daemon@system', 'system:seat-rename')
         ORDER BY transition_id DESC LIMIT 1`,
     )
     .get(qitemId) as { ts: string; transition_note: string | null } | undefined;
@@ -2872,14 +2872,13 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         // unreadable tags), it carries every unresolved row.
         const readable = backlogRowsOf(last.body);
         const onlyFrom = markedCreator(last.tags); // Already-resolved notice metadata; never reinterpret it as a creator row.
-        // A released creator spelling no longer identifies one seat. An unreadable list cannot prove which
-        // rows this notice stood for; keep its custody until the list can be repaired rather than call it resolved.
-        if (readable === null && onlyFrom !== null && unattributedSessionAddress(deps.db, onlyFrom) === null) continue;
+        // A released creator spelling cannot filter current creators; rebuild the unreadable list from every unresolved row.
+        const filterCreator = onlyFrom !== null && unattributedSessionAddress(deps.db, onlyFrom) !== null ? onlyFrom : null;
         const stoodFor = readable ?? new Set((deps.db.prepare(`SELECT qitem_id AS qitemId, source_session AS sourceSession FROM queue_items WHERE destination_session = ?
             AND state = 'pending' AND claimed_at IS NULL
             AND NOT (json_valid(tags) AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?))`)
           .all(seat, STUCK_SWEEP_FINDING_TAG) as Array<Pick<QueueItem, "qitemId" | "sourceSession">>)
-          .filter(row => onlyFrom === null || creatorAddress(deps.db, row) === onlyFrom).map(row => row.qitemId));
+          .filter(row => filterCreator === null || creatorAddress(deps.db, row) === filterCreator).map(row => row.qitemId));
         // #2988: rows this notice lets go of only because something else stands for them now (a finding of their own,
         // another parent's or the seat's own notice, a temporary typing hold, or this pass's route for them). Nothing resolved them, so a notice the
         // sweep closes doesn't hold them back: they leave its list before it closes. Each is kept with the row as read, for a
@@ -3234,7 +3233,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         if (noticeRow && ["pending", "in-progress", "blocked"].includes(noticeRow.state)) {
           const target = unreachableNoticeTarget(group.destination, group.creator);
           const creatorChanged = unattributedSessionAddress(deps.db, group.source) === null
-            && target !== null && !noticeRow.handedOffFrom
+            && target !== null && (!noticeRow.handedOffFrom || noticeRow.sourceSession === "stuck-sweep@system")
             && noticeRow.destinationSession !== target && !isHumanTarget(noticeRow.destinationSession)
             && ![(deps.resolveRecoveryAgentSeat ?? resolveRecoveryAgentSeat)(), (deps.resolveOperatorSeat ?? resolveOperatorSeat)()]
               .includes(noticeRow.destinationSession);

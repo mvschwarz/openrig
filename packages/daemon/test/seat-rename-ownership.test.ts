@@ -729,7 +729,8 @@ describe("rename preserves the owner of returns and publishes committed work", (
 
   it("return-only rename bookkeeping doesn't consume a wait notice filed before the rename", async () => {
     const row = await queue.create({ sourceSession: PEER, destinationSession: PEER, returnRoute: OLD, body: "Waiting on outside work", nudge: false });
-    queue.update({ qitemId: row.qitemId, actorSession: PEER, state: "blocked", blockedOn: "external:synthetic", wakeAfterSeconds: 600, wakeMaxSeconds: 2400 });
+    queue.update({ qitemId: row.qitemId, actorSession: PEER, state: "blocked", blockedOn: "external:synthetic", wakeAfterSeconds: 600, wakeMaxSeconds: 2400,
+      transitionNote: "Owner parked on vendor" });
     const before = lastMeaningfulTransition(db, row.qitemId)!;
     const jobId = queue.getParkWakeStatus(row.qitemId)!.ref!;
     const job = new WatchdogJobsRepository(db).getByIdOrThrow(jobId), spec = JSON.parse(job.specYaml);
@@ -743,7 +744,9 @@ describe("rename preserves the owner of returns and publishes committed work", (
     const result = await runStuckSweep({ db, queueRepo: queue, status: createStuckSweepStatus(), now: new Date(Date.now() + 90 * 60_000),
       isRegisteredHost: () => false, resolveRecoveryAgentSeat: () => PEER, resolveOperatorSeat: () => null, log: () => {} });
     expect(result.outcome, JSON.stringify(result)).not.toBe("failed");
-    expect(queue.list({ limit: 100 }).some(item => item.tags?.includes(findingDedupTag("unconsumed-wait", row.qitemId)))).toBe(true);
+    const finding = queue.list({ limit: 100 }).find(item => item.tags?.includes(findingDedupTag("unconsumed-wait", row.qitemId)));
+    expect(finding?.body).toContain("last transition: Owner parked on vendor at ");
+    expect(finding?.body).not.toContain("last transition: seat-renamed:");
   });
 
   it.each(["unclaimed", "mixed", "mixed operator", "claimed", "operator", "person", "handed off"])("keeps a standing unreachable notice with the current creator unless held: %s", async held => {

@@ -102,7 +102,8 @@ Returns from another host addressed as `old@rig@thishost` can still land at the 
 routes through their owning host; local rename does not rewrite another host's configuration.
 
 If an open notice about waiting work can no longer be read as a list and its recorded creator name was released,
-the notice stays open: its rows cannot be identified safely. Repair its list before expecting automatic resolution.
+the sweep rebuilds its list from pending unclaimed work at that destination. A mixed-creator list goes through
+the existing recovery/operator route before the creator-only notice closes.
 
 An MCP token-file request already in flight keeps the seat name it resolved before the rename. The updated grant
 applies to later requests; it does not rebind a request already running under the earlier name.
