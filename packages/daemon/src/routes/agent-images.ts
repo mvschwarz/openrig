@@ -210,7 +210,6 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
         hint: "POST body must include { sourceSession, rigId, pod, member }",
       }, 400);
     }
-    const rigRoot = typeof body.rigRoot === "string" ? body.rigRoot : ".";
 
     // Resolve the source seat's launch shape so the successor mirrors it
     // (agent_ref / profile / cwd / codex profile). The native resume id is
@@ -222,6 +221,13 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
         message: `Source session '${sourceSession}' not found. Run 'rig ps --nodes' to see what's running.`,
       }, 404);
     }
+
+    // Where the source seat's agent ref (local:agents/...) resolves: --rig-root when given, else its rig's own spec folder as
+    // its recorded launch recipe holds it (the root a launch of this seat from that recipe resolves against), else, as
+    // before, the daemon's working folder.
+    const recordedRoot = typeof body.rigRoot === "string" ? undefined : new RigRepository(db).getNodeLaunchRecipe(source.nodeId)?.rigRoot;
+    const rigRoot = typeof body.rigRoot === "string" ? body.rigRoot : recordedRoot ?? ".";
+    const rigRootUnknown = typeof body.rigRoot !== "string" && recordedRoot === undefined;
 
     // The rest of the source's stored launch settings, parsed as `rig export` reads them, from the source node alone so
     // another seat in its rig can't fail the fork: without them the successor launches on its agent spec's effort,
@@ -354,9 +360,14 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
         : outcome.code === "member_conflict" ? 409
         : outcome.code === "edge_unresolved" || outcome.code === "validation_failed" || outcome.code === "preflight_failed" ? 400
         : 500;
+      // A refused preflight that resolved from the daemon's working folder (the rig's spec folder couldn't be read) says
+      // how to name the folder.
+      const hint = outcome.code === "preflight_failed" && rigRootUnknown
+        ? `OpenRig couldn't read ${sourceSession}'s recorded spec folder, so its agent ref was resolved from the daemon's working folder: pass --rig-root <the rig's spec folder>.`
+        : undefined;
       // A kept image is already pinned/protected even if launch failed — report
       // it honestly so the operator knows it was retained.
-      return c.json({ ...outcome, ...(keptImage ? { image: keptImage } : {}) }, status);
+      return c.json({ ...outcome, ...(hint ? { errors: [...("errors" in outcome && Array.isArray(outcome.errors) ? outcome.errors : []), hint], hint } : {}), ...(keptImage ? { image: keptImage } : {}) }, status);
     }
     const { launchAdditions: carry, ...result } = outcome.result;
     return c.json({ ok: true, result, ...(keptImage ? { image: keptImage } : {}),
