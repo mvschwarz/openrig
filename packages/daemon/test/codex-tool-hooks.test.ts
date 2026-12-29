@@ -617,6 +617,73 @@ describe("the launch after a write that stopped between OpenRig's record and con
     expect(f.read().hooks!.PreToolUse).toEqual([guard()]);
   });
 
+  describe.each(["before", "after"] as const)("just %s config.toml changed, with the new hook missing from it when another seat writes that hook", (when) => {
+    const stoppedThenDeleted = async (f: Fixture, seat: string) => {
+      await stopped(f, when, seat, before);
+      const text = fs.readFileSync(f.config, "utf8"), at = text.indexOf("[[hooks.PreToolUse]]");
+      if (when === "after") fs.writeFileSync(f.config, text.slice(0, at));
+      expect(f.read().hooks!.PreToolUse).toBeUndefined();
+    };
+    /** The first seat's launch stopped, in a home another seat already uses. */
+    const interrupted = async () => { const f = fixture(); await f.launch("two"); await stoppedThenDeleted(f, "one"); return f; };
+
+    it.each<[string, (f: Fixture) => Promise<unknown>]>([
+      ["", async () => {}],
+      [", after a launch of a seat that doesn't declare it", (f) => f.launch("three")],
+      [", after another seat's launch stopped too", (f) => stopped(f, when, "three", file({ PostToolUse: [audit] }))],
+      [", after the first seat's next launch stopped too", (f) => stopped(f, "before", "one", edited)],
+      [", after a launch that couldn't read the first seat's declaration", (f) => f.launch("one", "{")],
+    ])("keeps the first seat's edit off when the person turns that hook off%s", async (_, between) => {
+      const f = await interrupted();
+      await between(f);
+      await f.launch("two", before);
+      f.state("pre_tool_use", 0, "enabled = false");
+      expect((await f.launch("one", edited)).join("\n")).toMatch(/starts turned off/);
+      expect(f.read().hooks!.PreToolUse).toEqual([guard(), guard("guard.sh", { timeout: 20 })]);
+      for (const index of [0, 1]) expect(f.read().hooks!.state[f.key("pre_tool_use", index)]).toEqual({ enabled: false });
+    });
+
+    it("keeps the first seat's edit off when the other seat's write stopped too", async () => {
+      const f = await interrupted();
+      await stoppedThenDeleted(f, "two");
+      await f.launch("two", before);
+      f.state("pre_tool_use", 0, "enabled = false");
+      expect((await f.launch("one", edited)).join("\n")).toMatch(/starts turned off/);
+    });
+
+    it("leaves the edit on when the person left that hook on", async () => {
+      const f = await interrupted();
+      await f.launch("two", before);
+      expect((await f.launch("one", edited)).join("\n")).not.toMatch(/starts turned off/);
+      expect(f.read().hooks!.state?.[f.key("pre_tool_use", 1)]).toBeUndefined();
+    });
+
+    it("takes that hook out once neither seat declares it", async () => {
+      const f = await interrupted();
+      await f.launch("two", before);
+      await f.launch("two");
+      expect(f.read().hooks!.PreToolUse).toEqual([guard()]);
+      await f.launch("one");
+      expect(f.read().hooks!.PreToolUse ?? []).toEqual([]);
+    });
+
+    it("counts that hook as OpenRig's when the person writes it by hand after another seat's launch", async () => {
+      const f = await interrupted();
+      await f.launch("three");
+      f.append('\n[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "guard.sh"\ntimeout = 10\nonFailure = "block"\n');
+      await f.launch("one");
+      expect(f.read().hooks!.PreToolUse ?? []).toEqual([]);
+    });
+
+    it("forgets the first seat's declaration once that seat launches without it", async () => {
+      const f = await interrupted();
+      await f.launch("one");
+      await f.launch("two", before);
+      await f.launch("two");
+      expect(f.read().hooks!.PreToolUse ?? []).toEqual([]);
+    });
+  });
+
   it("keeps a shared hook for the other seat after it stopped just before writing that hook again", async () => {
     const f = fixture();
     await f.launch("one", before); await f.launch("two", before);
