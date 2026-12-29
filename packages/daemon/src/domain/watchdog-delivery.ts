@@ -30,6 +30,27 @@ export interface QueueOnlyReminderRow {
   recordDelivery?: () => void;
 }
 
+/** A watchdog target on another installation: `member@rig@host` whose host isn't this one. Its host and its seat there,
+ *  or null for a local target. */
+export function remoteSeatOfTarget(target: string, isLocalHost: (hostId: string) => boolean): { hostId: string; session: string } | null {
+  const parts = target.split("@");
+  if (parts.length < 3 || parts.some((part) => !part)) return null;
+  const hostId = parts[parts.length - 1]!;
+  return isLocalHost(hostId) ? null : { hostId, session: parts.slice(0, -1).join("@") };
+}
+
+/** A reminder's row on another host: an ordinary row OpenRig writes there, with its wake, its id fixed by the occurrence
+ *  so a retry is the same row. */
+export interface RemoteReminderRow {
+  qitemId: string;
+  destinationSession: string;
+  body: string;
+  summary: string;
+  tags: string[];
+  nudge: true;
+  wakeTrigger: "openrig";
+}
+
 /** Production queue writers shared with the recovery fixtures. */
 export function watchdogQueueWriters(queue: QueueRepository) {
   return {
@@ -70,6 +91,13 @@ export function makeWatchdogDeliver(deps: {
   /** The live parked rows of the target whose current park this job wakes: at a queue-only seat the reminder is noted
    *  on them, not made into another row. */
   resolveParkedRows?: (input: { jobId: string; targetSession: string }) => string[];
+  /** A target on another installation (`member@rig@host`, a host that isn't this one): its host and its seat there. A
+   *  reminder for it becomes a queue row on that host, which wakes the seat with its own receiver. */
+  remoteSeatOf?: (targetSession: string) => { hostId: string; session: string } | null;
+  /** Creates the reminder's row on that host, as `rig queue create --host` does (the host's own create, by its id). */
+  forwardReminderRow?: (hostId: string, row: RemoteReminderRow) => Promise<
+    | { ok: true; payload: unknown }
+    | { ok: false; failure: { failureClass: string; outcome?: "indeterminate"; detail: string } }>;
   /** Whether a periodic-reminder job is a queue park's timer (a park armed it), not an ordinary periodic reminder. Absent,
    *  every periodic reminder is treated as a park timer, as before. */
   isParkWakeJob?: (jobId: string) => boolean;
@@ -131,6 +159,39 @@ export function makeWatchdogDeliver(deps: {
     }
   };
 
+  /** The reminder as one row on the seat's host (the queue-only row's shape, with the ordinary wake). The occurrence's id
+   *  makes a retry the same row there; a closed one takes the next derived id, as at a queue-only seat. */
+  const remoteRow = async (remote: { hostId: string; session: string }, message: string, source: WatchdogDeliverySource,
+    recordDelivery?: DeliveryRequest["recordQueueDelivery"]): Promise<DeliveryOutcome> => {
+    const failed = (error: string): DeliveryOutcome => ({ status: "failed", sent: false, inputPhase: "not_reached", error });
+    if (!source.occurrenceId) return failed("The reminder has no occurrence to name its queue row; nothing was created or typed.");
+    const firstLine = message.split("\n").find(line => line.trim())?.trim() ?? source.policy;
+    const row = { destinationSession: remote.session, body: formatWatchdogDeliveryMessage(source, message),
+      summary: `Watchdog (${source.policy}): ${sliceWholeChars(firstLine, 160)}`, nudge: true as const, wakeTrigger: "openrig" as const,
+      tags: ["watchdog", `watchdog-job:${source.jobId}`, `policy:${source.policy}`] };
+    const base = queueOnlyRowId(source.occurrenceId);
+    try {
+      for (let n = 1; n <= QUEUE_ONLY_ROW_ID_TRIES; n++) {
+        const qitemId = n === 1 ? base : base + "-" + n;
+        const sent = await deps.forwardReminderRow!(remote.hostId, { ...row, qitemId });
+        if (!sent.ok) {
+          // A write that may have committed there is retried by the same id, which is the same row, never a second one.
+          return failed(sent.failure.outcome === "indeterminate"
+            ? `The reminder's row on ${remote.hostId} may have been created (${sent.failure.detail}); the next try uses the same row id, so it isn't made twice. Nothing was typed.`
+            : `The reminder couldn't be queued on ${remote.hostId} (${sent.failure.failureClass}: ${sent.failure.detail}). Nothing was typed.`);
+        }
+        const stored = sent.payload as { qitemId?: unknown; state?: unknown } | null;
+        const storedId = typeof stored?.qitemId === "string" ? stored.qitemId : qitemId;
+        if (typeof stored?.state === "string" && !OPEN_ROW_STATES.has(stored.state)) continue;
+        recordDelivery?.({ code: QUEUED_AS_ROW, targetSession: remote.session, queuedQitemId: storedId });
+        return { status: "ok", code: QUEUED_AS_ROW, queuedQitemId: storedId, sentMessage: message };
+      }
+      return failed(`Every queue row id for this occurrence up to ${base}-${QUEUE_ONLY_ROW_ID_TRIES} is a closed row on ${remote.hostId}; nothing was created or typed.`);
+    } catch (err) {
+      return failed(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const deliver: DeliveryFn = async (request, source) => {
     let targetSession = request.targetSession;
     const originalMessage = request.message;
@@ -181,6 +242,15 @@ export function makeWatchdogDeliver(deps: {
       if (continuityAction) {
         await deps.createContinuityAction?.(continuityAction);
         continuityActionCompleted = true;
+      }
+      // A seat on another installation: nothing here can type into it, so the reminder becomes an ordinary queue row on its
+      // host, whose own wake (standby resume, cold start, guards) reaches the seat. Nothing is typed locally.
+      const remote = deps.forwardReminderRow ? deps.remoteSeatOf?.(targetSession) ?? null : null;
+      if (remote) {
+        const current = recipientCurrent();
+        if (current === null) return unresolved();
+        if (!current) return recipientMoved();
+        return { ...await remoteRow(remote, message, queueSource, request.recordQueueDelivery), continuityActionCompleted, targetSession };
       }
       if (deps.isQueueOnlySeat?.(targetSession) && deps.createQueueRow) {
         const current = recipientCurrent();

@@ -21,7 +21,7 @@ import type { ClaudeTokenIdentity } from "./domain/provider/provider-types.js";
 import { TerminalPolicyStore } from "./domain/terminal-policy.js";
 import { daemonDatabaseWarnings } from "./daemon-db-path.js";
 import { physicalSessionName } from "./domain/session-registry.js";
-import { makeWatchdogDeliver, watchdogQueueWriters } from "./domain/watchdog-delivery.js";
+import { makeWatchdogDeliver, remoteSeatOfTarget, watchdogQueueWriters } from "./domain/watchdog-delivery.js";
 import { fileURLToPath } from "node:url";
 import { discoverTailscaleSelfNames } from "./middleware/browser-boundary.js";
 import { configureShadowCapture } from "./domain/shadow-capture.js";
@@ -140,7 +140,9 @@ import { SeatIdentityStore, SelfHostIdentityStore } from "./domain/seat-identity
 import { DaemonLifecycleStore } from "./domain/daemon-lifecycle-store.js";
 import { randomUUID } from "node:crypto";
 import { homeInstanceId } from "./home-instance-id.js";
-import { setSelfHostId, setSelfHostIdSource } from "./domain/hosts/fanout-contract.js";
+import { getSelfHostId, resolvesToLocalHost, setSelfHostId, setSelfHostIdSource } from "./domain/hosts/fanout-contract.js";
+import { forwardQueueWriteToHost } from "./domain/hosts/queue-write-forward.js";
+import { IDENTITY_PROVENANCE_HEADER, RELAY_HEADER, SENDER_IDENTITY_HEADER } from "./routes/require-sender-identity.js";
 import { UpCommandRouter } from "./domain/up-command-router.js";
 import { RigTeardownOrchestrator } from "./domain/rig-teardown.js";
 import { ResumeMetadataRefresher } from "./domain/resume-metadata-refresher.js";
@@ -160,7 +162,7 @@ import { StreamIntakeCoordinator } from "./domain/stream-intake.js";
 import { SlowOpRecorder, type SlowOperationInstrumentation } from "./domain/slow-op-recorder.js";
 import { configureSyncSiteRecorder } from "./domain/sync-site-wrap.js";
 import { RequestPhaseObserver } from "./domain/request-phase-observer.js";
-import { QueueRepository, isBlockerLive, type QueueDestinationAdvisory } from "./domain/queue-repository.js";
+import { QueueRepository, isBlockerLive, stampSelfHostSuffix, type QueueDestinationAdvisory } from "./domain/queue-repository.js";
 import { issuedConversationTeaching, selfRoutedConversationTeaching } from "./domain/gateway/destination-resolver.js";
 import { describeDefaultReceiver, KERNEL_OPERATOR_SESSION, permissionDeciderFor } from "./domain/default-receiver.js";
 import { createLastConversationMessageAt } from "./domain/live-conversation-signal.js";
@@ -3099,6 +3101,15 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         ...watchdogQueueWriters(queueRepoInstance),
         resolveParkedRows: ({ jobId, targetSession }) => queueRepoInstance.parkedRowsOwnedBy(jobId, targetSession),
         isParkWakeJob: (jobId) => queueRepoInstance.isParkWakeJob(jobId),
+        // A target on another installation (member@rig@host, not this host): the reminder becomes a row on that host.
+        remoteSeatOf: (target) => remoteSeatOfTarget(target, (hostId) => resolvesToLocalHost(hostId)),
+        // The host's own create, as `rig queue create --host` reaches it, from this daemon's watchdog.
+        forwardReminderRow: async (hostId, row) => {
+          const sender = stampSelfHostSuffix("watchdog@system");
+          const selfId = getSelfHostId();
+          return forwardQueueWriteToHost({ hostId, path: "/api/queue/create", body: { ...row, sourceSession: sender },
+            headers: selfId ? { [SENDER_IDENTITY_HEADER]: sender, [RELAY_HEADER]: selfId, via: selfId, [IDENTITY_PROVENANCE_HEADER]: "transport:v1" } : {} });
+        },
         notificationCurrent: jobId => !queueRepoInstance.watchdogReminderSuperseded(jobId),
         resolveSharedParkReminder: jobId => queueRepoInstance.resolveSharedParkReminder(jobId),
       }),
