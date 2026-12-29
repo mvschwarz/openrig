@@ -307,6 +307,17 @@ describe("an explicitly unproven resume, and its later proof", () => {
 
   // The settle is proof of the requested conversation, whatever second it lands in: the status display drops "conversation
   // unverified" at once, not only after a later-second stamp.
+  // A marked unproven resume clears only by the proof bound to the launch's own process: a later `resumable` stamp alone (written
+  // before a capture that found nothing to bind) leaves the label, so it agrees with the restore outcome, still attention.
+  it("a later stamp alone doesn't clear a marked unproven resume: the label stays while the outcome stays attention", withDb(async (db) => {
+    seedCodexSeat(db, { startupStatus: "attention_required" });
+    unprovenFailure(db, { resumeUnproven: true });
+    markedReceipt(new EventBus(db), true);
+    db.prepare("UPDATE sessions SET resume_last_probe_status = 'resumable', resume_last_verified = datetime('now', '+5 seconds') WHERE id = 'sess1'").run();
+    expect(read(db).restoreOutcome).toBe("attention_required");
+    expect(read(db).conversationUnverified).toBeDefined();
+  }));
+
   it("a later proof settled in the failure's own second clears 'conversation unverified' in the inventory too", withDb(async (db) => {
     seedCodexSeat(db, { startupStatus: "attention_required" });
     unprovenFailure(db, { resumeUnproven: true });

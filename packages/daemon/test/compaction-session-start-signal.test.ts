@@ -356,6 +356,20 @@ it('an attempt whose occupant relation can\'t be read still delivers its /compac
   expect(warn.mock.calls.filter(([m]) => String(m).includes("occupant relation can't be read"))).toHaveLength(1);
 });
 
+// An unreadable relation keeps the attempt, but the operator's own off switch still applies to it: turned off, it stops, and no
+// /compact goes.
+it('an attempt kept for an unreadable relation still stops when compaction is turned off, and sends no /compact', async () => {
+  const f = fixture();
+  const e = f.daemon({sameOccupantByAdoption: () => null});
+  await e.maybeAutoCompact(high); completeMap(e);
+  f.generation('generation-two');
+  f.policy.enabled = false;
+  e.reconcilePreparations();
+  await tick(e);
+  expect(compacts(f)).toHaveLength(0);
+  expect(e.getPreparationState(seat)?.status).toBe('stopped');
+});
+
 it('a restart while the steps wait keeps the wait: nothing goes early, the bound runs from the original write, and a report releases them', async () => {
   const f = fixture(); const first = await compact(f);
   f.advance(4 * 60_000); await tick(first);
@@ -837,6 +851,34 @@ it('restart recovery reads the occupant relation once: a fault on another read c
   f.signals.push({observedAt: f.now(), generation: 'generation-one'});
   for (let i = 0; i < 6; i++) await tick(restarted);
   expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+});
+
+// An older cancel is judged by its own relation, not the newest record's: when the newest reads the same and the cancel's can't be
+// read, the cancel is kept for a later read, and holds once it reads.
+it('an older cancel whose own relation can\'t be read at restart is kept, and holds once it reads', async () => {
+  const f = fixture(); const first = await compact(f);
+  f.advance(COMPACT_SIGNAL_WAIT_MS_DEFAULT);
+  for (let i = 0; i < 4; i++) await tick(first);
+  first.cancelPreparation(seat);
+  // A later explicit request, itself cancelled before its /compact: it doesn't replace the earlier cancel's stop.
+  f.generation('generation-two');
+  const adopted = f.daemon({sameOccupantByAdoption: () => true});
+  f.advance(10 * POLL);
+  void adopted.triggerManualCompact(conv);
+  await tick(adopted);
+  adopted.cancelPreparation(seat);
+  f.generation('generation-three');
+  let readable = false;
+  const restarted = f.daemon({sameOccupantByAdoption: (_s: string, a: string, b: string) =>
+    [a, b].includes('generation-one') ? (readable ? true : null) : true});
+  await tick(restarted);
+  readable = true;
+  for (let i = 0; i < 2; i++) await tick(restarted);
+  // The cancel holds automatic preparation back: a high sample starts nothing new.
+  f.advance(10 * POLL);
+  await restarted.maybeAutoCompact(conv);
+  expect(compacts(f)).toHaveLength(1);
+  expect(restarted.getPreparationState(seat)?.status).toBe('stopped');
 });
 
 it('an operator\'s cancel after the /compact, with the adoption relation unread at restart, still holds once it reads', async () => {

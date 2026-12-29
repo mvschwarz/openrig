@@ -559,7 +559,9 @@ function deriveConversationUnverified(
   if (restore && !restore.retiredOccupant && restore.resumedRuntime === row.runtime && (restore.reconciledSeq ?? 0) > failed.seq
     && row.resume_token?.trim() === requested) return undefined;
   if (restore && !restore.retiredOccupant && (restore.laterProofSeq ?? 0) > failed.seq && row.resume_token?.trim() === requested) return undefined;
-  if (laterResumableStamp(db, row, row.session_id, requested, failed.createdAt)) return undefined;
+  // A marked unproven resume clears only by a proof bound to the launch's own process (the reconciliations above), so this label
+  // and the restore outcome agree. The bare later stamp clears only a start recorded before that mark.
+  if (failed.marked === undefined && laterResumableStamp(db, row, row.session_id, requested, failed.createdAt)) return undefined;
   return { since: sqliteUtcToIso(failed.createdAt), detail: failed.error ?? "" };
 }
 

@@ -2949,6 +2949,9 @@ export class ClaudeCompactionEnforcer {
     attempt.compact = "submitted_unconfirmed";
     if (attempt.controller.signal.aborted) return { ok: false, reason: attempt.reason };
     attempt.status = "compact-sent";
+    // A /compact that went out ends an older attempt's watch, and replaces an older cancel's stop, as on disk at a restart
+    // (compactSubmittedIn): one held back for an unread relation goes too, so it can't come back later with the older map.
+    this.deferredUnconfirmed.delete(input.sessionName);
     this.owePostCompactRestore(input.sessionName, attempt, carry);
     const awaitingSignal = Boolean(this.compactSignalSince && attempt.compactWriteAt !== undefined);
     const pendingSince = awaitingSignal ? undefined : this.now();
@@ -3441,9 +3444,11 @@ export class ClaudeCompactionEnforcer {
       if (attempt.status === "stopped" || attempt.status === "compact-sent") continue;
       const generation = this.resolveOccupantGeneration?.(session)
         ?? this.sessionTransport.deliveryGuard?.maybeTarget(session)?.occupant ?? null;
-      // An adoption relation that couldn't be read keeps the attempt as it is, for a later poll to decide.
-      if (generation !== null && attempt.occupantGeneration !== null && this.occupantRelation(session, attempt.occupantGeneration, generation) === "unknown") continue;
-      if (generation !== attempt.occupantGeneration && !this.sameOccupant(session, attempt.occupantGeneration, generation)) {
+      // An adoption relation that couldn't be read isn't a replacement: the attempt is kept, and every other check below still
+      // applies to it (the operator's off switch, a stale map, its deadline).
+      const unread = generation !== null && attempt.occupantGeneration !== null
+        && this.occupantRelation(session, attempt.occupantGeneration, generation) === "unknown";
+      if (!unread && generation !== attempt.occupantGeneration && !this.sameOccupant(session, attempt.occupantGeneration, generation)) {
         this.stopPreparation(session, "stale_generation");
         // #3688: only a known, different occupant replaced this attempt's. An unreadable generation closes nothing; the
         // preparing occupant's notice says the state is now unknown.
@@ -3664,8 +3669,10 @@ export class ClaudeCompactionEnforcer {
         // daemon's) falls back to its start against the cancelled record's last write.
         && !seen.some((other) => other !== cancelStop!.record && admittedAfterCancel(other, cancelStop!.record) && (compactSubmittedIn(other)
           || (other.mode === "manual" && other.reason !== "preparation_cancelled" && other.reason !== "compaction_cancelled")))) {
-        if (this.sameOccupant(session, cancelStop.record.occupantGeneration, live)) this.holdCancelledAttempt(session, cancelStop.record);
-        else if (live === null) this.deferredUnconfirmed.set(session, cancelStop);
+        // By the cancel's own relation, as for an older watch: held when the same, deferred when unknown, dropped only when replaced.
+        const cancelRelation = this.occupantRelation(session, cancelStop.record.occupantGeneration, seatGeneration);
+        if (cancelRelation === "same") this.holdCancelledAttempt(session, cancelStop.record);
+        else if (cancelRelation === "unknown") this.deferredUnconfirmed.set(session, cancelStop);
       }
       if (record.occupantGeneration !== null && relation === "same"
         && this.now() - (record.endedAt ?? record.updatedAt) < this.restartRecoveryWindowMs) this.records.set(session, newest);
