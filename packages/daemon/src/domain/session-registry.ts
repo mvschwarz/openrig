@@ -1139,6 +1139,63 @@ export class SessionRegistry {
     return parseClaudeLaunchRecord(row?.claude_launch);
   }
 
+  /** The processes OpenRig's own launch recorded for a session row: a Claude launch (`claude_launch`), the process a resume
+   *  launch was proved on (`resume_launch_process`) and a Codex resume launch's proven process (codexResumeAnchor). Each
+   *  holds a pid and its start time. */
+  private recordedLaunchProcesses(row: Record<string, unknown>): Array<{ pid: number; startedAt: string }> {
+    const found: Array<{ pid: number; startedAt: string }> = [];
+    const claude = parseClaudeLaunchRecord(typeof row.claude_launch === "string" ? row.claude_launch : null);
+    if (claude) found.push({ pid: claude.pid, startedAt: claude.startedAt });
+    const resumed = launchedProcess(typeof row.resume_launch_process === "string" ? row.resume_launch_process : null);
+    if (resumed) found.push({ pid: resumed.pid, startedAt: resumed.startedAt });
+    const anchor = codexResumeAnchor(row as Parameters<typeof codexResumeAnchor>[0]);
+    if (anchor) found.push(anchor);
+    return found;
+  }
+
+  /** The node's newest `launched` session row whose recorded launch process is this process (the same pid with the same
+   *  start time: the same process), or null. What proves that a live process is the one OpenRig's launch started. */
+  launchedRowOfProcess(nodeId: string, process: { pid: number; startedAt: string }): { id: string; createdAt: string } | null {
+    const rows = this.db.prepare("SELECT * FROM sessions WHERE node_id = ? AND origin = 'launched' ORDER BY created_at DESC, rowid DESC")
+      .all(nodeId) as Array<Record<string, unknown>>;
+    for (const row of rows) {
+      if (this.recordedLaunchProcesses(row).some((p) => p.pid === process.pid && p.startedAt === process.startedAt)) {
+        return { id: String(row.id), createdAt: String(row.created_at) };
+      }
+    }
+    return null;
+  }
+
+  /** Whether the launch that registered a row created at `launchedAt` is still the seat's occupant by the tenure ledger: its
+   *  launch tenure (the newest non-adopt tenure registered by then) has only no-launch adoptions after it
+   *  (isOccupantContinuedByAdoption). False when no such tenure is recorded. Throws on ledger faults, as that does. */
+  launchContinuedByAdoption(nodeId: string, launchedAt: string): boolean {
+    const row = this.db.prepare(`SELECT generation_uuid FROM occupant_tenures WHERE node_id = ? AND kind <> 'adopt' AND boot_at <= ?
+      ORDER BY generation_ordinal DESC LIMIT 1`).get(nodeId, launchedAt) as { generation_uuid: string } | undefined;
+    return !!row && this.isOccupantContinuedByAdoption(nodeId, row.generation_uuid);
+  }
+
+  /** A session row registered for a process OpenRig launched, which a no-launch adoption registered as claimed: it takes back
+   *  the launch's origin and the launch's records (where cwd, launcher, harness, launch result and activity hooks came from),
+   *  and the conversation's resume metadata where this row has none of its own, from the launched row. Its name, binding,
+   *  tenure and anything already set on it are kept. Call only on proof that both rows are the same process. */
+  restoreLaunchedOrigin(sessionId: string, launchedId: string): void {
+    const columns = new Set((this.db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>).map((c) => c.name));
+    const launched = this.db.prepare("SELECT * FROM sessions WHERE id = ?").get(launchedId) as Record<string, unknown> | undefined;
+    const current = this.db.prepare("SELECT * FROM sessions WHERE id = ?").get(sessionId) as Record<string, unknown> | undefined;
+    if (!launched || !current || launched.origin !== "launched") throw new Error("the launched session to restore from isn't recorded as launched");
+    const carry = (names: readonly string[]) => names.filter((name) => columns.has(name) && current[name] == null && launched[name] != null);
+    const receipts = carry(["launched_cwd", "claude_launch", "launch_result_file", "agent_app", "agent_runner", "agent_activity_hooks"]);
+    // The conversation's resume metadata moves as one: only onto a row with no token of its own, or with the same token.
+    const resume = ["resume_type", "resume_token", "resume_provenance", "resume_last_verified", "resume_last_probe_status",
+      "resume_launch_token", "resume_rotated_from", "resume_rotated_process", "resume_launch_process"];
+    const sameConversation = current.resume_token == null || current.resume_token === launched.resume_token;
+    const moved = [...receipts, ...(sameConversation ? carry(resume) : [])];
+    const sets = ["origin = 'launched'", ...(columns.has("continuity") ? ["continuity = ?"] : []), ...moved.map((name) => `${name} = ?`)];
+    const values = [...(columns.has("continuity") ? [launched.continuity ?? null] : []), ...moved.map((name) => launched[name])];
+    this.db.prepare(`UPDATE sessions SET ${sets.join(", ")} WHERE id = ?`).run(...values, sessionId);
+  }
+
   /** The Claude launch recorded for this process (pid and start time), on any of the node's rows; null otherwise. A kept-
    *  pane relaunch reads it to carry the installation's launcher forward. */
   claudeLaunchOfProcess(nodeId: string, process: { pid: number; startedAt: string }): ClaudeLaunchRecord | null {

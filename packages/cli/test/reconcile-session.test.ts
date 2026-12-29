@@ -66,6 +66,13 @@ describe("rig reconcile-session", () => {
       req.on("data", (c: Buffer) => { body += c; });
       req.on("end", () => {
         requests.push(url);
+        if (url.endsWith("/repair-launch-ownership") && !url.includes("old-daemon")) {
+          lastBody = JSON.parse(body || "{}");
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, result: { ...OK_RESPONSE.result, mode: "repair-launch-ownership",
+            launchOwnership: { kept: true, launchedSessionId: "sess-1" } } }));
+          return;
+        }
         if (url.endsWith("/repair-missing-pane") && !url.includes("old-daemon")) {
           lastBody = JSON.parse(body || "{}");
           res.writeHead(200, { "Content-Type": "application/json" });
@@ -219,6 +226,39 @@ describe("rig reconcile-session", () => {
     expect(exitCode).toBe(1);
     expect(logs.join("\n")).toContain("--repair-missing-pane requires --no-launch");
     expect(requests).toEqual([]);
+  });
+  it("restores launch ownership through its own endpoint, and says what it kept", async () => {
+    requests.length = 0;
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "reconcile-session", "dev-impl@my-rig", "--repair-launch-ownership", "--no-launch"]);
+    });
+    expect(requests).toEqual(["/api/sessions/dev-impl@my-rig/repair-launch-ownership"]);
+    expect(logs.join("\n")).toContain("Restored OpenRig's launch ownership of dev-impl@my-rig");
+    expect(logs.join("\n")).toContain("with the launch records of sess-1; nothing launched, stopped or typed");
+    expect(exitCode).toBeUndefined();
+  });
+  it("requires --no-launch for the launch-ownership repair, and one repair at a time, before any request", async () => {
+    requests.length = 0;
+    const first = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "reconcile-session", "dev-impl@my-rig", "--repair-launch-ownership"]);
+    });
+    expect(first.exitCode).toBe(1);
+    expect(first.logs.join("\n")).toContain("--repair-launch-ownership requires --no-launch");
+    const both = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "reconcile-session", "dev-impl@my-rig", "--repair-launch-ownership", "--repair-missing-pane", "--no-launch"]);
+    });
+    expect(both.exitCode).toBe(1);
+    expect(both.logs.join("\n")).toContain("Choose one repair");
+    expect(requests).toEqual([]);
+  });
+  it("an old daemon's 404 for the launch-ownership repair changes nothing and doesn't fall back to adoption", async () => {
+    requests.length = 0;
+    const { exitCode, logs } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "reconcile-session", "old-daemon@my-rig", "--repair-launch-ownership", "--no-launch"]);
+    });
+    expect(exitCode).toBe(1);
+    expect(requests).toEqual(["/api/sessions/old-daemon@my-rig/repair-launch-ownership"]);
+    expect(logs.join("\n")).toContain("This daemon does not support --repair-launch-ownership; nothing was changed.");
   });
   it.each([false, true])("explains an old daemon's 404 without retrying adoption (json=%s)", async json => {
     requests.length = 0;
