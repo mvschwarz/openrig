@@ -224,7 +224,23 @@ function start(openrig: { url: string }, opts: { args?: string[]; rigPath?: stri
     writeFileSync(config, opts.mcpRaw ?? JSON.stringify(opts.mcp?.(dir)));
     args.push("--mcp-config", config);
   }
-  const child: ChildProcess = spawn(process.execPath, [RUNNER, ...args], { cwd: dir, stdio: "pipe", env: {
+  const runnerArgs = [RUNNER, ...args];
+  if (nodeAgy) {
+    // Unlike `node acp`, `node --version` exits before loading a script. Route just that probe to the stand-in
+    // in the runner process so the fake can report its version or fail the probe.
+    const preload = join(dir, "agy-version.cjs");
+    writeFileSync(preload, `
+      const cp = require("node:child_process");
+      const execFileSync = cp.execFileSync;
+      cp.execFileSync = (bin, args, options) =>
+        bin === process.execPath && args?.length === 1 && args[0] === "--version"
+          ? execFileSync(bin, ["./fake-agy.mjs", ...args], options)
+          : execFileSync(bin, args, options);
+      require("node:module").syncBuiltinESMExports();
+    `);
+    runnerArgs.unshift("--require", preload);
+  }
+  const child: ChildProcess = spawn(process.execPath, runnerArgs, { cwd: dir, stdio: "pipe", env: {
     [PATH_KEY]: process.env["PATH"]!, FAKE_LOG: logFile, OPENRIG_HOME: join(dir, "home"),
     OPENRIG_URL: openrig.url, OPENRIG_ACTIVITY_HOOK_TOKEN: "test-token",
     OPENRIG_SESSION_NAME: deriveCanonicalSessionName("dev", "agy", "test-rig"), OPENRIG_NODE_ID: "node-1", OPENRIG_OCCUPANT_GENERATION: "gen-1", OPENRIG_RUNTIME: "agy",
