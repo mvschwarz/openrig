@@ -223,9 +223,9 @@ leaves the decision open; the last step's answer is the ordinary full reply.
 Offer an option with id `done` only on a step: any question offering one counts
 as a step. A step changed back to Not yet before the last one isn't announced.
 A person may also answer the whole card. On a card with a words box, they can
-answer it in their own words, such as that it's already done. On any card,
-Already done sends the fixed words "Already done." (on a card with only steps,
-that's the one whole-card answer). Either way, check that the work really is
+answer it in their own words, such as that it's already done. Where a card
+offers Already done, it sends the fixed words "Already done." (on a card with
+only steps, that's the one whole-card answer). Either way, check that the work really is
 done, then carry on, and tell them if it isn't. Check a ticked step the same way
 before you build on it.
 
