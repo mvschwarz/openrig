@@ -2978,6 +2978,37 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
       });
     });
 
+    // Claude Code shows a large paste as a collapsed label, not its text: the seat's own label (the handover's line count),
+    // with nothing typed in the terminal since the paste, is the handover still unsent, as the transport owns its own paste.
+    describe("when Claude shows the handover as its collapsed paste label", () => {
+      const label = () => drawn(`[Pasted text #1 +${handover().split("\n").length - 1} lines]`);
+      it("presses the guarded Enter on its own label, with nothing typed since", async () => {
+        Object.assign(fakeTmux, { lastClientActivity: vi.fn(async () => null) });
+        composer = () => enters < 2 ? label() : drawn();
+        const svc = service();
+        confirmsAfterEnter(svc, 2);
+        expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "limit" })).toMatchObject({ ok: true, changed: true });
+        expect(enters).toBe(2);
+        expect(typed.filter((t) => t.target.startsWith("openrig-switch-"))).toHaveLength(1);
+      });
+
+      it("presses nothing on a label once someone has typed in the terminal since the paste, and says it was unsent at the timeout", async () => {
+        Object.assign(fakeTmux, { lastClientActivity: vi.fn(async () => Date.now() + 60_000) });
+        composer = () => label();
+        const result = await service().setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "limit", confirmTimeoutMs: 10_000 });
+        expect(result).toMatchObject({ ok: false, committed: false });
+        expect(enters).toBe(1);
+        expect((result as { message: string }).message).not.toContain("still in its input, unsent");
+      });
+
+      it("presses nothing on a label when the terminal's last activity can't be read", async () => {
+        Object.assign(fakeTmux, { lastClientActivity: undefined });
+        composer = () => label();
+        await service().setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "limit", confirmTimeoutMs: 10_000 });
+        expect(enters).toBe(1);
+      });
+    });
+
     it("leaves a Codex successor's handover as it was: no look and one Enter", async () => {
       db.prepare("UPDATE nodes SET runtime = 'claude-code', codex_config_profile = NULL WHERE id = ?").run(nodeId);
       const svc = service();
