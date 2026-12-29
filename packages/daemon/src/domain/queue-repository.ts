@@ -114,7 +114,7 @@ import { hostBlockerRef, isTypedGateBlocker, parseHostBlockerRef, typedGateBlock
 import type { RemoteBlockerItem } from "./remote-blocker.js";
 import { networkContinuationBlocker } from "./network/network-continuation-blocker.js";
 export { TYPED_GATE_BLOCKER_PREFIXES, isTypedGateBlocker, typedGateBlockerPrefix } from "@openrig/work-rules/queue-blocker";
-import { isOpenRigSender, OPENRIG_SENDER, wrapPaneEnvelope, type PersonDiscovery } from "../lib/pane-envelope.js";
+import { isOpenRigSender, OPENRIG_SENDER, requestedByWords, wrapPaneEnvelope, type PersonDiscovery } from "../lib/pane-envelope.js";
 import { isBoundTerminalSeat, isTerminalSeat } from "./terminal-seat.js";
 import { renderQueueHandoffNudge } from "./queue-nudge-text.js";
 import { getSelfHostId } from "./hosts/fanout-contract.js";
@@ -719,9 +719,21 @@ function networkRequester(tags: string[] | null): string | undefined {
   return tags?.find(tag => typeof tag === "string" && tag.startsWith("network-requester:"))?.slice("network-requester:".length).replace(/[\r\n]/g, " ").trim() || undefined;
 }
 
+/** Who asked for an item that came from the network, in words (requestedByWords), from the tags the connector records
+ *  (network-connector.ts ensureLocal): `network-requested-by:<their address>@<the carrier's location>` and their name. Only
+ *  the location is read from the tag. The address in it stays in the tag: it's never shown, resolved or used to reach anyone,
+ *  since with a location equal to this machine's own id it would read as a person here. */
+function networkRequestedBy(tags: string[] | null): string | undefined {
+  const tagged = (prefix: string) => tags?.find(tag => typeof tag === "string" && tag.startsWith(prefix))?.slice(prefix.length).replace(/[\r\n]/g, " ").trim() || null;
+  const location = tagged("network-requested-by:")?.split("@")[2], name = tagged("network-requested-by-name:");
+  return location ? requestedByWords(name && !name.includes("@") ? name : null, location) : undefined;
+}
+
 export interface QueueItem {
   /** Display attribution from the network hub; sourceSession keeps the local daemon provenance. */
   networkRequester?: string;
+  /** Who asked, in words, for a request the hub requester carried for a person: display only, never an address. */
+  networkRequestedBy?: string;
   qitemId: string;
   tsCreated: string;
   tsUpdated: string;
@@ -2447,10 +2459,14 @@ export class QueueRepository {
     }
   }
 
-  private networkRequesterFor(qitemId: string): string | undefined {
+  /** The network attribution an envelope shows for a row from the hub: its requester, and who asked, in words. */
+  private networkAttributionFor(qitemId: string): { networkRequester?: string; networkRequestedBy?: string } {
     const row = this.db.prepare("SELECT source_session, tags FROM queue_items WHERE qitem_id=?").get(qitemId) as
       { source_session: string; tags: string | null } | undefined;
-    return row?.source_session === OPENRIG_SENDER && row.tags ? networkRequester(JSON.parse(row.tags)) : undefined;
+    if (row?.source_session !== OPENRIG_SENDER || !row.tags) return {};
+    const tags = JSON.parse(row.tags) as string[] | null;
+    const requester = networkRequester(tags), requestedBy = networkRequestedBy(tags);
+    return { ...(requester ? { networkRequester: requester } : {}), ...(requestedBy ? { networkRequestedBy: requestedBy } : {}) };
   }
 
   private recordWakeIntent(input: {
@@ -2474,7 +2490,7 @@ export class QueueRepository {
       input.toSession,
       input.bareBody,
       { stampISO, genUuid, ...(input.qitemId ? { replyToQitem: input.qitemId,
-        networkRequester: this.networkRequesterFor(input.qitemId) } : {}), ...this.senderReach(input.fromSession) },
+        ...this.networkAttributionFor(input.qitemId) } : {}), ...this.senderReach(input.fromSession) },
     );
     const admission = this.wakeAdmission(input.auditPointer, input.tags?.includes(WAKE_TRIGGER_OPENRIG_TAG) ? "openrig" : "agent");
     // An urgent wake's frozen body carries the line naming who marked it, so a person reading it held sees it too; the
@@ -3891,7 +3907,7 @@ export class QueueRepository {
       const genUuid = sourceSession
         ? (this.resolveOccupantGeneration?.(sourceSession) ?? undefined)
         : undefined;
-      text = wrapPaneEnvelope(sourceSession, destinationSession, bareBody, { stampISO, genUuid, replyToQitem: qitemId, networkRequester: this.networkRequesterFor(qitemId), ...this.senderReach(sourceSession) });
+      text = wrapPaneEnvelope(sourceSession, destinationSession, bareBody, { stampISO, genUuid, replyToQitem: qitemId, ...this.networkAttributionFor(qitemId), ...this.senderReach(sourceSession) });
     }
     const deliveryId = `guard-nudge-${qitemId}-${createHash("sha256").update(JSON.stringify([sourceSession, destinationSession, bodyOverride ?? null])).digest("hex")}`;
     const held = !committedOutboxIds ? this.outbox?.getById(deliveryId) : null;
@@ -11341,6 +11357,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
   private rowToItem(row: QueueItemRow, includeWaiting = true, listed?: ListedLedger): QueueItem {
     const tags: string[] | null = row.tags ? JSON.parse(row.tags) : null;
     const requester = row.source_session === OPENRIG_SENDER ? networkRequester(tags) : undefined;
+    const requestedBy = row.source_session === OPENRIG_SENDER ? networkRequestedBy(tags) : undefined;
     // S04 — derive the pickup receipt at the ONE shared projection point (list/show/overdue
     // all flow through here), so the park-vs-strand question is answered by the row face.
     const meaningful = meaningfulFor(this.db, row.qitem_id, listed?.reads);
@@ -11375,6 +11392,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
       tsUpdated: row.ts_updated,
       sourceSession: row.source_session,
       ...(requester ? { networkRequester: requester } : {}),
+      ...(requestedBy ? { networkRequestedBy: requestedBy } : {}),
       destinationSession: row.destination_session,
       state: row.state as QueueState,
       priority: row.priority as QueuePriority,

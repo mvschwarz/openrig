@@ -13,7 +13,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { QueueRepositoryError, type QueueItem, type QueueRepository } from "../queue-repository.js";
-import { OPENRIG_SENDER } from "../../lib/pane-envelope.js";
+import { OPENRIG_SENDER, requestedByWords } from "../../lib/pane-envelope.js";
 import { NetworkBindingError, readNetworkCredential, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
 import { connectMcpHub, HubError, teamMembers, type HubAttachmentInput, type HubCloseResult, type HubConnect, type HubItem, type HubSession, type HubTeam } from "./hub-client.js";
 import type { NetworkWait } from "../queue-waiting.js";
@@ -390,9 +390,46 @@ const requestFoot = (requestId: string): string =>
   `\n\n---\nWhen the hub item closes, OpenRig closes this item with its answer and says who gave it. Read it with rig queue show ${requestId}.`;
 const summaryLead = (peer: string): string => `To ${peer} via network hub`;
 
+/** Who asked, on a request a person made through this seat's binding: their registered address here and their name in words,
+ *  as its local item records them when it's recorded (these tags), and as every create reads them back, so a retry, a restart
+ *  or a rename since sends the same words. */
+const AUTHOR_TAG = "network-request-author:";
+const AUTHOR_NAME_TAG = "network-request-author-name:";
+type RequestAuthor = { address: string; name: string | null };
+
+/** The person a request is from, when it's a person registered here (never the seat, another agent, or the unattributed
+ *  actor): their address, and their registered name in words by the rule a network copy of a card names its person by
+ *  (network-mirror.ts askedOfLine, #5601): whitespace made single, and never a name that is an address. */
+function requestAuthor(queueRepo: QueueRepository, source: string): RequestAuthor | null {
+  const address = queueRepo.reachablePerson(source);
+  if (!address) return null;
+  let name: string | null = null;
+  try {
+    const loaded = queueRepo.humanRegistry();
+    if (loaded.ok) name = loaded.entities.find((entity) => entity.address === address)?.displayName?.replace(/\s+/g, " ").trim().slice(0, 100) || null;
+  } catch { name = null; }
+  return { address, name: name && !name.includes("@") ? name : null };
+}
+const authorTags = (author: RequestAuthor | null): string[] =>
+  author ? [`${AUTHOR_TAG}${author.address}`, ...(author.name ? [`${AUTHOR_NAME_TAG}${author.name}`] : [])] : [];
+/** The author a request recorded, from its local item's tags. Only a request to a peer pinned from this binding's own network
+ *  team read has one: a question to a requester, a notice to a person and a question to your person name no peer there. */
+function recordedAuthor(local: Pick<QueueItem, "tags">, receipt: Pick<RequestRow, "peer_connection" | "requester_hub_qitem_id">): RequestAuthor | null {
+  if (!receipt.peer_connection || receipt.requester_hub_qitem_id) return null;
+  const tagged = (prefix: string) => local.tags?.find((tag) => typeof tag === "string" && tag.startsWith(prefix))?.slice(prefix.length) || null;
+  const address = tagged(AUTHOR_TAG);
+  return address ? { address, name: tagged(AUTHOR_NAME_TAG) } : null;
+}
+/** The plain line a person's request opens with on the network: who asked, in words, never their address, and the seat that
+ *  carried it. A hub or a receiver that doesn't read requestedBy still has it. */
+const authorLine = (author: RequestAuthor, hubSeat: string): string =>
+  `Requested by ${requestedByWords(author.name, hubSeat.split("@").at(-1) || hubSeat)}; sent through ${hubSeat}.`;
+
 /** What a create sends: the request's body and summary, read from its local item. Null when that text is gone (the item
- *  was erased) or isn't the request the receipt names; such a request is never sent. */
-type RequestPayload = { body: string; summary: string | null; humanQuestions?: HumanQuestion[]; tags?: string[] };
+ *  was erased) or isn't the request the receipt names; such a request is never sent. A person's request opens with the line
+ *  naming who asked, and carries `requestedBy` for a hub whose create lists it (reachOnHub). */
+type RequestPayload = { body: string; summary: string | null; humanQuestions?: HumanQuestion[]; tags?: string[];
+  requestedBy?: { address: string; name?: string } };
 function requestPayload(local: QueueItem, receipt: RequestRow): RequestPayload | null {
   const foot = requestFoot(receipt.local_qitem_id), all = local.body ?? "";
   // Today's head, or the one written before fragments were hidden (the same text for a URL without a fragment).
@@ -402,7 +439,11 @@ function requestPayload(local: QueueItem, receipt: RequestRow): RequestPayload |
   if (sha256(body) !== receipt.body_sha256) return null;
   const lead = `${summaryLead(receipt.peer)}: `;
   const summary = local.summary?.startsWith(lead) ? local.summary.slice(lead.length) : null;
-  if (!askingPerson(receipt)) return { body, summary };
+  if (!askingPerson(receipt)) {
+    const author = recordedAuthor(local, receipt);
+    return author ? { body: `${authorLine(author, receipt.hub_seat)}\n\n${body}`, summary,
+      requestedBy: { address: author.address, ...(author.name ? { name: author.name } : {}) } } : { body, summary };
+  }
   // A request to your person goes with the questions and tags it was recorded with, or not at all (an erased one has neither).
   const recorded = parsedJson<unknown>(receipt.human_questions);
   const questions = recorded === undefined || recorded === null ? { ok: true as const, questions: [] as HumanQuestion[] } : parseHumanQuestions(recorded);
@@ -460,7 +501,7 @@ async function createOnHub(hub: HubSession, receipt: RequestRow, payload: Reques
       : receipt.requester_hub_qitem_id ? { requesterOf: receipt.requester_hub_qitem_id }
       : { destination: personNotice(receipt.peer) ? receipt.peer : receipt.peer_connection! };
     const created = await hub.create({ qitemId: receipt.hub_qitem_id, ...route, body: payload.body, summary: payload.summary,
-      ...(attachments.length ? { attachments } : {}) });
+      ...(attachments.length ? { attachments } : {}), ...(payload.requestedBy ? { requestedBy: payload.requestedBy } : {}) });
     if (created.createWarning) return { kind: "refused", error: new HubError("refused", "The hub already holds a different request under this id.", created.createWarning) };
     return confirmedQuestion(receipt, created, "created");
   } catch (error) {
@@ -573,6 +614,15 @@ async function reachOnHub(deps: NetworkRequestDeps, hub: HubSession, bindingId: 
   if (askingPerson(receipt) && !await hub.offers("rig_queue_create", "humanQuestions")) {
     return { kind: "unknown", error: new HubError("unavailable", "This hub no longer takes a question to your person; nothing was sent.") };
   }
+  // Who asked goes as requestedBy only where the hub's create lists it, since a hub keeps only the arguments its create lists.
+  // The line in the words goes either way, so a hub that doesn't list it, or a tool list that can't be read now, still hears who
+  // asked, and nothing is held back for it.
+  const recorded = deps.queueRepo.getById(receipt.local_qitem_id);
+  let takesAuthor = false;
+  if (recorded && recordedAuthor(recorded, receipt)) {
+    try { takesAuthor = await hub.offers("rig_queue_create", "requestedBy"); }
+    catch (error) { if (!(error instanceof HubError) || error.kind === "revoked") throw error; }
+  }
   const ready = beforeCreate(deps, bindingId, receipt, live);
   if (ready.kind === "stopped") return ready;
   // The request's file, read again now from where it was recorded: only the bytes it was recorded with go, the bytes its caller's
@@ -584,7 +634,8 @@ async function reachOnHub(deps: NetworkRequestDeps, hub: HubSession, bindingId: 
     return { kind: "refused", error: new HubError("refused", `${path.basename(file.ref)} didn't go with this request: ${why}. Nothing was sent; send the request again with the file as it is now.`, "file_changed") };
   }
   const attachments = read && !("skipped" in read) ? [{ name: read.name, data: read.data }] : [];
-  const created = await createOnHub(hub, receipt, ready.payload, attachments);
+  const { requestedBy, ...plain } = ready.payload;
+  const created = await createOnHub(hub, receipt, takesAuthor && requestedBy ? { ...plain, requestedBy } : plain, attachments);
   if (file && created.kind === "created") {
     const words = requestFileWords(path.basename(file.ref), read, file.sha256, created.item);
     if (words) { created.fileWords = words; writeLocal(deps, receipt, deps.now ?? (() => new Date()), () => deps.queueRepo.update({ qitemId: receipt.local_qitem_id, actorSession: OPENRIG_SENDER, transitionNote: words })); }
@@ -850,6 +901,10 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
         firstWaitPrior = requesterPriorTag(work);
       }
       const source = input.caller?.sourceSession ?? session;
+      // A person's own request through this seat's binding: the binding only carries it, so who asked goes with it (the line and
+      // requestedBy, requestPayload), recorded now so that every retry says the same. Only to a peer pinned from this binding's own
+      // network team read; a peer naming another network was refused above (crossing_networks), with nothing sent.
+      const author = peerConnection ? requestAuthor(deps.queueRepo, source) : null;
       const request = { peer, hub_url: binding.hubUrl, hub_seat: binding.hubSeat, hub_qitem_id: hubId };
       const localBody = `${requestHead(request)}${body}${requestFoot(requestId)}`;
       const priorLocalBody = `${requestHead(request, priorShownHubUrl)}${body}${requestFoot(requestId)}`;
@@ -876,7 +931,7 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
           ...(fileRef && fileTag ? { evidenceRef: fileRef } : {}),
           tags: [`network-binding:${binding.id}`, `network-peer:${peer}`, ...(peerConnection ? [`network-peer-connection:${peerConnection}`] : []),
             `network-hub-item:${hubId}`, "network-direction:outbound", ...(fileTag ? [fileTag] : []),
-            ...(requesterLocal ? ["network-requester-question", firstWaitVersion!, firstWaitPrior!] : []), ...(input.caller?.tags ?? [])],
+            ...(requesterLocal ? ["network-requester-question", firstWaitVersion!, firstWaitPrior!] : []), ...authorTags(author), ...(input.caller?.tags ?? [])],
           nudge: false,
         });
         events.push(created.persistedEvent);
@@ -891,14 +946,17 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
           "Local cancellation does not cancel the hub task. A local close may precede dispatch, and a wake is not proof that a peer answered. Report an unknown or missing result as unknown.",
           `Original request: ${requestId}${requesterLocal ? ` (about imported work ${requesterLocal})` : ""}. Read its body for the question and context.`,
         ].join("\n\n");
-        // Without a continuation, none is looked for or made.
-        const previous = parkContinuation ? deps.queueRepo.getById(waitId) : null;
+        // Without a continuation, none is looked for or made. A person's own request has none: its answer closes their row, which
+        // they read, and the seat that carried it holds no resume item for work it never asked for (continuation: false, decided
+        // here from who asked, so no caller has to pass it).
+        const park = parkContinuation && !author;
+        const previous = park ? deps.queueRepo.getById(waitId) : null;
         // The wait is this request's by its tags: the hub item (derived from the connection), the request and its body. Its
         // text names the participant's address for display, which a rename moves, so the text isn't compared.
         if (previous && (previous.sourceSession !== OPENRIG_SENDER || previous.destinationSession !== session
           || !previous.tags?.includes(`network-request-hub:${hubId}`) || !previous.tags.includes(`network-request:${requestId}`)
           || !previous.tags.includes(`network-request-body:${bodySha}`))) throw reused();
-        if (!previous && parkContinuation) {
+        if (!previous && park) {
           const waiting = deps.queueRepo.createWithinTransaction({
             qitemId: waitId, sourceSession: OPENRIG_SENDER, destinationSession: session,
             summary: `Resume network request ${requestId}`, body: waitBody,
