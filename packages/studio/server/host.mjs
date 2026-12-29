@@ -3322,7 +3322,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // The config named them: who acts now, worked out as the writes will (actorOf, then the configured customer, then nobody), never assumed.
         const after = named ? await humans() : null;
         const actorNow = named ? (await actorOf(req).catch(() => null))?.id ?? null : null;
-        const customerNow = named ? configuredCustomer(cfg.customer, after, removedHere) : null;
+        // Behind a door the configured customer never acts (actorSession), so it's never said to act now.
+        const customerNow = named && !theDoor ? configuredCustomer(cfg.customer, after, removedHere) : null;
         const nobodyListed = Array.isArray(after) && after.length === 0;
         const acts = !named ? [] : actorNow ? [REMOVE_WORDS.actsAs(name, after?.find((x) => x.id === actorNow)?.name ?? actorNow)]
           : customerNow ? [REMOVE_WORDS.actsAs(name, customerNow)] : nobodyListed ? [REMOVE_WORDS.wasConfiguredLast] : [REMOVE_WORDS.wasConfigured(name)];
