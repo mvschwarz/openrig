@@ -966,7 +966,9 @@ path, exactly like a saved subscription login. Prepare it using native `codex lo
 with the key on stdin, then `rig auth save <name> --codex-home <home>` (with `--host <id>`, on that registered machine over its
 SSH entry; the login stays there); never put a key in argv.
 Use the seat's existing home. Preparing a login replaces that home's active credentials, so do it
-before running seats there, or prepare/import a native auth profile separately. Switches preserve
+before running seats there, or prepare/import a native auth profile separately. For a subscription login, `rig auth login <name> --codex-home <home>`
+(with `--host <id>` on another registered machine) signs in in a fresh home of its own and saves only that login as the
+named profile, leaving the home's active credentials and its running seats as they are; it activates nothing. Switches preserve
 an outgoing credential copy and report peers sharing the home. A native keyring or administrator
 policy can override `auth.json`; the report remains unverified until native account verification.
 
@@ -1701,7 +1703,7 @@ members:
 - **Native child and `exec` contract:** The wrapper prefixes the resolved Codex entry, prefixes the resolved Pi child executable inside the host runner, or prefixes the real Claude executable and native arguments. Managed Claude applies it after rebuilding the environment; pinned continuations retain their executable. The wrapper must `exec` its child in place, preserving working directory, environment, signals, exit status and TTY stdio (Claude/Codex) or RPC pipes (Pi). Supervising wrappers are unsupported.
 - **Classic Claude lookup:** Wrapped classic launch supports bash, zsh, sh and dash and requires `command -v claude` to resolve to an executable file. OpenRig doesn't look past an alias or function named `claude`, which may carry your settings: the pane prints `OpenRig: claude is a shell function here, and a launch_wrapper needs claude to be an executable file; no agent started.` (or `shell alias`), and the seat's ready check reports that reason with the remedy. Any other lookup failure prints `launch_wrapper unavailable; no agent started.` To keep custom flags or environment, put them in a `#!` script named `claude` on `PATH`; the wrapper runs that script ([#1477](https://github.com/mvschwarz/openrig/issues/1477)).
 - **Fail-closed (never unwraps):** The selected wrapper applies across fresh launch, relaunch, rebuild, resume, fork, restore, handover and supported runtime switches. Invalid stored metadata, non-POSIX panes, unavailable wrapper support, missing session identity or an unusable wrapper refuses launch. Failures after dispatch remain visible in the pane or Pi runner's markers; OpenRig never runs unwrapped, including Pi's long-command (`launch_path_too_long`) host-runner retry.
-- **Persistence and clear:** On new seats, absent or `launch_wrapper: []` stores no wrapper. Applying an authored spec to an existing seat retains the stored selection when absent, clears it with `launch_wrapper: []`, and replaces it with a non-empty array. Recreation/import uses the incoming spec; older snapshots preserve the current selection. First-start retry refuses wrapper changes. Runtime switches carry it to supported successors; validation occurs at execution. There is no live edit verb: change the spec and use the supported create/recreate/apply flow. Export and node inventory include the configured value.
+- **Persistence and clear:** On new seats, absent or `launch_wrapper: []` stores no wrapper. Applying an authored spec to an existing seat retains the stored selection when absent, clears it with `launch_wrapper: []`, and replaces it with a non-empty array. Recreation/import uses the incoming spec; older snapshots preserve the current selection. First-start retry refuses wrapper changes. Runtime switches carry it to supported successors; validation occurs at execution. For an existing seat, `rig seat set-launch-wrapper <seat> --argv-file <json> --reason <text>` (or `--clear`) saves a wrapper for its next launch, resume, restore or runtime switch without changing the running process; otherwise change the spec and use the supported create/recreate/apply flow. Export and node inventory include the configured value.
 - **Boundary:** An argv prefix is not proof of sandbox isolation, tooling availability, memory wiring or governance enforcement. Verify the wrapper and runtime independently.
 
 ### Process limits (Linux/systemd)
@@ -2320,30 +2322,33 @@ and returns `edge_not_found` (HTTP 404, exit 1), so a repeated removal reports n
 Rig names resolve only among unarchived rigs, and an ambiguous name requires an
 explicit ID. These commands target the local daemon, as `rig add` does.
 
-Managed Claude compaction also uses the delegation parent for two diagnostic notices: repeated
+Managed Claude compaction also uses the delegation topology for two diagnostic notices: repeated
 automatic preparation attempts that end without `/compact` (three for one occupant, whether the
 request was never delivered or was delivered and no complete restore map followed) and repeated
-restore-delivery failures. If the seat has no recorded
-parent session (including when it is outside the recorded topology), these notices go to the
-configured registered human operator, or the default registered person when no operator is set.
-If no registered person can be selected, they go to the receiving agent (`agents.operator_session`,
-else the kernel operator seat when this host has one), and the notice says it is a receiver fallback,
-not the person's selection. With neither, OpenRig creates no notice rather than inventing a
-destination: `rig compact <seat> --state` reports a restore-delivery notice failure, and for a
-preparation notice its `preparationNotice` reads `not_addressed` with the reason; later polls try
-again. A parent is the source of a `delegates_to` edge
-to the seat; declare one when an agent should receive these notices. With multiple parents, the
-parent session with the latest creation time is selected; `escalates_to` is not used for these
-notices. The restore-delivery notice to a person omits local paths and
+restore-delivery failures. The recipient order is: a delegating parent that can act; otherwise the
+seat's `escalates_to` destination, when it has a running or idle recorded session and passes the
+same checks as a parent (it is not the seat itself, a registered person, or a bound terminal seat;
+its rig accepts the notice; and it is not recorded as unable to act); otherwise the configured registered human
+operator, or the default registered person when no operator is set; and then the receiving agent
+(`agents.operator_session`, else the kernel operator seat when this host has one), which is the
+receiver fallback rather than the person's selection. If no registered person can be selected and no
+receiving agent is available, OpenRig creates no notice rather than inventing a destination:
+`rig compact <seat> --state` reports a restore-delivery notice failure, and for a preparation
+notice its `preparationNotice` reads `not_addressed` with the reason; later polls try again. A
+parent is the source of a `delegates_to` edge to the seat; declare one when an agent should receive
+these notices. With multiple parents, the parent session with the latest creation time is selected.
+On upgrade, a seat that already declares `escalates_to` and has no delegating parent that can act
+sends these notices to that agent when it can take them, so the registered person no longer receives
+the first notice. The restore-delivery notice to a person omits local paths and
 points to `rig compact <seat> --state` on the host; the preparation notice includes its state-file
 evidence reference and attempt details, the latest context sample, the seat's newest complete restore
 map and the existing recovery choices (to a person, without local paths). Treat these notices and any
 chat relay accordingly.
 
-A recipient must be able to act. A parent or receiving agent whose own managed compaction OpenRig has
-recorded as failing (its own preparation notice's run: three automatic attempts ended without
-`/compact` for its current occupant, its usage still above the threshold) is passed over, with that
-named, for the next route. A notice already with an agent that becomes unable this way moves, as the
+A recipient must be able to act. A parent, an `escalates_to` destination, or a receiving agent whose
+own managed compaction OpenRig has recorded as failing (its own preparation notice's run: three
+automatic attempts ended without `/compact` for its current occupant, its usage still above the
+threshold) is passed over, with that named, for the next route. A notice already with an agent that becomes unable this way moves, as the
 same row with its history, to the next capable recipient: a pending notice with a wake, a claimed one
 without. Unknown or unread capacity is not inability. When no capable recipient resolves, the notice
 stays with the first agent the route reached and says plainly that no capable recipient was

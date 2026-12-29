@@ -22,6 +22,8 @@ export const EWORDS = {
   prompt: (/** @type {number} */ n) => `Waiting at a prompt · ${n} min`, promptNow: "Waiting at a prompt",
   asked: (/** @type {string} */ age) => `Asked you · ${age}`,
   offline: "Offline",
+  // Its session runs but the agent doesn't (Core saw a shell in front): nothing in it will pick up a message.
+  notRunning: "Not running",
   terminal: "Terminal ↗", talk: "Talk", answer: "Answer",
   none: "No agent matches.",
   // After the person signs Claude in on Accounts, 'Now:' can still read Claude Code's own
@@ -66,12 +68,15 @@ const ageWords = (/** @type {string | null | undefined} */ iso) => { const m = m
 export function rowOf(a, where) {
   const activity = a.about?.activity ?? a.activity ?? null, last = a.about?.lastActivity ?? a.lastActivity ?? null;
   const ask = where.asks.get(where.machineId ? `${where.machineId}/${a.seat ?? a.id}` : a.id) ?? null;
-  const seat = where.seen ? "offline" : SEAT_KIND[a.state];
+  // A session whose agent Core didn't find in front (a shell is: Core's agentLiveness): nothing will pick up a message, so offline, never Idle.
+  // A seat that ended, or can't be read, says that instead.
+  const gone = !where.seen && !SEAT_KIND[a.state] && a.about?.agentGone === true;
+  const seat = where.seen || gone ? "offline" : SEAT_KIND[a.state];
   // Only Core's own 'idle' is idle; an activity Core doesn't know (or didn't send) is 'not known', never counted as Idle.
   const kind = seat ? seat : activity === "needs-input" ? "prompt" : activity === "working" ? "working" : ask ? "asked" : activity === "idle" ? "idle" : "unknown";
   return { a, id: a.id, name: a.name, rig: a.rig ?? "", pod: a.pod ?? "", app: a.app, machine: where.machine, machineId: where.machineId, seen: where.seen ?? null,
     // A prompt Core still reports while tmux can't be read waits on the person all the same.
-    kind, last, ask, needsMe: kind === "prompt" || (kind === "unreadable" && activity === "needs-input") || !!ask, stuck: false };   // stuck: when Core reports a restart loop (not yet a field), never guessed
+    kind, last, ask, needsMe: kind === "prompt" || (kind === "unreadable" && activity === "needs-input") || !!ask, stuck: false, gone };   // stuck: when Core reports a restart loop (not yet a field), never guessed
 }
 
 /** The words for a row's state, as a person reads it. @param {ReturnType<typeof rowOf>} r */
@@ -79,6 +84,7 @@ export function stateLine(r) {
   // A machine that couldn't be reached shows its agents as last seen: never claimed offline, which isn't known.
   if (r.seen) { const t = hhmm(r.seen); return t ? MWORDS.lastSeenAt(t) : EWORDS.offline; }
   if (r.kind === "stopped" || r.kind === "lost" || r.kind === "unreadable" || r.kind === "released") return SEAT_WORDS[r.kind];
+  if (r.kind === "offline" && r.gone) return EWORDS.notRunning;
   if (r.kind === "prompt") { const m = mins(r.last); return m === null ? EWORDS.promptNow : EWORDS.prompt(m); }
   if (r.kind === "working") { const m = mins(r.last); return m === null || m < 1 ? EWORDS.workingNow : EWORDS.workingFor(m); }
   if (r.kind === "asked") return EWORDS.asked(ageWords(r.ask));
