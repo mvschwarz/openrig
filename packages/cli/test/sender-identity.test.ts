@@ -21,6 +21,7 @@ function outsideASeatEnv(pane: string): void {
   vi.stubEnv("OPENRIG_SESSION_NAME", "");
   vi.stubEnv("RIGGED_SESSION_NAME", "");
   vi.stubEnv("TMUX_PANE", pane);
+  vi.stubEnv("TMUX", "/caller-socket,1,0"); // a normal pane: TMUX names the caller's own server
 }
 
 describe("managed sender identity recovery", () => {
@@ -117,5 +118,63 @@ describe("a pane's seat holds only while the daemon binds it", () => {
     expect(read("%1", "@rigged_session_name")).toBe("manual-adoption");
     expect(resolveSenderSession(read, bound)).toBeUndefined();
     db.close();
+  });
+});
+
+describe("TMUX_PANE without TMUX: the pane id may be another tmux server's", () => {
+  // Another team's managed seat holds pane %0 on the default server, which a tmux client asks without TMUX. It's bound.
+  const metadata: Record<string, string> = { "@rigged_session_name": "advisor-lead@kernel", "@rigged_node_id": "node-of-another-seat" };
+  const read = (_pane: string, option: string) => metadata[option];
+  const bound = () => true;
+  function strippedTmux(pane: string): void {
+    vi.stubEnv("OPENRIG_SESSION_NAME", "");
+    vi.stubEnv("RIGGED_SESSION_NAME", "");
+    vi.stubEnv("TMUX_PANE", pane);
+    vi.stubEnv("TMUX", "");
+  }
+  /** The real tmux and process reads, as the CLI makes them: pane %0's process is 5000, and this command's chain is `chain`. */
+  function realReads(chain: number[]): void {
+    execFileSync.mockImplementation((file: string, args: string[]) => {
+      if (file === "tmux" && args.includes("#{pane_pid}")) return "5000\n";
+      if (file === "tmux" && args[0] === "show-option") return `${metadata[args[args.length - 1]!] ?? ""}\n`;
+      if (file === "ps") {
+        const rows = [[process.pid, chain[0] ?? 1], ...chain.map((pid, i) => [pid, chain[i + 1] ?? 0])];
+        return rows.map(([pid, ppid]) => `${pid} ${ppid}`).join("\n") + "\n";
+      }
+      throw new Error(`unexpected ${file} ${args.join(" ")}`);
+    });
+  }
+
+  it("a pane that isn't this command's isn't its seat: no X-OpenRig-Session is claimed for it", () => {
+    strippedTmux("%0");
+    realReads([4000, 1]);
+    expect(resolveSenderSession(read, bound)).toBeUndefined();
+    expect(senderIdentityHeaders(undefined, undefined, read, bound)).toEqual({});
+    resetSenderSession();
+    expect(resolveSenderSession()).toBeUndefined();
+  });
+
+  // Windows reads no process table (callerAncestors is null there), so its pane can't be confirmed as this command's own:
+  // the sender stays unresolved, never another seat's.
+  it.each(["linux", "win32"] as const)("the caller's own pane still names its seat with TMUX removed: its process is this command's ancestor (%s)", (platform) => {
+    vi.stubGlobal("process", Object.create(process, { platform: { value: platform } }));
+    strippedTmux("%0");
+    realReads([5000, 1]);
+    try { expect(resolveSenderSession(read, bound)).toBe(platform === "win32" ? undefined : "advisor-lead@kernel"); }
+    finally { vi.unstubAllGlobals(); }
+  });
+
+  it.each(["linux", "win32"] as const)("a tool call under a subshell still belongs to its ancestor pane (%s)", (platform) => {
+    vi.stubGlobal("process", Object.create(process, { platform: { value: platform } }));
+    strippedTmux("%0");
+    realReads([4001, 4000, 5000, 1]);
+    try { expect(resolveSenderSession(read, bound)).toBe(platform === "win32" ? undefined : "advisor-lead@kernel"); }
+    finally { vi.unstubAllGlobals(); }
+  });
+
+  it("with TMUX set, as before: the pane is on the caller's own server", () => {
+    outsideASeatEnv("%0");
+    expect(resolveSenderSession(read, bound)).toBe("advisor-lead@kernel");
+    expect(execFileSync).not.toHaveBeenCalled();
   });
 });

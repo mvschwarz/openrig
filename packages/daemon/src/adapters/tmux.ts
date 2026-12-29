@@ -180,6 +180,8 @@ interface ScopeNotices { processLimits?: SeatProcessLimitsNotice; capped?: boole
   replacement?: { command: string; shell: string };
   /** #80: the rig slice this launch's scope goes beneath (a seat with or without a limit). */
   groupedSlice?: string;
+  /** The built-in default is best-effort and silent, unlike a person's explicit seat_slice. */
+  builtinGrouping?: boolean;
   /** #80: why the grouped start failed, for the retry on the ungrouped path. */
   groupingFailed?: string }
 
@@ -680,6 +682,7 @@ const INHERIT_TMUX_ENVIRONMENT_REASON = "terminal.inherit_tmux_environment is on
   "launch environment (set terminal.inherit_tmux_environment to false)";
 /** #80: why a grouped launch started again on its ungrouped path. */
 const GROUPED_START_FAILED = "the seat's scope beneath the rig's slice did not start: its pane's command exited before entering it";
+const NOT_USER_SERVICE_REASON = "the daemon is not a systemd user service: MANAGERPID is unset";
 /** How long a launch skips asking again after a failed check (it reads as `unverified`, with the observation's age). */
 const SEAT_SCOPE_RETRY_MS = 60_000;
 
@@ -860,6 +863,9 @@ export class TmuxAdapter {
    *  launch; undefined for a seat whose rig doesn't group its seats, which then launches exactly as before. */
   seatSliceRig?: (nodeId: string) => string | undefined;
 
+  /** New built-in kernels only: conditional grouping, checked against user-manager lifetime at every launch. */
+  builtinKernelSeatSliceRig?: (nodeId: string) => string | undefined;
+
   /** Whether a seat runs in an environment guest (its harness is a local viewer of a guest's agent): a scope on this
    *  host would hold only the viewer, so a limit can't be applied (#3253). `session` is the seat's session name, for a
    *  placement not yet claimed by its node (before the seat's first launch). */
@@ -1012,31 +1018,41 @@ export class TmuxAdapter {
 
   /** #80: the rig slice a seat's new scope goes beneath, or why its rig's grouping can't be used; undefined when the
    *  seat's rig doesn't group its seats (it then launches exactly as before). */
-  private seatGrouping(nodeId: string | undefined): { slice: string } | { notApplied: string } | undefined {
-    if (!nodeId || !this.seatSliceRig) return undefined;
+  private seatGrouping(nodeId: string | undefined): ({ slice: string } | { notApplied: string }) & { builtin: boolean } | undefined {
+    if (!nodeId) return undefined;
     let rig: string | undefined;
-    try { rig = this.seatSliceRig(nodeId); }
-    catch (error) { return { notApplied: `the rig's seat_slice could not be read (${(error as Error).message})` }; }
+    try { rig = this.seatSliceRig?.(nodeId); }
+    catch (error) { return { notApplied: `the rig's seat_slice could not be read (${(error as Error).message})`, builtin: false }; }
+    const builtin = rig === undefined;
+    if (builtin) {
+      try { rig = this.builtinKernelSeatSliceRig?.(nodeId); }
+      catch { return undefined; }
+    }
     if (rig === undefined) return undefined;
     const slice = rigSeatSlice(rig);
-    return slice.kind === "slice" ? { slice: slice.name } : { notApplied: slice.reason };
+    return slice.kind === "slice" ? { slice: slice.name, builtin } : { notApplied: slice.reason, builtin };
   }
 
   /** #80: one launch's grouping: the rig slice its scope tries first (undefined when the seat's rig doesn't group, or once
    *  grouping is not applied), and how that launch reports grouping not applied (a warning, and the slice is dropped). A
    *  retry after a grouped start failed (`notices.groupingFailed`) reports it and takes the ungrouped path. */
-  private launchGrouping(nodeId: string | undefined, notices: ScopeNotices | undefined, warnings: string[]):
-    { slice: string | undefined; notApplied: (reason: string) => void } {
+  private async launchGrouping(nodeId: string | undefined, notices: ScopeNotices | undefined, warnings: string[]):
+    Promise<{ slice: string | undefined; notApplied: (reason: string) => void }> {
+    const setting = this.seatGrouping(nodeId);
+    if (notices) notices.builtinGrouping = setting?.builtin;
     const grouping: { slice: string | undefined; notApplied: (reason: string) => void } = {
       slice: undefined,
       notApplied: (reason) => {
-        const line = groupingNotAppliedLine(reason);
-        warnings.push(line);
-        console.warn(`[seat launch] ${line}`);
+        if (!setting?.builtin) {
+          const line = groupingNotAppliedLine(reason);
+          warnings.push(line);
+          console.warn(`[seat launch] ${line}`);
+        }
         grouping.slice = undefined;
       },
     };
-    const found = notices?.groupingFailed ? { notApplied: notices.groupingFailed } : this.seatGrouping(nodeId);
+    const found = notices?.groupingFailed ? { notApplied: notices.groupingFailed } : setting;
+    if (!notices?.groupingFailed && setting?.builtin && !await this.builtinKernelScopeAvailable()) return grouping;
     if (found && "slice" in found) grouping.slice = found.slice;
     else if (found) grouping.notApplied(found.notApplied);
     return grouping;
@@ -1460,7 +1476,7 @@ export class TmuxAdapter {
     // #80: a seat whose rig groups its seats tries a scope beneath the rig's slice first. Where that can't be made, it
     // takes today's path (the ungrouped scope of a seat with a limit, the plain launch of one without), with a warning:
     // grouping never refuses a launch, skips a limit check or drops a limit.
-    const grouping = this.launchGrouping(seatEnv.OPENRIG_NODE_ID, notices, warnings);
+    const grouping = await this.launchGrouping(seatEnv.OPENRIG_NODE_ID, notices, warnings);
     const groupingNotApplied = grouping.notApplied;
     const recoverWithoutScope = (problem: SeatProcessLimitsProblem) => {
       notApplied(problem);
@@ -1571,7 +1587,7 @@ export class TmuxAdapter {
   private async keptScopeCommand(nodeId: string, pane: string, command: string | undefined, warnings: string[],
     notices: ScopeNotices, keepLimit = true): Promise<string[] | null> {
     const lookup = keepLimit ? this.seatLimitsLookup(nodeId) : undefined;
-    const grouping = this.launchGrouping(nodeId, notices, warnings);
+    const grouping = await this.launchGrouping(nodeId, notices, warnings);
     if (!lookup && !grouping.slice) return null;
     const notApplied = (problem: SeatProcessLimitsProblem): null => {
       const notice = notAppliedNotice(problem);
@@ -1688,6 +1704,7 @@ export class TmuxAdapter {
     if (!pane && notices.marker) await this.fileOps.unlink(notices.marker).catch(() => {});
     if (start === "started" || start === "ran_and_ended") return null;
     if (start === "failed_before_command") return GROUPED_START_FAILED;
+    if (notices.builtinGrouping) return null;
     const line = "seat_slice requested; whether the seat runs beneath the rig's slice is unknown (" +
       (start === "ran_unconfirmed" ? "its command started, but its process was not seen in the scope in time"
         : "the scope's start was not confirmed in time") + "); the seat was not started again";
@@ -1877,7 +1894,7 @@ export class TmuxAdapter {
     }
   }
 
-  protected async guardedInput(target: string, rawWrite: (pane: string, beforeWrite: () => void, nodeId?: string) => Promise<TmuxResult>, allowAbsent = false, inputKind: "control" | "text" | "keys" | "respawn" = "control"): Promise<TmuxResult> {
+  protected async guardedInput(target: string, rawWrite: (pane: string, beforeWrite: () => void, nodeId?: string) => Promise<TmuxResult>, allowAbsent = false, inputKind: "control" | "close" | "text" | "keys" | "respawn" = "control"): Promise<TmuxResult> {
     const guard = this.deliveryGuard;
     if (!guard) return rawWrite(target, () => {});
     // Set once the write itself starts: an error thrown before then came from this guard's own checks, with nothing typed.
@@ -1922,7 +1939,9 @@ export class TmuxAdapter {
         if (!pane || (delivery ? !panes.some(candidate => candidate.id === pane) : panes.length !== 1 || panes[0]!.id !== pane)) {
           throw new Error("Managed pane identity unavailable or changed; no input written. If the seat's pane was never recorded, rig reconcile-session <seat> --repair-missing-pane --no-launch fills it (with typing protection off).");
         }
-        if (inputKind === "control" && guard.needsInputCheck(identity)) await guard.beforeInput(identity);
+        if ((inputKind === "control" || inputKind === "close") && guard.needsInputCheck(identity)) {
+          await guard.beforeInput(identity, false, undefined, undefined, inputKind === "close");
+        }
         if (inputKind === "respawn" && guard.needsInputCheck(identity)) {
           if (!guard.ownsLifecycle(bound.nodeId) || !await this.isPaneDead(pane)) {
             throw new DeliveryGuardError("draft_aware_lifecycle", "Only a dead pane in its lifecycle operation may be respawned under draft-aware protection.");
@@ -2235,8 +2254,23 @@ export class TmuxAdapter {
     if (process.platform !== "linux") return "not Linux";
     // systemd-run --user reaches the user manager through $XDG_RUNTIME_DIR; without it there is none to ask.
     if (seatRuntimeDir(process.env) === undefined) return "no systemd user manager: XDG_RUNTIME_DIR is not an absolute path";
-    if (!process.env.MANAGERPID) return "the daemon is not a systemd user service: MANAGERPID is unset";
+    if (!process.env.MANAGERPID) return NOT_USER_SERVICE_REASON;
     return null;
+  }
+
+  /** Only the built-in kernel default considers linger. Reuse the terminal-server check for the service case and
+   *  read linger only when the missing service marker is its sole objection. A later launch rechecks this choice. */
+  private async builtinKernelScopeAvailable(): Promise<boolean> {
+    const unavailable = this.userScopeUnavailable();
+    if (unavailable === null) return true;
+    if (unavailable !== NOT_USER_SERVICE_REASON) return false;
+    const uid = process.getuid?.();
+    if (uid !== undefined) {
+      try {
+        return (await this.exec(`loginctl show-user ${uid} --property=Linger --value`, { timeoutMs: 5000 })).trim() === "yes";
+      } catch { /* Missing loginctl, no manager or an unreadable property cannot establish a safe lifetime. */ }
+    }
+    return false;
   }
 
   async listSessions(): Promise<TmuxSession[]> {
@@ -3130,7 +3164,7 @@ export class TmuxAdapter {
         };
         if (this.freshProbes.get(name) === pane && !this.deliveryGuard!.maybeTarget(name) && !this.deliveryGuard!.maybeTarget(pane)) return kill();
         return this.deliveryGuard!.input(this.freshManaged.get(name)?.nodeId ?? name, kill);
-      }, true);
+      }, true, "close");
       // #2940: a failure always says how far the stop got, so "no effect" can be proven without a checked stop.
       return beforeEffect || !result.ok ? { ...result, stopPhase } : result;
     }

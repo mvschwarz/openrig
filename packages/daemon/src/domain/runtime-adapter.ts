@@ -343,8 +343,10 @@ export interface RuntimeAdapter {
   refreshRuntimeFragments?(entries: ClaudeFragmentEntry[], binding: NodeBinding): ProjectionResult;
 
   /** Deliver startup files. Claude's post-launch path can reuse the orchestrator's checked send.
-   * The adapter still owns file reads, ordering, provisioning and required/optional errors. */
-  deliverStartup(files: ResolvedStartupFile[], binding: NodeBinding, sendInteractiveText?: (text: string) => Promise<void>): Promise<StartupDeliveryResult>;
+   * The adapter still owns file reads, ordering, provisioning and required/optional errors. An adapter that types a file
+   * itself awaits `beforeTyping` first, each time; it throws when that file is held, and nothing is typed then. */
+  deliverStartup(files: ResolvedStartupFile[], binding: NodeBinding, sendInteractiveText?: (text: string) => Promise<void>,
+    beforeTyping?: () => Promise<void>): Promise<StartupDeliveryResult>;
 
   /**
    * Launch the harness (claude/codex/terminal) inside the tmux session.
