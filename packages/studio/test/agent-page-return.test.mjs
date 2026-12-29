@@ -2,7 +2,7 @@
 // for minutes after the lead ran again, until a reload. It now re-reads while the page shows it stopped, and draws afresh once Core says it runs.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { followReturn } from "../web/places/agents/agent-page.mjs";
+import { followReturn, quitAgents } from "../web/places/agents/agent-page.mjs";
 
 const tick = (ms) => new Promise((r) => setTimeout(r, ms));
 const visible = { document: { visibilityState: "visible" } };
@@ -51,6 +51,19 @@ test("a failed restart that exposes a Core sign-in requirement redraws to its si
  const ctx={api:async()=>({agents:[{id:'lead@team',state:'exited',about:{signinNeeded:'claude'}}]})};
  followReturn({id:'lead@team',state:'exited',about:{signinNeeded:null}},ctx,ac.signal,()=>redraws++,{everyMs:5,win:visible,busy:()=>typing});
  await tick(20);assert.equal(redraws,0);typing=false;await tick(25);ac.abort();assert.equal(redraws,1);
+});
+
+// CodeRabbit on #5770: a sign-in-only redraw (the roster now asks for a sign-in while the pane reads unknown) keeps the quit mark, so the
+// next draw still knows this page saw it quit and never trusts a stale running roster. Only a confirmed return clears it.
+test("a sign-in-only redraw keeps the quit mark; a confirmed return clears it", async () => {
+  const ac = new AbortController(); let redraws = 0;
+  quitAgents.add("lead@team");
+  const ctx = { api: async () => ({ agents: [{ id: "lead@team", state: "exited", about: { signinNeeded: "claude" } }] }) };
+  followReturn({ id: "lead@team", state: "exited", about: { signinNeeded: null } }, ctx, ac.signal, () => redraws++, { everyMs: 5, win: visible, busy: () => false });
+  await tick(25); ac.abort();
+  assert.equal(redraws, 1, "it still redraws to the sign-in action");
+  assert.equal(quitAgents.has("lead@team"), true, "the quit mark stays");
+  quitAgents.delete("lead@team");
 });
 
 // A page that opened shell-blocked (the agent "running" with a shell in front, where this machine offers no shell) comes back only on a

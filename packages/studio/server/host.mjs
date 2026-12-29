@@ -74,7 +74,9 @@ export function paneGeometry(seat, { tmpdir = process.env.TMUX_TMPDIR, run = exe
 }
 /** The shells Core's own classifier counts as a bare shell in front (packages/daemon/src/domain/shell-classifier.ts
  *  SHELL_FOREGROUND_BASENAMES), a login shell's "-" taken off. */
-export const SHELL_COMMANDS = Object.freeze(["bash", "zsh", "sh", "fish", "nu", "dash", "ksh", "tcsh", "csh"]);
+/** The shells Core's talk gate counts as a shell in front (daemon terminal/talk-gate.ts SHELL), so a return to one reads as the shell it is
+ *  (CodeRabbit on #5770: an agent quit into ash or mksh read as still running). A test holds the two lists equal. */
+export const SHELL_COMMANDS = Object.freeze(["sh", "bash", "zsh", "fish", "dash", "ksh", "mksh", "tcsh", "csh", "ash", "nu", "pwsh", "powershell", "cmd", "login"]);
 export const isShellCommand = (/** @type {unknown} */ command) => SHELL_COMMANDS.includes(String(command ?? "").trim().replace(/^-/, ""));
 /** What runs in front in the agent's tmux pane now (tmux's pane_current_command), read the same way as paneGeometry: on Core's socket
  *  directory, never $TMUX, read-only. null when it can't be read.

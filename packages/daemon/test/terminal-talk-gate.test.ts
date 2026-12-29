@@ -590,6 +590,16 @@ describe("TalkGate: typing after an unknown line lands at the composer's cursor 
     expect(await h.admit({ type: "keys", keys: ["/", "e", "x", "i", "t", "Enter"] })).toEqual({ ok: false, why: "leave", key: "/exit" });
   });
 
+  it("a rebuilt line is the one checked, never the composer from before the frame: /exit, Home, 'Explain ' submits 'Explain /exit'", async () => {
+    const g = new TalkGate({ ...probe({ screen: composer("❯ /exit") }), composer: async () => ({ text: "/exit", at: 0 }) });
+    expect(await g.admit({ type: "keys", keys: ["Home"] })).toEqual({ ok: true });
+    expect(await g.admit({ type: "text", text: "Explain \r" })).toEqual({ ok: true });
+    // Still refused when the rebuilt line is the command, and shell mode on the screen still is.
+    const h = new TalkGate({ ...probe({ screen: composer("❯ xit") }), composer: async () => ({ text: "xit", at: 0 }) });
+    expect(await h.admit({ type: "keys", keys: ["Home"] })).toEqual({ ok: true });
+    expect(await h.admit({ type: "text", text: "/e\r" })).toEqual({ ok: false, why: "leave", key: "/exit" });
+  });
+
   it("the composer's own spaces stay in the line: '/ ' then exit is '/ exit', not /exit", async () => {
     const g = new TalkGate({ ...probe({ screen: composer("❯ / ") }), composer: async () => "/ " });
     expect(await g.admit({ type: "keys", keys: ["Up"] })).toEqual({ ok: true });

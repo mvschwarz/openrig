@@ -301,7 +301,10 @@ export function followReturn(a, ctx, signal, onBack, /** @type {{ everyMs?: numb
       // A failed start may leave it stopped but expose the actual sign-in requirement. Replace Restart with that action too.
       const signIn = (x) => ["claude", "codex"].includes(x?.about?.signinNeeded) ? x.about.signinNeeded : null;
       const changedSignIn = complete && cur?.about && Object.hasOwn(cur.about, "signinNeeded") && signIn(cur) !== signIn(a);
-      if ((await returned(cur)) || changedSignIn) { if (signal.aborted) return; back = true; quitAgents.delete(a.id); if (!busy()) { onBack(); return; } }
+      // The quit mark goes only when it's really back (CodeRabbit on #5770): a sign-in-only redraw keeps it, so the next draw still knows it
+      // quit and never trusts a stale running roster.
+      const isBack = await returned(cur);
+      if (isBack || changedSignIn) { if (signal.aborted) return; back = true; if (isBack) quitAgents.delete(a.id); if (!busy()) { onBack(); return; } }
       // Three complete rosters without it: it left, so the page stops asking (waitForConversation's rule).
       missing = complete && !cur ? missing + 1 : 0;
       if (missing >= 3) return;

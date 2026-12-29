@@ -183,7 +183,9 @@ export class TalkGate {
     return r === null ? null : r.text.trim();
   }
 
-  private async enter(line: string | null): Promise<TalkDecision> {
+  /** rebuilt: the line is this composer as read with what this frame typed put where it lands, so it's the line that submits; the
+   *  composer as it was before the frame isn't checked again over it. Shell mode is still read from the screen. */
+  private async enter(line: string | null, rebuilt = false): Promise<TalkDecision> {
     if (line !== null && line.startsWith("!")) return { ok: false, why: "bang" };
     const typed = line === null ? null : leaveCommand(line);
     if (typed) return { ok: false, why: "leave", key: typed };
@@ -192,6 +194,8 @@ export class TalkGate {
     // the start of a line with Ctrl-A or Home switches Codex into it, and its composer reader can't read that row).
     const screen = await this.screen();
     if (screen && composerShellMode(screen)) return { ok: false, why: "bang" };
+    // A rebuilt line was checked above, and it's what submits ("/exit", Home, "Explain " submits "Explain /exit": CodeRabbit on #5770).
+    if (rebuilt) return { ok: true };
     // The composer as Core's reader sees it, else its prompt row as the screen shows it (history, the slash menu open).
     const shown = (await this.composer()) ?? promptRowText(screen);
     // What the agent will run, whichever harness: Codex runs any submitted line starting with "!" and draws it plainly ("› !cmd"), and a
@@ -302,7 +306,7 @@ export class TalkGate {
         // The same frame made the line unknown (history, Home, Ctrl-A...): the screen Enter would read is from before this frame, so the
         // line it submits can't be checked. One key per frame (as Studio sends them) reads the screen after the move instead.
         if (line === null && unknownHere) return { ok: false, why: "unchecked" };
-        let submits = line;
+        let submits = line, rebuilt = false;
         if (line === null && tail !== "") {
           // The composer before this frame, with what this frame typed put where it lands: at the cursor when the reader says where that is
           // ("ls", Home, "!" submits "!ls"; CodeRabbit on #5770), else at its end, as before. Unreadable, it's never taken as known empty:
@@ -312,8 +316,9 @@ export class TalkGate {
           const base = read?.text ?? promptRowText(await this.screen());
           const at = read?.at ?? base?.length ?? 0;
           submits = base === null ? null : (base.slice(0, at) + tail + base.slice(at)).trimStart();
+          rebuilt = base !== null;
         }
-        const d = await this.enter(submits);
+        const d = await this.enter(submits, rebuilt);
         tail = "";
         if (!d.ok) return d;
         // Claude Code's line continuation: a "\" before Enter adds a line to the same message instead of sending it.
