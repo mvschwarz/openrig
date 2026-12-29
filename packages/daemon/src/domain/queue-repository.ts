@@ -204,6 +204,8 @@ export const WAKE_INTENT_GROUP_PEERS_SQL = `SELECT outbox_id FROM outbox_entries
 /** The same page on a database migrated without 226 (a fixture that builds the outbox inline): same rows, unindexed. */
 const OWED_HELD_SENDER_NOTICES_UNINDEXED_SQL = owedHeldSenderNoticesSql("outbox_entries");
 const WAKE_NOT_RETAINED = "failed:wake not retained: ";
+/** The notice a seat gets when it starts running again with rows whose wake failed (noticeMissedWakes). */
+export const MISSED_WAKE_NOTICE_TAG = "missed-wake-notice";
 
 import { QUEUE_STATES, TERMINAL_QUEUE_STATES, isTerminalState, isHandoffKeptState, isBlockerLive,
   REOPEN_GUARDED_STATES, type QueueState } from "@openrig/work-rules/queue-states";
@@ -10591,6 +10593,40 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     for (const event of effects.events) this.eventBus.notifySubscribers(event);
     for (const wakeId of effects.wakes) this.deliverWakeIntentAfterCommit(wakeId);
     return result;
+  }
+
+  /** A seat that starts running again (a relaunch, restore or start) with open rows whose wake failed while it couldn't take
+   *  one (`failed:`, as the stuck sweep reads it): one ordinary pending row lists them, as a seat move's notice does, and
+   *  gets the wake a created pending row gets, through the same delivery checks. A row's own wake can't be staged twice (its
+   *  intent id is the row's), so the notice carries the wake for them. Rows whose wake reached the seat get nothing, and a
+   *  seat with none gets no row. Returns the notice's id, or null. */
+  noticeMissedWakes(sessionName: string): string | null {
+    const missed = this.db.prepare(`SELECT qitem_id, state, summary FROM queue_items WHERE destination_session = ?
+      AND state IN ('pending', 'in-progress') AND last_nudge_result LIKE 'failed:%'
+      AND (tags IS NULL OR tags NOT LIKE '%"${MISSED_WAKE_NOTICE_TAG}"%') ORDER BY ts_created, rowid`)
+      .all(sessionName) as Array<{ qitem_id: string; state: string; summary: string | null }>;
+    if (missed.length === 0) return null;
+    const created = this.db.transaction(() => this.createWithinTransaction({
+      sourceSession: OPENRIG_SENDER,
+      destinationSession: sessionName,
+      wakeTrigger: "openrig",
+      summary: `${missed.length} queue row(s) for you couldn't wake you while you were down; check each`,
+      body: `${missed.length} open row(s) addressed to you got a wake that couldn't reach you before this start, and nothing woke you`
+        + " for them since. Check each one:\n"
+        + missed.map((row) => `- ${row.qitem_id} (${row.state})${row.summary ? `: ${row.summary}` : ""}: rig queue show ${row.qitem_id}`).join("\n"),
+      tags: [MISSED_WAKE_NOTICE_TAG],
+    }))();
+    this.eventBus.notifySubscribers(created.persistedEvent);
+    if (this.outbox) {
+      try {
+        // As create stages a pending row's wake: a savepoint removes a partial intent, and the row stays.
+        this.db.transaction(() => this.stageWakeIntent(created.qitemId, OPENRIG_SENDER, sessionName, null, undefined, "openrig"))();
+        this.deliverWakeIntentAfterCommit(`${WAKE_INTENT_PREFIX}${created.qitemId}`);
+      } catch (err) {
+        this.recordNudgeAttempt(created.qitemId, `${WAKE_NOT_RETAINED}${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    return created.qitemId;
   }
 
   /** One ordinary pending row for the destination when this call newly moved in-progress rows: it lists them with the

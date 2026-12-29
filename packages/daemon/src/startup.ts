@@ -3463,6 +3463,15 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       // ensure that only warned). A name with an active or stopped job is left untouched: the hook does not even call
       // the ensure, so a seat transition writes nothing.
       sessionRegistry.onSessionRunning = (nodeId) => {
+        // A seat that starts running again gets one notice for the rows whose wake failed while it was down (5b): their own
+        // wakes can't be staged again, and nothing else wakes it for them.
+        try {
+          const seat = db.prepare("SELECT session_name FROM sessions WHERE node_id = ? AND status = 'running' ORDER BY rowid DESC LIMIT 1")
+            .get(nodeId) as { session_name: string } | undefined;
+          if (seat) queueRepoInstance.noticeMissedWakes(seat.session_name);
+        } catch (error) {
+          warn(`[queue] could not notice the missed wakes of a seat that started running: ${error instanceof Error ? error.message : String(error)}`);
+        }
         const rig = db.prepare("SELECT r.name AS name FROM nodes n JOIN rigs r ON r.id = n.rig_id WHERE n.id = ?")
           .get(nodeId) as { name: string } | undefined;
         if (!rig) return;

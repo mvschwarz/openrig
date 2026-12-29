@@ -1,0 +1,84 @@
+// A seat that starts running again (relaunched after it exited, say) with open rows whose wake failed while it couldn't take
+// one gets one ordinary notice listing them, with the wake a created row gets. A row's own wake can't be staged twice (its
+// intent id is the row's), and nothing else woke the seat for them: in a three-network run, a relaunched lead's two pending
+// rows waited until a person nudged it.
+import { afterEach, beforeEach, expect, it } from "vitest";
+import type Database from "better-sqlite3";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { EventBus } from "../src/domain/event-bus.js";
+import { OutboxHandler } from "../src/domain/outbox-handler.js";
+import { MISSED_WAKE_NOTICE_TAG, QueueRepository } from "../src/domain/queue-repository.js";
+
+let db: Database.Database;
+let queue: QueueRepository;
+const SEAT = "team-lead@teama";
+beforeEach(() => {
+  db = cloneAllMigrationsTestDb();
+  db.prepare("INSERT INTO rigs (id, name) VALUES ('r-1', 'teama')").run();
+  queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [], warnings: [] }) });
+  queue.attachOutbox(new OutboxHandler(db));
+});
+afterEach(() => db.close());
+
+async function row(summary: string, wake: string | null, state: "pending" | "in-progress" | "done" = "pending") {
+  const { qitemId } = await queue.create({ sourceSession: "peer@teamb", destinationSession: SEAT, body: summary, summary, nudge: false });
+  db.prepare("UPDATE queue_items SET last_nudge_result = ?, state = ? WHERE qitem_id = ?").run(wake, state, qitemId);
+  return qitemId;
+}
+const notices = () => db.prepare("SELECT qitem_id, source_session, destination_session, body, tags, state FROM queue_items WHERE tags LIKE ?")
+  .all(`%"${MISSED_WAKE_NOTICE_TAG}"%`) as Array<{ qitem_id: string; source_session: string; destination_session: string; body: string; tags: string; state: string }>;
+
+it("lists the open rows whose wake failed, in one notice with its own wake; a row that was woken, or is closed, isn't listed", async () => {
+  const missed1 = await row("Answer the release question", "failed:Refused: The bound foreground is an idle shell with no receiving child. No text was sent.");
+  const missed2 = await row("Review the draft", "failed:Session 'team-lead@teama' not found", "in-progress");
+  const woken = await row("Already seen", "delivered");
+  const closed = await row("Done already", "failed:Session gone", "done");
+  const id = queue.noticeMissedWakes(SEAT);
+  expect(id).toBeTruthy();
+  const [notice, ...more] = notices();
+  expect(more).toHaveLength(0);
+  expect(notice).toMatchObject({ qitem_id: id, destination_session: SEAT, state: "pending" });
+  expect(notice!.body).toContain(`- ${missed1} (pending): Answer the release question: rig queue show ${missed1}`);
+  expect(notice!.body).toContain(`- ${missed2} (in-progress): Review the draft`);
+  expect(notice!.body).not.toContain(woken);
+  expect(notice!.body).not.toContain(closed);
+  const wake = db.prepare("SELECT destination_session, tags FROM outbox_entries WHERE outbox_id = ?").get(`wake-intent-${id}`) as { destination_session: string; tags: string } | undefined;
+  expect(wake?.destination_session).toBe(SEAT);
+  expect(JSON.parse(wake!.tags)).toContain("queue:wake-trigger:openrig");
+});
+
+it("a seat with no missed wake gets no notice, and a notice is never listed in a later one", async () => {
+  await row("Seen", "delivered");
+  expect(queue.noticeMissedWakes(SEAT)).toBeNull();
+  const missed = await row("Answer", "failed:Session gone");
+  const first = queue.noticeMissedWakes(SEAT)!;
+  db.prepare("UPDATE queue_items SET last_nudge_result = 'failed:Session gone' WHERE qitem_id = ?").run(first);
+  const second = queue.noticeMissedWakes(SEAT)!;
+  const body = (db.prepare("SELECT body FROM queue_items WHERE qitem_id = ?").get(second) as { body: string }).body;
+  expect(body).toContain(missed);
+  expect(body).not.toContain(first);
+});
+
+// The daemon's own hook: a seat that starts running (here registered and set running, as a relaunch does) gets the notice.
+it("a seat that starts running in a daemon gets the notice for its missed wakes", async () => {
+  const { createDaemon } = await import("../src/startup.js");
+  const previous = process.env.OPENRIG_NO_KERNEL;
+  process.env.OPENRIG_NO_KERNEL = "1";
+  const { db: daemonDb, deps, eventLoopMonitor } = await createDaemon({ dbPath: ":memory:", tmuxExec: async () => "", cmuxExec: async () => "" });
+  try {
+    const rig = deps.rigRepo.createRig("teama");
+    const node = deps.rigRepo.addNode(rig.id, "team.lead", { runtime: "claude-code" });
+    const { qitemId } = await deps.queueRepo.create({ sourceSession: "peer@teamb", destinationSession: "team-lead@teama", body: "Answer", summary: "Answer", nudge: false });
+    daemonDb.prepare("UPDATE queue_items SET last_nudge_result = 'failed:Session gone' WHERE qitem_id = ?").run(qitemId);
+    const session = deps.sessionRegistry.registerSession(node.id, "team-lead@teama");
+    deps.sessionRegistry.updateStatus(session.id, "running");
+    const found = daemonDb.prepare("SELECT body FROM queue_items WHERE destination_session = 'team-lead@teama' AND tags LIKE ?")
+      .all(`%"${MISSED_WAKE_NOTICE_TAG}"%`) as Array<{ body: string }>;
+    expect(found).toHaveLength(1);
+    expect(found[0]!.body).toContain(qitemId);
+  } finally {
+    eventLoopMonitor.stop();
+    daemonDb.close();
+    if (previous === undefined) delete process.env.OPENRIG_NO_KERNEL; else process.env.OPENRIG_NO_KERNEL = previous;
+  }
+});
