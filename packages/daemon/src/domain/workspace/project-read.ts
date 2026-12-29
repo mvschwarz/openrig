@@ -48,7 +48,7 @@ export function workSource(root: string, dir: string, validate = true): string {
   return source;
 }
 /** A project's missions root: its project.yaml `missions.root`, inside the project, else `missions`. */
-function declaredMissionsRoot(root: string, value: Record<string, any>): string {
+export function declaredMissionsRoot(root: string, value: Record<string, any>): string {
   const missions = value.missions?.root ?? "missions";
   if (typeof missions !== "string" || path.isAbsolute(missions) || missions.split(/[\\/]/).includes("..")) throw new ProjectReadError("missions_root_escape", "Invalid project missions.root");
   return path.resolve(root, missions);

@@ -24,8 +24,8 @@ export interface WorldContent {
 }
 
 /** The selected work, for a declared profile that composes the project, mission and slice. `limit` says why it can't be
- *  passed (the profile route reads only the default workspace's missions folder). */
-export type WorldWork = { mission: string; slice: string } | { limit: string };
+ *  passed (for example, no slice is selected). */
+export type WorldWork = { project?: string; mission: string; slice: string } | { limit: string };
 
 type ProfileWire = { pieces?: WorldContentPiece[]; warnings?: string[]; provenanceWarnings?: string[]; error?: string; message?: string };
 type PreviewWire = { bundleText?: string; estimatedTokens?: number; missingFiles?: Array<{ path: string; role: string }> };
@@ -71,6 +71,7 @@ export async function composeWorlds(input: {
         params.set("seat", input.seat.seat);
       }
       if (profile && work) {
+        if (work.project !== undefined) params.set("project", work.project);
         params.set("mission", work.mission);
         params.set("slice", work.slice);
       }

@@ -674,11 +674,11 @@ install:
         expect(world.note).toBeUndefined();
         const requests = profileRequests();
         expect(requests.filter((request) => request.ref === "work-world")).toEqual([
-          { ref: "work-world", situation: "fresh", runtime: "claude", profile: "work-guided", mission: "home-m", slice: "01-s" },
+          { ref: "work-world", situation: "fresh", runtime: "claude", profile: "work-guided", project: "home", mission: "home-m", slice: "01-s" },
         ]);
         // The System World's guided profile still falls back here (no seat); its fallback request carries no work.
         expect(requests.filter((request) => request.ref === "world-public")).toEqual([
-          { ref: "world-public", situation: "fresh", runtime: "claude", profile: "guided", mission: "home-m", slice: "01-s" },
+          { ref: "world-public", situation: "fresh", runtime: "claude", profile: "guided", project: "home", mission: "home-m", slice: "01-s" },
           { ref: "world-public", situation: "fresh", runtime: "claude" },
         ]);
       } finally {
@@ -687,7 +687,7 @@ install:
       }
     });
 
-    it("a selected mission the profile route can't read, or one without a slice, is named as the limit", async () => {
+    it("passes catalog work to the declared profile, while a mission without a slice is still named as the limit", async () => {
       alphaWithWorlds("    - ref: work-world\n      profiles: { claude: work-guided }\n");
       daemon.packs.push("work-world");
       const elsewhere = await captureLogs(async () => {
@@ -695,9 +695,12 @@ install:
       });
       expect(elsewhere.exitCode).toBeUndefined();
       const world = worldsOf(elsewhere.logs).find((entry) => entry.ref === "work-world")!;
-      expect(world.profile).toBeNull();
-      expect(world.note).toContain(`the profile route reads missions only under ${join(catalogRoot, "missions")}, and the selected mission is at ${join(alphaRoot, "missions", "alpha-active")}`);
-      expect(profileRequests().filter((request) => request.ref === "work-world").every((request) => !("mission" in request))).toBe(true);
+      expect(world.profile).toBe("work-guided");
+      expect(world.note).toBeUndefined();
+      expect(world.pieces[0]?.text).toBe("work-world for claude via work-guided on alpha-active/01-live-work");
+      expect(profileRequests().filter((request) => request.ref === "work-world")).toEqual([
+        { ref: "work-world", situation: "fresh", runtime: "claude", profile: "work-guided", project: "alpha", mission: "alpha-active", slice: "01-live-work" },
+      ]);
 
       daemon.requests = [];
       const noSlice = await captureLogs(async () => {

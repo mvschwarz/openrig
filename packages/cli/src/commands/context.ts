@@ -468,9 +468,7 @@ Examples:
     });
   }
 
-  /** The selected mission and slice, for a world profile that composes them. The profile route reads them only from the
-   *  default workspace's own missions folder (`<workspace.root>/missions/<mission>/slices/<slice>`, with
-   *  workspace.slices_root set to it), so a mission elsewhere, or a mission without a slice, is named as the limit. */
+  /** Pass the selected project identity so the daemon resolves the same catalog mission, not the workspace's copy. */
   function selectedWork(result: WorkInstallPlan): WorldWork | undefined {
     const position = result.position;
     if (!position.missionRoot) return undefined;
@@ -481,6 +479,10 @@ Examples:
     const slicesRoot = real(String(store.resolveWithSource("workspace.slices_root").value));
     const missionRoot = real(position.missionRoot);
     const sliceRoot = real(position.sliceRoot);
+    if (position.projectId) {
+      if (dirname(sliceRoot) !== join(missionRoot, "slices")) return { limit: "the profile route needs a conventional mission/slices/<slice> layout" };
+      return { project: position.projectId, mission: basename(missionRoot), slice: basename(sliceRoot) };
+    }
     const readable = real(position.projectRoot) === workspaceRoot && slicesRoot === join(workspaceRoot, "missions")
       && dirname(missionRoot) === slicesRoot && dirname(sliceRoot) === join(missionRoot, "slices");
     return readable
@@ -775,10 +777,11 @@ Examples:
     .option("--budget <tokens>", "Situation token budget — overage is REPORTED, never truncated")
     .option("--rig <rig>", "With --seat: grant read access to that seat's tree (seat: atoms)")
     .option("--seat <seat>", "With --rig: the seat whose tree seat: atoms may read")
+    .option("--project <id>", "Catalog project for mission/slice context (otherwise inferred from the rig or catalog)")
     .option("--mission <mission>", "Grant read access to that mission's tree (mission: atoms)")
-    .option("--slice <slice>", "With --mission: compose the legacy default project/mission/slice SPEC walk")
+    .option("--slice <slice>", "With --mission: compose the selected project's conventional mission/slice SPEC walk")
     .option("--json", "JSON output (the full composed profile)")
-    .action(async (nameOrRef: string, opts: { situation: string; runtime?: string; profile?: string; budget?: string; rig?: string; seat?: string; mission?: string; slice?: string; json?: boolean }) => {
+    .action(async (nameOrRef: string, opts: { situation: string; runtime?: string; profile?: string; budget?: string; rig?: string; seat?: string; project?: string; mission?: string; slice?: string; json?: boolean }) => {
       try {
         const client = await getClient();
         const entry = await resolvePack(client, nameOrRef);
@@ -790,6 +793,7 @@ Examples:
         if (opts.budget !== undefined) params.set("budget", opts.budget);
         if (opts.rig !== undefined) params.set("rig", opts.rig);
         if (opts.seat !== undefined) params.set("seat", opts.seat);
+        if (opts.project !== undefined) params.set("project", opts.project);
         if (opts.mission !== undefined) params.set("mission", opts.mission);
         if (opts.slice !== undefined) params.set("slice", opts.slice);
         const res = await client.get<{

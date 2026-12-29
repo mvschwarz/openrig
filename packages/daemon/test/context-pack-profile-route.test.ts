@@ -420,6 +420,56 @@ profiles:
     }
   });
 
+  it.each(["claude", "codex"])("composes %s work from the selected catalog project instead of the workspace's missions", async runtime => {
+    const savedWorkspace = process.env["OPENRIG_WORKSPACE_ROOT"];
+    const savedCatalog = process.env["OPENRIG_WORKSPACE_CATALOG_PATH"];
+    try {
+      const workspace = join(tmp, "workspace");
+      const project = join(tmp, "project");
+      const mission = join(project, "work", "release-x");
+      const slice = join(mission, "slices", "10-work-install");
+      mkdirSync(workspace, { recursive: true });
+      mkdirSync(slice, { recursive: true });
+      writeFileSync(join(workspace, "workspace.yaml"), `projects:\n  - id: selected\n    root: ${project}\n    rigs: [r1]\n  - id: other\n    root: ${workspace}\n    rigs: [other]\n`);
+      writeFileSync(join(project, "project.yaml"), "metadata: { id: selected }\ninstall: { intent: README.md }\nmissions: { root: work }\n");
+      writeFileSync(join(project, "README.md"), "# Selected project");
+      writeFileSync(join(mission, "SPEC.md"), "# Selected mission");
+      writeFileSync(join(slice, "SPEC.md"), "# Selected slice");
+      writeFileSync(join(mission, "mission.yaml"), "composition: {}\n");
+      writeFileSync(join(mission, "PROGRESS.md"), "# Mission progress");
+      writeFileSync(join(slice, "PROGRESS.md"), "# Slice progress");
+      writeFileSync(join(libRoot, "packs", "world", "manifest.yaml"), MANIFEST + `profiles:
+  - id: work
+    situations: [fresh]
+    runtimes: [claude, codex]
+    phases:
+      - { id: world, atoms: [welcome] }
+      - { id: work, context: [project, mission, slice] }
+`);
+      lib.scan();
+      process.env["OPENRIG_WORKSPACE_ROOT"] = workspace;
+      process.env["OPENRIG_WORKSPACE_CATALOG_PATH"] = join(workspace, "workspace.yaml");
+      for (const selection of ["project=selected", "rig=r1&seat=s1"]) {
+        const res = await app.request(url(`situation=fresh&runtime=${runtime}&profile=work&mission=release-x&slice=10-work-install&${selection}`));
+        expect(res.status).toBe(200);
+        const body = await res.json() as { pieces: Array<{ atomId: string; text: string; provenance: { nominalPath: string } }> };
+        const work = body.pieces.filter(piece => ["profile-project-spec", "profile-mission-spec", "profile-slice-spec"].includes(piece.atomId));
+        expect(work.map(piece => piece.text)).toEqual(["# Selected project", "# Selected mission", "# Selected slice"]);
+        expect(work.map(piece => piece.provenance.nominalPath)).toEqual([
+          join(project, "README.md"), join(mission, "SPEC.md"), join(slice, "SPEC.md"),
+        ]);
+      }
+      const ambiguous = await app.request(url(`situation=fresh&runtime=${runtime}&mission=release-x&slice=10-work-install`));
+      expect(ambiguous.status).toBe(422);
+      expect(await ambiguous.json()).toMatchObject({ error: "project_required" });
+    } finally {
+      if (savedWorkspace === undefined) delete process.env["OPENRIG_WORKSPACE_ROOT"];
+      else process.env["OPENRIG_WORKSPACE_ROOT"] = savedWorkspace;
+      if (savedCatalog === undefined) delete process.env["OPENRIG_WORKSPACE_CATALOG_PATH"];
+      else process.env["OPENRIG_WORKSPACE_CATALOG_PATH"] = savedCatalog;
+    }
+  });
+
   it("Story 2: a valid project manifest relabels the conventional intent and appends project context in declared order", async () => {
     const savedWorkspace = process.env["OPENRIG_WORKSPACE_ROOT"];
     const savedSlices = process.env["OPENRIG_WORKSPACE_SLICES_ROOT"];

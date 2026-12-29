@@ -31,6 +31,8 @@ import { SettingsStore, resolveLegacyTopologyRigsRoot } from "../domain/user-set
 import { traceTopologyChain } from "../domain/topology-trace.js";
 import { RecapWriteError, writeSeatRecapAt } from "../domain/context-packs/seat-recap-store.js";
 import { resolveLibraryAddress } from "../domain/context-packs/library-address.js";
+import { inferCatalogProject, ProjectReadError, selectCatalogProject } from "../domain/workspace/project-catalog.js";
+import { declaredMissionsRoot } from "../domain/workspace/project-read.js";
 
 interface ComposeBody {
   outRef?: string;
@@ -396,13 +398,14 @@ export function contextPacksRoutes(): Hono {
       }];
       workMeta.set("profile-seat-learned", { altitude: "seat", source: "default" });
     }
-    // Mission root on the RULED existing key (desk row 2675535d: reuse
-    // workspace.slices_root, never mint a sibling): mission root =
-    // <slices_root>/<mission>, same bounded-segment gate, same grant
-    // semantics — naming the mission grants this compose read access to that
-    // mission directory subtree.
+    // Catalog selection uses the shared project selector. Uncatalogued callers
+    // retain workspace.slices_root; naming a mission grants that directory subtree.
     const mission = c.req.query("mission");
     const slice = c.req.query("slice");
+    const project = c.req.query("project");
+    if (project !== undefined && !SEGMENT.test(project)) {
+      return c.json({ error: "invalid_project_param", message: "project must be a single bounded segment ([A-Za-z0-9][A-Za-z0-9._-]{0,63})" }, 400);
+    }
     const requiredProfileContext = new Set(selectedProfile?.phases.flatMap((phase) => phase.context ?? []) ?? []);
     if (requiredProfileContext.has("seat") && (!rig || !seat)) {
       return c.json({ error: "profile_context_missing", message: `profile '${selectedProfile!.id}' needs seat context; pass both rig and seat` }, 400);
@@ -422,7 +425,33 @@ export function contextPacksRoutes(): Hono {
       }
       const settings = new SettingsStore();
       const slicesRoot = String(settings.resolveOne("workspace.slices_root").value);
-      roots.mission = join(slicesRoot, mission);
+      const workspaceRoot = String(settings.resolveOne("workspace.root").value);
+      const catalogPath = String(settings.resolveOne("workspace.catalog_path").value);
+      let selected: { id: string; root: string } | null;
+      let projectManifest: { id?: unknown; metadata?: { id?: unknown }; missions?: { root?: unknown };
+        install?: { intent?: unknown; context?: unknown } } | null;
+      let projectRoot: string;
+      try {
+        try {
+          selected = selectCatalogProject(catalogPath, project);
+        } catch (err) {
+          if (!(err instanceof ProjectReadError) || err.code !== "project_required" || project !== undefined) throw err;
+          selected = inferCatalogProject(catalogPath, err, { rigName: rig }, warnings);
+        }
+        projectRoot = selected?.root ?? workspaceRoot;
+        const projectManifestPath = join(projectRoot, "project.yaml");
+        projectManifest = existsSync(projectManifestPath) ? parseYaml(readFileSync(projectManifestPath, "utf-8")) : null;
+        const declaredId = projectManifest?.id ?? projectManifest?.metadata?.id;
+        if (declaredId && (selected?.id ?? project) && declaredId !== (selected?.id ?? project)) {
+          throw new ProjectReadError("project_identity_conflict", `Selected project conflicts with project.yaml identity '${declaredId}'`);
+        }
+        if (project !== undefined && !selected && declaredId !== project) {
+          throw new ProjectReadError("project_not_found", `project '${project}' cannot be resolved from the uncatalogued workspace`);
+        }
+        roots.mission = join(selected || project !== undefined ? declaredMissionsRoot(projectRoot, projectManifest ?? {}) : slicesRoot, mission);
+      } catch (err) {
+        return c.json({ error: err instanceof ProjectReadError ? err.code : "project_source_unavailable", message: (err as Error).message }, 422);
+      }
 
       const hasAuthoredWorkAtom = manifest.atoms.some((atom) => {
         const kind = sourceKindForAddress(atom.address);
@@ -437,30 +466,24 @@ export function contextPacksRoutes(): Hono {
 
       // Story 1's bounded compatibility seam. Supplying BOTH mission and slice
       // asks for the existing single-project hierarchy's conventional Markdown
-      // walk. It is deliberately limited to the unambiguous legacy layout;
-      // multi-project/catalog resolution belongs to its later story.
+      // walk, rooted in the selected catalog project or the legacy workspace.
       if (slice !== undefined) {
         if (situation !== "fresh") {
           return c.json({ error: "legacy_default_fresh_only", message: "the bounded legacy default work walk is available only for a fresh profile" }, 400);
         }
-        const workspaceRoot = String(settings.resolveOne("workspace.root").value);
-        if (resolve(slicesRoot) !== resolve(workspaceRoot, "missions")) {
+        if (!selected && project === undefined && resolve(slicesRoot) !== resolve(workspaceRoot, "missions")) {
           return c.json({
             error: "legacy_workspace_required",
             message: `legacy default composition requires workspace.slices_root to be <workspace.root>/missions; got ${slicesRoot}`,
           }, 422);
         }
-        roots.project = workspaceRoot;
+        roots.project = projectRoot;
         const maxOrder = atoms.reduce((max, atom) => Math.max(max, atom.order), Number.MIN_SAFE_INTEGER);
         const idPrefix = selectedProfile ? "profile" : "legacy-default";
         let projectIntent = "SPEC.md";
         let projectIntentSource: "default" | "manifest" = "default";
         let projectContext: string[] = [];
-        const projectManifestPath = join(workspaceRoot, "project.yaml");
-        if (existsSync(projectManifestPath)) {
-          const projectManifest = parseYaml(readFileSync(projectManifestPath, "utf-8")) as {
-            install?: { intent?: unknown; context?: unknown };
-          } | null;
+        if (projectManifest) {
           const manifestIntent = projectManifest?.install?.intent;
           if (isRelativeMarkdownAddress(manifestIntent)) {
             projectIntent = manifestIntent;
