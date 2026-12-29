@@ -1,3 +1,4 @@
+import { isOpenRigSender } from "../lib/pane-envelope.js";
 import { QueueAnswerConversation, parseAnswerConversation, answerQuestionMembership } from "../domain/queue-answer-conversation.js";
 import { createHash } from "node:crypto";
 import { readUsual, USUAL_DAYS } from "../domain/live-usual.js";
@@ -44,7 +45,6 @@ import type { HubConnect } from "../domain/network/hub-client.js";
 import { OPENRIG_HOME } from "../openrig-compat.js";
 import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
 import { remoteJsonRequest } from "../domain/hosts/remote-daemon-http.js";
-import { forwardQueueWriteToHost } from "../domain/hosts/queue-write-forward.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
 import { DEFAULT_QUEUE_WAIT_MAX_SECONDS, isQueueWaitCeiling, QUEUE_WAIT_MAX_SECONDS_KEY } from "../queue-wait-settings.js";
 import {
@@ -94,6 +94,12 @@ import { conversationPluginOffer, type CodexConfigChanges } from "../domain/code
  * structured errors with the validReasons enum so CLIs can render help.
  */
 
+// OPR.0.4.6.MH3 D-5: the cross-host FORWARD write-class deadline, named at
+// the call site (the S15 rule). The 5s READ budget is not the write budget;
+// a forwarded coordination WRITE gets its own generous-but-bounded window
+// (same class as mission-control's REMOTE_ACTION_TIMEOUT_MS). remoteJsonRequest
+// never hangs — a timeout surfaces as a structured host-named failure.
+const QUEUE_FORWARD_TIMEOUT_MS = 10_000;
 const EARLY_START_PARK_WARNING = "An older receiving daemon may save this row as pending, where the owner or scheduler can start work early.";
 /** OPR.0.7.0.12 — held and next rows listed in a refocus packet; past this the packet says the list was cut. */
 const WORK_CANDIDATE_LIST_LIMIT = 50;
@@ -1078,18 +1084,62 @@ export function queueRoutes(opts: {
       (c.get("hostRegistryLoader" as never) as (() => ReturnType<typeof loadHostRegistry>) | undefined) ??
       loadHostRegistry;
     const fetchImpl = c.get("remoteFetchImpl" as never) as typeof fetch | undefined;
+    const fail = (detail: string, failureClass: string, remoteStatus?: number, outcome?: "indeterminate"): { ok: false; response: Response } => ({
+      ok: false,
+      response: c.json(
+        { error: "remote_queue_write_failed", hostId, failureClass, ...(remoteStatus !== undefined ? { remoteStatus } : {}), ...(outcome ? { outcome } : {}), detail },
+        502,
+      ),
+    });
+    const reg = registryLoader();
+    if (!reg.ok) return fail(reg.error, "registry");
     const bindingsLoader =
       (c.get("hostBindingsLoader" as never) as (() => ReturnType<typeof loadLearnedHostBindings>) | undefined) ??
       loadLearnedHostBindings;
+    const resolved = resolveQueueWriteHost(reg.registry, hostId, bindingsLoader());
+    if (!resolved.ok) return fail(resolved.detail, resolved.failureClass);
     const relay = relayIdentity ? relayedSenderHeaders(c) : undefined;
-    const res = await forwardQueueWriteToHost({ hostId, path, body: forwardBody, registryLoader, bindingsLoader, fetchImpl,
+    const res = await remoteJsonRequest(resolved.host, path, {
+      method: "POST",
+      body: forwardBody,
+      timeoutMs: QUEUE_FORWARD_TIMEOUT_MS,
+      fetchImpl,
       headers: {
         ...(c.req.header(ORIGIN_UNKNOWN_HEADER) === "true" ? { [ORIGIN_UNKNOWN_HEADER]: "true" } : {}),
         ...(relay ?? {}),
         ...extraHeaders,
-      } });
-    if (res.ok) return res;
-    return { ok: false, response: c.json({ error: "remote_queue_write_failed", ...res.failure }, 502) };
+      },
+    });
+    if (res.ok) {
+      // The origin daemon's structured response, verbatim — its row is the
+      // record; no optimistic local re-shaping, no local write.
+      return { ok: true, payload: res.payload, status: res.status ?? 200 };
+    }
+    switch (res.kind) {
+      case "bearer":
+        return fail(res.detail, "auth-failed");
+      case "timeout":
+        // The write was sent, so the origin may still commit it after this deadline: its outcome is
+        // unknown, never a failed write. The caller reconciles by the row's ID before any retry.
+        return fail(
+          res.phase === "body"
+            ? `remote queue write timed out: response headers arrived (HTTP ${res.status}) but the body never completed`
+            : `remote queue write timed out after ${QUEUE_FORWARD_TIMEOUT_MS}ms; the remote may still commit it`,
+          "unreachable",
+          res.status,
+          "indeterminate",
+        );
+      case "network":
+        return fail(res.detail, "unreachable", res.status, res.outcome);
+      case "http":
+        // The origin refused (its own validation/auth/conflict) — its
+        // structured error rides through; NO fake success.
+        return fail(
+          res.detail || `HTTP ${res.status}`,
+          res.status === 401 || res.status === 403 ? "auth-failed" : "remote-error",
+          res.status,
+        );
+    }
   }
 
   /**
@@ -2033,6 +2083,7 @@ export function queueRoutes(opts: {
         const decided = decision;
         // The blocker's read above was awaited: a runtime switch may have retired this occupant meanwhile.
         if (parseHostBlockerRef(body.blockedOn)) { const held = switchCustody(c, sourceSession); if (held) return held; }
+        const openRigSent = isOpenRigSender(sourceSession.split("@").slice(0, 2).join("@"));
         try {
           item = await getRepo(c).create({
           qitemId: finalId,
@@ -2056,7 +2107,11 @@ export function queueRoutes(opts: {
           evidenceRef: body.evidenceRef,
           evidenceRefRoots: evidenceRefRootsFrom(c),
           nudge: (body as { nudge?: boolean }).nudge,
-          wakeWindow: true, // #4490: an agent's own row may share its destination's wake window
+          // A row OpenRig itself sent (its daemon here, or another host's daemon as `daemon@kernel@<host>`, such as a watchdog
+          // reminder for a seat on this host) is woken as OpenRig's, as the same row created on its own host would be: the
+          // seat's guard treats it as an OpenRig notice, not an agent's input.
+          ...(openRigSent ? { wakeTrigger: "openrig" as const } : {}),
+          wakeWindow: !openRigSent, // #4490: an agent's own row may share its destination's wake window
           ...recorded, // P21 §4 era-stamp, plus the MCP adapter's caller on a direct attributed request (principal:v1)
           ...(typeof lateAnswerRecipient === "string" ? { lateAnswerRecipient } : {}),
           ...(answerConversation ? { answerConversation } : {}),

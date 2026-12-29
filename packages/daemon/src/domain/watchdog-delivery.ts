@@ -39,16 +39,16 @@ export function remoteSeatOfTarget(target: string, isLocalHost: (hostId: string)
   return isLocalHost(hostId) ? null : { hostId, session: parts.slice(0, -1).join("@") };
 }
 
-/** A reminder's row on another host: an ordinary row OpenRig writes there, with its wake, its id fixed by the occurrence
- *  so a retry is the same row. */
+/** A reminder's row for a seat on another host, sent as `rig queue create --host` sends one: an ordinary row with its wake,
+ *  its id fixed by the occurrence, so every try of that occurrence is the same row there. */
 export interface RemoteReminderRow {
+  hostId: string;
   qitemId: string;
   destinationSession: string;
   body: string;
   summary: string;
   tags: string[];
   nudge: true;
-  wakeTrigger: "openrig";
 }
 
 /** Production queue writers shared with the recovery fixtures. */
@@ -94,10 +94,9 @@ export function makeWatchdogDeliver(deps: {
   /** A target on another installation (`member@rig@host`, a host that isn't this one): its host and its seat there. A
    *  reminder for it becomes a queue row on that host, which wakes the seat with its own receiver. */
   remoteSeatOf?: (targetSession: string) => { hostId: string; session: string } | null;
-  /** Creates the reminder's row on that host, as `rig queue create --host` does (the host's own create, by its id). */
-  forwardReminderRow?: (hostId: string, row: RemoteReminderRow) => Promise<
-    | { ok: true; payload: unknown }
-    | { ok: false; failure: { failureClass: string; outcome?: "indeterminate"; detail: string } }>;
+  /** Creates the reminder's row through this daemon's own queue create, with the host named, as `rig queue create --host`
+   *  does: pushed to that host, or staged here for a host that pulls. The create's HTTP status and JSON body. */
+  queueReminderOnHost?: (row: RemoteReminderRow) => Promise<{ status: number; body: unknown }>;
   /** Whether a periodic-reminder job is a queue park's timer (a park armed it), not an ordinary periodic reminder. Absent,
    *  every periodic reminder is treated as a park timer, as before. */
   isParkWakeJob?: (jobId: string) => boolean;
@@ -159,34 +158,29 @@ export function makeWatchdogDeliver(deps: {
     }
   };
 
-  /** The reminder as one row on the seat's host (the queue-only row's shape, with the ordinary wake). The occurrence's id
-   *  makes a retry the same row there; a closed one takes the next derived id, as at a queue-only seat. */
+  /** The reminder as one row on the seat's host, by the occurrence's id. Any row that id holds there, open or already done,
+   *  is this occurrence's (its create may have succeeded while the answer was lost), so it's never made a second time; a
+   *  row staged here for a host that pulls is it too, waiting for that host. */
   const remoteRow = async (remote: { hostId: string; session: string }, message: string, source: WatchdogDeliverySource,
     recordDelivery?: DeliveryRequest["recordQueueDelivery"]): Promise<DeliveryOutcome> => {
     const failed = (error: string): DeliveryOutcome => ({ status: "failed", sent: false, inputPhase: "not_reached", error });
     if (!source.occurrenceId) return failed("The reminder has no occurrence to name its queue row; nothing was created or typed.");
     const firstLine = message.split("\n").find(line => line.trim())?.trim() ?? source.policy;
-    const row = { destinationSession: remote.session, body: formatWatchdogDeliveryMessage(source, message),
-      summary: `Watchdog (${source.policy}): ${sliceWholeChars(firstLine, 160)}`, nudge: true as const, wakeTrigger: "openrig" as const,
-      tags: ["watchdog", `watchdog-job:${source.jobId}`, `policy:${source.policy}`] };
-    const base = queueOnlyRowId(source.occurrenceId);
+    const qitemId = queueOnlyRowId(source.occurrenceId);
     try {
-      for (let n = 1; n <= QUEUE_ONLY_ROW_ID_TRIES; n++) {
-        const qitemId = n === 1 ? base : base + "-" + n;
-        const sent = await deps.forwardReminderRow!(remote.hostId, { ...row, qitemId });
-        if (!sent.ok) {
-          // A write that may have committed there is retried by the same id, which is the same row, never a second one.
-          return failed(sent.failure.outcome === "indeterminate"
-            ? `The reminder's row on ${remote.hostId} may have been created (${sent.failure.detail}); the next try uses the same row id, so it isn't made twice. Nothing was typed.`
-            : `The reminder couldn't be queued on ${remote.hostId} (${sent.failure.failureClass}: ${sent.failure.detail}). Nothing was typed.`);
-        }
-        const stored = sent.payload as { qitemId?: unknown; state?: unknown } | null;
-        const storedId = typeof stored?.qitemId === "string" ? stored.qitemId : qitemId;
-        if (typeof stored?.state === "string" && !OPEN_ROW_STATES.has(stored.state)) continue;
+      const res = await deps.queueReminderOnHost!({ hostId: remote.hostId, qitemId, destinationSession: remote.session,
+        body: formatWatchdogDeliveryMessage(source, message), summary: `Watchdog (${source.policy}): ${sliceWholeChars(firstLine, 160)}`,
+        tags: ["watchdog", `watchdog-job:${source.jobId}`, `policy:${source.policy}`], nudge: true });
+      const body = (res.body && typeof res.body === "object" ? res.body : {}) as Record<string, unknown>;
+      if (res.status >= 200 && res.status < 300) {
+        const storedId = typeof body.qitemId === "string" ? body.qitemId : qitemId;
         recordDelivery?.({ code: QUEUED_AS_ROW, targetSession: remote.session, queuedQitemId: storedId });
         return { status: "ok", code: QUEUED_AS_ROW, queuedQitemId: storedId, sentMessage: message };
       }
-      return failed(`Every queue row id for this occurrence up to ${base}-${QUEUE_ONLY_ROW_ID_TRIES} is a closed row on ${remote.hostId}; nothing was created or typed.`);
+      const detail = [body.detail, body.message, body.error].find((v): v is string => typeof v === "string") ?? `HTTP ${res.status}`;
+      return failed(body.outcome === "indeterminate"
+        ? `The reminder's row on ${remote.hostId} may have been created (${detail}), and that host may already have woken the seat. The next try uses the same row id, and whatever row it finds there counts as this reminder, so it isn't made twice. Nothing was typed here.`
+        : `The reminder couldn't be queued on ${remote.hostId} (${detail}). Nothing was typed here.`);
     } catch (err) {
       return failed(err instanceof Error ? err.message : String(err));
     }
@@ -245,7 +239,7 @@ export function makeWatchdogDeliver(deps: {
       }
       // A seat on another installation: nothing here can type into it, so the reminder becomes an ordinary queue row on its
       // host, whose own wake (standby resume, cold start, guards) reaches the seat. Nothing is typed locally.
-      const remote = deps.forwardReminderRow ? deps.remoteSeatOf?.(targetSession) ?? null : null;
+      const remote = deps.queueReminderOnHost ? deps.remoteSeatOf?.(targetSession) ?? null : null;
       if (remote) {
         const current = recipientCurrent();
         if (current === null) return unresolved();

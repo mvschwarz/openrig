@@ -140,9 +140,9 @@ import { SeatIdentityStore, SelfHostIdentityStore } from "./domain/seat-identity
 import { DaemonLifecycleStore } from "./domain/daemon-lifecycle-store.js";
 import { randomUUID } from "node:crypto";
 import { homeInstanceId } from "./home-instance-id.js";
-import { getSelfHostId, resolvesToLocalHost, setSelfHostId, setSelfHostIdSource } from "./domain/hosts/fanout-contract.js";
-import { forwardQueueWriteToHost } from "./domain/hosts/queue-write-forward.js";
-import { IDENTITY_PROVENANCE_HEADER, RELAY_HEADER, SENDER_IDENTITY_HEADER } from "./routes/require-sender-identity.js";
+import { resolvesToLocalHost, setSelfHostId, setSelfHostIdSource } from "./domain/hosts/fanout-contract.js";
+import { SENDER_IDENTITY_HEADER } from "./routes/require-sender-identity.js";
+import { OPENRIG_SENDER } from "./lib/pane-envelope.js";
 import { UpCommandRouter } from "./domain/up-command-router.js";
 import { RigTeardownOrchestrator } from "./domain/rig-teardown.js";
 import { ResumeMetadataRefresher } from "./domain/resume-metadata-refresher.js";
@@ -162,7 +162,7 @@ import { StreamIntakeCoordinator } from "./domain/stream-intake.js";
 import { SlowOpRecorder, type SlowOperationInstrumentation } from "./domain/slow-op-recorder.js";
 import { configureSyncSiteRecorder } from "./domain/sync-site-wrap.js";
 import { RequestPhaseObserver } from "./domain/request-phase-observer.js";
-import { QueueRepository, isBlockerLive, stampSelfHostSuffix, type QueueDestinationAdvisory } from "./domain/queue-repository.js";
+import { QueueRepository, isBlockerLive, type QueueDestinationAdvisory } from "./domain/queue-repository.js";
 import { issuedConversationTeaching, selfRoutedConversationTeaching } from "./domain/gateway/destination-resolver.js";
 import { describeDefaultReceiver, KERNEL_OPERATOR_SESSION, permissionDeciderFor } from "./domain/default-receiver.js";
 import { createLastConversationMessageAt } from "./domain/live-conversation-signal.js";
@@ -401,6 +401,8 @@ export function providerAuthCredentialNames(env: Record<string, string>): string
 
 /** Assemble the daemon services and runtime adapters using the selected installation assets. */
 export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> {
+  // This daemon's own routes, once they exist: a watchdog reminder for another host's seat goes through its queue create.
+  let selfApp: Hono | null = null;
   const daemonHome = os.homedir();
   const configuredCodexHome = process.env.CODEX_HOME || undefined;
   const configuredClaudeHome = process.env.CLAUDE_CONFIG_DIR;
@@ -3103,12 +3105,15 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         isParkWakeJob: (jobId) => queueRepoInstance.isParkWakeJob(jobId),
         // A target on another installation (member@rig@host, not this host): the reminder becomes a row on that host.
         remoteSeatOf: (target) => remoteSeatOfTarget(target, (hostId) => resolvesToLocalHost(hostId)),
-        // The host's own create, as `rig queue create --host` reaches it, from this daemon's watchdog.
-        forwardReminderRow: async (hostId, row) => {
-          const sender = stampSelfHostSuffix("watchdog@system");
-          const selfId = getSelfHostId();
-          return forwardQueueWriteToHost({ hostId, path: "/api/queue/create", body: { ...row, sourceSession: sender },
-            headers: selfId ? { [SENDER_IDENTITY_HEADER]: sender, [RELAY_HEADER]: selfId, via: selfId, [IDENTITY_PROVENANCE_HEADER]: "transport:v1" } : {} });
+        // This daemon's own queue create with the host named, as `rig queue create --host` sends it (push, or staged for a
+        // host that pulls), from OpenRig's own sender, so the receiving host wakes the seat with an OpenRig notice.
+        queueReminderOnHost: async (row) => {
+          if (!selfApp) return { status: 503, body: { error: "daemon_starting", message: "this daemon's routes aren't up yet" } };
+          const res = await selfApp.request("/api/queue/create", { method: "POST",
+            headers: { "content-type": "application/json", [SENDER_IDENTITY_HEADER]: OPENRIG_SENDER }, body: JSON.stringify(row) });
+          let body: unknown = null;
+          try { body = await res.json(); } catch { /* not JSON: said by the status */ }
+          return { status: res.status, body };
         },
         notificationCurrent: jobId => !queueRepoInstance.watchdogReminderSuperseded(jobId),
         resolveSharedParkReminder: jobId => queueRepoInstance.resolveSharedParkReminder(jobId),
@@ -3851,6 +3856,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // /api browser boundary: this machine's exact Tailscale MagicDNS name, looked up on demand.
   deps.selfNameDiscovery = () => discoverTailscaleSelfNames({ timeoutMs: 1500 });
   const { app, injectWebSocket, closeWebSocketConnections, closeTerminalSessions } = createAppWithWebSocket(deps);
+  selfApp = app;
 
   // The fleet inventory export: this daemon's own seats are read through its own routes, in process, so they're the
   // same records a registered daemon serves over http. Started with the connector once the listener is up.
