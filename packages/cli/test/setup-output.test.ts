@@ -323,6 +323,8 @@ describe("setup's ending, by who reads it", () => {
     expect(text).not.toContain("Don't describe these steps to the person.");
     expect(text).not.toContain("your agent recommends");
     expect(text).toContain("Setup complete.");
+    // The Ghostty offer (macOS), said to the person.
+    expect(text).toContain("Ghostty, for the OpenRig view, isn't installed: rig setup --ghostty installs it, rig setup --no-ghostty skips it.");
   });
 
   for (const [name, env] of [["Claude Code", { CLAUDECODE: "1" }], ["Codex", { CODEX_SANDBOX: "seatbelt" }], ["an OpenRig seat", { OPENRIG_NODE_ID: "n1" }]] as const) {

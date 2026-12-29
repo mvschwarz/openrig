@@ -1087,6 +1087,13 @@ export function setupReader(env: NodeJS.ProcessEnv, isTTY: boolean | undefined):
   return isTTY === true ? "person" : "unknown";
 }
 
+/** A step as a person by hand reads it: the Ghostty offer an installing agent asks ("Installing agent: ask once, …") said to them. */
+export function forPerson(step: SetupStep): SetupStep {
+  if (step.id === "ghostty_install" && step.status === "skipped" && step.message.startsWith("Installing agent:"))
+    return { ...step, message: "Ghostty, for the OpenRig view, isn't installed: rig setup --ghostty installs it, rig setup --no-ghostty skips it.", fixHint: undefined };
+  return step;
+}
+
 /** A person setting OpenRig up by hand: the one thing to do next, in plain words (setup itself never starts the daemon). */
 export const SETUP_PERSON_NEXT = "Next: rig daemon start, then rig ui open.";
 
@@ -1277,7 +1284,9 @@ tmux scrollback:
       }
       console.log("  - Note: already-running adopted sessions may need restart to pick up runtime config changes.\n");
 
-      for (const line of result.steps.flatMap(setupStepLines)) console.log(line);
+      // Who reads this (setupReader): a person by hand gets none of the installing agent's lines, and ends on its one next step.
+      const reader = setupReader(deps.env ?? process.env, deps.isTTY ?? process.stdout.isTTY);
+      for (const line of result.steps.map((step) => (reader === "person" ? forPerson(step) : step)).flatMap(setupStepLines)) console.log(line);
       if (!providers) {
         console.log("\n  Providers: setup installs and checks both Claude Code and Codex. If the person chose one, pass it,");
         console.log("  for example rig setup --providers claude; the other then reads not selected instead of failed.");
@@ -1321,8 +1330,6 @@ tmux scrollback:
       await offerLogin((line) => console.log(line), true);
       // Keep the conversation route available even after a dry run or incomplete setup,
       // before the optional menu so a short output read still includes the handoff.
-      // Who reads this (setupReader): a person by hand gets none of the installing agent's blocks, and ends on its one next step.
-      const reader = setupReader(deps.env ?? process.env, deps.isTTY ?? process.stdout.isTTY);
       if (reader !== "person") {
         console.log("");
         for (const line of goldenPathNextSteps()) console.log(line);
