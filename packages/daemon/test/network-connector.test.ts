@@ -66,6 +66,8 @@ class FakeHub {
   noHeldHold = false;
   /** A hub that answers a hold with success but keeps an item's question wait (it doesn't replace it). */
   keepQuestionWait = false;
+  /** The next hold reaches the hub, then its reply is lost (the hub applied it). */
+  loseHoldReply = false;
   /** Hub items its blocked listing doesn't return (past the listing's first page, as the 201st held request is). */
   readonly unlisted = new Set<string>();
   /** Shows of these ids wait until the pass closes its connection. */
@@ -229,6 +231,7 @@ class FakeHub {
         // As a hub from before "held" answers it: it reads "held" as an item id this seat can't reach.
         if (blockedOn === "held" && this.noHeldHold) throw new HubError("refused", "Blocker held is outside what this connection may reach.", "out_of_scope");
         const item = get(id);
+        if (this.loseHoldReply) { this.loseHoldReply = false; Object.assign(item, { state: "blocked", blockedOn }); throw new HubError("unavailable", "The hub couldn't be reached: socket hang up"); }
         if (this.keepQuestionWait && item.state === "blocked" && item.blockedOn && item.blockedOn !== "person" && item.blockedOn !== "held") return;
         Object.assign(item, { state: "blocked", blockedOn }); if (note) item.notes.push(note);
       },
@@ -738,6 +741,31 @@ describe("network connector", () => {
       const reads = hub.items.get("hub-r1")!.notes.length;
       await pass(b.id);
       expect(hub.items.get("hub-r1")!.notes.length).toBe(reads);
+    });
+
+    it("a hold whose reply is lost after an earlier free read is still released when its wait ends: the free read never outlives a new wait", async () => {
+      hub.requesterQuestions = false;
+      const b = bind();
+      hub.add("hub-r2");
+      await pass(b.id);
+      const [local] = runs("hub-r2");
+      const wait = async (n: number) => repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: "human@host", summary: "Go-ahead", evidenceRef: png(root, `r2-${n}.png`) });
+      // A first wait and its end after a restart: the hub is read once and found free.
+      await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "in-progress" });
+      await wait(1); await pass(b.id);
+      forgetHubHolds();
+      await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "in-progress" });
+      await pass(b.id);
+      expect(hub.items.get("hub-r2")).toMatchObject({ state: "in-progress", blockedOn: null });
+      // A second wait: the hold reaches the hub, its reply is lost.
+      await wait(2);
+      hub.loseHoldReply = true;
+      await pass(b.id);
+      expect(hub.items.get("hub-r2")!.blockedOn).toBe("person", "the hub applied it");
+      // The wait ends before the next pass: released.
+      await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "in-progress" });
+      await pass(b.id);
+      expect(hub.items.get("hub-r2")).toMatchObject({ state: "in-progress", blockedOn: null });
     });
 
     it("a blocker that closes puts the local item back to pending, and that releases the hold too", async () => {

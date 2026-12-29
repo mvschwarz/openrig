@@ -890,6 +890,8 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
           || ((on) => !!on && !FINAL.has(on.state) && OWN_PERSON.test(on.destinationSession))(deps.queueRepo.getById(end.blockedOn)));
         const want: HubHoldKind | null = onPerson ? "person" : end.state === "blocked" && !asksRequester ? HUB_HELD : null;
         const key = `${binding.id}\0${receipt.hub_qitem_id}`, had = heldOnHub.get(key);
+        // A new wait here makes any earlier "free on the hub" stale at once, before a hold that may reach the hub and then lose its reply.
+        if (want) freeOnHub.delete(key);
         // What the hub shows now, read after a hold: a hub may answer success yet keep another wait (its question's), so only what it
         // shows is recorded, and a hold still needed is sent again once that wait has ended.
         const confirm = async (kind: HubHoldKind) => {
@@ -921,7 +923,6 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
             if (shown.state === "blocked" && (shown.blockedOn === "person" || shown.blockedOn === HUB_HELD)) await hub.resume(receipt.hub_qitem_id, HELD_WORDS.resume);
             freeOnHub.add(key);
           }
-          if (want) freeOnHub.delete(key);
         } catch (error) {
           if (!(error instanceof HubError) || error.kind === "revoked" || !live()) throw error;
           deps.log?.(`network ${binding.id}: the hold on hub item ${receipt.hub_qitem_id} couldn't be reported: ${error.message}`);
