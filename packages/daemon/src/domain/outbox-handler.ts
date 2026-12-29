@@ -16,6 +16,8 @@ import type Database from "better-sqlite3";
  * select it. Single source of truth for the drain query only.
  */
 export const WAKE_INTENT_PREFIX = "wake-intent-";
+/** The outbox id prefix of a watchdog duty occurrence's delivery (watchdog-delivery-receipts.ts). */
+export const WATCHDOG_OCCURRENCE_PREFIX = "watchdog-occurrence-";
 /** #48: a held queue row's one notice to its sender in one held episode (`<prefix><qitem>-<episode>`). */
 export const HELD_SENDER_NOTICE_PREFIX = "held-sender-notice-";
 /** The sender a watchdog's reminders carry; their audit pointer is the job. */

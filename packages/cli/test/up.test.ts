@@ -349,8 +349,8 @@ describe("Up CLI", () => {
     expect(exitCode).toBe(2);
   });
 
-  // T13: Relative path resolved to absolute before sending
-  it("resolves relative path to absolute in POST body", async () => {
+  // T13: Relative path resolved to absolute before sending. A Windows-style path with no extension is a path, not a rig name.
+  it.each(["relative/spec.yaml", "rigs\\demo"])("resolves relative path %s to absolute in POST body", async (source) => {
     let lastBody: Record<string, unknown> = {};
     const origListeners = server.listeners("request");
     server.removeAllListeners("request");
@@ -367,16 +367,18 @@ describe("Up CLI", () => {
       res.writeHead(404).end();
     });
 
-    await captureLogs(async () => {
-      await makeCmd().parseAsync(["node", "rig", "up", "relative/spec.yaml"]);
-    });
+    try {
+      await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "up", source]);
+      });
 
-    // sourceRef must be an absolute path, not the raw relative input
-    expect(lastBody.sourceRef).toMatch(/^\//);
-    expect((lastBody.sourceRef as string).endsWith("relative/spec.yaml")).toBe(true);
-
-    server.removeAllListeners("request");
-    for (const l of origListeners) server.on("request", l as (...args: unknown[]) => void);
+      // sourceRef must be the absolute path, not the raw relative input
+      expect(nodePath.isAbsolute(lastBody.sourceRef as string)).toBe(true);
+      expect(lastBody.sourceRef).toBe(nodePath.resolve(source));
+    } finally {
+      server.removeAllListeners("request");
+      for (const l of origListeners) server.on("request", l as (...args: unknown[]) => void);
+    }
   });
 
   it("up from .rigbundle defaults targetRoot to current working directory", async () => {
@@ -1933,6 +1935,112 @@ describe("Up CLI", () => {
     const output = logs.join("\n");
     expect(output).toContain("Restoring from manual snapshot (kind=manual); no auto-pre-down snapshot available.");
     expect(output).toContain('Rig "manual-only-rig" restored');
+    expect(exitCode).toBeUndefined();
+  });
+
+  it("names an automatic snapshot as automatic, not manual, when the restore falls back to it", async () => {
+    const origListeners = server.listeners("request");
+    server.removeAllListeners("request");
+    server.on("request", async (req: http.IncomingMessage, res: http.ServerResponse) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      if (req.url === "/api/specs/library" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify([]));
+      } else if (req.url === "/api/rigs/summary" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify([{ id: "r-auto", name: "auto-only-rig", nodeCount: 1, lifecycleState: "recoverable" }]));
+      } else if (req.url === "/api/up" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "restored", rigId: "r-auto", rigName: "auto-only-rig", rigResult: "fully_restored", nodes: [], warnings: [], snapshotKind: "fresh-launch" }));
+      } else {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "up", "auto-only-rig"]);
+    });
+
+    server.removeAllListeners("request");
+    for (const l of origListeners) server.on("request", l as (...args: unknown[]) => void);
+
+    const output = logs.join("\n");
+    expect(output).toContain("Restoring from the automatic fresh-launch snapshot (kind=fresh-launch); no auto-pre-down snapshot available.");
+    expect(output).not.toContain("manual snapshot");
+    expect(output).toContain('Rig "auto-only-rig" restored');
+    expect(exitCode).toBeUndefined();
+  });
+
+  it("names an automatic auto-periodic snapshot once as automatic, not twice", async () => {
+    const origListeners = server.listeners("request");
+    server.removeAllListeners("request");
+    server.on("request", async (req: http.IncomingMessage, res: http.ServerResponse) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      if (req.url === "/api/specs/library" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify([]));
+      } else if (req.url === "/api/rigs/summary" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify([{ id: "r-auto", name: "auto-only-rig", nodeCount: 1, lifecycleState: "recoverable" }]));
+      } else if (req.url === "/api/up" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "restored", rigId: "r-auto", rigName: "auto-only-rig", rigResult: "fully_restored", nodes: [], warnings: [], snapshotKind: "auto-periodic" }));
+      } else {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "up", "auto-only-rig"]);
+    });
+
+    server.removeAllListeners("request");
+    for (const l of origListeners) server.on("request", l as (...args: unknown[]) => void);
+
+    const output = logs.join("\n");
+    expect(output).toContain("Restoring from the automatic periodic snapshot (kind=auto-periodic); no auto-pre-down snapshot available.");
+    expect(output).not.toContain("manual snapshot");
+    expect(output).toContain('Rig "auto-only-rig" restored');
+    expect(exitCode).toBeUndefined();
+  });
+
+  it("names a snapshot of a kind it doesn't know by that kind, not as automatic", async () => {
+    const origListeners = server.listeners("request");
+    server.removeAllListeners("request");
+    server.on("request", async (req: http.IncomingMessage, res: http.ServerResponse) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      if (req.url === "/api/specs/library" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify([]));
+      } else if (req.url === "/api/rigs/summary" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify([{ id: "r-auto", name: "auto-only-rig", nodeCount: 1, lifecycleState: "recoverable" }]));
+      } else if (req.url === "/api/up" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "restored", rigId: "r-auto", rigName: "auto-only-rig", rigResult: "fully_restored", nodes: [], warnings: [], snapshotKind: "backup" }));
+      } else {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "up", "auto-only-rig"]);
+    });
+
+    server.removeAllListeners("request");
+    for (const l of origListeners) server.on("request", l as (...args: unknown[]) => void);
+
+    const output = logs.join("\n");
+    expect(output).toContain("Restoring from the snapshot of kind backup (kind=backup); no auto-pre-down snapshot available.");
+    expect(output).not.toContain("manual snapshot");
+    expect(output).not.toContain("automatic");
+    expect(output).toContain('Rig "auto-only-rig" restored');
     expect(exitCode).toBeUndefined();
   });
 

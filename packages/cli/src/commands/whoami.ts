@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { callerAncestors, callerOwnsPane, tmuxNamesServer, type CallerAncestors } from "../caller-pane.js";
 import { Command } from "commander";
 import { readOwnHostName, resolveEffectiveHost } from "../host-selection.js";
 import { execSync } from "node:child_process";
@@ -7,7 +8,7 @@ import { getDaemonStatus, getDaemonUrl, resolveOriginSelfHostId, fetchSelfHostId
 import { readOpenRigEnv } from "../openrig-compat.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
-import { loadHostRegistry, resolveHost, hostDisplayTarget, hostRequestHeaders, classifyHttpFailedStep, classifyHttpError, type HttpHostEntry } from "../host-registry.js";
+import { loadHostRegistry, resolveHost, selectableHostEntries, reverseViaLocalDaemon, hostDisplayTarget, hostRequestHeaders, classifyHttpFailedStep, classifyHttpError, type HttpHostEntry } from "../host-registry.js";
 import { runCrossHostCommand, type RunCrossHostCommandOpts } from "../cross-host-executor.js";
 import { emitCrossHostError, emitCrossHostFailure } from "../cross-host-cli-helpers.js";
 import { ConfigStore } from "../config-store.js";
@@ -174,8 +175,14 @@ function whoamiPeersBound(): number {
 
 type TmuxExecFn = (cmd: string) => string;
 
+/** A pane id as one shell word for tmuxExec's shell: single-quoted for a POSIX shell (no `$(...)` or other expansion
+ *  inside), double-quoted on Windows, whose cmd.exe doesn't treat single quotes as quoting. */
+function paneWord(pane: string): string {
+  return process.platform === "win32" ? JSON.stringify(pane) : shellQuote(pane);
+}
+
 // tmux's stderr (an unset @rigged_* option, no server) rides the thrown error; callers fall through.
-const defaultTmuxExec: TmuxExecFn = (cmd: string) => execSync(cmd, { encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+const defaultTmuxExec: TmuxExecFn = (cmd: string) => execSync(cmd, { encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"], timeout: 1_000 }).trim();
 
 function buildPartialWhoamiResult(source: { nodeId?: string; sessionName?: string }): Record<string, unknown> {
   return {
@@ -217,10 +224,14 @@ function buildPartialWhoamiResult(source: { nodeId?: string; sessionName?: strin
  * 6. TMUX_PANE → @rigged_session_name tmux metadata
  * 7. TMUX_PANE → tmux display-message (raw session name)
  * 8. fail
+ * Steps 5-7 apply only to the caller's own pane (callerOwnsPane): with TMUX set, tmux asks the caller's own server;
+ * without it, the default server, whose pane with that id may be another seat, so it counts only when its process is
+ * one of this command's own. Otherwise the identity is unknown, never another seat's.
  */
 export function resolveIdentitySource(
   opts: { nodeId?: string; session?: string },
   tmuxExec: TmuxExecFn = defaultTmuxExec,
+  ancestors: CallerAncestors = callerAncestors,
 ): { nodeId?: string; sessionName?: string } | null {
   if (opts.nodeId) return { nodeId: opts.nodeId };
   if (opts.session) return { sessionName: opts.session };
@@ -237,16 +248,20 @@ export function resolveIdentitySource(
 
   // TMUX_PANE fallback — try OpenRig metadata first, then raw session name
   const tmuxPane = process.env["TMUX_PANE"];
-  if (tmuxPane) {
+  const panePid = (pane: string) => {
+    const value = tmuxExec(`tmux display-message -p -t ${paneWord(pane)} "#{pane_pid}"`);
+    return /^\d+$/.test(value) ? Number(value) : null;
+  };
+  if (tmuxPane && callerOwnsPane(tmuxPane, { panePid, ancestors })) {
     // Step 5: @rigged_node_id metadata (strongest adopted-session anchor)
     try {
-      const nodeId = tmuxExec(`tmux show-option -v -t ${JSON.stringify(tmuxPane)} @rigged_node_id`);
+      const nodeId = tmuxExec(`tmux show-option -v -t ${paneWord(tmuxPane)} @rigged_node_id`);
       if (nodeId) return { nodeId };
     } catch { /* metadata not set — continue */ }
 
     // Step 6: @rigged_session_name metadata
     try {
-      const sessionName = tmuxExec(`tmux show-option -v -t ${JSON.stringify(tmuxPane)} @rigged_session_name`);
+      const sessionName = tmuxExec(`tmux show-option -v -t ${paneWord(tmuxPane)} @rigged_session_name`);
       if (sessionName) return { sessionName };
     } catch { /* metadata not set — continue */ }
 
@@ -254,7 +269,7 @@ export function resolveIdentitySource(
     try {
       // On Windows, psmux can resolve a bare pane target on the default server.
       // Without a target, it uses the calling pane's TMUX socket.
-      const target = process.platform === "win32" && process.env["TMUX"] ? "" : ` -t ${JSON.stringify(tmuxPane)}`;
+      const target = process.platform === "win32" && process.env["TMUX"] ? "" : ` -t ${paneWord(tmuxPane)}`;
       const sessionName = tmuxExec(`tmux display-message -p${target} "#{session_name}"`);
       if (sessionName) return { sessionName };
     } catch {
@@ -333,7 +348,9 @@ left out. --all-peers lists every one (today's compact output).`)
 
       const source = resolveIdentitySource(opts);
       if (!source) {
-        console.error("Cannot determine identity. Run inside an OpenRig-managed session, or use --session or --node-id.");
+        console.error(process.env["TMUX_PANE"] && !tmuxNamesServer()
+          ? "Cannot determine identity: TMUX_PANE is set without TMUX, so OpenRig can't tell which tmux server that pane is on, and couldn't confirm it's this command's own pane. Use --session or --node-id, or set OPENRIG_SESSION_NAME."
+          : "Cannot determine identity. Run inside an OpenRig-managed session, or use --session or --node-id.");
         process.exitCode = 1;
         return;
       }
@@ -431,7 +448,7 @@ left out. --all-peers lists every one (today's compact output).`)
       console.log(`Transport:  ${id.attachmentType === "external_cli" ? "external_cli (outbound only)" : id.attachmentType}`);
       if (id.networkBinding) {
         const net = id.networkBinding;
-        console.log(`Network:    as ${net.hubSeat}${net.network ? ` on ${net.network}` : ""}${net.connection === null ? " (waiting for the hub's ids)" : ""} at ${net.hubUrl} (experimental and unsupported). rig network peers lists whom you can ask; rig network request <peer> --id <request-id> --body-file <file> uses your own connection. Binding ${net.id} remains available for explicit selection.${net.instructions ? ` Your standing instructions for this network: rig queue show ${net.instructions}.` : ""}`);
+        console.log(`Network:    as ${net.hubSeat}${net.network ? ` on ${net.network}` : ""}${net.connection === null ? " (waiting for the hub's ids)" : ""} at ${net.hubUrl}. rig network peers lists whom you can ask; rig network request <peer> --id <request-id> --body-file <file> uses your own connection. Binding ${net.id} remains available for explicit selection.${net.instructions ? ` Your standing instructions for this network: rig queue show ${net.instructions}.` : ""}`);
       }
       console.log(`Resolved:   via ${data.resolvedBy.replace(/_/g, " ")}`);
 
@@ -608,7 +625,7 @@ async function runFanOutWhoami(opts: WhoamiCliOptions, deps: WhoamiDeps): Promis
     return;
   }
 
-  const allHosts = registry.registry.hosts;
+  const allHosts = selectableHostEntries(registry.registry);
   let targetIds: string[];
   if (opts.hosts) {
     targetIds = opts.hosts.split(",").map((s) => s.trim()).filter(Boolean);
@@ -619,7 +636,7 @@ async function runFanOutWhoami(opts: WhoamiCliOptions, deps: WhoamiDeps): Promis
       return;
     }
   } else {
-    targetIds = allHosts.filter((h) => h.transport === "http").map((h) => h.id);
+    targetIds = allHosts.filter((h) => h.transport === "http" || h.transport === "reverse").map((h) => h.id);
   }
 
   interface HostIdentityResult {
@@ -637,10 +654,15 @@ async function runFanOutWhoami(opts: WhoamiCliOptions, deps: WhoamiDeps): Promis
     targetIds.map(async (id): Promise<HostIdentityResult> => {
       const host = allHosts.find((h) => h.id === id);
       if (!host) return { host: id, ok: false, failedStep: "remote-daemon-unreachable", error: `unknown host ${id}` };
-      if (host.transport !== "http") {
+      if (host.transport !== "http" && host.transport !== "reverse") {
         return { host: id, ok: false, failedStep: "remote-command-failed", error: `host ${id} uses transport ${host.transport}; whoami fan-out requires http` };
       }
-      const httpHost = host as HttpHostEntry;
+      let httpHost: HttpHostEntry;
+      try {
+        httpHost = host.transport === "reverse" ? reverseViaLocalDaemon(host) : host;
+      } catch (err) {
+        return { host: id, ok: false, failedStep: classifyHttpError(err), error: (err as Error).message };
+      }
       const bearerResult = hostRequestHeaders(httpHost);
       if (!bearerResult.ok) {
         return { host: id, ok: false, failedStep: bearerResult.failedStep, error: bearerResult.error };
