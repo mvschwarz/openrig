@@ -458,7 +458,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // Slice 13: opted-in Claude seats' hook bridge (the launches read its preference; the transport routes through it).
   // A poll asks the seat's typing guard again whether it holds a queued message (the guard is attached below, before any
   // poll can arrive).
-  const hookBridge = new HookBridge(db, { emit: (event) => { try { eventBus.emit(event); } catch { /* an unrecorded bridge event never fails delivery */ } },
+  const hookBridge = new HookBridge(db, { sameOccupant: (nodeId, a, b) => sessionRegistry.isSameOccupantByAdoption(nodeId, a, b), emit: (event) => { try { eventBus.emit(event); } catch { /* an unrecorded bridge event never fails delivery */ } },
     holds: (nodeId, admission) => tmuxAdapter.deliveryGuard?.holdsInput(nodeId, admission) ?? false,
     // A poll claims under the seat's delivery lease, the owner typed sends take, so it can't overtake a typed send.
     lease: (nodeId, fn) => tmuxAdapter.deliveryGuard ? tmuxAdapter.deliveryGuard.exclusive(nodeId, fn) : Promise.resolve(fn()),
@@ -1999,7 +1999,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const resumeMetadataRefresher = new ResumeMetadataRefresher({ sessionRegistry, tmuxAdapter, contextUsageStore, claudeProcessStartedAt,
     claudeStartedAtForPass: (pass) => (sessionName) => observeClaudePaneStartedAt({ target: sessionName, tmux: tmuxAdapter,
       listProcesses: pass.lister(listNativeProcessesOrThrow, listNativeProcesses) }), codexHome: configuredCodexHome,
-    seatHome: (nodeId, runtime) => seatRuntimeHome(db, nodeId, runtime).home });
+    seatHome: (nodeId, runtime) => seatRuntimeHome(db, nodeId, runtime).home,
+    onResumeProven: (sessionId, process) => { restoreOrchestrator.settleUnprovenResume(sessionId, process); },
+    resumeProofWanted: (sessionId) => restoreOrchestrator.unprovenResumePending(sessionId) });
   const claimService = new ClaimService({
     db, rigRepo, sessionRegistry, discoveryRepo, eventBus, tmuxAdapter, transcriptStore,
     claudeContextProvisioner: claudeAdapter,
@@ -3641,6 +3643,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
           terminalPolicies: new TerminalPolicyStore(db),
           resolveOccupantGeneration: (sessionName) =>
             sessionRegistry.currentOccupantGenerationForSession(sessionName),
+          // An adopt of the same native occupant (reconcile, bind, self-attach) keeps its attempts and owed steps.
+          sameOccupantByAdoption: (sessionName, a, b) => sessionRegistry.isSameOccupantForSession(sessionName, a, b),
           // #3389: the post-compaction steps wait for the seat's own SessionStart(compact) report, as the daemon recorded it.
           compactSignalSince: (sessionName, sinceMs, generation) =>
             agentActivityStore.findCompactSessionStart({ sessionName, sinceMs, generation }),

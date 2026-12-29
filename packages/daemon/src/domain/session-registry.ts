@@ -627,6 +627,21 @@ export class SessionRegistry {
     ).get(nodeId, generationUuid));
   }
 
+  /** Whether two registered generations of this node are the same occupant: only no-launch adoptions ('adopt') were
+   * registered after the earlier one, up to and including the later one. The same rule isOccupantContinuedByAdoption applies
+   * against the newest tenure, asked of two generations. Equal generations are the same occupant. False when either isn't
+   * registered for the node. Throws on ledger faults, like isOccupantContinuedByAdoption. */
+  isSameOccupantByAdoption(nodeId: string, a: string, b: string): boolean {
+    if (a === b) return this.isOccupantGenerationRegistered(nodeId, a);
+    const ordinal = (generation: string) => (this.db.prepare(
+      "SELECT generation_ordinal AS ordinal FROM occupant_tenures WHERE node_id = ? AND generation_uuid = ? LIMIT 1",
+    ).get(nodeId, generation) as { ordinal: number } | undefined)?.ordinal;
+    const first = ordinal(a), second = ordinal(b);
+    if (first === undefined || second === undefined) return false;
+    return !this.db.prepare(`SELECT 1 FROM occupant_tenures WHERE node_id = ? AND generation_ordinal > ? AND generation_ordinal <= ?
+      AND kind <> 'adopt' LIMIT 1`).get(nodeId, Math.min(first, second), Math.max(first, second));
+  }
+
   /** The occupant a count or floor condition is keyed to: the generation of the newest tenure that was a launch (initial,
    *  fresh, handover), not an adoption. A no-launch adoption keeps the same key; a real launch changes it, which is when a
    *  once-per-occupant condition arms again. Null when the node has no launch tenure. Throws on ledger faults. */
@@ -722,6 +737,20 @@ export class SessionRegistry {
     }
   }
 
+
+  /** isSameOccupantByAdoption for the seat a session names (its newest session's node). Null when the seat can't be
+   *  resolved or the ledger can't be read: unknown, which a caller must neither take as the same occupant nor as a
+   *  replacement. */
+  isSameOccupantForSession(sessionName: string, a: string, b: string): boolean | null {
+    try {
+      sessionName = physicalSessionName(this.db, sessionName);
+      const row = this.db.prepare("SELECT node_id FROM sessions WHERE session_name = ? ORDER BY id DESC LIMIT 1")
+        .get(sessionName) as { node_id: string } | undefined;
+      return row ? this.isSameOccupantByAdoption(row.node_id, a, b) : null;
+    } catch {
+      return null;
+    }
+  }
 
   /** ghost-stage (b): the LIVE occupant generation_uuid for the node currently backing a session
    *  NAME, or null when UNKNOWN (no session row / no node / no tenure — consumers treat null as
@@ -1253,6 +1282,11 @@ export class SessionRegistry {
       "SELECT 1 FROM sessions s JOIN nodes n ON n.id = s.node_id WHERE s.id = ? AND n.continuity_outcome = 'forked' " +
         "AND EXISTS (SELECT 1 FROM sessions o WHERE o.id != s.id AND o.resume_type = ? AND o.resume_token = ?)",
     ).get(sessionId, type, token));
+  }
+
+  /** Whether this row already holds a resume target, without returning it. */
+  hasResumeTarget(sessionId: string): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM sessions WHERE id = ? AND resume_token IS NOT NULL AND trim(resume_token) <> ''").get(sessionId));
   }
 
   /** Test durable identity without returning the stored credential or changing

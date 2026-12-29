@@ -233,7 +233,9 @@ export type HarnessLaunchResult = {
     screenBeforeInput?: true;
     /** Codex (#1524), reporting only: a managed resume of a known conversation ended without proof and without a gate
      *  on the newest screen (records unread or unknown, or the window ended, whatever the last frame showed). Not set
-     *  for a disproved resume (see `resumeMismatch`). The resumed Codex may still be running the conversation. */
+     *  for a disproved resume (see `resumeMismatch`). The resumed Codex may still be running the conversation.
+     *  Claude Code: its managed resume's wait ended with Claude possibly still starting (no gate, no other
+     *  occupant). Not set for a sign-in, trust or MCP gate. */
     resumeUnproven?: true;
     /** Codex (#1524), reporting only: the resumed process's own records name a different conversation (`opened`). */
     resumeMismatch?: { opened: string };

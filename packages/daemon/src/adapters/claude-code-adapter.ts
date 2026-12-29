@@ -1498,6 +1498,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         error: `Claude resume did not finish within ${Math.round(attempts * pollMs / 1000)}s; Claude may still be starting, so the launch was kept`,
         probe: probeEvidence,
         recovery: "attention_required",
+        // No gate and no other occupant was seen, only no proof yet: the conversation is unverified, not lost.
+        resumeUnproven: true,
         evidence: finalContent.split("\n").slice(-12).join("\n"),
       };
     }

@@ -613,6 +613,22 @@ describe("ClaudeCompactionEnforcer", () => {
       } finally { f.db.close(); }
     });
 
+    it("a preparing attempt whose occupant is adopted again (same process, a no-launch adopt) keeps going: nothing is replaced", async () => {
+      // gen-2 is an adopt tenure after gen-1: the registry's continuation rule says it's the same occupant.
+      const f = await withQueue({ sameOccupantByAdoption: (_s: string, a: string, b: string) => [a, b].sort().join() === "gen-1,gen-2" });
+      try {
+        await f.enforcer.maybeAutoCompact({ sessionName: seat, runtime: "claude-code", usedPercentage: 90 });
+        const before = f.enforcer.getPreparationState(seat)!;
+        expect(before.status).not.toBe("stopped");
+        f.swap("gen-2");
+        f.enforcer.reconcilePreparations();
+        await settled();
+        expect(f.enforcer.getPreparationState(seat)).toMatchObject({ attemptId: before.attemptId });
+        expect(f.enforcer.getPreparationState(seat)?.status).not.toBe("stopped");
+        expect(f.reasons()).not.toContain("occupant_replaced");
+      } finally { f.db.close(); }
+    });
+
     it("a preparing attempt whose occupant can't be read closes nothing, and its occupant's preparation notice says once that the state is unknown", async () => {
       const f = await withQueue();
       try {

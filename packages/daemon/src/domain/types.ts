@@ -246,11 +246,16 @@ export type RigEvent =
   | { type: "restore.completed"; rigId: string; snapshotId: string; result: RestoreResult }
   | { type: "restore.subset_completed"; rigId: string; snapshotId: string; result: RestoreResult }
   | { type: "node.held"; rigId: string; nodeId: string; logicalId: string; reason: string }
+  // A person acknowledged one full-restore attempt's attention for one occupant session when the strict reconciler
+  // couldn't prove recovery. Not a recovery: the outcome stays, and `unproven` names what the reconciler couldn't show.
+  // Its own type, so no reader of `restore.outcome_reconciled` takes it for one.
+  | { type: "restore.outcome_acknowledged"; rigId: string; nodeId: string; attemptId: number; from: "failed" | "attention_required"; sessionId: string; reason: string; unproven: { code: string; detail: string; probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence } }
   // L3: appended (never replaces) when reconcileNodeRuntimeTruth upgrades a
   // failed/attention_required restoreOutcome to operator_recovered after
   // visible-runtime-evidence preconditions hold. The original failure event
   // is preserved in the log; this event records the audit trail of the upgrade.
-  | { type: "restore.outcome_reconciled"; rigId: string; nodeId: string; attemptId: number; from: "failed" | "attention_required"; to: "operator_recovered"; evidence: import("./runtime-recovery.js").RecoveryEvidence | { source: string; reason?: string; kind?: string; state?: string; runtimeCwdVerified?: boolean } }
+  /** `to: "resumed"` is a later proof of an unproven resume (evidence source `later_proof`), never an operator recovery. */
+  | { type: "restore.outcome_reconciled"; rigId: string; nodeId: string; attemptId: number; from: "failed" | "attention_required"; to: "operator_recovered" | "resumed"; evidence: import("./runtime-recovery.js").RecoveryEvidence | { source: string; reason?: string; kind?: string; state?: string; runtimeCwdVerified?: boolean } }
   | ({ type: "agent.runner_observation"; rigId: string } & RunnerObservation)
   | { type: "agent.activity"; rigId: string; nodeId: string; sessionName: string; runtime: string | null; activity: AgentActivity }
   /** What one send's own result says was admitted, written and seen on screen, for the seat and
@@ -730,6 +735,10 @@ export interface RestoreNodeResult {
   error?: string;
   /** Pane evidence captured when status is `attention_required` (L3, optional). */
   attentionEvidence?: string | null;
+  /** With `attention_required`: the resume was kept but couldn't be proven (no gate, no proof of another conversation). The
+   *  seat's conversation is unverified, not lost. On the managed launch path a later proof settles it; the legacy direct
+   *  restore path marks it but can't be settled later. */
+  resumeUnproven?: true;
   /** Managed guidance block ids the seat's guidance file still lacks after restore. The seat keeps
    *  its own status (a resumed session is still running); this only discloses the gap. */
   guidanceGaps?: string[];
@@ -1185,6 +1194,9 @@ export interface NodeInventoryEntry {
    *  this keeps the failure's text as the receipt (`since` is its UTC time). It is not attention: the session runs and
    *  takes work. Absent otherwise, which claims nothing. Read from records already kept; nothing new is probed. */
   conversationUnverified?: { since: string; detail: string };
+  /** Present when a person acknowledged this occupant's current full-restore attention without proof of recovery:
+   *  `restoreOutcome` and `continuityOutcome` are unchanged, and `unproven` says what the reconciler couldn't show. */
+  restoreAcknowledgment?: { attemptId: number; reason: string; unproven: { code: string; detail: string } };
   /** OPR.0.3.4.11 — held reason derived from the latest `node.held` event.
    *  Null when no held event, or superseded by a running session / later launch. */
   heldReason?: string | null;

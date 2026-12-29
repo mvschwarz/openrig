@@ -40,8 +40,18 @@ export interface ResumeRefreshSession {
   communityHarness?: string | null;
 }
 
+/** The process a later proof of a conversation was read from: its start time, and its pid when the reader has it. */
+export type ProvenProcess = { pid?: number; startedAt: string; shellStartedAt?: string };
+type CodexProofSeen = { panePid?: number; pid?: number; startedAt?: string; shellStartedAt?: string };
+
 interface ResumeMetadataRefresherDeps {
   sessionRegistry: SessionRegistry;
+  /** Told each session this refresher just stamped `resumable` from live state, with the process that proof was read
+   *  from, so a resume left unproven at launch can be settled for that launch (RestoreOrchestrator.settleUnprovenResume). */
+  onResumeProven?: (sessionId: string, process: ProvenProcess) => void;
+  /** Whether a session has an unproven launch a proof could settle (RestoreOrchestrator.unprovenResumePending). Only
+   *  then does the refresher take the fresh reads a settle needs, so a routine tick stays one census. */
+  resumeProofWanted?: (sessionId: string) => boolean;
   /** A seat's own runtime home from its member or rig `env:`, when it declares one. */
   seatHome?: (nodeId: string, runtime: HomeRuntime) => string | undefined;
   tmuxAdapter: TmuxAdapter;
@@ -89,11 +99,51 @@ export class ResumeMetadataRefresher {
   private seatHome?: (nodeId: string, runtime: HomeRuntime) => string | undefined;
   private listClaudeProcesses: NativeProcessLister | undefined;
 
+  private readonly onResumeProven?: (sessionId: string, process: ProvenProcess) => void;
+  private readonly resumeProofWanted?: (sessionId: string) => boolean;
+  private readonly freshProcesses: () => Promise<Array<{ pid: number; ppid: number; command: string; startedAt?: string }>>;
+
+  /** A settle is wired and this session has an unproven launch waiting for it. */
+  private wantsProof(sessionId: string): boolean {
+    try { return !!this.onResumeProven && (this.resumeProofWanted?.(sessionId) ?? true); } catch { return false; }
+  }
+
+  /** A proof whose process start time wasn't read settles nothing (unknown never clears). A failure to settle is never
+   *  the refresher's; the stamp stands. */
+  private resumeProven(sessionId: string, process: Partial<ProvenProcess> | undefined): void {
+    if (!process?.startedAt) return;
+    try { this.onResumeProven?.(sessionId, { ...(process.pid !== undefined ? { pid: process.pid } : {}), startedAt: process.startedAt,
+      ...(process.shellStartedAt ? { shellStartedAt: process.shellStartedAt } : {}) }); }
+    catch { /* settled later, or by hand */ }
+  }
+
+  /** The Codex process a thread was read from is still the pane's after the awaited read: the same pane process, and
+   *  under it the same Codex pid with the same start time. It reads a census that begins now, never the tick's shared table
+   *  (which may be the very snapshot it checks) nor a read already in flight. Anything unread is no. */
+  private async sameCodexProcess(sessionTarget: string, seen: CodexProofSeen): Promise<boolean> {
+    try {
+      if (!seen.panePid || !seen.pid || !seen.startedAt || !this.tmuxAdapter.getPanePid) return false;
+      if (await this.tmuxAdapter.getPanePid(sessionTarget) !== seen.panePid) return false;
+      const rows = await this.freshProcesses();
+      const row = rows.find((r) => r.pid === seen.pid) as { startedAt?: string } | undefined;
+      const shell = rows.find((r) => r.pid === seen.panePid) as { startedAt?: string } | undefined;
+      if (seen.shellStartedAt && shell?.startedAt !== seen.shellStartedAt) return false;
+      return row?.startedAt === seen.startedAt && findCodexDescendantPids(rows, seen.panePid).includes(seen.pid);
+    } catch { return false; }
+  }
+
+
   constructor(deps: ResumeMetadataRefresherDeps) {
+    this.onResumeProven = deps.onResumeProven;
+    this.resumeProofWanted = deps.resumeProofWanted;
     this.sessionRegistry = deps.sessionRegistry;
     this.log = deps.log ?? console.log;
     this.tmuxAdapter = deps.tmuxAdapter;
     this.listProcesses = deps.listProcesses ?? defaultListProcesses;
+    // A proof's recheck reads a census that begins now (readProcessTableCensusNow): a shared read already in flight
+    // may have listed the pane's processes before a replacement started.
+    const injected = deps.listProcesses;
+    this.freshProcesses = injected ? async () => await injected() : () => defaultListProcessesStrict({ fresh: true });
     this.resolveHomeDirByPid = deps.resolveHomeDirByPid ?? defaultResolveHomeDirByPid;
     // OPR.0.5.3.10 (addendum): the default thread-id read goes default-home-first
     // with bounded PID-home caching — zero `ps eww` for the common case (298
@@ -185,11 +235,16 @@ export class ResumeMetadataRefresher {
           // SAME pure-read helper FR-3 uses (getPanePid → pid-keyed logs; NO probe/spawn,
           // NO `claude --resume`, NO launch) and refresh freshness ONLY on an EXACT match.
           if (fillNullOnly) {
-            const derived = await this.captureCodexThreadId(session.sessionName, sessionCaptureOpts);
+            const seen: CodexProofSeen = {};
+            const derived = await this.captureCodexThreadId(session.sessionName, { ...sessionCaptureOpts, seen });
             if (derived && derived === session.resumeToken) {
               // Present + matching = genuine positive evidence; stamp freshness via the
               // FR-6 marker (never updateResumeToken → no token/provenance clobber).
               this.sessionRegistry.markResumeProbeResult(session.sessionId, "resumable");
+              // Settled only for the process the thread was read from, if it's still the pane's after the read.
+              if (this.wantsProof(session.sessionId) && await this.sameCodexProcess(session.sessionName, seen)) {
+                this.resumeProven(session.sessionId, { pid: seen.pid, startedAt: seen.startedAt, shellStartedAt: seen.shellStartedAt });
+              }
             }
             // DIFFERENT / ABSENT (rolled or underivable) → no-op: no re-stamp, no clobber.
             // Left honest for FR-6 (stale — re-verify) + FR-7 restore-time rollback.
@@ -208,9 +263,12 @@ export class ResumeMetadataRefresher {
 
       if (session.runtime === "claude-code") {
         if (!fillNullOnly) {
-          const current = await this.captureClaudeSessionId(session.sessionName, session);
+          const seen: { pid?: number; startedAt?: string; shellStartedAt?: string } = {};
+          const current = await this.captureClaudeSessionId(session.sessionName, { ...session, ...(this.wantsProof(session.sessionId) ? { seen } : {}) });
           if (current && this.sessionRegistry.resumeTokenMatches(session.sessionId, "claude_id", current)) {
             this.sessionRegistry.markResumeProbeResult(session.sessionId, "resumable");
+            // The process the session id was read from, with its pid.
+            if (this.wantsProof(session.sessionId)) this.resumeProven(session.sessionId, seen);
             continue;
           }
           if (current && this.sessionRegistry.updateResumeToken(session.sessionId, "claude_id", current, "scrape")) {
@@ -256,6 +314,12 @@ export class ResumeMetadataRefresher {
             if (typeof derived === "string" && derived.trim().length > 0 && derived.trim() === session.resumeToken
               && !(await isClaudeSidecarFromEarlierProcess(sidecar.data.sampled_at, session.sessionName, claudeStartedAt))) {
               this.sessionRegistry.markResumeProbeResult(session.sessionId, "resumable");
+              // A sample carries no process id, so a waiting launch is settled only by reading the pane's Claude process
+              // and its session id (with its pid) afresh, and only when that reads the stored token.
+              if (this.wantsProof(session.sessionId)) {
+                const seen: { pid?: number; startedAt?: string; shellStartedAt?: string } = {};
+                if (await this.captureClaudeSessionId(session.sessionName, { ...session, seen }) === session.resumeToken) this.resumeProven(session.sessionId, seen);
+              }
             }
           }
           continue;
@@ -289,7 +353,10 @@ export class ResumeMetadataRefresher {
 
   /** Read the stable foreground Claude process's own PID file, in its selected config home.
    * A native title or launch argument cannot identify the current conversation. Missing/ambiguous evidence stays absent. */
-  async captureClaudeSessionId(sessionName: string, opts?: { nodeId?: string; cwd?: string | null; listProcesses?: NativeProcessLister }): Promise<string | undefined> {
+  async captureClaudeSessionId(sessionName: string, opts?: { nodeId?: string; cwd?: string | null; listProcesses?: NativeProcessLister;
+    /** Filled with the pid and start time of the Claude process the returned session id was read from, and the start
+     *  time of the pane's own process (its shell) it runs under, from a census that begins now. */
+    seen?: { pid?: number; startedAt?: string; shellStartedAt?: string } }): Promise<string | undefined> {
     try {
       const nodeId = opts?.nodeId ?? this.sessionRegistry.findResumeContextByName(sessionName)?.nodeId;
       let target = nodeId ? this.sessionRegistry.getBindingForNode(nodeId)?.tmuxPane : undefined;
@@ -309,7 +376,14 @@ export class ResumeMetadataRefresher {
       const final = await observeClaudePaneRuntime(input);
       if (!final || !mergeNativeProcessEvidence(nativeProcessEvidence(first), nativeProcessEvidence(final))) return undefined;
       // A pane moved to another session mid-capture shows that session's process, so membership is read again last.
-      return (await this.tmuxAdapter.listPanes(sessionName, true)).some(pane => pane.id === target) ? token : undefined;
+      if (!(await this.tmuxAdapter.listPanes(sessionName, true)).some(pane => pane.id === target)) return undefined;
+      if (opts?.seen) {
+        // The proof's process and its pane shell come from the same two verified observations: the shell is the pane-root
+        // row of the very chain both compared, so no later read can pair one process's proof with another's shell.
+        Object.assign(opts.seen, { pid: final.process.pid, ...(final.process.startedAt ? { startedAt: final.process.startedAt } : {}),
+          ...(final.paneStartedAt && first.paneStartedAt === final.paneStartedAt ? { shellStartedAt: final.paneStartedAt } : {}) });
+      }
+      return token;
     } catch { return undefined; }
   }
 
@@ -338,6 +412,8 @@ export class ResumeMetadataRefresher {
       /** The seat, so its own CODEX_HOME is searched when it declares one. */
       nodeId?: string;
       listProcesses?: () => Promise<Array<{ pid: number; ppid: number; command: string }>>;
+      /** Filled with the pane process, Codex pid and start time the returned thread was read from. */
+      seen?: CodexProofSeen;
     },
   ): Promise<string | undefined> {
     const seatHome = opts?.nodeId ? this.seatHome?.(opts.nodeId, "codex") : undefined;
@@ -374,7 +450,12 @@ export class ResumeMetadataRefresher {
               reason = diagnostic.reason; count = diagnostic.count;
             }, seatHome);
             if (ctrl.signal.aborted) return undefined;
-            if (threadId) return threadId;
+            if (threadId) {
+              const shellStart = (rows.find((r) => r.pid === shellPid) as { startedAt?: string } | undefined)?.startedAt;
+              if (opts?.seen) Object.assign(opts.seen, { panePid: shellPid, pid: codexPid, ...(identity ? { startedAt: identity } : {}),
+                ...(shellStart ? { shellStartedAt: shellStart } : {}) });
+              return threadId;
+            }
           }
         }
         report(reason, count);

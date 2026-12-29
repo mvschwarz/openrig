@@ -1277,7 +1277,7 @@ export async function claudeHookFromLaunchedProcess(input: {
         return current.startedAt && current.startedAt === launched.process.startedAt
           ? { pid: current.pid, startedAt: current.startedAt } : null;
       }
-      if (claudeExecutable(tokens(current.command)[0] ?? "") || /claude/i.test(current.executableName ?? "")) return null;
+      if (isClaudeRow(current)) return null;
     }
     return null;
   } catch { return null; }
@@ -1335,11 +1335,39 @@ export function nearestClaudeIn(rows: NativeProcessRow[], pid: number): ClaudeLa
     const parent = byPid.get(current.ppid);
     if (!parent) return undefined;
     current = parent;
-    if (claudeExecutable(tokens(current.command)[0] ?? "") || /claude/i.test(current.executableName ?? "")) {
+    if (isClaudeRow(current)) {
       return current.startedAt ? { pid: current.pid, startedAt: current.startedAt } : undefined;
     }
   }
   return undefined;
+}
+
+/** Whether a process table row is a Claude: its command's executable is Claude's, or its executable name says claude. One
+ *  rule for every walk that looks for the Claude above a hook. */
+export function isClaudeRow(row: Pick<NativeProcessRow, "command" | "executableName">): boolean {
+  return claudeExecutable(tokens(row.command)[0] ?? "") || /claude/i.test(row.executableName ?? "");
+}
+
+/** Whether a hook's process ran outside the seat's terminal: its parents, walked from the hook's own process, pass the
+ *  Claude that ran it and then end at init without passing the seat's pane process. True only when all of that is read
+ *  positively; false when the pane process is among them; null when it can't be told. A row the table holds under the
+ *  hook's pid isn't proof it's the hook: a launch wrapper that starts Claude in its own PID namespace reports a pid that,
+ *  on the host, names an unrelated process (often a kernel thread). So a chain with no Claude in it is unknown, as are a
+ *  missing pid or parent and a walk that runs long. */
+export function hookOutsidePane(rows: NativeProcessRow[], hookPid: number, panePid: number): boolean | null {
+  const byPid = new Map(rows.map((row) => [row.pid, row]));
+  let current = byPid.get(hookPid);
+  if (!current) return null;
+  let claude = false;
+  for (let hop = 0; hop < 64; hop++) {
+    if (current.pid === panePid) return false;
+    claude ||= isClaudeRow(current);
+    if (current.ppid <= 1) return claude ? true : null;
+    const parent = byPid.get(current.ppid);
+    if (!parent) return null;
+    current = parent;
+  }
+  return null;
 }
 
 /** #1077 — the launch path's own record of the process it started to resume `token`: the pane's one

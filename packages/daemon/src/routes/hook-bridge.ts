@@ -117,9 +117,15 @@ async function waiter(c: Context, pendingEvent?: "arm" | "prompt"): Promise<{ br
     if ((principal.grant && principal.grant.nodeId !== target.nodeId) || (typeof body.nodeId === "string" && body.nodeId !== target.nodeId)) {
       return c.json({ ok: false, code: "hook_bridge_seat_mismatch", error: "This waiter speaks for another seat." }, 403);
     }
-    const generation = typeof body.generation === "string" ? body.generation : null;
+    let generation = typeof body.generation === "string" ? body.generation : null;
     try {
       const current = registry.currentOccupantTenure(target.nodeId)?.generationUuid ?? null;
+      // The same native occupant registered again by a no-launch adoption (reconcile, bind, self-attach) is still the
+      // seat's: its waiter speaks for the current occupant, as every other gate's continuation rule says. Only a launch
+      // after its generation (a real replacement) leaves it stale, below.
+      if (generation !== null && current !== null && generation !== current
+        && registry.isOccupantGenerationRegistered(target.nodeId, generation)
+        && registry.isOccupantContinuedByAdoption(target.nodeId, generation)) generation = current;
       if (generation !== current) {
         // Registration remains the current-occupant boundary; an unregistered reservation may retry.
         if (generation && !registry.isOccupantGenerationRegistered(target.nodeId, generation)) {
@@ -156,7 +162,16 @@ async function waiter(c: Context, pendingEvent?: "arm" | "prompt"): Promise<{ br
   const recheck = () => {
     const again = authorize();
     if (again instanceof Response) return again;
-    return again.nodeId === admitted.nodeId && again.generation === admitted.generation ? null
+    // An adopt while this waited (the same process registered again) leaves the waiter its occupant's; a launch doesn't.
+    let continued = again.generation === admitted.generation;
+    if (!continued && again.generation !== null && admitted.generation !== null) {
+      try { continued = registry.isSameOccupantByAdoption(again.nodeId, admitted.generation, again.generation); }
+      catch {
+        // Unread, not replaced: the waiter keeps polling.
+        return c.json({ ok: false, code: "generation_resolver_error", retryAfterMs: 1000, error: "Occupant generation is unavailable." }, 503);
+      }
+    }
+    return again.nodeId === admitted.nodeId && continued ? null
       : c.json({ ok: false, code: "hook_bridge_stale_occupant", stop: true, error: "This waiter's occupant was replaced." }, 409);
   };
   return { bridge, ...admitted, recheck };
@@ -200,7 +215,10 @@ hookBridgeRoutes.post("/ack", async (c) => {
   const refused = w.recheck();
   if (refused) return refused;
   if (typeof w.body.armId !== "string" || typeof w.body.batchId !== "string") return c.json({ ok: false, code: "invalid_hook_bridge", error: "armId and batchId required." }, 400);
-  return c.json({ ok: true, ...w.bridge.ack(w.nodeId, w.sessionName, w.generation, w.body.armId, w.body.batchId) });
+  const acked = w.bridge.ack(w.nodeId, w.sessionName, w.generation, w.body.armId, w.body.batchId);
+  // The batch's occupant relation couldn't be read: nothing was recorded; the waiter acks again.
+  if (acked.unread) return c.json({ ok: false, code: "generation_resolver_error", retryAfterMs: 1000, error: "Occupant generation is unavailable." }, 503);
+  return c.json({ ok: true, ...acked });
 });
 
 hookBridgeRoutes.post("/turn", async (c) => {

@@ -802,8 +802,8 @@ describe("rig seat status", () => {
     };
     const shown = await run({ conversation_unverified: { since: "2026-12-04T15:00:20Z", detail: "Codex resume could not be proven within the resume window: no_log_row. The session was preserved; nothing was restarted." } });
     expect(shown).toContain("Startup: ready");
-    expect(shown).toContain("Conversation: unverified since 2026-12-04T15:00:20Z: the runtime is ready, but the conversation it was asked to "
-      + "resume isn't proven. A later match in Codex's own records marks it verified. Startup said: Codex resume could not be proven within the resume window: no_log_row. The session was preserved; nothing was restarted.");
+    expect(shown).toContain("Conversation: unverified since 2026-12-04T15:00:20Z: the seat is running, but the conversation it was asked to "
+      + "resume isn't proven. A later proof of that conversation marks it verified. Startup said: Codex resume could not be proven within the resume window: no_log_row. The session was preserved; nothing was restarted.");
     expect((await run({})).some(line => line.startsWith("Conversation:"))).toBe(false);
   });
 
