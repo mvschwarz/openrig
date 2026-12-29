@@ -70,6 +70,37 @@ it("a slow observation offers one record with its phase times, counts and runtim
   expect(Buffer.byteLength(text)).toBeLessThan(700);
 });
 
+// censusMs counts only the time a listing is in flight. A Codex observation reads its thread between two listings; that
+// read isn't census time (5 ms + 500 ms + 5 ms is 10 ms of census, not 510).
+it("a Codex thread read between two listings isn't counted as census time", async () => {
+  const records = recorder();
+  const db = createFullTestDb(); cleanup.push(() => db.close());
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "observation-timing-codex-"))); cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const rigs = new RigRepository(db), sessions = new SessionRegistry(db), identities = new SeatIdentityStore(db);
+  const rig = rigs.createRig("studio");
+  const node = rigs.addNode(rig.id, "coder", { runtime: "codex", model: "configured-model", cwd: dir });
+  const session = sessions.registerSession(node.id, "coder@studio"); sessions.updateStatus(session.id, "running");
+  sessions.updateBinding(node.id, { tmuxSession: "coder@studio", tmuxPane: "%1" });
+  const tenure = sessions.currentOccupantTenure(node.id)!;
+  const boot = parseSqliteUtcMs(tenure.bootAt), stamp = new Date(boot + 2_000).toISOString();
+  identities.upsert({ nodeId: node.id, verdict: "verified", evidenceSource: "pane_process", reason: null,
+    evidence: { registeredPane: "%1", observedPid: 10, observedCommand: "codex", matchedLayer: 1 }, sessionName: "coder@studio", observedAt: stamp });
+  let mono = 1_000;
+  const rows = [{ pid: 10, ppid: 1, command: "-sh", startedAt: new Date(boot).toISOString() },
+    { pid: 20, ppid: 10, command: "codex resume 11111111-1111-4111-8111-111111111111", startedAt: new Date(boot).toISOString() }];
+  const listProcesses = vi.fn(async () => { mono += 5; return rows; });
+  const readThreadIdByPid = vi.fn(async () => { mono += 500; return "11111111-1111-4111-8111-111111111111"; });
+  const deps = { sessions, identities, context: { readSidecar: () => ({ ok: false, reason: "missing_sidecar" }) } as never,
+    codexRollout: () => join(dir, "missing.jsonl"), piRunner: () => null as never, now: () => boot + 60_000,
+    native: { getPanePid: async () => 10, listProcesses, readThreadIdByPid } };
+  await new CurrentModelReader({ ...deps, clock: () => mono } as never).observeInventory([
+    { nodeId: node.id, canonicalSessionName: "coder@studio", runtime: "codex", sessionStatus: "running" }], listProcesses as never);
+  expect(readThreadIdByPid).toHaveBeenCalled();
+  expect(listProcesses).toHaveBeenCalledTimes(2);
+  expect(records).toHaveLength(1);
+  expect(records[0]).toMatchObject({ censusCalls: 2, censusMs: 10 });
+});
+
 it("a runtime named like an object property (a community harness may be called constructor) is counted like any other", async () => {
   const records = recorder();
   const f = fixture({ firstPane: 120, census: 60, secondPane: 90 });

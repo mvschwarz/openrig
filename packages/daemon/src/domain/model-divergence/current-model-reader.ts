@@ -220,13 +220,15 @@ export class CurrentModelReader {
     const started = clock();
     const time = { firstPaneRead: null as number | null, census: null as number | null, censusCalls: 0,
       prepare: 0, secondPaneRead: null as number | null, ompCensus: null as number | null };
-    let censusFrom: number | null = null;
-    // The caller's options pass through unchanged: a recheck that asks for a fresh census (`{ fresh: true }`) still gets one.
+    // censusMs is the time any process listing was in flight: the union of the listings' intervals. Concurrent listings that
+    // overlap count once (wall time, not their sum), and a gap with none in flight (a Codex thread read between a seat's two
+    // listings) isn't counted. The caller's options pass through unchanged: a recheck that asks for a fresh census
+    // (`{ fresh: true }`) still gets one.
+    let inFlight = 0, inFlightFrom = 0;
     const timedListProcesses: CurrentGenerationDeps["listProcesses"] = (opts) => {
-      const at = clock();
-      censusFrom ??= at;
+      if (inFlight++ === 0) inFlightFrom = clock();
       time.censusCalls++;
-      return whenSettled(listProcesses(opts), () => { time.census = Math.max(time.census ?? 0, clock() - censusFrom!); });
+      return whenSettled(listProcesses(opts), () => { if (--inFlight === 0) time.census = (time.census ?? 0) + clock() - inFlightFrom; });
     };
     let before: ReturnType<NonNullable<typeof readAllPanes>> | undefined;
     const getPanePid = readAllPanes ? async (pane: string) => {
