@@ -28,6 +28,13 @@ describe("Broadcast CLI", () => {
     expect(podOption?.description).toContain("unless --rig is set");
   });
 
+  it("says --force changes nothing, as rig send's help does, instead of promising a send to busy targets", () => {
+    const force = broadcastCommand().options.find((option) => option.long === "--force");
+    expect(force?.description).not.toContain("Send even if targets appear mid-task");
+    expect(force?.description).toContain("no-op");
+    expect(force?.description).toContain("never bypasses");
+  });
+
   let server: http.Server;
   let port: number;
   let broadcastPosts = 0;
