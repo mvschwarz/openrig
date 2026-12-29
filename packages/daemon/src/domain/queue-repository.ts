@@ -124,7 +124,7 @@ import { isSelfRoutedAddress } from "./issued-conversation-address.js";
 import { nativeAskPastWindow, nativePermissionHook, nativeWindowEndedNote, nativeWordsForConversation, plainYesOrNo, runnerAnswerPassedNoticeId, runnerPermissionOrigin, stagedSuccessorGeneration, WORDS_PASSED_NOTE } from "./runner-permissions.js";
 import { isHostPairingAsk } from "./hosts/pairing-ask.js";
 import { shellQuote } from "../adapters/shell-quote.js";
-import { renderRelayedAnswers, type DirectAnswer, type RelayJournal, type RelayAnswerWrite, type RelayedAnswerReceipt, type ReturnedRelayAnswer } from "./relayed-answers.js";
+import { renderRelayedAnswers, askStillAsks, type DirectAnswer, type RelayJournal, type RelayAnswerWrite, type RelayedAnswerReceipt, type ReturnedRelayAnswer } from "./relayed-answers.js";
 import { keptDestination, keptDestinationLabel, keptHandoffNote, keptHandoffRecordOf, keptHandoffRecordUnreadable, keptSuccessorFields, sameKeptDestination } from "./queue-erasure.js";
 import { KEPT_HANDOFF_NOTE_PREFIX } from "./queue-transition-log.js";
 import { parseReplyToChoice, parseArrivalThread, parseReplyToThreadMissing, formatReplyToChoice, describeReplyToFallback, REPLY_TO_CHOICE_ACTOR, type ReplyToChoice } from "./reply-to-choice.js";
@@ -4118,6 +4118,11 @@ export class QueueRepository {
         }
         refuse(refusal);
       }
+      // The caller said what it saw (expect): an ask reworded since is refused, inside this write, so the answer never lands on a question
+      // its person didn't see. Nothing is written; the caller keeps the answer where it was given.
+      if (input.expect && !askStillAsks(ask, input.expect)) {
+        throw new QueueRepositoryError("subject_changed", "This ask was reworded after the answer's question was read, so the answer isn't recorded on it.");
+      }
       const fenced = !!this.transferFence(ask.qitemId);
       const questions = ask.humanQuestions ?? [];
       const submission = "relay" in input ? input.relay : input.direct;
@@ -7356,7 +7361,11 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
         transitionNote: `blocker custody moved from ${input.closedRef} to ${input.rebindTo}`,
         identityProvenance: input.identityProvenance });
       const jobs = this.watchdogJobsRepo ?? new WatchdogJobsRepository(this.db);
-      const retainedTimer = oldWake?.kind === "timer" && retargetQueueWait(this.db, jobs, oldWake.ref, input.rebindTo);
+      // A queue-wait timer (--wake-after with --wake-max) follows the blocker to its successor. A plain --wake-after reminder is about
+      // this row, not its blocker: while it's live it stays as it is, due when the person asked for it.
+      const timerJob = oldWake?.kind === "timer" ? jobs.getById(oldWake.ref) : null;
+      const retainedTimer = !!timerJob && (retargetQueueWait(this.db, jobs, timerJob.jobId, input.rebindTo)
+        || (timerJob.state === "active" && !isQueueWait(timerJob.specYaml)));
       if (!input.keepBackstop) {
         if (!retainedTimer) this.retireParkGeneratedTimer(r.qitem_id, "blocker_custody_moved");
         this.wakeRepo.record({ transitionId: rebound.transitionId, qitemId: r.qitem_id, phase: "armed",

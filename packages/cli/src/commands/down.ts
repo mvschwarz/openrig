@@ -9,6 +9,7 @@ import { resolveRigHandle } from "../rig-handle.js";
 import { shellQuote } from "../cross-host-executor.js";
 import { resolveIdentitySource } from "./whoami.js";
 import { ROUTING_REPORT_MAX_BYTES, ROUTING_REPORT_TIMEOUT_MS, RoutingReportNotOffered, showRoutingBeforeDown } from "../routing-report.js";
+import { printKeptSkills } from "./kept-skills-output.js";
 
 interface DownOptions {
   delete?: boolean;
@@ -363,10 +364,8 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
       }
 
       const result = res.data as TeardownResult;
-      if (result.keptSkills && result.keptSkills.length > 0) {
-        console.log(`Kept ${result.keptSkills.length} team skill file(s) in the seats' own storage (edited since OpenRig wrote them, or not recorded as OpenRig's):`);
-        for (const file of result.keptSkills) console.log(`  ${file}`);
-      }
+      // Edited or unrecorded copies, said as rig remove and rig shrink say them.
+      printKeptSkills(result.keptSkills ?? []);
       // OpenRig's own copies, still as it wrote them, kept only because their source changed or can't be read: a restore
       // puts the saved copy back. Not edits, so they are listed apart.
       if (result.keptSavedSkills && result.keptSavedSkills.length > 0) {
