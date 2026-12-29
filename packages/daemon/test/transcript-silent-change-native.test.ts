@@ -254,6 +254,13 @@ describe.skipIf(!nativeAvailable).concurrent("silent text changes on an idle sea
     ["injected capture-pane failure", async (s) => { s.failCaptures.on = true; }],
     ["session killed", (s) => s.run("kill-session", "-t", `=${s.name}`)],
     ["tmux server killed", (s) => s.run("kill-server")],
+    // The failure lands right after a healthy rotation capture, as a loaded host can time it: that capture is the seat's
+    // last real one, and ingest is live for the stale window after it.
+    ["tmux server killed right after a capture", async (s) => {
+      const seen = s.lastEnd.rotation;
+      await vi.waitFor(() => expect(s.lastEnd.rotation).toBeGreaterThan(seen), { timeout: 20_000, interval: 10 });
+      await s.run("kill-server");
+    }],
   ];
   for (const [how, act] of FAILURES) it(`a failing capture on an idle seat is noticed: ${how}`, async () => {
     expect(FULL_READ_MS, "a quiet pane is read in full at least every 10 s").toBeLessThanOrEqual(MAX_FULL_READ_MS);
