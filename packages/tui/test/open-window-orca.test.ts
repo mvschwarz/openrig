@@ -76,9 +76,14 @@ describe("TUI Orca placement", () => {
       expect(await windowTarget(viewer)).toEqual({ provider: "herdr" });
     });
 
-  it("does not detect Orca on Linux, or override cmux and Herdr when they already own the terminal", async () => {
+  it("detects a direct Orca terminal on Linux, but not on Windows", async () => {
     Object.defineProperty(process, "platform", { value: "linux" });
+    expect(await windowTarget(viewer)).toEqual({ provider: "orca" });
+    Object.defineProperty(process, "platform", { value: "win32" });
     expect(await windowTarget(viewer)).toEqual({ provider: "herdr" });
+  });
+
+  it("does not override cmux and Herdr when they already own the terminal", async () => {
     Object.defineProperty(process, "platform", { value: "darwin" });
     vi.stubEnv("CMUX_SOCKET_PATH", "/tmp/cmux.sock");
     vi.stubEnv("CMUX_SURFACE_ID", "surface:3");
@@ -157,7 +162,7 @@ describe("TUI Orca placement", () => {
     const lines = terminalLines(terminalState(), { ...demoSnapshot(), terminals }, 300);
     const open = lines.findIndex(line => line.action?.type === "act");
     expect(open).toBeGreaterThanOrEqual(0);
-    expect(lines[open + 1]?.text).toContain("Click the tab's × to close it. Cmd+W closes only the focused pane.");
+    expect(lines[open + 1]?.text).toContain("Click the tab's × to close it. On macOS, Cmd+W closes only the focused pane.");
   });
 
   it("does not offer Open for an all-remote view or a view with no confirmed plan", async () => {

@@ -52,8 +52,12 @@ describe("topology-manifest — valid shapes", () => {
     }
   });
 
-  it("extensionless PATH-form spec entries stay valid (a spec path needs no extension; bare NAMES are the rejected form)", () => {
-    const res = validateTopologyManifest({ rigs: [{ source: "specs/myrig" }] }, SRC);
+  it.each([
+    ["a POSIX path", "specs/myrig"],
+    ["a Windows relative path", "specs\\myrig"],
+    ["a Windows drive-rooted path", "C:\\rigs\\myrig"],
+  ])("extensionless PATH-form spec entries stay valid (%s; bare NAMES are the rejected form)", (_name, source) => {
+    const res = validateTopologyManifest({ rigs: [{ source }] }, SRC);
     expect(res.ok).toBe(true);
   });
 });

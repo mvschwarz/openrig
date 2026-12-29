@@ -1481,6 +1481,15 @@ describe("native resume probe", () => {
         detail: "Codex could not refresh the stored access token; an operator must sign in again before the session can resume.",
       };
 
+      it("keeps a sign-in refusal current above a ruled Codex box", () => {
+        const rule = "─".repeat(80);
+        const box = [rule, "› Ask Codex to do anything", rule, "  GPT-6.3-Astra default · C:\\work"];
+        expect(probe("codex", [oldRefusal, "", ...box])).toEqual(authRefusal);
+        expect(probe("codex", [oldRefusal, rule, "› My draft", "  › a quote", ...box.slice(2)])).toEqual(authRefusal);
+        expect(probe("codex", [oldRefusal, "• Recovered", ...box]).code).not.toBe("codex_auth_refusal");
+        expect(probe("codex", [oldRefusal, rule, ...composer]).code).not.toBe("codex_auth_refusal");
+      });
+
       it("old refusals followed by later turns and a healthy composer read as the working conversation", () => {
         expect(probe("codex", [header, oldRefusal, "› Please continue the task", "• Continued; the tests pass.", "", ...composer]))
           .toMatchObject({ status: "resumed", code: "active_runtime" });

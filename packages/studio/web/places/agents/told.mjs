@@ -84,14 +84,15 @@ export async function toldView(el, a, ctx, signal, opts = {}) {
   const root = mount(el);
   render(html`<div class="v2a-pane">${trusted(waiting(TWORDS.reading(a.name)))}</div>`, root);
   const base = `/api/studio/agents/${encodeURIComponent(a.id)}`;
-  const r = await Promise.resolve(ctx.api(`${base}/told`, { signal })).catch(() => null);
+  let r = await Promise.resolve(ctx.api(`${base}/told`, { signal })).catch(() => null);
   if (signal.aborted) return;
   if (r?.ok !== true) { render(html`<div class="v2a-pane"><p class="v2a-muted">${r?.why ?? TWORDS.unreadable}</p></div>`, root); return; }
-  const groups = toldGroups(r);
+  let groups = toldGroups(r);
   /** @type {{ tab: string, sel: Record<string, number>, open: boolean, chk: any, checking: boolean, chkWhy: string, showNotes: boolean,
    *  proposed: Record<string, { busy?: boolean, qitemId?: string, existing?: boolean, waitingFor?: string, why?: string }> }} */
   const st = { tab: groups[0]?.key ?? "guidance", sel: {}, open: false, chk: null, checking: false, chkWhy: "", showNotes: false, proposed: {} };
   const textHtml = new Map();   // order -> rendered text
+  let textGen = 0;   // bumped when a re-read replaces the text: a render begun before it never writes its old text back
   const filesHref = (/** @type {any} */ ref) => (ref?.root ? ctx.href({ file: { root: ref.root, path: ref.path ?? "" } }) : "");
   const pieceAt = (/** @type {number} */ order) => (/** @type {Piece[]} */ (r.pieces ?? [])).find((p) => p.order === order);
   const show = (/** @type {number} */ order) => { const p = pieceAt(order); if (!p) return; st.tab = p.channel; st.sel[p.channel] = order; st.open = true; draw(); renderText(p); };
@@ -99,19 +100,32 @@ export async function toldView(el, a, ctx, signal, opts = {}) {
   /** A piece's text as Markdown, rendered when it opens. @param {Piece | undefined} p */
   async function renderText(p) {
     if (!p || p.text === null || textHtml.has(p.order)) return;
-    textHtml.set(p.order, await markdown(p.text, { ctx, signal, quiet: true,
+    const gen = textGen;
+    const out = await markdown(p.text, { ctx, signal, quiet: true,
       // Relative links resolve beside the piece's own file; a piece with no file in Studio's roots leaves them as its words, while its
       // absolute links still open through Files.
-      ...(p.filesRef?.root ? { file: { root: p.filesRef.root, path: p.filesRef.path ?? "" } } : { relativeLinks: false }) }).catch(() => `<pre>${esc(p.text ?? "")}</pre>`));
+      ...(p.filesRef?.root ? { file: { root: p.filesRef.root, path: p.filesRef.path ?? "" } } : { relativeLinks: false }) }).catch(() => `<pre>${esc(p.text ?? "")}</pre>`);
+    if (gen !== textGen) return;
+    textHtml.set(p.order, out);
     if (!signal.aborted) draw();
   }
   async function runCheck() {
     st.checking = true; st.chkWhy = ""; draw();
     const c = await Promise.resolve(ctx.api(`${base}/check`, { method: "POST", body: {}, signal })).catch(() => null);
     if (signal.aborted) return;
+    // What the agent is told is read again too: after a fix, the check's list and the text under it agree without a
+    // reload. A read that fails keeps the text as it was.
+    const again = c?.ok === true ? await Promise.resolve(ctx.api(`${base}/told`, { signal })).catch(() => null) : null;
+    if (signal.aborted) return;
     st.checking = false;
     if (c?.ok === true) st.chk = c; else st.chkWhy = c?.why ?? TWORDS.checkFailed;
+    if (again?.ok === true) {
+      r = again; groups = toldGroups(r); textHtml.clear(); textGen++;
+      if (!groups.some((x) => x.key === st.tab)) st.tab = groups[0]?.key ?? "guidance";
+    }
     draw();
+    // The piece the view shows (draw's choice: the selected one, else its group's first) gets its text again.
+    if (again?.ok === true) { const g = groups.find((x) => x.key === st.tab) ?? groups[0]; const cur = g?.items.find((p) => p.order === st.sel[g.key]) ?? g?.items[0]; if (cur) renderText(cur); }
   }
   async function propose(/** @type {string} */ repair) {
     st.proposed[repair] = { busy: true }; draw();

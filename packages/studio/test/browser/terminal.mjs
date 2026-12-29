@@ -1,7 +1,7 @@
 // One agent's Terminal tab as a person meets it, against a fake ctx and a fake terminal socket. The agent's pane size comes
 // from the host's terminal info (or is unknown), the bytes are scripted, and the box size is set per scenario. run() is the gate's check
 // list (e2e/specs/harnesses.spec.mjs); open() draws one scenario for the screenshot spec (e2e/specs/terminal.spec.mjs).
-import place from "/web/places/agents/index.mjs";
+import place, { frameFor } from "/web/places/agents/index.mjs";
 import { FONT_MIN, FONT_READABLE } from "/web/places/agents/term-fit.mjs";
 
 const ID = "builder@team";
@@ -178,6 +178,21 @@ window.harness.run = async () => {
   await open({ herdr: "desktop" }); await until(herdrButton, 2000); H.openAll = { ok: false, why: "Herdr has no window open yet" };
   check("a plain reason is said as it is", (await clickAndRead()) === "Herdr didn't open: Herdr has no window open yet.");
   H.openAll = { ok: true, opened: 2, absent: 0 };
+  // 10. Type: F6 is the keyboard's way out, and the footer names it. The keys agents use still reach the agent and keep the focus.
+  const LEAVE = "F6 leaves the terminal.", footer = () => main().querySelector(".bigterm .in").innerText;
+  const press = (key, keyCode, more = {}) => main().querySelector(".xterm-helper-textarea").dispatchEvent(new KeyboardEvent("keydown", { key, keyCode, bubbles: true, cancelable: true, ...more }));
+  const inTerminal = () => !!document.activeElement?.closest(".xterm");
+  await open(); check("Watch: the footer doesn't offer F6", !footer().includes(LEAVE), footer());
+  store.set("termMode", "type"); await open();
+  check("Type: the footer says F6 leaves the terminal", footer().includes(LEAVE), footer());
+  await until(inTerminal, 2000); H.sent = [];
+  press("Tab", 9); press("Tab", 9, { shiftKey: true }); press("Escape", 27); press("]", 221, { ctrlKey: true });
+  check("Type: Tab, Shift+Tab, Esc and Ctrl+] go to the agent, and the focus stays", inTerminal() &&
+    H.sent.join() === ["\t", "\x1b[Z", "\x1b", "\x1d"].map((d) => JSON.stringify(frameFor(d))).join(), H.sent.join());
+  H.sent = []; press("F6", 117);
+  check("Type: F6 moves the focus to the Type button, and nothing goes to the agent", document.activeElement === main().querySelector('[data-wm="type"]') && H.sent.length === 0,
+    `${document.activeElement?.outerHTML.slice(0, 80)} sent ${H.sent.join()}`);
+  store.delete("termMode");
   ctrl?.abort(); main().replaceChildren();
   return out;
 };
