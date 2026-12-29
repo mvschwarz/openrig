@@ -512,7 +512,7 @@ door that launches an archive runs the same install checks before it writes or l
 link, `rig up --host`, the MCP tool `rig_up`, `rig bundle install` and `rig bootstrap`. They are the manifest's safety
 check, the compatibility check (the bundle's minimum daemon and CLI versions) and the refusal of a running team with the
 rig's name. Each launch is recorded in the install audit (`rig bundle history`), and `rig up` prints the routing summary.
-To override the compatibility check (`--skip-version-check`) or the name check (`--force`), use `rig bundle install`.
+A version shortfall stops `rig bundle install` (override with `--skip-version-check`); the doors that launch an archive directly warn and launch, and `rig up` takes `--skip-version-check` to skip the check. To override the name check (`--force`), use `rig bundle install`.
 A stopped team with the same name is replaced as described under "Install a bundle".
 
 `rig bootstrap <bundle-path>` also accepts archives and uses the same bundle
