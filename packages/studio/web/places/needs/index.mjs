@@ -105,6 +105,44 @@ function statusTpl(d, layer) {
   return html`<div class="nd-status" role="note" data-needs-status><span class="nd-statusw">${NWORDS.mayBeOld}</span><button class="or-act" type="button" data-retry-read>Check again</button><details class="nd-statusd"><summary>${NWORDS.why}</summary>${why.map((t) => html`<p>${t}</p>`)}</details></div>`;
 }
 const atLeast = (n, unread) => (unread ? (n > 0 ? `${n}+` : "?") : n);
+/** When a read that isn't finished is read again (ms after it): the page's rereads, and the badge's. Past the last, every 15 s more while it's
+ *  still unfinished, up to BADGE_REREADS_MAX (a read that never finishes still stops). */
+export const REREAD_MS = [4000, 9000, 15000];
+const BADGE_REREADS_MAX = 40;
+/** The badge's answer as the nav shows it: "?" unread, "n+" partial, a sure count, or none. @param {any} d */
+const badgeOf = (d) => (d?.unread === true ? "?" : typeof d?.count !== "number" ? null : d.partial ? atLeast(d.count, true) : d.count > 0 ? d.count : null);
+/** A badge answer the nav can show: a count, or unread. A failed read (ctx.api's { ok: false, status } for an HTTP or network error) or one with
+ *  no usable count isn't one: it never clears an uncertain badge. @param {any} d */
+const usableBadge = (d) => !!d && typeof d === "object" && d.ok !== false && (typeof d.count === "number" || d.unread === true);
+/** The badge's rereads now: one loop per viewer (who), so a viewer's reads never stand in for another's. */
+let badgeLoop = /** @type {{ who: any, done: Promise<void> } | null} */ (null);
+/** A badge read answered while the team's conditions were still being read (refreshing: a cold first read, or the kernel still starting):
+ *  read it again on the page's schedule until it isn't, and set the nav's badge each time, so an idle page converges with no navigation.
+ *  One loop per viewer: the same viewer's second call joins it; a new viewer (the person picker switched) gets its own, and the earlier one
+ *  stops without writing. A read that fails or can't be used leaves the badge as it was (still uncertain) and is read again, within the
+ *  same bound. A finished read that's still partial (genuinely unread) isn't refreshing and stays n+.
+ *  @param {any} ctx @param {number[]} [at] */
+export function settleBadge(ctx, at = REREAD_MS) {
+  const who = ctx.person;
+  if (badgeLoop && badgeLoop.who === who) return badgeLoop.done;
+  const mine = { who, done: Promise.resolve() };
+  const current = () => badgeLoop === mine && ctx.person === who;
+  badgeLoop = mine;
+  mine.done = (async () => {
+    let prev = 0;
+    for (let i = 0; i < BADGE_REREADS_MAX; i++) {
+      const next = at[i] ?? at[at.length - 1] + 15_000 * (i - at.length + 1);
+      await new Promise((r) => setTimeout(r, next - prev)); prev = next;
+      if (!current()) return;
+      const d = await Promise.resolve(ctx.api("/api/places/needs/badge", { fresh: true })).catch(() => null);
+      if (!current()) return;
+      if (!usableBadge(d)) continue;
+      ctx.badge(badgeOf(d));
+      if (d.refreshing !== true) return;
+    }
+  })().finally(() => { if (badgeLoop === mine) badgeLoop = null; });
+  return mine.done;
+}
 // An opened item's body, read open; only a very long one is clipped (about ten lines), and a click anywhere in it opens the rest (the
 // person shouldn't have to hit a small "Show all"). Its background is folded apart (card-parts.mjs), so the read stays short.
 const showAll = new Set();
@@ -324,7 +362,8 @@ export const byOpenId = (open) => (/** @type {any[]} */ items) => items.find((i)
   ?? ((m) => (m.length === 1 ? m[0] : null))(items.filter((i) => i.id === open && i.machine));
 /** The agent that sent a card when it's on this machine, so its terminal opens here: the asker, else the sender. A person, a
  *  conversation address or another machine's agent is null. The open card's link and the Answered receipt's both read it. */
-export const localAgentSender = (/** @type {any} */ i) => { const f = i?.asker ?? i?.from; return !i?.machine && f?.kind === "agent" && typeof f.address === "string" && f.address ? f : null; };
+// An agent that has left (senderGone) is no one to reach: its terminal link shows neither on the card nor on the answer's receipt.
+export const localAgentSender = (/** @type {any} */ i) => { const f = i?.asker ?? i?.from; return !i?.machine && !i?.senderGone && f?.kind === "agent" && typeof f.address === "string" && f.address ? f : null; };
 // Never lose the words: an answer being written
 // (the own-words text and the options chosen) is kept in this browser as it's written, so a reload, a sign-in round trip or a refused send
 // gives it back. One localStorage entry per card, keyed by this Studio's origin and the card's key on this page (keyOf: another machine's
@@ -373,7 +412,11 @@ export function pruneDrafts(now = Date.now()) {
 // confirm line is inline; there's no Undo (Core can't reopen an answered ask). Save for later stays view-only.
 export const WITHDRAW = { tell: (/** @type {string} */ asker) => `Decline it. Say why; we'll tell ${asker}.`,
   done: (/** @type {string} */ asker) => `Declined. ${asker} is told you won't answer this.`,
-  told: (/** @type {string} */ asker) => `${asker} is told you won't answer it.` };
+  told: (/** @type {string} */ asker) => `${asker} is told you won't answer it.`,
+  // Whoever asked has left (Item.senderGone): a Decline closes it and tells nobody, so the reason is the person's own note.
+  gone: (/** @type {string} */ asker) => `Decline it. ${asker} isn't here now, so it won't be told.`, note: "A note for yourself",
+  // After that Decline, at once and once it's recorded: nobody is being told.
+  goneTold: (/** @type {string} */ asker) => `${asker} isn't here now, so it wasn't told.` };
 /** The page's names (Live's one rule), kept by the last render for what's drawn outside its card loop (a decided card's note, a decline's
  *  note). @type {((a: string) => string) | null} */
 let pageNamed = null;
@@ -383,7 +426,10 @@ export const needsNames = (page) => namesFor(page.flatMap((/** @type {any} */ i)
   i?.answeredIn?.by, i?.answeredIn?.decider, i?.resumed?.agent, i?.withdrawnBy, typeof i?.next?.asker === "string" ? i.next.asker : null]));
 /** A party's words on this page: its own plain words, or read apart from a namesake on the page. @param {any} w @param {any} named @param {string} plain */
 const nameIn = (w, named, plain) => { const a = partyAddress(w), n = a && named ? named(a) : ""; return n.includes(" · ") ? n : plain; };
-const withdrawWords = (/** @type {any} */ from, /** @type {any} */ named = pageNamed) => WITHDRAW.tell(nameIn(from, named, from?.kind === "agent" ? from.name ?? whoWords(from) : whoWords(from)));
+const withdrawWords = (/** @type {any} */ from, /** @type {any} */ named = pageNamed, gone = false) => {
+  const who = nameIn(from, named, from?.kind === "agent" ? from.name ?? whoWords(from) : whoWords(from));
+  return gone ? html`${WITHDRAW.gone(who)} <span data-wd-gone>${WITHDRAW.note}</span>` : WITHDRAW.tell(who);
+};
 const updateButtons = (i, size) => html`<button class="btn ghost ${size}" type="button" data-layer="later" data-id=${keyOf(i)}>Acknowledge</button><button class="btn ghost ${size}" type="button" data-layer="withdrawn" data-id=${keyOf(i)}>Hide</button>`;
 
 // Every queue card takes a reply, and the person sees whether it landed.
@@ -495,8 +541,8 @@ function replyBox(i, from, answered, draft = "", asking = false, named = pageNam
   return html`<label class="own"><span class=${asking ? "sub" : "vh"}>${asking ? "Add a note to this request" : "Your reply"}</span><textarea rows="2" data-keep=${keyOf(i)} data-reply=${keyOf(i)} maxlength="4000" placeholder=${asking ? "" : answered ? `Add a note for ${agent}…` : `Reply to ${agent}…`} .value=${live(draft)}></textarea></label><div class="row"><button class="btn sec sm" type="button" data-send=${keyOf(i)}>${asking ? "Add note" : "Send"}</button></div>`;
 }
 // The attribution stands as its own sentence after the answer ("Green."), so it reads "Answered as
-// you." / "Answered by you, in Slack." / "For Sam · answered as you.", never a lowercase fragment ("Green. as you." / "Green. you.").
-const answeredSentence = (a) => !a ? "" : /^For /.test(a) ? ` ${a}.` : a.startsWith("as ") ? ` Answered ${a}.` : ` Answered by ${a}.`;
+// you." / "Answered by you, in Slack." / "For Sam · answered as you." / "Answered on the network by Sam.", never a lowercase fragment ("Green. as you." / "Green. you.").
+const answeredSentence = (a) => !a ? "" : /^For /.test(a) ? ` ${a}.` : a.startsWith("as ") || a.startsWith("on the network") ? ` Answered ${a}.` : ` Answered by ${a}.`;
 /** A card Core just recorded as decided (it stays at the top of this view for the session). */
 // A decision that was saved links to it, quietly: "Saved to Decisions →"; one that
 // wasn't says the server's reason instead. The answer stands either way.
@@ -514,7 +560,7 @@ export const answerWords = (i, body, done = false) => done ? NWORDS.doneWords
   : typeof body?.text === "string" && body.text.trim() ? (i?.permission ? "Answered in your words." : DECIDED_WORDS.yourAnswer(body.text.trim()))
   : Object.values(body?.choices ?? {}).map((o) => (i?.ask?.questions ?? []).flatMap((q) => q.options).find((x) => x.id === o)?.label).filter(Boolean).join(", ") + ".";
 // "Answered · just now" (the card turns in place the moment the answer is in).
-const decidedCard = (n, title, ctx = null) => html`<article class="ask-card"><div class="hd"><div><div class="meta"><span class="chip ok">${n.done ? NWORDS.done : "Answered"}</span><span class="sub" style="display:inline">${n.outcome === "already" ? "Already answered" : "just now"}</span></div><b>${title ?? "(no summary)"}</b><span class="sub">${n.words ?? ""}${answeredSentence(n.attribution)}${sentToLine(n)}</span>${savedLine(n, ctx)}${n.wordsKept ? html`<span class="sub" data-words-kept>${DECIDED_WORDS.wordsKept}</span><blockquote class="nd-unsent">${n.wordsKept}</blockquote><button class="or-link" type="button" data-copy=${n.wordsKept}>${NWORDS.copyAnswer}</button>` : nothing}${
+const decidedCard = (n, title, ctx = null) => n.repair ? repairCard(n.repair, ctx) : html`<article class="ask-card"><div class="hd"><div><div class="meta"><span class="chip ok">${n.done ? NWORDS.done : "Answered"}</span><span class="sub" style="display:inline">${n.outcome === "already" ? "Already answered" : "just now"}</span></div><b>${title ?? "(no summary)"}</b><span class="sub">${n.words ?? ""}${answeredSentence(n.attribution)}${sentToLine(n)}</span>${savedLine(n, ctx)}${n.wordsKept ? html`<span class="sub" data-words-kept>${DECIDED_WORDS.wordsKept}</span><blockquote class="nd-unsent">${n.wordsKept}</blockquote><button class="or-link" type="button" data-copy=${n.wordsKept}>${NWORDS.copyAnswer}</button>` : nothing}${
   // Team recovery: the work this answer was holding up, one click away (its item in Work, where its progress and result show).
   n.unblocks && ctx?.href ? html`<a class="lnk" data-unblocked href=${ctx.href({ item: n.unblocks })}>${DECIDED_WORDS.unblocked}</a>` : nothing}${
   n.sender?.address && ctx?.href ? html`<p class="muted" data-sender-terminal><a class="lnk" href=${ctx.href({ agent: n.sender.address, tab: "term" })}>${NWORDS.senderTerminal(agentName(n.sender, pageNamed))}</a></p>` : nothing}${nextLines(n.next)}</div></div></article>`;
@@ -522,6 +568,24 @@ const decidedCard = (n, title, ctx = null) => html`<article class="ask-card"><di
 // History, where the answered card is in full.
 const answeredLine = (n, ctx) => html`<div class="nd-done" role="status" data-answered-line>${decidedCard(n, n.title, ctx)}${
   ctx?.href ? html`<a class="lnk nd-inhistory" href=${needsHref(ctx, { layer: "decided" })}>${NWORDS.inHistory} ›</a>` : nothing}</div>`;
+/** After Accept on a context repair: what Core did is the card's headline (a chip, then the outcome in a sentence), with the way to what
+ *  the agent is told now. The question and "Accept and apply it. Answered as you." are history by then, so they aren't repeated. */
+export const REPAIR_WORDS = Object.freeze({
+  chip: Object.freeze({ fixed: "Fixed", changed: "Not fixed yet", refused: "Not applied" }),
+  // A quoted line that ends its own sentence takes no second full stop after the quote.
+  fixed: (/** @type {any} */ r) => `${r.file ?? "The file"}${r.line ? ` line ${r.line}` : ""} now reads “${r.after ?? ""}”${/[.!?]$/.test(String(r.after ?? "").trim()) ? "" : "."} Checked again: that gap is gone.`,
+  changed: "The line was changed, but the check still finds the gap.",
+  /** Core's reason, by its code where there are plainer words for it; the file by its name only. */
+  refused: (/** @type {any} */ r) => r.code === "changed" || r.code === "line_moved"
+    ? `${r.file ?? "The file"} was edited after the check, so it was left alone. Check again.`
+    // A record that couldn't be kept: Core's own words say whether the file changed, so nothing is added to them.
+    : r.code === "not_recorded" ? String(r.why ?? "").replace(/(?:\/[^\s/]+)+\/([^\s/]+)/g, "$1")
+    : `${String(r.why ?? "").replace(/,? so this repair wasn't applied/, "").replace(/(?:\/[^\s/]+)+\/([^\s/]+)/g, "$1").replace(/\.$/, "")}. Nothing changed.`,
+  see: (/** @type {string} */ name) => `See what ${name} is told →` });
+/** @param {any} r @param {any} ctx */
+const repairCard = (r, ctx) => html`<article class="ask-card" data-repair-outcome=${r.outcome}><div class="hd"><div><div class="meta"><span class=${r.outcome === "fixed" ? "chip ok" : "chip wait"}>${REPAIR_WORDS.chip[r.outcome] ?? r.outcome}</span></div><p class="nd-outcome">${
+  r.outcome === "fixed" ? REPAIR_WORDS.fixed(r) : r.outcome === "changed" ? REPAIR_WORDS.changed : REPAIR_WORDS.refused(r)}</p>${
+  r.seat && ctx?.href ? html`<a class="lnk" data-repair-told href=${ctx.href({ agent: r.seat, tab: "told", check: "1" })}>${REPAIR_WORDS.see(nameIn({ kind: "agent", address: r.seat }, pageNamed, r.seat.split("@")[0]))}</a>` : nothing}</div></div></article>`;
 /** An answer's own states on the card: pressed, and refused with no reason of the server's. */
 export const ANSWER_WORDS = Object.freeze({ sending: "Sending…", notSent: "Not sent. Try again.",
   // An open card's A, while it holds: "Answering in 5 s · Undo" (Undo is the button after it).
@@ -657,7 +721,7 @@ const REACH_WORDS = { slice: (/** @type {string} */ x) => `Only ${x}`, mission: 
 export const DSAVE_WORDS = Object.freeze({ follow: "Agents follow this from now on", savesAs: "Saves to Decisions as", rename: "Rename",
   title: "Decision title", save: "Save", cancel: "Cancel" });
 function decisionBits(i, notes, ch) {
-  const d = decisionOf(i, notes, ch); if (!d) return nothing;
+  const d = i.contextRepair ? null : decisionOf(i, notes, ch); if (!d) return nothing;
   const k = keyOf(i), editing = notes.get(`dedit:${k}`) === true, once = onceWhy(i, notes), standing = d.kind === "standing" && !once, r = standing ? d.reach : null;
   const reachOpen = r && notes.get(`dreachopen:${k}`) === true;
   const reach = !r ? nothing : reachOpen
@@ -724,7 +788,11 @@ export function pickOptionsOf(i, data, layer = "") {
 /** Who asked, as the card says it: an agent by its name, never its address (not "from dev-build@starter"). A kernel
  *  seat by its KERNEL-WORDS name ("your Operator", "your Advisor"); any other agent by its seat's short name (dev-build); a person or
  *  anything else in Studio's usual words. @param {any} from */
-export const fromWords = (from, named = null) => { const a = from?.kind === "agent" && typeof from.address === "string" ? from.address : "";
+// OpenRig's own asks (a context repair) come from its own sender address: the card says "from OpenRig", never "from daemon".
+/** OpenRig's own sender address (Core's OPENRIG_SENDER; the server's items.mjs names it too). */
+const OPENRIG_SENDER = "daemon@kernel";
+export const fromWords = (from, named = null) => from?.address === OPENRIG_SENDER ? "OpenRig" : fromWordsOf(from, named);
+const fromWordsOf = (from, named = null) => { const a = from?.kind === "agent" && typeof from.address === "string" ? from.address : "";
   // Two askers on the page with one short name read apart, as Live names them: a live seat ("agent") or, as Core sends
   // another machine's sender, "unknown" with an address; a two- or three-part address alike.
   const apart = named && partyAddress(from) ? named(partyAddress(from)) : "";
@@ -798,8 +866,36 @@ export const everyoneTpl = (d) => (!d?.everyone ? nothing : html`<div class="nd-
 /** Whether the person was emailed about this card (the network mailed its owner; needs-notify.mjs). Nothing while it's being sent. */
 export const mailLine = (/** @type {any} */ i) => i?.mail?.state === "emailed" ? html`<p class="muted" data-mailed>${NWORDS.mailed(hhmm(i.mail.at))}</p>`
   : i?.mail?.state === "couldnt" ? html`<p class="warn" role="status" data-mail-failed>${NWORDS.mailFailed}</p>` : nothing;
+/** A card with ONE action of its own (i.action { label, href, external?, page? }, as a network's own card says it: "Connect a chat"): from whoever it speaks for,
+ *  its words, its action and Later; no answer box, Done, Ask or Decline, since there's nothing to answer or refuse. Once closed (History),
+ *  its closing words (i.closedLine), never "an answer was recorded". @param {any} i @param {any} r @param {any} data @param {any} named */
+function actionCard(i, r, data, named = null, n = null) {
+  // external: another site, in a new tab. page: a page of this site outside Studio (the network's own pages), loaded whole: the shell routes
+  // a plain same-site link inside Studio, where that page isn't a place.
+  const a = typeof i.action?.href === "string" && typeof i.action?.label === "string" ? i.action : null, ext = a?.external === true, page = !ext && a?.page === true;
+  const closed = r.layer === "decided" || i.open === false;
+  const canAct = data.canWrite !== false && !i.readOnly && !closed;
+  const from = i.asker ?? i.from, w = fromWords(from, named);
+  const go = a && !closed ? html`<a class="or-btn small primary" data-card-action href=${a.href} target=${ext ? "_blank" : page ? "_self" : nothing} rel=${ext ? "noopener" : nothing}>${a.label}${ext ? " ↗" : ""}</a>` : nothing;
+  const later = !canAct ? nothing : r.layer === "later" ? html`<button class="or-btn small" type="button" data-layer="current" data-id=${keyOf(i)}>Bring back</button>`
+    : r.layer === "current" ? html`<button class="or-btn small" type="button" data-layer="later" data-id=${keyOf(i)}>Later</button>` : nothing;
+  const text = i.ask?.detail || i.body || "";
+  // The same triage target as every card (arrow keys, L for Later, the selected card undimmed); it opens no answer controls.
+  const open = r.open === keyOf(i);
+  // A refused Later or Bring back (the layer write's { ok: false, why }) is said on the card, as on any card.
+  const refused = n?.outcome === "refused" && typeof n.why === "string" && n.why ? html`<p class="warn" role="status" data-refused>${n.why}</p>` : nothing;
+  return html`<article class="ask-card${open ? " open" : ""}" data-action-card=${keyOf(i)}><div class="hd" data-open=${keyOf(i)} role="button" tabindex="0" aria-expanded=${String(open)} aria-label="${open ? "Hide" : "Show"} the details of ${i.title ?? "this item"}"><div style="min-width:0"><div class="meta"><span class="chip ${closed ? "ok" : ""}">${closed ? NWORDS.done : kindOf(i)}</span><span class="sub" style="display:inline">from ${
+    w.includes(" · ") ? html`<span title=${partyAddress(from)}>${w}</span>` : w}${!closed && isNew(i) ? html` <span class="nd-new">${NWORDS.newWord}</span>` : nothing}</span></div><b class="ttl"><span>${i.title ?? ""}</span></b>${
+    closed ? (typeof i.closedLine === "string" && i.closedLine ? html`<p class="sub" data-closed-line>${i.closedLine}</p>` : nothing) : text ? html`<p class="sub" data-action-text>${text}</p>` : nothing}${refused}</div><span class="qa">${go}${later}</span></div></article>`;
+}
+/** Whether an item is drawn by the action card: a usable action (a non-empty href and label) on an item with nothing to answer, by what the
+ *  item is (no questions, no decision, no decision revision), never by whether it can still be answered, so a closed question keeps its
+ *  recorded answer. Anything else, a malformed action included, is drawn as on any card. @param {any} i */
+export const isActionCard = (i) => typeof i?.action?.href === "string" && i.action.href.trim() !== "" && typeof i.action.label === "string" && i.action.label.trim() !== ""
+  && !(i.ask?.questions?.length) && i.ask?.intent !== "decision" && !i.revision;
 function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = null, evidenceHtml = "") {
   if (i.recovery) return recoveryCard(i);
+  if (isActionCard(i)) return actionCard(i, r, data, named, notes.get(keyOf(i)) ?? null);
   const open = r.open === keyOf(i);
   const n = notes.get(keyOf(i));
   const qsList = i.ask?.questions ?? null;
@@ -874,15 +970,17 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
   // the thread is offered there too (the owner, else the lead); Ask checks the conversation on click and, where it can't be read, opens the
   // card's note instead, and the card stops calling it Ask. A closed card there keeps no Ask, as before.
   const askee = askeeOf(i, ctx.lead);
-  const owner = noNetwork && (decided || i.open === false || (askee && notes.get(`noconv:${askee.address}`))) ? null : askee, th = owner ? notes.get(`thread:${keyOf(i)}`) : null;
+  // A gone asker (senderGone) has no one to ask: no thread, no Ask box, even one that was open before they left.
+  const owner = i.senderGone || (noNetwork && (decided || i.open === false || (askee && notes.get(`noconv:${askee.address}`)))) ? null : askee, th = owner ? notes.get(`thread:${keyOf(i)}`) : null;
   const clipped = long && !full;
   const body = html`<div class="bd">${why ? html`<div class="why${clipped ? " clip" : ""}" data-clip=${clipped ? keyOf(i) : nothing}>${typeof mainHtml === "string" ? trusted(mainHtml) : mainHtml ?? textHtml(sp ? sp.mainText : why)}</div>${
       long ? html`<button class="lnk" type="button" data-full=${keyOf(i)} aria-expanded=${String(full)} style="align-self:flex-start">${full ? "Show less" : "Show all"}</button>` : nothing}${
       sp?.background ? html`<details class="nd-bg" .open=${bgOpen.has(keyOf(i))}><summary data-bg=${keyOf(i)}><span class="bgchev" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6 3.5 10.5 8 6 12.5"/></svg></span>Background <span class="sub" style="display:inline">· ${sp.folded.join(", ")}</span></summary><div class="why">${typeof sp.background === "string" ? trusted(sp.background) : sp.background}</div></details>` : nothing}` : nothing}${
     evidenceHtml ? html`<div class="why evidence">${typeof evidenceHtml === "string" ? trusted(evidenceHtml) : evidenceHtml}</div>` : nothing}${
+    i.senderGone?.note && !decided && i.open !== false ? html`<p class="muted" data-sender-gone>${i.senderGone.note}</p>` : nothing}${
     pathLine(i.path, true, named)}${mailLine(i)}${th?.open ? threadHtml(i, th, owner, ctx, String(notes.get(`tdraft:${keyOf(i)}`) ?? ""), notes.get("activity")?.get?.(owner.address) ?? null) : nothing}${
     decided ? html`${i.answeredIn ? conversationAnswerHtml(i, named) : recordedAnswerHtml(i, named)}${resumedHtml(i, ctx, named)}${workAtLink(i)}` : i.inTerminal ? inTerminalHtml(i, ctx) : link ? html`<p class="muted" data-link-request-note>${linkHref ? html`Accept or refuse this link on its own page, which says what the other Studio could then do on this machine. <a class="lnk" href=${linkHref} data-link-request>Open the link request →</a>`
-      : `This link request is for ${i.machineName ?? i.machine}. Open ${i.machineName ?? i.machine}'s own Studio to accept or refuse it.`}</p>` : answerable ? html`${opts}<label class="own"><span class="sub">Or answer in your own words</span><textarea rows="1" data-keep=${keyOf(i)} data-own=${keyOf(i)} maxlength="4000" .value=${live(String(notes.get(`own:${keyOf(i)}`) ?? ""))}></textarea></label>${
+      : `This link request is for ${i.machineName ?? i.machine}. Open ${i.machineName ?? i.machine}'s own Studio to accept or refuse it.`}</p>` : answerable ? html`${opts}${i.contextRepair ? nothing : html`<label class="own"><span class="sub">Or answer in your own words</span><textarea rows="1" data-keep=${keyOf(i)} data-own=${keyOf(i)} maxlength="4000" .value=${live(String(notes.get(`own:${keyOf(i)}`) ?? ""))}></textarea></label>`}${
       promptTerminal ? html`<p><a class="lnk" data-answer-there href=${promptTerminal}>${NWORDS.answerThere}</a></p>` : nothing}` : !canAnswer ? html`<p class="muted">${data.answerWhy ?? data.readOnlyWhy ?? "This can't be answered from here right now."}</p>` : i.parked && i.machine ? html`<p class="muted" data-parked-there>${NEXT_WORDS.parkedThere(nameIn(i.assignee, named, whoWords(i.assignee)), i.machineName ?? i.machine)} <a class="lnk" href=${seatWorkHref(i.machine, i.assignee.address, i.id)}>${NEXT_WORDS.parkedOpen}</a></p>`
       : i.parked ? html`<p class="muted" data-park-line>${PARK_WORDS.line(nameIn(i.assignee, named, whoWords(i.assignee)))} <a class="lnk" href=${ctx.href({ agent: i.assignee.address })}>${PARK_WORDS.talk(nameIn(i.assignee, named, whoWords(i.assignee)))}</a></p>` : i.ask?.intent === "update" ? html`<p class="muted">This is an update; it doesn't need an answer.</p>` : html`<p class="muted">This item can't be answered here. Ask ${nameIn(from, named, whoWords(from))} about it instead.</p>`}${
     note}${
@@ -900,13 +998,16 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
     // Without conversations, Ask opens this card's note box (the note lands on the asking agent's row, on its
     // machine too). With conversations, another machine's agent is asked through the lead; only home's own agents are asked in the card.
     // With an owning agent, Ask opens the thread inside this card; without one it leaves for the lead's conversation, as before.
-    link ? nothing : owner ? (th?.open ? nothing : html`<button class="btn ghost" type="button" data-tstart=${keyOf(i)}>Ask ${owner.name}</button>`)
+    // A context repair card: OpenRig asked it, so Ask would go to the lead, not the agent the repair is about.
+    // Whoever asked has left: there's no one to ask.
+    link || i.contextRepair || i.senderGone ? nothing : owner ? (th?.open ? nothing : html`<button class="btn ghost" type="button" data-tstart=${keyOf(i)}>Ask ${owner.name}</button>`)
     : (noNetwork && (decided || i.open === false)) ? nothing : html`<button class="btn ghost" type="button" data-focusreply=${noNetwork ? keyOf(i) : nothing} data-ask=${noNetwork ? nothing : keyOf(i)}>${noNetwork ? "Add a note" : `Ask ${from?.kind === "agent" && !i.machine ? nameIn(from, named, from.name) : ctx.lead ? ctx.lead.split("@")[0] : "your lead"} about this`}</button>`}${
     // The board: Decline sits apart at the row's end, in words; it opens the reason box (a Decline tells whoever asked).
-    !link && canAct && canAnswer && r.layer === "current" && !i.inTerminal && !promptPick ? html`<button class="or-act nd-withdraw" type="button" data-more=${keyOf(i)} aria-expanded="false">Decline</button>` : nothing}</div>${
-    !link && canAct && canAnswer && !i.inTerminal && !promptPick ? html`<div class="withdraw" data-wd=${keyOf(i)} hidden><label><span class="sub">${withdrawWords(from, named)}</span><input type="text" maxlength="300" data-keep=${keyOf(i)} data-reason=${keyOf(i)}></label><div class="row"><button class="btn sec sm" type="button" data-withdraw=${keyOf(i)}>Decline</button></div></div>` : nothing}${
+    // A context repair card answers Accept or Not now only: no Decline.
+    !link && canAct && canAnswer && r.layer === "current" && !i.inTerminal && !promptPick && !i.contextRepair ? html`<button class="or-act nd-withdraw" type="button" data-more=${keyOf(i)} aria-expanded="false">Decline</button>` : nothing}</div>${
+    !link && canAct && canAnswer && !i.inTerminal && !promptPick && !i.contextRepair ? html`<div class="withdraw" data-wd=${keyOf(i)} hidden><label><span class="sub">${withdrawWords(from, named, !!i.senderGone)}</span><input type="text" maxlength="300" data-keep=${keyOf(i)} data-reason=${keyOf(i)}></label><div class="row"><button class="btn sec sm" type="button" data-withdraw=${keyOf(i)}>Decline</button></div></div>` : nothing}${
     // The sender's terminal: another way to answer, below the card's own (it used to sit between the reading and the answers).
-    senderHref && !i.inTerminal && !promptTerminal ? html`<p class="muted nd-term" data-sender-terminal><a class="lnk" href=${senderHref}>${NWORDS.senderTerminal(agentName(from, named))}</a></p>` : nothing}</div>`;
+    senderHref && !i.senderGone && !i.inTerminal && !promptTerminal ? html`<p class="muted nd-term" data-sender-terminal><a class="lnk" href=${senderHref}>${NWORDS.senderTerminal(agentName(from, named))}</a></p>` : nothing}</div>`;
   return html`<article class="ask-card open">${head}${heldRow}${body}</article>`;
 }
 
@@ -1080,7 +1181,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // Also after a failed refresh while a new read is running behind it (refreshing), so a recovery shows here.
     const timers = [];
     signal.addEventListener("abort", () => timers.forEach(clearTimeout), { once: true });
-    if (unfinished(d)) for (const ms of [4000, 9000, 15000]) timers.push(setTimeout(() => { if (!signal.aborted) reread(); }, ms));
+    if (unfinished(d)) for (const ms of REREAD_MS) timers.push(setTimeout(() => { if (!signal.aborted) reread(); }, ms));
     const inStream = (i) => r.stream === "all" || (r.stream === "none" ? !i.workstream : i.workstream === r.stream || (Array.isArray(i.alsoIn) && i.alsoIn.includes(r.stream)));
     const sname = () => r.stream === "all" ? "All workstreams" : r.stream === "none" ? NWORDS.notLinked : (d.workstreams ?? []).find((s) => s.id === r.stream)?.name ?? r.stream;
     const title = TITLES[r.layer];
@@ -1595,6 +1696,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       threadTimer = setTimeout(async () => {
         const k = `thread:${r.open}`, th = r.open ? notes.get(k) : null;
         if (signal.aborted || !th?.open) return;
+        // Its asker has left (a read since showed senderGone): nobody is there to answer, so a thread already being read stops now.
+        if (d?.items?.find((x) => keyOf(x) === r.open)?.senderGone) return;
         if (Date.now() > (th.until ?? 0)) { notes.set(k, { ...th, idle: true }); draw(); return; }
         if (globalThis.document?.visibilityState !== "hidden" && await threadRead(r.open) && !signal.aborted) draw();
         // The agent has replied and isn't still working or at a choice in its terminal: stop. A new question (or Check again) starts the
@@ -1648,14 +1751,16 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const peeked = new Set();
     const threadPeek = async (id) => {
       if (peeked.has(id)) return; peeked.add(id);
-      const i = find(id), o = i ? askeeOf(i, ctx.lead) : null;
+      const i = find(id), o = i && !i.senderGone ? askeeOf(i, ctx.lead) : null;
       if (!o || notes.get(`noconv:${o.address}`)) return;
       const res = await Promise.resolve(ctx.api(`/api/studio/agents/${encodeURIComponent(o.address)}/conversation`, { signal })).catch(() => null);
       if (signal.aborted || !res || res.ok === false || notes.get(`thread:${id}`)) return;
       if (!threadOf(res.messages, i.id).length) return;   // never asked about here: nothing to show, and no box is opened
+      // Its asker may have left while the conversation was read (a newer read marks the card): no thread to restore then.
+      if (!find(id) || find(id).senderGone) return;
       threadGo(id);
     };
-    if (r.open && notes.get(`thread:${r.open}`)?.open) threadGo(r.open, { resume: true });   // the card's thread stays open across a re-entry (a decision, a read)
+    if (r.open && notes.get(`thread:${r.open}`)?.open && !find(r.open)?.senderGone) threadGo(r.open, { resume: true });   // the card's thread stays open across a re-entry (a decision, a read)
     else if (r.open && !notes.get(`thread:${r.open}`)) threadPeek(r.open);
     // A confirmed move changes one card. Keep its siblings (and their drafts) mounted while the sidebar/counts refresh.
     // keyed: this request came from L, read when its click started (each request its own), so a click that confirms first never takes it.
@@ -1743,6 +1848,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
           place: was.place, at: typeof was.at === "string" ? was.at : null, asker: agentName(i.asker ?? i.from, pageNamed),
           typed: typeof body.text === "string" && body.text.trim() ? body.text.trim() : (Object.keys(body.choices ?? {}).length ? words.replace(/\.$/, "") : "") }
         : closed ? { outcome: landed ? "already" : res.outcome, at: Date.now(), words, ...(done ? { done: true } : {}), attribution: recordedAnswerAttribution(res.item), sentTo: res.sentTo, ...(res.toConversation === true ? { toConversation: true, ...(res.notNotified === true ? { notNotified: true } : {}) } : {}), ...(res.passedOn === true ? { passedOn: true, judge: !!body.text } : {}), sentWho: res.item?.from ?? i.from, title: i.title, layer: r.layer,
+          ...(res.repair && typeof res.repair === "object" ? { repair: res.repair } : {}),
           ...(localAgentSender(i) ? { sender: localAgentSender(i) } : {}),
           ...(Array.isArray(i.holdsUpIds) && typeof i.holdsUpIds[0] === "string" ? { unblocks: i.holdsUpIds[0] } : {}),
           ...(res.next && typeof res.next === "object" ? { next: res.next } : {}),
@@ -1946,10 +2052,11 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (ds.more) { const w = el.querySelector(`[data-wd="${CSS.escape(ds.more)}"]`); w.hidden = !w.hidden; t.setAttribute("aria-expanded", String(!w.hidden)); if (!w.hidden) w.querySelector("input")?.focus(); return; }
       if (ds.withdraw) { const reason = /** @type {HTMLInputElement | null} */ (el.querySelector(`input[data-reason="${CSS.escape(ds.withdraw)}"]`))?.value.trim(); t.disabled = true;
         // The line shows at once while the asker is told (no line for 2.5 s), then says what happened.
-        notes.set("declined:last", { key: ds.withdraw, title: find(ds.withdraw)?.title ?? "", layer: r.layer, at: Date.now(), words: NWORDS.declining }); draw();
+        const goneOf = (/** @type {any} */ x) => (x?.senderGone ? WITHDRAW.goneTold(nameIn(x.from, pageNamed, x.from?.kind === "agent" ? x.from.name ?? whoWords(x.from) : whoWords(x.from))) : null);
+        notes.set("declined:last", { key: ds.withdraw, title: find(ds.withdraw)?.title ?? "", layer: r.layer, at: Date.now(), words: goneOf(find(ds.withdraw)) ?? NWORDS.declining }); draw();
         const res = await writeApi("/api/places/needs/layer", { method: "POST", body: { id: find(ds.withdraw)?.id ?? ds.withdraw, layer: "withdrawn", reason, viewKey: viewOf(find(ds.withdraw)), ...(find(ds.withdraw)?.machine ? { machine: find(ds.withdraw).machine } : {}) } }); if (res.ok === false) { notes.delete("declined:last"); notes.set(ds.withdraw, { outcome: "refused", why: res.why }); } else { const it = find(ds.withdraw), f = it?.from;
         notes.set("declined:last", { key: ds.withdraw, title: it?.title ?? "", layer: r.layer, at: Date.now(),
-          words: res.tell?.told === false ? String(res.tell.why ?? "") : WITHDRAW.told(nameIn(f, pageNamed, f?.kind === "agent" ? f.name ?? whoWords(f) : whoWords(f))) }); } await moved(t, ds.withdraw, res); return; }
+          words: goneOf(it) ?? (res.tell?.told === false ? String(res.tell.why ?? "") : WITHDRAW.told(nameIn(f, pageNamed, f?.kind === "agent" ? f.name ?? whoWords(f) : whoWords(f)))) }); } await moved(t, ds.withdraw, res); return; }
       if (ds.tstart) {
         const id = ds.tstart;
         if (ctx.has && !ctx.has("network")) {   // no network module: only where the conversation can actually be read
@@ -2075,7 +2182,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
   },
 
   // A failed read is "?" (the unread zero), never no badge: no badge means nothing is waiting.
-  async badge(ctx) { const d = await ctx.api("/api/places/needs/badge"); return d?.unread === true ? "?" : typeof d?.count !== "number" ? null : d.partial ? atLeast(d.count, true) : d.count > 0 ? d.count : null; },
+  async badge(ctx) { const d = await ctx.api("/api/places/needs/badge"); if (d?.refreshing === true) void settleBadge(ctx); return badgeOf(d); },
 });
 
 /** 'Your replies': what you sent from here, with what happened next as Core records it. */

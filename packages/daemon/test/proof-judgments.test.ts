@@ -1,23 +1,29 @@
 import { composeDelivered, extractProofContract } from "../src/domain/review/compose.js";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
-import { join } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import { tmpdir } from "node:os";
 import YAML from "yaml";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { createHash } from "node:crypto";
-import { evidenceAt } from "../src/domain/proof/judgments.js";
+import { evidenceAt, proofFs } from "../src/domain/proof/judgments.js";
 import { watchProofSources } from "../src/domain/proof/source-watch.js";
 import type { EventBus } from "../src/domain/event-bus.js";
 import { Hono } from "hono";
 import { proofRoutes } from "../src/routes/proof.js";
+import { scopesRoutes } from "../src/routes/scopes.js";
 import { readSliceReadiness, readMissionReadiness, readProjectReadiness, recordJudgment, type JudgeInput } from "../src/domain/proof/judgments.js";
+
+vi.mock("node:fs", async importOriginal => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return { ...actual, readFileSync: vi.fn(actual.readFileSync) };
+});
 
 const fixtures: string[] = [];
 afterEach(() => { for (const p of fixtures.splice(0)) fs.rmSync(p, { recursive: true, force: true }); });
 function fixture() {
-  const root = fs.mkdtempSync(join(tmpdir(), "proof-judgment-")); fixtures.push(root);
+  const root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "proof-judgment-"))); fixtures.push(root);
   const missions = join(root, "missions"), mission = join(missions, "trial");
   const write = (p: string, data: string | object) => { fs.mkdirSync(join(p, ".."), { recursive: true }); fs.writeFileSync(p, typeof data === "string" ? data : YAML.stringify(data)); };
   write(join(root, "project.yaml"), { kind: "project", metadata: { id: "trial" }, proofPolicy: { judges: ["judge@trial"] }, missions: { root: "missions" } });
@@ -39,6 +45,285 @@ function fixture() {
 }
 
 describe("attributed proof judgments and derived readiness", () => {
+  it.each([
+    ["copied-receipt", "covered"], ["proof-directory", "covered"], ["slice-directory", "covered"],
+    ["copied-receipt", "changed"], ["copied-receipt", "missing"], ["copied-receipt", "hash-free"],
+  ])("keeps coverage unknown for a %s from another scope with %s bytes", (moved, bytes) => {
+    const f = fixture(), file = join(f.root, "page.html"), receipt = join(f.alpha, "proof/judgments/00000001.md");
+    f.write(file, "Reviewed page");
+    let original = f.judge({ ...f.input(), subject: { kind: "artifact", ref: file } }).judgment;
+    if (bytes === "hash-free") {
+      const { id: _id, subjectHash: _hash, ...payload } = original;
+      original = { ...payload, id: createHash("sha256").update(JSON.stringify(payload)).digest("hex") };
+      f.write(receipt, `---\n${YAML.stringify(original)}---\n`);
+    }
+    let selected = f.beta;
+    if (moved === "slice-directory") {
+      selected = join(f.mission, "slices/03-relocated"); fs.renameSync(f.alpha, selected);
+    } else {
+      f.write(join(selected, "SPEC.md"), fs.readFileSync(join(f.alpha, "SPEC.md"), "utf8"));
+      if (moved === "proof-directory") {
+        fs.renameSync(join(selected, "proof"), join(selected, "saved-proof"));
+        fs.renameSync(join(f.alpha, "proof"), join(selected, "proof"));
+      } else {
+        fs.mkdirSync(join(selected, "proof/judgments"), { recursive: true });
+        fs.copyFileSync(receipt, join(selected, "proof/judgments/00000001.md"));
+      }
+    }
+    if (bytes === "changed") f.write(file, "Replacement page");
+    if (bytes === "missing") fs.unlinkSync(file);
+    const hash = vi.spyOn(proofFs, "hashFile");
+    try {
+      const item = readSliceReadiness(selected).items[0]!;
+      expect(item).toMatchObject({ state: "unknown", judgment: original, subjectCoverage: { state: "unknown" },
+        judges: [{ actor: "judge@trial", subjectCoverage: { state: "unknown" } }] });
+      expect(item.subjectCoverage).not.toHaveProperty("currentSha256");
+      expect(hash.mock.calls.some(([target]) => target === file)).toBe(false);
+    } finally { hash.mockRestore(); }
+  });
+
+  it.each(["item", "policy"])("retains item and judge coverage for a same-scope %s change", changed => {
+    const f = fixture(), file = join(f.root, "page.html"), spec = join(f.alpha, "SPEC.md");
+    f.write(file, "Reviewed page"); f.write(spec, "## Proof contract\n- [ ] The page is usable. <!-- proof-item: page -->\n");
+    const original = f.judge({ ...f.input(), subject: { kind: "artifact", ref: file } }).judgment;
+    if (changed === "item") f.write(spec, "## Proof contract\n- [ ] The page is accessible. <!-- proof-item: page -->\n");
+    else {
+      const project = YAML.parse(fs.readFileSync(join(f.root, "project.yaml"), "utf8"));
+      project.proofPolicy.everyJudge = true; f.write(join(f.root, "project.yaml"), project);
+    }
+    expect(readSliceReadiness(f.alpha).items[0]).toMatchObject({ state: "unknown", judgment: original,
+      subjectCoverage: { state: "covered" }, judges: [{ actor: "judge@trial", subjectCoverage: { state: "covered" } }] });
+  });
+
+  it.each(["slice-file", "slice-directory", "absolute", "project-relative"])("keeps the inferred subject's link name for %s evidence", mode => {
+    const f = fixture(), first = join(f.alpha, "proof/first/evidence.md"), second = join(f.alpha, "proof/second/evidence.md");
+    f.write(first, "Reviewed evidence"); f.write(second, "Replacement evidence");
+    const directory = mode === "slice-directory", link = join(f.alpha, directory ? "proof/current" : "proof/current.md");
+    const target = (file: string) => directory ? dirname(file) : file;
+    fs.symlinkSync(target(first), link, directory ? "junction" : "file");
+    const named = directory ? join(link, "evidence.md") : link;
+    const projectRef = relative(f.root, named).split(sep).join("/");
+    const raw = mode === "absolute" ? named : mode === "project-relative" ? projectRef : relative(f.alpha, named);
+    const evidence = evidenceAt(f.root, f.alpha, raw), request = { ...f.input(), evidence: [raw] };
+    const accepted = f.judge(request);
+    expect(accepted.judgment.evidence).toEqual([evidence]);
+    expect(accepted.judgment.subject).toEqual({ kind: "artifact", ref: evidence.ref });
+    expect(f.judge(request)).toMatchObject({ replayed: true, judgment: accepted.judgment });
+    fs.unlinkSync(link); fs.symlinkSync(target(second), link, directory ? "junction" : "file");
+    expect(readSliceReadiness(f.alpha).items[0]).toMatchObject({ state: "accepted", judgment: accepted.judgment,
+      subjectCoverage: { state: "changed", ref: projectRef } });
+  });
+
+  it("reports changed and missing subject bytes without rewriting the original verdict", () => {
+    const f = fixture(), file = join(f.root, "page.html");
+    f.write(file, "<h1>Reviewed page</h1>");
+    const request = { ...f.input(), subject: { kind: "artifact" as const, ref: file } };
+    const accepted = f.judge(request);
+    expect(accepted.readiness.items[0]!.subjectCoverage).toMatchObject({ state: "covered", ref: "page.html" });
+    f.write(file, "<h1>Replacement under the same name</h1>");
+    const changed = readSliceReadiness(f.alpha);
+    expect(changed.items[0]).toMatchObject({ state: "accepted", subjectCoverage: { state: "changed" }, judgment: accepted.judgment });
+    expect(changed.revision).not.toBe(accepted.readiness.revision);
+    expect(f.judge(request)).toMatchObject({ replayed: true, judgment: accepted.judgment });
+    fs.unlinkSync(file);
+    expect(readSliceReadiness(f.alpha).items[0]).toMatchObject({ subjectCoverage: { state: "missing" }, judgment: accepted.judgment });
+  });
+
+  it("retains an inferred link identity when the verdict is corrected without a new subject", () => {
+    const f = fixture(), first = join(f.alpha, "proof/first.md"), second = join(f.alpha, "proof/second.md"), link = join(f.alpha, "proof/current.md");
+    f.write(first, "Reviewed evidence"); f.write(second, "Replacement evidence"); fs.symlinkSync(first, link, "file");
+    const accepted = f.judge({ ...f.input(), evidence: ["proof/current.md"] });
+    const corrected = f.judge({ ...f.input(), evidence: ["proof/current.md"], reason: "Corrected explanation" });
+    expect(corrected.judgment.subject).toEqual(accepted.judgment.subject);
+    fs.unlinkSync(link); fs.symlinkSync(second, link, "file");
+    expect(readSliceReadiness(f.alpha).items[0]).toMatchObject({ state: "accepted", judgment: corrected.judgment,
+      subjectCoverage: { state: "changed", ref: "missions/trial/slices/01-alpha/proof/current.md" } });
+  });
+
+  it("leaves an explicit parent-segment subject unhashed before resolving its link", () => {
+    const f = fixture(), link = join(f.root, "current");
+    for (const name of ["first", "second"]) {
+      f.write(join(f.root, name, "page.html"), `${name} page`);
+      fs.mkdirSync(join(f.root, name, "nested"));
+    }
+    f.write(join(f.root, "page.html"), "Collapsed path page");
+    fs.symlinkSync(join(f.root, "first/nested"), link, "junction");
+    const accepted = f.judge({ ...f.input(), subject: { kind: "artifact", ref: "current/../page.html" } });
+    fs.unlinkSync(link); fs.symlinkSync(join(f.root, "second/nested"), link, "junction");
+    expect(readSliceReadiness(f.alpha).items[0]).toMatchObject({ state: "accepted", judgment: accepted.judgment,
+      subjectCoverage: { state: "not-recorded" } });
+    expect(accepted.judgment).not.toHaveProperty("subjectHash");
+    const correction = f.judge({ ...f.input(), reason: "Corrected explanation" });
+    expect(correction.judgment.subject.ref).toBe("current/../page.html");
+    expect(correction.judgment).not.toHaveProperty("subjectHash");
+  });
+
+  it("keeps legitimate parent-segment evidence and its canonical inferred subject", () => {
+    const f = fixture(), file = join(f.root, "page.html"); f.write(file, "Reviewed page");
+    const accepted = f.judge({ ...f.input(), evidence: ["../../../../page.html"] });
+    expect(accepted.judgment).toMatchObject({ evidence: [{ ref: "page.html" }],
+      subject: { kind: "artifact", ref: "page.html" }, subjectHash: { ref: "page.html" } });
+    expect(accepted.readiness.items[0]).toMatchObject({ state: "accepted", subjectCoverage: { state: "covered" } });
+  });
+
+  it("hashes double dots in a filename when they are not a parent segment", () => {
+    const f = fixture(); f.write(join(f.root, "page..html"), "Reviewed page");
+    expect(f.judge({ ...f.input(), subject: { kind: "artifact", ref: "page..html" } }).judgment.subjectHash).toMatchObject({ ref: "page..html" });
+  });
+
+  it("leaves an inherited hash off after a hash-free correction until a subject is explicit", () => {
+    const f = fixture(), first = join(f.alpha, "proof/first.md"), second = join(f.alpha, "proof/second.md"), link = join(f.alpha, "proof/current.md");
+    f.write(first, "Reviewed evidence"); f.write(second, "Replacement evidence"); fs.symlinkSync(first, link, "file");
+    expect(f.judge({ ...f.input(), evidence: ["proof/current.md"] }).judgment.subjectHash).toMatchObject({
+      ref: "missions/trial/slices/01-alpha/proof/current.md" });
+    fs.unlinkSync(link);
+    const withdrawal = f.judge({ ...f.input(undefined, "withdraw"), evidence: undefined, reason: "Path unavailable" });
+    expect(withdrawal.judgment).not.toHaveProperty("subjectHash");
+    fs.symlinkSync(first, link, "file");
+    const corrected = f.judge({ ...f.input(), evidence: ["proof/current.md"], reason: "Path restored" });
+    fs.unlinkSync(link); fs.symlinkSync(second, link, "file");
+    expect(readSliceReadiness(f.alpha).items[0]).toMatchObject({ state: "accepted", judgment: corrected.judgment,
+      subjectCoverage: { state: "not-recorded" } });
+    expect(corrected.judgment).not.toHaveProperty("subjectHash");
+    const explicit = f.judge({ ...f.input(), evidence: ["proof/current.md"], subject: { kind: "artifact", ref: link }, reason: "Re-establish named subject" });
+    expect(explicit.judgment.subjectHash).toMatchObject({ ref: "missions/trial/slices/01-alpha/proof/current.md" });
+    f.write(second, "Another replacement");
+    expect(readSliceReadiness(f.alpha).items[0]).toMatchObject({ judgment: explicit.judgment, subjectCoverage: { state: "changed" } });
+  });
+
+  it("keeps unreadable subjects unknown and hashing failures advisory when recording", () => {
+    const f = fixture(), file = join(f.root, "page.html"); f.write(file, "reviewed");
+    const accepted = f.judge({ ...f.input(), subject: { kind: "artifact", ref: file } });
+    const hashFile = proofFs.hashFile!;
+    const unreadable = vi.spyOn(proofFs, "hashFile").mockImplementation(p => {
+      if (p === file) throw new Error("unreadable subject");
+      return hashFile(p);
+    });
+    try {
+      expect(readSliceReadiness(f.alpha).items[0]).toMatchObject({ subjectCoverage: { state: "unknown" }, judgment: accepted.judgment });
+      expect(f.judge({ ...f.input(undefined, "reject"), subject: { kind: "artifact", ref: file } }).judgment.verdict).toBe("reject");
+      expect(readSliceReadiness(f.alpha).items[0]).toMatchObject({ state: "rejected", subjectCoverage: { state: "not-recorded" } });
+    } finally { unreadable.mockRestore(); }
+  });
+
+  it("leaves older, non-file, missing-at-record and outside subjects not recorded", () => {
+    for (const subject of [{ kind: "commit" as const, ref: "abc123" }, { kind: "artifact" as const, ref: "missing.html" },
+      { kind: "artifact" as const, ref: join(tmpdir(), "outside-project.html") }]) {
+      const f = fixture();
+      expect(f.judge({ ...f.input(), subject }).readiness.items[0]!.subjectCoverage.state).toBe("not-recorded");
+    }
+    const f = fixture(); f.judge();
+    const file = join(f.alpha, "proof/judgments/00000001.md");
+    const receipt = YAML.parse(/^---\n([\s\S]*?)\n---/.exec(fs.readFileSync(file, "utf8"))![1]!);
+    delete receipt.subjectHash;
+    const { id: _id, ...payload } = receipt;
+    f.write(file, `---\n${YAML.stringify({ ...payload, id: createHash("sha256").update(JSON.stringify(payload)).digest("hex") })}---\n`);
+    expect(readSliceReadiness(f.alpha).items[0]).toMatchObject({ state: "accepted", subjectCoverage: { state: "not-recorded" } });
+  });
+
+  it("hashes binary evidence and subjects in proof and scopes routes without a whole-file allocation", async () => {
+    const f = fixture(), file = join(f.root, "film.bin"), bytes = Buffer.alloc(8 * 1024 * 1024 + 17, 0x81);
+    fs.writeFileSync(file, bytes);
+    const expected = createHash("sha256").update(bytes).digest("hex");
+    const readFile = vi.mocked(fs.readFileSync).getMockImplementation()!;
+    const allocationBudget = vi.mocked(fs.readFileSync).mockImplementation((...args: Parameters<typeof fs.readFileSync>) => {
+      if (args[0] === file) throw new Error("Fixture cannot allocate an entire film");
+      return readFile(...args);
+    });
+    try {
+      expect(evidenceAt(f.root, f.alpha, file)).toEqual({ ref: "film.bin", sha256: expected });
+      const accepted = f.judge({ ...f.input(), evidence: [file], subject: { kind: "artifact", ref: file } });
+      expect(accepted.judgment.subjectHash).toEqual({ ref: "film.bin", sha256: expected });
+      expect(readSliceReadiness(f.alpha).items[0]).toMatchObject({ state: "accepted", subjectCoverage: { state: "covered", currentSha256: expected } });
+      const app = new Hono();
+      app.use("*", async (c, next) => {
+        c.set("sliceIndexer" as never, { isReady: () => true, slicesRoot: f.missions, invalidate() {} } as never);
+        await next();
+      });
+      app.route("/api/proof", proofRoutes()); app.route("/api/scopes", scopesRoutes());
+      const proof = await (await app.request("/api/proof?scope=trial/slices/01-alpha")).json();
+      const detail = await (await app.request("/api/scopes/slice?mission=trial&slice=01-alpha")).json();
+      const mission = await (await app.request("/api/scopes?mission=trial")).json();
+      expect(proof).toMatchObject(detail.readiness);
+      expect(detail.readiness).toMatchObject({ state: "ready", items: [{ subjectCoverage: { state: "covered" } }] });
+      expect(mission.slices.find((s: { dirName: string }) => s.dirName === "01-alpha").readiness).toEqual(detail.readiness);
+      expect(mission.readiness.slices.find((s: { id: string }) => s.id === "01-alpha").readiness).toEqual(detail.readiness);
+    } finally { allocationBudget.mockImplementation(readFile); }
+  });
+
+  it("hashes empty files and keeps escaped symlink subjects advisory", () => {
+    const f = fixture(), file = join(f.root, "empty.html"); f.write(file, "");
+    const accepted = f.judge({ ...f.input(), subject: { kind: "artifact", ref: "empty.html" } });
+    expect(accepted.judgment.subjectHash?.sha256).toBe(createHash("sha256").digest("hex"));
+    const outside = fixture(), external = join(outside.root, "external.html"); outside.write(external, "external");
+    fs.unlinkSync(file); fs.symlinkSync(external, file);
+    expect(readSliceReadiness(f.alpha).items[0]).toMatchObject({ subjectCoverage: { state: "unknown" }, judgment: accepted.judgment });
+    const rejected = f.judge({ ...f.input(undefined, "reject"), subject: { kind: "artifact", ref: "empty.html" } });
+    expect(rejected.readiness.items[0]).toMatchObject({ state: "rejected", subjectCoverage: { state: "not-recorded" } });
+  });
+
+  it("reports each judge's file coverage while retaining their own verdicts", () => {
+    const f = fixture();
+    f.write(join(f.alpha, "slice.yaml"), { proofPolicy: { judges: ["judge@trial", "other@trial"], everyJudge: true } });
+    f.write(join(f.root, "first.html"), "first"); f.write(join(f.root, "second.html"), "second");
+    f.judge({ ...f.input(), subject: { kind: "artifact", ref: "first.html" } });
+    const before = f.judge({ ...f.input(undefined, "reject"), subject: { kind: "artifact", ref: "second.html" } }, "other@trial");
+    f.write(join(f.root, "first.html"), "changed");
+    expect(readSliceReadiness(f.alpha).items[0]).toMatchObject({ state: "rejected", judges: [
+      { actor: "judge@trial", state: "accepted", subjectCoverage: { state: "changed" } },
+      { actor: "other@trial", state: "rejected", subjectCoverage: { state: "covered" } },
+    ] });
+    expect(readSliceReadiness(f.alpha).revision).not.toBe(before.readiness.revision);
+  });
+
+  it("rechecks an artifact's named path after an internal symlink is retargeted", () => {
+    const f = fixture();
+    f.write(join(f.root, "first.html"), "reviewed"); f.write(join(f.root, "second.html"), "replacement");
+    const alias = join(f.root, "page.html"); fs.symlinkSync(join(f.root, "first.html"), alias);
+    f.judge({ ...f.input(), subject: { kind: "artifact", ref: "page.html" } });
+    fs.unlinkSync(alias); fs.symlinkSync(join(f.root, "second.html"), alias);
+    expect(readSliceReadiness(f.alpha).items[0]).toMatchObject({ state: "accepted", subjectCoverage: { state: "changed", ref: "page.html" } });
+  });
+
+  it("records absolute subject paths through a project alias, retaining the internal leaf name", () => {
+    const f = fixture(), holder = fs.mkdtempSync(join(tmpdir(), "proof-project-alias-")); fixtures.push(holder);
+    const alias = join(holder, "project"); fs.symlinkSync(f.root, alias, "junction");
+    f.write(join(f.root, "first.html"), "reviewed"); f.write(join(f.root, "second.html"), "replacement");
+    const named = join(f.root, "page.html"); fs.symlinkSync(join(f.root, "first.html"), named);
+    const result = recordJudgment(join(alias, "missions"), { ...f.input(), subject: { kind: "artifact", ref: join(alias, "page.html") } }, "judge@trial", "transport:v1");
+    expect(result.judgment.subjectHash?.ref).toBe("page.html");
+    expect(result.readiness.items[0]!.subjectCoverage.state).toBe("covered");
+    fs.unlinkSync(named); fs.symlinkSync(join(f.root, "second.html"), named);
+    expect(readSliceReadiness(f.alpha).items[0]!.subjectCoverage.state).toBe("changed");
+    const outsideLeaf = join(holder, "outside.html"); fs.symlinkSync(named, outsideLeaf);
+    expect(f.judge({ ...f.input(undefined, "reject"), subject: { kind: "artifact", ref: outsideLeaf } }).judgment.subjectHash).toBeUndefined();
+  });
+
+  it("preserves an internal directory alias when checking the named subject again", () => {
+    const f = fixture(); f.write(join(f.root, "first", "page.html"), "reviewed"); f.write(join(f.root, "second", "page.html"), "replacement");
+    const alias = join(f.root, "current"); fs.symlinkSync(join(f.root, "first"), alias, "junction");
+    const result = f.judge({ ...f.input(), subject: { kind: "artifact", ref: "current/page.html" } });
+    expect(result.judgment.subjectHash?.ref).toBe("current/page.html");
+    fs.unlinkSync(alias); fs.symlinkSync(join(f.root, "second"), alias, "junction");
+    expect(readSliceReadiness(f.alpha).items[0]!.subjectCoverage.state).toBe("changed");
+  });
+
+  it.each([
+    { catalogAlias: false, first: "first" }, { catalogAlias: true, first: "first" },
+    { catalogAlias: false, first: "." }, { catalogAlias: true, first: "." },
+  ])("preserves internal directory names through a root alias: %j", ({ catalogAlias, first }) => {
+    const f = fixture(), holder = fs.mkdtempSync(join(tmpdir(), "proof-root-directory-alias-")); fixtures.push(holder);
+    const rootAlias = join(holder, "project"); fs.symlinkSync(f.root, rootAlias, "junction");
+    f.write(join(f.root, first, "page.html"), "reviewed"); f.write(join(f.root, "second", "page.html"), "replacement");
+    const current = join(f.root, "current"); fs.symlinkSync(join(f.root, first), current, "junction");
+    const result = recordJudgment(catalogAlias ? join(rootAlias, "missions") : f.missions,
+      { ...f.input(), subject: { kind: "artifact", ref: join(rootAlias, "current", "page.html") } }, "judge@trial", "transport:v1");
+    expect(result.readiness.items[0]!.subjectCoverage.state).toBe("covered");
+    fs.unlinkSync(current); fs.symlinkSync(join(f.root, "second"), current, "junction");
+    expect(readSliceReadiness(f.alpha).items[0]).toMatchObject({ state: "accepted", judgment: result.judgment,
+      subjectCoverage: { state: "changed", ref: "current/page.html" } });
+  });
+
   it("prepares the same evidence identity that judgments use in nested mission roots", async () => {
     const f = fixture(), nested = join(f.root, "work", "initiatives");
     fs.mkdirSync(join(f.root, "work"));
@@ -216,7 +501,9 @@ describe("retained authority negative controls", () => {
     const beta = f.judge({ ...f.input("trial/slices/02-beta"), evidence: [`${shared}#beta`] });
     f.write(shared, "## Alpha\nChanged first outcome.\n## Beta\nSecond outcome.\n");
     expect(readSliceReadiness(f.alpha).state).toBe("unknown");
-    expect(readSliceReadiness(f.beta).revision).toBe(beta.readiness.revision);
+    const retained = readSliceReadiness(f.beta);
+    // Addressed evidence still accepts Beta; the advisory subject hash covers the whole shared file.
+    expect(retained).toMatchObject({ state: "ready", items: [{ judgment: beta.judgment, subjectCoverage: { state: "changed" } }] });
   });
   it("preserves explicit identity across edits without accepting the changed promise", () => {
     const f = fixture(), spec = join(f.alpha, "SPEC.md");
@@ -308,6 +595,19 @@ describe("retained authority negative controls", () => {
       await expect.poll(() => events.length, { timeout: 5000 }).toBe(1);
       expect(events[0]!.type).toBe("proof.sources_changed"); expect(invalidated).toBe(1);
       expect(readSliceReadiness(f.alpha).state).toBe("unknown"); expect(readSliceReadiness(f.beta).revision).toBe(sibling);
+    } finally { watch.close(); }
+  });
+  it("observes subject-only edits outside the missions directory", async () => {
+    const f = fixture(), file = join(f.root, "page.html"); f.write(file, "original");
+    f.judge({ ...f.input(), subject: { kind: "artifact", ref: "page.html" } });
+    const events: unknown[] = [];
+    const watch = await watchProofSources(f.missions, () => {}, { emit: (event: unknown) => events.push(event) } as unknown as EventBus);
+    try {
+      await expect.poll(() => watch.observation().state, { timeout: 5000 }).toBe("watching");
+      events.length = 0;
+      f.write(file, "replacement");
+      await expect.poll(() => events.length, { timeout: 5000 }).toBe(1);
+      expect(readSliceReadiness(f.alpha).items[0]).toMatchObject({ state: "accepted", subjectCoverage: { state: "changed" } });
     } finally { watch.close(); }
   });
 });
