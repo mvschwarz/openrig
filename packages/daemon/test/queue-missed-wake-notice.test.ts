@@ -2,7 +2,7 @@
 // one gets one ordinary notice listing them, with the wake a created row gets. A row's own wake can't be staged twice (its
 // intent id is the row's), and nothing else woke the seat for them: in a three-network run, a relaunched lead's two pending
 // rows waited until a person nudged it.
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type Database from "better-sqlite3";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -83,6 +83,47 @@ it("leaves a row the reachable-seat retry owns to it, and lists one it doesn't",
   const body = (db.prepare("SELECT body FROM queue_items WHERE qitem_id = ?").get(id) as { body: string }).body;
   expect(body).toContain(claimed);
   expect(body).not.toContain(retried);
+});
+
+// The retry owns a row by any of its wake intents, by the row they wake: an un-park's blocker intent that failed with the
+// proof, or an intent in flight (a claimed retry is `sending`, its proof tag cleared, before its transport answers).
+describe("the retry's other current wakes", () => {
+  const bindSeat = () => {
+    db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime) VALUES ('n-lead', 'r-1', 'team.lead', 'claude-code')").run();
+    db.prepare("INSERT INTO bindings (id, node_id, tmux_session, tmux_pane) VALUES ('b-lead', 'n-lead', ?, '%9')").run(SEAT);
+    db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s-lead', 'n-lead', ?, 'running')").run(SEAT);
+  };
+  const intent = (outboxId: string, qitemId: string, state: string, tags: string[]) => db.prepare(`INSERT INTO outbox_entries
+    (outbox_id, sender_session, destination_session, body, tags, urgency, ts_dispatched, audit_pointer, delivery_state)
+    VALUES (?, 'peer@teamb', ?, 'wake', ?, 'routine', ?, ?, ?)`).run(outboxId, SEAT, JSON.stringify(tags), new Date().toISOString(), qitemId, state);
+
+  it("leaves a row whose un-park blocker intent failed before input to the retry", async () => {
+    bindSeat();
+    const unparked = await row("Unparked", "failed:Refused: no receiving child");
+    intent("wake-intent-blocker-42", unparked, "failed", ["queue:wake-pre-input-failure"]);
+    const listed = await row("Listed", "failed:Session gone", "in-progress");
+    db.prepare("UPDATE queue_items SET claimed_at = ? WHERE qitem_id = ?").run(new Date().toISOString(), listed);
+    const body = (db.prepare("SELECT body FROM queue_items WHERE qitem_id = ?").get(queue.noticeMissedWakes(SEAT)!) as { body: string }).body;
+    expect(body).toContain(listed);
+    expect(body).not.toContain(unparked);
+  });
+
+  it("leaves a row whose retry is in flight to it", async () => {
+    bindSeat();
+    const inFlight = await row("Being retried", "failed:Refused: no receiving child");
+    intent(`wake-intent-${inFlight}`, inFlight, "sending", []);
+    expect(queue.noticeMissedWakes(SEAT)).toBeNull();
+  });
+});
+
+// Only the seat's own notices say a row was covered.
+it("lists a row another seat's notice names", async () => {
+  const missed = await row("Answer", "failed:Session gone");
+  await queue.create({ sourceSession: "openrig@system", destinationSession: "other@teamb", body: "elsewhere", summary: "elsewhere", nudge: false,
+    tags: ["missed-wake-notice", `missed-wake-of:${missed}`] });
+  const id = queue.noticeMissedWakes(SEAT);
+  expect(id).not.toBeNull();
+  expect((db.prepare("SELECT body FROM queue_items WHERE qitem_id = ?").get(id!) as { body: string }).body).toContain(missed);
 });
 
 // The daemon's own hook: a seat that starts running (here registered and set running, as a relaunch does) gets the notice.

@@ -3463,8 +3463,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       // ensure that only warned). A name with an active or stopped job is left untouched: the hook does not even call
       // the ensure, so a seat transition writes nothing.
       sessionRegistry.onSessionRunning = (nodeId) => {
-        // A seat that starts running again gets one notice for the rows whose wake failed while it was down (5b): their own
-        // wakes can't be staged again, and nothing else wakes it for them. It runs after the registration's own transaction
+        // A seat that starts running again gets one notice for its open rows whose last wake failed (5b) and that no other
+        // recovery owns: their own wakes can't be staged again. It runs after the registration's own transaction
         // (a launch can register inside one), so the notice is never written or announced for a start that rolls back.
         setImmediate(() => {
           try {

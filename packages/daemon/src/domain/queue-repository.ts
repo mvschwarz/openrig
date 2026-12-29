@@ -3435,9 +3435,7 @@ export class QueueRepository {
       if (!row || row.state !== "pending" || !this.reachableWakeRetryable(row, now)) continue;
       // The failed wake may be the row's own intent or an un-park's blocker intent: re-send whichever failed.
       // One in flight or delivered is never sent again; only a row with no intent at all takes the plain nudge.
-      const intents = this.outbox ? this.db.prepare(`SELECT outbox_id, delivery_state FROM outbox_entries
-        WHERE audit_pointer = ? AND substr(outbox_id, 1, ?) = ?`)
-        .all(qitem_id, WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX) as Array<{ outbox_id: string; delivery_state: string }> : [];
+      const intents = this.wakeIntentsOf(qitem_id);
       if (intents.length) {
         for (const intent of intents) if (intent.delivery_state === "failed") await this.deliverWakeIntent(intent.outbox_id, attempted, eligible);
       } else if (this.unroutableWakeRetryable(row, now)) await this.maybeNudge(qitem_id, row.destinationSession, undefined, row.sourceSession);
@@ -10609,7 +10607,8 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     const candidates = this.db.prepare(`SELECT q.qitem_id FROM queue_items q WHERE q.destination_session = ?
       AND q.state IN ('pending', 'in-progress') AND q.last_nudge_result LIKE 'failed:%'
       AND (q.tags IS NULL OR q.tags NOT LIKE '%"${MISSED_WAKE_NOTICE_TAG}"%')
-      AND NOT EXISTS (SELECT 1 FROM queue_items n, json_each(n.tags) t WHERE n.tags IS NOT NULL AND t.value = '${MISSED_WAKE_COVERS_PREFIX}' || q.qitem_id)
+      AND NOT EXISTS (SELECT 1 FROM queue_items n, json_each(n.tags) t WHERE n.destination_session = q.destination_session
+        AND n.tags LIKE '%"${MISSED_WAKE_NOTICE_TAG}"%' AND t.value = '${MISSED_WAKE_COVERS_PREFIX}' || q.qitem_id)
       ORDER BY q.ts_created, q.rowid`).all(sessionName) as Array<{ qitem_id: string }>;
     // A row the reachable-seat retry owns (retryUnroutableWakesOnReachable: its own failed intent re-sent once the seat runs)
     // is left to it, so each missed wake has one recovery.
@@ -10623,9 +10622,9 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
         sourceSession: OPENRIG_SENDER,
         destinationSession: sessionName,
         wakeTrigger: "openrig",
-        summary: `${missed.length} queue row(s) for you couldn't wake you while you were down; check each`,
-        body: `${missed.length} open row(s) addressed to you got a wake that couldn't reach you before this start, and nothing woke you`
-          + " for them since. Check each one:\n"
+        summary: `${missed.length} queue row(s) for you whose last wake failed; check each`,
+        body: `${missed.length} open row(s) addressed to you last recorded a failed wake. That doesn't say whether you were down or`
+          + " whether something else reached you since, so check each one:\n"
           + missed.map((row) => `- ${row.qitemId} (${row.state})${row.summary ? `: ${row.summary}` : ""}: rig queue show ${row.qitemId}`).join("\n"),
         tags: [MISSED_WAKE_NOTICE_TAG, ...missed.map((row) => `${MISSED_WAKE_COVERS_PREFIX}${row.qitemId}`)],
       });
@@ -10646,15 +10645,22 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     return notice.qitemId;
   }
 
-  /** Whether the reachable-seat retry (retryUnroutableWakesOnReachable) owns this row's missed wake: a pending, unclaimed row
-   *  that wasn't handed off, retryable at a reachable seat, whose wake recorded no route or whose own failed intent carries
-   *  typed proof it never reached input. That retry re-sends the row's own wake once the seat runs. */
+  /** Whether the reachable-seat retry (retryUnroutableWakesOnReachable) owns this row's missed wake, by the same reads it
+   *  uses: a pending, unclaimed row that wasn't handed off, retryable at a reachable seat, whose wake recorded no route, or one
+   *  of whose wake intents (its own or an un-park's blocker intent) failed with typed proof it never reached input, or is in
+   *  flight now (a claimed retry is `sending`, its proof tag cleared, before its transport answers). */
   private reachableRetryOwns(row: QueueItem, now: Date): boolean {
     if (row.state !== "pending" || row.handedOffFrom || !this.reachableWakeRetryable(row, now)) return false;
     if (this.unroutableWakeRetryable(row, now)) return true;
-    if (!this.outbox) return false;
-    const entry = this.outbox.getById(`${WAKE_INTENT_PREFIX}${row.qitemId}`);
-    return entry?.deliveryState === "failed" && entry.tags?.includes(WAKE_PRE_INPUT_FAILURE_TAG) === true;
+    return this.wakeIntentsOf(row.qitemId).some((intent) => intent.delivery_state === "sending"
+      || (intent.delivery_state === "failed" && this.outbox?.getById(intent.outbox_id)?.tags?.includes(WAKE_PRE_INPUT_FAILURE_TAG) === true));
+  }
+
+  /** A row's wake intents: its own and an un-park's blocker intents, by the row they wake. */
+  private wakeIntentsOf(qitemId: string): Array<{ outbox_id: string; delivery_state: string }> {
+    return this.outbox ? this.db.prepare(`SELECT outbox_id, delivery_state FROM outbox_entries
+        WHERE audit_pointer = ? AND substr(outbox_id, 1, ?) = ?`)
+      .all(qitemId, WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX) as Array<{ outbox_id: string; delivery_state: string }> : [];
   }
 
 
