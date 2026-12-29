@@ -1206,10 +1206,23 @@ export class SessionRegistry {
   /** Whether the launch that registered a launched row is still the seat's occupant by the tenure ledger: its launch tenure
    *  has only no-launch adoptions after it (isOccupantContinuedByAdoption). The tenure is the row's own recorded generation;
    *  a row written before that was recorded is tied by time only when exactly one launch tenure was minted in its
-   *  registration's second or the next (none or several can't tie it). False when it can't be tied. Throws on ledger faults,
+   *  registration's second or the next, and no other launched row of the node was registered in that window (whose tenure
+   *  it could be). A tenure marked unknown (`occupant_tenure_unknown`: its mint failed) on that row or any row registered since means
+   *  the ledger can't show what occupies the seat, so it isn't proof. False when it can't be tied. Throws on ledger faults,
    *  as isOccupantContinuedByAdoption does. */
-  launchContinuedByAdoption(nodeId: string, launched: { createdAt: string; generation: string | null }): boolean {
+  launchContinuedByAdoption(nodeId: string, launched: { id: string; createdAt: string; generation: string | null }): boolean {
+    const since = "(SELECT rowid FROM sessions WHERE id = ?)";
+    let unknownSince = false;
+    try {
+      unknownSince = !!this.db.prepare(`SELECT 1 FROM sessions WHERE node_id = ? AND occupant_tenure_unknown = 1 AND rowid >= ${since} LIMIT 1`)
+        .get(nodeId, launched.id);
+    } catch { /* no column (before migration 209): nothing is marked */ }
+    if (unknownSince) return false;
     if (launched.generation) return this.isOccupantContinuedByAdoption(nodeId, launched.generation);
+    // Another launch registered in the window (an adoption's own tenure is `adopt`, which the window doesn't count).
+    const otherInWindow = this.db.prepare(`SELECT 1 FROM sessions WHERE node_id = ? AND origin = 'launched' AND rowid > ${since}
+      AND created_at <= datetime(?, '+1 second') LIMIT 1`).get(nodeId, launched.id, launched.createdAt);
+    if (otherInWindow) return false;
     const rows = this.db.prepare(`SELECT generation_uuid FROM occupant_tenures WHERE node_id = ? AND kind <> 'adopt'
       AND boot_at >= ? AND boot_at <= datetime(?, '+1 second')`).all(nodeId, launched.createdAt, launched.createdAt) as Array<{ generation_uuid: string }>;
     return rows.length === 1 && this.isOccupantContinuedByAdoption(nodeId, rows[0]!.generation_uuid);

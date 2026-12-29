@@ -1,5 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type Database from "better-sqlite3";
+import { TranscriptStore } from "../src/domain/transcript-store.js";
+import { ClaimService } from "../src/domain/claim-service.js";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -902,6 +904,23 @@ describe("SeatHandoverService source execution (OPR.0.5.5.5)", () => {
       { origin: string; launch_process: string | null };
     if (mode === "rebuild") expect({ origin: row.origin, launch: JSON.parse(row.launch_process!) }).toEqual({ origin: "launched", launch: { pid: 901, startedAt: started } });
     else expect(row).toEqual({ origin: "claimed", launch_process: null });
+    // A later no-launch reconcile of the same live process keeps the launched successor's ownership; the discovered one, which
+    // OpenRig didn't launch, is claimed.
+    const claims = new ClaimService({ db, rigRepo, sessionRegistry, discoveryRepo, eventBus,
+      tmuxAdapter: { ...tmux(), getPanePid: vi.fn(async () => 900), probeSession: vi.fn(async () => ({ state: "present" })),
+        setSessionOption: vi.fn(async () => ({ ok: true })), startPipePane: vi.fn(async () => ({ ok: true })) } as unknown as TmuxAdapter,
+      transcriptStore: new TranscriptStore({ enabled: false }), listProcesses: async () => rows as never });
+    const reconciled = await claims.reconcileSession({ sessionName: "dev-impl@seat-rig" });
+    expect(reconciled.ok, JSON.stringify(reconciled)).toBe(true);
+    if (!reconciled.ok) return;
+    if (mode === "rebuild") expect(reconciled.result.launchOwnership).toMatchObject({ kept: true });
+    else {
+      // The seat's earlier launch recorded no process that's this one, so it's claimed, saying so.
+      expect(reconciled.result.launchOwnership).toMatchObject({ kept: false });
+      expect((reconciled.result.launchOwnership as { why: string }).why).toContain("no launch OpenRig recorded for this seat names the live process (pid 901");
+    }
+    const after = db.prepare("SELECT origin FROM sessions WHERE node_id = ? ORDER BY rowid DESC LIMIT 1").get(node.id) as { origin: string };
+    expect(after.origin).toBe(mode === "rebuild" ? "launched" : "claimed");
   });
 
   it("discovered: a live session OpenRig didn't launch gets no typed notice, and the result still names the held messages (#2431)", async () => {

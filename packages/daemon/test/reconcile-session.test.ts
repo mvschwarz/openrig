@@ -760,6 +760,32 @@ describe("a seat OpenRig launched keeps that launch's ownership through reconcil
     expect(current(node.id).origin).toBe("claimed");
   });
 
+  // A tenure marked unknown (its mint failed) means the ledger can't show what occupies the seat: not proof.
+  it("a launched row whose tenure is marked unknown isn't proof: claimed", async () => {
+    const { node, session } = launched();
+    db.prepare("UPDATE sessions SET occupant_tenure_unknown = 1 WHERE id = ?").run(session.id);
+    const result = await service.reconcileSession({ sessionName });
+    expect(result.ok && result.result.launchOwnership).toMatchObject({ kept: false });
+    expect((result.ok ? result.result.launchOwnership as { why: string } : { why: "" }).why).toContain("occupant ledger doesn't show that launch still occupying it");
+    expect(current(node.id).origin).toBe("claimed");
+  });
+
+  // A legacy row (no recorded generation) whose own mint left no tenure: the only launch tenure in its window is a later row's,
+  // and it isn't this row's to borrow.
+  it("a legacy row doesn't borrow a later launch's tenure in its time window: claimed", async () => {
+    const { node, session } = launched();
+    const own = setup.sessionRegistry.currentOccupantTenure(node.id)!;
+    db.prepare("UPDATE sessions SET occupant_generation = NULL WHERE id = ?").run(session.id);
+    db.prepare("DELETE FROM occupant_tenures WHERE generation_uuid = ?").run(own.generationUuid);
+    const later = setup.sessionRegistry.registerSession(node.id, sessionName);
+    db.prepare("UPDATE sessions SET status = 'exited', created_at = datetime((SELECT created_at FROM sessions WHERE id = ?), '+1 second') WHERE id = ?").run(session.id, later.id);
+    db.prepare("UPDATE occupant_tenures SET boot_at = (SELECT created_at FROM sessions WHERE id = ?) WHERE generation_uuid = ?")
+      .run(later.id, setup.sessionRegistry.currentOccupantTenure(node.id)!.generationUuid);
+    const result = await service.reconcileSession({ sessionName });
+    expect(result.ok && result.result.launchOwnership).toMatchObject({ kept: false });
+    expect(current(node.id).origin).toBe("claimed");
+  });
+
   // The adoption's own capture reads the live conversation first: a newer token it finds isn't covered by the launch's older one.
   it("a newer conversation the adoption captures is kept; the launch's older token isn't copied over it", async () => {
     const { node } = launched();
@@ -835,6 +861,15 @@ describe("a seat OpenRig launched keeps that launch's ownership through reconcil
       const result = await service.reconcileSession({ sessionName, repairLaunchOwnership: true });
       expect(result).toMatchObject({ ok: false, code: "launch_unproven" });
       expect((result as { message: string }).message).toMatch(/^worker@owned stays claimed: no launch OpenRig recorded for this seat names the live process/);
+      expect(stored()).toEqual(before);
+    });
+
+    it("a claimed record whose own tenure is marked unknown isn't repaired, and nothing changes", async () => {
+      const { claimed } = claimedByEarlierReconcile();
+      db.prepare("UPDATE sessions SET occupant_tenure_unknown = 1 WHERE id = ?").run(claimed.id);
+      const before = stored();
+      const result = await service.reconcileSession({ sessionName, repairLaunchOwnership: true });
+      expect(result).toMatchObject({ ok: false, code: "launch_unproven" });
       expect(stored()).toEqual(before);
     });
 
