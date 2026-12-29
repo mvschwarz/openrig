@@ -527,6 +527,23 @@ describe.skipIf(process.platform === "win32")("seat launch environment after she
     expect(unwrapped).not.toContain("test-wrapper");
   });
 
+  it("an in-place launch on the seat's own account home, in a shell that can't run it, is refused as an account-home launch, not a wrapper", async () => {
+    const f = fixture();
+    vi.spyOn(f.tmux, "getPaneCommand").mockResolvedValue("claude");
+    for (const runtime of ["claude-code", "codex"] as const) {
+      for (const launchShell of ["fish", "/usr/bin/nu"]) {
+        await expect(f.launch.command("seat@rig", "exec claude --resume 'native-id'", {
+          runtime, accountHome: "/home/u/.seat-home", launchShell, ...(runtime === "codex" ? { codexCwd: f.binding.cwd } : {}),
+        })).rejects.toThrow(/^isolated account launch unavailable; no agent started\.$/);
+      }
+    }
+    // A wrapper still names the wrapper, account home or not.
+    writeFileSync(path.join(f.bin, "test-wrapper"), "#!/bin/sh\nexec \"$@\"\n", { mode: 0o700 });
+    await expect(f.launch.command("seat@rig", "exec claude --resume 'native-id'", {
+      runtime: "claude-code", accountHome: "/home/u/.seat-home", launchWrapper: ["test-wrapper", "--"], launchShell: "fish",
+    })).rejects.toThrow(/^launch_wrapper unavailable; no agent started\.$/);
+  });
+
   it("resolveLaunchWrapperArgv and SeatLaunchEnvironment.resolveLaunchWrapper use daemonCwd (not codexCwd) as the single PATH authority and reject Pi shell prefixing", async () => {
     const f = fixture();
     f.identity.OPENRIG_RUNTIME = "codex";

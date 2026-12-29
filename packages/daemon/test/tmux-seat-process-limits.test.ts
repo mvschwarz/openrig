@@ -1041,6 +1041,18 @@ describe("a bare respawn that keeps the seat's limit (a restart in place of a se
     expect(h.writes.find(w => w.startsWith("respawn-pane"))).toContain("env -i");
   });
 
+  it("a respawn that names the shell its caller checked runs the command with that shell, not the default shell read now", async () => {
+    const h = makeAdapter({ limits: { "node-a": 256 } });
+    vi.spyOn(h.adapter, "getDefaultShell").mockResolvedValue("/usr/bin/fish");
+    expect(await h.adapter.respawnPane("%1", "codex", { keepLimitOf: "node-a", shell: "/bin/bash" })).toMatchObject({ ok: true });
+    expect(h.argvCalls.find(a => a.includes("respawn-pane"))!.slice(-3)).toEqual(["/bin/bash", "-c", "codex"]);
+    // Without one, the default shell read at the respawn runs it, as before.
+    const control = makeAdapter({ limits: { "node-a": 256 } });
+    vi.spyOn(control.adapter, "getDefaultShell").mockResolvedValue("/usr/bin/fish");
+    expect(await control.adapter.respawnPane("%1", "codex", { keepLimitOf: "node-a" })).toMatchObject({ ok: true });
+    expect(control.argvCalls.find(a => a.includes("respawn-pane"))!.slice(-3)).toEqual(["/usr/bin/fish", "-c", "codex"]);
+  });
+
   it("a session that removed a variable gets it removed, not the server's", async () => {
     const h = makeAdapter({ limits: { "node-a": 256 }, sessionEnv: "-XDG_RUNTIME_DIR\n", globalEnv: `XDG_RUNTIME_DIR=${RT}\n` });
     await h.adapter.respawnPane("%1", "codex", { keepLimitOf: "node-a" });
