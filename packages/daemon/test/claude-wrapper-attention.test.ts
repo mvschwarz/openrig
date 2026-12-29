@@ -388,9 +388,10 @@ describe("a Node-run Claude's pane identity", () => {
     command: "pwsh.exe", startedAt: "2026-01-01T00:00:00.000Z" };
   const claude = (script: string): NativeProcessRow => ({ pid: 101, ppid: 100, platform: "win32", executableName: "node.exe", executablePath: node,
     command: `"${node}" "${script}" --permission-mode acceptEdits --session-id win-token --name worker@review197`, startedAt: "2026-01-01T00:00:01.000Z" });
-  const check = (f: ReturnType<typeof fixture>, launchedExecutable?: { path: string; isScript: boolean; script?: string }) =>
-    rebindAndVerifyPaneIdentity({ db: f.db, sessionRegistry: f.registry, tmux: f.tmux, nodeId: f.node.id, sessionName: f.name,
-      runtime: "claude-code", expectedResumeToken: "win-token", listProcesses: f.listProcesses, ...(launchedExecutable ? { launchedExecutable } : {}) });
+  const check = (f: ReturnType<typeof fixture>, launchedExecutable?: { path: string; isScript: boolean; script?: string },
+    extra: { consoleProcesses?: () => Promise<number[] | null>; expectedResumeToken?: string | null; requireExactResumeLineage?: boolean } = {}, isNativeWindows = true) =>
+    rebindAndVerifyPaneIdentity({ db: f.db, sessionRegistry: f.registry, tmux: { ...f.tmux, isNativeWindows }, nodeId: f.node.id, sessionName: f.name,
+      runtime: "claude-code", expectedResumeToken: "win-token", listProcesses: f.listProcesses, ...extra, ...(launchedExecutable ? { launchedExecutable } : {}) });
   const selected = { path: node, isScript: false, script: cli };
   const withPane = (rows: () => Promise<NativeProcessRow[]>) => {
     const f = fixture("win-token");
@@ -404,15 +405,241 @@ describe("a Node-run Claude's pane identity", () => {
     expect(result.ok, JSON.stringify(result)).toBe(true);
   });
   it("isn't verified when Node runs another script", async () => {
-    const result = await check(withPane(async () => [pane, claude("C:\\work\\tools\\helper.js")]), selected);
+    const result = await check(withPane(async () => [pane, claude("C:\\work\\tools\\helper.js")]), selected, { consoleProcesses: async () => [100, 101] });
     expect(result).toMatchObject({ ok: false, reason: "identity_unverified" });
   });
+  // Red when the failed listing is written before the record is compared: it would replace the newer conversation's verdict.
+  it("writes nothing when the process table can't be read and the conversation changes meanwhile", async () => {
+    const f = withPane(async () => [pane, claude(cli)]);
+    f.listProcesses.mockImplementation(async () => {
+      f.registry.updateResumeToken(f.session.id, "claude_id", "new-token", "operator");
+      throw new Error("process table unavailable");
+    });
+    const before = f.store.getForNode(f.node.id);
+    expect(await check(f, selected)).toMatchObject({ ok: false, reason: "identity_unverified", detail: expect.stringContaining("recorded conversation changed") });
+    expect(f.store.getForNode(f.node.id)).toEqual(before);
+  });
   it("isn't verified by Node alone, with no Node and script selected for the launch", async () => {
-    const result = await check(withPane(async () => [pane, claude(cli)]), { path: node, isScript: false });
+    const result = await check(withPane(async () => [pane, claude(cli)]), { path: node, isScript: false }, { consoleProcesses: async () => [100, 101] });
     expect(result).toMatchObject({ ok: false, reason: "identity_unverified" });
   });
   it("reads as unavailable, not verified, when the process table can't be read", async () => {
     const result = await check(withPane(async () => { throw new Error("process table unavailable"); }), selected);
     expect(result).toMatchObject({ ok: false, reason: "tmux_unavailable" });
+  });
+
+  // psmux can name a Node child of a native claude.exe.
+  const claudeExe = "C:\\Users\\person\\.local\\bin\\claude.exe";
+  const nativeClaude = (token: string): NativeProcessRow => ({ pid: 101, ppid: 100, platform: "win32", executableName: "claude.exe",
+    executablePath: claudeExe, command: `"${claudeExe}" --permission-mode auto --session-id ${token} --name worker@review197`,
+    startedAt: "2026-01-01T00:00:01.000Z" });
+  const nodeChild: NativeProcessRow = { pid: 102, ppid: 101, platform: "win32", executableName: "node.exe", executablePath: node,
+    command: `"${node}" "C:\\Users\\person\\.claude\\plugins\\lsp\\launch.mjs"`, startedAt: "2026-01-01T00:00:02.000Z" };
+  const frozenExe = { path: claudeExe, isScript: false };
+  it("is verified when the pane reads node over the launch's native claude.exe", async () => {
+    const result = await check(withPane(async () => [pane, nativeClaude("win-token"), nodeChild]), frozenExe, { consoleProcesses: async () => [100, 101, 102] });
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+  });
+  // Red when startup takes the node label as the resume check does, without reading the pane's console.
+  it("isn't verified by a node label when the launch's claude.exe is on another console", async () => {
+    const result = await check(withPane(async () => [pane, nativeClaude("win-token"), nodeChild]), frozenExe, { consoleProcesses: async () => [100, 102] });
+    expect(result).toMatchObject({ ok: false, reason: "identity_unverified", detail: expect.stringContaining("could not be verified on the pane's console") });
+  });
+  // Shells and tools psmux 3.4.0 reported during launch.
+  const onConsole = (members: number[] | null) => ({ consoleProcesses: async () => members });
+  const labelled = (label: string, rows: NativeProcessRow[]) => {
+    const f = withPane(async () => rows);
+    f.tmux.getPaneCommand.mockResolvedValue(label);
+    return f;
+  };
+  it.each(["powershell", "cmd", "bash", "git", "reg", "termsig"])("is verified when the pane reads %s over the launch's claude.exe on its console", async (label) => {
+    const result = await check(labelled(label, [pane, nativeClaude("win-token")]), frozenExe, onConsole([100, 101]));
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+  });
+  // Red when an exact-resume check accepts bash: a restore check then takes a shell's own ❯ prompt for Claude's.
+  it.each([["bash", false], ["claude", true]] as const)("an exact-resume check of a pane that then reads %s answers as before (%s)", async (label, ok) => {
+    const resumed = { ...nativeClaude("win-token"), command: `"${claudeExe}" --resume win-token` };
+    const f = labelled(label, [pane, resumed]);
+    f.tmux.getPaneCommand.mockResolvedValueOnce("bash");
+    const result = await check(f, undefined, { ...onConsole([100, 101]), requireExactResumeLineage: true });
+    expect(result.ok, JSON.stringify(result)).toBe(ok);
+  });
+  // A fresh seat's second check (seat-lifecycle-service) checks the seat without the launch's executable.
+  it("is verified by a child's name without the launch's executable", async () => {
+    const result = await check(labelled("git", [pane, nativeClaude("win-token")]), undefined, onConsole([100, 101]));
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+  });
+  it.each([["left the pane's console", [100]], ["can't be read on it", null]])("isn't verified by a child's name when the launch's claude.exe %s", async (_what, members) => {
+    const result = await check(labelled("powershell", [pane, nativeClaude("win-token")]), frozenExe, onConsole(members));
+    expect(result).toMatchObject({ ok: false, reason: "identity_unverified" });
+  });
+  it.each(["powershell", "git"])("isn't verified by %s once the launch's claude.exe is gone", async (label) => {
+    const result = await check(labelled(label, [pane]), frozenExe, onConsole([100]));
+    expect(result).toMatchObject({ ok: false, reason: "identity_unverified" });
+  });
+  it.each([["git", false], ["bash", true]] as const)("when the seat records no conversation, %s is verified as in 0.8.0 (%s)", async (label, ok) => {
+    const result = await check(labelled(label, [pane, nativeClaude("win-token")]), frozenExe, { ...onConsole([100, 101]), expectedResumeToken: null });
+    expect(result.ok, JSON.stringify(result)).toBe(ok);
+  });
+  it("isn't verified by a child's name on macOS or Linux, where the pane names its foreground", async () => {
+    const path = "/home/person/.local/bin/claude";
+    const shell = { pid: 100, ppid: 1, pgid: 100, tpgid: 101, command: "/bin/bash", executableName: "bash", startedAt };
+    const git = { pid: 101, ppid: 100, pgid: 101, tpgid: 101, command: "git log", executableName: "git", startedAt };
+    const piped = { pid: 102, ppid: 101, pgid: 101, tpgid: 101, command: `${path} --session-id win-token`, executableName: "claude", startedAt };
+    const result = await check(labelled("git", [shell, git, piped]), { path, isScript: false }, {}, false);
+    expect(result).toMatchObject({ ok: false, reason: "identity_unverified" });
+  });
+  it("explains a refusal from the same console reading", async () => {
+    const consoleProcesses = vi.fn(async () => [100]);
+    const result = await check(labelled("powershell", [pane, nativeClaude("win-token")]), frozenExe, { consoleProcesses });
+    expect(result).toMatchObject({ ok: false, reason: "identity_unverified" });
+    expect(consoleProcesses).toHaveBeenCalledTimes(2); // the check's one reading, and the explanation's
+  });
+  it("explains a matching Claude missing from the pane's console", async () => {
+    const result = await check(labelled("git", [pane, nativeClaude("win-token")]), frozenExe, onConsole([100]));
+    expect(result).toMatchObject({ ok: false, detail: expect.stringContaining("pane's console") });
+  });
+  it("uses the supplied console reader to explain an idle Windows shell", async () => {
+    const consoleProcesses = vi.fn(async () => [100]);
+    const result = await check(labelled("powershell", [pane]), frozenExe, { consoleProcesses });
+    expect(consoleProcesses).toHaveBeenCalledWith(pane.pid);
+    expect(result).toMatchObject({ ok: false, detail: expect.stringContaining("idle shell") });
+  });
+  it.each([
+    ["agy", "git", "git"],
+    ["git", "codex", "codex"],
+    ["git", "AGY.exe", "git"],
+    ["git", "git", "codex-code-mode-host"],
+    ["git", null, "git"],
+    ["git", "git", "  "],
+  ])("rejects unsafe pane labels (%s, %s, %s)", async (initial, first, second) => {
+    const f = labelled("git", [pane, nativeClaude("win-token")]);
+    f.tmux.getPaneCommand.mockResolvedValueOnce(initial).mockResolvedValueOnce(first).mockResolvedValueOnce(second);
+    expect(await check(f, frozenExe, onConsole([100, 101]))).toMatchObject({ ok: false, reason: "identity_unverified" });
+  });
+  it("doesn't trust claude-helper without Claude", async () => {
+    const result = await check(labelled("claude-helper", [pane]), frozenExe, onConsole([100]));
+    expect(result).toMatchObject({ ok: false, reason: "identity_unverified" });
+  });
+  it.each(["token", "rotation"])("drops the proof if the %s changes during the last console read", async change => {
+    const launched = nativeClaude(change === "token" ? "win-token" : "old-token");
+    const f = labelled("git", [pane, launched]);
+    if (change === "rotation") {
+      const process = { pid: launched.pid, startedAt: launched.startedAt };
+      f.db.prepare("UPDATE sessions SET resume_provenance = 'hook', resume_rotated_from = 'old-token', resume_rotated_process = ?, resume_launch_process = ? WHERE id = ?")
+        .run(JSON.stringify(process), JSON.stringify({ ...process, token: "old-token" }), f.session.id);
+    }
+    f.registry.updateBinding(f.node.id, { tmuxPane: "%99" });
+    const before = f.store.getForNode(f.node.id);
+    let reads = 0;
+    const result = await check(f, frozenExe, { consoleProcesses: async () => {
+      if (++reads === 2) f.registry.updateResumeToken(f.session.id, "claude_id", change === "token" ? "new-token" : "win-token", "operator");
+      return [100, 101];
+    } });
+    expect(result).toMatchObject({ ok: false, reason: "identity_unverified" });
+    expect(f.store.getForNode(f.node.id)).toEqual(before);
+    expect(f.registry.getBindingForNode(f.node.id)?.tmuxPane).toBe("%99");
+  });
+  // Reads 2 and 3 are the two process checks', read 4 the recheck's. A PID that can't be read again is unknown, as on main.
+  // Red when it stores `unconfirmed` (process_identity_ambiguous), which keeps the startup attention until a check passes.
+  it.each([["node", 2], ["git", 2], ["git", 4]] as const)("reads as unavailable if %s's PID read %i fails, and --reason clears startup", async (label, failedRead) => {
+    const f = labelled(label, [pane, nativeClaude("win-token")]);
+    f.store.upsert({ nodeId: f.node.id, verdict: "verified", evidenceSource: "pane_process", reason: null, sessionName: f.name,
+      evidence: { registeredPane: f.pane, observedPid: 101, observedCommand: label, matchedLayer: 1 }, observedAt: new Date().toISOString() });
+    let reads = 0;
+    f.tmux.getPanePid.mockImplementation(async () => ++reads === failedRead ? null : pane.pid);
+    expect(await check(f, frozenExe, onConsole([100, 101]))).toMatchObject({ ok: false, reason: "tmux_unavailable",
+      detail: expect.stringContaining("could not be read") });
+    expect(f.store.getForNode(f.node.id)).toMatchObject({ verdict: "tmux_unavailable", reason: "tmux_unavailable" });
+    expect(await f.clear.clearAttention(f.name, { reason: "it looks fine" })).toMatchObject({ ok: true, code: "cleared", clearedBy: "operator_attestation" });
+    expect(f.startup()).toBe("ready");
+  });
+  // Red when a failed read writes over a verdict that already blocks: the operator's word alone would then clear the mismatch.
+  it.each([["node", 2], ["git", 4]] as const)("keeps a ready seat's mismatch if %s's PID read %i fails", async (label, failedRead) => {
+    const f = labelled(label, [pane, nativeClaude("win-token")]);
+    f.registry.updateStartupStatus(f.session.id, "ready");
+    f.store.upsert({ nodeId: f.node.id, verdict: "mismatch", evidenceSource: "pane_process", reason: "process_identity_mismatch", sessionName: f.name,
+      evidence: { registeredPane: f.pane, observedPid: 101, observedCommand: label, matchedLayer: null }, observedAt: new Date().toISOString() });
+    const before = f.store.getForNode(f.node.id);
+    let reads = 0;
+    f.tmux.getPanePid.mockImplementation(async () => ++reads === failedRead ? null : pane.pid);
+    expect(await check(f, frozenExe, onConsole([100, 101]))).toMatchObject({ ok: false, reason: "tmux_unavailable" });
+    expect(f.store.getForNode(f.node.id)).toEqual(before);
+    expect(await f.clear.clearAttention(f.name, { reason: "it looks fine" })).toMatchObject({ ok: false, code: "not_demonstrably_responsive",
+      detail: expect.stringContaining("Uncleared attention class pane_identity") });
+  });
+  // Red when a mismatch recorded for another pane or session is kept: it says nothing about this pane.
+  it.each([["pane", "%9", undefined], ["session", undefined, "old@rig"]] as const)("replaces another %s's mismatch if a PID read fails", async (_case, otherPane, otherSession) => {
+    const f = labelled("git", [pane, nativeClaude("win-token")]);
+    f.store.upsert({ nodeId: f.node.id, verdict: "mismatch", evidenceSource: "pane_process", reason: "process_identity_mismatch", sessionName: otherSession ?? f.name,
+      evidence: { registeredPane: otherPane ?? f.pane, observedPid: 101, observedCommand: "git", matchedLayer: null }, observedAt: new Date().toISOString() });
+    let reads = 0;
+    f.tmux.getPanePid.mockImplementation(async () => ++reads === 4 ? null : pane.pid);
+    expect(await check(f, frozenExe, onConsole([100, 101]))).toMatchObject({ ok: false, reason: "tmux_unavailable" });
+    expect(f.store.getForNode(f.node.id)).toMatchObject({ verdict: "tmux_unavailable", reason: "tmux_unavailable", sessionName: f.name,
+      evidence: { registeredPane: f.pane } });
+  });
+  // Red when a check that found no proof publishes over a verdict that already blocks, or moves the binding: on a ready seat
+  // `unconfirmed` holds no attention, so the operator's word alone would then clear the mismatch.
+  it.each([["console can't be read", "identity_unverified"], ["process listing fails", "tmux_unavailable"]])("keeps a ready seat's mismatch and binding when the %s", async (what, reason) => {
+    const f = labelled("git", [pane, nativeClaude("win-token")]);
+    if (what === "process listing fails") f.listProcesses.mockRejectedValue(new Error("process table unavailable"));
+    f.registry.updateStartupStatus(f.session.id, "ready");
+    f.registry.updateBinding(f.node.id, { tmuxPane: "%99" });
+    f.store.upsert({ nodeId: f.node.id, verdict: "mismatch", evidenceSource: "pane_process", reason: "process_identity_mismatch", sessionName: f.name,
+      evidence: { registeredPane: "%99", observedPid: 101, observedCommand: "git", matchedLayer: null }, observedAt: new Date().toISOString() });
+    const before = f.store.getForNode(f.node.id);
+    expect(await check(f, frozenExe, onConsole(what === "console can't be read" ? null : [100, 101]))).toMatchObject({ ok: false, reason });
+    expect(f.store.getForNode(f.node.id)).toEqual(before);
+    expect(f.registry.getBindingForNode(f.node.id)?.tmuxPane).toBe("%99");
+    expect(await f.clear.clearAttention(f.name, { reason: "it looks fine" })).toMatchObject({ ok: false, code: "not_demonstrably_responsive",
+      detail: expect.stringContaining("Uncleared attention class pane_identity") });
+  });
+  // A failed listing is unknown, as on main: no later successful check is needed to clear the startup attention.
+  // Red when it stores `unconfirmed` (process_identity_ambiguous), which keeps that attention until a check passes.
+  it.each(["git", "bash", "node"])("reads as unavailable when the process listing fails under %s, and --reason clears startup", async (label) => {
+    const f = labelled(label, [pane, nativeClaude("win-token")]);
+    f.store.upsert({ nodeId: f.node.id, verdict: "verified", evidenceSource: "pane_process", reason: null, sessionName: f.name,
+      evidence: { registeredPane: f.pane, observedPid: 101, observedCommand: label, matchedLayer: 1 }, observedAt: new Date().toISOString() });
+    f.listProcesses.mockRejectedValue(new Error("process table unavailable"));
+    expect(await check(f, frozenExe, onConsole([100, 101]))).toMatchObject({ ok: false, reason: "tmux_unavailable",
+      detail: expect.stringContaining("native process listing failed") });
+    expect(f.store.getForNode(f.node.id)).toMatchObject({ verdict: "tmux_unavailable", reason: "tmux_unavailable" });
+    expect(await f.clear.clearAttention(f.name, { reason: "it looks fine" })).toMatchObject({ ok: true, code: "cleared", clearedBy: "operator_attestation" });
+    expect(f.startup()).toBe("ready");
+  });
+  // Red when the failed recheck is written before the record is compared: it would replace the newer conversation's verdict.
+  it("drops a failed recheck unwritten if the token changes during the last console read", async () => {
+    const f = labelled("git", [pane, nativeClaude("win-token")]);
+    const before = f.store.getForNode(f.node.id);
+    let pids = 0, reads = 0;
+    f.tmux.getPanePid.mockImplementation(async () => ++pids === 4 ? null : pane.pid);
+    const result = await check(f, frozenExe, { consoleProcesses: async () => {
+      if (++reads === 2) f.registry.updateResumeToken(f.session.id, "claude_id", "new-token", "operator");
+      return [100, 101];
+    } });
+    expect(result).toMatchObject({ ok: false, reason: "identity_unverified", detail: expect.stringContaining("recorded conversation changed") });
+    expect(f.store.getForNode(f.node.id)).toEqual(before);
+  });
+  it("drops the proof if the pane is replaced during the console read", async () => {
+    const f = labelled("git", [pane, nativeClaude("win-token")]);
+    const before = f.store.getForNode(f.node.id);
+    const consoleProcesses = vi.fn(async () => [100, 101]).mockImplementationOnce(async () => {
+      f.tmux.listPanes.mockResolvedValue([{ id: "%2" }] as never);
+      f.registry.updateBinding(f.node.id, { tmuxPane: "%2" });
+      return [100, 101];
+    });
+    const result = await check(f, frozenExe, { consoleProcesses });
+    expect(result).toMatchObject({ ok: false, reason: "identity_unverified" });
+    expect(f.registry.getBindingForNode(f.node.id)?.tmuxPane).toBe("%2");
+    expect(f.store.getForNode(f.node.id)).toEqual(before);
+  });
+  it("isn't verified by a node label when the launch's claude.exe isn't in the pane", async () => {
+    const result = await check(withPane(async () => [pane, { ...nodeChild, ppid: 100 }]), frozenExe, onConsole([100, 102]));
+    expect(result).toMatchObject({ ok: false, reason: "identity_unverified" });
+  });
+  it("isn't verified by a node label when the launch's claude.exe is on another conversation", async () => {
+    const result = await check(withPane(async () => [pane, nativeClaude("other-token"), nodeChild]), frozenExe, onConsole([100, 101, 102]));
+    expect(result).toMatchObject({ ok: false, reason: "identity_unverified" });
   });
 });

@@ -3,13 +3,16 @@ import { createReadStream } from "node:fs";
 import { promisify } from "node:util";
 import { readWindowsProcessFactsBatch } from "./windows-process-facts.js";
 import { PendingNativeReads } from "./pending-native-reads.js";
+import { recordSlowDiagnostic } from "./sync-site-wrap.js";
 
 const execFileAsync = promisify(execFile);
 const MAX_PIDS = 128;
 const MAX_BYTES = 1024 * 1024;
 const MAX_ARGS = 4096;
 const MAX_OUTPUT = 2 * MAX_BYTES;
-const pendingMacArguments = new PendingNativeReads<Map<number, string[]>>();
+/** An argument read's result, and why it gave nothing back when the read itself failed. Callers see only `args`. */
+type ArgumentRead = { args: Map<number, string[]>; failure: "failed" | "timed_out" | null };
+const pendingMacArguments = new PendingNativeReads<ArgumentRead>();
 
 // KERN_PROCARGS2 begins with argc and the executable path, followed by argc NUL-delimited
 // arguments and then the environment. Normal identity reads return only argv; an explicit
@@ -142,15 +145,39 @@ export async function parseMacProcessArgumentsForTest(bytes: Buffer): Promise<st
 export async function readNativeProcessArguments(requested: number[]): Promise<Map<number, string[]>> {
   const pids = [...new Set(requested.filter(pid => Number.isInteger(pid) && pid > 0 && pid <= 2147483647))].slice(0, MAX_PIDS);
   if (pids.length === 0) return new Map();
-  if (process.platform === "darwin") {
-    const result = await pendingMacArguments.read(pids, () => readProcessArguments(pids));
-    return new Map([...result].map(([pid, argv]) => [pid, [...argv]]));
-  }
-  return readProcessArguments(pids);
+  return timedArgumentRead(pids.length, async () => {
+    if (process.platform === "darwin") {
+      const result = await pendingMacArguments.read(pids, () => readProcessArguments(pids));
+      return { args: new Map([...result.args].map(([pid, argv]) => [pid, [...argv]])), failure: result.failure };
+    }
+    return readProcessArguments(pids);
+  });
 }
 
-async function readProcessArguments(pids: number[]): Promise<Map<number, string[]>> {
+/** Measurement only: an argument read (macOS's helper process, or Linux's /proc reads) that took the slow threshold or
+ *  more is offered as one record with its time, how many processes it asked for and how many argument lists came back,
+ *  and its outcome: `complete`, `partial` or `none` by that count, or `failed` / `timed_out` when the read itself
+ *  failed (which callers see, as before, as processes with no argument list). The read and its result are unchanged. */
+export async function timedArgumentRead(requested: number, read: () => Promise<ArgumentRead>,
+  clock: () => number = () => performance.now()): Promise<Map<number, string[]>> {
+  const started = clock();
+  let returned: number | null = null;
+  let outcome = "threw";
+  try {
+    const { args, failure } = await read();
+    returned = args.size;
+    outcome = failure ?? (returned === requested ? "complete" : returned === 0 ? "none" : "partial");
+    return args;
+  } finally {
+    const elapsedMs = clock() - started;
+    recordSlowDiagnostic(elapsedMs, { schema: "openrig.process-arguments/v1", utc: new Date().toISOString(),
+      elapsedMs: Math.round(elapsedMs), requested, returned, platform: process.platform, outcome });
+  }
+}
+
+async function readProcessArguments(pids: number[]): Promise<ArgumentRead> {
   const result = new Map<number, string[]>();
+  let failure: ArgumentRead["failure"] = null;
   let entries: unknown;
   try {
     if (process.platform === "win32") {
@@ -168,6 +195,7 @@ async function readProcessArguments(pids: number[]): Promise<Map<number, string[
           if (controller.signal.aborted) break;
         }
       } finally { clearTimeout(timer); }
+      if (controller.signal.aborted) failure = "timed_out";
       entries = found;
     } else if (process.platform === "darwin") {
       const size = Buffer.alloc(8);
@@ -183,8 +211,8 @@ async function readProcessArguments(pids: number[]): Promise<Map<number, string[
         encoding: "utf8", timeout: 2000, maxBuffer: MAX_OUTPUT,
       });
       entries = JSON.parse(stdout);
-    } else return result;
-    if (!Array.isArray(entries)) return result;
+    } else return { args: result, failure };
+    if (!Array.isArray(entries)) return { args: result, failure: "failed" };
     const requestedPids = new Set(pids);
     for (const entry of entries) {
       if (!Array.isArray(entry) || !requestedPids.has(entry[0])) continue;
@@ -192,8 +220,12 @@ async function readProcessArguments(pids: number[]): Promise<Map<number, string[
       if (Array.isArray(args) && args.length > 0 && args.length <= MAX_ARGS && typeof args[0] === "string" && args[0].length > 0
         && args.every(arg => typeof arg === "string" && !arg.includes("\0"))) result.set(entry[0], args);
     }
-  } catch { /* No OS argv is unknown, never a fallback to flattened ps text. */ }
-  return result;
+  } catch (error) {
+    // No OS argv is unknown, never a fallback to flattened ps text. The measurement says why it's empty.
+    const thrown = error as { killed?: unknown; code?: unknown } | null;
+    failure = thrown?.killed === true || thrown?.code === "ETIMEDOUT" ? "timed_out" : "failed";
+  }
+  return { args: result, failure };
 }
 
 export interface NativeProcessLaunch { argv: string[]; env: Record<string, string> }

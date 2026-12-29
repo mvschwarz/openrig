@@ -2169,7 +2169,7 @@ describe("SessionTransport", () => {
     const transport = createTransport(mockTmux({ sendText }), { agentActivityStore, now: () => now });
     const result = await transport.send("dev-impl@my-rig", "follow-on work");
     expect(result.ok).toBe(true);
-    expect(result.warning).toContain("producer-link: a recent activity hook exists");
+    expect(result.warning).toContain("producer-link: hook received — the latest activity hook reports state unknown for an event 1s ago");
     expect(sendText).toHaveBeenCalledOnce();
   });
 
