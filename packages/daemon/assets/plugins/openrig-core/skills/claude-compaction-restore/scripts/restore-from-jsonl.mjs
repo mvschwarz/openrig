@@ -33,18 +33,21 @@ function stripBinary(text) {
 //    directory without a grant. The compaction folder ignores itself in Git, as the daemon makes it for the maps;
 //    without OpenRig's ignore file there, or a folder it can write, it's
 // 4. the OpenRig home's packet folder.
-// OpenRig's home by the shared rule (openrig-core's hooks/scripts/openrig-home.cjs, inline because a skill's script runs on
-// its own): OPENRIG_HOME, else .openrig in the user's home, where an empty HOME counts as unset and the OS account's home
-// answers. Never /tmp.
-function userHome(env = process.env) {
-  const named = process.platform === "win32" ? (env.USERPROFILE || env.HOME) : env.HOME;
-  if (typeof named === "string" && named.trim() !== "") return named;
+// openrig-home rule (the one copy every file holds unchanged: openrig-core hooks/scripts/openrig-home.cjs; a test compares them)
+function userHomeOf(env = process.env, platform = process.platform) {
+  const home = typeof env.HOME === "string" && env.HOME.trim() !== "" ? env.HOME
+    : platform === "win32" && typeof env.USERPROFILE === "string" && env.USERPROFILE.trim() !== "" ? env.USERPROFILE : "";
+  if (home) return home;
   try { return os.userInfo().homedir || ""; } catch { return ""; }
 }
-function openrigHomeOf(env = process.env) {
-  for (const key of ["OPENRIG_HOME", "RIGGED_HOME"]) if (typeof env[key] === "string" && env[key].trim() !== "") return env[key];
-  return path.join(userHome(env), ".openrig");
+function openrigHomeOf(env = process.env, platform = process.platform) {
+  for (const key of ["OPENRIG_HOME", "RIGGED_HOME"]) {
+    const value = env[key];
+    if (typeof value === "string" && value.trim() !== "") return value;
+  }
+  return path.join(userHomeOf(env, platform), ".openrig");
 }
+// end openrig-home rule
 
 function defaultOutRoot(env = process.env) {
   if (env.OPENRIG_COMPACTION_OUT_ROOT) return env.OPENRIG_COMPACTION_OUT_ROOT;

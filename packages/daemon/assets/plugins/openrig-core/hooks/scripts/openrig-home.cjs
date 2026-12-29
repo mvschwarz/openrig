@@ -1,31 +1,31 @@
 "use strict";
 
-// The one rule for where OpenRig keeps its home, shared by the daemon, the CLI and these hooks. A copy that can't
-// require this file (another plugin's hook, a skill's script, Studio's server) carries the same rule inline, and a test
-// holds the copies to it.
+// The one rule for where OpenRig keeps its home, shared by the daemon, the CLI and these hooks. A file that can't
+// require this one (another plugin's hook, a skill's script, Studio's server, bin-wrapper) carries the marked block below
+// unchanged, and a test compares every copy with it.
 //
-// An empty HOME counts as unset. os.homedir() hands an empty HOME back, and joining ".openrig" to it names a folder in
+// A set, non-empty HOME is the user's home; on Windows, USERPROFILE stands in only when HOME is missing or empty. An empty
+// HOME counts as unset. os.homedir() hands an empty HOME back, and joining ".openrig" to it names a folder in
 // the working directory: a second installation, and a status that calls the real daemon stopped. The OS account
 // database answers instead. Nothing falls back to /tmp, which every user of the machine can write.
 
 const os = require("node:os");
 const path = require("node:path");
 
-/** The user's home folder: HOME (USERPROFILE on Windows) when it holds a path, else the OS account's home. "" only when
- *  the OS reports no home at all. */
-function userHome(env = process.env) {
-  const named = process.platform === "win32" ? (env.USERPROFILE || env.HOME) : env.HOME;
-  if (typeof named === "string" && named.trim() !== "") return named;
+// openrig-home rule (the one copy every file holds unchanged: openrig-core hooks/scripts/openrig-home.cjs; a test compares them)
+function userHomeOf(env = process.env, platform = process.platform) {
+  const home = typeof env.HOME === "string" && env.HOME.trim() !== "" ? env.HOME
+    : platform === "win32" && typeof env.USERPROFILE === "string" && env.USERPROFILE.trim() !== "" ? env.USERPROFILE : "";
+  if (home) return home;
   try { return os.userInfo().homedir || ""; } catch { return ""; }
 }
-
-/** OPENRIG_HOME (legacy RIGGED_HOME) when it holds a path, else .openrig in the user's home. */
-function openrigHome(env = process.env) {
+function openrigHomeOf(env = process.env, platform = process.platform) {
   for (const key of ["OPENRIG_HOME", "RIGGED_HOME"]) {
     const value = env[key];
     if (typeof value === "string" && value.trim() !== "") return value;
   }
-  return path.join(userHome(env), ".openrig");
+  return path.join(userHomeOf(env, platform), ".openrig");
 }
+// end openrig-home rule
 
-module.exports = { userHome, openrigHome };
+module.exports = { userHome: userHomeOf, openrigHome: openrigHomeOf };

@@ -30,16 +30,21 @@ async function readStdin() {
   });
 }
 
-// OpenRig's home by the shared rule in openrig-home.cjs, kept inline because this file is staged on its own: OPENRIG_HOME,
-// else .openrig in the user's home, where an empty HOME counts as unset and the OS account's home answers. Never /tmp.
-function openrigHomeOf(env) {
-  const named = firstString(env.OPENRIG_HOME, env.RIGGED_HOME);
-  if (named) return named;
-  const own = process.platform === "win32" ? (env.USERPROFILE || env.HOME) : env.HOME;
-  let home = typeof own === "string" && own.trim() !== "" ? own : "";
-  if (!home) { try { home = os.userInfo().homedir || ""; } catch { home = ""; } }
-  return path.join(home, ".openrig");
+// openrig-home rule (the one copy every file holds unchanged: openrig-core hooks/scripts/openrig-home.cjs; a test compares them)
+function userHomeOf(env = process.env, platform = process.platform) {
+  const home = typeof env.HOME === "string" && env.HOME.trim() !== "" ? env.HOME
+    : platform === "win32" && typeof env.USERPROFILE === "string" && env.USERPROFILE.trim() !== "" ? env.USERPROFILE : "";
+  if (home) return home;
+  try { return os.userInfo().homedir || ""; } catch { return ""; }
 }
+function openrigHomeOf(env = process.env, platform = process.platform) {
+  for (const key of ["OPENRIG_HOME", "RIGGED_HOME"]) {
+    const value = env[key];
+    if (typeof value === "string" && value.trim() !== "") return value;
+  }
+  return path.join(userHomeOf(env, platform), ".openrig");
+}
+// end openrig-home rule
 
 function parseJson(value) {
   try {

@@ -99,18 +99,21 @@ export function findStudio({ flags = {}, env = process.env, uid = process.getuid
   return { dir: dir ?? pick?.dir ?? null, config: config ?? pick?.config ?? null, ...(!dir && !config && !seen && out ? { notRunning: true } : {}) };
 }
 
-// OpenRig's home by the shared rule (openrig-core's hooks/scripts/openrig-home.cjs, inline because a skill's script runs on
-// its own): OPENRIG_HOME, else .openrig in the user's home, where an empty HOME counts as unset and the OS account's home
-// answers. Never /tmp.
-function userHome(env = process.env) {
-  const named = process.platform === "win32" ? (env.USERPROFILE || env.HOME) : env.HOME;
-  if (typeof named === "string" && named.trim() !== "") return named;
+// openrig-home rule (the one copy every file holds unchanged: openrig-core hooks/scripts/openrig-home.cjs; a test compares them)
+function userHomeOf(env = process.env, platform = process.platform) {
+  const home = typeof env.HOME === "string" && env.HOME.trim() !== "" ? env.HOME
+    : platform === "win32" && typeof env.USERPROFILE === "string" && env.USERPROFILE.trim() !== "" ? env.USERPROFILE : "";
+  if (home) return home;
   try { return os.userInfo().homedir || ""; } catch { return ""; }
 }
-function openrigHomeOf(env = process.env) {
-  for (const key of ["OPENRIG_HOME", "RIGGED_HOME"]) if (typeof env[key] === "string" && env[key].trim() !== "") return env[key];
-  return path.join(userHome(env), ".openrig");
+function openrigHomeOf(env = process.env, platform = process.platform) {
+  for (const key of ["OPENRIG_HOME", "RIGGED_HOME"]) {
+    const value = env[key];
+    if (typeof value === "string" && value.trim() !== "") return value;
+  }
+  return path.join(userHomeOf(env, platform), ".openrig");
 }
+// end openrig-home rule
 
 /** Where setup keeps the reminder specs it registers: --spec-dir, else digests in OpenRig's home. */
 export function digestSpecDir(flags = {}, env = process.env) {
@@ -119,7 +122,7 @@ export function digestSpecDir(flags = {}, env = process.env) {
 
 /** The config of the Studio OpenRig itself runs: <OpenRig's Studio folder>/.runtime/core/studio-ui.json, as Core gives its seats
  *  (OPENRIG_STUDIO_DIR, else <OPENRIG_HOME, else ~/.openrig>/studio). */
-export const coreStudioConfig = (env = process.env, home = userHome(env)) =>
+export const coreStudioConfig = (env = process.env, home = userHomeOf(env)) =>
   path.resolve(env.OPENRIG_STUDIO_DIR || path.join(env.OPENRIG_HOME || env.RIGGED_HOME || path.join(home, ".openrig"), "studio"), ".runtime", "core", "studio-ui.json");
 
 /** What a seat reads when no Studio is running here and none was named: a wait, not a question for the person. */

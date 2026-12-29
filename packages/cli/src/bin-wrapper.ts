@@ -21,10 +21,8 @@ if (process.argv.length > 2 || (process.stdin.isTTY && process.stdout.isTTY)) en
  *  home that doesn't exist yet gets no cache: creating it would change which home a later command picks. */
 function enableCompileCache(): void {
   if (!module.enableCompileCache) return;
-  // An empty HOME counts as unset (the shared rule in openrig-home.cjs, inline because nothing may load yet).
-  let userHome = process.env.HOME?.trim() ? process.env.HOME : "";
-  if (!userHome) { try { userHome = os.userInfo().homedir; } catch { userHome = ""; } }
-  const home = process.env.OPENRIG_HOME || process.env.RIGGED_HOME || path.join(userHome, ".openrig");
+  // The shared home rule, carried here (below) because nothing may load before the cache is on.
+  const home = openrigHomeOf();
   if (!existsSync(home)) return;
   const dir = path.join(home, "run", "compile-cache");
   try {
@@ -34,6 +32,22 @@ function enableCompileCache(): void {
   }
   module.enableCompileCache(dir);
 }
+
+// openrig-home rule (the one copy every file holds unchanged: openrig-core hooks/scripts/openrig-home.cjs; a test compares them)
+function userHomeOf(env = process.env, platform = process.platform) {
+  const home = typeof env.HOME === "string" && env.HOME.trim() !== "" ? env.HOME
+    : platform === "win32" && typeof env.USERPROFILE === "string" && env.USERPROFILE.trim() !== "" ? env.USERPROFILE : "";
+  if (home) return home;
+  try { return os.userInfo().homedir || ""; } catch { return ""; }
+}
+function openrigHomeOf(env = process.env, platform = process.platform) {
+  for (const key of ["OPENRIG_HOME", "RIGGED_HOME"]) {
+    const value = env[key];
+    if (typeof value === "string" && value.trim() !== "") return value;
+  }
+  return path.join(userHomeOf(env, platform), ".openrig");
+}
+// end openrig-home rule
 
 export function resolveBinEntry(invokedPath = process.argv[1], moduleUrl = import.meta.url): string {
   const wrapperPath = invokedPath ? realpathSync(invokedPath) : realpathSync(fileURLToPath(moduleUrl));
