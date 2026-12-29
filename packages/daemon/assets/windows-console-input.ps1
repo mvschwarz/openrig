@@ -1,6 +1,8 @@
 # The pane's shell (-TargetPid) can outlive Codex (-WatchPid) and read any keys left in the console.
+# -WatchStartedAt is the start time of the Codex OpenRig found, as the Windows census read it.
 param([Parameter(Mandatory=$true)][int]$TargetPid,
       [int]$WatchPid = 0,
+      [string]$WatchStartedAt,
       [string]$PayloadFile,
       [ValidateSet('bracketed','codex','codex-clear')][string]$Mode = 'bracketed')
 $ErrorActionPreference = 'Stop'
@@ -11,6 +13,12 @@ try {
   $birth = (Get-Process -Id $TargetPid).StartTime.ToUniversalTime().Ticks
   $readerPid = if ($WatchPid) { $WatchPid } else { $TargetPid }
   $readerBirth = (Get-Process -Id $readerPid).StartTime.ToUniversalTime().Ticks
+  if ($WatchPid) {
+    # Windows may have given Codex's PID to another process. The census reads to the microsecond (10 ticks), PowerShell
+    # to the tick. A missing start time fails here too.
+    $found = [DateTimeOffset]::Parse($WatchStartedAt, [Globalization.CultureInfo]::InvariantCulture).UtcTicks
+    if (($readerBirth - $readerBirth % 10) -ne ($found - $found % 10)) { $phase = 'exited'; throw 'Reader changed' }
+  }
   $text = if ($Mode -eq 'codex-clear') { [char]21 } else { [IO.File]::ReadAllText($PayloadFile, [Text.Encoding]::UTF8) }
   $phase = 'compile'
   Add-Type -TypeDefinition @'

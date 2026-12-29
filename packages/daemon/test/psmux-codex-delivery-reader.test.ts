@@ -23,6 +23,8 @@ const deliver = (psmux: PsmuxAdapter, wrote: () => void = () => {}) =>
   (psmux as unknown as { deliverNativeText: Deliver }).deliverNativeText("%1", "C:/payload.txt", true, wrote, () => {});
 const scriptArgs = () => mocks.execFile.mock.calls[0]?.[1] as string[] | undefined;
 const after = (args: string[] | undefined, name: string) => args?.[args.indexOf(name) + 1];
+// A start time as the Windows census reads it, to the microsecond.
+const STARTED = "2026-12-29T09:05:23.8112630Z";
 
 beforeEach(() => {
   mocks.execFile.mockReset().mockImplementation((_file, _args, _options, done) => done(null, { stdout: "", stderr: "" }));
@@ -32,13 +34,14 @@ beforeEach(() => {
 // When Codex exits, the pane's shell reads the keys it left, and the Enter after them would run them as a command.
 // The typing script can see that only by watching Codex itself (windows-console-input-native.test.ts).
 describe("psmux native delivery to Codex: the script watches Codex, not the pane's shell", () => {
-  // Red when a watched Codex's write also carries the unconfirmed-reader warning.
-  it("passes Codex's process as -WatchPid and the pane's as -TargetPid", async () => {
-    mocks.observe.mockResolvedValue({ panePid: 4100, process: { pid: 7100 }, fingerprint: "f" });
+  // Red when a watched Codex's write also carries the unconfirmed-reader warning, or its start time is left out.
+  it("passes Codex's process and start time as -WatchPid and -WatchStartedAt, and the pane's as -TargetPid", async () => {
+    mocks.observe.mockResolvedValue({ panePid: 4100, process: { pid: 7100, startedAt: STARTED }, fingerprint: "f" });
     expect(await deliver(adapter("codex.exe"))).toEqual({ ok: true });
     expect(after(scriptArgs(), "-Mode")).toBe("codex");
     expect(after(scriptArgs(), "-TargetPid")).toBe("4100");
     expect(after(scriptArgs(), "-WatchPid")).toBe("7100");
+    expect(after(scriptArgs(), "-WatchStartedAt")).toBe(STARTED);
   });
 
   // Not finding Codex isn't finding a shell: the lookup also comes back empty when a process can't be read or Codex was
@@ -67,7 +70,7 @@ describe("psmux native delivery to Codex: the script watches Codex, not the pane
 
   // Red when an unreadable pane command refuses a Codex that was found.
   it("types to a verified Codex when the pane command is unreadable", async () => {
-    mocks.observe.mockResolvedValue({ panePid: 4100, process: { pid: 7100 }, fingerprint: "f" });
+    mocks.observe.mockResolvedValue({ panePid: 4100, process: { pid: 7100, startedAt: STARTED }, fingerprint: "f" });
     const wrote = vi.fn();
     await deliver(adapter(""), wrote);
     expect(after(scriptArgs(), "-Mode")).toBe("codex");
@@ -95,7 +98,7 @@ describe("psmux native delivery to Codex: the script watches Codex, not the pane
   });
 
   it.each([[2, false], [1, true]] as const)("reports input on reader exit according to helper status %i", async (code, inputIssued) => {
-    mocks.observe.mockResolvedValue({ panePid: 4100, process: { pid: 7100 } });
+    mocks.observe.mockResolvedValue({ panePid: 4100, process: { pid: 7100, startedAt: STARTED } });
     mocks.execFile.mockImplementation((_file, args, _options, done) => args.includes("-PayloadFile")
       ? done(Object.assign(new Error("reader exited"), { code, stderr: "Windows console delivery failed at exited;" }))
       : done(null, { stdout: "", stderr: "" }));
@@ -106,7 +109,7 @@ describe("psmux native delivery to Codex: the script watches Codex, not the pane
 
   // Red when the helper's success isn't recorded: a failure after it would read as text not typed.
   it("counts the text as typed once the helper wrote it, when a later step fails", async () => {
-    mocks.observe.mockResolvedValue({ panePid: 4100, process: { pid: 7100 } });
+    mocks.observe.mockResolvedValue({ panePid: 4100, process: { pid: 7100, startedAt: STARTED } });
     type Unchecked = (target: string, text: string, beforeWrite: () => void, bracketed: boolean,
       policy: { beforePaste: () => Promise<void>; afterPaste: () => Promise<void> }) => Promise<unknown>;
     const psmux = adapter("codex") as unknown as { sendTextUnchecked: Unchecked };
@@ -118,7 +121,16 @@ describe("psmux native delivery to Codex: the script watches Codex, not the pane
   });
 
   it("refuses a respawned pane before dispatch", async () => {
-    mocks.observe.mockResolvedValue({ panePid: 4000, process: { pid: 7100 }, fingerprint: "old" });
+    mocks.observe.mockResolvedValue({ panePid: 4000, process: { pid: 7100, startedAt: STARTED }, fingerprint: "old" });
+    const wrote = vi.fn();
+    await expect(deliver(adapter("codex.exe"), wrote)).rejects.toThrow(/no payload submitted/);
+    expect(wrote).not.toHaveBeenCalled();
+    expect(mocks.execFile).not.toHaveBeenCalled();
+  });
+
+  // Without its start time, the helper can't tell the Codex found from a process given its PID later.
+  it("refuses a Codex found without its start time before dispatch", async () => {
+    mocks.observe.mockResolvedValue({ panePid: 4100, process: { pid: 7100 }, fingerprint: "f" });
     const wrote = vi.fn();
     await expect(deliver(adapter("codex.exe"), wrote)).rejects.toThrow(/no payload submitted/);
     expect(wrote).not.toHaveBeenCalled();
@@ -164,6 +176,14 @@ describe("psmux native delivery to Codex: the script watches Codex, not the pane
     await readerFrom([...npmCodex(), row(7300, 4100, "codex.exe", " app-server")]);
     await deliver(adapter("node.exe"));
     expect(after(scriptArgs(), "-WatchPid")).toBe("7100");
+  });
+
+  // Red when the helper is given another link's start time, such as the pane's or npm's launcher's.
+  it("passes the watched Codex's own start time", async () => {
+    await readerFrom(npmCodex().map(link => link.pid === 7100 ? { ...link, startedAt: "2026-01-01T00:00:01.2345670Z" } : link));
+    await deliver(adapter("node.exe"));
+    expect(after(scriptArgs(), "-WatchPid")).toBe("7100");
+    expect(after(scriptArgs(), "-WatchStartedAt")).toBe("2026-01-01T00:00:01.2345670Z");
   });
 
   // Red when the pane's own process is left out of the search.
@@ -254,7 +274,7 @@ describe("psmux native delivery to Codex: the script watches Codex, not the pane
 
   // Codex 0.177.3 read a 61,283-character text (a kernel seat's startup guidance) in 28.3 s, 0.46 ms a character.
   it("gives a long text the time Codex takes to read it, and a short one no more than before", async () => {
-    mocks.observe.mockResolvedValue({ panePid: 4100, process: { pid: 7100 }, fingerprint: "f" });
+    mocks.observe.mockResolvedValue({ panePid: 4100, process: { pid: 7100, startedAt: STARTED }, fingerprint: "f" });
     const limit = async (text: string, psmux = adapter("codex.exe")) => {
       mocks.execFile.mockClear();
       await (psmux as unknown as { sendTextUnchecked: (target: string, text: string, beforeWrite: () => void) => Promise<unknown> })

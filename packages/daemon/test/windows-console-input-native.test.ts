@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { windowsPowerShell } from "../src/domain/windows-executables.js";
+import { readWindowsProcessesStrict } from "../src/domain/windows-process-table.js";
 
 const execFileAsync = promisify(execFile);
 const SCRIPT = join(import.meta.dirname, "../assets/windows-console-input.ps1");
@@ -96,6 +97,13 @@ async function startReader(count: number, delayMs: number, exit = false, shell =
 const deliver = (pid: number, payload: string, extra: string[] = []) => execFileAsync(windowsPowerShell(),
   [...POWERSHELL, SCRIPT, "-TargetPid", String(pid), "-PayloadFile", payload, "-Mode", "codex", ...extra], { windowsHide: true, timeout: 30_000 });
 
+/** A process's start time as OpenRig observes it: the Windows census reads it to the microsecond, PowerShell to 100 ns. */
+async function observedStart(pid: number): Promise<string> {
+  const row = (await readWindowsProcessesStrict()).find(process => process.pid === pid);
+  if (!row?.startedAt) throw new Error(`no census start time for ${pid}`);
+  return row.startedAt;
+}
+
 it.runIf(process.platform === "win32")("codex-clear does not require the console queue to drain", async () => {
   const { pid } = await startReader(0, 0);
   await expect(execFileAsync(windowsPowerShell(), [...POWERSHELL, SCRIPT, "-TargetPid", String(pid), "-Mode", "codex-clear"],
@@ -114,7 +122,7 @@ function Add-Type($TypeDefinition) {
   $reader.Kill()
   $reader.WaitForExit()
 }
-try { & $Script -TargetPid $Target -WatchPid $reader.Id -PayloadFile $Payload -Mode codex }
+try { & $Script -TargetPid $Target -WatchPid $reader.Id -WatchStartedAt ($reader.StartTime.ToUniversalTime().ToString('o')) -PayloadFile $Payload -Mode codex }
 finally { if (-not $reader.HasExited) { $reader.Kill() } }
 exit $LASTEXITCODE
 `);
@@ -168,7 +176,42 @@ it.runIf(process.platform === "win32")("Codex mode fails when the pane's program
 it.runIf(process.platform === "win32")("Codex mode fails when Codex exits under the pane's shell, which reads what it left", async () => {
   const { pid, files, child: codex } = await startReader(0, 0, false, true);
   writeFileSync(files.payload, "x".repeat(60));
-  await expect(deliver(pid, files.payload, ["-WatchPid", String(codex)]))
+  await expect(deliver(pid, files.payload, ["-WatchPid", String(codex), "-WatchStartedAt", await observedStart(codex!)]))
     .rejects.toMatchObject({ code: 1, stderr: expect.stringContaining("failed at exited;") });
   expect(existsSync(files.lastRead)).toBe(true);
+}, 90_000);
+
+// OpenRig passes the start time of the Codex it found. If that Codex exits and Windows gives its PID to another process
+// before the script starts, the process at that PID started at another time: nothing is typed to it.
+it.runIf(process.platform === "win32")("types nothing when the watched process didn't start when the Codex found did", async () => {
+  const { pid, files } = await startReader(1, 0);
+  writeFileSync(files.payload, "x");
+  const observed = await observedStart(pid);
+  // One microsecond off, the census's precision.
+  const other = observed.replace(/\.(\d{7})Z$/, (_match, fraction: string) => {
+    const ticks = Number(fraction);
+    return `.${String(ticks >= 9_999_990 ? ticks - 10 : ticks + 10).padStart(7, "0")}Z`;
+  });
+  expect(other).not.toBe(observed);
+  await expect(deliver(pid, files.payload, ["-WatchPid", String(pid), "-WatchStartedAt", other]))
+    .rejects.toMatchObject({ code: 2, stderr: expect.stringContaining("failed at exited;") });
+  expect(existsSync(files.lastRead)).toBe(false);
+}, 90_000);
+
+// PowerShell reads the same start time to 100 ns, so the script compares the two to the census's microsecond.
+it.runIf(process.platform === "win32")("types to the watched process when it started when the Codex found did", async () => {
+  const text = "x".repeat(5);
+  const { pid, files } = await startReader(text.length, 0);
+  writeFileSync(files.payload, text);
+  await expect(deliver(pid, files.payload, ["-WatchPid", String(pid), "-WatchStartedAt", await observedStart(pid)]))
+    .resolves.toMatchObject({ stderr: "" });
+  await waitFor(() => existsSync(files.lastRead), 30_000);
+}, 90_000);
+
+// Without a start time, the script can't tell the Codex found from a later process given its PID.
+it.runIf(process.platform === "win32")("types nothing when the watched process comes without a start time", async () => {
+  const { pid, files } = await startReader(1, 0);
+  writeFileSync(files.payload, "x");
+  await expect(deliver(pid, files.payload, ["-WatchPid", String(pid)])).rejects.toMatchObject({ code: 2 });
+  expect(existsSync(files.lastRead)).toBe(false);
 }, 90_000);

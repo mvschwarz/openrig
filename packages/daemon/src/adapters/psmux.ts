@@ -502,12 +502,15 @@ export class PsmuxAdapter extends TmuxAdapter {
     if (!windowsCodex && !unconfirmedCodex && (!windowsCommand || ["pwsh", "powershell"].includes(windowsCommand))) return null;
     const codexMode = !!windowsCodex || unconfirmedCodex;
     const pid = await this.getPanePid(target);
-    if (!pid || (windowsCodex && pid !== windowsCodex.panePid)) throw new Error("Windows pane process unavailable; no payload submitted");
+    // The helper checks that the process it watches started when the Codex found did: Windows reuses PIDs.
+    const watchedStart = windowsCodex?.process.startedAt;
+    if (!pid || (windowsCodex && (pid !== windowsCodex.panePid || !watchedStart))) throw new Error("Windows pane process unavailable; no payload submitted");
     if (policy) await policy.beforePaste();
     beforeWrite();
     try {
       await execFileAsync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", CONSOLE_INPUT(),
-        "-TargetPid", String(pid), ...(windowsCodex ? ["-WatchPid", String(windowsCodex.process.pid)] : []), "-PayloadFile", path,
+        "-TargetPid", String(pid), ...(windowsCodex && watchedStart ? ["-WatchPid", String(windowsCodex.process.pid), "-WatchStartedAt", watchedStart] : []),
+        "-PayloadFile", path,
         "-Mode", codexMode ? "codex" : "bracketed"], { windowsHide: true, timeout: 15000 + (codexMode ? length * CONSOLE_INPUT_MS_PER_CHARACTER : 0) });
     } catch (error) {
       const failure = error as { stderr?: string; code?: number };
