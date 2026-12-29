@@ -32,6 +32,7 @@ import {
   inspectCodexThreadSavedRoots,
   type CodexThreadSavedRoots,
 } from "../domain/codex-thread-roots.js";
+import { resolveCodexPrereviewWindowSeconds } from "../domain/readiness-timeout.js";
 
 const CODEX_TYPES = new Set(["codex_id", "codex_last"]);
 const SHELL_COMMANDS = new Set(["bash", "fish", "nu", "sh", "tmux", "zsh"]);
@@ -289,7 +290,7 @@ export class CodexResumeAdapter {
     let correctionWarning: string | undefined;
     const staged = this.options.seatLaunchEnvironment
       // #3703 (Root, 12-08): a failed correction for a selected account home or a wrapper starts with a warning, not a refusal.
-      ? await this.options.seatLaunchEnvironment.command(tmuxSessionName, cmd, { codexCwd: cwd, runtime: "codex", ...(nodeId ? { nodeId } : {}), ...(accountHome !== undefined ? { accountHome } : {}), ...((filesystem ? codexHome : seatCodexHome) ? { codexHome: filesystem ? codexHome : seatCodexHome } : {}), ...(wrapped ? { launchWrapper: wrapped } : {}),
+      ? await this.options.seatLaunchEnvironment.command(tmuxSessionName, cmd, { codexCwd: cwd, runtime: "codex", prereviewWindowSeconds: resolveCodexPrereviewWindowSeconds(), ...(nodeId ? { nodeId } : {}), ...(accountHome !== undefined ? { accountHome } : {}), ...((filesystem ? codexHome : seatCodexHome) ? { codexHome: filesystem ? codexHome : seatCodexHome } : {}), ...(wrapped ? { launchWrapper: wrapped } : {}),
           startOnFailedCorrection: (warning: string) => { correctionWarning = warning; } })
       : launchEnv.length ? `env ${launchEnv.join(" ")} ${cmd}` : cmd;
     if (beforeNativeDispatch && !beforeNativeDispatch()) return { ok: false, code: "attention_required", message: "Selected history changed during Codex resume preparation; no native command was sent." };
