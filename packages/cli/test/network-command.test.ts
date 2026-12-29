@@ -4,7 +4,7 @@ import { Command } from "commander";
 import { Hono } from "hono";
 import Database from "better-sqlite3";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NetworkBindingStore } from "../../daemon/src/domain/network/network-bindings.js";
@@ -1194,6 +1194,23 @@ it("rig network invite's printed same-invitation command reads back, through a P
   const words = shellArgs(unanswered);
   expect(words.slice(0, 4)).toEqual(["rig", "network", "invite", AWKWARD_NAME]);
   expect(words.slice(4)).toEqual(["--id", expect.stringMatching(/^invite-[a-z0-9]+-[a-z0-9]+$/), "--agent", "chatgpt"]);
+});
+
+/** The same, through zsh (the default shell on a Mac) with no startup files: zsh replaces an unquoted word that starts with "=" with a
+ *  command's path (its EQUALS option, on by default), which /bin/sh never does. */
+const zshArgs = (line: string) => execFileSync("/bin/zsh", ["-f", "-c", `printf '%s\\0' ${line}`],
+  { env: { PATH: process.env.PATH ?? "/usr/bin:/bin", TEAM: "EXPANDED", HOME: "/expanded-home" }, encoding: "utf8" }).split("\0").slice(0, -1);
+
+it("rig network invite's printed same-invitation command keeps a word that starts with = as itself, in /bin/sh and in zsh", async () => {
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  const lost = { clientFactory: () => ({ post: async () => { throw new DaemonConnectionError("socket hang up"); } }) as never };
+  await cli({}, lost).parseAsync(["node", "rig", "network", "invite", "=sh", "--id", "=id", "--agent", "codex", "--network", "=team"]);
+  const failure = /To ask for the same one again: (.*)$/m.exec(printed(err))?.[1] ?? "";
+  // Each leading-= word is quoted, so no shell reads it as anything but itself.
+  expect(failure).toBe("rig network invite '=sh' --id '=id' --agent codex --network '=team'");
+  const given = ["rig", "network", "invite", "=sh", "--id", "=id", "--agent", "codex", "--network", "=team"];
+  expect(shellArgs(failure)).toEqual(given);
+  if (existsSync("/bin/zsh")) expect(zshArgs(failure)).toEqual(given);
 });
 
 it("rig network invite never prints this computer's installation key when the account's refusal echoes it", async () => {

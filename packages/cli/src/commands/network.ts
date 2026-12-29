@@ -3,7 +3,7 @@ import { lstatSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { DaemonClient, operatorAuthHeaders, type DaemonResponse } from "../client.js";
 import { renderCaughtTransportError } from "../cli-error.js";
-import { shellWord } from "../cross-host-executor.js";
+import { shellQuote, shellWord } from "../cross-host-executor.js";
 import { getDaemonStatus, getDaemonUrl, daemonStatusGuard, type LifecycleDeps } from "../daemon-lifecycle.js";
 import { resolveSenderSession } from "../sender-identity.js";
 import { realDeps } from "./daemon.js";
@@ -704,7 +704,9 @@ export function inviteWords(d: InviteAnswer, name: string, opId: string): string
 
 /** The command that asks for the same invitation again: its id, its agent, and its network (the enrollment it used, once known),
  *  so it reaches the same network however many this computer is enrolled in. Each argument is quoted for a POSIX shell, so a
- *  copied command passes exactly these words, with nothing in them expanded. */
+ *  copied command passes exactly these words, with nothing in them expanded. A word that starts with "=" is quoted too: zsh, a Mac's
+ *  default shell, replaces an unquoted one with a command's path. */
 function sameInviteCommand(name: string, opId: string, agent?: string, network?: string): string {
-  return `rig network invite ${shellWord(name)} --id ${shellWord(opId)}${agent ? ` --agent ${shellWord(agent)}` : ""}${network ? ` --network ${shellWord(network)}` : ""}`;
+  const word = (s: string) => (s.startsWith("=") ? shellQuote(s) : shellWord(s));
+  return `rig network invite ${word(name)} --id ${word(opId)}${agent ? ` --agent ${word(agent)}` : ""}${network ? ` --network ${word(network)}` : ""}`;
 }
