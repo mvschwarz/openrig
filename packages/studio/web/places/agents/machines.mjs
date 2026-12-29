@@ -192,6 +192,14 @@ async function machineGroup(el, m, route, ctx, signal, fresh = false) {
 
 /** One agent on another machine: its state and About, drawn into the place's main slot, and its Terminal as a tab where home's Core
  *  relays it (ui.terminal: index.mjs terminal()). */
+/** A paired agent's fresh read, taken onto the page's copy: what the read leaves out is over (a usage limit, a sleep: the server sends
+ *  neither once it's gone), so it's taken off too; assigning the new read alone kept it (a woken agent read asleep: CodeRabbit on #5747).
+ *  @param {any} a @param {any} now */
+export function takeFresh(a, now) {
+  for (const k of ["usageLimit", "sleep"]) if (!Object.hasOwn(now, k)) delete a[k];
+  Object.assign(a, now);
+  return a;
+}
 export async function machineAgent(el, route, ctx, signal, ui) {
   const { machine, seat } = /** @type {{ machine: string, seat: string }} */ (parseMachineAgent(route.agent));
   // One-click copy for the step's command (the kit's copy.mjs), wired once per page element.
@@ -281,7 +289,7 @@ export async function machineAgent(el, route, ctx, signal, ui) {
   const freshState = () => Promise.resolve(ctx.api(`/api/places/machines/${encodeURIComponent(machine)}/agents`, { signal, fresh: true })).then((/** @type {any} */ d) => {
     const now = !signal.aborted && d?.ok !== false && Array.isArray(d?.agents) ? d.agents.find((/** @type {any} */ x) => x?.seat === seat) : null;
     // A limit that's over is absent from the new read, so it's taken off too (assigning the new read alone would keep it).
-    if (now) { if (!Object.hasOwn(now, "usageLimit")) delete a.usageLimit; Object.assign(a, now); chip(); drawLimit(); }
+    if (now) { takeFresh(a, now); chip(); drawLimit(); }
   }).catch(() => {});
   const stateTick = setInterval(() => { if (globalThis.document?.visibilityState !== "hidden") void freshState(); }, PAIRED_STATE_MS);
   signal.addEventListener("abort", () => clearInterval(stateTick), { once: true });

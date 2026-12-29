@@ -429,3 +429,14 @@ test("another machine's agent: a send typed at this computer by someone else rea
   assert.equal(sentBy({ from: "me", text: `From human@host, through Studio:\nHi.${TALK_TAIL}` }, null).byName, AT_THIS_COMPUTER, "typedAs unknown: still never the address");
   assert.equal(sentBy({ from: "me", text: `From human@host, through Studio:\nHi.${TALK_TAIL}` }, "human@host").byName, undefined, "the viewer's own: no label");
 });
+
+// CodeRabbit on #5747: a paired agent's refresh takes off what the fresh read leaves out (a limit that's over, a sleep that ended), so a
+// woken agent never reads asleep from the earlier read.
+test("a paired agent's refresh: a sleep or a limit the fresh read leaves out is taken off; one it carries is kept", async () => {
+  const { takeFresh } = await import("../web/places/agents/machines.mjs");
+  const a = { seat: "s@r", state: "exited", sleep: { state: "asleep" }, usageLimit: { resetsAt: "x" } };
+  takeFresh(a, { seat: "s@r", state: "running" });
+  assert.equal(a.state, "running"); assert.equal("sleep" in a, false, "woken: no sleep kept"); assert.equal("usageLimit" in a, false);
+  takeFresh(a, { seat: "s@r", state: "exited", sleep: { state: "wake_failed" } });
+  assert.deepEqual(a.sleep, { state: "wake_failed" }, "a fresh sleep is kept");
+});
