@@ -110,3 +110,17 @@ test("the queue request: no write where this Studio makes none; Core's refusal o
   const r3 = await down.req("/api/studio/agents/helper%40team/wake-request", { method: "POST", body });
   assert.equal(r3.status, 502); assert.equal((await r3.json()).unknown, true, "Core's own 5xx stays unknown");
 });
+
+// CodeRabbit on #5747: a proposal's context line can be longer than 600 characters (a 400-character folder under its root and a 160-character
+// title); the host bounds the line and the words together at 4,000, so the page keeps any line that fits, and the queue request carries it.
+test("through the page's api: a refusal keeps a long context line, up to the host's own bound", async (t) => {
+  const realFetch = globalThis.fetch; t.after(() => { globalThis.fetch = realFetch; });
+  globalThis.document = globalThis.document ?? { cookie: "" };
+  const { api } = await import("../web/shell/api.mjs");
+  for (const [n, kept] of [[601, true], [3999, true], [4001, false]]) {
+    const about = `About proposed slice (/home/projects/${"p".repeat(n - 40)})\n\n`.slice(0, n);
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, asleep: true, cantWake: true, update: true, about, why: "Not sent." }), { status: 409, headers: { "content-type": "application/json" } });
+    const s = await api("/api/studio/agents/helper%40team/send", { method: "POST", body: { text: "x" } });
+    assert.equal(s.about === about, kept, `${n} characters: ${kept ? "kept" : "not kept"}`);
+  }
+});
