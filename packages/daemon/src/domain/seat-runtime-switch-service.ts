@@ -7,6 +7,7 @@ import { piSeatPaths } from "../adapters/pi-runner-protocol.js";
 import { readSeatEffort } from "./seat-effort.js";
 import { claudeSeatTokenRefProblem, claudeSeatTokenFileProblem, type ClaudeSeatTokenRef } from "./claude-seat-token.js";
 import { isolatedClaudeAccountProblem } from "./claude-credential-precedence.js";
+import os from "node:os";
 import nodePath from "node:path";
 import fs from "node:fs";
 import { RUNTIME_HOME_VAR, seatRuntimeHome } from "./seat-runtime-home.js";
@@ -54,7 +55,8 @@ import { savedProjectionEntry } from "./projection-planner.js";
 import { planRuntimeSwitchMaterials, type RuntimeSwitchMaterials, type RuntimeSwitchMaterialsInput, type SwitchRuntime } from "./runtime-switch-materials.js";
 import { terminatePaneInPlace } from "./pane-cutover.js";
 import { verifyAgentExitedToShell, type NativeProcessLister } from "./native-process-lineage.js";
-import { inspectStartupStagedText, settleOwnStartupPaste, STARTUP_SUBMIT_CAPTURE_LINES, STARTUP_SUBMIT_RETRIES, waitForClaudeInputBox } from "./startup-submission-evidence.js";
+import { inspectStartupStagedText, settleOwnStartupPaste, STARTUP_SUBMIT_CAPTURE_LINES, STARTUP_SUBMIT_EVIDENCE_WAIT_MS, STARTUP_SUBMIT_RETRIES, waitForClaudeInputBox } from "./startup-submission-evidence.js";
+import { findNativeRecord } from "./native-session-history.js";
 import { SEAT_FOLDER_ENV_NAMES, recordSeatFolderEnvInSession, seatFolderEnvWarning, seatFolderEnvWarningIn } from "./seat-launch-environment.js";
 import { classifyPaneActivity, screenWithoutPromptSuggestion } from "./session-transport.js";
 
@@ -243,6 +245,9 @@ const PI_ACCOUNT_COSTS = [
   "A failed switch can leave the successor's prepared state directory under account-switches.",
   "Pi account-home changes; single-pane seats only.",
 ];
+
+/** How often the confirmation wait looks at the successor's input box for a handover drawn late: every this many polls. */
+const HANDOVER_RECHECK_POLLS = 5;
 
 export class SeatRuntimeSwitchService {
   private readonly now: () => Date;
@@ -609,6 +614,10 @@ export class SeatRuntimeSwitchService {
         "Then wait for OpenRig's activation message. If you can't carry on (an unusable model, a login or permission problem), don't confirm; the switch then stops and the current occupant keeps the seat.",
       ].join("\n"),
     ].filter(Boolean).join("\n\n");
+    // The Claude home the successor runs with, as its launch sets it below: the chosen account's, else the seat's own, else the daemon's.
+    const successorClaudeHome = target === "claude-code" ? (ctx.input.accountHome
+      ?? rigRepo.getEffectiveSeatEnv(node.id, changesPiRuntime || ctx.input.accountHome === undefined)[RUNTIME_HOME_VAR["claude-code"]]
+      ?? (process.env[RUNTIME_HOME_VAR["claude-code"]] || nodePath.join(os.homedir(), ".claude"))) : undefined;
     const launcher = new SuccessorSessionLauncher(tmux, this.deps.discoveryRepo, {
       sessionEnv: this.deps.sessionEnv, runtimeSessionEnv: this.deps.runtimeSessionEnv, runtimeAdapters: this.deps.runtimeAdapters,
       tmuxOptionDefaults: this.deps.tmuxOptionDefaults, readinessTimeoutMs: this.deps.readinessTimeoutMs, sleep: this.deps.sleep,
@@ -678,12 +687,18 @@ export class SeatRuntimeSwitchService {
     // The handover is a fresh Claude's first input, so it gets startup's protections: wait for Claude's input box before
     // the paste, and after the Enter, a guarded Enter while the composer still holds exactly the handover.
     const claudeSuccessor = target === "claude-code";
+    // Whether Claude took the handover, by its own record: the conversation it saves under the successor's id once it takes a
+    // prompt, in the home the successor was launched with. (Its UserPromptSubmit hook can't say: until the switch commits, the
+    // successor's generation isn't registered, so its activity posts are refused as pending.)
+    const handoverCheck = claudeSuccessor && !launch.firstInput
+      ? { taken: this.handoverTaken(successorClaudeHome, launch.resumeType === "claude_id" ? launch.resumeToken : undefined), retriesLeft: STARTUP_SUBMIT_RETRIES }
+      : null;
     if (!launch.firstInput) {
       const drawnPane = successorPane;
       if (claudeSuccessor && drawnPane) await waitForClaudeInputBox(() => tmux.capturePaneScreen(drawnPane), this.sleep);
       const entered = await this.sendRuntimeInput(row.staging_session, packet, target);
       if (!entered.ok) return abandon(`The handover couldn't be submitted to the successor: ${entered.message}.`);
-      if (claudeSuccessor) await this.submitStagedHandover(row.staging_session, packet);
+      if (handoverCheck) await this.submitStagedHandover(row.staging_session, packet, handoverCheck);
     }
 
     // 3. Wait for the confirmation (P2's evidence), bounded.
@@ -709,6 +724,7 @@ export class SeatRuntimeSwitchService {
     let confirmation: { note: string; at: string } | null = null;
     let askSeen: { askId: string; askedOf: string } | null = null;
     let askOpen = false;
+    let polls = 1;
     while (!confirmation) {
       const current = db.prepare("SELECT phase, confirmation_note, confirmed_at FROM seat_runtime_switches WHERE id = ?").get(id) as Pick<SwitchRow, "phase" | "confirmation_note" | "confirmed_at">;
       if (current.phase === "confirmed" && current.confirmation_note && current.confirmed_at) { confirmation = { note: current.confirmation_note, at: current.confirmed_at }; break; }
@@ -732,6 +748,13 @@ export class SeatRuntimeSwitchService {
           setDeadline(this.now().getTime() + timeoutMs);
         }
       }
+      // A handover drawn after the submit's look (Claude still starting when it was typed, its Enter lost) is exactly in the input
+      // box, unsent: the same guarded Enter, from the same few, while no question is open and Claude's record doesn't show it
+      // taken. Read each poll for startup's window, then every few polls; never pasted again.
+      if (handoverCheck && handoverCheck.retriesLeft > 0 && !askOpen && handoverCheck.taken() !== true
+        && (polls++ <= Math.ceil(STARTUP_SUBMIT_EVIDENCE_WAIT_MS / pollMs) || polls % HANDOVER_RECHECK_POLLS === 0)) {
+        await this.enterStagedHandover(row.staging_session, packet, handoverCheck);
+      }
       if (this.now().getTime() >= deadline) {
         const screen = successorPane ? await tmux.capturePaneScreen(successorPane).catch(() => null) : null;
         const tail = screen?.trim().split("\n").slice(-6).join("\n");
@@ -753,7 +776,11 @@ export class SeatRuntimeSwitchService {
           : OPEN_ASK_STATES.has(askState) ? ` Its permission question (${askSeen.askId}), ${askedPlace(askSeen.askedOf)}, was still open when the switch stopped, so it's withdrawn.`
           : ` Its permission question (${askSeen.askId}), ${askedPlace(askSeen.askedOf)}, was closed, and the successor didn't confirm within ${Math.round(timeoutMs / 1000)} s after that.`;
         const within = askSeen ? "in time" : `within ${Math.round(timeoutMs / 1000)} s`;
-        return abandon(`The ${target} successor didn't confirm the handover ${within}, so it isn't shown able to carry on.${asked}${atPrompt}${staged ? " The handover was still in its input, unsent." : ""}${tail ? ` Its screen ended with:\n${tail}` : ""}`);
+        // What Claude's own record showed of the handover: taken (submitted, then not confirmed), not taken, or not readable.
+        const took = handoverCheck ? handoverCheck.taken() : null;
+        const record = !handoverCheck ? "" : took === true ? " Claude's record shows it took the handover; it didn't confirm."
+          : took === false ? " Claude's record shows it hadn't taken the handover." : " Whether Claude took the handover couldn't be read from its record.";
+        return abandon(`The ${target} successor didn't confirm the handover ${within}, so it isn't shown able to carry on.${asked}${atPrompt}${staged ? " The handover was still in its input, unsent." : ""}${record}${tail ? ` Its screen ended with:\n${tail}` : ""}`);
       }
       const probe = await tmux.probeSession(row.staging_session).catch(() => ({ state: "unknown" as const }));
       if (probe.state === "absent") return abandon(`The ${target} successor's session ended before it confirmed the handover.`);
@@ -958,20 +985,42 @@ export class SeatRuntimeSwitchService {
     try { return await this.deps.tmuxAdapter.capturePaneContent(session, STARTUP_SUBMIT_CAPTURE_LINES); } catch { return null; }
   }
 
-  /** Startup's check after its Enter: tmux accepting Enter doesn't prove Claude submitted a large paste. While the
-   *  composer still holds exactly the handover, read again just before each key, a bare Enter goes in, at most
-   *  STARTUP_SUBMIT_RETRIES times. Nothing is pasted again, and any other screen is left alone. Observation only: the
-   *  successor's confirmation stays the evidence. */
-  private async submitStagedHandover(session: string, handover: string): Promise<void> {
+  /** Whether Claude took the handover, read from the conversation it saves under `id` once it takes a prompt: true when it's
+   *  there; false when its projects folder reads and the conversation isn't in it; null when neither can be said (no id, or
+   *  a record that can't be read). */
+  private handoverTaken(home: string | undefined, id: string | undefined): () => boolean | null {
+    const conversation = id?.trim();
+    return () => {
+      if (!home || !conversation) return null;
+      const found = findNativeRecord(home, "claude-code", conversation);
+      if (found === "unknown") return null;
+      if (found !== "absent") return true;
+      try { return fs.statSync(nodePath.join(home, "projects")).isDirectory() ? false : null; } catch { return null; }
+    };
+  }
+
+  /** Startup's check after its Enter: tmux accepting Enter doesn't prove Claude submitted the paste. A box still holding
+   *  exactly the handover gets the guarded Enter. An empty box can be a paste not drawn yet whose Enter was lost, so the
+   *  confirmation wait looks at it again (each poll for startup's STARTUP_SUBMIT_EVIDENCE_WAIT_MS, then every few) while it
+   *  also watches for the successor's question and confirmation. Nothing is pasted again, and a screen that doesn't hold
+   *  exactly the handover gets no key. Observation only: the successor's confirmation stays the evidence. */
+  private async submitStagedHandover(session: string, text: string, handover: { taken: () => boolean | null; retriesLeft: number }): Promise<void> {
     await this.sleep(200);
     const first = await this.readComposer(session);
     if (!first?.trim()) return;
-    let { state } = await settleOwnStartupPaste(() => this.readComposer(session), first, handover, "claude-code", this.sleep);
-    for (let retries = 0; state === "staged" && retries < STARTUP_SUBMIT_RETRIES; retries++) {
-      if (inspectStartupStagedText(await this.readComposer(session), handover, "claude-code") !== "staged") return;
+    const { state } = await settleOwnStartupPaste(() => this.readComposer(session), first, text, "claude-code", this.sleep);
+    if (state === "staged") await this.enterStagedHandover(session, text, handover);
+  }
+
+  /** The guarded Enter: while the composer still holds exactly the handover and Claude's record doesn't show it taken, read
+   *  again just before each key, and a bare Enter goes in, from the switch's few (STARTUP_SUBMIT_RETRIES in all). */
+  private async enterStagedHandover(session: string, text: string, handover: { taken: () => boolean | null; retriesLeft: number }): Promise<void> {
+    while (handover.retriesLeft > 0) {
+      if (handover.taken() === true) return;
+      if (inspectStartupStagedText(await this.readComposer(session), text, "claude-code") !== "staged") return;
+      handover.retriesLeft--;
       if (!(await this.deps.tmuxAdapter.sendKeys(session, ["Enter"])).ok) return;
       await this.sleep(200);
-      state = inspectStartupStagedText(await this.readComposer(session), handover, "claude-code");
     }
   }
 

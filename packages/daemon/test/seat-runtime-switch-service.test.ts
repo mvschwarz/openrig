@@ -2909,6 +2909,75 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
       expect(typed.filter((t) => t.target.startsWith("openrig-switch-"))).toHaveLength(1);
     });
 
+    // An input box that reads empty after the Enter can be a handover not drawn yet (Claude still starting, its Enter lost) or
+    // one Claude took. Claude's own record (the conversation it saves under the successor's id) tells them apart; the handover
+    // is never typed twice, and a box that doesn't hold exactly the handover gets no key.
+    describe("when the input box reads empty after the Enter", () => {
+      const CONVERSATION = "11111111-2222-4333-8444-555555555555";
+      let claudeHome: string;
+      beforeEach(() => {
+        claudeHome = fs.mkdtempSync(path.join(os.tmpdir(), "switch-claude-"));
+        fs.mkdirSync(path.join(claudeHome, "projects", "-work"), { recursive: true });
+        vi.stubEnv("CLAUDE_CONFIG_DIR", claudeHome);
+      });
+      afterEach(() => { vi.unstubAllEnvs(); fs.rmSync(claudeHome, { recursive: true, force: true }); });
+      const claudeTakes = () => fs.writeFileSync(path.join(claudeHome, "projects", "-work", `${CONVERSATION}.jsonl`), "{}\n");
+
+      it("a delayed start: a handover Claude draws only after the Enter gets the guarded Enter, and is typed once", async () => {
+        let reads = 0;
+        // Blank while Claude draws its first screen, then an empty box, then the handover drawn in it, unsent.
+        composer = () => enters >= 2 ? drawn() : ++reads <= 2 ? "" : reads <= 4 ? drawn() : drawn(handover());
+        const svc = service();
+        confirmsAfterEnter(svc, 2);
+        expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "limit", confirmTimeoutMs: 10_000 })).toMatchObject({ ok: true, changed: true });
+        expect(enters).toBe(2);
+        expect(typed.filter((t) => t.target.startsWith("openrig-switch-"))).toHaveLength(1);
+      });
+
+      it("a handover drawn after the submit's looks still gets the guarded Enter while the switch waits", async () => {
+        let reads = 0;
+        // Past the wait's first, per-poll window (8 polls at 1 s): found by its later, every-fifth-poll look.
+        composer = () => enters >= 2 ? drawn() : ++reads <= 10 ? drawn() : drawn(handover());
+        const svc = service();
+        confirmsAfterEnter(svc, 2);
+        expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "limit", confirmTimeoutMs: 60_000 })).toMatchObject({ ok: true, changed: true });
+        expect(enters).toBe(2);
+        expect(typed.filter((t) => t.target.startsWith("openrig-switch-"))).toHaveLength(1);
+      });
+
+      it("taken and awaiting its confirmation: no further key once Claude's record shows it took the handover, whatever the box shows", async () => {
+        let reads = 0;
+        // Claude took it (its conversation is saved); the box later shows the same text, as a person's retyping would.
+        composer = () => { if (++reads === 1) { claudeTakes(); return drawn(); } return drawn(handover()); };
+        const svc = service();
+        let sleeps = 0;
+        onSleep = () => {
+          const row = openSwitch();
+          if (row?.phase !== "preparing" || ++sleeps < 40) return;
+          svc.confirm({ seatRef: SEAT, switchId: row.id, note: "carrying on", actorSession: SEAT, generation: row.successor_generation });
+        };
+        expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "limit", confirmTimeoutMs: 60_000 })).toMatchObject({ ok: true, changed: true });
+        expect(enters).toBe(1);
+        expect(typed.filter((t) => t.target.startsWith("openrig-switch-"))).toHaveLength(1);
+      });
+
+      it("a truthful timeout: says Claude's record shows it hadn't taken the handover, and types it once", async () => {
+        composer = () => drawn();
+        const result = await service().setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "limit", confirmTimeoutMs: 10_000 });
+        expect(result).toMatchObject({ ok: false, committed: false });
+        expect((result as { message: string }).message).toContain("within 10 s, so it isn't shown able to carry on. Claude's record shows it hadn't taken the handover.");
+        expect(enters).toBe(1);
+        expect(typed.filter((t) => t.target.startsWith("openrig-switch-"))).toHaveLength(1);
+      });
+
+      it("a truthful timeout after Claude took it: says so, without a second key", async () => {
+        composer = () => { claudeTakes(); return drawn(); };
+        const result = await service().setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "limit", confirmTimeoutMs: 10_000 });
+        expect((result as { message: string }).message).toContain("Claude's record shows it took the handover; it didn't confirm.");
+        expect(enters).toBe(1);
+      });
+    });
+
     it("leaves a Codex successor's handover as it was: no look and one Enter", async () => {
       db.prepare("UPDATE nodes SET runtime = 'claude-code', codex_config_profile = NULL WHERE id = ?").run(nodeId);
       const svc = service();
