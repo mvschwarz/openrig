@@ -607,6 +607,35 @@ it.each([false, true])('a readable report of a compaction after a low-sample sto
   expect(compacts(f)).toHaveLength(0);
 });
 
+it.each([false, true])('reports of compactions before and after a low-sample stop, both readable by the next poll: the later one retires the recovery (restart=%s)', async (restart) => {
+  const f = fixture(); const {e} = await heldMap(f);
+  f.advance(POLL); const compactedAt = f.now();
+  await e.maybeAutoCompact(low);
+  expect(e.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'below_threshold_while_prepared'});
+  // Both reports are recorded before the next poll: the reader's earliest one is the compaction before the stop.
+  f.advance(POLL);
+  f.signals.push({observedAt: compactedAt, generation: 'generation-one'}, {observedAt: f.now(), generation: 'generation-one'});
+  const d = restart ? f.daemon() : e;
+  for (let i = 0; i < 4; i++) { f.advance(POLL); await d.maybeAutoCompact(low); }
+  for (let i = 0; i < 3; i++) { f.advance(POLL); await tick(f.daemon()); }
+  expect(sequences(f)).toEqual({boundaries: 0, restores: 0, audits: 0});
+  expect(compacts(f)).toHaveLength(0);
+});
+
+it('a cancelled own-compaction restore still reads /compact not sent after a restart, and holds automatic preparation off', async () => {
+  const f = fixture(); const {e} = await ownCompaction(f);
+  expect(e.getOwedRestore(seat)).toMatchObject({stage: 'turn_boundary'});
+  e.cancelPreparation(seat);
+  expect(e.getPreparationState(seat)).toMatchObject({status: 'stopped', compact: 'not_sent'});
+  const restarted = f.daemon(); await tick(restarted);
+  expect(restarted.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'compaction_cancelled', compact: 'not_sent'});
+  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 3);
+  const sent = f.writes.length;
+  await restarted.maybeAutoCompact(high);
+  expect(f.writes.length).toBe(sent);
+  expect(compacts(f)).toHaveLength(0);
+});
+
 it('a restore after a seat compacts on its own takes an older attempt\'s unconfirmed receipt with the watch it consumes, after a restart', async () => {
   const f = fixture(); const e = await compact(f);
   const older = recordOf(e);

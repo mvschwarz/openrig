@@ -835,12 +835,14 @@ function watchedOperatorRequest(watch: LateCompactSignalWatch, manual: ManualCom
 }
 
 /** The stopped attempt a cancel leaves for one that ended unconfirmed: its /compact was submitted, so it is never retried, and
- *  a stopped attempt is passed over by every poll (its map stays where it is). */
+ *  a stopped attempt is passed over by every poll (its map stays where it is). After a seat that compacted on its own, no
+ *  /compact was sent, and it still reads not sent. */
 function cancelledUnconfirmedAttempt(record: CompactionRecord, now: number): PreparationAttempt {
   return {
     attemptId: record.attemptId, occupantGeneration: record.occupantGeneration, mapPath: record.mapPath, marker: record.marker,
     mode: record.mode, status: "stopped", reason: "compaction_cancelled", cancelled: true, stoppedAt: now,
-    delivery: record.delivery === "pending" ? "uncertain" : record.delivery, compact: "submitted_unconfirmed", sends: record.sends,
+    delivery: record.delivery === "pending" ? "uncertain" : record.delivery,
+    compact: record.restoreCarry?.compactedOnItsOwn ? "not_sent" : "submitted_unconfirmed", sends: record.sends,
     deadlineAt: null, policyWasEnabled: true, preparationRoot: record.preparationRoot, controller: new AbortController(),
     compactInstruction: record.compactInstruction,
     ...(record.compactWriteAt !== undefined ? { compactWriteAt: record.compactWriteAt } : {}),
@@ -3356,10 +3358,11 @@ export class ClaudeCompactionEnforcer {
     this.pendingStageGeneration.set(sessionName, attempt.occupantGeneration);
   }
 
-  /** #5084: the seat's own report that it compacted after this attempt began, from this attempt's occupant, or null. */
-  private ownCompactionSince(session: string, attempt: PreparationAttempt): CompactSignal | null {
-    return attempt.startedAt === undefined ? null : this.matchingCompactSignal(session,
-      { attemptId: attempt.attemptId, writeAt: attempt.startedAt, generation: attempt.occupantGeneration, sessionId: null, transcriptPath: null });
+  /** #5084: the seat's own report that it compacted after this attempt began (or after `sinceMs`), from this attempt's occupant,
+   *  or null. */
+  private ownCompactionSince(session: string, attempt: PreparationAttempt, sinceMs = attempt.startedAt): CompactSignal | null {
+    return sinceMs === undefined ? null : this.matchingCompactSignal(session,
+      { attemptId: attempt.attemptId, writeAt: sinceMs, generation: attempt.occupantGeneration, sessionId: null, transcriptPath: null });
   }
 
   /** An attempt whose map is complete, or that needs none (--skip-map), and whose seat has since compacted on its own ends
@@ -3390,9 +3393,10 @@ export class ClaudeCompactionEnforcer {
     if (!skipMap && !this.mapReady(attempt)) return false;
     const signal = this.ownCompactionSince(session, attempt);
     if (!signal) return false;
-    // The earliest readable report is of a compaction after the stop: the seat compacted again since, so the map no longer
-    // restores the context it was written for. Retired as a known mismatch is; an unreadable report keeps the recovery.
-    if (late && signal.observedAt > attempt.stoppedAt!) {
+    // A readable report of a compaction after the stop: the seat compacted again since, so the map no longer restores the
+    // context it was written for. Retired as a known mismatch is; an unreadable report keeps the recovery. The reader gives the
+    // earliest report, which an earlier readable one would be, so a later one is asked for on its own.
+    if (late && (signal.observedAt > attempt.stoppedAt! || this.ownCompactionSince(session, attempt, attempt.stoppedAt! + 1))) {
       this.retireLateRecovery(session, attempt, "later compaction");
       return false;
     }
