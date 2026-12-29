@@ -502,6 +502,24 @@ function projectForExternal<T>(row: T, view: ExternalView): T {
   // The daemon's custody advisory names the target in its target and its message.
   const advisory = fields.handoffAdvisory as { target?: unknown } | null | undefined;
   if (advisory && typeof advisory === "object" && !shows(advisory.target)) delete fields.handoffAdvisory;
+  // Closed-note advice names its successor and closer in both fields and prose. Rebuild from visible facts.
+  if (Array.isArray(fields.advisories)) fields.advisories = fields.advisories.map((value: unknown) => {
+    const advice = structured(value);
+    if (advice.code !== "note_without_wake" || typeof advice.closedState !== "string") return value;
+    const successor = typeof advice.successor === "string" && shows(advice.successor) ? advice.successor : undefined;
+    const closedBy = typeof advice.closedBy === "string" && names(advice.closedBy) ? advice.closedBy : null;
+    if (successor === advice.successor && closedBy === advice.closedBy) return value;
+    const projected: Record<string, unknown> = { ...advice, closedBy };
+    if (successor === undefined) delete projected.successor;
+    const closing = closedBy && typeof advice.closedAt === "string"
+      ? `Closed by ${closedBy} at ${advice.closedAt}. `
+      : advice.closedBy === null && advice.closedAt === null ? "Closing actor and time are unknown. " : "The closer is unavailable in this view. ";
+    projected.message = `${advice.qitemId} is closed (${advice.closedState}). ${closing}`
+      + "The note was recorded in its history only; this update notified no one. "
+      + (successor ? `Recorded successor: ${successor} (not checked for reachability or current ownership). ` : "")
+      + 'To follow up, check the current address and host, then use rig send <session> "<message>", or rig queue create --destination <session> --summary "<what they need>" --body-file <file>.';
+    return projected;
+  });
   // Who owes the next step, only when that's the row's own destination; a blocker's id, owner and state never.
   const waiting = fields.waiting as { owner?: unknown; state?: unknown } | null | undefined;
   if (waiting && typeof waiting === "object") {
