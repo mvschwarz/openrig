@@ -471,7 +471,7 @@ Examples:
   /** Pass the selected project identity so the daemon resolves the same catalog mission, not the workspace's copy. */
   function selectedWork(result: WorkInstallPlan): WorldWork | undefined {
     const position = result.position;
-    if (!position.missionRoot) return undefined;
+    if (!position.missionRoot || !position.mission) return undefined;
     if (!position.sliceRoot) return { limit: "the profile route needs a slice as well as the mission; pass --slice" };
     const store = new ConfigStore();
     const real = (path: string) => { try { return realpathSync(path); } catch { return resolve(path); } };
@@ -481,12 +481,12 @@ Examples:
     const sliceRoot = real(position.sliceRoot);
     if (position.projectId) {
       if (dirname(sliceRoot) !== join(missionRoot, "slices")) return { limit: "the profile route needs a conventional mission/slices/<slice> layout" };
-      return { project: position.projectId, mission: basename(missionRoot), slice: basename(sliceRoot) };
+      return { project: position.projectId, mission: position.mission, slice: basename(sliceRoot) };
     }
     const readable = real(position.projectRoot) === workspaceRoot && slicesRoot === join(workspaceRoot, "missions")
       && dirname(missionRoot) === slicesRoot && dirname(sliceRoot) === join(missionRoot, "slices");
     return readable
-      ? { mission: basename(missionRoot), slice: basename(sliceRoot) }
+      ? { mission: position.mission, slice: basename(sliceRoot) }
       : { limit: `the profile route reads missions only under ${join(workspaceRoot, "missions")}, and the selected mission is at ${missionRoot}` };
   }
 

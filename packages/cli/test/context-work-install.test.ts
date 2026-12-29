@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { Command } from "commander";
@@ -685,6 +685,16 @@ install:
         if (saved === undefined) delete process.env["OPENRIG_WORKSPACE_SLICES_ROOT"];
         else process.env["OPENRIG_WORKSPACE_SLICES_ROOT"] = saved;
       }
+    });
+
+    it("delivers a linked mission using the selected name rather than its target's basename", async () => {
+      alphaWithWorlds("    - ref: work-world\n      profiles: { claude: work-guided }\n");
+      daemon.packs.push("work-world");
+      symlinkSync(join(alphaRoot, "missions", "alpha-active"), join(alphaRoot, "missions", "release"), "dir");
+      const result = await deliver("--mission", "release", "--slice", "01-live-work", "--json");
+      expect(result.exitCode).toBeUndefined();
+      expect(profileRequests().find(request => request.ref === "work-world")).toMatchObject({ mission: "release" });
+      expect(worldsOf(result.logs).find(entry => entry.ref === "work-world")!.pieces[0]?.text).toContain("on release/01-live-work");
     });
 
     it("passes catalog work to the declared profile, while a mission without a slice is still named as the limit", async () => {

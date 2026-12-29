@@ -31,8 +31,7 @@ import { SettingsStore, resolveLegacyTopologyRigsRoot } from "../domain/user-set
 import { traceTopologyChain } from "../domain/topology-trace.js";
 import { RecapWriteError, writeSeatRecapAt } from "../domain/context-packs/seat-recap-store.js";
 import { resolveLibraryAddress } from "../domain/context-packs/library-address.js";
-import { catalogRigClaims, ProjectReadError, selectCatalogProject } from "../domain/workspace/project-catalog.js";
-import { declaredMissionsRoot } from "../domain/workspace/project-read.js";
+import { catalogRigClaims, ProjectReadError, projectMissionsRoot, selectCatalogProject } from "../domain/workspace/project-catalog.js";
 
 interface ComposeBody {
   outRef?: string;
@@ -410,7 +409,8 @@ export function contextPacksRoutes(): Hono {
     if (requiredProfileContext.has("seat") && (!rig || !seat)) {
       return c.json({ error: "profile_context_missing", message: `profile '${selectedProfile!.id}' needs seat context; pass both rig and seat` }, 400);
     }
-    if (["project", "mission", "slice"].some((source) => requiredProfileContext.has(source as "project" | "mission" | "slice")) && (!mission || !slice)) {
+    const requiresWorkContext = ["project", "mission", "slice"].some((source) => requiredProfileContext.has(source as "project" | "mission" | "slice"));
+    if (requiresWorkContext && (!mission || !slice)) {
       return c.json({ error: "profile_context_missing", message: `profile '${selectedProfile!.id}' needs situated project/mission/task context; pass both mission and slice` }, 400);
     }
     if (slice !== undefined && mission === undefined) {
@@ -419,10 +419,14 @@ export function contextPacksRoutes(): Hono {
     if (slice !== undefined && !SEGMENT.test(slice)) {
       return c.json({ error: "invalid_slice_param", message: "slice must be a single bounded segment ([A-Za-z0-9][A-Za-z0-9._-]{0,63})" }, 400);
     }
-    if (mission !== undefined) {
-      if (!SEGMENT.test(mission)) {
-        return c.json({ error: "invalid_mission_param", message: "mission must be a single bounded segment ([A-Za-z0-9][A-Za-z0-9._-]{0,63})" }, 400);
-      }
+    if (mission !== undefined && !SEGMENT.test(mission)) {
+      return c.json({ error: "invalid_mission_param", message: "mission must be a single bounded segment ([A-Za-z0-9][A-Za-z0-9._-]{0,63})" }, 400);
+    }
+    const usesWorkTreeAtoms = selectedProfile?.phases.some(phase => phase.atoms?.some(id => {
+      const atom = atoms.find(atom => atom.id === id);
+      return atom && ["project", "mission"].includes(sourceKindForAddress(atom.address));
+    })) ?? false;
+    if (mission !== undefined && (!selectedProfile || requiresWorkContext || usesWorkTreeAtoms)) {
       const settings = new SettingsStore();
       const slicesRoot = String(settings.resolveOne("workspace.slices_root").value);
       const workspaceRoot = String(settings.resolveOne("workspace.root").value);
@@ -439,8 +443,11 @@ export function contextPacksRoutes(): Hono {
         selected = projectId === undefined ? null : selectCatalogProject(catalogPath, projectId);
         projectRoot = selected?.root ?? workspaceRoot;
         const projectManifestPath = join(projectRoot, "project.yaml");
-        projectManifest = (selected !== null || project !== undefined || slice !== undefined) && existsSync(projectManifestPath)
-          ? parseYaml(readFileSync(projectManifestPath, "utf-8")) : null;
+        projectManifest = null;
+        if ((selected !== null || project !== undefined || slice !== undefined) && existsSync(projectManifestPath)) {
+          try { projectManifest = parseYaml(readFileSync(projectManifestPath, "utf-8")); }
+          catch (err) { throw new ProjectReadError("project_source_unavailable", `${projectManifestPath}: ${(err as Error).message}`); }
+        }
         const declaredId = projectManifest?.id ?? projectManifest?.metadata?.id;
         if (declaredId && (selected?.id ?? project) && declaredId !== (selected?.id ?? project)) {
           throw new ProjectReadError("project_identity_conflict", `Selected project conflicts with project.yaml identity '${declaredId}'`);
@@ -448,7 +455,9 @@ export function contextPacksRoutes(): Hono {
         if (project !== undefined && !selected && declaredId !== project) {
           throw new ProjectReadError("project_not_found", `project '${project}' cannot be resolved from the uncatalogued workspace`);
         }
-        roots.mission = join(selected || project !== undefined ? declaredMissionsRoot(projectRoot, projectManifest ?? {}) : slicesRoot, mission);
+        const missionsRoot = selected || project !== undefined ? projectMissionsRoot(projectRoot, projectManifest, warnings) : slicesRoot;
+        if (!missionsRoot) throw new ProjectReadError("missions_root_escape", "project.yaml missions.root resolves outside the selected project root");
+        roots.mission = join(missionsRoot, mission);
       } catch (err) {
         return c.json({ error: err instanceof ProjectReadError ? err.code : "project_source_unavailable", message: (err as Error).message }, 422);
       }
