@@ -135,7 +135,10 @@ export async function requestContext({ viewer, daemon, cfg, netName = null, netI
    *  else sees the words and acts, recorded as themselves. A copy; the item itself (a shared read's) is never changed. @param {any} it */
   const hideHeld = (it) => {
     const h = it?.heldReply;
-    if (!h?.asker || !actorIs(h.asker)) return it;
+    // A request row's held reply whose asker couldn't be read (that row unreadable, or past the lookups' limit): its asker may be anyone, so
+    // only its owner's own card (routed to the viewer: "you", no "For") keeps the words; anyone else gets the wait (CodeRabbit on #5747).
+    const unknownAsker = !!h && !h.asker && !!h.for, ownersCard = it?.assignee?.kind === "you" && !it?.for;
+    if (!h || !(unknownAsker ? !ownersCard : !!h.asker && actorIs(h.asker))) return it;
     const owner = typeof it.assignee?.name === "string" && it.assignee.name ? it.assignee.name : typeof it.for?.name === "string" && it.for.name ? it.for.name : "its owner";
     return { ...it, body: heldWords.wait(owner, String(h.agent ?? "")), heldWait: true, readOnly: true,
       ...(it.ask ? { ask: { ...it.ask, questions: null, detail: null, proposal: null } } : {}) };

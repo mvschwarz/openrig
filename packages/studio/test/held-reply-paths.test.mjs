@@ -159,3 +159,39 @@ test("a paired machine's request-row held reply: its asker is read on that machi
   await heldAsker(d, it, {}, { left: 2, rows: new Map() });
   assert.equal(it.heldReply.asker, "sam@external", "the list's card names its asker, so its asker's copy hides");
 });
+
+// CodeRabbit on #5747: a request-row held reply whose asker can't be read (the request row unreadable, or past the lookups' limit) shows its
+// words only on its owner's own card; anyone else, its asker perhaps, gets the wait. A write's answer is the same per-viewer copy as the list.
+test("a request row's held reply whose asker can't be read: the owner reads the words; anyone else only the wait, in Needs and on Work", async (t) => {
+  const w = world(t, { who: [...people(), { id: "pat", name: "Pat" }] }); const id = seed(w.rows, `held-for:${REQ}`);
+  w.rows.delete(REQ);   // the request row can't be read
+  const maya = (await w.call("items", MAYA)).body.items.find((i) => i.id === id);
+  assert.equal(maya.body, SECRET, "the owner's own card keeps the words"); assert.ok(maya.ask.questions?.length);
+  for (const v of [SAM, PAT]) {
+    const card = (await w.call("items", v)).body.items.find((i) => i.id === id);
+    assert.ok(hidden(card), `${v.entityId}: only the wait while its asker isn't known`);
+    _resetNeedsCache();
+  }
+  const d = async (p) => { const u = new URL(p, "http://d"); const m = u.pathname.match(/^\/api\/queue\/([^/]+)(\/transitions)?$/);
+    if (m) { const x = w.rows.get(decodeURIComponent(m[1])); return x ? { status: 200, body: m[2] ? [] : x } : { status: 404, body: null }; }
+    if (u.pathname === "/api/rigs") return { status: 200, body: [] };
+    return { status: 404, body: null }; };
+  d.get = d;
+  const page = async (v) => { const out = {}; await work({ method: "GET", url: `http://x/api/places/work/item/${id}`, headers: {} }, {}, { path: `item/${id}`, viewer: { admitted: true, people: people(), ...v }, daemon: d, cfg: w.cfg,
+    json: (_r, c, b) => { out.c = c; out.b = b; return true; }, readBody: async () => "{}" }); return out; };
+  assert.ok(!JSON.stringify((await page(SAM)).b).includes(SECRET), "Work: the words never reach a possible asker");
+  // With the request row readable again, a teammate who isn't its asker reads the words on Work (the raw item, then the asker's rule).
+  w.rows.set(REQ, { qitemId: REQ, sourceSession: "sam@external", destinationSession: "helper@team", state: "blocked", body: "q", tags: [], tsCreated: AT, tsUpdated: AT });
+  assert.ok(JSON.stringify((await page(PAT)).b).includes(SECRET), "Work: a teammate who isn't the asker reads the words");
+  assert.ok(!JSON.stringify((await page(SAM)).b).includes(SECRET), "Work: its asker, once known, still only the wait");
+});
+
+test("an answer's response is the per-viewer copy: a stale or accepted write from the asker never returns the held words", async (t) => {
+  const w = world(t); const id = seed(w.rows, `held-for:${REQ}`);
+  const card = (await w.call("items", SAM)).body.items.find((i) => i.id === id);
+  assert.ok(hidden(card));
+  const stale = await w.call("answer", SAM, { method: "POST", body: { id, revision: "r0-stale", operationId: "op-held-0201", viewKey: "sam", choices: { send: "approve" } } });
+  assert.ok(!JSON.stringify(stale.body).includes(SECRET), `a ${stale.code} answer to the asker: ${JSON.stringify(stale.body).slice(0, 200)}`);
+  const ok = await w.call("answer", SAM, { method: "POST", body: { id, revision: card.revision, operationId: "op-held-0202", viewKey: "sam", choices: { send: "approve" } } });
+  assert.ok(!JSON.stringify(ok.body).includes(SECRET), `a ${ok.code} answer to the asker: ${JSON.stringify(ok.body).slice(0, 200)}`);
+});

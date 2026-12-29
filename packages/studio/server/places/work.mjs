@@ -1550,7 +1550,8 @@ export async function handle(req, res, args) {
     if (it.heldReply && !it.heldReply.asker && it.heldReply.for) {
       const q = await Promise.resolve(at(`/api/queue/${encodeURIComponent(it.heldReply.for)}`)).catch(() => null);
       const asker = q?.status === 200 && typeof q.body?.sourceSession === "string" ? q.body.sourceSession : null;
-      if (asker) Object.assign(it, c.hideHeld({ ...it, heldReply: { ...it.heldReply, asker } }));
+      // Projected again from the raw item with its asker known: c.item gave the wait to anyone but its owner while the asker wasn't known.
+      if (asker) { const raw = (c.rawItem ?? c.item)(one.body); for (const k of Object.keys(it)) delete it[k]; Object.assign(it, c.hideHeld({ ...raw, heldReply: { ...raw.heldReply, asker } })); }
     }
     it.stream = c.stream(it.workstream);
     // Work's item page: Core's own stuck record and where the item is in its workflow, as the list says them (stuckOf, stepsFor).

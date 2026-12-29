@@ -1139,7 +1139,13 @@ export async function handle(req, res, args) {
   if ((sub === "answer" || sub === "layer" || sub === "reply") && (body.viewKey ?? null) !== (c.person?.entityId ?? null)) return json(res, 409, { ok: false, outcome: "changed", why: "Who you're viewing as changed since this page loaded, so nothing was done. This is the current view." });
   // An answer or a layer change changes what waits: the served read is dropped, so the next read is Core's.
   // What the write answered decides how the served read follows it (patched when certain, dropped otherwise).
-  const said = { code: 0, obj: null }, told = (r, code, obj) => { said.code = code; said.obj = obj; return json(r, code, obj); };
+  // The item a write answers with is the per-viewer copy, as the list's: a held reply's asker (read first, where it's a request row's) gets
+  // only the wait, in a refusal, a replay or a success alike (CodeRabbit on #5747: a stale answer's 409 carried the held words).
+  const viewed = async (/** @type {any} */ x) => { if (!x?.heldReply) return x;
+    const copy = { ...x, heldReply: { ...x.heldReply } }; await heldAsker(daemon, copy, c.who, { left: 1, rows: new Map() }).catch(() => {}); return c.hideHeld(copy); };
+  const said = { code: 0, obj: null }, told = async (r, code, obj) => {
+    const o = obj && typeof obj === "object" && obj.item ? { ...obj, item: await viewed(obj.item) } : obj;
+    said.code = code; said.obj = o; return json(r, code, o); };
   if (sub === "answer") {
     const r = await answer(c, body, { daemon, json: told, res });
     const o = said.obj, took = said.code === 200 && o?.ok === true;
