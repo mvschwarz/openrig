@@ -1158,6 +1158,27 @@ test("this computer's own kernel agent listed under another address is still its
   assert.equal(n.nameFor(THEIR_OP), "Operator · Studio desk", "another computer's keeps its place");
 });
 
+test("this computer's own kernel agent: About's 'as' names it the same on both network modules, by its address or its connection (CodeRabbit on #5330)", async () => {
+  const { leadNetworkOf } = await import("../server/host.mjs");
+  const { default: createServerNetwork } = await import("../modules/network/server.mjs");
+  // Core's module: the Advisor bound here (ADV_HUB, label "advisor-lead"), and NAMED, this computer's Advisor listed under another address.
+  const c = kernelCore(); c.deps.ownConnections = () => ["con_adv5e6f"];
+  const core = await createCoreNetwork({}, c.deps).agents();
+  // The server module, given the same member as its own.
+  const RIG = "n-cus-aaaaaaaa01", dir = fs.mkdtempSync(path.join(os.tmpdir(), "net-")), keyFile = path.join(dir, "studio.key");
+  fs.writeFileSync(keyFile, "conn01.cus_AAAAAAAA01.s3cr3t-value-never-shown-0123456789\n"); fs.chmodSync(keyFile, 0o600);
+  const team = { rig: { name: RIG, displayName: "Bench" }, seats: [{ session: ADV_HUB, logicalId: "kernel.advisor", runtime: "terminal", kind: "agent", sessionStatus: "running", activity: {}, label: "advisor-lead" }] };
+  const fetchImpl = async (_u, init) => { const b = JSON.parse(init.body); if (!("id" in b)) return new Response(null, { status: 202 });
+    const result = b.method === "initialize" ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "openrig" } }
+      : b.params?.name === "rig_team" ? { content: [{ type: "text", text: JSON.stringify(team) }], structuredContent: team } : { content: [{ type: "text", text: "[]" }], structuredContent: { items: [] } };
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: b.id, result }), { status: 200, headers: { "content-type": "application/json" } }); };
+  const server = await createServerNetwork({}, { binding: { endpoint: "https://network-mcp.openrig.ai/n/example01/mcp", keyFile, expectNetwork: RIG, seat: `cus-aaaaaaaa01-studio-maya@${RIG}` },
+    fetchImpl, log: () => {}, ownSeats: () => [ADV_HUB] }).agents();
+  assert.equal(leadNetworkOf(server, [ADV_HUB])?.as, "Advisor", "the server module");
+  assert.equal(leadNetworkOf(core, [ADV_HUB])?.as, "Advisor", "Core's module, by its address: never 'advisor-lead'");
+  assert.equal(leadNetworkOf(core, ["advisor-lead@kernel@elsewhere"], ["con_adv5e6f"])?.as, "Advisor", "Core's module, by its connection");
+});
+
 test("a send from a computer's Studio: from your Operator (the bound seat, sentAsAddress), said by that name, never as the team's lead agent", async (t) => {
   const r = await createCoreNetwork({}, kernelCore().deps).agents();
   assert.deepEqual([r.sentAs, r.sentAsAddress], ["Operator", OP_HUB]);

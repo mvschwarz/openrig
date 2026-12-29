@@ -343,7 +343,8 @@ export default function createCoreNetwork(cfg, deps = {}) {
   function agentListOf(t) {
     const own = ownSeats(), conns = ownConnections(), ownNames = {}, ownConnectionNames = {}, agents = [];
     for (const s of membersOf(t.team)) if (ownSeat(own, conns, s.session, s.connection) || s.session === t.hubSeat) {
-      ownNames[s.session] = text(s.label, 200) || fallbackName(s.session);
+      // A kernel member by its kernel name alone, as the server module names its own (memberName): About reads the same on both.
+      ownNames[s.session] = kernelNetName(s, text(s.label, 200), true) || text(s.label, 200) || fallbackName(s.session);
       // The same name by its binding's connection, for a seat listed under an address its binding doesn't hold (About finds it by either).
       const c = memberConnection(s.connection); if (c && conns.has(c)) ownConnectionNames[c] = ownNames[s.session];
     }
