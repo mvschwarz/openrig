@@ -559,7 +559,8 @@ export function search(model, q) {
   const out = [];
   for (const l of model.locations) {
     if (hit(`${l.name} ${l.sub}`)) out.push({ type: "loc", loc: l });
-    for (const g of rigsOf(l.rows)) if (g.rig && hit(g.rig)) out.push({ type: "rig", loc: l, rig: g.rig, rows: g.rows });
+    // A team by the name the tree shows (its rows' rigLabel) or by its rig; the result keeps the rig for its key and link.
+    for (const g of rigsOf(l.rows)) if (g.rig && hit(`${g.rig} ${g.rows.find((r) => r.rigLabel)?.rigLabel ?? ""}`)) out.push({ type: "rig", loc: l, rig: g.rig, rows: g.rows });
     for (const r of l.rows) if (hit(`${r.name} ${r.id}`)) out.push({ type: "seat", loc: l, row: r });
   }
   return out;

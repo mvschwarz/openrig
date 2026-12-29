@@ -33,6 +33,19 @@ export const TURN_ON_WORDS = Object.freeze({
 });
 /** How long after Core's word an unreached Studio still reads as that restart; after it, the page says only what it knows. */
 export const TURNING_FRESH_MS = 60_000;
+/** Back after a turn-on's restart, Apps may not list the app on its first answer (its studio.json read can fall back): it's asked again,
+ *  ADDED_TRIES times at most, ADDED_RETRY_MS apart, while current(t) says that turn-on is still the one tracked and Studio answers. A read
+ *  that fails counts as not listed. done(t) once Apps lists it.
+ *  @param {{ t: { id: string }, current: (t: any) => boolean, list: () => any, done: (t: any) => void, wait?: (f: () => void, ms: number) => unknown }} o */
+export const ADDED_TRIES = 5, ADDED_RETRY_MS = 2_000;
+export function watchAdded(o, tries = ADDED_TRIES) {
+  const { t, current, list, done, wait = (f, ms) => setTimeout(f, ms) } = o;
+  return Promise.resolve().then(list).catch(() => null).then((/** @type {any} */ r) => {
+    if (!current(t)) return;
+    if (Array.isArray(r?.apps) && r.apps.some((/** @type {any} */ a) => a?.id === t.id)) { done(t); return; }
+    if (tries > 1) wait(() => { void watchAdded(o, tries - 1); }, ADDED_RETRY_MS);
+  });
+}
 /** Core's word that a turn-on is about to restart Studio: { id, name }, or null for anything else. @param {any} e */
 export function turningOf(e) {
   if (!e || typeof e !== "object" || e.type !== "studio.app_turning_on") return null;

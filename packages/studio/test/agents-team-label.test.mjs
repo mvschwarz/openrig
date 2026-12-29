@@ -41,3 +41,14 @@ test("the wall's team heading reads the team's own name too", () => {
   const titles = rigSections(agents).map((x) => x.title);
   assert.ok(titles.some((t) => t.includes("Build and check")) && !titles.some((t) => t.includes("starter")), JSON.stringify(titles));
 });
+
+// The tree says the team's own name, so searching for it finds the team; the rig's id
+// still finds it too, and the result keeps the rig id for its key and link.
+test("search finds a team by the name the tree shows, and by its rig", async () => {
+  const { search } = await import("../web/places/agents/locations.mjs");
+  const model = buildModel({ hereName: "Office server", agents });
+  for (const q of ["Build and check", "build and", "starter"]) {
+    const rigs = (search(model, q) ?? []).filter((f) => f.type === "rig");
+    assert.deepEqual(rigs.map((f) => f.rig), ["starter"], q);
+  }
+});

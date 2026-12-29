@@ -282,3 +282,35 @@ test("the shell: it hears Core's turn-on word on the page's one live client, say
   assert.match(src, /api\("\/api\/studio\/apps"\)/, "it's offered only once Apps lists it");
   assert.match(src, /data-turned-open/); assert.match(src, /data-turned-dismiss/);
 });
+
+// Back after a turn-on's restart, Apps may not list the app on its first answer (its
+// studio.json read can fall back). Ask again a few times, a moment apart, while that turn-on is still the one tracked.
+test("watchAdded: asks Apps until it lists the app, a few times at most, and only while the same turn-on is tracked", async () => {
+  const { watchAdded, ADDED_TRIES, ADDED_RETRY_MS } = await import("../web/shell/update.mjs");
+  const t = { id: "files", name: "Files", at: 0 };
+  const run = async (answers, current = () => true) => {
+    const waits = [], done = [], asked = [];
+    let i = 0;
+    const list = async () => { asked.push(i); const a = answers[Math.min(i++, answers.length - 1)]; if (a instanceof Error) throw a; return a; };
+    const wait = (f, ms) => { waits.push(ms); queueMicrotask(f); };
+    await watchAdded({ t, current, list, done: (x) => done.push(x), wait });
+    for (let k = 0; k < 20; k++) await new Promise((r) => setTimeout(r, 0));
+    return { waits, done, asked: asked.length };
+  };
+  const listed = { apps: [{ id: "files" }] }, not = { apps: [{ id: "writing" }] };
+  const later = await run([not, new Error("down"), listed]);
+  assert.deepEqual([later.asked, later.done, later.waits], [3, [t], [ADDED_RETRY_MS, ADDED_RETRY_MS]], "listed on the third ask: offered once");
+  const never = await run([not]);
+  assert.deepEqual([never.asked, never.done.length], [ADDED_TRIES, 0], "never listed: it stops asking");
+  let tracked = true;
+  const gone = await run([not], () => { const was = tracked; tracked = false; return was; });
+  assert.deepEqual([gone.asked, gone.done.length], [2, 0], "another turn-on, or Studio away again: it stops");
+});
+
+// While Studio stays away the watcher says nothing more, so the band redraws itself
+// when the restart's words go stale, replacing that timer for each new turn-on.
+test("the shell: the restart's words are redrawn at their deadline, and Apps is asked through watchAdded", () => {
+  const src = readFileSync(new URL("../web/shell/app.mjs", import.meta.url), "utf8");
+  assert.match(src, /clearTimeout\(turnOn\.expires\); turnOn\.expires = setTimeout\(drawUpdate, TURNING_FRESH_MS\);/);
+  assert.match(src, /watchAdded\(\{ t, current: \(x\) => turnOn\.turning === x && upd\.state === "ok", list: \(\) => api\("\/api\/studio\/apps"\),/);
+});

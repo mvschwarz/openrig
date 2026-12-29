@@ -204,7 +204,10 @@ export function pairedConversationApi(ctx, who, { onSession = /** @type {null | 
       const [c, t] = await Promise.all([Promise.resolve(ctx.api(`${base}/current`, o)).catch(() => null),
         canSend !== true ? Promise.resolve(ctx.api(`${talk}?only=typing`, o)).catch(() => null) : null]);
       if (t) { canSend = t.typing === "on"; if (typeof t.typedAs === "string") typedAs = t.typedAs; }
-      if (!c || c.ok === false) return { ok: false, why: c?.why ?? TWORDS.currentCant(who.agent, who.machineName ?? who.machine) };
+      // A read that never reached this Studio (status 0: a restart to add an app) or that a gateway answered for (unreached) says so, as a
+      // local agent's does, so the Conversation's line stays blank under the shell's band (readLine). Any other failure keeps its words only.
+      if (!c || c.ok === false) return { ok: false, why: c?.why ?? TWORDS.currentCant(who.agent, who.machineName ?? who.machine),
+        ...(c?.status === 0 || c?.unreached === true ? { status: c.status, unreached: c.unreached === true } : {}) };
       // The seat stopped or started while the tab is open: the page reads its state again (its chip and About).
       const now = c.none === true ? "none" : "live";
       if (session !== null && session !== now) onSession?.();

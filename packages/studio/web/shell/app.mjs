@@ -8,7 +8,7 @@ import { esc } from "./html.mjs";
 import { api } from "./api.mjs";
 import { peopleOutcome } from "./people.mjs";
 import { swrCache, busyTyping } from "./cache.mjs";
-import { updateWatch, onReach, UPDATE_WORDS, TURN_ON_WORDS, turningOf, bandOf, reloadKeepingTyped, resumeCarry } from "./update.mjs";
+import { updateWatch, onReach, UPDATE_WORDS, TURN_ON_WORDS, TURNING_FRESH_MS, turningOf, bandOf, watchAdded, reloadKeepingTyped, resumeCarry } from "./update.mjs";
 import { liveClient } from "../live.mjs";
 import "../kit/or-icon.mjs";   // <or-icon>: the rail's icons, by name from the UI kit's registry
 import "./openrig-shell.mjs";
@@ -349,12 +349,16 @@ onReach((status) => upd.noteAnswer(status));
 // A turn-on restarting Studio (Apps' Turn on, or an agent's rig ui enable-app): Core says so on its event stream a moment before Studio
 // stops, heard here on the page's one live client, so the band says "Studio is restarting to add <app>" rather than "isn't answering".
 // Back, once Apps lists it, the band offers it ("<app> is on." Open), until it's opened or dismissed; a page already on it never shows that.
-const turnOn = { turning: /** @type {{ id: string, name: string, at: number } | null} */ (null), added: /** @type {{ id: string, name: string } | null} */ (null) };
+const turnOn = { turning: /** @type {{ id: string, name: string, at: number } | null} */ (null), added: /** @type {{ id: string, name: string } | null} */ (null),
+  expires: /** @type {any} */ (null) };
 const onAppPage = (/** @type {string} */ id) => location.pathname === `/apps/${encodeURIComponent(id)}`;
 liveClient(window)?.listen((m) => {
   for (const e of m.events ?? []) {
     const t = turningOf(e); if (!t) continue;
     turnOn.turning = { ...t, at: Date.now() }; turnOn.added = null;
+    // While Studio stays away the watcher says nothing more, so the band redraws itself when the restart's words go stale (bandOf's
+    // TURNING_FRESH_MS), one timer for the turn-on now tracked.
+    clearTimeout(turnOn.expires); turnOn.expires = setTimeout(drawUpdate, TURNING_FRESH_MS);
     upd.expectAway(); drawUpdate();
   }
 });
@@ -369,12 +373,10 @@ function drawUpdate() {
 }
 upd.events.addEventListener("change", () => {
   // Back after a turn-on's restart: offered only once Apps lists it (a turn-on that failed offers nothing; the Apps row or the agent says
-  // why). Not listed yet (the restart hasn't started), the restart's words stay for the next time it's away.
+  // why). Not listed yet, Apps is asked again a few times (watchAdded); still not, the restart's words stay for the next time it's away.
   const t = turnOn.turning;
-  if (upd.state === "ok" && t) api("/api/studio/apps").then((r) => {
-    if (turnOn.turning !== t || !Array.isArray(r?.apps) || !r.apps.some((/** @type {any} */ a) => a?.id === t.id)) return;
-    turnOn.turning = null; turnOn.added = onAppPage(t.id) ? null : { id: t.id, name: t.name }; drawUpdate();
-  });
+  if (upd.state === "ok" && t) void watchAdded({ t, current: (x) => turnOn.turning === x && upd.state === "ok", list: () => api("/api/studio/apps"),
+    done: (x) => { turnOn.turning = null; turnOn.added = onAppPage(x.id) ? null : { id: x.id, name: x.name }; drawUpdate(); } });
   drawUpdate();
 });
 installWip();
