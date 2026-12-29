@@ -376,16 +376,23 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
           else if (await ensureLocal(deps, binding, hub, held, destination, now, live, instructions, takesFiles)) result.taken++;
         }
       }
-      // New work, a page at a time: a claim moves an item out of pending, so each page is new items. An item this pass leaves
-      // waiting there (not this binding's, or given back because its seat couldn't be woken) keeps its place in the list, so
-      // each later page reads that much further, and work behind it is still reached. The hub has no cursor for this list.
+      // New work, a page at a time: a claim moves an item out of pending, so each page is new items. An item left waiting there keeps
+      // its place in the hub's list (newest first, no cursor), so a read reaches past it: past every take this binding gave back (its
+      // receipts say how many, so that depth carries from pass to pass), and past what this pass leaves (not this binding's, a claim
+      // another took). The hub lists at most HUB_LIST_MAX at once. Takes per pass stay bounded (PAGE * MAX_PAGES); reads end when a
+      // read brings nothing new.
+      const givenBack = (deps.db.prepare("SELECT COUNT(*) AS n FROM network_receipts WHERE binding_id = ? AND settled_at IS NULL AND outcome = ?")
+        .get(binding.id, GIVEN_BACK) as { n: number }).n;
       const passed = new Set<string>();
-      for (let page = 0; page < MAX_PAGES && taking(); page++) {
-        const limit = Math.min(HUB_LIST_MAX, PAGE + passed.size);
+      let claims = 0;
+      while (taking() && claims < PAGE * MAX_PAGES) {
+        const limit = Math.min(HUB_LIST_MAX, PAGE + givenBack + passed.size);
         const pending = await hub.listOwned("pending", limit);
+        let fresh = 0;
         for (const item of pending) {
-          if (!taking()) break;
+          if (!taking() || claims >= PAGE * MAX_PAGES) break;
           if (passed.has(item.qitemId)) continue;
+          fresh++;
           // Given back because its seat couldn't be woken (reportBack): it stays waiting on the hub until the seat takes it here.
           if (!own(item) || wakeRefused(deps.queueRepo.getById(heldLocalId(deps.db, binding, item.qitemId)))) { passed.add(item.qitemId); continue; }
           try {
@@ -395,10 +402,11 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
             if (error instanceof HubError && error.kind === "refused") { passed.add(item.qitemId); continue; }
             throw error;
           }
+          claims++;
           if (await answerFinding(deps, binding, hub, item, live)) result.findingsAnswered++;
           else if (await ensureLocal(deps, binding, hub, item, destination, now, live, instructions, takesFiles)) result.taken++;
         }
-        if (pending.length < limit) break;
+        if (pending.length < limit || !fresh) break;
       }
     }
     // Report back what happened locally, for the items this binding holds. A revoked binding never gets here.
@@ -484,16 +492,16 @@ export const wakeRefused = (local: QueueItem | null | undefined): boolean => !!l
 /** A receipt whose take was given back (wakeRefused): the hub item waits there, so nothing is reported for it until the
  *  hub shows it this connector's again. Cleared then; a receipt that settles never keeps it. */
 const GIVEN_BACK = "given_back";
-/** Whose the hub item is, by the hub's own word only. "elsewhere" needs positive evidence: a closed state, or an active one
- *  held by a connection that isn't this one. An active item whose holder the hub doesn't name counts as this connector's,
- *  since the hub refuses a holder's update from anyone else; a state it doesn't know, or a holder this binding can't
- *  compare, is "unknown", and nothing is done on it. */
+/** Whose the hub item is, by the hub's own word only: "ours" and "elsewhere" each need it. Ours: an active item held by this
+ *  connection. Elsewhere: a closed item, or an active one held by another connection. An active item whose holder the hub
+ *  doesn't name, a holder this binding can't compare, or a state it doesn't know is "unknown": nothing is released, cleared or
+ *  cancelled on it, and the next pass reads it again. */
 export const custodyOf = (shown: Pick<HubItem, "state" | "claimedByConnection">, ours: string | null): "ours" | "elsewhere" | "waiting" | "unknown" => {
   if (HUB_CLOSED.has(shown.state)) return "elsewhere";
   if (shown.state === "pending") return "waiting";
   if (shown.state !== "in-progress" && shown.state !== "blocked") return "unknown";
-  if (!shown.claimedByConnection || shown.claimedByConnection === ours) return "ours";
-  return ours ? "elsewhere" : "unknown";
+  if (!shown.claimedByConnection || !ours) return "unknown";
+  return shown.claimedByConnection === ours ? "ours" : "elsewhere";
 };
 /** What the hub's requester reads when a take is given back: the true stage, not why the seat couldn't be woken. */
 export const NOT_WOKEN_NOTE = "Queued for the connected local seat, but its agent couldn't be woken for it, so it hasn't started. It waits here until the agent takes it.";
@@ -829,14 +837,19 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
       // A take whose wake was refused (wakeRefused): never left reading as in progress. Still this connector's, it's given back
       // with the true stage, and its receipt says so (GIVEN_BACK). Once given back, nothing goes out for it until the hub shows
       // it this connector's again, even if the seat takes it here first: if someone else on the network took or closed it
-      // meanwhile, it stands down here, so the seat never does work that's another's. Only the hub's positive word counts
-      // (custodyOf); a state or holder it doesn't show is left for the next pass.
+      // meanwhile, it stands down here at this pass. That's reconciliation, not a lock: a seat that took it here may have started
+      // before this pass reads the hub. Only the hub's positive word counts (custodyOf); anything else waits for the next pass.
       const givenBack = receipt.outcome === GIVEN_BACK;
       if (givenBack || wakeRefused(local)) {
         const shown = await hub.show(receipt.hub_qitem_id);
         // The seat may have taken it here while the hub answered: what's done next rests on the item as it is now.
         const current = deps.queueRepo.getById(local.qitemId) ?? local;
         const custody = custodyOf(shown, binding.connectionId ?? null);
+        if (custody === "unknown") {
+          // Neither ours nor another's by the hub's word: left as it is, said in the log, and read again next pass.
+          deps.log?.(`network ${binding.id}: hub item ${receipt.hub_qitem_id} reads ${shown.state || "no state"} with ${shown.claimedByConnection ? "a holder this binding can't compare" : "no holder named"}; it's left for the next pass`);
+          continue;
+        }
         if (custody === "elsewhere") {
           // A local item that already ended keeps its outcome; one still open stands down.
           if (!FINAL.has(current.state) && current.state !== "handed-off") {

@@ -220,8 +220,7 @@ class FakeHub {
       },
       release: async (id, note) => {
         const item = get(id);
-        if (item.state !== "in-progress" || (item.claimedByConnection && item.claimedByConnection !== this.self.connection)) throw new HubError("refused", `qitem ${id} isn't this holder's to give back`);
-        // As the hub's own update does: the state moves, and the claim's fields stay as they were.
+        // As the hub's own update does: no check on who holds it; the state moves, and the claim's fields stay as they were.
         item.state = "pending";
         item.notes.push(note);
       },
@@ -464,22 +463,28 @@ describe("network connector", () => {
     expect(networkClosedElsewhere(db, b.id).map((r) => r.hubItem)).toEqual(["hub-dead2"]);
     expect(hub.items.get("hub-dead2")!.claimedByConnection, "the other holder keeps it").toBe("con_someone_else");
   });
-  it("a take given back stands down only on the hub's positive word: no holder named is given back, a state it doesn't know is left", async () => {
+  it("a take given back is acted on only by the hub's positive word: no holder named is left, a state it doesn't know is left", async () => {
     refusingRepo();
     const b = bind();
     hub.add("hub-dead3");
     await pass(b.id);
     const item = hub.items.get("hub-dead3")!;
-    // Claimed again with no holder named: not proof that someone else has it.
+    // Claimed again with no holder named: neither proof that someone else has it, nor that this connector does.
     Object.assign(item, { state: "in-progress", claimedByConnection: null });
     await pass(b.id);
     const [local] = runs("hub-dead3");
-    expect([local!.state, item.state]).toEqual(["pending", "pending"]);
-    expect(item.notes.filter((n) => n === NOT_WOKEN_NOTE)).toHaveLength(2);
+    expect([local!.state, item.state], "not cancelled, and not given back").toEqual(["pending", "in-progress"]);
+    expect(item.notes.filter((n) => n === NOT_WOKEN_NOTE)).toHaveLength(1);
+    // The seat takes it here meanwhile: still unknown, so no pickup is said and the receipt stays given back.
+    repo.claim({ qitemId: local!.qitemId, destinationSession: "dev-impl@lab" });
+    await pass(b.id);
+    expect(item.notes.some((n) => n.startsWith("Picked up by the local seat at ")), "never reported as ours on no evidence").toBe(false);
+    expect((db.prepare("SELECT outcome FROM network_receipts WHERE local_qitem_id = ?").get(local!.qitemId) as { outcome: string }).outcome).toBe("given_back");
+    expect(runs("hub-dead3")[0]!.state).toBe("in-progress");
     // A state this connector doesn't know: nothing is done on it, and the receipt stays open.
     Object.assign(item, { state: "reviewing" });
     await pass(b.id);
-    expect([runs("hub-dead3")[0]!.state, item.state]).toEqual(["pending", "reviewing"]);
+    expect([runs("hub-dead3")[0]!.state, item.state], "the seat's claim stands; the hub item is left").toEqual(["in-progress", "reviewing"]);
     expect(networkClosedElsewhere(db, b.id)).toEqual([]);
   });
   it("takes given back never hide the work behind them: a later request is still taken while 25 wait first in the list", async () => {
@@ -494,6 +499,18 @@ describe("network connector", () => {
     // The 25 aren't taken again.
     for (let i = 0; i < 25; i++) expect(runs(`hub-wait-${i}`)).toHaveLength(1);
   });
+  it("201 requests, 200 given back: the next pass still reaches the 201st (the depth comes from this binding's receipts)", async () => {
+    refusingRepo();
+    const b = bind();
+    for (let i = 0; i < 201; i++) hub.add(`hub-many-${i}`);
+    await pass(b.id);
+    const given = [...hub.items.values()].filter((i) => i.notes.includes(NOT_WOKEN_NOTE)).length;
+    expect(given, "the first pass takes its bound, and gives each back").toBe(200);
+    expect(runs("hub-many-200")).toHaveLength(0);
+    await pass(b.id);
+    expect(runs("hub-many-200"), "reached behind the 200").toHaveLength(1);
+    for (let i = 0; i < 200; i++) expect(runs(`hub-many-${i}`)).toHaveLength(1);
+  }, 60_000);
   it("a take given back that someone else claims, then the seat takes here, stands down: no pickup is said for it", async () => {
     refusingRepo();
     const b = bind();
