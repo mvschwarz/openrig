@@ -497,8 +497,8 @@ export class ClaimService {
     let launched: { id: string; createdAt: string } | null = null;
     try { launched = this.sessionRegistry.launchedRowOfProcess(nodeId, process); } catch { launched = null; }
     if (!launched) {
-      return { missing: `no launch OpenRig recorded for this seat names the live process (pid ${process.pid}, started ${process.startedAt}); `
-        + "a fresh Codex launch, and a handover's or runtime switch's successor, record no process here" };
+      return { missing: `no launch OpenRig recorded for this seat names the live process (pid ${process.pid}, started ${process.startedAt}), `
+        + "so it isn't shown to be one OpenRig started (it may have been started by hand, or launched before OpenRig recorded its launches' processes)" };
     }
     let continued = false;
     try { continued = this.sessionRegistry.launchContinuedByAdoption(nodeId, launched.createdAt); } catch { continued = false; }
