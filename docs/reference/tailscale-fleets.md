@@ -166,7 +166,9 @@ curl -s http://<name>:<tailnet port>/healthz
 **A health check isn't what Studio uses.**
 - `/healthz` doesn't check the name a request was sent to. OpenRig's API does: it accepts `localhost`,
   IP addresses, the machine's own name and its own Tailscale name, and names it's told to allow. Any
-  other name gets `403` with the code `untrusted_host` ([Browser access](browser-access.md)).
+  other name gets `403` with the code `untrusted_host` ([Browser access](browser-access.md)), unless the
+  request carries the machine's operator token. A paired link (step 5) carries it once pairing is done;
+  the pairing request itself and a link made with `rig host add` don't.
 - Studio and the CLI go through the API. So after linking, run `rig host doctor <id>` on the reading
   machine. It requests `/healthz`, then `/api/ps`, and a refused name shows as
   `/api/ps returned HTTP 403`. This hasn't been run over Tailscale yet.
@@ -241,7 +243,9 @@ tailnet would have cut both. What was done instead keeps the old way in place du
     It hasn't been done.
 - **OpenRig may refuse the new name for its API.** This hasn't been tried.
   - OpenRig learns its own Tailscale name from the machine's Tailscale interface, which belongs to the
-    old tailnet. So a request sent to the new tailnet name can be refused as `untrusted_host`.
+    old tailnet. So a request sent to the new tailnet name can be refused as `untrusted_host` when it
+    doesn't carry the machine's operator token: the pairing request, and every request of a link made
+    with `rig host add`. A paired link carries the token afterwards, so its name isn't checked again.
   - Link by the new 100.x address, or allow the name on that machine and restart OpenRig:
     `rig config set daemon.allowed_hosts <name>,<name>.<tailnet>.ts.net`.
   - `rig host doctor` shows which you need.
@@ -257,7 +261,8 @@ If OpenRig listens on 127.0.0.1 inside a container, the host has nothing to forw
   host's 127.0.0.1:7433 passed each connection into the container instead.
   - That was a workaround to keep a running container as it was, not a setup to copy.
 - **The new name may be refused here too.** OpenRig inside the container doesn't see the host's
-  Tailscale, so the name caveat above applies: link by address, or allow the name.
+  Tailscale, so the name caveat above applies to the pairing request and to a `rig host add` link: link
+  by address, or allow the name.
 
 ## The way back
 
@@ -267,8 +272,8 @@ machine:
 
 - **Stop forwarding:** `sudo tailscale serve --tcp=7433 off`.
 - **Leave the tailnet:** `sudo tailscale logout`, or `sudo tailscale down` to pause.
-  - Then delete the machine on the admin console's Machines page. A tagged machine stays listed after
-    logout until you do.
+  - Then delete the machine on the admin console's Machines page. In the move, a tagged test device
+    stayed listed after logout until it was deleted.
 - **Remove Tailscale:** remove the package, then remove Tailscale's package source and signing key if
   you added them.
 - **A second Tailscale:** first turn its Serve off and log it out while it still runs. Then:
