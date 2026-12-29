@@ -2326,7 +2326,7 @@ describe.skipIf(process.platform === "win32")("rig down under typing protection"
     };
     const lastRow = () => screens.at(-1)?.trimEnd().split("\n").at(-1);
     const close = async () => { await tmux("kill-server").catch(() => {}); db.close(); fs.rmSync(home, { recursive: true, force: true }); };
-    return { tmux, adapter, pane, signalled, screens, state, teardown, alive, running, lastRow, close };
+    return { tmux, adapter, pane, signalled, screens, state, teardown, alive, running, lastRow, close, agentCommand: agent.replace(/; $/, "") };
   }
 
   describe("at queue-only (a seat a person types in), the close that follows OpenRig's own exit request goes ahead", () => {
@@ -2367,6 +2367,33 @@ describe.skipIf(process.platform === "win32")("rig down under typing protection"
         expect(h.signalled).toEqual([]);
         expect(result.sessionsKilled).toBe(1);
         expect(await h.alive()).toBe(false);
+      } finally { await h.close(); }
+    });
+
+    it("a person starts another agent in the shell the exit left, types a draft and scrolls back: the close leaves copy mode, finds the draft and is refused", async () => {
+      const h = await harness("claude-code", "queue-only");
+      // After the exit step saw the agent go, and before rig down closes the terminal.
+      let inModeAtClose = "";
+      const close = h.adapter.killSession.bind(h.adapter);
+      h.adapter.killSession = async (...args: Parameters<TmuxAdapter["killSession"]>) => {
+        await h.tmux("send-keys", "-t", h.pane, "-l", h.agentCommand);
+        await h.tmux("send-keys", "-t", h.pane, "Enter");
+        await vi.waitFor(async () => expect(inspectComposerInput(await h.adapter.captureComposerSnapshot(h.pane)).state).toBe("empty"), { timeout: 5000, interval: 25 });
+        await h.tmux("send-keys", "-t", h.pane, "-l", "half a thought");
+        await vi.waitFor(() => expect(h.state().input).toBe("half a thought"), { timeout: 5000, interval: 25 });
+        await h.tmux("copy-mode", "-t", h.pane);
+        inModeAtClose = await h.tmux("display-message", "-p", "-t", h.pane, "#{pane_in_mode}");
+        return close(...args);
+      };
+      try {
+        const result = await h.teardown();
+        expect(result.errors).toEqual([`Kill failed for session '${NAME}': The seat's input box holds text that hasn't been sent, `
+          + "so OpenRig didn't close its terminal. Send or clear that text, then run the command again."]);
+        expect(inModeAtClose).toBe("1");
+        expect(result.runtimeExits).toEqual([{ session: NAME, path: "graceful", detail: expect.stringMatching(/^Claude Code exited on TERM in /) }]);
+        expect(result.sessionsKilled).toBe(0);
+        expect(await h.alive()).toBe(true);
+        expect(h.state().input).toBe("half a thought");
       } finally { await h.close(); }
     });
 

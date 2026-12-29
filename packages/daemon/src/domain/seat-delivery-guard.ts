@@ -757,6 +757,13 @@ export class SeatDeliveryGuard {
     // The close after OpenRig's own exit step saw this pane's agent gone (noteAgentExit): the pane shows the shell that agent
     // left, which doesn't read as an input, so only text read there stops it.
     if (close && lease.agentExitPane === lease.target.pane) {
+      // A pane left in copy mode shows no input, and a person may have started another agent in that shell since, with a
+      // draft: the mode is left and the input read again, as below. The terminal is closing, so it's left even while a person
+      // is in it. A mode that can't be left reads as before.
+      if (input?.state === "unknown" && input.unknownReason === "pane_in_mode" && this.leaveMode) {
+        await this.leaveMode(target).catch(() => undefined);
+        input = await read();
+      }
       if (input?.state === "text") throw new DeliveryGuardError("draft_input_busy", CLOSE_DRAFT_MESSAGE);
       return;
     }
