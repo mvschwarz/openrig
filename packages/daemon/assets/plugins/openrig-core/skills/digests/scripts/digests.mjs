@@ -1106,7 +1106,7 @@ async function main(argv) {
     }
     // No Studio chosen (several run and none was named) isn't an old Studio: that's said above, and nothing is claimed about the Press.
     if (!press && where.why) { console.error("digests: nothing was read or written."); process.exit(1); }
-    if (!press) { console.error("digests: this Studio is from before the Press, so it has no journals or front page. Nothing was written."); process.exit(1); }
+    if (!press) { console.error(missed ? `digests: ${missed} Nothing was written.` : "digests: this Studio is from before the Press, so it has no journals or front page. Nothing was written."); process.exit(1); }
     if (!pf.dir) { console.error(`digests: ${pf.why}`); process.exit(1); }
     if (verb === "write") return say1(filePage(pf.dir, fs.readFileSync(arg, "utf8"), what, press));
     if (what === "journal") {

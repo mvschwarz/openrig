@@ -515,3 +515,22 @@ test("a post with Studio's discovery unavailable is still saved as today's team 
     assert.equal(fs.readdirSync(path.join(dir, "editions", "teams", "app-team")).length > 0, true);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("a journal or front page with Studio's discovery unavailable says what was looked for, never that the Studio is from before the Press", async () => {
+  const { execFile } = await import("node:child_process");
+  const script = fileURLToPath(new URL("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs", import.meta.url));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "digests-miss-")), cfg = path.join(dir, "studio.json"), nocode = path.join(dir, "nocode");
+  try {
+    fs.writeFileSync(cfg, JSON.stringify({ roots: { work: dir }, dataDir: path.join(dir, "data") })); fs.mkdirSync(nocode);
+    const run = (args) => new Promise((resolve) => execFile(process.execPath, [script, ...args, "--studio", nocode, "--config", cfg, "--folder", path.join(dir, "editions"), "--tz", "UTC"],
+      { env: { ...process.env, OPENRIG_STUDIO_UI_DIR: "", OPENRIG_STUDIO_UI_CONFIG: "" } }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, stdout, stderr })));
+    const cases = [["draft", "journal", "app"], ["draft", "front-page"]];
+    assert.ok(cases.length > 0);
+    for (const args of cases) {
+      const got = await run(args);
+      assert.equal(got.code, 1, `${args.join(" ")}: ${got.stdout}`);
+      assert.match(got.stderr, /doesn't hold Studio's code/, args.join(" ")); assert.match(got.stderr, /--studio/); assert.match(got.stderr, /Nothing was written\./);
+      assert.doesNotMatch(got.stderr + got.stdout, /from before the Press/, args.join(" "));
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
