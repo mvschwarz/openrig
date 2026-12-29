@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gatewayRoutes } from "../src/routes/gateway.js";
-import { loadConfig, saveConfig, DEFAULT_CONFIG } from "../src/domain/gateway/slack/config.js";
+import { loadConfig, loadConfigOrDefaults, saveConfig, DEFAULT_CONFIG } from "../src/domain/gateway/slack/config.js";
 import { createDb } from "../src/db/connection.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
@@ -49,7 +49,7 @@ function fixture(opts: { registerHuman?: boolean } = {}) {
   const app = new Hono();
   app.use("*", async (c, next) => {
     c.set("queueRepo" as never, queueRepo as never);
-    c.set("gatewaySubsystem" as never, { restart, status: () => ({ state: loadConfig(home).enabled ? "active" : "disabled" }) } as never);
+    c.set("gatewaySubsystem" as never, { restart, status: () => ({ state: loadConfigOrDefaults(home).enabled ? "active" : "disabled" }) } as never);
     await next();
   });
   app.route("/", gatewayRoutes({ home }));
@@ -121,6 +121,21 @@ describe("human channel lifecycle at the daemon door", () => {
     expect(f.restart).not.toHaveBeenCalled();
     expect(f.seen()).toEqual([]);
     expect(f.receipts().at(-1)).toMatchObject({ effect: "failed", after: null });
+  });
+
+  it("refuses enable and disable on a config with a typo, naming the file and leaving it unchanged", async () => {
+    const f = fixture();
+    const file = join(f.home, "slack-connector.json");
+    const broken = readFileSync(file, "utf8").replace('"C-private",', '"C-private"');
+    writeFileSync(file, broken);
+    for (const [verb, body] of [["disable", { reason: "reload" }], ["enable", {}]] as const) {
+      const response = await f.post(verb, body);
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({ error: "slack_config_unreadable", message: expect.stringContaining(`Slack config file at ${file} is malformed`) });
+    }
+    expect(readFileSync(file, "utf8")).toBe(broken);
+    expect(f.restart).not.toHaveBeenCalled();
+    expect(existsSync(join(f.home, "state", "human-channel-operations.jsonl"))).toBe(false);
   });
 
   it("allows a valid empty registry to seed the backlog", async () => {

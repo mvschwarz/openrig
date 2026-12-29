@@ -85,6 +85,21 @@ describe("rig slack channel-map", () => {
     expect(readFileSync(file, "utf8")).toBe(before);
   });
 
+  // One missing comma after a hand edit: no verb may take it for "no config yet" and save the defaults over it.
+  it.each([
+    ["setup", "--reactions", "off", "--actor", "operator@kernel"], ["status"], ["status", "--json"], ["verify"],
+    ["channel-map", "list"], ["channel-map", "set", "my-rig", "C0EXAMPLE2", "--actor", "operator@kernel"],
+  ])("%s %s on a config that isn't valid JSON: names the file, exit 1, file unchanged", async (...argv) => {
+    const { home, logs, run } = setup();
+    const file = join(home, "slack-connector.json");
+    const broken = readFileSync(file, "utf8").replace('"C0DEFAULT",', '"C0DEFAULT"');
+    writeFileSync(file, broken);
+    await run(argv);
+    expect(process.exitCode).toBe(1);
+    expect(logs).toEqual([expect.stringContaining(`✗ Slack config file at ${file} is malformed: `)]);
+    expect(readFileSync(file, "utf8")).toBe(broken);
+  });
+
   it("remove drops an entry; removing the last entry returns the file to its pre-map shape", async () => {
     const { home, run } = setup();
     const pristine = readFileSync(join(home, "slack-connector.json"), "utf8");

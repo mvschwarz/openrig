@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { loadConfig, saveConfig, configFileExists, staticReadiness, DEFAULT_CONFIG } from "../src/domain/gateway/slack/config.js";
+import { loadConfig, loadConfigOrDefaults, saveConfig, configFileExists, staticReadiness, DEFAULT_CONFIG } from "../src/domain/gateway/slack/config.js";
 import { parseEnvFile, resolveSecret, checkEnvFilePermissions, type SecretFsOps } from "../src/domain/gateway/slack/secrets.js";
 
 describe("Slice-11 config — first-class + honest unconfigured (item 5)", () => {
@@ -30,6 +30,24 @@ describe("Slice-11 config — first-class + honest unconfigured (item 5)", () =>
     // Unchosen: the host's default receiving agent, resolved when the connector starts.
     expect(cfg.inboundDestination).toBe("default-receiver");
     expect(cfg).not.toHaveProperty("alertTag");
+  });
+
+  it.each([
+    ["a missing comma", '{ "enabled": true, "channel": "C123" "secretsEnvFile": "/s.env" }'],
+    ["a list", "[]"],
+    ["null", "null"],
+    ["an empty file", ""],
+  ])("a file that holds %s is an error naming the file, never the defaults", (_label, text) => {
+    const file = path.join(home, "slack-connector.json");
+    fs.writeFileSync(file, text);
+    expect(() => loadConfig(home)).toThrow(`Slack config file at ${file} is malformed: `);
+    expect(loadConfigOrDefaults(home)).toEqual(DEFAULT_CONFIG);
+    expect(fs.readFileSync(file, "utf8")).toBe(text);
+  });
+
+  it("a file that can't be read is an error too", () => {
+    fs.mkdirSync(path.join(home, "slack-connector.json"));
+    expect(() => loadConfig(home)).toThrow(/EISDIR/);
   });
 
   it("save + reload round-trips; inbound destination is overridable (T1075)", () => {

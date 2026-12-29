@@ -192,6 +192,18 @@ export function slackCommand(deps: SlackDeps = {}): Command {
 
   const cmd = new Command("slack").description("Slack connector: configuration + in-daemon subsystem admin (S10)");
 
+  // A config the connector cannot load (a hand edit that broke the JSON or the channel map) must fail loudly here; on a
+  // thrown error the shared CLI path stays silent in a human run.
+  const loadOrReport = (surface: SlackSurface): SlackConnectorConfig | null => {
+    try {
+      return surface.loadConfig(deps.home);
+    } catch (e) {
+      log(`✗ ${(e as Error).message}`);
+      process.exitCode = 1;
+      return null;
+    }
+  };
+
   // ---- setup ----
   cmd
     .command("setup")
@@ -209,7 +221,8 @@ export function slackCommand(deps: SlackDeps = {}): Command {
     .option("--actor <actor>", "Named operator when outside a managed seat")
     .action(async (opts) => {
       const surface = await loadSurface();
-      const cur = surface.loadConfig(deps.home);
+      const cur = loadOrReport(surface);
+      if (!cur) return;
       const next: SlackConnectorConfig = {
         ...cur,
         channel: opts.channel ?? cur.channel,
@@ -241,7 +254,8 @@ export function slackCommand(deps: SlackDeps = {}): Command {
     .option("--json", "JSON output")
     .action(async (opts) => {
       const surface = await loadSurface();
-      const cfg = surface.loadConfig(deps.home);
+      const cfg = loadOrReport(surface);
+      if (!cfg) return;
       const s = resolveSecrets(surface, cfg);
       const readiness = surface.staticReadiness(cfg, s.bot !== null, s.app !== null);
       const permWarn = cfg.secretsEnvFile ? surface.checkEnvFilePermissions(cfg.secretsEnvFile) : null;
@@ -381,7 +395,8 @@ export function slackCommand(deps: SlackDeps = {}): Command {
     .option("--json", "JSON output")
     .action(async (opts) => {
       const surface = await loadSurface();
-      const cfg = surface.loadConfig(deps.home);
+      const cfg = loadOrReport(surface);
+      if (!cfg) return;
       const s = resolveSecrets(surface, cfg);
       if (!s.bot) {
         log("✗ bot token unresolved — set SLACK_BOT_TOKEN (env or secrets env file). Cannot verify.");
@@ -450,18 +465,6 @@ export function slackCommand(deps: SlackDeps = {}): Command {
       "--inbound-destination`). A seat entry alone doesn't make its channel that seat's inbox.",
     ].join("\n"));
 
-  // A config the connector cannot load (a hand-edited, invalid map) must fail loudly here too; on a
-  // thrown error the shared CLI path stays silent in a human run.
-  const loadForChannelMap = (surface: SlackSurface): SlackConnectorConfig | null => {
-    try {
-      return surface.loadConfig(deps.home);
-    } catch (e) {
-      log(`✗ ${(e as Error).message}`);
-      process.exitCode = 1;
-      return null;
-    }
-  };
-
   // One rule for every map write: the LOADED map must hold only fields this version knows, checked
   // before set/remove transform it. Otherwise a same-entry edit would rebuild that entry from known
   // fields and silently drop a newer version's field. Refused writes record no channel operation.
@@ -498,7 +501,7 @@ export function slackCommand(deps: SlackDeps = {}): Command {
     .option("--json", "JSON output")
     .action(async (opts) => {
       const surface = await loadSurface();
-      const cfg = loadForChannelMap(surface);
+      const cfg = loadOrReport(surface);
       if (!cfg) return;
       const entries = cfg.channelMap ?? [];
       if (opts.json) {
@@ -518,7 +521,7 @@ export function slackCommand(deps: SlackDeps = {}): Command {
     .option("--actor <actor>", "Named operator when outside a managed seat")
     .action(async (match: string, channel: string, opts) => {
       const surface = await loadSurface();
-      const cur = loadForChannelMap(surface);
+      const cur = loadOrReport(surface);
       if (!cur) return;
       if (refuseUnsupported(surface, cur)) return;
       try {
@@ -538,7 +541,7 @@ export function slackCommand(deps: SlackDeps = {}): Command {
     .option("--actor <actor>", "Named operator when outside a managed seat")
     .action(async (match: string, opts) => {
       const surface = await loadSurface();
-      const cur = loadForChannelMap(surface);
+      const cur = loadOrReport(surface);
       if (!cur) return;
       if (refuseUnsupported(surface, cur)) return;
       const { map, removed } = surface.removeChannelMapEntry(cur.channelMap, match);

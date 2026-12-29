@@ -290,6 +290,9 @@ connector reads the file, and `rig slack status` names it. A private channel can
 the app has the private-channel scopes ([Using a private channel](#using-a-private-channel)).
 Direct messages are not supported targets.
 
+After a hand edit that leaves `slack-connector.json` invalid JSON, the `rig slack` commands that read it name the file
+and the error and change nothing. The connector doesn't start until the file is fixed.
+
 ## Named bots (optional)
 
 By default the connector drops every post made by a bot, its own included. To let another Slack
