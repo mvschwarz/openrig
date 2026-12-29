@@ -2970,6 +2970,22 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
         expect(typed.filter((t) => t.target.startsWith("openrig-switch-"))).toHaveLength(1);
       });
 
+      // Claude's record of the handover, written while the box is read, stops the Enter that read would have led to.
+      it("presses nothing when Claude's record shows the handover taken during the box read", async () => {
+        let reads = 0;
+        composer = () => { if (++reads >= 2) claudeTakes(); return drawn(handover()); };
+        await service().setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "limit", confirmTimeoutMs: 10_000 });
+        expect(enters).toBe(1);
+      });
+
+      // A taken record outranks a box that still looks like the handover: the timeout never says it was unsent.
+      it("a timeout with the handover taken and its text still showing doesn't say unsent", async () => {
+        composer = () => { claudeTakes(); return drawn(handover()); };
+        const result = await service().setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "limit", confirmTimeoutMs: 10_000 });
+        expect((result as { message: string }).message).toContain("Claude's record shows it took the handover; it didn't confirm.");
+        expect((result as { message: string }).message).not.toContain("unsent");
+      });
+
       it("a truthful timeout after Claude took it: says so, without a second key", async () => {
         composer = () => { claudeTakes(); return drawn(); };
         const result = await service().setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "limit", confirmTimeoutMs: 10_000 });
@@ -2999,6 +3015,36 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
         expect(result).toMatchObject({ ok: false, committed: false });
         expect(enters).toBe(1);
         expect((result as { message: string }).message).not.toContain("still in its input, unsent");
+      });
+
+      // As startup owns its own paste: Claude's lone label whatever count it shows (2.1.330 showed one that didn't match).
+      it("presses the guarded Enter on its own lone label with a different count, with nothing typed since", async () => {
+        Object.assign(fakeTmux, { lastClientActivity: vi.fn(async () => null) });
+        composer = () => enters < 2 ? drawn("[Pasted text #1 +163 lines]") : drawn();
+        const svc = service();
+        confirmsAfterEnter(svc, 2);
+        expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "limit" })).toMatchObject({ ok: true, changed: true });
+        expect(enters).toBe(2);
+      });
+
+      // The successor's own question, opened while the box is read, stops the Enter: it never goes onto the question.
+      it("presses nothing when the successor's question opens while its box is being read", async () => {
+        Object.assign(fakeTmux, { lastClientActivity: vi.fn(async () => null) });
+        let asked = false;
+        Object.assign(fakeTmux, { capturePaneContent: vi.fn(async () => {
+          const row = openSwitch();
+          if (!asked && row?.successor_generation && enters >= 1) {
+            asked = true;
+            db.prepare(`INSERT INTO queue_items (qitem_id, ts_created, ts_updated, source_session, destination_session, state, body, tags)
+              VALUES ('q-ask', ?, ?, ?, 'lead@seat-rig', 'pending', 'Allow Bash(ls)?', ?)`).run(new Date(clock).toISOString(), new Date(clock).toISOString(), SEAT,
+              JSON.stringify(["runner-permission", `permission-node:${nodeId}`, `permission-generation:${row.successor_generation}`, "permission-native-hook:claude-code",
+                `permission-answer-by:${new Date(clock + 3_600_000).toISOString()}`]));
+          }
+          return label();
+        }) });
+        await service().setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "limit", confirmTimeoutMs: 10_000 });
+        expect(asked).toBe(true);
+        expect(enters).toBe(1);
       });
 
       it("presses nothing on a label when the terminal's last activity can't be read", async () => {

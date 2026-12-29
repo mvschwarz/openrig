@@ -55,7 +55,7 @@ import { savedProjectionEntry } from "./projection-planner.js";
 import { planRuntimeSwitchMaterials, type RuntimeSwitchMaterials, type RuntimeSwitchMaterialsInput, type SwitchRuntime } from "./runtime-switch-materials.js";
 import { terminatePaneInPlace } from "./pane-cutover.js";
 import { verifyAgentExitedToShell, type NativeProcessLister } from "./native-process-lineage.js";
-import { inspectStartupStagedText, settleOwnStartupPaste, startupOwnCollapsedPaste, STARTUP_SUBMIT_CAPTURE_LINES, STARTUP_SUBMIT_EVIDENCE_WAIT_MS, STARTUP_SUBMIT_RETRIES, waitForClaudeInputBox } from "./startup-submission-evidence.js";
+import { inspectStartupStagedText, settleOwnStartupPaste, startupLonePasteLabel, startupOwnCollapsedPaste, STARTUP_SUBMIT_CAPTURE_LINES, STARTUP_SUBMIT_EVIDENCE_WAIT_MS, STARTUP_SUBMIT_RETRIES, waitForClaudeInputBox } from "./startup-submission-evidence.js";
 import { findNativeRecord } from "./native-session-history.js";
 import { SEAT_FOLDER_ENV_NAMES, recordSeatFolderEnvInSession, seatFolderEnvWarning, seatFolderEnvWarningIn } from "./seat-launch-environment.js";
 import { classifyPaneActivity, screenWithoutPromptSuggestion } from "./session-transport.js";
@@ -692,7 +692,9 @@ export class SeatRuntimeSwitchService {
     // successor's generation isn't registered, so its activity posts are refused as pending.)
     const handoverCheck = claudeSuccessor && !launch.firstInput
       ? { taken: this.handoverTaken(successorClaudeHome, launch.resumeType === "claude_id" ? launch.resumeToken : undefined), retriesLeft: STARTUP_SUBMIT_RETRIES,
-          pastedAt: undefined as number | undefined }
+          pastedAt: undefined as number | undefined,
+          // The successor's own permission question, read fresh at each key decision: an Enter never goes onto it.
+          questionOpen: () => openStagedAsk(db, node.id, successorGeneration, this.now().getTime()) !== null }
       : null;
     if (!launch.firstInput) {
       const drawnPane = successorPane;
@@ -760,7 +762,9 @@ export class SeatRuntimeSwitchService {
       if (this.now().getTime() >= deadline) {
         const screen = successorPane ? await tmux.capturePaneScreen(successorPane).catch(() => null) : null;
         const tail = screen?.trim().split("\n").slice(-6).join("\n");
-        const staged = !!handoverCheck && await this.handoverStaged(row.staging_session, packet, handoverCheck);
+        // Claude's record showing the handover taken outranks a box that still looks like it: then it wasn't unsent.
+        const staged = !!handoverCheck && handoverCheck.taken() !== true && await this.handoverStaged(row.staging_session, packet, handoverCheck)
+          && handoverCheck.taken() !== true;
         // A successor stopped at a prompt (a permission dialog, or a question with choices) is named as that, with where it
         // waited, not only as a missing confirmation.
         const read = screen && (target === "claude-code" || target === "codex") ? classifyPaneActivity(screen, { runtime: target }) : null;
@@ -1006,7 +1010,8 @@ export class SeatRuntimeSwitchService {
    *  confirmation wait looks at it again (each poll for startup's STARTUP_SUBMIT_EVIDENCE_WAIT_MS, then every few) while it
    *  also watches for the successor's question and confirmation. Nothing is pasted again, and a screen that doesn't hold
    *  the handover gets no key. Observation only: the successor's confirmation stays the evidence. */
-  private async submitStagedHandover(session: string, text: string, handover: { taken: () => boolean | null; retriesLeft: number; pastedAt?: number }): Promise<void> {
+  private async submitStagedHandover(session: string, text: string,
+    handover: { taken: () => boolean | null; retriesLeft: number; pastedAt?: number; questionOpen?: () => boolean }): Promise<void> {
     await this.sleep(200);
     const first = await this.readComposer(session);
     if (!first?.trim()) return;
@@ -1021,7 +1026,10 @@ export class SeatRuntimeSwitchService {
   private async handoverStaged(session: string, text: string, handover: { pastedAt?: number }): Promise<boolean> {
     const pane = await this.readComposer(session);
     if (inspectStartupStagedText(pane, text, "claude-code") === "staged") return true;
-    if (!startupOwnCollapsedPaste(pane, text, "claude-code") || handover.pastedAt === undefined
+    // The label with this paste's newline count, or, as startup owns its own paste, Claude's lone collapsed label whatever
+    // count it shows (Claude Code 2.1.330 showed a count that didn't match the newlines sent): either only with nothing typed
+    // since the paste.
+    if (!(startupOwnCollapsedPaste(pane, text, "claude-code") || startupLonePasteLabel(pane, "claude-code")) || handover.pastedAt === undefined
       || typeof this.deps.tmuxAdapter.lastClientActivity !== "function") return false;
     try {
       const last = await this.deps.tmuxAdapter.lastClientActivity(session);
@@ -1032,10 +1040,15 @@ export class SeatRuntimeSwitchService {
 
   /** The guarded Enter: while the composer still holds the handover, unsent (handoverStaged), and Claude's record doesn't show
    *  it taken, read again just before each key, and a bare Enter goes in, from the switch's few (STARTUP_SUBMIT_RETRIES in all). */
-  private async enterStagedHandover(session: string, text: string, handover: { taken: () => boolean | null; retriesLeft: number; pastedAt?: number }): Promise<void> {
+  private async enterStagedHandover(session: string, text: string,
+    handover: { taken: () => boolean | null; retriesLeft: number; pastedAt?: number; questionOpen?: () => boolean }): Promise<void> {
+    // Both guards are read again after the awaited screen reads, right before each key: a question or a taken record that
+    // arrived during them stops the Enter. An unreadable record (null) doesn't.
+    const stop = () => handover.taken() === true || handover.questionOpen?.() === true;
     while (handover.retriesLeft > 0) {
-      if (handover.taken() === true) return;
+      if (stop()) return;
       if (!await this.handoverStaged(session, text, handover)) return;
+      if (stop()) return;
       handover.retriesLeft--;
       if (!(await this.deps.tmuxAdapter.sendKeys(session, ["Enter"])).ok) return;
       await this.sleep(200);
