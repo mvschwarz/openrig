@@ -192,12 +192,13 @@ export function slackCommand(deps: SlackDeps = {}): Command {
 
   const cmd = new Command("slack").description("Slack connector: configuration + in-daemon subsystem admin (S10)");
 
-  // A config the connector cannot load (a hand edit that broke the JSON or the channel map) must fail loudly here; on a
-  // thrown error the shared CLI path stays silent in a human run.
-  const loadOrReport = (surface: SlackSurface): SlackConnectorConfig | null => {
+  // A config the connector cannot load (a hand edit that broke the JSON or the channel map) must fail loudly here.
+  // With --json the error goes on to the shared CLI path, which writes it as JSON.
+  const loadOrReport = (surface: SlackSurface, json = false): SlackConnectorConfig | null => {
     try {
       return surface.loadConfig(deps.home);
     } catch (e) {
+      if (json) throw e;
       log(`✗ ${(e as Error).message}`);
       process.exitCode = 1;
       return null;
@@ -254,7 +255,7 @@ export function slackCommand(deps: SlackDeps = {}): Command {
     .option("--json", "JSON output")
     .action(async (opts) => {
       const surface = await loadSurface();
-      const cfg = loadOrReport(surface);
+      const cfg = loadOrReport(surface, opts.json);
       if (!cfg) return;
       const s = resolveSecrets(surface, cfg);
       const readiness = surface.staticReadiness(cfg, s.bot !== null, s.app !== null);
@@ -395,7 +396,7 @@ export function slackCommand(deps: SlackDeps = {}): Command {
     .option("--json", "JSON output")
     .action(async (opts) => {
       const surface = await loadSurface();
-      const cfg = loadOrReport(surface);
+      const cfg = loadOrReport(surface, opts.json);
       if (!cfg) return;
       const s = resolveSecrets(surface, cfg);
       if (!s.bot) {
@@ -501,7 +502,7 @@ export function slackCommand(deps: SlackDeps = {}): Command {
     .option("--json", "JSON output")
     .action(async (opts) => {
       const surface = await loadSurface();
-      const cfg = loadOrReport(surface);
+      const cfg = loadOrReport(surface, opts.json);
       if (!cfg) return;
       const entries = cfg.channelMap ?? [];
       if (opts.json) {

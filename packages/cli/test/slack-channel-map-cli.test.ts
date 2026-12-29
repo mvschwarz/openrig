@@ -4,6 +4,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Command } from "commander";
+import { runProgram } from "../src/cli-error.js";
 import { slackCommand } from "../src/commands/slack.js";
 import { DEFAULT_CONFIG, loadConfig, saveConfig } from "@openrig/daemon/gateway-slack";
 
@@ -87,7 +89,7 @@ describe("rig slack channel-map", () => {
 
   // One missing comma after a hand edit: no verb may take it for "no config yet" and save the defaults over it.
   it.each([
-    ["setup", "--reactions", "off", "--actor", "operator@kernel"], ["status"], ["status", "--json"], ["verify"],
+    ["setup", "--reactions", "off", "--actor", "operator@kernel"], ["status"], ["verify"],
     ["channel-map", "list"], ["channel-map", "set", "my-rig", "C0EXAMPLE2", "--actor", "operator@kernel"],
   ])("%s %s on a config that isn't valid JSON: names the file, exit 1, file unchanged", async (...argv) => {
     const { home, logs, run } = setup();
@@ -98,6 +100,22 @@ describe("rig slack channel-map", () => {
     expect(process.exitCode).toBe(1);
     expect(logs).toEqual([expect.stringContaining(`✗ Slack config file at ${file} is malformed: `)]);
     expect(readFileSync(file, "utf8")).toBe(broken);
+  });
+
+  it.each([["status"], ["verify"], ["channel-map", "list"]])("%s %s --json on such a config: one JSON error, exit 1, file unchanged", async (...argv) => {
+    const { home, logs } = setup();
+    const file = join(home, "slack-connector.json");
+    writeFileSync(file, "{ broken");
+    const out: string[] = [];
+    const err: string[] = [];
+    const program = new Command().addCommand(slackCommand({ home, log: (m) => logs.push(m) }));
+    const code = await runProgram(program, ["node", "rig", "slack", ...argv, "--json"],
+      { out: (l) => out.push(l), err: (l) => err.push(l), exit: () => {} });
+    expect(code).toBe(1);
+    expect(out).toHaveLength(1);
+    expect(JSON.parse(out[0]!).error.message).toContain(`Slack config file at ${file} is malformed: `);
+    expect([...logs, ...err]).toEqual([]);
+    expect(readFileSync(file, "utf8")).toBe("{ broken");
   });
 
   it("remove drops an entry; removing the last entry returns the file to its pre-map shape", async () => {
