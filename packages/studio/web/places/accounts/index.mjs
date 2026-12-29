@@ -763,9 +763,12 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const lastTry = (a, otherOpen = false) => (!otherOpen && a && (a.status === "failed" || (a.status === "waiting" && !openNow(a))) ? html`<p class="or-hint acct-say bad">${a.ambiguous === true ? W.ambiguous(a.account || W.codex.name) : REASON[a.reason] || REASON.failed}</p>` : nothing);
     // A provider signed in with a token from the environment: one state of its own, no Sign in, Sign out or account list.
     const tokenCard = (p, P) => card(p, P.name, status("ok", W.token.chip), html`<p>${W.token.line(P.name)}</p><p class="or-hint">${W.token.hint}</p>`);
-    // The card's state word, by the same branch its body takes: an open sign-in waits for you, one being finished is signing in.
+    // The card's state word, by the same branch its body takes: an open sign-in waits for you, one being finished is signing in. A sign-in
+    // waiting to be placed (placingOf) is the card's one state whether Claude's own reads false or unknown: its line leads, with no chip,
+    // never "Couldn't check" beside it (CodeRabbit on #5331); the unknown chip stays where there's no placement evidence.
     const signinState = (cur, a, can, p) => (can && openNow(a) ? status("wait", W.state.waiting) : a?.status === "verifying" && !a.stale ? status("wait", W.state.finishing)
-      : cur.signedIn ? status("ok", W.state.in) : cur.signedIn === false ? (seatSaysIn(st.data, p) && !endedElsewhere(st.data, p) && !placingOf(st.data?.signin, /** @type {any} */ (p)) ? status("ok", W.state.here) : null) : status("wait", "Couldn't check"));
+      : cur.signedIn ? status("ok", W.state.in) : cur.signedIn === false ? (seatSaysIn(st.data, p) && !endedElsewhere(st.data, p) && !placingOf(st.data?.signin, /** @type {any} */ (p)) ? status("ok", W.state.here) : null)
+      : placingOf(st.data?.signin, /** @type {any} */ (p)) ? null : status("wait", "Couldn't check"));
     // The card says a login ended elsewhere (savedRows' line): Core's own reading of the seat can lag a logout, so the chip never says
     // "Signed in on this computer" beside "aren't signed in ... any more".
     const endedElsewhere = (/** @type {any} */ d, /** @type {string} */ p) => pool(d, p).length > 0 && d?.signin?.accounts?.[`${p}Other`] !== true

@@ -449,14 +449,19 @@ export default function createCoreNetwork(cfg, deps = {}) {
      *  connection match only on it: a chat that took over an address never inherits a report another connection filed under it. A report
      *  or chat with no connection (filed before connections were recorded) matches by address. The network keeps a report's tag while it's
      *  open and for 30 days after it closes, so false means no report in the last 30 days, never "never reported". null when the roster
-     *  can't be read, or is overdue (the hub slow past its refresh: the last good roster, not today's, so Work never keeps it as a fresh
-     *  read); reported is null for every chat when the reports can't be, and for an unmatched chat when the read was bounded. */
+     *  can't be read, is overdue (the hub slow past its refresh: the last good roster, not today's, so Work never keeps it as a fresh
+     *  read), or is partial (membersIncomplete or bounded); reported is null for every chat when the reports can't be, and for an
+     *  unmatched chat when the reports read was bounded. */
     async chats() {
       const t = await team();
       if (t.why || t.overdue) return null;
       // By its group (the kit's groupOf): a coding project's session comes through its chat app's door, yet it's a coding agent, never a chat
       // asked to report (CodeRabbit on #5331).
-      const list = agentListOf(t).agents.filter((a) => groupOf(a) === "chat" && !a.disconnectedAt);
+      // A roster that's partial (a hosted member read failed, or the list stopped at its limit) lists only some chats: not said from it, as
+      // an overdue one isn't, so Work never counts a subset as the whole (CodeRabbit on #5331).
+      const all = agentListOf(t);
+      if (all.membersIncomplete || all.bounded) return null;
+      const list = all.agents.filter((a) => groupOf(a) === "chat" && !a.disconnectedAt);
       if (!list.length) return [];
       const r = await Promise.resolve(get(`/api/network/bindings/${encodeURIComponent(t.bindingId)}/reports`)).catch(() => null);
       const known = r?.status === 200 && r.body?.offered === true && Array.isArray(r.body.reporters) ? r.body.reporters : null;

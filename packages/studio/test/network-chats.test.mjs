@@ -77,3 +77,16 @@ test("CodeRabbit on #5331: a coding project's session comes through Claude's doo
   assert.ok(chats.some((c) => c.address === "maya-claude1@chats@claude"), "a Claude chat is still a chat");
   assert.ok(!chats.some((c) => c.address === "maya-proj1@code@claude"), "the coding project's session isn't");
 });
+
+// CodeRabbit on #5331: a roster read that's incomplete (a hosted member read failed: hostedMembersNote) or cut at its limit (bounded) lists
+// only some chats, so the chats aren't said from it: unknown (null), never a count of the subset as the whole.
+test("an incomplete or bounded roster says nothing of chats: unknown (null), never the subset as the full count", async () => {
+  const reports = { status: 200, body: { bindingId: BINDING, offered: true, complete: true, reporters: [] } };
+  const withTeam = (t) => createCoreNetwork({}, { get: async (p) => (p === "/api/network/bindings" ? { status: 200, body: { bindings: [{ id: BINDING, nodeId: "n1", localSession: "lead-agent@my-rig", hubSeat: HUB, connectionId: "con_lead", networkId: NET, state: "active" }], installations: [], connections: [] } }
+    : /\/peers$/.test(p) ? { status: 200, body: { bindingId: BINDING, hubSeat: HUB, team: t } }
+    : p === `/api/network/bindings/${BINDING}/reports` ? reports : { status: 404, body: null }), post: async () => ({ status: 500, body: null }), lead: "lead-agent@my-rig", ownSeats: () => [HUB], secret: Buffer.alloc(32, 7), log: () => {} });
+  assert.equal(await withTeam({ ...team, hostedMembersNote: "Some members couldn't be read just now." }).chats(), null, "a hosted member read failed");
+  const many = Array.from({ length: 205 }, (_, i) => entry(`maya-claude${i + 2}@chats@claude`, `Claude ${i + 2}`, `con_c${i}`, "claude"));
+  assert.equal(await withTeam({ ...team, hostedMembers: [...team.hostedMembers, ...many] }).chats(), null, "the roster stopped at its limit");
+  assert.equal((await withTeam(team).chats())?.length, 3, "CONTROL: a whole roster still lists its chats");
+});
