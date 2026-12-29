@@ -132,6 +132,26 @@ describe("persisted env", () => {
     expect(members.find((m) => m.id === "plain")!.env).toBeUndefined();
   });
 
+  it("exports a seat's env without OpenRig's own Codex home, which another machine's OpenRig chooses for itself", () => {
+    db = createFullTestDb();
+    const rigRepo = new RigRepository(db);
+    const podRepo = new PodRepository(db);
+    const rig = rigRepo.createRig("managed-rig");
+    const pod = podRepo.createPod(rig.id, "dev", "Dev");
+    rigRepo.addNode(rig.id, "dev.managed", { runtime: "codex", podId: pod.id, agentRef: "local:a", profile: "p", cwd: ".",
+      env: { CODEX_HOME: "/fixture/openrig/codex-home/", KEEP: "1" } });
+    rigRepo.addNode(rig.id, "dev.only", { runtime: "codex", podId: pod.id, agentRef: "local:b", profile: "p", cwd: ".",
+      env: { CODEX_HOME: "/fixture/openrig/codex-home" } });
+    rigRepo.addNode(rig.id, "dev.chosen", { runtime: "codex", podId: pod.id, agentRef: "local:c", profile: "p", cwd: ".",
+      env: { CODEX_HOME: "/chosen/codex" } });
+    const exported = new RigSpecExporter({ rigRepo, sessionRegistry: new SessionRegistry(db), podRepo,
+      managedCodexHome: "/fixture/openrig/codex-home" } as never).exportRig(rig.id) as RigSpec;
+    const members = exported.pods[0]!.members;
+    expect(members.find((m) => m.id === "managed")!.env).toEqual({ KEEP: "1" });
+    expect(members.find((m) => m.id === "only")!.env).toBeUndefined();
+    expect(members.find((m) => m.id === "chosen")!.env).toEqual({ CODEX_HOME: "/chosen/codex" });
+  });
+
   it("leaves a runtime home that isn't an absolute path out of what the seat's process gets, and still exports it", () => {
     db = createFullTestDb();
     const rigRepo = new RigRepository(db);

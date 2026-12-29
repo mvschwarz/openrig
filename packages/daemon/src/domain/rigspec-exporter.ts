@@ -35,6 +35,9 @@ interface RigSpecExporterDeps {
   rigRepo: RigRepository;
   sessionRegistry: SessionRegistry;
   podRepo?: PodRepository;
+  /** OpenRig's own Codex home on this machine. A seat's CODEX_HOME naming it is left out of the export: another machine's
+   *  OpenRig chooses its own for the seats it starts. */
+  managedCodexHome?: string;
 }
 
 export class RigSpecExporter {
@@ -43,6 +46,7 @@ export class RigSpecExporter {
   private sessionRegistry: SessionRegistry;
   private podRepo: PodRepository | null;
   private poolSlots: SeatPoolSlotsRepository;
+  private managedCodexHome?: string;
 
   constructor(deps: RigSpecExporterDeps) {
     if (deps.rigRepo.db !== deps.sessionRegistry.db) {
@@ -56,6 +60,16 @@ export class RigSpecExporter {
     this.sessionRegistry = deps.sessionRegistry;
     this.podRepo = deps.podRepo ?? null;
     this.poolSlots = new SeatPoolSlotsRepository(this.db);
+    this.managedCodexHome = deps.managedCodexHome;
+  }
+
+  /** A seat's own env as exported: without a CODEX_HOME that is OpenRig's own Codex home here. */
+  private exportedSeatEnv(env: Record<string, string> | null | undefined): Record<string, string> | undefined {
+    if (!env) return undefined;
+    const home = env["CODEX_HOME"];
+    if (!this.managedCodexHome || home === undefined || !isAbsolute(home) || normalize(home).replace(/\/+$/, "") !== normalize(this.managedCodexHome).replace(/\/+$/, "")) return env;
+    const { CODEX_HOME: _managed, ...rest } = env;
+    return Object.keys(rest).length > 0 ? rest : undefined;
   }
 
   /** #3395: the rig as an export sees it. A seat pool's agents (every phase, `drained` included) are clones the pool
@@ -382,7 +396,8 @@ export class RigSpecExporter {
     if (node.runtime === "claude-code" && node.claudeTokenRef && !node.accountHome && node.claudeTokenRef.kind !== "api-key") member.claudeTokenRef = node.claudeTokenRef;
     const envelope = node.runtime === "codex" ? readCodexMemberPermissions(this.rigRepo.db, node.id) : undefined;
     if (envelope !== undefined) member.codexPermissions = envelope;
-    if (node.env) member.env = node.env;
+    const env = this.exportedSeatEnv(node.env);
+    if (env) member.env = env;
     if (node.sessionSource) member.sessionSource = node.sessionSource;
     const ownStartup = this.memberStartupSource(rigId, node, startupFrom);
     // A pool agent's member startup resolves from its model's launch root. A declared startup that can't be read or

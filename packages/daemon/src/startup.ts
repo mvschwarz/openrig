@@ -246,6 +246,8 @@ import { MissionControlNotificationDispatcher } from "./domain/mission-control/n
 import { notificationAdapterFromEnv } from "./domain/mission-control/notification-adapter-from-env.js";
 import { OPENRIG_HOME } from "./openrig-compat.js";
 import { homeIsolationAdvisory } from "./domain/home-isolation.js";
+import { codexSeatHomeChooser, isManagedCodexHome, managedCodexHomePath, prepareManagedCodexHome } from "./domain/codex-managed-home.js";
+import { codexBootHomes } from "./domain/codex-boot-homes.js";
 import { CodexConfigChanges } from "./domain/codex-config-changes.js";
 import { materializeBuiltinPolicyReference } from "./domain/builtin-policy-reference.js";
 import { withCommunityHarnessResolver, withCommunityHarnesses } from "./adapters/community-harness-runtime-adapter.js";
@@ -1218,8 +1220,13 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       ? persistedClaudeFragmentSelection(rigId, nodeId)
       : { ok: false, reason: "the pod instantiator is not ready" };
 
+  // A new Codex seat OpenRig starts gets OpenRig's own Codex home when nothing explicit picks one: the daemon's own
+  // CODEX_HOME, a member's or rig's env:, or an account home keeps its precedence. Restore asks it for a never-occupied
+  // seat's first start; the instantiators, for the seats they create.
+  const codexSeatHome = codexSeatHomeChooser({ openrigHome: OPENRIG_HOME, daemonCodexHome: configuredCodexHome, userHome: daemonHome });
   const restoreOrchestrator = new RestoreOrchestrator({
     awaitSeatPoolSettlements: async rigId => { await waitForPoolAfterDown?.(rigId); },
+    codexSeatHome,
     db, rigRepo, sessionRegistry, eventBus, snapshotRepo, snapshotCapture,
     checkpointStore, nodeLauncher, tmuxAdapter, claudeResume, codexResume, piResume, ompResume, ompTuiResume,
     transcriptStore, serviceOrchestrator,
@@ -1332,12 +1339,12 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   }
 
   const podRepo = new PodRepository(db);
-  const rigSpecExporter = new RigSpecExporter({ rigRepo, sessionRegistry, podRepo });
+  const rigSpecExporter = new RigSpecExporter({ rigRepo, sessionRegistry, podRepo, managedCodexHome: managedCodexHomePath(OPENRIG_HOME) });
   const rigSpecPreflight = new RigSpecPreflight({
     rigRepo, tmuxAdapter, exec: opts?.tmuxExec ?? execPreflightCommand, cmuxExec: opts?.cmuxExec ?? execCommand,
   });
   const rigInstantiator = new RigInstantiator({
-    db, rigRepo, sessionRegistry, eventBus, nodeLauncher, preflight: rigSpecPreflight, tmuxAdapter,
+    db, rigRepo, sessionRegistry, eventBus, nodeLauncher, preflight: rigSpecPreflight, tmuxAdapter, codexSeatHome,
   });
 
   // Phase 4: Package install services
@@ -1462,7 +1469,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   };
   const claudeAdapter = new ClaudeCodeAdapter({ tmux: tmuxAdapter, seatLaunchEnvironment, claudeManagedLaunch, restoreReadPolicy, hookBridgeLaunch: (nodeId: string, executable?: string, opts?: { preview?: boolean }) => hookBridge.launchWanted(nodeId, executable, opts), remoteControlLaunch: (nodeId: string) => rigRepo.getNodeClaudeRemoteControl(nodeId), launchTelemetry: claudeLaunchTelemetry, fsOps: { readBytes: (p: string) => fs.readFileSync(p), readFile: (p: string) => fs.readFileSync(p, "utf-8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"), exists: (p: string) => fs.existsSync(p), folderPresent, replaceFragment: replaceClaudeFragment, mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }), copyFile: replaceFile, regularFileSize: (p: string) => { try { const s = fs.lstatSync(p); return s.isFile() ? s.size : null; } catch { return null; } }, listFiles: (dir: string) => { const r: string[] = []; /** Collect relative file paths recursively. */ function w(d: string, pre: string) { for (const e of fs.readdirSync(d, { withFileTypes: true })) { if (e.isDirectory()) w(nodePath.join(d, e.name), nodePath.join(pre, e.name)); else r.push(pre ? nodePath.join(pre, e.name) : e.name); } } w(dir, ""); return r; }, readdir: (dir: string) => fs.readdirSync(dir), statMode: (p: string) => fs.statSync(p).mode, chmod: (p: string, m: number) => fs.chmodSync(p, m), homedir: os.homedir() }, stateDir: OPENRIG_HOME, seatStartPath: (nodeId: string) => sessionRegistry.latestClaudeLaunch(nodeId), collectorAssetPath: claudeCollectorAssetPath, autoDriveProviderPrompts: runtimeSettings.recoveryAutoDriveProviderPrompts, activityRelayPath: nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs"), claudeHooksManifestPath: nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/claude.json"), managedBlockRecords: guidanceBlockRecords, readProjectionHash: (targetPath) => projectionManifestStore.lastHash(targetPath), recordProjection: (targetPath: string, content: string) => projectionManifestStore.record({ targetPath, lastHash: hashContent(content), writtenAt: new Date().toISOString() }), isSharedLegacyCollector });
   const codexConfigChanges = new CodexConfigChanges();
-  const codexAdapter = new CodexRuntimeAdapter({ configChanges: codexConfigChanges, managedBlockRecords: guidanceBlockRecords, prepareTeamWorkspace, prepareSeatFolder, tmux: tmuxAdapter, seatLaunchEnvironment, fsOps: { readBytes: (p: string) => fs.readFileSync(p), readFile: (p: string) => fs.readFileSync(p, "utf-8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"), exists: (p: string) => fs.existsSync(p), folderPresent, mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }), copyFile: replaceFile, listFiles: (dir: string) => { const r: string[] = []; /** Collect relative file paths recursively. */ function w(d: string, pre: string) { for (const e of fs.readdirSync(d, { withFileTypes: true })) { if (e.isDirectory()) w(nodePath.join(d, e.name), nodePath.join(pre, e.name)); else r.push(pre ? nodePath.join(pre, e.name) : e.name); } } w(dir, ""); return r; }, statMode: (p: string) => fs.statSync(p).mode, chmod: (p: string, m: number) => fs.chmodSync(p, m), homedir: daemonHome }, codexHome: configuredCodexHome, seatHome: (nodeId: string, ignoreAccountHome?: boolean) => seatRuntimeHome(db, nodeId, "codex", ignoreAccountHome).home, launchPath: process.env.PATH, detectDaemonSupport: codexDaemonSupportProbe(process.env.PATH, undefined, configuredCodexHome), readNetworkDefault: readCodexNetworkDefault, codexLoginShell: readCodexLoginShell, detectCodexVersion, activityRelayPath: codexActivityRelayPath ?? nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs"), resolveCorePluginDir: () => vendoredCorePluginDir(), resolveCoreLeaveOut: () => coreLeaveOutSkills(new ContextPackSettingsStore().resolveOne("skills.core_leave_out").value), resolveCorePluginSelected: (nodeId: string) => Boolean(seatCodexCorePluginDir({ id: nodeId, runtime: "codex" }, db)), listCodexSeats: () => db.prepare("SELECT n.id AS nodeId, b.tmux_session AS tmuxSession FROM nodes n LEFT JOIN bindings b ON b.node_id = n.id WHERE n.runtime = 'codex'").all() as Array<{ nodeId: string; tmuxSession: string | null }>,resolveHooksEnabled: async () => {
+  const codexAdapter = new CodexRuntimeAdapter({ configChanges: codexConfigChanges, managedBlockRecords: guidanceBlockRecords, prepareTeamWorkspace, prepareSeatFolder, tmux: tmuxAdapter, seatLaunchEnvironment, fsOps: { readBytes: (p: string) => fs.readFileSync(p), readFile: (p: string) => fs.readFileSync(p, "utf-8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"), exists: (p: string) => fs.existsSync(p), folderPresent, mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }), copyFile: replaceFile, listFiles: (dir: string) => { const r: string[] = []; /** Collect relative file paths recursively. */ function w(d: string, pre: string) { for (const e of fs.readdirSync(d, { withFileTypes: true })) { if (e.isDirectory()) w(nodePath.join(d, e.name), nodePath.join(pre, e.name)); else r.push(pre ? nodePath.join(pre, e.name) : e.name); } } w(dir, ""); return r; }, statMode: (p: string) => fs.statSync(p).mode, chmod: (p: string, m: number) => fs.chmodSync(p, m), homedir: daemonHome }, codexHome: configuredCodexHome, seatHome: (nodeId: string, ignoreAccountHome?: boolean) => seatRuntimeHome(db, nodeId, "codex", ignoreAccountHome).home, prepareSeatHome: (home: string) => { if (!isManagedCodexHome(home, OPENRIG_HOME)) return undefined; const prepared = prepareManagedCodexHome(home, nodePath.join(daemonHome, ".codex")); return prepared.ok ? undefined : prepared.why; }, launchPath: process.env.PATH, detectDaemonSupport: codexDaemonSupportProbe(process.env.PATH, undefined, configuredCodexHome), readNetworkDefault: readCodexNetworkDefault, codexLoginShell: readCodexLoginShell, detectCodexVersion, activityRelayPath: codexActivityRelayPath ?? nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs"), resolveCorePluginDir: () => vendoredCorePluginDir(), resolveCoreLeaveOut: () => coreLeaveOutSkills(new ContextPackSettingsStore().resolveOne("skills.core_leave_out").value), resolveCorePluginSelected: (nodeId: string) => Boolean(seatCodexCorePluginDir({ id: nodeId, runtime: "codex" }, db)), listCodexSeats: () => db.prepare("SELECT n.id AS nodeId, b.tmux_session AS tmuxSession FROM nodes n LEFT JOIN bindings b ON b.node_id = n.id WHERE n.runtime = 'codex'").all() as Array<{ nodeId: string; tmuxSession: string | null }>,resolveHooksEnabled: async () => {
     const { SettingsStore } = await import("./domain/user-settings/settings-store.js");
     return new SettingsStore().resolveOne("runtime.codex.hooks_enabled").value as boolean;
   }, resolveManagedConfigSettings: async () => {
@@ -1509,8 +1516,11 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     // The Codex config is the user's file: write it at boot only when this daemon already
     // has a Codex seat; otherwise the first Codex launch ensures it (CodexRuntimeAdapter.prepareLaunch).
     // A disabled hooks setting still strips a stale managed block at every boot.
-    if (db.prepare("SELECT 1 FROM nodes WHERE runtime = 'codex' LIMIT 1").get()) {
-      await codexAdapter.ensureManagedConfig();
+    // Once in each Codex home a Codex seat uses (the daemon's own included only while a seat uses it), so a person's own
+    // Codex home isn't written for seats that live in OpenRig's own Codex home.
+    const homes = codexBootHomes(db, (id) => Boolean(seatCodexCorePluginDir({ id, runtime: "codex" }, db)));
+    if (homes.length > 0) {
+      for (const { home } of homes) await codexAdapter.ensureManagedConfig(home);
     } else {
       await codexAdapter.stripManagedHooksIfDisabled();
     }
@@ -1579,9 +1589,12 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // After vendoring, so Codex installs the openrig-core version this daemon ships: only when some Codex seat's resolved
   // selection includes it (a daemon whose Codex seats didn't select it never installs it). An upgrade waits while a Codex
   // seat runs in that home, and the warning names the seats (#3385).
+  // Each Codex home where a Codex seat selected it, and only those.
   try {
-    const codexNodes = db.prepare("SELECT id FROM nodes WHERE runtime = 'codex'").all() as Array<{ id: string }>;
-    await codexAdapter.ensureCodexCorePluginAtBoot(codexNodes.some(({ id }) => Boolean(seatCodexCorePluginDir({ id, runtime: "codex" }, db))));
+    for (const { home, corePlugin } of codexBootHomes(db, (id) => Boolean(seatCodexCorePluginDir({ id, runtime: "codex" }, db)))) {
+      try { await codexAdapter.ensureCodexCorePluginAtBoot(corePlugin, home); }
+      catch (err) { console.error(`[openrig] runtime setup warning: ${(err as Error).message}`); }
+    }
   } catch (err) {
     console.error(`[openrig] runtime setup warning: ${(err as Error).message}`);
   }
@@ -1695,6 +1708,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const declaredWatchdogs = new DeclaredWatchdogs({ db, rigRepo, jobsRepo: watchdogJobsRepoInstance });
   const podInstantiator = new PodRigInstantiator({
     declaredWatchdogs,
+    codexSeatHome,
     db, rigRepo, podRepo,
     rosterReadyNotice: (rigId, sessions) => noticeRosterReady(queueRepoInstance, rigId, sessions),
     seatPoolArm: (nodeId) => lateSeatPoolArm.fn?.(nodeId) ?? null,

@@ -92,6 +92,7 @@ export const COMMAND_LOADERS: ReadonlyMap<string, Load> = new Map<string, Load>(
   ["reconcile-session", async () => (await import("./commands/reconcile-session.js")).reconcileSessionCommand()],
   ["env", async () => (await import("./commands/env.js")).envCommand()],
   ["unclaim", async () => (await import("./commands/unclaim.js")).unclaimCommand()],
+  ["runtime-config", async () => (await import("./commands/runtime-config.js")).runtimeConfigCommand()],
   ["release", async () => (await import("./commands/release.js")).releaseCommand()],
   ["launch", async () => (await import("./commands/launch.js")).launchCommand()],
   ["remove", async () => (await import("./commands/remove.js")).removeCommand()],

@@ -301,6 +301,8 @@ startupRoutes.post("/kernel", (c) => exclusive(c, "kernel", async () => {
   const source = readFileSync(root + (body.runtime === "codex" ? "rig-codex-only.yaml" : "rig-claude-only.yaml"), "utf8");
   const result = await dep<PodRigInstantiator>(c, "podInstantiator").materialize(source, root, {
     cwdOverride: prepareNewKernelCwd(new SettingsStore().resolveConfig().workspaceRoot),
+    // OpenRig starts these seats itself, as new conversations: a Codex seat gets OpenRig's own Codex home.
+    freshSeats: true,
   });
   // The daemon's boot may have stopped at auth_blocked; it runs again now and finds this kernel, so the kernel's status
   // stops reading auth_blocked and follows this kernel's seats as they start. It does nothing from any other state. A Claude

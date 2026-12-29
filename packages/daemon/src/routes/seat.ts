@@ -27,6 +27,8 @@ import { join } from "node:path";
 import { resolveAuthoredRecapPointer, resolveSeatRecapDirectory, retireRebuildRecapHistory } from "../domain/context-packs/seat-recap-store.js";
 import { buildRebuildPrimingChain } from "../domain/rebuild-priming-chain.js";
 import { OPENRIG_HOME } from "../openrig-compat.js";
+import { codexSeatHomeChooser } from "../domain/codex-managed-home.js";
+import { homedir } from "node:os";
 import { SettingsStore } from "../domain/user-settings/settings-store.js";
 import { localSeatAddress, transportSenderSession } from "./require-sender-identity.js";
 import type { SessionTransport } from "../domain/session-transport.js";
@@ -447,7 +449,9 @@ function handoverDeps(c: Context): ConstructorParameters<typeof SeatHandoverServ
 export function runtimeSwitchService(c: Context): SeatRuntimeSwitchService {
   const instantiator = c.get("podInstantiator" as never) as { runtimeSwitchMaterialContext?: () => { skillsRoot?: string; systemSkills?: string[]; systemWorldError?: string } } | undefined;
   return new SeatRuntimeSwitchService({ ...handoverDeps(c), queueRepo: c.get("queueRepo" as never) as QueueRepository | undefined,
-    materialResolution: instantiator?.runtimeSwitchMaterialContext?.(), openrigHome: OPENRIG_HOME });
+    materialResolution: instantiator?.runtimeSwitchMaterialContext?.(), openrigHome: OPENRIG_HOME,
+    // A first move into Codex gets a new Codex seat's home, chosen as at creation (the daemon's own CODEX_HOME wins).
+    codexSeatHome: codexSeatHomeChooser({ openrigHome: OPENRIG_HOME, daemonCodexHome: process.env.CODEX_HOME || undefined, userHome: homedir() }) });
 }
 
 const RUNTIME_SWITCH_STATUS: Record<string, number> = {

@@ -14,6 +14,7 @@ import { checkClaudeAuth, checkCodexAuth } from "../provider-auth.js";
 import { describeSkillRouterFootprint } from "@openrig/daemon/router-line";
 import { detectTailscaleInterface, resolveBindPlan } from "@openrig/daemon/bind-plan";
 import { readPlatformEnv } from "@openrig/daemon/windows-launch";
+import { carriedProviderSecrets, codexSignInSharing, managedCodexHomePath, nodeCodexHomeReads, type CodexHomeReads } from "@openrig/daemon/codex-auth";
 
 export interface SetupStep {
   id: string;
@@ -38,12 +39,23 @@ export interface RuntimeConfigDisclosure {
   purpose: string;
 }
 
+/** The Codex home OpenRig's new Codex seats use: OpenRig's own (with the person's sign-in linked, so the person's Codex
+ *  config isn't changed for them), the person's own shared with their sessions (and why), or the CODEX_HOME they chose. */
+export type CodexSeatHomeDisclosure =
+  /** `providerSecrets`: the selected provider's settings that hold a secret, copied once as written into the home's 0600
+   *  config; their names only. */
+  | { kind: "own"; home: string; personalHome: string; providerSecrets?: { provider: string; keys: string[] } }
+  | { kind: "shared"; home: string; why: string }
+  | { kind: "chosen"; home: string };
+
 export interface SetupResult {
   profile: "core" | "full";
   platform: string;
   ready: boolean;
   steps: SetupStep[];
   runtimeConfig: RuntimeConfigDisclosure[];
+  /** Which Codex home new Codex seats use, as the runtimeConfig entry for it says. */
+  codexSeatHome?: CodexSeatHomeDisclosure;
   /** The one line OpenRig can add to shared guidance files, with its markers, and the person's answer (slice 20). */
   routerLine: RouterLinePreview;
   /** Present when the daemon's default bind will add this machine's Tailscale address: why, and how to keep it local. */
@@ -104,6 +116,10 @@ export interface SetupDeps {
   /** Whether a daemon bind is chosen, and this machine's Tailscale address, read as `rig daemon start` reads them
    *  (default: the OpenRig config, OPENRIG_BIND_HOST and this machine's network interfaces). */
   daemonBind?: () => { explicit: boolean; tailscaleIp: string | null };
+  /** The reads the Codex home check makes, as the daemon's chooser makes them (default: the daemon's own): a config's text,
+   *  undefined when it's absent and an error when it can't be read, and what's at a path without following a link (the
+   *  person's auth.json, never opened). */
+  codexHomeReads?: CodexHomeReads;
 }
 
 const ROUTER_LINE_KEY = "skills.router_line.enabled";
@@ -532,20 +548,61 @@ function recordProvidersStep(deps: SetupDeps, chosen: readonly SetupProvider[]):
 }
 
 const INLINE_ACTIVITY_HOOKS = "OpenRig's four activity hooks and their trust, with Codex hooks turned on";
+const SAME_CODEX_HOME = "These reach your own Codex sessions that use the same Codex home.";
+
+/** Which Codex home new Codex seats use: the CODEX_HOME this environment chose, else OpenRig's own when the person's
+ *  sign-in can be shared with it through a link, else the person's own, shared, with why. The daemon makes the same choice
+ *  for each new Codex seat; this reads the same files, without opening auth.json. */
+export function codexSeatHomeFor(deps: SetupDeps): CodexSeatHomeDisclosure {
+  const env = deps.env ?? process.env;
+  const chosen = env["CODEX_HOME"];
+  if (chosen) return { kind: "chosen", home: chosen };
+  const userHome = env["HOME"] ?? homedir();
+  const personalHome = path.join(userHome, ".codex");
+  // The daemon's reads: a config that's there but can't be read is "can't tell", never an empty layer.
+  const reads = deps.codexHomeReads ?? nodeCodexHomeReads;
+  const sharing = codexSignInSharing(personalHome, reads);
+  if (!sharing.share) return { kind: "shared", home: personalHome, why: sharing.why };
+  const openrigHome = env["OPENRIG_HOME"] || env["RIGGED_HOME"] || path.join(userHome, ".openrig");
+  let secrets: ReturnType<typeof carriedProviderSecrets>;
+  try { secrets = carriedProviderSecrets(reads.read(path.join(personalHome, "config.toml"))); } catch { secrets = undefined; }
+  return { kind: "own", home: managedCodexHomePath(openrigHome), personalHome, ...(secrets ? { providerSecrets: secrets } : {}) };
+}
 
 /** A Codex home that already keeps its hooks in hooks.json gets OpenRig's activity hooks there, beside its own (the daemon's
- *  Codex adapter writes them there); their trust and the hooks feature stay in config.toml. Otherwise they go inline. */
-function runtimeConfigDisclosure(deps: SetupDeps): RuntimeConfigDisclosure[] {
-  const env = deps.env ?? process.env;
-  const codexHome = env["CODEX_HOME"] || path.join(env["HOME"] ?? homedir(), ".codex");
-  if (!deps.exists(path.join(codexHome, "hooks.json"))) return [...BASE_RUNTIME_CONFIG_DISCLOSURE];
-  return BASE_RUNTIME_CONFIG_DISCLOSURE.flatMap((item) => item.runtime !== "codex" || !item.path.startsWith("$CODEX_HOME/config.toml") ? [item] : [
-    { ...item, purpose: item.purpose.replace(INLINE_ACTIVITY_HOOKS,
-      "the trust for OpenRig's four activity hooks (the hooks themselves go in hooks.json, below), with Codex hooks turned on") },
-    { scope: "global" as const, runtime: "codex" as const, path: "$CODEX_HOME/hooks.json (this Codex home already keeps its hooks there)",
+ *  Codex adapter writes them there); their trust and the hooks feature stay in config.toml. Otherwise they go inline. The
+ *  home is the one new Codex seats use (codexSeatHomeFor), and the entry says which, and whether the person's own Codex
+ *  sessions read it. */
+function runtimeConfigDisclosure(deps: SetupDeps, seatHome: CodexSeatHomeDisclosure): RuntimeConfigDisclosure[] {
+  const own = seatHome.kind === "own";
+  const codexHome = seatHome.home;
+  const hooksJson = deps.exists(path.join(codexHome, "hooks.json"));
+  return BASE_RUNTIME_CONFIG_DISCLOSURE.flatMap((item) => {
+    if (item.runtime !== "codex" || !item.path.startsWith("$CODEX_HOME/config.toml")) return [item];
+    let purpose = hooksJson ? item.purpose.replace(INLINE_ACTIVITY_HOOKS,
+      "the trust for OpenRig's four activity hooks (the hooks themselves go in hooks.json, below), with Codex hooks turned on") : item.purpose;
+    if (own) {
+      const personal = seatHome.personalHome;
+      purpose = "OpenRig's own Codex home for the Codex seats it starts. Your own Codex sessions don't read it. There OpenRig writes: "
+        + purpose.replace(` ${SAME_CODEX_HOME}`, "")
+        + ` It starts with only your sign-in, provider, model, reasoning and permission settings, copied once, from ${path.join(personal, "config.toml")}, and its auth.json is`
+        + ` linked to ${path.join(personal, "auth.json")}, so the seats use your sign-in (a link, not a copy).`
+        + (seatHome.providerSecrets ? ` Your provider ${JSON.stringify(seatHome.providerSecrets.provider)} settings hold values Codex keeps secret`
+          + ` (${seatHome.providerSecrets.keys.join(", ")}): they're copied as written into that config, which only you can read (0600), and they aren't shown here.` : "")
+        + ` Codex seats that already use ${personal}`
+        + " stay there, and so does a seat that selects a codex_config_profile; OpenRig keeps making these changes there for them."
+        + " rig runtime-config report lists what OpenRig wrote in a Codex home, and rig runtime-config remove takes out only what's OpenRig's.";
+    } else if (seatHome.kind === "shared") {
+      purpose += ` New Codex seats share ${seatHome.home} with your own Codex sessions: ${seatHome.why}. To give seats a Codex home of their own,`
+        + " sign one in (rig auth login <name> --codex-home <dir>, then rig auth switch <name> --codex-home <dir>) and set CODEX_HOME to it in the member's env:.";
+    }
+    const entry = { ...item, ...(own ? { path: `${path.join(codexHome, "config.toml")} (OpenRig's own Codex home for its Codex seats)` } : {}), purpose };
+    if (!hooksJson) return [entry];
+    return [entry, { scope: "global" as const, runtime: "codex" as const,
+      path: `${own ? path.join(codexHome, "hooks.json") : "$CODEX_HOME/hooks.json"} (this Codex home already keeps its hooks there)`,
       purpose: "OpenRig's four activity hooks (SessionStart, UserPromptSubmit, Stop and PermissionRequest), beside the hooks already there. "
-        + "These reach your own Codex sessions that use the same Codex home." },
-  ]);
+        + (own ? "Your own Codex sessions don't read it." : SAME_CODEX_HOME) }];
+  });
 }
 
 export async function runSetup(deps: SetupDeps, opts: { dryRun?: boolean; full?: boolean; policy?: string; specPath?: string; herdr?: boolean; ghostty?: boolean; providers?: readonly SetupProvider[]; doctorDeps?: DoctorDeps; routerLine?: "yes" | "no"; progress?: (line: string) => void;
@@ -553,7 +610,8 @@ export async function runSetup(deps: SetupDeps, opts: { dryRun?: boolean; full?:
   notice?: (line: string) => void }): Promise<SetupResult> {
   const profile = opts.full ? "full" : "core";
   const platform = deps.platform ?? process.platform;
-  const runtimeConfig = runtimeConfigDisclosure(deps);
+  const codexSeatHome = codexSeatHomeFor(deps);
+  const runtimeConfig = runtimeConfigDisclosure(deps, codexSeatHome);
   const stepIds = opts.full ? [...CORE_STEP_IDS, ...FULL_EXTRA_STEP_IDS] : [...CORE_STEP_IDS];
   const steps: SetupStep[] = [];
   const progress = opts.dryRun ? undefined : opts.progress;
@@ -592,7 +650,7 @@ export async function runSetup(deps: SetupDeps, opts: { dryRun?: boolean; full?:
     if (opts.providers) {
       steps.push({ id: "providers_record", status: "skipped", message: `Dry run: would record provider.selected=${providersValue(opts.providers)}.` });
     }
-    return { profile, platform, ready: false, steps, runtimeConfig, routerLine: routerLine.preview, ...withBind };
+    return { profile, platform, ready: false, steps, runtimeConfig, codexSeatHome, routerLine: routerLine.preview, ...withBind };
   }
 
   // Core steps
@@ -861,7 +919,7 @@ export async function runSetup(deps: SetupDeps, opts: { dryRun?: boolean; full?:
   const stepsFailed = steps.some((s) => s.status === "fail");
   const verificationFailed = verification?.checks.some((c) => c.status === "fail") ?? false;
   const ready = !stepsFailed && !verificationFailed;
-  return { profile, platform, ready, steps, runtimeConfig, routerLine: routerLine.preview, ...withBind, ...(verification ? { verification } : {}) };
+  return { profile, platform, ready, steps, runtimeConfig, codexSeatHome, routerLine: routerLine.preview, ...withBind, ...(verification ? { verification } : {}) };
 }
 
 function buildDefaultDoctorDeps(setupDeps: SetupDeps): DoctorDeps {

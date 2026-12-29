@@ -82,6 +82,7 @@ import { forkCommand } from "./commands/fork.js";
 import { workspaceCommand, type WorkspaceDeps } from "./commands/workspace.js";
 import { whoamiCommand } from "./commands/whoami.js";
 import { unclaimCommand } from "./commands/unclaim.js";
+import { runtimeConfigCommand } from "./commands/runtime-config.js";
 import { releaseCommand } from "./commands/release.js";
 import { launchCommand } from "./commands/launch.js";
 import { removeCommand } from "./commands/remove.js";
@@ -266,6 +267,7 @@ export function createProgram(depsOverride?: ProgramDeps): Command {
   program.addCommand(reconcileSessionCommand(depsOverride?.reconcileSessionDeps));
   program.addCommand(envCommand(depsOverride?.envDeps));
   program.addCommand(unclaimCommand(depsOverride?.unclaimDeps));
+  program.addCommand(runtimeConfigCommand());
   program.addCommand(releaseCommand(depsOverride?.releaseDeps));
   program.addCommand(launchCommand(depsOverride?.launchDeps));
   program.addCommand(removeCommand(depsOverride?.removeDeps));

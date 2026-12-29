@@ -581,6 +581,15 @@ describe("rig provider switch --seat tells the person what follows", () => {
     expect(logs).toContain("seat, home unknown: dev.pi: Not restarted; its Codex home could not be observed.");
   });
 
+  it("on OpenRig's own Codex home, says how to use the person's own sign-in there again, not that saved bytes come back", async () => {
+    const deps = switchDeps(async () => ({ status: 200, data: { outcome: "rebind_in_progress", seat: { home: "/h", account: "work", loginChanged: true,
+      savedBefore: null, keptLink: "before-switch-123", undo: "rig auth switch --codex-home /h before-switch-123", peers: [] } } }));
+    const { logs } = await run(["switch", "--seat", "s1", "--to-account", "work"], deps);
+    expect(logs).toContain("to use your own sign-in in this home again (OpenRig's link, kept as \"before-switch-123\"): rig auth switch --codex-home /h before-switch-123");
+    expect(logs.join("\n")).not.toContain("to restore the home's saved credential bytes");
+    expect(logs.join("\n")).not.toContain("undo restores saved credential bytes only");
+  });
+
   it("a CLI timeout reports the switch as unknown, with how to check it before running it again", async () => {
     const deps = switchDeps(async () => { throw new DaemonTimeoutError("timed out"); });
     const { logs, exitCode } = await run(["switch", "--seat", "s1", "--to-account", "work"], deps);

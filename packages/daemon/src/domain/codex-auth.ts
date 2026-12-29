@@ -28,6 +28,8 @@ import { readPlatformEnv } from "./platform-env.js";
 import { spawn, spawnSync, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { prepareWindowsJobProcess } from "./windows-job-process.js";
+import { MANAGED_AUTH_LINK_MARKER, isOpenRigAuthLink } from "./codex-managed-home.js";
+import { operatorShellWord } from "../adapters/shell-quote.js";
 
 /** Strict profile-name whitelist: alnum-led, then [A-Za-z0-9._-], 1..64 chars. Excludes /, \, ~,
  *  leading dot, whitespace, control, and shell metacharacters. Fail closed. */
@@ -398,6 +400,27 @@ function withProfileLock<T>(target: string, write: (locked: boolean) => T): T {
   }
 }
 
+/** The saved-profile dir, made 0700 inside the Codex home. A symlinked one is refused BEFORE mkdir/chmod, so OpenRig never
+ *  follows it out of CODEX_HOME or changes the outside target's mode, and the dir must REALLY resolve inside CODEX_HOME
+ *  (defeats a symlinked auth-profiles parent). */
+function prepareProfileDir(paths: CodexAuthPaths): { ok: true } | { ok: false; reason: "unsafe_path" | "io_error" } {
+  const pdStat = lstatSafe(paths.profileDir);
+  if (pdStat !== null && pdStat.isSymbolicLink()) return { ok: false, reason: "unsafe_path" };
+  try {
+    if (process.platform === "win32") {
+      fs.mkdirSync(paths.codexHome, { recursive: true });
+      windowsAuthFile("auth-directory", paths.profileDir);
+    } else {
+      fs.mkdirSync(paths.profileDir, { recursive: true });
+      fs.chmodSync(paths.profileDir, 0o700);
+    }
+  } catch {
+    return { ok: false, reason: "io_error" };
+  }
+  if (!realDirContained(paths.profileDir, paths.codexHome)) return { ok: false, reason: "unsafe_path" };
+  return { ok: true };
+}
+
 export type AuthSaveResult =
   /** `replaced`: a profile of that name was there before, and this save replaced it. `withoutLock`: it went ahead without
    *  the profile's lock, so another command saving the same profile may have been writing it too. */
@@ -430,23 +453,8 @@ export function authSave(paths: CodexAuthPaths, name: string, expected?: "absent
     const store = codexCredentialStore(paths.codexHome);
     return { ok: false, reason: "not_configured", ...(store && store !== "file" ? { store } : {}) };
   }
-  // Refuse a symlinked profile-dir BEFORE mkdir/chmod so we never follow it out of CODEX_HOME or
-  // mutate the outside target's mode.
-  const pdStat = lstatSafe(paths.profileDir);
-  if (pdStat !== null && pdStat.isSymbolicLink()) return { ok: false, reason: "unsafe_path" };
-  try {
-    if (process.platform === "win32") {
-      fs.mkdirSync(paths.codexHome, { recursive: true });
-      windowsAuthFile("auth-directory", paths.profileDir);
-    } else {
-      fs.mkdirSync(paths.profileDir, { recursive: true });
-      fs.chmodSync(paths.profileDir, 0o700);
-    }
-  } catch {
-    return { ok: false, reason: "io_error" };
-  }
-  // Parent must REALLY resolve inside CODEX_HOME (defeats a symlinked auth-profiles parent).
-  if (!realDirContained(paths.profileDir, paths.codexHome)) return { ok: false, reason: "unsafe_path" };
+  const dir = prepareProfileDir(paths);
+  if (!dir.ok) return dir;
   return withProfileLock(target, (locked) => {
     const taken = refused();
     if (taken) return taken;
@@ -466,21 +474,116 @@ export function authSave(paths: CodexAuthPaths, name: string, expected?: "absent
 }
 
 export type AuthSwitchResult =
-  | { ok: true; name: string; activePath: string; mode: string; note: string }
+  | { ok: true; name: string; activePath: string; mode: string; note: string;
+      /** The home's auth.json was OpenRig's link to the person's own sign-in: the switch kept that link first, under this
+       *  name, and switching to the name puts the link back. */
+      keptLink?: string;
+      /** `name` was such a kept link: OpenRig's link to `target` is back, and the login that was active in the home is
+       *  kept as the saved login `savedBefore` (null when there was none). */
+      restoredLink?: { target: string; savedBefore: string | null } }
   | { ok: false; reason: "invalid_profile" | "missing_profile" | "unsafe_path" | "unsafe_permissions" | "io_error" };
 
+/** Beside the saved logins: OpenRig's link from a Codex home's auth.json to the person's own sign-in, kept when a switch
+ *  replaced it, so `rig auth switch <name>` can put the same link back. It holds what the link's marker holds, the file
+ *  the link points at, and nothing of the sign-in. It isn't a saved login: rig auth list and sign-out read only *.json. */
+const KEPT_LINK_SUFFIX = ".openrig-link";
+
+const RESTART_NOTE = "live Codex sessions do not switch accounts in place; restart the affected seats to pick up the new profile.";
+
+/** `before-switch-<UTC time>`, the name a switch keeps what it replaced under, as the provider switch names its copy. */
+function beforeSwitchName(now: () => Date): string {
+  return `before-switch-${now().toISOString().replace(/[-:]/g, "")}`;
+}
+
+/** `base`, else `base-2` … `base-9`: the first name no saved login or kept link has. Null when all are taken. */
+function freeKeptName(paths: CodexAuthPaths, base: string): string | null {
+  for (let n = 1; n <= 9; n++) {
+    const name = n === 1 ? base : `${base}-${n}`;
+    if (lstatSafe(path.join(paths.profileDir, `${name}.json`)) === null
+      && lstatSafe(path.join(paths.profileDir, `${name}${KEPT_LINK_SUFFIX}`)) === null) return name;
+  }
+  return null;
+}
+
+/** Keep OpenRig's link at the active auth.json under `name`: the file it points at (readlink; the sign-in is never opened
+ *  or copied), written once at 0600 in the 0700 saved-profile dir. A name a saved login or kept link has is refused. */
+function keepOpenRigLink(paths: CodexAuthPaths, name: string):
+  { ok: true; record: string; target: string } | { ok: false; reason: "unsafe_path" | "io_error" } {
+  const dir = prepareProfileDir(paths);
+  if (!dir.ok) return dir;
+  if (lstatSafe(path.join(paths.profileDir, `${name}.json`)) !== null) return { ok: false, reason: "io_error" };
+  const record = path.join(paths.profileDir, `${name}${KEPT_LINK_SUFFIX}`);
+  try {
+    const target = fs.readlinkSync(paths.activeAuth);
+    fs.writeFileSync(record, `${target}\n`, { flag: "wx", mode: 0o600 });
+    return { ok: true, record, target };
+  } catch {
+    return { ok: false, reason: "io_error" };
+  }
+}
+
+/** Put OpenRig's link back from a kept link: the marker first, then the link, renamed over auth.json in one step (the Pi
+ *  pattern prepareManagedCodexHome uses). A plain login file there is kept first, as a saved login through authSave, and
+ *  named in the result; another link, a folder or a hard link is refused, as a switch refuses them. The person's file the
+ *  link points at is never opened or written. */
+function restoreOpenRigLink(paths: CodexAuthPaths, name: string, record: string, now: () => Date): AuthSwitchResult {
+  if (!isSafeProfileFile(record, paths.profileDir) || !realDirContained(paths.profileDir, paths.codexHome)) return { ok: false, reason: "unsafe_path" };
+  let target: string;
+  try { target = fs.readFileSync(record, "utf8").trim(); } catch { return { ok: false, reason: "io_error" }; }
+  if (!path.isAbsolute(target) || hasControlChar(target)) return { ok: false, reason: "unsafe_path" };
+  const marker = path.join(paths.codexHome, MANAGED_AUTH_LINK_MARKER);
+  const home = operatorShellWord(paths.codexHome);
+  const linked = { ok: true as const, name, activePath: paths.activeAuth, mode: "link" };
+  if (isOpenRigAuthLink(paths.activeAuth) && fs.readlinkSync(paths.activeAuth) === target) {
+    return { ...linked, restoredLink: { target, savedBefore: null },
+      note: `This Codex home already uses your own sign-in through OpenRig's link to ${target}; nothing changed.` };
+  }
+  let savedBefore: string | null = null;
+  if (lstatSafe(paths.activeAuth) !== null) {
+    if (!destReplaceable(paths.activeAuth)) return { ok: false, reason: "unsafe_path" };
+    const before = freeKeptName(paths, beforeSwitchName(now));
+    if (before === null) return { ok: false, reason: "io_error" };
+    const saved = authSave(paths, before, "absent");
+    if (!saved.ok) return { ok: false, reason: saved.reason === "unsafe_path" ? "unsafe_path" : "io_error" };
+    savedBefore = saved.name;
+  }
+  const temporary = `${paths.activeAuth}.openrig-link-${process.pid}`;
+  try {
+    fs.writeFileSync(marker, `${target}\n`, { mode: 0o600 });
+    fs.rmSync(temporary, { force: true });
+    fs.symlinkSync(target, temporary);
+    fs.renameSync(temporary, paths.activeAuth);
+  } catch {
+    try { fs.rmSync(temporary, { force: true }); } catch { /* nothing left to remove */ }
+    if (!isOpenRigAuthLink(paths.activeAuth)) try { fs.rmSync(marker, { force: true }); } catch { /* a stale marker is never read alone */ }
+    return { ok: false, reason: "io_error" };
+  }
+  return { ...linked, restoredLink: { target, savedBefore },
+    note: `${RESTART_NOTE} This Codex home uses your own sign-in again, through OpenRig's link to ${target}, which wasn't opened or changed.`
+      + (savedBefore ? ` The login that was active here is kept as "${savedBefore}" (rig auth switch --codex-home ${home} ${operatorShellWord(savedBefore)} switches back to it).` : "") };
+}
+
 /** Activate a saved profile (copy it onto the active auth at 0600). Refuses to widen perms over an
- *  existing unsafe active file. Byte-copy; no content echoed. */
-export function authSwitch(paths: CodexAuthPaths, name: string): AuthSwitchResult {
+ *  existing unsafe active file. Byte-copy; no content echoed. When the active auth is OpenRig's marked link to the
+ *  person's sign-in (OpenRig's own Codex home), that link is kept first, under `keepLinkAs` or a before-switch name, so
+ *  the switch can be undone; switching to that name puts the link back (restoreOpenRigLink). */
+export function authSwitch(paths: CodexAuthPaths, name: string, opts: { keepLinkAs?: string; now?: () => Date } = {}): AuthSwitchResult {
   if (!validateProfileName(name)) return { ok: false, reason: "invalid_profile" };
+  const now = opts.now ?? (() => new Date());
   const source = path.join(paths.profileDir, `${name}.json`);
   const srcStat = sourceStat(source);
-  if (srcStat === null) return { ok: false, reason: "missing_profile" };
+  if (srcStat === null) {
+    const kept = path.join(paths.profileDir, `${name}${KEPT_LINK_SUFFIX}`);
+    return lstatSafe(kept) === null ? { ok: false, reason: "missing_profile" } : restoreOpenRigLink(paths, name, kept, now);
+  }
   if (!isSafeProfileFile(source, paths.profileDir)) return { ok: false, reason: "unsafe_path" };
   // Destination guard: a symlink/non-regular OR hardlinked (nlink>1) active auth would let the copy
   // write the selected profile's SECRET bytes THROUGH an inode living outside CODEX_HOME. Refuse it
   // (isFile() is false for a symlink, so the old isFile-gated check silently missed both cases).
-  if (!destReplaceable(paths.activeAuth)) return { ok: false, reason: "unsafe_path" };
+  // OpenRig's own Codex home links its auth.json to the person's sign-in, with a marker naming the target: that link is
+  // OpenRig's to replace. The copy below renames over the link itself, so the person's file is never written.
+  const ownLink = isOpenRigAuthLink(paths.activeAuth);
+  if (!ownLink && !destReplaceable(paths.activeAuth)) return { ok: false, reason: "unsafe_path" };
   if (isFile(paths.activeAuth)) {
     const m = codexAuthFileMode(paths.activeAuth);
     if (m !== null && m !== "600") return { ok: false, reason: "unsafe_permissions" };
@@ -491,14 +594,34 @@ export function authSwitch(paths: CodexAuthPaths, name: string): AuthSwitchResul
     return { ok: false, reason: "io_error" };
   }
   if (!realDirContained(paths.codexHome, paths.codexHome)) return { ok: false, reason: "unsafe_path" };
+  // OpenRig's link is kept before it's replaced: the way back to the person's own sign-in in this home.
+  let kept: { name: string; record: string; target: string } | undefined;
+  if (ownLink) {
+    const keptName = opts.keepLinkAs ?? freeKeptName(paths, beforeSwitchName(now));
+    if (keptName === null) return { ok: false, reason: "io_error" };
+    if (!validateProfileName(keptName)) return { ok: false, reason: "invalid_profile" };
+    const record = keepOpenRigLink(paths, keptName);
+    if (!record.ok) return record;
+    kept = { name: keptName, record: record.record, target: record.target };
+  }
   // dev/ino continuity: the opened profile fd must still be the inode we checked (swap in the window fails safe).
-  if (!copyOntoFresh(source, paths.activeAuth, { dev: srcStat.dev, ino: srcStat.ino })) return { ok: false, reason: "io_error" };
+  if (!copyOntoFresh(source, paths.activeAuth, { dev: srcStat.dev, ino: srcStat.ino })) {
+    if (kept) try { fs.rmSync(kept.record, { force: true }); } catch { /* the link is still in place */ }
+    return { ok: false, reason: "io_error" };
+  }
+  if (ownLink) {
+    try { fs.rmSync(path.join(paths.codexHome, MANAGED_AUTH_LINK_MARKER), { force: true }); } catch { /* the link is gone either way */ }
+  }
   return {
     ok: true,
     name,
     activePath: paths.activeAuth,
     mode: "600",
-    note: "live Codex sessions do not switch accounts in place; restart the affected seats to pick up the new profile.",
+    note: kept
+      ? `${RESTART_NOTE} This Codex home used your own sign-in through OpenRig's link to ${kept.target}, which this switch replaced; ${kept.target} is unchanged. `
+        + `OpenRig kept that link as "${kept.name}": rig auth switch --codex-home ${operatorShellWord(paths.codexHome)} ${operatorShellWord(kept.name)} puts it back, keeping the login active then as a saved login first.`
+      : RESTART_NOTE,
+    ...(kept ? { keptLink: kept.name } : {}),
   };
 }
 

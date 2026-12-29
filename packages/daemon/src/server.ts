@@ -174,6 +174,7 @@ import type { WorkflowRuntime } from "./domain/workflow-runtime.js";
 import { envRoutes } from "./routes/env.js";
 import type { RigLifecycleService } from "./domain/rig-lifecycle-service.js";
 import { seatRoutes } from "./routes/seat.js";
+import { runtimeConfigRoutes } from "./routes/runtime-config.js";
 import { createRouteTimingMiddleware } from "./domain/route-timing-recorder.js";
 import { browserBoundary, type BrowserBoundaryOptions } from "./middleware/browser-boundary.js";
 
@@ -1188,6 +1189,7 @@ export function createApp(deps: AppDeps): Hono {
   app.route("/api/provider", providerRoutes());
   app.route("/api/environments", environmentRoutes);
   app.route("/api/seat", seatRoutes);
+  app.route("/api/runtime-config", runtimeConfigRoutes);
   app.route("/api/hook-bridge", hookBridgeRoutes);
   app.route("/api/rigs/:rigId/chat", chatRoutes());
   app.route("/api/stream", streamRoutes());

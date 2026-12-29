@@ -174,15 +174,18 @@ function expectRuntimeConfigDisclosure(result: SetupResult): void {
       path: ".mcp.json",
       purpose: expect.stringMatching(/^Merge MCP fragments a team selects\. /),
     },
-    {
-      scope: "global",
-      runtime: "codex",
-      path: "$CODEX_HOME/config.toml (default: ~/.codex/config.toml)",
-      purpose: expect.stringContaining("the openrig marketplace and openrig-core plugin"),
-    },
   ]));
+  // The Codex config the seats use: OpenRig's own Codex home when the person's sign-in can be shared with it (this
+  // environment's), else the person's own. Either way the entry names it and what OpenRig writes there.
+  expect(result.codexSeatHome, "setup says which Codex home new Codex seats use").toBeDefined();
+  const seatHome = result.codexSeatHome!;
+  expect(seatHome.kind).toMatch(/^(own|shared|chosen)$/);
+  const codexEntry = result.runtimeConfig.find((d) => d.runtime === "codex" && d.scope === "global" && d.path.includes("config.toml"))!;
+  expect(codexEntry.path).toBe(seatHome.kind === "own" ? `${seatHome.home}/config.toml (OpenRig's own Codex home for its Codex seats)`
+    : "$CODEX_HOME/config.toml (default: ~/.codex/config.toml)");
+  expect(codexEntry.purpose).toContain("the openrig marketplace and openrig-core plugin");
   // Each kind of Codex config change is named, the stock MCP servers with their endpoints.
-  const codex = result.runtimeConfig.find((d) => d.runtime === "codex" && d.path.startsWith("$CODEX_HOME/config.toml"))!.purpose;
+  const codex = codexEntry.purpose;
   for (const named of ["each Codex seat's folder as a workspace", "OpenRig's four activity hooks and their trust", "Codex hooks turned on",
     "exa (https://mcp.exa.ai/mcp) and context7 (https://mcp.context7.com/mcp)", "configured, not a record of any call"]) {
     expect(codex).toContain(named);
@@ -199,7 +202,9 @@ function expectRuntimeConfigDisclosure(result: SetupResult): void {
     expect(claudeMcp).toContain(named);
   }
   expect(claudeSettings).toContain("approves their MCP servers, exa and context7, in advance (enabledMcpjsonServers");
-  for (const named of [uses, request, "These reach your own Codex sessions that use the same Codex home."]) expect(codex).toContain(named);
+  for (const named of [uses, request, seatHome.kind === "own" ? "Your own Codex sessions don't read it." : "These reach your own Codex sessions that use the same Codex home."]) {
+    expect(codex).toContain(named);
+  }
   expect(codex).not.toContain("connect at startup");
 }
 

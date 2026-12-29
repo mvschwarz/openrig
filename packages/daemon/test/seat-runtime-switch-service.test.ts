@@ -972,6 +972,53 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
     expect(rigRepo.getEffectiveSeatEnv(nodeId)[runtime === "codex" ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR"]).toBe(accountHome);
   });
 
+  // A first move into Codex starts a new Codex conversation, so it gets OpenRig's own Codex home as a new Codex seat does;
+  // a seat that ran Codex before keeps the home its Codex conversations are in. A fake stands in for the choice.
+  const MANAGED_CODEX_HOME = "/fixture/openrig/codex-home";
+  const managedChoice = () => vi.fn((input: { runtime?: string | null; env?: Record<string, string>; codexConfigProfile?: string | null }) =>
+    input.runtime === "codex" && !input.env?.CODEX_HOME && !input.codexConfigProfile
+      ? { env: { ...(input.env ?? {}), CODEX_HOME: MANAGED_CODEX_HOME } } : input.env ? { env: input.env } : {});
+
+  it("a Claude seat's first switch into Codex starts the successor in OpenRig's own Codex home and keeps it there", async () => {
+    db.prepare("UPDATE nodes SET runtime = 'claude-code', codex_config_profile = NULL, env_json = ? WHERE id = ?").run(JSON.stringify({ KEEP: "1" }), nodeId);
+    const target = adapter("codex");
+    // Every reader of the seat's home during the launch, the Codex adapter's included, must already find it.
+    let duringLaunch: string | undefined;
+    vi.mocked(target.launchHarness).mockImplementation(async () => {
+      duringLaunch = rigRepo.getEffectiveSeatEnv(nodeId).CODEX_HOME;
+      return { ok: true, resumeToken: "0198b1f0-0000-7000-8000-000000000002", resumeType: "codex_id" };
+    });
+    const choice = managedChoice();
+    const svc = service({ runtimeAdapters: { codex: target }, codexSeatHome: choice } as never);
+    successorConfirms(svc);
+    const result = await svc.setRuntime({ seatRef: SEAT, runtime: "codex", reason: "Try Codex" });
+    expect(duringLaunch).toBe(MANAGED_CODEX_HOME);
+    expect(result).toMatchObject({ ok: true, changed: true });
+    const staging = [...sessionEnvs.keys()].find((name) => name.startsWith("openrig-switch-"))!;
+    expect(sessionEnvs.get(staging)?.CODEX_HOME).toBe(MANAGED_CODEX_HOME);
+    expect(rigRepo.readNodeEnv(nodeId)).toEqual({ KEEP: "1", CODEX_HOME: MANAGED_CODEX_HOME });
+    expect(choice).toHaveBeenCalledWith(expect.objectContaining({ runtime: "codex", env: { KEEP: "1" } }));
+  });
+
+  it("an unconfirmed first switch into Codex leaves the seat's env as it was", async () => {
+    db.prepare("UPDATE nodes SET runtime = 'claude-code', codex_config_profile = NULL WHERE id = ?").run(nodeId);
+    const svc = service({ codexSeatHome: managedChoice() } as never);
+    const result = await svc.setRuntime({ seatRef: SEAT, runtime: "codex", reason: "Try Codex", confirmTimeoutMs: 1000 });
+    expect(result).toMatchObject({ ok: false, committed: false });
+    expect(rigRepo.readNodeEnv(nodeId)).toEqual({});
+  });
+
+  it("a seat that ran Codex before returns to Codex in the home its Codex conversations are in", async () => {
+    db.prepare("UPDATE sessions SET resume_type = 'codex_id', resume_token = 'earlier-codex-thread' WHERE node_id = ?").run(nodeId);
+    db.prepare("UPDATE nodes SET runtime = 'claude-code', codex_config_profile = NULL WHERE id = ?").run(nodeId);
+    const choice = managedChoice();
+    const svc = service({ codexSeatHome: choice } as never);
+    successorConfirms(svc);
+    expect(await svc.setRuntime({ seatRef: SEAT, runtime: "codex", reason: "Back to Codex" })).toMatchObject({ ok: true });
+    expect(rigRepo.getEffectiveSeatEnv(nodeId).CODEX_HOME).toBeUndefined();
+    expect(choice).not.toHaveBeenCalled();
+  });
+
   it.each(["relative-home", "/does-not-exist/account-home", "bad\npath"])("refuses unusable target home %j before any staging", async accountHome => {
     const result = await service().setRuntime({ seatRef: SEAT, runtime: "codex", reason: "Change account", accountHome });
     expect(result).toMatchObject({ ok: false, code: "invalid_runtime_settings" });

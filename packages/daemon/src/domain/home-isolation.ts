@@ -71,9 +71,13 @@ export function homeIsolationAdvisory(input: { openrigHome: string; home: string
   }
   if (!isInside(codexHome, root)) {
     leaks.push(`CODEX_HOME=${input.codexHome || `${codexDir} (derived from HOME)`}`);
+    // Without an explicit CODEX_HOME, new Codex seats use OpenRig's own Codex home inside OPENRIG_HOME; only seats that
+    // already use the derived one keep it, and OpenRig's setup there with them.
+    const derived = !input.codexHome;
     writes.push(`with Codex hooks enabled, its managed setup can update ${nodePath.join(codexDir, "config.toml")} and, when present, `
-      + `${nodePath.join(codexDir, "hooks.json")}, pointing OpenRig's activity hooks at this home's hook relay; that setup runs at daemon start `
-      + `once there is a Codex seat and at later Codex launches, so a Codex home that several daemons use follows whichever set it up most recently`);
+      + `${nodePath.join(codexDir, "hooks.json")}${derived ? " for Codex seats that already use it" : ""}, pointing OpenRig's activity hooks at this home's hook relay; that setup runs at daemon start `
+      + `once a Codex seat uses that home and at later Codex launches there, so a Codex home that several daemons use follows whichever set it up most recently`
+      + (derived ? `. New Codex seats OpenRig starts use ${nodePath.join(input.openrigHome, "codex-home")} instead` : ""));
   }
   if (leaks.length === 0) return undefined;
   return `[openrig] home isolation advisory: OPENRIG_HOME=${input.openrigHome} is not the default location, `

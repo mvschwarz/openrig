@@ -55,8 +55,11 @@ Don't copy credentials into a project to get around them.
 >   `--providers`, checks both Claude Code and Codex and may install a missing one; `rig setup --providers claude`
 >   (or `codex`), or the same option on the one-command install, limits it to yours.
 > - **Starting OpenRig, for the coding agent you use** (paths are the usual defaults):
->   - Codex: hooks, workspace trust and team-selected config fragments (including MCP) in the selected
->     `CODEX_HOME/config.toml`, default `~/.codex/config.toml`. These affect other Codex sessions using that home.
+>   - Codex: hooks, workspace trust and team-selected config fragments (including MCP) in the `config.toml` of the Codex
+>     home the seats use. New Codex seats use OpenRig's own, `OPENRIG_HOME/codex-home` (default `~/.openrig/codex-home`),
+>     which your own Codex sessions don't read; its `auth.json` links to yours, so the seats use your sign-in. They use
+>     the selected `CODEX_HOME/config.toml`, default `~/.codex/config.toml`, when the daemon has a `CODEX_HOME`, a seat
+>     already lived there, or setup says your sign-in can't be shared; these then affect other Codex sessions using it.
 >     OpenRig's activity hooks go in `hooks.json` beside it instead when that file exists, unless your own hooks are
 >     only in `config.toml`; when that changes they move, keeping any you turned off and their trust.
 >     Activity hooks use a daemon-owned relay copy under `OPENRIG_HOME/runtime/assets/`. Existing hooks migrate

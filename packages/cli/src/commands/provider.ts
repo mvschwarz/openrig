@@ -26,7 +26,7 @@ export const USAGE_ACROSS_HOSTS_REFRESH_TIMEOUT_MS = 75_000;
 
 type Peer = { logicalId: string; sessionName: string | null; home?: "same" | "different" | "unknown"; effect: string; step?: string };
 type SeatView = { home?: string; activity?: string; peers: Peer[] };
-type SwitchReport = { credentialKind?: "api-key"; home?: string; account: string; tokenFile?: string; conversation?: string | null; loginChanged: boolean; undo: string | null; peers: Peer[];
+type SwitchReport = { credentialKind?: "api-key"; home?: string; account: string; tokenFile?: string; conversation?: string | null; loginChanged: boolean; undo: string | null; keptLink?: string; peers: Peer[];
   restart?: { recoveryCommand?: string; remainingStep?: string }; next?: string; warnings?: string[]; tokenApplied?: boolean | null; effort?: string };
 
 const VALID_ACCOUNT_PROVIDERS: readonly string[] = ["claude", "codex"];
@@ -920,7 +920,9 @@ CLAUDE_CONFIG_DIR and are not isolated by an account home; check them before rel
         if (message) console.log(message);
         if (seat?.home) {
           console.log(`home: ${seat.home}${seat.loginChanged ? ` (now "${seat.account}")` : ""}`);
-          if (seat.undo) {
+          // OpenRig's own Codex home used the person's sign-in through OpenRig's link: the undo puts that link back.
+          if (seat.undo && seat.keptLink) console.log(`to use your own sign-in in this home again (OpenRig's link, kept as "${seat.keptLink}"): ${seat.undo}`);
+          else if (seat.undo) {
             console.log(`to restore the home's saved credential bytes: ${seat.undo}`);
             console.log("undo restores saved credential bytes only; sign-in is unverified. Saved credentials may expire, be revoked, or be superseded by refresh elsewhere. Restart the affected seat and use the existing account verification; fresh sign-in may be required.");
           }

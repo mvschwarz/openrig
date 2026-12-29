@@ -90,13 +90,17 @@ describe("homeIsolationAdvisory", () => {
     expect(homeOnly).not.toContain("activity-hook block");
     const codexOnly = homeIsolationAdvisory({ accountHome: d.real, openrigHome: isolated, home: d.scratch, codexHome: path.join(d.real, ".codex") })!;
     expect(codexOnly).toContain(`its managed setup can update ${path.join(d.real, ".codex", "config.toml")} and, when present, ${path.join(d.real, ".codex", "hooks.json")}`);
-    expect(codexOnly).toContain("that setup runs at daemon start once there is a Codex seat and at later Codex launches");
+    expect(codexOnly).toContain("that setup runs at daemon start once a Codex seat uses that home and at later Codex launches there");
+    // A CODEX_HOME the daemon was given is every seat's; without one, new Codex seats use OpenRig's own home instead.
+    expect(codexOnly).not.toContain("codex-home");
     expect(codexOnly).toContain("follows whichever set it up most recently");
     expect(codexOnly).not.toContain("started last");
     expect(codexOnly).not.toContain("skills");
     const both = homeIsolationAdvisory({ accountHome: d.real, openrigHome: path.join(d.real, ".openrig-dev"), home: d.real })!;
     expect(both).toContain(path.join(d.real, ".agents", "skills"));
     expect(both).toContain(path.join(d.real, ".codex", "config.toml"));
+    expect(both).toContain(`${path.join(d.real, ".codex", "hooks.json")} for Codex seats that already use it, pointing OpenRig's activity hooks at this home's hook relay`);
+    expect(both).toContain(`follows whichever set it up most recently. New Codex seats OpenRig starts use ${path.join(d.real, ".openrig-dev", "codex-home")} instead. `);
     for (const msg of [homeOnly, codexOnly, both, homeIsolationAdvisory({ accountHome: d.real, openrigHome: d.real, home: d.real })!]) {
       expect(msg).toContain("for a test that needs its own OpenRig, use another machine, such as a VM or VPS");
       expect(msg).toContain("Starting anyway.");

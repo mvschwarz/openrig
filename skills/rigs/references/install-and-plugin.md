@@ -134,7 +134,7 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
     and check at each turn (SKILL.md step 2).
   - **Active means the plugin loaded,** not that a question from the team has arrived: keep the wait running while
     work is open (SKILL.md step 2).
-  - **Codex:** the offer comes with the shared Codex config writes you name before Codex seats first start
+  - **Codex:** the offer comes with the Codex config writes you name before Codex seats first start
     ([writes-and-scope.md](writes-and-scope.md)). Make it at the point above only if that moment has passed without it.
     Before you run anything, read the selected config (`$CODEX_HOME/config.toml`, else `~/.codex/config.toml`). If
     `[plugins."openrig@openrig-app"]` there has `enabled = false`, the plugin is off by the person's own choice: say so,

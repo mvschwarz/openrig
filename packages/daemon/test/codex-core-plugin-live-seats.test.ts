@@ -166,6 +166,16 @@ describe("#3385: no codex plugin add for a Codex home while a seat runs the inst
     expect(w.waits()[0]).toContain("Codex seats running there: dev-a@r.");
   });
 
+  it("boot installs in the Codex home it's given, a seat's own, and leaves the daemon's home as it was", async () => {
+    const w = world({ seats: [{ nodeId: "own", session: null, home: "own", selected: true }] });
+    const daemonConfig = fs.readFileSync(path.join(w.daemonHome, "config.toml"), "utf8");
+    await w.adapter.ensureCodexCorePluginAtBoot(true, w.ownHome);
+    expect(w.adds().map((call) => call.home)).toEqual([w.ownHome]);
+    expect(cached(w.ownHome)).toEqual([VERSION]);
+    expect(cached(w.daemonHome)).toEqual([OLDER]);
+    expect(fs.readFileSync(path.join(w.daemonHome, "config.toml"), "utf8")).toBe(daemonConfig);
+  });
+
   it("a fresh launch meanwhile starts on the installed version, and its result names the seat holding the upgrade", async () => {
     const w = world({ seats: [{ nodeId: "a", session: "dev-a@r", pane: "codex" }, { nodeId: "fresh", session: "fresh@r", pane: "shell", selected: true }] });
     // The approval the installed version's hooks run under, as its install recorded it.
@@ -538,6 +548,7 @@ describe("#3385: a daemon start", () => {
       .run("node-1", JSON.stringify([{ category: "plugin", absolutePath: path.join(f.instance, "plugins", "openrig-core") }]));
     first.db.prepare("INSERT INTO bindings (id, node_id, tmux_session) VALUES ('binding-1', 'node-1', 'dev-impl@r')").run();
     installed(f.codexHome, path.join(f.instance, "plugins"));
+    const originalConfig = fs.readFileSync(path.join(f.codexHome, "config.toml"), "utf8");
 
     // The record changes while this process is alive; only its next launch uses the new home.
     const pane = spawn(path.join(f.live, "codex"), ["--stay"], {
@@ -550,12 +561,14 @@ describe("#3385: a daemon start", () => {
     expect((await readNativeProcessLaunch(pane.pid!))?.env.CODEX_HOME).toBe(f.codexHome);
     first.db.prepare("UPDATE nodes SET env_json = ? WHERE id = 'node-1'").run(JSON.stringify({ CODEX_HOME: nextHome }));
     await closeComposedDaemon(first);
-    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
     const second = await startDaemon(f, () => pane.pid!);
     try {
-      expect(f.codexCalls().filter((args) => args[0] === "plugin")).toEqual([]);
+      // Boot works only in the home the seat's next launch uses: under the Codex still running in its original home,
+      // the installed version stays and that home's config is left as it was.
       expect(cached(f.codexHome)).toEqual([OLDER]);
-      expect(log.mock.calls.some((call) => String(call[0]).includes("Codex seats running there: dev-impl@r."))).toBe(true);
+      expect(fs.readFileSync(path.join(f.codexHome, "config.toml"), "utf8")).toBe(originalConfig);
+      expect(fs.readFileSync(path.join(nextHome, "config.toml"), "utf8")).toContain("# BEGIN OPENRIG MANAGED ACTIVITY HOOKS");
     } finally { await closeComposedDaemon(second); }
   }, 120_000);
 });

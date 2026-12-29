@@ -1,5 +1,5 @@
 import { afterEach, describe, it, expect, vi } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { authSwitch, resolveCodexHome } from "../src/domain/codex-auth.js";
@@ -346,5 +346,31 @@ describe("switches on one Codex home keep each receipt's way back and the login 
     expect(firstRestartLoaded).toBe(login("beta"));
     expect(await second).toMatchObject({ outcome: "rebind_in_progress", seat: { account: "gamma" } });
     expect(f.active()).toBe(login("gamma"));
+  });
+
+  // OpenRig's own Codex home uses the person's sign-in through OpenRig's marked link, which has no bytes of its own to save.
+  // The switch keeps that link under its recovery name instead, and its undo puts the same link back.
+  it("on OpenRig's own Codex home, the switch keeps OpenRig's link to the person's sign-in, and its undo puts that link back", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "provider-switch-managed-"));
+    cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+    const personal = path.join(root, "home", ".codex"), home = path.join(root, "openrig", "codex-home");
+    mkdirSync(personal, { recursive: true, mode: 0o700 });
+    mkdirSync(path.join(home, "auth-profiles"), { recursive: true, mode: 0o700 });
+    writeFileSync(path.join(personal, "auth.json"), login("personal"), { mode: 0o600 });
+    writeFileSync(path.join(home, "auth-profiles", "beta.json"), login("beta"), { mode: 0o600 });
+    symlinkSync(path.join(personal, "auth.json"), path.join(home, "auth.json"));
+    writeFileSync(path.join(home, ".openrig-auth-link"), `${path.join(personal, "auth.json")}\n`, { mode: 0o600 });
+    const svc = new ProviderServiceImpl({ db: {} as never, listRigs: () => [], now: () => NOW });
+    const restart = { plan: async () => report({ codexHome: home }) as never,
+      run: async () => report({ codexHome: home, planOnly: false, outcome: "restarted_account_unverified", message: "Restarted in place." }) as never };
+    const result = await svc.switchAccount({ seat: "dev-a@rig", toAccount: "beta", forceUnsafe: false }, restart);
+    expect(result).toMatchObject({ outcome: "rebind_in_progress",
+      seat: { home, account: "beta", loginChanged: true, savedBefore: null, keptLink: BEFORE, undo: `rig auth switch --codex-home ${home} ${BEFORE}` } });
+    expect(readFileSync(path.join(home, "auth.json"), "utf8")).toBe(login("beta"));
+    expect(readFileSync(path.join(personal, "auth.json"), "utf8")).toBe(login("personal"));
+    const back = authSwitch(resolveCodexHome({ CODEX_HOME: home }), BEFORE);
+    expect(back).toMatchObject({ ok: true, restoredLink: { target: path.join(personal, "auth.json") } });
+    expect(lstatSync(path.join(home, "auth.json")).isSymbolicLink()).toBe(true);
+    expect(readFileSync(path.join(home, "auth.json"), "utf8")).toBe(login("personal"));
   });
 });

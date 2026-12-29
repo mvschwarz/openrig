@@ -147,7 +147,9 @@ Setting up Node.js on Linux, on a Mac where you aren't an administrator, or on W
 >   Claude Code and Codex and may install a missing one; `rig setup --providers claude` (or `codex`) limits it to
 >   yours.
 > - **Starting OpenRig, for the coding agent you use** (paths are the usual defaults):
->   - Codex: hooks and trust in `~/.codex/config.toml`.
+>   - Codex: hooks and trust in OpenRig's own Codex home for its seats, `~/.openrig/codex-home`, which uses your
+>     sign-in through a link to `~/.codex/auth.json`. Your `~/.codex/config.toml` gets them only when the seats share
+>     that home (setup says when and why).
 >   - Claude Code: workspace trust in `~/.claude.json`, plus activity hooks and context collection
 >     in the managed session's launch settings when selected. Your own status line takes precedence.
 >   - Discovery skills go in `~/.claude/skills` and `~/.agents/skills`.
@@ -337,10 +339,22 @@ user's home; changing `OPENRIG_HOME` alone does not isolate provider configurati
   older allowances. `CLAUDE_CONFIG_DIR` does not relocate the project-local writes.
   To keep your own status line alongside the collector, see
   [Custom Claude status line](docs/reference/claude-status-line.md).
-- **Codex:** writes the daemon's `CODEX_HOME/config.toml` (normally
-  `~/.codex/config.toml`). With hooks enabled, daemon startup ensures the OpenRig
-  activity relay commands and their trust hashes when a Codex seat is already
-  recorded; otherwise the first Codex launch does so. The commands go in `hooks.json`
+- **Codex:** writes the `config.toml` of the Codex home each Codex seat uses. A new seat
+  OpenRig starts uses OpenRig's own Codex home, `OPENRIG_HOME/codex-home` (normally
+  `~/.openrig/codex-home`): its `auth.json` is a link to yours, never a copy, and its
+  config starts with only your sign-in, provider, model, reasoning and permission
+  settings, copied once (a secret in your chosen provider's settings is copied as
+  written, into a config only you can read, and setup names it). A seat keeps a Codex
+  home chosen for it: the daemon's `CODEX_HOME`, one its spec's `env:` sets, or an
+  account home. It uses your `~/.codex/config.toml` instead when it selects a
+  `codex_config_profile`, when it existed before this version, and when your sign-in can't be
+  shared through a file (a keyring, say); setup and `rig up` say so. A login switch in
+  OpenRig's own home keeps its link to your sign-in first and names the command that
+  puts it back. `rig runtime-config report` lists what OpenRig wrote in a Codex home, and
+  `rig runtime-config remove` takes out only OpenRig's own unchanged additions, showing
+  the exact change first and keeping a copy of each file. With hooks enabled, daemon
+  startup ensures the OpenRig activity relay commands and their trust hashes in each
+  Codex home a recorded Codex seat uses; otherwise the first Codex launch does so. The commands go in `hooks.json`
   beside it instead when that file exists, unless your own hooks are only in
   `config.toml`, and move between the two, keeping your disables and trust, when
   that changes. Their trust hashes stay in `config.toml` either way, so back up both files. With hooks disabled, startup

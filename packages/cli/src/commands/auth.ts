@@ -233,6 +233,10 @@ home, account name, profile path, the switch to activate it and, when one is kep
   withHome(withRuntime(auth.command("switch <profile>")))
     .description("Restore saved credential bytes (sign-in is unverified).")
     .addHelpText("after", `
+In OpenRig's own Codex home, whose auth.json is OpenRig's link to your own sign-in, the switch first keeps that link
+(the file it points at, never a copy of the sign-in) under a before-switch name it prints as kept_link. Switching to
+that name puts the link back, keeping the login active then as a saved login first (kept_before).
+
 With --host, the switch runs on that machine, over its SSH entry, and copies a profile already saved there; name the
 home with --codex-home (rig auth status --host <id> shows the home it would use). Only the command and its output
 cross the connection.`)
@@ -244,9 +248,18 @@ cross the connection.`)
       if (opts.host) return onHost("switch", [profile], opts);
       const r = authSwitch(paths(opts.codexHome), profile);
       if (!r.ok) return fail(r.reason);
+      if (r.restoredLink) {
+        // A kept link: OpenRig's link to the person's own sign-in is back. No saved bytes were copied.
+        console.log(`restored_link: ${r.restoredLink.target}`);
+        console.log(`active_auth: ${r.activePath}`);
+        if (r.restoredLink.savedBefore) console.log(`kept_before: ${r.restoredLink.savedBefore}`);
+        console.log(`note: ${r.note}`);
+        return;
+      }
       console.log(`activated_profile: ${r.name}`);
       console.log(`active_auth: ${r.activePath}`);
       console.log(`active_mode: ${r.mode}`);
+      if (r.keptLink) console.log(`kept_link: ${r.keptLink}`);
       console.log("note: Restored saved credential bytes only; sign-in is unverified. Saved credentials may expire, be revoked, or be superseded by refresh elsewhere. Restart the affected seat and use the existing account verification; fresh sign-in may be required.");
       console.log(`note: ${r.note}`);
     });

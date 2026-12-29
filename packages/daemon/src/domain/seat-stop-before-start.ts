@@ -52,6 +52,15 @@ export function neverStarted(db: Database.Database, nodeId: string): boolean {
   return !db.prepare("SELECT 1 FROM sessions WHERE node_id = ? AND status NOT IN ('superseded', 'exited') LIMIT 1").get(nodeId);
 }
 
+/** Whether the seat was never occupied: no binding, no session of any kind (launched, adopted or claimed, ended or not)
+ *  and no saved startup. Stricter than neverStarted: its first start is a new conversation OpenRig starts itself, the
+ *  first start of a materialized seat (launchFirstMaterializedNode) and, through restore, `rig up --existing`. */
+export function seatNeverOccupied(db: Database.Database, nodeId: string): boolean {
+  return !db.prepare("SELECT 1 FROM bindings WHERE node_id = ? LIMIT 1").get(nodeId)
+    && !db.prepare("SELECT 1 FROM sessions WHERE node_id = ? LIMIT 1").get(nodeId)
+    && !db.prepare("SELECT 1 FROM node_startup_context WHERE node_id = ? LIMIT 1").get(nodeId);
+}
+
 /** Whether one of the seat's sessions ever reached a ready startup (migration 207's record, kept whatever the session
  *  reads now). A database without that record reads true, so a caller keeps its path for a seat that started. */
 export function seatEverStarted(db: Database.Database, nodeId: string): boolean {

@@ -120,7 +120,7 @@ has the cases.
    What OpenRig writes, a project-only request, a seat limited to the project, keeping their own login, Codex's
    approvals, and giving the person a path that exists on their side when they run something in their own terminal:
    [references/writes-and-scope.md](references/writes-and-scope.md). Read it before setup or the first start whenever
-   one of those applies, and before Codex seats first start: say what they write in the shared Codex config, and, when
+   one of those applies, and before Codex seats first start: say what they write in their Codex config, and, when
    you're Codex, end that same message with the optional openrig plugin question, as its own question (the reference has
    an example). A writes message from Codex without it isn't finished, unless their config already has the plugin or
    they've already answered it or said not to ask about the plugin.
@@ -256,7 +256,7 @@ commands; if the two ever differ, this step is right.
   way, by the route they chose. The operator helps them pick a team that fits their logins, starts it (`rig up`) only on their yes to the plan it
   shows, and gives the goal to the team's lead. Before that yes, it says what launching into their folder changes for their own agent there; relay
   that with the question, as the operator puts it, as one question. Don't add your own list of files or ask about the
-  launch again; for Codex seats, the shared Codex config writes (principle 5) still come first. Show them where the operator answers, and don't build the project yourself.
+  launch again; for Codex seats, the Codex config writes (principle 5) still come first. Show them where the operator answers, and don't build the project yourself.
 - **If you start a team yourself** instead of through the operator, do its fit check first. A built-in team can need a
   sign-in the person doesn't have: `starter` runs its reviewer on Codex, so someone on Claude Code alone stops at a Codex
   sign-in just when the review should start. `rig specs preview <team> --kind rig --json` lists each seat's runtime.
@@ -357,7 +357,7 @@ commands; if the two ever differ, this step is right.
     the offer your very next message: ahead of any seat prompts that arrived meanwhile, which you relay right after it,
     so a steady stream of the team's prompts can't push it out. Make the offer in a message of its own with no other choice in it. Never
     make it an item in a list of things to approve: in a list it reads as one more approval, and the person can't weigh
-    what it adds. In Codex, you've normally asked already, with the shared Codex config writes before Codex seats started
+    what it adds. In Codex, you've normally asked already, with the Codex config writes before Codex seats started
     ([references/writes-and-scope.md](references/writes-and-scope.md)); make it here only if that moment passed without
     it. Ask even when you expect a no: "I'll leave it out unless requested" names the plugin but gives them no
     question to answer. If they already declined it without being asked, that is their answer: install nothing.

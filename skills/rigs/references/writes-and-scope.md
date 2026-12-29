@@ -12,9 +12,9 @@ for a change outside what you described. Starting OpenRig and a team writes file
 "OpenRig adds some settings and skills for Claude Code and Codex in your home folder; starting a team adds its files to
 your project and may update your CLAUDE.md or AGENTS.md and your project's local Claude Code settings," and give the
 detail when they ask: Codex hooks and settings in
-`~/.codex/config.toml`, Claude Code workspace trust in `~/.claude.json`, discovery skills in `~/.claude/skills` and
+OpenRig's own Codex home for its seats (`~/.openrig/codex-home`, below), Claude Code workspace trust in `~/.claude.json`, discovery skills in `~/.claude/skills` and
 `~/.agents/skills`, and, in the repository, managed guidance in `AGENTS.md` or `CLAUDE.md`, plus the team's skills
-and plugins and, for Claude Code seats, its MCP servers in `.mcp.json`; for Codex seats, the shared Codex config changes below. A Claude Code seat that OpenRig starts gets its
+and plugins and, for Claude Code seats, its MCP servers in `.mcp.json`; for Codex seats, the Codex config changes below. A Claude Code seat that OpenRig starts gets its
 activity hooks and OpenRig's status line in its own launch settings, not the repository, and a status line the person
 already has takes precedence; a Claude session that's already running and joins inside tmux gets OpenRig's status
 line in `.claude/settings.local.json` unless that file already sets another one.
@@ -42,16 +42,25 @@ same meaning: "OpenRig's stock Claude Code and Codex agents are configured to us
 research, and Context7 for library documentation. Claude Code approves these connections in advance and may connect at
 startup. When an agent uses a tool, the request it writes goes to that service; that request can include project
 information. The settings also apply to your own Claude Code sessions in each folder a seat works in, such as this
-project folder for a team, and to Codex sessions using the same Codex configuration." OpenRig's own helper agents, which
+project folder for a team, and to Codex sessions using the same Codex configuration, which for new Codex seats is OpenRig's own Codex home, not yours." OpenRig's own helper agents, which
 the first daemon start starts, work in a folder of OpenRig's workspace, not the project. It's part of what their yes covers, not another question, so don't ask about it
 separately. When you know the team that will start, describe what it actually selects: agents from a custom spec need
 not select these servers. Give the detail when they ask: for a Claude Code seat, `.mcp.json` in the seat's folder gets
 exa (`https://mcp.exa.ai/mcp`) and context7 (`https://mcp.context7.com/mcp`), and `.claude/settings.local.json` approves
-them (`enabledMcpjsonServers`); for a Codex seat, the same two servers go in the shared Codex config (below).
+them (`enabledMcpjsonServers`); for a Codex seat, the same two servers go in the Codex config the seats use (below).
 
-**What Codex seats write in the shared Codex config:** before OpenRig or a team starts Codex seats, name each of these
-in plain words, without pasting the config. They go in the selected Codex config (`CODEX_HOME/config.toml`, default
-`~/.codex/config.toml`), which every Codex session using that home reads, theirs included:
+**What Codex seats write in their Codex config:** before OpenRig or a team starts Codex seats, name each of these
+in plain words, without pasting the config, and say which Codex home they go in. A new Codex seat OpenRig starts uses
+OpenRig's own Codex home, `codex-home` in the OpenRig home (`~/.openrig/codex-home`, or `$OPENRIG_HOME/codex-home`),
+which their own Codex sessions don't read: its `auth.json` is a link to theirs, so the seats use their sign-in (a link,
+not a copy), and it starts with only their sign-in, provider, model, reasoning and permission settings, copied once (a
+secret in their chosen provider's settings is copied as written into that config, which only they can read; setup names
+the setting, never its value). Setup's list of
+runtime config locations says which home it is (`codexSeatHome` in `rig setup --json`). The seats use the person's own
+Codex home instead (`$CODEX_HOME/config.toml`, default `~/.codex/config.toml`), which every Codex session using it reads, theirs
+included, when they set `CODEX_HOME` for OpenRig, when a seat already lived there before this OpenRig version or selects
+a `codex_config_profile`, and when their sign-in can't be shared through a file (a keyring, say); setup and `rig up`
+say which seats and why. Either way, OpenRig writes:
 - OpenRig's team plugin, `openrig-core@openrig`, from its own `openrig` marketplace: enabled there, with trust for its
   six shipped hooks where no choice of theirs is recorded for them. It's the team's plugin, not the optional openrig
   plugin offered for their conversation (SKILL.md step 2);
@@ -66,12 +75,14 @@ in plain words, without pasting the config. They go in the selected Codex config
   writes message from Codex without it isn't finished. Leave it out only when their config already has
   `[plugins."openrig@openrig-app"]` or they've already answered it or said not to ask about the plugin.
 
-*Example, from Codex:* "Before the team's Codex seats start, OpenRig writes these to `~/.codex/config.toml`: [the writes
-above, in plain words]. OK to go ahead? Separately: do you also want the optional openrig plugin for this conversation
+*Example, from Codex:* "Before the team's Codex seats start, OpenRig writes these to its own Codex home for them,
+`~/.openrig/codex-home` (your `~/.codex/config.toml` isn't changed for them; they use your sign-in through a link): [the
+writes above, in plain words]. OK to go ahead? Separately: do you also want the optional openrig plugin for this conversation
 (`openrig@openrig-app`, not the team's `openrig-core@openrig`)? It would bring the team's questions and result in here
 between turns (on a Codex whose `codex queue` has `--resume`, such as 0.171.0; 0.162.1 still holds them until you next
-write); without it they wait until you next write. It adds its marketplace and plugin entry to the same file and a
-copy of the plugin under `plugins/cache`, and it works after you exit and resume this conversation and trust its two hooks.
+write); without it they wait until you next write. It adds its marketplace and plugin entry to your own Codex config
+(`~/.codex/config.toml`) and a copy of the plugin under `plugins/cache` there, and it works after you exit and resume this
+conversation and trust its two hooks.
 OpenRig's own seats leave it out, so its review stays here (Codex 0.151.0 or later, unless a managed Codex config turns it on)."
 
 With OpenRig's Codex hooks turned off (`runtime.codex.hooks_enabled` false), the hooks and the team plugin aren't added;
@@ -95,8 +106,9 @@ all reminders, even if said before the first offer; it is not permission to inst
   question the team sends while they're away waits until they next write;
 - both plugins by their ids: this one is `openrig@openrig-app`, for this conversation; the team's is
   `openrig-core@openrig`, which OpenRig adds for its seats whatever they choose here;
-- what it writes, in the same file: the `openrig-app` marketplace and the `openrig@openrig-app` entry (`enabled = true`),
-  plus a copy of the plugin under `plugins/cache` in that Codex home. When Codex next starts this conversation, it asks
+- what it writes, in their own Codex config (`CODEX_HOME/config.toml`, default `~/.codex/config.toml`): the `openrig-app`
+  marketplace and the `openrig@openrig-app` entry (`enabled = true`), plus a copy of the plugin under `plugins/cache` in
+  that Codex home. When Codex next starts this conversation, it asks
   them to trust the plugin's two hooks;
 - what it means for the team's seats: OpenRig's Codex seats leave `openrig@openrig-app` out of their own launch (a launch
   flag; nothing is written), so its hook review comes up where they use it, in this conversation. The flag has no effect
@@ -125,11 +137,12 @@ the app's or its login shell's `PATH`, in the project's own `node_modules` or as
 project, say), the person needs the full resume command. Offer the install every session finds first; if they still
 choose the project, install it there.
 
-**If they want changes kept inside their project:** before setup or the first daemon/kernel start, name the selected
-Codex config path (`CODEX_HOME/config.toml`, default `~/.codex/config.toml`) and explain the independent writes.
+**If they want changes kept inside their project:** before setup or the first daemon/kernel start, name the Codex
+config path the seats use (OpenRig's own `~/.openrig/codex-home/config.toml` for new seats, or their
+`CODEX_HOME/config.toml`, default `~/.codex/config.toml`, when setup says the seats share it) and explain the independent writes.
 Setup adds `~/.tmux.conf`; Codex seat startup adds workspace trust and any declared config fragments, including MCP,
 even when setup was skipped or `runtime.codex.hooks_enabled` is false. That setting controls hooks, not all config
-writes. These settings can reach their other sessions using the same Codex home. Reuse a yes that already covered
+writes. These settings reach their other sessions only when the seats use the person's own Codex home. Reuse a yes that already covered
 these writes; an explicit project-only request doesn't cover them. If they decline, don't launch that same path or
 remove the writes afterwards as a substitute for consent. Explain that setup has no project-only mode. A git worktree
 or project `.codex/config.toml` doesn't redirect these writes.
@@ -226,13 +239,19 @@ hand it the goal. Partial offline identity, even with exit status zero, does not
 so plainly and let the person choose between more access and a team that can't reach OpenRig. A warning that says read
 coverage is unverified is conditional: check `rig whoami` inside the seat before changing a policy that already works.
 
-**Keep their own login:** a team runs on the person's existing login through the home that holds it (`~/.codex` or
-their `CODEX_HOME`; for Claude Code, `~/.claude` or their `CLAUDE_CONFIG_DIR`). Keeping that home and asking once about
-these writes is how someone who wants changes kept in their project still gets a working team. Don't make a new
-`CODEX_HOME` or `CLAUDE_CONFIG_DIR` to avoid the writes, inside the project or anywhere else: a new home has no login,
-and the team can't start until someone signs it in. Never copy credentials into a new home or the project. A separate
-home helps only if they already have one that is signed in; it keeps that home's config, login and sessions together
-and doesn't relocate `~/.tmux.conf`. If they decline the writes and have no such home, say plainly that the team can't
+**Keep their own login:** a team runs on the person's existing login. Its new Codex seats do that from OpenRig's own
+Codex home, whose `auth.json` is a link to the person's `~/.codex/auth.json`, so there's nothing to sign in and nothing
+copied. A Codex home chosen for the seats is used as it is instead, with the login in it: their `CODEX_HOME` set for
+OpenRig, one a seat's `env:` sets, or an account home. For Claude Code, through `~/.claude` or their `CLAUDE_CONFIG_DIR`.
+A login switch in OpenRig's own Codex home (`rig auth switch`, `rig provider switch --seat`) keeps that link first and
+says how to put it back.
+OpenRig makes that home itself: don't make another `CODEX_HOME` or `CLAUDE_CONFIG_DIR` by hand to avoid the writes,
+inside the project or anywhere else. A home made by hand has no login, and the team can't start until someone signs
+it in. Never copy credentials into a new home or the project: a copied Codex login and the original refresh the same
+sign-in and log each other out. A separate home of their own helps only if they already have one that is signed in;
+it keeps that home's config, login and sessions together and doesn't relocate `~/.tmux.conf`. To see what OpenRig wrote
+in a Codex home, and take out only what's OpenRig's, use `rig runtime-config report` and `rig runtime-config remove`
+(it shows the exact change first and keeps a copy of each file; it never runs by itself). If they decline the writes and have no such home, say plainly that the team can't
 start here without their yes to the writes or a sign-in they choose to do, and let them choose. Don't offer a route
 that needs a new sign-in, or a large download such as a local model, without saying so first. Carry the person's scope
 constraint to the operator.

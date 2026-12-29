@@ -158,8 +158,12 @@ export interface SeatSwitchReport {
    *  `account`, the selection its launches use from now on. It isn't evidence the running Claude uses it: a relaunch's token
    *  step can fall back, and `tokenApplied` says what that relaunch's step did. */
   loginChanged: boolean;
-  /** Codex: the outgoing login, saved in the same home first under a name of its own; null when the home had no active login. */
+  /** Codex: the outgoing login, saved in the same home first under a name of its own; null when the home had no active login
+   *  of its own (none, or OpenRig's link to the person's sign-in: see keptLink). */
   savedBefore?: string | null;
+  /** Codex: the home's active login was OpenRig's link to the person's own sign-in (OpenRig's own Codex home). The switch
+   *  kept that link under this name, and `undo` puts it back. */
+  keptLink?: string;
   /** The command that switches the home back. */
   undo: string | null;
   restart?: { outcome: string; message: string; recoveryCommand?: string; remainingStep?: string };

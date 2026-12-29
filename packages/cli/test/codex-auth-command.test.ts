@@ -59,6 +59,26 @@ describe("rig auth command surface (OPR.0.4.1.29)", () => {
     expect(code).toBe(1);
   });
 
+  it("on OpenRig's link, a switch names the kept link, and switching to it says the link is back, not that bytes were restored", async () => {
+    const personal = path.join(home, "person", ".codex");
+    fs.mkdirSync(personal, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(personal, "auth.json"), "the person's own login (placeholder)", { mode: 0o600 });
+    fs.symlinkSync(path.join(personal, "auth.json"), path.join(home, "auth.json"));
+    fs.writeFileSync(path.join(home, ".openrig-auth-link"), `${path.join(personal, "auth.json")}\n`, { mode: 0o600 });
+    fs.mkdirSync(path.join(home, "auth-profiles"), { mode: 0o700 });
+    fs.writeFileSync(path.join(home, "auth-profiles", "work.json"), "a saved work login (placeholder)", { mode: 0o600 });
+    const away = await run(["switch", "work"]);
+    expect(away.code).toBeUndefined();
+    const kept = /^kept_link: (\S+)$/m.exec(away.out)?.[1];
+    expect(kept).toMatch(/^before-switch-/);
+    const back = await run(["switch", kept!]);
+    expect(back.code).toBeUndefined();
+    expect(back.out).toContain(`restored_link: ${path.join(personal, "auth.json")}`);
+    expect(back.out).toMatch(/^kept_before: before-switch-/m);
+    expect(back.out).not.toContain("Restored saved credential bytes only");
+    expect(fs.readlinkSync(path.join(home, "auth.json"))).toBe(path.join(personal, "auth.json"));
+  });
+
   it("a successful restore distinguishes saved credential bytes from verified sign-in", async () => {
     fs.writeFileSync(path.join(home, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "synthetic-fixture-key" }), { mode: 0o600 });
     await run(["save", "work"]);

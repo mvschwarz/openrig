@@ -10,6 +10,9 @@ import { isolatedClaudeAccountProblem } from "./claude-credential-precedence.js"
 import nodePath from "node:path";
 import fs from "node:fs";
 import { RUNTIME_HOME_VAR, seatRuntimeHome } from "./seat-runtime-home.js";
+import { isDeepStrictEqual } from "node:util";
+import { codexSharedHomeNotices, type CodexSeatHomeChooser } from "./codex-managed-home.js";
+import type { SeatEnv } from "./seat-env.js";
 import { ulid } from "ulid";
 import type Database from "better-sqlite3";
 import type { RigRepository } from "./rig-repository.js";
@@ -112,6 +115,9 @@ export interface SeatRuntimeSwitchDeps {
   now?: () => Date;
   /** The process table the agent-exited check reads; the live one when absent. */
   listProcesses?: NativeProcessLister;
+  /** The Codex home a seat's first move into Codex records, as a new Codex seat's (OpenRig's own, when nothing explicit
+   *  picks one). Absent: none is recorded. */
+  codexSeatHome?: CodexSeatHomeChooser;
 }
 
 export interface SetRuntimeInput {
@@ -519,6 +525,37 @@ export class SeatRuntimeSwitchService {
     return { ok: true, switchId: row.id, message: `Confirmed. OpenRig is moving ${row.canonical_session} to you now. Wait for the activation message before acting as the seat.` };
   }
 
+  /** Whether the seat ever ran Codex: a Codex conversation of its own, or a committed switch from or to Codex. */
+  private ranCodexBefore(nodeId: string): boolean {
+    const { db } = this.deps;
+    return !!db.prepare("SELECT 1 FROM sessions WHERE node_id = ? AND resume_type = 'codex_id' LIMIT 1").get(nodeId)
+      || !!db.prepare(`SELECT 1 FROM seat_runtime_switches WHERE node_id = ? AND committed_at IS NOT NULL
+        AND (from_runtime = 'codex' OR to_runtime = 'codex') LIMIT 1`).get(nodeId);
+  }
+
+  /** A first move into Codex, with no account home chosen for it and none in the seat's env: the Codex home a new Codex
+   *  seat gets, written to the seat's env now, and the line for the person when it keeps their own. A seat that ran Codex
+   *  before returns to the home its Codex conversations are in. */
+  private firstCodexHome(ctx: { input: SetRuntimeInput; node: NonNullable<ReturnType<RigRepository["getRig"]>>["nodes"][number];
+    seatRef: string; target: SwitchRuntime; materials: RuntimeSwitchMaterials }): { before: SeatEnv; written?: SeatEnv; notice?: string } | undefined {
+    const choose = this.deps.codexSeatHome;
+    if (!choose || ctx.target !== "codex" || ctx.node.runtime === "codex" || ctx.input.accountHome !== undefined) return undefined;
+    if (this.ranCodexBefore(ctx.node.id)) return undefined;
+    const stored = this.deps.rigRepo.readNodeEnv(ctx.node.id);
+    if (stored === undefined || stored === "unreadable" || stored["CODEX_HOME"] !== undefined) return undefined;
+    const choice = choose({ runtime: "codex", env: stored, rigEnv: this.deps.rigRepo.getRigEnv(ctx.node.rigId) ?? null,
+      codexConfigProfile: ctx.materials.settings.codexConfigProfile.value ?? null, accountHome: null, sessionSource: null });
+    const notice = choice.shared ? codexSharedHomeNotices([{ seat: ctx.seatRef, ...choice.shared }])[0] : undefined;
+    if (choice.env?.["CODEX_HOME"] === undefined || !this.deps.rigRepo.setNodeEnv(ctx.node.id, choice.env)) return notice ? { before: stored, notice } : undefined;
+    return { before: stored, written: choice.env, ...(notice ? { notice } : {}) };
+  }
+
+  /** Put the seat's env back as it was before firstCodexHome wrote it, unless it changed again since. */
+  private putBackSeatEnv(nodeId: string, before: SeatEnv, written: SeatEnv): void {
+    if (!isDeepStrictEqual(this.deps.rigRepo.readNodeEnv(nodeId), written)) return;
+    this.deps.rigRepo.setNodeEnv(nodeId, Object.keys(before).length > 0 ? before : null);
+  }
+
   /** Stage and confirm the successor before commit; failed preparation retains the predecessor and records cleanup needs. */
   private async execute(ctx: {
     input: SetRuntimeInput & { reason: string }; node: NonNullable<ReturnType<RigRepository["getRig"]>>["nodes"][number]; seatRef: string; sessionName: string;
@@ -573,7 +610,12 @@ export class SeatRuntimeSwitchService {
     let activityGrantId: string | undefined;
     let stagedLimits: import("../adapters/tmux.js").SeatProcessLimitsNotice | undefined;
     const warnings = [...ctx.plan.warnings];
+    // A first move into Codex starts a new Codex conversation, so it gets a new Codex seat's home: written before the
+    // successor starts, as every reader of the seat's home follows its env, and put back when the switch doesn't commit.
+    const codexHome = this.firstCodexHome(ctx);
+    if (codexHome?.notice) warnings.push(codexHome.notice);
     const abandon = async (why: string): Promise<RuntimeSwitchRefusal> => {
+      if (codexHome?.written) this.putBackSeatEnv(node.id, codexHome.before, codexHome.written);
       if (activityGrantId) new ActivityGrantStore(db).revoke({ grantId: activityGrantId }, "cutover_abandoned");
       const retired = await this.retireStaging(row.staging_session, node.id, "Uncommitted successor", target);
       db.prepare(`UPDATE seat_runtime_switches SET phase = 'abandoned', outcome = ?, attention = ?, updated_at = ? WHERE id = ? AND committed_at IS NULL`)

@@ -25,6 +25,8 @@ import type { LegacyRigSpec as RigSpec, LegacyRigSpecEdge as RigSpecEdge, Instan
 import { resolveLaunchCwd, ProjectCwdError } from "./cwd-resolution.js";
 import type { RecordCreated } from "./operation-correlation.js";
 import { markRigBuilding, unmarkRigBuilding } from "./rigs-being-built.js";
+import { chooseFirstStartCodexHome, codexSharedHomeNotices, type CodexSeatHomeChooser } from "./codex-managed-home.js";
+import { seatNeverOccupied } from "./seat-stop-before-start.js";
 
 // Only these edge kinds constrain launch order
 const LAUNCH_DEPENDENCY_KINDS = new Set(["delegates_to", "spawned_by"]);
@@ -43,6 +45,8 @@ interface RigInstantiatorDeps {
   nodeLauncher: NodeLauncher;
   preflight: RigSpecPreflight;
   tmuxAdapter?: import("../adapters/tmux.js").TmuxAdapter;
+  /** The Codex home a new Codex seat records (OpenRig's own, when nothing explicit picks one). Absent: none is recorded. */
+  codexSeatHome?: CodexSeatHomeChooser;
 }
 
 export class RigInstantiator {
@@ -53,6 +57,7 @@ export class RigInstantiator {
   private nodeLauncher: NodeLauncher;
   private preflight: RigSpecPreflight;
   private tmuxAdapter?: import("../adapters/tmux.js").TmuxAdapter;
+  private codexSeatHome?: CodexSeatHomeChooser;
 
   constructor(deps: RigInstantiatorDeps) {
     if (deps.db !== deps.rigRepo.db) {
@@ -78,6 +83,7 @@ export class RigInstantiator {
     this.nodeLauncher = deps.nodeLauncher;
     this.preflight = deps.preflight;
     this.tmuxAdapter = deps.tmuxAdapter;
+    this.codexSeatHome = deps.codexSeatHome;
   }
 
   async instantiate(spec: RigSpec, opts?: { nonInterruptive?: boolean; env?: SeatEnv; recordCreated?: RecordCreated }): Promise<InstantiateOutcome> {
@@ -117,6 +123,14 @@ export class RigInstantiator {
     }
 
     const instantiateWarnings: string[] = [];
+    // A new Codex seat's home, chosen before the transaction: the choice prepares OpenRig's own Codex home on disk.
+    const sharedCodexHomes: Array<{ seat: string; home: string; why: string }> = [];
+    const seatEnvs = new Map(spec.nodes.map((specNode) => {
+      const choice = this.codexSeatHome?.({ runtime: specNode.runtime });
+      if (choice?.shared) sharedCodexHomes.push({ seat: specNode.id, ...choice.shared });
+      return [specNode.id, choice?.env] as const;
+    }));
+    instantiateWarnings.push(...codexSharedHomeNotices(sharedCodexHomes));
     // 4. Atomic DB materialization: rig + nodes + edges
     let rigId: string;
     const nodeIdMap: Record<string, string> = {}; // logicalId -> DB id
@@ -150,6 +164,7 @@ export class RigInstantiator {
             workspace: specNode.workspace,
             restorePolicy: specNode.restorePolicy,
             packageRefs: specNode.packageRefs,
+            ...(seatEnvs.get(specNode.id) ? { env: seatEnvs.get(specNode.id) } : {}),
           });
           nodeIdMap[specNode.id] = node.id;
           opts?.recordCreated?.(rig.id, node.id);
@@ -388,6 +403,9 @@ function defaultCultureStartupFile(): ResolvedStartupFile {
 }
 
 interface PodInstantiatorDeps {
+  /** The Codex home a new Codex seat OpenRig starts records (OpenRig's own, when nothing explicit picks one). Absent: none
+   *  is recorded, and every member is stored as declared. */
+  codexSeatHome?: CodexSeatHomeChooser;
   db: Database.Database;
   rigRepo: RigRepository;
   podRepo: PodRepository;
@@ -558,6 +576,18 @@ export class PodRigInstantiator {
     this.deps = deps;
   }
 
+  /** A new member's env to store: with OpenRig's own Codex home when it's a Codex member that gets one. A member that keeps
+   *  the person's home for a reason they should hear is added to `shared`, for one notice per rig. */
+  private newSeatEnv(rigId: string, qualifiedId: string, member: Pick<RigSpecPodMember, "runtime" | "env" | "codexConfigProfile" | "sessionSource">,
+    shared: Array<{ seat: string; home: string; why: string }>): RigSpecPodMember["env"] {
+    const choose = this.deps.codexSeatHome;
+    if (!choose || member.runtime !== "codex") return member.env;
+    const choice = choose({ runtime: member.runtime, env: member.env, rigEnv: this.deps.rigRepo.getRigEnv(rigId) ?? null,
+      codexConfigProfile: member.codexConfigProfile ?? null, sessionSource: member.sessionSource ?? null });
+    if (choice.shared) shared.push({ seat: qualifiedId, ...choice.shared });
+    return choice.env;
+  }
+
   /** Slice 16: the skill-catalog context a launch resolves with, so a runtime switch's target materials match it. */
   runtimeSwitchMaterialContext(): { skillsRoot?: string; systemSkills?: string[]; systemWorldError?: string } {
     return { skillsRoot: this.resolveSkillsRoot(), ...this.systemWorldResolutionContext() };
@@ -591,7 +621,9 @@ export class PodRigInstantiator {
   async materialize(
     rigSpecYaml: string,
     rigRoot: string,
-    opts?: { targetRigId?: string; suppressSummaryEvent?: boolean; cwdOverride?: string; recordCreated?: RecordCreated },
+    opts?: { targetRigId?: string; suppressSummaryEvent?: boolean; cwdOverride?: string; recordCreated?: RecordCreated;
+      /** OpenRig starts these seats itself later, as new conversations (the kernel's first setup), not `rig adopt`. */
+      freshSeats?: boolean },
   ): Promise<MaterializeOutcome> {
     let raw: unknown;
     try {
@@ -747,10 +779,14 @@ export class PodRigInstantiator {
       recordCreated?: RecordCreated;
       /** No session follows (`rig adopt` binds sessions already running on their own login). */
       materializeOnly?: boolean;
+      /** With materializeOnly: OpenRig starts these seats itself later, as new conversations (the kernel's first setup),
+       *  so a Codex member's home is chosen as for any new seat. */
+      freshSeats?: boolean;
     },
   ): Promise<MaterializeOutcome> {
     const persistedEvents: Array<ReturnType<EventBus["persistWithinTransaction"]>> = [];
     const nodeResults: Array<{ logicalId: string; status: "materialized" }> = [];
+    const sharedCodexHomes: Array<{ seat: string; home: string; why: string }> = [];
     if (opts?.targetRigId && rigSpec.watchdogs?.length) {
       preflightWarnings.push(`watchdogs: ${rigSpec.watchdogs.map((w) => w.id).join(", ")} not applied: adding to an existing rig keeps the rig's own watchdogs; declare them in the rig's spec`);
     }
@@ -874,6 +910,7 @@ export class PodRigInstantiator {
               rigRoot,
               rigSpec,
               cwdOverride: opts?.cwdOverride,
+              ...(!opts?.materializeOnly || opts?.freshSeats ? { sharedCodexHomes } : {}),
             });
             opts?.recordCreated?.(materializedRigId, node.id);
             logicalIdToNodeId.set(qualifiedId, node.id);
@@ -956,6 +993,7 @@ export class PodRigInstantiator {
       for (const event of persistedEvents) {
         this.deps.eventBus.notifySubscribers(event);
       }
+      preflightWarnings.push(...codexSharedHomeNotices(sharedCodexHomes));
 
       // OPR.0.5.3.6 — install the spec's shipped topology chain-file defaults
       // under topology.root (copy-if-absent: earned context is never
@@ -1012,9 +1050,7 @@ export class PodRigInstantiator {
     const node = rig?.nodes.find(entry => entry.id === nodeId);
     const source = this.deps.rigRepo.getRigStartupLayers(rigId)?.materializedSources?.find(entry => entry.nodeIds.includes(nodeId));
     if (!rig || !node || !source) return null;
-    const pristine = () => !this.deps.sessionRegistry.getBindingForNode(nodeId)
-      && !this.deps.sessionRegistry.getSessionsForRig(rigId).some(session => session.nodeId === nodeId)
-      && !this.db.prepare("SELECT 1 FROM node_startup_context WHERE node_id = ?").get(nodeId);
+    const pristine = () => seatNeverOccupied(this.db, nodeId);
     if (!pristine()) return null;
     const failure = (code: string, error: string) => ({ ok: false, rigId, nodeId, logicalId: node.logicalId, code, error });
     const context = this.findMemberContext(source.spec, node.logicalId);
@@ -1080,6 +1116,11 @@ export class PodRigInstantiator {
     if (saved.effortChoice && saved.effortChoice !== (context.member.effort ?? null)) changes.push("saved effort choice");
     if (saved.policyRef !== (context.member.permissionPolicy ?? null)
       || saved.rigPolicyRef !== (source.spec.permissionPolicy ?? null)) changes.push("permission policy");
+    // A never-occupied Codex seat's first start is a new conversation OpenRig starts itself, so its Codex home is chosen
+    // now, as at creation, unless it already names one. Written just before the launch, which reads the seat's env.
+    if (node.runtime === "codex" && this.deps.codexSeatHome) {
+      preflight.warnings.push(...chooseFirstStartCodexHome(this.deps.codexSeatHome, this.deps.rigRepo, rigId, node));
+    }
     // #2940: the synthetic spec carries the seat's resolved keep_alive, not a declaration of the member's.
     const launched = await this.launchValidatedSpec(selected, source.root, rigId, undefined, { authoredKeepAlive: false });
     if (!launched.ok) return failure(launched.code, "message" in launched ? launched.message : launched.errors.join("; "));
@@ -1858,6 +1899,7 @@ export class PodRigInstantiator {
 
     // Phase 2: Process members in launch order. Reuse one worker, but no scanScope:
     // an earlier member's startup can change the skills a later member resolves.
+    const sharedCodexHomes: Array<{ seat: string; home: string; why: string }> = [];
     await withNodeConfigResolver(async resolveConfig => {
       for (const { pod, member, podId, qualifiedId } of memberEntries) {
 
@@ -1899,7 +1941,8 @@ export class PodRigInstantiator {
           continue;
         }
 
-        // Create node
+        // Create node. A Codex member's home is chosen first: the choice prepares OpenRig's own Codex home on disk.
+        const seatEnv = this.newSeatEnv(rigId, qualifiedId, member, sharedCodexHomes);
         const createUnit = this.db.transaction(() => {
           const node = this.deps.rigRepo.addNode(rigId, qualifiedId, {
             // A seat a spec materializes launches Claude in Claude's own mode by default (migration 214).
@@ -1933,7 +1976,7 @@ export class PodRigInstantiator {
             statuslineThrottle: member.statuslineThrottle || null,
             claudeRemoteControl: member.claudeRemoteControl ?? null,
             pool: memberPoolBlock(member),
-            env: member.env,
+            env: seatEnv,
             sessionSource: member.sessionSource,
             cwd: configResult.config.cwd,
             restorePolicy: configResult.config.restorePolicy,
@@ -2003,6 +2046,7 @@ export class PodRigInstantiator {
         });
       }
     });
+    podInstantiateWarnings.push(...codexSharedHomeNotices(sharedCodexHomes));
 
     let edgesRecorded = true;
     // Create pod-local edges (after all members created)
@@ -2336,6 +2380,10 @@ export class PodRigInstantiator {
     rigRoot: string;
     rigSpec: PodRigSpec;
     cwdOverride?: string;
+    /** Given when the new seat's conversation is one OpenRig starts itself: a Codex member then gets its Codex home
+     *  chosen (codexSeatHome), and one that keeps the person's home is added here. Absent (an adopted session): its env
+     *  is stored as declared. */
+    sharedCodexHomes?: Array<{ seat: string; home: string; why: string }>;
   }) {
     const effectiveCwd = resolveLaunchCwd(input.member.cwd, input.rigRoot, input.cwdOverride);
     // Export and snapshot can run before launch. Resolve inherited Advisor values
@@ -2382,7 +2430,7 @@ export class PodRigInstantiator {
       statuslineThrottle: input.member.statuslineThrottle || null,
       claudeRemoteControl: input.member.claudeRemoteControl ?? null,
       pool: memberPoolBlock(input.member),
-      env: input.member.env,
+      env: input.sharedCodexHomes ? this.newSeatEnv(input.rigId, input.qualifiedId, input.member, input.sharedCodexHomes) : input.member.env,
       sessionSource: input.member.sessionSource,
       cwd: effectiveCwd,
       restorePolicy: input.member.restorePolicy,

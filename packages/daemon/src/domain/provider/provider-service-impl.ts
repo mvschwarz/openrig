@@ -57,7 +57,9 @@ export interface CodexHomeLogins {
   list(home: string): string[];
   /** Saves the home's active login under a new name; never replaces a saved login. */
   save(home: string, name: string): { ok: true; name: string } | { ok: false; reason: string };
-  activate(home: string, name: string): { ok: true } | { ok: false; reason: string };
+  /** Activates a saved login. When the home's active login is OpenRig's link to the person's own sign-in, which has no
+   *  bytes of its own to save, that link is kept first under `keepLinkAs`, and `keptLink` names it. */
+  activate(home: string, name: string, keepLinkAs?: string): { ok: true; keptLink?: string } | { ok: false; reason: string };
 }
 
 type SeatCheck =
@@ -68,7 +70,7 @@ const codexHomeLogins: CodexHomeLogins = {
   list: (home) => authList(resolveCodexHome({ CODEX_HOME: home })),
   // An earlier switch's recovery copy stays its own, so its receipt's undo restores the bytes it saved.
   save: (home, name) => authSave(resolveCodexHome({ CODEX_HOME: home }), name, "absent"),
-  activate: (home, name) => authSwitch(resolveCodexHome({ CODEX_HOME: home }), name),
+  activate: (home, name, keepLinkAs) => authSwitch(resolveCodexHome({ CODEX_HOME: home }), name, keepLinkAs ? { keepLinkAs } : {}),
 };
 
 /** One seat switch at a time per Codex home in this daemon: a switch's save, activation and restart finish before the
@@ -675,7 +677,8 @@ export class ProviderServiceImpl implements ProviderService {
   private async switchOnHome(input: ProviderSwitchInput, seatRestart: SeatRestart, home: string, peers: PeerReport[]): Promise<ProviderSwitchResult> {
     const logins = this.codexLogins();
     const stamp = (this.deps.now ?? (() => new Date().toISOString()))().replace(/[-:]/g, "");
-    const saved = logins.save(home, `before-switch-${stamp}`);
+    const beforeName = `before-switch-${stamp}`;
+    const saved = logins.save(home, beforeName);
     if (!saved.ok && saved.reason !== "not_configured") {
       return { outcome: "failed_safely", reasons: ["outgoing_login_not_saved"],
         message: `The login active in ${home} couldn't be saved first (${saved.reason}), so nothing changed: no login was activated and the seat wasn't restarted.` };
@@ -683,12 +686,17 @@ export class ProviderServiceImpl implements ProviderService {
     const savedBefore = saved.ok ? saved.name : null;
     const report: SeatSwitchReport = { seat: input.seat, home, account: input.toAccount, loginChanged: false, savedBefore,
       undo: savedBefore ? `rig auth switch --codex-home ${operatorShellWord(home)} ${operatorShellWord(savedBefore)}` : null, peers: withRestartSteps(peers, input.toAccount) };
-    const activated = logins.activate(home, input.toAccount);
+    const activated = logins.activate(home, input.toAccount, beforeName);
     if (!activated.ok) {
       return { outcome: "failed_safely", reasons: ["login_not_activated"], seat: report,
         message: `The login "${input.toAccount}" couldn't be activated in ${home} (${activated.reason}); nothing was restarted.` };
     }
     report.loginChanged = true;
+    // OpenRig's own Codex home: its active login was OpenRig's link to the person's sign-in, kept by the activation itself.
+    if (activated.keptLink) {
+      report.keptLink = activated.keptLink;
+      report.undo = `rig auth switch --codex-home ${operatorShellWord(home)} ${operatorShellWord(activated.keptLink)}`;
+    }
     const key = resolvedHome(home);
     homeSwitches.set(key, { count: (homeSwitches.get(key)?.count ?? 0) + 1, seat: input.seat });
     const restart = await seatRestart.run(input.seat, `rig provider switch --to-account ${input.toAccount}`);

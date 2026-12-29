@@ -138,7 +138,8 @@ import { pluginPathsOf } from "./claude-core-plugin-env.js";
 import { seatLaunchAdditionsForLaunch, systemPromptPendingNoteForNode, type SeatLaunchAdditions } from "./seat-launch-additions.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 import { readRestorePoolState } from "./seat-pool-slots.js";
-import { seatEverStarted, stopBeforeStart } from "./seat-stop-before-start.js";
+import { seatEverStarted, seatNeverOccupied, stopBeforeStart } from "./seat-stop-before-start.js";
+import { chooseFirstStartCodexHome, type CodexSeatHomeChooser } from "./codex-managed-home.js";
 import { piWrittenConversation } from "./pi-written-conversation.js";
 export { resolveActiveSnapshotSession } from "./active-occupant.js";
 export type { ActiveSnapshotSessionResolution } from "./active-occupant.js";
@@ -365,6 +366,10 @@ export interface RestoreOrchestratorDeps {
   /** Tells the resolved escalation owners which seats an attempt left with no agent running: bare shells, and seats whose
    *  failed resume was rolled back (noticeHarnessNotStarted). */
   harnessNotStartedNotice?: (input: { rigId: string; attempt: string; seats: Array<{ nodeId: string; logicalId: string; cause?: string; rolledBack?: true }> }) => Promise<HarnessNotStartedReport>;
+  /** The Codex home a new Codex conversation OpenRig starts gets (codex-managed-home.ts): asked for a never-occupied Codex
+   *  seat whose first start is this restore's launch (a materialize-only import first started by `rig up --existing`).
+   *  Absent: nothing is chosen here. */
+  codexSeatHome?: CodexSeatHomeChooser;
 }
 
 /** A restored seat's checkpoint file in its working directory, named for the seat, so seats restored into one folder (a
@@ -416,6 +421,7 @@ export class RestoreOrchestrator {
   private appliedLaunchStore: AppliedLaunchObservationStore;
   private harnessNotStartedNotice: RestoreOrchestratorDeps["harnessNotStartedNotice"];
   private awaitSeatPoolSettlements: RestoreOrchestratorDeps["awaitSeatPoolSettlements"];
+  private codexSeatHome: CodexSeatHomeChooser | undefined;
 
   constructor(deps: RestoreOrchestratorDeps) {
     if (deps.db !== deps.rigRepo.db) {
@@ -468,6 +474,7 @@ export class RestoreOrchestrator {
     this.harnessNotStartedNotice = deps.harnessNotStartedNotice;
     this.routerLineSettings = deps.routerLineSettings;
     this.appliedLaunchStore = new AppliedLaunchObservationStore(deps.db);
+    this.codexSeatHome = deps.codexSeatHome;
   }
 
   /** Read-only structural adapter check for a recorded native resume identity.
@@ -1974,6 +1981,11 @@ export class RestoreOrchestrator {
       }
     }
 
+    // A Codex seat that was never occupied (a materialize-only import that never ran) starts its first conversation with
+    // this launch: a new one OpenRig starts itself, so its Codex home is chosen just before it, as at creation. Read before
+    // anything below changes the seat's records.
+    const firstCodexConversation = !!this.codexSeatHome && (liveNode?.runtime ?? node.runtime) === "codex" && !resumeSession
+      && !selectedHistory && !opts?.keepPane && seatNeverOccupied(this.db, seatNodeId);
     // All ordinary per-seat preflight decisions precede the destructive effect.
     const replacement = opts?.automaticReplacements?.find(target => target.nodeId === nodeId);
     if (replacement) {
@@ -2205,6 +2217,10 @@ export class RestoreOrchestrator {
     // #3395: a launch from stored state reports the seat's stored pool block that can't be used, once for every restore
     // path (resume, fresh, subset and single), read from the live node: a seat recreated after the snapshot launches there.
     warnings?.push(...storedPoolAdvisories(node.logicalId, this.rigRepo.getNodePool(liveNode?.id ?? nodeId)));
+    if (firstCodexConversation && liveNode) {
+      const notices = chooseFirstStartCodexHome(this.codexSeatHome!, this.rigRepo, rigId, liveNode);
+      warnings?.push(...notices);
+    }
     const launchResult = await this.nodeLauncher.launchNode(rigId, node.logicalId, {
       ...launchOpts,
       ...(opts?.standby ? { standby: opts.standby } : {}),
