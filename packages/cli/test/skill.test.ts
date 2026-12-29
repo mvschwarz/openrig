@@ -114,6 +114,31 @@ describe("rig skill audit", () => {
     expect(process.exitCode).toBeUndefined();
   });
 
+  it("discussion #5420: lists each seat's skills compared with its spec today, outside the findings, so the result and exit code don't change", async () => {
+    const comparison = {
+      spec: { read: true },
+      skills: [
+        { id: "tdd", declared: "declared", declaredBy: "agent_spec", resolved: "resolved", projected: "behind_source", loaded: "unknown", notes: [] },
+        { id: "aws", declared: "declared", declaredBy: "agent_spec", resolved: "resolved", projected: "absent", loaded: "unknown", notes: [] },
+        { id: "ghost", declared: "declared", declaredBy: "agent_spec", resolved: "unresolved", projected: "absent", loaded: "unknown", notes: ["its source /a/ghost can't be read (ENOENT)"] },
+        { id: "old", declared: "not_declared", resolved: "not_declared", projected: "current", loaded: "unknown", notes: [] },
+      ],
+      declaredNotProjected: ["aws", "ghost"],
+      noLongerDeclared: { openrigs: ["old"], kept: [] },
+      loadedNote: "Claude Code reads this seat's skills from its own plugin folder; OpenRig can't see which ones it loaded",
+    };
+    const deps = makeDeps({ status: 200, data: { ok: true, entries: [], totalFindings: 0, seats: [{ session: "dev-impl@team", runtime: "claude-code", comparison }] } });
+    await skillCommand(deps).parseAsync(["node", "rig", "audit"]);
+    expect(logs).toContain("SEATS (each skill declared, resolved, projected and loaded; reported, not counted as findings):");
+    expect(logs).toContain(`  dev-impl@team (claude-code): 3 declared, 1 of them projected; loaded: ${comparison.loadedNote}`);
+    expect(logs).toContain("    declared but not projected: aws, ghost");
+    expect(logs).toContain("    declared but not resolved: ghost");
+    expect(logs).toContain("    behind their source: tdd (rig skill loadout --seat dev-impl@team --apply brings OpenRig's copies up)");
+    expect(logs).toContain("    no longer declared (an apply would remove OpenRig's copy, and leaves it): old");
+    expect(logs.some((l) => l.includes("PASS"))).toBe(true);
+    expect(process.exitCode).toBeUndefined();
+  });
+
   it("clean audit with no mirrorDriftError prints PASS and exits 0", async () => {
     const deps = makeDeps({
       status: 200,

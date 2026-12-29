@@ -131,8 +131,15 @@ read-only check is `rig skill loadout --runtime <claude-code|codex> --cwd
 be inspected, which leaves any difference unknown, and a confirmed difference
 doesn't prove a deliberate local edit. A seat's own skills, kept outside the
 project (0.7.1 and later), are listed with where they're stored by
-`rig skill loadout --seat <session|self> --json`; that read doesn't classify
-them. A global or untracked copy has no install
+`rig skill loadout --seat <session|self> --json`. That read also compares each
+of them with what the seat's spec declares today, in four separate states:
+declared, resolved to a source, projected into the seat's storage (OpenRig's
+copy as it wrote it, behind its source, edited, or absent), and loaded, which
+OpenRig can't read from a file and so reports as unknown while the seat runs. A
+skill declared but absent is named, and so is one no longer declared: `--apply`
+names OpenRig's copy of it as what it would remove, and leaves it in place, as a
+fresh launch does. `rig skill audit` gives the same comparison for every seat,
+outside its findings. A global or untracked copy has no install
 record, so its origin stays unknown: ask the skill's owner, and don't move global
 skills into a project just to get one.
 

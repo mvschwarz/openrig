@@ -2639,6 +2639,10 @@ export class PodRigInstantiator {
         source: nodePath.resolve(skill.sourcePath, (skill.resource as SkillResource).path),
       })),
       ...(resolved.config.skillLoadout ? { loadout: resolved.config.skillLoadout } : {}),
+      // The startup files a launch installs as skills, each in the folder its source's own folder names (the adapters'
+      // skill_install target), so `rig skill loadout --seat` counts them as declared.
+      startupSkills: resolved.startupFiles().filter((file) => file.deliveryHint === "skill_install")
+        .map((file) => ({ id: nodePath.basename(nodePath.dirname(file.absolutePath)), source: file.absolutePath })),
       // OpenRig's own packaged plugin skills follow the packaged source by default, so an upgrade's copy comes back.
       packaged: packagedSeatSkills(resolved.config.skillLoadout?.entries ?? [], selected),
       warnings: resolved.config.skillWarnings ?? [],
@@ -2687,12 +2691,16 @@ export class PodRigInstantiator {
     if (!resolved.ok) return { ok: false as const, reason: resolved.code === "validation_failed" ? resolved.errors.join("; ") : resolved.error };
     // The rig's startup layers (its culture file and rig startup), as the launch resolves the seat (withRigStartupLayers),
     // so this resolution is the launch's own.
+    const layers = this.rigStartupLayers(recipe.rigSpec, recipe.rigRoot, rigId);
     const config = await resolveNodeConfigAsync({ baseSpec: resolved.resolved, importedSpecs: resolved.imports, collisions: resolved.collisions,
       profileName: member.profile, specRoot: recipe.rigRoot, cwdOverride: node.cwd ?? undefined, member, pod: context.pod,
-      rig: this.withRigStartupLayers(recipe.rigSpec, this.rigStartupLayers(recipe.rigSpec, recipe.rigRoot, rigId)),
+      rig: this.withRigStartupLayers(recipe.rigSpec, layers),
       skillsRoot: this.resolveSkillsRoot(), ...this.systemWorldResolutionContext() }).catch(failedLaunchResolution);
     if (!config.ok) return { ok: false as const, reason: config.errors.join("; ") };
-    return { ok: true as const, config: config.config, collisions: resolved.collisions };
+    return { ok: true as const, config: config.config, collisions: resolved.collisions,
+      // The startup files a launch of this seat delivers, built as the launch builds them; read only when asked.
+      startupFiles: () => this.buildResolvedStartupFiles(resolved.resolved.spec, specStartupRoot(resolved.resolved),
+        resolved.resolved.spec.profiles[member.profile], layers, recipe.rigRoot, context.pod, member) };
   }
 
   /** Whether a persisted recipe contains enough validated source to attempt a fresh launch. */

@@ -2202,6 +2202,48 @@ edges: []
     db.close();
   });
 
+  it("discussion #5420: seatSkillSelection names the startup files a launch installs as skills, by the folder each goes to, beside the agent spec's skills", async () => {
+    const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "seat-declared-"));
+    let db: ReturnType<typeof createFullTestDb> | undefined;
+    try {
+      const put = (file: string, text: string) => { fs.mkdirSync(nodePath.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
+      const rigRoot = nodePath.join(root, "rig");
+      const agent = nodePath.join(rigRoot, "agents", "impl");
+      put(nodePath.join(agent, "skills", "tdd", "SKILL.md"), "---\nname: tdd\ndescription: Use when testing first.\n---\n\n# tdd\n");
+      put(nodePath.join(agent, "onboard", "SKILL.md"), "---\nname: onboard\ndescription: Use when starting.\n---\n\n# onboard\n");
+      put(nodePath.join(agent, "guidance", "role.md"), "# Role\n");
+      put(nodePath.join(agent, "agent.yaml"), 'name: impl\nversion: "1.0"\nresources:\n  skills:\n    - id: tdd\n      path: skills/tdd\n'
+        + "startup:\n  files:\n    - path: onboard/SKILL.md\n    - path: guidance/role.md\n      delivery_hint: guidance_merge\n"
+        + "profiles:\n  default:\n    uses:\n      skills: [tdd]\n");
+      const fixture = setup(undefined, undefined, undefined, undefined, undefined,
+        { fsOps: { readFile: (p: string) => fs.readFileSync(p, "utf8"), exists: (p: string) => fs.existsSync(p) } });
+      db = fixture.db;
+      const result = await fixture.inst.instantiate(`
+version: "0.2"
+name: declared-rig
+pods:
+  - id: dev
+    label: Dev
+    members:
+      - id: impl
+        agent_ref: local:agents/impl
+        profile: default
+        runtime: codex
+        cwd: .
+    edges: []
+edges: []
+`, rigRoot);
+      if (!result.ok) throw new Error(JSON.stringify(result));
+      const rigId = result.result.rigId;
+      const nodeId = fixture.rigRepo.getRig(rigId)!.nodes[0]!.id;
+      const out = await fixture.inst.seatSkillSelection(rigId, nodeId);
+      expect(out.ok, JSON.stringify(out)).toBe(true);
+      if (!out.ok) return;
+      expect(out.selection.declared).toEqual([{ id: "tdd", source: nodePath.join(agent, "skills", "tdd") }]);
+      expect(out.selection.startupSkills).toEqual([{ id: "onboard", source: nodePath.join(agent, "onboard", "SKILL.md") }]);
+    } finally { db?.close(); fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
   describe("a seat moved with rig seat set-runtime", () => {
     let root: string;
     afterEach(() => { fs.rmSync(root, { recursive: true, force: true }); });

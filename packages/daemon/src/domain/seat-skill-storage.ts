@@ -751,6 +751,9 @@ export interface SeatSkillSelection {
   declared?: ReadonlyArray<{ id: string; source: string }>;
   /** Today's managed skill loadout for the seat (catalog and plugin skills), as a launch resolves it, for the same apply. */
   loadout?: SkillLoadout;
+  /** The skill files the seat's startup installs today (a startup file read as a skill), each by the folder it goes to and
+   *  its source file, for `seatSkillStates`. A restore doesn't read it. */
+  startupSkills?: ReadonlyArray<{ id: string; source: string }>;
 }
 
 /** One of OpenRig's own packaged skills in a seat's loadout today. */
@@ -1204,6 +1207,136 @@ export function seatSkillsHeldDigest(paths: SeatSkillPaths, folders: readonly st
       ? [`${relative}\0${entry.sha256}\0${entry.mode ?? ""}`] : [];
   });
   return sha256(Buffer.from(held.sort().join("\n")));
+}
+
+/** What the seat's storage holds for one skill folder, by OpenRig's record of writing it, never by a file being there. */
+export type SeatSkillHeld =
+  | { state: "absent" | "current" | "behind_source" }
+  | { state: "edited" | "not_openrigs" | "unreadable"; detail: string };
+
+/**
+ * A reader of what the seat's storage holds for a skill folder: nothing (`absent`); OpenRig's copy, still as it wrote it, of a
+ * source that hasn't changed (`current`) or has changed since (`behind_source`, as `seatSkillsBehindSource` finds it); or a
+ * copy that isn't as OpenRig wrote it (`edited`; `not_openrigs`, never recorded as OpenRig's or reached through a link;
+ * `unreadable`), with why (`seatSkillCopyNotOurs`, the rule a restore, a relaunch and `rig down` use). Reads only.
+ */
+export function seatSkillsHeld(paths: SeatSkillPaths): (folder: string) => SeatSkillHeld {
+  const files = Object.fromEntries(recordedSeatSkillFiles(paths));
+  const behind = new Set(seatSkillsBehindSource(paths).map((name) => nodePath.resolve(paths.skillsRoot, name)));
+  return (folder) => {
+    const dir = nodePath.resolve(folder);
+    if (!lexists(dir)) return { state: "absent" };
+    const why = seatSkillCopyNotOurs(paths, dir, files);
+    if (why) return { state: why.endsWith(" was edited") ? "edited" : why.endsWith(" can't be read") ? "unreadable" : "not_openrigs", detail: why };
+    if (!Object.keys(files).some((file) => file.startsWith(dir + nodePath.sep))) {
+      return { state: "not_openrigs", detail: `${dir} holds no file OpenRig recorded writing` };
+    }
+    return { state: behind.has(dir) ? "behind_source" : "current" };
+  };
+}
+
+/** One of a seat's skills, its states kept apart (discussion #5420): what today's spec declares, whether that resolves to a
+ *  source, and what the seat's storage holds (`projected`). What the running agent loaded isn't here: no file says so. */
+export interface SeatSkillStateRow {
+  id: string;
+  /** The skill's folder in the seat's storage, where it is or would go; null when its name can't be a folder there. */
+  folder: string | null;
+  declared: "declared" | "not_declared" | "unknown";
+  /** What declares it today: its agent spec's skills, its managed loadout (catalog and plugin skills), or a startup file. */
+  declaredBy?: "agent_spec" | "loadout" | "startup_file";
+  resolved: "resolved" | "unresolved" | "not_declared" | "unknown";
+  source?: string;
+  projected: SeatSkillHeld["state"];
+  /** Why, for a state that needs saying. */
+  notes: string[];
+}
+
+export interface SeatSkillStates {
+  /** Whether today's spec could be read. When it couldn't, every declared and resolved state is unknown. */
+  spec: { read: true } | { read: false; reason: string };
+  skills: SeatSkillStateRow[];
+  /** Discussion #5420, ask 1: declared today, and nothing of it is in the seat's storage. */
+  declaredNotProjected: string[];
+  /** Skill folders today's spec no longer declares, outside the seat's managed loadout (whose own reconcile removes an
+   *  unchanged copy an apply no longer selects, as it always has): OpenRig's own copies, still as it wrote them, and the
+   *  copies kept whatever an apply does, each with why. Whether an apply removes OpenRig's is decided in one place,
+   *  `noLongerDeclaredRemoval` (seat-skill-apply.ts). Empty when the spec couldn't be read. */
+  noLongerDeclared: { openrigs: string[]; kept: Array<{ id: string; why: string }> };
+}
+
+/**
+ * Discussion #5420: each of a seat's skills in its own states: declared by today's spec (`today`, the seat resolution a launch
+ * and a restore use, `seatSkillSelection`), resolved to a source, and projected into the seat's storage as OpenRig's record
+ * judges it. A skill only in the storage is listed as not declared. With `unavailable` (the spec couldn't be read), only
+ * what the storage holds is listed, as declared unknown. Reads only.
+ */
+export function seatSkillStates(paths: SeatSkillPaths, today: SeatSkillSelection | { unavailable: string }): SeatSkillStates {
+  const held = seatSkillsHeld(paths);
+  const rows = new Map<string, SeatSkillStateRow>();
+  const keyOf = (row: Pick<SeatSkillStateRow, "id" | "folder">) => row.folder ?? `\0${row.id}`;
+  const heldBy = (folder: string | null): Pick<SeatSkillStateRow, "projected" | "notes"> => {
+    if (!folder) return { projected: "unreadable", notes: [`its name can't be a folder in ${paths.skillsRoot}`] };
+    const h = held(folder);
+    return { projected: h.state, notes: "detail" in h ? [h.detail] : [] };
+  };
+  const unavailable = "unavailable" in today ? today.unavailable : undefined;
+  if (!("unavailable" in today)) {
+    const declare = (id: string, by: NonNullable<SeatSkillStateRow["declaredBy"]>, folder: string | null, source: string, unresolved?: string) => {
+      const key = keyOf({ id, folder });
+      if (rows.has(key)) return;
+      const h = heldBy(folder);
+      rows.set(key, { id, folder, declared: "declared", declaredBy: by, resolved: unresolved ? "unresolved" : "resolved", source,
+        projected: h.projected, notes: [...(unresolved ? [unresolved] : []), ...h.notes] });
+    };
+    const unreadableSkill = (source: string): string | undefined => {
+      try {
+        if (fs.statSync(source).isFile()) return undefined;
+        return lexists(nodePath.join(source, "SKILL.md")) ? undefined : `its source ${source} has no SKILL.md`;
+      } catch (error) { return `its source ${source} can't be read (${(error as NodeJS.ErrnoException).code ?? (error as Error).message})`; }
+    };
+    for (const { id, source } of today.declared ?? []) declare(id, "agent_spec", folderOf(paths.skillsRoot, id), source, unreadableSkill(source));
+    for (const entry of today.loadout?.entries ?? []) declare(entry.id, "loadout", folderOf(paths.skillsRoot, entry.id), entry.sourceDir);
+    for (const skip of today.loadout?.skipped ?? []) {
+      if (skip.selectedBy.length > 0) declare(skip.id, "loadout", folderOf(paths.skillsRoot, skip.id), skip.sourceDir, skip.message);
+    }
+    for (const { id, source } of today.startupSkills ?? []) {
+      declare(id, "startup_file", nodePath.resolve(paths.skillsRoot, id), source, lexists(source) ? undefined : `its source ${source} can't be read`);
+    }
+  }
+  // Every other folder in the seat's skills, except the router OpenRig generates there.
+  let names: string[] = [];
+  try { names = fs.readdirSync(paths.skillsRoot, { withFileTypes: true }).filter((e) => e.isDirectory() || e.isSymbolicLink()).map((e) => e.name).sort(); }
+  catch { /* no skills folder: nothing held */ }
+  const routerWritten = names.includes(SEAT_SKILL_ROUTER_ID) && resolveSeatSkillRouter(paths).written;
+  const loadoutOwned = loadoutOwnedFolders(paths);
+  const noLongerDeclared: SeatSkillStates["noLongerDeclared"] = { openrigs: [], kept: [] };
+  for (const name of names) {
+    const folder = nodePath.resolve(paths.skillsRoot, name);
+    if (rows.has(folder) || (name === SEAT_SKILL_ROUTER_ID && routerWritten)) continue;
+    const h = heldBy(folder);
+    const owned = loadoutOwned.has(folder);
+    rows.set(folder, { id: name, folder, declared: unavailable ? "unknown" : "not_declared", resolved: unavailable ? "unknown" : "not_declared",
+      projected: h.projected, notes: [...h.notes, ...(owned && !unavailable ? ["the seat's managed loadout holds this copy; an apply's loadout step removes it while it's unchanged, as before"] : [])] });
+    if (unavailable || owned) continue;
+    if (h.projected === "current" || h.projected === "behind_source") noLongerDeclared.openrigs.push(name);
+    else noLongerDeclared.kept.push({ id: name, why: h.notes[0] ?? h.projected });
+  }
+  const skills = [...rows.values()];
+  return {
+    spec: unavailable ? { read: false, reason: unavailable } : { read: true },
+    skills,
+    declaredNotProjected: skills.filter((row) => row.declared === "declared" && row.projected === "absent").map((row) => row.id),
+    noLongerDeclared,
+  };
+}
+
+/** The skill folders the seat's managed loadout record owns (its `skill-loadout.json` targets). */
+function loadoutOwnedFolders(paths: Pick<SeatSkillPaths, "manifestPath">): Set<string> {
+  try {
+    const manifest = JSON.parse(fs.readFileSync(paths.manifestPath, "utf8")) as { skills?: unknown };
+    return new Set((Array.isArray(manifest.skills) ? manifest.skills as Array<Record<string, unknown>> : [])
+      .flatMap((skill) => typeof skill["target"] === "string" ? [nodePath.resolve(skill["target"])] : []));
+  } catch { return new Set(); }
 }
 
 /** Whether OpenRig has a record of writing this seat's skills (so a restore can rebuild its storage). */
