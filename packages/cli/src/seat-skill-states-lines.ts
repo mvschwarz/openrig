@@ -24,9 +24,9 @@ const PROJECTED: Record<string, string> = {
   edited: "edited", not_openrigs: "not OpenRig's", unreadable: "unreadable",
 };
 
-/** The line for what an apply would do with OpenRig's copy of a skill no longer declared. */
-export function wouldRemoveLine(id: string): string {
-  return `would remove ${id} (no longer declared; OpenRig's copy, as it wrote it): left in place, since an apply removes nothing a fresh launch keeps`;
+/** The read-only line for OpenRig's unchanged copy of a skill no longer declared, which an apply removes. */
+export function wouldRemoveLine(id: string, session: string): string {
+  return `would remove ${id} (no longer declared; OpenRig's copy, unchanged): rig skill loadout --seat ${session} --apply removes it`;
 }
 
 /** The comparison as `rig skill loadout --seat` prints it. `apply` leaves out what the apply's own lines already say. */
@@ -44,7 +44,7 @@ export function seatSkillStatesLines(view: SeatSkillStatesView, session: string,
     lines.push(`not projected ${id}: declared today, but not in this seat's storage${opts.apply ? "" : `; rig skill loadout --seat ${session} --apply copies it in`}`);
   }
   if (!opts.apply) {
-    for (const id of view.noLongerDeclared.openrigs) lines.push(wouldRemoveLine(id));
+    for (const id of view.noLongerDeclared.openrigs) lines.push(wouldRemoveLine(id, session));
     for (const kept of view.noLongerDeclared.kept) lines.push(`kept        ${kept.id} (no longer declared): ${kept.why}`);
   }
   lines.push(`loaded      ${view.loadedNote}`);
@@ -64,7 +64,7 @@ export function seatSkillStatesSummary(session: string, runtime: string, view: S
   if (unresolved.length) lines.push(`    declared but not resolved: ${unresolved.join(", ")}`);
   const behind = projected.filter((s) => s.projected === "behind_source").map((s) => s.id);
   if (behind.length) lines.push(`    behind their source: ${behind.join(", ")} (rig skill loadout --seat ${session} --apply brings OpenRig's copies up)`);
-  if (view.noLongerDeclared.openrigs.length) lines.push(`    no longer declared (an apply would remove OpenRig's copy, and leaves it): ${view.noLongerDeclared.openrigs.join(", ")}`);
+  if (view.noLongerDeclared.openrigs.length) lines.push(`    no longer declared (rig skill loadout --seat ${session} --apply removes OpenRig's unchanged copy): ${view.noLongerDeclared.openrigs.join(", ")}`);
   if (view.noLongerDeclared.kept.length) lines.push(`    no longer declared, kept: ${view.noLongerDeclared.kept.map((k) => `${k.id} (${k.why})`).join("; ")}`);
   return lines;
 }

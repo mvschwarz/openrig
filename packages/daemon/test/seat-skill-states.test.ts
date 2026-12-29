@@ -1,7 +1,7 @@
 // Discussion #5420: `rig skill loadout --seat` and `rig skill audit` compare a seat's skills with what its spec declares
 // today, in four states kept apart: declared, resolved, projected (by OpenRig's record of writing the copy) and loaded,
-// which no file can show, so it is never read from one. An apply names what it would remove of skills no longer declared,
-// and removes none of them.
+// which no file can show, so it is never read from one. An explicit apply removes OpenRig's own unchanged copy of a skill
+// the spec no longer declares, keeps an edited one and leaves a copy OpenRig never wrote alone, naming each.
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -25,7 +25,8 @@ const skill = (id: string, trigger: string) => `---\nname: ${id}\ndescription: $
 const put = (file: string, text: string) => { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, text); };
 
 /** A Codex seat whose storage holds a managed-loadout skill, agent-spec skills OpenRig copied (one edited since), a startup
- *  file installed as a skill, a copy of a skill its spec no longer declares, a folder someone put there, and the router. */
+ *  file installed as a skill, two copies of skills its spec no longer declares (one edited since), a folder someone put
+ *  there, and the router. */
 function seatFixture() {
   const home = scratch("seat-states-");
   const catalog = join(home, "catalog");
@@ -47,11 +48,12 @@ function seatFixture() {
     put(dest, text);
     recordSeatSkillWrite(paths.skillsRoot, dest, file, text);
   };
-  for (const id of ["tdd", "notes", "old", "aws"]) put(join(src, id, "SKILL.md"), skill(id, `Use when ${id}.`));
+  for (const id of ["tdd", "notes", "old", "retired", "aws"]) put(join(src, id, "SKILL.md"), skill(id, `Use when ${id}.`));
   put(join(src, "start", "onboard", "SKILL.md"), skill("onboard", "Use when starting."));
-  copy("tdd"); copy("notes"); copy("old");
+  copy("tdd"); copy("notes"); copy("old"); copy("retired");
   copy("onboard", join(src, "start", "onboard", "SKILL.md"));
   put(join(paths.skillsRoot, "notes", "SKILL.md"), "the seat's own notes");
+  put(join(paths.skillsRoot, "retired", "SKILL.md"), "the seat's own edit of a skill no longer declared");
   put(join(paths.skillsRoot, "mine", "SKILL.md"), skill("mine", "Someone's own skill."));
   writeSeatSkillCatalog(paths);
   writeSeatSkillRouter(paths);
@@ -89,8 +91,12 @@ describe("discussion #5420: a seat's skills in four separate states", () => {
     // The router OpenRig generates there isn't one of the seat's skills.
     expect(rowOf(rows, "openrig-seat-router")).toBeUndefined();
     expect(states?.declaredNotProjected).toEqual(["aws", "ghost"]);
+    expect(rowOf(rows, "retired")).toMatchObject({ declared: "not_declared", projected: "edited" });
     expect(states?.noLongerDeclared.openrigs).toEqual(["old"]);
-    expect(states?.noLongerDeclared.kept).toEqual([{ id: "mine", why: expect.stringContaining("is not a file OpenRig wrote") }]);
+    expect(states?.noLongerDeclared.kept).toEqual([
+      { id: "mine", why: expect.stringContaining("is not a file OpenRig wrote") },
+      { id: "retired", why: expect.stringContaining("was edited") },
+    ]);
   });
 
   it("OpenRig's copy of a source that changed since reads as behind its source, not current", () => {
@@ -127,14 +133,34 @@ describe("discussion #5420: a seat's skills in four separate states", () => {
     expect(states?.noLongerDeclared).toEqual({ openrigs: [], kept: [] });
   });
 
-  it("an apply names OpenRig's copy of a skill no longer declared as what it would remove, and leaves it; a copy it can't remove is kept with why", async () => {
+  it("an explicit apply removes OpenRig's unchanged copy of a skill no longer declared, as it removes a deselected one, and its record", async () => {
     const f = seatFixture();
     const out = await applySeatSkills({ db: f.db, seat: f.seat, occupant: "gen-1", catalogRoot: f.catalog, sender: f.sender, today: f.today });
-    expect(out.disk.declared?.noLongerDeclared).toEqual({ wouldRemove: ["old"], kept: [{ id: "mine", why: expect.stringContaining("is not a file OpenRig wrote") }] });
-    expect(existsSync(join(f.paths.skillsRoot, "old", "SKILL.md"))).toBe(true);
-    expect(existsSync(join(f.paths.skillsRoot, "mine", "SKILL.md"))).toBe(true);
-    // The apply copied in the declared skill that was missing; the comparison after it reads it projected.
+    expect(out.disk.ok).toBe(true);
+    expect(out.disk.removed).toContain("old");
+    expect(out.disk.declared?.noLongerDeclared.removed).toEqual(["old"]);
+    expect(existsSync(join(f.paths.skillsRoot, "old"))).toBe(false);
+    expect(readFileSync(f.paths.projectionsPath, "utf8")).not.toContain(join(f.paths.skillsRoot, "old", "SKILL.md"));
+    // The apply copied in the declared skill that was missing; the comparison after it reads it projected, and "old" is gone.
     expect(rowOf(out.inspection.comparison?.skills as Row[] | undefined, "aws")).toMatchObject({ declared: "declared", projected: "current" });
+    expect(rowOf(out.inspection.comparison?.skills as Row[] | undefined, "old")).toBeUndefined();
+  });
+
+  it("an explicit apply keeps an edited copy of a skill no longer declared and names it", async () => {
+    const f = seatFixture();
+    const out = await applySeatSkills({ db: f.db, seat: f.seat, occupant: "gen-1", catalogRoot: f.catalog, sender: f.sender, today: f.today });
+    expect(out.disk.removed).not.toContain("retired");
+    expect(out.disk.declared?.noLongerDeclared.kept).toContainEqual({ id: "retired", why: expect.stringContaining("was edited") });
+    expect(readFileSync(join(f.paths.skillsRoot, "retired", "SKILL.md"), "utf8")).toBe("the seat's own edit of a skill no longer declared");
+  });
+
+  it("an explicit apply leaves a copy OpenRig never wrote untouched, and names it", async () => {
+    const f = seatFixture();
+    const before = readFileSync(join(f.paths.skillsRoot, "mine", "SKILL.md"), "utf8");
+    const out = await applySeatSkills({ db: f.db, seat: f.seat, occupant: "gen-1", catalogRoot: f.catalog, sender: f.sender, today: f.today });
+    expect(out.disk.removed).not.toContain("mine");
+    expect(out.disk.declared?.noLongerDeclared.kept).toContainEqual({ id: "mine", why: expect.stringContaining("is not a file OpenRig wrote") });
+    expect(readFileSync(join(f.paths.skillsRoot, "mine", "SKILL.md"), "utf8")).toBe(before);
   });
 });
 

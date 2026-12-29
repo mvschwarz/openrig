@@ -39,7 +39,7 @@ import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import type { RigSpec, SessionSourceSpec } from "../src/domain/types.js";
-import { seatSkillPaths } from "../src/domain/seat-skill-storage.js";
+import { recordSeatSkillWrite, seatSkillPaths } from "../src/domain/seat-skill-storage.js";
 import { seatLaunchAdditions } from "../src/domain/seat-launch-additions.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
@@ -2242,6 +2242,57 @@ edges: []
       expect(out.selection.declared).toEqual([{ id: "tdd", source: nodePath.join(agent, "skills", "tdd") }]);
       expect(out.selection.startupSkills).toEqual([{ id: "onboard", source: nodePath.join(agent, "onboard", "SKILL.md") }]);
     } finally { db?.close(); fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("discussion #5420: a fresh launch removes no copy the seat's storage holds of a skill its spec no longer declares; only an explicit apply does", async () => {
+    const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "seat-fresh-keeps-"));
+    let db: ReturnType<typeof createFullTestDb> | undefined;
+    let storage: string | undefined;
+    try {
+      const put = (file: string, text: string) => { fs.mkdirSync(nodePath.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
+      const rigRoot = nodePath.join(root, "rig");
+      const agent = nodePath.join(rigRoot, "agents", "impl");
+      put(nodePath.join(agent, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Use when alpha.\n---\n\n# alpha\n");
+      const beta = "---\nname: beta\ndescription: Use when beta.\n---\n\n# beta\n";
+      put(nodePath.join(agent, "skills", "beta", "SKILL.md"), beta);
+      put(nodePath.join(agent, "agent.yaml"), 'name: impl\nversion: "1.0"\nresources:\n  skills:\n    - id: alpha\n      path: skills/alpha\nprofiles:\n  default:\n    uses:\n      skills: [alpha]\n');
+      const fixture = setup(undefined, undefined, undefined, undefined, undefined,
+        { fsOps: { readFile: (p: string) => fs.readFileSync(p, "utf8"), exists: (p: string) => fs.existsSync(p) } });
+      db = fixture.db;
+      const result = await fixture.inst.instantiate(`
+version: "0.2"
+name: fresh-keeps-rig
+pods:
+  - id: dev
+    label: Dev
+    members:
+      - id: impl
+        agent_ref: local:agents/impl
+        profile: default
+        runtime: claude-code
+        cwd: .
+    edges: []
+edges: []
+`, rigRoot);
+      if (!result.ok) throw new Error(JSON.stringify(result));
+      const rigId = result.result.rigId;
+      const nodeId = fixture.rigRepo.getRig(rigId)!.nodes[0]!.id;
+      const paths = seatSkillPaths({ rigId, logicalId: "dev.impl", runtime: "claude-code" }, process.env["OPENRIG_HOME"]);
+      storage = paths.root;
+      // An earlier spec declared beta: OpenRig copied it into the seat's storage and recorded the copy. Today's declares alpha only.
+      const copy = nodePath.join(paths.skillsRoot, "beta", "SKILL.md");
+      put(copy, beta);
+      recordSeatSkillWrite(paths.skillsRoot, copy, nodePath.join(agent, "skills", "beta", "SKILL.md"), beta);
+      for (const session of fixture.sessionRegistry.getSessionsForRig(rigId)) fixture.sessionRegistry.markDetached(session.id);
+      fixture.sessionRegistry.clearBinding(nodeId);
+      const fresh = await fixture.inst.launchPersistedFresh(rigId, nodeId);
+      expect(fresh.status, JSON.stringify(fresh)).toBe("launched");
+      expect(fs.readFileSync(copy, "utf8")).toBe(beta);
+    } finally {
+      db?.close();
+      fs.rmSync(root, { recursive: true, force: true });
+      if (storage) fs.rmSync(storage, { recursive: true, force: true });
+    }
   });
 
   describe("a seat moved with rig seat set-runtime", () => {

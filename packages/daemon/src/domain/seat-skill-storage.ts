@@ -957,6 +957,50 @@ function seatSkillCopyNotOurs(paths: Pick<SeatSkillPaths, "root">, dir: string,
   return undefined;
 }
 
+/** Remove the files OpenRig recorded writing below `dir` (already checked as still as written) and their records in
+ *  `record` (the caller's working copy, which it writes back), then the folders left empty, inside the seat's storage
+ *  only. The one removal a restore's follow step and an apply both use. */
+function clearRecordedSeatSkillFolder(paths: Pick<SeatSkillPaths, "root">, dir: string,
+  record: { files: ProjectionRecord["files"]; whole: NonNullable<ProjectionRecord["whole"]>; partial: NonNullable<ProjectionRecord["partial"]> }): void {
+  for (const file of Object.keys(record.files).filter((file) => file.startsWith(dir + nodePath.sep))) {
+    if (lexists(file)) removeInsideSeatStorage(paths.root, file);
+    delete record.files[file];
+  }
+  delete record.whole[nodePath.resolve(dir)];
+  delete record.partial[nodePath.resolve(dir)];
+  removeEmptyFolders(paths.root, dir);
+}
+
+/**
+ * Discussion #5420: remove OpenRig's own copies of skills a seat's spec no longer declares (`rig skill loadout --seat <seat>
+ * --apply`), each only while every file there is one OpenRig recorded writing and still as it wrote it, judged again here
+ * (`seatSkillCopyNotOurs`); any other copy is kept and named. `ids` are folder names under the seat's skills, from
+ * `seatSkillStates`. Nothing else calls this: a launch never prunes.
+ */
+export function removeSeatSkillCopies(paths: SeatSkillPaths, ids: readonly string[]): { removed: string[]; kept: Array<{ id: string; why: string }> } {
+  const out: { removed: string[]; kept: Array<{ id: string; why: string }> } = { removed: [], kept: [] };
+  if (ids.length === 0) return out;
+  const record = readProjections(paths.projectionsPath);
+  const working = { files: { ...record.files }, whole: { ...(record.whole ?? {}) }, partial: { ...(record.partial ?? {}) } };
+  try {
+    for (const id of ids) {
+      const dir = nodePath.resolve(paths.skillsRoot, id);
+      const why = seatSkillCopyNotOurs(paths, dir, working.files);
+      if (why) { out.kept.push({ id, why }); continue; }
+      if (!Object.keys(working.files).some((file) => file.startsWith(dir + nodePath.sep))) {
+        out.kept.push({ id, why: `${dir} holds no file OpenRig recorded writing` });
+        continue;
+      }
+      clearRecordedSeatSkillFolder(paths, dir, working);
+      out.removed.push(id);
+    }
+  } finally {
+    // A partial removal stays recorded, so a later apply can finish it.
+    writeProjections(paths.root, { ...record, ...working });
+  }
+  return out;
+}
+
 /** Remove the empty folders below `dir`, and `dir` itself if it ends up empty, inside the seat's storage only. */
 function removeEmptyFolders(root: string, dir: string): void {
   let entries: fs.Dirent[];
@@ -1027,15 +1071,7 @@ export function followSeatSkills(paths: SeatSkillPaths, today: SeatSkillSelectio
   const kept = (dir: string, why: string) =>
     out.warnings.push(`${step}: kept ${dir}: ${why}; ${follows}, but an edit is never overwritten`);
   /** Remove the already-verified files below `dir` and their ownership records. */
-  const clear = (dir: string) => {
-    for (const file of recordedBelow(dir)) {
-      if (lexists(file)) removeInsideSeatStorage(paths.root, file);
-      delete files[file];
-    }
-    delete whole[nodePath.resolve(dir)];
-    delete partial[nodePath.resolve(dir)];
-    removeEmptyFolders(paths.root, dir);
-  };
+  const clear = (dir: string) => clearRecordedSeatSkillFolder(paths, dir, { files, whole, partial });
 
   try {
     for (const { id, source } of today.following) {
@@ -1258,9 +1294,9 @@ export interface SeatSkillStates {
   /** Discussion #5420, ask 1: declared today, and nothing of it is in the seat's storage. */
   declaredNotProjected: string[];
   /** Skill folders today's spec no longer declares, outside the seat's managed loadout (whose own reconcile removes an
-   *  unchanged copy an apply no longer selects, as it always has): OpenRig's own copies, still as it wrote them, and the
-   *  copies kept whatever an apply does, each with why. Whether an apply removes OpenRig's is decided in one place,
-   *  `noLongerDeclaredRemoval` (seat-skill-apply.ts). Empty when the spec couldn't be read. */
+   *  unchanged copy an apply no longer selects, as it always has): OpenRig's own copies, still as it wrote them, which an
+   *  apply removes (`noLongerDeclaredRemoval`, seat-skill-apply.ts), and the copies it keeps, each with why. Empty when
+   *  the spec couldn't be read. */
   noLongerDeclared: { openrigs: string[]; kept: Array<{ id: string; why: string }> };
 }
 

@@ -11,7 +11,7 @@ import {
   type SkillRuntime,
 } from "@openrig/daemon/skill-loadout";
 import { seatLaunchAdditionLines, type SeatLaunchAdditionsView } from "../seat-launch-additions-lines.js";
-import { seatSkillStatesLines, seatSkillStatesSummary, wouldRemoveLine, type SeatSkillStatesView } from "../seat-skill-states-lines.js";
+import { seatSkillStatesLines, seatSkillStatesSummary, type SeatSkillStatesView } from "../seat-skill-states-lines.js";
 
 interface AuditFinding {
   class: string;
@@ -75,8 +75,8 @@ interface SeatApplyResponse {
   disk: { ok: boolean; selection?: "reconciled" | "none" | "unreadable"; receipts: Array<{ status: string; id: string; target: string }>; removed: string[]; errors: string[];
     /** The agent-spec skills the seat's spec declares today: copied in, brought up to their source, or kept (each named). */
     declared?: { added: string[]; refreshed: string[]; kept: string[];
-      /** Skills its spec no longer declares: OpenRig's copies the apply would remove (it leaves them), and copies kept. */
-      noLongerDeclared?: { wouldRemove: string[]; kept: Array<{ id: string; why: string }> } } };
+      /** Skills its spec no longer declares: OpenRig's unchanged copies removed (also in `removed`), and copies kept. */
+      noLongerDeclared?: { removed: string[]; kept: Array<{ id: string; why: string }> } } };
   /** Why the apply took the stored selection: the seat's spec couldn't be read today. */
   todayUnavailable?: string;
   delivery:
@@ -95,7 +95,7 @@ export function skillCommand(depsOverride?: StatusDeps): Command {
     .command("loadout")
     .description("Inspect or reconcile the composed managed skill loadout for one Claude/Codex working directory, or (with --seat) one seat's own skills")
     .option("--runtime <runtime>", "Target runtime: claude-code, codex or omp-tui (folder mode; required there)")
-    .option("--seat <session>", "Seat mode: a seat's own skills, kept outside the project. `self` is this seat (its OPENRIG_SESSION_NAME). Shows each skill as declared by its spec today, resolved, projected into its storage and loaded (unknown while it runs). With --apply, the skills its agent spec declares today: new ones copied in, OpenRig's unedited copies brought up to their source, an edited copy kept, and those no longer declared named, none removed")
+    .option("--seat <session>", "Seat mode: a seat's own skills, kept outside the project. `self` is this seat (its OPENRIG_SESSION_NAME). Shows each skill as declared by its spec today, resolved, projected into its storage and loaded (unknown while it runs). With --apply, the skills its agent spec declares today: new ones copied in, OpenRig's unedited copies brought up to their source, an edited copy kept; OpenRig's unchanged copy of a skill no longer declared is removed, an edited one kept and named")
     .option("--wait-for-idle <ms>", "Seat mode with --apply: wait up to this long for the seat to be idle before telling it")
     .option("--resend", "Seat mode with --apply: send this list again after an earlier attempt that failed or wasn't confirmed, once you've checked the seat")
     .option("--cwd <path>", "Target working directory (default: current directory)")
@@ -220,7 +220,6 @@ export function skillCommand(depsOverride?: StatusDeps): Command {
       for (const id of data.disk.declared?.added ?? []) console.log(`added       ${id} (declared in the seat's spec today)`);
       for (const id of data.disk.declared?.refreshed ?? []) console.log(`refreshed   ${id} (brought up to its source; it was as OpenRig wrote it)`);
       for (const note of data.disk.declared?.kept ?? []) console.log(note);
-      for (const id of data.disk.declared?.noLongerDeclared?.wouldRemove ?? []) console.log(wouldRemoveLine(id));
       for (const kept of data.disk.declared?.noLongerDeclared?.kept ?? []) console.log(`kept        ${kept.id} (no longer declared): ${kept.why}`);
       for (const error of data.disk.errors) console.error(error);
       console.log(`on disk     ${data.disk.ok ? (data.disk.selection === "none" ? "no stored selection" : "reconciled") : data.disk.selection === "unreadable" ? "not reconciled: the stored selection couldn't be read" : "not reconciled"}`);

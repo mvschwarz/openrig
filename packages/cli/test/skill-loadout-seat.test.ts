@@ -244,7 +244,7 @@ describe("rig skill loadout --seat", () => {
       expect(logs).toContain("  old: not declared, projected current (OpenRig's copy, as its source is now), loaded unknown");
       expect(logs).toContain("    /s/skills/mine/SKILL.md is not a file OpenRig wrote");
       expect(logs).toContain("not projected aws: declared today, but not in this seat's storage; rig skill loadout --seat dev-impl@team --apply copies it in");
-      expect(logs).toContain("would remove old (no longer declared; OpenRig's copy, as it wrote it): left in place, since an apply removes nothing a fresh launch keeps");
+      expect(logs).toContain("would remove old (no longer declared; OpenRig's copy, unchanged): rig skill loadout --seat dev-impl@team --apply removes it");
       expect(logs).toContain("kept        mine (no longer declared): /s/skills/mine/SKILL.md is not a file OpenRig wrote");
       expect(logs).toContain(`loaded      ${comparison.loadedNote}`);
       expect(logs.some((l) => /loaded (yes|true)\b/.test(l))).toBe(false);
@@ -261,17 +261,17 @@ describe("rig skill loadout --seat", () => {
       expect(logs).toContain("  tdd: declared unknown, resolved unknown, projected current (OpenRig's copy, as its source is now), loaded unknown");
     });
 
-    it("--apply names what it would remove of skills no longer declared, once, and removes none", async () => {
+    it("--apply prints a skill no longer declared that it removed as it prints a deselected one, and a copy it kept, once each", async () => {
       process.env["OPENRIG_SESSION_NAME"] = "dev-impl@team";
       const delivery = { state: "not-sent", reason: "a Claude seat reads its skills from its own plugin; nothing is sent to the running session" };
-      const { deps } = makeDeps({ status: 200, data: inspection }, { status: 200, data: { inspection: { ...inspection, comparison }, delivery,
-        disk: { ok: true, selection: "reconciled", receipts: [], removed: [], errors: [],
-          declared: { added: ["aws"], refreshed: [], kept: [], noLongerDeclared: { wouldRemove: ["old"], kept: [{ id: "mine", why: "/s/skills/mine/SKILL.md is not a file OpenRig wrote" }] } } } } });
+      const after = { ...comparison, skills: comparison.skills.filter((s) => s.id !== "old"), noLongerDeclared: { openrigs: [], kept: comparison.noLongerDeclared.kept } };
+      const { deps } = makeDeps({ status: 200, data: inspection }, { status: 200, data: { inspection: { ...inspection, comparison: after }, delivery,
+        disk: { ok: true, selection: "reconciled", receipts: [], removed: ["old"], errors: [],
+          declared: { added: ["aws"], refreshed: [], kept: [], noLongerDeclared: { removed: ["old"], kept: [{ id: "mine", why: "/s/skills/mine/SKILL.md is not a file OpenRig wrote" }] } } } } });
       await skillCommand(deps).parseAsync(["node", "rig", "loadout", "--seat", "self", "--apply"]);
-      const wouldRemove = "would remove old (no longer declared; OpenRig's copy, as it wrote it): left in place, since an apply removes nothing a fresh launch keeps";
-      expect(logs.filter((l) => l === wouldRemove)).toHaveLength(1);
+      expect(logs.filter((l) => l === "removed     old (deselected, owned, unchanged)")).toHaveLength(1);
       expect(logs.filter((l) => l === "kept        mine (no longer declared): /s/skills/mine/SKILL.md is not a file OpenRig wrote")).toHaveLength(1);
-      expect(logs.some((l) => l.startsWith("removed     old"))).toBe(false);
+      expect(logs.some((l) => l.startsWith("would remove"))).toBe(false);
       expect(process.exitCode).toBeUndefined();
     });
   });

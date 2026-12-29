@@ -10,7 +10,7 @@ import {
 import type { SkillRejection } from "./skill-discovery.js";
 import { readFootprintAnswer, type FootprintAnswer } from "./footprint-choice.js";
 import type { SettingsStore } from "./user-settings/settings-store.js";
-import { followSeatSkills, scanSeatSkills, seatSkillLocation, seatSkillPaths, seatSkillStates, writeSeatSkillCatalog, type SeatSkillPaths, type SeatSkillSelection, type SeatSkillStateRow, type SeatSkillStates, resolveSeatSkillRouter, writeSeatSkillRouter, type SeatSkillRouter } from "./seat-skill-storage.js";
+import { followSeatSkills, removeSeatSkillCopies, scanSeatSkills, seatSkillLocation, seatSkillPaths, seatSkillStates, writeSeatSkillCatalog, type SeatSkillPaths, type SeatSkillSelection, type SeatSkillStateRow, type SeatSkillStates, resolveSeatSkillRouter, writeSeatSkillRouter, type SeatSkillRouter } from "./seat-skill-storage.js";
 import { seatLaunchAdditionsReport, type SeatLaunchAdditionsReport } from "./seat-launch-additions.js";
 
 // OPR.0.7.0.13 (B) — the seat mode of `rig skill loadout`: inspect a seat's stored selection, or apply it and tell the
@@ -289,26 +289,29 @@ export async function applySeatSkills(input: {
 
 /** What an apply did with the skills the seat's spec no longer declares (`noLongerDeclaredRemoval`). */
 export interface NoLongerDeclaredOutcome {
-  /** OpenRig's own copies, still as it wrote them, that an apply would remove; left in place. */
-  wouldRemove: string[];
-  /** Copies kept whatever an apply does (edited, never OpenRig's, unreadable), each with why. */
+  /** OpenRig's own copies, unchanged since it wrote them: removed (also listed in the apply's `removed`). */
+  removed: string[];
+  /** Copies kept (edited, never OpenRig's, unreadable), each with why. */
   kept: Array<{ id: string; why: string }>;
 }
 
 /**
- * Discussion #5420: what an apply does with OpenRig's own copies of skills the seat's spec no longer declares, decided here
- * and nowhere else. It removes none: a fresh launch keeps every copy the seat's storage holds (`seatSkillsToKeep`), and an
- * apply removes nothing a fresh launch keeps. It reports each as what it would remove.
+ * Discussion #5420: what an explicit apply does with the skills the seat's spec no longer declares, decided here and
+ * nowhere else. OpenRig's own unchanged copies are removed, each checked again as it goes (`removeSeatSkillCopies`); an
+ * edited copy, or one OpenRig never wrote, is kept and named. A launch never prunes: a fresh launch keeps every copy the
+ * seat's storage holds (`seatSkillsToKeep`).
  */
-function noLongerDeclaredRemoval(found: SeatSkillStates["noLongerDeclared"]): NoLongerDeclaredOutcome {
-  return { wouldRemove: found.openrigs, kept: found.kept };
+function noLongerDeclaredRemoval(paths: SeatSkillPaths, found: SeatSkillStates["noLongerDeclared"]): NoLongerDeclaredOutcome {
+  const gone = removeSeatSkillCopies(paths, found.openrigs);
+  return { removed: gone.removed, kept: [...found.kept, ...gone.kept] };
 }
 
 /**
  * Discussion #5420: the seat's skills as its spec declares them today: its managed loadout reconciled into its storage as a
  * launch reconciles it, and its agent-spec skills brought up to their sources by OpenRig's record of writing them (a copy
- * someone edited is kept and named; none is set to follow its source). What becomes of a skill no longer declared is
- * `noLongerDeclaredRemoval`'s, from the storage as the apply left it.
+ * someone edited is kept and named; none is set to follow its source). A skill no longer declared is
+ * `noLongerDeclaredRemoval`'s, from the storage as the apply left it: removed while OpenRig's and unchanged, as a
+ * deselected loadout skill is.
  */
 function reconcileDeclaredSelection(seat: SeatRef, paths: SeatSkillPaths, today: SeatSkillSelection): SeatSkillApplyResult["disk"] {
   let owner = seat.sessionName;
@@ -321,10 +324,11 @@ function reconcileDeclaredSelection(seat: SeatRef, paths: SeatSkillPaths, today:
       location: seatSkillLocation(paths, seat.runtime) })
     : { ok: true, receipts: [] as ReconcileSkillLoadoutResult["receipts"], removed: [] as string[], errors: [] as Array<{ code: string; message: string }> };
   const followed = followSeatSkills(paths, { selected: today.selected, following: today.declared ?? [], packaged: [] }, { declaredOnly: true });
-  return { ok: projection.ok, selection: "reconciled", receipts: projection.receipts, removed: projection.removed,
+  // Only after a reconcile that went through: a failed one leaves the storage as it was, so nothing is removed.
+  const noLongerDeclared: NoLongerDeclaredOutcome = projection.ok ? noLongerDeclaredRemoval(paths, seatSkillStates(paths, today).noLongerDeclared) : { removed: [], kept: [] };
+  return { ok: projection.ok, selection: "reconciled", receipts: projection.receipts, removed: [...projection.removed, ...noLongerDeclared.removed],
     errors: projection.errors.map((e) => `${e.code}: ${e.message}`),
-    declared: { added: followed.added, refreshed: followed.refreshed, kept: followed.warnings,
-      noLongerDeclared: noLongerDeclaredRemoval(seatSkillStates(paths, today).noLongerDeclared) } };
+    declared: { added: followed.added, refreshed: followed.refreshed, kept: followed.warnings, noLongerDeclared } };
 }
 
 /** The seat's stored selection, from its own record: the catalog skills it selected (re-resolved against the catalog as it
