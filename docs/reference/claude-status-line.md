@@ -47,6 +47,17 @@ It inherits `OPENRIG_SESSION_NAME` for the seat key and `OPENRIG_OCCUPANT_GENERA
 `CLAUDE_CODE_AUTO_COMPACT_WINDOW` for the configured budget. Outside a managed seat,
 the key falls back to the payload's `session_name`, then `session_id`.
 
+Claude Code's settings documentation says an `env` entry in a Claude settings file replaces
+the value Claude inherited, for the session and the subprocesses Claude starts. The status-line
+command that runs the collector is one of those subprocesses. So don't set
+`OPENRIG_OCCUPANT_GENERATION` or `OPENRIG_SESSION_NAME` in a settings `env` block: OpenRig sets
+them for each seat it launches. A stale generation there makes the daemon refuse the seat's
+samples as `stale_generation`. An earlier occupant's Claude that is still running and writing
+the seat's samples is refused the same way. `rig compact-plan` and
+`rig ps --nodes --fields contextUsage --json` report the refusal with the generation the sample
+carried. The same documentation says removing an entry doesn't unset it in a running session:
+the change takes effect when Claude is next launched.
+
 Existing wrappers invoking `<OpenRig home>/state/claude-context-collector/context-collector.cjs`
 continue to work. New wrappers should use the command above.
 

@@ -43,7 +43,42 @@ interface NodeEntry {
     totalInputTokens?: number | null;
     configuredBudget?: { tokens: number } | null;
     sessionId?: string | null;
+    /** The daemon's reason when the reading is unknown. */
+    reason?: string | null;
+    /** The seat's newest sample, as the daemon refused it; present while it does. */
+    rejectedSample?: ContextSampleRejection | null;
   };
+}
+
+interface ContextSampleRejection {
+  reason: string;
+  sampledAt: string | null;
+  sampleSessionName: string | null;
+  sampleGeneration: string | null;
+  currentGeneration: string | null;
+}
+
+const shortGeneration = (id: string | null): string => id ? id.slice(0, 8) : "none";
+
+/** Why automatic compaction can't use this seat's reading, in words: the daemon refused the seat's newest sample, or it
+ *  holds no usable reading for a reason it named. Null when it gave neither. */
+export function contextProblem(usage: NodeEntry["contextUsage"]): string | null {
+  const rejected = usage?.rejectedSample;
+  if (rejected) {
+    const refused = `the daemon refused the seat's newest context sample${rejected.sampledAt ? ` (taken ${rejected.sampledAt})` : ""}`;
+    if (rejected.reason === "stale_generation") {
+      return `${refused} as stale_generation: it was stamped with occupant generation `
+        + `${shortGeneration(rejected.sampleGeneration)}, but the seat's current occupant is ${shortGeneration(rejected.currentGeneration)}. `
+        + "Either an earlier occupant's Claude is still writing this seat's samples, or the current Claude's status-line collector "
+        + "was given a stale OPENRIG_OCCUPANT_GENERATION: inherited, or from an `env` entry in a Claude settings file, which a "
+        + "running Claude keeps until it is relaunched.";
+    }
+    if (rejected.reason === "session_mismatch") {
+      return `${refused} as session_mismatch: it names another session or conversation than the seat's current one.`;
+    }
+    return `${refused} as ${rejected.reason}: it couldn't be tied to the seat's current occupant.`;
+  }
+  return usage && usage.availability !== "known" && usage.reason ? `the daemon has no usable reading (${usage.reason}).` : null;
 }
 
 /** For one Claude seat: what automatic compaction compares with its threshold, and an estimate of the room that
@@ -87,6 +122,10 @@ interface BasePlanEntry {
   contextWindowSize: number | null;
   estimatedUsedTokens: number | null;
   contextFreshness: "fresh" | "stale" | "unknown";
+  /** The daemon's reason code: why it refused the newest sample, else why the reading is unknown. */
+  contextReason: string | null;
+  /** The same, in words, with what it means for automatic compaction. */
+  contextProblem: string | null;
   sessionStatus: string | null;
   startupStatus: string | null;
 }
@@ -256,6 +295,9 @@ function baseEntry(node: NodeEntry): BasePlanEntry {
     contextWindowSize,
     estimatedUsedTokens: estimateUsedTokens(usedPercentage, contextWindowSize),
     contextFreshness: computeFreshness(node.contextUsage),
+    contextReason: node.contextUsage?.rejectedSample?.reason
+      ?? (node.contextUsage && node.contextUsage.availability !== "known" ? node.contextUsage.reason ?? null : null),
+    contextProblem: contextProblem(node.contextUsage),
     sessionStatus: node.sessionStatus,
     startupStatus: node.startupStatus,
   };
@@ -279,16 +321,20 @@ function notificationPacket(node: NodeEntry, status: "candidate_with_caveats" | 
     ? `Compact-plan marshal check for ${node.logicalId}`
     : `Compact-plan evidence needed for ${node.logicalId}`;
   const session = recipient ?? node.logicalId;
+  const problem = contextProblem(node.contextUsage);
+  const context = problem ? [`Context: ${problem}`] : [];
   const text = status === "candidate_with_caveats"
     ? [
       `Read-only compact-plan flagged ${session} for one-seat-at-a-time Claude continuity triage.`,
       `Reasons: ${reasons.join(", ")}.`,
+      ...context,
       `Before any compaction: verify checkpoint/restore evidence, get explicit operator authorization, compact only this seat, and audit restore after compact-in-place.`,
       `No automatic compaction has been run.`,
     ].join(" ")
     : [
       `Read-only compact-plan cannot safely plan ${session} yet.`,
       `Blockers: ${reasons.join(", ")}.`,
+      ...context,
       `Missing evidence: ${missingEvidence.join(", ") || "none"}.`,
       `Resolve these before requesting one-seat-at-a-time compaction authorization.`,
     ].join(" ");
@@ -362,6 +408,11 @@ function analyzeNode(node: NodeEntry, thresholds: CompactPlanThresholds): Candid
   if (base.contextWindowSize == null) {
     missingEvidence.push("context_window_size");
   }
+  // The reading is the last one the daemon accepted; automatic compaction can't use it while newer samples are refused.
+  if (node.contextUsage?.rejectedSample) {
+    reasons.push("context_sample_rejected");
+    missingEvidence.push("accepted_context_sample");
+  }
   if (base.contextFreshness === "stale") {
     reasons.push("context_stale");
     missingEvidence.push("fresh_context_sample");
@@ -417,7 +468,9 @@ function thresholdRoom(node: NodeEntry, thresholdPercent: number | null): Thresh
   };
   const unknown = (reason: string): ThresholdRoomEntry => ({ ...entry, unknownReason: reason });
   if (thresholdPercent == null) return unknown("the automatic compaction threshold couldn't be read");
-  if (!known) return unknown("there's no usable context sample");
+  const problem = contextProblem(usage);
+  if (!known) return unknown(problem ? `there's no usable context sample: ${problem}` : "there's no usable context sample");
+  if (usage?.rejectedSample) return unknown(`automatic compaction can't use the last accepted sample: ${problem}`);
   if (conversationBinding === "mismatched") return unknown("the sample is from another conversation than the seat's recorded one");
   if (compaction == null) return unknown("the sample has no Claude compaction figure (Claude Code before 2.1.336), so its window is unknown");
   if (compaction < MIN_FIGURE_FOR_WINDOW_ESTIMATE) return unknown(`Claude's figure is ${compaction}%, too small to estimate its window from`);
