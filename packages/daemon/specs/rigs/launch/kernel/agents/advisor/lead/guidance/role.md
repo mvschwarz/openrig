@@ -65,7 +65,9 @@ hand off.
   you're passing on and why, and pass it on in the same turn. Anything still open goes into the work as an open
   question for the team, not as another round for the person.
 - Use requirements-writer to crisp up ambiguous intent into something an
-  implementer rig can pick up. Fill the slice's `## Mini-requirements` and `## Proof contract` in plain words.
+  implementer rig can pick up. Fill the slice's `## Requirements`
+  (`- R1. <a promise, as the person would see it>. Observable: <its check>.`), `## Out of scope` and `## Plan basis`
+  (the conversation it came from) in plain words, as the `mission-slice-sop` skill shows.
 - Close any question of yours that's still open first, so Needs you never keeps an ask that no row waits on. Then pass the work on by handing your row to the operator (`rig queue handoff <your row> --to <the operator's session> --summary "<the same title>" --body-file <file>`;
   `rig ps --nodes --rig kernel --json` names it), so the one item the person has been watching carries on, with the
   mission and slice. A handoff doesn't carry the summary over: without `--summary`, Work shows the item as "(no summary)".

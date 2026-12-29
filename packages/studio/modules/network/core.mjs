@@ -14,6 +14,8 @@
 // seats), so they're never read from here.
 import crypto from "node:crypto";
 import { CAVEAT_STATES, STUDIO_CAVEAT, NETWORK_ADDRESS, onNetworkAddress, memberConnection, ADDRESS_ONLY, unlistedName } from "./server.mjs";
+import { KERNEL_TEAM, kernelNameOf } from "../../web/places/agents/kernel-team.mjs";   // the kernel's members by their names (Advisor, Operator)
+import { kernelNetName } from "../../web/places/agents/names.mjs";   // a kernel member's name, the same on both network modules
 import { GROUPS } from "../../web/kit/topology.mjs";   // the five groups a network agent can sit in (the kit's groupOf)
 
 // An agent's address on a network: <pod-seat>@<rig>@<location>, three parts, compared byte-exact (a computer seat's is its Core session
@@ -66,6 +68,7 @@ const fallbackName = (session) => {
   const rest = String(session).split("@")[0].replace(/^cus-[a-z0-9]+-/i, "");
   return rest && !/cus-|cus_|@/i.test(rest) ? rest : "Unnamed agent";
 };
+// A kernel's member on the network: kernelNetName (names.mjs), one rule for this module and the hub module (server.mjs).
 /** The network a binding is on: Core's networkId for it (the hub's answer), or null until the hub has said it. */
 const networkOf = (b) => (typeof b?.networkId === "string" && NETWORK_ID.test(b.networkId) ? b.networkId : null);
 /** Is this roster session on network `id`. The roster is the bound network's own (rig_team through Core's binding), so a three-part address
@@ -253,11 +256,13 @@ export default function createCoreNetwork(cfg, deps = {}) {
     const r = await get(`/api/network/bindings/${encodeURIComponent(b.binding.id)}/peers`);
     const team = r?.status === 200 ? r.body?.team : null;
     if (!team || typeof team !== "object") return { why: r?.status === 200 ? WHY.answer : WHY.unreachable, network: b.network, asOf: roster?.at ?? null };
-    const seats = new Map(), listed = new Map(), connections = new Map(), byConnection = new Map();
+    const seats = new Map(), listed = new Map(), connections = new Map(), byConnection = new Map(), own = ownSeats(), conns = ownConnections();
     for (const s of membersOf(team)) {
       const session = typeof s.session === "string" && onNetwork(s.session, b.network.id) ? s.session : null;
       if (!session) continue;
-      const name = text(s.label, 200) || fallbackName(session);
+      // This workspace's own by its address or its binding's connection (ownSeat, as the list uses), so one listed under a new address
+      // keeps its plain kernel name, never another computer's "<Name> · <place>".
+      const name = kernelNetName(s, text(s.label, 200), session === b.binding.hubSeat || ownSeat(own, conns, session, s.connection)) || text(s.label, 200) || fallbackName(session);
       listed.set(session, name);
       // The member's join-issued connection, from the hub's team read (0.8.2): the key its id, work and messages are kept under,
       // which a rename or a reused address never moves. Opaque: kept exactly as the hub gave it, never parsed.
@@ -344,7 +349,8 @@ export default function createCoreNetwork(cfg, deps = {}) {
   function agentListOf(t) {
     const own = ownSeats(), conns = ownConnections(), ownNames = {}, ownConnectionNames = {}, agents = [];
     for (const s of membersOf(t.team)) if (ownSeat(own, conns, s.session, s.connection) || s.session === t.hubSeat) {
-      ownNames[s.session] = text(s.label, 200) || fallbackName(s.session);
+      // A kernel member by its kernel name alone, as the server module names its own (memberName): About reads the same on both.
+      ownNames[s.session] = kernelNetName(s, text(s.label, 200), true) || text(s.label, 200) || fallbackName(s.session);
       // The same name by its binding's connection, for a seat listed under an address its binding doesn't hold (About finds it by either).
       const c = memberConnection(s.connection); if (c && conns.has(c)) ownConnectionNames[c] = ownNames[s.session];
     }
@@ -356,7 +362,7 @@ export default function createCoreNetwork(cfg, deps = {}) {
       if (PERSON_SEAT.test(session)) continue;
       if (agents.length >= AGENTS_MAX) { for (const a of agents) delete a._seat; return { network: t.network, sentAs: t.listed.get(t.hubSeat) ?? fallbackName(t.hubSeat), sentAsAddress: t.hubSeat, agents, ownNames, ownConnectionNames, bounded: true }; }
       const checked = s.presence?.checkIn?.lastCheckInAt;
-      agents.push({ id: memberId(session, memberConnection(s.connection)), address: session, ...placeOfMember(s), name: yoursName(s) || fallbackName(session), app: appOf(s), owner: ownerOfWhose(s.whose),
+      agents.push({ id: memberId(session, memberConnection(s.connection)), address: session, ...placeOfMember(s), name: kernelNetName(s, yoursName(s)) || yoursName(s) || fallbackName(session), app: appOf(s), owner: ownerOfWhose(s.whose),
         checkedInAt: iso(checked), connection: connectionOf(s), label: text(s.label, 200) || null,
         capabilities: Array.isArray(s.capabilities) ? s.capabilities.filter((c) => typeof c === "string").slice(0, 8).map((c) => text(c, 300)).filter(Boolean) : [],
         useWhen: text(s.useWhen, 300) || null, caveat: text(s.caveat, 300) || null, lastCallAt: iso(s.presence?.lastCallAt),

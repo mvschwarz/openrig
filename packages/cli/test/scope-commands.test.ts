@@ -311,9 +311,10 @@ describe("rig scope slice create", () => {
     const proof = fs.readFileSync(proofPath, "utf8");
     expect(proof).toContain("# PROOF — OPR.0.3.2.2 Proof Contract");
     expect(proof).toContain("Closed by:");
-    expect(proof).toContain("## What this proves");
-    expect(proof).toContain("## Artifacts (media in proof/)");
+    expect(proof).toContain("## Result");
     expect(proof).toContain("## Residue / caveats (if any)");
+    // Each R gets its `## R<n>` section as it's proven: a fresh PROOF.md has none, so Studio reads it as nothing proven yet.
+    expect(proof).not.toMatch(/^## R\d+\s*$/m);
   });
 
   it("adds a new slice to explicit mission composition in stable order", async () => {
