@@ -98,8 +98,10 @@ export function gatherText(result, { all = false } = {}) {
   if (!result.people.length) return "No people are registered, so there are no notes to keep.";
   const out = [];
   const due = result.people.filter((p) => p.due || all);
-  const rest = result.people.filter((p) => !(p.due || all));
-  if (!due.length) out.push("Nobody is due a distill. You're done.");
+  // A read that failed is unknown, never "not due": named apart with the retry, and the run is never "done" while one did.
+  const unread = result.people.filter((p) => !(p.due || all) && p.error);
+  const rest = result.people.filter((p) => !(p.due || all) && !p.error);
+  if (!due.length && !unread.length) out.push("Nobody is due a distill. You're done.");
   for (const p of due) {
     const n = p.notes ?? {};
     out.push(`# ${p.name} (${p.person}): ${p.due ? `due, ${p.why}` : `not due (${p.why})`}`, "");
@@ -125,6 +127,7 @@ export function gatherText(result, { all = false } = {}) {
     out.push("", `Then: rig gateway human notes set ${p.person} --distill --file <notes> --archive-file <archive> --expect ${q(n.revision ?? "")}${through ? ` --observed ${q(through)}${after}` : ""} --reason "<one sentence>"`, "");
     if (r.truncated) out.push("Then gather again: this person has more cards to read.", "");
   }
+  if (unread.length) out.push(`Couldn't read: ${unread.map((p) => `${p.person} (${p.error})`).join(", ")}. Don't save a distill for them now: gather again in a few minutes.`);
   if (rest.length) out.push(`Not due: ${rest.map((p) => `${p.person} (${p.why})`).join(", ")}.`);
   return out.join("\n");
 }

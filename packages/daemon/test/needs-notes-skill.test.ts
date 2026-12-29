@@ -112,6 +112,18 @@ describe("needs-notes: gather", () => {
     }
   });
 
+  // A failed read is unknown, never "not due" or "done": the default output names the person and says to gather again.
+  it("without --all, a person whose read failed is named as unread with the retry, never 'Not due', and the run isn't 'done'", () => {
+    const base = fakeRig({ people: [maya, { id: "rosa", kind: "person", displayName: "Rosa" }] });
+    const run = (args: string[]) => { if (args.join(" ") === "gateway human signals maya --json") throw new Error("daemon busy"); return base(args); };
+    const text = gatherText(gather(run, { now: NOW }));
+    expect(text).not.toContain("You're done");
+    expect(text).not.toMatch(/Not due:[^\n]*maya/);
+    expect(text).toContain("Couldn't read: maya (signals unreadable: daemon busy). Don't save a distill for them now: gather again in a few minutes.");
+    expect(text).toContain("Not due: rosa (nothing new).");
+    expect(text).not.toContain("rig gateway human notes set");
+  });
+
   it("says nobody is due when nobody is, and names why for each", () => {
     const text = gatherText(gather(fakeRig({ people: [maya] }), { now: NOW }));
     expect(text).toBe("Nobody is due a distill. You're done.\nNot due: maya (nothing new).");
