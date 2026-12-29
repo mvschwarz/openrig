@@ -2454,7 +2454,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // "<address> answered:" summary. An agent's or OpenRig's block is as it was.
   const personSender = (b, labels) => {
     const a = typeof b.address === "string" ? b.address : "";
-    if (!a.endsWith("@external")) return { sender: b.sender, text: b.summary };
+    // An agent's (a member's) address goes with its name, for the name's tooltip as #5216 shows it elsewhere; a person's @external id never does.
+    if (!a.endsWith("@external")) return { sender: b.sender, ...(shownAddress(a) ? { address: a } : {}), text: b.summary };
     const who = labels?.mine && a === labels.mine ? "You" : labels?.nameOf?.(a) || "Someone";
     const ans = new RegExp(`^${a.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} answered: `).exec(b.summary);
     return { sender: who === "You" ? "you" : who, text: ans ? `${who} answered: ${b.summary.slice(ans[0].length)}` : b.summary };

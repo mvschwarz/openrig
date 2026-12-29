@@ -96,6 +96,10 @@ test("a person's answer handed to an agent reads You, their name or Someone in t
   assert.deepEqual(shown, [["you", "You answered: Choose the cover"], ["Sam", "Sam answered: Choose the review format"],
     ["Someone", "Someone answered: Choose how quotation approval appears"], ["workshop-build", "Pick up the zine"]]);
   assert.ok(!JSON.stringify(shown).includes("cus-example0000002"), "the customer id never reaches the page");
+  // An agent's (a member's) address goes with its name, for its tooltip (CodeRabbit on #5734); a person's @external id never does.
+  const all = (await (await get("/api/studio/agents/lead%40team/conversation")).json()).messages;
+  assert.deepEqual(all.map((m) => m.address ?? null), [null, null, null, "workshop-build@team"]);
+  assert.ok(!JSON.stringify(all.map((m) => m.address ?? "")).includes("@external"));
 });
 
 test("box-chat's own-send marks: 'You' only from this viewer's own human binding; names for people; the customer seat is nobody's 'You'", async (t) => {
