@@ -2158,10 +2158,11 @@ describe("Claude Code runtime adapter", () => {
 
         // The first poll's headerless screen pins Claude 12 for this launch on readiness's first sample; its second sample
         // finds no Claude, so the resume goes on. The pane then shows only the launch script until the prompt is drawn (read
-        // 20), so the check before the key is the first to see the Claude at the prompt. The pinned Claude is answered. A
-        // replacement with the same executable and conversation is not, and the longer wait ends at once.
-        // Red (an Enter for the replacement) when that check takes the conversation alone as this launch's.
-        it.each([["the Claude this launch pinned is answered", 12, true], ["a replacement of it is not: no Enter, and the longer wait ends", 13, false]] as const)(
+        // 20), so the check before the key is the first to see the Claude at the prompt. A Claude naming this launch's
+        // conversation is this launch's occupant, the pinned process or a changed one (the treatment before #5577): both are
+        // answered. A different conversation's Claude and a Codex still aren't (the test above).
+        // Red (no Enter, a timeout) when a changed process with the same conversation is taken as another.
+        it.each([["the Claude this launch pinned is answered", 12, true], ["a changed process naming the same conversation is answered too", 13, true]] as const)(
           "%s", async (_label, atPrompt, answered) => {
             const headerless = "Restored conversation\n❯\u00a0\n  ⏵⏵ bypass permissions on (shift+tab to cycle)";
             let listings = 0;

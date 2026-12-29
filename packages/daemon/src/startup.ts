@@ -101,7 +101,7 @@ import { RigSpecExporter } from "./domain/rigspec-exporter.js";
 import { PodRepository } from "./domain/pod-repository.js";
 import { RigSpecPreflight } from "./domain/rigspec-preflight.js";
 import { RigInstantiator } from "./domain/rigspec-instantiator.js";
-import { Reconciler } from "./domain/reconciler.js";
+import { otherHomeSessionNotice, Reconciler } from "./domain/reconciler.js";
 import { PackageRepository } from "./domain/package-repository.js";
 import { InstallRepository } from "./domain/install-repository.js";
 import { InstallEngine } from "./domain/install-engine.js";
@@ -194,7 +194,7 @@ import { resolveWorkflowHumanDestination } from "./domain/workflow-human-destina
 import { makeWorkflowKeepalivePolicy } from "./domain/policies/workflow-keepalive.js";
 import { makeIdleGateQitemPolicy } from "./domain/policies/idle-gate-qitem.js";
 import { makeParkedOwnerConsumerPolicy, makeRigAnchor, PARKED_OWNER_POLICY_NAME, parkedOwnerSpecYaml, rigFromAnchor } from "./domain/policies/parked-owner-consumer.js";
-import { makeSeatPoolPolicy } from "./domain/policies/seat-pool.js";
+import { makeSeatPoolPolicy, type SeatReminder } from "./domain/policies/seat-pool.js";
 import { SeatPoolSlotsRepository } from "./domain/seat-pool-slots.js";
 import { escalateUnclaimedReminder } from "./domain/parked-owner-escalation.js";
 import { missedDutyNoticeRetry, recordMissedDuty } from "./domain/watchdog-missed-duty.js";
@@ -713,9 +713,15 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
 
   // Select before reconciliation: a surviving old server must stay reachable
   // while a requested move to another server waits for those seats to stop.
+  const tmuxSetting = new ContextPackSettingsStore().resolveOne("terminal.tmux_server");
+  const { kernelAlreadyManaged, kernelBootSkipReason } = await import("./domain/kernel-boot.js");
   const tmuxSelection = opts?.tmuxExec || opts?.argvExec ? undefined : await selectTmuxServer({
     home: OPENRIG_HOME,
-    mode: new ContextPackSettingsStore().resolveOne("terminal.tmux_server").value as TmuxServerMode,
+    mode: tmuxSetting.value as TmuxServerMode,
+    // Only the setting's own default lets a new home isolate itself beside another home's seats; a value a person set wins.
+    modeIsDefault: tmuxSetting.source === "default",
+    // The boot below will create this home's kernel for the first time (the same skip the kernel boot reads).
+    firstKernelBoot: kernelBootSkipReason(false) === null && !kernelAlreadyManaged(rigRepo),
     persist: dbPath !== ":memory:",
     registeredSessions: (db.prepare(`
       SELECT DISTINCT tmux_session AS name FROM bindings
@@ -1261,8 +1267,15 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const detachedAtStart = new Set<string>();
   for (const rig of rigs) {
     try {
-      const result = await reconciler.reconcile(rig.id);
+      const result = await reconciler.reconcile(rig.id, { home: OPENRIG_HOME });
       reconcileChecked += result.checked;
+      for (const other of result.otherHome ?? []) {
+        try {
+          // eslint-disable-next-line no-console
+          console.warn(otherHomeSessionNotice(other, {
+            stillRunsElsewhere: result.unseen.some((u) => u.sessionId === other.sessionId), nativeWindows: process.platform === "win32" }));
+        } catch { /* logging must never throw */ }
+      }
       reconcileDetached += result.detached;
       for (const id of result.detachedSessionIds) detachedAtStart.add(id);
       reconcileUnseen += result.unseen.length;
@@ -1804,7 +1817,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     // One tracker for the daemon's life: a boot that stopped at auth_blocked runs again on it (retryKernelBoot, with these
     // same deps), so every status reader sees it move.
     const kernelBootDeps: import("./domain/kernel-boot.js").KernelBootDeps & { tracker: import("./domain/kernel-boot-tracker.js").KernelBootTracker } = {
-      tracker: new KernelBootTracker({ eventBus, sessionRegistry, rigRepo, degradedTimeoutMs }),
+      // The daemon's one tracker carries why this home's seats run on a tmux server of its own (the boot no longer makes it).
+      tracker: new KernelBootTracker({ eventBus, sessionRegistry, rigRepo, degradedTimeoutMs,
+        ...(tmuxSelection?.automatic && tmuxSelection.note ? { tmuxServerNote: tmuxSelection.note } : {}) }),
       rigRepo,
       sessionRegistry,
       eventBus,
@@ -1824,6 +1839,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         restoreExistingRigUnattended({ rigRepo, snapshotRepo, snapshotCapture, restoreOrchestrator, runtimeAdapters: runtimeAdaptersMap, tmuxAdapter }, rigId, (p) => fs.existsSync(p), interrupted),
       probeKernelSession: (name) => tmuxAdapter.probeSession(name),
       detachedAtStart,
+      ...(tmuxSelection?.automatic && tmuxSelection.note ? { tmuxServerNote: tmuxSelection.note } : {}),
     };
     kernelBootTracker = await bootKernelIfNeeded(kernelBootDeps);
     retryKernelBoot = kernelBootRetry(kernelBootDeps);
@@ -1898,13 +1914,15 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     codexHome: configuredCodexHome,
     resolveCodexObservationHome: (sessionName, pass) => {
       // One lister per seat; share the adapter's base identity so home and readiness checks
-      // can reuse a table while every post-capture recheck still starts a later observation.
+      // can reuse a table. The post-read recheck takes only a table begun after its own call, so after the home read and
+      // its second pane lookup; in a gathered poll the seats waiting at that point share one such table.
       const listProcesses = pass?.lister(defaultListProcessesOrThrow);
       return codexObservationHomeForSession(db, sessionName, {
         cache: codexObservationHomes,
         observe: async (target, fresh) => {
           const observed = await observeCodexPaneProcess({ target, tmux: tmuxAdapter,
-            listProcesses: listProcesses ?? (() => fresh ? modelCensus.listFresh() : modelCensus.list()) });
+            listProcesses: listProcesses ? () => listProcesses({ begunAfterCall: fresh === true })
+              : () => fresh ? modelCensus.listFresh() : modelCensus.list() });
           return observed ? { pid: observed.process.pid, fingerprint: observed.fingerprint } : null;
         },
         readHome: async pid => (await readRunningCodexHomes([pid])).get(pid),
@@ -3165,11 +3183,13 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
             // outside the index, the pass held the loop 5-6 s for a seat with 233 open rows. Preferred over the per-row read.
             recoveryOwnedAmong: (qitemIds) =>
               queueRecoveryOwnedAmong(db, qitemIds, (qitemId) => queueRepoInstance.getById(qitemId, { waiting: false })),
-            // #4502: a row an armed seat pool is about to move is the pool's while inside its dispatch window. An unarmed
-            // pool's job moves nothing, so it has no window.
+            // #4502: a row an armed seat pool is about to move is the pool's while inside its dispatch window, or while the
+            // pool has a live agent within max and owns the row by its tag, for a bounded time past the window and not again
+            // once the last reminder named it (seatPoolOwnedRows). An unarmed pool's job moves nothing, so it has neither.
             ...(seatPoolArmed.armed
-              ? { inPoolDispatchWindow: (sessionName: string, qitemIds: string[]) => readSeatPoolDispatchWindow(
-                { ...seatPoolReads, rigRepo, slots: seatPoolSlots, jobsRepo: watchdogJobsRepoInstance }, sessionName, qitemIds) }
+              ? { inPoolDispatchWindow: (sessionName: string, qitemIds: string[], lastReminder: () => SeatReminder | null) =>
+                readSeatPoolDispatchWindow({ ...seatPoolReads, rigRepo, slots: seatPoolSlots, jobsRepo: watchdogJobsRepoInstance },
+                  sessionName, qitemIds, lastReminder) }
               : {}),
             listTransitions: (qitemId: string) =>
               queueRepoInstance

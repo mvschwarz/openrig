@@ -205,6 +205,7 @@ one (see [Run the daemon under a supervisor](../reference/getting-started.md#run
 |---|---|---|
 | `rig snapshot <rig>` | — | `--intended-seats <ids>` |
 | `rig snapshot list <rig>` | — | — |
+| `rig snapshot prune <rig>` | — | `--keep <n>` (required)<br>`--apply`<br>`--json` |
 
 ### restore
 
