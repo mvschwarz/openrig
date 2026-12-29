@@ -291,9 +291,10 @@ const sourceHasRecordedBytes = (entry: { sha256: string; source: string }): bool
 };
 
 /** Whether a recorded copy's source can now be run by someone the mode OpenRig recorded writing didn't let run it, or the
- *  other way round (its execute bits changed): a script made executable since it was copied. Only the execute bits, since
- *  a copy written without its source's mode carries the writer's umask otherwise. An older record without a mode can't
- *  tell, and Windows has no such bits. */
+ *  other way round (its execute bits changed): a script made executable since it was copied. Only for a file in a folder
+ *  OpenRig copied whole, whose copies keep their source's permissions; a file installed on its own is written without them,
+ *  so its recorded mode says nothing about its source's. Only the execute bits, which a copy keeps whatever the umask. An
+ *  older record without a mode can't tell, and Windows has no such bits. */
 const sourceRunBitsChanged = (entry: { source: string; mode?: number }): boolean => {
   if (entry.mode === undefined || process.platform === "win32") return false;
   try { return (fs.statSync(entry.source).mode & 0o111) !== (entry.mode & 0o111); } catch { return false; }
@@ -1136,8 +1137,8 @@ function recordedSeatSkillFiles(paths: Pick<SeatSkillPaths, "root" | "skillsRoot
 }
 
 /** The seat's skill folders (by name under its skills root) holding a copy OpenRig wrote that is still as it wrote it
- *  while its source has moved on (a file OpenRig copied now reads otherwise there or became runnable or not, or the source
- *  has a file OpenRig didn't copy): saved copies a restore keeps (on_restore keep_saved), which
+ *  while its source has moved on (a file OpenRig copied now reads otherwise there, or, in a folder it copied whole, became
+ *  runnable or not, or the source has a file OpenRig didn't copy): saved copies a restore keeps (on_restore keep_saved), which
  *  `rig skill loadout --seat <seat> --apply` can bring up to today's. An edited or unrecorded copy isn't listed. Reads only,
  *  each folder once. */
 export function seatSkillsBehindSource(paths: SeatSkillPaths): string[] {
@@ -1156,8 +1157,9 @@ export function seatSkillsBehindSource(paths: SeatSkillPaths): string[] {
     try {
       const asWritten = held.filter(({ file, entry }) => lexists(file) && matchesRecordedFile(file, entry));
       if (asWritten.length === 0) continue;
-      const moved = asWritten.some(({ entry }) => !sourceHasRecordedBytes(entry) || sourceRunBitsChanged(entry))
-        || sourceGainedFile(copiedWhole.get(nodePath.resolve(paths.skillsRoot, folder)), held);
+      const whole = copiedWhole.get(nodePath.resolve(paths.skillsRoot, folder));
+      const moved = asWritten.some(({ entry }) => !sourceHasRecordedBytes(entry) || (whole !== undefined && sourceRunBitsChanged(entry)))
+        || sourceGainedFile(whole, held);
       // The ownership check reads the whole copy, so it runs once per folder, and only for one whose source moved.
       if (moved && !seatSkillCopyNotOurs(paths, nodePath.join(paths.skillsRoot, folder), files)) behind.push(folder);
     } catch { /* unreadable: not listed */ }

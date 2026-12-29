@@ -292,6 +292,19 @@ describe("seatSkillsBehindSource", () => {
     expect(seatSkillsHeldDigest(paths, ["tdd"])).not.toBe(heldBefore);
   });
 
+  it.skipIf(process.platform === "win32")("doesn't name an executable single SKILL.md installed without its mode while its source is unchanged", () => {
+    const home = tmp();
+    const paths = seatSkillPaths({ rigId: "rig-1", logicalId: "impl", runtime: "claude-code" }, home);
+    const source = path.join(home, "skills", "tdd", "SKILL.md"), copied = path.join(paths.skillsRoot, "tdd", "SKILL.md");
+    write(source, "tdd v1");
+    fs.chmodSync(source, 0o755);
+    // A startup file's SKILL.md is installed on its own, its text written without its source's permissions, and recorded so.
+    write(copied, "tdd v1");
+    fs.chmodSync(copied, 0o644);
+    recordSeatSkillWrite(paths.skillsRoot, copied, source, "tdd v1");
+    expect(seatSkillsBehindSource(paths)).toEqual([]);
+  });
+
   it.skipIf(process.platform === "win32")("doesn't name a copy for its source's permissions when its record has no mode (an older record)", () => {
     const home = tmp();
     const paths = seatSkillPaths({ rigId: "rig-1", logicalId: "impl", runtime: "claude-code" }, home);
