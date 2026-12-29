@@ -372,13 +372,24 @@ describe("agent-images fork composer route (OPR.0.4.3.05)", () => {
   it("without a readable recorded spec folder, a refused agent ref says to pass --rig-root", async () => {
     seedClaudeSource("dev-impl@src-rig", NATIVE_SECRET);
     const addMember = vi.fn(async () => ({ ok: false, code: "preflight_failed",
-      errors: ["agent_ref resolution failed: No agent.yaml found at ./agents/impl/agent.yaml"], warnings: [] } as unknown as AddMemberOutcome));
+      errors: ["dev.forked: agent_ref resolution failed: No agent.yaml found at ./agents/impl/agent.yaml"], warnings: [] } as unknown as AddMemberOutcome));
     const res = await post(buildApp({ addMember }), { sourceSession: "dev-impl@src-rig", rigId: "dst-rig", pod: "dev", member: "forked" });
     expect(res.status).toBe(400);
     expect(addMember.mock.calls[0]![3]).toBe(".");
     const body = await res.json() as { errors: string[]; hint?: string };
     expect(body.errors.join("; ")).toContain("pass --rig-root <the rig's spec folder>");
     expect(body.hint).toContain("--rig-root");
+  });
+
+  // A refusal that quotes a path (a working folder) can contain the phrase; only the member's own agent-ref failure counts.
+  it("a working-folder refusal whose path contains the agent-ref phrase gets no --rig-root hint", async () => {
+    seedClaudeSource("dev-impl@src-rig", NATIVE_SECRET);
+    const refusal = "cwd '/tmp/agent_ref resolution failed: x' does not exist for node 'dev.forked'";
+    const addMember = vi.fn(async () => ({ ok: false, code: "preflight_failed", errors: [refusal], warnings: [] } as unknown as AddMemberOutcome));
+    const res = await post(buildApp({ addMember }), { sourceSession: "dev-impl@src-rig", rigId: "dst-rig", pod: "dev", member: "forked" });
+    const body = await res.json() as { errors: string[]; hint?: string };
+    expect(body.errors).toEqual([refusal]);
+    expect(body.hint).toBeUndefined();
   });
 
   it("a refusal that isn't the local agent ref's gets no --rig-root hint", async () => {

@@ -363,7 +363,10 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
       // A local agent ref the preflight couldn't resolve from the daemon's working folder (the seat has no readable record
       // of its spec folder) says how to name the folder. Any other refusal is left as it is: --rig-root wouldn't help it.
       const refusedLocalRef = outcome.code === "preflight_failed" && rigRootUnknown && !!source.agentRef?.startsWith("local:")
-        && "errors" in outcome && Array.isArray(outcome.errors) && outcome.errors.some((error) => String(error).includes("agent_ref resolution failed"));
+        && "errors" in outcome && Array.isArray(outcome.errors)
+        // The preflight's own failure for this member ("<pod>.<member>: agent_ref resolution failed: …"), not the phrase
+        // anywhere in an error: another refusal can quote a path that contains it.
+        && outcome.errors.some((error) => String(error).startsWith(`${pod}.${member}: agent_ref resolution failed: `));
       const hint = refusedLocalRef
         ? `OpenRig has no record of ${sourceSession}'s spec folder, so its agent ref was resolved from the daemon's working folder: pass --rig-root <the rig's spec folder>.`
         : undefined;
