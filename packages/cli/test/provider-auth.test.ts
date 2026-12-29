@@ -1,4 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { execSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import {
   checkClaudeAuth,
   checkCodexAuth,
@@ -58,15 +62,20 @@ describe("claude_auth through the login shell", () => {
   const failed = (fields: Record<string, unknown>) => Object.assign(new Error("Command failed: claude auth status"), fields);
   const NOT_SIGNED_IN = { status: 1, signal: null };
   const TIMED_OUT = { code: "ETIMEDOUT", status: null, signal: "SIGTERM" };
+  // The new terminal's command prints `<nonce>=<claude's status>` only after claude returns; the shell itself then exits 0. A shell that
+  // didn't reach the command (a startup file's exit, a spawn error) prints no such line, so nothing is claimed for claude.
+  const markOf = (cmd: string) => /echo (openrig-claude-status-[0-9a-f]{16})=\$\?/.exec(cmd)?.[1] ?? "";
   const shellDeps = (env: NodeJS.ProcessEnv, loginShellSignedIn: boolean, loginShellFails: Record<string, unknown> = NOT_SIGNED_IN) => {
     calls.length = 0;
     return deps({ env, exec: (cmd: string, opts?: { timeoutMs?: number }) => {
       calls.push({ cmd, ...(opts ? { opts } : {}) });
       if (cmd === "claude auth status") throw failed(NOT_SIGNED_IN);
-      if (!loginShellSignedIn) throw failed(loginShellFails);
-      return "";
+      if (loginShellSignedIn) return `Logged in\n${markOf(cmd)}=0\n`;
+      if (loginShellFails === NOT_SIGNED_IN) return `Not logged in\n${markOf(cmd)}=1\n`;
+      throw failed(loginShellFails);
     } });
   };
+  const NEW_TERMINAL = (shell: string) => new RegExp(`^exec ${shell.replace(/\//g, "\\/")} -lic 'claude auth status; echo openrig-claude-status-[0-9a-f]{16}=\\$\\?' </dev/null$`);
   const LOGIN_WORDS = "Claude Code isn't signed in here or in a new terminal on this machine, which is where your team's agents start. "
     + "If you signed in with a token (claude setup-token), Claude Code doesn't pass it to the commands it runs. In your own terminal, add "
     + "`export CLAUDE_CODE_OAUTH_TOKEN=<your token>` to your shell's startup file (such as ~/.bashrc or ~/.zshrc), then run `rig setup` again. "
@@ -75,12 +84,12 @@ describe("claude_auth through the login shell", () => {
     const check = checkClaudeAuth(shellDeps({ CLAUDECODE: "1", SHELL: "/bin/bash" }, true), true);
     expect(check).toEqual({ name: "claude_auth", status: "pass",
       message: "Claude Code is signed in for new terminals on this machine (your shell's startup files sign it in), which is where your team's agents start." });
-    expect(calls.map((c) => c.cmd)).toEqual(["claude auth status", "exec /bin/bash -lic 'claude auth status' </dev/null"]);
+    expect(calls[0]?.cmd).toBe("claude auth status"); expect(calls[1]?.cmd).toMatch(NEW_TERMINAL("/bin/bash")); expect(calls).toHaveLength(2);
     expect(calls[1]?.opts?.timeoutMs).toBe(15_000);
   });
   it("outside Claude Code too: a terminal that isn't signed in but whose new terminals are passes the same way", () => {
     expect(checkClaudeAuth(shellDeps({ SHELL: "/usr/bin/zsh" }, true), true).status).toBe("pass");
-    expect(calls[1]?.cmd).toBe("exec /usr/bin/zsh -lic 'claude auth status' </dev/null");
+    expect(calls[1]?.cmd).toMatch(NEW_TERMINAL("/usr/bin/zsh"));
   });
   it("signed in directly: one check, no login shell", () => {
     calls.length = 0;
@@ -121,7 +130,9 @@ describe("claude_auth through the login shell", () => {
     expect(check.fix).not.toMatch(/new terminal/);
   });
   it("inside Claude Code, when the new terminal couldn't be asked (its shell didn't start, or claude isn't found there): no claim either", () => {
-    for (const fails of [{ code: "ENOENT", status: null, signal: null }, { status: 127, signal: null }, { status: null, signal: "SIGKILL" }]) {
+    for (const fails of [{ code: "ENOENT", status: null, signal: null }, { status: 127, signal: null }, { status: null, signal: "SIGKILL" },
+      // A startup file that exits (0 or 1) before the command: the shell's status, with no line from claude. Never read as claude's answer.
+      { status: 0, signal: null, stdout: "" }, { status: 1, signal: null, stdout: "" }]) {
       expect(checkClaudeAuth(shellDeps({ CLAUDECODE: "1", SHELL: "/bin/bash" }, false, fails), true).fix).toBe(NOT_ASKED_WORDS);
     }
   });
@@ -198,5 +209,47 @@ describe("checkProviderReadiness", () => {
     });
     const checks = checkProviderReadiness(missingClaude, "claude,codex");
     expect(checks.find((check) => check.name === "claude_install")?.status).toBe("fail");
+  });
+});
+
+// The same check against a real shell: /bin/zsh with a disposable ZDOTDIR, and a fake `claude` that logs each run. A startup file's own
+// exit (0 or 1) must never be read as claude's answer; only a run of claude says signed in or not.
+// Each shell's own startup files, in a disposable home: `first` is read before anything the system adds, and `last` puts the fake
+// claude first on PATH after the system's own files (macOS's path_helper reorders PATH), so a real claude on the machine never answers.
+const REAL_SHELLS = [
+  { shell: "/bin/zsh", first: ".zshenv", last: ".zshrc", env: (dir: string) => ({ ZDOTDIR: dir }) },
+  { shell: "/bin/bash", first: ".bash_profile", last: ".bash_profile", env: () => ({}) },
+].filter((s) => existsSync(s.shell));
+
+describe.skipIf(REAL_SHELLS.length === 0).each(REAL_SHELLS)("claude_auth through a real login shell, $shell (disposable home, fake claude)", ({ shell, first, last, env: shellEnv }) => {
+  const setup = (startup: string) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "rig-authshell-")), bin = path.join(dir, "bin"), log = path.join(dir, "claude.log");
+    mkdirSync(bin);
+    // Signed in only where the startup file exported the token (as a new terminal would), else "not logged in" (exit 1).
+    writeFileSync(path.join(bin, "claude"), `#!/bin/sh\necho ran >> "${log}"\n[ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] && exit 0\nexit 1\n`);
+    chmodSync(path.join(bin, "claude"), 0o755);
+    const onPath = `export PATH="${bin}:$PATH"\n`;
+    if (first === last) writeFileSync(path.join(dir, first), startup + onPath);
+    else { writeFileSync(path.join(dir, first), startup); writeFileSync(path.join(dir, last), onPath); }
+    const env = { HOME: dir, ...shellEnv(dir), SHELL: shell, CLAUDECODE: "1", PATH: `${bin}:/usr/bin:/bin` };
+    const real = deps({ env, exec: (cmd: string, opts?: { timeoutMs?: number }) => execSync(cmd, { encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"], env, timeout: opts?.timeoutMs ?? 30_000 }) });
+    const runs = () => (existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean).length : 0);
+    return { check: () => checkClaudeAuth(real, true), runs, done: () => rmSync(dir, { recursive: true, force: true }) };
+  };
+  it("an ordinary startup: claude runs in the new terminal and its 'not signed in' is said", () => {
+    const s = setup("");
+    try { const c = s.check(); expect(c.status).toBe("fail"); expect(c.fix).toMatch(/^Claude Code isn't signed in here or in a new terminal/); expect(s.runs()).toBe(2); } finally { s.done(); }
+  });
+  it("a startup file that exports the token: claude runs there and says signed in", () => {
+    const s = setup("export CLAUDE_CODE_OAUTH_TOKEN=test-only\n");
+    try { expect(s.check().status).toBe("pass"); expect(s.runs()).toBe(2); } finally { s.done(); }
+  });
+  it("a startup file that exits 0 before the command: claude never ran there, so not signed in (never 'signed in')", () => {
+    const s = setup("exit 0\n");
+    try { const c = s.check(); expect(c.status).toBe("fail"); expect(c.fix).not.toMatch(/or in a new terminal/); expect(c.fix).toMatch(/run `rig setup` from your own terminal instead/); expect(s.runs()).toBe(1); } finally { s.done(); }
+  });
+  it("a startup file that exits 1 before the command: claude never ran there, so nothing is claimed (never 'not signed in')", () => {
+    const s = setup("exit 1\n");
+    try { const c = s.check(); expect(c.fix).not.toMatch(/or in a new terminal/); expect(c.fix).toMatch(/run `rig setup` from your own terminal instead/); expect(s.runs()).toBe(1); } finally { s.done(); }
   });
 });

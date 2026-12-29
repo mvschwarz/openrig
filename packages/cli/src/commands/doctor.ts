@@ -980,7 +980,8 @@ export function doctorCommand(depsOverride?: DoctorDeps): Command {
       // Only the newly added provider probes inherit setup's timeout.
       const providerChecks = checkProviderReadiness(depsOverride ?? {
         ...deps,
-        exec: (c: string) => execSync(c, { encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"], timeout: 30_000 }),
+        // The provider checks' own bound when they ask one (the new terminal's 15 s), else 30 s.
+        exec: (c: string, o?: { timeoutMs?: number }) => execSync(c, { encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"], timeout: o?.timeoutMs ?? 30_000 }),
       }, deps.configStore.resolve().provider?.selected);
       const { checks, asyncChecks } = runDoctorChecks(deps, providerChecks);
       // `rig doctor` only, after the other checks; setup's verification reuses runDoctorChecks and is unchanged.

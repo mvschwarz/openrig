@@ -1,4 +1,5 @@
 import path from "node:path";
+import { randomBytes } from "node:crypto";
 import { parse as parseToml } from "smol-toml";
 import { resolveCodexHome } from "./lib/codex-auth.js";
 
@@ -61,22 +62,30 @@ export function loginShellOf(env: NodeJS.ProcessEnv): string | null {
 const LOGIN_SHELL_MS = 15_000;
 
 /** What a new terminal said when asked, as its login shell: signed in; "not-signed-in" only when claude ran there and exited non-zero;
- *  "timed-out" when it didn't answer in LOGIN_SHELL_MS; "not-asked" when there was no shell to ask (one this doesn't know), or the shell
- *  or claude couldn't be run there (a spawn error, 126 or 127, a signal other than the timeout's). Only the exit status is read. */
+ *  "timed-out" when it didn't answer in LOGIN_SHELL_MS; "not-asked" when there was no shell to ask (one this doesn't know), or claude
+ *  didn't run there: the shell couldn't start, a startup file exited before the command, or claude couldn't be run (126 or 127).
+ *  Claude's answer is the line the command prints only after `claude auth status` returns, with claude's own exit status and a nonce made
+ *  for this one check, so a startup file's ordinary output isn't read as it. The shell's own exit status is never taken as claude's: a
+ *  startup file that exits 0 or 1 says nothing. */
 type NewTerminal = "signed-in" | "not-signed-in" | "timed-out" | "not-asked";
 function askNewTerminal(deps: ProviderAuthDeps, env: NodeJS.ProcessEnv): NewTerminal {
   const shell = loginShellOf(env);
   if (!shell) return "not-asked";
+  const mark = `openrig-claude-status-${randomBytes(8).toString("hex")}`;
+  let out = "";
   try {
     // exec: the login shell replaces sh, so the timeout's signal reaches it on any /bin/sh.
-    deps.exec(`exec ${shell} -lic 'claude auth status' </dev/null`, { timeoutMs: LOGIN_SHELL_MS });
-    return "signed-in";
+    out = String(deps.exec(`exec ${shell} -lic 'claude auth status; echo ${mark}=$?' </dev/null`, { timeoutMs: LOGIN_SHELL_MS }) ?? "");
   } catch (err) {
-    // execSync's error: a timeout is ETIMEDOUT with its signal; a command that ran and exited carries its status.
-    const e = err as { code?: unknown; status?: unknown; signal?: unknown };
+    // execSync's error: a timeout is ETIMEDOUT with its signal; otherwise what the command printed before the shell exited.
+    const e = err as { code?: unknown; stdout?: unknown };
     if (e.code === "ETIMEDOUT") return "timed-out";
-    return typeof e.status === "number" && e.status !== 0 && e.status !== 126 && e.status !== 127 ? "not-signed-in" : "not-asked";
+    out = typeof e.stdout === "string" ? e.stdout : e.stdout instanceof Buffer ? e.stdout.toString("utf8") : "";
   }
+  const said = new RegExp(`(?:^|\\n)${mark}=(\\d{1,3})\\s*$`, "m").exec(out);
+  if (!said) return "not-asked";   // claude never ran: the shell didn't reach the command
+  const status = Number(said[1]);
+  return status === 0 ? "signed-in" : status === 126 || status === 127 ? "not-asked" : "not-signed-in";
 }
 /** The fix inside Claude Code's tool (CLAUDECODE=1), where a token sign-in can't be seen here, by what the new terminal said: a claim
  *  about it only where it was asked and answered. The token step reaches both this check and the seats, or a stored login does. */
