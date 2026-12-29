@@ -24,8 +24,8 @@ All three were reached through Tailscale Serve (step 3):
 Not tried yet:
 - linking those servers from a Studio over Tailscale, and showing their agents there;
 - joining a personal computer, or the machine whose Studio reads the others;
-- restarting OpenRig to listen on Tailscale (step 3's first way), and the way back below, apart from
-  logging a test device out and deleting it.
+- OpenRig starting to listen on Tailscale by itself (step 3's first way), and the way back below, apart
+  from logging a test device out and deleting it.
 
 Steps that haven't been run say so. What OpenRig itself does (where it listens, which names it accepts,
 how Studio links) is read from this release's source and command help, not seen in the move.
@@ -49,7 +49,7 @@ Find these out first. Each one changes the steps.
     step goes wrong.
   - Note anything it depends on, such as a firewall rule that admits SSH only from one address.
 - **Where OpenRig listens.** On the machine, `rig daemon status` lists the addresses and port the daemon
-  listens on, and its bind plan: the addresses it chose when it started.
+  listens on, and its bind plan: the addresses it chose to listen on.
   - The port is 7433 unless it was set otherwise. A machine that OpenRig runs for the person (Hosted)
     uses 7470. Use that port, `<port>` below, wherever it applies.
 - **Whether OpenRig runs in a container.** If it does, read [OpenRig in a container](#openrig-in-a-container).
@@ -111,18 +111,21 @@ on the admin console's Machines page. That hasn't been tried in the move yet.
 
 ## 3. Make OpenRig reachable on the tailnet
 
-OpenRig's daemon listens on 127.0.0.1. When the machine has a Tailscale address at the moment the daemon
-starts, it listens on that address too, on the same port. It only looks when it starts. So after the
-join, do one of these.
+OpenRig's daemon listens on 127.0.0.1, and on the machine's Tailscale address too, on the same port. A
+daemon that was already running when the machine joined checks for the address every 30 seconds and
+starts listening on it, without a restart. So after the join, do one of these.
 
-- **Restart OpenRig.** This is what Studio's own steps say, and it wasn't used in the move:
-  `rig daemon stop && rig daemon start`.
-  - OpenRig's daemon is down for the moment it restarts. On a machine that's in use, ask the person
-    first, or use Serve instead.
-  - Afterwards, `rig daemon status` lists a listener on the 100.x address.
+- **Let OpenRig pick up the address.** This wasn't used in the move.
+  - Within a minute of the join, `rig daemon status` lists a listener on the 100.x address.
+  - Studio's own steps say to restart OpenRig first. That still works, but this release doesn't need it.
   - **If it doesn't,** the machine may be set to keep OpenRig on this machine only. `rig daemon status`
     then shows an explicit bind plan instead of the default. `rig config reset daemon.host` returns it
-    to the default; restart again.
+    to the default (unset `OPENRIG_BIND_HOST` where OpenRig starts, if it's set); then
+    `rig daemon restart`.
+    - Its agents keep running, but OpenRig's daemon is down for the moment it restarts. On a machine
+      that's in use, ask the person first, or use Serve instead.
+    - If OpenRig starts at login there (`rig daemon status` says so), run `rig daemon startup on`
+      instead of the restart: a restart keeps the settings recorded for starting at login.
 - **Forward with Tailscale Serve, without restarting OpenRig:**
   ```
   sudo tailscale serve --bg --tcp=7433 tcp://127.0.0.1:<port>
@@ -136,8 +139,8 @@ join, do one of these.
     OpenRig wasn't touched, and the tailnet port stayed 7433 like the others'.
   - **The access rules** need to allow the port Serve listens on.
 
-Below, `<tailnet port>` is the port OpenRig answers on over the tailnet: `<port>` after a restart, or
-7433 through Serve.
+Below, `<tailnet port>` is the port OpenRig answers on over the tailnet: `<port>` when OpenRig listens on
+the tailnet itself, or 7433 through Serve.
 
 ## 4. Check it from another machine
 
@@ -182,8 +185,9 @@ Not yet run over Tailscale. There are two ways, from the machine that reads the 
   - Studio links by pairing, so the other machine needs three things:
     - **An operator token,** a secret OpenRig's daemon checks on its operator routes.
       `OPENRIG_AUTH_BEARER_TOKEN` must be set in the environment its daemon starts with, and the
-      daemon restarted. Without it, Studio says the machine "needs an operator token before it can be
-      linked". [Writing a daemon client](daemon-http-clients.md) says which routes check it.
+      daemon restarted. If OpenRig starts at login there, `rig daemon startup on` from a shell that
+      has the token does both. Without it, Studio says the machine "needs an operator token before it
+      can be linked". [Writing a daemon client](daemon-http-clients.md) says which routes check it.
     - **One registered person to approve:** a person OpenRig on that machine knows, added with
       `rig gateway human add` (its `--help` has the flags). Without one, Studio says "Nobody on <name>
       is set up to approve a link".
