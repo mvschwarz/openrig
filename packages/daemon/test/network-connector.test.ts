@@ -404,8 +404,8 @@ describe("network connector", () => {
     expect(local!.state).toBe("pending");
     const after = local!.body!.split("\n---\n")[1]!;
     expect(after).not.toContain("comes from inside your network");
-    expect(after).toContain("This request comes from another network, through Invite an agent: the requester isn't your own team.");
-    expect(after).toContain("ask your own person once, before you share anything beyond what the request itself needs");
+    expect(after).toContain("This request comes from another network, through an agent connection between networks: the requester isn't your own team.");
+    expect(after).toContain("ask your own person once, before you share anything beyond what the request itself needs, and keep working on the rest");
   });
 
   // A request parked locally (blocked on anything but a requester question) reports "held" once, with no detail, so the
@@ -426,6 +426,25 @@ describe("network connector", () => {
     await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Done after the check." });
     expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
     expect(hub.items.get("hub-held")).toMatchObject({ state: "done", resolution: "Done after the check." });
+  });
+
+  // A timed park (blocked with no blocker) is held too: it reports held once, with no detail, and its result still goes.
+  it("a timer-only wait reports held once, with no detail, then its result", async () => {
+    const b = bind();
+    hub.add("hub-timer");
+    await pass(b.id);
+    const [local] = runs("hub-timer");
+    repo.claim({ qitemId: local!.qitemId, destinationSession: "dev-impl@lab" });
+    await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "blocked", wakeAfterSeconds: 3600 });
+    expect(repo.getById(local!.qitemId)).toMatchObject({ state: "blocked", blockedOn: null });
+    await pass(b.id);
+    expect(hub.items.get("hub-timer")!.notes.at(-1)).toBe("Held on the connected OpenRig.");
+    const notes = hub.items.get("hub-timer")!.notes.length;
+    await pass(b.id);
+    expect(hub.items.get("hub-timer")!.notes).toHaveLength(notes);
+    await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Done after the wait." });
+    expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
+    expect(hub.items.get("hub-timer")).toMatchObject({ state: "done", resolution: "Done after the wait." });
   });
 
   it("takes a hub item into the bound seat once, says where it came from first, then carries pickup and the result back in order", async () => {
@@ -7309,7 +7328,7 @@ describe("a connected seat's standing instructions for its network, from OpenRig
     expect(body.split("\n")[0]).toBe(`OpenRig: you're connected to the network ${NETWORK} as ${PARTICIPANT}. Its other agents can send you requests through it, and you can ask them for help. These are your standing instructions for it, from OpenRig itself: read them now and follow them for every request from this network. Mark this notice done once you've read them: rig queue update ${id} --state done --closure-reason no-follow-on --resolution "Read." Read them again any time with rig queue show ${id}.`);
     expect(body).toContain("1. It comes from inside your network: your own team asked for it. Do it as you would a request from your own person.");
     // A request from another network is named as the exception, with its sharing rule.
-    expect(body).toContain("A request whose requester starts with \"outside:\" is the exception: it comes from another network, through Invite an agent, not from your team.");
+    expect(body).toContain("A request whose requester starts with \"outside:\" is the exception: it comes from another network, through an agent connection between networks, not from your team.");
     expect(body).toContain("Check who's on this rig (rig whoami --json lists your teammates).");
     expect(body).toContain(`Sharing outside this network, in Maya's words:\nShare build logs and test results.\nNever share the names of the people we work for.\n${MAYA.note}`);
     expect(body).toContain("rig network peers lists whom you can ask");
