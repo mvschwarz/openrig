@@ -69,6 +69,12 @@ const studioRevision = (rev) => typeof rev === "string" && rev.startsWith("s1:")
 const machineIn = (body) => body?.machine === undefined || body?.machine === null ? { ok: true, machine: null }
   : typeof body.machine === "string" && HOST_ID.test(body.machine) && body.machine !== "local" ? { ok: true, machine: body.machine } : { ok: false };
 
+/** Core's aggregate read, with the Machines place's mark from just before it (from), so a machine linked or forgotten while it was on its
+ *  way isn't taken to have answered (machines.mjs noteAnswered). */
+const readAggregate = async (daemon) => {
+  const from = machinesPlace.mark?.();
+  return { ...(await daemon("/api/queue/attention-aggregate").catch(() => ({ status: 0, body: null }))), from };
+};
 /** The team's open asks on home's OTHER machines: Core's /api/queue/attention-aggregate fans out daemon-side to each machine
  *  home subscribes to (feed-host subscriptions, set when a machine is added) and stamps each row with its hostId. Rows addressed to a person
  *  (<entityId>@external on that machine), or an agent's row parked on one, still open; each is read as the person it's for, carries its
@@ -77,7 +83,7 @@ const machineIn = (body) => body?.machine === undefined || body?.machine === nul
 export async function remoteAsks(c, daemon, agg = null) {
   // An action that already read the aggregate passes it in, so it isn't read twice. Core gives every machine up
   // to 5 s there, so one machine that doesn't answer (a laptop asleep on the tailnet) made each read 5 s.
-  agg ??= await daemon("/api/queue/attention-aggregate").catch(() => ({ status: 0, body: null }));
+  agg ??= await readAggregate(daemon);
   // covered: the other machines the aggregate asked (Core lists each machine home subscribes to in `hosts`, answered or not); a paired
   // machine missing from it isn't asked at all, so its teams' questions never reach this Studio. null when the read failed (not known).
   if (agg.status === 404) return { known: true, items: [], note: null, down: [], off: [], covered: [] };
@@ -93,7 +99,7 @@ export async function remoteAsks(c, daemon, agg = null) {
   const unanswered = hostsRead.filter((h) => h.status !== "ok").map((h) => h.hostId.slice(0, 64));
   // Each machine that answered is written down (machines.mjs), so one that stops answering later is told from one never heard from.
   const answeredNow = covered.filter((id) => !unanswered.includes(id));
-  if (answeredNow.length) machinesPlace.noteAnswered?.(answeredNow);
+  if (answeredNow.length) machinesPlace.noteAnswered?.(answeredNow, agg.from);
   // A paired machine that isn't connected (never yet, or not for a day: machines.mjs notConnected) has nothing unread that we know of:
   // it's named once as not connected (off), and the count no longer waits on it. Only a machine that should answer and didn't is "couldn't
   // be checked", the 'n+' and '?' it makes.
@@ -1204,7 +1210,7 @@ async function current(c, daemon, id, machine = null) {
     if (one.row) { const item = c.item(one.row); if (item) return { row: one.row, item: Object.assign(item, { machine, revision: remoteRevision(one.row) }), direct: true }; }
     // An older home Core (no read-through for queue rows): its one read is the aggregate's, which lists open rows only. Not listed
     // while that machine answered: it's closed or gone there. That machine not answering: unknown.
-    const agg = await daemon("/api/queue/attention-aggregate").catch(() => ({ status: 0, body: null }));
+    const agg = await readAggregate(daemon);
     if (agg.status !== 200 || !Array.isArray(agg.body?.items)) return { unknown: true };
     if (!(agg.body.hosts ?? []).some((h) => h?.hostId === machine && h.status === "ok")) return { unknown: true };
     const row = agg.body.items.find((x) => x?.hostId === machine && x?.qitemId === id);

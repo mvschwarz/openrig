@@ -5,7 +5,10 @@
 // a sure 0. See server/host.mjs recoveryFor and servedAgents, and server/places/needs.mjs.
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
+import path from "node:path";
 import { createHost } from "../server/host.mjs";
 import machinesPlace from "../server/places/machines.mjs";
 import * as needsWeb from "../web/places/needs/index.mjs";   // a namespace, so this file loads on a page without settleBadge (the red run)
@@ -22,7 +25,10 @@ async function studio(t, { coreDelayMs = 0 } = {}) {
     // s.held: box2's agents read waits on it; s.answers: the queue's aggregate hears box2 answer ok (set by the held read as it starts).
     held: /** @type {Promise<void> | null} */ (null), answers: false, heldReads: 0,
     // s.aggregateMs: the queue's aggregate answers this much later (real time), after the conditions' answer is already in.
-    aggregateMs: 0 };
+    aggregateMs: 0,
+    // s.notAsked: the queue's aggregate doesn't ask box2 (no subscription for it). s.forgotten: box2 was forgotten, so Core lists neither
+    // its entry nor its subscription.
+    notAsked: false, forgotten: false };
   const node = () => ({ logicalId: "x.lead", canonicalSessionName: "lead@team", runtime: "codex", startupStatus: "ready",
     activityState: s.prompt ? { display: "needs-input", needsInput: { reason: "selection_prompt" } } : { display: "idle" } });
   const cfg = { ...CFG, agentRigs: "all", lead: "lead@team" };
@@ -37,10 +43,10 @@ async function studio(t, { coreDelayMs = 0 } = {}) {
     if (s.paired) {
       // "never": box2 is paired but has never connected (it dials in, and its channel never came up); every read of it fails.
       if (p === "/api/hosts") return s.paired === "list" ? new Response("{}", { status: 503 })
-        : new Response(JSON.stringify({ hosts: [s.paired === "never" ? { id: "box2", transport: "reverse", status: "unreachable", name: "Box 2", link: { state: "never-connected" } }
+        : new Response(JSON.stringify({ hosts: s.forgotten ? [] : [s.paired === "never" ? { id: "box2", transport: "reverse", status: "unreachable", name: "Box 2", link: { state: "never-connected" } }
           : { id: "box2", transport: "http", url: "http://box2.invalid", status: "reachable", name: "Box 2" }] }), { status: 200 });
       if (p === "/api/queue/attention-aggregate" && s.aggregateMs) await new Promise((r) => setTimeout(r, s.aggregateMs));
-      if (p === "/api/queue/attention-aggregate") return new Response(JSON.stringify({ items: [], hosts: [{ hostId: "box2", status: s.paired === "never" && !s.answers ? "unreachable" : "ok" }] }), { status: 200 });
+      if (p === "/api/queue/attention-aggregate") return new Response(JSON.stringify({ items: [], hosts: s.forgotten || s.notAsked ? [] : [{ hostId: "box2", status: s.paired === "never" && !s.answers ? "unreachable" : "ok" }] }), { status: 200 });
       if (s.paired === "never" && u.searchParams.get("host") === "box2") {
         if (s.held && p === "/api/ps") { s.heldReads++; s.answers = true; await s.held; }
         return new Response("{}", { status: 503 });
@@ -431,4 +437,51 @@ test("an off machine the queue's aggregate hears in the same read, after the con
   s.clock = T0 + 40_000;
   const b = await s.badge();
   assert.equal(b.partial, true, `box2 answered in this same read: not a sure count: ${JSON.stringify(b)}`);
+});
+
+test("a machine forgotten while it was off: the kept conditions that left it out stay a sure count, before and after the list is read again", async (t) => {
+  const s = await studio(t); s.paired = "never";
+  await s.warm(); await settle();
+  await s.badge(); await settle();
+  s.clock = T0 + 20_000;
+  assert.deepEqual(await s.badge(), { count: 0 }, "steady off: a sure count");
+  await settle();
+  s.forgotten = true; machinesPlace.drop("box2");   // Forget: Core's entry and its subscription are gone
+  s.clock = T0 + 21_000;
+  assert.deepEqual(await s.badge(), { count: 0 }, "right after Forget, before the list is read again: a forgotten machine has nothing missing");
+  await settle();
+  s.clock = T0 + 22_000;
+  assert.deepEqual(await s.badge(), { count: 0 }, "the list read again, without it");
+});
+
+test("a machine forgotten while its agents read is on its way: that read failing doesn't make the badge partial", async (t) => {
+  const s = await studio(t); s.paired = "never";
+  await s.warm(); await settle();
+  await s.badge(); await settle();
+  s.clock = T0 + 20_000;
+  assert.deepEqual(await s.badge(), { count: 0 }, "steady off: a sure count");
+  await settle();
+  let release = () => {}; s.held = new Promise((r) => { release = () => r(); });
+  s.clock = T0 + 40_000;
+  await s.badge();
+  for (let n = 0; n < 50 && !s.heldReads; n++) await new Promise((r) => setTimeout(r, 20));
+  assert.ok(s.heldReads > 0, "box2's agents read began before the Forget");
+  s.forgotten = true; machinesPlace.drop("box2");   // Forget, while that read is out
+  release(); s.held = null; await settle();
+  s.clock = T0 + 41_000;
+  assert.deepEqual(await s.badge(), { count: 0 }, "box2 is gone from the registry: its failed read leaves nothing uncertain");
+});
+
+test("a machine last heard from days ago that answers its agents read now isn't taken for off: a rig of it unread makes the badge partial", async (t) => {
+  const s = await studio(t); s.paired = "rigs"; s.notAsked = true;   // its list of rigs answers, one rig's agents don't; the aggregate doesn't ask it
+  // Its last answer, as this Studio wrote it down two days ago: on that alone, it would read as off.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "badge-heard-")), keep = path.join(dir, "machine-names.json");
+  fs.writeFileSync(keep, JSON.stringify({ names: {}, answered: { box2: new Date(Date.now() - 2 * 86_400_000).toISOString() } }));
+  machinesPlace.useKeepFile(keep);
+  t.after(() => { machinesPlace.drop("box2"); fs.rmSync(dir, { recursive: true, force: true }); });
+  await s.warm(); await settle();
+  await s.badge(); await settle();
+  s.clock = T0 + 20_000;
+  const b = await s.badge();
+  assert.equal(b.partial, true, `box2 answered just now and one of its rigs couldn't be read: not a sure count: ${JSON.stringify(b)}`);
 });

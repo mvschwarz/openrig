@@ -16,16 +16,17 @@ test.afterEach(() => { _closeStores(); _resetAgents(); forgetKeptAsks(); machine
 const HOME = "qitem-20261227000000-aaaaaaaa";
 const row = { qitemId: HOME, summary: "Approve the plan", state: "pending", destinationSession: "maya@external", sourceSession: "lead@team", tags: [], tsUpdated: "2026-12-27T00:00:00Z", decisionRevision: "r1", humanIntent: "decision" };
 
-/** A home Core with paired machines: `hosts` is each machine's /api/hosts entry and its aggregate status. */
+/** A home Core with paired machines: `hosts` is each machine's /api/hosts entry and its aggregate status. A machine's `hostId` is the
+ *  host id its entry declares; `sub` is the id its subscription (and so the aggregate) reads it by, its entry id unless given. */
 function fake(machines) {
   const d = async (/** @type {string} */ p) => {
     const u = new URL(p, "http://d");
-    if (u.pathname === "/api/hosts") return { status: 200, body: { hosts: machines.map((m) => ({ id: m.id, transport: m.link ? "reverse" : "http", ...(m.link ? {} : { url: `https://${m.id}.example.test` }),
+    if (u.pathname === "/api/hosts") return { status: 200, body: { hosts: machines.map((m) => ({ id: m.id, ...(m.hostId ? { hostId: m.hostId } : {}), transport: m.link ? "reverse" : "http", ...(m.link ? {} : { url: `https://${m.id}.example.test` }),
       notes: `name ${m.name}`, status: m.status === "ok" ? "reachable" : "unreachable", ...(m.link ? { link: m.link } : {}) })) } };
     if (u.pathname === "/api/team-operations/capabilities") return { status: 200, body: { capabilities: { "needs-me.read": "supported" } } };
     if (u.pathname === "/api/attention") return { status: 200, body: { readAt: "x", perspective: { basis: "chosen-here" }, items: [{ id: `queue:${HOME}`, kind: "action", asker: row.sourceSession, revision: "r1" }], sources: [{ source: "queue", state: "available" }] } };
     if (u.pathname === "/api/queue/attention-aggregate") return { status: 200, body: { items: [{ ...row, hostId: "local" }],
-      hosts: [{ hostId: "local", status: "ok" }, ...machines.map((m) => ({ hostId: m.id, status: m.status }))] } };
+      hosts: [{ hostId: "local", status: "ok" }, ...machines.map((m) => ({ hostId: m.sub ?? m.id, status: m.status }))] } };
     if (u.pathname === "/api/queue/list") return { status: 200, body: [row] };
     if (u.pathname === `/api/queue/${HOME}`) return { status: 200, body: row };
     return { status: 404, body: null };
@@ -312,4 +313,43 @@ test("an agents read begun before a machine is linked under the same id answers 
   assert.equal((await early).status, 200, "the early read still answers its own caller");
   await m.agents(daemon, "box");
   assert.equal(psReads, 2, "the next read asks the new machine; the old machine's answer wasn't kept for it");
+});
+
+test("a machine Core reads by the host id its entry declares, not heard from for a day, is off under that id too: the count stands", async () => {
+  const twoDays = new Date(Date.now() - 2 * 86_400_000).toISOString();
+  // Both read by their declared ids (their subscriptions were made with them); one's last answer was written down under that id, the
+  // other's under its entry id.
+  const d = fake([{ id: "alias-box", hostId: "self-box", sub: "self-box", name: "Box", status: "unreachable" },
+    { id: "alias-two", hostId: "self-two", sub: "self-two", name: "Two", status: "unreachable" }]);
+  const cfg = cfgOf({ "self-box": twoDays, "alias-two": twoDays });
+  await warm(d, cfg);
+  assert.deepEqual((await call(d, cfg, "badge")).body, { count: 1 }, "off, never 'couldn't be checked'");
+  const r = await call(d, cfg, "items");
+  assert.deepEqual(r.body.machinesDown, []);
+  assert.deepEqual(r.body.machinesOff.map((/** @type {any} */ m) => ({ id: m.id, since: m.since })), [{ id: "self-box", since: twoDays }, { id: "self-two", since: twoDays }]);
+});
+
+test("an aggregate read on its way when a different machine is linked under the same id: the old machine's answer isn't the new one's", async () => {
+  const box = { id: "relink-box", name: "Box", status: "ok", link: { state: "connected" } };
+  const d0 = fake([box]);
+  let held = /** @type {Promise<void> | null} */ (null), release = () => {}, began = false;
+  const d = Object.assign(async (/** @type {string} */ p) => {
+    const h = held;
+    if (p !== "/api/queue/attention-aggregate" || !h) return d0(p);
+    const r = await d0(p); began = true; await h; return r;   // the old machine's answer, read before the link, arrives after it
+  }, { post: d0.post });
+  const cfg = cfgOf();
+  await warm(d, cfg);
+  assert.deepEqual((await call(d, cfg, "badge")).body, { count: 1 }, "the old machine answers");
+  held = new Promise((ok) => { release = () => ok(undefined); });
+  const inFlight = call(d, cfg, "badge");
+  for (let n = 0; n < 50 && !began; n++) await new Promise((ok) => setTimeout(ok, 10));
+  assert.ok(began, "the aggregate read began before the link");
+  // A different machine is linked under the same id, and it has never connected.
+  Object.assign(box, { status: "unreachable", link: { state: "never-connected" } }); machinesPlace.linked("relink-box");
+  held = null; release(); await inFlight;
+  await warm(d, cfg);
+  assert.deepEqual((await call(d, cfg, "badge")).body, { count: 1 }, "the new machine isn't connected yet: said once, and the count stands");
+  const r = await call(d, cfg, "items");
+  assert.deepEqual(r.body.machinesOff.map((/** @type {any} */ m) => m.since), [null], "not connected yet, never heard from");
 });

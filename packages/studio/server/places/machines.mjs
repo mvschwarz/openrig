@@ -42,6 +42,8 @@ export const UNNAMED_MACHINE = "Unnamed machine";
 export const nameOf = (notes) => { const m = NAME.exec(String(notes ?? "")); const n = m ? m[1].trim() : ""; return n || null; };
 // The directory's Hosted records and every network Core holds a directory for, kept on the list's value under symbols (JSON never sends them).
 const HOSTED = Symbol("hosted directory records"), NETS = Symbol("directory networks"), ENTRIES = Symbol("every host id Core lists");
+// On a listed machine: the host id its entry declares, when that isn't an entry's own id (Core resolves an id to an entry by its own id first).
+const DECLARED = Symbol("declared host id");
 /** The network's Hosted machines by name. When Core holds directories for several networks and the one this Studio shows is among them,
  *  only that network's (a Mac in network A, with a Hosted machine, and B, without, named A's on B too); otherwise all of them.
  *  @param {{ net: string | null, name: string }[]} recs @param {Set<string>} nets @param {string | null} desk */
@@ -227,6 +229,8 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
   // Which came first is kept as an order, not a time: a read and a naming in the same millisecond are still told apart.
   const forgotten = /** @type {Set<string>} */ (new Set()), unlistedSince = /** @type {Map<string, number>} */ (new Map());
   let order = 0;
+  // When each id was last linked or forgotten here, in the same order: an answer read before that may be the old machine's (noteAnswered).
+  const changedAt = /** @type {Map<string, number>} */ (new Map());
   const byMachine = new Map(), flights = new Map(), nameTried = new Map();   // nameTried: when names() last started a background read
 
   // One machine, one name. A name the person gave always wins, in every state: a machine linked without Tailscale
@@ -238,8 +242,8 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
   // two machines running one 'kernel' rig don't share a name once Core names them.
   const fallback = new Set();
   let keepPath = keepFile, kept = /** @type {Map<string, string> | null} */ (null);
-  // When each paired machine last answered this Studio's reads (Needs you's cross-machine read), kept beside the names so a restart
-  // remembers: a machine heard from before isn't "not connected yet" because Core's channel record started again.
+  // When each paired machine last answered this Studio's reads (Needs you's cross-machine read, or a read of its agents), kept beside the
+  // names so a restart remembers: a machine heard from before isn't "not connected yet" because Core's channel record started again.
   let heard = /** @type {Map<string, number>} */ (new Map());
   // When each machine's answer was last written down: the ten-minute cadence counts from that, not from the last answer, so a machine
   // answering every minute is still written down every ten (counted from its last answer, it never was, and read as off after a restart).
@@ -309,7 +313,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       if (r.status !== 200 || !Array.isArray(r.body?.hosts)) return { machines: [], why: WORDS.list, ...(r.status === 404 ? {} : { [LIST_FAILED]: true }) };
       // Only http entries and machines that dial in: Core's read-through refuses an SSH-declared host. 'local' is Core's own name for this machine,
       // and an entry Core marks self: true is this machine too (a registry entry that names its own daemon): it's listed once, as this machine.
-      const seen = new Set(), seenAt = new Set(), out = [];
+      const seen = new Set(), seenAt = new Set(), out = [], own = new Set(r.body.hosts.map((h) => h?.id));
       for (const h of r.body.hosts) {
         // A machine that dials this home in (transport: reverse) reads through the same routes, over its channel.
         if (!h || (h.transport !== "http" && h.transport !== "reverse") || typeof h.id !== "string" || !HOST_ID.test(h.id) || h.id === "local" || h.self === true || seen.has(h.id)) continue;
@@ -338,7 +342,8 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
         seen.add(h.id); out.push({ id: h.id, name: named ? shown : UNNAMED_MACHINE, ...(named ? {} : { unnamed: true }), reach: h.status === "reachable" || h.status === "unreachable" ? h.status : "unknown", ...(page ? { page } : {}), ...(ssh ? { ssh } : {}), ...terminalOf(h), ...link,
           // The machine's own id as its network's directory names it (Core's machineId: the id it declared, learned or reports over its
           // link), so the network's entry for the same computer joins this one and it's listed once (web locations.mjs).
-          ...(typeof h.machineId === "string" && HOST_ID.test(h.machineId) ? { machineId: h.machineId } : {}) });
+          ...(typeof h.machineId === "string" && HOST_ID.test(h.machineId) ? { machineId: h.machineId } : {}),
+          ...(typeof h.hostId === "string" && HOST_ID.test(h.hostId) && !own.has(h.hostId) ? { [DECLARED]: h.hostId } : {}) });
         if (out.length >= MAX_MACHINES) break;
       }
       // Two machines that would read alike (two Cores on one box, both named by its hostname) are told apart by their entry ids.
@@ -406,13 +411,14 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     // Its shell connection too (ssh, from the entry's notes): the agent page's exact step reads this machine object, never the list's.
     const machineOf = (/** @type {any[] | undefined} */ list, keep = false) => ({ id: m.id, name: shownName(m, list, keep), ...(m.page ? { page: m.page } : {}), ...(m.ssh ? { ssh: m.ssh } : {}), ...terminalOf(m), ...(m.link ? { link: m.link } : {}) });
     if (kept && now() - kept.at < AGENTS_MS) return { status: 200, body: { machine: machineOf(kept.value.agents), ...kept.value } };
-    const gen = listGen;
+    const gen = listGen, from = order;
     let flight = flights.get(id);
     if (!flight) { const f = readAgents(daemon, m).finally(() => { if (flights.get(id) === f) flights.delete(id); }); flight = f; flights.set(id, f); }
     const got = await flight;
     // Read before a link or Forget: its agents may be the old machine's. They answer this caller, but nothing is stored or kept (its name).
     const stale = gen !== listGen;
-    if (got) { if (!stale) byMachine.set(id, { at: now(), value: got }); return { status: 200, body: { machine: machineOf(got.agents, !stale), ...got } }; }
+    // The machine answered this read (it listed its rigs, even if one of them couldn't be read): it's heard from now, so it isn't read as off.
+    if (got) { if (!stale) byMachine.set(id, { at: now(), value: got }); handle.noteAnswered([id], from); return { status: 200, body: { machine: machineOf(got.agents, !stale), ...got } }; }
     if (kept && now() - kept.at < KEEP_MS) { const machine = machineOf(kept.value.agents); return { status: 200, body: { machine, ...kept.value, readAt: new Date(kept.at).toISOString(), why: WORDS.lastSeen(machine.name) } }; }
     const machine = machineOf([]);
     return { status: 200, body: { machine, agents: [], why: WORDS.unreachable(machine.name) } };
@@ -478,13 +484,16 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       return from < first;   // read begun before it was first named unlisted: not proof yet
     } };
   };
-  /** These paired machines answered just now (Needs you's cross-machine read): written down, at most every ANSWERED_SAVE_MS each.
-   *  @param {string[]} ids */
-  handle.noteAnswered = (ids) => {
+  /** A mark taken before a read of the machines (Needs you's aggregate): noteAnswered(ids, mark) then leaves out an id linked or forgotten since. */
+  handle.mark = () => order;
+  /** These paired machines answered just now (Needs you's cross-machine read, or a read of their agents): written down, at most every
+   *  ANSWERED_SAVE_MS each. from: the mark taken before that read; a machine linked or forgotten since may not be the one that answered.
+   *  @param {string[]} ids @param {number} [from] */
+  handle.noteAnswered = (ids, from = Infinity) => {
     keptNames();
     const t = now(); let save = false;
     for (const id of ids) {
-      if (!HOST_ID.test(String(id))) continue;
+      if (!HOST_ID.test(String(id)) || (changedAt.get(id) ?? -Infinity) > from) continue;
       if (t - (answeredSaved.get(id) ?? -Infinity) >= ANSWERED_SAVE_MS) save = true;
       heard.set(id, t); restored.delete(id);
     }
@@ -500,10 +509,14 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     const out = new Map(), t = now();
     for (const m of list?.value.machines ?? []) {
       if (m.link === "connected") continue;
-      const answered = heard.get(m.id) ?? -Infinity, link = m.linkUntil ? Date.parse(m.linkUntil) : -Infinity, last = Math.max(answered, link);
-      if (last === -Infinity) { if (m.link === "never-connected") out.set(m.id, { since: null }); continue; }
-      const grace = answered >= link && restored.has(m.id) ? ANSWERED_SAVE_MS : 0;
-      if (t - last >= OFF_MS + grace) out.set(m.id, { since: new Date(last).toISOString() });
+      // Core reads a subscription by the entry's id or the host id it declares, so an answer may be written down under either: the later
+      // one counts, and the machine is off under both.
+      const ids = m[DECLARED] ? [m.id, m[DECLARED]] : [m.id];
+      const by = ids.reduce((a, b) => ((heard.get(b) ?? -Infinity) > (heard.get(a) ?? -Infinity) ? b : a));
+      const answered = heard.get(by) ?? -Infinity, link = m.linkUntil ? Date.parse(m.linkUntil) : -Infinity, last = Math.max(answered, link);
+      if (last === -Infinity) { if (m.link === "never-connected") for (const id of ids) out.set(id, { since: null }); continue; }
+      const grace = answered >= link && restored.has(by) ? ANSWERED_SAVE_MS : 0;
+      if (t - last >= OFF_MS + grace) for (const id of ids) out.set(id, { since: new Date(last).toISOString() });
     }
     return out;
   };
@@ -535,6 +548,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     list = null; listFlight = null; listGen += 1;
     unlistedSince.clear();
     if (id) {
+      changedAt.set(id, ++order);
       forgotten.delete(id); byMachine.delete(id); flights.delete(id); nameTried.delete(id); given.delete(id); fallback.delete(id);
       const had = heard.delete(id); answeredSaved.delete(id); restored.delete(id); if (keptNames().delete(id) || had) saveKept();
     }
@@ -543,7 +557,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
   handle.drop = (/** @type {string | undefined} */ id) => {
     const known = list?.value?.[ENTRIES] ?? afterForget?.entries, knownFrom = list ? list.from : afterForget?.from;
     afterForget = id && known && knownFrom !== undefined ? { entries: new Set([...known].filter((x) => x !== id)), from: knownFrom } : null;
-    if (id) forgotten.add(id); else unlistedSince.clear();   // a machine linked: earlier absences prove nothing
+    if (id) { forgotten.add(id); changedAt.set(id, ++order); } else unlistedSince.clear();   // a machine linked: earlier absences prove nothing
     list = null; listFlight = null; listGen += 1;
     if (id) { byMachine.delete(id); flights.delete(id); nameTried.delete(id); given.delete(id); fallback.delete(id); const had = heard.delete(id); answeredSaved.delete(id); restored.delete(id); if (keptNames().delete(id) || had) saveKept(); }
   };

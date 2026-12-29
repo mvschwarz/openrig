@@ -2324,7 +2324,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const RECOVERY_AT_ONCE = 6;   // paired machines' agents read at once for team recovery
   // The machines not connected now (machines.mjs notConnected), or `failed` when that can't be read.
   const offNow = (/** @type {any} */ failed = new Map()) => { try { return machinesPlace.notConnected?.(daemon) ?? failed; } catch { return failed; } };
-  const EXCUSED = Symbol("excused");   // the ids a conditions read excused as off: kept on its answer, never sent
+  // A machine whose failed read leaves nothing uncertain: one off (in offNow's answer), or one proven gone from the registry (forgotten here,
+  // or unlisted since: machines.mjs registered), as Needs you's queue read leaves such a machine out (needs.mjs remoteAsks).
+  const leftOut = (/** @type {Map<string, any>} */ off) => {
+    let reg = /** @type {{ has: (id: string) => boolean } | null} */ (null);
+    try { reg = machinesPlace.registered?.(daemon) ?? null; } catch { /* not known: nothing proven gone */ }
+    return (/** @type {string} */ id) => off.has(id) || reg?.has(id) === false;
+  };
+  const EXCUSED = Symbol("excused");   // the ids a conditions read excused as off or gone: kept on its answer, never sent
   const recoveryRead = async (viewer, { keptOnly = false, freshen = false } = {}) => {
     if (keptOnly) {
       const kept = recoveryKept && now() - recoveryKept.at < RECOVERY_BADGE_MS ? recoveryKept.value : null;
@@ -2378,21 +2385,22 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       const ms = (list?.machines ?? []).slice(0, 20), reads = new Array(ms.length);
       // A machine that isn't connected (never connected, or not heard from for a day: machines.mjs notConnected) is said in Needs you as
       // off, and its questions show once it's back: its failed read keeps its cards as they were (its unknown keys) but doesn't make the
-      // read unread. One that answered lately and fails now still does.
+      // read unread. The same holds for one forgotten meanwhile (leftOut). One that answered lately and fails now still makes it unread, and
+      // so does one that answers its agents read now (it's heard from: machines.mjs agents) while a rig of it couldn't be read.
       let next = 0;
       await Promise.all(Array.from({ length: Math.min(RECOVERY_AT_ONCE, ms.length) }, async () => {
         for (;;) { const at = next++; if (at >= ms.length) return; reads[at] = await Promise.resolve(machinesPlace.agentsOf?.(daemon, ms[at].id)).catch(() => null); }
       }));
       // Taken once the reads are done, so a machine heard from while its read was on its way isn't excused as off; the ones excused are kept
       // with the answer (EXCUSED) and checked again whenever it's handed out (recoveryFor), so a later answer from one makes it unread.
-      const off = offNow(), excused = [];
+      const off = offNow(), excused = [], excusable = leftOut(off);
       ms.forEach((m, at) => {
         // recovery.mjs machineRead: read now, kept from before (readAt), unreachable (why) or failed, and which cards keep their state.
         const got = machineRead(m, reads[at] ?? null);
         if (got.machine) machines.push(got.machine);
         unknown.push(...got.unknown);
         const lostRigs = reads[at]?.body?.unreadRigs;
-        if (!got.machine || got.machine.stale || (Array.isArray(lostRigs) && lostRigs.length > 0)) { if (off.has(m.id)) excused.push(m.id); else remoteUnread = true; }
+        if (!got.machine || got.machine.stale || (Array.isArray(lostRigs) && lostRigs.length > 0)) { if (excusable(m.id)) excused.push(m.id); else remoteUnread = true; }
       });
       const before = unknown.length;
       const cards = await conditionsOf({ here: { name: cfg.workspace || "This machine", agents }, machines, openOf, unknown });
@@ -2412,13 +2420,13 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     })().finally(() => { recoveryFlight = null; }));
   };
   // An answer, checked now: a machine its read excused as off that has been heard from since isn't off any more, so its failed read makes the
-  // answer unread (the badge n+), never a sure count. When that can't be told, it's unread too. Run on every answer handed out, fresh or
-  // kept, and again by Needs you once the queue's own read (which may hear that machine) is in.
+  // answer unread (the badge n+), never a sure count; one forgotten since stays left out. When that can't be told, it's unread too. Run on
+  // every answer handed out, fresh or kept, and again by Needs you once the queue's own read (which may hear that machine) is in.
   const recoveryCheck = (/** @type {any} */ value) => {
     const ex = value?.[EXCUSED];
     if (!ex?.length || value.unread === true) return value;
     const off = offNow(null);
-    return off && ex.every((/** @type {string} */ id) => off.has(id)) ? value : { ...value, unread: true };
+    return off && ex.every(leftOut(off)) ? value : { ...value, unread: true };
   };
   const recoveryFor = async (/** @type {any} */ viewer, /** @type {any} */ o) => recoveryCheck(await recoveryRead(viewer, o));
   const freshenAgent = async (id, rigId, logical) => {

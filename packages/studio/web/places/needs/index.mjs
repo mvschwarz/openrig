@@ -1050,7 +1050,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // hold it; with views not read whole, only find's card or its closed or ambiguous answer is definite, never its "not here".
       bareRef = r.open; bareViewsFailed = s.failed;
     }
-    let refMiss = "", pinned = /** @type {any} */ (null), refUnread = false;   // pinned: a card find supplied, kept through every reread while it's open
+    // pinned: a card find supplied, kept through every reread while it's open. refUnknown: a ref's lookup ended unknown ("couldn't be looked up").
+    let refMiss = "", pinned = /** @type {any} */ (null), refUnread = false, refUnknown = false;
     if ((r.ref && !r.open) || bareRef) {
       const want = bareRef || r.ref;
       if (!bareRef) {   // a bare id has searched the views already
@@ -1081,9 +1082,12 @@ export default /** @satisfies {import("../../types").Place} */ ({
           : f && f.found === false && typeof f.why === "string" && f.why ? f.why : "";
         const sure = definite && !(bareViewsFailed && f?.found === false);
         if (bareRef) { if (sure) { refMiss = definite; r = { ...r, open: "" }; } else if (!f || f.ok === false || bareViewsFailed) viewsUnread = true; }
-        else refMiss = definite || (!f || f.ok === false || refUnread ? NWORDS.refUnread(shown) : NWORDS.noRef(shown));
+        else { refUnknown = !definite && (!f || f.ok === false || refUnread); refMiss = definite || (refUnknown ? NWORDS.refUnread(shown) : NWORDS.noRef(shown)); }
       }
     }
+    // A lookup that couldn't be told while this view wasn't read whole (a machine off or down, part of the list unread) is asked again once
+    // a read of it is (reread): the page enters itself again, so a card found then opens in its view, and one still unknown stays said.
+    let recheck = (viewsUnread || refUnknown) && (incompleteRead(d) || offMayHold(d, r.open));
     const url =`/api/places/needs/items${qs({ layer: r.layer === "current" ? "" : r.layer, window: r.window ?? "" })}`;
     // A list served from an earlier read asks again a few times while Core's read runs behind it. Each newer answer
     // is drawn in place (keyed cards), so it lands even while the person is typing, and their draft, choice and focus stay.
@@ -1432,6 +1436,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       d = pinned && r.open === keyOf(pinned) && newer.known && !(newer.items ?? []).some((i) => keyOf(i) === keyOf(pinned)) ? { ...newer, items: [pinned, ...(newer.items ?? [])] } : newer; summary = null;
       holdNew();
       memo.set(ctx, { key: `${r.layer}|${r.window ?? ""}`, p: Promise.resolve(newer) });
+      if (recheck && newer.known && !incompleteRead(d) && !offMayHold(d, r.open)) { recheck = false; ctx.go(location.pathname + location.search, { replace: true }); return; }
       await redraw(); if (signal.aborted) return;
       if (d.ok !== false && d.known) badge(d);
       ctx.refreshSidebar?.()?.catch?.(() => {});
