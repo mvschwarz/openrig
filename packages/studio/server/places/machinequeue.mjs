@@ -16,11 +16,12 @@
 //   POST /<machine>/<seat>/work/<qitemId>    { verb, text, revision?, operationId } -> { ok, outcome: "done" | "unknown" | "refused", item?, why? }
 import machinesDefault from "./machines.mjs";
 import { relayed } from "./needs.mjs";
-import { ANSWER_ON_ROW } from "./machineask.mjs";
+import { ANSWER_ON_ROW, ANSWER_ON_ROW_BEFORE } from "./machineask.mjs";
 import { workBookkeeping, isOpenRigHousekeeping } from "./lib/housekeeping.mjs";
 /** The person's own words of an Ask: the line this Studio added for the agent (where its answer goes) isn't shown back to them. */
-const ASK_TAIL = `\n\n${ANSWER_ON_ROW}`;
-export const shownBody = (/** @type {string} */ b) => (b.endsWith(ASK_TAIL) ? b.slice(0, -ASK_TAIL.length) : b);
+// An Ask sent before the answer moved to a file carries the earlier line, which isn't shown either.
+const ASK_TAILS = [ANSWER_ON_ROW, ANSWER_ON_ROW_BEFORE].map((line) => `\n\n${line}`);
+export const shownBody = (/** @type {string} */ b) => { const tail = ASK_TAILS.find((t) => b.endsWith(t)); return tail ? b.slice(0, -tail.length) : b; };
 
 const HOST_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const SEAT = /^[^\s@]{1,120}@[^\s@]{1,120}$/;
