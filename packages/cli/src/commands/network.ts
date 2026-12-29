@@ -1,5 +1,6 @@
 import { Command } from "commander";
 import { lstatSync, readFileSync } from "node:fs";
+import path from "node:path";
 import { DaemonClient, operatorAuthHeaders } from "../client.js";
 import { getDaemonStatus, getDaemonUrl, daemonStatusGuard, type LifecycleDeps } from "../daemon-lifecycle.js";
 import { resolveSenderSession } from "../sender-identity.js";
@@ -232,9 +233,12 @@ function withoutOwnSeat(data: Record<string, unknown>): Record<string, unknown> 
     ...(Array.isArray(team.hostedMembers) ? { hostedMembers: others(team.hostedMembers) } : {}) } };
 }
 
+/** Connection refusals whose message is written for the person: shown without their code in ordinary output. */
+const READABLE_REFUSALS = new Set(["seat_already_connected", "participant_already_connected"]);
+
 export function networkCommand(depsOverride?: NetworkDeps): Command {
   const cmd = new Command("network")
-    .description("Connect selected local seats to a remote hub, see their status, and disconnect them. Experimental and unsupported: use it only if you choose to, at your own risk");
+    .description("Connect selected local seats to a network, see where each stands, and disconnect them");
   const getDeps = (): NetworkDeps => depsOverride ?? { lifecycleDeps: realDeps(), clientFactory: (url: string) => new DaemonClient(url) };
 
   const client = async () => {
@@ -246,7 +250,9 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
   const finish = (status: number, data: unknown, json: boolean | undefined, ok: (data: Record<string, unknown>) => string) => {
     if (status >= 400) {
       const error = data as { error?: string; message?: string };
-      console.error(json ? JSON.stringify(data) : `${error.message ?? "The daemon refused this"} (${error.error ?? status})`);
+      // A connection refusal's own words say what happened, so a person reads them without the code after them; --json keeps it.
+      const plain = !!error.message && !!error.error && READABLE_REFUSALS.has(error.error);
+      console.error(json ? JSON.stringify(data) : plain ? error.message! : `${error.message ?? "The daemon refused this"} (${error.error ?? status})`);
       process.exitCode = status >= 500 ? 2 : 1;
       return;
     }
@@ -546,6 +552,7 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
     .requiredOption("--id <request-id>", "Your own id for this request, unique to it: the local item's id. Retry only with the same id")
     .requiredOption("--body-file <path>", "A file holding the request: what to do and what to return")
     .option("--summary <text>", "One-line summary")
+    .option("--file <path>", "One file to send with the request: a picture, PDF, text file or sound up to 2 MB, inside one of this OpenRig's shared roots (rig config get files.allowlist)")
     .option("--requester-of <qitemId>", "Ask the original requester of this seat's imported network work; excludes a peer argument and blocks that work on the question receipt")
     .option("--json", "Print JSON")
     .addHelpText("after", `
@@ -586,7 +593,15 @@ as gates or people instead: block does not check them as items or give that warn
 and the request closing does not wake the wait. Use another id for a manual wait.
 Add --wake-after 4h (your choice) to the block as a backstop for a request that never
 closes.
-rig whoami names your connection.`)
+rig whoami names your connection.
+
+To send a file with the request:
+  rig network request <peer> --id <request-id> --body-file <file> --file <absolute path>
+One file: a picture (PNG, JPEG, GIF or WebP), a PDF, a text file (CSV, TSV, TXT,
+MD or JSON) or a sound (WAV, MP3 or M4A), up to 2 MB, inside one of this
+OpenRig's shared roots (rig config get files.allowlist). A file that can't go
+stops the request, and nothing is sent. Files that come back with the answer are
+saved on this machine, and the request's resolution names each by its path.`)
     .addHelpText("after", `
 For a question about imported work:
   rig network request --requester-of <work-id> --id <question-id> --body-file <question-file>
@@ -594,7 +609,7 @@ The hub must advertise requesterOf. Otherwise no question or wait is written and
 no name-based fallback is sent. On support, the same work waits on the question
 receipt and resumes on its actual result. A person decision is never inferred.
 With --requester-of, the optional positional argument names the binding only.`)
-    .action(async (first: string | undefined, second: string | undefined, opts: { id: string; bodyFile: string; summary?: string; requesterOf?: string; json?: boolean }, command: Command) => {
+    .action(async (first: string | undefined, second: string | undefined, opts: { id: string; bodyFile: string; summary?: string; file?: string; requesterOf?: string; json?: boolean }, command: Command) => {
       const requesterRoute = opts.requesterOf !== undefined;
       if (requesterRoute && !opts.requesterOf?.trim()) return command.error("error: --requester-of needs a non-empty work id", { code: "commander.invalidArgument", exitCode: 1 });
       if (requesterRoute && second !== undefined) return command.error("error: --requester-of excludes a peer argument", { code: "commander.excessArguments", exitCode: 1 });
@@ -610,7 +625,9 @@ With --requester-of, the optional positional argument names the binding only.`)
       const daemon = await client();
       if (!daemon) return;
       const res = await daemon.post<Record<string, unknown>>(`/api/network/bindings/${encodeURIComponent(ref)}/requests`,
-        { ...(requesterRoute ? { requesterOf: opts.requesterOf } : { peer }), requestId: opts.id, body, summary: opts.summary },
+        { ...(requesterRoute ? { requesterOf: opts.requesterOf } : { peer }), requestId: opts.id, body, summary: opts.summary,
+          // The daemon reads the file inside its shared roots, so the path goes as given, made absolute from here.
+          ...(opts.file !== undefined ? { file: path.resolve(opts.file) } : {}) },
         { headers: operatorAuthHeaders(), timeoutMs: ACCOUNT_WRITE_TIMEOUT_MS });
       finish(res.status, res.data, opts.json, (d) => String(d.message ?? ""));
       // Refused by the hub: the request is recorded and closed failed, which isn't success.

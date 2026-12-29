@@ -348,6 +348,24 @@ test("Decline takes the card out with its own line: Declined, the title, and who
   assert.match(e.innerHTML, /data-declined-line><span class="chip">Declined<\/span> <b>Plan qitem-dc-a<\/b>\. [^<]+ is told you won't answer it\./);
 });
 
+// A gone asker: Decline tells nobody, so its line never says the agent is being told, or was.
+test("Decline on a gone asker's card says it wasn't told, at once and after", async () => {
+  const a = { ...itemOf("qitem-dg-a"), senderGone: { note: "It left." } }, b = itemOf("qitem-dg-b");
+  let release; const held = new Promise((r) => { release = r; });
+  const ctx = { ...ctxOf("maya-dg", [a, b], null), go() {},
+    api: async (_u, o) => (o?.method === "POST" ? held : body("maya-dg", [a, b])) };
+  const e = el();
+  await needs.main(e, { layer: "current", stream: "all", open: "" }, ctx, signal);
+  const click = e.listeners.click({ target: { closest: () => ({ disabled: false, closest: () => ({}), dataset: { withdraw: a.id } }) } });
+  await new Promise((r) => setTimeout(r, 5));
+  assert.match(e.innerHTML, /data-declined-line><span class="chip">Declined<\/span> <b>Plan qitem-dg-a<\/b>\. [^<]+ isn(?:'|&#39;)t here now, so it wasn(?:'|&#39;)t told\./, "at once");
+  assert.doesNotMatch(e.innerHTML, /Telling the asker/);
+  release({ ok: true, id: a.id, record: { layer: "withdrawn" }, tell: { told: false, why: "It wasn't told. Tell it yourself in Talk." } });
+  await click; await new Promise((r) => setTimeout(r, 10));
+  assert.match(e.innerHTML, /data-declined-line><span class="chip">Declined<\/span> <b>Plan qitem-dg-a<\/b>\. [^<]+ isn(?:'|&#39;)t here now, so it wasn(?:'|&#39;)t told\./, "and after");
+  assert.doesNotMatch(e.innerHTML, /is told you won|Tell it yourself in Talk/);
+});
+
 // The Decline line stays on screen from the click to its last words: while the asker is told, and while the page reads its list again
 // for the next card (it used to blank there, between the answer from the server and the newly read page).
 test("Decline's line never blanks: 'Telling the asker…' at once, then its last words through the next card's read", async () => {

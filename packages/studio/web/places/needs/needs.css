@@ -121,3 +121,4 @@ openrig-shell[narrow] .nd-page .ask-card .hd b.ttl > .chev{display:none}
 .nd-tools{display:flex;flex-wrap:wrap;align-items:center;gap:var(--or-space-2) var(--or-space-4)}
 .nd-tools > .nd-rows{flex:0 1 auto}
 .nd-tools > .nd-searchbar{flex:1 1 360px}
+.nd-outcome{margin:4px 0 0;color:var(--or-text)}

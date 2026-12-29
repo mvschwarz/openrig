@@ -141,6 +141,8 @@ test("derive (draft 2): counts with changed/dropped, the stage checked in order,
   const bare = derive(s, parseProof(PROOF.replace("**Verdict:** Changed", "**Verdict:** Proven").replace("Now: Proven\n", "")), [item({ id: "a", open: false })]);
   assert.equal(countWords(bare), "Can't count yet: R2 changed, and its proof isn't tied to the new wording. Recorded as proven: R1, R2.", "a what-change with no Now claim leaves the total Not known");
   assert.equal(countWords(bare, { short: true }), "Not known · 2 recorded as proven");
+  assert.equal(bare.stage.reason, "changed", "the stage names why by a code, so Work's Proven column never reads the sentence");
+  assert.equal(derive(s, allProven, [], { itemsKnown: false }).stage.reason, undefined, "another unknown has no 'changed' code");
   const known = derive(s, parseProof(PROOF.replace("- kind: what\n- was: one page per sheet", "- kind: how\n- was: one page per sheet")), [item({ id: "a", open: false })]);
   assert.equal(countWords(known), "2 of 3 proven · 1 changed · 1 dropped (of 4 originally)");
 });

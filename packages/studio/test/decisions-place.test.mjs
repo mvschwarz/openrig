@@ -109,8 +109,16 @@ async function decideInNeeds(core, cfg, decision) {
   const items = await call(needs, core.d, cfg, { p: "/items" });
   const it = items.body.items.find((i) => i.id === ASK);
   assert.ok(it, "the ask is in Needs you");
-  // As the card does: it sends the kind it showed (this ask proposes "Standing: yes", which the card prefills), unless the test says otherwise.
+  // As the card does: it sends the kind it showed (this ask proposes "Standing: yes", which the card prefills), unless the test says otherwise,
+  // and for Standing the level on its "Applies to" line, read from the names route as the card reads it (a test that names `reach`, even
+  // as undefined, sends that instead).
   const sent = decision === null ? undefined : { kind: "standing", ...(decision ?? {}) };
+  if (sent?.kind === "standing" && !("reach" in sent)) {
+    const from = typeof it.from?.address === "string" && !it.from.address.endsWith("@external") ? it.from.address : "";
+    const q = new URLSearchParams({ ...(it.project ? { project: it.project } : {}), ...(it.mission ? { mission: it.mission } : {}), ...(it.mission && it.slice ? { slice: it.slice } : {}), ...(from ? { asker: from } : {}) });
+    const names = await call(decisions, core.d, cfg, { p: `/names?${q}` });
+    if (names.body?.reach) sent.reach = names.body.reach;
+  }
   return call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, choices: { q1: "sqlite" }, operationId: "op-decide-0001", viewKey: "maya", ...(sent ? { decision: sent } : {}) } });
 }
 
@@ -391,18 +399,18 @@ test("a write that doesn't name the view it was made from is refused, like a sta
 test("a proposed topic (or template) is completed by the person's answer; a full proposed title is kept when it was the answer, else takes the answer", async () => {
   const core = fakeCore();
   const it = (body) => ({ id: ASK, title: "Importer retry policy?", from: { address: "builder@importer" }, body, ask: { intent: "decision", questions: [] }, project: "importer" });
-  const r1 = await recordFromAnswer(core.d, { it: it("Need a call. Decision title: Importer retry policy: <attempts> tries. Standing: yes"), text: "5 tries, exponential from 30s", edit: { kind: "standing" }, person: { entityId: "maya" }, name: "Maya", actor: "maya@external" });   // the card sends the kind it showed (the inline proposal's, proposalOf's test)
+  const r1 = await recordFromAnswer(core.d, { it: it("Need a call. Decision title: Importer retry policy: <attempts> tries. Standing: yes"), text: "5 tries, exponential from 30s", edit: { kind: "standing", reach: "project" }, person: { entityId: "maya" }, name: "Maya", actor: "maya@external" });   // the card sends the kind it showed (and its reach) (the inline proposal's, proposalOf's test)
   assert.equal(r1.ok, true, JSON.stringify(r1)); assert.equal(r1.decision.title, "Importer retry policy: 5 tries, exponential from 30s"); assert.equal(r1.decision.kind, "standing");
   const r2 = await recordFromAnswer(core.d, { it: it("Decision title: Importer retry policy: 3 tries\nStanding: no"), text: "3 tries", person: { entityId: "maya" }, name: "Maya", actor: "maya@external", now: Date.now() + 120e3 });
   assert.equal(r2.decision.title, "Importer retry policy: 3 tries"); assert.equal(r2.decision.kind, "one-time");
   // The card sends the proposal back as the title when the person leaves it; a title they changed is theirs.
-  const r3 = await recordFromAnswer(core.d, { it: it("Decision title: Importer retry policy. Standing: yes"), text: "5 tries", edit: { title: "Importer retry policy", kind: "standing" }, person: { entityId: "maya" }, name: "Maya", actor: "maya@external", now: Date.now() + 240e3 });
+  const r3 = await recordFromAnswer(core.d, { it: it("Decision title: Importer retry policy. Standing: yes"), text: "5 tries", edit: { title: "Importer retry policy", kind: "standing", reach: "project" }, person: { entityId: "maya" }, name: "Maya", actor: "maya@external", now: Date.now() + 240e3 });
   assert.equal(r3.decision.title, "Importer retry policy: 5 tries");
-  const r4 = await recordFromAnswer(core.d, { it: it("Decision title: Importer retry policy. Standing: yes"), text: "5 tries", edit: { title: "Import retries: five", kind: "standing" }, person: { entityId: "maya" }, name: "Maya", actor: "maya@external", now: Date.now() + 360e3 });
+  const r4 = await recordFromAnswer(core.d, { it: it("Decision title: Importer retry policy. Standing: yes"), text: "5 tries", edit: { title: "Import retries: five", kind: "standing", reach: "project" }, person: { entityId: "maya" }, name: "Maya", actor: "maya@external", now: Date.now() + 360e3 });
   assert.equal(r4.decision.title, "Import retries: five");
   // A full proposed title answered otherwise was saved as proposed ("Workspace scripts: Node" with
   // decision "Python"). The card sends the proposal back unchanged; the record takes its topic and the answer given.
-  const r5 = await recordFromAnswer(core.d, { it: { ...it("Decision title: Workspace scripts: Node\nStanding: yes"), title: "Workspace scripts: Node or Python?", ask: { intent: "decision", questions: [{ id: "q", question: "Which?", options: [{ id: "n", label: "Node" }, { id: "p", label: "Python" }] }] } }, choices: { q: "p" }, edit: { title: "Workspace scripts: Node", kind: "standing" }, person: { entityId: "maya" }, name: "Maya", actor: "maya@external", now: Date.now() + 480e3 });
+  const r5 = await recordFromAnswer(core.d, { it: { ...it("Decision title: Workspace scripts: Node\nStanding: yes"), title: "Workspace scripts: Node or Python?", ask: { intent: "decision", questions: [{ id: "q", question: "Which?", options: [{ id: "n", label: "Node" }, { id: "p", label: "Python" }] }] } }, choices: { q: "p" }, edit: { title: "Workspace scripts: Node", kind: "standing", reach: "project" }, person: { entityId: "maya" }, name: "Maya", actor: "maya@external", now: Date.now() + 480e3 });
   assert.equal(r5.decision.title, "Workspace scripts: Python"); assert.equal(r5.decision.decision, "Python");
 });
 
@@ -611,7 +619,7 @@ test("with no work area a Standing answer reaches the rig only when the person w
   core.rows.set(ASK, { ...core.rows.get(ASK), tags: [] });
   const names = await call(decisions, core.d, cfg, { p: "/names?asker=dev-review%40greystone" });
   assert.deepEqual([names.body.reach, names.body.names, names.body.reaches], ["rig", { rig: "greystone" }, []], "the card is told: the whole rig");
-  const quiet = await decideInNeeds(core, cfg, { kind: "standing" });   // a Standing answer that didn't acknowledge the rig
+  const quiet = await decideInNeeds(core, cfg, { kind: "standing", reach: undefined });   // a Standing answer that didn't acknowledge the rig
   assert.equal(recOfId(core, quiet.body.decision.id).kind, "one-time", "never a reach the person wasn't shown");
   core = fakeCore(); cfg = cfgOf();
   core.rows.set(ASK, { ...core.rows.get(ASK), tags: [] });
@@ -706,4 +714,221 @@ test("a card of steps (each question has a 'done' option) writes no Decisions re
   assert.equal(r.body.outcome, "recorded", JSON.stringify(r.body));
   assert.equal(r.body.decision, undefined); assert.equal(r.body.decisionWhy, undefined);
   assert.equal(core.stream.filter((s) => (s.hintTags ?? []).includes("decision")).length, 0);
+});
+
+// CodeRabbit on #5538 (thread at needs/index.mjs:1647, A3): a card with a real question beside a step saves its Decision at the person's
+// Decide, with the settings and the person of that Decide, while the step is still open; the step's tick that closes it saves nothing.
+// Core as it is for a set: each answer recorded, the revision moved, the ask closed (and the answer returned as a new row) by the last one.
+function mixedCore() {
+  const core = fakeCore(), r0 = core.rows.get(ASK);
+  core.rows.set(ASK, { ...r0, humanQuestions: [r0.humanQuestions[0], { id: "nas", question: "Connect the NAS", options: [{ id: "done", label: "Done" }, { id: "not-yet", label: "Not yet" }] }], humanAnswers: {} });
+  const post = core.d.post; let n = 0;
+  core.d.post = async (p, b) => {
+    if (p !== "/api/mission-control/action" || b.verb !== "answer" || !b.questionId) return post(p, b);
+    core.posts.push({ p, b });
+    const r = core.rows.get(b.qitemId);
+    if (b.expectedRevision !== undefined && b.expectedRevision !== r.decisionRevision) return { status: 409, body: { message: "stale" } };
+    const answers = { ...(r.humanAnswers ?? {}), [b.questionId]: b.optionId }, done = Object.keys(answers).length === r.humanQuestions.length;
+    core.rows.set(r.qitemId, { ...r, humanAnswers: answers, decisionRevision: `rm${++n}`, ...(done ? { state: "done", answers: [{ by: b.actorSession, at: "2026-11-23T04:41:07Z", text: "set" }] } : {}) });
+    // Core's answer: a new row back to the asker, or the ask's own id. Its own id comes back for a kept answer (the asker's rig unknown here,
+    // with Core's "Your answer is kept on …" message) and for a runner's permission request or a host pairing ask (answered in the ask).
+    return { status: 200, body: { ok: true, ...(done ? { createdQitemId: core.kept || core.ownAsk ? b.qitemId : "qitem-20261123050000-reply0001",
+      answer: { outcome: "answered", unanswered: [], ...(core.kept ? { message: `Your answer is kept on ${b.qitemId}. It couldn't go back to dev-review@greystone: this OpenRig doesn't know that seat's rig, and the ask's history says so.` } : {}) } } : {}) } };
+  };
+  return core;
+}
+test("a mixed card: the person's Decide saves its Decision with their settings while the step is open; the step's tick that closes it saves nothing", async () => {
+  const core = mixedCore(), cfg = cfgOf();
+  const it = (await call(needs, core.d, cfg, { p: "/items" })).body.items.find((i) => i.id === ASK);
+  const d = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, choices: { q1: "sqlite" }, operationId: "op-mixed-0001", viewKey: "maya", decision: { title: "Importer database: SQLite, for now", kind: "one-time" } } });
+  assert.equal(d.body.outcome, "partial", JSON.stringify(d.body));
+  assert.ok(d.body.decision?.id, "saved at the Decide, though the step is open");
+  const rec = JSON.parse(core.stream.find((s) => s.streamItemId === d.body.decision.id).body);
+  assert.equal(rec.title, "Importer database: SQLite, for now", "the person's own title"); assert.equal(rec.decidedBy.name, "Maya");
+  assert.equal(rec.decision, "SQLite", "the real question's answer only, never a step's Done");
+  const now = (await call(needs, core.d, cfg, { p: "/items" })).body.items.find((i) => i.id === ASK);
+  const tick = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: now.revision, shape: now.shape, seen: now.ask?.answers ?? {}, choices: { nas: "done" }, operationId: "op-mixed-0002", viewKey: "maya" } });
+  assert.equal(tick.body.outcome, "recorded", JSON.stringify(tick.body)); assert.equal(tick.body.decision, undefined); assert.equal(tick.body.decisionWhy, undefined);
+  assert.equal(core.stream.filter((s) => (s.hintTags ?? []).includes("decision")).length, 1, "one record, the Decide's");
+  assert.equal(tick.body.delivered, true, "Core returned the answer as a new row: delivered");
+});
+test("an answer Core kept on the ask (the asker's rig unknown here) is said kept, never delivered (CodeRabbit A2 on #5538)", async () => {
+  const core = mixedCore(), cfg = cfgOf(); core.kept = true;
+  core.rows.set(ASK, { ...core.rows.get(ASK), humanAnswers: { q1: "sqlite" } });
+  const it = (await call(needs, core.d, cfg, { p: "/items" })).body.items.find((i) => i.id === ASK);
+  const r = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, shape: it.shape, seen: it.ask?.answers ?? {}, choices: { nas: "done" }, operationId: "op-kept-0001", viewKey: "maya" } });
+  assert.equal(r.body.outcome, "recorded", JSON.stringify(r.body));
+  assert.equal(r.body.kept, true); assert.equal(r.body.delivered, undefined);
+});
+
+test("a runner's permission prompt answered in its ask (Core's own id, no kept message) is never said kept (CodeRabbit A2 on #5538)", async () => {
+  const core = mixedCore(), cfg = cfgOf(); core.ownAsk = true;
+  core.rows.set(ASK, { ...core.rows.get(ASK), tags: [...(core.rows.get(ASK).tags ?? []), "runner-permission"], humanAnswers: { q1: "sqlite" } });
+  const it = (await call(needs, core.d, cfg, { p: "/items" })).body.items.find((i) => i.id === ASK);
+  const r = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, shape: it.shape, seen: it.ask?.answers ?? {}, choices: { nas: "done" }, operationId: "op-perm-0001", viewKey: "maya" } });
+  assert.equal(r.body.outcome, "recorded", JSON.stringify(r.body));
+  assert.equal(r.body.kept, undefined, "answered in its ask, where its runner reads it: not kept"); assert.equal(r.body.delivered, undefined);
+  // The same own id with no runner tag but no kept message either (a host pairing ask): not kept.
+  const core2 = mixedCore(), cfg2 = cfgOf(); core2.ownAsk = true;
+  core2.rows.set(ASK, { ...core2.rows.get(ASK), humanAnswers: { q1: "sqlite" } });
+  const it2 = (await call(needs, core2.d, cfg2, { p: "/items" })).body.items.find((i) => i.id === ASK);
+  const r2 = await call(needs, core2.d, cfg2, { method: "POST", p: "/answer", body: { id: ASK, revision: it2.revision, shape: it2.shape, seen: it2.ask?.answers ?? {}, choices: { nas: "done" }, operationId: "op-pair-0001", viewKey: "maya" } });
+  assert.equal(r2.body.kept, undefined, "Core's own id alone never means kept");
+});
+
+// A kernel's asks carry a mission (and slice) tag but no project. A mission with no project is still an area: the card offers the
+// mission or the slice, defaulting to the mission, and the save keeps the reach the card showed, so "from now on" reaches the team's next
+// slice. Card and save get it from one function (askReach), so a reach the person wasn't shown is never saved.
+import { covers } from "../server/places/lib/decision-record.mjs";
+test("a kernel ask (a mission and slice, no project): the card offers mission or slice, mission by default, and the save keeps that reach", async () => {
+  for (const [sent, want] of [[{}, { mission: "m1-import", rig: "greystone" }], [{ reach: "slice" }, { mission: "m1-import", slice: "s1-tests", rig: "greystone" }], [{ reach: "project" }, { mission: "m1-import", rig: "greystone" }]]) {
+    const core = fakeCore(), cfg = cfgOf();
+    untaggedAsk(core, [["mission:m1-import", "slice:s1-tests"]]);
+    core.rows.set(ASK, { ...core.rows.get(ASK), tags: ["mission:m1-import", "slice:s1-tests"] });
+    const names = await call(decisions, core.d, cfg, { p: "/names?mission=m1-import&slice=s1-tests&asker=dev-review%40greystone" });
+    assert.equal(names.code, 200, JSON.stringify(names.body));
+    assert.deepEqual(names.body.reaches, ["slice", "mission"]);
+    assert.equal(names.body.reach, "mission", "the card's default is the mission");
+    assert.equal(names.body.names.mission, "m1-import");
+    const r = await decideInNeeds(core, cfg, sent);
+    assert.equal(r.body.outcome, "recorded", JSON.stringify(r.body));
+    const rec = JSON.parse(core.stream.find((s) => s.streamItemId === r.body.decision.id).body);
+    assert.equal(rec.kind, "standing");
+    assert.deepEqual(rec.scope, want, JSON.stringify(sent));
+    if (!want.slice) {
+      assert.equal(covers(rec.scope, { mission: "m1-import", slice: "s2-next", rig: "greystone" }), true, "the team's next slice is covered");
+      assert.equal(covers(rec.scope, { mission: "m1-import", slice: "s2-next", rig: "starter" }), true, "the team the kernel started, in its own rig, is covered too");
+      assert.equal(covers(rec.scope, { mission: "m2-other", slice: "s1", rig: "starter" }), false, "another mission isn't");
+    }
+  }
+});
+
+test("an untagged ask whose asker's open rows carry a mission and no project (a kernel's): that mission is the area", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  untaggedAsk(core, [["mission:m1-import", "slice:s1-tests"]]);
+  const names = await call(decisions, core.d, cfg, { p: "/names?asker=dev-review%40greystone" });
+  assert.deepEqual(names.body.area, { mission: "m1-import", slice: "s1-tests" });
+  assert.deepEqual(names.body.reaches, ["slice", "mission"]); assert.equal(names.body.reach, "mission");
+  const r = await decideInNeeds(core, cfg);
+  const rec = JSON.parse(core.stream.find((s) => s.streamItemId === r.body.decision.id).body);
+  assert.deepEqual(rec.scope, { mission: "m1-import", rig: "greystone" });
+  assert.deepEqual(rec.askedIn, { mission: "m1-import", slice: "s1-tests" }, "the area is kept, so Work can narrow it to the slice later");
+  // Rows that mix a project and none agree on no area: the rig, as before.
+  const c2 = fakeCore(), cfg2 = cfgOf();
+  untaggedAsk(c2, [["mission:m1-import"], ["project:importer", "mission:m1-import"]]);
+  assert.equal((await call(decisions, c2.d, cfg2, { p: "/names?asker=dev-review%40greystone" })).body.reach, "rig");
+});
+
+// In a walk, Work's "Change where it applies" refused every kernel decision ("With no project, this would apply to all of the rig's
+// work"): the change route still read a mission with no project as no area. It changes within its mission like any other.
+test("a kernel decision (a mission, no project) can be narrowed to its slice, widened back, and reworded as Standing", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  untaggedAsk(core, [["mission:m1-import", "slice:s1-tests"]]);
+  core.rows.set(ASK, { ...core.rows.get(ASK), tags: ["mission:m1-import", "slice:s1-tests"] });
+  const r = await decideInNeeds(core, cfg, {});
+  assert.equal(r.body.outcome, "recorded", JSON.stringify(r.body));
+  const narrow = await call(decisions, core.d, cfg, { method: "POST", p: `/${r.body.decision.id}/change`, body: { viewKey: "maya", reach: "slice" } });
+  assert.equal(narrow.code, 200, JSON.stringify(narrow.body));
+  const nrec = JSON.parse(core.stream.find((s) => s.streamItemId === narrow.body.decision.id).body);
+  assert.deepEqual(nrec.scope, { mission: "m1-import", slice: "s1-tests", rig: "greystone" });
+  assert.equal(covers(nrec.scope, { mission: "m1-import", slice: "s2-next", rig: "starter" }), false, "narrowed, the next slice isn't covered");
+  const wide = await call(decisions, core.d, cfg, { method: "POST", p: `/${narrow.body.decision.id}/change`, body: { viewKey: "maya", reach: "mission" } });
+  assert.equal(wide.code, 200, JSON.stringify(wide.body));
+  const reworded = await call(decisions, core.d, cfg, { method: "POST", p: `/${wide.body.decision.id}/change`, body: { viewKey: "maya", kind: "standing", decision: "Postgres everywhere." } });
+  assert.equal(reworded.code, 200, JSON.stringify(reworded.body));
+  assert.deepEqual(JSON.parse(core.stream.find((s) => s.streamItemId === reworded.body.decision.id).body).scope, { mission: "m1-import", rig: "greystone" });
+});
+
+// A mission-only decision (a kernel's) never covers another project's mission that happens to share its id: unknown never reads wider.
+test("a mission-only scope doesn't cover a project's work with the same mission id", () => {
+  assert.equal(covers({ mission: "m1-import", rig: "kernel" }, { mission: "m1-import", slice: "s2", rig: "starter" }), true);
+  assert.equal(covers({ mission: "m1-import", rig: "kernel" }, { project: "importer", mission: "m1-import", slice: "s2", rig: "starter" }), false);
+});
+
+// An asker whose open rows can't be read gives no area and says so: the card offers no reach (never the whole rig), and the save is one-time.
+test("an untagged ask whose asker's rows can't be read: no reach offered, and a Standing Decide saves one-time", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  untaggedAsk(core, [["mission:m1-import", "slice:s1-tests"]]);
+  const d0 = core.d;
+  const d = Object.assign(async (p) => String(p).startsWith("/api/queue/list?destinationSession=dev-review") ? { status: 503, body: null } : d0(p), d0);
+  const names = await call(decisions, d, cfg, { p: "/names?asker=dev-review%40greystone" });
+  assert.equal(names.code, 200);
+  assert.deepEqual(names.body, { ok: true, names: {}, reaches: [], area: null, unread: true });
+  const r = await decideInNeeds({ ...core, d }, cfg, { reach: "rig" });
+  assert.equal(r.body.outcome, "recorded", JSON.stringify(r.body));
+  const rec = JSON.parse(core.stream.find((s) => s.streamItemId === r.body.decision.id).body);
+  assert.equal(rec.kind, "one-time", "an unread area is never saved as the whole rig");
+});
+
+// A card whose names read failed once shows no "Applies to" line and sends Standing with no reach; the Decide's own read may then
+// succeed. Never a reach the person wasn't shown: with no reach sent, it's saved one-time.
+test("a card read that failed once, then a Decide read that succeeds: Standing sent with no reach saves one-time", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  untaggedAsk(core, [["mission:m1-import", "slice:s1-tests"]]);
+  const d0 = core.d;
+  let fail = 1;
+  const d = Object.assign(async (p) => String(p).startsWith("/api/queue/list?destinationSession=dev-review") && fail-- > 0 ? { status: 503, body: null } : d0(p), d0);
+  assert.equal((await call(decisions, d, cfg, { p: "/names?asker=dev-review%40greystone" })).body.unread, true, "the card's read failed");
+  const r = await decideInNeeds({ ...core, d }, cfg, { reach: undefined });   // the card showed no line, so it sends no reach
+  assert.equal(r.body.outcome, "recorded", JSON.stringify(r.body));
+  const rec = JSON.parse(core.stream.find((s) => s.streamItemId === r.body.decision.id).body);
+  assert.equal(rec.kind, "one-time");
+});
+
+test("a mixed Decide's record holds what Core holds: a real question Core already answered keeps that answer, never a different pick that wasn't sent (CodeRabbit on #5538)", async () => {
+  const core = mixedCore(), cfg = cfgOf(), r0 = core.rows.get(ASK);
+  const q2 = { id: "q2", question: "Where should the archive go?", options: [{ id: "a", label: "Archive share" }, { id: "b", label: "Backups share" }] };
+  core.rows.set(ASK, { ...r0, humanQuestions: [r0.humanQuestions[0], q2, r0.humanQuestions[1]], humanAnswers: { q1: "sqlite" } });
+  const it = (await call(needs, core.d, cfg, { p: "/items" })).body.items.find((i) => i.id === ASK);
+  const d = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, choices: { q1: "pg", q2: "a" }, operationId: "op-mixed-0101", viewKey: "maya", decision: { kind: "one-time" } } });
+  assert.equal(d.body.outcome, "partial", JSON.stringify(d.body)); assert.ok(d.body.decision?.id, JSON.stringify(d.body));
+  assert.deepEqual(core.posts.filter((x) => x.b?.verb === "answer").map((x) => x.b.questionId), ["q2"], "q1 isn't sent again");
+  const rec = JSON.parse(core.stream.find((s) => s.streamItemId === d.body.decision.id).body);
+  assert.match(rec.decision, /SQLite/); assert.doesNotMatch(rec.decision, /Postgres/);
+});
+
+test("a mixed Decide's record keeps a typed answer Core holds for another real question (CodeRabbit on #5538)", async () => {
+  const core = mixedCore(), cfg = cfgOf(), r0 = core.rows.get(ASK);
+  const q2 = { id: "q2", question: "Where should the archive go?", options: [{ id: "a", label: "Archive share" }, { id: "b", label: "Backups share" }] };
+  core.rows.set(ASK, { ...r0, humanQuestions: [r0.humanQuestions[0], q2, r0.humanQuestions[1]],
+    humanAnswers: { q1: { kind: "typed-reply", text: "Use the legacy database", placement: "explicit" } } });
+  const it = (await call(needs, core.d, cfg, { p: "/items" })).body.items.find((i) => i.id === ASK);
+  const d = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, choices: { q2: "a" }, operationId: "op-mixed-0201", viewKey: "maya", decision: { kind: "one-time" } } });
+  assert.ok(d.body.decision?.id, JSON.stringify(d.body));
+  const rec = JSON.parse(core.stream.find((s) => s.streamItemId === d.body.decision.id).body);
+  assert.match(rec.decision, /Use the legacy database/); assert.match(rec.decision, /Archive share/);
+});
+
+test("a mixed Decide's record is the answer set Core holds after it: another person's answer that completed the real questions is in it (CodeRabbit on #5538)", async () => {
+  const core = mixedCore(), cfg = cfgOf(), r0 = core.rows.get(ASK);
+  const q2 = { id: "q2", question: "Where should the archive go?", options: [{ id: "a", label: "Archive share" }, { id: "b", label: "Backups share" }] };
+  core.rows.set(ASK, { ...r0, humanQuestions: [r0.humanQuestions[0], q2, r0.humanQuestions[1]], humanAnswers: {} });
+  const it = (await call(needs, core.d, cfg, { p: "/items" })).body.items.find((i) => i.id === ASK);
+  // Maya answers q1; before Studio reads the ask back, someone else's answer fills q2.
+  const inner = core.d.post;
+  core.d.post = async (p, b) => { const r = await inner(p, b);
+    if (p === "/api/mission-control/action" && b.verb === "answer" && b.questionId === "q1") { const row = core.rows.get(ASK); core.rows.set(ASK, { ...row, humanAnswers: { ...row.humanAnswers, q2: "b" }, decisionRevision: "rm-other" }); }
+    return r; };
+  const d = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, choices: { q1: "sqlite" }, operationId: "op-mixed-0202", viewKey: "maya", decision: { kind: "one-time" } } });
+  assert.ok(d.body.decision?.id, JSON.stringify(d.body));
+  const rec = JSON.parse(core.stream.find((s) => s.streamItemId === d.body.decision.id).body);
+  assert.match(rec.decision, /SQLite/); assert.match(rec.decision, /Backups share/, "the answer set the completeness check saw");
+});
+
+test("a mixed Decide's record follows a correction Core holds by its post-write read, over the choice that was sent (CodeRabbit on #5538)", async () => {
+  const core = mixedCore(), cfg = cfgOf(), r0 = core.rows.get(ASK);
+  const q2 = { id: "q2", question: "Where should the archive go?", options: [{ id: "a", label: "Archive share" }, { id: "b", label: "Backups share" }] };
+  core.rows.set(ASK, { ...r0, humanQuestions: [r0.humanQuestions[0], q2, r0.humanQuestions[1]], humanAnswers: {} });
+  const it = (await call(needs, core.d, cfg, { p: "/items" })).body.items.find((i) => i.id === ASK);
+  // Maya answers both real questions; before Studio reads the ask back, another answer corrects q1.
+  const inner = core.d.post;
+  core.d.post = async (p, b) => { const r = await inner(p, b);
+    if (p === "/api/mission-control/action" && b.verb === "answer" && b.questionId === "q2") { const row = core.rows.get(ASK); core.rows.set(ASK, { ...row, humanAnswers: { ...row.humanAnswers, q1: "pg" }, decisionRevision: "rm-fix" }); }
+    return r; };
+  const d = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, choices: { q1: "sqlite", q2: "a" }, operationId: "op-mixed-0203", viewKey: "maya", decision: { kind: "one-time" } } });
+  assert.ok(d.body.decision?.id, JSON.stringify(d.body));
+  assert.equal(d.body.item.ask.answers.q1, "pg", "the page gets the corrected answer");
+  const rec = JSON.parse(core.stream.find((s) => s.streamItemId === d.body.decision.id).body);
+  assert.match(rec.decision, /Postgres/, "the record says what the page got"); assert.doesNotMatch(rec.decision, /SQLite/);
+  assert.match(rec.decision, /Archive share/);
 });

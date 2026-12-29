@@ -18,10 +18,10 @@ const q2 = { id: "q2", question: "Copy the archive?", options: [{ id: "copy", la
 const decision = (id, over = {}) => ({ id, title: "Set up the office storage", revision: "dr-1", layer: "current", open: true, assignee: { kind: "you", address: "maya@external" },
   from: { kind: "agent", name: "dev-build", address: "dev-build@team" }, reference: { ref: "GEN-0042" }, ask: { intent: "decision", questions: [q1], answers: {} }, ...over });
 const el = () => fakeEl({ innerHTML: "", listeners: {}, contains: () => true, querySelector: () => null, querySelectorAll: () => [], addEventListener(t, fn) { this.listeners[t] = fn; } });
-function studio(view, items) {
+function studio(view, items, extra = { delivered: true }) {
   const posts = [];
   const closed = { ...items[0], open: false, ask: { ...items[0].ask, recorded: { text: "Already done.", by: { kind: "you" } } } };
-  const ctx = { api: async (/** @type {string} */ _u, /** @type {any} */ o) => (o?.method === "POST" ? (posts.push(o.body), { ok: true, outcome: "recorded", item: closed, sentTo: "dev-build@team" })
+  const ctx = { api: async (/** @type {string} */ _u, /** @type {any} */ o) => (o?.method === "POST" ? (posts.push(o.body), { ok: true, outcome: "recorded", item: closed, sentTo: "dev-build@team", ...extra })
     : { known: true, viewKey: view, items, counts: { current: items.length }, workstreams: [], unregistered: [], none: items.length, canWrite: true, canAnswer: true, wordsWithPicks: true }),
     href: () => "/needs", badge() {}, go() {}, store: { get: () => null, set() {} } };
   let ac = null;
@@ -95,4 +95,42 @@ test("none where it doesn't belong: a To-do (its Done), a permission prompt, an 
     const g = await studio(`v-o-${it.id}`, [it]).open({ open: it.id });
     assert.doesNotMatch(g.innerHTML, /data-already=/, `${it.id}, open`);
   }
+});
+
+// CodeRabbit A2 on #5538: "has been told" only when Core returned the answer to the asker. Core keeps it on the ask when this OpenRig doesn't
+// know the asker's rig, and the receipt says that instead; with neither said (an older answer path), it claims nothing.
+test("Already done: 'has been told' only when Core delivered it; kept on the ask is said as kept; unknown says nothing about telling", async (t) => {
+  for (const [extra, want, not] of [[{ kept: true }, /It's kept on the ask: this OpenRig doesn't know dev-build's team, so it wasn't passed on\./, /has been told/],
+    [{}, null, /has been told|kept on the ask/]]) {
+    fake(t);
+    const id = `qitem-already-${Object.keys(extra)[0] ?? "none"}`, s = studio(`v-ad-${id}`, [decision(id)], extra);
+    const e = await s.open({});
+    await click(e, { already: id }); await settle();
+    t.mock.timers.tick(5000); await settle();
+    assert.match(e.innerHTML, /Marked already done\./);
+    if (want) assert.match(e.innerHTML, want);
+    assert.doesNotMatch(e.innerHTML, not);
+    t.mock.timers.reset(); _dropHolds();
+  }
+});
+
+test("a permission prompt never offers Already done, wherever it comes from: another machine's native prompt carries no conversation routing (CodeRabbit on #5538)", async () => {
+  const id = "qitem-already-perm";
+  const perm = decision(id, { permission: { lead: "Run", command: "rm -rf build/" }, machine: "laptop", machineName: "Laptop" });
+  // Another machine's card is keyed "<machine>/<id>": no Already done under any key.
+  const e = await studio("v-adp", [perm]).open({});
+  assert.match(e.innerHTML, /data-pick=/, "its picks are there"); assert.doesNotMatch(e.innerHTML, /data-already=/);
+  const open = await studio("v-adp2", [perm]).open({ open: `laptop/${id}` });
+  assert.doesNotMatch(open.innerHTML, /data-already=/);
+});
+
+test("an ask whose agent has left: Already done is still recorded, and its receipt says the asker wasn't told, never 'has been told' (#5706 with #5538)", async (t) => {
+  fake(t);
+  const id = "qitem-already-gone", s = studio("v-adg", [decision(id, { senderGone: { note: "dev-build has left this network." } })]);
+  const e = await s.open({ open: id });
+  assert.match(e.innerHTML, button(id), "still offered: the answer is still recorded");
+  await click(e, { already: id }); await settle(); t.mock.timers.tick(5000); await settle();
+  assert.equal(s.posts.length, 1); assert.equal(s.posts[0].already, true);
+  assert.match(e.innerHTML, /Marked already done\./);
+  assert.match(e.innerHTML, /dev-build isn't here now, so it wasn't told\./); assert.doesNotMatch(e.innerHTML, /has been told/);
 });
