@@ -235,6 +235,15 @@ class ChainFollower {
   }
 }
 
+/** A question as the person sees it, asked and replayed alike: one the asking agent marked irreversible says so. */
+const headingOf = (q: TeamAsk["questions"][number]): string => `${q.question}${q.irreversible ? " (can't be undone)" : ""}`;
+/** Each choice's name: its label with its marks, as a recommended one says so. Names that repeat (a "Sign" marked irreversible and a label
+ *  that already reads "Sign (can't be undone)") carry their option's id, so a name names one choice in every app's list. */
+function choiceNames(q: TeamAsk["questions"][number]): string[] {
+  const shown = q.options.map((o) => `${o.label}${o.recommended ? " (recommended)" : ""}${o.irreversible ? " (can't be undone)" : ""}`);
+  return new Set(shown).size === shown.length ? shown : q.options.map((o, i) => `${shown[i]} (${o.id})`);
+}
+
 export function serveAcpAgent(peer: JsonRpcPeer, options: AcpAgentOptions): void {
   const sessions = new Map<string, Session>();
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
@@ -282,11 +291,8 @@ export function serveAcpAgent(peer: JsonRpcPeer, options: AcpAgentOptions): void
     for (const q of ask.questions.filter((question) => !(question.id in ask.answers))) {
       if (turn.finished || turn.cancelled) return;
       const toolCallId = `${ask.qitemId}#${q.id}`;
-      // The question as the person sees it everywhere here: a question the asking agent marked irreversible says so.
-      const heading = `${q.question}${q.irreversible ? " (can't be undone)" : ""}`;
+      const heading = headingOf(q), names = choiceNames(q);
       emit({ sessionUpdate: "tool_call", toolCallId, kind: "other", status: "pending", title: `${ask.sourceSession} asks: ${heading}`, content: textContent(ask.body) });
-      // A choice the asking agent marked irreversible says so, as a recommended one does.
-      const label = (o: (typeof q.options)[number]) => `${o.label}${o.recommended ? " (recommended)" : ""}${o.irreversible ? " (can't be undone)" : ""}`;
       const named = `${ask.sourceSession}'s question "${q.question}" (${ask.qitemId})`;
       let chosenId: string | undefined;
       turn.outstanding.set(toolCallId, named);
@@ -294,9 +300,8 @@ export function serveAcpAgent(peer: JsonRpcPeer, options: AcpAgentOptions): void
         if (asksForms) {
           // Each choice is offered as its label, the one form every app shows as choices: T3 Code 0.1.7 builds them only
           // from `enum`, a value serving as both label and answer, and reads `oneOf` as free text. Labels that repeat
-          // carry their option's id, so a value names one choice; the answer is mapped back by that exact value.
-          const shown = q.options.map(label);
-          const values = new Set(shown).size === shown.length ? shown : q.options.map((o, i) => `${shown[i]} (${o.id})`);
+          // carry their option's id (choiceNames), so a value names one choice; the answer is mapped back by that exact value.
+          const values = names;
           const result = (await peer.request("elicitation/create", {
             sessionId, toolCallId, mode: "form", message: `${ask.sourceSession} asks: ${q.question}`,
             requestedSchema: { type: "object", required: [q.id], properties: { [q.id]: { type: "string", title: heading, enum: values } } },
@@ -307,7 +312,7 @@ export function serveAcpAgent(peer: JsonRpcPeer, options: AcpAgentOptions): void
           const result = (await peer.request("session/request_permission", {
             sessionId,
             toolCall: { toolCallId, title: `${ask.sourceSession} asks: ${heading}`, kind: "other", status: "pending" },
-            options: q.options.map((o) => ({ optionId: o.id, name: label(o), kind: "allow_once" })),
+            options: q.options.map((o, i) => ({ optionId: o.id, name: names[i], kind: "allow_once" })),
           })) as { outcome?: { outcome?: string; optionId?: string } } | undefined;
           chosenId = result?.outcome?.outcome === "selected" ? result.outcome.optionId : undefined;
         }
@@ -410,7 +415,7 @@ export function serveAcpAgent(peer: JsonRpcPeer, options: AcpAgentOptions): void
             : ACTIVE_STATES.has(ask.state) ? "Not answered yet. It's still open in the OpenRig TUI and Slack." : `Not answered: ${ask.qitemId} was closed (${ask.state}).`;
           update(sessionId, {
             sessionUpdate: "tool_call", toolCallId: `${ask.qitemId}#${q.id}`, kind: "other", status: answer === undefined && ACTIVE_STATES.has(ask.state) ? "pending" : "completed",
-            title: `${ask.sourceSession} asks: ${q.question}`, content: [...textContent(ask.body), ...textContent(outcome)],
+            title: `${ask.sourceSession} asks: ${headingOf(q)}`, content: [...textContent(ask.body), ...textContent(outcome)],
           });
         }
       }
