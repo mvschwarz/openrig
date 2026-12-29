@@ -495,11 +495,13 @@ export class SessionRegistry {
     mark: { marked: boolean; probeErrored: boolean },
   ): void {
     let known = false;
+    let generation: string | null = null;
     try {
-      this.mintOccupantTenure(nodeId, kind, null, reservedGeneration);
+      generation = this.mintOccupantTenure(nodeId, kind, null, reservedGeneration).generationUuid;
       known = true;
     } catch (e) {
       known = this.newestTenureIsReserved(nodeId, reservedGeneration);
+      if (known) generation = reservedGeneration ?? null;
       if (!known && !SessionRegistry.tenureMintWarned) {
         SessionRegistry.tenureMintWarned = true;
         // Attributable (node_id + kind/verb) so a failed mint is traceable from logs (orch note 1);
@@ -510,6 +512,11 @@ export class SessionRegistry {
             `Ensure migration 060_occupant_tenures ran. (Further mint failures suppressed this process.)`,
         );
       }
+    }
+    // The row's own occupant generation: what ties a launched row to its launch's tenure (launchContinuedByAdoption).
+    if (generation) {
+      try { this.db.prepare("UPDATE sessions SET occupant_generation = ? WHERE id = ?").run(generation, sessionId); }
+      catch { /* no column (before migration 242): the tie reads from the ledger by time, as for older rows */ }
     }
     if (known && mark.marked) {
       try { this.db.prepare("UPDATE sessions SET occupant_tenure_unknown = 0 WHERE id = ?").run(sessionId); }
@@ -1140,7 +1147,8 @@ export class SessionRegistry {
   }
 
   /** The processes OpenRig's own launch recorded for a session row: a Claude launch (`claude_launch`), the process a resume
-   *  launch was proved on (`resume_launch_process`), a Codex resume launch's proven process (codexResumeAnchor) and the
+   *  launch was proved on (`resume_launch_process`), a Codex resume launch's proven process (codexResumeAnchor, or after its
+   *  first `/clear` codexResumeRotation, which records only that same process) and the
    *  process a launch observed starting where none of those hold it (`launch_process`: a fresh Codex launch, a successor).
    *  Each holds a pid and its start time. */
   private recordedLaunchProcesses(row: Record<string, unknown>): Array<{ pid: number; startedAt: string }> {
@@ -1151,9 +1159,27 @@ export class SessionRegistry {
     if (resumed) found.push({ pid: resumed.pid, startedAt: resumed.startedAt });
     const anchor = codexResumeAnchor(row as Parameters<typeof codexResumeAnchor>[0]);
     if (anchor) found.push(anchor);
+    // After the conversation's first `/clear` the anchor becomes this rotation, recorded only for that same launched process.
+    const rotated = codexResumeRotation(row as Parameters<typeof codexResumeRotation>[0]);
+    if (rotated) found.push(rotated.process);
     const started = launchedProcess(typeof row.launch_process === "string" ? row.launch_process : null);
     if (started) found.push({ pid: started.pid, startedAt: started.startedAt });
     return found;
+  }
+
+  /** The launched row's resume metadata, onto a row that has no token of its own (restoreLaunchedOrigin's resume half, for a
+   *  caller that reads the live conversation first): a token the row has, captured or written since, is kept. */
+  carryLaunchedResume(sessionId: string, launchedId: string): void {
+    const row = this.db.prepare("SELECT resume_token FROM sessions WHERE id = ?").get(sessionId) as { resume_token: string | null } | undefined;
+    if (!row || row.resume_token != null) return;
+    const columns = new Set((this.db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>).map((c) => c.name));
+    const launched = this.db.prepare("SELECT * FROM sessions WHERE id = ?").get(launchedId) as Record<string, unknown> | undefined;
+    if (!launched || launched.resume_token == null) return;
+    const names = ["resume_type", "resume_token", "resume_provenance", "resume_last_verified", "resume_last_probe_status",
+      "resume_launch_token", "resume_rotated_from", "resume_rotated_process", "resume_launch_process"].filter((name) => columns.has(name));
+    // Conditional on the row still having no token, so a write that lands meanwhile is kept.
+    this.db.prepare(`UPDATE sessions SET ${names.map((n) => `${n} = ?`).join(", ")} WHERE id = ? AND resume_token IS NULL`)
+      .run(...names.map((n) => launched[n] ?? null), sessionId);
   }
 
   /** The agent process OpenRig's launch observed starting for this session (`launch_process`), where no other launch record
@@ -1165,31 +1191,37 @@ export class SessionRegistry {
 
   /** The node's newest `launched` session row whose recorded launch process is this process (the same pid with the same
    *  start time: the same process), or null. What proves that a live process is the one OpenRig's launch started. */
-  launchedRowOfProcess(nodeId: string, process: { pid: number; startedAt: string }): { id: string; createdAt: string } | null {
+  launchedRowOfProcess(nodeId: string, process: { pid: number; startedAt: string }): { id: string; createdAt: string; generation: string | null } | null {
     const rows = this.db.prepare("SELECT * FROM sessions WHERE node_id = ? AND origin = 'launched' ORDER BY created_at DESC, rowid DESC")
       .all(nodeId) as Array<Record<string, unknown>>;
     for (const row of rows) {
       if (this.recordedLaunchProcesses(row).some((p) => p.pid === process.pid && p.startedAt === process.startedAt)) {
-        return { id: String(row.id), createdAt: String(row.created_at) };
+        return { id: String(row.id), createdAt: String(row.created_at),
+          generation: typeof row.occupant_generation === "string" && row.occupant_generation ? row.occupant_generation : null };
       }
     }
     return null;
   }
 
-  /** Whether the launch that registered a row created at `launchedAt` is still the seat's occupant by the tenure ledger: its
-   *  launch tenure (the newest non-adopt tenure registered by then) has only no-launch adoptions after it
-   *  (isOccupantContinuedByAdoption). False when no such tenure is recorded. Throws on ledger faults, as that does. */
-  launchContinuedByAdoption(nodeId: string, launchedAt: string): boolean {
-    const row = this.db.prepare(`SELECT generation_uuid FROM occupant_tenures WHERE node_id = ? AND kind <> 'adopt' AND boot_at <= ?
-      ORDER BY generation_ordinal DESC LIMIT 1`).get(nodeId, launchedAt) as { generation_uuid: string } | undefined;
-    return !!row && this.isOccupantContinuedByAdoption(nodeId, row.generation_uuid);
+  /** Whether the launch that registered a launched row is still the seat's occupant by the tenure ledger: its launch tenure
+   *  has only no-launch adoptions after it (isOccupantContinuedByAdoption). The tenure is the row's own recorded generation;
+   *  a row written before that was recorded is tied by time only when exactly one launch tenure was minted in its
+   *  registration's second or the next (none or several can't tie it). False when it can't be tied. Throws on ledger faults,
+   *  as isOccupantContinuedByAdoption does. */
+  launchContinuedByAdoption(nodeId: string, launched: { createdAt: string; generation: string | null }): boolean {
+    if (launched.generation) return this.isOccupantContinuedByAdoption(nodeId, launched.generation);
+    const rows = this.db.prepare(`SELECT generation_uuid FROM occupant_tenures WHERE node_id = ? AND kind <> 'adopt'
+      AND boot_at >= ? AND boot_at <= datetime(?, '+1 second')`).all(nodeId, launched.createdAt, launched.createdAt) as Array<{ generation_uuid: string }>;
+    return rows.length === 1 && this.isOccupantContinuedByAdoption(nodeId, rows[0]!.generation_uuid);
   }
 
   /** A session row registered for a process OpenRig launched, which a no-launch adoption registered as claimed: it takes back
-   *  the launch's origin and the launch's records (where cwd, launcher, harness, launch result and activity hooks came from),
-   *  and the conversation's resume metadata where this row has none of its own, from the launched row. Its name, binding,
-   *  tenure and anything already set on it are kept. Call only on proof that both rows are the same process. */
-  restoreLaunchedOrigin(sessionId: string, launchedId: string): void {
+   *  the launch's origin, its continuity (how that process started: the adoption's `adopted` stands for a process OpenRig
+   *  didn't start, so it's replaced) and the launch's records (where cwd, launcher, harness, launch result and activity hooks
+   *  came from), and, unless `resume: false`, the conversation's resume metadata where this row has none of its own, from the
+   *  launched row. Its name, binding, tenure and every other field already set on it are kept. Call only on proof that both
+   *  rows are the same process. */
+  restoreLaunchedOrigin(sessionId: string, launchedId: string, opts: { resume?: boolean } = {}): void {
     const columns = new Set((this.db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>).map((c) => c.name));
     const launched = this.db.prepare("SELECT * FROM sessions WHERE id = ?").get(launchedId) as Record<string, unknown> | undefined;
     const current = this.db.prepare("SELECT * FROM sessions WHERE id = ?").get(sessionId) as Record<string, unknown> | undefined;
@@ -1200,7 +1232,7 @@ export class SessionRegistry {
     const resume = ["resume_type", "resume_token", "resume_provenance", "resume_last_verified", "resume_last_probe_status",
       "resume_launch_token", "resume_rotated_from", "resume_rotated_process", "resume_launch_process"];
     const sameConversation = current.resume_token == null || current.resume_token === launched.resume_token;
-    const moved = [...receipts, ...(sameConversation ? carry(resume) : [])];
+    const moved = [...receipts, ...(opts.resume !== false && sameConversation ? carry(resume) : [])];
     const sets = ["origin = 'launched'", ...(columns.has("continuity") ? ["continuity = ?"] : []), ...moved.map((name) => `${name} = ?`)];
     const values = [...(columns.has("continuity") ? [launched.continuity ?? null] : []), ...moved.map((name) => launched[name])];
     this.db.prepare(`UPDATE sessions SET ${sets.join(", ")} WHERE id = ?`).run(...values, sessionId);

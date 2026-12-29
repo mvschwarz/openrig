@@ -875,6 +875,35 @@ describe("SeatHandoverService source execution (OPR.0.5.5.5)", () => {
     expect(sendKeys).toHaveBeenLastCalledWith("dev-impl@seat-rig", ["Enter"]);
   });
 
+  // A successor this handover launched records the process it started, so a later no-launch reconcile can prove the seat's live
+  // process is still this launch's; a discovered successor, which OpenRig didn't launch, records none.
+  it.each(["rebuild", "discovered"] as const)("a %s successor's launch process is recorded only when the handover launched it", async (mode) => {
+    const { node } = seedSeat();
+    const started = "Fri Apr 24 18:29:30 2026";
+    const rows = [
+      { pid: 900, ppid: 1, pgid: 900, tpgid: 901, executableName: "zsh", command: "-zsh", startedAt: started },
+      { pid: 901, ppid: 900, pgid: 901, tpgid: 901, executableName: "codex", command: "codex -C /project", argv: ["codex", "-C", "/project"], startedAt: started },
+    ];
+    const handover = new SeatHandoverService({
+      db, rigRepo, sessionRegistry, discoveryRepo, eventBus,
+      tmuxAdapter: { ...tmux(), getPanePid: vi.fn(async () => 900) } as unknown as TmuxAdapter,
+      now: () => new Date("2026-04-24T18:30:00.000Z"), newSuccessorId: () => "01SUCCID0",
+      runtimeAdapters: { codex: codexAdapter() },
+      contextUsageStore: { readSidecar } as never, resumeTokenCapturer: { captureCodexThreadId } as never,
+      rebuildPrimingResolver: rebuildChain as never, rebuildArtifactExists: artifactExists as never,
+      readinessTimeoutMs: 50, sleep: async () => {},
+      listProcesses: async () => rows as never,
+    });
+    const source = mode === "rebuild" ? "rebuild"
+      : `discovered:${discoveryRepo.upsertDiscoveredSession({ tmuxSession: "successor-session", tmuxPane: "%1", tmuxWindow: "0", runtimeHint: "codex", confidence: "high", cwd: "/project" }).id}`;
+    const result = await handover.handover({ seatRef: "dev-impl@seat-rig", reason: "context-wall", source });
+    expect(result).toMatchObject({ ok: true, result: { mutated: true } });
+    const row = db.prepare("SELECT origin, launch_process FROM sessions WHERE node_id = ? ORDER BY rowid DESC LIMIT 1").get(node.id) as
+      { origin: string; launch_process: string | null };
+    if (mode === "rebuild") expect({ origin: row.origin, launch: JSON.parse(row.launch_process!) }).toEqual({ origin: "launched", launch: { pid: 901, startedAt: started } });
+    else expect(row).toEqual({ origin: "claimed", launch_process: null });
+  });
+
   it("discovered: a live session OpenRig didn't launch gets no typed notice, and the result still names the held messages (#2431)", async () => {
     const { node } = seedSeat();
     db.exec(outboxEntriesSchema.sql); db.exec(seatDeliveryGuardSchema.sql);

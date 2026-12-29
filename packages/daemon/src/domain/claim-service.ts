@@ -494,15 +494,15 @@ export class ClaimService {
   /** The ledger half of provenLaunch, read again at commit: the launched session that recorded this process, while that launch
    *  still occupies the seat. */
   private launchStillOccupying(nodeId: string, process: { pid: number; startedAt: string }): { launchedSessionId: string } | { missing: string } {
-    let launched: { id: string; createdAt: string } | null = null;
+    let launched: { id: string; createdAt: string; generation: string | null } | null = null;
     try { launched = this.sessionRegistry.launchedRowOfProcess(nodeId, process); } catch { launched = null; }
     if (!launched) {
       return { missing: `no launch OpenRig recorded for this seat names the live process (pid ${process.pid}, started ${process.startedAt}), `
         + "so it isn't shown to be one OpenRig started (it may have been started by hand, or launched before OpenRig recorded its launches' processes)" };
     }
     let continued = false;
-    try { continued = this.sessionRegistry.launchContinuedByAdoption(nodeId, launched.createdAt); } catch { continued = false; }
-    if (!continued) return { missing: "the seat's occupant ledger doesn't show that launch still occupying it (a later launch replaced it, or no tenure was recorded for it)" };
+    try { continued = this.sessionRegistry.launchContinuedByAdoption(nodeId, launched); } catch { continued = false; }
+    if (!continued) return { missing: "the seat's occupant ledger doesn't show that launch still occupying it (a later launch replaced it, or its tenure can't be tied to it)" };
     return { launchedSessionId: launched.id };
   }
 
@@ -683,7 +683,9 @@ export class ClaimService {
           if ("missing" in still || still.launchedSessionId !== launchProof.launchedSessionId) {
             launchOwnership = { kept: false, why: "missing" in still ? still.missing : "the seat's launch records changed while it was reconciled" };
           } else {
-            this.sessionRegistry.restoreLaunchedOrigin(session.id, launchProof.launchedSessionId);
+            // The launch's origin and records now; its conversation's resume metadata only after this adoption's own capture
+            // below, and only where that capture (or a hook since) found none, so a newer token isn't covered by an older one.
+            this.sessionRegistry.restoreLaunchedOrigin(session.id, launchProof.launchedSessionId, { resume: false });
             launchOwnership = { kept: true, launchedSessionId: launchProof.launchedSessionId };
           }
         }
@@ -723,6 +725,11 @@ export class ClaimService {
         rigId: nodeRow.rig_id, nodeId: nodeRow.id, sessionId, sessionName,
         runtime: nodeRow.runtime,
       });
+      // A kept launch: the launched row's conversation metadata, where this adoption found no token of its own.
+      if (launchOwnership?.kept) {
+        try { this.sessionRegistry.carryLaunchedResume(sessionId, launchOwnership.launchedSessionId); }
+        catch { /* best-effort: resume metadata is then reported as below */ }
+      }
       const expectedType = resumeTypeForRuntime(nodeRow.runtime);
       let status: ReconcileResumeMetadata["status"] = expectedType ? "unknown" : "not_applicable";
       if (expectedType) {

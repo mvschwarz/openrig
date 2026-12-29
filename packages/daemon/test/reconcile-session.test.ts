@@ -730,14 +730,56 @@ describe("a seat OpenRig launched keeps that launch's ownership through reconcil
   it("a later launch in the occupant ledger means the recorded launch no longer occupies the seat: claimed", async () => {
     const { node } = launched();
     // A later launch that recorded no process (a successor), while the pane's process still matches the earlier launch's record.
+    // In the same second as the launch: the launch's own recorded generation ties it, not the clock.
     const later = setup.sessionRegistry.registerClaimedSession(node.id, sessionName, "handover", setup.sessionRegistry.reserveOccupantGeneration());
     db.prepare("UPDATE sessions SET origin = 'launched' WHERE id = ?").run(later.id);
-    db.prepare("UPDATE occupant_tenures SET boot_at = datetime('now', '+1 minute') WHERE generation_uuid = ?").run(setup.sessionRegistry.currentOccupantTenure(node.id)!.generationUuid);
-    db.prepare("UPDATE sessions SET created_at = datetime('now', '+1 minute') WHERE id = ?").run(later.id);
     const result = await service.reconcileSession({ sessionName });
     expect(result.ok && result.result.launchOwnership).toMatchObject({ kept: false });
     expect((result.ok ? result.result.launchOwnership as { why: string } : { why: "" }).why).toContain("occupant ledger doesn't show that launch still occupying it");
     expect(current(node.id).origin).toBe("claimed");
+  });
+
+  // A launched row written before its generation was recorded is tied to its tenure by time only when exactly one launch tenure
+  // was minted in its registration's second or the next: a registration that crosses a second still ties; a second launch in the
+  // same second can't be told apart, so it isn't proof.
+  it("a row from before the generation was recorded: tied across a second, not when two launches share it", async () => {
+    const { node, session } = launched();
+    const tenure = setup.sessionRegistry.currentOccupantTenure(node.id)!;
+    db.prepare("UPDATE sessions SET occupant_generation = NULL, created_at = datetime(?, '-1 second') WHERE id = ?").run(tenure.bootAt, session.id);
+    const kept = await service.reconcileSession({ sessionName });
+    expect(kept.ok && kept.result.launchOwnership).toEqual({ kept: true, launchedSessionId: session.id });
+  });
+
+  it("a row from before the generation was recorded, with a second launch tenure in its second, isn't proof", async () => {
+    const { node, session } = launched();
+    db.prepare("UPDATE sessions SET occupant_generation = NULL WHERE id = ?").run(session.id);
+    const other = setup.sessionRegistry.mintOccupantTenure(node.id, "handover");
+    db.prepare("UPDATE occupant_tenures SET boot_at = (SELECT created_at FROM sessions WHERE id = ?) WHERE generation_uuid = ?").run(session.id, other.generationUuid);
+    const result = await service.reconcileSession({ sessionName });
+    expect(result.ok && result.result.launchOwnership).toMatchObject({ kept: false });
+    expect(current(node.id).origin).toBe("claimed");
+  });
+
+  // The adoption's own capture reads the live conversation first: a newer token it finds isn't covered by the launch's older one.
+  it("a newer conversation the adoption captures is kept; the launch's older token isn't copied over it", async () => {
+    const { node } = launched();
+    const newer = "44444444-4444-4444-8444-444444444444";
+    service = new ClaimService({ db, rigRepo: setup.rigRepo, sessionRegistry: setup.sessionRegistry, discoveryRepo: setup.discoveryRepo,
+      eventBus: setup.eventBus, tmuxAdapter: spy.adapter, transcriptStore: new TranscriptStore({ enabled: false }), listProcesses: async () => rows,
+      contextUsageStore: { readSidecar: () => ({ ok: true, data: { session_id: newer } }) } as never });
+    const result = await service.reconcileSession({ sessionName });
+    expect(result.ok && result.result.launchOwnership).toMatchObject({ kept: true });
+    expect(current(node.id)).toMatchObject({ origin: "launched", resume_token: newer });
+  });
+
+  // A proven Codex resume's anchor ends at its first /clear (the token moves); the rotation it leaves names the same process.
+  it("a Codex resume after its first /clear, proven by the rotation of the same process, stays launched", async () => {
+    const { node, session, token } = launched("codex");
+    const next = "0198b1f0-0000-7000-8000-00000000000a";
+    db.prepare("UPDATE sessions SET resume_token = ?, resume_provenance = 'hook', resume_rotated_from = ? WHERE id = ?").run(next, token, session.id);
+    const result = await service.reconcileSession({ sessionName });
+    expect(result.ok && result.result.launchOwnership).toEqual({ kept: true, launchedSessionId: session.id });
+    expect(current(node.id).origin).toBe("launched");
   });
 
   it("a seat OpenRig never launched is claimed as before, with nothing said about launch ownership", async () => {

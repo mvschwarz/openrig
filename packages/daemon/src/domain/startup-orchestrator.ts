@@ -8,7 +8,7 @@ import { nonInterruptiveNotice } from "../adapters/non-interruptive.js";
 import { planModelAliasNotice } from "../adapters/yolo-mode.js";
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
-import { codexResumeAnchor, type SessionRegistry } from "./session-registry.js";
+import type { SessionRegistry } from "./session-registry.js";
 import type { EventBus } from "./event-bus.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
 import { isClaudeResumeType } from "../adapters/claude-resume.js";
@@ -452,6 +452,23 @@ export class StartupOrchestrator {
    *  read would otherwise be recorded as the running version. startNode's launches (classic, managed, pod-aware restore,
    *  fork) come through here; a handover's successor and a legacy node's restore don't yet. Unobserved, nothing is
    *  recorded, and the version stays unknown. */
+  /** A fresh Claude launch's record taken again once readiness has seen Claude (ready, or stopped at a prompt with its process
+   *  running), when the record taken right after the send didn't complete (the pane can still show only its shell then): with
+   *  the launch's own token, under the same guards: the fence's process only while the fence is still pending, and the
+   *  conversation only for the process whose argv names that token. A complete record isn't taken again. */
+  private async retakeFreshClaudeLaunch(input: StartupInput, freshClaudeToken: string | undefined,
+    launchedExecutable: Parameters<StartupOrchestrator["recordClaudeLaunch"]>[3], classicLookupFile: string | undefined): Promise<void> {
+    if (!freshClaudeToken) return;
+    let complete = true;
+    try { complete = this.sessionRegistry.launchedConversation(input.sessionId) === freshClaudeToken; } catch { /* unreadable: leave it */ }
+    if (complete) return;
+    const target = input.binding.tmuxPane ?? input.binding.tmuxSession;
+    let pending = false;
+    try { pending = this.sessionRegistry.launchFence(input.nodeId)?.state === "pending"; } catch { /* unreadable: publish nothing */ }
+    if (pending) await this.recordClaudeFreshLaunch(input.nodeId, input.sessionId, target);
+    await this.recordClaudeLaunch(input.sessionId, target, input.binding.cwd ?? undefined, launchedExecutable, undefined, freshClaudeToken, classicLookupFile);
+  }
+
   private async recordClaudeLaunch(sessionId: string, target: string | null | undefined, cwd: string | undefined,
     launched: { path: string; isScript: boolean; script?: string; launcher?: string; launcherHow?: string; launcherReconstructed?: boolean } | undefined,
     pinned: ClaudeLaunchedProcess | undefined, freshToken?: string, lookupFile?: string): Promise<void> {
@@ -1152,8 +1169,10 @@ export class StartupOrchestrator {
         if (activityGrantId) new ActivityGrantStore(this.db).revoke({ grantId: activityGrantId }, "readiness_failed");
         const hasPendingReadinessWork = getPendingReadinessWork();
         if (isAttentionRequiredReadinessCode(readiness.code)) {
-          // Stopped at a prompt, its process running: the completion observation below doesn't run, so read it here.
+          // Stopped at a prompt, its process running: the completion observation below doesn't run, so read it here, and a
+          // fresh Claude launch's record is taken again as on the ready path.
           await this.recordCodexLaunchProcess(input.adapter.runtime, input.sessionId, input.binding.tmuxPane ?? input.binding.tmuxSession ?? null);
+          await this.retakeFreshClaudeLaunch(input, freshClaudeToken, launchedExecutable, classicLookupFile);
           if (appliedLaunch && launchGeneration) {
             this.appliedLaunchStore.recordGeneration(launchGeneration, appliedLaunch);
           }
@@ -1172,20 +1191,8 @@ export class StartupOrchestrator {
     }
 
     // A fresh Claude launch is recorded right after it's sent, when the pane can still show only its shell. Once readiness
-    // has seen Claude, a record that didn't complete is taken again with the launch's own token, under the same guards: the
-    // fence's process only while the fence is still pending, and the conversation only for the process whose argv names that
-    // token. A complete record isn't taken again.
-    if (freshClaudeToken) {
-      let complete = true;
-      try { complete = this.sessionRegistry.launchedConversation(input.sessionId) === freshClaudeToken; } catch { /* unreadable: leave it */ }
-      if (!complete) {
-        const target = input.binding.tmuxPane ?? input.binding.tmuxSession;
-        let pending = false;
-        try { pending = this.sessionRegistry.launchFence(input.nodeId)?.state === "pending"; } catch { /* unreadable: publish nothing */ }
-        if (pending) await this.recordClaudeFreshLaunch(input.nodeId, input.sessionId, target);
-        await this.recordClaudeLaunch(input.sessionId, target, input.binding.cwd ?? undefined, launchedExecutable, undefined, freshClaudeToken, classicLookupFile);
-      }
-    }
+    // has seen Claude, a record that didn't complete is taken again (retakeFreshClaudeLaunch).
+    await this.retakeFreshClaudeLaunch(input, freshClaudeToken, launchedExecutable, classicLookupFile);
 
     if (input.skipHarnessLaunch && forkContext) {
       // Continuing a fork is a read-only identity check, never another fork or
@@ -1535,30 +1542,24 @@ export class StartupOrchestrator {
     return evidence ? input.adapter.checkReady(input.binding, evidence) : input.adapter.checkReady(input.binding);
   }
 
-  /** A Codex launch whose process no other record holds (a fresh launch, or a resume the adapter couldn't prove, so no resume
-   *  anchor): the process it started. A ready launch records it from the completion observation's own read; one stopped at a
-   *  prompt (where that observation doesn't run) reads it here once startup has waited for it. A later no-launch
+  /** A Codex launch's process: the process it started, recorded for every Codex launch (a proven resume's anchor doesn't last
+   *  past the conversation's first `/clear`). A ready launch records it from the completion observation's own read; one
+   *  stopped at a prompt (where that observation doesn't run) reads it here once startup has waited for it. A later no-launch
    *  reconcile or the launch-ownership repair proves by it that the seat's live process is still its launch's. Best-effort:
    *  nothing is recorded when the process can't be read twice alike. */
   private async recordCodexLaunchProcess(runtime: string | null, sessionId: string, target: string | null): Promise<void> {
-    if (runtime !== "codex" || !target || this.hasCodexResumeAnchor(sessionId)) return;
+    if (runtime !== "codex" || !target) return;
     try {
       const started = await observeLaunchedAgentProcess({ runtime, target, tmux: this.tmuxAdapter, listProcesses: this.listProcesses });
       if (started) this.recordCodexLaunchProcessOf(sessionId, started);
     } catch { /* best-effort: without it, a later reconcile can't prove the launch and the seat is claimed */ }
   }
 
-  /** Records a Codex launch's process already read, unless a proven resume's anchor holds it. Best-effort. */
+  /** Records a Codex launch's process already read. Every Codex launch records it, a proven resume too: its resume anchor
+   *  is cleared by the conversation's first `/clear` (the token moves), while this record isn't. Best-effort. */
   private recordCodexLaunchProcessOf(sessionId: string, process: { pid: number; startedAt: string }): void {
-    try { if (!this.hasCodexResumeAnchor(sessionId)) this.sessionRegistry.recordLaunchProcess(sessionId, process); }
+    try { this.sessionRegistry.recordLaunchProcess(sessionId, process); }
     catch { /* best-effort */ }
-  }
-
-  private hasCodexResumeAnchor(sessionId: string): boolean {
-    try {
-      return !!codexResumeAnchor(this.db.prepare("SELECT resume_token, resume_rotated_from, resume_rotated_process FROM sessions WHERE id = ?")
-        .get(sessionId) as Parameters<typeof codexResumeAnchor>[0]);
-    } catch { return false; }
   }
 
   private async waitForReady(

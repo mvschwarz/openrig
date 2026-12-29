@@ -40,14 +40,15 @@ it("a fresh Codex launch records the process it started", async () => {
   expect(JSON.parse(launchProcess()!)).toEqual({ pid: 901, startedAt: started });
 });
 
-it("a proven Codex resume keeps its anchor as the record, and a Claude launch or a missing target records nothing here", async () => {
+// A proven resume records it too: its anchor doesn't last past the conversation's first /clear, this record does.
+it("a proven Codex resume records its process too, and a Claude launch or a missing target records nothing here", async () => {
   const token = "0198b1f0-0000-7000-8000-000000000009";
   registry.updateResumeToken(sessionId, "codex_id", token, "hook");
   registry.recordCodexResumeLaunchAnchor(sessionId, token, { pid: 901, startedAt: started });
   expect(db.prepare("SELECT resume_rotated_from FROM sessions WHERE id = ?").get(sessionId)).toEqual({ resume_rotated_from: token });
   await record("codex", sessionId, "%1");
-  expect(launchProcess()).toBeNull();
-  db.prepare("UPDATE sessions SET resume_token = NULL, resume_rotated_from = NULL, resume_rotated_process = NULL WHERE id = ?").run(sessionId);
+  expect(JSON.parse(launchProcess()!)).toEqual({ pid: 901, startedAt: started });
+  db.prepare("UPDATE sessions SET launch_process = NULL WHERE id = ?").run(sessionId);
   await record("claude-code", sessionId, "%1");
   await record("codex", sessionId, null);
   expect(launchProcess()).toBeNull();

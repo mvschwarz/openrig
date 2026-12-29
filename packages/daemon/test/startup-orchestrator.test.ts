@@ -4357,6 +4357,27 @@ describe("StartupOrchestrator, a fresh Claude launch of a fenced seat (#3766)", 
     expect(JSON.parse(row.resume_launch_process!)).toEqual({ token: TOKEN, pid: 4242, startedAt: FRESH });
   });
 
+  // A launch that stops at a prompt (here a folder-trust question) with its Claude running: the completion observation doesn't
+  // run, so the record that didn't complete at the send is taken again at that return, as on the ready path.
+  it("a fresh launch stopped at a prompt still records the Claude it started", async () => {
+    db = createFullTestDb();
+    sessions = new SessionRegistry(db);
+    const rigs = new RigRepository(db);
+    const node = rigs.addNode(rigs.createRig("test-rig").id, "impl", { runtime: "claude-code" });
+    const session = sessions.registerSession(node.id, "r01-impl");
+    sessions.updateStatus(session.id, "running");
+    let ready = false;
+    const orchestrator = new StartupOrchestrator({ db, sessionRegistry: sessions, eventBus: new EventBus(db), tmuxAdapter: mockTmux(),
+      readinessSettings: { resolveOne: () => ({ value: 30, source: "default", defaultValue: 30 }) } as unknown as Pick<SettingsStore, "resolveOne">,
+      sleep: async () => {}, listProcesses: async () => (ready ? namedClaude() : []) as never });
+    const adapter = mockAdapter({ launchHarness: vi.fn(async () => ({ ok: true, resumeToken: TOKEN, resumeType: "claude_id" })),
+      checkReady: vi.fn(async () => { ready = true; return { ready: false, code: "trust_gate", reason: "Claude asks whether to trust this folder" }; }) });
+    const result = await orchestrator.startNode({ rigId: node.rigId, nodeId: node.id, sessionId: session.id, binding: makeBinding(),
+      adapter, plan: emptyPlan(), resolvedStartupFiles: [], startupActions: [], isRestore: false });
+    expect(result).toMatchObject({ ok: false, startupStatus: "attention_required" });
+    expect(sessions.claudeLaunch(session.id)).toMatchObject({ pid: 4242, startedAt: FRESH });
+  });
+
   it("a launch recorded before readiness isn't observed again after it", async () => {
     let ready = false;
     let readsAfterReady = 0;
