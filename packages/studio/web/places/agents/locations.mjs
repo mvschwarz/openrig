@@ -177,7 +177,8 @@ export function stateOf(s, now = Date.now()) {
   // on the agent's own page (page: true), not the card, where it would crowd the line on a phone.
   if (s.sleep) {
     const c = sleepCard(s.sleep), lw = s.page ? lastWoke(s.sleep.lastWokeAt, now) : "";
-    if (c) return { kind: /** @type {any} */ (c.kind), cls: c.cls, line: c.kind === "wake_failed" ? "stuck" : "", words: c.words, ...(lw ? { detail: lw } : {}) };
+    // The header and About draw detail in place of words, so when it last woke goes beside the state, never in its place (CodeRabbit on #5747).
+    if (c) return { kind: /** @type {any} */ (c.kind), cls: c.cls, line: c.kind === "wake_failed" ? "stuck" : "", words: c.words, ...(lw ? { detail: `${c.words} · ${lw}` } : {}) };
   }
   // Its session runs but the agent doesn't (Core saw a shell in front, rowOf's gone): nothing will pick up a message.
   if (s.kind === "offline" && s.gone) return { kind: "offline", cls: "offline", line: "", words: GONE_WORDS.words, detail: GONE_WORDS.detail };

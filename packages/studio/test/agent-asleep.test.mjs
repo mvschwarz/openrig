@@ -42,7 +42,7 @@ test("the Agents tab: asleep is its own state with its own dot, in the Asleep ch
   // The agent's own page: the same state, and when it last woke.
   const h = headState(local(reaped), null, Date.parse("2026-12-27T18:00:00Z"));
   assert.equal(h.words, "Asleep · wakes for new work");
-  assert.equal(h.detail, "Last woke 2 h ago");
+  assert.equal(h.detail, "Asleep · wakes for new work · Last woke 2 h ago", "beside the state, never in its place (CodeRabbit on #5747)");
 });
 
 test("a person's stop stays Offline; a wake under way reads Waking…; waiting for room is asleep; a failed wake is Stuck and needs a look", () => {
@@ -57,4 +57,13 @@ test("a person's stop stays Offline; a wake under way reads Waking…; waiting f
   assert.equal(inFilter(failed, "stuck"), true); assert.equal(needsLook(failed), true);
   // Running again: whatever the last session's flag said, Core's own state rules.
   assert.notEqual(rowOf(local({ ...reaped, sessionStatus: "running", intentionallyStopped: false }, "running"), where).kind, "asleep");
+});
+
+// CodeRabbit on #5747: the header and About draw `detail || words`, so when it last woke goes beside the state, never in its place.
+test("on the agent's own page, when it last woke goes beside its state, never in its place", () => {
+  const now = Date.parse("2026-12-29T12:00:00.000Z"), lastWokeAt = "2026-12-29T11:00:00.000Z";
+  for (const [state, words] of [["asleep", /^Asleep/], ["wake_failed", /^Didn't wake/]]) {
+    const s = stateOf({ kind: "exited", sleep: { state, reason: null, lastWokeAt, wakeStartedAt: null }, page: true }, now);
+    assert.match(s.detail ?? s.words, words, `${state}: the state stays`); assert.match(s.detail ?? "", /1 h ago/, `${state}: and when it last woke`);
+  }
 });
