@@ -9,21 +9,21 @@ applies-when: |
   source routing, bootstrap plan/apply, or the retained package install engine.
 siblings: [agent-spec-and-startup.md, plugin-agent-image-context-pack.md]
 prerequisite-reads: [../README.md, agent-spec-and-startup.md]
-last-verified-against-source: e8f0ab340db773392ec8be75b072d1c0f3068a50
-last-updated: 2026-10-08
+last-verified-against-source: e3172a4d1bce3599dba6d0d054204818b94a617a
+last-updated: 2026-12-25
 ---
 
 # Packaging, bootstrap and bundles
 
 This module describes source at main commit
-`e8f0ab340db773392ec8be75b072d1c0f3068a50`. Source paths below are repository-relative.
+`e3172a4d1bce3599dba6d0d054204818b94a617a`. Source paths below are repository-relative.
 An npm CLI artifact and a `.rigbundle` have different builders and consumers; neither
 source verification nor archive integrity establishes that a daemon has adopted an artifact.
 
 ## npm CLI assembly
 
-`scripts/build-package.sh` builds the daemon, web UI, TUI and CLI, then assembles their
-outputs under `packages/cli`. The publishable file list and binary declarations live in
+`scripts/build-package.sh` builds the work-rules package, daemon, web UI, Studio, TUI and CLI,
+then assembles their outputs under `packages/cli`. The publishable file list and binary declarations live in
 `packages/cli/package.json`.
 
 The assembler writes generated `BUILD_INFO` modules into the daemon and CLI outputs with
@@ -37,9 +37,12 @@ The same script:
 - Copies daemon output, assets, specs, context packs, policies and `docs/reference/`.
 - Checks the specs staging input with `scripts/check-internal-leak-guard.mjs` and writes
   the staged substance-root inventory into the package.
-- Copies the web UI and TUI outputs.
+- Copies the web UI, TUI and work-rules outputs; copies Studio's UI to `studio/` and generates
+  its release folder at `daemon/assets/studio` through `scripts/build-studio-release.mjs`; and
+  builds the Codex plugin root `daemon/assets/plugins/openrig-codex` through
+  `scripts/build-codex-plugin.mjs`.
 - Runs `scripts/rewrite-daemon-imports.mjs` so staged CLI/TUI JavaScript resolves the
-  shipped daemon output rather than an unpublished workspace package.
+  shipped daemon and work-rules outputs rather than unpublished workspace packages.
 
 This is the build layout. Native dependency installation and consumer runtime behavior need
 their own checks; this document does not infer them from a successful assembly.
@@ -89,6 +92,10 @@ a 400:
 Create also refuses content it must not ship. `computeIntegrity()` in
 `packages/daemon/src/domain/bundle-integrity.ts` throws on sensitive paths (`.env` files,
 `*.pem`, `*.key`, `*.p12`, `credentials.*`, `tokens.*`, `.git/` and `node_modules/`).
+It also refuses the harness login files `.claude/.credentials.json`, `.codex/auth.json` and
+`.pi/agent/auth.json` anywhere in the staging tree, unless create was given
+`--include-login-files`. That flag records their exact paths in the manifest's
+`included_login_files`, and verification then accepts only those paths.
 `assertShippableSubstance()` in `packages/daemon/src/domain/agent-resolver.ts` runs on
 vendored content and on the final staging tree, and refuses text containing
 `substrate/shared-docs/` and files declaring `taxonomy: lore`.
@@ -106,8 +113,8 @@ whole checkout (`importGitHubBundle()` in `packages/cli/src/lib/bundle-source.ts
 `packages/daemon/src/domain/bundle-identity.ts` defines the two identity values:
 
 - `configurationId()`: every member's `pod.member=runtime`, sorted and joined with `,`.
-  Create computes it from the normalized spec and returns a 400 if the client sent a
-  different one.
+  For a pod-aware spec, create computes it from the normalized spec and returns a 400 if the
+  client sent a different one.
 - `packageDigest()`: SHA-256 over the sorted `integrity.files` entries (coverage label
   `openrig.package-digest/v1`). It covers every packaged file's bytes; it does not cover
   `bundle.yaml`, the junk files the integrity walk skips, or file modes.
@@ -184,7 +191,7 @@ choice is the request's, else the spec's top-level `non_interruptive`, else the
 
 Bundle apply requires an explicit target root at the HTTP boundary. The CLI supplies the
 current directory as the default for `rig up <file>.rigbundle` and for a GitHub link through
-`rig up` or `rig bundle install`. `rig bundle install` with a local `.rigbundle` sends no
+`rig up` or `rig bundle install` (not with `--host`: there an omitted `--target` is refused). `rig bundle install` with a local `.rigbundle` sends no
 default, so apply without `--target` gets a 400. For a pod bundle,
 `materializePodBundle()` copies the verified extraction into that durable root before
 instantiation, so local agent references and relative working directories survive removal
@@ -203,8 +210,11 @@ replacing it, and leaves unrelated files in place. Any other target keeps the co
 The instantiator archives the stopped earlier generation. Pod-bundle apply records the
 target's real path as the new rig's `install_root` (migration `096`).
 
-Pod bundles containing service definitions are refused by bootstrap; their service path
-requires a stable spec directory. Direct spec bootstrap has separate service prelaunch
+Bootstrap refuses a pod bundle with service definitions (`services_unsupported`) unless the
+`bundle.services_enabled` setting is on (default off) and a target root is given. With both,
+create carries the Compose file. Apply needs Docker Compose v2 and stops with
+`compose_missing`, before writing the target, when it's absent. Plan mode runs the target
+checks without copying and reports a `services_plan` stage. Direct spec bootstrap has separate service prelaunch
 handling. See [agent-spec-and-startup.md](agent-spec-and-startup.md) for instantiation.
 
 ## GitHub folder links and the bundle check
@@ -264,7 +274,7 @@ routes each kind independently. When it runs depends on the bundle schema:
 | `workflow_specs` | `workflows/` beneath the resolved `workspaceSpecsRoot`. If that setting is empty, this kind is recorded as a routing failure. |
 | `context_packs` | The configured `context.root`, matching context-library discovery. |
 | `agent_images` | The OpenRig `agent-images` root; declarations address image directories containing a manifest. |
-| `project` | Registered in the workspace catalog (`workspace.catalog_path`) with the rig associated, and its files placed under `workspace.projects_root/<id>` (`registerBundleProject()` in `packages/daemon/src/domain/workspace/project-registration.ts`). A conflict changes nothing and is a routing failure. |
+| `project` | Registered in the workspace catalog (`workspace.catalog_path`) with the rig associated, and its files placed under `workspace.projects_root/<id>` (`registerBundleProject()` in `packages/daemon/src/domain/workspace/project-registration.ts`). A conflict changes nothing and is a routing failure, and stops the launch when a member's `cwd` names that project. |
 
 Context packs are never merged into an installed pack of the same name: an identical one is
 reported as `already_installed`, a different one is kept unchanged as `kept_existing`. After
@@ -274,9 +284,13 @@ failure.
 The per-kind implementations are the `bundle-skills-router.ts`, `bundle-plugins-router.ts`,
 `bundle-workflow-specs-router.ts`, `bundle-context-packs-router.ts` and
 `bundle-agent-images-router.ts` files under `packages/daemon/src/domain/`. Routing is best
-effort in both cases: the hook always lets the launch continue, and a failure never rolls back
-or fails the install. Failures appear in the result's `routingFailures` and `warnings`, in a
-`route_bundle_contents` stage for the hook, and in the install audit record.
+effort in both cases, with one exception: when a member's `cwd` names the carried project
+(`${project:<id>}`) and that project doesn't register, the hook stops the launch with
+`project_cwd_failed`. Otherwise a failure never stops the launch, rolls back or fails the
+install. Failures appear in the result's `routingFailures` and `warnings`, in a
+`route_bundle_contents` stage for the hook, and, for installs through `/api/bundles/install`
+(`rig bundle install`, `rig bootstrap <archive>`, a GitHub link through `rig up`), in the
+install audit record.
 
 Install audit records are appended best effort to `bundle-audit.jsonl` under the OpenRig
 home; the history endpoint reads that audit. Bootstrap run state and action journals are

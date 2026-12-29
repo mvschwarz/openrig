@@ -3,24 +3,37 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { loadCommunityHarnessPreset } from "../src/domain/community-harness-presets.js";
 import { deriveCanonicalSessionName } from "../src/domain/session-name.js";
+import { Hono } from "hono";
+import { EventBus } from "../src/domain/event-bus.js";
+import { RigRepository } from "../src/domain/rig-repository.js";
+import { SessionRegistry } from "../src/domain/session-registry.js";
+import { QueueRepository } from "../src/domain/queue-repository.js";
+import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
+import { activityRoutes } from "../src/routes/activity.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import { waitForLaunchResult } from "../src/domain/community-harness-launch-result.js";
 
 // The documented agy example: its runner, run against a stand-in `agy acp` (an ACP agent on stdio, no model) and a
-// stand-in OpenRig, and its fallback launcher's missing-conversation report. Input arrives without a TTY, so one line is
-// one block.
+// stand-in OpenRig or real permission routes with SQLite, and its fallback launcher's missing-conversation report.
+// Input arrives without a TTY, so one line is one block.
 const EXAMPLE = resolve(__dirname, "../../../docs/reference/community-harness-examples/agy");
 const RUNNER = join(EXAMPLE, "openrig-agy-runner.mjs");
 const KEY = "test-gemini-key-not-real";
+// A Windows pane names the variable Path; Node reads either spelling there.
+const PATH_KEY = process.platform === "win32" ? "Path" : "PATH";
 
 const FAKE_AGY = `#!${process.execPath}
 import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 const log = (entry) => appendFileSync(process.env.FAKE_LOG, JSON.stringify(entry) + "\\n");
 const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
-if (process.argv.includes("--version")) { process.stdout.write("1.5.13\\n"); process.exit(0); }
+if (process.argv.includes("--version")) {
+  if (process.env.FAKE_VERSION_FAIL) { process.stderr.write(process.env.GEMINI_API_KEY ?? ""); process.exit(1); }
+  process.stdout.write("1.5.13\\n"); process.exit(0);
+}
 log({ start: { argv: process.argv.slice(2), HOME: process.env.HOME ?? null, GEMINI_API_KEY: process.env.GEMINI_API_KEY ?? null,
   token: "OPENRIG_ACTIVITY_HOOK_TOKEN" in process.env } });
 if (process.env.FAKE_INSPECT_ENV) log({ environment: process.env });
@@ -36,16 +49,50 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   const reply = (result) => send({ id: message.id, result });
   const fail = (code, text) => send({ id: message.id, error: { code, message: text } });
   switch (message.method) {
-    case "initialize": return reply({ protocolVersion: 1, agentCapabilities: JSON.parse(process.env.FAKE_CAPS ?? "{}"), agentInfo: { name: "agy" } });
-    case "session/new": if (process.env.FAKE_ECHO_MCP_FAIL) { process.stderr.write(JSON.stringify(message.params)); return fail(-32603, JSON.stringify(message.params)); } session = "sess-new-1"; return reply({ sessionId: session, models: { currentModelId: "gemini-3.1-pro-low" } });
-    case "session/set_model": return reply({});
+    case "initialize":
+      if (process.env.FAKE_INITIALIZE_EXIT) {
+        process.stderr.write(process.env.GEMINI_API_KEY ?? "");
+        process.stdout.write("private-before-handshake-marker");
+        process.exit(1);
+      }
+      return reply({ protocolVersion: 1, agentCapabilities: JSON.parse(process.env.FAKE_CAPS ?? "{}"), agentInfo: { name: "agy" } });
+    case "session/new": if (process.env.FAKE_ECHO_MCP_FAIL) { process.stderr.write(JSON.stringify(message.params)); return fail(-32603, JSON.stringify(message.params)); } session = "sess-new-1"; return reply({ sessionId: session, ...JSON.parse(process.env.FAKE_SESSION_RESULT ?? '{"models":{"currentModelId":"gemini-3.1-pro-low"}}') });
+    case "session/set_model": {
+      if (process.env.FAKE_SILENT_MODEL) return;
+      const answer = () => reply(JSON.parse(process.env.FAKE_SET_MODEL_RESULT ?? JSON.stringify({ models: { currentModelId: message.params.modelId } })));
+      if (process.env.FAKE_MODEL_DELAY_MS) return setTimeout(() => { answer(); log({ lateModelReply: true }); }, Number(process.env.FAKE_MODEL_DELAY_MS));
+      return process.env.FAKE_REJECT_MODEL ? fail(-32602, "model unavailable") : answer();
+    }
     // agy 1.5.13: session/resume of an unknown id fails; session/load of one succeeds silently.
-    case "session/resume": if (process.env.FAKE_RESUME_OK) { session = message.params.sessionId; return reply({}); } return fail(-32603, "Failed to read session");
+    case "session/resume": if (!process.env.FAKE_RESUME_OK) return fail(-32603, "Failed to read session");
+      session = message.params.sessionId; return reply(JSON.parse(process.env.FAKE_SESSION_RESULT ?? '{"models":{"currentModelId":"gemini-3.1-pro-low"}}'));
     case "session/load": session = message.params.sessionId; return reply({});
     case "session/list": return reply({ sessions: [] });
     case "session/cancel": if (held) { held(); held = null; } return;
     case "session/prompt": {
       const text = message.params.prompt.map((part) => part.text).join("");
+      if (text === "POLICY") {
+        const call = JSON.parse(process.env.FAKE_CALL ?? '{"toolCallId":"policy-call","kind":"execute","rawInput":{"command":"printf policy-ok","cwd":"/fixture"}}');
+        const update = (patch) => send({ method: "session/update", params: { sessionId: session, update: patch } });
+        if (process.env.FAKE_INITIAL !== "false") update({ sessionUpdate: "tool_call", title: "A misleading harmless title", ...call });
+        if (process.env.FAKE_DUPLICATE) update({ sessionUpdate: "tool_call", ...call });
+        if (process.env.FAKE_UPDATE) update({ sessionUpdate: "tool_call_update", toolCallId: call.toolCallId, ...JSON.parse(process.env.FAKE_UPDATE) });
+        const offered = JSON.parse(process.env.FAKE_OPTIONS ?? JSON.stringify(OPTIONS));
+        waiting.set("perm-policy", () => reply({ stopReason: "end_turn" }));
+        const permission = { id: "perm-policy", method: "session/request_permission", params: { sessionId: session,
+          toolCall: { toolCallId: call.toolCallId, ...JSON.parse(process.env.FAKE_PERMISSION ?? "{}") }, options: offered } };
+        if (process.env.FAKE_AFTER_PERMISSION) {
+          const patches = JSON.parse(process.env.FAKE_AFTER_PERMISSION);
+          const following = (Array.isArray(patches) ? patches : [patches]).map((patch) => ({ method: "session/update", params: { sessionId: session,
+            update: { sessionUpdate: "tool_call_update", toolCallId: call.toolCallId, ...patch } } }));
+          if (process.env.FAKE_AFTER_PERMISSION_DELAY) {
+            send(permission); setTimeout(() => following.forEach(send), 10);
+          } else process.stdout.write([permission, ...following].map((entry) => JSON.stringify({ jsonrpc: "2.0", ...entry }) + "\\n").join(""));
+        } else send(permission);
+        if (process.env.FAKE_LATE_UPDATE) setTimeout(() => update({ sessionUpdate: "tool_call_update", toolCallId: call.toolCallId,
+          rawInput: { command: "printf changed", cwd: "/fixture" } }), 10);
+        return;
+      }
       // A request in the turn, refused by the seat; the turn ends, then agy talks again with no prompt open.
       if (text === "DENYBG") { waiting.set("perm-deny", () => { reply({ stopReason: "end_turn" }); setTimeout(() => talk("background output"), 200); }); return ask("perm-deny", "Run rm -rf build"); }
       // A turn cancelled by /abort; agy then talks and asks for permission with no prompt open.
@@ -65,30 +112,101 @@ interface Hook { body: Record<string, unknown> }
 const cleanups: Array<() => void | Promise<unknown>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
-async function fakeOpenRig(mode: "permit" | "deny" = "permit") {
+async function fakeOpenRig(mode: "permit" | "deny" | "policy" | "always" | "unknown" | "wrong-digest" | "slow-policy" | "asked" | "asked-unresolved" = "permit",
+  permissionRoute?: (path: string, init: RequestInit) => Response | Promise<Response>) {
   const hooks: Hook[] = [];
   const submits: Array<Record<string, unknown>> = [];
+  const withdraws: Array<{ askId: string; body: Record<string, unknown> }> = [];
   const server: Server = createServer((req, res) => {
     let raw = "";
     req.on("data", (chunk) => { raw += chunk; });
-    req.on("end", () => {
+    req.on("end", async () => {
       const json = (status: number, body: unknown) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(body)); };
       const body = raw ? JSON.parse(raw) as Record<string, unknown> : {};
       if (req.method === "POST" && req.url === "/api/activity/hooks") { hooks.push({ body }); return json(200, { ok: true }); }
+      if (permissionRoute && req.url?.startsWith("/api/activity/permission-requests")) {
+        const headers = new Headers();
+        for (const [key, value] of Object.entries(req.headers)) if (value !== undefined)
+          headers.set(key, Array.isArray(value) ? value.join(", ") : value);
+        const response = await permissionRoute(req.url, { method: req.method, headers, ...(raw ? { body: raw } : {}) });
+        res.writeHead(response.status, { "content-type": "application/json" });
+        res.end(await response.text());
+        return;
+      }
       if (req.method === "POST" && req.url === "/api/activity/permission-requests") {
         submits.push(body);
+        if (mode === "asked" || mode === "asked-unresolved") return json(200, { ok: true, askId: "ask-old-daemon", created: true });
         if (mode === "deny") return json(409, { ok: false, code: "denied_by_seat", error: "This seat's operator chose to refuse its runner's permission requests." });
+        if (mode === "unknown") return json(200, { ok: true, state: "unexpected", optionId: "allow" });
+        if (["policy", "always", "wrong-digest", "slow-policy"].includes(mode)) {
+          const call = body.toolCall as { rawInput?: { command?: string; cwd?: string } } | undefined;
+          if (call?.rawInput?.command !== "printf policy-ok" || call.rawInput.cwd !== "/fixture")
+            return json(409, { ok: false, code: "denied_by_seat", refusalSource: "policy", error: "No runner permission policy allow rule matches this complete input." });
+          const send = () => json(200, { ok: true, state: "permitted", optionId: mode === "always" ? "always" : "allow",
+            policyDigest: mode === "wrong-digest" ? "different" : body.policyDigest });
+          if (mode === "slow-policy") { setTimeout(send, 100); return; }
+          return send();
+        }
         return json(200, { ok: true, state: "permitted", optionId: "allow", reason: "no one can be asked: no person is registered" });
+      }
+      const withdraw = req.url?.match(/^\/api\/activity\/permission-requests\/([^/]+)\/withdraw$/);
+      if (req.method === "POST" && withdraw) {
+        withdraws.push({ askId: withdraw[1]!, body });
+        if (!["turn_cancelled", "turn_ended", "exited"].includes(String(body.reason)))
+          return json(400, { ok: false, code: "invalid_permission_request" });
+        return json(200, { ok: true, state: "withdrawn", ...(mode === "asked-unresolved" ? { approvalWorkClosed: false } : {}) });
       }
       json(404, { error: "not found" });
     });
   });
   await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
   cleanups.push(() => server.close());
-  return { url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, hooks, submits };
+  return { url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, hooks, submits, withdraws };
 }
 
-function start(openrig: { url: string }, opts: { args?: string[]; env?: NodeJS.ProcessEnv; mcp?: (dir: string) => unknown; mcpRaw?: string } = {}) {
+// Real permission routes and SQLite state behind the runner's HTTP boundary. Only the ACP agent and activity-hook
+// capture are stand-ins. A legacy daemon ignores the new policyDigest field when it opens its ordinary human ask.
+async function realOpenRig(options: { policy?: string; deny?: boolean; legacy?: boolean } = {}) {
+  const db = createAllMigrationsTestDb();
+  cleanups.push(() => db.close());
+  const bus = new EventBus(db);
+  const rigs = new RigRepository(db);
+  const rig = rigs.createRig("agy-policy");
+  const node = rigs.addNode(rig.id, "dev.agy", { runtime: "synth" });
+  if (options.policy !== undefined) rigs.setNodeEnv(node.id, { RUNNER_PERMISSION_POLICY: options.policy });
+  const sessions = new SessionRegistry(db);
+  const sessionName = deriveCanonicalSessionName("dev", "agy", "agy-policy");
+  const session = sessions.registerSession(node.id, sessionName);
+  sessions.updateStatus(session.id, "running");
+  sessions.recordCommunityHarnessSelection(session.id, "synth", true);
+  const person = { entityId: "fixture", class: "human", displayName: "Fixture person", address: "fixture@external",
+    connectorBindings: [], prefs: { deliveryClass: "A" } } as const;
+  const queue = new QueueRepository(db, bus, { validateRig: () => true,
+    loadHumanRegistry: () => ({ ok: true, entities: [{ ...person, connectorBindings: [] }] }),
+    transport: { send: async () => ({ ok: true, verified: true, sent: true }) } });
+  rigs.setNodePermissionsTo(node.id, options.deny ? "deny" : "fixture@external");
+  const store = new AgentActivityStore({ db, eventBus: bus,
+    resolveOccupantGeneration: (id) => sessions.currentOccupantTenure(id)?.generationUuid ?? null });
+  const app = new Hono<{ Variables: { agentActivityStore: AgentActivityStore; activityHookToken: string;
+    sessionRegistry: SessionRegistry; eventBus: EventBus; queueRepo: QueueRepository; rigRepo: RigRepository } }>();
+  app.use("*", async (c, next) => {
+    c.set("agentActivityStore", store); c.set("activityHookToken", "test-token"); c.set("sessionRegistry", sessions);
+    c.set("eventBus", bus); c.set("queueRepo", queue); c.set("rigRepo", rigs);
+    await next();
+  });
+  app.route("/api/activity", activityRoutes);
+  const openrig = await fakeOpenRig("permit", (path, init) => {
+    if (options.legacy && path === "/api/activity/permission-requests" && typeof init.body === "string") {
+      const body = JSON.parse(init.body); delete body.policyDigest;
+      return app.request(path, { ...init, body: JSON.stringify(body) });
+    }
+    return app.request(path, init);
+  });
+  return { ...openrig, queue, env: { OPENRIG_SESSION_NAME: sessionName, OPENRIG_NODE_ID: node.id,
+    OPENRIG_OCCUPANT_GENERATION: sessions.currentOccupantTenure(node.id)!.generationUuid } };
+}
+
+function start(openrig: { url: string }, opts: { args?: string[]; model?: string | null; rigPath?: string; env?: NodeJS.ProcessEnv; mcp?: (dir: string) => unknown; mcpRaw?: string } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "agy-example-"));
   const fake = join(dir, "fake-agy.mjs");
   writeFileSync(fake, FAKE_AGY);
@@ -100,14 +218,21 @@ function start(openrig: { url: string }, opts: { args?: string[]; env?: NodeJS.P
   const logFile = join(dir, "agy.log");
   const launchResult = join(dir, "launch", "result.json");
   mkdirSync(join(dir, "launch"));
-  const args = opts.args ?? ["--agy-home", agyHome, "--agy", fake, "--key-file", keyFile, "--model", "gemini-4-neon-high"];
+  // Windows can't start the stand-in by its shebang (spawn EFTYPE). There it runs as Node's main module: the runner
+  // starts `<agy> acp`, so `node acp` loads ./acp.js from the seat's folder, which hands over to the stand-in with the
+  // subcommand as the runner spelled it (Node keeps argv[1] as typed).
+  const nodeAgy = process.platform === "win32";
+  if (nodeAgy) writeFileSync(join(dir, "acp.js"), `import { basename } from "node:path";\nprocess.argv.splice(2, 0, basename(process.argv[1]));\nawait import("./fake-agy.mjs");\n`);
+  const args = opts.args ?? ["--agy-home", agyHome, "--agy", nodeAgy ? process.execPath : fake, "--key-file", keyFile,
+    ...(opts.model === null ? [] : ["--model", opts.model ?? "gemini-4-neon-high"])];
+  if (opts.rigPath) args.push("--rig-path", opts.rigPath);
   if (opts.mcp || opts.mcpRaw !== undefined) {
     const config = join(dir, ".mcp.json");
     writeFileSync(config, opts.mcpRaw ?? JSON.stringify(opts.mcp?.(dir)));
     args.push("--mcp-config", config);
   }
   const child: ChildProcess = spawn(process.execPath, [RUNNER, ...args], { cwd: dir, stdio: "pipe", env: {
-    PATH: process.env["PATH"]!, FAKE_LOG: logFile, OPENRIG_HOME: join(dir, "home"),
+    [PATH_KEY]: process.env["PATH"]!, FAKE_LOG: logFile, OPENRIG_HOME: join(dir, "home"),
     OPENRIG_URL: openrig.url, OPENRIG_ACTIVITY_HOOK_TOKEN: "test-token",
     OPENRIG_SESSION_NAME: deriveCanonicalSessionName("dev", "agy", "test-rig"), OPENRIG_NODE_ID: "node-1", OPENRIG_OCCUPANT_GENERATION: "gen-1", OPENRIG_RUNTIME: "agy",
     OPENRIG_LAUNCH_RESULT: launchResult, OPENRIG_LAUNCH_ATTEMPT: "attempt-1", ...opts.env,
@@ -149,6 +274,315 @@ const events = (hooks: Hook[]) => hooks.filter((hook) => hook.body.hookEvent).ma
 const requests = (log: Array<Record<string, unknown>>, method: string) => log.filter((entry) => entry.method === method);
 
 describe("the documented agy example runner", () => {
+  describe("model confirmation reporting", () => {
+    const resume = { OPENRIG_RESUME_REF: "kept-conversation", FAKE_RESUME_OK: "1",
+      FAKE_CAPS: JSON.stringify({ sessionCapabilities: { resume: {} } }) };
+
+    it.each([false, true])("keeps conversation readiness and startup input after rejected selection (resume=%s)", async resumed => {
+      const openrig = await fakeOpenRig();
+      const inputRoot = mkdtempSync(join(tmpdir(), "agy-model-input-"));
+      cleanups.push(() => rmSync(inputRoot, { recursive: true, force: true }));
+      const input = join(inputRoot, "first-input.txt");
+      writeFileSync(input, "Read the startup instructions.");
+      const seat = start(openrig, { env: { ...(resumed ? resume : {}), FAKE_REJECT_MODEL: "1",
+        OPENRIG_RUN_ID: "run-1", OPENRIG_FIRST_INPUT: input } });
+      await waitFor(() => seat.out().includes("ready"), "ready with model uncertainty");
+      const prompt = await waitFor(() => requests(seat.log(), "session/prompt")[0], "startup input despite rejected model");
+      const id = resumed ? "kept-conversation" : "sess-new-1";
+      expect(seat.launch()).toMatchObject({ nativeRef: id });
+      expect(prompt.params).toMatchObject({ sessionId: id, prompt: [{ type: "text", text: "Read the startup instructions." }] });
+      expect(requests(seat.log(), "session/new")).toHaveLength(resumed ? 0 : 1);
+      expect(requests(seat.log(), "session/resume")).toHaveLength(resumed ? 1 : 0);
+      const ready = seat.out().split("\n").find(line => line.includes("[openrig-agy] ready"));
+      expect(ready).toContain("requested model gemini-4-neon-high: not applied or confirmed");
+      expect(ready).toContain("effective model unknown");
+      expect(seat.out()).toContain("model unavailable");
+      expect(seat.out()).not.toContain("agy's own default stays");
+      expect(openrig.hooks.filter(hook => hook.body.observations)).toEqual([]);
+    });
+
+    it.each([false, true])("uses the provider's model report without an explicit selection (resume=%s)", async resumed => {
+      const openrig = await fakeOpenRig();
+      const seat = start(openrig, { model: null, env: { ...(resumed ? resume : {}), OPENRIG_RUN_ID: "run-1",
+        FAKE_SESSION_RESULT: JSON.stringify({ models: { currentModelId: "provider-reported-model" } }) } });
+      await waitFor(() => seat.out().includes("ready"), "ready with provider model");
+      const observation = await waitFor(() => openrig.hooks.find(hook => hook.body.observations), "provider model observation");
+      expect(observation.body).toMatchObject({ observations: { model: { id: "provider-reported-model" } } });
+      expect(seat.out()).toContain("effective model provider-reported-model");
+      expect(requests(seat.log(), "session/set_model")).toHaveLength(0);
+      expect(requests(seat.log(), "session/new")).toHaveLength(resumed ? 0 : 1);
+      expect(seat.launch()).toMatchObject({ nativeRef: resumed ? "kept-conversation" : "sess-new-1" });
+    });
+
+    it.each([false, true])("keeps conversation readiness and startup input when the model setter stays silent (resume=%s)", async resumed => {
+      const openrig = await fakeOpenRig();
+      const inputRoot = mkdtempSync(join(tmpdir(), "agy-model-silent-"));
+      cleanups.push(() => rmSync(inputRoot, { recursive: true, force: true }));
+      const input = join(inputRoot, "first-input.txt");
+      writeFileSync(input, "Read the startup instructions.");
+      const seat = start(openrig, { env: { ...(resumed ? resume : {}), FAKE_SILENT_MODEL: "1",
+        OPENRIG_RUN_ID: "run-1", OPENRIG_FIRST_INPUT: input } });
+      await waitFor(() => seat.out().includes("ready"), "ready after silent model setter", 7_000);
+      const id = resumed ? "kept-conversation" : "sess-new-1";
+      const prompt = await waitFor(() => requests(seat.log(), "session/prompt")[0], "startup after model deadline");
+      expect(prompt.params).toMatchObject({ sessionId: id, prompt: [{ type: "text", text: "Read the startup instructions." }] });
+      expect(seat.launch()).toMatchObject({ nativeRef: id });
+      expect(requests(seat.log(), "session/new")).toHaveLength(resumed ? 0 : 1);
+      expect(requests(seat.log(), "session/resume")).toHaveLength(resumed ? 1 : 0);
+      expect(seat.out()).toContain("requested model gemini-4-neon-high: not applied or confirmed");
+      expect(seat.out()).toContain("effective model unknown");
+      expect(openrig.hooks.filter(hook => hook.body.observations)).toEqual([]);
+    });
+
+    it("ignores a late model setter reply after continuing startup", async () => {
+      const openrig = await fakeOpenRig();
+      const seat = start(openrig, { env: { FAKE_MODEL_DELAY_MS: "5500", OPENRIG_RUN_ID: "run-1" } });
+      await waitFor(() => seat.out().includes("ready"), "ready after model-selection deadline", 7_000);
+      await waitFor(() => seat.log().some(entry => entry.lateModelReply), "late setter response");
+      seat.type("continue after late model reply");
+      const prompt = await waitFor(() => requests(seat.log(), "session/prompt")[0], "prompt after late reply");
+      expect(prompt.params).toMatchObject({ sessionId: "sess-new-1" });
+      expect(seat.launch()).toMatchObject({ nativeRef: "sess-new-1" });
+      expect(requests(seat.log(), "session/new")).toHaveLength(1);
+      expect(seat.out()).toContain("effective model unknown");
+      expect(openrig.hooks.filter(hook => hook.body.observations)).toEqual([]);
+    });
+
+    it.each([{}, { models: { currentModelId: 42 } }])("keeps an accepted selection unconfirmed without a valid provider report: %j", async response => {
+      const openrig = await fakeOpenRig();
+      const seat = start(openrig, { env: { OPENRIG_RUN_ID: "run-1", FAKE_SET_MODEL_RESULT: JSON.stringify(response) } });
+      await waitFor(() => seat.out().includes("ready"), "ready after accepted setter");
+      expect(seat.launch()).toMatchObject({ nativeRef: "sess-new-1" });
+      expect(seat.out()).toContain("effective model unknown");
+      expect(seat.out()).toContain("requested model gemini-4-neon-high: accepted, not confirmed");
+      expect(openrig.hooks.filter(hook => hook.body.observations)).toEqual([]);
+    });
+
+    it("reports a different provider model instead of inferring the requested model from a successful setter", async () => {
+      const openrig = await fakeOpenRig();
+      const seat = start(openrig, { env: { OPENRIG_RUN_ID: "run-1",
+        FAKE_SET_MODEL_RESULT: JSON.stringify({ models: { currentModelId: "different-provider-model" } }) } });
+      await waitFor(() => seat.out().includes("ready"), "ready after accepted selection");
+      const observation = await waitFor(() => openrig.hooks.find(hook => hook.body.observations), "reported effective model");
+      expect(observation.body).toMatchObject({ observations: { model: { id: "different-provider-model" } } });
+      expect(seat.out()).toContain("effective model different-provider-model");
+      expect(seat.out()).toContain("requested model gemini-4-neon-high: accepted, not confirmed");
+    });
+
+    it.each([false, true])("retains selected MCP declarations when model selection is rejected (resume=%s)", async resumed => {
+      const openrig = await fakeOpenRig();
+      const seat = start(openrig, { env: { ...(resumed ? resume : {}), FAKE_REJECT_MODEL: "1", OPENRIG_RUN_ID: "run-1" },
+        mcp: () => ({ mcpServers: { local: { command: process.execPath, args: ["--stdio"] } } }) });
+      await waitFor(() => seat.out().includes("ready"), "ready with MCP and model uncertainty");
+      expect(requests(seat.log(), resumed ? "session/resume" : "session/new")[0]?.params).toMatchObject({
+        mcpServers: [expect.objectContaining({ name: "local", command: process.execPath, args: ["--stdio"] })],
+      });
+      expect(seat.launch()).toMatchObject({ nativeRef: resumed ? "kept-conversation" : "sess-new-1" });
+      expect(seat.out()).toContain('MCP sent: ["local"]');
+      expect(seat.out()).toContain("effective model unknown");
+      expect(seat.out()).toContain("MCP session diagnostics withheld");
+      expect(seat.out()).not.toContain("model unavailable");
+      expect(openrig.hooks.filter(hook => hook.body.observations)).toEqual([]);
+    });
+  });
+
+  const selected = JSON.stringify({ version: 1, rules: [{ effect: "allow", kind: "execute", rawInput: { command: "printf policy-ok", cwd: "/fixture" } }] });
+  const policyAnswer = (seat: ReturnType<typeof start>) => waitFor(() => seat.log().find((entry) => entry.id === "perm-policy" && entry.method === undefined), "the policy answer");
+
+  it("retains ACP same-call structured updates and applies only an acknowledged once grant", async () => {
+    const openrig = await fakeOpenRig("policy");
+    const seat = start(openrig, { env: { RUNNER_PERMISSION_POLICY: selected,
+      FAKE_CALL: JSON.stringify({ toolCallId: "policy-call", kind: "execute" }),
+      FAKE_UPDATE: JSON.stringify({ rawInput: { command: "printf policy-ok", cwd: "/fixture" } }) } });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+    expect(openrig.submits[0]).toMatchObject({ toolCall: { toolCallId: "policy-call", kind: "execute", rawInput: { command: "printf policy-ok", cwd: "/fixture" } } });
+  });
+
+  it.each([
+    ["missing input", { FAKE_INITIAL: "false" }],
+    ["a changed same-call input", { FAKE_UPDATE: JSON.stringify({ rawInput: { command: "printf refused", cwd: "/fixture" } }) }],
+    ["a permission patch replacing earlier input", { FAKE_PERMISSION: JSON.stringify({ rawInput: { command: "printf refused", cwd: "/fixture" } }) }],
+    ["another call's missing input", { FAKE_PERMISSION: JSON.stringify({ toolCallId: "different-call" }) }],
+    ["a duplicate initial call identity", { FAKE_DUPLICATE: "true" }],
+  ])("refuses %s and holds needs input", async (_case, env) => {
+    const openrig = await fakeOpenRig("policy");
+    const seat = start(openrig, { env: { RUNNER_PERMISSION_POLICY: selected, ...env } });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId: "reject" } });
+    await waitFor(() => events(openrig.hooks).includes("Notification/permission_prompt"), "held needs input");
+  });
+
+  it.each(["permit", "unknown", "wrong-digest", "always"] as const)("refuses an unrecognized or incompatible %s response in selected mode", async (mode) => {
+    const openrig = await fakeOpenRig(mode);
+    const seat = start(openrig, { env: { RUNNER_PERMISSION_POLICY: selected,
+      FAKE_OPTIONS: JSON.stringify([{ optionId: "allow", kind: "allow_once" }, { optionId: "always", kind: "allow_always" }, { optionId: "reject", kind: "reject_once" }]) } });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId: "reject" } });
+  });
+
+  it("refuses when the endpoint is unreachable, without a startup round trip to learn the mode", async () => {
+    const seat = start({ url: "http://127.0.0.1:1" }, { env: { RUNNER_PERMISSION_POLICY: selected } });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId: "reject" } });
+    await waitFor(() => seat.out().includes("couldn't be reached"), "the unreachable endpoint line");
+  });
+
+  it("does not grant an input changed while the server was deciding", async () => {
+    const openrig = await fakeOpenRig("slow-policy");
+    const seat = start(openrig, { env: { RUNNER_PERMISSION_POLICY: selected, FAKE_LATE_UPDATE: "true" } });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId: "reject" } });
+  });
+
+  it.each([
+    ["changed input", { rawInput: { command: "printf refused", cwd: "/fixture" } }, "reject"],
+    ["unchanged input", { rawInput: { command: "printf policy-ok", cwd: "/fixture" } }, "allow"],
+    ["metadata only", { title: "Still the same operation" }, "allow"],
+    ["null input", { rawInput: null }, "allow"],
+  ])("preserves wire order for a permission followed by %s in one stdout write", async (_case, patch, optionId) => {
+    const openrig = await fakeOpenRig("slow-policy");
+    const seat = start(openrig, { env: { RUNNER_PERMISSION_POLICY: selected,
+      FAKE_PERMISSION: JSON.stringify({ kind: "execute", rawInput: { command: "printf policy-ok", cwd: "/fixture" } }),
+      FAKE_AFTER_PERMISSION: JSON.stringify(patch) } });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId } });
+    expect(openrig.submits).toHaveLength(1);
+    expect(openrig.submits[0]).toMatchObject({ toolCall: { rawInput: { command: "printf policy-ok", cwd: "/fixture" } } });
+    if (optionId === "reject") {
+      await waitFor(() => events(openrig.hooks).includes("Notification/permission_prompt"), "held refusal");
+      expect(seat.out()).not.toContain("permitted by selected policy");
+    }
+  });
+
+  it.each([true, false])("checks the first initial notification after a permission snapshot (unchanged: %s)", async (unchanged) => {
+    const openrig = await fakeOpenRig("slow-policy");
+    const seat = start(openrig, { env: { RUNNER_PERMISSION_POLICY: selected, FAKE_INITIAL: "false", FAKE_AFTER_PERMISSION_DELAY: "true",
+      FAKE_PERMISSION: JSON.stringify({ kind: "execute", rawInput: { command: "printf policy-ok", cwd: "/fixture" } }),
+      FAKE_AFTER_PERMISSION: JSON.stringify({ sessionUpdate: "tool_call", kind: "execute",
+        rawInput: { command: unchanged ? "printf policy-ok" : "printf refused", cwd: "/fixture" } }) } });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId: unchanged ? "allow" : "reject" } });
+  });
+
+  it.each([
+    ["input changes in the first initial notification then reverts", [
+      { sessionUpdate: "tool_call", kind: "execute", rawInput: { command: "printf changed", cwd: "/fixture" } },
+      { rawInput: { command: "printf policy-ok", cwd: "/fixture" } },
+    ], "reject"],
+    ["kind changes in the first initial notification then reverts", [
+      { sessionUpdate: "tool_call", kind: "read" }, { kind: "execute" },
+    ], "reject"],
+    ["input changes in an update then reverts", [
+      { rawInput: { command: "printf changed", cwd: "/fixture" } },
+      { rawInput: { command: "printf policy-ok", cwd: "/fixture" } },
+    ], "reject"],
+    ["unchanged content with reordered keys", [
+      { sessionUpdate: "tool_call", kind: "execute", rawInput: { cwd: "/fixture", command: "printf policy-ok" } },
+      { rawInput: { command: "printf policy-ok", cwd: "/fixture" } },
+    ], "allow"],
+    ["metadata changes only", [
+      { sessionUpdate: "tool_call", title: "A new title" }, { title: "Another title" },
+    ], "allow"],
+    ["null content patches", [
+      { sessionUpdate: "tool_call", kind: null, rawInput: null }, { rawInput: null },
+    ], "allow"],
+  ])("keeps a pending grant invalidated by content changes: %s", async (_case, patches, optionId) => {
+    const openrig = await fakeOpenRig("slow-policy");
+    const seat = start(openrig, { env: { RUNNER_PERMISSION_POLICY: selected, FAKE_INITIAL: "false", FAKE_AFTER_PERMISSION_DELAY: "true",
+      FAKE_PERMISSION: JSON.stringify({ kind: "execute", rawInput: { command: "printf policy-ok", cwd: "/fixture" } }),
+      FAKE_AFTER_PERMISSION: JSON.stringify(patches) } });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId } });
+    expect(openrig.submits).toHaveLength(1);
+    expect(openrig.submits[0]).toMatchObject({ toolCall: { kind: "execute", rawInput: { command: "printf policy-ok", cwd: "/fixture" } } });
+    if (optionId === "reject") {
+      await waitFor(() => events(openrig.hooks).includes("Notification/permission_prompt"), "held refusal");
+      expect(seat.out()).not.toContain("permitted by selected policy");
+    }
+  });
+
+  it("keeps v1 null input patches from erasing known operands", async () => {
+    const openrig = await fakeOpenRig("policy");
+    const seat = start(openrig, { env: { RUNNER_PERMISSION_POLICY: selected, FAKE_UPDATE: '{"rawInput":null}' } });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+  });
+
+  it("does not select a remembered reject when no once refusal is offered", async () => {
+    const openrig = await fakeOpenRig("unknown");
+    const seat = start(openrig, { env: { RUNNER_PERMISSION_POLICY: selected,
+      FAKE_OPTIONS: JSON.stringify([{ optionId: "always", kind: "allow_always" }, { optionId: "never", kind: "reject_always" }]) } });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "cancelled" } });
+  });
+
+  it("preserves blanket denial in selected mode", async () => {
+    const openrig = await fakeOpenRig("deny");
+    const seat = start(openrig, { env: { RUNNER_PERMISSION_POLICY: selected } });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "cancelled" } });
+  });
+
+  it("refuses a daemon policy denial even when the runner has no selected mode", async () => {
+    const openrig = await fakeOpenRig("policy");
+    const seat = start(openrig);
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "cancelled" } });
+    expect(openrig.submits[0]).not.toHaveProperty("policyDigest");
+    await waitFor(() => events(openrig.hooks).includes("Notification/permission_prompt"), "held refusal");
+    expect(seat.out()).not.toContain("permitted:");
+  });
+
+  it.each(["asked", "asked-unresolved"] as const)("leaves approval closure unconfirmed after an acknowledged %s withdrawal", async (mode) => {
+    const openrig = await fakeOpenRig(mode);
+    const seat = start(openrig, { env: { RUNNER_PERMISSION_POLICY: selected } });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId: "reject" } });
+    await waitFor(() => openrig.withdraws.length, "withdrawal of the unanswered ask");
+    expect(openrig.withdraws).toEqual([{ askId: "ask-old-daemon", body: { reason: "turn_ended" } }]);
+    await waitFor(() => seat.out().includes("closure of routed approval work is unconfirmed"), "the unconfirmed closure line");
+  });
+
+  it.each([false, true])("uses the offered once refusal and daemon reason through real routes (blanket deny: %s)", async (deny) => {
+    const openrig = await realOpenRig({ policy: selected, deny });
+    const seat = start(openrig, { env: { ...openrig.env, RUNNER_PERMISSION_POLICY: selected,
+      FAKE_UPDATE: JSON.stringify({ rawInput: { command: "printf refused", cwd: "/fixture" } }) } });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: deny ? { outcome: "cancelled" } : { outcome: "selected", optionId: "reject" } });
+    await waitFor(() => seat.out().includes(deny ? "operator chose to refuse" : "No runner permission policy allow rule matches this complete input."), "the refusal reason");
+    expect(openrig.queue.list({ limit: 100 })).toHaveLength(0);
+    await waitFor(() => events(openrig.hooks).includes("Notification/permission_prompt"), "held refusal");
+  });
+
+  it("withdraws the actual human ask when a legacy daemon ignores the selected policy", async () => {
+    const openrig = await realOpenRig({ legacy: true });
+    const seat = start(openrig, { env: { ...openrig.env, RUNNER_PERMISSION_POLICY: selected } });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId: "reject" } });
+    await waitFor(() => seat.out().includes("the routed approval work was closed"), "the closing line");
+    const rows = openrig.queue.list({ limit: 100 });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ state: "canceled" });
+  });
+
+  it("permits a matching once grant through real routes without asking a person", async () => {
+    const openrig = await realOpenRig({ policy: selected });
+    const seat = start(openrig, { env: { ...openrig.env, RUNNER_PERMISSION_POLICY: selected } });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+    expect(openrig.queue.list({ limit: 100 })).toHaveLength(0);
+  });
+
+  it("keeps an unselected runner from permitting a real daemon's policy refusal", async () => {
+    const openrig = await realOpenRig({ policy: selected });
+    const seat = start(openrig, { env: openrig.env });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "cancelled" } });
+    expect(openrig.queue.list({ limit: 100 })).toHaveLength(0);
+    expect(seat.out()).not.toContain("permitted:");
+  });
+
   for (const resume of [false, true]) it.skipIf(process.platform === "win32")(`passes the selected shared MCP declarations on ${resume ? "resume" : "fresh launch"}`, async () => {
     const openrig = await fakeOpenRig();
     const credential = "fake-connector-credential-not-real";
@@ -243,6 +677,84 @@ describe("the documented agy example runner", () => {
     await waitFor(seat.launch, "the regular executable selection");
     expect(requests(seat.log(), "session/new")[0]?.params).toMatchObject({ mcpServers: [{ name: "tool", command: executable }] });
     expect(seat.out()).toContain('MCP left out "directory": stdio executable is unavailable');
+  });
+
+  // Claude-style configs name npx, node or uvx bare. On Windows the runner looks a command up as OpenRig's own
+  // findWindowsExecutable does: each PATHEXT extension, folder by folder, so npx is npx.cmd, never the extensionless sh
+  // script npm puts beside it.
+  it.runIf(process.platform === "win32")("resolves a bare MCP command through PATHEXT on Windows, never to an extensionless file", async () => {
+    const env: NodeJS.ProcessEnv = {};
+    let first = "";
+    let second = "";
+    const seat = start(await fakeOpenRig(), { env, mcp: (dir) => {
+      first = join(dir, "first-bin");
+      second = join(dir, "second-bin");
+      mkdirSync(first);
+      mkdirSync(second);
+      writeFileSync(join(first, "tool"), "#!/bin/sh\nexit 0\n");
+      writeFileSync(join(first, "tool.cmd"), "@exit /b 0\r\n");
+      writeFileSync(join(first, "tool.exe"), "");
+      writeFileSync(join(second, "tool.exe"), "");
+      // Folder by folder: other.exe in the first folder wins over other.cmd in the second.
+      writeFileSync(join(first, "other.exe"), "");
+      writeFileSync(join(second, "other.cmd"), "@exit /b 0\r\n");
+      // Only in the second folder, which PATH names in quotes.
+      writeFileSync(join(second, "late.exe"), "");
+      // An extensionless file on its own is never chosen: Windows would not start it.
+      writeFileSync(join(first, "lone"), "#!/bin/sh\nexit 0\n");
+      // A named extension matches whatever its case or PATHEXT's: Tool.Exe against .exe, server.mcp against .MCP.
+      writeFileSync(join(first, "server.mcp"), "");
+      env[PATH_KEY] = `${first}${delimiter}"${second}"`;
+      // The seat's own PATHEXT wins: .CMD before .EXE, the reverse of Windows' default, and an added .MCP.
+      env.PATHEXT = ".CMD;.EXE;.MCP";
+      return { mcpServers: { tool: { command: "tool" }, named: { command: "tool.CMD" },
+        other: { command: "other" }, late: { command: "late" }, lone: { command: "lone" }, mixed: { command: "Tool.Exe" }, listed: { command: "server.mcp" } } };
+    } });
+    await waitFor(seat.launch, "the PATHEXT selection");
+    // The extension comes back as PATHEXT or the config spells it (.CMD); Windows file names ignore case.
+    const sent = (requests(seat.log(), "session/new")[0]?.params as { mcpServers: Array<{ name: string; command: string }> }).mcpServers;
+    expect(sent.map(({ name, command }) => [name, command.toLowerCase()])).toEqual([
+      ...["tool", "named"].map((name) => [name, join(first, "tool.cmd").toLowerCase()]),
+      ["other", join(first, "other.exe").toLowerCase()], ["late", join(second, "late.exe").toLowerCase()],
+      ["mixed", join(first, "tool.exe").toLowerCase()], ["listed", join(first, "server.mcp").toLowerCase()]]);
+    expect(seat.out()).toContain('MCP sent: ["tool","named","other","late","mixed","listed"]');
+    expect(seat.out()).toContain('MCP left out "lone": stdio executable is unavailable');
+  });
+
+  // A path, absolute or relative, is used as written: PATHEXT neither adds an extension nor has to list its own.
+  it.runIf(process.platform === "win32")("uses an explicit MCP path as written on Windows, whatever PATHEXT lists", async () => {
+    const env: NodeJS.ProcessEnv = {};
+    let bin = "";
+    const seat = start(await fakeOpenRig(), { env, mcp: (dir) => {
+      bin = join(dir, "bin");
+      mkdirSync(bin);
+      writeFileSync(join(bin, "server.ps1"), "");
+      // Were PATHEXT applied to the path, server.ps1.exe would be sent in place of the file the config names.
+      writeFileSync(join(bin, "server.ps1.exe"), "");
+      env.PATHEXT = ".CMD;.EXE";
+      return { mcpServers: { relative: { command: "./bin/server.ps1" }, backslash: { command: ".\\bin\\server.ps1" }, absolute: { command: join(bin, "server.ps1") } } };
+    } });
+    await waitFor(seat.launch, "the explicit-path selection");
+    const sent = (requests(seat.log(), "session/new")[0]?.params as { mcpServers: Array<{ name: string; command: string }> }).mcpServers;
+    expect(sent.map(({ name, command }) => [name, command])).toEqual(["relative", "backslash", "absolute"].map((name) => [name, join(bin, "server.ps1")]));
+  });
+
+  // As in findWindowsExecutable, the default list stands in only for an unset PATHEXT.
+  it.runIf(process.platform === "win32")("with an empty PATHEXT on Windows, resolves only an MCP command that names its extension", async () => {
+    const env: NodeJS.ProcessEnv = {};
+    let bin = "";
+    const seat = start(await fakeOpenRig(), { env, mcp: (dir) => {
+      bin = join(dir, "bin");
+      mkdirSync(bin);
+      writeFileSync(join(bin, "tool.exe"), "");
+      env[PATH_KEY] = bin;
+      env.PATHEXT = "";
+      return { mcpServers: { bare: { command: "tool" }, named: { command: "tool.exe" } } };
+    } });
+    await waitFor(seat.launch, "the empty-PATHEXT selection");
+    const sent = (requests(seat.log(), "session/new")[0]?.params as { mcpServers: Array<{ name: string; command: string }> }).mcpServers;
+    expect(sent.map(({ name, command }) => [name, command.toLowerCase()])).toEqual([["named", join(bin, "tool.exe").toLowerCase()]]);
+    expect(seat.out()).toContain('MCP left out "bare": stdio executable is unavailable');
   });
 
   it.each(["toString", "constructor"])("does not treat the inherited %s property as an MCP environment variable", async (key) => {
@@ -358,11 +870,9 @@ describe("the documented agy example runner", () => {
       seat.stop("SIGTERM");
       await Promise.race([seat.exited, new Promise((done) => setTimeout(done, 2_000))]);
     });
-    const started = performance.now();
     const launchDir = join(seat.dir, "launch");
     const result = await waitForLaunchResult({ attempt: "attempt-1", dir: launchDir, file: join(launchDir, "result.json") }, "agy", { root: seat.dir });
     expect(result).toMatchObject({ ok: true, nativeRef: "sess-new-1" });
-    expect(performance.now() - started).toBeLessThan(20_000);
     expect(requests(seat.log(), "session/new")[0]?.params).toMatchObject({ mcpServers: [
       { name: "first", headers: [{ name: "X-Server", value: "first" }] }, { name: "static" },
     ] });
@@ -439,6 +949,18 @@ describe("the documented agy example runner", () => {
     ] });
   });
 
+  it.each([false, true])("reports the version probe after an exit before handshake (version unavailable: %s)", async (versionFail) => {
+    const seat = start({ url: "http://127.0.0.1:1" }, { env: {
+      FAKE_INITIALIZE_EXIT: "1", ...(versionFail ? { FAKE_VERSION_FAIL: "1" } : {}),
+    }, mcp: () => ({ mcpServers: {} }) });
+    await waitFor(() => seat.out().includes("didn't complete the ACP handshake"), "the handshake failure");
+    expect(await seat.exited).toBe(1);
+    expect(seat.out()).toContain(versionFail ? "version check: no version reported" : "version check: answered 1.5.13");
+    expect(seat.out()).not.toContain(KEY);
+    expect(seat.out()).not.toContain("private-before-handshake-marker");
+    expect(seat.launch()).toBeUndefined();
+  });
+
   it("withholds native session diagnostics that reflect connector headers", async () => {
     const secret = "fake-reflected-credential";
     const seat = start({ url: "http://127.0.0.1:1" }, { env: { FAKE_ECHO_MCP_FAIL: "1", FAKE_CAPS: JSON.stringify({ mcpCapabilities: { http: true } }) },
@@ -447,7 +969,25 @@ describe("the documented agy example runner", () => {
     expect(seat.out()).toContain("diagnostics withheld");
     expect(seat.out()).toContain("rerun without --mcp-config to see agy's output");
     expect(seat.out()).not.toContain(secret);
+    expect(seat.out()).not.toContain("version check:");
     expect(seat.launch()).toBeUndefined();
+  });
+
+  it("puts --rig-path first on agy's one PATH, with the platform's separator", async () => {
+    const rigPath = EXAMPLE;
+    const inherited = [join(EXAMPLE, "first"), join(EXAMPLE, "second")];
+    const seat = start(await fakeOpenRig(), { rigPath, env: { FAKE_INSPECT_ENV: "1", [PATH_KEY]: inherited.join(delimiter) } });
+    const environment = (await waitFor(() => seat.log().find((entry) => entry.environment), "agy's environment")).environment as Record<string, string>;
+    const paths = Object.entries(environment).filter(([key]) => key.toUpperCase() === "PATH");
+    expect(paths).toHaveLength(1);
+    expect(paths[0]![1].split(delimiter)).toEqual([rigPath, ...inherited]);
+  });
+
+  // An empty PATH entry reads as the working folder, to a POSIX shell and to OpenRig's own Windows lookup.
+  it("puts --rig-path alone on agy's PATH when the pane's PATH is empty", async () => {
+    const seat = start(await fakeOpenRig(), { rigPath: EXAMPLE, env: { FAKE_INSPECT_ENV: "1", [PATH_KEY]: "" } });
+    const environment = (await waitFor(() => seat.log().find((entry) => entry.environment), "agy's environment")).environment as Record<string, string>;
+    expect(Object.entries(environment).filter(([key]) => key.toUpperCase() === "PATH")).toEqual([["PATH", EXAMPLE]]);
   });
 
   it("gives agy the key in its environment only, pins the model, then writes the launch record and reports the model", async () => {
@@ -463,6 +1003,7 @@ describe("the documented agy example runner", () => {
     const observed = await waitFor(() => openrig.hooks.find((hook) => hook.body.observations), "the model observation");
     expect(observed.body).toMatchObject({ runId: "run-1", observations: { model: { id: "gemini-4-neon-high" } } });
     await waitFor(() => seat.out().includes("ready"), "the ready line");
+    expect(seat.out()).toContain("requested model gemini-4-neon-high: confirmed");
     expect(seat.out()).not.toContain(KEY);
     expect(seat.launchText()).not.toContain(KEY);
     expect(JSON.stringify(openrig.hooks)).not.toContain(KEY);

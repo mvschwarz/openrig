@@ -3,8 +3,9 @@
 // seat is permanently `already_bound`) is demonstrated inside the P5 pin against
 // the real NodeLauncher, so the committed RED models the runtime relation, not a
 // fixture of the author's imagination.
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from "vitest";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type Database from "better-sqlite3";
 import * as communityPresets from "../src/domain/community-harness-presets.js";
@@ -20,6 +21,8 @@ import { sessionsEarlierHandoverOriginSchema } from "../src/db/migrations/200_se
 import { PsProjectionService } from "../src/domain/ps-projection.js";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
 import { Reconciler } from "../src/domain/reconciler.js";
+import { wireTranscriptCaptureStops } from "../src/domain/transcript-capture.js";
+import { startTranscriptRotation, getActiveRotationCount, clearAllTranscriptRotationsForTest } from "../src/domain/transcript-rotation.js";
 import { KeepAliveSupervisor } from "../src/domain/keep-alive-supervisor.js";
 
 interface FakeTmux {
@@ -856,6 +859,69 @@ describe("SeatLifecycleService", () => {
         sessionStatus: "exited", intentionallyStopped: true,
       });
       expect(sessionRegistry.getBindingForNode(stopped.node.id)).toBeNull();
+    });
+  });
+
+  describe("stop when the seat's last session name has passed to another seat", () => {
+    /** A seat of its own rig, launched under `work`, the name an adoption left it with. */
+    function runUnderWork(rigName: string, opts?: { keepAlive?: boolean }) {
+      const seat = seatFixture(rigName, "dev.impl", opts);
+      db.prepare("UPDATE sessions SET session_name = 'work' WHERE id = ?").run(seat.session.id);
+      sessionRegistry.updateBinding(seat.node.id, { tmuxSession: "work" });
+      tmux.setAlive("work", true);
+      return seat;
+    }
+
+    // A detached or exited holder keeps its binding and can still have its terminal.
+    it.each(["running", "detached", "exited"])("refuses to stop the stopped seat again and leaves the other rig's %s terminal", async (status) => {
+      const first = runUnderWork("team-a");
+      expect(await service.stopSeat({ seatRef: "dev.impl@team-a", reason: "pause" })).toMatchObject({ ok: true, sessionName: "work" });
+      const second = runUnderWork("team-b");
+      sessionRegistry.updateStatus(second.session.id, status);
+
+      const again = await service.stopSeat({ seatRef: "dev.impl@team-a", reason: "pause again" });
+
+      expect(again).toMatchObject({ ok: false, code: "session_not_live", message: expect.stringContaining("team-b") });
+      expect(tmux.killed).toEqual(["work"]);
+      expect(sessionRegistry.getBindingForNode(second.node.id)).toMatchObject({ tmuxSession: "work" });
+      expect(db.prepare("SELECT status FROM sessions WHERE id = ?").get(second.session.id)).toEqual({ status });
+      expect(eventsOfType(db, "session.stopped")).toEqual([expect.objectContaining({ nodeId: first.node.id })]);
+      // The seat that holds the name now still stops under it.
+      expect(await service.stopSeat({ seatRef: "dev.impl@team-b", reason: "pause" })).toMatchObject({ ok: true, sessionName: "work" });
+    });
+
+    it.each(["node id", "pane id", "logical id"])("refuses when the old name is another seat's %s", async (kind) => {
+      const first = runUnderWork("team-a");
+      expect(await service.stopSeat({ seatRef: "dev.impl@team-a", reason: "pause" })).toMatchObject({ ok: true });
+      const other = seatFixture("team-b", kind === "logical id" ? "work" : "dev.impl");
+      const name = kind === "node id" ? other.node.id : kind === "pane id" ? "%7" : "work";
+      sessionRegistry.updateBinding(other.node.id, { tmuxPane: "%7" });
+      db.prepare("UPDATE sessions SET session_name = ? WHERE id = ?").run(name, first.session.id);
+      tmux.setAlive(name, true);
+
+      const again = await service.stopSeat({ seatRef: "dev.impl@team-a", reason: "pause again" });
+
+      expect(again).toMatchObject({ ok: false, code: "session_not_live", message: expect.stringContaining("team-b") });
+      expect(tmux.killed).toEqual(["work"]);
+    });
+
+    it("records a fallen keep_alive seat's stop without ending the terminal that took its name", async () => {
+      const first = runUnderWork("team-a", { keepAlive: true });
+      sessionRegistry.markDetached(first.session.id);
+      sessionRegistry.clearBinding(first.node.id);
+      runUnderWork("team-b");
+      const unwire = wireTranscriptCaptureStops(db, eventBus);
+      startTranscriptRotation(tmux.adapter, "work", path.join(os.tmpdir(), `openrig-passed-name-${first.node.id}.log`),
+        { lines: 20, pollIntervalMs: 30_000 });
+      onTestFinished(() => { unwire(); clearAllTranscriptRotationsForTest(); });
+
+      const result = await service.stopSeat({ seatRef: "dev.impl@team-a", reason: "keep it down" });
+      expect(getActiveRotationCount()).toBe(1);
+
+      expect(result).toMatchObject({ ok: true, alreadyDown: true, message: expect.stringContaining("team-b") });
+      expect(tmux.killed).toEqual([]);
+      expect(db.prepare("SELECT status, intentionally_stopped FROM sessions WHERE id = ?").get(first.session.id))
+        .toEqual({ status: "exited", intentionally_stopped: 1 });
     });
   });
 

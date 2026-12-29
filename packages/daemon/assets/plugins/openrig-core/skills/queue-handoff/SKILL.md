@@ -36,6 +36,13 @@ without an owner.
   `rig queue block <id> --on external:<what> --wake-after <duration>
   --continuation "<what resumes>"`. It stays yours and reads parked, not
   stalled, and the timer wakes you.
+
+  For an `external:` park, name the actual outside event, who or what will
+  show it has happened, and what resumes then. Record those facts in
+  `--continuation`; use the optional `--evidence-ref` to point to the event's
+  source, such as a CI run, vendor ticket or dated record.
+  If the item already has an evidence reference, keep it and name the event's
+  source in `--continuation`.
 - **Asking another seat a question, or answering one.** Ask with a queue item
   addressed to them, and park the work that waits on it (`rig queue block <id>
   --on <question id>`): their close of that item returns your work with a wake.
@@ -56,6 +63,25 @@ without an owner.
   criteria. Shape the qitem so the receiver knows the expected next
   action and closure evidence.
 
+## Before resuming older or parked work
+
+Read the work's current state, what settled or replaced it, and any effects
+already completed. Leave deliberately paused work paused.
+
+- **DROP** only with evidence such as a merge, closure or decision. Close work
+  you hold with the reason and its link, close your obsolete dispatches, and tell
+  the teammate further along. Leave their work to them.
+- **CONTINUE** when work is needed or uncertain. A teammate's activity alone is
+  not evidence to drop. Briefly state the goal, current state, remaining work and
+  next step, or what it waits on; no new orientation document is required.
+  For a code branch only, rebase if needed under project rules and check
+  conceptual conflicts, not just merge markers.
+
+Clean up only resources this work started, by recorded handle and within existing
+stop/delete authority, never by port or process name.
+
+Adapted from [tstack's catch-up skill](https://github.com/t3dotgg/tstack/blob/main/skills/catch-up/SKILL.md) (MIT).
+
 ## The hot-potato terminal-turn-rule
 
 Active work ends by passing the ball to a named next owner or to the
@@ -71,8 +97,19 @@ human. The qitem state machine enforces this:
 - `superseded` — replaced by another qitem (target = successor qitem id)
 
 Two of those (`handed_off_to`, `escalation`) additionally
-require `closure_target`. The daemon enforces this at the domain layer;
-every surface (CLI, MCP, future UI) inherits the same guarantee.
+require `closure_target` on `state=done`. `superseded` requires it too when
+recorded as `--state canceled --closure-reason superseded`; with `state=done`
+it is not required, but name the successor anyway. Record the successor by
+its actual qitem id, including a custom one created with `--id`. Only an id
+starting with `qitem-` gets the advisory lookup. One with no `@host` is looked
+up on this host: if it isn't found, the row still closes and carries an
+advisory saying so (check for a typo, or, for a successor on another host,
+record it as `<id>@<host>`). A `qitem-…@host` successor on another host isn't
+checked here. If the local lookup can't be completed, the row still closes
+with an advisory that the successor's presence is unknown; check it again by ID.
+The daemon enforces the required targets at
+the domain layer; every surface (CLI, MCP, future UI) inherits the same
+guarantee.
 
 `done` is terminal. `closure_reason: blocked_on` is valid only on an active
 `state=blocked` park record, as used by workflow writers; combining it with

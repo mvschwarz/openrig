@@ -188,8 +188,8 @@ The guard keys its result by image name, not version: every version of one name 
 status computed for the last-listed version, carrying that version's image ID. The delete
 route looks up by image ID, so on delete only that last-listed version of a name is matched,
 and its other versions are deleted without `force` even when pinned. `rig agent-image prune`
-sends a dry run unless `--force` is given, and `--force` also overrides the guard, so a
-guarded real prune is reachable only through the HTTP route.
+sends a dry run unless `--force` is given without `--dry-run`, and `--force` also overrides
+the guard, so a guarded real prune is reachable only through the HTTP route.
 
 The routes mount at `/api/agent-images` and expose list/sync, snapshot/fork,
 entry/preview, pin/unpin, delete and prune.
