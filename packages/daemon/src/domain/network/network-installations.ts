@@ -295,6 +295,8 @@ export interface NetworkInvitation {
 }
 /** The agent kinds an invitation may name, as the account takes them. */
 export const INVITE_AGENTS: readonly string[] = Object.freeze(["claude", "chatgpt", "gemini", "grok", "mistral", "claude-code", "codex"]);
+/** Characters a terminal acts on: C0 controls and DEL, C1 controls, and the direction marks and isolates (ALM, LRM, RLM, LRE-RLO, LRI-PDI). */
+const TERMINAL_ACTS = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
 /** An invitation's expiry as the account sends it: an ISO 8601 time. */
 const INVITE_EXPIRY = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})$/;
 const INVITE_OP_ID = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -951,13 +953,14 @@ export class NetworkInstallationStore {
     // The account's words reach a terminal: terminal sequences and control characters come out, then any echo of the key this
     // call sent (as sent or URL-encoded), and only then the cut, so a cut can never keep part of the key.
     const said = typeof body.message === "string" ? displayText(withoutToken(displayLine(body.message), key), 300) : "";
-    // The link, the agent and the expiry reach a terminal as they are: a link is printable ASCII only, so no character in it can move,
-    // clear or rewrite what the person sees (a control or C1 sequence) or reorder it (a direction mark); stripping one would hand back a
-    // different link, so one that has any isn't shown at all. The agent is kept only as an agent kind, the expiry only as a plain time.
-    if (answer.status === 200 && body.state === "invited" && typeof body.link === "string" && !/^https?:\/\/[\x21-\x7e]+\/join#t=[\x21-\x7e]+$/.test(body.link)) {
-      throw new NetworkBindingError("unavailable", "The account answered with an invitation link that isn't a plain web link, so it isn't shown. Ask for the same one again with the same invitation id; if it comes back the same way, cancel it on the network's People page and invite from there.", 503);
+    // The link, the agent and the expiry reach a terminal as they are. A link with a character a terminal acts on (a control, a C1 control
+    // or a direction mark, which can move, clear, rewrite or reorder what the person sees) isn't shown at all, as stripping one would hand
+    // back a different link; every other printable character stays, so an internationalised link works as before. The agent is kept only
+    // as an agent kind, the expiry only as a plain time.
+    if (answer.status === 200 && body.state === "invited" && typeof body.link === "string" && TERMINAL_ACTS.test(body.link)) {
+      throw new NetworkBindingError("unavailable", "The account answered with an invitation link holding characters a terminal would act on, so it isn't shown. Ask for the same one again with the same invitation id; if it comes back the same way, cancel it on the network's People page and invite from there.", 503);
     }
-    if (answer.status === 200 && body.state === "invited" && typeof body.link === "string") {
+    if (answer.status === 200 && body.state === "invited" && typeof body.link === "string" && /^https?:\/\/[^\s]+\/join#t=\S+$/.test(body.link)) {
       return { enrollment: installation.id, network: installation.network, state: "invited", link: body.link,
         member: typeof body.member === "string" ? body.member : null,
         expiresAt: typeof body.expiresAt === "string" && INVITE_EXPIRY.test(body.expiresAt) ? body.expiresAt : null,

@@ -20,7 +20,7 @@ class FakeAccount {
   readonly invites: Array<{ url: URL; auth: string | undefined; body: Record<string, unknown> }> = [];
   mode: "ok" | "used" | "full" | "no_inviter" | "older" | "down" | "escapes" | "only_escapes"
     | "echo_plain" | "echo_encoded" | "echo_long" | "echo_conflict" | "down_echo" | "down_echo_long"
-    | "link_escapes" | "link_c1" | "link_bidi" | "field_escapes" = "ok";
+    | "link_escapes" | "link_c1" | "link_bidi" | "link_rlm" | "link_isolate" | "link_intl" | "field_escapes" = "ok";
   readonly fetch: AccountFetch = async (url, init) => {
     const u = new URL(url);
     const reply = (status: number, json: unknown) => ({ status, json: async () => json });
@@ -49,6 +49,9 @@ class FakeAccount {
       if (this.mode === "link_escapes") return reply(200, { ...invited, link: "https://account.example/join#t=mi2.tok\u001b[2J\u001b[H" });
       if (this.mode === "link_c1") return reply(200, { ...invited, link: "https://account.example/join#t=mi2.tok\u009b2J" });
       if (this.mode === "link_bidi") return reply(200, { ...invited, link: "https://account.example/join#t=mi2.\u202etok" });
+      if (this.mode === "link_rlm") return reply(200, { ...invited, link: "https://account.example/join#t=mi2.\u200ftok" });
+      if (this.mode === "link_isolate") return reply(200, { ...invited, link: "https://account.example/join#t=mi2.\u2066tok\u2069" });
+      if (this.mode === "link_intl") return reply(200, { ...invited, link: "https://account.example/\u00e9quipe/join#t=mi2.\u00fc-tok" });
       if (this.mode === "field_escapes") {
         return reply(200, { ...invited, link: `https://account.example/join#t=mi2.${body.op_id}.sig`, agent: "chatgpt\u001b[2J", expiresAt: "soon\u001b[H\u0007" });
       }
@@ -131,14 +134,22 @@ describe("an invitation from this computer, through the enrolled account", () =>
 
   it("a link with characters a terminal acts on (controls, C1, direction marks) is never shown: the person is told to ask again with the same id", async () => {
     await enroll();
-    for (const mode of ["link_escapes", "link_c1", "link_bidi"] as const) {
+    for (const mode of ["link_escapes", "link_c1", "link_bidi", "link_rlm", "link_isolate"] as const) {
       account.mode = mode;
       const r = await invite({ name: "Dana", opId: `l-${mode}` });
       expect(r.status).toBe(503);
       expect(r.data.error).toBe("unavailable");
       expect(r.data.message).toMatch(/isn't shown.*same invitation id/);
-      expect(JSON.stringify(r.data)).not.toMatch(/join#t|\\u001b|[\u0080-\u009f\u202e]/i);
+      expect(JSON.stringify(r.data)).not.toMatch(/join#t|\\u001b|[\u0080-\u009f\u200f\u202e\u2066\u2069]/i);
     }
+  });
+
+  it("any other printable character stays, so an internationalised link still reaches the person as the account sent it", async () => {
+    await enroll();
+    account.mode = "link_intl";
+    const r = await invite({ name: "Dana", opId: "l-intl" });
+    expect(r.status).toBe(200);
+    expect(r.data).toMatchObject({ state: "invited", link: "https://account.example/\u00e9quipe/join#t=mi2.\u00fc-tok" });
   });
 
   it("the account's agent and expiry reach the answer only as an agent kind and a plain time; anything else is dropped", async () => {
