@@ -805,7 +805,10 @@ export class RestoreOrchestrator {
         }
         const replacement = replacements.find(target => target.nodeId === entry.node.id);
         const kernelSeat = kernelRecovery?.seats.find(seat => seat.nodeId === entry.node.id);
-        const nodeOpts = kernelSeat ? { ...opts, kernelSeat: { attemptId, seat: kernelSeat } } : opts;
+        // OpenRig's own kernel agents come back with the computer, from their startup files: one whose runtime finds no
+        // conversation to resume starts fresh, rather than staying at a shell where nothing runs it again.
+        const nodeOpts = { ...opts, ...(kernelSeat ? { kernelSeat: { attemptId, seat: kernelSeat } } : {}),
+          ...(rig.rig.name === "kernel" ? { freshOnMissingConversation: true } : {}) };
         const result = await this.restoreNodeWithCompensation(entry, rigId, snapshotId, snapshot.data, nodeOpts, restoreWarnings, stoppedNodeIds.has(entry.node.id));
         nodeResults.push(result);
         if (replacement && (this.db.prepare("SELECT status FROM sessions WHERE id = ?").get(replacement.sessionId) as { status: string } | undefined)?.status === "exited") {
@@ -3286,7 +3289,8 @@ export class RestoreOrchestrator {
             const sourceFiles = contained && !restoreEnvironmentContext ? launchGuidance ?? [] : withContextEntryFloor(replayCtx.resolvedStartupFiles.map((f) => reanchorBuiltinStartupFile(f, undefined, undefined, existsFn)));
             const sourceActions = contained ? [] : replayCtx.startupActions;
             const filteredEntries = sourceEntries.filter((e) => {
-              if (!existsFn(e.absolutePath)) {
+              // A missing tool-hook declaration goes on: the adapter reads "couldn't be read" and keeps the seat's hooks (#5208).
+              if (!existsFn(e.absolutePath) && e.resourceType !== "codex_tool_hooks") {
                 warnings?.push(`Restore: missing projection entry ${e.absolutePath} (skipped)`);
                 return false;
               }
@@ -3444,7 +3448,9 @@ export class RestoreOrchestrator {
                 && resumeRequested
                 && this.launchedSessionMatchesSnapshotResume(launchResult.session.id, resumeType, resumeToken);
               if (startupResult.freshAfterMissingConversation) {
-                warnings?.push(`${node.logicalId} was stopped before it ever started, and its runtime found no conversation to resume, so it was started fresh.`);
+                warnings?.push(this.rigRepo.getRig(rigId)?.rig.name === "kernel"
+                  ? `${node.logicalId} is one of OpenRig's own kernel agents, and its runtime found no conversation to resume, so it was started fresh with its startup files.`
+                  : `${node.logicalId} was stopped before it ever started, and its runtime found no conversation to resume, so it was started fresh.`);
               }
               if (isPodAware && resumeRequested && startupResult.continuityOutcome === "fresh" && !nativeContinuityProved
                 && !startupResult.freshAfterMissingConversation) {

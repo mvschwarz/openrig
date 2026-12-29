@@ -9,11 +9,12 @@
 import { rowOf, sayOf, inFilter as rowFilter } from "./everything.mjs";
 import { machineRoute, isMachineAgent, hhmm, MWORDS } from "./machines.mjs";
 import { splitRosterName, pairedNameOf } from "./names.mjs";
+import { kernelNameOf } from "./kernel-team.mjs";   // a kernel row's name is Studio's own, never parsed
 import { shownAddress } from "./address.mjs";   // a network agent's address, its card's line
 import { signinLine, checkingLine, NOTES_WORDS, limitLine } from "./recovery.mjs";   // "stopped working" vs "isn't signed in"
 import { agoWords } from "../../shell/times.mjs";   // "just now", "2 minutes ago": the network side's age words
 import { NWORDS } from "./network-words.mjs";   // the network read's words
-import { buildTopology, placeOf as kitPlaceOf, APPS as KIT_APPS, CODING as KIT_CODING } from "../../kit/topology.mjs";   // the one tree the network's pages draw too, and its one rule for where an agent runs
+import { buildTopology, placeOf as kitPlaceOf, groupOf, APPS as KIT_APPS, CODING as KIT_CODING } from "../../kit/topology.mjs";   // the one tree the network's pages draw too, and its one rule for where an agent runs
 import { foldEntries, isOpenRigNotice, isOpenRigGuidance, isGuidanceNotice, NEWS } from "./fold.mjs";   // the Conversation's fold: upkeep never becomes the card line
 
 /** A chat agent is Active when it called the network within this long. */
@@ -53,7 +54,8 @@ export const LWORDS = Object.freeze({
   // All agents' one first action: the lead of the team with the most recent activity, or adding a team.
   // A local rig by the product's word for it, as the sidebar shows it ("the starter rig's lead"); a Hosted team by its own name.
   talkTo: (/** @type {string} */ name, /** @type {string} */ team, rig = false) => team === KERNEL_RIG ? `Talk to ${name} →` : rig ? (/\bteam$/i.test(team) ? `Talk to ${name}, the ${team}'s lead →` : `Talk to ${name}, the ${team} rig's lead →`)
-    : `Talk to ${name}, your ${/\bteam$/i.test(team) ? `${team}'s` : `${team} team's`} lead →`,
+    // A team named with its own "Your" ("Your Design team") isn't given a second one: "your Design team's lead".
+    : ((t) => `Talk to ${name}, your ${/\bteam$/i.test(t) ? `${t}'s` : `${t} team's`} lead →`)(team.replace(/^\s*your\s+/i, "")),
   addFirstTeam: "Add a team to get started →",
   offlineGroup: (/** @type {number} */ n) => `Offline · ${n}`, offlineSub: "Stopped on their machines, or disconnected for more than a day.",
   showAll: (/** @type {number} */ n) => `Show all ${n}`, openPage: "Open its page",
@@ -145,9 +147,12 @@ export function agoShort(/** @type {string | null | undefined} */ iso, now = Dat
  * "Running" (All only, never Idle or Working; with room for it, "Running · activity isn't reported"); a connected network agent with no call yet
  * is "Connected"; an agent on a machine Studio can't reach is "Last seen <time>", greyed, never Offline or green.
  * Pi agents get the same words.
- * @param {{ kind: string, last?: string | null, checkedIn?: string | null, askAt?: string | null, seen?: boolean, seenAt?: string | null, net?: boolean, connection?: string | null, app?: string | null }} s
+ * A local agent whose session runs but whose agent doesn't (Core saw a shell in front: `gone`) is "Not running", never Idle.
+ * @param {{ kind: string, last?: string | null, checkedIn?: string | null, askAt?: string | null, seen?: boolean, seenAt?: string | null, net?: boolean, connection?: string | null, app?: string | null, gone?: boolean }} s
  * @returns {{ kind: "working" | "prompt" | "asked" | "idle" | "offline" | "disconnected" | "unknown" | "stale" | "active", cls: string, line: string, words: string, detail?: string }}
  */
+// A local agent with a shell in front of it: its terminal is open, the agent isn't in it.
+export const GONE_WORDS = Object.freeze({ words: "Not running", detail: "Not running: its terminal is open, but the agent isn't running in it" });
 export function stateOf(s, now = Date.now()) {
   const at = (/** @type {string} */ w, /** @type {any} */ iso) => { const a = agoShort(iso, now); return a ? `${w} · ${a}` : w; };
   const seen = (/** @type {any} */ iso) => { const t = sinceWords(iso, new Date(now)); return t ? `Last seen ${t}` : "Last seen"; };
@@ -173,6 +178,8 @@ export function stateOf(s, now = Date.now()) {
     if (s.app === "openrig") return { kind: "disconnected", cls: "offline", line: "", words: `Last seen ${agoWords(t, now)}` };
     return { kind: "idle", cls: "idle", line: "", words: idleWords(new Date(t).toISOString(), new Date(now)) };
   }
+  // Its session runs but the agent doesn't (Core saw a shell in front, rowOf's gone): nothing will pick up a message.
+  if (s.kind === "offline" && s.gone) return { kind: "offline", cls: "offline", line: "", words: GONE_WORDS.words, detail: GONE_WORDS.detail };
   if (s.kind === "offline") return { kind: "offline", cls: "offline", line: "", words: "Offline" };
   if (s.kind === "prompt") return { kind: "prompt", cls: "waiting", line: "", words: at("Waiting at a prompt", s.last) };
   if (s.kind === "asked") return { kind: "asked", cls: "waiting", line: "", words: at("Needs you", s.askAt) };
@@ -185,7 +192,7 @@ export function stateOf(s, now = Date.now()) {
 
 /**
  * @typedef {{ id: string, name: string, app: string, rig: string, pod: string, loc: string, cls: string, kind: string, words: string, detail?: string,
- *   whatFor?: string, needsMe: boolean, stuck: boolean, line: string, says: string, log: { at: string, text: string }[], ask: string, askText: string, terminal: boolean, conversation: boolean,
+ *   whatFor?: string, needsMe: boolean, stuck: boolean, gone?: boolean, line: string, says: string, log: { at: string, text: string }[], ask: string, askText: string, terminal: boolean, conversation: boolean,
  *   net: boolean, address?: string, whose: string, whoseId?: string, last: string | null, goneSince?: string | null, place?: string, viewOnly?: boolean, machine?: string, seat?: string,
  *   studio?: { page?: string, reachId?: string, hostId?: string, name: string } | null,
  *   notes?: { continuable: boolean, here: boolean, why?: string } }} Row  viewOnly: an agent the network lists on a machine this Studio
@@ -366,7 +373,7 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
   /** @returns {Row} */
   const local = (/** @type {any} */ a, /** @type {string} */ loc, /** @type {any} */ where, /** @type {string} */ id) => {
     const r = rowOf(a, { ...where, asks: askAt });
-    const said = says.get(id), st = stateOf({ kind: r.kind, last: r.last, askAt: r.ask, seen: !!r.seen, seenAt: r.seen });
+    const said = says.get(id), st = stateOf({ kind: r.kind, last: r.last, askAt: r.ask, seen: !!r.seen, seenAt: r.seen, gone: r.gone });
     const signin = a.signinNeeded ?? a.about?.signinNeeded, setup = a.contextPending ?? a.about?.contextPending ?? null;
     // An agent that needs sign-in or waits at a terminal prompt keeps the sign-in hint and the terminal's Answer; its open
     // ask replaces them only when it is that same question. Nothing ties a prompt to a Needs you item, so an ask counts as the same only when
@@ -378,7 +385,7 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
     const held = signin === "claude" || signin === "codex" || st.kind === "prompt";
     const ask = held && !(open && r.last && Date.parse(String(open.at ?? "")) >= Date.parse(r.last)) ? undefined : open;
     return { id, name: String(a.name ?? a.seat ?? id), app: String(a.app ?? ""), rig: String(a.rig ?? ""), pod: String(a.pod ?? ""), loc, kind: st.kind,
-      cls: st.cls, words: st.words, ...(st.detail ? { detail: st.detail } : {}), line: st.line, needsMe: r.needsMe, stuck: false,
+      cls: st.cls, words: st.words, ...(st.detail ? { detail: st.detail } : {}), line: st.line, needsMe: r.needsMe, stuck: false, ...(r.gone ? { gone: true } : {}),
       // Core's current sign-in requirement takes precedence over an older conversation line, for home and paired agents alike.
       says: signin === "claude" || signin === "codex" ? ((a.signinChecking ?? a.about?.signinChecking) === true ? checkingLine(signin, where.machine) : signinLine(signin, (a.signinLost ?? a.about?.signinLost) === true))
         // Out of usage on its plan: why it stopped and when it resumes, over its last words (the kernel's background members too).
@@ -421,11 +428,14 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
   // A stale list: the network module's last good read, served when the hub can't be read (core.mjs lastGood), as of its time.
   const stale = net && net.stale === true && typeof net.asOf === "string" && Number.isFinite(Date.parse(net.asOf)) ? net.asOf : null;
   // Same-named network agents stay apart by when a disconnected one went, else the module's short id.
-  const nameCount = new Map(); for (const a of netAgents) { const k = splitRosterName(a?.name ?? "").name || String(a?.name ?? ""); nameCount.set(k, (nameCount.get(k) ?? 0) + 1); }
+  // A kernel row's name ("<Name> · <its machine>", the network module's kernelNetName) carries another person's machine name: kept whole and
+  // never read for whose it is or a label's parts. Its whose comes from the network's label, as for every agent (CodeRabbit on #5330).
+  const splitOf = (/** @type {any} */ a) => (kernelNameOf(String(a?.address ?? "")) ? { name: String(a?.name ?? ""), whose: splitRosterName(a?.label ?? "").whose ?? null, app: null } : splitRosterName(a?.name ?? ""));
+  const nameCount = new Map(); for (const a of netAgents) { const k = splitOf(a).name || String(a?.name ?? ""); nameCount.set(k, (nameCount.get(k) ?? 0) + 1); }
   for (const a of netAgents) {
-    const split = splitRosterName(a?.name ?? "");
+    const split = splitOf(a);
     const app = (a.app && String(a.app)) || split.app?.id || splitRosterName(a?.label ?? "").app?.id || "";
-    const where = networkLocationOf(app), last = a.lastCallAt || a.checkedInAt || null;
+    const where = groupOf({ app, group: a.group }), last = a.lastCallAt || a.checkedInAt || null;
     // The last good read's agents (the hub couldn't be read since): greyed, "Last seen <that read>", never live words.
     const st = stale ? stateOf({ kind: "", seen: true, seenAt: stale }) : stateOf({ kind: "", last: a.lastCallAt || null, checkedIn: a.checkedInAt || null, net: true, connection: a.connection ?? null, app });
     const labelWhose = (split.whose ?? "").replace(/'s$/, "");
@@ -503,7 +513,7 @@ export function topologyOf(model, { lead = null } = {}) {
         agents: l.rows.filter((x) => x.net).map((r) => ({ id: r.id, name: r.name, app: r.app, goneSince: r.goneSince ?? null, state: r })) });
       for (const x of l.reached ?? []) { byId.set(`x:${x.id}`, { far: x }); machines.push({ id: `x:${x.id}`, name: x.name, through: l.key, rigs: null }); }
     } else for (const r of l.rows) {
-      const a = { id: r.id, name: r.name, app: r.app, goneSince: r.goneSince ?? null, state: r };
+      const a = { id: r.id, name: r.name, app: r.app, group: r.loc, goneSince: r.goneSince ?? null, state: r };
       if (r.whose === "shared") shared.push(a);
       // A person by their id where the network gives one, else by name: two members with the same name stay two people.
       else if (r.whose && r.whose !== "yours") { const k = r.whoseId ? `id:${r.whoseId}` : r.whose; if (!people.has(k)) people.set(k, { name: r.whose, agents: [] }); people.get(k)?.agents.push(a); }
@@ -538,11 +548,12 @@ export const inFilter = (r, f) => (f === "offline" ? r.kind === "offline" || r.k
   : f === "other" ? !["working", "needs", "stuck", "idle", "offline"].some((x) => inFilter(r, x)) : rowFilter(r, /** @type {any} */ (f)));
 /** A network agent's lost connection counts as news for a day; after that it's simply offline. */
 export const LOST_RECENT_MS = 24 * 60 * 60 * 1000;
-/** Needs a look: waiting at a prompt, asked you, stuck (however old), or a network agent disconnected in the last day; shown first whatever
- *  the location. A row with no readable last time isn't recent. Plain offline seats and older disconnections go to the quiet Offline group
+/** Needs a look: waiting at a prompt, asked you, stuck (however old), a local agent whose session runs but whose agent doesn't (a shell in
+ *  front: everything sent to it goes unanswered, however long; it leaves once Core sees the agent again or the agent is stopped), or a
+ *  network agent disconnected in the last day; shown first whatever the location. A row with no readable last time isn't recent. Plain offline seats and older disconnections go to the quiet Offline group
  *  instead (on a busy Studio they buried the one agent that needed attention). @param {Row} r @param {number} [now] */
 export const needsLook = (r, now = Date.now()) => {
-  if (r.needsMe || r.stuck) return true;
+  if (r.needsMe || r.stuck || r.gone) return true;
   if (r.kind !== "disconnected") return false;
   const t = Date.parse(r.last ?? "");
   return Number.isFinite(t) && now - t <= LOST_RECENT_MS;
