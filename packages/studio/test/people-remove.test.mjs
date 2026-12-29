@@ -16,14 +16,17 @@ import { toHtml, fakeEl } from "./browser/tpl-string.mjs";
 async function host(t, { humans, refuse = "", cfgMore = {}, dir = "" } = /** @type {any} */ ({})) {
   const dataDir = dir || fs.mkdtempSync(path.join(os.tmpdir(), "people-remove-")); if (!dir) t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
   const removed = [], registry = { state: "available" };
-  // A read held back (holdNext): Core answers with the people as they were when it was asked, delivered once released.
-  let hold = /** @type {Promise<void> | null} */ (null);
-  const holdNext = () => { let release = () => {}; hold = new Promise((r) => { release = r; }); return release; };
+  // A read held back (holdNext): Core answers with the people as they were when it was asked, delivered once released. started resolves when
+  // that read has reached Core, so a test can wait on it rather than on a timer.
+  let hold = /** @type {{ wait: Promise<void>, began: () => void } | null} */ (null);
+  const holdNext = () => { let release = () => {}, began = () => {};
+    const wait = new Promise((r) => { release = () => r(undefined); }), started = new Promise((r) => { began = () => r(undefined); });
+    hold = { wait, began }; return { release, started }; };
   // Core's answer when its people can't be read: the registry says unavailable, and the list is empty (connections-projection).
   const fetchImpl = async (/** @type {any} */ u) => {
     if (!String(u).endsWith("/api/gateway/connections")) return new Response("{}", { status: 404 });
     const body = JSON.stringify({ registry: { ...registry }, humans: registry.state === "unavailable" ? [] : humans });
-    const wait = hold; hold = null; if (wait) await wait;
+    const held = hold; hold = null; if (held) { held.began(); await held.wait; }
     return new Response(body, { headers: { "content-type": "application/json" } });
   };
   const removeHuman = async (/** @type {string} */ id) => {
@@ -367,11 +370,13 @@ test("Yes sends the name the confirm asked about: a refresh while it's open can'
 
 test("a removal stands though a read of the people began before it and answers after: the late answer isn't kept", async (t) => {
   const h = await host(t, { humans: two() });
-  const release = h.holdNext();
+  const { release, started } = h.holdNext();
   const early = h.read();   // Core is asked while Sam is listed; its answer is held
-  await new Promise((r) => setTimeout(r, 20));
-  assert.equal((await h.remove("sam")).status, 200);
-  release(); await early;   // the early answer, with Sam, arrives after the removal
+  try {
+    await started;   // that read has reached Core and holds the hold, so the removal never takes it
+    assert.equal((await h.remove("sam")).status, 200);
+  } finally { release(); }
+  await early;   // the early answer, with Sam, arrives after the removal
   assert.deepEqual((await h.read()).people.map((/** @type {any} */ p) => p.id), ["rosa"], "the next read doesn't serve the list from before the removal");
 });
 
