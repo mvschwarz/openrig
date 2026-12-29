@@ -19,6 +19,7 @@ import { personSub } from "../../shell/people.mjs";
 import { dayWords, sinceClock } from "../../shell/times.mjs";
 import { installCopy } from "../../kit/copy.mjs";
 import { addressAfter } from "../agents/address-view.mjs";   // the asker's network address, muted, after its name
+import { kernelNameOf } from "../agents/kernel-team.mjs";   // the kernel's members by their names (the one mapping)
 import { icon } from "../../kit/icons.mjs";
 import { pairedMachines, hasPaired } from "../../shell/paired.mjs";
 import { seatWorkHref } from "../work/fleet.mjs";
@@ -748,18 +749,21 @@ export function pickOptionsOf(i, data, layer = "") {
  *  seat by its KERNEL-WORDS name ("your Operator", "your Advisor"); any other agent by its seat's short name (dev-build); a person or
  *  anything else in Studio's usual words. @param {any} from */
 // OpenRig's own asks (a context repair) come from its own sender address: the card says "from OpenRig", never "from daemon".
+// machine: the card's own "· on <machine>": a two-part sender there is that machine's own agent, never "your", by its bare kernel name.
 /** OpenRig's own sender address (Core's OPENRIG_SENDER; the server's items.mjs names it too). */
 const OPENRIG_SENDER = "daemon@kernel";
-export const fromWords = (from, named = null) => from?.address === OPENRIG_SENDER ? "OpenRig" : fromWordsOf(from, named);
-const fromWordsOf = (from, named = null) => { const a = from?.kind === "agent" && typeof from.address === "string" ? from.address : "";
+export const fromWords = (from, named = null, machine = "") => from?.address === OPENRIG_SENDER ? "OpenRig" : fromWordsOf(from, named, machine);
+const fromWordsOf = (from, named = null, machine = "") => { const a = (from?.kind === "agent" || from?.kind === "unknown") && typeof from.address === "string" ? from.address : "";
   // Two askers on the page with one short name read apart, as Live names them: a live seat ("agent") or, as Core sends
   // another machine's sender, "unknown" with an address; a two- or three-part address alike.
   const apart = named && partyAddress(from) ? named(partyAddress(from)) : "";
   if (apart && apart.includes(" · ")) return apart;
+  if (machine && a && /^[^\s@]+@[^\s@]+$/.test(a) && kernelNameOf(a)) return /** @type {string} */ (kernelNameOf(a));
   return a && /^[^\s@]+@[^\s@]+(@[^\s@]+)?$/.test(a) ? seatWords(a) : whoWords(from); };
-/** An agent's seat in the person's words: a kernel seat as "your <Pod>" (KERNEL-WORDS), else its short name. @param {string} address */
-export const seatWords = (address) => { const [seat, rig] = String(address).split("@"), pod = seat.split("-")[0];
-  return rig === "kernel" && pod ? `your ${pod[0].toUpperCase()}${pod.slice(1)}` : seat; };
+/** An agent's seat in the person's words: a kernel member by its kernel name (kernelNameOf), "your Operator" for this computer's own
+ *  (a two-part address); another computer's (a three-part one) is never "your": "Operator · <its location>", the only place the card
+ *  names. Any other agent by its short name. @param {string} address */
+export const seatWords = (address) => { const [seat, , loc] = String(address).split("@"), k = kernelNameOf(address); return k ? (loc ? `${k} · ${loc}` : `your ${k}`) : seat; };
 /** A To-do (no questions, not an update) that can be answered here gets a one-click Done. @param {any} i @param {any} data */
 const todoDone = (i, data, layer = "") => !i?.update && kindKey(i) === "todo" && answerableHere(i, data, layer);
 /** "Already done": any other card that can be answered here, its work done another way. One press beside Later, held with Undo, then the
@@ -928,7 +932,7 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
   const urgent = NWORDS.urgent[/** @type {"urgent"|"critical"} */ (i.urgency)];
   const meta = html`<div class="meta"><span class="chip ${i.declined ? "" : decided ? "ok" : kindOf(i) === "Decide" ? "hot" : ""}">${i.declined ? NWORDS.declined : decided ? NWORDS.answered : kindOf(i)}</span>${
     !decided && stepsOf(i).length ? html`<span class="sub nd-steps" style="display:inline" data-steps-done>${NWORDS.stepsDone(stepsOf(i).filter((/** @type {any} */ q) => stepDone(i, q.id)).length, stepsOf(i).length)}</span>` : nothing}${i.for ? html`<span class="chip nd-for" data-for=${i.for.id}>${NWORDS.forName(i.for.name)}</span>` : nothing}${
-    ref ? html`<button class="or-ref" type="button" data-copy=${ref} aria-label=${NWORDS.copy(ref)}>${ref} ${trusted(icon("copy", { size: 11 }))}</button>` : nothing}<span class="sub" style="display:inline">${decided && (i.answeredIn?.at ?? i.ask?.recorded?.at) ? `${when(i.answeredIn?.at ?? i.ask.recorded.at)} · ` : ""}${i.network ? html`${netFromWords(i.network).replace(/^From /, "from ")}${addressAfter("to" in i.network ? i.network.toAddress : i.network.fromAddress)}` : html`from ${((w) => (w.includes(" · ") ? html`<span title=${partyAddress(from)}>${w}</span>` : w))(fromWords(from, named))}`}${i.askedIn === "conversation" && !i.for ? ` · ${NWORDS.forYou}` : ""}${i.machine ? ` · on ${i.machineName ?? i.machine}${i.asOf && Number.isFinite(Date.parse(i.asOf)) ? ` · as of ${hhmm(i.asOf)}` : ""}` : ""}${streamLink}${decided && i.answeredFor ? ` · ${recordedAnswerAttribution(i, named)}` : ""}${!decided ? cardTimes(i) : ""}${
+    ref ? html`<button class="or-ref" type="button" data-copy=${ref} aria-label=${NWORDS.copy(ref)}>${ref} ${trusted(icon("copy", { size: 11 }))}</button>` : nothing}<span class="sub" style="display:inline">${decided && (i.answeredIn?.at ?? i.ask?.recorded?.at) ? `${when(i.answeredIn?.at ?? i.ask.recorded.at)} · ` : ""}${i.network ? html`${netFromWords(i.network).replace(/^From /, "from ")}${addressAfter("to" in i.network ? i.network.toAddress : i.network.fromAddress)}` : html`from ${((w) => (w.includes(" · ") ? html`<span title=${partyAddress(from)}>${w}</span>` : w))(fromWords(from, named, i.machine ? String(i.machine) : ""))}`}${i.askedIn === "conversation" && !i.for ? ` · ${NWORDS.forYou}` : ""}${i.machine ? ` · on ${i.machineName ?? i.machine}${i.asOf && Number.isFinite(Date.parse(i.asOf)) ? ` · as of ${hhmm(i.asOf)}` : ""}` : ""}${streamLink}${decided && i.answeredFor ? ` · ${recordedAnswerAttribution(i, named)}` : ""}${!decided ? cardTimes(i) : ""}${
     !decided && isNew(i) ? html` <span class="nd-new">${NWORDS.newWord}</span>` : nothing}${!decided && urgent ? html` <span class="nd-urgent">· ${urgent}</span>` : nothing}</span>${i.withdrawnBy ? html`<span class="chip">Withdrawn by ${nameIn(i.withdrawnBy, named, whoWords(i.withdrawnBy))}</span>` : nothing}${tourChip(i)}${
     i.declined?.reason ? html`<span class="sub nd-why" data-declined-why>${NWORDS.declinedWhy(i.declined.reason)}</span>` : nothing}</div>`;
   // A permission prompt's text is Core's brief to the agent relaying it ("Ask your person … rig seat decide-permission …"): the person sees
