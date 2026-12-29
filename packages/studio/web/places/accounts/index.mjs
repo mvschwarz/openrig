@@ -47,6 +47,8 @@ const W = Object.freeze({
   notYet: "Not finished yet. Finish signing in on OpenAI's page, then check again.",
   // After a sign-in, the agents that were waiting for it are started again.
   startedWaiting: (n) => `Started ${n === 1 ? "the agent that was" : `the ${n} agents that were`} waiting for this sign-in.`,
+  // Started though Core couldn't check everything a fresh start needs (#5247's unknown): named, with Core's own warnings.
+  startedUnchecked: (/** @type {string} */ who, /** @type {string[]} */ w) => `For ${who}, some of what it needs couldn't be checked first: ${w.join(" ")}`,
   // An agent that had worked and then sat at 'Not logged in' gets one message from Studio to carry on.
   toldWaiting: (n) => `Told ${n === 1 ? "the agent that was" : `the ${n} agents that were`} waiting for this sign-in to carry on.`,
   // Core says this provider refused the sign-in some agents had, even if this page reads
@@ -553,7 +555,9 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // the host acted) said "Checking Claude's sign-in…". Read again now: the host's checking state shows here too.
       if (!signal.aborted) load();
       const seatNm = namesOf(list.map((x) => String(x.seat ?? "")).filter(Boolean)), missed = list.filter((x) => !x.launched).map((x) => (x.seat ? seatNm(String(x.seat)) : "")).filter(Boolean);
-      const both = [started ? W.startedWaiting(started) : "", told ? W.toldWaiting(told) : ""].filter(Boolean).join(" ");
+      const unchecked = list.filter((x) => x.launched && Array.isArray(x.warnings) && x.warnings.length)
+        .map((x) => W.startedUnchecked(x.seat ? seatNm(String(x.seat)) : "this agent", x.warnings.filter((/** @type {unknown} */ w) => typeof w === "string")));
+      const both = [started ? W.startedWaiting(started) : "", ...unchecked, told ? W.toldWaiting(told) : ""].filter(Boolean).join(" ");
       st.notes[p] = !missed.length ? { text: both } : { text: [W.someNotStarted(missed), told ? W.toldWaiting(told) : ""].filter(Boolean).join(" "), bad: true, asIs: missed.length <= 3 };
       paint();
     };

@@ -59,6 +59,21 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 // odd answer): the page then says so and uses Core's canonical 90 columns. Read-only: tmux display-message changes nothing.
 // The target is `=<session>:`: a bare `=<name>` is read as a target PANE, so tmux looks for a WINDOW by that exact name
 // and prints an empty answer with exit 0 (tmux 3.6a, any session name); the colon makes it the session's active pane.
+/** Core's fresh-launch preview, as Studio acts on it (Core's convention, #5247): a known blocker is launchable false and refuses; a check
+ *  that couldn't finish (a startup source that reads unknown: /dev/null, a pipe, an unreadable file) is launchable null with warnings and
+ *  goes ahead, as the CLI does, with those warnings passed to the person (fail open). Anything else (an unreadable preview) refuses.
+ *  -> { go: boolean, warnings: string[] } */
+export function previewAllows(plan) {
+  const lp = plan?.body?.launchable;
+  if (lp === true) return { go: true, warnings: [] };
+  if (lp === null && plan?.status >= 200 && plan.status < 300) {
+    const warnings = (Array.isArray(plan.body.warnings) ? plan.body.warnings : []).filter((w) => typeof w === "string" && w.trim())
+      .slice(0, 3).map((w) => w.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 300));
+    return { go: true, warnings };
+  }
+  return { go: false, warnings: [] };
+}
+
 export function paneGeometry(seat, { tmpdir = process.env.TMUX_TMPDIR, run = execFile, timeoutMs = 1500 } = {}) {
   return new Promise((ok) => {
     if (typeof seat !== "string" || !/^[^\s:]{1,240}$/.test(seat)) { ok(null); return; }
@@ -1715,10 +1730,11 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         if (runtime === "claude-code" && !(conv?.state === "none" || (conv?.state === "read" && !conv.hasUser))) continue;
         acted(seat, once, key);   // reserve before awaiting the preview; keep it after any dispatched or uncertain launch
         const s = encodeURIComponent(seat), body = { fresh: true, stop: true };
-        let previewWhy = "Core's preview didn't allow it";
+        let previewWhy = "Core's preview didn't allow it", unchecked = /** @type {string[]} */ ([]);
         const go = await holding(seat, async () => {
-          const plan = await nodeWrite("POST", `/api/seat/launch-plan/${s}`, body);
-          if (plan.body?.launchable !== true) {
+          const plan = await nodeWrite("POST", `/api/seat/launch-plan/${s}`, body), allows = previewAllows(plan);
+          unchecked = allows.warnings;
+          if (!allows.go) {
             // An explicit preview refusal dispatched no launch. Once its missing input is fixed, the same sign-in
             // may try again. An unreadable preview or a lost launch reply never proves that retry is safe.
             if (plan.body?.launchable === false) {
@@ -1735,7 +1751,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         });
         if (!go) { out.push({ seat, launched: false, why: previewWhy }); continue; }
         const ok = go.status >= 200 && go.status < 300 && go.body?.ok !== false;
-        out.push({ seat, launched: ok });
+        out.push({ seat, launched: ok, ...(ok && unchecked.length ? { warnings: unchecked } : {}) });
         if (ok) launched.push({ rigId: rig.rigId, seat });
       }
     }
@@ -3528,8 +3544,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           // launch (stop first), previewed, with the predecessor's summary where Core's plan names recaps; it reads fresh, never resumed.
           if (rb?.fresh === true) {
             const s = encodeURIComponent(id), body = { fresh: true, stop: true };
-            const plan = await nodeWrite("POST", `/api/seat/launch-plan/${s}`, body);
-            if (plan.body?.launchable !== true) return json(res, 200, { ok: false, why: (plan.body?.launchable === false && plan.body.blockers?.[0]?.message) || "Core's preview didn't allow a new session, so nothing changed." });
+            const plan = await nodeWrite("POST", `/api/seat/launch-plan/${s}`, body), allows = previewAllows(plan);
+            if (!allows.go) return json(res, 200, { ok: false, why: (plan.body?.launchable === false && plan.body.blockers?.[0]?.message) || "Core's preview didn't allow a new session, so nothing changed." });
             const recap = plan.body?.recap?.available === true ? { recap: true } : {};
             const go = await nodeWrite("POST", `/api/seat/launch/${s}`, { ...body, ...recap, reason: "Started a new session from Studio", ...(actor ? { operator: `${actor}@external` } : {}) }, 120000);
             nodesRecent = null; await rereadAgents(viewer);
@@ -3538,7 +3554,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             if (go.status === 503 && go.body === null) { holdOn(id); return json(res, 200, { ok: false, status: 504, why: "" }); }
             if (!(go.status >= 200 && go.status < 300 && go.body?.ok !== false)) return json(res, 200, { ok: false, stopped: true, why: why(go.body) || "Core didn't start a new session." });
             await freshenAgent(id, rigId, logical);
-            return json(res, 200, { ok: true, at: new Date(now()).toISOString(), state: "fresh" });
+            return json(res, 200, { ok: true, at: new Date(now()).toISOString(), state: "fresh", ...(allows.warnings.length ? { warnings: allows.warnings } : {}) });
           }
           // Core's native conversation for this node before the stop (its resume token, compared here and never sent on), so a launch Core calls
           // "resumed" that came back in a different conversation (a superseded one, on 0.7.29 too) isn't said to be
