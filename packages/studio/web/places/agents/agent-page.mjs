@@ -282,9 +282,10 @@ export function followReturn(a, ctx, signal, onBack, /** @type {{ everyMs?: numb
   const openedStopped = OFFLINE.has(a?.state);
   const byRoster = (/** @type {any} */ cur) => (openedStopped ? runsNow(cur) : runsNow(cur) && cur?.about?.agentGone === false);
   // This page's own socket saw it quit (quitAgents) before Core's roster did: a roster that still reads it running may be from before the
-  // quit, so only the pane itself read now (typing "on": the agent in front again) is a return (CodeRabbit on #5770: a stale roster read
-  // cleared the quit and redrew the page while the pane was a shell).
-  const paneBack = async () => (await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/typing?fresh=1`, { signal, fresh: true }).catch(() => null))?.typing === "on";
+  // quit, so only the pane itself read now (front "agent": the agent in front again) is a return (CodeRabbit on #5770: a stale roster read
+  // cleared the quit and redrew the page while the pane was a shell). Never typing "on", which a machine with a shell gives unread; an
+  // unread pane isn't a return, and the page keeps following.
+  const paneBack = async () => (await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/typing?fresh=1`, { signal, fresh: true }).catch(() => null))?.front === "agent";
   const returned = async (/** @type {any} */ cur) => byRoster(cur) && (!quitAgents.has(a.id) || await paneBack());
   let timer = /** @type {any} */ (null), missing = 0, back = false;
   const read = async () => {
@@ -629,8 +630,8 @@ export function aboutWrites(el, /** @type {any} */ a, /** @type {any} */ ctx, /*
         const d = await ctx.api("/api/studio/agents", { signal, fresh: true }).catch(() => null);
         busy = false; if (signal.aborted) return;
         const cur = Array.isArray(d?.agents) ? d.agents.find((/** @type {any} */ x) => x.id === a.id) : null;
-        // Core reports a shell in front some seconds after the fact, so where this machine offers no shell the pane itself is read now
-        // too: an agent back in front there (typing "on") isn't stopped and started over.
+        // Core reports a shell in front some seconds after the fact, so the pane itself is read now too: an agent back in front (front
+        // "agent", on any machine) isn't stopped and started over. Unread, the Restart the person confirmed goes ahead.
         // A page opened stopped: a running row is back (base's rule; real evidence, such as another tab's Restart). A page opened
         // shell-blocked: back only from a confirmed reading, running and Core's enrichment read it (agentGone false, never merely absent); a
         // roster read that couldn't enrich the seat is unknown, and the Restart the person confirmed goes ahead (CodeRabbit 5031334649).
@@ -638,7 +639,7 @@ export function aboutWrites(el, /** @type {any} */ a, /** @type {any} */ ctx, /*
         const sawQuit = quitAgents.has(a.id);
         const confirmed = !sawQuit && (OFFLINE.has(a?.state) ? runsNow(cur) : runsNow(cur) && cur?.about?.agentGone === false);
         const back = confirmed || ((cur?.about?.shellBlocked === true || (sawQuit && runsNow(cur)))
-          && (await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/typing?fresh=1`, { signal, fresh: true }).catch(() => null))?.typing === "on");
+          && (await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/typing?fresh=1`, { signal, fresh: true }).catch(() => null))?.front === "agent");
         if (signal.aborted) return;
         if (back) { a.state = cur.state; if (a.about) { delete a.about.agentGone; delete a.about.shellBlocked; } ask = null; said = RWORDS.backAlready(a.name); onAgent?.(); draw(); return; }
       }

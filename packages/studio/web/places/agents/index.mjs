@@ -1319,6 +1319,9 @@ export const TERM_DOWN = Object.freeze({
   connecting: (/** @type {string} */ name) => `Connecting to ${name}'s terminal…`,
   // What was typed while it connected and never reached it (term-socket.mjs 'down' info `dropped`).
   unsent: "What you typed while it was connecting wasn't sent.",
+  // It went as the terminal opened, and the terminal closed before showing anything: it may not have reached the agent (term-socket.mjs
+  // 'down' info `unsure`).
+  unsure: "What you typed while it was connecting may not have arrived.",
   reconnect: "Reconnect",
 });
 
@@ -1483,13 +1486,16 @@ export async function termModeInto(slot, ctx, signal) {
   // The mode is the machine's, not this control's (CodeRabbit on #5770: two open terminals, Full turned on in one, the other kept showing
   // Talk while Core already let its input through). A change made here is told to every control on the page; one made elsewhere (another
   // browser) is read again when this window comes back, and before a choice that the cached mode says is already made.
-  const fresh = async () => { const r = await readMode(); if (signal.aborted || !r?.ok) return; if (r.mode !== m?.mode || r.at !== m?.at) { m = r; draw(m); } };
-  globalThis.addEventListener?.("studio-terminal-mode", (/** @type {any} */ e) => { if (e?.detail?.ok && !signal.aborted) { m = e.detail; draw(m); } }, { signal });
+  // Each read, change and mode event takes the next turn: a read answers only if nothing came after it began, so one begun before a
+  // change can't draw the older mode back (CodeRabbit on #5770: a focus read answering Talk after Full was turned on).
+  let turn = 0;
+  const fresh = async () => { const mine = ++turn; const r = await readMode(); if (signal.aborted || !r?.ok || mine !== turn) return; if (r.mode !== m?.mode || r.at !== m?.at) { m = r; draw(m); } };
+  globalThis.addEventListener?.("studio-terminal-mode", (/** @type {any} */ e) => { if (e?.detail?.ok && !signal.aborted) { turn++; m = e.detail; draw(m); } }, { signal });
   globalThis.addEventListener?.("focus", () => { void fresh(); }, { signal });
   const change = async (/** @type {"talk" | "full"} */ to, /** @type {HTMLButtonElement | null} */ b) => {
     if (b) b.disabled = true;
     const r = await Promise.resolve(ctx.api("/api/studio/terminal/mode", { method: "POST", body: { mode: to } })).catch(() => null); if (signal.aborted) return;
-    if (r?.ok) { m = r; draw(m); try { globalThis.dispatchEvent?.(new CustomEvent("studio-terminal-mode", { detail: r })); } catch { /* no DOM events */ } }
+    if (r?.ok) { turn++; m = r; draw(m); try { globalThis.dispatchEvent?.(new CustomEvent("studio-terminal-mode", { detail: r })); } catch { /* no DOM events */ } }
     else draw(m, { why: TMODE.failed });
   };
   /** @type {HTMLElement} */ (slot).onclick = async (ev) => {
@@ -1729,7 +1735,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
           render(html`<span>${relay.words}</span>${relay.retry ? html`<button class="or-btn small" type="button" data-relay-retry @click=${retryPaired}>${TERM_DOWN.reconnect}</button>` : nothing}`, tdown);
           tdown.style.display = "flex"; return;
         }
-        const said = `${info?.everOpened ? TERM_DOWN.down(a.name) : TERM_DOWN.never(a.name)}${info?.dropped ? ` ${TERM_DOWN.unsent}` : ""}`;
+        const said = `${info?.everOpened ? TERM_DOWN.down(a.name) : TERM_DOWN.never(a.name)}${info?.dropped ? ` ${TERM_DOWN.unsent}` : info?.unsure ? ` ${TERM_DOWN.unsure}` : ""}`;
         const reload = !info?.everOpened;
         render(html`<span>${said}</span><button class="or-btn small" type="button" @click=${() => (reload ? location.reload() : conn.reconnect())}>${TERM_DOWN.reconnect}</button>`, tdown);
         tdown.style.display = "flex";

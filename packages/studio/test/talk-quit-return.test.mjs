@@ -10,7 +10,7 @@ test("an agent dropped to its shell is followed back: running with Core's agentG
   const a = { id: "web@team", state: "idle", about: { agentGone: true } };
   quitAgents.add(a.id);
   let answer = { ok: true, agents: [{ id: a.id, state: "idle", about: { agentGone: true } }] }, pane = "gone";
-  const ctx = { api: async (u) => (String(u).includes("/typing") ? { typing: pane } : answer) };
+  const ctx = { api: async (u) => (String(u).includes("/typing") ? { typing: pane, front: pane === "on" ? "agent" : "shell" } : answer) };
   const ac = new AbortController(); let back = 0;
   followReturn(a, ctx, ac.signal, () => { back++; }, { everyMs: 10, win: { document: { visibilityState: "visible" } } });
   await new Promise((r) => setTimeout(r, 40));
@@ -24,6 +24,27 @@ test("an agent dropped to its shell is followed back: running with Core's agentG
   ac.abort();
   assert.equal(back, 1, "back: one redraw");
   assert.equal(quitAgents.has(a.id), false, "the page's own quit mark is cleared with it");
+});
+
+test("CodeRabbit on #5770, second round: a return is the pane's own reading (front: agent), never typing 'on', which a machine with a shell gives without reading", async () => {
+  const a = { id: "api@team", state: "idle", about: { agentGone: true } };
+  quitAgents.add(a.id);
+  const answer = { ok: true, agents: [{ id: a.id, state: "running", about: { agentGone: false } }] };
+  let front = "shell";
+  const ctx = { api: async (u) => (String(u).includes("/typing") ? { typing: "on", front } : answer) };
+  const ac = new AbortController(); let back = 0;
+  followReturn(a, ctx, ac.signal, () => { back++; }, { everyMs: 10, win: { document: { visibilityState: "visible" } } });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(back, 0, "typing 'on' with a shell in front isn't a return");
+  assert.equal(quitAgents.has(a.id), true, "the quit mark stays");
+  front = "unknown";
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(back, 0, "an unread pane isn't a return either: it keeps following");
+  front = "agent";
+  await new Promise((r) => setTimeout(r, 60));
+  ac.abort();
+  assert.equal(back, 1, "the agent in front again: one redraw");
+  assert.equal(quitAgents.has(a.id), false);
 });
 
 test("a shell's prompt in an agent's pane (agentGone) isn't an agent waiting at a prompt", async () => {

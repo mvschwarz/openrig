@@ -1897,10 +1897,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   /** Whether this agent's terminal takes typing now: "on" everywhere a shell is allowed. Where this machine offers no shell (noShell), "gone"
    *  while its pane shows a shell, and "unknown" while that can't be read: a line this machine holds fails closed, so a pane that may be a
    *  shell never takes keys (the screen still streams). */
+  const typingFrom = (/** @type {boolean | null} */ shell) => (cfg.noShell !== true ? "on" : shell === true ? "gone" : shell === null ? "unknown" : "on");
   const typingOf = async (/** @type {string} */ seat, { fresh = false } = {}) => {
     if (cfg.noShell !== true) return "on";
-    const shell = await seatShell(seat, { fresh }).catch(() => null);
-    return shell === true ? "gone" : shell === null ? "unknown" : "on";
+    return typingFrom(await seatShell(seat, { fresh }).catch(() => null));
   };
   // "Who you are": whose Needs you view THIS browser shows, and the person its
   // answers are attributed to. Not authentication. Precedence: this browser's pick > config person > the
@@ -3669,7 +3669,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // Whether the open Terminal tab may still type (no shell on this machine: not once the agent's pane has dropped to its shell). Read
         // whatever the roster says of the agent, since Core may already list it as not running.
         // ?fresh=1 (a Restart's confirm-time look) reads the pane now, never the polls' kept reading.
-        if (what === "typing") return json(res, 200, { typing: await typingOf(a.seat, { fresh: url.searchParams.get("fresh") === "1" }) });
+        // With what's in front, read from the pane on every machine (typing is "on" wherever a shell is allowed, without reading it): a page
+        // confirms an agent's return from front, never from typing (CodeRabbit on #5770).
+        if (what === "typing") {
+          const shell = await seatShell(a.seat, { fresh: url.searchParams.get("fresh") === "1" }).catch(() => null);
+          return json(res, 200, { typing: typingFrom(shell), front: shell === true ? "shell" : shell === false ? "agent" : "unknown" });
+        }
         // The pane size alone: the Terminal tab polls it while open, so a resize of the agent's real terminal reaches the view.
         if (what === "terminal-size") {
           if (!a.available && !(await paneLeft())) return json(res, 200, { ok: false, why: "This agent isn't running." });

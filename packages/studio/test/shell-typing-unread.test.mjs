@@ -60,3 +60,20 @@ test("no shell: a fresh check (the input filter's, a Restart's look) never takes
   g.unreadNow();
   assert.equal(await g.read("?fresh=1"), "unknown", "Core unread on a fresh check: unknown, so keys are dropped, never the kept running reading");
 });
+
+test("CodeRabbit on #5770, second round: the typing read also says what's in front, read from the pane, even where a shell is allowed", async (t) => {
+  let command = "zsh";
+  const cfg = { port: 0, daemon: "http://daemon.invalid", bearer: "", workspace: "Bench", lead: "lead@team", owner: { name: "Ada" }, writes: false,
+    roots: {}, origins: [], paneCommand: async () => command };
+  const boxChat = { handle: async (_req, verb) => verb === "roster" ? [200, { groups: [{ agents: [{ key: "lead", seat: "lead@team", available: true, state: "running" }] }] }] : [404, {}] };
+  const handler = await createHost(cfg, { boxChat, fetchImpl: async () => new Response("[]", { status: 503 }) });
+  const server = http.createServer(handler);
+  await new Promise((r) => server.listen(0, "127.0.0.1", r)); cfg.port = server.address().port;
+  t.after(() => server.close());
+  const read = async () => (await fetch(`http://127.0.0.1:${cfg.port}/api/studio/agents/lead%40team/typing?fresh=1`)).json();
+  assert.deepEqual(await read(), { typing: "on", front: "shell" }, "a shell here takes typing, and it's a shell in front");
+  command = "claude";
+  assert.deepEqual(await read(), { typing: "on", front: "agent" });
+  command = null;
+  assert.deepEqual(await read(), { typing: "on", front: "unknown" }, "the pane and Core unread: unknown, never the agent");
+});

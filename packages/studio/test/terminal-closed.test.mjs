@@ -146,3 +146,24 @@ test("CodeRabbit on #5770: what's typed while connecting stays within Core's 32 
   s3.all[0].open(); s3.all[0].drop(1009, "terminal input before ready exceeded buffer limit");
   assert.equal(st3.at(-1)[0], "down"); assert.equal(st3.at(-1)[1].dropped, 5);
 });
+
+test("CodeRabbit on #5770, second round: a 1011 before any output, after typing went at open, says it may not have arrived; after output it says nothing of it", () => {
+  const t = fakeTerm(), s = fakeSockets(), st = [];
+  termConnection({ connect: s.connect, term: t, typing: true, onState: (x, i) => st.push([x, i]) });
+  t.type("hello");
+  s.all[0].open(); s.all[0].drop(1011, "terminal attach failed");
+  assert.equal(st.at(-1)[0], "down"); assert.equal(st.at(-1)[1].unsure, 5, "it may not have arrived"); assert.equal(st.at(-1)[1].dropped, undefined, "never claimed lost");
+  // The pane's output came first: it was attached, and the close says nothing about what was typed.
+  const t2 = fakeTerm(), s2 = fakeSockets(), st2 = [];
+  termConnection({ connect: s2.connect, term: t2, typing: true, onState: (x, i) => st2.push([x, i]) });
+  t2.type("hello");
+  s2.all[0].open(); s2.all[0].onmessage({ data: "screen" }); s2.all[0].drop(1011, "terminal broker unavailable");
+  assert.equal(st2.at(-1)[1].unsure, undefined);
+  // Nothing typed while it connected: nothing to say.
+  const s3 = fakeSockets(), st3 = [];
+  termConnection({ connect: s3.connect, term: fakeTerm(), typing: true, onState: (x, i) => st3.push([x, i]) });
+  s3.all[0].open(); s3.all[0].drop(1011, "terminal attach failed");
+  assert.equal(st3.at(-1)[1].unsure, undefined);
+  const page = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
+  assert.match(page, /info\?\.dropped \? ` \$\{TERM_DOWN\.unsent\}` : info\?\.unsure \? ` \$\{TERM_DOWN\.unsure\}` : ""/, "the page says which");
+});

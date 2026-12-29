@@ -145,6 +145,35 @@ test("CodeRabbit on #5770: every open switch follows the machine's mode, and a c
   } finally { globalThis.addEventListener = realAdd; globalThis.dispatchEvent = realDispatch; }
 });
 
+test("CodeRabbit on #5770, second round: a mode read begun before a change can't put the older mode back", async () => {
+  const at = new Date(Date.now() - 60_000).toISOString();
+  const talk = { ok: true, mode: "talk", by: null, byName: null, at: null, canChange: true };
+  /** @type {{ resolve?: (v: any) => void } | null} */ let hold = null;   // the next GET is held in flight until the test answers it
+  const api = async (_u, o) => {
+    if (o?.method === "POST") return { ok: true, mode: o.body.mode, by: "maya", byName: "Maya", at, canChange: true };
+    if (hold) { const h = hold; hold = null; return await new Promise((r) => { h.resolve = r; }); }
+    return talk;
+  };
+  const listeners = new Map();
+  const realAdd = globalThis.addEventListener, realDispatch = globalThis.dispatchEvent;
+  globalThis.addEventListener = (type, fn) => { (listeners.get(type) ?? listeners.set(type, []).get(type)).push(fn); };
+  globalThis.dispatchEvent = (e) => { for (const fn of listeners.get(e.type) ?? []) fn(e); return true; };
+  try {
+    const a = fakeEl({ innerHTML: "" }), signal = new AbortController().signal;
+    await termModeInto(a, { workspace: "Mac mini", api }, signal);
+    const pending = {}; hold = pending;
+    for (const fn of listeners.get("focus") ?? []) fn();   // the window comes back: a read starts
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(typeof pending.resolve, "function", "the focus read is in flight");
+    const click = (sel, data = {}) => a.onclick({ target: { closest: (q) => (q === sel ? { dataset: data, disabled: false } : null) } });
+    await click("[data-tmode]", { tmode: "full" }); await click("[data-tmode-on]");
+    assert.match(a.innerHTML, /data-tmode="full" aria-pressed="true"/, "Full, as changed");
+    pending.resolve(talk);   // the older read answers now, from before the change
+    await new Promise((r) => setTimeout(r, 0));
+    assert.match(a.innerHTML, /data-tmode="full" aria-pressed="true"/, "still Full: the older Talk read is dropped");
+  } finally { globalThis.addEventListener = realAdd; globalThis.dispatchEvent = realDispatch; }
+});
+
 test("CodeRabbit on #5770: 'Restart it' is a button only where the page has a Restart to press", () => {
   const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
   assert.match(src, /if \(at < 0 \|\| !target\(\)\) \{ tl\.textContent = frontLine \?\? idle\(\); return; \}/);

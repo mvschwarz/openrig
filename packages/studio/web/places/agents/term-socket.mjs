@@ -47,6 +47,10 @@ export function termConnection({ connect, term, typing, onState, onGeometry = nu
   let early = [], earlyChars = 0, earlyOver = false;
   /** How much the last opening sent of what was typed while it connected: Core refusing it (1009) means it was all lost. */
   let flushed = 0;
+  /** Whether this attempt has had output since it opened: Core sends the pane's screen once it's attached, so a 1011 before any output
+   *  may be an attach that failed, and what was flushed may not have arrived (CodeRabbit on #5770). Output after an attach isn't required
+   *  for one, so this is "may", never "lost". */
+  let heard = false;
   const set = (s, info) => {
     state = s;
     if (typing) {
@@ -68,7 +72,7 @@ export function termConnection({ connect, term, typing, onState, onGeometry = nu
     if (onGeometry || onTalk) try { ws.binaryType = "arraybuffer"; } catch { /* a stub socket */ }
     ws.onopen = () => {
       if (my !== gen) return;
-      opened = true;
+      opened = true; heard = false;
       // What was typed while it connected goes first, in order, then typing goes straight through. More than it keeps: none of it goes (part
       // of a line must never be submitted), and the page says so.
       const kept = earlyOver ? [] : early, dropped = earlyOver ? earlyChars + 1 : 0;
@@ -79,6 +83,7 @@ export function termConnection({ connect, term, typing, onState, onGeometry = nu
     };
     ws.onmessage = (m) => {
       if (my !== gen) return;
+      heard = true;
       if (typeof m.data === "string") { term.write(m.data); return; }
       const g = onGeometry ? geometryFrame(m.data) : null;
       if (g) { onGeometry?.(g.cols, g.rows); return; }
@@ -90,7 +95,9 @@ export function termConnection({ connect, term, typing, onState, onGeometry = nu
       const code = Number(e?.code) || 0;
       // Core refused what was typed while it connected (more than it keeps before the pane is attached): none of it reached the pane.
       if (code === 1009 && flushed > 0) { const lost = flushed; flushed = 0; earlyChars = lost; }
-      down({ code, reason: String(e?.reason ?? "") });
+      // Core failed before any output came (an attach failure closes 1011): what went at open may not have reached the pane.
+      const unsure = code === 1011 && flushed > 0 && !heard ? flushed : 0; flushed = 0;
+      down({ code, reason: String(e?.reason ?? ""), ...(unsure ? { unsure } : {}) });
     };
     // An error is followed by a close; say 'down' now (a socket that never opened may only ever error).
     ws.onerror = () => { if (my === gen) down({ error: true, code: 0, reason: "" }); };
