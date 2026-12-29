@@ -373,7 +373,11 @@ export const WITHDRAW = { tell: (/** @type {string} */ asker) => `Decline it. Sa
 /** Whoever asked, in Decline's words: on another machine's card a kernel agent's address is two-part there (pod-seat@kernel), so it reads
  *  "<Name> · <machine>" (kernelRole would say "your"); otherwise as the card names it. The asker is the card's own (asker, else from);
  *  the address stays the routing. @param {any} i */
-const askerWords = (i, /** @type {any} */ named = pageNamed) => { const f = i?.asker ?? i?.from, a = typeof f?.address === "string" ? f.address : "", m = i?.machine ? String(i.machineName ?? i.machine) : "";
+const askerWords = (i, /** @type {any} */ named = pageNamed) => onCardWords(i, i?.asker ?? i?.from, named);
+/** Someone on this card, named for it: another machine's kernel agent (its two-part address there) with that machine, else as the card
+ *  names it. Decline and the reply box say it alike (CodeRabbit on #5331: "Reply to your Operator…" beside "Operator · Laptop").
+ *  @param {any} i @param {any} f @param {any} named */
+const onCardWords = (i, f, named = pageNamed) => { const a = typeof f?.address === "string" ? f.address : "", m = i?.machine ? String(i.machineName ?? i.machine) : "";
   if (m && /^[^\s@]+@[^\s@]+$/.test(a) && kernelNameOf(a)) return `${kernelNameOf(a)} · ${m}`;
   return nameIn(f, named, f?.kind === "agent" ? agentName(f) : whoWords(f)); };
 /** An answer's receipt on an ask whose asker has left (senderGone): nobody was told, whatever the server's delivery says, so never "has been
@@ -499,7 +503,7 @@ export const sessionWords = (s) => {
   return `${n} decision${n === 1 ? "" : "s"} · ${m} minute${m === 1 ? "" : "s"} · 0 waiting on you`;
 };
 function replyBox(i, from, answered, draft = "", asking = false, named = pageNamed) {
-  const agent = nameIn(from, named, from?.kind === "agent" ? agentName(from) : whoWords(from));
+  const agent = onCardWords(i, from, named);
   // A refused or unconfirmed send keeps the words in the editor. live(): a newer read never overwrites what
   // the person is typing (the input listener keeps the draft, so it matches the box).
   // Where Ask can't open a thread, the card's note is never called Ask: "Add a note to this request" / "Add note".

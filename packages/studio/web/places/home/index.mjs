@@ -24,7 +24,7 @@ import { namesOf } from "../../live-log.mjs";   // Live's one naming rule: names
 import { olderFront, olderJournal, olderPost, olderWelcome } from "./older.mjs";
 import { setConversationDraft } from "../agents/index.mjs";
 import { parseStreams, streamsHref, streamsMain, SWORDS } from "./streams.mjs";
-import { nextSignin, placingOf, providersUsed } from "../accounts/index.mjs";
+import { nextSignin, waitsToPlace, providersUsed } from "../accounts/index.mjs";
 import { FWORDS, parseFind, findParams, finding, findOnly, carry, seatsOf, authorQuery, findUrl, findBarTpl, findSpineTpl, resultsTpl, stepperTpl, needsCount } from "./find.mjs";
 
 /** The frame's sandbox: links may move this page on a click and open new tabs; never scripts, never Studio's origin (press-read.mjs). */
@@ -931,8 +931,8 @@ const home = /** @satisfies {import("../../types").Place} */ ({
       apps = ar && ar.ok !== false ? madeApps(ar) : null; done = doneOf(wr); needsN = nb ? needsCount(nb) : null;
       signinOk = !!si && si.ok !== false;
       signedIn = signinOk ? ["claude", "codex"].filter((p) => si?.current?.[p]?.signedIn === true) : [];
-      // A Claude sign-in that worked but isn't the agents' yet (Sign-ins' placingOf), while the agents have none.
-      placing = signinOk && si?.current?.claude?.signedIn === false && placingOf(si, "claude") !== null;
+      // A Claude sign-in that worked but isn't the agents' yet (Sign-ins' waitsToPlace: its placingOf while the agents' isn't read as in).
+      placing = signinOk && waitsToPlace(si);
       /** What the agents answer says: Core's reason the team couldn't start, the Ask's target, the lead's readiness and its sign-in. */
       const fromRoster = (/** @type {any} */ ro) => {
         // A page drawn before the lead was configured takes it from the answer once the host names it; until then, Core's kernel status

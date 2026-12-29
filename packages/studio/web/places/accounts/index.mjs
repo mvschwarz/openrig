@@ -403,6 +403,10 @@ export function placingOf(s, p) {
   if (!x || x.active) return null;
   return { accountId: x.accountId, label: x.label || a.account || "", unfinished: a.activation === "unfinished" };
 }
+/** A Claude sign-in waiting to be put in place: the verified unfinished or failed placement (placingOf) while the agents' own sign-in isn't
+ *  read as in. Mid-change the Sign in app reads Claude's status as unknown (studio-apps 0.3.0-pre.4: signedIn null while its placing journal
+ *  exists), so false and null both lead to it; signed in never does (CodeRabbit on #5331). @param {any} s */
+export const waitsToPlace = (s) => s?.current?.claude?.signedIn !== true && placingOf(s, "claude") !== null;
 export const openNow = (a, now = Date.now()) => a?.status === "waiting" && Boolean(a.link) && Date.parse(a.expiresAt || "") > now;
 /** The rebind's promise ("within a minute or two") is kept for 5 minutes; after that the card says who can restart it. The clock is Sign
  *  in's joinedAt when it has one (when this machine's join completed, the same on a reload; the rebind follows the join), else
@@ -801,7 +805,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
           ${active?.cameBack ? say({ text: W.cameBack(active.label || P.name), bad: true, asIs: true }) : nothing}`;
         acts = can ? html`${!checking ? btn(P.again, () => act("claude", "/api/signin/start", startBody("claude", active ? { mode: "reauth", account: active.accountId } : {})), { busy }) : nothing}
           ${signOutBtn("claude", active ?? (d.signin?.accounts?.claudeOther === true ? OTHER_ROW : null))}${linkBtn(P.add, () => act("claude", "/api/signin/start", startBody("claude", { mode: "add" })), "add")}` : nothing;
-      } else if (cur.signedIn === false && placingOf(s, "claude")) {
+      } else if (cur.signedIn !== true && placingOf(s, "claude")) {
         // Signed in, but not yet the agents' sign-in: that, and the one way on (Use), never "Not signed in yet." or a login ended elsewhere.
         const pl = /** @type {{ accountId: string, label: string, unfinished: boolean }} */ (placingOf(s, "claude"));
         body = html`<p class="or-hint acct-say bad" role="status" data-placing>${pl.unfinished ? P.placingUnfinished(pl.label) : P.placingFailed(pl.label)}</p>`;

@@ -16,7 +16,7 @@ import crypto from "node:crypto";
 import { CAVEAT_STATES, STUDIO_CAVEAT, NETWORK_ADDRESS, onNetworkAddress, memberConnection, ADDRESS_ONLY, unlistedName } from "./server.mjs";
 import { KERNEL_TEAM, kernelNameOf } from "../../web/places/agents/kernel-team.mjs";   // the kernel's members by their names (Advisor, Operator)
 import { kernelNetName } from "../../web/places/agents/names.mjs";   // a kernel member's name, the same on both network modules
-import { GROUPS, placeOf } from "../../web/kit/topology.mjs";   // the five groups a network agent can sit in (the kit's groupOf), and where an app's agents run
+import { GROUPS, placeOf, groupOf } from "../../web/kit/topology.mjs";   // the five groups a network agent can sit in (the kit's groupOf), and where an app's agents run
 
 // An agent's address on a network: <pod-seat>@<rig>@<location>, three parts, compared byte-exact (a computer seat's is its Core session
 // name and its machine's id, e.g. advisor-lead@kernel@host-1a2b3c4d; a chat's is the hub's, e.g. ada@chats@claude). The same address with
@@ -454,7 +454,9 @@ export default function createCoreNetwork(cfg, deps = {}) {
     async chats() {
       const t = await team();
       if (t.why || t.overdue) return null;
-      const list = agentListOf(t).agents.filter((a) => placeOf(a.app) === "chat" && !a.disconnectedAt);
+      // By its group (the kit's groupOf): a coding project's session comes through its chat app's door, yet it's a coding agent, never a chat
+      // asked to report (CodeRabbit on #5331).
+      const list = agentListOf(t).agents.filter((a) => groupOf(a) === "chat" && !a.disconnectedAt);
       if (!list.length) return [];
       const r = await Promise.resolve(get(`/api/network/bindings/${encodeURIComponent(t.bindingId)}/reports`)).catch(() => null);
       const known = r?.status === 200 && r.body?.offered === true && Array.isArray(r.body.reporters) ? r.body.reporters : null;

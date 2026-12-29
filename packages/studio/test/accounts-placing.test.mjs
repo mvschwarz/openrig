@@ -35,7 +35,7 @@ test("the card: the placing state comes before 'Not signed in yet.' and the save
   assert.equal(W.claude.placingUnfinished("maya@example.invalid"), "Switching your agents to maya@example.invalid stopped before it finished. Finish completes it.");
   assert.doesNotMatch(W.claude.placingUnfinished("maya@example.invalid"), /^Still|switching your agents to [^ ]+\.$/, "a half-done switch is never said as one under way");
   for (const w of [W.claude.placingFailed("x"), W.claude.placingUnfinished("x")]) assert.doesNotMatch(w, /any more|\/logout/i);
-  const branch = page.indexOf('} else if (cur.signedIn === false && placingOf(s, "claude")) {'), plain = page.indexOf("} else if (cur.signedIn === false) {");
+  const branch = page.indexOf('} else if (cur.signedIn !== true && placingOf(s, "claude")) {'), plain = page.indexOf("} else if (cur.signedIn === false) {");
   assert.ok(branch > 0 && branch < plain, "checked before the plain signed-out state, whose body has 'Not signed in yet.' and savedRows");
   const body = page.slice(branch, plain);
   assert.doesNotMatch(body, /savedRows|P\.none|loginGone/, "nothing that says it ended elsewhere");
@@ -77,4 +77,16 @@ test("Home: a Codex team that can't start keeps its Codex step beside the Claude
   assert.match(claude, /data-today-placing/); assert.doesNotMatch(claude, /data-today-signedout|data-today-ask/, "Claude's own block is the placing line, and no Ask box");
   const both = toHtml(todayTpl({ ...base, providers: [], blocked: true, placing: true, leadUp: null }));
   assert.match(both, /data-today-signedout>[^<]*needs Codex signed in/); assert.doesNotMatch(both, /Claude Code or|claude auth login|data-today-ask/, "Codex still needed; Claude isn't asked again");
+});
+
+test("CodeRabbit on #5331: mid-placement the Sign in app reads Claude's status as unknown (signedIn: null, its journal exists); the placing state still leads, on Sign-ins and Home", async () => {
+  const { waitsToPlace } = await import("../web/places/accounts/index.mjs");
+  const mid = { ...read([attempt({ activation: "unfinished" })]), current: { claude: { signedIn: null } } };
+  assert.equal(waitsToPlace(mid), true, "signedIn null (pre.4's signin_controller: mid-change reads unknown) with an unfinished placement");
+  assert.equal(waitsToPlace(read([attempt()])), true, "signedIn false, as before");
+  assert.equal(waitsToPlace({ ...read([attempt()]), current: { claude: { signedIn: true } } }), false, "signed in: the signed-in card, never the placing one");
+  assert.equal(waitsToPlace({ ...read([attempt({ activation: "set" })]), current: { claude: { signedIn: null } } }), false, "unknown with no placement: 'Couldn't check', as before");
+  assert.ok(page.includes('} else if (cur.signedIn !== true && placingOf(s, "claude")) {'), "Sign-ins: Finish for signedIn false or null");
+  const home = fs.readFileSync(new URL("../web/places/home/index.mjs", import.meta.url), "utf8");
+  assert.match(home, /placing = signinOk && waitsToPlace\(si\);/, "Home's notice from the same rule");
 });

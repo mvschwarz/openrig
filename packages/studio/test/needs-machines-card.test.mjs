@@ -79,3 +79,16 @@ test("Decline on another machine's card names its kernel agent with the machine,
     assert.ok(e.innerHTML.includes(`Decline it. Say why; we'll tell ${want}.`), `${want}: ${(e.innerHTML.match(/Decline it\.[^<]*/) ?? [""])[0]}`);
   }
 });
+
+// CodeRabbit on #5331: the same card's reply box named that Operator "your Operator" while its Decline said "Operator · Laptop".
+// One naming for both: the machine with another machine's kernel agent; home's own stays "your Operator". The address still routes.
+test("the reply box names another machine's kernel agent as Decline does, 'Reply to Operator · Laptop…'; home's stays 'your Operator'", async () => {
+  const op = { kind: "agent", name: "operator-agent", address: "operator-agent@kernel" };
+  // A parked request (its agent waits on the person; no choices to pick): its box is the reply, with the placeholder.
+  const remote = itemOf("q-op", { machine: "laptop", machineName: "Laptop", from: op, ask: null, parked: true }), home = itemOf("q-op-home", { from: op, ask: null, parked: true });
+  for (const [it, want] of [[remote, "Operator · Laptop"], [home, "your Operator"]]) {
+    const e = el();
+    await needs.main(e, { layer: "current", stream: "all", open: keyOf(it) }, { api: async () => body([it]), href: () => "/needs", badge() {}, go() {}, store: { get: () => null, set() {} } }, signal);
+    assert.ok(e.innerHTML.includes(`placeholder="Reply to ${want}…"`), `${want}: ${(e.innerHTML.match(/placeholder="Reply to[^"]*"/) ?? [""])[0]}`);
+  }
+});

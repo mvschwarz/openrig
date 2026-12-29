@@ -66,3 +66,14 @@ test("an overdue roster says nothing of chats: unknown (null), never the old ros
   t += 60_000; slow = true;
   assert.equal(await n.chats(), null, "past its refresh, with the hub slow: unknown");
 });
+
+test("CodeRabbit on #5331: a coding project's session comes through Claude's door (app claude) but is a coding agent (group coding): never a chat, never asked to report", async () => {
+  const withProject = { ...team, hostedMembers: [...team.hostedMembers, entry("maya-proj1@code@claude", "Bakery site", "con_proj", "claude", { group: "coding" })] };
+  const get = async (p) => (p === "/api/network/bindings" ? { status: 200, body: { bindings: [{ id: BINDING, nodeId: "n1", localSession: "lead-agent@my-rig", hubSeat: HUB, connectionId: "con_lead", networkId: NET, state: "active" }], installations: [], connections: [] } }
+    : /\/peers$/.test(p) ? { status: 200, body: { bindingId: BINDING, hubSeat: HUB, team: withProject } }
+    : p === `/api/network/bindings/${BINDING}/reports` ? { status: 200, body: { bindingId: BINDING, offered: true, complete: true, reporters: [] } } : { status: 404, body: null });
+  const n = createCoreNetwork({}, { get, post: async () => ({ status: 500, body: null }), lead: "lead-agent@my-rig", ownSeats: () => [HUB], secret: Buffer.alloc(32, 7), log: () => {} });
+  const chats = await n.chats();
+  assert.ok(chats.some((c) => c.address === "maya-claude1@chats@claude"), "a Claude chat is still a chat");
+  assert.ok(!chats.some((c) => c.address === "maya-proj1@code@claude"), "the coding project's session isn't");
+});
