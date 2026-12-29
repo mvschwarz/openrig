@@ -126,6 +126,12 @@ starts listening on it, without a restart. So after the join, do one of these.
       that's in use, ask the person first, or use Serve instead.
     - If OpenRig starts at login there (`rig daemon status` says so), run `rig daemon startup on`
       instead of the restart: a restart keeps the settings recorded for starting at login.
+  - **With Tailscale in userspace-networking mode** (common in containers and some Linux setups), there's
+    no Tailscale address for OpenRig to find, and `rig daemon status` shows it listening on loopback only.
+    Other devices on the tailnet can still reach that port: Tailscale passes each incoming connection to
+    the same port on 127.0.0.1, so OpenRig sees it as coming from the machine itself. The access rules
+    decide who gets through. The API's name check still applies, since it reads the name a request was
+    sent to.
 - **Forward with Tailscale Serve, without restarting OpenRig:**
   ```
   sudo tailscale serve --bg --tcp=7433 tcp://127.0.0.1:<port>
@@ -140,7 +146,7 @@ starts listening on it, without a restart. So after the join, do one of these.
   - **The access rules** need to allow the port Serve listens on.
 
 Below, `<tailnet port>` is the port OpenRig answers on over the tailnet: `<port>` when OpenRig listens on
-the tailnet itself, or 7433 through Serve.
+the tailnet itself or Tailscale runs in userspace mode, or 7433 through Serve.
 
 ## 4. Check it from another machine
 
@@ -223,8 +229,8 @@ tailnet would have cut both. What was done instead keeps the old way in place du
   tailscale --socket=$HOME/.tailscale-second/sock up --auth-key=file:<key file> --hostname=<name> --timeout=60s
   tailscale --socket=$HOME/.tailscale-second/sock serve --bg --tcp=7433 tcp://127.0.0.1:7433
   ```
-  - A userspace Tailscale makes no network interface, so OpenRig can't listen on its address. Serve is
-    the only way in.
+  - A userspace Tailscale makes no network interface, so OpenRig can't listen on its address. It passes
+    each connection to the same port on 127.0.0.1 instead (step 3), as the Serve line above also does.
 - **Started by hand, it doesn't survive a reboot.** In the real move it became a systemd user service,
   and `sudo loginctl enable-linger <user>` lets that user's services start at boot:
   ```
