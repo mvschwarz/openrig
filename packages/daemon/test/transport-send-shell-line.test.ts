@@ -123,4 +123,13 @@ describe("a send typed as given warns about a line a Claude Code prompt runs as 
     expect(rawShellLineWarning("a\r\n!b")).toMatch(SHELL);
     expect(rawShellLineWarning("a !b\nc!")).toBeNull();
   });
+
+  it("the advice qualifies the ordinary-message remedy for terminal seats and marks the flags as CLI", () => {
+    const warning = String(rawShellLineWarning("!ls"));
+    expect(warning).toContain("may run it as a shell command");
+    expect(warning).not.toContain("runs that line");
+    expect(warning).toContain("From the CLI, an ordinary message (without --raw) adds the envelope at an agent seat; a terminal seat gets the exact text either way.");
+    expect(warning).not.toContain("or send it as an ordinary message");
+    expect(warning).toContain("from the CLI, use --dangerously-interact --reason");
+  });
 });

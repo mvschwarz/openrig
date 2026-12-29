@@ -84,7 +84,7 @@ const UNKNOWN_SENDER_MARKER = wrapPaneEnvelope(undefined, "", "").split("\n")[0]
  */
 export function rawShellLineWarning(text: string): string | null {
   if (!text.split(/\r\n|\r|\n/).some((line) => /^\s*!/.test(line))) return null;
-  return "A line of this message starts with \"!\" and goes in exactly as given, with no From/To envelope: a Claude Code prompt runs that line as a shell command in the target's environment. If that isn't what you meant, check the target's screen (rig capture), and reword the line or send it as an ordinary message. To answer a prompt on purpose, use --dangerously-interact --reason \"<why>\".";
+  return "A line of this message starts with \"!\" and goes in exactly as given, with no From/To envelope: a Claude Code prompt may run it as a shell command in the target's environment. If that isn't what you meant, check the target's screen (rig capture) and reword the line. From the CLI, an ordinary message (without --raw) adds the envelope at an agent seat; a terminal seat gets the exact text either way. To answer a prompt on purpose from the CLI, use --dangerously-interact --reason \"<why>\".";
 }
 
 const joinWarnings = (...warnings: Array<string | null | undefined>): string | undefined =>
