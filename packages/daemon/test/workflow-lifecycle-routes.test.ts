@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -306,5 +306,71 @@ describe("S06 lifecycle HTTP surface", () => {
     expect(aborted.status).toBe(200);
     expect(await aborted.json()).toMatchObject({ status: "aborted", closedPacketIds: expect.any(Array) });
     expect(await (await app.request(`/api/workflow/${created.instance.instanceId}`)).json()).toMatchObject({ status: "aborted", frontierPackets: [] });
+  });
+
+  it("maps generated_spec_identity_collision on /instantiate-lifecycle to HTTP 409 (never 500)", async () => {
+    const compiled = runtime.compileLifecycle(missionDir, "collision-op");
+    expect(compiled.eligible).toBe(true);
+    const spec = compiled.workflowSpec!;
+    db.prepare(
+      `INSERT INTO workflow_specs (
+         spec_id, name, version, purpose, target_rig, roles_json, steps_json,
+         coordination_terminal_turn_rule, source_path, source_hash, cached_at
+       ) VALUES (?, ?, ?, NULL, NULL, '{}', '[]', 'hot_potato', ?, ?, ?)`,
+    ).run("spec-collision-seed", spec.id, spec.version, "/conflicting/spec.yaml", "different-source-hash", new Date().toISOString());
+
+    const before = counts();
+    const seededRow = db.prepare(`SELECT * FROM workflow_specs WHERE spec_id = ?`).get("spec-collision-seed");
+    const res = await app.request("/api/workflow/instantiate-lifecycle", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        missionPath: missionDir,
+        operationKey: "collision-op",
+        rootObjective: "ship",
+        createdBySession: "orch@rig",
+      }),
+    });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({
+      error: "generated_spec_identity_collision",
+      sourceHash: compiled.compiledInputDigest,
+      cachedSourceHash: "different-source-hash",
+    });
+    expect(counts()).toEqual(before);
+    expect(db.prepare(`SELECT * FROM workflow_specs WHERE spec_id = ?`).get("spec-collision-seed")).toEqual(seededRow);
+  });
+
+  it("maps concurrent WorkflowInstanceError failure_occurrence_not_unresolved on /resume to HTTP 409 (never 500)", async () => {
+    const failed = await failedBranches(1);
+    const occurrenceId = failed.occurrences[0]!;
+    const realList = runtime.instanceStore.listFailureOccurrences.bind(runtime.instanceStore);
+    let afterWinner: ReturnType<typeof recoveryRows> | undefined;
+    vi.spyOn(runtime.instanceStore, "listFailureOccurrences").mockImplementationOnce((id, status) => {
+      const stale = realList(id, status);
+      // Commit the winning resolution before the losing resume starts its transaction.
+      db.prepare(
+        `UPDATE workflow_failure_occurrences SET status = 'resolved' WHERE instance_id = ? AND occurrence_id = ?`,
+      ).run(id, occurrenceId);
+      afterWinner = recoveryRows();
+      return stale;
+    });
+    try {
+      const res = await app.request(`/api/workflow/${failed.instanceId}/resume`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ occurrenceId, actorSession: "orch@rig", decision: "retry" }),
+      });
+      expect(res.status).toBe(409);
+      expect(await res.json()).toMatchObject({
+        error: "failure_occurrence_not_unresolved",
+        instanceId: failed.instanceId,
+        occurrenceId,
+      });
+      expect(afterWinner).toBeDefined();
+      expect(recoveryRows()).toEqual(afterWinner);
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 });
