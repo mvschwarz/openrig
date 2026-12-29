@@ -3827,6 +3827,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // A message to a sleeping agent its computer can't wake from a message yet: one queue request (which does wake it), sent as this
         // computer's person (actorOf). The page's id makes a retry file the same request, never a second.
         if (what === "wake-request" && req.method === "POST") {
+          // A write like any message to an agent: none where this Studio makes no changes (CodeRabbit on #5747).
+          if (cfg.writes !== true) return json(res, 403, { ok: false, why: "Sending to agents isn't turned on for this machine." });
           let b; try { b = JSON.parse(await readBody(req) || "{}"); } catch { return json(res, 400, { ok: false, why: "Not a valid message." }); }
           const text = String(b?.text ?? "").trim(), rid = String(b?.id ?? "");
           if (!text || text.length > 4000 || !/^[a-f0-9]{16,40}$/.test(rid)) return json(res, 400, { ok: false, why: "That message can't go in the queue." });
@@ -3834,9 +3836,13 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const qitemId = `qitem-wake-${rid}`;
           const q = await daemonPost("/api/queue/create", { body: text, destinationSession: a.seat, sourceSession: actor ? `${actor}@external` : UNATTRIBUTED_PERSON, qitemId,
             summary: text.split("\n")[0].slice(0, 120), nudge: true, tags: ["studio-ask"] }).catch(() => ({ status: 0, body: null }));
-          if (q.status === 200 || q.status === 201 || (q.status === 409 && (q.body?.error === "qitem_id_reuse" || q.body?.code === "qitem_id_reuse"))) return json(res, 200, { ok: true, request: qitemId });
+          // A retry with the same id from the same person to the same seat gets Core's stored row back (200/201): filed once. Core's 409 for a
+          // repeated id is another party's, so it's a refusal, never a delivery (CodeRabbit on #5747).
+          if (q.status === 200 || q.status === 201) return json(res, 200, { ok: true, request: qitemId });
           if (!q.status || q.status >= 500) return json(res, 502, { ok: false, unknown: true, why: "We couldn't confirm it went in the queue. Check its queue in Work before you send it again." });
-          return json(res, 502, { ok: false, why: "It wasn't put in the queue." });
+          // Core's definite refusal is a refusal (409), so the page keeps its words and the way to try again; only no answer or Core's 5xx is
+          // unknown (CodeRabbit on #5747).
+          return json(res, 409, { ok: false, why: "It wasn't put in the queue." });
         }
       }
       // No Files host: the roots read is an ordinary answer, 200 with the plain reason (no 503 in the browser console); the

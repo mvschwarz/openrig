@@ -15,12 +15,13 @@ const NODES = [{ canonicalSessionName: "lead@team", logicalId: "lead.orch", sess
   { canonicalSessionName: "parked@team", logicalId: "dev.parked", sessionStatus: "exited", intentionallyStopped: true },
   { canonicalSessionName: "pi@team", logicalId: "dev.pi", sessionStatus: "exited", intentionallyStopped: true, standbyStopped: true }];
 
-async function serve(t, { answer, cfg = {} }) {
+async function serve(t, { answer, cfg = {}, queue = null }) {
   const calls = [];
   const fetchImpl = async (url, init = {}) => {
     const p = new URL(String(url)).pathname; const body = init.body ? JSON.parse(init.body) : null; calls.push({ p, method: init.method ?? "GET", body });
     if (p === "/api/ps") return new Response(JSON.stringify([{ rigId: "r1", name: "team", nodes: NODES }]), { status: 200 });
-    if (p === "/api/queue/create") return new Response(JSON.stringify({ qitemId: body.qitemId }), { status: 201 });
+    if (p === "/api/queue/create") { const q = queue?.(body); if (q) return new Response(JSON.stringify(q.body), { status: q.status });
+      return new Response(JSON.stringify({ qitemId: body.qitemId }), { status: 201 }); }
     return new Response("null", { status: 404 });
   };
   const boxChat = { handle: async (req, verb, body) => {
@@ -87,4 +88,25 @@ test("through the page's api: a sleeping agent's refusal keeps asleep, cantWake 
   globalThis.fetch = (u, init = {}) => realFetch(base + String(u), { ...init, headers: { ...(init.headers ?? {}), ...(init.method && init.method !== "GET" ? { origin: base } : {}) } });
   const s = await api("/api/studio/agents/helper%40team/send", { method: "POST", body: { text: "What's 8 times 8?" } });
   assert.deepEqual([s.ok, s.status, s.asleep, s.cantWake, s.update], [false, 409, true, true, true], JSON.stringify(s));
+});
+
+// CodeRabbit on #5747: the queue request is a write (cfg.writes), a repeated id Core refuses isn't a delivery, and a definite refusal stays
+// one (a 4xx the page keeps its retry for), never an unknown outcome.
+test("the queue request: no write where this Studio makes none; Core's refusal of a repeated id or the request is a refusal, never filed", async (t) => {
+  const body = JSON.stringify({ text: "What's 8 times 8?", id: "0123456789abcdef01234567" });
+  const off = await serve(t, { answer: () => [200, {}], cfg: { writes: false } });
+  const r0 = await off.req("/api/studio/agents/helper%40team/wake-request", { method: "POST", body });
+  assert.equal(r0.status, 403); assert.equal((await r0.json()).ok, false);
+  assert.equal(off.calls.filter((c) => c.p === "/api/queue/create").length, 0, "nothing reaches Core's queue");
+  const reuse = await serve(t, { answer: () => [200, {}], queue: () => ({ status: 409, body: { error: "qitem_id_reuse", message: "another seat's" } }) });
+  const r1 = await reuse.req("/api/studio/agents/helper%40team/wake-request", { method: "POST", body });
+  const j1 = await r1.json();
+  assert.equal(j1.ok, false, "a repeated id Core refuses isn't filed"); assert.ok(r1.status >= 400 && r1.status < 500, String(r1.status)); assert.equal(j1.unknown, undefined);
+  const no = await serve(t, { answer: () => [200, {}], queue: () => ({ status: 400, body: { error: "bad_request" } }) });
+  const r2 = await no.req("/api/studio/agents/helper%40team/wake-request", { method: "POST", body });
+  const j2 = await r2.json();
+  assert.ok(r2.status >= 400 && r2.status < 500, `a definite refusal is a 4xx, not ${r2.status}`); assert.equal(j2.ok, false); assert.equal(j2.unknown, undefined); assert.match(j2.why, /wasn't put in the queue/);
+  const down = await serve(t, { answer: () => [200, {}], queue: () => ({ status: 503, body: null }) });
+  const r3 = await down.req("/api/studio/agents/helper%40team/wake-request", { method: "POST", body });
+  assert.equal(r3.status, 502); assert.equal((await r3.json()).unknown, true, "Core's own 5xx stays unknown");
 });
