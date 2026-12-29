@@ -24,6 +24,9 @@ export interface HubItem {
   closureReason?: string | null;
   /** Only exposed by the hub when this participant can read the referenced item. */
   blockedOn?: string | null;
+  /** A person's request a coding agent carried for them: that agent (its address, and its name when the hub gives one), so the
+   *  holder reads "From <person>, through <agent>". Absent on a hub that doesn't say, and on every other request. */
+  through?: { session: string; name: string | null } | null;
   requesterOf?: string | null;
   /** For an item handed on there: the next item, when the hub names one this participant can read on the hub itself. */
   successor?: string | null;
@@ -120,6 +123,10 @@ export interface HubSession {
     ({ destination: string; requesterOf?: never } | { requesterOf: string; destination?: never })): Promise<HubItem & { createWarning?: string } & Partial<HubCloseResult>>;
   /** Reflect one explicit requester-question dependency; the hub owns its eventual release. */
   block(qitemId: string, blockedOn: string): Promise<void>;
+  /** Hold the item for this seat's own person (the hub's blockedOn "person"), with a reason its asker reads; and take it back up when
+   *  that wait ends. The asker reads "Claimed · waiting on <person>" meanwhile, never a bare "Claimed". */
+  hold?(qitemId: string, note: string): Promise<void>;
+  resume?(qitemId: string, note: string): Promise<void>;
   /** Whether the hub offers this participant the tool, as its tool list says. A grant offers only the tools its
    *  object/action pairs name; one it doesn't name isn't served at all. */
   offers(tool: string, inputProperty?: string): Promise<boolean>;
@@ -204,6 +211,13 @@ export function parseHubToolResult(result: { isError?: boolean; content?: unknow
   try { return JSON.parse(text); } catch { throw new HubError("refused", "The hub answered with something that isn't JSON."); }
 }
 
+/** The agent that carried a person's request, as the hub names it: an address with no spaces, and a short plain name (or null). */
+const throughOf = (value: unknown): { session: string; name: string | null } | null => {
+  const t = (value ?? null) as { session?: unknown; name?: unknown } | null;
+  if (!t || typeof t.session !== "string" || !t.session || t.session.length > 300 || /\s/.test(t.session)) return null;
+  const name = typeof t.name === "string" ? t.name.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 80) : "";
+  return { session: t.session, name: name || null };
+};
 const item = (value: unknown): HubItem => {
   const row = (value ?? {}) as Record<string, unknown>;
   if (typeof row.qitemId !== "string") throw new HubError("refused", "The hub answered without an item id.");
@@ -220,6 +234,7 @@ const item = (value: unknown): HubItem => {
     resolution: typeof row.resolution === "string" ? row.resolution : null,
     closureReason: typeof row.closureReason === "string" ? row.closureReason : null,
     blockedOn: typeof row.blockedOn === "string" ? row.blockedOn : null,
+    ...(throughOf(row.through) ? { through: throughOf(row.through) } : {}),
     requesterOf: typeof row.requesterOf === "string" ? row.requesterOf : null,
     ...(Number.isInteger(row.files) && (row.files as number) > 0 ? { fileCount: row.files as number } : {}),
   };
@@ -286,6 +301,8 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
     },
     note: async (qitemId, note) => { await call("rig_queue_update", { qitemId, note }); },
     block: async (qitemId, blockedOn) => { await call("rig_queue_update", { qitemId, state: "blocked", blockedOn }); },
+    hold: async (qitemId, note) => { await call("rig_queue_update", { qitemId, state: "blocked", blockedOn: "person", note }); },
+    resume: async (qitemId, note) => { await call("rig_queue_update", { qitemId, state: "in-progress", note }); },
     close: async (qitemId, input) => {
       const closed = await call("rig_queue_update", { qitemId, state: input.state, ...(input.closureReason ? { closureReason: input.closureReason } : {}), resolution: input.resolution,
         ...(input.note ? { note: input.note } : {}), ...(input.attachments?.length ? { attachments: input.attachments } : {}) }) as Record<string, unknown> | null;

@@ -219,6 +219,8 @@ class FakeHub {
         if (item.state !== "blocked") this.beforeBlocks.set(id, item.state);
         Object.assign(item, { state: "blocked", blockedOn });
       },
+      hold: async (id, note) => { const item = get(id); Object.assign(item, { state: "blocked", blockedOn: "person" }); item.notes.push(note); },
+      resume: async (id, note) => { const item = get(id); Object.assign(item, { state: "in-progress", blockedOn: null }); item.notes.push(note); },
       close: async (id, input) => {
         this.closes++;
         const item = get(id);
@@ -598,6 +600,55 @@ describe("network connector", () => {
       const long = await answer(b.id, "hub-r2", png(root, "chart2.png"));
       await pass(b.id);
       expect(lastNote(long)!.transitionNote).toBe("x".repeat(500));
+    });
+
+    it("a local item held for the seat's own person holds the hub item too, with one fixed reason, and takes it back up when the wait ends", async () => {
+      const b = bind();
+      hub.add("hub-hold-1");
+      await pass(b.id);
+      const [local] = runs("hub-hold-1");
+      await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "in-progress" });
+      await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: "human@host", transitionNote: "Sally's private thoughts about pricing.",
+        summary: "Pricing go-ahead", evidenceRef: png(root, "pricing.png") });
+      await pass(b.id);
+      expect(hub.items.get("hub-hold-1")).toMatchObject({ state: "blocked", blockedOn: "person" });
+      expect(hub.items.get("hub-hold-1")!.notes.at(-1)).toBe("Waiting on its person's go-ahead.");
+      expect(hub.items.get("hub-hold-1")!.notes.join(" ")).not.toMatch(/Sally|pricing/);
+      // Once: a second pass while it still waits says nothing more.
+      const notes = hub.items.get("hub-hold-1")!.notes.length;
+      await pass(b.id);
+      expect(hub.items.get("hub-hold-1")!.notes.length).toBe(notes);
+      // The wait ends here: the hub item is taken back up.
+      await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "in-progress" });
+      await pass(b.id);
+      expect(hub.items.get("hub-hold-1")).toMatchObject({ state: "in-progress", blockedOn: null });
+      expect(hub.items.get("hub-hold-1")!.notes.at(-1)).toBe("Back at work on it.");
+    });
+
+    it("a wait on its own ask to its person counts as a hold too; a wait on anything else stays private, as before", async () => {
+      const b = bind();
+      hub.add("hub-hold-2"); hub.add("hub-hold-3");
+      await pass(b.id);
+      const [l2] = runs("hub-hold-2"), [l3] = runs("hub-hold-3");
+      const ask = repo.create({ sourceSession: "dev-impl@lab", destinationSession: "human@host", body: "Can I post this?", summary: "Post it?", evidenceRef: png(root, "post.png") });
+      const askId = (await ask).qitemId;
+      await repo.update({ qitemId: l2!.qitemId, actorSession: "dev-impl@lab", state: "in-progress" });
+      await repo.update({ qitemId: l2!.qitemId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: askId });
+      await repo.update({ qitemId: l3!.qitemId, actorSession: "dev-impl@lab", state: "in-progress" });
+      await repo.update({ qitemId: l3!.qitemId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: "external:person-check" });
+      await pass(b.id);
+      expect(hub.items.get("hub-hold-2")).toMatchObject({ state: "blocked", blockedOn: "person" });
+      expect(hub.items.get("hub-hold-3")!.state).not.toBe("blocked");
+    });
+
+    it("a person's request a coding agent carried for them reads 'From <person>, through <agent>' in the delivered item", async () => {
+      const b = bind();
+      hub.add("hub-through-1");
+      Object.assign(hub.items.get("hub-through-1")!, { sourceSession: "person-rowan@n-team", through: { session: "rowan-claudecode1@n-team", name: "Claude Code 1" } });
+      await pass(b.id);
+      const [local] = runs("hub-through-1");
+      expect(local!.summary).toMatch(/^From person-rowan@n-team, through Claude Code 1 via network hub: /);
+      expect(repo.getById(local!.qitemId)!.body).toMatch(/person-rowan@n-team asked for this; Claude Code 1 carried it for them\./);
     });
 
     /** Take a hub item and park its local item on a wait that names a screenshot, as a wait on the seat's person must. */

@@ -190,6 +190,16 @@ const OPEN = new Set(["pending", "in-progress", "blocked"]);
 /** The states in which the hub item is closed to this connector. A hub item handed on by someone there is closed here:
  *  its successor isn't followed, and it's never written to again. */
 const HUB_CLOSED = new Set([...FINAL, "handed-off"]);
+/** Who a request is from, as its holder reads it: the requester, and for a person's request a coding agent carried for them, ", through
+ *  <agent>" (the hub's through; "From <person>, through <agent>"). */
+const fromWords = (it: { sourceSession: string; through?: { session: string; name: string | null } | null }) =>
+  it.through ? `${it.sourceSession}, through ${it.through.name ?? it.through.session}` : it.sourceSession;
+/** The hold's words on the hub: what its asker reads beside "Claimed · waiting on <person>", and when it's taken back up. Fixed: nothing
+ *  of this machine's own notes crosses. */
+const HELD_WORDS = Object.freeze({ hold: "Waiting on its person's go-ahead.", resume: "Back at work on it." });
+/** Hub items this process held for their seat's person (binding id + hub item id), so the wait's end takes them back up. In memory: after a
+ *  restart mid-wait, the hub item reads held until it closes. */
+const heldOnHub = new Set<string>();
 
 /** A binding made with a hub URL learns its participant's connection and network from the hub's rig_team (`you`), and
  *  checks the hub's address for it is the one it was made as. Returns the binding as it now stands, or why it still
@@ -499,9 +509,11 @@ async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, 
       sourceSession: LOCAL_SOURCE,
       destinationSession: destination,
       // Where it came from is read first: the requester and the hub, before the requester's own words.
-      summary: full.summary ? `From ${item.sourceSession} via network hub: ${full.summary}` : `From ${item.sourceSession} via network hub`,
+      summary: full.summary ? `From ${fromWords(full)} via network hub: ${full.summary}` : `From ${fromWords(full)} via network hub`,
       body: [
-        `From ${item.sourceSession} through the network hub ${binding.hubUrl}, as ${binding.hubSeat} (hub item ${item.qitemId}).`,
+        `From ${fromWords(full)} through the network hub ${binding.hubUrl}, as ${binding.hubSeat} (hub item ${item.qitemId}).`,
+        // A person's request a coding agent carried for them: it's that person's, so answer and ask them as you would your own team.
+        ...(full.through ? [`${item.sourceSession} asked for this; ${full.through.name ?? full.through.session} carried it for them.`] : []),
         // The requester can look up only the hub's id; this item's id is this OpenRig's own.
         `The requester knows this work as ${item.qitemId}: use that id when you mention it to them or anywhere outside this OpenRig, not ${localId}.`,
         "",
@@ -834,7 +846,24 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
           }
         }
       }
+      // Held for this seat's own person (it waits on a person's address here, or on its own ask to one): the hub holds the item too,
+      // with one fixed reason (this machine's own notes stay private), so the asker reads "Claimed · waiting on <person>", never a bare
+      // "Claimed" for as long as it waits. When the wait ends here, the hub's item is taken back up. Best effort: a hub without holds,
+      // or a failed call, leaves the asker reading "Claimed", as before.
+      if (hub.hold && hub.resume && !FINAL.has(end.state)) {
+        const onPerson = end.state === "blocked" && !!end.blockedOn && (deps.queueRepo.isPersonAddress(end.blockedOn)
+          || ((on) => !!on && !FINAL.has(on.state) && deps.queueRepo.isPersonAddress(on.destinationSession))(deps.queueRepo.getById(end.blockedOn)));
+        const key = `${binding.id}\0${receipt.hub_qitem_id}`;
+        try {
+          if (onPerson && !heldOnHub.has(key)) { await hub.hold(receipt.hub_qitem_id, HELD_WORDS.hold); heldOnHub.add(key); }
+          else if (!onPerson && end.state === "in-progress" && heldOnHub.has(key)) { await hub.resume(receipt.hub_qitem_id, HELD_WORDS.resume); heldOnHub.delete(key); }
+        } catch (error) {
+          if (!(error instanceof HubError) || error.kind === "revoked" || !live()) throw error;
+          deps.log?.(`network ${binding.id}: the hold on hub item ${receipt.hub_qitem_id} couldn't be reported: ${error.message}`);
+        }
+      }
       if (!FINAL.has(end.state)) continue;
+      heldOnHub.delete(`${binding.id}\0${receipt.hub_qitem_id}`);
       // The hub item closes the way the queue closes one: done with the local closure reason, or failed. A refusal, a
       // cancel or a failure never reads as success.
       const reason = end.state === "canceled" || end.closureReason === "canceled" ? "canceled"
