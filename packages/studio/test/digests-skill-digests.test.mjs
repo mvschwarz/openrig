@@ -6,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { notFoundWhy } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs";
 import { draftTeam, studioLink, draftEdition, writeNext, finish, reminder, podSeats, podLabel, findStudio, coreStudioConfig, STUDIO_NOT_RUNNING, loadStudio, foldersOf, urlLink, changeLink, previousOf, registryOf } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs";
 
 const STUDIO_DIR = process.env.OPENRIG_STUDIO_UI_DIR || fileURLToPath(new URL("..", import.meta.url));
@@ -337,8 +338,16 @@ test("finding Studio: flags, then the environment, then the UI host running here
   // No Studio running at all (e.g. at 06:30, mid-update): "try again shortly", never a setup question. A running one
   // whose folder can't be read isn't "not running" (above); nor is a machine whose process list can't be read.
   assert.deepEqual(findStudio({ env: {}, uid: 1, ps: () => "  12 /usr/bin/node /home/u/other/bin/other-app.mjs serve\n" }), { dir: null, config: null, notRunning: true });
-  assert.deepEqual(findStudio({ env: {}, uid: 1, ps: () => { throw new Error("no ps"); } }), { dir: null, config: null });
+  // A process list that can't be read is said (ENOBUFS past execFileSync's default 1 MiB), never "not found" in silence.
+  const noPs = findStudio({ env: {}, uid: 1, ps: () => { throw Object.assign(new Error("spawnSync ps ENOBUFS"), { code: "ENOBUFS" }); } });
+  assert.equal(noPs.dir, null); assert.match(noPs.why, /running processes couldn't be read \(ENOBUFS\)/); assert.match(noPs.why, /--studio and --config/);
   assert.match(STUDIO_NOT_RUNNING, /restarting after an update\. Wait two minutes, then run this same command again, up to three times/);
+  // A lookup miss is said as one, never "the validator is missing".
+  assert.match(notFoundWhy({ dir: "/some/ui" }), /^\/some\/ui doesn't hold Studio's code \(no server\/places\/lib\/briefing\.mjs\)/);
+  assert.match(notFoundWhy({ dir: null }), /^No Studio was found here; pass --studio/);
+  for (const w of [notFoundWhy({ dir: "/x" }), notFoundWhy({ dir: null })]) assert.doesNotMatch(w, /validator/);
+  // The default process list has room for a busy machine's.
+  assert.match(fs.readFileSync(new URL("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs", import.meta.url), "utf8"), /execFileSync\("ps", \["-U", String\(uid\), "-o", "pid=,args="\], \{ encoding: "utf8", maxBuffer: 64 \* 1024 \* 1024 \}\)/);
   assert.match(STUDIO_NOT_RUNNING, /Don't ask the person, and don't write a page by hand instead\./);
   // A seat started before an update keeps the old Studio's path in its environment: a setting that names a folder
   // that's gone is ignored, and the running Studio is found. An explicit flag is the caller's choice and stays as given.
@@ -354,6 +363,20 @@ test("finding Studio: flags, then the environment, then the UI host running here
   assert.deepEqual(findStudio({ flags: { config: "/second/studio-ui.json" }, env: CORE, uid: 1, exists: () => true, ps: () => SECOND }), { dir: "/second/ui", config: "/second/studio-ui.json" }, "another Studio's config finds its own folder");
   assert.deepEqual(findStudio({ flags: { config: "/core/rt/studio-ui.json" }, env: CORE, uid: 1, exists: () => true, ps: () => SECOND }), { dir: "/core/ui", config: "/core/rt/studio-ui.json" }, "the environment's own config keeps its folder");
   assert.deepEqual(findStudio({ flags: { studio: "/second/ui" }, env: CORE, uid: 1, exists: () => true, ps: () => SECOND }), { dir: "/second/ui", config: "/second/studio-ui.json" }, "another Studio's folder finds its own config");
+  // The chosen config resolves to the code that's RUNNING it, across an update that moves the code.
+  const MOVED = (v) => ` 9 node /home/u/studio-${v}/server/host.mjs --config /second/studio-ui.json\n 5 node /core/ui/server/host.mjs --config /core/rt/studio-ui.json\n`;
+  assert.deepEqual(findStudio({ flags: { config: "/second/studio-ui.json" }, env: {}, uid: 1, exists: () => true, ps: () => MOVED("a") }), { dir: "/home/u/studio-a", config: "/second/studio-ui.json" });
+  assert.equal(findStudio({ flags: { config: "/second/studio-ui.json" }, env: {}, uid: 1, exists: () => true, ps: () => MOVED("b") }).dir, "/home/u/studio-b", "a moved export is followed");
+  assert.equal(findStudio({ flags: { config: "/second/studio-ui.json" }, env: { OPENRIG_STUDIO_UI_DIR: "/home/u/studio-old" }, uid: 1, exists: (q) => !String(q).includes("studio-old"), ps: () => MOVED("b") }).dir,
+    "/home/u/studio-b", "a stale env folder beside the chosen config");
+  // A chosen config no running host uses: said, and never another instance's code with it.
+  const lone = findStudio({ flags: { config: "/second/studio-ui.json" }, env: {}, uid: 1, exists: () => true, ps: () => " 5 node /core/ui/server/host.mjs --config /core/rt/studio-ui.json\n" });
+  assert.equal(lone.dir, null); assert.match(lone.why, /no Studio running here uses \/second\/studio-ui\.json/);
+  const failed = findStudio({ flags: { config: "/second/studio-ui.json" }, env: {}, uid: 1, ps: () => { throw Object.assign(new Error("x"), { code: "ENOBUFS" }); } });
+  assert.match(failed.why, /no Studio running here uses \/second\/studio-ui\.json \(this user's running processes couldn't be read \(ENOBUFS\)\)/);
+  // Half a choice while no Studio runs at all: the restart wait.
+  assert.deepEqual(findStudio({ env: { OPENRIG_STUDIO_UI_CONFIG: "/second/studio-ui.json" }, uid: 1, exists: () => true, ps: () => "  12 /usr/bin/node /x/other.mjs\n" }),
+    { dir: null, config: "/second/studio-ui.json", notRunning: true });
   // Two of this user's Studios: no guess.
   const two = findStudio({ env: {}, uid: 1, ps: () => " 1 node /a/server/host.mjs --config /a/c.json\n 2 node /b/server/host.mjs --config /b/c.json\n" });
   assert.equal(two.dir, null); assert.match(two.why, /2 Studios/);

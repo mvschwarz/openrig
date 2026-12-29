@@ -62,7 +62,9 @@ function cwdOf(pid) {
  * user runs more than one Studio, it doesn't guess: it says so, and --studio/--config (or the env) choose.
  */
 export function findStudio({ flags = {}, env = process.env, uid = process.getuid?.(), cwdOf: cwd = cwdOf, exists = fs.existsSync,
-  ps = () => execFileSync("ps", ["-U", String(uid), "-o", "pid=,args="], { encoding: "utf8" }) } = {}) {
+  // The list is this user's every process with its whole command line: over 1 MiB on a busy machine, past execFileSync's default buffer,
+  // which then throws ENOBUFS and the Studio reads as not found. Room to spare, and a failure is said.
+  ps = () => execFileSync("ps", ["-U", String(uid), "-o", "pid=,args="], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }) } = {}) {
   // A setting from the environment that names a folder or file that's gone is stale, not a choice: a seat started before an update keeps
   // the old Studio's path after the update removes it. It's ignored, and the running Studio is found as if nothing were set. A --studio/--config flag is the caller's explicit choice and is kept as given.
   const live = (/** @type {string | undefined} */ p) => (p && exists(p) ? p : null);
@@ -74,7 +76,8 @@ export function findStudio({ flags = {}, env = process.env, uid = process.getuid
   let dir = flags.studio || (!flags.config || !envConfig || same(flags.config, envConfig) ? envDir : null) || null;
   let config = flags.config || (!flags.studio || !envDir || same(flags.studio, envDir) ? envConfig : null) || null;
   if (dir && config) return { dir, config };
-  let out = ""; try { out = uid === undefined ? "" : ps(); } catch { /* no process list: flags or env only */ }
+  let out = "", listWhy = "";
+  try { out = uid === undefined ? "" : ps(); } catch (e) { listWhy = `this user's running processes couldn't be read (${(/** @type {any} */ (e))?.code ?? (/** @type {any} */ (e))?.message ?? "unknown"})`; }
   const found = [];
   let seen = 0;   // Studio hosts running at all, including one whose folder can't be read
   for (const line of out.split("\n")) {
@@ -93,7 +96,15 @@ export function findStudio({ flags = {}, env = process.env, uid = process.getuid
     if (mine.length === 1) return mine[0];
     return { dir: null, config: null, why: `This user runs ${found.length} Studios (${found.map((f) => f.dir).join(", ")}); choose one with --studio and --config.` };
   }
-  const pick = found.find((f) => (!dir || f.dir === dir) && (!config || f.config === config)) ?? (found.length === 1 ? found[0] : null);
+  // The one running Studio is taken only when nothing chose one: a chosen config (or folder) takes only the host running THAT one, never
+  // another instance's code with this config.
+  const pick = found.find((f) => (!dir || f.dir === dir) && (!config || f.config === config)) ?? (found.length === 1 && !dir && !config ? found[0] : null);
+  // A choice that found no running host to complete it says what was looked for, never "the validator is missing".
+  const miss = !pick && (dir ? !config : !!config) ? `no Studio running here uses ${config ?? dir}${listWhy ? ` (${listWhy})` : ""}; pass both --studio <its code folder> and --config <its studio-ui.json>.`
+    : !pick && !dir && !config && listWhy ? `${listWhy}, so the running Studio wasn't found; pass --studio and --config.` : "";
+  // No Studio host running at all (the list was read): it's restarting after an update, said as the wait, even with half a choice set.
+  if (miss && !seen && out && !listWhy) return { dir: dir ?? null, config: config ?? null, notRunning: true };
+  if (miss) return { dir: dir ?? null, config: config ?? null, why: miss };
   // No Studio running and none named: it's most often restarting after an update. That's said as "try again
   // shortly", never as a setup gap to ask the person about.
   return { dir: dir ?? pick?.dir ?? null, config: config ?? pick?.config ?? null, ...(!dir && !config && !seen && out ? { notRunning: true } : {}) };
@@ -103,6 +114,11 @@ export function findStudio({ flags = {}, env = process.env, uid = process.getuid
  *  (OPENRIG_STUDIO_DIR, else <OPENRIG_HOME, else ~/.openrig>/studio). */
 export const coreStudioConfig = (env = process.env, home = os.homedir()) =>
   path.resolve(env.OPENRIG_STUDIO_DIR || path.join(env.OPENRIG_HOME || env.RIGGED_HOME || path.join(home, ".openrig"), "studio"), ".runtime", "core", "studio-ui.json");
+
+/** A lookup that found no Studio code, in what was looked for (never "the validator is missing"). @param {{ dir: string | null }} where */
+export const notFoundWhy = (where) => (where.dir
+  ? `${where.dir} doesn't hold Studio's code (no server/places/lib/briefing.mjs); pass the running Studio's code folder with --studio, and its --config.`
+  : "No Studio was found here; pass --studio <its code folder> and --config <its studio-ui.json>.");
 
 /** What a seat reads when no Studio is running here and none was named: a wait, not a question for the person. */
 export const STUDIO_NOT_RUNNING = "Studio isn't running on this machine right now: it's most likely restarting after an update. Wait two minutes, then run this same command again, up to three times. Only if it still isn't running, say so in one line to whoever sent your reminder. Don't ask the person, and don't write a page by hand instead.";
@@ -984,11 +1000,13 @@ async function main(argv) {
     if (!folders.editions) { console.error(`digests: ${folders.why}`); process.exit(1); } };
   if (where.why) console.error(`digests: ${where.why}`);
   else if (where.notRunning) console.error(`digests: ${STUDIO_NOT_RUNNING}`);
-  else if (!studio) console.error("digests: Studio's validator isn't on this machine (no Studio UI folder found; pass --studio). Files are written unchecked, and Studio shows a wrong one as unreadable, with every reason.");
+  else if (!studio) console.error(`digests: ${notFoundWhy(where)} Files are written unchecked, and Studio shows a wrong one as unreadable, with every reason.`);
 
   // ---- the Press ----
   if (["post", "journal", "front-page"].includes(what) && (verb === "draft" || verb === "write")) {
     const press = await loadPress(where.dir);
+    // No Studio found is a lookup miss, said as one: never "from before the Press", which is only true of a Studio that was found.
+    if (!press && !studio) { console.error(`digests: ${where.why || notFoundWhy(where)} Nothing was written.`); process.exit(1); }
     const cfg = configOf(where.config), pf = pressFolderOf(press, cfg, flags);
     // The daily posts' records: in Studio's data folder, never in a Files root. Unknown data folder: none (windows start at the last post).
     const records = dailyRecordsOf(folders.data);
