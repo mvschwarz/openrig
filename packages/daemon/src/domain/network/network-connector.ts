@@ -195,8 +195,12 @@ const HUB_CLOSED = new Set([...FINAL, "handed-off"]);
 // A carried request names its person by name when the hub gives one, never its seat id; its address stays in the body's first line.
 // Without the hub's name for them (an older hub), the address is said as a person's, never bare: "the person at <address>".
 const personWords = (it: { sourceSession: string; through?: { forName?: string | null } | null }) => it.through?.forName || `the person at ${it.sourceSession}`;
-const fromWords = (it: { sourceSession: string; through?: { session: string; name: string | null; forName?: string | null } | null }) =>
-  it.through ? `${personWords(it)}, through ${it.through.name ?? it.through.session}` : it.sourceSession;
+// A request from another network: by our own label for that contact, never its address or the other side's own name; with no label,
+// plain words (the other side's text never goes inside a sentence this side's agent reads).
+const OUTSIDE_SOURCE = /^outside:lnk[a-z2-7]{26}$/;
+const fromWords = (it: { sourceSession: string; through?: { session: string; name: string | null; forName?: string | null } | null; outsideLabel?: string | null }) =>
+  OUTSIDE_SOURCE.test(it.sourceSession) ? (it.outsideLabel ? `${it.outsideLabel}, outside this network,` : "the agent outside this network that you connected with")
+    : it.through ? `${personWords(it)}, through ${it.through.name ?? it.through.session}` : it.sourceSession;
 /** The hold's words on the hub: what its asker reads beside "Claimed · waiting on <person>", and when it's taken back up. Fixed: nothing
  *  of this machine's own notes crosses. */
 const HELD_WORDS = Object.freeze({ hold: "Waiting on its person's go-ahead.", resume: "Back at work on it.",

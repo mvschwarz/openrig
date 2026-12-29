@@ -27,6 +27,9 @@ export interface HubItem {
   /** A person's request a coding agent carried for them: that agent (its address, and its name when the hub gives one), so the
    *  holder reads "From <person>, through <agent>". Absent on a hub that doesn't say, and on every other request. */
   through?: { session: string; name: string | null; forName?: string | null } | null;
+  /** A request from another network (its source an outside:lnk… address): our own label for that contact, as the hub keeps it (null
+   *  when we've given none). Never the other side's own name: that never goes inside a sentence this side's agent reads. */
+  outsideLabel?: string | null;
   requesterOf?: string | null;
   /** For an item handed on there: the next item, when the hub names one this participant can read on the hub itself. */
   successor?: string | null;
@@ -226,6 +229,13 @@ const throughOf = (value: unknown): { session: string; name: string | null; forN
   // forName: the person it was carried for, by name, as the hub has it; without it the person's address stands.
   return { session: t.session, name: name || null, ...(forName ? { forName } : {}) };
 };
+/** Our label for an outside contact (the hub's outside.label), cleaned and short; nothing else of its outside record (its name, its
+ *  agent's own name) is read. */
+const outsideLabelOf = (value: unknown): string | null => {
+  const l = (value as { label?: unknown } | null)?.label;
+  const clean = typeof l === "string" ? l.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 80) : "";
+  return clean || null;
+};
 const item = (value: unknown): HubItem => {
   const row = (value ?? {}) as Record<string, unknown>;
   if (typeof row.qitemId !== "string") throw new HubError("refused", "The hub answered without an item id.");
@@ -243,6 +253,7 @@ const item = (value: unknown): HubItem => {
     closureReason: typeof row.closureReason === "string" ? row.closureReason : null,
     blockedOn: typeof row.blockedOn === "string" ? row.blockedOn : null,
     ...(throughOf(row.through) ? { through: throughOf(row.through) } : {}),
+    ...((l) => (l ? { outsideLabel: l } : {}))(outsideLabelOf(row.outside)),
     requesterOf: typeof row.requesterOf === "string" ? row.requesterOf : null,
     ...(Number.isInteger(row.files) && (row.files as number) > 0 ? { fileCount: row.files as number } : {}),
   };

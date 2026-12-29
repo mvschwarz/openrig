@@ -785,6 +785,19 @@ describe("network connector", () => {
       expect(repo.getById(local!.qitemId)!.body).toMatch(/The person at person-rowan@n-team asked for this; Claude Code 1 carried it for them\./);
     });
 
+    it("a request from another network reads by our own label for the contact, or plain words, never its address or their own name", async () => {
+      const b = bind();
+      const link = `outside:lnk${"b3".repeat(13)}`;
+      hub.add("hub-out-1"); hub.add("hub-out-2");
+      Object.assign(hub.items.get("hub-out-1")!, { sourceSession: link, outsideLabel: "Lee's brand writer" });
+      Object.assign(hub.items.get("hub-out-2")!, { sourceSession: link });
+      await pass(b.id);
+      const [l1] = runs("hub-out-1"), [l2] = runs("hub-out-2");
+      expect(l1!.summary).toMatch(/^From Lee's brand writer, outside this network, via network hub: /);
+      expect(l2!.summary).toMatch(/^From the agent outside this network that you connected with via network hub: /);
+      for (const l of [l1, l2]) expect(`${l!.summary}\n${repo.getById(l!.qitemId)!.body}`).not.toContain("outside:lnk");
+    });
+
     it("names the person by the hub's name for them when it gives one, never their seat id", async () => {
       const b = bind();
       hub.add("hub-through-2");
