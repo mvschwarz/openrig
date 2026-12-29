@@ -943,12 +943,34 @@ sessionAdminRoutes.post("/:sessionRef/unclaim", terminalAuthGuard(), async (c) =
 // Cap the served suffix — the caller polls; a runaway record must not become a runaway response.
 const MAX_SUFFIX_BYTES = 8 * 1024 * 1024;
 
+/** What a record read asks for: identity only (neither parameter), a suffix from an offset (sinceBytes), or the record's
+ *  newest whole lines in at most N bytes (tailBytes, so a Conversation opens in one read rather than two). Never both. */
+type RecordRange = { since: number; sinceRaw: string | undefined; tail?: number };
+function recordRange(c: Context): RecordRange | Response {
+  const sinceRaw = c.req.query("sinceBytes"), tailRaw = c.req.query("tailBytes");
+  if (sinceRaw !== undefined && tailRaw !== undefined) {
+    return c.json({ error: "invalid_byte_range", message: "Ask for sinceBytes or tailBytes, not both." }, 400);
+  }
+  if (tailRaw !== undefined) {
+    const tail = Number(tailRaw);
+    if (tailRaw === "" || !Number.isSafeInteger(tail) || tail < 1 || tail > MAX_SUFFIX_BYTES) {
+      return c.json({ error: "invalid_tail_bytes", message: `tailBytes must be a whole number from 1 to ${MAX_SUFFIX_BYTES}.` }, 400);
+    }
+    return { since: 0, sinceRaw: undefined, tail };
+  }
+  const since = sinceRaw === undefined ? 0 : Number(sinceRaw);
+  if (!Number.isSafeInteger(since) || since < 0 || sinceRaw === "") {
+    return c.json({ error: "invalid_since_bytes", message: "sinceBytes must be a non-negative safe integer." }, 400);
+  }
+  return { since, sinceRaw };
+}
+
 /** Serve a native record's identity and, with sinceBytes, its raw suffix: the one reader the current and earlier record
  *  routes share. Identity and bytes come from the same open file; appends preserve the identity, and replacing a record at
  *  the same path changes it, even if its native id is unchanged. Throws when the file can't be opened or read. */
 function serveNativeRecord(c: Context, o: {
   fs: typeof import("node:fs"); path: string; generation: string | null; sessionId: string; runtime: string; since: number; sinceRaw: string | undefined;
-  checkIdentity: boolean; mismatchCode: string; receipt: Record<string, unknown>; assertCurrent?: () => void;
+  tail?: number; checkIdentity: boolean; mismatchCode: string; receipt: Record<string, unknown>; assertCurrent?: () => void;
 }): Response {
   const { fs } = o;
   const fd = fs.openSync(o.path, "r");
@@ -978,6 +1000,26 @@ function serveNativeRecord(c: Context, o: {
       }
     }
     o.assertCurrent?.();
+    if (o.tail !== undefined) {
+      // The newest whole lines in the window: from the first line start at or after totalBytes - tail (startBytes) to the end of
+      // the last line that has its newline (endBytes). A record is appended while it's read, so its final entry can still be
+      // unfinished at totalBytes, even inside a multibyte character: it isn't served, and the next sinceBytes read from endBytes
+      // gets it whole. Both ends are line boundaries, so the served bytes decode cleanly. With no whole line in the window,
+      // nothing is served and startBytes equals endBytes, the line boundary the window shows; a larger tailBytes reads it. A
+      // window with no line boundary at all (wholly inside one line still being written) answers as a daemon without tailBytes
+      // does, identity and size only, so a reader falls back to its ordinary reads rather than reading on from inside that line.
+      const from = Math.max(0, totalBytes - o.tail);
+      const lookback = from > 0 ? 1 : 0; // the byte before `from` says whether `from` already starts a line
+      const buf = Buffer.alloc(totalBytes - from + lookback);
+      const read = fs.readSync(fd, buf, 0, buf.length, from - lookback);
+      if (read < buf.length) return c.json({ error: "record_truncated", message: "Generation record shrank while it was read." }, 409);
+      const newline = lookback ? buf.indexOf(0x0a) : -1;
+      if (lookback && newline < 0) return c.json({ generationId, sessionId: o.sessionId, runtime: o.runtime, totalBytes, ...o.receipt });
+      const start = lookback ? (newline < 0 ? buf.length : newline + 1) : 0;
+      const end = Math.max(start, buf.lastIndexOf(0x0a) + 1);
+      return c.json({ generationId, sessionId: o.sessionId, runtime: o.runtime, totalBytes, ...o.receipt,
+        startBytes: from - lookback + start, endBytes: from - lookback + end, suffix: buf.subarray(start, end).toString("utf8"), truncated: false });
+    }
     if (o.sinceRaw === undefined) return c.json({ generationId, sessionId: o.sessionId, runtime: o.runtime, totalBytes, ...o.receipt });
     if (o.since > totalBytes) return c.json({ error: "record_truncated", message: "Generation record shrank below the requested byte boundary." }, 409);
     const length = Math.min(totalBytes - o.since, MAX_SUFFIX_BYTES);
@@ -1039,17 +1081,14 @@ const generationRecord = async (c: Context) => {
   if (!transcriptPath || !sessionId) {
     return c.json({ error: "unsupported_runtime", message: `No current-generation record resolves for '${sessionName}' (${runtime}) — consumption cannot be verified for this seat.` }, 409);
   }
-  const sinceRaw = c.req.query("sinceBytes");
-  const since = sinceRaw === undefined ? 0 : Number(sinceRaw);
-  if (!Number.isSafeInteger(since) || since < 0 || sinceRaw === "") {
-    return c.json({ error: "invalid_since_bytes", message: "sinceBytes must be a non-negative safe integer." }, 400);
-  }
+  const range = recordRange(c);
+  if (range instanceof Response) return range;
   try {
     if (expected) { original = await resolveExpectedConversation(expected, registry, tmuxAdapter, store); transcriptPath = original.path; }
     original?.assertCurrent();
     return serveNativeRecord(c, {
       fs, path: original?.path ?? transcriptPath, generation: original?.generation ?? occupant?.generationUuid ?? null, sessionId, runtime,
-      since, sinceRaw, checkIdentity: runtime === "codex" || !!expected, mismatchCode: expected ? "expected_identity_mismatch" : "record_identity_mismatch",
+      ...range, checkIdentity: runtime === "codex" || !!expected, mismatchCode: expected ? "expected_identity_mismatch" : "record_identity_mismatch",
       receipt: expected ? { checkedIdentity: expected, identityContract: 1 as const } : {}, assertCurrent: () => original?.assertCurrent(),
     });
   } catch (err) {
@@ -1075,14 +1114,11 @@ const earlierSessionRecord = async (c: Context) => {
   }
   if (ref.record === "absent") return c.json({ error: "record_gone", message: `That session's native record is no longer in the seat's ${ref.runtime} home.` }, 404);
   if (ref.record === "unknown" || ref.record === null) return c.json({ error: "record_unreadable", message: `That session's native record couldn't be looked for in the seat's ${ref.runtime} home.` }, 409);
-  const sinceRaw = c.req.query("sinceBytes");
-  const since = sinceRaw === undefined ? 0 : Number(sinceRaw);
-  if (!Number.isSafeInteger(since) || since < 0 || sinceRaw === "") {
-    return c.json({ error: "invalid_since_bytes", message: "sinceBytes must be a non-negative safe integer." }, 400);
-  }
+  const range = recordRange(c);
+  if (range instanceof Response) return range;
   try {
     return serveNativeRecord(c, { fs, path: ref.record, generation: `session:${entryId}`, sessionId: ref.nativeId, runtime: ref.runtime,
-      since, sinceRaw, checkIdentity: true, mismatchCode: "record_identity_mismatch", receipt: { session: entryId } });
+      ...range, checkIdentity: true, mismatchCode: "record_identity_mismatch", receipt: { session: entryId } });
   } catch (err) {
     return c.json({ error: "record_unreadable", message: `That session's record for '${sessionName}' is unreadable: ${(err as Error).message}` }, 409);
   }

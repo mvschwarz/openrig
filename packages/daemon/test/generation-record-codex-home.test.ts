@@ -1,6 +1,6 @@
 import { afterAll, afterEach, expect, it, vi } from "vitest";
 import { Hono } from "hono";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -269,4 +269,69 @@ it.each(["plain", "expected"] as const)("%s record ignores a codex-named tool ch
   const response = await f.request(route === "plain" ? undefined : `/generation-record-expected?sinceBytes=0&expectedNodeId=${f.node.id}&expectedRuntime=codex&expectedNativeId=${A}`), body = await response.json();
   expect(response.status, JSON.stringify(body)).toBe(200);
   expect(body.sessionId).toBe(A);
+});
+
+// tailBytes (one read for a first open): the record's newest WHOLE lines in at most N bytes, with totalBytes and startBytes, the line
+// start those lines begin at. One more option on the same record routes, never beside sinceBytes. A daemon without it ignores it and
+// answers identity and size alone, which a caller tells by the missing startBytes.
+it("tailBytes serves the newest whole lines with totalBytes and their line start, on both record routes", async () => {
+  const f = fixture();
+  const whole = await (await f.request("/generation-record?sinceBytes=0")).json() as { suffix: string; totalBytes: number };
+  const bytes = Buffer.from(whole.suffix, "utf8"), total = whole.totalBytes, second = bytes.indexOf(0x0a) + 1;   // where line 2 starts
+  expect(bytes.length).toBe(total);
+  const ask = async (route: string) => { const r = await f.request(route); return { status: r.status, body: await r.json() as { suffix: string; totalBytes: number; startBytes: number; endBytes: number; truncated: boolean } }; };
+  for (const [tail, start, why] of [[total - second, second, "exactly the last line"], [total - second + 5, second, "starts mid-line: from the next line start"],
+    [10, total, "the newest line is longer than the window: no whole lines"], [total + 1000, 0, "more than the record holds: all of it"]] as const) {
+    for (const route of [`/generation-record?tailBytes=${tail}`, `/generation-record-expected?tailBytes=${tail}&expectedNodeId=${f.node.id}&expectedRuntime=codex&expectedNativeId=${A}`]) {
+      const { status, body } = await ask(route);
+      expect(status, `${why}: ${route}`).toBe(200);
+      expect([body.totalBytes, body.startBytes, body.endBytes, body.truncated], `${why}: ${route}`).toEqual([total, start, total, false]);   // the record ends on a line
+      expect(body.suffix, `${why}: ${route}`).toBe(bytes.subarray(start).toString("utf8"));
+    }
+  }
+});
+
+// A native record is appended while it's read: its final entry can be unfinished at the sampled end, even inside a multibyte
+// character. The tail serves whole lines only and says where they end (endBytes), so a reader that resumes there gets that entry whole.
+it("tailBytes leaves an entry still being written for the next read, which gets it whole from endBytes", async () => {
+  const f = fixture();
+  const file = join(f.selectedHome, `${A}.jsonl`);
+  const whole = Buffer.from(((await (await f.request("/generation-record?sinceBytes=0")).json()) as { suffix: string }).suffix, "utf8");
+  const entry = Buffer.from(JSON.stringify({ marker: "caf\u00e9 au lait" }) + "\n", "utf8"), cut = entry.indexOf(0xc3) + 1;   // inside the é
+  appendFileSync(file, entry.subarray(0, cut));
+  const total = whole.length + cut;
+  type Tail = { suffix: string; totalBytes: number; startBytes: number; endBytes: number; truncated: boolean };
+  for (const route of [`/generation-record?tailBytes=4096`, `/generation-record-expected?tailBytes=4096&expectedNodeId=${f.node.id}&expectedRuntime=codex&expectedNativeId=${A}`]) {
+    const body = await (await f.request(route)).json() as Tail;
+    expect([body.totalBytes, body.startBytes, body.endBytes, body.truncated], route).toEqual([total, 0, whole.length, false]);
+    expect(body.suffix, route).toBe(whole.toString("utf8"));
+    expect(body.suffix, route).not.toContain("\ufffd");
+  }
+  // A window holding only the unfinished entry's start: no whole lines, and both offsets name where that entry starts.
+  const only = await (await f.request(`/generation-record?tailBytes=${cut + 3}`)).json() as Tail;
+  expect([only.suffix, only.startBytes, only.endBytes, only.totalBytes]).toEqual(["", whole.length, whole.length, total]);
+  // A window wholly inside that unfinished entry has no line boundary to name: it answers as a daemon without tailBytes does (identity
+  // and size, no suffix or offsets), so a reader falls back to its ordinary reads rather than reading on from inside the entry.
+  const inside = await (await f.request(`/generation-record?tailBytes=${cut - 2}`)).json() as Partial<Tail>;
+  expect([inside.totalBytes, inside.suffix, inside.startBytes, inside.endBytes]).toEqual([total, undefined, undefined, undefined]);
+  // The write finishes; the read from endBytes gets the entry whole.
+  appendFileSync(file, entry.subarray(cut));
+  const next = await (await f.request(`/generation-record?sinceBytes=${whole.length}`)).json() as { suffix: string };
+  expect(next.suffix).toBe(entry.toString("utf8"));
+});
+
+it("tailBytes is refused outside 1 to 8 MiB, and beside sinceBytes", async () => {
+  const f = fixture();
+  for (const [q, error] of [["tailBytes=0", "invalid_tail_bytes"], ["tailBytes=-5", "invalid_tail_bytes"], ["tailBytes=", "invalid_tail_bytes"], ["tailBytes=2.5", "invalid_tail_bytes"],
+    ["tailBytes=x", "invalid_tail_bytes"], [`tailBytes=${8 * 1024 * 1024 + 1}`, "invalid_tail_bytes"], ["tailBytes=10&sinceBytes=0", "invalid_byte_range"]] as const) {
+    const res = await f.request(`/generation-record?${q}`), body = await res.json() as { error: string; suffix?: string };
+    expect(res.status, q).toBe(400); expect(body.error, q).toBe(error); expect(body.suffix, q).toBeUndefined();
+  }
+});
+
+it("tailBytes still checks the record's identity first: a mismatch serves no bytes", async () => {
+  const f = fixture();
+  const res = await f.request(`/generation-record-expected?tailBytes=20&expectedNodeId=${f.node.id}&expectedRuntime=codex&expectedNativeId=${B}`);
+  const body = await res.json() as { error: string; suffix?: string };
+  expect(res.status).toBe(409); expect(body.suffix).toBeUndefined();
 });
