@@ -48,42 +48,85 @@ describe("selectCodexProviderAuth", () => {
   });
 });
 
-// A person who signed in with a setup token (CLAUDE_CODE_OAUTH_TOKEN): Claude Code doesn't pass that token to the commands it
-// runs, so setup run from its tool can't see the sign-in. The words say so and send them to their own terminal, as the rigs skill
-// does; someone not signed in at all still gets claude auth login. Nothing reads or asks for the token.
-describe("claude_auth inside Claude Code's tool", () => {
-  const notSignedIn = { exec: () => { throw new Error("not logged in"); } };
-  const TOKEN_WORDS = "If you signed in with a token, it isn't visible to commands Claude Code runs (Claude Code doesn't pass that token to them): "
-    + "run `rig setup` in your own terminal, where your token is set, with the options you used here (such as --providers or --no-herdr), so it "
-    + "checks and installs only what you chose. Then restart the daemon the way it's started, keeping its listener and bearer settings: through "
-    + "its service if systemd or launchd runs it, with the token in that service's environment, or with `rig daemon stop` and `rig daemon start` "
-    + "from that terminal (the team's agents keep running). Seats get the token when your shell's startup files export it; if you set it "
-    + "only in that terminal, also add CLAUDE_CODE_OAUTH_TOKEN to the daemon's `recovery.provider_auth_env_allowlist` before starting it, so it "
-    + "passes the token to every seat. It's a comma list: keep the names already there. If OPENRIG_RECOVERY_PROVIDER_AUTH_ENV_ALLOWLIST is set "
-    + "where the daemon starts, that list wins, so add the name there; otherwise `rig config get recovery.provider_auth_env_allowlist` shows the "
-    + "saved names, and `rig config set recovery.provider_auth_env_allowlist <those names>,CLAUDE_CODE_OAUTH_TOKEN` adds it. Claude seats that "
-    + "were already running get the token only once relaunched. This reaches seats on their default Claude login: a seat with its own account "
-    + "home signs in through that account and doesn't take the shared token, so sign it in there. Before you stop the daemon, check that the terminal you'll start it from "
-    + "also has the other credentials your seats use (the allowlist's other names): a daemon passes only what its own terminal has. "
-    + "If you haven't signed in, run `claude auth login` "
-    + "or open `claude` once, then rerun `rig setup`.";
-  it("inside the tool with no sign-in it can see: names the token case first, and keeps claude auth login for no sign-in", () => {
-    const check = checkClaudeAuth(deps({ ...notSignedIn, env: { CLAUDECODE: "1" } }), true);
+// The person's own terminals are where the team's seats start: a token exported in the shell's startup files reaches them, even when
+// Claude Code (which never passes CLAUDE_CODE_OAUTH_TOKEN to the commands it runs) ran rig setup. So a sign-in check that fails here
+// asks once more through the person's login shell, as a new terminal would, and passes when that finds the sign-in.
+describe("claude_auth through the login shell", () => {
+  const calls: Array<{ cmd: string; opts?: { timeoutMs?: number } }> = [];
+  // What execSync throws: a command that ran and exited non-zero carries its status; a timeout carries ETIMEDOUT and the signal, no status;
+  // a shell that couldn't start carries its spawn error's code.
+  const failed = (fields: Record<string, unknown>) => Object.assign(new Error("Command failed: claude auth status"), fields);
+  const NOT_SIGNED_IN = { status: 1, signal: null };
+  const TIMED_OUT = { code: "ETIMEDOUT", status: null, signal: "SIGTERM" };
+  const shellDeps = (env: NodeJS.ProcessEnv, loginShellSignedIn: boolean, loginShellFails: Record<string, unknown> = NOT_SIGNED_IN) => {
+    calls.length = 0;
+    return deps({ env, exec: (cmd: string, opts?: { timeoutMs?: number }) => {
+      calls.push({ cmd, ...(opts ? { opts } : {}) });
+      if (cmd === "claude auth status") throw failed(NOT_SIGNED_IN);
+      if (!loginShellSignedIn) throw failed(loginShellFails);
+      return "";
+    } });
+  };
+  const LOGIN_WORDS = "Claude Code isn't signed in here or in a new terminal on this machine, which is where your team's agents start. "
+    + "If you signed in with a token (claude setup-token), Claude Code doesn't pass it to the commands it runs. In your own terminal, add "
+    + "`export CLAUDE_CODE_OAUTH_TOKEN=<your token>` to your shell's startup file (such as ~/.bashrc or ~/.zshrc), then run `rig setup` again. "
+    + "Otherwise, run `claude auth login` (or open `claude` once), then run `rig setup` again.";
+  it("a token in the shell's startup files: passes, and says that's where the team's agents get it", () => {
+    const check = checkClaudeAuth(shellDeps({ CLAUDECODE: "1", SHELL: "/bin/bash" }, true), true);
+    expect(check).toEqual({ name: "claude_auth", status: "pass",
+      message: "Claude Code is signed in for new terminals on this machine (your shell's startup files sign it in), which is where your team's agents start." });
+    expect(calls.map((c) => c.cmd)).toEqual(["claude auth status", "exec /bin/bash -lic 'claude auth status' </dev/null"]);
+    expect(calls[1]?.opts?.timeoutMs).toBe(15_000);
+  });
+  it("outside Claude Code too: a terminal that isn't signed in but whose new terminals are passes the same way", () => {
+    expect(checkClaudeAuth(shellDeps({ SHELL: "/usr/bin/zsh" }, true), true).status).toBe("pass");
+    expect(calls[1]?.cmd).toBe("exec /usr/bin/zsh -lic 'claude auth status' </dev/null");
+  });
+  it("signed in directly: one check, no login shell", () => {
+    calls.length = 0;
+    const check = checkClaudeAuth(deps({ env: { CLAUDECODE: "1", SHELL: "/bin/bash" }, exec: (cmd: string) => { calls.push({ cmd }); return ""; } }), true);
+    expect(check.message).toBe("Claude Code authentication available.");
+    expect(calls).toHaveLength(1);
+  });
+  it("a shell it doesn't know, or one that isn't a plain absolute path: no second check", () => {
+    for (const SHELL of ["fish", "/usr/bin/fish", "/bin/ba sh", "/bin/bash;id", "", undefined]) {
+      expect(checkClaudeAuth(shellDeps({ SHELL }, true), true).status).toBe("fail");
+      expect(calls).toHaveLength(1);
+    }
+  });
+  it("inside Claude Code, with no sign-in in a new terminal either: the token step for the startup file, or claude auth login", () => {
+    const check = checkClaudeAuth(shellDeps({ CLAUDECODE: "1", SHELL: "/bin/bash" }, false), true);
     expect(check.status).toBe("fail");
-    expect(check.fix).toBe(TOKEN_WORDS);
+    expect(check.fix).toBe(LOGIN_WORDS);
+    expect(check.fix).not.toMatch(/allowlist|daemon stop|daemon start/);
   });
-  // The agent may already have started the daemon without the token: then rig daemon start refuses, and the running daemon still
-  // lacks it. The words cover that case with a stop first, as doctor's own fix does.
-  it("covers a daemon already running: restarted the way it's started, its service or the terminal, and the agents keep running", () => {
-    const fix = checkClaudeAuth(deps({ ...notSignedIn, env: { CLAUDECODE: "1" } }), true).fix;
-    expect(fix).toContain("restart the daemon the way it's started, keeping its listener and bearer settings");
-    expect(fix).toContain("with `rig daemon stop` and `rig daemon start` from that terminal (the team's agents keep running)");
+  // The words follow what was actually checked. Only a new terminal that ran claude and heard "not signed in" is said to be not signed in;
+  // one that didn't answer in time is unknown; one that wasn't asked isn't mentioned.
+  it("inside Claude Code, when the new terminal didn't answer in 15 s: whether it's signed in there isn't known, never 'not signed in'", () => {
+    const check = checkClaudeAuth(shellDeps({ CLAUDECODE: "1", SHELL: "/bin/zsh" }, false, TIMED_OUT), true);
+    expect(check.status).toBe("fail");
+    expect(check.fix).toBe("Claude Code isn't signed in here. A new terminal on this machine, which is where your team's agents start, didn't answer in 15 s, "
+      + "so whether it's signed in there isn't known. If you signed in with a token (claude setup-token), Claude Code doesn't pass it to the commands it runs: "
+      + "in your own terminal, check that your shell's startup file (such as ~/.bashrc or ~/.zshrc) has `export CLAUDE_CODE_OAUTH_TOKEN=<your token>`, "
+      + "then run `rig setup` there. Otherwise, run `claude auth login` (or open `claude` once), then run `rig setup` again.");
+    expect(check.fix).not.toMatch(/or in a new terminal/);
   });
-  it("in a terminal with no sign-in: claude auth login, as before", () => {
-    expect(checkClaudeAuth(deps({ ...notSignedIn, env: {} }), true).fix).toBe("Run `claude auth login` or open `claude` once to complete authentication, then rerun `rig setup`.");
+  const NOT_ASKED_WORDS = "Claude Code isn't signed in here. If you signed in with a token (claude setup-token), Claude Code doesn't pass it to the commands it runs: "
+    + "run `rig setup` from your own terminal instead, after adding `export CLAUDE_CODE_OAUTH_TOKEN=<your token>` to your shell's startup file if it isn't there, "
+    + "so your team's agents get it too. Otherwise, run `claude auth login` (or open `claude` once), then run `rig setup` again.";
+  it("inside Claude Code, with a shell it doesn't ask (fish, say): no claim about a new terminal at all", () => {
+    const check = checkClaudeAuth(shellDeps({ CLAUDECODE: "1", SHELL: "/usr/bin/fish" }, true), true);
+    expect(calls).toHaveLength(1);
+    expect(check.fix).toBe(NOT_ASKED_WORDS);
+    expect(check.fix).not.toMatch(/new terminal/);
   });
-  it("signed in: unchanged, inside the tool or not", () => {
-    for (const env of [{ CLAUDECODE: "1" }, {}]) expect(checkClaudeAuth(deps({ env }), true)).toEqual({ name: "claude_auth", status: "pass", message: "Claude Code authentication available." });
+  it("inside Claude Code, when the new terminal couldn't be asked (its shell didn't start, or claude isn't found there): no claim either", () => {
+    for (const fails of [{ code: "ENOENT", status: null, signal: null }, { status: 127, signal: null }, { status: null, signal: "SIGKILL" }]) {
+      expect(checkClaudeAuth(shellDeps({ CLAUDECODE: "1", SHELL: "/bin/bash" }, false, fails), true).fix).toBe(NOT_ASKED_WORDS);
+    }
+  });
+  it("in a terminal with no sign-in anywhere: claude auth login, as before", () => {
+    expect(checkClaudeAuth(shellDeps({ SHELL: "/bin/bash" }, false), true).fix).toBe("Run `claude auth login` or open `claude` once to complete authentication, then rerun `rig setup`.");
   });
 });
 

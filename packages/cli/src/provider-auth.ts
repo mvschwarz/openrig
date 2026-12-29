@@ -3,7 +3,7 @@ import { parse as parseToml } from "smol-toml";
 import { resolveCodexHome } from "./lib/codex-auth.js";
 
 export interface ProviderAuthDeps {
-  exec: (cmd: string) => string;
+  exec: (cmd: string, opts?: { timeoutMs?: number }) => string;
   readFile: (path: string) => string | null;
   env?: NodeJS.ProcessEnv;
 }
@@ -51,35 +51,67 @@ export function selectCodexProviderAuth(configToml: string | null): CodexProvide
   return { kind: "env-key", providerId, envKey };
 }
 
+/** The person's login shell, when it's one whose `-lic` reads its startup files as a new terminal does: an absolute path to bash, zsh,
+ *  sh, ksh or dash, with nothing in it a shell would read as more than a path. null otherwise, and then nothing more is run. */
+export function loginShellOf(env: NodeJS.ProcessEnv): string | null {
+  const shell = env.SHELL;
+  if (typeof shell !== "string" || !/^\/[A-Za-z0-9._/-]{1,200}$/.test(shell)) return null;
+  return ["bash", "zsh", "sh", "ksh", "dash"].includes(path.basename(shell)) ? shell : null;
+}
+const LOGIN_SHELL_MS = 15_000;
+
+/** What a new terminal said when asked, as its login shell: signed in; "not-signed-in" only when claude ran there and exited non-zero;
+ *  "timed-out" when it didn't answer in LOGIN_SHELL_MS; "not-asked" when there was no shell to ask (one this doesn't know), or the shell
+ *  or claude couldn't be run there (a spawn error, 126 or 127, a signal other than the timeout's). Only the exit status is read. */
+type NewTerminal = "signed-in" | "not-signed-in" | "timed-out" | "not-asked";
+function askNewTerminal(deps: ProviderAuthDeps, env: NodeJS.ProcessEnv): NewTerminal {
+  const shell = loginShellOf(env);
+  if (!shell) return "not-asked";
+  try {
+    // exec: the login shell replaces sh, so the timeout's signal reaches it on any /bin/sh.
+    deps.exec(`exec ${shell} -lic 'claude auth status' </dev/null`, { timeoutMs: LOGIN_SHELL_MS });
+    return "signed-in";
+  } catch (err) {
+    // execSync's error: a timeout is ETIMEDOUT with its signal; a command that ran and exited carries its status.
+    const e = err as { code?: unknown; status?: unknown; signal?: unknown };
+    if (e.code === "ETIMEDOUT") return "timed-out";
+    return typeof e.status === "number" && e.status !== 0 && e.status !== 126 && e.status !== 127 ? "not-signed-in" : "not-asked";
+  }
+}
+/** The fix inside Claude Code's tool (CLAUDECODE=1), where a token sign-in can't be seen here, by what the new terminal said: a claim
+ *  about it only where it was asked and answered. The token step reaches both this check and the seats, or a stored login does. */
+const insideClaudeFix = (said: Exclude<NewTerminal, "signed-in">): string => {
+  const login = "Otherwise, run `claude auth login` (or open `claude` once), then run `rig setup` again.";
+  const token = "If you signed in with a token (claude setup-token), Claude Code doesn't pass it to the commands it runs";
+  if (said === "not-signed-in") return "Claude Code isn't signed in here or in a new terminal on this machine, which is where your team's agents start. "
+    + `${token}. In your own terminal, add \`export CLAUDE_CODE_OAUTH_TOKEN=<your token>\` to your shell's startup file (such as ~/.bashrc or ~/.zshrc), then run \`rig setup\` again. ${login}`;
+  if (said === "timed-out") return "Claude Code isn't signed in here. A new terminal on this machine, which is where your team's agents start, didn't answer in 15 s, "
+    + `so whether it's signed in there isn't known. ${token}: in your own terminal, check that your shell's startup file (such as ~/.bashrc or ~/.zshrc) has `
+    + `\`export CLAUDE_CODE_OAUTH_TOKEN=<your token>\`, then run \`rig setup\` there. ${login}`;
+  return `Claude Code isn't signed in here. ${token}: run \`rig setup\` from your own terminal instead, after adding \`export CLAUDE_CODE_OAUTH_TOKEN=<your token>\` `
+    + `to your shell's startup file if it isn't there, so your team's agents get it too. ${login}`;
+};
+
 export function checkClaudeAuth(deps: ProviderAuthDeps, installed: boolean): ProviderCheck {
   if (installed) {
     try {
       deps.exec("claude auth status");
       return { name: "claude_auth", status: "pass", message: "Claude Code authentication available." };
     } catch (err) {
+      const env = deps.env ?? process.env;
+      // The team's seats start in new terminals, whose shells read the person's startup files: a token exported there
+      // (CLAUDE_CODE_OAUTH_TOKEN, from claude setup-token) reaches them, even when the terminal running this can't see it, as
+      // inside Claude Code, which never passes that token to the commands it runs. So ask once more as a new terminal would.
+      // Nothing here reads the token: the shell sets it for claude, which says only whether it's signed in.
+      const said = askNewTerminal(deps, env);
+      if (said === "signed-in") return { name: "claude_auth", status: "pass",
+        message: "Claude Code is signed in for new terminals on this machine (your shell's startup files sign it in), which is where your team's agents start." };
       return {
         name: "claude_auth",
         status: "fail",
         message: `Claude Code is installed but not ready to launch: ${(err as Error).message}`,
         reason: "Claude Code seats cannot launch until the Claude CLI is logged in and usable.",
-        // Inside Claude Code's tool (CLAUDECODE=1), a token sign-in (CLAUDE_CODE_OAUTH_TOKEN) isn't passed to the commands it
-        // runs, so it can't be seen here: the person runs setup in their own terminal. A daemon the agent already started lacks the
-        // token too, so the words say to stop it first (rig daemon start refuses a running one). Nothing reads or asks for the token.
-        fix: (deps.env ?? process.env).CLAUDECODE === "1"
-          ? "If you signed in with a token, it isn't visible to commands Claude Code runs (Claude Code doesn't pass that token to them): "
-            + "run `rig setup` in your own terminal, where your token is set, with the options you used here (such as --providers or --no-herdr), so it "
-            + "checks and installs only what you chose. Then restart the daemon the way it's started, keeping its listener and bearer settings: through "
-            + "its service if systemd or launchd runs it, with the token in that service's environment, or with `rig daemon stop` and `rig daemon start` "
-            + "from that terminal (the team's agents keep running). Seats get the token when your shell's startup files export it; if you set it "
-            + "only in that terminal, also add CLAUDE_CODE_OAUTH_TOKEN to the daemon's `recovery.provider_auth_env_allowlist` before starting it, so it "
-            + "passes the token to every seat. It's a comma list: keep the names already there. If OPENRIG_RECOVERY_PROVIDER_AUTH_ENV_ALLOWLIST is set "
-            + "where the daemon starts, that list wins, so add the name there; otherwise `rig config get recovery.provider_auth_env_allowlist` shows the "
-            + "saved names, and `rig config set recovery.provider_auth_env_allowlist <those names>,CLAUDE_CODE_OAUTH_TOKEN` adds it. Claude seats that "
-            + "were already running get the token only once relaunched. This reaches seats on their default Claude login: a seat with its own account "
-            + "home signs in through that account and doesn't take the shared token, so sign it in there. Before you stop the daemon, check that the terminal you'll start it from "
-            + "also has the other credentials your seats use (the allowlist's other names): a daemon passes only what its own terminal has. "
-            + "If you haven't signed in, run `claude auth login` "
-            + "or open `claude` once, then rerun `rig setup`."
+        fix: env.CLAUDECODE === "1" ? insideClaudeFix(said)
           : "Run `claude auth login` or open `claude` once to complete authentication, then rerun `rig setup`.",
       };
     }
