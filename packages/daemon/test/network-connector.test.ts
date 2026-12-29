@@ -101,6 +101,8 @@ class FakeHub {
   readonly teamCalls: Array<string | undefined> = [];
   /** The report items on the network (rig_queue_list team + tag report), newest first, by sender; undefined: a hub without that read. */
   reportItems: Array<{ address: string; connection: string | null }> | undefined = [];
+  /** A grant that doesn't offer rig_queue_list (its tool list says so), while the session still has the reports call, as connectMcpHub's always does. */
+  listOffered = true;
   reportLimits: number[] = [];
   /** The hub's tool list can't be read. */
   failToolList = false;
@@ -309,6 +311,7 @@ class FakeHub {
       offers: async (tool, property) => {
         this.duringOffers?.();
         if (this.failToolList) throw new HubError("unavailable", "The hub couldn't be reached: tools/list failed");
+        if (tool === "rig_queue_list" && property === undefined && !this.listOffered) return false;
         return property === undefined || (property === "requesterOf" && this.requesterQuestions) || (property === "attachments" && (tool === "rig_queue_create" ? this.createTakesFiles : this.takesFiles))
           || (property === "fileId" && this.handsOutFiles) || (property === "humanQuestions" && this.askPersonOffered);
       },
@@ -4744,6 +4747,15 @@ describe("network connector", () => {
       hub.reportItems = undefined;
       expect(await listNetworkReports(deps, b)).toEqual({ bindingId: b.id, offered: false, complete: false, reporters: [] });
       hub.reportItems = [];
+    });
+
+    it("a grant whose tool list doesn't offer rig_queue_list says the read isn't offered, and never calls it", async () => {
+      const b = bind();
+      hub.reportItems = [{ address: "maya-claude1@chats@claude", connection: "con_c1" }];
+      hub.listOffered = false; hub.reportLimits.length = 0;
+      expect(await listNetworkReports(deps, b)).toEqual({ bindingId: b.id, offered: false, complete: false, reporters: [] });
+      expect(hub.reportLimits).toEqual([]);   // the read isn't asked of a hub that doesn't offer it
+      hub.listOffered = true; hub.reportItems = [];
     });
 
     // The account gives a binding a new key as a new credential revision, and the earlier revision's file is removed.

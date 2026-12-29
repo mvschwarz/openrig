@@ -761,7 +761,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const tokenCard = (p, P) => card(p, P.name, status("ok", W.token.chip), html`<p>${W.token.line(P.name)}</p><p class="or-hint">${W.token.hint}</p>`);
     // The card's state word, by the same branch its body takes: an open sign-in waits for you, one being finished is signing in.
     const signinState = (cur, a, can, p) => (can && openNow(a) ? status("wait", W.state.waiting) : a?.status === "verifying" && !a.stale ? status("wait", W.state.finishing)
-      : cur.signedIn ? status("ok", W.state.in) : cur.signedIn === false ? (seatSaysIn(st.data, p) && !endedElsewhere(st.data, p) ? status("ok", W.state.here) : null) : status("wait", "Couldn't check"));
+      : cur.signedIn ? status("ok", W.state.in) : cur.signedIn === false ? (seatSaysIn(st.data, p) && !endedElsewhere(st.data, p) && !placingOf(st.data?.signin, /** @type {any} */ (p)) ? status("ok", W.state.here) : null) : status("wait", "Couldn't check"));
     // The card says a login ended elsewhere (savedRows' line): Core's own reading of the seat can lag a logout, so the chip never says
     // "Signed in on this computer" beside "aren't signed in ... any more".
     const endedElsewhere = (/** @type {any} */ d, /** @type {string} */ p) => pool(d, p).length > 0 && d?.signin?.accounts?.[`${p}Other`] !== true

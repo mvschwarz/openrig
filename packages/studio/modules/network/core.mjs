@@ -449,10 +449,11 @@ export default function createCoreNetwork(cfg, deps = {}) {
      *  connection match only on it: a chat that took over an address never inherits a report another connection filed under it. A report
      *  or chat with no connection (filed before connections were recorded) matches by address. The network keeps a report's tag while it's
      *  open and for 30 days after it closes, so false means no report in the last 30 days, never "never reported". null when the roster
-     *  can't be read; reported is null for every chat when the reports can't be, and for an unmatched chat when the read was bounded. */
+     *  can't be read, or is overdue (the hub slow past its refresh: the last good roster, not today's, so Work never keeps it as a fresh
+     *  read); reported is null for every chat when the reports can't be, and for an unmatched chat when the read was bounded. */
     async chats() {
       const t = await team();
-      if (t.why) return null;
+      if (t.why || t.overdue) return null;
       const list = agentListOf(t).agents.filter((a) => placeOf(a.app) === "chat" && !a.disconnectedAt);
       if (!list.length) return [];
       const r = await Promise.resolve(get(`/api/network/bindings/${encodeURIComponent(t.bindingId)}/reports`)).catch(() => null);

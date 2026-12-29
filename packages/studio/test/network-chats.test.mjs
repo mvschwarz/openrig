@@ -52,3 +52,17 @@ test("a report matches its connection, never another connection that later holds
   const gemini = await network({ status: 200, body: { bindingId: BINDING, offered: true, complete: true, reporters: [{ address: "maya-gemini1@chats@gemini", connection: "con_any" }] } }).chats();
   assert.equal(gemini.find((c) => c.address === "maya-gemini1@chats@gemini")?.reported, true, "a chat the roster gives no connection: by address");
 });
+
+// An overdue roster (the hub slow past its refresh) is the last good one, not today's: the chats aren't said from it, so Work never keeps
+// an old chat's status as a fresh read. A fresh roster answers as before.
+test("an overdue roster says nothing of chats: unknown (null), never the old roster's chats as current", async () => {
+  let t = 1_000_000, slow = false;
+  const reports = { status: 200, body: { bindingId: BINDING, offered: true, complete: true, reporters: [] } };
+  const get = async (p) => p === "/api/network/bindings" ? { status: 200, body: { bindings: [{ id: BINDING, nodeId: "n1", localSession: "lead-agent@my-rig", hubSeat: HUB, connectionId: "con_lead", networkId: NET, state: "active" }], installId: "i" } }
+    : /\/peers$/.test(p) ? (slow ? new Promise(() => {}) : { status: 200, body: { bindingId: BINDING, hubSeat: HUB, team } })
+    : p === `/api/network/bindings/${BINDING}/reports` ? reports : { status: 404, body: null };
+  const n = createCoreNetwork({}, { get, post: async () => ({ status: 500, body: null }), lead: "lead-agent@my-rig", ownSeats: () => [HUB], secret: Buffer.alloc(32, 7), log: () => {}, now: () => t, quickMs: 0 });
+  assert.equal((await n.chats())?.length, 3, "a fresh roster: its chats");
+  t += 60_000; slow = true;
+  assert.equal(await n.chats(), null, "past its refresh, with the hub slow: unknown");
+});

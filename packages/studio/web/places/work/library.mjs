@@ -297,15 +297,25 @@ export function libraryHome(el, r, d, plan, ctx, draw, signal = null) {
   const card = (/** @type {any} */ m) => html`<a class="rel" href=${ctx.href({ work: { mission: m.id, project: r.project } })}><b>${plainTitle(m.title) || m.id}</b>${
     m.intent ? html`<span class="sub">${m.intent}</span>` : nothing}<span class="sub">${countsWords(m.slices) || LWORDS.empty}</span></a>`;
   const key = String(r?.project ?? ""), held = CHATS.get(key);
-  if (status?.reading === false && typeof ctx?.api === "function" && !held?.pending && !freshChats(held)) {
-    CHATS.set(key, { at: 0, chats: null, pending: true });
-    // fresh: past the shell's shared cache, which hands a render's first read the last good answer and never lets a failure replace it, so
-    // a failed refresh read the old chats back as a new good read.
-    Promise.resolve(ctx.api("/api/places/work/chats", { fresh: true })).catch(() => null).then((c) => {
-      const ok = !!c?.ok && Array.isArray(c.chats);
-      CHATS.set(key, ok ? { at: Date.now(), chats: c.chats } : { at: 0, chats: null });
-      if (ok && !signal?.aborted) libraryHome(el, r, d, plan, ctx, draw, signal);
-    });
+  if (status?.reading === false && typeof ctx?.api === "function" && !freshChats(held)) {
+    let entry = held?.pending ? held : null;
+    if (!entry) {
+      // fresh: past the shell's shared cache, which hands a render's first read the last good answer and never lets a failure replace it,
+      // so a failed refresh read the old chats back as a new good read.
+      const pending = Promise.resolve(ctx.api("/api/places/work/chats", { fresh: true })).catch(() => null).then((c) => {
+        const ok = !!c?.ok && Array.isArray(c.chats);
+        CHATS.set(key, ok ? { at: Date.now(), chats: c.chats } : { at: 0, chats: null });
+        return ok;
+      });
+      entry = { at: 0, chats: null, pending, views: new WeakSet() };
+      CHATS.set(key, entry);
+    }
+    // One read per library: each view still shown when it lands redraws (once each), and a view the person left never does.
+    const view = signal ?? el;
+    if (view && typeof view === "object" && !entry.views.has(view)) {
+      entry.views.add(view);
+      entry.pending.then((/** @type {boolean} */ ok) => { if (ok && !signal?.aborted) libraryHome(el, r, d, plan, ctx, draw, signal); });
+    }
   }
   if (signal && typeof el?.addEventListener === "function" && !el._libCopyFor?.has?.(signal)) {
     const off = installCopy(el, { copied: () => LWORDS.copied });
@@ -313,7 +323,9 @@ export function libraryHome(el, r, d, plan, ctx, draw, signal = null) {
   }
   // The library's own page carries no kind label, only its name; before any project exists its title is "Missions".
   draw(el, html`<div class="v2-page wk-page lib-page"><div class="v2-headtext"><h1 class="v2-title">${ms.length ? plan.title || r.project : LWORDS.home}</h1></div>${teachMissions(TEACH_LIBRARY)}${
-    ms.length ? html`${progressTpl(status)}${fromTpl(status, freshChats(CHATS.get(key)))}${chatsTpl(plan.library, true)}<div class="relcards">${ms.map(card)}</div>` : firstLookTpl(status)}${workTpl(d?.items, ctx)}</div>`);
+    ms.length ? html`${progressTpl(status)}${fromTpl(status, freshChats(CHATS.get(key)))}${chatsTpl(plan.library, true)}<div class="relcards">${ms.map(card)}</div>`
+    // No mission open (none yet, or every one ended): the empty state's own line, and still what the first pass read.
+    : html`${firstLookTpl(status)}${fromTpl(status, freshChats(CHATS.get(key)))}`}${workTpl(d?.items, ctx)}</div>`);
 }
 
 /** A project (a library mission): its threads, each with its rows. @param {any} el @param {any} r @param {any} d @param {any} plan @param {any} ctx @param {(el: any, t: any) => void} draw */

@@ -67,3 +67,15 @@ test("another machine's card never resolves its paths against home's Files; home
     }
   }
 });
+
+// Another machine's kernel agent sends from its own two-part address there (operator-agent@kernel): the card's Decline words name it with
+// that machine, "Operator · Laptop", never this computer's "your Operator". Home's own Operator stays "your Operator".
+test("Decline on another machine's card names its kernel agent with the machine, never 'your'", async () => {
+  const op = { kind: "agent", name: "operator-agent", address: "operator-agent@kernel" };
+  const remote = itemOf("q-op", { machine: "laptop", machineName: "Laptop", from: op }), home = itemOf("q-op-home", { from: op });
+  for (const [it, want] of [[remote, "Operator · Laptop"], [home, "your Operator"]]) {
+    const e = el();
+    await needs.main(e, { layer: "current", stream: "all", open: keyOf(it) }, { api: async () => body([it]), href: () => "/needs", badge() {}, go() {}, store: { get: () => null, set() {} } }, signal);
+    assert.ok(e.innerHTML.includes(`Decline it. Say why; we'll tell ${want}.`), `${want}: ${(e.innerHTML.match(/Decline it\.[^<]*/) ?? [""])[0]}`);
+  }
+});

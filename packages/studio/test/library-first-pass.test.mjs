@@ -113,3 +113,34 @@ test("through the shell's shared cache, a failed chats refresh never shows the o
   hostUp = true;
   assert.equal(said((await visit()).at(-1)), true, "a good read draws it again");
 });
+
+// The shared chats read is one per library; a view that opens while it's in flight redraws when it lands, as the first view would have
+// (that one was left), and a view the person has left never redraws.
+test("libraryHome: a view opened while the chats read is in flight redraws when it lands; a left one doesn't", async () => {
+  const { libraryHome } = await import("../web/places/work/library.mjs");
+  let release; const pending = new Promise((r) => { release = r; });
+  const ctx = { api: (p) => (p === "/api/places/work/chats" ? pending : null), href: () => "/x" };
+  const status = { reading: false, apps: { claude: 3, codex: 0 } };
+  const plan = { title: "Bench", library: { status }, missions: [{ id: "m1", title: "One", slices: [] }] };
+  const first = new AbortController(), second = new AbortController();
+  const draws = { a: 0, b: 0 };
+  libraryHome({}, { project: "lib-race" }, {}, plan, ctx, () => { draws.a++; }, first.signal);
+  first.abort();
+  libraryHome({}, { project: "lib-race" }, {}, plan, ctx, () => { draws.b++; }, second.signal);
+  const before = { ...draws };
+  release({ ok: true, chats: [{ address: "c@chats@claude", name: "Trip planner", reported: true }] });
+  for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual([draws.a - before.a, draws.b - before.b], [0, 1], "only the view still shown redraws");
+});
+
+// With every mission ended, the first pass's summary (what it read, the chats that report, Ask it to report) still shows above the empty
+// state, never only "No missions yet".
+test("libraryHome: the first pass's summary shows even when every mission has ended", async () => {
+  const { libraryHome } = await import("../web/places/work/library.mjs");
+  const { toHtml } = await import("./browser/tpl-string.mjs");
+  const status = { reading: false, apps: { claude: 3, codex: 0 } };
+  let out = "";
+  libraryHome({}, { project: "lib-ended" }, {}, { title: "Bench", library: { status }, missions: [{ id: "m1", title: "Old", ended: true, slices: [] }] }, { href: () => "/x" }, (_e, t) => { out = toHtml(t); }, null);
+  assert.match(out, /data-first-pass/, "the summary");
+  assert.match(out, /lib-first/, "and the empty state's own line");
+});

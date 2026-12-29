@@ -59,3 +59,22 @@ test("Home: the sign-in worked, the agents aren't using it yet, and Sign-ins has
   // CONTROL: without it, the signed-out line as before.
   assert.doesNotMatch(toHtml(todayTpl({ ...base, blocked: true })), /data-today-placing/);
 });
+
+// While a saved Claude sign-in waits to become the agents' (placingOf), the card never also says "Signed in on this computer" from a seat
+// the roster still reads as running: the placing line is the card's one state.
+test("the card: no 'Signed in on this computer' chip while a sign-in waits to be placed", () => {
+  assert.match(page, /seatSaysIn\(st\.data, p\) && !endedElsewhere\(st\.data, p\) && !placingOf\(st\.data\?\.signin, \/\*\* @type \{any\} \*\/ \(p\)\)/);
+});
+
+// The placing line stands for Claude only. A team that can't start for want of another provider (a Codex team) still says that one's own
+// step, and while the team can't start nothing offers the Ask box.
+test("Home: a Codex team that can't start keeps its Codex step beside the Claude placing line, and no Ask box while it can't start", () => {
+  const codex = toHtml(todayTpl({ ...base, providers: ["codex"], signin: "codex", blocked: true, placing: true, leadUp: null }));
+  assert.match(codex, /data-today-placing/);
+  assert.match(codex, /data-today-signedout>[^<]*needs Codex signed in/, "the Codex team's own line stays"); assert.match(codex, /data-today-restart/);
+  assert.doesNotMatch(codex, /data-today-ask/, "the team can't start: no Ask box");
+  const claude = toHtml(todayTpl({ ...base, blocked: true, placing: true, leadUp: null }));
+  assert.match(claude, /data-today-placing/); assert.doesNotMatch(claude, /data-today-signedout|data-today-ask/, "Claude's own block is the placing line, and no Ask box");
+  const both = toHtml(todayTpl({ ...base, providers: [], blocked: true, placing: true, leadUp: null }));
+  assert.match(both, /data-today-signedout>[^<]*needs Codex signed in/); assert.doesNotMatch(both, /Claude Code or|claude auth login|data-today-ask/, "Codex still needed; Claude isn't asked again");
+});

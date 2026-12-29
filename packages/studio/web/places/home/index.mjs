@@ -259,9 +259,9 @@ export function machinesTodayTpl(m, now = Date.now()) {
  * @param {{ name: string, lead: string, talk: string, askTo?: string, leadUp?: boolean | null, askReading?: boolean, checking?: boolean, noShell?: boolean, apps: any[] | null, done: any[] | null, needs: number | string | null, foot: any, ctx: any, now?: number, signin?: string, signinSure?: boolean, missed?: any, tour?: any, machines?: any, blocked?: boolean, signinOk?: boolean, providers?: string[] | null, signedIn?: string[], kernelStarting?: boolean, kernelFailed?: boolean, streamsNone?: boolean, placing?: boolean }} o
  */
 export function todayTpl({ name, lead, talk, askTo = lead, leadUp = /** @type {boolean | null} */ (true), askReading = false, checking = false, noShell = false, apps, done, needs, foot, ctx, now = Date.now(), signin = "", signinSure = true, missed = /** @type {any} */ (nothing), machines = /** @type {any} */ (null), blocked = false, signinOk = false, providers = /** @type {string[] | null} */ ([]), signedIn = /** @type {string[]} */ ([]), kernelStarting = false, kernelFailed = false, streamsNone = false, placing = false }) {
-  // A Claude sign-in that worked but isn't the agents' yet: its own line on top, in place of the "needs ... signed in" lines (it is signed
-  // in), and the rest of Today as it would be (the Ask box stays for a team whose lead already runs).
-  if (placing) { blocked = false; signin = ""; }
+  // A Claude sign-in that worked but isn't the agents' yet: its own line on top, in place of Claude's "needs ... signed in" lines (it is
+  // signed in). Another provider the team waits on (a Codex team) keeps its own step below it; a team whose lead already runs keeps its Ask box.
+  if (placing && signin === "claude") signin = "";
   const W = /@kernel$/.test(String(lead ?? "")) ? { ...TWORDS, ...TWORDS.kernel } : TWORDS;
   const allToday = !!done?.length && done.every((/** @type {any} */ i) => isToday(i.at, now));
   const rows = [...(apps ?? []).map((/** @type {any} */ a) => html`<li data-today-app=${a.id}><span>${TWORDS.made(a.name)}</span> <a class="or-link" href=${ctx.href({ app: a.id })}>${TWORDS.open}</a></li>`),
@@ -276,7 +276,9 @@ export function todayTpl({ name, lead, talk, askTo = lead, leadUp = /** @type {b
   const S = TWORDS.signedOut, cmd = (/** @type {string} */ c) => html`<code class="mono">${c}</code>`;
   // providers null: the choice couldn't be read (never the same as none chosen, which is both).
   const unread = providers === null;
-  const chosen = unread ? [] : ["claude", "codex"].filter((p) => !providers.length || providers.includes(p));
+  const chosen = unread ? [] : ["claude", "codex"].filter((p) => (!providers.length || providers.includes(p)) && !(placing && p === "claude"));
+  // Blocked with nothing left to say: Claude alone, and its placing line says it.
+  const blockedSays = blocked && (unread || chosen.length > 0);
   const names = chosen.map((p) => (p === "claude" ? "Claude Code" : "Codex")).join(` ${S.or} `);
   const cmds = chosen.map((p) => cmd(p === "claude" ? "claude auth login" : "codex login"));
   // One of the chosen agents is signed in already (Sign-ins' own read): never "needs ... signed in" then, only the restart.
@@ -284,18 +286,18 @@ export function todayTpl({ name, lead, talk, askTo = lead, leadUp = /** @type {b
   const restart = noShell ? html`<p data-today-restart>${S.restartNoShell}</p>` : html`<p data-today-restart>${S.restart} ${cmd("rig daemon stop")}, ${S.then} ${cmd("rig daemon start")}.</p>`;
   const placingTpl = placing ? html`<p class="press-welcome-line" data-today-placing>${TWORDS.placing}</p>
     <p><a class="or-btn primary" href="/accounts" data-today-signin-go>${TWORDS.openSignins}</a></p>` : nothing;
-  const out = blocked && nowIn.length ? html`<p class="press-welcome-line" data-today-signedout data-today-signedin>${S.signedIn(inNames)}</p>
+  const out = blockedSays && nowIn.length ? html`<p class="press-welcome-line" data-today-signedout data-today-signedin>${S.signedIn(inNames)}</p>
     ${restart}`
-    : blocked && unread ? html`<p class="press-welcome-line" data-today-signedout data-today-unread>${S.unread}</p>
+    : blockedSays && unread ? html`<p class="press-welcome-line" data-today-signedout data-today-unread>${S.unread}</p>
     ${noShell ? html`<p data-today-which>${S.whichNoShell}</p>` : html`<p data-today-which>${S.which} ${cmd("rig config get provider.selected")}, ${S.thenSignIn}</p>`}${
     signinOk || noShell ? html`<p><a class="or-btn primary" href="/accounts" data-today-signin-go>${TWORDS.openSignins}</a></p>` : nothing}
     ${restart}`
-    : blocked ? html`<p class="press-welcome-line" data-today-signedout>${S.line(names)}</p>${signinOk
+    : blockedSays ? html`<p class="press-welcome-line" data-today-signedout>${S.line(names)}</p>${signinOk
     ? html`<p><a class="or-btn primary" href="/accounts" data-today-signin-go>${TWORDS.openSignins}</a></p>`
     : noShell ? html`<p data-today-signin-cmd>${S.signinNoShell}</p><p><a class="or-btn primary" href="/accounts" data-today-signin-go>${TWORDS.openSignins}</a></p>`
     : html`<p data-today-signin-cmd>${S.commands} ${cmds.length === 2 ? html`${cmds[0]} ${S.or} ${cmds[1]}` : cmds[0]}.</p>`}
     ${restart}` : null;
-  return html`<div class="press-page press-today" data-today><h2>${name || TWORDS.heading}</h2>${missed}${placingTpl}${out ? out : lead && app && !signinSure ? html`<p class="press-welcome-line" data-today-signin>${W.needsSigninAny}</p>
+  return html`<div class="press-page press-today" data-today><h2>${name || TWORDS.heading}</h2>${missed}${placingTpl}${out ? out : blocked ? nothing : lead && app && !signinSure ? html`<p class="press-welcome-line" data-today-signin>${W.needsSigninAny}</p>
     <p><a class="or-btn primary" href="/accounts" data-today-signin-go>${TWORDS.openSignins}</a></p>` : lead && app ? html`<p class="press-welcome-line" data-today-signin>${W.needsSignin(app)}</p>
     <p><a class="or-btn primary" href=${`/accounts?start=${signin}`} data-today-signin-go>${TWORDS.signIn(app)}</a></p>` : lead && askReading ? (checking ? html`<p class="press-welcome-line" data-today-checking>${TWORDS.checking}</p>` : nothing)
     : kernelFailed ? html`<p class="press-welcome-line" data-today-failed>${TWORDS.failed}</p>${noShell ? html`<p data-today-restart>${TWORDS.failedNoShell}</p>`

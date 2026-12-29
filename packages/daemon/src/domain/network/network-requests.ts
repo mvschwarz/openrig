@@ -289,7 +289,8 @@ export async function listNetworkReports(deps: Pick<NetworkRequestDeps, "home" |
   const token = usableToken(deps, binding);
   try {
     return await withHub(deps, binding, token, async (hub) => {
-      if (!hub.reports) return { bindingId: binding.id, offered: false, complete: false, reporters: [] };
+      // A grant that doesn't offer rig_queue_list says so (the session always has the call; its tool list says whether it's offered).
+      if (!hub.reports || !(await hub.offers("rig_queue_list"))) return { bindingId: binding.id, offered: false, complete: false, reporters: [] };
       const rows = await hub.reports(REPORTS_READ);
       const seen = new Map<string, { address: string; connection: string | null }>();
       for (const row of rows) if (row.address && !seen.has(row.connection ?? row.address)) seen.set(row.connection ?? row.address, row);

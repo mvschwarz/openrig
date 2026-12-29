@@ -370,11 +370,16 @@ export const WITHDRAW = { tell: (/** @type {string} */ asker) => `Decline it. Sa
   gone: (/** @type {string} */ asker) => `Decline it. ${capFirst(asker)} isn't here now, so it won't be told.`, note: "A note for yourself",
   // After that Decline, at once and once it's recorded: nobody is being told.
   goneTold: (/** @type {string} */ asker) => `${capFirst(asker)} isn't here now, so it wasn't told.` };
+/** Whoever asked, in Decline's words: on another machine's card a kernel agent's address is two-part there (pod-seat@kernel), so it reads
+ *  "<Name> · <machine>" (kernelRole would say "your"); otherwise as the card names it. The asker is the card's own (asker, else from);
+ *  the address stays the routing. @param {any} i */
+const askerWords = (i, /** @type {any} */ named = pageNamed) => { const f = i?.asker ?? i?.from, a = typeof f?.address === "string" ? f.address : "", m = i?.machine ? String(i.machineName ?? i.machine) : "";
+  if (m && /^[^\s@]+@[^\s@]+$/.test(a) && kernelNameOf(a)) return `${kernelNameOf(a)} · ${m}`;
+  return nameIn(f, named, f?.kind === "agent" ? agentName(f) : whoWords(f)); };
 /** An answer's receipt on an ask whose asker has left (senderGone): nobody was told, whatever the server's delivery says, so never "has been
  *  told" or "Sent to" them. Already done and a closing step tick say it as Decline does (#5706). Null on any other card. @param {any} i */
 function goneToldOf(i) {
-  const f = i?.from;
-  return i?.senderGone ? WITHDRAW.goneTold(nameIn(f, pageNamed, f?.kind === "agent" ? agentName(f) : whoWords(f))) : null;
+  return i?.senderGone ? WITHDRAW.goneTold(askerWords(i)) : null;
 }
 /** The page's names (Live's one rule), kept by the last render for what's drawn outside its card loop (a decided card's note, a decline's
  *  note). @type {((a: string) => string) | null} */
@@ -385,8 +390,8 @@ export const needsNames = (page) => namesFor(page.flatMap((/** @type {any} */ i)
   i?.answeredIn?.by, i?.answeredIn?.decider, i?.resumed?.agent, i?.withdrawnBy, typeof i?.next?.asker === "string" ? i.next.asker : null]));
 /** A party's words on this page: its own plain words, or read apart from a namesake on the page. @param {any} w @param {any} named @param {string} plain */
 const nameIn = (w, named, plain) => { const a = partyAddress(w), n = a && named ? named(a) : ""; return n.includes(" · ") ? n : plain; };
-const withdrawWords = (/** @type {any} */ from, /** @type {any} */ named = pageNamed, gone = false) => {
-  const who = nameIn(from, named, from?.kind === "agent" ? agentName(from) : whoWords(from));
+const withdrawWords = (/** @type {any} */ i, /** @type {any} */ named = pageNamed, gone = false) => {
+  const who = askerWords(i, named);
   return gone ? html`${WITHDRAW.gone(who)} <span data-wd-gone>${WITHDRAW.note}</span>` : WITHDRAW.tell(who);
 };
 const updateButtons = (i, size) => html`<button class="btn ghost ${size}" type="button" data-layer="later" data-id=${keyOf(i)}>Acknowledge</button><button class="btn ghost ${size}" type="button" data-layer="withdrawn" data-id=${keyOf(i)}>Hide</button>`;
@@ -1013,7 +1018,7 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
     // The board: Decline sits apart at the row's end, in words; it opens the reason box (a Decline tells whoever asked).
     // A context repair card answers Accept or Not now only: no Decline.
     !link && canAct && canAnswer && r.layer === "current" && !i.inTerminal && !promptPick && !i.contextRepair ? html`<button class="or-act nd-withdraw" type="button" data-more=${keyOf(i)} aria-expanded="false">Decline</button>` : nothing}</div>${
-    !link && canAct && canAnswer && !i.inTerminal && !promptPick && !i.contextRepair ? html`<div class="withdraw" data-wd=${keyOf(i)} hidden><label><span class="sub">${withdrawWords(from, named, !!i.senderGone)}</span><input type="text" maxlength="300" data-keep=${keyOf(i)} data-reason=${keyOf(i)}></label><div class="row"><button class="btn sec sm" type="button" data-withdraw=${keyOf(i)}>Decline</button></div></div>` : nothing}${
+    !link && canAct && canAnswer && !i.inTerminal && !promptPick && !i.contextRepair ? html`<div class="withdraw" data-wd=${keyOf(i)} hidden><label><span class="sub">${withdrawWords(i, named, !!i.senderGone)}</span><input type="text" maxlength="300" data-keep=${keyOf(i)} data-reason=${keyOf(i)}></label><div class="row"><button class="btn sec sm" type="button" data-withdraw=${keyOf(i)}>Decline</button></div></div>` : nothing}${
     // The sender's terminal: another way to answer, below the card's own (it used to sit between the reading and the answers).
     senderHref && !i.senderGone && !i.inTerminal && !promptTerminal ? html`<p class="muted nd-term" data-sender-terminal><a class="lnk" href=${senderHref}>${NWORDS.senderTerminal(agentName(from, named))}</a></p>` : nothing}</div>`;
   return html`<article class="ask-card open">${head}${heldRow}${body}</article>`;
@@ -1975,7 +1980,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         notes.set("declined:last", { key: ds.withdraw, title: find(ds.withdraw)?.title ?? "", layer: r.layer, at: Date.now(), words: goneOf(find(ds.withdraw)) ?? NWORDS.declining }); draw();
         const res = await writeApi("/api/places/needs/layer", { method: "POST", body: { id: find(ds.withdraw)?.id ?? ds.withdraw, layer: "withdrawn", reason, viewKey: viewOf(find(ds.withdraw)), ...(find(ds.withdraw)?.machine ? { machine: find(ds.withdraw).machine } : {}) } }); if (res.ok === false) { notes.delete("declined:last"); notes.set(ds.withdraw, { outcome: "refused", why: res.why }); } else { const it = find(ds.withdraw), f = it?.from;
         notes.set("declined:last", { key: ds.withdraw, title: it?.title ?? "", layer: r.layer, at: Date.now(),
-          words: goneOf(it) ?? (res.tell?.told === false ? String(res.tell.why ?? "") : WITHDRAW.told(nameIn(f, pageNamed, f?.kind === "agent" ? agentName(f) : whoWords(f)))) }); } await moved(t, ds.withdraw, res); return; }
+          words: goneOf(it) ?? (res.tell?.told === false ? String(res.tell.why ?? "") : WITHDRAW.told(askerWords(it))) }); } await moved(t, ds.withdraw, res); return; }
       if (ds.tstart) {
         const id = ds.tstart;
         if (ctx.has && !ctx.has("network")) {   // no network module: only where the conversation can actually be read
