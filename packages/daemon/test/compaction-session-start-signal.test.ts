@@ -556,6 +556,76 @@ it('a sample whose conversation reads unknown doesn\'t retire a low-sample stop:
   expect(compacts(f)).toHaveLength(0);
 });
 
+it.each(['the restore request', 'the audit'] as const)('a manual wait that returns only after a poll has sent %s of its own-compaction restore leaves the stage those steps reached', async (until) => {
+  const f = fixture(); const e = f.daemon();
+  // The manual wait's readiness read doesn't return for the stop signal: here it returns only when the test lets it.
+  let entered!: () => void, release!: () => void;
+  const blocked = new Promise<void>((resolve) => { entered = resolve; }), gate = new Promise<void>((resolve) => { release = resolve; });
+  const wait = f.transport.waitUntilIdle.bind(f.transport);
+  vi.spyOn(f.transport, 'waitUntilIdle').mockImplementation((async (session: string, ms: number, signal?: AbortSignal, opts?: any) => {
+    if (!opts?.onObservation) return wait(session, ms, signal, opts);
+    entered(); await gate;
+    return {ok: false, reason: 'wait_for_idle_timeout', activity: {state: 'running'}};
+  }) as any);
+  const start = e.startManualCompact(high, {operatorInitiated: true});
+  if (!('completion' in start)) throw new Error('not admitted');
+  const map = completeMap(e);
+  f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  await blocked;
+  // The monitor's polls meanwhile: the first ends the attempt and sends the turn boundary, the next ones the steps after it.
+  await e.maybeAutoCompact(high);
+  await tick(e);
+  if (until === 'the audit') await tick(e);
+  const reached = until === 'the audit' ? 'audit-sent' : 'restore-sent';
+  expect(e.getManualCompactionState(seat)).toMatchObject({stage: reached});
+  release();
+  const outcome = await start.completion;
+  expect(e.getManualCompactionState(seat)).toMatchObject({stage: reached, operatorInitiated: true});
+  expect(outcome).toMatchObject({triggered: false, reason: 'seat_compacted_on_its_own', restoreOwed: true, preparation: {compact: 'not_sent'}});
+  // The audit still follows the restore request, once.
+  for (let i = 0; i < 3; i++) await tick(e);
+  expect(e.getManualCompactionState(seat)).toMatchObject({stage: 'audit-sent'});
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+  expect(restores(f)[0]).toContain(names(map.mapPath));
+  expect(compacts(f)).toHaveLength(0);
+});
+
+it.each([false, true])('a readable report of a compaction after a low-sample stop retires its recovery: a delayed earlier report then restores nothing (restart=%s)', async (restart) => {
+  const f = fixture(); const {e} = await heldMap(f);
+  f.advance(POLL); const compactedAt = f.now();
+  await e.maybeAutoCompact(low);
+  expect(e.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'below_threshold_while_prepared'});
+  // The seat compacts again after the stop, and that report is the first one readable.
+  f.advance(POLL); f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  f.advance(POLL); await e.maybeAutoCompact(low);
+  const d = restart ? f.daemon() : e;
+  // The report of the compaction before the stop turns up late.
+  f.signals.push({observedAt: compactedAt, generation: 'generation-one'});
+  for (let i = 0; i < 4; i++) { f.advance(POLL); await d.maybeAutoCompact(low); }
+  for (let i = 0; i < 3; i++) { f.advance(POLL); await tick(f.daemon()); }
+  expect(sequences(f)).toEqual({boundaries: 0, restores: 0, audits: 0});
+  expect(compacts(f)).toHaveLength(0);
+});
+
+it('a restore after a seat compacts on its own takes an older attempt\'s unconfirmed receipt with the watch it consumes, after a restart', async () => {
+  const f = fixture(); const e = await compact(f);
+  const older = recordOf(e);
+  f.advance(COMPACT_SIGNAL_WAIT_MS_DEFAULT); await tick(e);
+  expect(recordOf(e)).toMatchObject({phase: 'ended', reason: 'no_compact_boundary'});
+  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 2);
+  await e.maybeAutoCompact(high); const later = completeMap(e);
+  // A restart recovers the older attempt's watch and receipt beside the newer preparation. Picked up without a poll: a poll here
+  // would send the newer attempt's /compact (its map is complete), and the seat would then compact from that, not on its own.
+  const restarted = f.daemon(); restarted.recoverSeat({sessionName: seat, cwd: null, runtime: 'claude-code'});
+  expect(restarted.getUnconfirmedCompaction(seat)).toMatchObject({attemptId: older.attemptId});
+  f.advance(POLL); f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  for (let i = 0; i < 4; i++) await tick(restarted);
+  expect(restarted.getUnconfirmedCompaction(seat)).toBeNull();
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+  expect(restores(f)[0]).toContain(names(later.mapPath));
+  expect(compacts(f)).toHaveLength(1); // the older attempt's own
+});
+
 it('a manual request whose map is complete, its seat never idle, and its own compaction reported before the deadline: not sent, and its restore follows', async () => {
   const f = fixture(); const e = f.daemon();
   const start = e.startManualCompact(high, {operatorInitiated: true});

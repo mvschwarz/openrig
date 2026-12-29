@@ -2550,16 +2550,23 @@ export class ClaudeCompactionEnforcer {
     // Each actual send takes the existing guard and rechecks the attempt.
     // The request ends without /compact. This attempt's restore steps may still be owed (a /compact whose result was lost, or
     // a seat that compacted on its own, seen at the send or by a poll during the wait), and this request authorizes them.
+    // A poll can send, or finish, a seat's own-compaction restore before this wait returns (a readiness read doesn't race the
+    // stop): the stage those steps reached stands, and the result still says the restore follows.
+    let ownRestoreAdvanced = false;
     const ended = (reason: string): ManualCompactionRefusal => {
+      const reached = this.manualCompactionState.get(input.sessionName)?.stage;
+      ownRestoreAdvanced = attempt.reason === "seat_compacted_on_its_own" && (reached === "restore-sent" || reached === "audit-sent");
       const outcome = failed(reason);
-      if (!this.pendingPostCompactRestore.has(input.sessionName) || this.pendingPreCompactPrep.get(input.sessionName) !== attempt) return outcome;
+      if (this.pendingPreCompactPrep.get(input.sessionName) !== attempt) return outcome;
+      if (ownRestoreAdvanced) return { ...outcome, restoreOwed: true };
+      if (!this.pendingPostCompactRestore.has(input.sessionName)) return outcome;
       this.setManualStage(input.sessionName, "compact-sent", outcome.reason, opts.operatorInitiated === true);
       return { ...outcome, restoreOwed: true };
     };
     const failed = (reason: string): ManualCompactionRefusal => {
       // A cancelled request may settle after an explicit retry. Its receipt must
       // not stop or overwrite the successor attempt's state.
-      if (this.pendingPreCompactPrep.get(input.sessionName) === attempt) {
+      if (this.pendingPreCompactPrep.get(input.sessionName) === attempt && !ownRestoreAdvanced) {
         this.stopPreparation(input.sessionName, reason, attempt);
         this.recordManualFailure(input.sessionName, reason);
       }
@@ -3382,7 +3389,13 @@ export class ClaudeCompactionEnforcer {
     const skipMap = attempt.skipMap === true;
     if (!skipMap && !this.mapReady(attempt)) return false;
     const signal = this.ownCompactionSince(session, attempt);
-    if (!signal || (late && signal.observedAt > attempt.stoppedAt!)) return false;
+    if (!signal) return false;
+    // The earliest readable report is of a compaction after the stop: the seat compacted again since, so the map no longer
+    // restores the context it was written for. Retired as a known mismatch is; an unreadable report keeps the recovery.
+    if (late && signal.observedAt > attempt.stoppedAt!) {
+      this.retireLateRecovery(session, attempt, "later compaction");
+      return false;
+    }
     // The map is published as the send's last check publishes it; one that can't be is left for the send's checks.
     if (!skipMap && !this.mapReady(attempt, true)) return false;
     const operatorInitiated = this.manualCompactionState.get(session)?.operatorInitiated;
@@ -3395,11 +3408,12 @@ export class ClaudeCompactionEnforcer {
   }
 
   /** A low-sample stop whose recovery a known mismatch rules out, the occupant checks' and the conversation checks' rule for a
-   *  waiting attempt applied to this stopped one. Another conversation, under the same occupant: the dip's mark comes off the
-   *  attempt and its record, so neither a later poll whose conversation reads unknown nor a restart restores the old map, while
+   *  waiting attempt applied to this stopped one. Another conversation under the same occupant, or a readable report of a
+   *  compaction after the stop: the dip's mark comes off the attempt and its record, so neither a later poll (whose
+   *  conversation reads unknown, or whose delayed earlier report turns up) nor a restart restores the old map, while
    *  the stopped attempt keeps its place and its retry interval. Another occupant: the attempt and its record are dropped, as
    *  an ended attempt's gate is (endedAttemptGate); a restart never keeps them for another occupant (recoverAfterRestart). */
-  private retireLateRecovery(session: string, attempt: PreparationAttempt, by: "conversation" | "occupant"): void {
+  private retireLateRecovery(session: string, attempt: PreparationAttempt, by: "conversation" | "later compaction" | "occupant"): void {
     if (by === "occupant") {
       if (this.pendingPreCompactPrep.get(session) === attempt) this.pendingPreCompactPrep.delete(session);
       if (this.records.get(session)?.record.attemptId === attempt.attemptId) this.records.delete(session);
@@ -3428,8 +3442,9 @@ export class ClaudeCompactionEnforcer {
       ...(skipMap ? { skipMap: { mapPath: attempt.mapPath, marker: attempt.marker } } : {}), compactedOnItsOwn: true };
     this.owePostCompactRestore(session, attempt, carry);
     // An older attempt's late-report watch would take this same report for its own: this restore is the one it owes, as the
-    // restore after a later /compact is.
+    // restore after a later /compact is. Its --state receipt goes with it, as when its own late report restores it.
     this.lateCompactSignal.delete(session);
+    this.unconfirmed.delete(session);
     const pendingSince = this.now();
     this.pendingStageSince.set(session, pendingSince);
     this.persist(session, attempt.attemptId, { phase: "turn_boundary", restoreCarry: carry, operatorInitiated, compactSignalSeenAt: signal.observedAt,
