@@ -311,6 +311,7 @@ export class MissionControlWriteContract {
     let createdDestination: string | undefined;
     let createdNudge: boolean | undefined;
     let actionEntry: ReturnType<MissionControlActionLog["record"]> | null = null;
+    let dropNotice: ReturnType<QueueRepository["returnDropToAsker"]> | null = null;
     try {
       this.eventBus.withNotifyEnvelope((register) => {
         // 1. Close/transition the source via Phase A's queue closure primitive.
@@ -326,6 +327,10 @@ export class MissionControlWriteContract {
           transitionNote: `mission-control:${input.verb}${input.reason ? ` (${input.reason})` : ""}${acting.note}`,
         });
         register(closeResult.persistedEvent);
+
+        // A drop tells the asker it was canceled, and why, in this same transaction (returnDropToAsker); its wake goes after the commit.
+        if (input.verb === "drop") dropNotice = this.queueRepo.returnDropToAsker({ dropped: source, actorSession: input.actorSession,
+          reason: input.reason ?? "no reason given", identityProvenance: input.identityProvenance ?? null });
 
         // 2. For route/handoff: create the destination packet in same txn.
         if ((input.verb === "route" || input.verb === "handoff") && input.destinationSession) {
@@ -443,6 +448,12 @@ export class MissionControlWriteContract {
       }
     }
 
+    // A drop's notice to the asker: written (its wake went after the commit), not written (the miss is on the dropped row), or not
+    // owed (the asker dropped it).
+    // Set inside the transaction's callback, which TypeScript's narrowing doesn't follow.
+    const notice = dropNotice as ReturnType<QueueRepository["returnDropToAsker"]> | null;
+    if (notice && "noticeId" in notice) { notifyAttempted = true; notifyResult = `asker-notified:${notice.noticeId}`; }
+    else if (notice && "failed" in notice) { notifyAttempted = true; notifyResult = `failed:${notice.failed}`; }
     return {
       actionId: actionEntry!.actionId,
       verb: input.verb,
