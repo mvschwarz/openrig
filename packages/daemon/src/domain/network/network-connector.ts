@@ -19,7 +19,7 @@ import path from "node:path";
 import { QueueRepositoryError, type KeptWake, type QueueItem, type QueueRepository } from "../queue-repository.js";
 import type { PersistedEvent } from "../types.js";
 import { isNetworkAddress, NetworkBindingError, readNetworkCredential, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
-import { connectMcpHub, HubError, teamYou, type HubCloseResult, type HubConnect, type HubItem, type HubSession } from "./hub-client.js";
+import { connectMcpHub, HubError, HUB_HELD, teamYou, type HubCloseResult, type HubConnect, type HubHoldKind, type HubItem, type HubSession } from "./hub-client.js";
 import { filesWait, networkFileLines, networkInboundRoot, readNetworkSendFile, receiveNetworkFiles, NETWORK_FILE_KINDS_WORDS } from "./network-files.js";
 import type { AllowlistRoot } from "../files/path-safety.js";
 import { carriedRequesterWaitNote, carriedRequesterWaitVersion, networkRequestContinuation, noteEndedBindingRequests, reconcileNetworkRequests } from "./network-requests.js";
@@ -198,10 +198,14 @@ const fromWords = (it: { sourceSession: string; through?: { session: string; nam
   it.through ? `${personWords(it)}, through ${it.through.name ?? it.through.session}` : it.sourceSession;
 /** The hold's words on the hub: what its asker reads beside "Claimed · waiting on <person>", and when it's taken back up. Fixed: nothing
  *  of this machine's own notes crosses. */
-const HELD_WORDS = Object.freeze({ hold: "Waiting on its person's go-ahead.", resume: "Back at work on it." });
+const HELD_WORDS = Object.freeze({ hold: "Waiting on its person's go-ahead.", resume: "Back at work on it.",
+  // An older hub that doesn't know the "held" hold: the asker reads this note instead, as before.
+  held: "Held on the connected OpenRig." });
 /** Hub items this process held for their seat's person (binding id + hub item id), so the wait's end takes them back up. In memory: after a
  *  restart mid-wait, the hub item reads held until it closes. */
-const heldOnHub = new Set<string>();
+const heldOnHub = new Map<string, HubHoldKind>();
+/** How a hub that doesn't know the "held" hold refuses it: as an item id outside what the seat may reach, or as a bad value. */
+const HELD_UNKNOWN = new Set(["out_of_scope", "bad_request"]);
 
 /** A binding made with a hub URL learns its participant's connection and network from the hub's rig_team (`you`), and
  *  checks the hub's address for it is the one it was made as. Returns the binding as it now stands, or why it still
@@ -819,10 +823,16 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
         await unknown("This item was handed off here without one successor, so its outcome is unknown. It won't be run again.");
         continue;
       }
+      // A wait on its own question to its requester: the hub item waits on that question (hub.block), never a hold.
+      let asksRequester = false;
       if (end.state === "blocked" && end.blockedOn) {
         // A requester question has an explicit receipt relation. Other local dependencies and notes stay private.
         const question = deps.db.prepare("SELECT hub_qitem_id FROM network_requests WHERE local_qitem_id = ? AND requester_local_qitem_id = ? AND requester_hub_qitem_id = ? AND hub_created_at IS NOT NULL AND settled_at IS NULL")
           .get(end.blockedOn, end.qitemId, receipt.hub_qitem_id) as { hub_qitem_id: string } | undefined;
+        // Any question of its own to its requester, on the hub yet or not (one still being created, or a lost reply being recovered),
+        // is its question wait, never a hold.
+        asksRequester = !!question || !!deps.db.prepare("SELECT 1 AS x FROM network_requests WHERE local_qitem_id = ? AND requester_local_qitem_id = ?")
+          .get(end.blockedOn, end.qitemId);
         if (question) {
           let advertised: boolean;
           try { advertised = await hub.offers("rig_queue_create", "requesterOf"); } catch (error) {
@@ -848,17 +858,30 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
           }
         }
       }
-      // Held for this seat's own person (it waits on a person's address here, or on its own ask to one): the hub holds the item too,
-      // with one fixed reason (this machine's own notes stay private), so the asker reads "Claimed · waiting on <person>", never a bare
-      // "Claimed" for as long as it waits. When the wait ends here, the hub's item is taken back up. Best effort: a hub without holds,
+      // Held here, the hub holds the item too, so its asker reads the wait, never a bare "Claimed" or "hasn't started" for as long as
+      // it lasts. Two holds:
+      // - on this seat's own person (it waits on a person's address here, or on its own ask to one): "person", with one fixed reason,
+      //   so the asker reads "Claimed · waiting on <person>";
+      // - on anything else here (a local dependency, a timer) that isn't its own question: "held", with no note, since this machine's
+      //   own notes stay private. A hub that doesn't know "held" (bad_request) gets the old note instead.
+      // When the wait ends here, the hub's item is taken back up (in-progress, the hub's release). Best effort: a hub without holds,
       // or a failed call, leaves the asker reading "Claimed", as before.
       if (hub.hold && hub.resume && !FINAL.has(end.state)) {
         const onPerson = end.state === "blocked" && !!end.blockedOn && (deps.queueRepo.isPersonAddress(end.blockedOn)
           || ((on) => !!on && !FINAL.has(on.state) && deps.queueRepo.isPersonAddress(on.destinationSession))(deps.queueRepo.getById(end.blockedOn)));
-        const key = `${binding.id}\0${receipt.hub_qitem_id}`;
+        const want: HubHoldKind | null = onPerson ? "person" : end.state === "blocked" && !asksRequester ? HUB_HELD : null;
+        const key = `${binding.id}\0${receipt.hub_qitem_id}`, had = heldOnHub.get(key);
         try {
-          if (onPerson && !heldOnHub.has(key)) { await hub.hold(receipt.hub_qitem_id, HELD_WORDS.hold); heldOnHub.add(key); }
-          else if (!onPerson && end.state === "in-progress" && heldOnHub.has(key)) { await hub.resume(receipt.hub_qitem_id, HELD_WORDS.resume); heldOnHub.delete(key); }
+          if (want === "person" && had !== "person") { await hub.hold(receipt.hub_qitem_id, HELD_WORDS.hold); heldOnHub.set(key, "person"); }
+          else if (want === HUB_HELD && had !== HUB_HELD) {
+            try { await hub.hold(receipt.hub_qitem_id, "", HUB_HELD); } catch (error) {
+              // A hub from before "held" reads it as an item id it can't reach (out_of_scope), or refuses the value (bad_request).
+              if (!(error instanceof HubError) || !HELD_UNKNOWN.has(error.code ?? "")) throw error;
+              await hub.note(receipt.hub_qitem_id, HELD_WORDS.held);
+            }
+            heldOnHub.set(key, HUB_HELD);
+          }
+          else if (!want && end.state === "in-progress" && had) { await hub.resume(receipt.hub_qitem_id, HELD_WORDS.resume); heldOnHub.delete(key); }
         } catch (error) {
           if (!(error instanceof HubError) || error.kind === "revoked" || !live()) throw error;
           deps.log?.(`network ${binding.id}: the hold on hub item ${receipt.hub_qitem_id} couldn't be reported: ${error.message}`);

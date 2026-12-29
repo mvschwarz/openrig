@@ -101,6 +101,11 @@ export class HubError extends Error {
 /** The hub's 503 body for a grant authority that can't answer (`packages/cli/src/mcp-http.ts`), as the SDK quotes it. */
 const GRANT_UNAVAILABLE_BODY = /"error"\s*:\s*"grant_authority_unavailable"/;
 
+/** The two holds a hub knows besides a question: a wait on the holder's own person, and one held on the connected OpenRig. */
+export type HubHoldKind = "person" | "held";
+/** blockedOn for a hub item held on the connected OpenRig (a local dependency, a timer: anything but its own question or person). */
+export const HUB_HELD: HubHoldKind = "held";
+
 export interface HubSession {
   listOwned(state: "pending" | "in-progress" | "blocked", limit: number): Promise<HubItem[]>;
   claim(qitemId: string): Promise<void>;
@@ -123,9 +128,10 @@ export interface HubSession {
     ({ destination: string; requesterOf?: never } | { requesterOf: string; destination?: never })): Promise<HubItem & { createWarning?: string } & Partial<HubCloseResult>>;
   /** Reflect one explicit requester-question dependency; the hub owns its eventual release. */
   block(qitemId: string, blockedOn: string): Promise<void>;
-  /** Hold the item for this seat's own person (the hub's blockedOn "person"), with a reason its asker reads; and take it back up when
-   *  that wait ends. The asker reads "Claimed · waiting on <person>" meanwhile, never a bare "Claimed". */
-  hold?(qitemId: string, note: string): Promise<void>;
+  /** Hold the item for this seat's own person (the hub's blockedOn "person"), with a reason its asker reads, so the asker reads
+   *  "Claimed · waiting on <person>", never a bare "Claimed"; or on the connected OpenRig for a reason that stays here ("held", no
+   *  note). A hub that doesn't know "held" refuses it (out_of_scope, reading it as an item id, or bad_request). resume takes it back up. */
+  hold?(qitemId: string, note: string, blockedOn?: HubHoldKind): Promise<void>;
   resume?(qitemId: string, note: string): Promise<void>;
   /** Whether the hub offers this participant the tool, as its tool list says. A grant offers only the tools its
    *  object/action pairs name; one it doesn't name isn't served at all. */
@@ -303,7 +309,7 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
     },
     note: async (qitemId, note) => { await call("rig_queue_update", { qitemId, note }); },
     block: async (qitemId, blockedOn) => { await call("rig_queue_update", { qitemId, state: "blocked", blockedOn }); },
-    hold: async (qitemId, note) => { await call("rig_queue_update", { qitemId, state: "blocked", blockedOn: "person", note }); },
+    hold: async (qitemId, note, blockedOn = "person") => { await call("rig_queue_update", { qitemId, state: "blocked", blockedOn, ...(note ? { note } : {}) }); },
     resume: async (qitemId, note) => { await call("rig_queue_update", { qitemId, state: "in-progress", note }); },
     close: async (qitemId, input) => {
       const closed = await call("rig_queue_update", { qitemId, state: input.state, ...(input.closureReason ? { closureReason: input.closureReason } : {}), resolution: input.resolution,
