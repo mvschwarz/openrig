@@ -16,7 +16,7 @@
 
 import { Hono } from "hono";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { extname, isAbsolute, join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import type { ContextPackLibraryService } from "../domain/context-packs/context-pack-library-service.js";
@@ -32,6 +32,7 @@ import { traceTopologyChain } from "../domain/topology-trace.js";
 import { RecapWriteError, writeSeatRecapAt } from "../domain/context-packs/seat-recap-store.js";
 import { resolveLibraryAddress } from "../domain/context-packs/library-address.js";
 import { catalogRigClaims, ProjectReadError, projectMissionsRoot, selectCatalogProject } from "../domain/workspace/project-catalog.js";
+import { insideProject } from "../domain/workspace/project-read.js";
 
 interface ComposeBody {
   outRef?: string;
@@ -458,6 +459,7 @@ export function contextPacksRoutes(): Hono {
         const missionsRoot = selected || project !== undefined ? projectMissionsRoot(projectRoot, projectManifest, warnings) : slicesRoot;
         if (!missionsRoot) throw new ProjectReadError("missions_root_escape", "project.yaml missions.root resolves outside the selected project root");
         roots.mission = join(missionsRoot, mission);
+        if ((selected || project !== undefined) && existsSync(roots.mission)) insideProject(realpathSync(projectRoot), roots.mission);
       } catch (err) {
         return c.json({ error: err instanceof ProjectReadError ? err.code : "project_source_unavailable", message: (err as Error).message }, 422);
       }

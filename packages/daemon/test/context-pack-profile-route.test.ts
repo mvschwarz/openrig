@@ -580,6 +580,39 @@ profiles:
     }
   });
 
+  it("rejects mission links outside the selected project while preserving links within it", async () => {
+    const savedCatalog = process.env["OPENRIG_WORKSPACE_CATALOG_PATH"];
+    try {
+      const catalog = join(tmp, "workspace.yaml");
+      process.env["OPENRIG_WORKSPACE_CATALOG_PATH"] = catalog;
+      writeFileSync(join(libRoot, "packs", "world", "manifest.yaml"), MANIFEST + `  - { id: work, address: "mission:NOTES.md", taxonomy: mission, situations: [fresh], purpose: width, order: 50, priority: core }\n`);
+      const results = [];
+      for (const kind of ["mission", "missions-root", "internal"]) {
+        const project = join(tmp, `project-${kind}`);
+        const outside = join(tmp, `outside-${kind}`);
+        const actual = kind === "internal" ? join(project, "archive", "actual") : join(outside, "release");
+        mkdirSync(actual, { recursive: true });
+        mkdirSync(join(project, "missions"), { recursive: true });
+        writeFileSync(join(actual, "NOTES.md"), `# ${kind}\nActual mission content`);
+        writeFileSync(join(project, "project.yaml"), `id: selected\n${kind === "missions-root" ? "missions: { root: linked }\n" : ""}`);
+        if (kind === "missions-root") symlinkSync(outside, join(project, "linked"), "dir");
+        else symlinkSync(actual, join(project, "missions", "release"), "dir");
+        writeFileSync(catalog, `projects:\n  - { id: selected, root: ${project} }\n`);
+        const response = await app.request(url("situation=fresh&runtime=codex&project=selected&mission=release"));
+        results.push({ status: response.status, body: await response.json() });
+      }
+      expect(results.map(result => result.status)).toEqual([422, 422, 200]);
+      for (const result of results.slice(0, 2)) expect(result.body).toMatchObject({ error: "project_path_escape" });
+      expect(results[2]!.body.pieces.find((piece: { atomId: string }) => piece.atomId === "work")).toMatchObject({
+        text: "# internal\nActual mission content",
+        provenance: { nominalPath: join(tmp, "project-internal", "missions", "release", "NOTES.md") },
+      });
+    } finally {
+      if (savedCatalog === undefined) delete process.env["OPENRIG_WORKSPACE_CATALOG_PATH"];
+      else process.env["OPENRIG_WORKSPACE_CATALOG_PATH"] = savedCatalog;
+    }
+  });
+
   it("Story 2: a valid project manifest relabels the conventional intent and appends project context in declared order", async () => {
     const savedWorkspace = process.env["OPENRIG_WORKSPACE_ROOT"];
     const savedSlices = process.env["OPENRIG_WORKSPACE_SLICES_ROOT"];
