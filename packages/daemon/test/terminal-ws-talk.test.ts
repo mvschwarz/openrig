@@ -97,6 +97,35 @@ describe("agent terminal: Talk and Full terminal", () => {
     } finally { ws.close(); fg = "claude"; }
   });
 
+  it("CodeRabbit on #5770: in Full terminal the front is still said as it is (an agent that quit reads as quit)", async () => {
+    mode = "full"; fg = "claude"; sent.length = 0;
+    const ws = new WebSocket(`ws://127.0.0.1:${PORT}/api/terminal/seat-a?token=${TOKEN}&talk=1`);
+    ws.binaryType = "arraybuffer";
+    const frames: Record<string, unknown>[] = [];
+    ws.onmessage = (e) => { if (typeof e.data !== "string") frames.push(JSON.parse(new TextDecoder().decode(e.data as ArrayBuffer))); };
+    await new Promise<void>((resolve, reject) => { ws.onopen = () => resolve(); ws.onerror = () => reject(new Error("open failed")); });
+    try {
+      await vi.waitFor(() => expect(frames).toContainEqual({ type: "talk-front", shell: false }), { timeout: 1000 });
+      fg = "zsh";
+      await vi.waitFor(() => expect(frames).toContainEqual({ type: "talk-front", shell: true, why: "quit", line: TALK_WORDS.quit }), { timeout: 5000 });
+    } finally { ws.close(); fg = "claude"; mode = "talk"; }
+  }, 10_000);
+
+  it("CodeRabbit on #5770: a ! line held in Talk is let go once input went through Full terminal", async () => {
+    mode = "talk"; fg = "claude"; sent.length = 0;
+    const { ws } = await open();
+    try {
+      ws.send(JSON.stringify({ type: "text", text: "!" }));
+      await new Promise((r) => setTimeout(r, 50));
+      mode = "full";
+      ws.send(JSON.stringify({ type: "keys", keys: ["C-u"] }));
+      await vi.waitFor(() => expect(sent).toEqual(["keys:C-u"]), { timeout: 1000 });
+      mode = "talk";
+      ws.send(JSON.stringify({ type: "text", text: "hello" }));
+      await vi.waitFor(() => expect(sent).toEqual(["keys:C-u", "text:hello"]), { timeout: 1000 });
+    } finally { ws.close(); mode = "talk"; }
+  });
+
   it("Full terminal passes everything, and a change applies to an open socket at its next frame", async () => {
     mode = "talk"; fg = "claude"; sent.length = 0;
     const { ws } = await open();

@@ -112,3 +112,40 @@ test("typing into a quit agent's shell says the agent quit (with Restart), not '
   assert.match(src, /tl\.textContent = f\.why === "plain" && agentSeat \? TMODE\.quitLine : f\.line;/);
   assert.match(src, /const quit = f\.shell && \(f\.why === "quit" \|\| agentSeat\);/);
 });
+
+test("CodeRabbit on #5770: every open switch follows the machine's mode, and a choice the cached mode calls made is checked first", async () => {
+  const at = new Date(Date.now() - 60_000).toISOString();
+  let answer = { ok: true, mode: "talk", by: null, byName: null, at: null, canChange: true };
+  const posts = [];
+  const api = async (_u, o) => { if (o?.method === "POST") { posts.push(o.body); answer = { ok: true, mode: o.body.mode, by: "maya", byName: "Maya", at, canChange: true }; } return answer; };
+  const listeners = new Map();
+  const realAdd = globalThis.addEventListener, realDispatch = globalThis.dispatchEvent;
+  globalThis.addEventListener = (type, fn) => { (listeners.get(type) ?? listeners.set(type, []).get(type)).push(fn); };
+  globalThis.dispatchEvent = (e) => { for (const fn of listeners.get(e.type) ?? []) fn(e); return true; };
+  try {
+    const a = fakeEl({ innerHTML: "" }), b = fakeEl({ innerHTML: "" }), signal = new AbortController().signal;
+    await termModeInto(a, { workspace: "Mac mini", api }, signal);
+    await termModeInto(b, { workspace: "Mac mini", api }, signal);
+    const click = (slot, sel, data = {}) => slot.onclick({ target: { closest: (q) => (q === sel ? { dataset: data, disabled: false } : null) } });
+    await click(a, "[data-tmode]", { tmode: "full" }); await click(a, "[data-tmode-on]");
+    assert.match(b.innerHTML, /data-tmode="full" aria-pressed="true"/, "the other switch on the page shows Full too");
+    // Turned back to Talk elsewhere (another browser): this switch still shows Full, so choosing Talk reads the machine first and sends nothing.
+    answer = { ok: true, mode: "talk", by: null, byName: null, at: null, canChange: true };
+    const sent = posts.length;
+    await click(b, "[data-tmode]", { tmode: "full" });
+    assert.match(b.innerHTML, /data-tmode-on/, "it already shows Full here, so the choice reads the machine and asks");
+    // And the other way: shown Talk, the machine is Full, choosing Talk reads it and sends Talk.
+    answer = { ok: true, mode: "full", by: "maya", byName: "Maya", at, canChange: true };
+    const c = fakeEl({ innerHTML: "" });
+    answer = { ok: true, mode: "talk", by: null, byName: null, at: null, canChange: true };
+    await termModeInto(c, { workspace: "Mac mini", api }, signal);
+    answer = { ok: true, mode: "full", by: "maya", byName: "Maya", at, canChange: true };
+    await click(c, "[data-tmode]", { tmode: "talk" });
+    assert.deepEqual(posts.slice(sent), [{ mode: "talk" }], "a Talk choice isn't dropped because the cached mode said Talk");
+  } finally { globalThis.addEventListener = realAdd; globalThis.dispatchEvent = realDispatch; }
+});
+
+test("CodeRabbit on #5770: 'Restart it' is a button only where the page has a Restart to press", () => {
+  const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /if \(at < 0 \|\| !target\(\)\) \{ tl\.textContent = frontLine \?\? idle\(\); return; \}/);
+});

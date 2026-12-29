@@ -3652,8 +3652,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             : daemon(`/api/transcripts/${encodeURIComponent(x.seat)}/tail?lines=200`).then((y) => [y.status, typeof y.body?.content === "string" ? { text: stripVT(y.body.content) } : null]);
           let [code, t] = await curtain(a);
           const b = await fresher(code); if (b) { a = b; [code, t] = await curtain(a); }
-          // A quit agent's screen may not read through the conversation; its socket draws the screen anyway.
-          if ((code !== 200 || typeof t?.text !== "string") && !a.available && await paneLeft()) { code = 200; t = { text: "" }; }
+          // A quit agent's screen may not read through the conversation; its socket draws the screen anyway. Only with a socket: without one
+          // the page shows this text, and an empty screen would hide the failed read (CodeRabbit on #5770).
+          if ((code !== 200 || typeof t?.text !== "string") && cfg.terminalWs === true && !a.available && await paneLeft()) { code = 200; t = { text: "" }; }
           if (code !== 200 || typeof t?.text !== "string") return json(res, 200, { ok: false, why: t?.reason ?? "This agent's terminal couldn't be read." });
           // No Herdr read here (its status probe waits up to 3 s behind the terminal's attach): the Terminal tab's Herdr button
           // takes its answer from /api/studio/terminal/herdr — the read the Agents page already keeps for a minute — once the terminal

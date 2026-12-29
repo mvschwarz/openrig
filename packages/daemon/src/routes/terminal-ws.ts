@@ -271,6 +271,10 @@ export function registerTerminalWs(
               else if (!d.quiet) { try { subscriber?.send(`\r\n${talkLine(d, machineLabel)}\r\n`); } catch { /* disconnected */ } }
               return;
             }
+          } else if (input && talk) {
+            // Full terminal: the input goes to the pane without Talk, so Talk's own record of this viewer's line is stale from here; it reads
+            // the screen when Talk resumes (CodeRabbit on #5770).
+            talk.bypassed();
           }
           if (msg.type === "keys" && Array.isArray(msg.keys)) {
             await target.input({ type: "keys", keys: msg.keys as string[] });
@@ -349,14 +353,15 @@ export function registerTerminalWs(
             await handleFrame(b, next);
           }
           broker = b;
-          // What's in front of the pane, said when it changes (and once now), so the tab can say an agent quit before anyone types. Talk only:
-          // in Full terminal a shell in front takes keys as before. Read every few seconds while this socket is open.
+          // What's in front of the pane, said when it changes (and once now), so the tab can say an agent quit before anyone types. Read in
+          // either mode: Full terminal changes what input may do, not what's in front (CodeRabbit on #5770: Full reported an agent in front of a
+          // shell, and Studio cleared its quit state). Read every few seconds while this socket is open.
           if (sendTalk && talk) {
             let said = "";
             const look = async () => {
               frontTimer = null;
               if (closed || !talk || !sendTalk) return;
-              const f = modeNow() === "talk" ? await talk.front() : { shell: false as const };
+              const f = await talk.front();
               if (closed) return;
               // Not read yet isn't a state to say: only the input it holds back says so.
               if (!(f.shell && f.why === "unread")) {

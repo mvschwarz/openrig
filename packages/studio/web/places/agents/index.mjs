@@ -1477,12 +1477,20 @@ export async function termModeInto(slot, ctx, signal) {
     render(m.canChange ? html`${seg} ${line}${ask}${why ? html` <span class="warn">${why}</span>` : nothing}` : html`<span>${full ? TMODE.full(by, m.at ? agoWords(m.at) : "") : TMODE.talk}</span>`,
       mount(/** @type {HTMLElement} */ (slot)));
   };
-  let m = await Promise.resolve(ctx.api("/api/studio/terminal/mode", { signal, fresh: true })).catch(() => null); if (signal.aborted) return;
+  const readMode = () => Promise.resolve(ctx.api("/api/studio/terminal/mode", { signal, fresh: true })).catch(() => null);
+  let m = await readMode(); if (signal.aborted) return;
   draw(m);
+  // The mode is the machine's, not this control's (CodeRabbit on #5770: two open terminals, Full turned on in one, the other kept showing
+  // Talk while Core already let its input through). A change made here is told to every control on the page; one made elsewhere (another
+  // browser) is read again when this window comes back, and before a choice that the cached mode says is already made.
+  const fresh = async () => { const r = await readMode(); if (signal.aborted || !r?.ok) return; if (r.mode !== m?.mode || r.at !== m?.at) { m = r; draw(m); } };
+  globalThis.addEventListener?.("studio-terminal-mode", (/** @type {any} */ e) => { if (e?.detail?.ok && !signal.aborted) { m = e.detail; draw(m); } }, { signal });
+  globalThis.addEventListener?.("focus", () => { void fresh(); }, { signal });
   const change = async (/** @type {"talk" | "full"} */ to, /** @type {HTMLButtonElement | null} */ b) => {
     if (b) b.disabled = true;
     const r = await Promise.resolve(ctx.api("/api/studio/terminal/mode", { method: "POST", body: { mode: to } })).catch(() => null); if (signal.aborted) return;
-    if (r?.ok) { m = r; draw(m); } else draw(m, { why: TMODE.failed });
+    if (r?.ok) { m = r; draw(m); try { globalThis.dispatchEvent?.(new CustomEvent("studio-terminal-mode", { detail: r })); } catch { /* no DOM events */ } }
+    else draw(m, { why: TMODE.failed });
   };
   /** @type {HTMLElement} */ (slot).onclick = async (ev) => {
     const t = /** @type {Element} */ (ev.target);
@@ -1490,7 +1498,8 @@ export async function termModeInto(slot, ctx, signal) {
     const on = /** @type {HTMLButtonElement | null} */ (t.closest?.("[data-tmode-on]")); if (on) { await change("full", on); return; }
     const b = /** @type {HTMLButtonElement | null} */ (t.closest?.("[data-tmode]")); if (!b || !m?.ok) return;
     const to = b.dataset.tmode === "full" ? "full" : "talk";
-    if (to === m.mode) return;
+    // What this control shows may be old: read the machine's mode before taking the choice as already made.
+    if (to === m.mode) { await fresh(); if (signal.aborted || to === m.mode) return; }
     if (to === "full") { draw(m, { asking: true }); return; }
     await change("talk", b);
   };
@@ -1548,9 +1557,12 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     if (!tl) return;
     tl.classList.toggle("warn", !!frontLine);
     const at = frontLine && (quitAgents.has(a.id) || a.about?.agentGone === true) ? frontLine.indexOf(TMODE.restartIt) : -1;
-    if (at < 0) { tl.textContent = frontLine ?? idle(); return; }
+    // "Restart it" is a button only where the page has a Restart to press (it has none when this viewer can't send, or a sign-in is asked
+    // first): otherwise the line stays words (CodeRabbit on #5770: a button that did nothing).
+    const target = () => /** @type {HTMLButtonElement | null} */ (el.ownerDocument.querySelector("[data-restart-here] button"));
+    if (at < 0 || !target()) { tl.textContent = frontLine ?? idle(); return; }
     const b = document.createElement("button"); b.type = "button"; b.className = "or-link"; b.dataset.quitRestart = ""; b.textContent = TMODE.restartIt;
-    b.onclick = () => /** @type {HTMLButtonElement | null} */ (el.ownerDocument.querySelector("[data-restart-here] button"))?.click();
+    b.onclick = () => target()?.click();
     tl.replaceChildren(frontLine.slice(0, at), b, frontLine.slice(at + TMODE.restartIt.length));
   };
   const follow = () => { live(); if (open && tl && !talkTimer) showFront(); };

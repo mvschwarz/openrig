@@ -91,16 +91,24 @@ export function findComposerInputLineIndex(lines: string[], promptClass: string 
  */
 export function composerShellMode(screen: string): boolean {
   const lines = screen.replace(/\s+$/, "").split("\n").slice(-12);
-  if (lines.some((l) => /^\s*! for shell mode\b/.test(l))) return true;
+  const promptRow = (l: string) => new RegExp(`^[${COMPOSER_PROMPT_CLASS}!](\\s|$)`).test(l);
+  const rule = (l: string | undefined) => /^\s*─{8,}\s*$/.test(l ?? "");
+  // The labels are the harness's status rows, under the composer: after the first blank row or rule that follows its prompt row. A draft's
+  // own lines (contiguous under the prompt row) that happen to say "! for shell mode" or "Shell mode" are words, not the mode (CodeRabbit
+  // on #5770). With no prompt row on the screen, every row is read, as before.
+  let p = -1;
+  for (let i = lines.length - 1; i >= 0; i--) if (promptRow(lines[i]!)) { p = i; break; }
+  let after = p < 0 ? 0 : lines.length;
+  if (p >= 0) for (let i = p + 1; i < lines.length; i++) if (lines[i]!.trim() === "" || rule(lines[i])) { after = i + 1; break; }
+  const status = lines.slice(after);
+  if (status.some((l) => /^\s*! for shell mode\b/.test(l))) return true;
   // Codex (CLI 0.171): its prompt glyph "›" becomes "!" on the input row, and "Shell mode" is drawn right-aligned under its status row. No
-  // rules around its composer, and its history above still holds earlier "›" rows. So: the label set apart at a row's end, or the
+  // rules around its composer, and its history above still holds earlier "›" rows. So: the label set apart at a status row's end, or the
   // composer's own row (the last prompt row near the bottom) starting with "!" instead of a glyph. A prompt row starts at column 0 (both
   // harnesses draw their glyph there, and Codex its "!"): an indented row is a draft's continuation, and one starting "! " is just words.
-  if (lines.some((l) => /(^|\S)\s{4,}Shell mode\s*$/.test(l))) return true;
-  const promptRow = (l: string) => new RegExp(`^[${COMPOSER_PROMPT_CLASS}!](\\s|$)`).test(l);
-  const last = [...lines].reverse().find(promptRow);
+  if (status.some((l) => /(^|\S)\s{4,}Shell mode\s*$/.test(l))) return true;
+  const last = p >= 0 ? lines[p] : undefined;
   if (last !== undefined && /^!(\s|$)/.test(last)) return true;
-  const rule = (l: string | undefined) => /^\s*─{8,}\s*$/.test(l ?? "");
   for (let i = lines.length - 1; i > 0; i--) {
     if (!rule(lines[i])) continue;
     // The input block: the lines between this rule and the one above it.

@@ -27,6 +27,10 @@ const OPEN = 1;
 const TERMINAL_REPLY = /\x1b\[[?>][0-9;]*c/g;
 /** At most this much typed while a socket connects is kept for it (a line or a pasted code, not a session's worth). */
 const EARLY_MAX_CHARS = 4096;
+/** Core keeps at most this many frames before the pane is attached (routes/terminal-ws.ts MAX_EARLY_TERMINAL_FRAMES) and closes with 1009
+ *  past it: typed text is kept as one frame per run of characters, so 4096 typed characters never become more frames than that (CodeRabbit
+ *  on #5770: 33 one-character frames closed the socket and lost them). */
+export const EARLY_MAX_FRAMES = 32;
 
 /**
  * One terminal connection. `connect()` makes a WebSocket; `term` is the xterm instance; `typing` is Type mode. onState(state, info) hears
@@ -39,8 +43,10 @@ const EARLY_MAX_CHARS = 4096;
  */
 export function termConnection({ connect, term, typing, onState, onGeometry = null, onTalk = null }) {
   let ws = null, gen = 0, state = "", opened = false;
-  /** What was typed while this attempt connects, in order (frames), sent when it opens. @type {string[]} */
+  /** What was typed while this attempt connects, in order (frames), sent when it opens. @type {any[]} */
   let early = [], earlyChars = 0, earlyOver = false;
+  /** How much the last opening sent of what was typed while it connected: Core refusing it (1009) means it was all lost. */
+  let flushed = 0;
   const set = (s, info) => {
     state = s;
     if (typing) {
@@ -66,8 +72,9 @@ export function termConnection({ connect, term, typing, onState, onGeometry = nu
       // What was typed while it connected goes first, in order, then typing goes straight through. More than it keeps: none of it goes (part
       // of a line must never be submitted), and the page says so.
       const kept = earlyOver ? [] : early, dropped = earlyOver ? earlyChars + 1 : 0;
+      flushed = earlyOver ? 0 : earlyChars;
       early = []; earlyChars = 0; earlyOver = false;
-      for (const f of kept) { try { ws.send(f); } catch { break; } }
+      for (const f of kept) { try { ws.send(JSON.stringify(f)); } catch { break; } }
       set("open", dropped ? { dropped } : undefined);
     };
     ws.onmessage = (m) => {
@@ -80,7 +87,10 @@ export function termConnection({ connect, term, typing, onState, onGeometry = nu
     };
     ws.onclose = (e) => {
       if (my !== gen) return;
-      down({ code: Number(e?.code) || 0, reason: String(e?.reason ?? "") });
+      const code = Number(e?.code) || 0;
+      // Core refused what was typed while it connected (more than it keeps before the pane is attached): none of it reached the pane.
+      if (code === 1009 && flushed > 0) { const lost = flushed; flushed = 0; earlyChars = lost; }
+      down({ code, reason: String(e?.reason ?? "") });
     };
     // An error is followed by a close; say 'down' now (a socket that never opened may only ever error).
     ws.onerror = () => { if (my === gen) down({ error: true, code: 0, reason: "" }); };
@@ -93,7 +103,12 @@ export function termConnection({ connect, term, typing, onState, onGeometry = nu
     if (state === "open" && ws?.readyState === OPEN) { ws.send(JSON.stringify(frameFor(d))); return; }
     if (state !== "connecting" || earlyOver) return;
     if (earlyChars + d.length > EARLY_MAX_CHARS) { earlyOver = true; return; }   // from here on nothing of this attempt's typing is kept
-    early.push(JSON.stringify(frameFor(d))); earlyChars += d.length;
+    const f = frameFor(d), prev = early[early.length - 1];
+    // A run of typed text is one frame (Core's limit counts frames); a key (Enter, an arrow, Ctrl-C) stays its own.
+    if (f.type === "text" && prev?.type === "text") prev.text += f.text;
+    else if (early.length >= EARLY_MAX_FRAMES) { earlyOver = true; return; }
+    else early.push(f);
+    earlyChars += d.length;
   });
   open();
   return {

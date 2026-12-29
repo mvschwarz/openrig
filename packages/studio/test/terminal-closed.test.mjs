@@ -40,13 +40,13 @@ test("typing: what's typed while connecting goes out first when it opens, then t
   term.type("Re"); term.type("ply");
   assert.deepEqual(all[0].sent, [], "nothing into a socket that isn't open");
   all[0].open();
-  assert.deepEqual(all[0].sent.map((x) => JSON.parse(x)), [{ type: "text", text: "Re" }, { type: "text", text: "ply" }], "kept keys first, in order");
+  assert.deepEqual(all[0].sent.map((x) => JSON.parse(x)), [{ type: "text", text: "Reply" }], "kept keys first, in order: a run of typing is one frame");
   term.type("ab"); term.type("\r");
-  assert.deepEqual(all[0].sent.map((x) => JSON.parse(x)).slice(2), [{ type: "text", text: "ab" }, { type: "keys", keys: ["Enter"] }], "then typing goes straight out");
+  assert.deepEqual(all[0].sent.map((x) => JSON.parse(x)).slice(1), [{ type: "text", text: "ab" }, { type: "keys", keys: ["Enter"] }], "then typing goes straight out");
   all[0].drop(4001, "Sign-in expired");
   assert.equal(term.options.disableStdin, true, "a closed socket refuses input"); assert.equal(term.focused, false, "and drops focus");
   term.type("sk-ant-oat01-SECRET-CODE");
-  assert.equal(all[0].sent.length, 4, "nothing sent into the dead socket");
+  assert.equal(all[0].sent.length, 3, "nothing sent into the dead socket");
   assert.deepEqual(states.at(-1), ["down", true]);
   assert.deepEqual(states.map((s) => s[0]), ["connecting", "open", "down"]);
 });
@@ -122,4 +122,27 @@ test("the agents page uses it: no keystroke sent on readyState alone, the overla
   assert.doesNotMatch(page, /if \(ws\.readyState === 1\) ws\.send/, "the silent drop is gone");
   assert.match(page, /id="tdown"/); assert.match(page, /TERM_DOWN\./);
   assert.equal(frameFor("\r").keys[0], "Enter");
+});
+
+test("CodeRabbit on #5770: what's typed while connecting stays within Core's 32 frames before attach; a refused flush says it was lost", () => {
+  // 33 one-character events: one text frame, never 33 (Core closes past 32 with 1009).
+  const t = fakeTerm(), s = fakeSockets(), st = [];
+  termConnection({ connect: s.connect, term: t, typing: true, onState: (x, i) => st.push([x, i]) });
+  for (let i = 0; i < 33; i++) t.type("a");
+  s.all[0].open();
+  assert.deepEqual(s.all[0].sent.map((x) => JSON.parse(x)), [{ type: "text", text: "a".repeat(33) }]);
+  // Keys stay their own frames, so 32 of them are kept, and a 33rd frame drops the attempt's typing, counted (never part of a line).
+  const t2 = fakeTerm(), s2 = fakeSockets(), st2 = [];
+  termConnection({ connect: s2.connect, term: t2, typing: true, onState: (x, i) => st2.push([x, i]) });
+  for (let i = 0; i < 16; i++) { t2.type("x"); t2.type("\x1b[A"); }
+  t2.type("\x1b[A");
+  s2.all[0].open();
+  assert.deepEqual(s2.all[0].sent, [], "more frames than Core keeps: none of it goes");
+  assert.ok(st2.at(-1)[1]?.dropped > 0, "and the page says so");
+  // Core refused a flush anyway (1009): what was flushed is reported as dropped, not lost without a word.
+  const t3 = fakeTerm(), s3 = fakeSockets(), st3 = [];
+  termConnection({ connect: s3.connect, term: t3, typing: true, onState: (x, i) => st3.push([x, i]) });
+  t3.type("hello");
+  s3.all[0].open(); s3.all[0].drop(1009, "terminal input before ready exceeded buffer limit");
+  assert.equal(st3.at(-1)[0], "down"); assert.equal(st3.at(-1)[1].dropped, 5);
 });

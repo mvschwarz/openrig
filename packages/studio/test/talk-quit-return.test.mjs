@@ -2,19 +2,24 @@
 // prompt never makes Needs you's "waiting at a prompt" card.
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { followReturn, quitAgents } from "../web/places/agents/agent-page.mjs";
 import { conditionsOf } from "../server/places/recovery.mjs";
 
 test("an agent dropped to its shell is followed back: running with Core's agentGone false redraws the page, and the quit mark clears", async () => {
   const a = { id: "web@team", state: "idle", about: { agentGone: true } };
   quitAgents.add(a.id);
-  let answer = { ok: true, agents: [{ id: a.id, state: "idle", about: { agentGone: true } }] };
-  const ctx = { api: async () => answer };
+  let answer = { ok: true, agents: [{ id: a.id, state: "idle", about: { agentGone: true } }] }, pane = "gone";
+  const ctx = { api: async (u) => (String(u).includes("/typing") ? { typing: pane } : answer) };
   const ac = new AbortController(); let back = 0;
   followReturn(a, ctx, ac.signal, () => { back++; }, { everyMs: 10, win: { document: { visibilityState: "visible" } } });
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(back, 0, "still gone: no redraw");
+  // CodeRabbit on #5770: the roster says running, but the socket saw the quit and the pane is still a shell: that roster may be from before.
   answer = { ok: true, agents: [{ id: a.id, state: "running", about: { agentGone: false } }] };
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(back, 0, "a roster that may predate the quit isn't a return while the pane is a shell");
+  pane = "on";
   await new Promise((r) => setTimeout(r, 60));
   ac.abort();
   assert.equal(back, 1, "back: one redraw");
@@ -27,4 +32,9 @@ test("a shell's prompt in an agent's pane (agentGone) isn't an agent waiting at 
   const prompts = out.filter((c) => c.kind === "prompt").map((c) => c.agent);
   assert.ok(!prompts.includes("web@team"), "the quit agent makes no prompt card");
   assert.ok(prompts.includes("ops@team"), JSON.stringify(out.map((c) => c.kind)));
+});
+
+test("CodeRabbit on #5770: a quit agent's empty screen stands in only where a socket draws it; otherwise its failed read is said", () => {
+  const src = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
+  assert.match(src, /if \(\(code !== 200 \|\| typeof t\?\.text !== "string"\) && cfg\.terminalWs === true && !a\.available && await paneLeft\(\)\) \{ code = 200; t = \{ text: "" \}; \}/);
 });

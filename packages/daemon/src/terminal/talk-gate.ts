@@ -14,8 +14,11 @@ import type { TerminalInputMessage } from "./TerminalSessionBroker.js";
 
 export type TerminalMode = "talk" | "full";
 
-/** A pane's foreground program that is a shell, not an agent (tmux's pane_current_command; a login shell reads "-zsh"). */
-const SHELL = /^-?(sh|bash|zsh|fish|dash|ksh|mksh|tcsh|csh|ash|nu|pwsh|login)$/;
+/** A pane's foreground program that is a shell, not an agent (tmux's pane_current_command; a login shell reads "-zsh"). Windows' own shells
+ *  too, as psmux reports them (cmd.exe, powershell.exe, pwsh.exe: CodeRabbit on #5770; psmux.ts already reads cmd and powershell as shells). */
+const SHELL = /^-?(sh|bash|zsh|fish|dash|ksh|mksh|tcsh|csh|ash|nu|pwsh|powershell|cmd|login)$/;
+/** The command's own name: its path and a Windows ".exe" left off, any case. */
+const commandName = (fg: string) => (fg.trim().split(/[\\/]/).pop() ?? "").replace(/\.exe$/i, "").toLowerCase();
 
 // The words a person sees. <machine> is this machine's name as a person knows it (thisMachineName), else "this machine".
 export const TALK_WORDS = Object.freeze({
@@ -149,11 +152,15 @@ export class TalkGate {
     const fg = await this.probe.foreground().catch(() => null);
     // Unreadable: keep the last reading. With none yet, Talk can't know a shell isn't in front, so it sends nothing until one read works.
     if (!fg) return this.lastFront ?? { shell: true, why: "unread" };
-    if (SHELL.test(fg.trim())) return (this.lastFront = { shell: true, why: this.sawAgent ? "quit" : "plain" });
+    if (SHELL.test(commandName(fg))) return (this.lastFront = { shell: true, why: this.sawAgent ? "quit" : "plain" });
     this.sawAgent = true;
     this.codex = /(^|\/)codex(\.exe)?$/i.test(fg.trim());
     return (this.lastFront = { shell: false });
   }
+
+  /** Input went to the pane without Talk (Full terminal): what this viewer typed, and a held "!" line, no longer describe the composer, so
+   *  the line is unknown (read from the screen at the next Enter) and nothing is held (CodeRabbit on #5770). */
+  bypassed(): void { this.line = null; this.held = false; }
 
   async admit(msg: TerminalInputMessage): Promise<TalkDecision> {
     const f = await this.front();
@@ -246,8 +253,15 @@ export class TalkGate {
     // The composer read describes the screen before this frame: once this frame has made its line unknown, a "!" after that can't be
     // checked against it, so it's refused.
     let unknownHere = false;
-    const unknown = () => { line = null; unknownHere = true; };
-    const startsLine = async () => (line === null && unknownHere) || this.startsLine(line);
+    // What this frame typed after an unknown line (from before the frame): appended at the composer's end, so a "!" after it is mid-line,
+    // and Enter checks the composer as read before the frame with it added. Deleting past it makes the line unknown here too (CodeRabbit on
+    // #5770: after history, Backspace then "!" then Enter was checked against the composer before the Backspace).
+    let tail = "";
+    const unknown = () => { line = null; unknownHere = true; tail = ""; };
+    // A Ctrl-C that passed earlier in this frame changes the composer (it clears a draft) before the next one is checked against the screen
+    // read before the frame, so a second one here is held back (CodeRabbit on #5770: a Codex draft, then C-c C-c, quit it).
+    let ctrlCHere = false;
+    const startsLine = async () => (line === null && unknownHere) || (line === null && tail !== "" ? false : this.startsLine(line));
     // A refused "!" holds the rest of its line, unless this same frame ends it.
     const bang = (i: number): TalkDecision => { this.held = !tokens.slice(i + 1).some(isEnter); return { ok: false, why: "bang" }; };
     for (let i = 0; i < tokens.length; i++) {
@@ -260,7 +274,11 @@ export class TalkGate {
       }
       const k = "k" in t ? t.k : null;
       const ch = "c" in t ? t.c : null;
-      if (k === "C-c" || ch === "\x03") { const quits = await this.ctrlCQuits(); if (quits) return { ok: false, why: "leave", key: quits }; }
+      if (k === "C-c" || ch === "\x03") {
+        if (ctrlCHere) return { ok: false, why: "leave", key: SECOND_CTRL_C };
+        const quits = await this.ctrlCQuits(); if (quits) return { ok: false, why: "leave", key: quits };
+        ctrlCHere = true;
+      }
       if ((k !== null && CLEAR_KEYS.has(k)) || (ch !== null && CLEAR_CHARS.has(ch))) { line = ""; held = false; continue; }
       // Esc: the Escape key, or a lone ESC as text. An escape sequence (an arrow, Home) moves through the line.
       if (k === "Escape" || (ch === "\x1b" && i === tokens.length - 1)) { held = false; unknown(); continue; }
@@ -275,18 +293,31 @@ export class TalkGate {
         // The same frame made the line unknown (history, Home, Ctrl-A...): the screen Enter would read is from before this frame, so the
         // line it submits can't be checked. One key per frame (as Studio sends them) reads the screen after the move instead.
         if (line === null && unknownHere) return { ok: false, why: "unchecked" };
-        const d = await this.enter(line);
+        let submits = line;
+        if (line === null && tail !== "") {
+          // The composer before this frame, with what this frame typed after it: unreadable, it can't be checked.
+          const base = (await this.composer()) ?? promptRowText(await this.screen());
+          if (base === null) return { ok: false, why: "unchecked" };
+          submits = base + tail;
+        }
+        const d = await this.enter(submits);
+        tail = "";
         if (!d.ok) return d;
         // Claude Code's line continuation: a "\" before Enter adds a line to the same message instead of sending it.
         line = line !== null && line.endsWith("\\") ? `${line.slice(0, -1)}\n` : "";
         continue;
       }
-      if (k === "BSpace" || ch === "\x7f" || ch === "\b") { line = line === null ? null : line.slice(0, -1); continue; }
+      // A line already unknown before this frame changes here too: the screen read is from before it, so it's unknown here as well
+      // (CodeRabbit on #5770: after history, Backspace then "!" then Enter was checked against the old composer).
+      if (k === "BSpace" || ch === "\x7f" || ch === "\b") {
+        if (line !== null) line = line.slice(0, -1); else if (tail !== "") tail = tail.slice(0, -1); else unknown();
+        continue;
+      }
       if (k === "Tab" || k === "C-l" || ch === "\t") continue;
       if (k !== null) { unknown(); continue; }   // Up, Down, Home, Ctrl-W and the rest: the line isn't what this viewer typed any more
       if (ch! < " " || ch === "\x1b") { unknown(); continue; }   // the same as text (Ctrl-W, Ctrl-A, an escape sequence)
       if (ch === "!" && await startsLine()) return bang(i);
-      line = line === null ? null : line + ch;
+      if (line === null) tail += ch; else line += ch;
     }
     this.line = line; this.held = held;
     return { ok: true };

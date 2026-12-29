@@ -503,3 +503,52 @@ describe("TalkGate + OutputClock: the echo of the person's own keys isn't Codex 
     expect(clock.last()).toBe(t);
   });
 });
+
+// CodeRabbit's fold on #5770 (37c6e3456b), each red before its fix.
+describe("CodeRabbit on #5770", () => {
+  it("Windows' own shells are shells, by command name (cmd.exe, powershell.exe, pwsh.exe, a path)", async () => {
+    for (const fg of ["cmd.exe", "CMD.EXE", "powershell.exe", "powershell", "pwsh.exe", "C:\\Windows\\System32\\cmd.exe", "/usr/bin/zsh"]) {
+      expect(await new TalkGate(probe({ fg })).admit({ type: "keys", keys: ["echo hello", "Enter"] }), fg).toEqual({ ok: false, why: "plain" });
+    }
+    expect(await new TalkGate(probe({ fg: "codex.exe" })).admit({ type: "text", text: "hi" })).toEqual({ ok: true });
+  });
+
+  it("a second Ctrl-C in the same frame is held back: the first may have cleared a Codex draft", async () => {
+    const g = new TalkGate({ ...probe({ fg: "codex", screen: ["• Ran tests", "", "› a draft", "", "  ? for shortcuts"].join("\n") }), composer: async () => "a draft" });
+    expect(await g.admit({ type: "keys", keys: ["C-c", "C-c"] })).toEqual({ ok: false, why: "leave", key: "a second Ctrl-C" });
+    expect(await g.admit({ type: "text", text: "\x03\x03" })).toEqual({ ok: false, why: "leave", key: "a second Ctrl-C" });
+  });
+
+  it("a line already unknown before the frame that changes in it is unknown here too: a ! then can't start a checked line", async () => {
+    let shown = "x";
+    const g = new TalkGate({ ...probe({ screen: composer("❯ x") }), composer: async () => shown });
+    expect(await g.admit({ type: "keys", keys: ["Up"] })).toEqual({ ok: true });   // history: this viewer's line is unknown
+    // One frame: Backspace (the screen read before it still shows "x"), then "!", then Enter.
+    expect(await g.admit({ type: "keys", keys: ["BSpace", "!", "Enter"] })).toEqual({ ok: false, why: "bang" });
+    // Typed after an unknown line, then Enter: checked as the composer before the frame plus what was typed.
+    shown = "";
+    expect(await g.admit({ type: "keys", keys: ["Up"] })).toEqual({ ok: true });
+    expect(await g.admit({ type: "keys", keys: ["/", "e", "x", "i", "t", "Enter"] })).toEqual({ ok: false, why: "leave", key: "/exit" });
+    expect(await g.admit({ type: "keys", keys: ["Up"] })).toEqual({ ok: true });
+    expect(await g.admit({ type: "text", text: "Wow! it works" })).toEqual({ ok: true }, "a ! after typed characters is mid-line");
+    expect(await g.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: true });
+  });
+
+  it("after input bypassed Talk (Full terminal), a held ! line is let go and the line is read from the screen", async () => {
+    const g = new TalkGate(probe({ screen: composer("❯ ") }));
+    expect(await g.admit({ type: "text", text: "!" })).toEqual({ ok: false, why: "bang" });
+    expect((await g.admit({ type: "text", text: "a" })).ok).toBe(false);   // held
+    g.bypassed();
+    expect(await g.admit({ type: "text", text: "hello" })).toEqual({ ok: true });
+  });
+});
+
+describe("composerShellMode: the labels count only under the composer (CodeRabbit on #5770)", () => {
+  it("a draft's own words don't switch shell mode on", () => {
+    expect(composerShellMode(["● Done.", "", RULE, "❯ Explain this label:", "  ! for shell mode", RULE, "  ? for shortcuts"].join("\n"))).toBe(false);
+    expect(composerShellMode(["• Ran tests", "", "› Explain:", `    Shell mode`, "", "  ? for shortcuts"].join("\n"))).toBe(false);
+    // The harness's own labels, under the composer, still do.
+    expect(composerShellMode(composer("❯ ", "  ! for shell mode"))).toBe(true);
+    expect(composerShellMode(["• Ran tests", "", "› ", "", `  ? for shortcuts${" ".repeat(30)}Shell mode`].join("\n"))).toBe(true);
+  });
+});
