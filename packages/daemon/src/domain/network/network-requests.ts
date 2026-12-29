@@ -459,11 +459,13 @@ function confirmedQuestion(receipt: RequestRow, item: HubItem, kind: "created" |
  *  the outcome unknown. A revoked credential is thrown, for the caller to handle. */
 async function createOnHub(hub: HubSession, receipt: RequestRow, payload: RequestPayload, attachments: HubAttachmentInput[] = []): Promise<CreateOutcome> {
   // Every create of a request goes to the connection its peer was pinned to when it was recorded, never to the address
-  // again: a name freed and taken by someone else since never receives it (reachOnHub holds one with no connection).
+  // again: a name freed and taken by someone else since never receives it (reachOnHub holds one with no connection). A notice
+  // to a person goes as given. So does an outside contact, unless an earlier version, which looked its address up as a
+  // member, pinned the request to that member: it keeps that connection, so its recipient never changes under its id.
   try {
     const route = askingPerson(receipt) ? { askPerson: true as const, humanQuestions: payload.humanQuestions, tags: payload.tags }
       : receipt.requester_hub_qitem_id ? { requesterOf: receipt.requester_hub_qitem_id }
-      : { destination: hubResolved(receipt.peer) ? receipt.peer : receipt.peer_connection! };
+      : { destination: receipt.peer.startsWith("person:") || (!receipt.peer_connection && hubResolved(receipt.peer)) ? receipt.peer : receipt.peer_connection! };
     const created = await hub.create({ qitemId: receipt.hub_qitem_id, ...route, body: payload.body, summary: payload.summary,
       ...(attachments.length ? { attachments } : {}) });
     if (created.createWarning) return { kind: "refused", error: new HubError("refused", "The hub already holds a different request under this id.", created.createWarning) };
@@ -1236,7 +1238,7 @@ function knownLocalIds(deps: NetworkRequestDeps, receipt: RequestRow, text: stri
 
 /** One pass's reading of this binding's open requests, on the pass's hub session. Open requests of an ended binding for
  *  the same seat, hub and connection are taken over first, whatever the participant's address was then. A refusal on one request is recorded on it and the rest go
- *  on; a hub that stops answering leaves the rest for the next pass; a revoked credential ends the pass, as the
+ *  on, as they do past an outside contact the hub can't reach just now; a hub that stops answering leaves the rest for the next pass; a revoked credential ends the pass, as the
  *  connector's own calls do. A local write the queue refuses never stops the pass. Returns the hub's unavailable answer
  *  that stopped the reading, if one did, for the pass to report and back off on. */
 export async function reconcileNetworkRequests(deps: NetworkRequestDeps, binding: NetworkBinding, hub: HubSession,
@@ -1272,8 +1274,10 @@ export async function reconcileNetworkRequests(deps: NetworkRequestDeps, binding
       // A refused credential ends the pass, as on any other call: the connector marks the binding revoked.
       if (reached.error.kind === "revoked") throw reached.error;
       noteError(deps, receipt, legacyWords(receipt, reached.error));
-      // The hub stopped answering partway: the rest wait for the next pass, and the work taken in this pass stands.
-      if (reached.error.kind === "unavailable") return reached.error;
+      // The hub stopped answering partway: the rest wait for the next pass, and the work taken in this pass stands. An outside
+      // contact the hub can't reach just now (outside_unavailable) is only this request's wait: the hub answered, so the
+      // binding's other requests go on, and the binding isn't read as unreachable for it.
+      if (reached.error.kind === "unavailable" && reached.error.code !== "outside_unavailable") return reached.error;
       continue;
     }
     const shown = reached.item;

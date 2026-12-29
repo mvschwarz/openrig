@@ -4594,6 +4594,51 @@ describe("network connector", () => {
       expect(db.prepare("SELECT outcome FROM network_requests WHERE local_qitem_id = ?").get("req-out-wait")).not.toEqual({ outcome: "refused" });
     });
 
+    // An outside contact the hub can't reach just now (outside_unavailable) is that one request's wait: the hub answered, so the
+    // connector goes on with the binding's other requests in the same pass, and doesn't read the binding as unreachable or back
+    // it off. A create the hub doesn't answer at all still stops the pass, as before.
+    it("an outside contact the hub can't reach just now holds up only its own request: the others are read, and the binding isn't backed off", async () => {
+      const b = bind();
+      const contact = `outside:lnk${"d6".repeat(13)}`;
+      hub.seats.set(contact, "con_outside-contact");
+      const pausedId = networkHubRequestId(b, "req-out-paused");
+      const paused = "The outside connection is temporarily unavailable. Existing work stays queued.";
+      hub.refuseCreate = (input) => input.qitemId === pausedId ? new HubError("unavailable", paused, "outside_unavailable") : null;
+      expect((await send(b.id, "req-out-paused", "Draft the launch post", contact)).state).toBe("unknown");
+      const member = await send(b.id, "req-member");
+      expect(member.state).toBe("sent");
+      answer(member.hubQitemId, { state: "done", closureReason: "no-follow-on", resolution: "Reviewed." });
+      // The paused request's turn comes first.
+      const turn = db.prepare("UPDATE network_requests SET checked_at = ? WHERE local_qitem_id = ?");
+      turn.run("2020-01-01T00:00:00.000Z", "req-out-paused");
+      turn.run("2020-01-02T00:00:00.000Z", "req-member");
+      const service = new NetworkConnectorService(deps, { intervalMs: 30_000, random: () => 0.5 });
+      await service.round();
+      // Red before: the pass stopped at the paused contact, so the member's answer never closed its request, and the whole
+      // binding read unavailable and was backed off.
+      expect(repo.getById("req-member")).toMatchObject({ state: "done", resolution: "Reviewed." });
+      const [due] = service.snapshot().bindings;
+      expect(due).toMatchObject({ id: b.id, backoffMs: 30_000 });
+      expect(due!.lastPass?.error).toBeUndefined();
+      expect(bindings.get(b.id)!.lastError).toBeNull();
+      // The paused request waits in the hub's words, and is sent under the same id once the hub can reach the contact.
+      expect(repo.getById("req-out-paused")!.state).toBe("blocked");
+      expect(db.prepare("SELECT outcome, last_error FROM network_requests WHERE local_qitem_id = ?").get("req-out-paused")).toEqual({ outcome: null, last_error: paused });
+      hub.refuseCreate = null;
+      await pass(b.id);
+      expect(hub.items.get(pausedId)).toMatchObject({ destinationSession: contact });
+      // A create the hub doesn't answer at all still stops the pass, and the request after it waits for the next one.
+      const lostId = networkHubRequestId(b, "req-out-lost");
+      hub.refuseCreate = (input) => input.qitemId === lostId ? new HubError("unavailable", "The hub couldn't be reached: socket hang up") : null;
+      expect((await send(b.id, "req-out-lost", "Draft the launch post", contact)).state).toBe("unknown");
+      const after = await send(b.id, "req-member-after");
+      answer(after.hubQitemId, { state: "done", closureReason: "no-follow-on", resolution: "Reviewed again." });
+      turn.run("2020-01-03T00:00:00.000Z", "req-out-lost");
+      turn.run("2020-01-04T00:00:00.000Z", "req-member-after");
+      expect((await pass(b.id)).error).toBe("unavailable");
+      expect(repo.getById("req-member-after")!.state).toBe("blocked");
+    });
+
     // A request to the seat's own person, askPerson (a Studio's Approve asks this way): no peer and no team lookup; its
     // questions and tags go with the create and with every retry of it, and the hub's answer closes it here like any request.
     it("askPerson carries its questions and tags to the hub, with no destination, on its create and on the connector's retry", async () => {
@@ -5918,6 +5963,39 @@ describe("network connector", () => {
       expect(hub.creates).toBe(1);
       expect(hub.teamCalls).toEqual([undefined]);
       expect([...hub.items.values()].filter((item) => item.destinationConnection === "con_kim")).toEqual([]);
+    });
+
+    // Before outside contacts went to the hub as given, a peer text in their shape was looked up as a member like any other
+    // name, and a request the lookup found (or whose member its caller chose by connection) was pinned to that member. One
+    // recorded then and not yet confirmed keeps that connection on its retry, under the same id: its recipient never changes.
+    // A new request to that address is never pinned, and goes as given.
+    it("a request pinned to a member before outside contacts went as given keeps that member's connection on its retry, whatever its peer text", async () => {
+      const b = bind();
+      const contact = `outside:lnk${"e5".repeat(13)}`;
+      // The hub would relay a create addressed to it to the outside contact.
+      hub.seats.set(contact, "con_outside-contact");
+      const requestId = "req-pinned-before", hubId = networkHubRequestId(b, requestId), text = "Review the release notes";
+      // Recorded as the earlier version recorded it: the peer text as the caller gave it, pinned to the member it chose, and
+      // its create not confirmed.
+      await repo.create({ qitemId: requestId, sourceSession: b.localSession, destinationSession: OPENRIG_SENDER, summary: `To ${contact} via network hub`, nudge: false,
+        body: `To ${contact} through the network hub ${b.hubUrl}, as ${b.hubSeat} (hub item ${hubId}).\n\n${text}\n\n---\nWhen the hub item closes, OpenRig closes this item with its answer and says who gave it. Read it with rig queue show ${requestId}.`,
+        tags: [`network-binding:${b.id}`, `network-peer:${contact}`, `network-peer-connection:${PEER_CONNECTION}`, `network-hub-item:${hubId}`, "network-direction:outbound"] });
+      repo.update({ qitemId: requestId, actorSession: b.localSession, state: "blocked", blockedOn: networkRequestBlocker(hubId) });
+      db.prepare(`INSERT INTO network_requests (local_qitem_id, binding_id, node_id, connection_id, hub_url, hub_seat, peer, peer_connection, hub_qitem_id, body_sha256, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(requestId, b.id, b.nodeId, b.connectionId, b.hubUrl, b.hubSeat, contact, PEER_CONNECTION, hubId,
+        createHash("sha256").update(text).digest("hex"), new Date().toISOString());
+      await pass(b.id);
+      // Red before: the retry went to the outside contact's address, another recipient under the same id.
+      expect(hub.createDestinations).toEqual([PEER_CONNECTION]);
+      expect(hub.items.get(hubId)).toMatchObject({ destinationSession: PEER, destinationConnection: PEER_CONNECTION });
+      expect(request(requestId)).toMatchObject({ peer: contact, peer_connection: PEER_CONNECTION, hub_created_at: expect.any(String) });
+      // The seat's own same-id retry reads it as sent, and creates nothing more.
+      expect((await send(b.id, requestId, contact, text)).state).toBe("sent");
+      expect(hub.creates).toBe(1);
+      // A new request to that address is never pinned: it goes to the hub as given.
+      expect((await send(b.id, "req-outside-new", contact)).state).toBe("sent");
+      expect(hub.createDestinations.at(-1)).toBe(contact);
+      expect(request("req-outside-new")).toMatchObject({ peer_connection: null });
     });
 
     /** The peer as a seat named it before 0.8.2. */
