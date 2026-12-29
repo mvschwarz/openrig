@@ -34,12 +34,15 @@ export interface OwnEdit { revision: string; at: string; text: string }
  *  (A history from before this carries no text: the file's text is the notes then.) */
 interface HistoryFile { version: 1; current: (NotesChange & { text?: string }) | null; earlier: NotesVersion[]; observedAt?: string | null;
   /** The end of the signals the last distill reviewed (the signals read's `through`): the next default read starts there. */
-  observedThrough?: string | null; own?: OwnEdit | null }
+  observedThrough?: string | null;
+  /** With observedThrough, when that read was cut at its limit: the last card it held, so the next read goes on from it. */
+  observedAfter?: string | null; own?: OwnEdit | null }
 
 export type ReadPersonNotesResult =
   | { ok: true; personId: string; exists: boolean; text: string; revision: string; bytes: number; last: NotesChange | null; history: NotesVersion[];
       /** When a distill last looked, changed or not. */ observedAt: string | null;
       /** The end of the signals that distill reviewed, when it said: the next default signals read starts there. */ observedThrough: string | null;
+      /** With observedThrough, the last card of a read cut at its limit: the next default read goes on from it. */ observedAfter: string | null;
       own: OwnEdit | null; path: string; archivePath: string }
   | { ok: false; code: "bad_id" | "unreadable"; error: string };
 
@@ -86,7 +89,8 @@ export function readPersonNotes(personId: string, home: string = getOpenRigHome(
   }
   const last = history.current ? (({ text: _t, ...change }) => change)(history.current) : null;
   return { ok: true, personId, exists, text, revision: history.current?.revision ?? notesRevision(text), bytes: Buffer.byteLength(text), last,
-    history: history.earlier, observedAt: history.observedAt ?? null, observedThrough: history.observedThrough ?? null, own: history.own ?? null,
+    history: history.earlier, observedAt: history.observedAt ?? null, observedThrough: history.observedThrough ?? null,
+    observedAfter: history.observedThrough ? history.observedAfter ?? null : null, own: history.own ?? null,
     path: paths.notes, archivePath: paths.archive };
 }
 
@@ -124,11 +128,13 @@ export interface WritePersonNotesInput {
   archive?: string;
   /** A distill's end of the signals it reviewed (the signals read's `through`). */
   observed?: string;
+  /** With `observed`, when that read was cut at its limit: its last card (the read's `throughAfter`). */
+  observedAfter?: string;
 }
 
 function commit(personId: string, home: string, text: string, change: Omit<NotesChange, "revision" | "at">, expect: string | undefined,
   archiveLines: (rev: string, at: string) => string[], unchangedLines?: ((rev: string, at: string) => string[] | null) | null,
-  ownAfter?: (now: Extract<ReadPersonNotesResult, { ok: true }>) => OwnEdit | null | undefined, observed?: string): WritePersonNotesResult {
+  ownAfter?: (now: Extract<ReadPersonNotesResult, { ok: true }>) => OwnEdit | null | undefined, observed?: string, observedAfter?: string): WritePersonNotesResult {
   const now = readPersonNotes(personId, home);
   if (!now.ok) return now;
   if (expect !== undefined && expect !== now.revision) return { ok: false, code: "stale", error: "the notes changed since they were read; read them again" };
@@ -137,8 +143,10 @@ function commit(personId: string, home: string, text: string, change: Omit<Notes
   // A distill's look: when it looked, and the end of the signals it reviewed (only that far: anything after its read is still new).
   // Where the reviewed read ended, never later than the save itself: a future time (a hand-run save) would make the next reads skip
   // everything before it.
-  const looked: Pick<HistoryFile, "observedAt" | "observedThrough"> = change.kind === "distill" ? { observedAt: at, observedThrough: observed && observed < at ? observed : at }
-    : { observedAt: now.observedAt, observedThrough: now.observedThrough };
+  // A read cut inside one moment also names its last card, kept only with the end it belongs to.
+  const looked: Pick<HistoryFile, "observedAt" | "observedThrough" | "observedAfter"> = change.kind === "distill"
+    ? { observedAt: at, observedThrough: observed && observed < at ? observed : at, observedAfter: observed && observed < at && observedAfter ? observedAfter : null }
+    : { observedAt: now.observedAt, observedThrough: now.observedThrough, observedAfter: now.observedAfter };
   const current = now.last ? { ...now.last, ...(now.exists ? { text: now.text } : {}) } : null;
   if (text === now.text) {
     // The notes stay as they are; observations that came with them still go in the archive (the skill: nothing worth a line yet). A
@@ -179,13 +187,14 @@ export function writePersonNotes(personId: string, input: WritePersonNotesInput,
   if (badId(personId)) return { ok: false, code: "bad_id", error: `"${personId}" isn't a person id` };
   const text = String(input.text ?? "");
   const observed = typeof input.observed === "string" && Number.isFinite(Date.parse(input.observed)) ? new Date(input.observed).toISOString() : undefined;
+  const observedAfter = observed && typeof input.observedAfter === "string" && /^[A-Za-z0-9._:-]{1,200}$/.test(input.observedAfter) ? input.observedAfter : undefined;
   const reason = oneLine(input.reason);
   return commit(personId, home, text, { by: oneLine(input.by) || "unknown", kind: input.kind, reason }, input.expect, (rev, at) => [
     `## ${at} · ${input.kind === "distill" ? "distilled" : "edited"} by ${oneLine(input.by) || "unknown"} · ${rev}`,
     ...(reason ? [reason] : []),
     ...(input.archive?.trim() ? ["", input.archive.trim()] : []),
   ], (rev, at) => input.archive?.trim() ? [`## ${at} · observed by ${oneLine(input.by) || "unknown"} · ${rev || "(no notes)"} (notes unchanged)`, "", input.archive.trim()] : null,
-  undefined, observed);
+  undefined, observed, observedAfter);
 }
 
 /** Undo one change: only the current one (`of` is its id), back to the version before it, kept as a new version, with the person's

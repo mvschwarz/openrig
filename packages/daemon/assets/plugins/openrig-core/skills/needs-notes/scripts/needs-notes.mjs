@@ -117,8 +117,9 @@ export function gatherText(result, { all = false } = {}) {
     for (const c of r.cards ?? []) out.push(cardLine(c));
     // --observed is where this read ends: the next read starts there, so nothing after it (a card past the limit, or one answered while
     // you write) is skipped.
-    const through = r.through ?? r.readAt;
-    out.push("", `Then: rig gateway human notes set ${p.person} --distill --file <notes> --archive-file <archive> --expect ${q(n.revision ?? "")}${through ? ` --observed ${q(through)}` : ""} --reason "<one sentence>"`, "");
+    // A read cut inside one moment also names its last card (--observed-after), so the next read goes on from it.
+    const through = r.through ?? r.readAt, after = through && r.throughAfter ? ` --observed-after ${q(r.throughAfter)}` : "";
+    out.push("", `Then: rig gateway human notes set ${p.person} --distill --file <notes> --archive-file <archive> --expect ${q(n.revision ?? "")}${through ? ` --observed ${q(through)}${after}` : ""} --reason "<one sentence>"`, "");
     if (r.truncated) out.push("Then gather again: this person has more cards to read.", "");
   }
   if (rest.length) out.push(`Not due: ${rest.map((p) => `${p.person} (${p.why})`).join(", ")}.`);

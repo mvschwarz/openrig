@@ -43,7 +43,10 @@ export type PersonSignalsResult =
       /** Where this read's review ends: save a distill of it with this (--observed), and the next default read starts here. readAt,
        *  or when the read was cut at its limit (truncated), the arrival of the last card it holds (never before `since`): the cards past it
        *  come in the next read. */
-      through: string; cards: PersonSignalCard[];
+      through: string;
+      /** When the read was cut (truncated): the last card it holds. Cards that arrived at `through` are read in card order, so the next read
+       *  from `through` with this as `after` goes on from that card, even inside a moment more than the limit's cards share. */
+      throughAfter?: string; cards: PersonSignalCard[];
       counts: { cards: number; answered: number; open: number; stale: number } & Record<FeedbackSignal, number>; truncated: boolean }
   | { ok: false; code: "bad_id" | "bad_since"; error: string };
 
@@ -57,10 +60,12 @@ const words = (s: unknown) => (typeof s === "string" && s.trim() ? s.trim().slic
  *  Past the limit it holds those that arrived first (by the activity that brought each in), so `through` leaves none behind. Only cards someone brought them:
  *  never a row they sent themselves (a recovery notice about their own answer comes back from them), a stuck-sweep finding, or the update
  *  telling them their notes changed (person-notes), which would otherwise teach the next distill about the notes themselves. */
-export function personSignals(db: Database.Database, personId: string, opts: { since: string; now?: Date }): PersonSignalsResult {
+export function personSignals(db: Database.Database, personId: string, opts: { since: string; after?: string; now?: Date }): PersonSignalsResult {
   if (typeof personId !== "string" || !ENTITY_ID_PATTERN.test(personId)) return { ok: false, code: "bad_id", error: `"${personId}" isn't a person id` };
   if (!Number.isFinite(Date.parse(opts.since))) return { ok: false, code: "bad_since", error: `"${opts.since}" isn't a time` };
   const since = new Date(opts.since).toISOString();
+  // A read that goes on from an earlier one cut at its limit: the cards that arrived at `since` up to and including that one were read.
+  const after = typeof opts.after === "string" && opts.after ? opts.after : null;
   const now = opts.now ?? new Date();
   const address = `${personId}@external`;
   // An open card untouched since before `since` that went stale after it is news too (a weak "didn't need this"): its last touch (its last
@@ -81,10 +86,12 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
         OR qitem_id IN (SELECT qitem_id FROM mission_control_actions WHERE actor_session = ? AND acted_at >= ?)
         OR (state IN ('pending', 'in-progress', 'blocked') AND MAX(COALESCE(ts_updated, ts_created), COALESCE((SELECT MAX(acted_at)
           FROM mission_control_actions m2 WHERE m2.qitem_id = queue_items.qitem_id AND m2.actor_session = ?), '')) BETWEEN ? AND ?)))
-    SELECT *, MAX(touch, CASE WHEN state IN ('pending', 'in-progress', 'blocked')
+    , arrived AS (SELECT *, MAX(touch, CASE WHEN state IN ('pending', 'in-progress', 'blocked')
         AND strftime('%Y-%m-%dT%H:%M:%fZ', touch, '+7 days') <= ? THEN strftime('%Y-%m-%dT%H:%M:%fZ', touch, '+7 days') ELSE '' END) AS arrival
-    FROM touched ORDER BY arrival ASC, qitem_id ASC LIMIT ?`).all(address, address, address, since, since, address, since, address, staleFrom, staleTo, now.toISOString(),
-    CARD_LIMIT + 1) as Array<Record<string, string | null>>;
+      FROM touched)
+    SELECT * FROM arrived WHERE ? IS NULL OR NOT (arrival = ? AND qitem_id <= ?)
+    ORDER BY arrival ASC, qitem_id ASC LIMIT ?`).all(address, address, address, since, since, address, since, address, staleFrom, staleTo, now.toISOString(),
+    after, since, after, CARD_LIMIT + 1) as Array<Record<string, string | null>>;
   const truncated = picked.length > CARD_LIMIT;
   const rows = picked.slice(0, CARD_LIMIT).reverse();
   const actsOf = db.prepare(`SELECT action_verb, acted_at, reason, annotation, audit_notes_json FROM mission_control_actions
@@ -182,5 +189,6 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
     stale: cards.filter((c) => c.stale).length } as { cards: number; answered: number; open: number; stale: number } & Record<FeedbackSignal, number>;
   for (const s of FEEDBACK_SIGNALS) counts[s] = cards.reduce((n, c) => n + c.signals.filter((x) => x.signal === s).length, 0);
   const readAt = now.toISOString();
-  return { ok: true, personId, address, since, readAt, through: truncated && rows[0] ? String(rows[0].arrival) : readAt, cards, counts, truncated };
+  return { ok: true, personId, address, since, readAt, through: truncated && rows[0] ? String(rows[0].arrival) : readAt,
+    ...(truncated && rows[0] ? { throughAfter: String(rows[0].qitem_id) } : {}), cards, counts, truncated };
 }

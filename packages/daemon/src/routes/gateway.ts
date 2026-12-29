@@ -362,7 +362,8 @@ export function gatewayRoutes(opts: {
     const kind = asPerson ? "person" as const : body.kind === "distill" ? "distill" as const : "edit" as const;
     return { ...writePersonNotes(entityId, { text: body.text, by: actor, kind,
       reason: typeof body.reason === "string" ? body.reason : "", expect: typeof body.expect === "string" ? body.expect : undefined,
-      archive: typeof body.archive === "string" ? body.archive : undefined, observed: typeof body.observed === "string" ? body.observed : undefined }, home), kind };
+      archive: typeof body.archive === "string" ? body.archive : undefined, observed: typeof body.observed === "string" ? body.observed : undefined,
+      observedAfter: typeof body.observedAfter === "string" ? body.observedAfter : undefined }, home), kind };
   }));
   app.post("/human/:entityId/notes/undo", notesRoute("undoing a change to a person's notes", ({ entityId, actor, body, home, nameOf }) =>
     undoPersonNotes(entityId, { of: typeof body.of === "string" ? body.of : "", by: actor, nameOf }, home)));
@@ -384,7 +385,9 @@ export function gatewayRoutes(opts: {
     const lastLook = !notes.ok ? undefined : notes.observedThrough
       ?? [notes.last?.at, notes.observedAt].filter((t): t is string => typeof t === "string").sort().at(-1);
     const since = asked ?? lastLook ?? new Date(now().getTime() - 30 * 86_400_000).toISOString();
-    const result = personSignals(db, entityId, { since, now: now() });
+    // Going on from a read cut at its limit: the last card it held (asked with `since`, else the one the last distill saved with its end).
+    const after = asked !== undefined ? c.req.query("after") || undefined : notes.ok && notes.observedThrough ? notes.observedAfter ?? undefined : undefined;
+    const result = personSignals(db, entityId, { since, ...(after ? { after } : {}), now: now() });
     if (!result.ok) return c.json({ error: result.code, message: result.error }, 400);
     return c.json(result);
   });

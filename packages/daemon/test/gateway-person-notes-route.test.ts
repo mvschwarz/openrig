@@ -221,6 +221,47 @@ describe("/api/gateway/human/:id/notes", () => {
     } finally { db.close(); }
   });
 
+  // More than a read's limit arriving at one moment (CodeRabbit on #5602): the distill saves the read's end with its last card, and each
+  // next default read goes on from there, so every card is reached and none is read twice; asking with since and after does the same.
+  it("a read cut inside one moment: the distill saves its last card too, and the next default read goes on from it", async () => {
+    const { cloneAllMigrationsTestDb } = await import("./helpers/test-db-template.js");
+    const db = cloneAllMigrationsTestDb();
+    try {
+      const insert = db.prepare(`INSERT INTO queue_items (qitem_id, ts_created, ts_updated, source_session, destination_session, state, priority, body, summary, human_intent)
+        VALUES (?, ?, ?, 'dev-build@lab', 'maya@external', 'done', 'routine', 'BODY', ?, 'update')`);
+      const t0 = new Date(Date.now() - 3600_000).toISOString();
+      for (let n = 0; n < 700; n++) insert.run(`q-tie-${String(n).padStart(4, "0")}`, t0, t0, `Tie ${n}`);
+      const withDb = new Hono();
+      withDb.use("*", async (c, next) => { c.set("db" as never, db as never); await next(); });
+      withDb.route("/", gatewayRoutes({ home }));
+      const seen: string[] = [];
+      let read = await (await withDb.request("/human/maya/signals")).json();
+      seen.push(...read.cards.map((c: { title: string }) => c.title));
+      expect(read.truncated).toBe(true);
+      expect(read.through).toBe(t0);
+      expect(read.throughAfter).toBe("q-tie-0499");
+      // Asked by hand with since and after: the rest.
+      const asked = await (await withDb.request(`/human/maya/signals?since=${encodeURIComponent(read.through)}&after=${read.throughAfter}`)).json();
+      expect(asked.cards).toHaveLength(200);
+      const saved = await withDb.request("/human/maya/notes", { method: "PUT", headers: { "content-type": "application/json", "x-openrig-session": "operator-agent@kernel" },
+        body: JSON.stringify({ text: "- x\n", kind: "distill", reason: "r", expect: "", observed: read.through, observedAfter: read.throughAfter }) });
+      expect((await saved.json()).ok).toBe(true);
+      expect(await (await withDb.request("/human/maya/notes")).json()).toMatchObject({ observedThrough: t0, observedAfter: "q-tie-0499" });
+      read = await (await withDb.request("/human/maya/signals")).json();
+      seen.push(...read.cards.map((c: { title: string }) => c.title));
+      expect(read.truncated).toBe(false);
+      expect(seen).toHaveLength(700);
+      expect(new Set(seen).size).toBe(700);
+      // A hand edit keeps the saved end and its card; the next distill without a card clears it.
+      await withDb.request("/human/maya/notes", { method: "PUT", headers: { "content-type": "application/json", "x-openrig-session": "operator-agent@kernel" },
+        body: JSON.stringify({ text: "- y\n", reason: "r" }) });
+      expect((await (await withDb.request("/human/maya/notes")).json()).observedAfter).toBe("q-tie-0499");
+      await withDb.request("/human/maya/notes", { method: "PUT", headers: { "content-type": "application/json", "x-openrig-session": "operator-agent@kernel" },
+        body: JSON.stringify({ text: "- z\n", kind: "distill", reason: "r", observed: read.through }) });
+      expect((await (await withDb.request("/human/maya/notes")).json()).observedAfter).toBe(null);
+    } finally { db.close(); }
+  });
+
   // A person registry that's there but can't be read (its fragments' folder can't be listed) throws from the read; these routes say
   // it can't be read, with the path and the fix, like the gateway's other routes, never an unhandled error. Skipped for uid 0.
   it.skipIf(process.getuid?.() === 0)("notes and signals answer 503 with the fix when the person registry can't be read", async () => {

@@ -86,6 +86,14 @@ describe("needs-notes: gather", () => {
     expect(text).toContain("Then gather again: this person has more cards to read.");
   });
 
+  it("a read cut inside one moment: the save command carries its last card too (--observed-after)", () => {
+    const many = Array.from({ length: 10 }, (_, n) => card({ title: `Card ${n}`, answer: { choices: ["Yes"] } }));
+    const signals = { maya: read(many, { readAt: "2026-12-26T12:00:00.000Z", through: "2026-12-24T09:00:00.000Z", throughAfter: "q-0499", truncated: true }) };
+    const notes = { maya: { ok: true, text: "- x\n", revision: "abc123", bytes: 4, last: null, history: [] } };
+    const text = gatherText(gather(fakeRig({ people: [maya], notes, signals }), { now: NOW }));
+    expect(text).toContain(`--observed "2026-12-24T09:00:00.000Z" --observed-after "q-0499" --reason`);
+  });
+
   it("someone else's answer or close on the person's card is said as such, never as what they did", () => {
     expect(cardLine(card({ answeredBySomeoneElse: true, closed: { state: "done", as: null, at: "x", by: "someone else" } }))).toMatch(/: someone else answered it$/);
     expect(cardLine(card({ closed: { state: "done", as: "no-follow-on", at: "x", by: "someone else" } }))).toMatch(/: someone else closed it \(no-follow-on\)$/);
