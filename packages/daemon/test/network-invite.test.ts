@@ -18,7 +18,8 @@ const BEARER = "test-operator-bearer";
 
 class FakeAccount {
   readonly invites: Array<{ url: URL; auth: string | undefined; body: Record<string, unknown> }> = [];
-  mode: "ok" | "used" | "full" | "no_inviter" | "older" | "down" | "escapes" | "only_escapes" = "ok";
+  mode: "ok" | "used" | "full" | "no_inviter" | "older" | "down" | "escapes" | "only_escapes"
+    | "echo_plain" | "echo_encoded" | "echo_long" | "echo_conflict" | "down_echo" | "down_echo_long" = "ok";
   readonly fetch: AccountFetch = async (url, init) => {
     const u = new URL(url);
     const reply = (status: number, json: unknown) => ({ status, json: async () => json });
@@ -29,6 +30,14 @@ class FakeAccount {
       const body = JSON.parse(init.body ?? "{}");
       this.invites.push({ url: u, auth: init.headers.Authorization, body });
       if (this.mode === "down") throw new Error("connect ECONNREFUSED");
+      // Diagnostic answers that echo what they were sent, Authorization header included.
+      const sent = init.headers.Authorization ?? "";
+      if (this.mode === "down_echo") throw new Error(`socket closed while sending Authorization: ${sent}`);
+      if (this.mode === "down_echo_long") throw new Error(`socket closed ${"z".repeat(160)} ${sent}`);
+      if (this.mode === "echo_plain") return reply(401, { error: "bad_key", message: `Key not accepted. You sent Authorization: ${sent}. Enroll again.` });
+      if (this.mode === "echo_encoded") return reply(403, { error: "bad_key", message: `Key not accepted for ${sent.replace(/_/g, "%5f").replace("Bearer ", "Bearer%20")} here.` });
+      if (this.mode === "echo_conflict") return reply(409, { error: "refused", message: `Refused (${sent}).` });
+      if (this.mode === "echo_long") return reply(502, { message: `Upstream failed: ${"y".repeat(270)} ${sent} end` });
       if (this.mode === "older") return { status: 404, json: async () => { throw new SyntaxError("Unexpected token <"); } };
       if (this.mode === "escapes") return reply(409, { error: "refused", message: "\u001b[2J\u001b[HReplacement output\u0007" });
       if (this.mode === "only_escapes") return reply(409, { error: "refused", message: "\u001b[2J\u001b[H" });
@@ -123,5 +132,49 @@ describe("an invitation from this computer, through the enrolled account", () =>
     account.mode = "down";
     const down = await invite({ name: "Dana", opId: "d4" });
     expect(down.status).toBeGreaterThanOrEqual(500);
+  });
+
+  it("the installation key never reaches the answer when the account's words echo it, plain, URL-encoded or past the cut; the rest of the words and the status stay", async () => {
+    await enroll();
+    const keyStart = KEY.slice(0, 5);
+    account.mode = "echo_plain";
+    const plain = await invite({ name: "Dana", opId: "e1" });
+    expect(plain.status).toBe(409);
+    expect(plain.data).toMatchObject({ error: "bad_key", message: "Key not accepted. You sent Authorization: Bearer [token removed]. Enroll again." });
+    account.mode = "echo_encoded";
+    const encoded = await invite({ name: "Dana", opId: "e2" });
+    expect(encoded.status).toBe(409);
+    expect(encoded.data).toMatchObject({ error: "bad_key", message: "Key not accepted for Bearer%20[token removed] here." });
+    account.mode = "echo_conflict";
+    const conflict = await invite({ name: "Dana", opId: "e3" });
+    expect(conflict.status).toBe(409);
+    expect(conflict.data).toMatchObject({ error: "refused", message: "Refused (Bearer [token removed])." });
+    // A long answer is cut at 300 characters: the key comes out first, so the cut can't keep its start either.
+    account.mode = "echo_long";
+    const long = await invite({ name: "Dana", opId: "e4" });
+    expect(long.status).toBe(503);
+    expect(long.data.error).toBe("unavailable");
+    expect(long.data.message).toMatch(/^Upstream failed: y{270} Bearer \[/);
+    for (const r of [plain, encoded, conflict, long]) {
+      const said = JSON.stringify(r.data);
+      expect(said).not.toContain(KEY);
+      expect(said).not.toContain(keyStart);
+      expect(said.toLowerCase()).not.toContain(KEY.replace(/_/g, "%5f").slice(0, 12).toLowerCase());
+    }
+  });
+
+  it("a transport error that echoes the key loses it before its words are cut and returned", async () => {
+    await enroll();
+    account.mode = "down_echo";
+    const short = await invite({ name: "Dana", opId: "t1" });
+    expect(short.status).toBe(503);
+    expect(short.data.message).toContain("couldn't be reached: socket closed while sending Authorization: Bearer [token removed]");
+    account.mode = "down_echo_long";
+    const long = await invite({ name: "Dana", opId: "t2" });
+    expect(long.status).toBe(503);
+    expect(long.data.message).toContain(`couldn't be reached: socket closed ${"z".repeat(160)} Bearer [`);
+    for (const r of [short, long]) {
+      expect(JSON.stringify(r.data)).not.toContain(KEY.slice(0, 5));
+    }
   });
 });

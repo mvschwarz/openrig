@@ -3,6 +3,7 @@ import { lstatSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { DaemonClient, operatorAuthHeaders, type DaemonResponse } from "../client.js";
 import { renderCaughtTransportError } from "../cli-error.js";
+import { shellWord } from "../cross-host-executor.js";
 import { getDaemonStatus, getDaemonUrl, daemonStatusGuard, type LifecycleDeps } from "../daemon-lifecycle.js";
 import { resolveSenderSession } from "../sender-identity.js";
 import { realDeps } from "./daemon.js";
@@ -702,7 +703,8 @@ export function inviteWords(d: InviteAnswer, name: string, opId: string): string
 }
 
 /** The command that asks for the same invitation again: its id, its agent, and its network (the enrollment it used, once known),
- *  so it reaches the same network however many this computer is enrolled in. */
+ *  so it reaches the same network however many this computer is enrolled in. Each argument is quoted for a POSIX shell, so a
+ *  copied command passes exactly these words, with nothing in them expanded. */
 function sameInviteCommand(name: string, opId: string, agent?: string, network?: string): string {
-  return `rig network invite ${JSON.stringify(name)} --id ${opId}${agent ? ` --agent ${agent}` : ""}${network ? ` --network ${/^[\w.:@-]+$/.test(network) ? network : JSON.stringify(network)}` : ""}`;
+  return `rig network invite ${shellWord(name)} --id ${shellWord(opId)}${agent ? ` --agent ${shellWord(agent)}` : ""}${network ? ` --network ${shellWord(network)}` : ""}`;
 }

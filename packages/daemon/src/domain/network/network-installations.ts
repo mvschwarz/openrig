@@ -14,6 +14,7 @@ import { existsSync, renameSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { displayLine, displayText } from "../text-cut.js";
 import { resolveRigRepresentativeNodeId } from "../queue-owner.js";
+import { withoutToken } from "./hub-client.js";
 import { NetworkBindingError, readPrivateToken, writePrivateToken, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
 
 /** The account's network an enrollment belongs to: its id (the key), its handle (the network's address) and its label
@@ -945,8 +946,9 @@ export class NetworkInstallationStore {
     const answer = await this.call(installation.site, "POST", "/api/connector/invite", key,
       { instance: this.instance(), name, op_id: opId, ...(agent ? { agent } : {}) }, this.deadline());
     const body = (answer.body ?? {}) as Record<string, unknown>;
-    // The account's words reach a terminal: displayText takes out terminal sequences and control characters before the cut.
-    const said = typeof body.message === "string" ? displayText(body.message, 300) : "";
+    // The account's words reach a terminal: terminal sequences and control characters come out, then any echo of the key this
+    // call sent (as sent or URL-encoded), and only then the cut, so a cut can never keep part of the key.
+    const said = typeof body.message === "string" ? displayText(withoutToken(displayLine(body.message), key), 300) : "";
     if (answer.status === 200 && body.state === "invited" && typeof body.link === "string" && /^https?:\/\/[^\s]+\/join#t=\S+$/.test(body.link)) {
       return { enrollment: installation.id, network: installation.network, state: "invited", link: body.link,
         member: typeof body.member === "string" ? body.member : null, expiresAt: typeof body.expiresAt === "string" ? body.expiresAt : null,
@@ -1420,7 +1422,8 @@ export class NetworkInstallationStore {
       if (typeof cause === "string" && /redirect/i.test(cause)) {
         throw new NetworkBindingError("account_redirected", `The account at ${site} answered with a redirect, which isn't followed with the installation key. Use the site's own URL.`, 502);
       }
-      throw new NetworkBindingError("account_unavailable", `The account at ${site} couldn't be reached: ${(error as Error).message.slice(0, 200)}.`, 503);
+      // The error's words can echo what was sent: the key comes out before the cut, so the cut can't keep part of it.
+      throw new NetworkBindingError("account_unavailable", `The account at ${site} couldn't be reached: ${withoutToken(String((error as Error).message), key ?? "").slice(0, 200)}.`, 503);
     }
     let body: unknown = null;
     try { body = await res.json(); } catch { /* no JSON body */ }

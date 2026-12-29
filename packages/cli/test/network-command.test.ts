@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Command } from "commander";
 import { Hono } from "hono";
 import Database from "better-sqlite3";
+import { execFileSync } from "node:child_process";
 import { chmodSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1104,7 +1105,7 @@ it("rig network invite prints the link to give the person and what they do with 
   const text = String(out.mock.calls.at(-1)?.[0]);
   expect(text).toContain("\nhttps://account.example/join#t=mi2.dana-1.sig\n");
   expect(text).toContain("Give Dana this link yourself. They open it, sign in and choose Join, then connect their ChatGPT.");
-  expect(text).toContain('rig network invite "Dana" --id dana-1 --agent chatgpt');
+  expect(text).toContain('rig network invite Dana --id dana-1 --agent chatgpt');
   // Without --id: a fresh id of its own, printed so the same link can be had again.
   await cli().parseAsync(["node", "rig", "network", "invite", "Eli", "--json"]);
   const j = JSON.parse(String(out.mock.calls.at(-1)?.[0]));
@@ -1128,7 +1129,7 @@ it("rig network invite's same-link command names the enrollment it used, and run
   expect(enrollment).toBeTruthy();
   await cli().parseAsync(["node", "rig", "network", "invite", "Dana", "--id", "dana-1", "--agent", "chatgpt"]);
   const text = String(out.mock.calls.at(-1)?.[0]);
-  expect(text).toContain(`The same link again: rig network invite "Dana" --id dana-1 --agent chatgpt --network ${enrollment}`);
+  expect(text).toContain(`The same link again: rig network invite Dana --id dana-1 --agent chatgpt --network ${enrollment}`);
   await cli().parseAsync(["node", "rig", "network", "invite", "Dana", "--id", "dana-1", "--agent", "chatgpt", "--network", enrollment]);
   expect(process.exitCode).toBeUndefined();
   expect(String(out.mock.calls.at(-1)?.[0])).toContain("\nhttps://account.example/join#t=mi2.dana-1.sig\n");
@@ -1142,18 +1143,82 @@ it("rig network invite keeps its id when the request fails: an account that can'
     ? { status: 503, json: async () => ({ error: "unavailable" }) } : accountFetch(url, init)) as typeof accountFetch);
   await cli().parseAsync(["node", "rig", "network", "invite", "Dana", "--agent", "chatgpt"]);
   expect(process.exitCode).toBe(2);
-  expect(printed(err)).toMatch(/rig network invite "Dana" --id invite-[a-z0-9]+-[a-z0-9]+ --agent chatgpt/);
+  expect(printed(err)).toMatch(/rig network invite Dana --id invite-[a-z0-9]+-[a-z0-9]+ --agent chatgpt/);
   process.exitCode = undefined;
   err.mockClear();
   const lost = { clientFactory: () => ({ post: async () => { throw new DaemonConnectionError("socket hang up"); } }) as never };
   await cli({}, lost).parseAsync(["node", "rig", "network", "invite", "Dana", "--network", "team-b"]);
   expect(process.exitCode).toBe(1);
-  expect(printed(err)).toMatch(/rig network invite "Dana" --id invite-[a-z0-9]+-[a-z0-9]+ --network team-b/);
+  expect(printed(err)).toMatch(/rig network invite Dana --id invite-[a-z0-9]+-[a-z0-9]+ --network team-b/);
   process.exitCode = undefined;
   err.mockClear();
   const broken = { clientFactory: () => ({ post: async () => { throw new Error("unexpected failure"); } }) as never };
   await expect(cli({}, broken).parseAsync(["node", "rig", "network", "invite", "Dana", "--id", "dana-9"])).rejects.toThrow("unexpected failure");
-  expect(printed(err)).toContain('rig network invite "Dana" --id dana-9');
+  expect(printed(err)).toContain('rig network invite Dana --id dana-9');
+});
+
+/** The arguments a POSIX shell reads from a printed command line, with TEAM and HOME set so any expansion left live would show. */
+const shellArgs = (line: string) => execFileSync("/bin/sh", ["-c", `printf '%s\\0' ${line}`],
+  { env: { PATH: process.env.PATH ?? "/usr/bin:/bin", TEAM: "EXPANDED", HOME: "/expanded-home" }, encoding: "utf8" }).split("\0").slice(0, -1);
+/** A name, network and id with everything a shell would otherwise act on: a variable, both quotes, a command substitution and a backslash. */
+const AWKWARD_NAME = `Dana $TEAM "Lee" O'Neil \`echo ran\` $(echo ran) back\\slash ~`;
+const AWKWARD_NETWORK = `team $TEAM 'b' "c" \\x`;
+const AWKWARD_ID = `id$TEAM'x"y`;
+
+it("rig network invite's printed same-invitation command reads back, through a POSIX shell, as exactly the arguments it was given", async () => {
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "enroll", CODE, ...SITE]);
+  // Success: the line after the link names the enrollment it used.
+  await cli().parseAsync(["node", "rig", "network", "invite", AWKWARD_NAME, "--id", "dana-1", "--json"]);
+  const enrollment = JSON.parse(String(out.mock.calls.at(-1)?.[0])).enrollment as string;
+  await cli().parseAsync(["node", "rig", "network", "invite", AWKWARD_NAME, "--id", "dana-1", "--agent", "chatgpt"]);
+  const success = /The same link again: (.*)$/m.exec(String(out.mock.calls.at(-1)?.[0]))?.[1] ?? "";
+  expect(shellArgs(success)).toEqual(["rig", "network", "invite", AWKWARD_NAME, "--id", "dana-1", "--agent", "chatgpt", "--network", enrollment]);
+  // A plain name still prints as itself.
+  await cli().parseAsync(["node", "rig", "network", "invite", "Dana", "--id", "dana-1"]);
+  expect(String(out.mock.calls.at(-1)?.[0])).toContain(`The same link again: rig network invite Dana --id dana-1 --network ${enrollment}`);
+  // Failure before the daemon validated anything: the id, the network and the name as given.
+  err.mockClear();
+  const lost = { clientFactory: () => ({ post: async () => { throw new DaemonConnectionError("socket hang up"); } }) as never };
+  await cli({}, lost).parseAsync(["node", "rig", "network", "invite", AWKWARD_NAME, "--id", AWKWARD_ID, "--agent", "codex", "--network", AWKWARD_NETWORK]);
+  const failure = /To ask for the same one again: (.*)$/m.exec(printed(err))?.[1] ?? "";
+  expect(shellArgs(failure)).toEqual(["rig", "network", "invite", AWKWARD_NAME, "--id", AWKWARD_ID, "--agent", "codex", "--network", AWKWARD_NETWORK]);
+  // An account that couldn't answer: the generated id comes back the same.
+  process.exitCode = undefined;
+  err.mockClear();
+  app = routesWith(null, (async (url: string, init: { method: string; body: string }) => new URL(url).pathname === "/api/connector/invite"
+    ? { status: 503, json: async () => ({ error: "unavailable" }) } : accountFetch(url, init)) as typeof accountFetch);
+  await cli().parseAsync(["node", "rig", "network", "invite", AWKWARD_NAME, "--agent", "chatgpt"]);
+  const unanswered = /To ask for the same one again: (.*)$/m.exec(printed(err))?.[1] ?? "";
+  const words = shellArgs(unanswered);
+  expect(words.slice(0, 4)).toEqual(["rig", "network", "invite", AWKWARD_NAME]);
+  expect(words.slice(4)).toEqual(["--id", expect.stringMatching(/^invite-[a-z0-9]+-[a-z0-9]+$/), "--agent", "chatgpt"]);
+});
+
+it("rig network invite never prints this computer's installation key when the account's refusal echoes it", async () => {
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "enroll", CODE, ...SITE]);
+  const echoing = (status: number, message: (sent: string) => string) => (async (url: string, init: { method: string; body: string; headers?: Record<string, string> }) =>
+    new URL(url).pathname === "/api/connector/invite"
+      ? { status, json: async () => ({ error: "bad_key", message: message(init.headers?.Authorization ?? "") }) } : accountFetch(url, init)) as typeof accountFetch;
+  for (const [status, message, kept] of [
+    [401, (sent: string) => `Key not accepted: ${sent}.`, "Key not accepted: Bearer [token removed]."],
+    [403, (sent: string) => `Key not accepted: ${sent.replace(/_/g, "%5F")}.`, "Key not accepted: Bearer [token removed]."],
+    [500, (sent: string) => `Upstream ${"y".repeat(280)} ${sent}`, `Upstream ${"y".repeat(280)} Bearer [`],
+  ] as const) {
+    for (const json of [false, true]) {
+      out.mockClear(); err.mockClear(); process.exitCode = undefined;
+      app = routesWith(null, echoing(status, message));
+      await cli().parseAsync(["node", "rig", "network", "invite", "Dana", "--id", "dana-1", ...(json ? ["--json"] : [])]);
+      const said = printed(out, err);
+      expect(process.exitCode).not.toBeUndefined();
+      expect(said).toContain(kept);
+      expect(said).not.toContain("oik1_");
+      expect(said.toLowerCase()).not.toContain("oik1%5f");
+    }
+  }
 });
 
 it("connect --hub's unexpected-answer warning hides the hub URL's query and fragment, as its status line does", async () => {
