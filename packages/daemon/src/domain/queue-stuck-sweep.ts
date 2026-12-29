@@ -2087,6 +2087,16 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       return deps.sessionConfirmedMissing ? deps.sessionConfirmedMissing(session) : stoppedReason(session) !== null;
     }
     const signedOutNow = (session: string): boolean => { try { return deps.seatSignedOut?.(session) === true; } catch { return false; } };
+    /** When nobody in a seat's own line can take its finding, its person can, as a compaction recovery notice falls through to
+     *  the registered person (#5110), by the same resolution (workflowHumanDestination). The person, or why it can't be. */
+    const personFor = (c: Candidate): { person: string } | { why: string } => {
+      let person: string | null = null;
+      let unresolved = "";
+      try { person = workflowHumanDestination(deps.resolvePerson); }
+      catch (error) { unresolved = error instanceof Error ? error.message : String(error); }
+      if (person && person !== c.route && deps.queueRepo.acceptsDestination(person)) return { person };
+      return { why: `the registered person ${person ? `(${person}) isn't an address this queue takes` : `couldn't be resolved${unresolved ? ` (${unresolved})` : ""}`}` };
+    };
     const routeAroundMissing = (c: Candidate): void => {
       const missing = sessionMissing(c.route);
       // #331: a claim's owner that can't take its finding (confirmed missing, or a seat stopped on purpose, which only
@@ -2117,7 +2127,14 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       const chosen = choices.findIndex((seat) => !!seat && seat !== c.route && !sessionMissing(seat) && !signedOutNow(seat));
       const floor = chosen < 0 ? null : choices[chosen]!;
       if (!floor) {
-        c.why += `; ${c.route} ${stoppedDescription} and no live recovery seat is available (operator agent, operator seat and creator are each unset, missing, signed out or this seat; an operator agent setting that's unreadable or isn't an agent's session counts as unset), so this finding stays addressed to it`;
+        const nobody = `; ${c.route} ${stoppedDescription} and no live recovery seat is available (operator agent, operator seat and creator are each unset, missing, signed out or this seat; an operator agent setting that's unreadable or isn't an agent's session counts as unset)`;
+        const fallback = personFor(c);
+        if ("person" in fallback) {
+          c.why += `${nobody}, so this finding goes to the registered person, ${fallback.person}`;
+          c.route = fallback.person;
+          return;
+        }
+        c.why += `${nobody}, and ${fallback.why}, so this finding stays addressed to it`;
         return;
       }
       // Name the rule that chose it, so whoever receives the finding knows why, and which setting to change.
@@ -2296,18 +2313,15 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         && !sessionMissing(seat) && deps.queueRepo.acceptsDestination(seat) && !isBoundTerminalSeat(deps.db, seat));
       if (chosen < 0) {
         const nobody = `; ${c.route} declares no delegation parent or escalates_to, and its creator and the operator agent (agents.operator_session) are each unset, missing, this seat, OpenRig's own machinery, a terminal seat or not an address this queue takes`;
-        // Nobody in the seat's own line can act on it, so its person can, as a compaction recovery notice falls through to the
-        // registered person (#5110), by the same resolution. Only when the person can't be resolved does it stay with the seat.
-        let person: string | null = null;
-        let unresolved = "";
-        try { person = workflowHumanDestination(deps.resolvePerson); }
-        catch (error) { unresolved = error instanceof Error ? error.message : String(error); }
-        if (person && person !== c.route && deps.queueRepo.acceptsDestination(person)) {
-          c.why += `${nobody}, so this finding goes to the registered person, ${person}`;
-          c.route = person;
+        // Nobody in the seat's own line can act on it, so its person can (personFor). Only when the person can't be resolved
+        // does it stay with the seat.
+        const fallback = personFor(c);
+        if ("person" in fallback) {
+          c.why += `${nobody}, so this finding goes to the registered person, ${fallback.person}`;
+          c.route = fallback.person;
           return;
         }
-        c.why += `${nobody}, and the registered person ${person ? `(${person}) isn't an address this queue takes` : `couldn't be resolved${unresolved ? ` (${unresolved})` : ""}`}, so this finding stays addressed to it`;
+        c.why += `${nobody}, and ${fallback.why}, so this finding stays addressed to it`;
         return;
       }
       c.why += `; ${c.route} declares no delegation parent or escalates_to, so this finding goes to ${choices[chosen]}, ${FAILED_WAKE_ROUTE_RULES[chosen]}`;

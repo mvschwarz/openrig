@@ -949,25 +949,39 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
     expect(repo.getById(row.qitemId)!.lastNudgeAttempt).toBe(row.lastNudgeAttempt);
   });
 
-  // With no live recovery seat, the finding is still created (it's owed work) to the missing session, and says so.
-  it("a dead seat's own row with no operator agent or seat stays with it, and its why says no live recovery seat is available", async () => {
+  // With no live recovery seat, the finding goes to the registered person, as a compaction recovery notice does (#5110).
+  it("a dead seat's own row with no operator agent or seat goes to its person, and its why says no live recovery seat is available", async () => {
     const row = await repo.create({ sourceSession: "worker@r", destinationSession: "worker@r", body: "work" });
     repo.claim({ qitemId: row.qitemId, destinationSession: "worker@r" });
     ageClaim(row.qitemId, 60);
-    await runSweep({ sessionConfirmedMissing: (s: string) => s === "worker@r", resolveOperatorSeat: () => null });
+    await runSweep({ sessionConfirmedMissing: (s: string) => s === "worker@r", resolveOperatorSeat: () => null, resolvePerson: () => "human@kernel" });
+    const [finding] = await findingsFor(row.qitemId);
+    expect(finding!.destinationSession).toBe("human@kernel");
+    expect(finding!.body).toContain("worker@r is confirmed missing (session_missing) and no live recovery seat is available");
+    expect(finding!.body).toContain("so this finding goes to the registered person, human@kernel");
+  });
+
+  // With no person that resolves either, the finding is still created (it's owed work) to the missing session, and says so.
+  it("a dead seat's own row with no operator agent, seat or person stays with it, and says why", async () => {
+    const row = await repo.create({ sourceSession: "worker@r", destinationSession: "worker@r", body: "work" });
+    repo.claim({ qitemId: row.qitemId, destinationSession: "worker@r" });
+    ageClaim(row.qitemId, 60);
+    await runSweep({ sessionConfirmedMissing: (s: string) => s === "worker@r", resolveOperatorSeat: () => null,
+      resolvePerson: () => { throw new Error("no person is registered"); } });
     const [finding] = await findingsFor(row.qitemId);
     expect(finding!.destinationSession).toBe("worker@r");
     expect(finding!.body).toContain("worker@r is confirmed missing (session_missing) and no live recovery seat is available");
-    expect(finding!.body).toContain("so this finding stays addressed to it");
+    expect(finding!.body).toContain("and the registered person couldn't be resolved (no person is registered), so this finding stays addressed to it");
   });
 
-  it("when the operator agent, the operator seat and the creator are all confirmed missing, the finding stays and says so", async () => {
+  it("when the operator agent, the operator seat, the creator and the person are all unavailable, the finding stays and says so", async () => {
     const row = await mkRow();
     repo.claim({ qitemId: row.qitemId, destinationSession: "worker@r" });
     ageClaim(row.qitemId, 60);
     const dead = new Set(["worker@r", "operator-admin@kernel", "approver@r", "sender@r"]);
     await runSweep({ sessionConfirmedMissing: (s: string) => dead.has(s),
-      resolveRecoveryAgentSeat: () => "operator-admin@kernel", resolveOperatorSeat: () => "approver@r" });
+      resolveRecoveryAgentSeat: () => "operator-admin@kernel", resolveOperatorSeat: () => "approver@r",
+      resolvePerson: () => { throw new Error("no person is registered"); } });
     const [finding] = await findingsFor(row.qitemId);
     expect(finding!.destinationSession).toBe("worker@r");
     expect(finding!.body).toContain("no live recovery seat is available");
