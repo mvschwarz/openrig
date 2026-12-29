@@ -308,8 +308,10 @@ export class SessionRegistry {
    *  retired comes back when a seat of that rig runs again (restore or launch without unarchive). */
   onSessionRunning?: (nodeId: string) => void;
   /** Judges whether a kept run-bound context credential was actually delivered to the runner. Set by the owner
-   *  that holds the tmux adapter; absent means the delivery cannot be judged, and a late bind proceeds. */
-  judgeContextGrantDelivery?: (nodeId: string) => Promise<"delivered" | "not_delivered" | "unknown" | void> | "delivered" | "not_delivered" | "unknown" | void;
+   *  that holds the tmux adapter; absent means the delivery cannot be judged, and a late bind proceeds.
+   *  The session is the one bindLateIdentity was called for - a handover's new session row may already be
+   *  "current" for the node by the time this runs, so the node alone cannot be trusted to name the right one. */
+  judgeContextGrantDelivery?: (nodeId: string, session?: string) => Promise<"delivered" | "not_delivered" | "unknown" | void> | "delivered" | "not_delivered" | "unknown" | void;
   private watchdogRegistrationObserver?: WatchdogRegistrationObserver;
   constructor(db: Database.Database, watchdogRegistrationObserver?: WatchdogRegistrationObserver) {
     this.db = db;
@@ -959,9 +961,12 @@ export class SessionRegistry {
    *  never reached the runner, and a seat that cannot report cannot then be corrected. */
   private async bindLateIdentity(sessionId: string): Promise<boolean> {
     try {
-      const row = this.db.prepare("SELECT node_id FROM sessions WHERE id = ?").get(sessionId) as { node_id: string } | undefined;
+      const row = this.db.prepare("SELECT node_id, session_name FROM sessions WHERE id = ?")
+        .get(sessionId) as { node_id: string; session_name: string } | undefined;
       if (row) {
-        const judgment = await this.judgeContextGrantDelivery?.(row.node_id);
+        // This row's own session, not whatever the node's "current" session now is: a handover already
+        // moving "current" to a successor's new row must not erase this session's own acknowledgement.
+        const judgment = await this.judgeContextGrantDelivery?.(row.node_id, row.session_name);
         // An unreadable acknowledgement is not evidence a credential delivered: reconciling now could still
         // activate it on a binding match alone, granting reporting authority without a confirmed transition.
         if (judgment !== "unknown") new ActivityGrantStore(this.db).reconcileBinding(row.node_id);

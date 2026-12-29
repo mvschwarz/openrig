@@ -547,6 +547,42 @@ describe("context-report grant scope", () => {
     expect(f.grants.get(f.issued.grantId)?.activatedAt).toBeNull();
   });
 
+  it("keeps a successor's delivered credential after a handover creates a new session row for the same generation", async () => {
+    const f = grantFixture("zero");
+    const generation = f.sessions.currentOccupantTenure(f.node.id)!.generationUuid;
+    // Real tmux: the acknowledgement lives only in the session it was written to, never in another session's env.
+    const envBySession = new Map<string, Map<string, string>>();
+    envBySession.set(f.session.sessionName, new Map([[contextGrantReceivedKey(f.issued.grantId), "1"]]));
+    const tmux = {
+      getSessionEnv: async (session: string, key: string) => envBySession.get(session)?.get(key),
+      unsetSessionEnv: async (session: string, key: string) => { envBySession.get(session)?.delete(key); },
+    };
+    // A handover continues the SAME occupant generation in a NEW session row (a pane swap at cutover) -
+    // the acknowledgement above never moves with it, same as a real tmux environment never would.
+    f.sessions.registerSession(f.node.id, "dev-ctx2@ctx-rig", "handover", generation);
+    // One binding per node: the pane swap re-points the existing binding at the new committed session.
+    f.db.prepare("UPDATE bindings SET tmux_session='dev-ctx2@ctx-rig', tmux_pane='%2' WHERE node_id=?").run(f.node.id);
+    // Thread any session bindLateIdentity passes through, the same as the real startup.ts wiring would.
+    f.sessions.judgeContextGrantDelivery = (nodeId: string, session?: string) =>
+      judgeContextGrantDelivery(f.db, tmux as never, nodeId, session);
+    const home = mkdtempSync(join(tmpdir(), "openrig-handover-late-"));
+    cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+    vi.stubEnv("OPENRIG_HOME", home);
+    const dir = join(home, "state", "launch-results", f.session.sessionName);
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, "att-1.json");
+    writeFileSync(file, JSON.stringify({ format: 1, attempt: "att-1", harness: "ctx", nativeRef: "ctx-late", producer: "test" }));
+    f.sessions.recordLaunchResultFile(f.session.id, file);
+    // Judged by the staging session's own row, the delivered credential must survive a cutover that moved
+    // "current" to a different session row of the same generation - a judgment by node alone, discarding
+    // which session actually issued and acknowledged this grant, would wrongly revoke it as never received.
+    expect(await f.sessions.fillLateLaunchRecord(f.session.id, "ctx")).toBe(true);
+    // Kept pending (a pane swap's new pane genuinely doesn't match this grant's own), but never revoked -
+    // the credential was delivered, and only that fact is what this judgment may decide.
+    expect(f.grants.get(f.issued.grantId)?.revokedAt).toBeNull();
+    expect(f.grants.get(f.issued.grantId)?.revokeReason).toBeNull();
+  });
+
   it("keeps a context credential whose acknowledgement could not be read", async () => {
     const f = grantFixture("zero");
     const env = new Map<string, string>();
