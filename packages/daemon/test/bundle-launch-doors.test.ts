@@ -192,6 +192,31 @@ describe("a .rigbundle is checked the same through both launch routes", () => {
 
   // POST /api/bootstrap/apply with sourceKind rig_bundle launched an incompatible bundle unchecked (an adversarial review
   // found it); it takes the same shared checks.
+  // A person whose spec fails still learns that the bundle's version fell short of its minimum.
+  for (const mode of ["plan", "apply"] as const) {
+    it(`a failed ${mode} through /api/up still carries the bundle's version warning`, async () => {
+      const archive = await bundle(`fail-${mode}`, { compatibility: { min_daemon_version: "99.0.0" } });
+      vi.spyOn(setup.bootstrapOrchestrator, "bootstrap").mockResolvedValue({ runId: "run-x", status: "failed", rigId: undefined, warnings: [],
+        stages: [{ stage: "resolve_spec", status: "failed", detail: { code: "validation_failed" } }], errors: ["the spec is invalid"] } as never);
+      const res = await launch("/api/up", archive, mode === "plan" ? { plan: true } : {});
+      expect(res.status).toBeGreaterThanOrEqual(400);
+      expect(JSON.stringify(res.body["warnings"])).toContain("declares a minimum OpenRig daemon version of 99.0.0");
+    });
+  }
+
+  // A launch already recorded as installed gets no second, failed record when a later step of the answer throws.
+  it("a completed /api/up launch whose answer then fails is recorded once, as installed", async () => {
+    const archive = await bundle("audit-once");
+    const emit = setup.eventBus.emit.bind(setup.eventBus);
+    vi.spyOn(setup.eventBus, "emit").mockImplementation((event) => {
+      if (event.type === "bootstrap.completed") throw new Error("the event log hiccuped");
+      return emit(event);
+    });
+    const res = await launch("/api/up", archive);
+    expect(res.status).toBe(500);
+    expect(auditRecords().filter((r) => r["bundlePath"] === archive).map((r) => r["outcome"])).toEqual(["success"]);
+  });
+
   describe("POST /api/bootstrap/apply with a .rigbundle", () => {
     const apply = async (archive: string, extra: Record<string, unknown> = {}) => {
       const response = await setup.app.request("/api/bootstrap/apply", { method: "POST", headers: { "Content-Type": "application/json" },
@@ -217,6 +242,43 @@ describe("a .rigbundle is checked the same through both launch routes", () => {
       const res = await apply(archive, { skipVersionCheck: true });
       expect(res.body.error).not.toBe("Bundle compatibility check failed");
       expect(auditRecords().some((r) => r["bundlePath"] === archive)).toBe(true);
+    });
+
+    // The audit keeps a completed launch's routing failures, as /api/up and the install route keep them.
+    it("a completed launch's routing failures are kept in its install audit record", async () => {
+      const archive = await bundle("boot-routing");
+      const orch = setup.bootstrapOrchestrator;
+      const real = orch.bootstrap.bind(orch);
+      vi.spyOn(orch, "bootstrap").mockImplementation(async (o) => ({ ...(await real(o)),
+        bundleRouting: { warnings: [], routingFailures: [{ kind: "skills" as const, error: "skill reviewer couldn't be written" }] } }));
+      const res = await apply(archive);
+      expect(res.status).toBe(201);
+      expect(auditRecords().find((r) => r["bundlePath"] === archive)?.["routingFailures"])
+        .toEqual([{ kind: "skills", error: "skill reviewer couldn't be written" }]);
+    });
+
+    // A legacy (v1) bundle has no pre-launch routing hook: its contents are routed once it has installed, as /api/up and
+    // the install route route them, and what that routing reports reaches the answer and the audit.
+    it("a completed legacy bundle's contents are routed after it installs, and the routing is answered and audited", async () => {
+      const archive = await bundle("boot-legacy");
+      const orch = setup.bootstrapOrchestrator;
+      const real = orch.bootstrap.bind(orch);
+      // The launch runs for real; it then looks like a legacy launch (no pre-launch routing), and only the route's own
+      // routing after the install is counted.
+      let routed: ReturnType<typeof vi.spyOn> | undefined;
+      vi.spyOn(orch, "bootstrap").mockImplementation(async (o) => {
+        const r = await real(o); delete (r as { bundleRouting?: unknown }).bundleRouting;
+        routed = vi.spyOn(orch, "routeBundleContents").mockResolvedValue({ warnings: ["routed the legacy contents"],
+          routingFailures: [{ kind: "plugins" as const, error: "plugin notes couldn't be copied" }] });
+        return r;
+      });
+      const res = await apply(archive);
+      expect(res.status).toBe(201);
+      expect(routed).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(res.body["warnings"])).toContain("routed the legacy contents");
+      expect(res.body["routingFailures"]).toEqual([{ kind: "plugins", error: "plugin notes couldn't be copied" }]);
+      expect(auditRecords().find((r) => r["bundlePath"] === archive)?.["routingFailures"])
+        .toEqual([{ kind: "plugins", error: "plugin notes couldn't be copied" }]);
     });
 
     it("a running rig of the bundle's name is refused by the same conflict check", async () => {
