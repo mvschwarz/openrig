@@ -18,6 +18,7 @@ import { shouldAutoStartDaemon } from "../daemon-reachability.js";
 import { freshSeatCommand, launchFreshSeat } from "../fresh-seat-command.js";
 import { attentionLines, checkKernelAttention, kernelSignInConfirmed, withoutContinueAdvice, type AttentionCheck } from "../seat-attention.js";
 import { realDeps } from "./daemon.js";
+import { DAEMON_RESTART_HINT } from "../daemon-restart-hint.js";
 import type { StatusDeps } from "./status.js";
 
 const LONG_RUNNING_UP_TIMEOUT_MS = 120_000;
@@ -365,7 +366,26 @@ ever run). Left-out rigs don't change the exit code.
           console.error(`${terminalFailure ? "Kernel failed to start" : "Kernel did not report ready before the deadline"}: state=${kernelResult.kernelState ?? "unknown"}, detail=${detail}`);
           for (const line of lines) console.error(line);
           console.error("Cannot proceed to rig restore without a working kernel.");
-          console.error("Fix: resolve the kernel issue, then rerun: rig start");
+          // A running daemon boots its kernel only when it starts, so after a failed boot a rerun alone meets the same failure.
+          // A boot that started some seats keeps the kernel rig, and a daemon start doesn't boot a kernel that already exists,
+          // so those seats come back with `rig up kernel --existing`, which refuses while any of them runs (rig_not_stopped): then
+          // each seat that doesn't run comes back with its own launch. A rig list that can't be read doesn't say whether the kernel
+          // rig is still there, so both ways are given, never a guess.
+          const kernelRigKept: boolean | "unknown" = !terminalFailure ? false : await client.get<RigSummary[]>("/api/rigs/summary")
+            .then((res) => res.status === 200 && Array.isArray(res.data) ? res.data.some((rig) => rig?.name === "kernel") : "unknown" as const)
+            .catch(() => "unknown" as const);
+          console.error(!terminalFailure ? "Fix: resolve the kernel issue, then rerun: rig start"
+            : kernelRigKept === true
+              ? "Fix: deal with the kernel's reason above, then check its seats with `rig ps --nodes --rig kernel`. If none of them runs, "
+                + "bring them back with `rig up kernel --existing` (its rig is still there, and a kernel that already exists comes back that "
+                + "way, not with a daemon restart). If some run, that restores nothing while they do: bring back each seat that doesn't run "
+                + "with `rig launch kernel <seat>`, one seat per command. Then rerun: rig start"
+              : kernelRigKept === "unknown"
+                ? "Fix: deal with the kernel's reason above. Whether the kernel rig is still there couldn't be read: check with "
+                  + "`rig ps --nodes --rig kernel`. If it's listed and none of its seats runs, bring them back with `rig up kernel --existing`; "
+                  + "if some run, bring back each seat that doesn't run with `rig launch kernel <seat>`, one seat per command. If it isn't "
+                  + `listed, restart the daemon to boot the kernel again (${DAEMON_RESTART_HINT}). Then rerun: rig start`
+                : `Fix: deal with the kernel's reason above, then restart the daemon to boot the kernel again (${DAEMON_RESTART_HINT}), and rerun: rig start`);
           process.exitCode = 1;
           return;
         }
