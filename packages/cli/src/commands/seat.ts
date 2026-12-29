@@ -149,6 +149,9 @@ interface SeatStatusError {
   processLimits?: Record<string, unknown>;
   /** #3915: a failed handover's warnings, raised before it failed. */
   warnings?: string[];
+  /** Stop progress returned by Core when a later launch check refuses. */
+  stopPhase?: string;
+  partialEffect?: boolean;
 }
 
 interface SeatHandoverPlan {
@@ -663,6 +666,12 @@ function printHumanSwitchClient(r: SeatSwitchClientResponse): void {
 
 function printSeatError(error: SeatStatusError, fallback: string): void {
   console.error(error.message ?? error.error ?? fallback);
+  if (error.partialEffect === true) {
+    console.error(`Stop progress: ${error.stopPhase?.replaceAll("_", " ") ?? "unknown"}; terminal changes may have occurred.`);
+  }
+  if (error.partialEffect === true) {
+    console.error("Detached clients may need their terminal view reopened.");
+  }
   if (error.guidance) {
     console.error(error.guidance);
   }
@@ -2298,7 +2307,10 @@ command from current settings; launch does not replay a stored wrapper command.
 The seat launch environment and managed executable selection still apply.
 Preview is a read-only snapshot, not a reservation or a native readiness check.
 A successful preview exits 0; inspect launchable to decide whether launch is allowed.
-Unreadable tmux produces complete:false and unknown eligibility unless already blocked.
+Required startup files are checked, including inherited and culture files: missing
+files block launch; an unverifiable file gives complete:false and a warning but doesn't
+change launchable, since execution also warns and proceeds. Unknown tmux state gives
+unknown eligibility unless already blocked. Execution rechecks files before stopping anything.
 Examples:
   rig seat launch dev.impl --fresh --plan --json
   rig seat launch dev-impl@my-rig --fresh --reason "deliberate blank restart"

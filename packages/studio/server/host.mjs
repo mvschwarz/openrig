@@ -20,7 +20,7 @@ import { stripVTControlCharacters as stripVT } from "node:util";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { resolveFileReference } from "./file-reference.mjs";
 import { HOST_ID as MACHINE_ID, machineRootOf } from "./places/machinefiles.mjs";   // a paired machine's id and shared-folder id: one rule
-import { splitRosterName } from "../web/places/agents/names.mjs";
+import { splitRosterName, listedName } from "../web/places/agents/names.mjs";
 import { shownAddress } from "../web/places/agents/address.mjs";
 import { isNotSignedInBanner } from "../web/places/agents/signin-banner.mjs";
 import { displaySummary } from "./places/lib/items.mjs";
@@ -1713,15 +1713,27 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         if (conv?.state === "read" && conv.latest && !conv.all) { if (running) await wake(seat, once, conv.raw, key); continue; }
         if (runtime === "codex" && token) { acted(seat, once, key); out.push(await resume(seat, rig.rigId, x.logicalId, "Signed in on Accounts: resume an agent that was waiting for it")); continue; }
         if (runtime === "claude-code" && !(conv?.state === "none" || (conv?.state === "read" && !conv.hasUser))) continue;
-        acted(seat, once, key);   // tried once per sign-in attempt, whatever the answer: it's said once, then the Restart line is the person's
+        acted(seat, once, key);   // reserve before awaiting the preview; keep it after any dispatched or uncertain launch
         const s = encodeURIComponent(seat), body = { fresh: true, stop: true };
-        const plan = await nodeWrite("POST", `/api/seat/launch-plan/${s}`, body);
-        if (plan.body?.launchable !== true) { out.push({ seat, launched: false, why: "Core's preview didn't allow it" }); continue; }
-        // Conversation continuity: a fresh start meant to carry on asks Core for the predecessor's recap, only
-        // where Core's plan says a recap is available for this seat (its recap field: { available, runtime | reason }), so an older Core never sees
-        // an unknown field and a seat whose summary can't be built isn't promised one.
-        const recap = plan.body?.recap?.available === true ? { recap: true } : {};
-        const go = await holding(seat, () => nodeWrite("POST", `/api/seat/launch/${s}`, { ...body, ...recap, reason: "Signed in on Accounts: start an agent that was waiting for it", ...(operator ? { operator } : {}) }, 120000));
+        let previewWhy = "Core's preview didn't allow it";
+        const go = await holding(seat, async () => {
+          const plan = await nodeWrite("POST", `/api/seat/launch-plan/${s}`, body);
+          if (plan.body?.launchable !== true) {
+            // An explicit preview refusal dispatched no launch. Once its missing input is fixed, the same sign-in
+            // may try again. An unreadable preview or a lost launch reply never proves that retry is safe.
+            if (plan.body?.launchable === false) {
+              previewWhy = plan.body.blockers?.[0]?.message || previewWhy;
+              relaunchedOnce.delete(once);
+              if (seatActedAt.get(`${seat}|${runtime}`)?.attempt === key) seatActedAt.delete(`${seat}|${runtime}`);
+            }
+            return null;
+          }
+          // Conversation continuity: ask for the predecessor's recap only where Core's plan offers one, so an older
+          // Core never sees an unknown field and an unavailable summary is never promised.
+          const recap = plan.body?.recap?.available === true ? { recap: true } : {};
+          return nodeWrite("POST", `/api/seat/launch/${s}`, { ...body, ...recap, reason: "Signed in on Accounts: start an agent that was waiting for it", ...(operator ? { operator } : {}) }, 120000);
+        });
+        if (!go) { out.push({ seat, launched: false, why: previewWhy }); continue; }
         const ok = go.status >= 200 && go.status < 300 && go.body?.ok !== false;
         out.push({ seat, launched: ok });
         if (ok) launched.push({ rigId: rig.rigId, seat });
@@ -3135,7 +3147,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           ...(cfg.hiddenPeople?.length ? { hiddenPeople: [...cfg.hiddenPeople] } : {}) };
         // A network agent's listed name for Work's titles, never its address. With the connection Core's row records (its requester's or
         // its recipient's): that agent's, wherever its address is now, never whoever holds the row's address since.
-        const netName = (session, connection) => { try { const n = net?.nameFor?.(session, connection); return typeof n === "string" && n ? splitRosterName(n).name || n : null; } catch { return null; } };
+        const netName = (session, connection) => { try { const n = net?.nameFor?.(session, connection); return typeof n === "string" && n ? listedName(n, session) : null; } catch { return null; } };
         // A network agent's id in the network module, so a page can say which machine a same-named agent runs on: by the row's connection
         // when it records one (idFor; a module without it names none, never the address's holder), else by its address (matchSeats).
         const netId = (session, connection) => { try {
@@ -3206,7 +3218,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           return json(res, 200, { sent: (r?.sent ?? []).map((x) => ({ id: String(x.id), agentId: typeof x.agentId === "string" && x.agentId ? x.agentId : null,
             // The agent's address where it is now (a listed one), for the name's tooltip.
             ...(x.agentId && shownAddress(x.agentAddress) ? { agentAddress: x.agentAddress } : {}),
-            agentName: splitRosterName(String(x.agentName ?? "")).name || String(x.agentName ?? ""), agentApp: typeof x.agentApp === "string" && x.agentApp ? x.agentApp : null,
+            agentName: listedName(x.agentName, x.agentAddress), agentApp: typeof x.agentApp === "string" && x.agentApp ? x.agentApp : null,
             summary: typeof x.summary === "string" && x.summary ? x.summary : null, state: String(x.state ?? ""), at: String(x.at ?? ""), claimedAt: iso(x.claimedAt), answeredAt: iso(x.answeredAt), closureReason: typeof x.closureReason === "string" && /^[a-z_]{1,40}$/.test(x.closureReason) ? x.closureReason : null,
             ...(x.summaryTruncated === true ? { summaryTruncated: true } : {}),   // the summary was really cut
             // Named by its address alone (a row from before rows carried the agent's connection): its agentName says so too.
@@ -3517,7 +3529,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           if (rb?.fresh === true) {
             const s = encodeURIComponent(id), body = { fresh: true, stop: true };
             const plan = await nodeWrite("POST", `/api/seat/launch-plan/${s}`, body);
-            if (plan.body?.launchable !== true) return json(res, 200, { ok: false, why: "Core's preview didn't allow a new session, so nothing changed." });
+            if (plan.body?.launchable !== true) return json(res, 200, { ok: false, why: (plan.body?.launchable === false && plan.body.blockers?.[0]?.message) || "Core's preview didn't allow a new session, so nothing changed." });
             const recap = plan.body?.recap?.available === true ? { recap: true } : {};
             const go = await nodeWrite("POST", `/api/seat/launch/${s}`, { ...body, ...recap, reason: "Started a new session from Studio", ...(actor ? { operator: `${actor}@external` } : {}) }, 120000);
             nodesRecent = null; await rereadAgents(viewer);
