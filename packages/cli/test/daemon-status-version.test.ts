@@ -98,9 +98,26 @@ describe("rig daemon status — the running daemon's version beside the installe
   });
 
   it("a newer daemon than the installed one: says so, and that a restart would start the older one, with no finish line", async () => {
-    const lines = await statusLines(deps(answers(stamped(NEWER))));
-    expect(lines[1]).toBe(`  Version: the daemon runs ${NEWER} (0f0e0d0c), newer than the installed version, ${CLI_VERSION}: a restart would start the older one.`);
-    expect(lines.join("\n")).not.toContain("Finish the upgrade");
+    const none: StartupRegistration = { manager: "systemd", registered: false, name: "openrig-daemon-abc.service", startsAtLogin: "no" };
+    for (const read of [none, registration("yes")]) {
+      const lines = await statusLines(deps(answers(stamped(NEWER)), { startupRegistration: async () => read }));
+      expect(lines[1]).toBe(`  Version: the daemon runs ${NEWER} (0f0e0d0c), newer than the installed version, ${CLI_VERSION}: a restart would start the older one.`);
+      expect(lines.join("\n")).not.toContain("Finish the upgrade");
+    }
+  });
+
+  // rig daemon restart goes through the OS manager when it runs the daemon, and the manager starts what its unit or agent
+  // records: with a registration for another install, or one whose match or whole read is unknown, what a restart starts isn't
+  // known, so the line stops at the two versions.
+  it("a newer daemon where a restart may not start the installed one: the two versions, no claim about the restart", async () => {
+    const unknownMatch: StartupRegistration = { ...registration("yes"), matches: { verdict: "unknown", differences: [], reason: "its file couldn't be read" } };
+    const reads: Array<LifecycleDeps["startupRegistration"]> = [async () => registration("no"), async () => unknownMatch,
+      async () => { throw new Error("config unreadable"); }, undefined];
+    for (const startupRegistration of reads) {
+      const lines = await statusLines(deps(answers(stamped(NEWER)), { startupRegistration }));
+      expect(lines[1]).toBe(`  Version: the daemon runs ${NEWER} (0f0e0d0c), newer than the installed version, ${CLI_VERSION}.`);
+      expect(lines.join("\n")).not.toMatch(/a restart would|Finish the upgrade/);
+    }
   });
 
   it("the same version from another build: both, with no claim about which is newer", async () => {

@@ -60,23 +60,26 @@ export interface FinishContext {
   /** This machine runs the daemon read (its state file, or a local OPENRIG_URL), so a restart from here replaces it. */
   local: boolean;
   /** This home's login registration (rig daemon startup), when it was read. */
-  registration?: Pick<StartupRegistration, "manager" | "matches">;
+  registration?: Pick<StartupRegistration, "manager" | "registered" | "matches">;
 }
 
 /** The lines `rig daemon status` prints under a running daemon. Only a local daemon older than the installed version gets
- *  "finish the upgrade": a newer one would be replaced by the older, and one elsewhere isn't this install's to restart. */
+ *  "finish the upgrade": a restart could replace a newer one with the older, and one elsewhere isn't this install's to restart. */
 export function runningVersionLines(daemon: DaemonBuild | undefined, context: FinishContext, installed: InstalledBuild = INSTALLED): string[] {
   const version = runningVersion(daemon, installed);
   if (version.daemon === null) return [`  Version: unknown (the daemon didn't report it); the installed version is ${version.installed}`];
   if (version.same) return [`  Version: ${version.daemon}, the same as the installed version`];
   const order = version.same === false && context.local ? compareSemver(installed.semver, daemon!.semver) : null;
+  // `rig daemon restart` goes through the OS manager when it runs the daemon, and the manager starts what its registration
+  // records. So a restart starts the installed version only when nothing is registered or the registration matches this install.
+  const { registration } = context;
   if (order !== null && order < 0) {
-    return [`  Version: the daemon runs ${version.daemon}, newer than the installed version, ${version.installed}: a restart would start the older one.`];
+    const startsInstalled = registration !== undefined && (!registration.registered || registration.matches?.verdict === "yes");
+    return [`  Version: the daemon runs ${version.daemon}, newer than the installed version, ${version.installed}${startsInstalled ? ": a restart would start the older one" : ""}.`];
   }
   if (order === null || order === 0) return [`  Version: the daemon runs ${version.daemon}; the installed version is ${version.installed}`];
-  // `rig daemon restart` goes through the OS manager when it runs the daemon. A registration that doesn't match this install
-  // would restart what it records, so `rig daemon startup on` updates it to this install and restarts the daemon through it.
-  const { registration } = context;
+  // A registration that doesn't match this install would restart what it records, so `rig daemon startup on` updates it to
+  // this install and restarts the daemon through it.
   const kind = registration?.manager === "launchd" ? "launchd agent" : "systemd user unit";
   const finish = registration?.manager && registration.matches?.verdict === "no"
     ? `\`rig daemon startup on\`, which updates the ${kind} to this install and restarts the daemon through it`
