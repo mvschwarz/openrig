@@ -148,6 +148,28 @@ describe("context-report grant scope", () => {
       .toMatchObject({ status: 403, body: { code: "grant_scope_insufficient" } });
   });
 
+  it("refuses a context credential by default on a route added later that never opts in", async () => {
+    // A future route built on activityPrincipal's default must refuse a context grant without
+    // its author having to remember a per-route scope check: the default itself holds the line.
+    const f = grantFixture("zero");
+    expect(f.grants.activate(f.issued.grantId)).toBe(true);
+    const app = new Hono();
+    app.use("*", async (c, next) => {
+      c.set("agentActivityStore" as never, f.store as never);
+      await next();
+    });
+    app.post("/later-route", async c => {
+      const principal = (activityModule as unknown as { activityPrincipal: typeof import("../src/routes/activity.js").activityPrincipal }).activityPrincipal(
+        c, f.store, undefined);
+      if ("refused" in principal) return principal.refused;
+      return c.json({ ok: true });
+    });
+    const response = await app.request("/later-route", { method: "POST",
+      headers: { authorization: `Bearer ${f.issued.token}` } });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ code: "grant_scope_insufficient" });
+  });
+
   it("refuses the runner channel for a context credential", () => {
     const f = grantFixture("zero");
     expect(() => new RunnerChannel(f.grants, { db: f.db } as never).authenticate(f.issued.token))

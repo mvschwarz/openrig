@@ -969,7 +969,7 @@ export class SessionRegistry {
         const judgment = await this.judgeContextGrantDelivery?.(row.node_id, row.session_name);
         // An unreadable acknowledgement is not evidence a credential delivered: reconciling now could still
         // activate it on a binding match alone, granting reporting authority without a confirmed transition.
-        if (judgment !== "unknown") new ActivityGrantStore(this.db).reconcileBinding(row.node_id);
+        if (judgment !== "unknown") new ActivityGrantStore(this.db).reconcileBinding(row.node_id, { activateContextScope: true });
       }
     } catch { /* optional run attribution must not fail the late-identity fill */ }
     return true;

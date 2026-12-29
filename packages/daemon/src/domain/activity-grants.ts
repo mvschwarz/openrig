@@ -142,8 +142,13 @@ export class ActivityGrantStore {
   }
 
   /** Core's existing claimed-session commit is the staged activation point. Only an unambiguous
-   * matching launch may restore its recorded runner declaration onto that new session row. */
-  reconcileBinding(nodeId: string): void {
+   * matching launch may restore its recorded runner declaration onto that new session row.
+   *
+   * A pending context-report grant is never activated here by binding match alone: its delivery
+   * is judged separately (bindLateIdentity), which opts in with `activateContextScope`. Skipping
+   * it before the candidate count is taken also keeps it from making an otherwise-unambiguous
+   * runner match look ambiguous. */
+  reconcileBinding(nodeId: string, opts: { activateContextScope?: boolean } = {}): void {
     if (!hasActivityGrantsTable(this.db) || !this.hasRunColumns()) return;
     try { this.db.transaction(() => {
       const grants = (this.db.prepare("SELECT * FROM activity_grants WHERE node_id = ? AND run_id IS NOT NULL AND revoked_at IS NULL")
@@ -155,7 +160,8 @@ export class ActivityGrantStore {
       const generation = registry.currentOccupantTenure(nodeId)?.generationUuid;
       const candidates = grants.filter(grant => grant.binding?.pane === session.tmux_pane && grant.binding.runtime === session.runtime
         && (grant.generation === generation || (grant.activatedAt && registry.isOccupantContinuedByAdoption(nodeId, grant.generation)
-          && this.adoptionAnchorMatches(grant, session.session_name))));
+          && this.adoptionAnchorMatches(grant, session.session_name)))
+        && !(grant.scope === "context_report" && !grant.activatedAt && !opts.activateContextScope));
       if (candidates.length === 1) {
         const grant = candidates[0]!;
         if (grant.binding!.runtime !== "pi" && grant.binding!.runtime !== "omp" && session.agent_app == null && session.agent_runner == null) {
@@ -281,11 +287,16 @@ export class ActivityGrantStore {
       && evidence.evidence.observedPanePid === grant.binding.panePid && process.panePid === grant.binding.panePid;
   }
 
-  /** The grant a presented token belongs to, revoked or not, or null for any other token. */
-  authenticate(token: string | null | undefined): ActivityGrant | null {
+  /** The grant a presented token belongs to, revoked or not, or null for any other token. Scoped by
+   *  `accept` (default: runner only): a grant outside that list comes back as `scopeRefused`, not
+   *  `grant`, so every caller handles scope at compile time instead of checking it by hand afterward. */
+  authenticate(token: string | null | undefined, accept: readonly ActivityGrantScope[] = ["runner"]):
+    { grant: ActivityGrant } | { scopeRefused: ActivityGrant } | null {
     if (!token?.startsWith(TOKEN_PREFIX) || !hasActivityGrantsTable(this.db)) return null;
     const row = this.db.prepare("SELECT * FROM activity_grants WHERE token_sha256 = ?").get(sha256(token)) as Row | undefined;
-    return row ? toGrant(row) : null;
+    if (!row) return null;
+    const grant = toGrant(row);
+    return accept.includes(grant.scope) ? { grant } : { scopeRefused: grant };
   }
 
   private revokeActive(nodeId: string, reason: string, at: string): number {

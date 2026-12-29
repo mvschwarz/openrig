@@ -18,6 +18,12 @@ import { createFullTestDb } from "./helpers/test-app.js";
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup(); });
 
+// authenticate() now returns a discriminated result; tests that only care about an accepted
+// grant unwrap it here instead of repeating the narrowing at every call site.
+function authGrant(result: ReturnType<ActivityGrantStore["authenticate"]>) {
+  return result && "grant" in result ? result.grant : null;
+}
+
 function fixture() {
   const db = createFullTestDb();
   cleanups.push(() => db.close());
@@ -52,7 +58,7 @@ describe("issuing a seat activity grant", () => {
     expect(rows).toHaveLength(1);
     expect(JSON.stringify(rows)).not.toContain(issued.token);
     expect(f.grants.get(issued.grantId)).not.toHaveProperty("token");
-    expect(f.grants.authenticate(issued.token)?.grantId).toBe(issued.grantId);
+    expect(authGrant(f.grants.authenticate(issued.token))?.grantId).toBe(issued.grantId);
   });
 
   it("keeps one active grant per seat: issuing again revokes the earlier one", () => {
@@ -72,7 +78,7 @@ describe("issuing a seat activity grant", () => {
     expect(f.grants.get(issued.grantId)).toMatchObject({ revokeReason: "stopped" });
     expect(f.grants.activeForNode(f.node.id)).toBeNull();
     // A revoked grant still authenticates, so the ingress can say it was revoked.
-    expect(f.grants.authenticate(issued.token)?.revokedAt).not.toBeNull();
+    expect(authGrant(f.grants.authenticate(issued.token))?.revokedAt).not.toBeNull();
   });
 
   it("refuses an unknown seat and blank input, and knows no other token", () => {
@@ -238,6 +244,23 @@ describe("actual run grants", () => {
     expect(f.grants.standing(staged.grantId)).toBe("current");
     expect(f.grants.get(staged.grantId)?.sessionId).toBe(successor.id);
     expect(f.grants.standing(first.grantId)).toBe("revoked");
+  });
+
+  it("does not activate a staged context-report grant on a runtime-switch handover without a delivery judgment", () => {
+    const f = run();
+    const first = f.issue("first");
+    f.grants.activate(first.grantId);
+    const generation = f.sessions.reserveOccupantGeneration()!;
+    const staged = f.grants.issue({ nodeId: f.node.id, generation, issuedBy: "launch", scope: "context_report", run: {
+      runId: "staged", binding: { ...f.anchor, pane: "%2", panePid: 202 } } });
+    new SeatIdentityStore(f.db).upsert({ nodeId: f.node.id, verdict: "unconfirmed", evidenceSource: "pane_process",
+      reason: null, sessionName: "dev-guest@guest-rig", observedAt: "2999-01-01T00:00:00.000Z",
+      evidence: { registeredPane: "%1", observedPid: 101, observedPanePid: 101, observedCommand: "node", matchedLayer: null } });
+    f.db.prepare("UPDATE bindings SET tmux_pane = '%2' WHERE node_id = ?").run(f.node.id);
+    f.sessions.registerClaimedSession(f.node.id, "dev-guest@guest-rig", "handover", generation);
+    // A pending context-report grant must not be activated by binding match alone: only a judged
+    // delivery (bindLateIdentity, after its acknowledgement check) may activate it.
+    expect(f.grants.standing(staged.grantId)).toBe("pending");
   });
 
   it("preserves explicit same-pane adoption only with retained concrete process evidence", () => {
