@@ -1817,6 +1817,9 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   // Each successful press moves it on: a roster read begun before the press never shows or hides the buttons after it (its row predates
   // the lifted hold, so it would offer Reconnect again and a second press could post twice).
   let reconnectGen = 0;
+  // The page's shared roster read in flight when a press succeeded: a follow begun after the press that joins it (another reader, such as the
+  // sidebar, started it before the press) gets that read's pre-press row, so it never shows or hides the buttons either (CodeRabbit 12-29).
+  let preFlight = /** @type {Promise<any> | null} */ (null);
   const pressReconnect = async () => {
     // An agent the roster no longer lists has nothing to reconnect (its buttons are hidden; this guards a press already on its way).
     if (!current) return;
@@ -1828,6 +1831,9 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     if (signal.aborted) return;
     if (r?.ok === true) {
       reconnectGen += 1;
+      // From now on no read from before the press counts: the one in flight is marked (a read only goes out once the cached answer is past
+      // its age, so there's no fresh cached answer to reuse meanwhile; the wait below drops the cache after it).
+      preFlight = netShared.get(ctx.api)?.flight ?? null;
       // As the roster has the agent once the press is answered (renamed or re-owned while it was pending, or since the page opened), never
       // the row the page opened with. Another member's agent comes back from their computer: the words say who runs the command.
       const row = current ?? pressed;
@@ -1842,7 +1848,9 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
       if (shared) shared.at = 0;
       await followRoster().catch(() => {});
     } else {
-      for (const b of btns) { b.disabled = false; b.textContent = NWORDS.reconnect; }
+      // Ready to retry where the roster still offers it: a read while the press was pending may have stopped offering it, and the disabled
+      // buttons skipped that read (CodeRabbit 12-29), so the latest row decides now.
+      for (const b of btns) { b.disabled = false; b.textContent = NWORDS.reconnect; b.hidden = !(current && canReconnect(current)); }
       for (const said of saids) { said.hidden = false; render(html`${NWORDS.reconnectFailed(String(r?.why ?? ""))}`, said); }
     }
   };
@@ -1857,7 +1865,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   // (onRoster).
   let shownState = st.kind, onRoster = (/** @type {any} */ _now) => {};
   const followRoster = async () => {
-    const gen = reconnectGen;
+    const gen = reconnectGen, joined = netShared.get(ctx.api)?.flight ?? null;
     const l = await networkList(ctx); if (signal.aborted || l?.ok === false || (l?.why && l.stale !== true) || !Array.isArray(l?.agents)) return;
     const staleNow = l.stale === true && !!l.why;
     const notice = el.querySelector("[data-stale]");
@@ -1865,7 +1873,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     const now = l.agents.find((/** @type {any} */ x) => x.id === id);
     onRoster(now);
     // Read before a successful press: its row predates the lifted hold, so the buttons and the row Reconnect answers from stay as they are.
-    const fresh = gen === reconnectGen;
+    const fresh = gen === reconnectGen && !(joined && joined === preFlight);
     // A roster that leaves the agent out: nothing to reconnect, so both buttons go, and a press does nothing.
     if (!now) { if (fresh) { current = null; for (const b of el.querySelectorAll("[data-net-reconnect]")) b.hidden = true; } return; }
     if (fresh) {
