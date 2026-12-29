@@ -6,7 +6,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { getSelfHostId } from "./hosts/fanout-contract.js";
+import { getNetworkLocations, getSelfHostId } from "./hosts/fanout-contract.js";
 import type { RoutingReport } from "./routing-dependencies.js";
 
 /** The parent's deadline for the whole child: startup, the read, serialization and completion. It leaves room within the
@@ -20,6 +20,9 @@ export interface RoutingWorkerRequest {
   rigId?: string;
   delete?: boolean;
   selfHostId: string | null;
+  /** This computer's locations on its networks, which a route names this computer by as well as by its id. Optional: a
+   *  request without them reads only the id as this computer. */
+  networkLocations?: string[];
   /** The child measures its serialized answer in UTF-8 bytes and sends "too-large" instead of anything over this, so an
    *  oversized report is never put on the IPC channel. The parent checks again on receipt. */
   maxBytes: number;
@@ -178,7 +181,7 @@ export function runRoutingWorker(filename: string, request: { rigId?: string; de
       settle.close(code);
       finish();
     });
-    child.send({ filename, ...request, selfHostId: getSelfHostId(), maxBytes } satisfies RoutingWorkerRequest, (error) => {
+    child.send({ filename, ...request, selfHostId: getSelfHostId(), networkLocations: getNetworkLocations(), maxBytes } satisfies RoutingWorkerRequest, (error) => {
       if (error) kill();
     });
   });

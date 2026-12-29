@@ -72,6 +72,30 @@ export function resolvesToLocalHost(
   return selfId !== null && hostToken === selfId;
 }
 
+// The locations this computer has on its networks besides its own id. An account may name this computer's location on
+// its network (`dev-build@starter@mac-mini`, not `@host-1a2b3c4d`); each active enrollment keeps the one its account
+// named (network-installations.ts publishNetworkLocations), and this copy is what the address checks read, so none of
+// them touches the database. Set at boot and after every change to an enrollment's location; empty until then.
+let networkLocations: ReadonlySet<string> = new Set();
+
+/** Publish this computer's locations on its networks (the network installations store, on every change). */
+export function setNetworkLocations(locations: Iterable<string>): void {
+  networkLocations = new Set(locations);
+}
+
+/** This computer's locations on its networks, as last published: what a worker process is handed beside the self id. */
+export function getNetworkLocations(): string[] {
+  return [...networkLocations];
+}
+
+/** Whether the location part of an agent's address (`pod-seat@rig@<location>`) is this computer: its own id, or the
+ *  location an account names it by on one of its networks. Case-sensitive, as resolvesToLocalHost's self-id branch. An
+ *  empty location is no location, never this computer. */
+export function isThisMachine(location: string | undefined | null, selfId: string | null = selfHostId): boolean {
+  if (!location) return false;
+  return (selfId !== null && location === selfId) || networkLocations.has(location);
+}
+
 /** CLOSED enum (arch pin A). `unsupported-transport` is R15-2's explicit
  *  class (an SSH-declared host is never a silently thinner payload);
  *  `auth-failed` is distinct from `unreachable` because the operator fix

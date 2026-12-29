@@ -3,7 +3,7 @@
 // whole report, closed before the answer is sent, and IPC disconnected after the send completes. Here the whole request,
 // rig lookup included, is read inside that transaction, and a failure exits non-zero with nothing written anywhere.
 import Database from "better-sqlite3";
-import { setSelfHostId } from "./hosts/fanout-contract.js";
+import { setNetworkLocations, setSelfHostId } from "./hosts/fanout-contract.js";
 import { readRoutingRequest, type RoutingReadOutcome } from "./routing-dependencies.js";
 import type { RoutingWorkerRequest } from "./routing-dependencies-process.js";
 
@@ -26,6 +26,7 @@ process.once("message", (message: unknown) => {
   let outcome: RoutingReadOutcome | null = null;
   try {
     setSelfHostId(request.selfHostId);
+    setNetworkLocations(request.networkLocations ?? []);
     outcome = read(request);
   } catch {
     outcome = null;

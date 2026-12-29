@@ -42,7 +42,7 @@ import { NetworkBindingError, NetworkBindingStore, type NetworkBinding } from ".
 import { networkRequestRecordedAs, originateNetworkRequest, type NetworkRequestDeps } from "../domain/network/network-requests.js";
 import type { HubConnect } from "../domain/network/hub-client.js";
 import { OPENRIG_HOME } from "../openrig-compat.js";
-import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
+import { getSelfHostId, isThisMachine, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
 import { remoteJsonRequest } from "../domain/hosts/remote-daemon-http.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
 import { DEFAULT_QUEUE_WAIT_MAX_SECONDS, isQueueWaitCeiling, QUEUE_WAIT_MAX_SECONDS_KEY } from "../queue-wait-settings.js";
@@ -996,6 +996,9 @@ export function queueRoutes(opts: {
       }
     }
     if (resolvesToLocalHost(input.hostId, getSelfHostId())) return { kind: "pass" };
+    // A location an account names this computer by on its network is this computer too: the write goes on as one to this
+    // machine's id, so every check after this one reads it as local.
+    if (isThisMachine(input.hostId)) return { kind: "pass", ...(getSelfHostId() ? { hostId: getSelfHostId()! } : {}) };
     // --host is the explicit transport selector: it routes to that registry host, and nothing here refuses or reroutes it.
     if (explicit) return { kind: "pass" };
     // The request's one registry read, shared with the forward that follows (withOneRegistryRead), so the route chosen here and
@@ -1939,7 +1942,7 @@ export function queueRoutes(opts: {
       const forwarded = (body.tags ?? []).includes(CROSS_HOST_TAG);
       // A session naming another host than this one (a create through a loopback tunnel, say) isn't this host's own.
       const namedHost = transportSenderSession(c)?.split("@")[2];
-      const provenLocal = fromLocalClient(c) && !forwarded && !!transportSenderSession(c) && !(namedHost && namedHost !== getSelfHostId());
+      const provenLocal = fromLocalClient(c) && !forwarded && !!transportSenderSession(c) && !(namedHost && !isThisMachine(namedHost));
       // The order is a named route, then the work the caller holds, then a fallback the caller asks for: `self`
       // takes its own address when that's an agent's queue address and no person's (a front door's seat, which lists its
       // items). For a proven local create; or for a sender naming another host, with a known origin, which can't be a seat
@@ -1947,7 +1950,7 @@ export function queueRoutes(opts: {
       // create with a bare sender could name another team's same-named seat here, so it gets none. Anything else leaves the
       // create with no route, as before; the fallback never refuses.
       const senderHost = splitRoute(sourceSession).host;
-      const namesAnotherHost = !!senderHost && senderHost !== getSelfHostId() && c.req.header(ORIGIN_UNKNOWN_HEADER) !== "true";
+      const namesAnotherHost = !!senderHost && !isThisMachine(senderHost) && c.req.header(ORIGIN_UNKNOWN_HEADER) !== "true";
       if (requestedRoute === undefined && !route && body.returnRouteFallback === "self" && (provenLocal || namesAnotherHost) && isRouteAddress(sourceSession)) {
         let person = true;
         try { person = repo.isHumanDestination(sourceSession); } catch { /* unreadable registry: no fallback */ }
@@ -1991,7 +1994,7 @@ export function queueRoutes(opts: {
       const originUnknown = c.req.header(ORIGIN_UNKNOWN_HEADER) === "true";
       const pushSender: PushSender = { hostId: createSender, provenLocal: provenLocal && !originUnknown,
         localCaller: fromLocalCaller(c) && !forwarded && !originUnknown
-          && !(sessionHost && sessionHost !== getSelfHostId()),
+          && !(sessionHost && !isThisMachine(sessionHost)),
         selfHostId: getSelfHostId(), digest: pushDigest, keepsId: lateAnswerRecipient !== undefined };
       // A reply or lineage id from a known sender names that sender's own item: through its receipt when the item moved to
       // another id here. A receipt whose item is gone links nothing (another row may hold the id), and the reply arrives

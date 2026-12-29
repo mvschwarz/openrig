@@ -212,9 +212,10 @@ it("connect lists the seat by its own name with this machine's id as its host, a
   c.rigs.addEdge(c.rigs.listRigs().find((r) => r.name === "lab")!.id, alpha, beta, "delegates_to");
   const enrolled = await enroll(c);
   const made = await c.store.connect(c.bindings, { session: "dev-alpha@lab" });
-  // The first list: the seat by its own name, this machine's id as instance and host, its name for display only, and
+  // The first list: the seat by its own name, this machine's id as instance and host, that the account may name this
+  // computer's location on its network instead (locations: 1), its name for display only, and
   // the lead (dev-alpha@lab delegates to dev-beta@lab) by its own name too, and what the seat runs, by that name.
-  expect(account.bodies[0]).toEqual({ instance: "host-a", host: "host-a", hostLabel: "lab-box-1", participants: [{ local: "dev-alpha@lab" }], leads: ["dev-alpha@lab"],
+  expect(account.bodies[0]).toEqual({ instance: "host-a", host: "host-a", locations: 1, hostLabel: "lab-box-1", participants: [{ local: "dev-alpha@lab" }], leads: ["dev-alpha@lab"],
     runtimes: { "dev-alpha@lab": "claude-code" } });
   // Connect is synchronous: the binding is stored, active, with the ids the account answered, before it returns.
   expect(c.bindings.get(made.id)).toMatchObject({ state: "active", nodeId: alpha, localSession: "dev-alpha@lab", hubUrl: MCP, hubSeat: "dev-alpha@lab@host-a",
@@ -223,7 +224,7 @@ it("connect lists the seat by its own name with this machine's id as its host, a
 
   const second = await c.store.connect(c.bindings, { session: "dev-beta@lab" });
   // A seat already listed is sent with its connection; the new one by name alone.
-  expect(account.bodies[1]).toEqual({ instance: "host-a", host: "host-a", hostLabel: "lab-box-1",
+  expect(account.bodies[1]).toEqual({ instance: "host-a", host: "host-a", locations: 1, hostLabel: "lab-box-1",
     participants: [{ local: "dev-alpha@lab", connection: "con_1" }, { local: "dev-beta@lab" }], leads: ["dev-alpha@lab"],
     runtimes: { "dev-alpha@lab": "claude-code", "dev-beta@lab": "claude-code" } });
   expect(second).toMatchObject({ hubSeat: "dev-beta@lab@host-a", connectionId: "con_2", networkId: "net7f3a9c", participantName: "dev-beta@lab" });
@@ -302,7 +303,7 @@ it("an answered address that isn't the seat's own name at this machine's id is r
   account.rewrite = (answer) => ({ ...answer, participants: answer.participants.map((p) => (p.hubSeat ? { ...p, hubSeat: `${p.local}@host-b` } : p)) });
   const refused = await refusal(c.store.connect(c.bindings, { session: "dev-alpha@lab" }));
   expect(refused).toMatchObject({ code: "account_unexpected", status: 502 });
-  expect(refused.message).toBe("The account answered the address dev-alpha@lab@host-b for dev-alpha@lab, but this seat's address is dev-alpha@lab@host-a: its own name at this machine's id. Nothing was stored.");
+  expect(refused.message).toBe("The account answered the address dev-alpha@lab@host-b for dev-alpha@lab, but this seat's address is dev-alpha@lab@host-a: its own name at this computer's location on the network. Nothing was stored.");
   expect(c.bindings.list()).toEqual([]);
   expect(account.bodies.map((b) => b.participants)).toEqual([[{ local: "dev-alpha@lab" }], []]);
   expect(account.byConnection("con_1")!.state).toBe("revoked");
@@ -316,7 +317,7 @@ it("a taken address is refused in the network's words, naming this machine's id:
   account.participants.push({ installation: "inst-other", connection: "con_other", previous: null, address: "dev-alpha@lab@host-a", state: "connected" });
   const refused = await refusal(c.store.connect(c.bindings, { session: "dev-alpha@lab" }));
   expect(refused).toMatchObject({ code: "address_taken", status: 409 });
-  expect(refused.message).toBe("The network refused dev-alpha@lab: dev-alpha@lab@host-a is already taken on this network. Another machine on this network has this machine's id (host-a), so their seats would share addresses. No binding was made.");
+  expect(refused.message).toBe("The network refused dev-alpha@lab: dev-alpha@lab@host-a is already taken on this network. Another computer on this network has this computer's location (host-a), so their seats would share addresses. No binding was made.");
   expect(c.bindings.list()).toEqual([]);
 });
 
@@ -364,7 +365,7 @@ it("at the start-time list, a binding from before 0.8.2 is sent once by the name
   request.run("q-settled", id, alpha, MCP, "hub-settled", "2026-12-02T00:00:00.000Z");
 
   expect(await c.store.resync(c.bindings)).toEqual({ resynced: [enrolled.id], problems: [] });
-  expect(account.bodies.at(-1)).toEqual({ instance: "host-a", host: "host-a", hostLabel: "lab-box-1", participants: [{ local: "dev-alpha@lab", previous: "alpha" }], leads: [],
+  expect(account.bodies.at(-1)).toEqual({ instance: "host-a", host: "host-a", locations: 1, hostLabel: "lab-box-1", participants: [{ local: "dev-alpha@lab", previous: "alpha" }], leads: [],
     runtimes: { "dev-alpha@lab": "claude-code" } });
   expect(c.bindings.get(id)).toMatchObject({ id, state: "active", hubSeat: "dev-alpha@lab@host-a", connectionId: "con_alex", networkId: "net7f3a9c", participantName: "dev-alpha@lab" });
   // Settled ones too, so a same-id retry of one is read as that request. Red before: q-settled kept no connection.
@@ -478,7 +479,7 @@ it("the kernel's three seats on two computers on one network: each joins as its 
   await enroll(three);
   const refused = await refusal(three.store.connect(three.bindings, { session: "advisor-lead@kernel" }));
   expect(refused).toMatchObject({ code: "address_taken", status: 409 });
-  expect(refused.message).toContain("Another machine on this network has this machine's id (host-1a2b3c4d)");
+  expect(refused.message).toContain("Another computer on this network has this computer's location (host-1a2b3c4d)");
   expect(three.bindings.list()).toEqual([]);
   expect(one.bindings.active().map((b) => b.hubSeat).sort()).toEqual(["advisor-lead@kernel@host-1a2b3c4d", "operator-agent@kernel@host-1a2b3c4d", "queue-worker@kernel@host-1a2b3c4d"]);
 });
@@ -611,7 +612,7 @@ describe("an entry sent by the name it had before 0.8.2", () => {
     await c.store.resync(c.bindings);
     // Red before: the refusal ended the binding and removed its credential.
     expect(c.bindings.get(id)).toMatchObject({ ...asItWas,
-      lastError: "The network refused dev-alpha@lab: dev-alpha@lab@host-a is already taken on this network. Another machine on this network has this machine's id (host-a), so their seats would share addresses. Nothing was changed here." });
+      lastError: "The network refused dev-alpha@lab: dev-alpha@lab@host-a is already taken on this network. Another computer on this network has this computer's location (host-a), so their seats would share addresses. Nothing was changed here." });
     expect(readNetworkCredential(c.home, id)).toBe("tok-before");
   });
 
@@ -637,7 +638,7 @@ describe("an entry sent by the name it had before 0.8.2", () => {
     await c.store.resync(c.bindings);
     // Red before: revived at host-b's address on con_revived with the new key, and the key it held removed.
     expect(c.bindings.get(id)).toMatchObject({ ...asItWas, credentialRevision: 0,
-      lastError: "The account answered the address dev-alpha@lab@host-b for dev-alpha@lab, but this seat's address is dev-alpha@lab@host-a: its own name at this machine's id. Nothing was stored." });
+      lastError: "The account answered the address dev-alpha@lab@host-b for dev-alpha@lab, but this seat's address is dev-alpha@lab@host-a: its own name at this computer's location on the network. Nothing was stored." });
     expect(readNetworkCredential(c.home, id)).toBe("tok-before");
   });
 

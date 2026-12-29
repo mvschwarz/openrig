@@ -205,6 +205,65 @@ describe("the read in the exporter's rounds", () => {
     expect(exp.directoryNetworks()).toMatchObject([{ networkId: "net-1", state: "fresh", machines: [{ id: SELF, self: true }, { id: "host-b" }] }]);
   });
 
+  it("a new name for this computer in the directory (renamed on the account) lists its participants again, once; the first read only remembers it", async () => {
+    const account = new Account();
+    const { store } = await enrolled(account);
+    const relisted: string[] = [];
+    const exp = new FleetInventoryExporter({
+      installations: store, directory: new MachineDirectory({ now, directoryFile: join(home, "none.json") }), coreVersion: () => "0.7.53",
+      readLocal: async () => ({ status: 200, body: [] }), loadRegistry: () => ({ ok: true, registry: { hosts: [], pullReceivers: [] } }),
+      activeBindings: () => [], selfHostId: () => SELF, now, timeoutMs: 500,
+      identities: { refreshRuntimes: async () => "none" as const, relist: async (installation) => { relisted.push(installation.id); return { resynced: [installation.id], problems: [] }; } },
+    });
+    account.machines = () => ({ status: 200, json: answer([machine(SELF, { self: true, displayName: "Computer 1" })]) });
+    await exp.round();
+    expect(relisted).toEqual([]);
+    clock += 300_000;
+    await exp.round();
+    expect(relisted).toEqual([]);   // same name: nothing to do
+    clock += 300_000;
+    account.machines = () => ({ status: 200, json: answer([machine(SELF, { self: true, displayName: "Mac mini" })]) });
+    await exp.round();
+    expect(relisted).toHaveLength(1);
+    clock += 300_000;
+    await exp.round();
+    expect(relisted).toHaveLength(1);   // once per rename
+  });
+
+  it.each(["throws", "unconfirmed", "problem"])("a rename whose relist %s retries on the next directory refresh, then settles once", async (failure) => {
+    const account = new Account();
+    const { store } = await enrolled(account);
+    const logs: string[] = [], calls: string[] = [];
+    const exp = new FleetInventoryExporter({
+      installations: store, directory: new MachineDirectory({ now, directoryFile: join(home, "none.json") }), coreVersion: () => "0.7.53",
+      readLocal: async () => ({ status: 200, body: [] }), loadRegistry: () => ({ ok: true, registry: { hosts: [], pullReceivers: [] } }),
+      activeBindings: () => [], selfHostId: () => SELF, now, timeoutMs: 500, log: (line) => logs.push(line),
+      identities: { refreshRuntimes: async () => "none" as const, relist: async (installation) => {
+        calls.push(installation.id);
+        if (calls.length === 1) {
+          if (failure === "throws") throw new Error("temporary account error");
+          return { resynced: failure === "problem" ? [installation.id] : [], problems: [`${installation.id} (Lab): temporarily unavailable`] };
+        }
+        return { resynced: [installation.id], problems: [] };
+      } },
+    });
+    account.machines = () => ({ status: 200, json: answer([machine(SELF, { self: true, displayName: "Old name" })]) });
+    await exp.round();
+    expect(calls).toEqual([]);
+    account.machines = () => ({ status: 200, json: answer([machine(SELF, { self: true, displayName: "New name" })]) });
+    clock += 300_000;
+    await exp.round();
+    expect(calls).toHaveLength(1);
+    expect(logs.some((line) => line.includes("its participants listed again"))).toBe(false);
+    clock += 300_000;
+    await exp.round();
+    expect(calls).toHaveLength(2);
+    expect(logs.filter((line) => line.includes("its participants listed again"))).toHaveLength(1);
+    clock += 300_000;
+    await exp.round();
+    expect(calls).toHaveLength(2);
+  });
+
   it("reads again only when due; a refusal that says the enrollment is over waits for a renewal (a kick)", async () => {
     const account = new Account();
     const { store, installation } = await enrolled(account);

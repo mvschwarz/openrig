@@ -37,6 +37,9 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
   const db = (c: Context) => (c.get("rigRepo" as never) as RigRepository).db;
   const store = (c: Context) => new NetworkBindingStore(db(c), home);
   const installations = (c: Context) => new NetworkInstallationStore(db(c), home, { fetch: opts?.accountFetch, selfHostId: opts?.selfHostId ?? getSelfHostId, timeoutMs: opts?.accountTimeoutMs,
+    // What the store changes or ignores on its own (an answer it couldn't store, a location a network doesn't take) is said
+    // in the daemon's log, as the connector's store says it.
+    log: (line) => console.log(`[network] ${line}`),
     onBindingEnded: (ended) => {
       const queueRepo = c.get("queueRepo" as never) as QueueRepository | undefined;
       if (queueRepo) noteEndedBindingRequests({ db: db(c), queueRepo }, ended, (line) => console.warn(`[network] ${line}`));
@@ -101,14 +104,14 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
       if (body.hubUrl === undefined && body.token === undefined) {
         // A seat joins an account's network as its own name, so there's no other name to give.
         if (body.participantName !== undefined || body.hubSeat !== undefined) {
-          throw new NetworkBindingError("name_not_chosen", "A seat connects through the account as its own name, so there's no participant name to give: run rig network connect <seat> without --as. Its address on the network is its name at this machine's id.");
+          throw new NetworkBindingError("name_not_chosen", "A seat connects through the account as its own name, so there's no participant name to give: run rig network connect <seat> without --as. Its address on the network is its name at this computer's location on the network.");
         }
         // With the enrollment it went through, as status shows it, so a choice made without a selector is visible.
         const enrolled = installations(c);
         const binding = await enrolled.connect(store(c), { session: body.session, network: body.network });
         return c.json({ ...binding, network: enrolled.networkOf(binding) }, 201);
       }
-      // The address the hub assigned is checked as the account's answer is: the seat's own name at this machine's id.
+      // The address the hub assigned is checked as the account's answer is: the seat's own name at this computer's location.
       const bindings = store(c);
       const problem = directAddressProblem(db(c), bindings.freeSeat(body.session).nodeId, body.hubSeat, (opts?.selfHostId ?? getSelfHostId)());
       if (problem) throw new NetworkBindingError("address_not_this_seat", problem, 400);

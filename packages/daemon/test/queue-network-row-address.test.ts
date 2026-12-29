@@ -16,7 +16,7 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { NetworkBindingStore } from "../src/domain/network/network-bindings.js";
 import { HubError, type HubConnect, type HubItem, type HubSession } from "../src/domain/network/hub-client.js";
 import { queueRoutes } from "../src/routes/queue.js";
-import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
+import { setNetworkLocations, setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import type { HostRegistry } from "../src/domain/hosts/hosts-registry-reader.js";
 import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
@@ -109,6 +109,7 @@ describe("the queue write route and the network address", () => {
   });
   afterEach(() => {
     setSelfHostId(null);
+    setNetworkLocations([]);
     db.close();
     rmSync(home, { recursive: true, force: true });
   });
@@ -172,6 +173,28 @@ describe("the queue write route and the network address", () => {
     expect(await res.json()).toMatchObject({ error: "held", message: expect.stringContaining(`${SENDER} can't join the network: it isn't in a pod`) });
     expect(hub.creates).toEqual([]);
     expect(items()).toBe(before);
+  });
+
+  // An account may name this computer's location on its network, and a seat's address there is at it: one written from
+  // this same computer is this computer's seat, never the network's or a registered host's.
+  it("a create to an agent at a location an account names this computer by stays on this machine, from a seat on a network", async () => {
+    setNetworkLocations(["mac-mini"]);
+    connect(SENDER);
+    const res = await create({ destinationSession: OTHER_SEAT, hostId: "mac-mini", qitemId: "req-here" });
+    expect(res.status).toBe(201);
+    expect(repo.getById("req-here")).toMatchObject({ sourceSession: SENDER, destinationSession: OTHER_SEAT, state: "pending" });
+    expect(hub.creates).toEqual([]);
+    expect(forwarded).toEqual([]);
+  });
+
+  it.each(VERBS)("a %s to an agent at this computer's location on the network is a handoff here", async (verb) => {
+    setNetworkLocations(["mac-mini"]);
+    connect(SENDER);
+    const qitemId = await work();
+    const res = await post(`/${qitemId}/${verb}`, { toSession: OTHER_SEAT, hostExplicit: false, hostId: "mac-mini", nudge: false });
+    expect(res.status).toBeLessThan(300);
+    expect(hub.creates).toEqual([]);
+    expect(forwarded).toEqual([]);
   });
 
   it("a create to an agent at a location no host here has goes to the network through the sender's own binding, as a network request", async () => {

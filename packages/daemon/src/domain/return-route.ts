@@ -3,7 +3,7 @@
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import { isHumanSeatSessionRef, parseSessionName } from "./session-name.js";
-import { getSelfHostId } from "./hosts/fanout-contract.js";
+import { isThisMachine } from "./hosts/fanout-contract.js";
 import { CONVERSATION_KEY_TAG_PREFIX } from "../conversation-key-surface.js";
 
 /** How a row's return route was established:
@@ -104,11 +104,11 @@ export function splitRoute(route: string): { address: string; host: string | nul
   return parts.length === 3 ? { address: `${parts[0]}@${parts[1]}`, host: parts[2]! } : { address: route, host: null };
 }
 
-/** A route's address when the conversation is on this host; null when it names another host, which this daemon doesn't
- *  deliver to. */
+/** A route's address when the conversation is on this host (its location is this machine's id, or a location this
+ *  computer has on its networks); null when it names another host, which this daemon doesn't deliver to. */
 export function routeOnThisHost(route: string): string | null {
   const { address, host } = splitRoute(route);
-  return host === null || host === getSelfHostId() ? address : null;
+  return host === null || isThisMachine(host) ? address : null;
 }
 
 /** An agent conversation's queue address (member@rig, or member@rig@host carried from another host). A person's address

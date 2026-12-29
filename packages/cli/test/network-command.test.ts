@@ -186,14 +186,14 @@ it("with --hub, --as is the address the hub assigned: required, and refused by t
   await cli({ "/tok": "tok-abc" }).parseAsync(["node", "rig", "network", "connect", SEAT, ...hub]);
   expect(process.exitCode).toBe(1);
   // One spelling of an address wherever a person reads it. Red before: these words said pod-member@rig@<this machine's id>.
-  expect(String(err.mock.calls.at(-1)?.[0])).toBe("With --hub, give --as <address>: the seat's address the hub assigned, pod-seat@rig@location, where the location is this machine's id.");
+  expect(String(err.mock.calls.at(-1)?.[0])).toBe("With --hub, give --as <address>: the seat's address the hub assigned, pod-seat@rig@location, at this computer's location on the network.");
   expect(posts).toEqual([]);
   // A participant name of the old shape, or an address at another machine, isn't this seat's address.
   for (const given of ["alex@team", "dev-impl@lab@host-b"]) {
     process.exitCode = undefined;
     await cli({ "/tok": "tok-abc" }).parseAsync(["node", "rig", "network", "connect", SEAT, "--as", given, ...hub]);
     expect(process.exitCode).toBe(1);
-    expect(String(err.mock.calls.at(-1)?.[0])).toBe(`'${given}' isn't this seat's address on the network: a seat joins as its own name at this machine's id, ${OWN}. Connect with --as ${OWN}, the address the hub must have assigned it. (address_not_this_seat)`);
+    expect(String(err.mock.calls.at(-1)?.[0])).toBe(`'${given}' isn't this seat's address on the network: a seat joins as its own name at this computer's location on the network, ${OWN}. Connect with --as ${OWN}, the address the hub must have assigned it. (address_not_this_seat)`);
   }
   expect((await app.request("/api/network/bindings").then((r) => r.json()) as { bindings: unknown[] }).bindings).toHaveLength(0);
 });
@@ -202,7 +202,7 @@ it("through the account, a seat joins as its own name: --as is refused before an
   const err = vi.spyOn(console, "error").mockImplementation(() => {});
   await cli().parseAsync(["node", "rig", "network", "connect", SEAT, "--as", "alpha"]);
   expect(process.exitCode).toBe(1);
-  expect(String(err.mock.calls.at(-1)?.[0])).toBe(`Through the account, a seat joins the network as its own name, so there's no name to give: run rig network connect ${SEAT} without --as. Its address is its name at this machine's id.`);
+  expect(String(err.mock.calls.at(-1)?.[0])).toBe(`Through the account, a seat joins the network as its own name, so there's no name to give: run rig network connect ${SEAT} without --as. Its address is its name at this computer's location on the network.`);
   expect(posts).toEqual([]);
 });
 
@@ -255,7 +255,7 @@ it("enrolls with the account page's code, connects a seat by name through it, an
   const err = vi.spyOn(console, "error").mockImplementation(() => {});
   await cli().parseAsync(["node", "rig", "network", "enroll", "ec1.page", "--site", "https://account.example"]);
   expect(process.exitCode).toBeUndefined();
-  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/^Enrolled at https:\/\/account\.example\/ as installation lab \(neti-[0-9a-f]{20}\)\nFleet inventory: not shared unless you choose to[^\n]*\nConnect a seat with rig network connect <seat>: it joins as its own name at this machine's id\.$/);
+  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/^Enrolled at https:\/\/account\.example\/ as installation lab \(neti-[0-9a-f]{20}\)\nFleet inventory: not shared unless you choose to[^\n]*\nConnect a seat with rig network connect <seat>: it joins as its own name at this computer's location on the network\.$/);
 
   await cli().parseAsync(["node", "rig", "network", "connect", SEAT, "--hub", "https://hub.example/mcp", "--as", OWN]);
   expect(process.exitCode).toBe(1);

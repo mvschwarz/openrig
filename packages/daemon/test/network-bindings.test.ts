@@ -424,7 +424,7 @@ describe("network bindings", () => {
         const res = await post(to, "/api/network/bindings", { session, hubUrl: "https://hub.example/mcp", token: "tok-9", ...(hubSeat === undefined ? {} : { hubSeat }) });
         return { status: res.status, body: await res.json() as { error: string; message: string } };
       };
-      const remedy = `a seat joins as its own name at this machine's id, ${HUB_SEAT}. Connect with --as ${HUB_SEAT}, the address the hub must have assigned it.`;
+      const remedy = `a seat joins as its own name at this computer's location on the network, ${HUB_SEAT}. Connect with --as ${HUB_SEAT}, the address the hub must have assigned it.`;
       const RULE = "A seat's name on a network is pod-seat@rig with exactly one dash: its pod and its member are each lowercase letters and digits only (a-z, 0-9), and its rig is letters, digits, dashes and underscores, at most 128 characters in all.";
       for (const [given, words] of [
         ["dev-impl@lab@host-5e6f7a8b", `'dev-impl@lab@host-5e6f7a8b' isn't this seat's address on the network: ${remedy}`],
@@ -433,7 +433,7 @@ describe("network bindings", () => {
         ["dev-impl@lab", `'dev-impl@lab' isn't this seat's address on the network: ${remedy}`],
         ["alex@team", `'alex@team' isn't this seat's address on the network: ${remedy}`],
         // Red before: "No address isn't this seat's address on the network: ...".
-        [undefined, `No address was given. A seat joins as its own name at this machine's id, ${HUB_SEAT}: connect with --as ${HUB_SEAT}.`],
+        [undefined, `No address was given. A seat joins as its own name at this computer's location on the network, ${HUB_SEAT}: connect with --as ${HUB_SEAT}.`],
       ] as const) {
         expect(await refusal(given)).toEqual({ status: 400, body: { error: "address_not_this_seat", message: words } });
       }
@@ -458,7 +458,7 @@ describe("network bindings", () => {
     it("without a hub URL or token the connect goes through the account as the seat's own name: a participant name or an address given there is refused, and nothing is sent", async () => {
       podSeat("dev", "impl");
       const a = app();
-      const words = "A seat connects through the account as its own name, so there's no participant name to give: run rig network connect <seat> without --as. Its address on the network is its name at this machine's id.";
+      const words = "A seat connects through the account as its own name, so there's no participant name to give: run rig network connect <seat> without --as. Its address on the network is its name at this computer's location on the network.";
       for (const body of [{ session: "dev-impl@lab", participantName: "alex" }, { session: "dev-impl@lab", hubSeat: HUB_SEAT }]) {
         const res = await post(a, "/api/network/bindings", body);
         expect(res.status).toBe(400);

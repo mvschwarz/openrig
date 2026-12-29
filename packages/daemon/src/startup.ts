@@ -141,6 +141,7 @@ import { DaemonLifecycleStore } from "./domain/daemon-lifecycle-store.js";
 import { randomUUID } from "node:crypto";
 import { homeInstanceId } from "./home-instance-id.js";
 import { setSelfHostId, setSelfHostIdSource } from "./domain/hosts/fanout-contract.js";
+import { publishNetworkLocations } from "./domain/network/network-installations.js";
 import { UpCommandRouter } from "./domain/up-command-router.js";
 import { RigTeardownOrchestrator } from "./domain/rig-teardown.js";
 import { ResumeMetadataRefresher } from "./domain/resume-metadata-refresher.js";
@@ -450,6 +451,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // Slice 14 §2c — derived from the SAME candidate the reconcile just used, so the two can never
   // disagree, and computed here rather than per request (see fanout-contract).
   setSelfHostIdSource(deriveSelfHostIdSource(selfHost.hostId, hostNameCandidate));
+  // The locations accounts name this computer by on its networks, which address checks read beside the id.
+  publishNetworkLocations(db);
 
   // P7 — the daemon's LIFECYCLE record (distinct from the 059 identity record).
   // A new boot mints a fresh epoch, stamps started_at, and clears any prior run's
@@ -3846,7 +3849,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     deps.fleetInventory = new FleetInventoryExporter({
       installations: installationStore,
       // Each enrollment's seat runtimes, in the same rounds, shared or not: sent again only when they changed.
-      identities: { refreshRuntimes: (installation) => installationStore.refreshRuntimes(bindings, installation) },
+      identities: { refreshRuntimes: (installation) => installationStore.refreshRuntimes(bindings, installation),
+        // A rename on the account (seen in the directory read) lists the participants again, so their addresses follow it.
+        relist: (installation) => installationStore.resync(bindings, installation.id) },
       // Each enrollment's machine directory, read in the same rounds, shared or not; a provided directory file is read too.
       directory: new MachineDirectory(),
       activeBindings: () => bindings.active(),

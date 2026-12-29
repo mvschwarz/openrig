@@ -16,7 +16,8 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
 import { readNetworkCredential, readPrivateToken } from "../src/domain/network/network-bindings.js";
 import { NetworkBindingStore } from "../src/domain/network/network-bindings.js";
-import { NetworkInstallationStore, networkInstallationKeyFile, type AccountFetch } from "../src/domain/network/network-installations.js";
+import { directAddressProblem, NetworkInstallationStore, networkInstallationKeyFile, type AccountFetch } from "../src/domain/network/network-installations.js";
+import { isThisMachine, setNetworkLocations } from "../src/domain/hosts/fanout-contract.js";
 import { networkRoutes } from "../src/routes/network.js";
 import { NETWORK_INSTRUCTIONS_TAG, networkInstructionsKey } from "../src/domain/network/network-instructions.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
@@ -92,6 +93,15 @@ class FakeAccount {
   delayMs = 0;
   /** After this many applied lists, the account goes down. */
   downAfterPuts: number | null = null;
+  /** An account that names this computer's location on its network: the top-level `location` of each answer to a list
+   *  (undefined: none, as an account that doesn't name one answers), and the location its addresses are at (null: the
+   *  `host` the list sent). */
+  answerLocation: unknown = undefined;
+  addressAt: string | null = null;
+  /** The `installation.location` an enroll's answer names (undefined: none). */
+  enrollLocation: unknown = undefined;
+  /** Each participant list's `locations`, as it was sent. */
+  readonly locationsSent: unknown[] = [];
 
   /** The owner removed this installation on the account page. */
   forget(): void { this.instance = null; }
@@ -110,7 +120,7 @@ class FakeAccount {
     if (this.stallNext) { this.stallNext = false; await new Promise((_resolve, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true })); }
     const path = new URL(url).pathname;
     const body = JSON.parse(init.body!) as { code?: string; instance?: string; host?: string; name?: string; display_name?: string; participants?: Sent[]; leads?: string[];
-      runtimes?: Record<string, string> };
+      runtimes?: Record<string, string>; locations?: unknown };
     const reply = (status: number, json: unknown) => ({ status, json: async () => json });
     if (path === "/api/connector/enroll" && init.method === "POST") {
       if (this.used.has(body.code!)) return reply(409, { error: "code_not_current" });
@@ -122,7 +132,8 @@ class FakeAccount {
       this.enrollments++;
       this.key = `${KEY}${this.enrollments}`;
       this.connections = new Map();
-      return reply(200, { installation: { id: `inst-${this.enrollments}`, name: "lab" }, key: this.key, network: NETWORK });
+      return reply(200, { installation: { id: `inst-${this.enrollments}`, name: "lab", ...(this.enrollLocation !== undefined ? { location: this.enrollLocation } : {}) },
+        key: this.key, network: NETWORK });
     }
     if (path === "/api/connector/identities" && init.method === "PUT") {
       if (init.headers.Authorization !== `Bearer ${this.key}` || body.instance !== this.instance) return reply(401, { error: "not_enrolled" });
@@ -141,12 +152,13 @@ class FakeAccount {
       expect(body.host).toBe(body.instance);
       if (this.dropFails > 0) { this.dropFails--; return reply(409, { error: "drop_failed" }); }
       this.puts.push(list);
+      this.locationsSent.push(body.locations);
       this.leadLists.push(body.leads);
       this.runtimeLists.push(body.runtimes);
       const kept = new Set<string>();
       const participants = list.map((entry) => {
         const local = entry.local!;
-        const address = `${local}@${body.host}`;
+        const address = `${local}@${this.addressAt ?? body.host}`;
         if (this.taken.has(address)) return { local, refused: "address_taken", message: `${address} is already taken on this network`, holder: address };
         // A seat sent by its connection moves to the name it's sent as now; one sent without, still listed under that
         // name (an earlier answer was lost), is that same participant, with no new bearer.
@@ -167,7 +179,7 @@ class FakeAccount {
       for (const [connection, p] of this.connections) if (!kept.has(connection)) p.state = "revoked";
       if (this.downAfterPuts !== null && this.puts.length >= this.downAfterPuts) this.down = true;
       if (this.loseNext) { this.loseNext = false; throw new Error("socket hang up"); }
-      return reply(200, { participants, mcp: this.mcp, network: NETWORK });
+      return reply(200, { participants, mcp: this.mcp, network: NETWORK, ...(this.answerLocation !== undefined ? { location: this.answerLocation } : {}) });
     }
     return reply(404, { error: "not_found" });
   };
@@ -213,6 +225,126 @@ const connect = (session: string) => post("/bindings", { session });
 const replace = () => post("/installations", { code: "ec1.next", site: "https://account.example", replace: true });
 const status = async () => (await (await app.request("/api/network/bindings")).json()) as {
   bindings: Array<{ id: string; state: string; accountRemoval: string | null; accountRemovedAt: string | null }>; installations: Array<{ installationId: string }> };
+
+describe("the location an account names this computer by on its network", () => {
+  // An account may name this computer's location on its network, so a seat's address there reads `dev-a@lab@mac-mini`
+  // instead of `dev-a@lab@host-a`. Each list says the account may (`locations: 1`); an account that does answers every
+  // address at that location and says it as `location`; one that doesn't answers no location, and the addresses stay at
+  // this machine's id, as before.
+  afterEach(() => setNetworkLocations([]));
+  type Enrolled = { id: string; location: string | null };
+  const enrolled = async () => (await status()).installations as unknown as Enrolled[];
+  const addresses = async () => ((await status()).bindings as unknown as Array<{ localSession: string; hubSeat: string; state: string }>)
+    .filter((b) => b.state === "active").map((b) => [b.localSession, b.hubSeat]);
+  const names = (location: string) => { account.answerLocation = location; account.addressAt = location; };
+  /** A store as the daemon's own makes one, saying what it ignores in `logged`. */
+  const logged: string[] = [];
+  const logging = () => new NetworkInstallationStore(db, home, { fetch: account.fetch, selfHostId: () => hostId, timeoutMs: 1000, log: (line) => logged.push(line) });
+  beforeEach(() => { logged.length = 0; });
+
+  it("an answer that names it: the list says the account may, the seat's address is at it, and it's kept with the enrollment", async () => {
+    seat("dev", "a");
+    await enroll();
+    names("mac-mini");
+    expect(await connect("dev-a@lab")).toMatchObject({ status: 201, data: { localSession: "dev-a@lab", hubSeat: "dev-a@lab@mac-mini", state: "active" } });
+    expect(account.locationsSent.length).toBeGreaterThan(0);
+    expect(account.locationsSent.every((sent) => sent === 1)).toBe(true);
+    expect((await enrolled()).map((i) => i.location)).toEqual(["mac-mini"]);
+    // An address at it is this computer's, as one at this machine's id is.
+    expect(isThisMachine("mac-mini", "host-a")).toBe(true);
+    expect(isThisMachine("host-a", "host-a")).toBe(true);
+    expect(isThisMachine("mac-studio", "host-a")).toBe(false);
+  });
+
+  it("a new location in an answer: every address is checked against it, and it's kept in the same step", async () => {
+    seat("dev", "a");
+    seat("dev", "b");
+    await enroll();
+    names("mac-mini");
+    expect((await connect("dev-a@lab")).status).toBe(201);
+    names("mac-studio");
+    // The next list carries the seat already listed, whose address moves with the location, and the new one.
+    expect(await connect("dev-b@lab")).toMatchObject({ status: 201, data: { hubSeat: "dev-b@lab@mac-studio" } });
+    expect(await addresses()).toEqual([["dev-a@lab", "dev-a@lab@mac-studio"], ["dev-b@lab", "dev-b@lab@mac-studio"]]);
+    expect((await enrolled()).map((i) => i.location)).toEqual(["mac-studio"]);
+    expect(isThisMachine("mac-studio", "host-a")).toBe(true);
+    expect(isThisMachine("mac-mini", "host-a")).toBe(false);
+  });
+
+  it("an answer that names none: the addresses are at this machine's id, as before", async () => {
+    seat("dev", "a");
+    await enroll();
+    expect(await connect("dev-a@lab")).toMatchObject({ status: 201, data: { hubSeat: "dev-a@lab@host-a" } });
+    expect((await enrolled()).map((i) => i.location)).toEqual([null]);
+    expect(isThisMachine("mac-mini", "host-a")).toBe(false);
+  });
+
+  it("an account that stops naming one: its next answer's addresses are at this machine's id, and the kept location goes", async () => {
+    seat("dev", "a");
+    seat("dev", "b");
+    await enroll();
+    names("mac-mini");
+    expect((await connect("dev-a@lab")).status).toBe(201);
+    account.answerLocation = undefined;
+    account.addressAt = null;
+    expect(await connect("dev-b@lab")).toMatchObject({ status: 201, data: { hubSeat: "dev-b@lab@host-a" } });
+    expect(await addresses()).toEqual([["dev-a@lab", "dev-a@lab@host-a"], ["dev-b@lab", "dev-b@lab@host-a"]]);
+    expect((await enrolled()).map((i) => i.location)).toEqual([null]);
+    expect(isThisMachine("mac-mini", "host-a")).toBe(false);
+  });
+
+  it.each([
+    ["a reserved word", "Kernel"],
+    ["a name with a space", "mac mini"],
+    ["one that starts with a dash", "-mac"],
+    ["an invisible character", "mac\u200bmini"],
+    ["a right-to-left override", "\u202emac-mini"],
+    ["a number", 42],
+  ])("an answered location that's %s is ignored and logged; the enrollment goes on at this machine's id", async (_case, location) => {
+    seat("dev", "a");
+    const store = logging();
+    const bindings = new NetworkBindingStore(db, home);
+    await store.enroll(bindings, { code: "ec1.good", site: "https://account.example" });
+    account.answerLocation = location;
+    const bound = await store.connect(bindings, { session: "dev-a@lab" });
+    expect(bound).toMatchObject({ hubSeat: "dev-a@lab@host-a", state: "active" });
+    expect(store.list().map((i) => i.location)).toEqual([null]);
+    expect(logged.some((line) => line.includes("isn't a location a network takes, so it was ignored"))).toBe(true);
+    expect(isThisMachine(String(location), "host-a")).toBe(false);
+  });
+
+  it("an enroll answer that names it keeps it from the start; one a network doesn't take is ignored and logged", async () => {
+    account.enrollLocation = "mac-mini";
+    const first = await enroll();
+    expect(first).toMatchObject({ status: 201, data: { location: "mac-mini" } });
+    expect(isThisMachine("mac-mini", "host-a")).toBe(true);
+
+    account.enrollLocation = "localhost";
+    const store = logging();
+    const made = await store.enroll(new NetworkBindingStore(db, home), { code: "ec1.next", site: "https://other.example" });
+    expect(made.location).toBeNull();
+    expect(logged.some((line) => line.includes("\"localhost\" as this computer's location on the network"))).toBe(true);
+  });
+
+  it("unenrolling takes its location out of this computer's", async () => {
+    account.enrollLocation = "mac-mini";
+    const made = await enroll();
+    expect(isThisMachine("mac-mini", "host-a")).toBe(true);
+    expect((await post(`/installations/${made.data.id}/unenroll`, {})).status).toBe(200);
+    expect(isThisMachine("mac-mini", "host-a")).toBe(false);
+  });
+
+  it("--hub --as takes the seat's own name at a location an account names this computer by, as at this machine's id", async () => {
+    const node = seat("dev", "a");
+    account.enrollLocation = "mac-mini";
+    await enroll();
+    expect(directAddressProblem(db, node, "dev-a@lab@mac-mini", "host-a")).toBeNull();
+    expect(directAddressProblem(db, node, "dev-a@lab@host-a", "host-a")).toBeNull();
+    expect(directAddressProblem(db, node, "dev-a@lab@elsewhere", "host-a")).toBe("'dev-a@lab@elsewhere' isn't this seat's address on the network: a seat "
+      + "joins as its own name at this computer's location on the network, one of dev-a@lab@host-a, dev-a@lab@mac-mini. Connect with --as and the one of "
+      + "these the hub assigned it.");
+  });
+});
 
 describe("the machine name an enroll carries", () => {
   // The account shows an installation by the name it was enrolled with; the installation's key stays `instance`.
@@ -402,7 +534,7 @@ it("an address another machine on the network holds is refused for that seat in 
   account.taken.add("dev-a@lab@host-a");
   const taken = await connect("dev-a@lab");
   expect(taken).toMatchObject({ status: 409, data: { error: "address_taken" } });
-  expect(taken.data.message).toBe("The network refused dev-a@lab: dev-a@lab@host-a is already taken on this network. Another machine on this network has this machine's id (host-a), so their seats would share addresses. No binding was made.");
+  expect(taken.data.message).toBe("The network refused dev-a@lab: dev-a@lab@host-a is already taken on this network. Another computer on this network has this computer's location (host-a), so their seats would share addresses. No binding was made.");
   const calls = account.calls;
   expect(await connect("nobody@lab")).toMatchObject({ status: 404, data: { error: "seat_not_found" } });
   expect(await connect("dev-research-helper@lab")).toMatchObject({ status: 400, data: { error: "seat_name_not_allowed" } });

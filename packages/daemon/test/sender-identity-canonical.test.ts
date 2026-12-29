@@ -2,7 +2,8 @@
 import { describe, it, expect, afterEach } from "vitest";
 import { Hono } from "hono";
 import { canonicalSenderSession, requireSenderIdentity, resolveActorWithDeferral } from "../src/routes/require-sender-identity.js";
-import { setSelfHostId, getSelfHostId } from "../src/domain/hosts/fanout-contract.js";
+import { setSelfHostId, getSelfHostId, isThisMachine, setNetworkLocations } from "../src/domain/hosts/fanout-contract.js";
+import { routeOnThisHost } from "../src/domain/return-route.js";
 
 describe("canonicalSenderSession", () => {
   const SELF = "host-7fe0ae96";
@@ -46,4 +47,40 @@ describe("sender identity helpers canonicalize the transport header", () => {
       expect(await derive(helper, "b@r")).toEqual({ session: "b@r", provenance: "transport:v1" });
     });
   }
+});
+
+// An account may name this computer's location on its network (`a@r@mac-mini`): an address at it is this computer's, as
+// one at its id is, wherever an address is read as here or elsewhere.
+describe("a location an account names this computer by", () => {
+  const SELF = "host-7fe0ae96";
+  let prior: string | null = getSelfHostId();
+  afterEach(() => { setNetworkLocations([]); setSelfHostId(prior); });
+
+  it("isThisMachine: this machine's id and each published location, case-sensitive; nothing else, and never an empty one", () => {
+    setNetworkLocations(["mac-mini"]);
+    expect(isThisMachine(SELF, SELF)).toBe(true);
+    expect(isThisMachine("mac-mini", SELF)).toBe(true);
+    expect(isThisMachine("mac-mini", null)).toBe(true);
+    expect(isThisMachine("Mac-Mini", SELF)).toBe(false);
+    expect(isThisMachine("host-remote1", SELF)).toBe(false);
+    expect(isThisMachine("", SELF)).toBe(false);
+    expect(isThisMachine(undefined, SELF)).toBe(false);
+    setNetworkLocations([]);
+    expect(isThisMachine("mac-mini", SELF)).toBe(false);
+  });
+
+  it("the canonical sender seat drops this computer's location, as it drops its id", () => {
+    setNetworkLocations(["mac-mini"]);
+    expect(canonicalSenderSession("qa-codex-3@hc@mac-mini", SELF)).toBe("qa-codex-3@hc");
+    expect(canonicalSenderSession("qa-codex-3@hc@mac-studio", SELF)).toBe("qa-codex-3@hc@mac-studio");
+  });
+
+  it("a route at this computer's location is a route on this host", () => {
+    prior = getSelfHostId();
+    setSelfHostId(SELF);
+    setNetworkLocations(["mac-mini"]);
+    expect(routeOnThisHost("dev-a@lab@mac-mini")).toBe("dev-a@lab");
+    expect(routeOnThisHost(`dev-a@lab@${SELF}`)).toBe("dev-a@lab");
+    expect(routeOnThisHost("dev-a@lab@mac-studio")).toBeNull();
+  });
 });

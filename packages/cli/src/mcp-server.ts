@@ -7,6 +7,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { ToolAnnotations } from "@modelcontextprotocol/server";
 import { actingAsSeat, currentActingSeat, DaemonClient, DaemonConnectionError, DaemonTimeoutError, operatorAuthHeaders, remoteDaemonClient, terminalAuthHeaders, type DaemonResponse } from "./client.js";
 import { hostRequestHeaders, loadHostRegistry, resolveHost, type HostRegistryLoadResult } from "./host-registry.js";
+import { loadCrossHostNetworkView } from "./cross-host-target.js";
 import { loadHostBindings, type HostBindingsFile } from "./host-bindings.js";
 import { eligibleQueueBindings, ineligibleBindingDetail } from "@openrig/daemon/learned-host-bindings";
 import { CONVERSATION_KEY_TAG_PREFIX, conversationKeyTag } from "@openrig/daemon/conversation-key";
@@ -1496,15 +1497,20 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   };
   const offered = offeredTools(access);
   const scope = access && !access.owner ? scopeFor(access, seatOf) : null;
-  /** A scoped caller's destination given as an agent address: at this machine's own id it's this machine's `x@rig`,
-   *  checked and sent as that; at any other location, or with a network id after it, it names another machine or the
+  /** A scoped caller's destination given as an agent address: at this machine's own id, or at a location an account names
+   *  this computer by on one of its networks, it's this machine's `x@rig`, checked and sent as that; at any other
+   *  location, or with a network id after it, it names another machine or the
    *  network, which a scoped grant doesn't reach, as `host` needs the daemon's owner. False then. An owner's destination
    *  goes to the daemon whole, whose queue route decides it. */
   const scopedDestination = async (value: string | undefined): Promise<string | undefined | false> => {
     if (!scope || typeof value !== "string") return value;
     const parts = value.split("@");
     if (parts.length < 3) return value;
-    return parts.length === 3 && parts.every((part) => part !== "") && parts[2] === await selfHostId() ? `${parts[0]}@${parts[1]}` : false;
+    if (parts.length !== 3 || parts.some((part) => part === "")) return false;
+    if (parts[2] === await selfHostId()) return `${parts[0]}@${parts[1]}`;
+    // The daemon's network view lists this computer's locations on its networks; one that can't be read names none.
+    const view = await loadCrossHostNetworkView(client);
+    return view.ok && view.locations?.includes(parts[2]!) ? `${parts[0]}@${parts[1]}` : false;
   };
   const ELSEWHERE = "An address at another location, or naming a network, reaches another machine or the network, which this connection doesn't.";
   /** A tool's title and plain opening for a connected assistant (an external grant), whose client shows a person these;
@@ -3882,7 +3888,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     async ({ qitemId, to, body, note, summary, tags, priority, evidenceRef, host }) => {
       const target = hostTarget(host);
       if ("content" in target) return target;
-      // An agent address at this machine's id is this machine's seat; elsewhere, a scoped caller doesn't reach it.
+      // An agent address at this computer's location on the network is this machine's seat; elsewhere, a scoped caller doesn't reach it.
       const here = await scopedDestination(to);
       if (here === false) return outOfScope(`Destination ${to}`, ELSEWHERE);
       to = here!;
