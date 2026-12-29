@@ -383,7 +383,10 @@ export type RigEvent =
   | { type: "node.startup_pending"; rigId: string; nodeId: string; startupProof?: StartupProofSelection }
   | { type: "node.startup_first_input_passed"; rigId: string; nodeId: string; sessionId: string; path: string; submission: "unconfirmed" }
   | { type: "node.startup_model_passed"; rigId: string; nodeId: string; sessionId: string; model: string; resume: boolean }
-  | { type: "node.startup_ready"; rigId: string; nodeId: string; previousStatus?: "failed" | "attention_required"; submission?: { status: "unverified" | "staged"; reasons: string[]; warning?: string; diagnostics?: StartupSubmissionDiagnostic[] } }
+  | { type: "node.startup_ready"; rigId: string; nodeId: string; previousStatus?: "failed" | "attention_required";
+    /** Whether this startup typed anything into the seat (its first input, a contract file, a proof instruction, a held-message
+     *  notice) or passed it at launch. False only when it positively typed nothing (an exact resume); absent when not known. */
+    inputSent?: boolean; submission?: { status: "unverified" | "staged"; reasons: string[]; warning?: string; diagnostics?: StartupSubmissionDiagnostic[] } }
   | { type: "node.startup_failed"; rigId: string; nodeId: string; error: string; sessionId?: string; freshContextPending?: boolean; guidanceLaunchInstructions?: boolean; forkContextPending?: { parentToken: string; isRestore: boolean }; submissionDiagnostics?: StartupSubmissionDiagnostic[]; stage?: StartupFailureStage; hasPendingWork?: boolean; notContinuable?: string; requestedResumeToken?: string | null; requestedResumeType?: string | null; probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence;
       /** A readiness failure's last readiness code; `returned_to_shell` means the harness left the pane as a proven idle shell. */
       readinessCode?: string;
@@ -866,8 +869,10 @@ export interface NodeRecoveryGuidance {
 // L2 cold-start truth model: distinguishes a recoverable detached node from a node that would
 // fresh-launch, and surfaces "attention required" for the post-L3 Claude resume-prompt proxy.
 /** `unknown`: a seat joined with `rig attach` as an external CLI runs in someone else's program, so OpenRig can't see
- *  whether it's running (see `NodeInventoryEntry.externalAttachment`). */
-export type NodeLifecycleState = "running" | "detached" | "recoverable" | "attention_required" | "unknown";
+ *  whether it's running (see `NodeInventoryEntry.externalAttachment`). `not_answering`: the seat is recorded running,
+ *  but its tmux server doesn't answer (a tmux call got no answer, and a 5 s check got none either), so nothing can be
+ *  typed into it or read from it until it does; it isn't known to be stopped. */
+export type NodeLifecycleState = "running" | "detached" | "recoverable" | "attention_required" | "unknown" | "not_answering";
 
 /**
  * OPR.0.4.3.19 — the liveness identity verdict for a managed seat.
@@ -901,6 +906,7 @@ export interface SeatIdentityVerdict {
     | "session_missing_tmux_unavailable"
     | "pane_exited"
     | "tmux_unavailable"
+    | typeof TMUX_NOT_ANSWERING_REASON
     | null;
   evidence: {
     registeredPane: string | null;
@@ -932,10 +938,22 @@ export function identityVerdictConfirmsExecutorStopped(verdict: SeatIdentityVerd
   return identityVerdictConfirmsSessionMissing(verdict) || verdict?.reason === "pane_exited";
 }
 
+/** The `tmux_unavailable` reason the reconciler records when the seat's tmux server doesn't answer at all: its listing
+ *  got no answer, and a 5 s check got none either. The seat then reads `not_answering`, not running. */
+export const TMUX_NOT_ANSWERING_REASON = "tmux_not_answering";
+
+/** The seat's tmux server didn't answer the reconciler (see TMUX_NOT_ANSWERING_REASON). Not evidence it stopped. */
+export function identityVerdictNotAnswering(verdict: { reason?: string | null } | null | undefined): boolean {
+  return verdict?.reason === TMUX_NOT_ANSWERING_REASON;
+}
+
 /**
  * OPR.0.4.3.19 — the two verdict kinds that down-rank a `running`/`active`
  * projection to a non-green state. `verified`, `tmux_unavailable`, and an
  * ABSENT verdict all leave the projection unchanged (fail-open on unknown).
+ * A `tmux_unavailable` verdict whose reason is TMUX_NOT_ANSWERING_REASON reads
+ * `not_answering` instead (deriveNodeLifecycleState): positive evidence that the
+ * terminal doesn't answer, still not evidence that the seat stopped.
  */
 export function identityVerdictDownranksRunning(
   verdict: SeatIdentityVerdictKind | null | undefined,
@@ -949,7 +967,8 @@ export function identityVerdictDownranksRunning(
 //   stopped           — every node is non-running and no node has a usable snapshot token.
 //   degraded          — mixed running + non-running on the same rig.
 //   attention_required — any node is attention_required (priority over above).
-export type RigLifecycleState = "running" | "recoverable" | "stopped" | "degraded" | "attention_required";
+//   not_answering     — any other node's tmux server doesn't answer (priority over running/degraded/stopped).
+export type RigLifecycleState = "running" | "recoverable" | "stopped" | "degraded" | "attention_required" | "not_answering";
 
 export interface NodeInventoryEntry {
   /** Stable daemon node identity. Health scopes and other canonical records

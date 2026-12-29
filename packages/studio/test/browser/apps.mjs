@@ -12,7 +12,7 @@ const $ = (id) => document.getElementById(id);
 const clean = (el) => el.innerHTML.replace(/<!--[\s\S]*?-->/g, "");   // the template layer's markers aren't part of the markup
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const fresh = (id) => { const old = $(id), el = document.createElement("div"); el.id = id; old.replaceWith(el); return el; };
-const H = { reads: 0, gate: null, posts: [], bodies: [], went: [], refreshed: 0, shipped: { apps: [] }, turnOn: null, turnGate: null };
+const H = { reads: 0, gate: null, posts: [], bodies: [], went: [], refreshed: 0, shipped: { apps: [] }, shippedReads: 0, turnOn: null, turnGate: null };
 // ctx: list is what /api/studio/apps answers (a function of the read count, or a value); kept is the place's session store.
 // H.shipped is what /api/studio/apps/shipped answers (the apps this Studio ships, on or off), H.turnOn what Turn on's POST answers.
 const ctxOf = (list, kept = {}, lead = null) => ({
@@ -22,7 +22,7 @@ const ctxOf = (list, kept = {}, lead = null) => ({
   api: async (p, o = {}) => {
     if (o.method === "POST" && p === "/api/studio/apps/turn-on") { H.posts.push(p); H.bodies.push(o.body); if (H.turnGate) await H.turnGate; return H.turnOn; }
     if (o.method === "POST") { H.posts.push(p); return { ok: true, archived: /\/archive$/.test(p) }; }
-    if (p === "/api/studio/apps/shipped") return H.shipped;
+    if (p === "/api/studio/apps/shipped") { H.shippedReads++; return H.shipped; }
     H.reads++; if (H.gate) await H.gate;
     return typeof list === "function" ? list(H.reads) : list;
   },
@@ -285,19 +285,20 @@ window.harness.run = async () => {
   // The background turn-on failed after its answer (nothing written): Core's list still reads it off, so it says it isn't on and Turn on is back.
   H.shipped = SHIP; H.went = []; main = fresh("main"); await apps.main(main, { app: "" }, ctxOf(reg), sig());
   turn("observatory").click(); await wait(1500);
-  check("…and if it isn't listed and Core's list says it's off, it says it isn't on, with Turn on back", rowMsg("observatory") === "Observatory isn't on: turning it on didn't finish. Try again."
+  check("…and if it isn't listed and Core's list says it's off, it says it isn't on, with Turn on back", rowMsg("observatory") === "Studio's list shows Observatory off right now. If the turn-on is still under way, check Apps in a moment."
     && turn("observatory")?.textContent === "Turn on" && turn("observatory")?.getAttribute("aria-disabled") !== "true" && H.went.length === 0, `${rowMsg("observatory")} ${turn("observatory")?.textContent}`);
   // A failed restart can leave the Studio itself down. A failed or incomplete final read cannot establish that the app is off.
   for (const unreadable of [{ ok: false, status: 503, why: "Studio isn't answering." }, { apps: [] }, { apps: [{ id: "observatory" }] }]) {
     H.shipped = SHIP; H.went = []; main = fresh("main"); await apps.main(main, { app: "" }, ctxOf(reg), sig());
     H.shipped = unreadable;
     turn("observatory").click(); await wait(1500);
-    check("…an unreadable or incomplete final list leaves its state unknown, never off", rowMsg("observatory") === "Studio couldn't check whether Observatory is on. Check Apps again in a moment."
+    check("…an unreadable or incomplete final list leaves its state unknown, never off", rowMsg("observatory") === "Studio couldn't read whether Observatory is on just now. If the turn-on is still under way, check Apps in a moment."
       && turn("observatory")?.getAttribute("aria-disabled") !== "true" && H.went.length === 0, `${JSON.stringify(unreadable)} ${rowMsg("observatory")}`);
   }
   H.shipped = SHIP;
-  // An unknown outcome (Core's answer lost on the host's side) and a gateway's lost answer (502, unreached) are waited out the same way.
-  for (const lost of [{ id: "observatory", name: "Observatory", state: "unknown" }, { ok: false, status: 502, unreached: true }]) {
+  // An unknown outcome (Core's answer lost on the host's side), a gateway's lost answer (502, unreached) and a success whose body the browser
+  // couldn't read (api's bare { ok: true }, no state; CodeRabbit on #5681) are waited out the same way.
+  for (const lost of [{ id: "observatory", name: "Observatory", state: "unknown" }, { ok: false, status: 502, unreached: true }, { ok: true }]) {
     TURN_ON.limitMs = 400; H.turnOn = lost; H.went = [];
     const at = H.reads; const back = (n) => (n <= at + 1 ? reg : withObs);
     main = fresh("main"); await apps.main(main, { app: "" }, ctxOf(back), sig());
@@ -310,8 +311,12 @@ window.harness.run = async () => {
     const ctx = ctxOf(reg); const api = ctx.api; let started = false;   // reads stall only once Turn on is pressed
     ctx.api = (p, o) => { if (o?.method === "POST") started = true; return started && (p === "/api/studio/apps" || p === "/api/studio/apps/shipped") ? never : api(p, o); };
     main = fresh("main"); await apps.main(main, { app: "" }, ctx, sig());
-    turn("observatory").click(); await wait(600);
-    check("…a read that stalls: the wait still ends, unconfirmed, with Turn on back", rowMsg("observatory") === "Studio couldn't check whether Observatory is on. Check Apps again in a moment."
+    const unread = "Studio couldn't read whether Observatory is on just now. If the turn-on is still under way, check Apps in a moment.";
+    // Polled, not a fixed wait: the wait and the final read are chained timers, and a loaded event loop can run past any fixed sleep
+    // (CodeRabbit on #5681, as for the case below).
+    turn("observatory").click();
+    for (const end = Date.now() + 5000; Date.now() < end && !(rowMsg("observatory") === unread && turn("observatory")?.getAttribute("aria-disabled") !== "true");) await wait(20);
+    check("…a read that stalls: the wait still ends, unconfirmed, with Turn on back", rowMsg("observatory") === unread
       && turn("observatory")?.getAttribute("aria-disabled") !== "true" && H.went.length === 0, `${rowMsg("observatory")} ${turn("observatory")?.getAttribute("aria-disabled")}`);
     TURN_ON.finalMs = 10_000; }
   // No answer at all (the restart took this machine's answer with it): it waits the same way and opens the app once it's listed.
@@ -330,6 +335,30 @@ window.harness.run = async () => {
   check("…the old off statement is gone as soon as turning on begins", !/Observatory is off on this computer\./.test(main.textContent), main.textContent.slice(0, 200));
   await wait(30);
   check("…and Turn on there opens it", JSON.stringify(H.went) === JSON.stringify([["/apps/observatory", true]]), JSON.stringify(H.went));
+
+  // CodeRabbit round 2 on #5681. A deep link to an off app keeps its place: turned on, it opens at the link's #… (an app reads it).
+  { const was = location.pathname + location.search + location.hash; history.replaceState(null, "", `${location.pathname}${location.search}#rig=pm&seat=build`);
+    H.turnOn = { id: "observatory", name: "Observatory", state: "active" }; H.went = [];
+    main = fresh("main"); await apps.main(main, { app: "observatory" }, ctxOf(reg), sig());
+    turn("observatory").click(); await wait(30);
+    check("a deep link to an off app: turned on, it opens at the link's own #…", JSON.stringify(H.went) === JSON.stringify([["/apps/observatory#rig=pm&seat=build", true]]), JSON.stringify(H.went));
+    history.replaceState(null, "", was); }
+  // The ask itself is bounded: a Turn on whose POST never answers doesn't stay on "Turning on…"; it waits as for a lost answer, then says
+  // what Core's list shows (here: still off, so Turn on comes back).
+  { const keep = { ...TURN_ON }; Object.assign(TURN_ON, { answerMs: 40, limitMs: 60, finalMs: 60, pollMs: 20 });
+    H.shipped = SHIP; H.turnGate = new Promise(() => {}); H.went = [];
+    main = fresh("main"); await apps.main(main, { app: "" }, ctxOf(reg), sig());
+    const shippedAt = H.shippedReads;   // the off list's own read is before the click
+    const offNow = "Studio's list shows Observatory off right now. If the turn-on is still under way, check Apps in a moment.";
+    // Polled, not a fixed wait: the POST's timeout starts a second wait, and a paused event loop can run past both (CodeRabbit on #5681).
+    turn("observatory").click();
+    for (const end = Date.now() + 5000; Date.now() < end && !(rowMsg("observatory") === offNow && H.shippedReads > shippedAt);) await wait(20);
+    // Only the timer's "unknown" leads to the wait and the final read of Core's list; any other answer (a generic failure) skips both.
+    check("a Turn on whose ask never answers: it isn't left on Turning on…, it reads Core's list at the end, and says it shows the app off, with Turn on back",
+      turn("observatory")?.textContent === "Turn on" && turn("observatory")?.getAttribute("aria-disabled") !== "true" && H.went.length === 0
+        && H.shippedReads > shippedAt && rowMsg("observatory") === offNow,
+      `${turn("observatory")?.textContent} ${turn("observatory")?.getAttribute("aria-disabled")} reads ${H.shippedReads - shippedAt} ${rowMsg("observatory")}`);
+    H.turnGate = null; Object.assign(TURN_ON, keep); }
   H.shipped = { apps: [] }; H.turnOn = null;
   fresh("main"); fresh("side");
   return out;

@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import * as enableApp from "../src/domain/studio-enable-app.js";
 import { announceTurningOn, checkShippedAppPage, readStudioConfig, TURN_ON_NOTICE_MS, restartRefusal, shippedStudioApp, shippedStudioApps, StudioAppIncomplete, StudioAppNotShipped, turnOnInStudioConfig } from "../src/domain/studio-enable-app.js";
 import { runtimeReport } from "../src/domain/studio-install-app.js";
 
@@ -120,6 +121,52 @@ describe("checks before a turn-on stops anything (CodeRabbit round 1 on #5681)",
     expect(restartRefusal("win32", "Observatory")).toBe("Turning Observatory on needs Studio to restart, which OpenRig can't do safely on Windows yet. Nothing was changed.");
     expect(restartRefusal("linux", "Observatory")).toBeNull();
     expect(restartRefusal("darwin", "Observatory")).toBeNull();
+  });
+});
+
+// CodeRabbit round 2 on #5681 (09:55Z at f68fa6d9c5). Loaded from the module (enableApp.*) so each test fails on its own assertion before
+// the function exists.
+describe("checks before a turn-on is queued, and the report while it runs (CodeRabbit round 2 on #5681)", () => {
+  it("an apps entry that isn't a string (it would crash Studio's start) is refused before anything stops, with the file unchanged", () => {
+    for (const list of [["files", null], ["files", { id: "x" }], ["files", 7]]) {
+      const workspace = studio(SHIPPED, { ...BASE, apps: list });
+      const before = fs.readFileSync(path.join(workspace, "studio.json"), "utf8");
+      expect(() => readStudioConfig(workspace), JSON.stringify(list)).toThrow("studio.json's apps has an entry that isn't a string, so nothing was changed.");
+      expect(() => turnOnInStudioConfig(workspace, "observatory")).toThrow("apps has an entry that isn't a string");
+      expect(fs.readFileSync(path.join(workspace, "studio.json"), "utf8")).toBe(before);
+    }
+  });
+  it("only that: an empty apps entry (Studio starts and reports it) and any profileKeep entry (the SDK never reads it) still turn on, kept as they are", () => {
+    for (const config of [{ ...BASE, apps: ["files", "", "accounts"] }, { ...BASE, profileKeep: ["files", null, 3, ""] }]) {
+      const workspace = studio(SHIPPED, config);
+      expect(() => readStudioConfig(workspace), JSON.stringify(config)).not.toThrow();
+      expect(turnOnInStudioConfig(workspace, "observatory")).toBe(true);
+      const after = readJson(path.join(workspace, "studio.json"));
+      expect(after.apps).toEqual([...config.apps, "observatory"]);
+      expect(after.profileKeep).toEqual([...config.profileKeep, "observatory"]);
+    }
+  });
+  it("checkTurnOn refuses, before anything is queued, an app with no page, a studio.json a turn-on can't change, and Windows; a good one passes", () => {
+    const withPage = { observatory: { id: "observatory", name: "Observatory", surface: { url: "https://obs.example.test/" } } };
+    const good = studio(withPage, BASE);
+    expect(() => enableApp.checkTurnOn(good, "observatory", "Observatory", "linux")).not.toThrow();
+    expect(() => enableApp.checkTurnOn(good, "observatory", "Observatory", "win32")).toThrow(enableApp.StudioRestartUnsupported);
+    const broken = studio(withPage, BASE); fs.writeFileSync(path.join(broken, "studio.json"), "{ not json");
+    expect(() => enableApp.checkTurnOn(broken, "observatory", "Observatory", "linux")).toThrow("studio.json couldn't be read as settings, so nothing was changed.");
+    expect(() => enableApp.checkTurnOn(studio({ bare: { id: "bare", name: "Bare" } }, BASE), "bare", "Bare", "linux")).toThrow(StudioAppIncomplete);
+  });
+  it("the report reads Core's Studio state before the runtime is polled and again after: a helper that exits meanwhile is a failure", async () => {
+    let entry: { state?: string; reason?: string } | undefined = { state: "ready" };
+    const exits = async () => { entry = { state: "failed", reason: "Studio's helper stopped." }; return { state: "pending" as const }; };
+    expect(await enableApp.reportWhileStudioRuns(() => entry, exits)).toEqual({ state: "failed", error: "Studio's helper stopped." });
+    entry = { state: "ready" };
+    expect(await enableApp.reportWhileStudioRuns(() => entry, async () => ({ state: "active" as const }))).toEqual({ state: "active" });
+    let polled = 0; const poll = async () => { polled++; return { state: "active" as const }; };
+    entry = { state: "failed" };
+    expect(await enableApp.reportWhileStudioRuns(() => entry, poll)).toEqual({ state: "failed", error: "Studio couldn't start; the OpenRig daemon's log says why." });
+    entry = { state: "starting" };
+    expect(await enableApp.reportWhileStudioRuns(() => entry, poll)).toEqual({ state: "pending" });
+    expect(polled, "never polled while Studio isn't running").toBe(0);
   });
 });
 

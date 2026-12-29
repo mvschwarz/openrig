@@ -35,8 +35,10 @@ export const AWORDS = Object.freeze({
   turnOn: "Turn on", turningOn: "Turning on…", offHere: (/** @type {string} */ name) => `${name} is off on this computer.`,
   restarting: (/** @type {string} */ name) => `Turning on ${name}. Studio restarts for a moment, then it opens here.`,
   notListed: (/** @type {string} */ name) => `${name} is on, but Studio hasn't listed it yet. Check Apps again in a moment.`,
-  notTurnedOn: (/** @type {string} */ name) => `${name} isn't on: turning it on didn't finish. Try again.`,
-  turnUnchecked: (/** @type {string} */ name) => `Studio couldn't check whether ${name} is on. Check Apps again in a moment.`,
+  // What the page last read, never a verdict: Core's queued turn-on has no deadline (it waits behind a Studio repair or start), so it can
+  // still finish after this wait ends (CodeRabbit on #5681).
+  notTurnedOn: (/** @type {string} */ name) => `Studio's list shows ${name} off right now. If the turn-on is still under way, check Apps in a moment.`,
+  turnUnchecked: (/** @type {string} */ name) => `Studio couldn't read whether ${name} is on just now. If the turn-on is still under way, check Apps in a moment.`,
   turnedPending: (/** @type {string} */ name) => `${name} is on. It shows up here in a moment.`,
   turnedFailed: (/** @type {string} */ name, /** @type {string} */ why) => `${name} was turned on but didn't start: ${why}`,
   turnUnknown: "It couldn’t be turned on just now.",
@@ -67,7 +69,7 @@ async function offApps(ctx, signal, apps) {
     ...(typeof a.summary === "string" && a.summary.trim() ? { summary: a.summary.trim() } : {}) }));
 }
 /** How long Turn on waits for Studio to come back from its restart with the app listed: a read every pollMs, for up to limitMs. */
-export const TURN_ON = { pollMs: 2000, limitMs: 120_000, finalMs: 10_000 };
+export const TURN_ON = { pollMs: 2000, limitMs: 120_000, finalMs: 10_000, answerMs: 30_000 };
 /** p's answer, or null if it hasn't come within ms (a stalled read never holds the wait). */
 const within = (/** @type {any} */ p, /** @type {number} */ ms) => Promise.race([Promise.resolve(p).catch(() => null), new Promise((resolve) => setTimeout(() => resolve(null), Math.max(0, ms)))]);
 /** Off apps, each with Turn on, drawn into `slot` and redrawn as each one turns on. On, an app opens here (`open`); not yet reported,
@@ -80,13 +82,19 @@ function offSection(slot, off, ctx, signal, { heading = true, open = (/** @type 
     // A direct link's initial "is off" read is no longer current once a turn-on begins. Its result is reported beside the button.
     slot.parentElement?.querySelector("[data-app-off-intro]")?.remove();
     st.set(a.id, { busy: true }); draw();
-    const r = await Promise.resolve(ctx.api("/api/studio/apps/turn-on", { method: "POST", body: { id: a.id } })).catch(() => null);
+    // The ask itself is bounded too (CodeRabbit round 2 on #5681): no answer in TURN_ON.answerMs means the turn-on may be under way, so it
+    // waits for Apps to list the app, as for an answer lost on the way, rather than staying on "Turning on…".
+    const r = await Promise.race([Promise.resolve(ctx.api("/api/studio/apps/turn-on", { method: "POST", body: { id: a.id } })).catch(() => null),
+      new Promise((resolve) => setTimeout(() => resolve({ state: "unknown" }), TURN_ON.answerMs))]);
     if (signal.aborted) return;
     const name = typeof r?.name === "string" && r.name ? r.name : a.name;
     if (r?.state === "active") { st.set(a.id, { done: true }); ctx.refreshSidebar?.(); open(a.id); return; }
     // Restarting, or an answer lost on the way (this machine stopped answering, a gateway in front of it lost it, or Core's answer to this
     // Studio was lost): the turn-on may be under way, so wait for Apps to list it.
-    if (r?.state === "restarting" || r?.state === "unknown" || (r?.ok === false && (r?.status === 0 || r?.unreached === true))) {
+    // So is a success with no state the page knows: the host answered, but the browser couldn't read its body (api gives a bare { ok: true }),
+    // so whether Core turned it on isn't known (CodeRabbit on #5681).
+    const unreadOk = !!r && r.ok !== false && !["active", "restarting", "unknown", "failed", "pending"].includes(r.state);
+    if (r?.state === "restarting" || r?.state === "unknown" || unreadOk || (r?.ok === false && (r?.status === 0 || r?.unreached === true))) {
       // Core restarts the Studio with the app on (an app that brings a provider only starts with the Studio). Reads fail while it's down;
       // once Apps lists the app, it opens.
       st.set(a.id, { busy: true, msg: AWORDS.restarting(name) }); draw();
@@ -288,7 +296,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const off = (await offApps(ctx, signal, apps)).find((x) => x.id === route.app); if (signal.aborted) return;
       fresh(el, html`<div class="v2-page ap-page">${head}<p class="v2-sub" data-app-off-intro>${off ? AWORDS.offHere(off.name) : why || AWORDS.gone}</p>${off ? html`<div class="ap-offsec" data-apps-off></div>` : nothing}</div>`);
       const slot = off ? el.querySelector("[data-apps-off]") : null;
-      if (off && slot) offSection(/** @type {HTMLElement} */ (slot), [off], ctx, signal, { heading: false, open: (id) => ctx.go(ctx.href({ app: id }), { replace: true }) });
+      // Turned on, it opens at the link's own place: the page's #… (an app's deep link, /apps/herdr#rig=pm&seat=build) goes with it.
+      if (off && slot) offSection(/** @type {HTMLElement} */ (slot), [off], ctx, signal, { heading: false, open: (id) => ctx.go(ctx.href({ app: id }) + (typeof location === "object" ? location.hash : ""), { replace: true }) });
       return;
     }
     // A project app on its own origin can't finish its sign-in inside the frame (a blank frame used to show until

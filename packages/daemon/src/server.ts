@@ -196,6 +196,10 @@ export function bootAllowList(envName: string, key: "daemon.allowed_hosts" | "da
 
 export interface AppDeps {
   runnerChannel?: RunnerChannel;
+  /** #5208: Codex's own list of the hooks a session started now would find, for the seats that declare tool hooks. */
+  codexHookList?: import("./domain/codex-tool-hook-status.js").CodexToolHookStatusInput["listHooks"];
+  /** The Codex home each running process was started with. */
+  codexRunningHomes?: (pids: number[]) => Promise<ReadonlyMap<number, string>>;
   environmentDriver?: EnvironmentDriver;
   environmentArtifactRoot?: string;
   environmentStateRoot?: string;
@@ -477,6 +481,9 @@ export interface AppDeps {
    *  booting the kernel; the route returns 503 with a clear message
    *  when the tracker isn't wired. */
   kernelBootTracker?: import("./domain/kernel-boot-tracker.js").KernelBootTracker;
+  /** The daemon's kernel boot again, on the same tracker, for a boot that stopped at auth_blocked
+   *  (POST /api/kernel/boot, and after the TUI's kernel setup). Wired beside the tracker. */
+  retryKernelBoot?: import("./domain/kernel-boot.js").KernelBootRetry;
   /** Slice 09 (OPR.0.3.2.9) — operator-context-mode bindings store.
    *  Optional: when absent, the rig-policy routes return 503. */
   rigModeStore?: import("./domain/rig-mode/rig-mode-store.js").RigModeStore;
@@ -732,6 +739,8 @@ export function createApp(deps: AppDeps): Hono {
     c.set("runtimeAdapters" as never, deps.runtimeAdapters ?? {});
     c.set("transcriptStore" as never, deps.transcriptStore);
     c.set("runnerChannel" as never, deps.runnerChannel);
+    c.set("codexHookList" as never, deps.codexHookList);
+    c.set("codexRunningHomes" as never, deps.codexRunningHomes);
     c.set("sessionTransport" as never, deps.sessionTransport);
     c.set("askService" as never, deps.askService);
     c.set("wakeResolveService" as never, deps.wakeResolveService);
@@ -811,6 +820,7 @@ export function createApp(deps: AppDeps): Hono {
     c.set("serviceOrchestrator" as never, deps.serviceOrchestrator);
     c.set("composeAdapter" as never, deps.composeAdapter);
     c.set("kernelBootTracker" as never, deps.kernelBootTracker);
+    c.set("retryKernelBoot" as never, deps.retryKernelBoot);
     c.set("rigModeStore" as never, deps.rigModeStore);
     c.set("operatingPosture" as never, deps.operatingPosture);
     c.set("db" as never, deps.rigRepo.db);
