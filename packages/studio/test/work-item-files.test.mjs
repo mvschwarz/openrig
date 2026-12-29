@@ -1,4 +1,4 @@
-// An item's files on its Work page (files across providers): name, kind, size, side and who, each a download through Studio's own route.
+// An item's files on its Work page: name, kind, size, side and who, each a download through Studio's own route.
 // Nothing for an item with none, and never a link from anywhere else.
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -36,5 +36,9 @@ test("a name is text, never markup", () => {
 
 test("sizes and kinds in words", () => {
   assert.deepEqual([0, 1, 1023, 1024, 1536, 10 * 1024, 2.5 * 1024 * 1024, 20 * 1024 * 1024].map(sizeWords), ["0 bytes", "1 byte", "1023 bytes", "1 KB", "1.5 KB", "10 KB", "2.5 MB", "20 MB"]);
+  // An unknown or bad size says nothing, never "0 bytes".
+  assert.deepEqual([undefined, null, NaN, -1, "12", Infinity].map(sizeWords), ["", "", "", "", "", ""]);
+  const h = toHtml(filesTpl([{ ...FILES[0], size: undefined }]));
+  assert.match(h, /Markdown · came with the request/); assert.doesNotMatch(h, /bytes/);
   assert.deepEqual(["application/pdf", "image/png", "audio/mpeg", "application/zip"].map(fileKindWords), ["PDF", "PNG picture", "MP3 sound", "File"]);
 });
