@@ -269,7 +269,7 @@ test("a text field's border reaches 3:1 on every surface a field sits on (WCAG 1
     const [hi, lo] = [lum(hex("--or-field-ring")), lum(hex(bg))].sort((a, b) => b - a), r = (hi + 0.05) / (lo + 0.05);
     assert.ok(r >= 3, `--or-field-ring on ${bg}: ${r.toFixed(2)}:1`);
   }
-  for (const sel of ["\\.or-input, :where\\(\\.or-form\\)[^{]*", ":where\\(openrig-shell, \\.or-app\\) \\.or-search input "]) assert.match(css, new RegExp(`${sel}\\{[^}]*box-shadow: var\\(--or-field-edge`));
+  for (const sel of ["\\.or-input, :where\\(\\.or-form\\)[^{]*", ":where\\(openrig-shell, \\.or-app\\) \\.or-search input ", "\\n\\.or-cbox "]) assert.match(css, new RegExp(`${sel}\\{[^}]*box-shadow: var\\(--or-field-edge`));
   assert.match(css, /\n\.or-select \{[^}]*box-shadow: var\(--or-edge\)/);
 });
 

@@ -438,6 +438,7 @@ button.or-link { appearance: none; margin: 0; padding: 0; border: 0; background:
 :where(openrig-shell, .or-app) .or-input:disabled, :where(openrig-shell, .or-app) .or-input[aria-disabled="true"],
 :where(openrig-shell, .or-app) :where(:where(.or-form) :where(input:not([type="checkbox"], [type="radio"], [type="hidden"], [type="submit"], [type="button"], [type="file"], [type="range"], [type="color"]), select, textarea)):disabled,
 :where(openrig-shell, .or-app) .or-search input::placeholder,
+:where(openrig-shell, .or-app) .or-cbox textarea::placeholder,
 :where(openrig-shell, .or-app) .or-menu-panel :is([role="menuitem"], a, button, span)[aria-disabled="true"],
 :where(openrig-shell, .or-app) .or-tabs > :is(:disabled, [aria-disabled="true"]),
 :where(openrig-shell, .or-app) .or-crumbs li + li::before { color: var(--or-placeholder); }
@@ -908,7 +909,7 @@ openrig-shell[narrow] .or-composer { padding: 8px 12px; }
    send and Send. Enter sends, Shift+Enter is a new line (the page's own keys). The hint's words keep to one line; the bar wraps them first.
    <form class="or-composer"><div class="or-cbox"><textarea rows="1" aria-label="Message lead"></textarea>
      <div class="or-cbar"><span class="or-chint">Enter to send</span><button class="or-btn primary small">Send</button></div></div></form> */
-.or-cbox { display: flex; flex: 1; flex-direction: column; min-width: 0; border-radius: 12px; background: var(--or-panel); box-shadow: inset 0 0 0 1px var(--or-line);
+.or-cbox { display: flex; flex: 1; flex-direction: column; min-width: 0; border-radius: 12px; background: var(--or-panel); box-shadow: var(--or-field-edge, inset 0 0 0 1px var(--or-line));
   transition: box-shadow .15s ease; }
 .or-cbox:focus-within { box-shadow: inset 0 0 0 1px var(--or-muted), 0 0 0 3px color-mix(in srgb, var(--or-signal) 18%, transparent); }
 .or-cbox textarea { flex: none; width: 100%; box-sizing: border-box; min-height: 44px; max-height: 240px; field-sizing: content; margin: 0; padding: 12px 16px 4px;
