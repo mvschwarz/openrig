@@ -192,8 +192,10 @@ const OPEN = new Set(["pending", "in-progress", "blocked"]);
 const HUB_CLOSED = new Set([...FINAL, "handed-off"]);
 /** Who a request is from, as its holder reads it: the requester, and for a person's request a coding agent carried for them, ", through
  *  <agent>" (the hub's through; "From <person>, through <agent>"). */
-const fromWords = (it: { sourceSession: string; through?: { session: string; name: string | null } | null }) =>
-  it.through ? `${it.sourceSession}, through ${it.through.name ?? it.through.session}` : it.sourceSession;
+// A carried request names its person by name when the hub gives one, never its seat id; its address stays in the body's first line.
+const personWords = (it: { sourceSession: string; through?: { forName?: string | null } | null }) => it.through?.forName || it.sourceSession;
+const fromWords = (it: { sourceSession: string; through?: { session: string; name: string | null; forName?: string | null } | null }) =>
+  it.through ? `${personWords(it)}, through ${it.through.name ?? it.through.session}` : it.sourceSession;
 /** The hold's words on the hub: what its asker reads beside "Claimed · waiting on <person>", and when it's taken back up. Fixed: nothing
  *  of this machine's own notes crosses. */
 const HELD_WORDS = Object.freeze({ hold: "Waiting on its person's go-ahead.", resume: "Back at work on it." });
@@ -513,7 +515,7 @@ async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, 
       body: [
         `From ${fromWords(full)} through the network hub ${binding.hubUrl}, as ${binding.hubSeat} (hub item ${item.qitemId}).`,
         // A person's request a coding agent carried for them: it's that person's, so answer and ask them as you would your own team.
-        ...(full.through ? [`${item.sourceSession} asked for this; ${full.through.name ?? full.through.session} carried it for them.`] : []),
+        ...(full.through ? [`${personWords(full)} asked for this; ${full.through.name ?? full.through.session} carried it for them.`] : []),
         // The requester can look up only the hub's id; this item's id is this OpenRig's own.
         `The requester knows this work as ${item.qitemId}: use that id when you mention it to them or anywhere outside this OpenRig, not ${localId}.`,
         "",

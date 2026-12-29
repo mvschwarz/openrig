@@ -26,7 +26,7 @@ export interface HubItem {
   blockedOn?: string | null;
   /** A person's request a coding agent carried for them: that agent (its address, and its name when the hub gives one), so the
    *  holder reads "From <person>, through <agent>". Absent on a hub that doesn't say, and on every other request. */
-  through?: { session: string; name: string | null } | null;
+  through?: { session: string; name: string | null; forName?: string | null } | null;
   requesterOf?: string | null;
   /** For an item handed on there: the next item, when the hub names one this participant can read on the hub itself. */
   successor?: string | null;
@@ -212,11 +212,13 @@ export function parseHubToolResult(result: { isError?: boolean; content?: unknow
 }
 
 /** The agent that carried a person's request, as the hub names it: an address with no spaces, and a short plain name (or null). */
-const throughOf = (value: unknown): { session: string; name: string | null } | null => {
-  const t = (value ?? null) as { session?: unknown; name?: unknown } | null;
+const throughOf = (value: unknown): { session: string; name: string | null; forName?: string | null } | null => {
+  const t = (value ?? null) as { session?: unknown; name?: unknown; forName?: unknown } | null;
   if (!t || typeof t.session !== "string" || !t.session || t.session.length > 300 || /\s/.test(t.session)) return null;
-  const name = typeof t.name === "string" ? t.name.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 80) : "";
-  return { session: t.session, name: name || null };
+  const clean = (x: unknown) => (typeof x === "string" ? x.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 80) : "");
+  const name = clean(t.name), forName = clean(t.forName);
+  // forName: the person it was carried for, by name, as the hub has it; without it the person's address stands.
+  return { session: t.session, name: name || null, ...(forName ? { forName } : {}) };
 };
 const item = (value: unknown): HubItem => {
   const row = (value ?? {}) as Record<string, unknown>;

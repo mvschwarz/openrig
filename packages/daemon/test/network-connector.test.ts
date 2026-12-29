@@ -651,6 +651,18 @@ describe("network connector", () => {
       expect(repo.getById(local!.qitemId)!.body).toMatch(/person-rowan@n-team asked for this; Claude Code 1 carried it for them\./);
     });
 
+    it("names the person by the hub's name for them when it gives one, never their seat id", async () => {
+      const b = bind();
+      hub.add("hub-through-2");
+      Object.assign(hub.items.get("hub-through-2")!, { sourceSession: "person-rowan@n-team", through: { session: "rowan-claudecode1@n-team", name: "Claude Code 1", forName: "Rowan Hale" } });
+      await pass(b.id);
+      const [local] = runs("hub-through-2");
+      expect(local!.summary).toMatch(/^From Rowan Hale, through Claude Code 1 via network hub: /);
+      const body = repo.getById(local!.qitemId)!.body!;
+      expect(body).toMatch(/Rowan Hale asked for this; Claude Code 1 carried it for them\./);
+      expect(body).not.toMatch(/person-rowan@n-team asked/);
+    });
+
     /** Take a hub item and park its local item on a wait that names a screenshot, as a wait on the seat's person must. */
     const waitWithScreenshot = async (bindingId: string, hubId: string, shot: string) => {
       hub.add(hubId);
