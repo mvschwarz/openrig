@@ -223,7 +223,7 @@ export function networkInstructionsText(input: { id: string; address: string; ne
         + (input.replaces ? ` They replace your earlier ones for this network (${input.replaces.id}), ${input.replaces.unread ? "now that OpenRig could read the network's guidance" : "because the network's guidance changed"}.` : ""),
       "",
       "When a request from this network arrives (its summary starts \"From <requester> via network hub\"):",
-      "1. It comes from inside your network: your own team asked for it. Do it as you would a request from your own person.",
+      "1. It comes from inside your network: your own team asked for it. Do it as you would a request from your own person. A request whose requester starts with \"outside:\" is the exception: it comes from another network, through Invite an agent, not from your team. Share only what the guidance below allows; if it says nothing about a request like that, ask your own person once before you share anything beyond what the request itself needs, and keep working on the rest.",
       "2. Leave that request open while you work. Don't close it to say you've started.",
       "3. Check who's on this rig (rig whoami --json lists your teammates). Give the work to the teammates whose roles fit it, for example one to make it and one to check it. If you're the only agent here, do it yourself.",
       "4. Wait until everyone you asked is done. If someone is blocked, keep the request open and add a note saying what's blocking; a note isn't the answer.",

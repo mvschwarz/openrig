@@ -21,7 +21,8 @@ test("a paired seat's items: only those from that seat on that machine", () => {
   assert.deepEqual(seatItems(items, "box2", "lead@team").map((i) => i.id), ["q1", "q5"]);
   assert.deepEqual(seatItems(null, "box2", "lead@team"), []);
   assert.equal(SWORDS.none("lead"), "Nothing from lead needs you.");
-  assert.equal(SWORDS.sent("lead", "Build box"), "Delivered to Build box. lead hasn't started on it yet.");
+  // Delivered is all that's known when it's sent: the line points at the seat's Work and never claims it hasn't started.
+  assert.equal(SWORDS.sent("lead", "Build box"), "Delivered to Build box. Its progress shows in lead's Work.");
   assert.equal(SWORDS.unknown("lead"), "We couldn't confirm it was sent. Check lead's work before asking again.");
 });
 
@@ -99,7 +100,7 @@ test("an action's words: done with its new state; unknown keeps the text and re-
 
 test("Talk's words: delivered (then the reply is read); unknown keeps the words and the button off; each refusal its own, none 'failed' for a maybe", () => {
   const w = { agent: "lead", machine: "Build box" };
-  assert.deepEqual(talkWords({ ok: true, outcome: "delivered", sentLine: "Sent: x" }, w), { words: "Delivered to Build box. lead hasn't started on it yet.", keepText: false, poll: true });
+  assert.deepEqual(talkWords({ ok: true, outcome: "delivered", sentLine: "Sent: x" }, w), { words: "Delivered to Build box. Its progress shows in lead's Work.", keepText: false, poll: true });
   for (const r of [null, { status: 0 }, { ok: false, outcome: "unknown", sentLine: "Sent: x" }, { ok: true }]) {
     const t = talkWords(r, w);
     assert.deepEqual([t.words, t.keepText, t.holdButton], ["We couldn't confirm it was sent. Check lead's work before asking again.", true, true], JSON.stringify(r));

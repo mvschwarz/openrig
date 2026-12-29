@@ -180,6 +180,7 @@ function currentSession(db: Database.Database, nodeId: string): string | null {
  *  item had already passed when its turn came is marked with no note. */
 interface Receipt {
   local_qitem_id: string; binding_id: string; hub_qitem_id: string; queued_sent_at: string | null; pickup_sent_at: string | null;
+  held_sent_at?: string | null;
   settled_at: string | null; outcome: string | null;
 }
 
@@ -521,7 +522,11 @@ async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, 
         // they name the single-quoted form for that rig, as Studio's Ask does (machineask.mjs ANSWER_ON_ROW).
         `Answer by closing this item with your result: write it to a file (not through a shell), then run rig queue update ${localId} --state done --closure-reason no-follow-on --resolution-file <that file>. The file is read as written, so nothing in your answer is run or changed. If that rig has no --resolution-file, put the answer in single quotes after --resolution instead, writing each ' in it as '\\''.`,
         ...(takesFiles ? [`To send a file with your answer (${NETWORK_FILE_KINDS_WORDS}, up to 2 MiB), add --evidence-ref <its absolute path> to that close. The file must be inside one of this OpenRig's shared roots (rig config get files.allowlist); copy it into one first if it isn't. OpenRig sends only a file the close itself names: evidence you set earlier (on a wait for your person, say) doesn't go unless you name it again on the close. It notes on this item whether the file went; when it doesn't, the requester reads why, with the file's name only.`] : []),
-        `This request comes from inside your network: your own team asked for it. Do it as you would a request from your own person, within ${instructions ? "those standing instructions" : "this seat's sharing instructions"}.`,
+        // A requester from another network (an `outside:` address, through Invite an agent) isn't the seat's own team. Honest
+        // words for the agent, not a refusal or a hold: one ask of its own person at most, and the work goes on meanwhile.
+        item.sourceSession.startsWith("outside:")
+          ? `This request comes from another network, through Invite an agent: the requester isn't your own team. Share only what ${instructions ? "those standing instructions" : "this seat's sharing instructions"} allow. If they say nothing about a request like this, ask your own person once, before you share anything beyond what the request itself needs, and keep the request open meanwhile; don't ask again for the same request.`
+          : `This request comes from inside your network: your own team asked for it. Do it as you would a request from your own person, within ${instructions ? "those standing instructions" : "this seat's sharing instructions"}.`,
         `If you need a decision or an OK before you act (a commit, a change outside what was asked, anything you'd ask your person about), ask the requester: rig network request --requester-of ${localId} --id <question-id> --body-file <question-file>. Its person answers there; on a supporting hub this keeps this same work blocked on the question receipt. Never ask only in your own pane or a private note: nobody on the network sees those. An unsupported hub writes no question or wait; keep the work open and report that limit. Never substitute your own answer for the person's decision.`,
         "OpenRig returns the resolution to the hub item.",
       ].join("\n"),
@@ -765,7 +770,7 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
       WHEN r.queued_sent_at IS NULL THEN 2
       ELSE 3 END,
       COALESCE(r.checked_at, ''), r.created_at LIMIT ?`).all(binding.id, binding.id, deps.reportLimit ?? REPORT_LIMIT) as Receipt[];
-  const mark = (column: "queued_sent_at" | "pickup_sent_at" | "settled_at", receipt: Receipt, outcome?: string, lastError: string | null = null) =>
+  const mark = (column: "queued_sent_at" | "pickup_sent_at" | "held_sent_at" | "settled_at", receipt: Receipt, outcome?: string, lastError: string | null = null) =>
     deps.db.prepare(`UPDATE network_receipts SET ${column} = ?, outcome = COALESCE(?, outcome), last_error = ? WHERE local_qitem_id = ?`)
       .run(now().toISOString(), outcome ?? null, lastError, receipt.local_qitem_id);
   for (const receipt of open) {
@@ -809,6 +814,12 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
         // A requester question has an explicit receipt relation. Other local dependencies and notes stay private.
         const question = deps.db.prepare("SELECT hub_qitem_id FROM network_requests WHERE local_qitem_id = ? AND requester_local_qitem_id = ? AND requester_hub_qitem_id = ? AND hub_created_at IS NOT NULL AND settled_at IS NULL")
           .get(end.blockedOn, end.qitemId, receipt.hub_qitem_id) as { hub_qitem_id: string } | undefined;
+        if (!question && !receipt.held_sent_at) {
+          // Parked on anything else: the requester hears only that it's held, once, never what it waits on, so a held
+          // request never reads as one that hasn't started. Its result (or a pickup) follows as usual.
+          await hub.note(receipt.hub_qitem_id, "Held on the connected OpenRig.");
+          mark("held_sent_at", receipt);
+        }
         if (question) {
           let advertised: boolean;
           try { advertised = await hub.offers("rig_queue_create", "requesterOf"); } catch (error) {

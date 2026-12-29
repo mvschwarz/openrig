@@ -24,7 +24,8 @@ export const SWORDS = Object.freeze({
   askInConversation: (agent) => `Send ${agent} a queue request from`,
   toConversation: "Conversation →",
   sending: "Sending…",
-  sent: (agent, machine) => `Delivered to ${machine}. ${agent} hasn't started on it yet.`,
+  // Delivered is all that's known when it's sent; its progress (picked up, held, done) shows in the seat's Work.
+  sent: (agent, machine) => `Delivered to ${machine}. Its progress shows in ${agent}'s Work.`,
   failed: "Not sent. Your question is still here, so try again.",
   unknown: (agent) => `We couldn't confirm it was sent. Check ${agent}'s work before asking again.`,
 });
