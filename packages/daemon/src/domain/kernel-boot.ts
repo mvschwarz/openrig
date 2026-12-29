@@ -79,8 +79,18 @@ export interface KernelBootDeps {
   /** The sessions this start's reconcile marked detached. Only a kernel it found down is restored; one already detached
    *  before this start stays down. */
   detachedAtStart?: ReadonlySet<string>;
+  /** Why this home's seats run on a tmux server of its own when the home chose it itself (TmuxServerSelection.automatic),
+   *  shown with the kernel's status. */
+  tmuxServerNote?: string;
   /** The daemon's one tracker, which the boot reports on. A new one when absent; the retry passes the daemon's. */
   tracker?: KernelBootTracker;
+}
+
+/** Why the kernel's automatic boot is skipped by the daemon's environment, or null when it isn't: the operator's opt-out,
+ *  or a test run (unless the caller injected its own runtime probe, as kernel-boot's own tests do). */
+export function kernelBootSkipReason(probeInjected: boolean, env: NodeJS.ProcessEnv = process.env): "OPENRIG_NO_KERNEL=1" | "VITEST=true" | null {
+  if (env["OPENRIG_NO_KERNEL"] === "1") return "OPENRIG_NO_KERNEL=1";
+  return env["VITEST"] === "true" && !probeInjected ? "VITEST=true" : null;
 }
 
 /** Runs the daemon's boot again, only while its tracker reads auth_blocked with no bootstrap running.
@@ -121,6 +131,8 @@ export async function bootKernelIfNeeded(deps: KernelBootDeps): Promise<KernelBo
     sessionRegistry: deps.sessionRegistry,
     rigRepo: deps.rigRepo,
     degradedTimeoutMs: deps.degradedTimeoutMs,
+    log,
+    tmuxServerNote: deps.tmuxServerNote,
   });
 
   const kernels = deps.rigRepo.findUnarchivedRigsByName("kernel");
@@ -136,9 +148,8 @@ export async function bootKernelIfNeeded(deps: KernelBootDeps): Promise<KernelBo
   // The auto-skip is suppressed when deps.probeRuntimes is injected:
   // kernel-boot's own unit tests inject a fast deterministic probe
   // and explicitly want to exercise the full logic.
-  const probeInjected = typeof deps.probeRuntimes === "function";
-  if (process.env["OPENRIG_NO_KERNEL"] === "1" || (process.env["VITEST"] === "true" && !probeInjected)) {
-    const reason = process.env["OPENRIG_NO_KERNEL"] === "1" ? "OPENRIG_NO_KERNEL=1" : "VITEST=true";
+  const reason = kernelBootSkipReason(typeof deps.probeRuntimes === "function");
+  if (reason) {
     log("info", `kernel-boot: ${reason} — skipping kernel auto-boot`);
     tracker.setSkipped(reason, recordedVariant);
     return tracker;
