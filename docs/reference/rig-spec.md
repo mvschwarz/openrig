@@ -1965,6 +1965,19 @@ It's off by default. Without it, nothing relaunches a fallen seat, as before: yo
 
 ### Seat grouping by rig (`seat_slice`, Linux/systemd)
 
+**Upgrade note for built-in kernels:** newly created kernels conditionally group seats in all three built-in variants:
+`rig.yaml`, `rig-claude-only.yaml` and `rig-codex-only.yaml`. This covers all four members, including the human
+terminal, without adding memory, swap or CPU limits. At each launch, grouping is tried only on Linux where the daemon
+runs as a systemd user service or the user's linger setting is on. Otherwise, including macOS, Windows and hosts without
+systemd, these seats launch ungrouped and silently. A failed grouping attempt also falls back silently. A person's explicit
+`seat_slice: rig` keeps the behavior and warnings below. Existing kernels keep their stored setting, and running seats are
+not moved; turning linger off affects future launches of a new built-in kernel. Grouped kernel seats leave the terminal
+server's scope, so limits on that scope no longer cover them; apply desired resource policy to `openrigseats-kernel.slice`
+or the individual seat scopes instead. Migrating an existing kernel is a separate step.
+
+Turning linger off does not remove already grouped seats from the user manager. If that manager then stops at logout,
+those seats stop with it; the conditional default governs each new launch, not a running seat's lifetime.
+
 Set `seat_slice: rig` at the top of a rig spec to start every seat that rig launches in a scope beneath a slice of the
 rig's own, so the systemd user manager can share the machine between rigs rather than between seats:
 
@@ -2322,30 +2335,33 @@ and returns `edge_not_found` (HTTP 404, exit 1), so a repeated removal reports n
 Rig names resolve only among unarchived rigs, and an ambiguous name requires an
 explicit ID. These commands target the local daemon, as `rig add` does.
 
-Managed Claude compaction also uses the delegation parent for two diagnostic notices: repeated
+Managed Claude compaction also uses the delegation topology for two diagnostic notices: repeated
 automatic preparation attempts that end without `/compact` (three for one occupant, whether the
 request was never delivered or was delivered and no complete restore map followed) and repeated
-restore-delivery failures. If the seat has no recorded
-parent session (including when it is outside the recorded topology), these notices go to the
-configured registered human operator, or the default registered person when no operator is set.
-If no registered person can be selected, they go to the receiving agent (`agents.operator_session`,
-else the kernel operator seat when this host has one), and the notice says it is a receiver fallback,
-not the person's selection. With neither, OpenRig creates no notice rather than inventing a
-destination: `rig compact <seat> --state` reports a restore-delivery notice failure, and for a
-preparation notice its `preparationNotice` reads `not_addressed` with the reason; later polls try
-again. A parent is the source of a `delegates_to` edge
-to the seat; declare one when an agent should receive these notices. With multiple parents, the
-parent session with the latest creation time is selected; `escalates_to` is not used for these
-notices. The restore-delivery notice to a person omits local paths and
+restore-delivery failures. The recipient order is: a delegating parent that can act; otherwise the
+seat's `escalates_to` destination, when it has a running or idle recorded session and passes the
+same checks as a parent (it is not the seat itself, a registered person, or a bound terminal seat;
+its rig accepts the notice; and it is not recorded as unable to act); otherwise the configured registered human
+operator, or the default registered person when no operator is set; and then the receiving agent
+(`agents.operator_session`, else the kernel operator seat when this host has one), which is the
+receiver fallback rather than the person's selection. If no registered person can be selected and no
+receiving agent is available, OpenRig creates no notice rather than inventing a destination:
+`rig compact <seat> --state` reports a restore-delivery notice failure, and for a preparation
+notice its `preparationNotice` reads `not_addressed` with the reason; later polls try again. A
+parent is the source of a `delegates_to` edge to the seat; declare one when an agent should receive
+these notices. With multiple parents, the parent session with the latest creation time is selected.
+On upgrade, a seat that already declares `escalates_to` and has no delegating parent that can act
+sends these notices to that agent when it can take them, so the registered person no longer receives
+the first notice. The restore-delivery notice to a person omits local paths and
 points to `rig compact <seat> --state` on the host; the preparation notice includes its state-file
 evidence reference and attempt details, the latest context sample, the seat's newest complete restore
 map and the existing recovery choices (to a person, without local paths). Treat these notices and any
 chat relay accordingly.
 
-A recipient must be able to act. A parent or receiving agent whose own managed compaction OpenRig has
-recorded as failing (its own preparation notice's run: three automatic attempts ended without
-`/compact` for its current occupant, its usage still above the threshold) is passed over, with that
-named, for the next route. A notice already with an agent that becomes unable this way moves, as the
+A recipient must be able to act. A parent, an `escalates_to` destination, or a receiving agent whose
+own managed compaction OpenRig has recorded as failing (its own preparation notice's run: three
+automatic attempts ended without `/compact` for its current occupant, its usage still above the
+threshold) is passed over, with that named, for the next route. A notice already with an agent that becomes unable this way moves, as the
 same row with its history, to the next capable recipient: a pending notice with a wake, a claimed one
 without. Unknown or unread capacity is not inability. When no capable recipient resolves, the notice
 stays with the first agent the route reached and says plainly that no capable recipient was
