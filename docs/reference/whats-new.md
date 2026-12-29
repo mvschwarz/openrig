@@ -43,8 +43,6 @@ From 0.8.4 or earlier, read [0.8.5's Before you upgrade](https://github.com/mvsc
 
 ## Known issues
 
-The packaged What's new does not include the later start-at-login, Exa and Context7, and Claude Code settings panel disclosures below. Use this release page for those known issues.
-
 - **Messages can enter an open Claude Code settings panel instead of reaching the agent,** including queued work and watchdog reminders. In the release comparison this also happened on 0.8.5, and an incoming message turned Auto-compact off. Close the settings panel before leaving the agent waiting for work.
 - **On tmux older than 3.1, on Windows, or with `OPENRIG_TMUX_CONTROL=1`,** a send that meets a frozen terminal can still be typed once it answers. Check with `rig capture <agent>` before sending again (#5423).
 - **Behind a sign-in, a page opened in Studio still loads without** CSS `@import`s, module, deferred and async scripts, and data it fetches. A page with its own Content Security Policy, a page over 1 MB, or a file over 256 KB loads as before (#5536).
