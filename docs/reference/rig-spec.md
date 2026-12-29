@@ -1965,6 +1965,19 @@ It's off by default. Without it, nothing relaunches a fallen seat, as before: yo
 
 ### Seat grouping by rig (`seat_slice`, Linux/systemd)
 
+**Upgrade note for built-in kernels:** newly created kernels conditionally group seats in all three built-in variants:
+`rig.yaml`, `rig-claude-only.yaml` and `rig-codex-only.yaml`. This covers all four members, including the human
+terminal, without adding memory, swap or CPU limits. At each launch, grouping is tried only on Linux where the daemon
+runs as a systemd user service or the user's linger setting is on. Otherwise, including macOS, Windows and hosts without
+systemd, these seats launch ungrouped and silently. A failed grouping attempt also falls back silently. A person's explicit
+`seat_slice: rig` keeps the behavior and warnings below. Existing kernels keep their stored setting, and running seats are
+not moved; turning linger off affects future launches of a new built-in kernel. Grouped kernel seats leave the terminal
+server's scope, so limits on that scope no longer cover them; apply desired resource policy to `openrigseats-kernel.slice`
+or the individual seat scopes instead. Migrating an existing kernel is a separate step.
+
+Turning linger off does not remove already grouped seats from the user manager. If that manager then stops at logout,
+those seats stop with it; the conditional default governs each new launch, not a running seat's lifetime.
+
 Set `seat_slice: rig` at the top of a rig spec to start every seat that rig launches in a scope beneath a slice of the
 rig's own, so the systemd user manager can share the machine between rigs rather than between seats:
 

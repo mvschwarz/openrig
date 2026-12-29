@@ -1931,6 +1931,24 @@ describe("network connector", () => {
       expect(await checkNetworkInbound({ ...deps, connect }, bindings.get(b.id)!, { timeoutMs: 2_000 })).toEqual({ pending: ["hub-look-busy"] });
     });
 
+    // A hosted machine that suspends under a look: its timer counts only time running, so the wall clock's jump on resume ends it.
+    // Simulated: a jump of the wall clock the look reads, with the running clock barely moving.
+    it("a look waiting on the hub when its machine suspends ends when the machine resumes", async () => {
+      const b = bind();
+      const clock = { ms: Date.now() };
+      let waiting!: () => void;
+      const asked = new Promise<void>((resolve) => { waiting = resolve; });
+      const connect: HubConnect = async (url, token, signal) => {
+        const session = await hub.connect(url, token, signal);
+        // The far end dropped the connection while the machine slept: the call waits until it's closed here.
+        return { ...session, listOwned: () => { waiting(); return new Promise((_resolve, reject) => signal?.addEventListener("abort", () => reject(new HubError("unavailable", "closed")), { once: true })); } };
+      };
+      const look = checkNetworkInbound({ ...deps, connect, now: () => new Date(clock.ms), deadlineCheckMs: 20 }, bindings.get(b.id)!, { timeoutMs: 8_000 });
+      await asked;
+      clock.ms += 10 * 60_000; // suspended for ten minutes, then resumed
+      expect(await Promise.race([look, new Promise((resolve) => setTimeout(() => resolve("still waiting"), 1_500))])).toEqual({ error: "unavailable" });
+    });
+
     it("counts one look's actual MCP HTTP requests against a real Streamable HTTP hub", async () => {
       const { createServer } = await import("node:http");
       const { Server } = await import("@modelcontextprotocol/sdk/server/index.js");
@@ -2683,6 +2701,49 @@ describe("network connector", () => {
     // The other binding's pass ran in the same round and took its item.
     expect(runs("hub-o1")).toEqual([expect.objectContaining({ destinationSession: "dev-review@lab" })]);
     expect(bindings.get(fast.id)!.lastError).toBeNull();
+  });
+
+  // A machine that suspends when idle: one suspended in the middle of a pass's hub call wakes for 30 s at a time, and a
+  // 60-second deadline counted only while running gathers its time only across later wakes, so the request waited. Simulated:
+  // the wall clock jumps while the running clock barely moves, and the later pass is run by hand.
+  it("a pass stalled when its machine suspends ends when the machine resumes, and the next pass takes the request through to its answer", async () => {
+    const b = bind();
+    const clock = { ms: Date.now() };
+    const awake = { ...deps, now: () => new Date(clock.ms), passTimeoutMs: 60_000, deadlineCheckMs: 20 };
+    hub.add("hub-sleep");
+    hub.stallShow.add("hub-sleep");
+    let waiting!: () => void;
+    const asked = new Promise<void>((resolve) => { waiting = resolve; });
+    hub.duringShow = () => { waiting(); };
+    const stalled = runNetworkBindingPass(awake, bindings.get(b.id)!);
+    await asked;
+    clock.ms += 10 * 60_000; // suspended for ten minutes, then resumed
+    expect(await Promise.race([stalled, new Promise((resolve) => setTimeout(() => resolve("still waiting"), 1_500))])).toMatchObject({ error: "unavailable" });
+    expect(bindings.get(b.id)!.lastError).toBe("This pass took longer than 60 s, so its connection to the hub was closed. The next pass tries again.");
+    expect(runs("hub-sleep")).toHaveLength(0);
+    // The hub answers again: the next pass takes the request, and the seat's answer goes back.
+    hub.stallShow.delete("hub-sleep");
+    hub.duringShow = null;
+    expect(await runNetworkBindingPass(awake, bindings.get(b.id)!)).toMatchObject({ taken: 1 });
+    const [local] = runs("hub-sleep");
+    repo.claim({ qitemId: local!.qitemId, destinationSession: "dev-impl@lab" });
+    await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Answered after the wake." });
+    expect(await runNetworkBindingPass(awake, bindings.get(b.id)!)).toMatchObject({ resultsSent: 1 });
+    expect(hub.items.get("hub-sleep")).toMatchObject({ state: "done", resolution: "Answered after the wake." });
+  });
+
+  // The wall clock passed the deadline while a hub call was answering, before the deadline's next check ran: the answer is late, so the
+  // pass reports its deadline, as a closed connection does, and records no contact.
+  it("a pass whose answer comes back after the deadline passed on the wall clock reports the deadline, not contact", async () => {
+    const b = bind();
+    const clock = { ms: Date.now() };
+    const awake = { ...deps, now: () => new Date(clock.ms), passTimeoutMs: 60_000, deadlineCheckMs: 600_000 };
+    hub.add("hub-late-answer");
+    hub.duringShow = () => { clock.ms += 10 * 60_000; };
+    expect(await runNetworkBindingPass(awake, bindings.get(b.id)!)).toMatchObject({ error: "unavailable" });
+    expect(bindings.get(b.id)).toMatchObject({ lastContactAt: null,
+      lastError: "This pass took longer than 60 s, so its connection to the hub was closed. The next pass tries again." });
+    hub.duringShow = null;
   });
 
   it("an initialize the hub answers but a stalled initialized notification is closed at the deadline, and stop doesn't wait for a pass", async () => {

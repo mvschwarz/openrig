@@ -511,7 +511,7 @@ function parsePsControls(opts: PsCliOptions): ParsedPsControls | { error: string
     : undefined;
 
   const limit = opts.limit !== undefined ? Number(opts.limit) : null;
-  if (limit !== null && (!Number.isInteger(limit) || limit < 0)) {
+  if (limit !== null && (opts.limit?.trim() === "" || !Number.isInteger(limit) || limit < 0)) {
     return { error: `--limit must be a non-negative integer; got '${opts.limit}'` };
   }
 
