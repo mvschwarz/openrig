@@ -13,6 +13,10 @@ import { citedLine } from "../server/places/lib/planproof.mjs";
 const q = (k, v) => `"${k}": "${v}"`;
 const pem = (kind) => `-----BEGIN ${kind}PRIVATE KEY-----`;
 const pemEnd = (kind) => `-----END ${kind}PRIVATE KEY-----`;
+/** An invented network join code in its real shape: ec3.enc<26 base32>.<43 base64url>. */
+const netCode = () => `ec3.enc${"k2".repeat(13)}.${"Zq9_".repeat(10)}x-Y`;
+/** An invented installation code in its real shape: ec1.<base64url body>.<43 base64url>. */
+const instCode = () => `ec1.${"eyJ3Ijoi".repeat(6)}.${"Ab3-".repeat(10)}xyz`;
 
 const SHAPES = [
   [`{${q("password", "hunter2hunter2")}}`, "hunter2hunter2"],
@@ -34,6 +38,13 @@ const SHAPES = [
   [`ghp_${"e5".repeat(12)}`, `ghp_${"e5".repeat(12)}`],
   [`AKIA${"F6".repeat(8)}`, `AKIA${"F6".repeat(8)}`],
   [`${pem("RSA ")}\nMIIEpAIBAAKCAQEA\n${pemEnd("RSA ")}`, "MIIEpAIBAAKCAQEA"],
+  // A network join code, as a setup line carries it ("My network code: ec3.enc….…"): the whole code goes.
+  [`put it on my network. My network code: ${netCode()}. My network's site: https://example.com.`, netCode()],
+  // An installation code (ec1.<base64url body>.<43-character signature>).
+  [`rig network enroll --code-stdin <<< ${instCode()}`, instCode()],
+  // Any other value said as a network, join or invite code, when it carries a digit.
+  [`My network code: Q7-ab12-zz`, "Q7-ab12-zz"],
+  [`the invite code is plum7tower`, "plum7tower"],
 ];
 
 for (const [text, value] of SHAPES) {
@@ -53,7 +64,8 @@ test("the name stays, only the value goes: a key, an Authorization header, a URL
 
 test("ordinary text is untouched", () => {
   const plain = "The password is long and the token count was 5. compass: northward. Basic understanding. Bearer instrument. "
-    + "max_tokens: 40. See https://example.com/a?b=c, then email me@example.com. A key: value pair. passing: yes. git@github.com:org/repo.git";
+    + "max_tokens: 40. See https://example.com/a?b=c, then email me@example.com. A key: value pair. passing: yes. git@github.com:org/repo.git"
+    + " The network code is on the page. Paste the invite code: it's below.";
   assert.equal(redact(plain), plain);
   assert.equal(redact(""), ""); assert.equal(redact(null), "");
 });
@@ -62,7 +74,8 @@ test("linear: a megabyte of each worst-case shape is redacted in under 200 ms", 
   const MB = 1 << 20;
   const worst = ["a_PASSWORD".repeat(MB / 10), "TOKEN ".repeat(MB / 6), "x".repeat(MB), "Bearer ".repeat(MB / 7), `eyJ${"a".repeat(MB)}`,
     pem("").repeat(MB / 27), "a://b:".repeat(MB / 6), "Authorization:".repeat(MB / 14), `password=${" ".repeat(MB)}`,
-    `"${"k".repeat(30)}SECRET": "`.repeat(MB / 40)];
+    `"${"k".repeat(30)}SECRET": "`.repeat(MB / 40), `ec3.enc${"a".repeat(26)}.`.repeat(MB / 34), `ec1.${"a".repeat(MB)}`,
+    "network code: ".repeat(MB / 14), `network code: ${"a".repeat(MB)}`];
   for (const w of worst) {
     const t0 = performance.now(); redact(w); const ms = performance.now() - t0;
     assert.ok(ms < 200, `${w.slice(0, 24)}…: ${ms.toFixed(0)} ms`);
@@ -106,6 +119,6 @@ test("redact.mjs is the one shared redaction file, pinned by its hash (a parity 
   const { createHash } = await import("node:crypto");
   const { readFileSync } = await import("node:fs");
   const f = readFileSync(new URL("../server/places/lib/redact.mjs", import.meta.url));
-  assert.equal(createHash("sha256").update(f).digest("hex"), "ff358d8f4361e0a4481d83ddd9cc7fe78677a10b61fd0592e8ff18846672519b",
+  assert.equal(createHash("sha256").update(f).digest("hex"), "b7ef2252276683bde1a89e4226a17adabb4900ba70c25cbcf64f0166bcf84e5e",
     "changing redact.mjs means updating any byte-identical copy and this pin");
 });
