@@ -1980,7 +1980,9 @@ version, from checking the environment to a useful report to the OpenRig team.
   or from another conversation (`below_threshold_while_prepared`), once usage has risen 15 points since its request or
   two hours after its map was ready (`prepared_map_stale`), or when its map no longer reads ready
   (`preparation_incomplete`). Any attempt, held or not, sends no `/compact` once the seat reports it compacted on its
-  own since the attempt began (`seat_compacted_on_its_own`). After an attempt
+  own since the attempt began (`seat_compacted_on_its_own`). Its restore steps still follow, as after a managed
+  `/compact`: the restore request names the attempt's completed map (with `--skip-map`, only one the seat completed
+  anyway) and says no `/compact` was sent. A map still being written is waited for, as before. After an attempt
   stops with its request delivered, the next automatic request for the same conversation waits for an idle seat, also
   across a daemon restart, for up to the restart-recovery window (6 hours by default) after that attempt stopped. Manual expiry reads
   `map_complete_seat_never_idle` when the map is finished; in either mode, `preparation_incomplete` when it is not.
