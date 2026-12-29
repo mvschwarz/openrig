@@ -9,11 +9,12 @@
 import { rowOf, sayOf, inFilter as rowFilter } from "./everything.mjs";
 import { machineRoute, isMachineAgent, hhmm, MWORDS } from "./machines.mjs";
 import { splitRosterName, pairedNameOf } from "./names.mjs";
+import { kernelNameOf } from "./kernel-team.mjs";   // a kernel row's name is Studio's own, never parsed
 import { shownAddress } from "./address.mjs";   // a network agent's address, its card's line
 import { signinLine, checkingLine, NOTES_WORDS, limitLine } from "./recovery.mjs";   // "stopped working" vs "isn't signed in"
 import { agoWords } from "../../shell/times.mjs";   // "just now", "2 minutes ago": the network side's age words
 import { NWORDS } from "./network-words.mjs";   // the network read's words
-import { buildTopology, placeOf as kitPlaceOf, APPS as KIT_APPS, CODING as KIT_CODING } from "../../kit/topology.mjs";   // the one tree the network's pages draw too, and its one rule for where an agent runs
+import { buildTopology, placeOf as kitPlaceOf, groupOf, APPS as KIT_APPS, CODING as KIT_CODING } from "../../kit/topology.mjs";   // the one tree the network's pages draw too, and its one rule for where an agent runs
 import { foldEntries, isOpenRigNotice, isOpenRigGuidance, isGuidanceNotice, NEWS } from "./fold.mjs";   // the Conversation's fold: upkeep never becomes the card line
 
 /** A chat agent is Active when it called the network within this long. */
@@ -46,7 +47,8 @@ export const LWORDS = Object.freeze({
   // All agents' one first action: the lead of the team with the most recent activity, or adding a team.
   // A local rig by the product's word for it, as the sidebar shows it ("the starter rig's lead"); a Hosted team by its own name.
   talkTo: (/** @type {string} */ name, /** @type {string} */ team, rig = false) => team === KERNEL_RIG ? `Talk to ${name} →` : rig ? `Talk to ${name}, the ${team} rig's lead →`
-    : `Talk to ${name}, your ${/\bteam$/i.test(team) ? `${team}'s` : `${team} team's`} lead →`,
+    // A team named with its own "Your" ("Your Design team") isn't given a second one: "your Design team's lead".
+    : ((t) => `Talk to ${name}, your ${/\bteam$/i.test(t) ? `${t}'s` : `${t} team's`} lead →`)(team.replace(/^\s*your\s+/i, "")),
   addFirstTeam: "Add a team to get started →",
   offlineGroup: (/** @type {number} */ n) => `Offline · ${n}`, offlineSub: "Stopped on their machines, or disconnected for more than a day.",
   showAll: (/** @type {number} */ n) => `Show all ${n}`, openPage: "Open its page",
@@ -392,11 +394,14 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
   // A stale list: the network module's last good read, served when the hub can't be read (core.mjs lastGood), as of its time.
   const stale = net && net.stale === true && typeof net.asOf === "string" && Number.isFinite(Date.parse(net.asOf)) ? net.asOf : null;
   // Same-named network agents stay apart by when a disconnected one went, else the module's short id.
-  const nameCount = new Map(); for (const a of netAgents) { const k = splitRosterName(a?.name ?? "").name || String(a?.name ?? ""); nameCount.set(k, (nameCount.get(k) ?? 0) + 1); }
+  // A kernel row's name ("<Name> · <its machine>", the network module's kernelNetName) carries another person's machine name: kept whole and
+  // never read for whose it is or a label's parts. Its whose comes from the network's label, as for every agent (CodeRabbit on #5330).
+  const splitOf = (/** @type {any} */ a) => (kernelNameOf(String(a?.address ?? "")) ? { name: String(a?.name ?? ""), whose: splitRosterName(a?.label ?? "").whose ?? null, app: null } : splitRosterName(a?.name ?? ""));
+  const nameCount = new Map(); for (const a of netAgents) { const k = splitOf(a).name || String(a?.name ?? ""); nameCount.set(k, (nameCount.get(k) ?? 0) + 1); }
   for (const a of netAgents) {
-    const split = splitRosterName(a?.name ?? "");
+    const split = splitOf(a);
     const app = (a.app && String(a.app)) || split.app?.id || splitRosterName(a?.label ?? "").app?.id || "";
-    const where = networkLocationOf(app), last = a.lastCallAt || a.checkedInAt || null;
+    const where = groupOf({ app, group: a.group }), last = a.lastCallAt || a.checkedInAt || null;
     // The last good read's agents (the hub couldn't be read since): greyed, "Last seen <that read>", never live words.
     const st = stale ? stateOf({ kind: "", seen: true, seenAt: stale }) : stateOf({ kind: "", last: a.lastCallAt || null, checkedIn: a.checkedInAt || null, net: true, connection: a.connection ?? null, app });
     const labelWhose = (split.whose ?? "").replace(/'s$/, "");
@@ -474,7 +479,7 @@ export function topologyOf(model, { lead = null } = {}) {
         agents: l.rows.filter((x) => x.net).map((r) => ({ id: r.id, name: r.name, app: r.app, goneSince: r.goneSince ?? null, state: r })) });
       for (const x of l.reached ?? []) { byId.set(`x:${x.id}`, { far: x }); machines.push({ id: `x:${x.id}`, name: x.name, through: l.key, rigs: null }); }
     } else for (const r of l.rows) {
-      const a = { id: r.id, name: r.name, app: r.app, goneSince: r.goneSince ?? null, state: r };
+      const a = { id: r.id, name: r.name, app: r.app, group: r.loc, goneSince: r.goneSince ?? null, state: r };
       if (r.whose === "shared") shared.push(a);
       // A person by their id where the network gives one, else by name: two members with the same name stay two people.
       else if (r.whose && r.whose !== "yours") { const k = r.whoseId ? `id:${r.whoseId}` : r.whose; if (!people.has(k)) people.set(k, { name: r.whose, agents: [] }); people.get(k)?.agents.push(a); }

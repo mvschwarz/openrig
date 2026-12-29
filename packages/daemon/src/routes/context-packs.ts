@@ -440,26 +440,37 @@ export function contextPacksRoutes(): Hono {
         const rigProjects = project === undefined && rig
           ? [...catalogRigClaims(catalogPath, warnings).claims].filter(([, rigs]) => rigs.includes(rig))
           : [];
-        const projectId = project ?? (rigProjects.length === 1 ? rigProjects[0]![0] : undefined);
-        selected = projectId === undefined ? null : selectCatalogProject(catalogPath, projectId);
-        projectRoot = selected?.root ?? workspaceRoot;
-        const projectManifestPath = join(projectRoot, "project.yaml");
-        projectManifest = null;
-        if ((selected !== null || project !== undefined || slice !== undefined) && existsSync(projectManifestPath)) {
-          try { projectManifest = parseYaml(readFileSync(projectManifestPath, "utf-8")); }
-          catch (err) { throw new ProjectReadError("project_source_unavailable", `${projectManifestPath}: ${(err as Error).message}`); }
+        let projectId = project ?? (rigProjects.length === 1 ? rigProjects[0]![0] : undefined);
+        for (;;) {
+          try {
+            selected = projectId === undefined ? null : selectCatalogProject(catalogPath, projectId);
+            projectRoot = selected?.root ?? workspaceRoot;
+            const projectManifestPath = join(projectRoot, "project.yaml");
+            projectManifest = null;
+            if ((selected !== null || project !== undefined || slice !== undefined) && existsSync(projectManifestPath)) {
+              try { projectManifest = parseYaml(readFileSync(projectManifestPath, "utf-8")); }
+              catch (err) { throw new ProjectReadError("project_source_unavailable", `${projectManifestPath}: ${(err as Error).message}`); }
+            }
+            const declaredId = projectManifest?.id ?? projectManifest?.metadata?.id;
+            if (declaredId && (selected?.id ?? project) && declaredId !== (selected?.id ?? project)) {
+              throw new ProjectReadError("project_identity_conflict", `Selected project conflicts with project.yaml identity '${declaredId}'`);
+            }
+            if (project !== undefined && !selected && declaredId !== project) {
+              throw new ProjectReadError("project_not_found", `project '${project}' cannot be resolved from the uncatalogued workspace`);
+            }
+            const missionsRoot = selected || project !== undefined ? projectMissionsRoot(projectRoot, projectManifest, warnings) : slicesRoot;
+            if (!missionsRoot) throw new ProjectReadError("missions_root_escape", "project.yaml missions.root resolves outside the selected project root");
+            roots.mission = join(missionsRoot, mission);
+            if ((selected || project !== undefined) && existsSync(roots.mission)) insideProject(realpathSync(projectRoot), roots.mission);
+            break;
+          } catch (err) {
+            if (project !== undefined || projectId === undefined) throw err;
+            const code = err instanceof ProjectReadError ? err.code : "project_source_unavailable";
+            warnings.push(`Implicit project '${projectId}': ${code}: ${(err as Error).message}; composing from workspace.slices_root.`);
+            // Resolve the legacy workspace once, including its own manifest when needed.
+            projectId = undefined;
+          }
         }
-        const declaredId = projectManifest?.id ?? projectManifest?.metadata?.id;
-        if (declaredId && (selected?.id ?? project) && declaredId !== (selected?.id ?? project)) {
-          throw new ProjectReadError("project_identity_conflict", `Selected project conflicts with project.yaml identity '${declaredId}'`);
-        }
-        if (project !== undefined && !selected && declaredId !== project) {
-          throw new ProjectReadError("project_not_found", `project '${project}' cannot be resolved from the uncatalogued workspace`);
-        }
-        const missionsRoot = selected || project !== undefined ? projectMissionsRoot(projectRoot, projectManifest, warnings) : slicesRoot;
-        if (!missionsRoot) throw new ProjectReadError("missions_root_escape", "project.yaml missions.root resolves outside the selected project root");
-        roots.mission = join(missionsRoot, mission);
-        if ((selected || project !== undefined) && existsSync(roots.mission)) insideProject(realpathSync(projectRoot), roots.mission);
       } catch (err) {
         return c.json({ error: err instanceof ProjectReadError ? err.code : "project_source_unavailable", message: (err as Error).message }, 422);
       }
