@@ -4138,6 +4138,29 @@ describe("network connector", () => {
       expect(repo.getById("req-bad")).toBeNull();
     });
 
+    // The hub's own envelope for an outside contact it can't reach just now (outside_unavailable: paused for recovery, the link
+    // not active yet, or the network catching up; "nothing new was sent"): a passing outage, so the request waits and the same id is
+    // tried again. An ended connection or a seat that isn't the contact's agent stays a refusal. Read through the real classification.
+    it("an outside contact the hub can't reach just now is tried again under the same id; an ended or wrong-agent one is refused", async () => {
+      const envelope = (code: string, message: string) => ({ isError: true, content: [{ type: "text", text: message }], structuredContent: { ok: false, code, message } });
+      const thrown = (code: string, message: string): HubError => { try { parseHubToolResult(envelope(code, message)); } catch (error) { return error as HubError; } throw new Error("no error"); };
+      expect(thrown("outside_unavailable", "The outside connection is temporarily unavailable. Existing work stays queued.")).toMatchObject({ kind: "unavailable", code: "outside_unavailable" });
+      expect(thrown("outside_ended", "The connection with Research desk ended. Nothing was sent.")).toMatchObject({ kind: "refused", code: "outside_ended" });
+      expect(thrown("outside_designated_agent", "Only release-lead talks with Research desk.")).toMatchObject({ kind: "refused", code: "outside_designated_agent" });
+      // Through the request itself: it waits, then the connector's pass sends it under the same id once the hub can reach the contact.
+      const b = bind();
+      const contact = `outside:lnk${"c4".repeat(13)}`;
+      hub.seats.set(contact, "con_outside-contact");   // the real hub relays it once its link is active again
+      hub.refuseCreate = () => thrown("outside_unavailable", "This network is catching up. Nothing new was sent.");
+      expect((await send(b.id, "req-out-wait", "Draft the launch post", contact)).state).toBe("unknown");
+      expect(repo.getById("req-out-wait")?.state).not.toBe("failed");
+      hub.refuseCreate = null;
+      await pass(b.id);
+      expect(hub.createDestinations.slice(-2)).toEqual([contact, contact]);
+      expect(repo.getById("req-out-wait")?.state).not.toBe("failed");
+      expect(db.prepare("SELECT outcome FROM network_requests WHERE local_qitem_id = ?").get("req-out-wait")).not.toEqual({ outcome: "refused" });
+    });
+
     it("a revoked binding leaves its open request open and says once that its answer can't be read here; a new binding brings the answer back", async () => {
       const b = bind();
       const hubId = networkHubRequestId(b, "req-4");
