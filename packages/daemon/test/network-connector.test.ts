@@ -66,6 +66,8 @@ class FakeHub {
   noHeldHold = false;
   /** A hub that answers a hold with success but keeps an item's question wait (it doesn't replace it). */
   keepQuestionWait = false;
+  /** Hub items its blocked listing doesn't return (past the listing's first page, as the 201st held request is). */
+  readonly unlisted = new Set<string>();
   /** Shows of these ids wait until the pass closes its connection. */
   readonly stallShow = new Set<string>();
   /** Runs while a show is waiting on the hub, before it answers; the show waits for what it returns. */
@@ -186,7 +188,7 @@ class FakeHub {
       return item;
     };
     const session: HubSession = {
-      listOwned: async (state, limit) => [...this.items.values()].filter((i) => this.listed(i) && i.state === state).slice(0, limit)
+      listOwned: async (state, limit) => [...this.items.values()].filter((i) => this.listed(i) && i.state === state && !(state === "blocked" && this.unlisted.has(i.qitemId))).slice(0, limit)
         .map(({ notes: _notes, ...item }) => ({ ...item, body: null, ...(this.files.get(item.qitemId)?.length ? { fileCount: this.files.get(item.qitemId)!.length } : {}) })),
       file: async (id, fileId) => {
         get(id);
@@ -712,6 +714,30 @@ describe("network connector", () => {
       await pass(b.id);
       expect(hub.items.get("hub-r-a")).toMatchObject({ state: "in-progress", blockedOn: null }, "released after the restart");
       expect(hub.items.get("hub-r-b")!.notes.length).toBe(notes, "the person hold isn't sent again");
+    });
+
+    it.each([
+      ["a hold past the blocked listing's first page", true],
+      ["a person-hold hub that lists no blocked items", false],
+    ])("after a restart, %s is still released when its local wait ends", async (_what, listing) => {
+      hub.requesterQuestions = listing;
+      const b = bind();
+      hub.add("hub-r1");
+      await pass(b.id);
+      const [local] = runs("hub-r1");
+      await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "in-progress" });
+      await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: "human@host", summary: "Go-ahead", evidenceRef: png(root, "r1.png") });
+      await pass(b.id);
+      expect(hub.items.get("hub-r1")!.blockedOn).toBe("person");
+      if (listing) hub.unlisted.add("hub-r1");
+      forgetHubHolds();
+      await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "in-progress" });
+      await pass(b.id);
+      expect(hub.items.get("hub-r1")).toMatchObject({ state: "in-progress", blockedOn: null });
+      // Read on the hub once: a later pass doesn't read it again.
+      const reads = hub.items.get("hub-r1")!.notes.length;
+      await pass(b.id);
+      expect(hub.items.get("hub-r1")!.notes.length).toBe(reads);
     });
 
     it("a blocker that closes puts the local item back to pending, and that releases the hold too", async () => {

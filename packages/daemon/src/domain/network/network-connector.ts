@@ -209,8 +209,11 @@ const HELD_WORDS = Object.freeze({ hold: "Waiting on its person's go-ahead.", re
 /** Hub items this process held for their seat's person (binding id + hub item id), so the wait's end takes them back up. In memory: after a
  *  restart mid-wait, the hub item reads held until it closes. */
 const heldOnHub = new Map<string, HubHoldKind>();
-/** Forget this process's copy of the holds, as a restart does (tests): the next pass reads them back from the hub's own listing. */
-export function forgetHubHolds(): void { heldOnHub.clear(); }
+/** Hub items this process has seen to hold no hold of ours: a request once waiting here, now not, that the hub was read for. */
+const freeOnHub = new Set<string>();
+/** Forget this process's copy of the holds, as a restart does (tests): the next pass reads them back from the hub (its listing, or the
+ *  item itself where the listing can't say). */
+export function forgetHubHolds(): void { heldOnHub.clear(); freeOnHub.clear(); }
 /** How a hub that doesn't know the "held" hold refuses it: as an item id outside what the seat may reach, or as a bad value. */
 const HELD_UNKNOWN = new Set(["out_of_scope", "bad_request"]);
 /** This machine's own person seat: the only person whose wait is the hub's "person" (the holder's own person). */
@@ -909,13 +912,23 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
           }
           // The wait ended here, whatever the item is now (back at work, or put back to pending when its blocker closed): released.
           else if (!want && had && end.state !== "blocked") { await hub.resume(receipt.hub_qitem_id, HELD_WORDS.resume); heldOnHub.delete(key); }
+          // Not known here (a restart, a hold past the listing's first page, a hub that lists none, a reply lost after the hold was
+          // applied): no entry never proves no hold. A request that waited here and doesn't now is read on the hub once, and released if
+          // the hub still holds it; a failed read is tried again next pass.
+          else if (!want && !had && end.state !== "blocked" && !freeOnHub.has(key)
+            && deps.queueRepo.listTransitions(end.qitemId).some((t) => t.state === "blocked")) {
+            const shown = await hub.show(receipt.hub_qitem_id);
+            if (shown.state === "blocked" && (shown.blockedOn === "person" || shown.blockedOn === HUB_HELD)) await hub.resume(receipt.hub_qitem_id, HELD_WORDS.resume);
+            freeOnHub.add(key);
+          }
+          if (want) freeOnHub.delete(key);
         } catch (error) {
           if (!(error instanceof HubError) || error.kind === "revoked" || !live()) throw error;
           deps.log?.(`network ${binding.id}: the hold on hub item ${receipt.hub_qitem_id} couldn't be reported: ${error.message}`);
         }
       }
       if (!FINAL.has(end.state)) continue;
-      heldOnHub.delete(`${binding.id}\0${receipt.hub_qitem_id}`);
+      heldOnHub.delete(`${binding.id}\0${receipt.hub_qitem_id}`); freeOnHub.delete(`${binding.id}\0${receipt.hub_qitem_id}`);
       // The hub item closes the way the queue closes one: done with the local closure reason, or failed. A refusal, a
       // cancel or a failure never reads as success.
       const reason = end.state === "canceled" || end.closureReason === "canceled" ? "canceled"
