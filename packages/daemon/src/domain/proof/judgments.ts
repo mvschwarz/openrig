@@ -17,6 +17,10 @@ export type SubjectCoverage =
   | { state: "covered" | "changed"; ref: string; recordedSha256: string; currentSha256: string }
   | { state: "missing"; ref: string; recordedSha256: string; reason: string }
   | { state: "unknown"; ref?: string; recordedSha256?: string; reason: string };
+export type ProofSubjectRead = { ref: string; scope: string | null; reason: string } & (
+  | { state: "unknown" | "not-recorded"; judgment: null }
+  | { state: SubjectCoverage["state"]; judgment: Judgment; readiness: ItemReadiness["state"]; coverage: SubjectCoverage }
+);
 export interface Judgment {
   version: 1; sequence: number; scope: string; id: string; operationId: string;
   itemId: string; itemRevision: string; policyRevision: string; policySource: string;
@@ -254,24 +258,28 @@ function digestAt(io: ScopeFsDeps, file: string, headers: string[] = []): string
 function captureSubject(root: string, subject: Judgment["subject"]): Evidence | undefined {
   if (subject.kind !== "artifact") return undefined;
   try {
-    const resolvedRoot = path.resolve(root), realRoot = fs.realpathSync(root), file = path.resolve(root, parseAddress(subject.ref).ref);
-    // Resolve only the project-root alias; keep internal directory/leaf names for later retargeting checks.
-    let prefix = [resolvedRoot, realRoot].find(base => file === base || file.startsWith(base + path.sep));
-    if (!prefix) {
-      const ancestors: string[] = [];
-      for (let dir = path.dirname(file); ; dir = path.dirname(dir)) {
-        ancestors.push(dir);
-        if (dir === path.dirname(dir)) break;
-      }
-      // The outermost match is the root alias even if an internal link also points back to the root.
-      prefix = ancestors.reverse().find(base => fs.realpathSync(base) === realRoot);
-    }
-    if (!prefix) return undefined;
-    const named = path.join(realRoot, path.relative(prefix, file));
-    if (named !== realRoot && !named.startsWith(realRoot + path.sep)) return undefined;
-    const target = contained(realRoot, named), sha256 = proofFs.hashFile!(target);
-    return sha256 === null ? undefined : { ref: path.relative(realRoot, named).split(path.sep).join("/"), sha256 };
+    const { ref, target } = subjectFile(root, subject.ref), sha256 = proofFs.hashFile!(target);
+    return sha256 === null ? undefined : { ref, sha256 };
   } catch { return undefined; }
+}
+
+function subjectFile(root: string, ref: string): { ref: string; target: string } {
+  const resolvedRoot = path.resolve(root), realRoot = fs.realpathSync(root), file = path.resolve(root, parseAddress(ref).ref);
+  // Resolve only the project-root alias; keep internal directory/leaf names for later retargeting checks.
+  let prefix = [resolvedRoot, realRoot].find(base => file === base || file.startsWith(base + path.sep));
+  if (!prefix) {
+    const ancestors: string[] = [];
+    for (let dir = path.dirname(file); ; dir = path.dirname(dir)) {
+      ancestors.push(dir);
+      if (dir === path.dirname(dir)) break;
+    }
+    // The outermost match is the root alias even if an internal link also points back to the root.
+    prefix = ancestors.reverse().find(base => fs.realpathSync(base) === realRoot);
+  }
+  if (!prefix) throw new JudgmentError("path_escape", "Subject is outside the project");
+  const named = path.join(realRoot, path.relative(prefix, file));
+  if (named !== realRoot && !named.startsWith(realRoot + path.sep)) throw new JudgmentError("path_escape", "Subject is outside the project");
+  return { ref: path.relative(realRoot, named).split(path.sep).join("/"), target: contained(realRoot, named) };
 }
 
 export function readSubjectCoverage(root: string, judgment: Judgment | null, io: ScopeFsDeps = proofFs,
@@ -370,6 +378,44 @@ export function resolveProofScope(root: string, scope: string): string {
   const dir = contained(root, scope);
   if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) throw new JudgmentError("scope_missing", "Select an existing mission or slice directory", 404);
   return dir;
+}
+
+/** One selected slice only. Use its current item judgments, never an older superseded receipt or another ledger.
+ * Coverage describes bytes; the retained verdict and item's readiness remain separate facts. */
+export function readProofSubject(scopeDir: string, ref: string): ProofSubjectRead {
+  let dir = scopeDir;
+  const unknown = (reason: string): ProofSubjectRead => ({ ref, scope: dir, state: "unknown", reason, judgment: null });
+  try {
+    // Keep the written scope's project boundary before resolving a link to its actual owning project.
+    const selectedRoot = resolveProjectRoot(dir);
+    dir = resolveProofScope(selectedRoot, dir);
+    const root = resolveProjectRoot(dir);
+    if (path.basename(path.dirname(dir)) !== "slices" && manifest(proofFs, path.join(dir, "slice.yaml"))?.kind !== "slice")
+      return unknown("Proof subject scope must be a slice directory");
+    // existsSync alone hides EACCES as absence. Prove the selected directory/ledger can be enumerated first.
+    fs.readdirSync(dir);
+    try { fs.readdirSync(contained(root, path.join(dir, "proof", "judgments"))); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    const subject = subjectFile(root, ref), readiness = readSliceReadiness(dir, proofFs, defaultPolicyRead, root);
+    if (readiness.issues.length || readiness.state === "legacy" || readiness.items.length === 0)
+      return unknown(readiness.issues.join("; ") || "No readable slice proof contract");
+    const matched = readiness.items.filter(item => {
+      const j = item.judgment;
+      if (!j || j.subject.kind !== "artifact") return false;
+      try { return (j.subjectHash?.ref ?? subjectFile(root, j.subject.ref).ref) === subject.ref; }
+      catch { return false; }
+    }).sort((a, b) => b.judgment!.sequence - a.judgment!.sequence)[0];
+    if (!matched?.judgment || matched.subjectCoverage.state === "not-recorded") {
+      if (!fs.statSync(subject.target).isFile()) return unknown("Subject ref is not a file");
+      const fd = fs.openSync(subject.target, "r");
+      fs.closeSync(fd);
+    }
+    if (matched?.judgment) {
+      return { ref, scope: dir, state: matched.subjectCoverage.state, judgment: matched.judgment,
+        readiness: matched.state, coverage: matched.subjectCoverage, reason: matched.reason };
+    }
+    return { ref, scope: dir, state: "not-recorded", reason: "No current item judgment names this subject file", judgment: null };
+  } catch { return unknown("Subject ref or selected slice judgments cannot be read"); }
 }
 
 export interface JudgeInput {

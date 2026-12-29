@@ -18,7 +18,9 @@ export async function recordFromAnswer(daemon, { it, choices, text, edit, person
   // A multi-question ask answered over several requests records every answer, in question order: Core's recorded answers
   // (the item's ask.answers, read before this one) plus this request's choices.
   const picked = { ...(it.ask?.answers && typeof it.ask.answers === "object" ? it.ask.answers : {}), ...(choices && typeof choices === "object" ? choices : {}) };
-  const chosen = qs.map((q) => q.options?.find((x) => x.id === picked[q.id])?.label).filter(Boolean);
+  // An option's label, or a typed answer's own words (Core keeps one as { kind: "typed-reply", text }; CodeRabbit on #5538).
+  const chosen = qs.map((q) => { const v = picked[q.id];
+    return q.options?.find((x) => x.id === v)?.label ?? (v && typeof v === "object" && typeof v.text === "string" && v.text.trim() ? v.text.trim() : undefined); }).filter(Boolean);
   const decision = decisionText(chosen, typeof text === "string" ? text : "");
   if (!decision) return { ok: false, why: "no answer to record" };
   const prop = proposalOf(it.ask?.detail, it.body);
