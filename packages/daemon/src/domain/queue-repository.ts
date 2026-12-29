@@ -8514,6 +8514,56 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     return this.db.prepare("SELECT 1 FROM queue_items WHERE qitem_id = ?").get(qitemId) !== undefined;
   }
 
+  /** Read-only short-id lookup: matches a 6+ hex prefix of the id's final `-`-separated segment (case-insensitive),
+   *  including closed rows. Returns a bounded slice of candidates plus the full match count. */
+  findByShortId(
+    prefix: string,
+    limit = 10,
+  ): {
+    matches: Array<{ qitemId: string; state: QueueState; destinationSession: string; tsCreated: string; summary: string | null }>;
+    totalMatches: number;
+    hasMore: boolean;
+  } {
+    const normalized = prefix.toLowerCase();
+    if (!/^[0-9a-f]{6,}$/.test(normalized)) {
+      return { matches: [], totalMatches: 0, hasMore: false };
+    }
+    const stmt = this.db.prepare(
+      `SELECT qitem_id, state, destination_session, ts_created, ${this.hasSummaryColumn ? "summary" : "NULL AS summary"}
+       FROM queue_items
+       WHERE LOWER(qitem_id) LIKE ? OR LOWER(qitem_id) LIKE ?
+       ORDER BY ts_created DESC, qitem_id DESC`,
+    );
+    const matches: Array<{ qitemId: string; state: QueueState; destinationSession: string; tsCreated: string; summary: string | null }> = [];
+    let totalMatches = 0;
+    for (const row of stmt.iterate(`%-${normalized}%`, `${normalized}%`) as Iterable<{
+      qitem_id: string;
+      state: QueueState;
+      destination_session: string;
+      ts_created: string;
+      summary: string | null;
+    }>) {
+      const lastDash = row.qitem_id.lastIndexOf("-");
+      const tail = lastDash >= 0 ? row.qitem_id.slice(lastDash + 1) : row.qitem_id;
+      if (!tail.toLowerCase().startsWith(normalized)) continue;
+      totalMatches += 1;
+      if (matches.length < limit) {
+        matches.push({
+          qitemId: row.qitem_id,
+          state: row.state,
+          destinationSession: row.destination_session,
+          tsCreated: row.ts_created,
+          summary: row.summary,
+        });
+      }
+    }
+    return {
+      matches,
+      totalMatches,
+      hasMore: totalMatches > limit,
+    };
+  }
+
   /** opts.waiting: false skips the row's waiting view (the stuck sweep's own reads); the default builds it. Per call:
    *  it never changes what another read returns. */
   getById(qitemId: string, opts?: { waiting?: boolean }): QueueItem | null {

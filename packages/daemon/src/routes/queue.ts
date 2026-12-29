@@ -3900,12 +3900,38 @@ export function queueRoutes(opts: {
   app.get("/:qitemId", async (c) => {
     const requestedId = c.req.param("qitemId");
     const repo = getRepo(c);
+    const allowShortId = c.req.query("allowShortId") === "1";
+    const isShortIdCandidate = allowShortId && /^[0-9a-fA-F]{6,}$/.test(requestedId);
     // Read-only convenience: exact local ids retain precedence and all writes still require local ids.
-    const matches = repo.exists(requestedId) ? [] : repo.list({ tag: `network-hub-item:${requestedId}`, limit: -1, compact: true });
+    const exactExists = repo.exists(requestedId);
+    const matches = exactExists ? [] : repo.list({ tag: `network-hub-item:${requestedId}`, limit: -1, compact: true });
     if (matches.length > 1) return c.json({ error: "network_hub_item_ambiguous", hubQitemId: requestedId,
       localQitemIds: matches.map(item => item.qitemId),
       message: "This hub id names more than one local item. Read each by its local id." }, 409);
-    const qitemId = matches[0]?.qitemId ?? requestedId;
+    let qitemId = matches[0]?.qitemId ?? requestedId;
+    let shortIdChecked = false;
+    let resolvedFromShortId = false;
+    if (!exactExists && matches.length === 0 && isShortIdCandidate) {
+      shortIdChecked = true;
+      const found = repo.findByShortId(requestedId);
+      if (found.totalMatches > 1) {
+        const qitemIds = found.matches.map((m) => m.qitemId);
+        const remaining = found.totalMatches - qitemIds.length;
+        return c.json({
+          error: "qitem_id_ambiguous",
+          shortId: requestedId,
+          matches: found.matches,
+          qitemIds,
+          totalMatches: found.totalMatches,
+          hasMore: found.hasMore,
+          message: `Short id ${JSON.stringify(requestedId)} matches ${found.totalMatches} queue items on this host${remaining > 0 ? ` (showing ${qitemIds.length}; and ${remaining} more)` : ""}: ${qitemIds.join(", ")}. Pass a full qitemId.`,
+        }, 409);
+      }
+      if (found.totalMatches === 1) {
+        qitemId = found.matches[0]!.qitemId;
+        resolvedFromShortId = true;
+      }
+    }
     const seconds = Number(c.req.query("waitSeconds") ?? "0");
     const wholeSeconds = Number.isInteger(seconds) && seconds >= 0;
     if (!wholeSeconds || seconds > DEFAULT_QUEUE_WAIT_MAX_SECONDS) {
@@ -3925,7 +3951,11 @@ export function queueRoutes(opts: {
     // The sender's item moved to another id here and since gone: the id is kept, so it can be reconciled.
     const where = elsewhere && own!.present ? `is ${elsewhere} on this host` : `was ${elsewhere} here and is no longer on this host`;
     const ambiguous = own?.ambiguousWith ? [own.localQitemId, own.ambiguousWith] : null;
-    if (!item) return c.json({ error: "qitem_not_found", ...(elsewhere ? { localQitemId: elsewhere, message: `${sender}'s item ${qitemId} ${where}` } : {}) }, 404);
+    if (!item) return c.json({
+      error: "qitem_not_found",
+      ...(shortIdChecked ? { shortIdChecked: true } : {}),
+      ...(elsewhere ? { localQitemId: elsewhere, message: `${sender}'s item ${qitemId} ${where}` } : {}),
+    }, 404);
     if (parked) exemptSlowOpRequest(c);
     // #1029: the wake path's own routing decision, so a reader never guesses a registered
     // person's alias from its spelling (there may be no wake result yet, e.g. --no-nudge).
@@ -3937,7 +3967,7 @@ export function queueRoutes(opts: {
     const transfer = repo.transferFence(qitemId);
     return c.json({
       ...item,
-      ...(qitemId !== requestedId ? { hubQitemId: requestedId } : {}),
+      ...(qitemId !== requestedId && !resolvedFromShortId ? { hubQitemId: requestedId } : {}),
       ...(elsewhere ? { advisories: [{ code: "qitem_id_reassigned", message: `This row is other work here. ${sender}'s item ${qitemId} ${where}.` }], senderLocalQitemId: elsewhere } : {}),
       ...(ambiguous ? { advisories: [{ code: "sender_item_ambiguous", message: `${sender} has two items under ${qitemId} here (a local create and a relayed one): ${ambiguous.join(" and ")}. This row may be either; read each by its id.` }], senderLocalQitemIds: ambiguous } : {}),
       ...(transfer ? { transfer } : {}),

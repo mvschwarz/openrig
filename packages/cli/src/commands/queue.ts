@@ -798,10 +798,25 @@ interface QueueHostTarget {
   senderUnknown?: true;
 }
 
+const SHORT_ID_PATTERN = /^[0-9a-fA-F]{6,}$/;
+const HEX_ONLY_PATTERN = /^[0-9a-fA-F]+$/;
+
 /** The `?sender=` a by-id request to a remote host carries (#3269), `?senderUnknown=1` without a host id, or nothing. */
 function senderQuery(target: QueueHostTarget): string {
   if (!target.remote) return "";
   return target.sender ? `?sender=${encodeURIComponent(target.sender)}` : target.senderUnknown ? "?senderUnknown=1" : "";
+}
+
+/** Query string for read-only `rig queue show`: combines remote sender identity with `allowShortId=1` for 6+ hex ids. */
+function showQuery(target: QueueHostTarget, qitemId: string): string {
+  const params = new URLSearchParams();
+  if (target.remote) {
+    if (target.sender) params.set("sender", target.sender);
+    else if (target.senderUnknown) params.set("senderUnknown", "1");
+  }
+  if (SHORT_ID_PATTERN.test(qitemId)) params.set("allowShortId", "1");
+  const qs = params.toString();
+  return qs ? `?${qs}` : "";
 }
 
 async function queueHostTarget(deps: QueueDeps, local: DaemonClient, hostId: string | undefined, write: boolean): Promise<QueueHostTarget | { error: string; message: string }> {
@@ -1142,6 +1157,7 @@ async function printQueueItemResult(
   status: number,
   receipt: ReceiptContext | null = null,
   remoteHost?: string,
+  fromShow = false,
 ): Promise<void> {
   if (status >= 400 && body && typeof body === "object"
     && (body as { error?: unknown }).error === "qitem_not_found") {
@@ -1153,9 +1169,19 @@ async function printQueueItemResult(
       }
     } catch { /* Identity enrichment must not replace the original queue failure. */ }
     const daemon = selfHostId ? `daemon ${JSON.stringify(selfHostId)}` : "the selected daemon (host ID unavailable)";
+    const localNote = !fromShow
+      ? ""
+      : SHORT_ID_PATTERN.test(qitemId)
+        ? (body as { shortIdChecked?: unknown }).shortIdChecked === true
+          ? `No ${remoteHost ? "" : "local "}queue item matched short id ${JSON.stringify(qitemId)} (checked exact ids and trailing hex segments, including closed items).\n`
+          : `This daemon did not check short id prefixes (it may be an older daemon that requires a full queue item id).\n`
+        : HEX_ONLY_PATTERN.test(qitemId)
+          ? `Short ids must be at least 6 hex characters; no short-id lookup was performed.\n`
+          : "";
     body = {
       ...body,
       hint: `Queue item ${JSON.stringify(qitemId)} was not found on ${daemon}.\n`
+        + localNote
         + `If it came from another host, run rig host list; replace <daemon-url> with its registered daemon URL and run: ${queueRecoveryCommand(qitemId, "<daemon-url>")}`
         + (remoteHost ? "" : `\nOr name that host: rig queue show ${quoteQueueRecoveryValue(qitemId)} --host <host-id> --full --json`),
     };
@@ -3227,14 +3253,19 @@ Examples:
         const target = await queueHostTarget(deps, local, opts.host, false);
         if ("error" in target) return emitHostResolutionError(target, opts.json ?? false);
         const client = target.client;
-        const res = await client.get<unknown>(`/api/queue/${encodeURIComponent(qitemId)}${senderQuery(target)}`, target.options);
+        const res = await client.get<unknown>(`/api/queue/${encodeURIComponent(qitemId)}${showQuery(target, qitemId)}`, target.options);
         const json = opts.json ?? false;
-        const item = res.status < 400 ? withHostTransitionsCommand(res.data, qitemId, target) : res.data;
+        const resolvedId = res.status < 400 && res.data && typeof res.data === "object"
+          && typeof (res.data as { qitemId?: unknown }).qitemId === "string"
+          && (res.data as { qitemId: string }).qitemId
+          ? (res.data as { qitemId: string }).qitemId
+          : qitemId;
+        const item = res.status < 400 ? withHostTransitionsCommand(res.data, resolvedId, target) : res.data;
         // --full preserves the complete record, with its host-aware follow-up command.
         // Also passthrough on error responses / non-object payloads, where there is
         // no string body to preview.
         if (opts.full || res.status >= 400 || !isRecordWithStringBody(item)) {
-          await printQueueItemResult(client, qitemId, json, item, res.status, null, target.remote);
+          await printQueueItemResult(client, qitemId, json, item, res.status, null, target.remote, true);
           return;
         }
         // The closing transition is for --full; the bounded preview prints the record as it did before.
@@ -3242,7 +3273,7 @@ Examples:
         const { preview, bodyBytes, bodyTruncated } = previewBody(item.body);
         // Append-only additions: keep `body` in place (now the preview) and add
         // the honest size + truncation flag. Object otherwise unchanged.
-        const fullCommand = `rig queue show ${quoteQueueRecoveryValue(qitemId)}${hostFlag(target)} --full --json`;
+        const fullCommand = `rig queue show ${quoteQueueRecoveryValue(resolvedId)}${hostFlag(target)} --full --json`;
         // Everything held back from this preview is declared, so a reader that trusts readView runs --full.
         const omitted = [
           ...(bodyTruncated ? [omittedReadField("body (after preview)", item.body.slice(preview.length))] : []),
@@ -3250,7 +3281,7 @@ Examples:
         ];
         const view = readView(item, fullCommand, omitted);
         const shownBody = bodyTruncated
-          ? `${preview}${previewCutMarker(qitemId, Array.from(preview).length, Array.from(item.body).length, hostFlag(target))}`
+          ? `${preview}${previewCutMarker(resolvedId, Array.from(preview).length, Array.from(item.body).length, hostFlag(target))}`
           : preview;
         const transformed = { ...record, body: shownBody, bodyBytes, bodyTruncated, readView: view };
         // Slice 15 P2: with output.compact on, the empty fields are left out and counted.
