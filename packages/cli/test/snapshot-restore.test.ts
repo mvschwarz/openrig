@@ -87,6 +87,13 @@ function createMockDaemon() {
   const server = http.createServer((req, res) => {
     const url = new URL(req.url!, "http://localhost");
 
+    // GET /api/rigs/summary: `snapshot list` needs the rig list before it reads a rig's snapshots.
+    if (req.method === "GET" && url.pathname === "/api/rigs/summary") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify([{ id: "rig-1", name: "rig-one" }]));
+      return;
+    }
+
     // POST /api/rigs/:rigId/snapshots
     if (req.method === "POST" && url.pathname.match(/^\/api\/rigs\/[^/]+\/snapshots$/)) {
       const rigId = url.pathname.split("/")[3]!;
