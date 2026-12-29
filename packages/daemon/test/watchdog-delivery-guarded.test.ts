@@ -968,6 +968,18 @@ describe("queue-only seat: a watchdog reminder is never typed (#3076)", () => {
     return { f, s, wdRows, parkWith, notes, operatorReminder, tick };
   }
 
+  // A park's timer is a periodic-reminder job a park armed; an ordinary periodic reminder isn't one. The park record says so
+  // even after its row leaves the park, so a stale park timer stays a park timer (owed only while its rows are parked).
+  it("tells a queue park's timer from an ordinary periodic reminder, by the park's own record", async () => {
+    const { s, parkWith, operatorReminder } = queueOnly();
+    const parked = await parkWith("wait", { wakeAfterSeconds: 600 });
+    const ordinary = operatorReminder();
+    expect(s.repo.isParkWakeJob(parked.jobId)).toBe(true);
+    expect(s.repo.isParkWakeJob(ordinary.jobId)).toBe(false);
+    s.repo.update({ qitemId: parked.qitemId, actorSession: seat, state: "pending", transitionNote: "back" } as never);
+    expect(s.repo.isParkWakeJob(parked.jobId)).toBe(true);
+  });
+
   it("a park timer is noted on its own parked row, alone or in a digest, with no second row and nothing typed", async () => {
     const { f, s, wdRows, notes, tick } = queueOnly();
     const a = await s.park("A's wait");

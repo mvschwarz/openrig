@@ -27,6 +27,30 @@ describe("a watchdog reminder's receiver", () => {
     expect(typed).toEqual([seat]);
   });
 
+  // An ordinary periodic reminder (no park armed it) is owed as itself: a standby seat is resumed for it with no parked row.
+  // A park's timer whose rows have left the park is owed nothing, so it doesn't resume the seat.
+  it.each([
+    ["an ordinary periodic reminder, with no parked row", false, true],
+    ["a park timer whose rows left the park", true, false],
+  ] as const)("%s: resumes a standby seat only when owed", async (_what, parkTimer, resumes) => {
+    const typed: string[] = [];
+    const owedAtResume: boolean[] = [];
+    const deliver = makeWatchdogDeliver({
+      sessionTransport: { send: async (session: string) => { typed.push(session); return delivered; } },
+      // As the real cold starter: no standby resume unless the work is still owed.
+      wakeStandby: (_target: string, owed: () => boolean) => { const isOwed = owed(); owedAtResume.push(isOwed); return isOwed ? Promise.resolve(true) : undefined; },
+      resolveParkedRows: () => [],
+      isParkWakeJob: () => parkTimer,
+      wakeReceiverFor: () => null,
+    } as never);
+    const result = await deliver({ targetSession: seat, message: "check your work" }, { jobId: "j", policy: "periodic-reminder", occurrenceId: "o" });
+    expect(owedAtResume).toEqual([resumes]);
+    if (resumes) {
+      expect(result).toMatchObject({ status: "ok" });
+      expect(typed).toEqual([seat]);
+    }
+  });
+
   it.each([
     ["stopped", "The seat isn't running, so nothing was typed."],
     ["unroutable", "Nothing can hear this address now, so nothing was typed"],

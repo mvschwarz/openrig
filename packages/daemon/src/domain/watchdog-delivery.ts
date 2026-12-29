@@ -70,6 +70,9 @@ export function makeWatchdogDeliver(deps: {
   /** The live parked rows of the target whose current park this job wakes: at a queue-only seat the reminder is noted
    *  on them, not made into another row. */
   resolveParkedRows?: (input: { jobId: string; targetSession: string }) => string[];
+  /** Whether a periodic-reminder job is a queue park's timer (a park armed it), not an ordinary periodic reminder. Absent,
+   *  every periodic reminder is treated as a park timer, as before. */
+  isParkWakeJob?: (jobId: string) => boolean;
   wakeStandby?: (destination: string, owed: () => boolean) => Promise<boolean> | undefined;
   /** The queue wake's receiver check (QueueRepository.wakeReceiverFor): why nothing can hear the seat now, having asked its
    *  cold start as a queue wake does; null when something may. */
@@ -186,9 +189,11 @@ export function makeWatchdogDeliver(deps: {
         return { ...await queueOnly(targetSession, message, continuityAction !== undefined, queueSource, request.recordQueueDelivery), continuityActionCompleted, targetSession };
       }
       // A standby seat (one the idle reaper stopped) is resumed for any reminder, as a queue wake resumes it: the reminder is
-      // what's owed. A park wake (periodic-reminder) is owed only while its rows are still parked.
+      // what's owed. A queue park's timer (a periodic-reminder job a park armed) is owed only while its rows are still parked;
+      // an ordinary periodic reminder is owed as itself.
       {
-        const owed = () => source.policy !== "periodic-reminder" ? true : source.parkedRows
+        const parkTimer = source.policy === "periodic-reminder" && (source.parkedRows !== undefined || (deps.isParkWakeJob?.(source.jobId) ?? true));
+        const owed = () => !parkTimer ? true : source.parkedRows
           ? source.parkedRows.length > 0 && source.parkedRows.every(({ jobId, qitemId }) => deps.resolveParkedRows?.({ jobId, targetSession }).includes(qitemId))
           : (deps.resolveParkedRows?.({ jobId: source.jobId, targetSession }).length ?? 0) > 0;
         const starting = deps.wakeStandby?.(targetSession, owed);

@@ -7662,6 +7662,11 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
 
   /** The parked rows of `owner` whose current park this job wakes (QueueWakeRepository.findCurrentParkRowsByWatchdog):
    *  at a queue-only seat the reminder is noted on them, never another row (#3076). */
+  /** Whether the watchdog job is a queue park's timer (QueueWakeRepository.isParkWakeJob), not an ordinary periodic reminder. */
+  isParkWakeJob(jobId: string): boolean {
+    return this.wakeRepo.isParkWakeJob(jobId);
+  }
+
   parkedRowsOwnedBy(jobId: string, owner: string): string[] {
     return this.wakeRepo.findCurrentParkRowsByWatchdog(jobId, owner).filter(id => !this.transferFence(id));
   }

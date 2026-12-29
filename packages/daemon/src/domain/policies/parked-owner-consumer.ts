@@ -89,9 +89,10 @@ export interface ParkedOwnerConsumerDeps {
     /** The same answer as recoveryOwnsWake for all of a seat's rows at once, the ids it owns: one read pass for the
      *  whole set instead of one per row. Preferred when present. */
     recoveryOwnedAmong?: (qitemIds: string[]) => ReadonlySet<string>;
-    /** Whether a recovery row exists for the row's wake. An owned row with none is a failed wake the stuck sweep reports, and
-     *  the skip says that, never that a recovery owns it. Absent, the skip keeps its recovery wording. */
-    hasWakeRecovery?: (qitemId: string) => boolean;
+    /** recoveryOwnedAmong with each owned row's owner, in the same pass: a recovery row, or the wake ladder's own retry and
+     *  confirmation with no recovery row. The skip names the owner it read. Preferred over recoveryOwnedAmong when present;
+     *  absent, the skip keeps its recovery wording. */
+    recoveryOwnersAmong?: (qitemIds: string[]) => ReadonlyMap<string, "recovery" | "ladder">;
     /** #4502: the seat's rows an active seat pool whose model the seat is acts on: those inside its dispatch window and,
      *  while the pool is not draining and has a live agent within `max`, those it owns by its tag whatever its capacity;
      *  past the window, only until an agent has been free for a whole evaluation or a few more evaluations have passed.
@@ -561,7 +562,8 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
             // an obligation closed after diagnosis must not be named or woken.
             const fresh = new Set(deps.rows.listOpenIds(seat.sessionName));
             const stillOpen = ids.filter((id) => fresh.has(id));
-            const owned = deps.rows.recoveryOwnedAmong?.(stillOpen)
+            const owners = deps.rows.recoveryOwnersAmong?.(stillOpen);
+            const owned: ReadonlySet<string> = owners ? new Set(owners.keys()) : deps.rows.recoveryOwnedAmong?.(stillOpen)
               ?? new Set(stillOpen.filter((id) => deps.rows.recoveryOwnsWake?.(id)));
             let generation: string | null;
             try { generation = deps.occupantGeneration?.(seat.sessionName) ?? null; }
@@ -585,8 +587,9 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
               const why = stillOpen.some((id) => !owned.has(id) && pooled.has(id))
                 ? "pool-dispatch-window"
                 : ids.some(id => fresh.has(id))
-                  ? (!deps.rows.hasWakeRecovery || stillOpen.some((id) => owned.has(id) && deps.rows.hasWakeRecovery!(id))
-                    ? "recovery-already-owns-wake" : "failed-wake-reported-by-stuck-sweep")
+                  // The owner read with the rows: a recovery row, or the wake ladder's own retry or confirmation (a failed or
+                  // unconfirmed wake with no recovery row), which is named as that and not as a recovery or a failure.
+                  ? (!owners || stillOpen.some((id) => owners.get(id) === "recovery") ? "recovery-already-owns-wake" : "wake-ladder-owns-wake")
                   : "obligation-closed-between-derive-and-wake";
               skipped.push({ seat: seat.sessionName, why });
               return undefined;

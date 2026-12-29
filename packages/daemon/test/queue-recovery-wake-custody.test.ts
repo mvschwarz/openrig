@@ -4,7 +4,8 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { makeParkedOwnerConsumerPolicy, makeRigAnchor, PARKED_OWNER_POLICY_NAME, FAILED_PREFIX, NUDGE_FAIL_PREFIX } from "../src/domain/policies/parked-owner-consumer.js";
 import type { PolicyJob } from "../src/domain/policies/types.js";
-import { queueRecoveryOwnsWake, hasWakeRecovery, readWakeLadderBackstop, PROMPT_ALERT_TAG } from "../src/domain/queue-wake-ladder.js";
+import { queueRecoveryOwnsWake, readWakeLadderBackstop, PROMPT_ALERT_TAG } from "../src/domain/queue-wake-ladder.js";
+import * as ladder from "../src/domain/queue-wake-ladder.js";
 import { findQueueRecovery, recoveryTag } from "../src/domain/queue-recovery.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
@@ -24,6 +25,42 @@ describe("closed recovery wake custody", () => {
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
   });
   afterEach(() => { db.close(); vi.useRealTimers(); vi.unstubAllEnvs(); });
+
+  // The consumer's row reads, wired as the daemon wires them: the batched custody read, and the owner reads this build has.
+  function ladderRows() {
+    const exported = ladder as unknown as Record<string, unknown>;
+    const getRow = (x: string) => repo.getById(x, { waiting: false });
+    type Owners = (d: Database.Database, ids: string[], get: typeof getRow) => ReadonlyMap<string, "recovery" | "ladder">;
+    return {
+      recoveryOwnsWake: (x: string) => queueRecoveryOwnsWake(db, getRow(x)),
+      recoveryOwnedAmong: (ids: string[]) => ladder.queueRecoveryOwnedAmong(db, ids, getRow),
+      ...(exported.hasWakeRecovery ? { hasWakeRecovery: (x: string) => (exported.hasWakeRecovery as (d: Database.Database, id: string) => boolean)(db, x) } : {}),
+      ...(exported.queueRecoveryOwnersAmong ? { recoveryOwnersAmong: (ids: string[]) => (exported.queueRecoveryOwnersAmong as Owners)(db, ids, getRow) } : {}),
+    };
+  }
+
+  function consumerFor(ids: string[]) {
+    const items = ids.map((qitemId) => ({ qitemId, state: repo.getById(qitemId)!.state, summary: "build it" }));
+    return makeParkedOwnerConsumerPolicy({
+      diagnoseRig: () => ({ seats: [{ sessionName: seat, parked: true,
+        activity: { value: "idle-at-prompt", needsInput: { count: 0, reason: null }, since: at(0).toISOString() },
+        obligations: { items, held: [] },
+      }] }),
+      history: { listForJob: () => [], countForJob: () => 0 },
+      occupantGeneration: () => "fixture-generation",
+      rows: { listTransitions: x => repo.listTransitions(x), appendNote: () => ({ ok: true }),
+        recordNudgeResult: (x, result) => repo.recordNudgeAttempt(x, result), listOpenIds: () => ids, ...ladderRows() },
+    });
+  }
+  const consumerJob = { jobId: "fixture-job", policy: PARKED_OWNER_POLICY_NAME, target: { session: makeRigAnchor("fixture") }, context: {} } as PolicyJob;
+
+  // A handed-off row whose wake reached input without confirmation, not picked up: the ladder owns its next wake, with no
+  // recovery row and no failure.
+  async function unconfirmedHandoff() {
+    const row = await repo.create({ sourceSession: "lead@fixture", destinationSession: seat, body: "build it", nudge: false });
+    db.prepare("UPDATE queue_items SET handed_off_from = 'lead@fixture', last_nudge_result = 'delivered-ack-pending' WHERE qitem_id = ?").run(row.qitemId);
+    return row.qitemId;
+  }
 
   async function fixture({ closed = true, prompt = false, failedReminder = false, recovery: withRecovery = true } = {}) {
     const task = await repo.create({ sourceSession: "lead@fixture", destinationSession: seat, body: "build it", nudge: false });
@@ -50,8 +87,7 @@ describe("closed recovery wake custody", () => {
       rows: {
         listTransitions: x => repo.listTransitions(x), appendNote: () => ({ ok: true }),
         recordNudgeResult: (x, result) => repo.recordNudgeAttempt(x, result), listOpenIds: () => [task.qitemId],
-        recoveryOwnsWake: x => queueRecoveryOwnsWake(db, repo.getById(x)),
-        hasWakeRecovery: x => hasWakeRecovery(db, x),
+        ...ladderRows(),
       },
     });
     const job = { jobId: "fixture-job", policy: PARKED_OWNER_POLICY_NAME, target: { session: makeRigAnchor("fixture") }, context: {} } as PolicyJob;
@@ -84,15 +120,47 @@ describe("closed recovery wake custody", () => {
     expect(findQueueRecovery(db, f.task.qitemId)).toMatchObject({ qitemId: f.recovery.qitemId, state: "done" });
   });
 
-  // A failed owner wake with no recovery row is still left to the stuck sweep (no second wake), but the skip says that, not
-  // that a recovery owns it: none exists.
-  it("a failed owner wake with no recovery row is skipped as the stuck sweep's, never as a recovery's", async () => {
+  // A failed owner wake with no recovery row is still the ladder's (no second wake), and the skip says the ladder owns it,
+  // not that a recovery does: none exists.
+  it("a failed owner wake with no recovery row is skipped as the wake ladder's, never as a recovery's", async () => {
     const f = await fixture({ failedReminder: true, recovery: false });
     expect(queueRecoveryOwnsWake(db, repo.getById(f.task.qitemId))).toBe(true);
     const result = await f.evaluate();
     expect(result.action).toBe("skip");
-    expect(JSON.stringify(result)).toContain("failed-wake-reported-by-stuck-sweep");
+    expect(JSON.stringify(result)).toContain("wake-ladder-owns-wake");
     expect(JSON.stringify(result)).not.toContain("recovery-already-owns-wake");
+  });
+
+  // An unconfirmed handoff wake nobody picked up is the ladder's too, and nothing failed: the skip doesn't say failed, nor
+  // that the stuck sweep has it.
+  it("an unconfirmed handoff wake with no recovery is skipped as the wake ladder's, not as a failure", async () => {
+    const id = await unconfirmedHandoff();
+    vi.setSystemTime(at(659));
+    expect(queueRecoveryOwnsWake(db, repo.getById(id))).toBe(true);
+    const result = await consumerFor([id]).evaluate(consumerJob);
+    expect(result.action).toBe("skip");
+    expect(JSON.stringify(result)).toContain("wake-ladder-owns-wake");
+    expect(JSON.stringify(result)).not.toMatch(/failed-wake|stuck-sweep|recovery-already-owns-wake/);
+  });
+
+  // Many owned rows and no recovery: the owners are read in the one batched pass (one recovery index), never one recovery
+  // history scan per row.
+  it("reads the owners of many owned rows in one pass, with no per-row recovery scan", async () => {
+    const ids: string[] = [];
+    for (let n = 0; n < 8; n++) ids.push(await unconfirmedHandoff());
+    vi.setSystemTime(at(659));
+    const consumer = consumerFor(ids);
+    const prepare = db.prepare.bind(db);
+    const sql: string[] = [];
+    vi.spyOn(db, "prepare").mockImplementation(((text: string) => { sql.push(text); return prepare(text); }) as never);
+    const result = await consumer.evaluate(consumerJob);
+    vi.mocked(db.prepare).mockRestore();
+    expect(result.action).toBe("skip");
+    expect(JSON.stringify(result)).toContain("wake-ladder-owns-wake");
+    const perRowScans = sql.filter((text) => text.includes("EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)") && text.includes("FROM queue_items"));
+    const indexBuilds = sql.filter((text) => text.includes("FROM queue_items q, json_each(q.tags) j"));
+    expect(perRowScans).toEqual([]);
+    expect(indexBuilds.length).toBeLessThanOrEqual(1);
   });
 
   it("an open recovery row's custody is still named as the recovery's", async () => {
