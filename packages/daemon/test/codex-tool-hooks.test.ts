@@ -372,6 +372,26 @@ describe("a declaration that can't be written", () => {
     expect(fs.readFileSync(f.config, "utf8")).toBe(before);
   });
 
+  it("says config.toml may be incomplete when it can't be read back after its write failed", async () => {
+    const f = fixture();
+    await f.launch("seat", file({ PreToolUse: [guard()] }));
+    const ops = (f.adapter as any).fs, write = ops.writeFile, readBytes = ops.readBytes;
+    let failed = false;
+    ops.writeFile = (target: string, content: string) => {
+      if (target !== f.config) return write(target, content);
+      failed = true;
+      write(target, content.slice(0, 20));
+      throw new Error("ENOSPC");
+    };
+    ops.readBytes = (target: string) => {
+      if (target === f.config && failed) throw new Error("EIO");
+      return readBytes(target);
+    };
+    const warnings = (await f.launch("seat", file({ PreToolUse: [guard("new.sh")] }))).join("\n");
+    expect(warnings).toMatch(/config\.toml: EIO; it may be incomplete/);
+    expect(warnings).not.toMatch(/left untouched/);
+  });
+
   it("keeps what someone else wrote to config.toml while its own write failed", async () => {
     const f = fixture();
     await f.launch("seat", file({ PreToolUse: [guard()] }));

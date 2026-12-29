@@ -1139,13 +1139,14 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
           // start of this write came from someone else in between, and stays; so does the record, as it may hold the new hooks.
           // Compared as bytes: a write can stop inside a character, which then reads back as another one.
           const left = this.configText(configPath);
+          // Said before the read below, which can fail too.
+          if (left !== existing) outcome = "it may be incomplete, so check it before the next Codex launch";
           const bytes = left ? this.fs.readBytes?.(configPath) ?? Buffer.from(left) : Buffer.alloc(0);
           if (left !== existing && !Buffer.from(config).subarray(0, bytes.length).equals(bytes)) {
             outcome = "something else changed it meanwhile, and that was kept";
             throw err;
           }
           if (left !== existing) {
-            outcome = "it may be incomplete, so check it before the next Codex launch";
             this.writeCodexConfig(configPath, existing);
             outcome = "its previous text was put back";
           }
