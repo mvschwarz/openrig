@@ -110,7 +110,9 @@ export function hrefOf(link, press = null) {
   // forge's own compare page, and a local-only one has no address a reader here can open, so it stays words.
   if (link?.elsewhere === true) {
     const hosted = /^([\w.-]+\.[a-z]{2,})\/([\w.-]+)\/([\w.-]+)@([0-9a-f]{7,64})\.\.([0-9a-f]{7,64})$/i.exec(t);
-    return hosted ? `https://${hosted[1]}/${hosted[2]}/${hosted[3]}/compare/${hosted[4]}...${hosted[5]}` : null;
+    // GitLab's compare page is under /-/, as Studio's own forge links have it (briefing.mjs FORGES, change.mjs); other hosts' isn't.
+    const compare = /^gitlab\.com$/i.test(hosted?.[1] ?? "") ? "/-/compare/" : "/compare/";
+    return hosted ? `https://${hosted[1]}/${hosted[2]}/${hosted[3]}${compare}${hosted[4]}...${hosted[5]}` : null;
   }
   if (/^https:\/\/\S/.test(t)) return safe(t);
   if (t.startsWith("/") && !t.startsWith("//")) return safe(t);
