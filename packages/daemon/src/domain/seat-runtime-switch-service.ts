@@ -783,10 +783,11 @@ export class SeatRuntimeSwitchService {
           : ` Its permission question (${askSeen.askId}), ${askedPlace(askSeen.askedOf)}, was closed, and the successor didn't confirm within ${Math.round(timeoutMs / 1000)} s after that.`;
         const within = askSeen ? "in time" : `within ${Math.round(timeoutMs / 1000)} s`;
         // What Claude's own record showed of the handover: taken (submitted, then not confirmed), not taken, or not readable.
+        // The final reading of Claude's record decides both clauses: a handover it shows taken is never also called unsent.
         const took = handoverCheck ? handoverCheck.taken() : null;
         const record = !handoverCheck ? "" : took === true ? " Claude's record shows it took the handover; it didn't confirm."
           : took === false ? " Claude's record shows it hadn't taken the handover." : " Whether Claude took the handover couldn't be read from its record.";
-        return abandon(`The ${target} successor didn't confirm the handover ${within}, so it isn't shown able to carry on.${asked}${atPrompt}${staged ? " The handover was still in its input, unsent." : ""}${record}${tail ? ` Its screen ended with:\n${tail}` : ""}`);
+        return abandon(`The ${target} successor didn't confirm the handover ${within}, so it isn't shown able to carry on.${asked}${atPrompt}${staged && took !== true ? " The handover was still in its input, unsent." : ""}${record}${tail ? ` Its screen ended with:\n${tail}` : ""}`);
       }
       const probe = await tmux.probeSession(row.staging_session).catch(() => ({ state: "unknown" as const }));
       if (probe.state === "absent") return abandon(`The ${target} successor's session ended before it confirmed the handover.`);

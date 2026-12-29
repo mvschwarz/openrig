@@ -2978,6 +2978,36 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
         expect(enters).toBe(1);
       });
 
+      // The record turns taken only at the timeout's final reading, after the box was read as still holding the handover: the
+      // same final reading decides both clauses, so it says taken and never unsent.
+      it("a record that turns taken at the timeout's final reading isn't also called unsent", async () => {
+        composer = () => drawn(handover());
+        type Svc = { handoverStaged: (...args: unknown[]) => Promise<boolean>; handoverTaken: (...args: unknown[]) => () => boolean | null };
+        const svc = service();
+        const raw = svc as unknown as Svc;
+        const started = clock;
+        let afterTimeoutRead = false;
+        let readings = 0;
+        const staged = raw.handoverStaged.bind(svc);
+        // The timeout's own box read, at the deadline, still sees the handover.
+        raw.handoverStaged = async (...args: unknown[]) => {
+          const result = await staged(...args);
+          if (clock - started >= 10_000) afterTimeoutRead = true;
+          return result;
+        };
+        // Claude's record: after that box read, the next reading still says not taken (false / staged / false), and the final
+        // reading says taken (true).
+        const taken = raw.handoverTaken.bind(svc);
+        raw.handoverTaken = (...args: unknown[]) => {
+          const read = taken(...args);
+          return () => afterTimeoutRead && ++readings >= 2 ? true : read();
+        };
+        const result = await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "limit", confirmTimeoutMs: 10_000 });
+        expect(readings).toBe(2);
+        expect((result as { message: string }).message).toContain("Claude's record shows it took the handover; it didn't confirm.");
+        expect((result as { message: string }).message).not.toContain("unsent");
+      });
+
       // A taken record outranks a box that still looks like the handover: the timeout never says it was unsent.
       it("a timeout with the handover taken and its text still showing doesn't say unsent", async () => {
         composer = () => { claudeTakes(); return drawn(handover()); };
