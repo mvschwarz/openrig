@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { wrapSendBody } from "../src/commands/send.js";
+import { wrapSendBody, noReturnRouteLine, type PersonDiscovery } from "../src/commands/send.js";
 import { resolveQueueHostDestination } from "../src/commands/queue.js";
 
 describe("wrapSendBody — pre-release CLI/daemon Item 2 (email-style envelope)", () => {
@@ -32,7 +32,7 @@ describe("wrapSendBody — pre-release CLI/daemon Item 2 (email-style envelope)"
   it("keeps an unrecorded conversation-shaped sender on the existing unreachable line", () => {
     const sender = "conversation-0123456789ab@kernel";
     expect(wrapSendBody(sender, "worker@rig", "hi", { senderReachable: false }).split("\n").at(-1))
-      .toBe(`↩ No reply by rig send: ${sender} has no session.`);
+      .toBe(`↩ No reply by rig send: ${sender} has no session. If a person sent it, reply to their registered address (rig gateway human list --json lists who's registered, with their addresses).`);
   });
 
 
@@ -182,8 +182,9 @@ describe("wrapSendBody — pre-release CLI/daemon Item 2 (email-style envelope)"
   // MIRROR of packages/daemon/test/pane-envelope.test.ts against wrapPaneEnvelope (byte-identity contract).
   it("#2895 (a): senderReachable false replaces the rig send line with a plain note; absent or true keeps it", () => {
     const meta = { stampISO: "2026-08-06T17:42:09Z" };
+    const [planner, to] = [["planner", "global"].join("@"), ["b", "r"].join("@")];
     expect(wrapSendBody("planner@global", "b@r", "hi", { ...meta, senderReachable: false }))
-      .toBe("From: planner@global\nTo: b@r\nSent: 08-06 17:42Z\n---\nhi\n---\n↩ No reply by rig send: planner@global has no session.");
+      .toBe(`From: ${planner}\nTo: ${to}\nSent: 08-06 17:42Z\n---\nhi\n---\n↩ No reply by rig send: ${planner} has no session. If a person sent it, reply to their registered address (rig gateway human list --json lists who's registered, with their addresses).`);
     expect(wrapSendBody("a@r", "b@r", "hi", { ...meta, senderReachable: true })).toBe(wrapSendBody("a@r", "b@r", "hi", meta));
     expect(wrapSendBody("a@r", "b@r", "hi", meta).split("\n").at(-1)).toBe('↩ Reply: rig send a@r "..."');
   });
@@ -192,6 +193,51 @@ describe("wrapSendBody — pre-release CLI/daemon Item 2 (email-style envelope)"
     for (const sender of ["alex@external"]) {
       expect(wrapSendBody(sender, "b@r", "hi", { senderReachable: false })).toBe(wrapSendBody(sender, "b@r", "hi"));
     }
+  });
+
+  // MIRROR of packages/daemon/test/pane-envelope.test.ts against wrapPaneEnvelope (byte-identity contract).
+  it("points a sender with no session to the registered people, naming the default only when there is one", () => {
+    const [sender, person] = [["person", "notes-team"].join("@"), ["owner", "external"].join("@")];
+    const head = `↩ No reply by rig send: ${sender} has no session.`;
+    const line = (personDiscovery?: PersonDiscovery) =>
+      wrapSendBody(sender, "worker", "hi", { senderReachable: false, ...(personDiscovery ? { personDiscovery } : {}) }).split("\n").at(-1);
+    expect(line()).toBe(`${head} If a person sent it, reply to their registered address (rig gateway human list --json lists who's registered, with their addresses).`);
+    expect(line({ defaultAddress: person })).toBe(`${head} If a person sent it, reply to their registered address (rig gateway human list --json lists who's registered, with their addresses; `
+      + `the default person is ${person}, which finds a recipient but doesn't prove ${sender} is them).`);
+    expect(line("none-registered")).toBe(`${head} If a person sent it, rig gateway human list --json shows nobody registered here yet, so there's no reply route. `
+      + `Registering a person is the operator's setup step (rig gateway human add <id> --display-name "<name>" --delivery-class <A|B|C|D> --default), not a way to reach ${sender}.`);
+    // A sender with a session keeps the ordinary hint, whatever the registry says.
+    expect(wrapSendBody(sender, "worker", "hi", { personDiscovery: "none-registered" }).split("\n").at(-1)).toBe(`↩ Reply: rig send ${sender} "..."`);
+  });
+
+  // A plain-shell send (no sender) carries this machine's default person as its default return route: the From line stays
+  // the unknown marker, and the reply line names the person's address and the ask that reaches them. A named sender, an
+  // issued conversation or an @external sender keeps its own reply line. MIRRORED in both twins (byte-identity contract).
+  it("a plain-shell send names its default return route in the reply line, never as the sender", () => {
+    const meta = { stampISO: "2026-12-24T20:30:00Z", defaultReturnRoute: "ada@external" };
+    expect(wrapSendBody(undefined, "dev-impl@my-team", "Build the login page", meta)).toBe(
+      "From: <unknown sender>\nTo: dev-impl@my-team\nSent: 12-24 20:30Z\n---\nBuild the login page\n---\n"
+      + '↩ Sent from a plain shell, so there\'s no sender to reply to. Its default return route is ada@external, this machine\'s default person. To ask them, which grants no approval: rig queue create --destination ada@external --human-intent decision --summary "<one line>" --body "..." --verify (it shows in their Needs you, and their answer comes back to you).');
+    for (const sender of ["planner@my-team", "alex@external", "conversation-0123456789ab@kernel"]) {
+      expect(wrapSendBody(sender, "b@r", "hi", { defaultReturnRoute: "ada@external" })).toBe(wrapSendBody(sender, "b@r", "hi"));
+    }
+    expect(wrapSendBody(undefined, "b@r", "hi", {})).toBe(wrapSendBody(undefined, "b@r", "hi"));
+  });
+
+  // A plain-shell send with no default return route (nobody registered, several and no default, or a failed lookup): the reply
+  // line says why and how one is chosen, instead of a rig send to the unknown marker. MIRRORED in both twins (byte-identity contract).
+  it("a plain-shell send with no default return route says why in the reply line, and how one is chosen", () => {
+    const tail = "rig gateway human list --json lists who's registered; rig gateway human add registers a person, and rig gateway default <id> chooses the default.";
+    for (const reason of ["no person is registered", "several people are registered and none is the default; choose one with `rig gateway default <id>`",
+      "the receiving daemon's person lookup failed (HTTP 503)"]) {
+      expect(wrapSendBody(undefined, "dev-impl@my-team", "Build the login page", { noReturnRoute: reason }).split("\n").at(-1))
+        .toBe(`↩ Sent from a plain shell, so there's no sender to reply to. No return route is attached: ${reason}. ${tail}`);
+    }
+    // Line breaks and a final period in the reason fold into the one line.
+    expect(noReturnRouteLine("the lookup failed\n(timeout).")).toBe(`↩ Sent from a plain shell, so there's no sender to reply to. No return route is attached: the lookup failed (timeout). ${tail}`);
+    // A named sender keeps its own line, and a route wins over a reason.
+    for (const sender of ["planner@my-team", "alex@external"]) expect(wrapSendBody(sender, "b@r", "hi", { noReturnRoute: "x" })).toBe(wrapSendBody(sender, "b@r", "hi"));
+    expect(wrapSendBody(undefined, "b@r", "hi", { defaultReturnRoute: "ada@external", noReturnRoute: "x" })).toBe(wrapSendBody(undefined, "b@r", "hi", { defaultReturnRoute: "ada@external" }));
   });
 
   // #3268: MIRROR of packages/daemon/test/pane-envelope.test.ts against wrapPaneEnvelope (byte-identity contract).
