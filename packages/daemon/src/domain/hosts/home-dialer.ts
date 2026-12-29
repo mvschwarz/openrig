@@ -1,14 +1,16 @@
 // The machine's side of a reverse link: this daemon dials its home and holds the channel, with no sidecar and nothing for the
 // person to keep running. `rig host dial-home <home> --attempt <id>` asks this daemon to pair over the home's attempt connection; on
 // approval it saves where home is (dial-home.json under the OpenRig home: the home's URL and this machine's id there, no secret) and
-// starts the dialer, which then starts with this daemon every time. The credential is this daemon's own operator token, read at start:
-// the pairing grant the home holds. `--remove` stops it and forgets the file. A home behind a sign-in door also needs the door's pass on
+// starts the dialer, which then starts with this daemon every time. The credential is this machine's link token (createLinkToken): the
+// pairing grant the home holds. `--remove` stops it and forgets the file. A home behind a sign-in door also needs the door's pass on
 // every dial: `--headers-file <path>` names a private file of `Name: value` lines (the same format and reader as a host's headers_file),
 // read again for the attempt and for every dial and refusal check. dial-home.json keeps only its path, never what's in it.
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { mkdir } from "node:fs/promises";
+import { dirname, isAbsolute, join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { getOpenRigHome } from "../../openrig-compat.js";
+import { createPrivateTextFileAsync } from "../private-text-file.js";
 import { readHostHeaders } from "./host-headers.js";
 import { runReverseChannelDialer, type DialerEvent } from "./reverse-channel.js";
 import { runAttemptDial, type AttemptDialResult } from "./reverse-attempt.js";
@@ -30,10 +32,9 @@ export type DialHomeState =
  *  the link command, in one remedy. Said before any dial, so the home's link attempt is still unused. */
 export const NO_OPERATOR_TOKEN_TO_LINK = "OpenRig on this machine runs without an operator token (OPENRIG_AUTH_BEARER_TOKEN). Linking hands that "
   + "token to the home, so OpenRig needs one, and the terminal that links and approves needs the same one. Make one with "
-  + "openssl rand -hex 32 and use that value below. If a systemd or launchd service starts OpenRig, set OPENRIG_AUTH_BEARER_TOKEN in that "
-  + "service's environment (the unit's EnvironmentFile=, or the launchd job's EnvironmentVariables) and restart it through the service, not "
-  + "from a shell: systemd, systemctl --user daemon-reload if you changed the unit, then systemctl --user restart openrig-daemon; launchd, "
-  + "launchctl bootout gui/$(id -u)/local.openrig.daemon, then launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.openrig.daemon.plist. "
+  + "openssl rand -hex 32 and use that value below. If a systemd or launchd service starts OpenRig (rig daemon status says Starts at login: "
+  + "yes), give it the token through that service, not from a shell: in this terminal, export OPENRIG_AUTH_BEARER_TOKEN=<that value>, then "
+  + "run rig daemon startup on, which records this terminal's environment for the service and restarts OpenRig through it. "
   + "Otherwise, in this terminal: export OPENRIG_AUTH_BEARER_TOKEN=<that value>, then rig daemon stop, then rig start, and keep the export "
   + "in your shell profile so later starts have it. Either way, export the same value in the terminal that runs this link command, "
   + "then run it again here.";
@@ -41,6 +42,53 @@ export const NO_OPERATOR_TOKEN_TO_LINK = "OpenRig on this machine runs without a
  *  known on this machine. */
 export const LINK_ATTEMPT_UNSPENT = "This run sent nothing to the home, so it didn't use the link command. Once that's done, run the same command again "
   + "if it's still unused and under 10 minutes old; otherwise make a new one on the home.";
+
+/** Where this machine's link token comes from: OPENRIG_AUTH_BEARER_TOKEN, the file OpenRig made for linking, or nowhere yet (the next
+ *  link makes the file). */
+export type LinkTokenSource = "environment" | "file" | "made-at-link";
+
+/** This machine's link token: what it hands a home when its person approves pairing, and presents when it dials that home. */
+export interface LinkToken {
+  /** The token now: OPENRIG_AUTH_BEARER_TOKEN when the daemon started with one, else the file's, read on each call; null when neither. */
+  current(): string | null;
+  source(): LinkTokenSource;
+  /** Makes the file when there's no token yet (a link's first need). Never replaces a file that's there. */
+  make(): Promise<{ ok: true } | { ok: false; why: string }>;
+}
+
+/** The link token file, in the OpenRig home's secrets folder beside the tokens pairing stores for other machines. */
+export function linkTokenFile(home: string = getOpenRigHome()): string {
+  return join(home, "secrets", "link-token");
+}
+
+/** This machine's link token, from the environment token the daemon started with or else its file (made by `make()`, 0600, exclusive).
+ *  It's only the link's grant: the routes' bearer check keeps the environment's token, so the file changes nobody's access here. If
+ *  OPENRIG_AUTH_BEARER_TOKEN is later set to a different value, it wins, and a home that holds the file's token needs a new link. */
+export function createLinkToken(envToken: string | null, home: () => string = getOpenRigHome): LinkToken {
+  const read = (): string | null => { try { return readFileSync(linkTokenFile(home()), "utf8").trim() || null; } catch { return null; } };
+  return {
+    current: () => envToken || read(),
+    source: () => (envToken ? "environment" : read() ? "file" : "made-at-link"),
+    make: async () => {
+      if (envToken || read()) return { ok: true };
+      const file = linkTokenFile(home());
+      try {
+        await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+        await createPrivateTextFileAsync(file, `${randomBytes(32).toString("hex")}\n`);
+        return { ok: true };
+      } catch (error) {
+        // Made meanwhile by another link: that one is used. One that's there but unreadable is said, never replaced: it may hold the
+        // token an earlier link handed a home, so the words don't send the person to remove it.
+        if (read()) return { ok: true };
+        return { ok: false, why: (error as NodeJS.ErrnoException).code === "EEXIST"
+          ? `${file} is there, but OpenRig can't read a token from it. If it's unreadable, make it readable by the user OpenRig runs as; `
+            + "if it's empty, remove it. Then run the same command again. Removing a file that holds a token, or setting a different "
+            + "OPENRIG_AUTH_BEARER_TOKEN, means any home that already holds that token needs linking again."
+          : `OpenRig couldn't make this machine's link token at ${file} (${(error as Error).message}).` };
+      }
+    },
+  };
+}
 
 const HOME_URL = /^https?:\/\/[^\s/?#@]{1,260}(\/[^\s?#]*)?$/;
 const HOST_ID = /^[A-Za-z0-9._-]{1,200}$/;
@@ -75,8 +123,9 @@ export function reverseEntrance(raw: string | undefined): ReverseEntrance {
 
 export interface HomeDialerDeps {
   home?: () => string;
-  /** This daemon's own operator token (OPENRIG_AUTH_BEARER_TOKEN): the pairing grant. */
-  token: string | null;
+  /** This machine's link token: the pairing grant. A function is read at each start and link (LinkToken.current), so a token made
+   *  after this daemon started is used without a restart. */
+  token: string | null | (() => string | null);
   /** Where this daemon answers locally, once it listens (or a sign-in door's daemon listener: reverseEntrance). */
   localUrl: () => string | null;
   /** Why there's no local address to serve, when it isn't just "not listening yet" (an OPENRIG_REVERSE_ENTRANCE this can't use). */
@@ -96,10 +145,11 @@ export interface HomeDialerDeps {
 export class HomeDialer {
   private running: AbortController | null = null;
   private current: DialHomeState = { state: "off" };
-  private lastLink: { outcome: string; at: string; attempt: string; why?: string } | null = null;
+  private lastLink: { outcome: string; at: string; attempt: string; why?: string; blocked?: true; home?: string } | null = null;
   private socket: WebSocket | null = null;
   constructor(private readonly deps: HomeDialerDeps) {}
   private now() { return (this.deps.now ?? Date.now)(); }
+  private token() { return typeof this.deps.token === "function" ? this.deps.token() : this.deps.token; }
   private iso(t = this.now()) { return new Date(t).toISOString(); }
   private file() { return join((this.deps.home ?? getOpenRigHome)(), "dial-home.json"); }
 
@@ -126,7 +176,7 @@ export class HomeDialer {
     } catch { /* kept as it was: the reply line stays as sent */ }
   }
 
-  status(): DialHomeState & { lastLink?: { outcome: string; at: string; attempt: string; why?: string }; bufferedBytes?: number } {
+  status(): DialHomeState & { lastLink?: { outcome: string; at: string; attempt: string; why?: string; blocked?: true; home?: string }; bufferedBytes?: number } {
     // What the channel holds that the home hasn't taken yet (the socket's own send buffer): the measure of a link slower than this
     // machine's answers.
     const buffered = this.current.state === "connected" && this.socket ? this.socket.bufferedAmount : undefined;
@@ -137,7 +187,8 @@ export class HomeDialer {
   start(): void {
     const c = this.config();
     if (!c || this.running) return;
-    if (!this.deps.token) { this.current = { state: "no-token", homeUrl: c.homeUrl, hostId: c.hostId }; this.deps.log?.("[dial-home] not dialing: this daemon has no operator token (OPENRIG_AUTH_BEARER_TOKEN), so it has no grant to present"); return; }
+    const token = this.token();
+    if (!token) { this.current = { state: "no-token", homeUrl: c.homeUrl, hostId: c.hostId }; this.deps.log?.("[dial-home] not dialing: this machine has no link token (OPENRIG_AUTH_BEARER_TOKEN, or the file linking made), so it has no grant to present; link it again"); return; }
     const localUrl = this.deps.localUrl();
     if (!localUrl) { const why = this.deps.localProblem?.(); if (why) this.deps.log?.(`[dial-home] not dialing: ${why}`); return; }
     const ac = new AbortController();
@@ -155,7 +206,7 @@ export class HomeDialer {
           : { state: "waiting", homeUrl: c.homeUrl, hostId: c.hostId, nextDialAt: next, failures: e.failures, ...(e.reason ? { reason: e.reason } : {}) };
       }
     };
-    void (this.deps.dial ?? runReverseChannelDialer)({ homeUrl: c.homeUrl, hostId: c.hostId, token: this.deps.token, localUrl, signal: ac.signal, idleTimeoutMs: IDLE_MS, onEvent,
+    void (this.deps.dial ?? runReverseChannelDialer)({ homeUrl: c.homeUrl, hostId: c.hostId, token, localUrl, signal: ac.signal, idleTimeoutMs: IDLE_MS, onEvent,
       ...(c.headersFile ? { headers: this.doorHeaders(c.headersFile) } : {}),
       onSocket: (ws) => { if (this.running === ac && !ac.signal.aborted) this.socket = ws; } })
       .finally(() => { if (this.running === ac) { this.running = null; this.current = { state: "off" }; } });
@@ -199,7 +250,7 @@ export class HomeDialer {
     if (!headers.ok) throw new Error(headers.detail);
     if (!/^[A-Za-z0-9_-]{22}$/.test(attempt)) throw new Error("that isn't an attempt id from the home (22 letters, digits, '-' or '_')");
     if (this.current.state === "linking") throw new Error("already linking; wait for that to finish");
-    if (!this.deps.token) throw new Error(NO_OPERATOR_TOKEN_TO_LINK);
+    if (!this.token()) throw new Error(NO_OPERATOR_TOKEN_TO_LINK);
     const localUrl = this.deps.localUrl();
     if (!localUrl) throw new Error(this.deps.localProblem?.() ?? "this daemon isn't listening yet");
     const pairingUrl = this.deps.ownUrl ? this.deps.ownUrl() : localUrl;
@@ -219,7 +270,8 @@ export class HomeDialer {
           writeFileSync(tmp, `${JSON.stringify({ homeUrl, hostId: result.hostId, pairedAt: this.iso(), ...(headersFile ? { headersFile } : {}) } satisfies DialHomeConfig, null, 2)}\n`, { mode: 0o600 });
           renameSync(tmp, this.file());
         }
-        this.lastLink = { outcome: result.outcome, at: this.iso(), attempt, ...(result.why && result.outcome !== "approved" ? { why: result.why } : {}) };
+        this.lastLink = { outcome: result.outcome, at: this.iso(), attempt, ...(result.why && result.outcome !== "approved" ? { why: result.why } : {}),
+          ...(result.blocked ? { blocked: true as const, ...(result.home ? { home: result.home } : {}) } : {}) };
         this.running = null;
         this.current = { state: "off" };
         this.start(); // A refused attempt leaves an earlier saved link as it was.

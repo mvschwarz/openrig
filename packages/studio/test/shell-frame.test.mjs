@@ -2,7 +2,7 @@
 // links, and the account menu, as the HTML app.mjs puts in <openrig-shell>'s slots.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { WORDS, agoWords, placesHtml, accountHtml, siteLinks, toolsHtml, helpHtml, peopleHtml, chooserOf } from "../web/shell/frame.mjs";
+import { WORDS, agoWords, placesHtml, accountHtml, siteLinks, toolsHtml, helpHtml, peopleHtml, chooserOf, deskCurrent, chooserHref } from "../web/shell/frame.mjs";
 import { readFileSync } from "node:fs";
 
 const T = Date.UTC(2026, 11, 3, 20, 0);
@@ -47,6 +47,26 @@ test("the chooser's list: this computer's enrollments with their state; a connec
   assert.match(placesHtml({ desk: [C], stale: true, asOf: null, now }), /data-switcher-foot>Couldn(&#39;|')t reach openrig\.ai\.<\/p>/, "never answered: no time to give");
   assert.doesNotMatch(placesHtml({ desk: [A], stale: false }), /data-switcher-foot/, "a fresh answer: no footer");
   assert.doesNotMatch(placesHtml({ desk: [A], stale: true, asOf: at.toISOString(), now }), /or-dot working/, "as last known: no green");
+});
+
+test("a network the host gives an address for is a link to it, and the host's current one is the current one", () => {
+  const P = { id: "p", name: "Harbor", site: "app.invented.example", connected: true, href: "/home?n=p" };
+  const Q = { id: "q", name: "Linden", site: "app.invented.example", connected: true, href: "/home?n=q", current: true };
+  const list = placesHtml({ desk: [P, Q], chosen: "p" });
+  assert.match(list, /<a slot="places" href="\/home\?n=p" data-place="network" data-network-link="p">/);
+  assert.match(list, /<a slot="places" href="\/home\?n=q" aria-current="page" data-place="network" data-network-link="q">/, "current: true wins over this browser's choice");
+  assert.doesNotMatch(list, /data-choose-network/, "a link, not a choice kept in place");
+  assert.equal(deskCurrent([P, Q], "p"), Q);
+  // Only a path on this origin or an https address; anything else is the choice kept in place, as before.
+  for (const bad of ["javascript:alert(1)", "//elsewhere.example/x", "/\\elsewhere", "http://elsewhere.example/", 7]) assert.equal(chooserHref(bad), "", String(bad));
+  // A browser drops tabs and line breaks from a URL, so a path carrying one could leave this origin ("/\t/elsewhere" reads as "//elsewhere").
+  for (const bad of ["/\u0009/elsewhere.example", "/\u000a/elsewhere.example", "/\u000d/elsewhere.example", "/home\u0000", "https://\u0009elsewhere.example/", "https://"])
+    assert.equal(chooserHref(bad), "", JSON.stringify(bad));
+  // The page's own in-place route never takes a network link: the browser opens that network's page.
+  const appSrc = readFileSync(new URL("../web/shell/app.mjs", import.meta.url), "utf8");
+  assert.match(appSrc, /t\.tagName === "A" && !e\.defaultPrevented && t\.dataset\.networkLink === undefined\)/);
+  assert.equal(chooserHref("https://app.invented.example/home?n=p"), "https://app.invented.example/home?n=p");
+  assert.match(placesHtml({ desk: [{ ...P, href: "javascript:alert(1)" }] }), /href="#" aria-current="page" data-place="network" data-choose-network="p"/);
 });
 
 test("openrig.ai's links: from the Studio's account link, else its enrollments and Core's binding; Help is openrig.dev's docs before either", () => {

@@ -610,8 +610,14 @@ export class NetworkBindingStore {
     try {
       this.removeCredential(binding.id);
     } catch (error) {
+      // recordError cuts long text: the error code and what happens next go before the path, which the system error can repeat.
+      const { code, message } = error as NodeJS.ErrnoException;
+      // A disconnect would end the wait for its owner's Reconnect; the connector's sweep retries the removal either way.
+      const ended = this.get(binding.id)!;
+      const next = ended.awaitingReconnectAt ? "It still waits for its owner's Reconnect, and OpenRig retries the removal by itself."
+        : `Run \`rig network disconnect ${binding.id}\` again to retry.`;
       throw new NetworkBindingError("credential_cleanup_failed",
-        `${binding.id} is ${this.get(binding.id)!.state}, but its credential at ${networkCredentialFile(this.home, binding.id)} couldn't be removed (${(error as Error).message}). Run \`rig network disconnect ${binding.id}\` again to retry.`, 500);
+        `${binding.id} is ${ended.state}, but its credential couldn't be removed${code ? ` (${code})` : ""}. ${next} The credential is at ${networkCredentialFile(this.home, binding.id)} (${message}).`, 500);
     }
     return this.get(binding.id)!;
   }
