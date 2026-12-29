@@ -561,6 +561,9 @@ describe("CodeRabbit on #5770", () => {
 describe("composerShellMode: the labels count only under the composer (CodeRabbit on #5770)", () => {
   it("a draft's own words don't switch shell mode on", () => {
     expect(composerShellMode(["● Done.", "", RULE, "❯ Explain this label:", "  ! for shell mode", RULE, "  ? for shortcuts"].join("\n"))).toBe(false);
+    // A blank row inside the draft isn't the status area: under Claude Code's composer, that starts after its bottom rule (CodeRabbit on #5770).
+    expect(composerShellMode(["● Done.", "", RULE, "❯ Explain this label:", "", "  ! for shell mode", RULE, "  ? for shortcuts"].join("\n"))).toBe(false);
+    expect(composerShellMode(["● Done.", "", RULE, "❯ Explain:", "", "  Shell mode", "", RULE, "  ? for shortcuts"].join("\n"))).toBe(false);
     expect(composerShellMode(["• Ran tests", "", "› Explain:", `    Shell mode`, "", "  ? for shortcuts"].join("\n"))).toBe(false);
     // The harness's own labels, under the composer, still do.
     expect(composerShellMode(composer("❯ ", "  ! for shell mode"))).toBe(true);

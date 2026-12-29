@@ -93,13 +93,18 @@ export function composerShellMode(screen: string): boolean {
   const lines = screen.replace(/\s+$/, "").split("\n").slice(-12);
   const promptRow = (l: string) => new RegExp(`^[${COMPOSER_PROMPT_CLASS}!](\\s|$)`).test(l);
   const rule = (l: string | undefined) => /^\s*─{8,}\s*$/.test(l ?? "");
-  // The labels are the harness's status rows, under the composer: after the first blank row or rule that follows its prompt row. A draft's
-  // own lines (contiguous under the prompt row) that happen to say "! for shell mode" or "Shell mode" are words, not the mode (CodeRabbit
-  // on #5770). With no prompt row on the screen, every row is read, as before.
+  // The labels are the harness's status rows, under the composer: after the composer's bottom rule (Claude Code draws one), else, where the
+  // harness draws no rule under it (Codex), after the first blank row below its prompt row. A draft's own lines, blank rows between them
+  // included, that happen to say "! for shell mode" or "Shell mode" are words, not the mode (CodeRabbit on #5770). With no prompt row on the
+  // screen, every row is read, as before.
   let p = -1;
   for (let i = lines.length - 1; i >= 0; i--) if (promptRow(lines[i]!)) { p = i; break; }
   let after = p < 0 ? 0 : lines.length;
-  if (p >= 0) for (let i = p + 1; i < lines.length; i++) if (lines[i]!.trim() === "" || rule(lines[i])) { after = i + 1; break; }
+  if (p >= 0) {
+    const bottom = lines.findIndex((l, i) => i > p && rule(l));
+    if (bottom >= 0) after = bottom + 1;
+    else for (let i = p + 1; i < lines.length; i++) if (lines[i]!.trim() === "") { after = i + 1; break; }
+  }
   const status = lines.slice(after);
   if (status.some((l) => /^\s*! for shell mode\b/.test(l))) return true;
   // Codex (CLI 0.171): its prompt glyph "›" becomes "!" on the input row, and "Shell mode" is drawn right-aligned under its status row. No
