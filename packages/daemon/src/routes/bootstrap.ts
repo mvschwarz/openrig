@@ -5,6 +5,7 @@ import type { BootstrapRepository } from "../domain/bootstrap-repository.js";
 import type { EventBus } from "../domain/event-bus.js";
 import type { RigRepository } from "../domain/rig-repository.js";
 import { bundleInstallChecks, writeInstallAudit } from "./bundles.js";
+import { routingFailureWarnings } from "../domain/bundle-content-routing.js";
 
 export const bootstrapRoutes = new Hono();
 
@@ -107,8 +108,9 @@ bootstrapRoutes.post("/apply", async (c) => {
       if (!checked.ok) return c.json(checked.body, checked.status);
       bundleMeta = checked.installMeta;
     }
-    const audit = (outcome: "success" | "failed" | "partial", rigId?: string) => {
-      if (bundleMeta) writeInstallAudit({ bundlePath: sourceRef, outcome, targetRigId: rigId, targetRigName: bundleMeta.rigName, cliVersion, bundleManifest: bundleMeta.bundleManifest });
+    const audit = (outcome: "success" | "failed" | "partial", rigId?: string, routingFailures?: Array<{ kind: string; error: string }>) => {
+      if (bundleMeta) writeInstallAudit({ bundlePath: sourceRef, outcome, targetRigId: rigId, targetRigName: bundleMeta.rigName, cliVersion,
+        bundleManifest: bundleMeta.bundleManifest, routingFailures });
     };
 
     // Pre-create run + set running + emit started BEFORE orchestrator work
@@ -136,10 +138,19 @@ bootstrapRoutes.post("/apply", async (c) => {
       return c.json({ runId: run.id, status: "failed", error: errorMsg }, 500);
     }
 
-    // Emit outcome event
-    audit(result.status === "completed" ? "success" : result.status === "partial" ? "partial" : "failed", result.rigId);
-    // The shared checks' warnings (a version shortfall, an unreadable minimum) reach the caller with the result.
-    if (bundleMeta?.warnings?.length) Object.assign(result, { warnings: [...((result as { warnings?: string[] }).warnings ?? []), ...bundleMeta.warnings] });
+    // A pod-aware (v2) bundle routed its contents before launch; a legacy v1 bundle routes them once it has installed, as
+    // POST /api/up and POST /api/bundles/install do. Routing never fails the launch; its failures go to the audit.
+    if (bundleMeta && (result.status === "completed" || result.status === "partial")) {
+      const routing = result.bundleRouting ?? (result.status === "completed" ? await bootstrapOrchestrator.routeBundleContents(sourceRef) : undefined);
+      const warnings = [...((result as { warnings?: string[] }).warnings ?? [])];
+      if (!result.bundleRouting) warnings.push(...(routing?.warnings ?? []).filter((w) => !warnings.includes(w)), ...routingFailureWarnings(routing));
+      Object.assign(result, routing ?? {}, { warnings });
+      audit(result.status === "completed" ? "success" : "partial", result.rigId, routing?.routingFailures);
+    } else {
+      audit("failed", undefined, result.bundleRouting?.routingFailures);
+    }
+    // The shared checks' warnings (a version shortfall, an unreadable minimum) reach the caller with the result, whatever it is.
+    if (bundleMeta?.warnings?.length) Object.assign(result, { warnings: [...((result as { warnings?: string[] }).warnings ?? []), ...bundleMeta.warnings.filter((w) => !((result as { warnings?: string[] }).warnings ?? []).includes(w))] });
     if (result.status === "completed") {
       eventBus.emit({ type: "bootstrap.completed", runId: result.runId, rigId: result.rigId!, sourceRef });
       return c.json(result, 201);

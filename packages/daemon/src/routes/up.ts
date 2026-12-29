@@ -393,11 +393,14 @@ upRoutes.post("/", async (c) => {
       // Plan failed
       eventBus.emit({ type: "bootstrap.failed", runId: result.runId, sourceRef, error: result.errors[0] ?? "plan failed" });
       const failure = bootstrapFailureResponse(result, "plan");
-      return c.json(failure.body, failure.status);
+      // A spec that fails still says the bundle's version fell short of its minimum, or wasn't checked.
+      return c.json(bundleMeta?.warnings ? { ...failure.body, warnings: withBundleWarnings(failure.body.warnings) } : failure.body, failure.status);
     }
 
     // Apply mode — full lifecycle
     const run = bootstrapRepo.createRun(sourceKind, resolvedSourceRef);
+    // Set once the launch's own outcome is recorded, so a later failure while answering never records a second, failed one.
+    let launchAudited = false;
     bootstrapRepo.updateRunStatus(run.id, "running");
     eventBus.emit({ type: "bootstrap.started", runId: run.id, sourceRef });
 
@@ -425,8 +428,10 @@ upRoutes.post("/", async (c) => {
         // The routing at the top level as the install route answers it, so a client prints one routing summary for both.
         Object.assign(result, routing ?? {}, { warnings });
         audit(result.status === "completed" ? "success" : "partial", result.rigId, routing?.routingFailures);
+        launchAudited = true;
       } else if (bundleMeta) {
         audit("failed", undefined, result.bundleRouting?.routingFailures);
+        launchAudited = true;
       }
 
       if (result.status === "completed") {
@@ -473,11 +478,11 @@ upRoutes.post("/", async (c) => {
       }
       eventBus.emit({ type: "bootstrap.failed", runId: result.runId, sourceRef, error: result.errors[0] ?? "failed" });
       const failure = bootstrapFailureResponse(result, "apply");
-      return c.json(failure.body, failure.status);
+      return c.json(bundleMeta?.warnings ? { ...failure.body, warnings: withBundleWarnings(failure.body.warnings) } : failure.body, failure.status);
     } catch (err) {
       bootstrapRepo.updateRunStatus(run.id, "failed");
       eventBus.emit({ type: "bootstrap.failed", runId: run.id, sourceRef, error: (err as Error).message });
-      audit("failed");
+      if (!launchAudited) audit("failed");
       return c.json({ runId: run.id, status: "failed", error: (err as Error).message }, 500);
     }
   } finally {

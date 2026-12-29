@@ -512,7 +512,14 @@ door that launches an archive runs the same install checks before it writes or l
 link, `rig up --host`, the MCP tool `rig_up`, `rig bundle install` and `rig bootstrap`. They are the manifest's safety
 check, the compatibility check (the bundle's minimum daemon and CLI versions) and the refusal of a running team with the
 rig's name. Each launch is recorded in the install audit (`rig bundle history`), and `rig up` prints the routing summary.
-A version shortfall stops `rig bundle install` (override with `--skip-version-check`); the doors that launch an archive directly warn and launch, and `rig up` takes `--skip-version-check` to skip the check. To override the name check (`--force`), use `rig bundle install`.
+A bundle whose minimum version is newer than yours is handled by the route a command takes:
+- `rig bundle install`, `rig bootstrap <archive>` and `rig up <GitHub link>` go through the install route, which stops.
+  `--skip-version-check` overrides the stop.
+- `rig up <local archive>`, `rig up --host`, the MCP tool `rig_up`, and the HTTP routes `POST /api/up` and
+  `POST /api/bootstrap/apply` warn and launch. The warning names both versions. `rig up --skip-version-check` (and
+  `rig_up`'s `skipVersionCheck`) skips the check.
+
+To override the name check (`--force`), use `rig bundle install`.
 A stopped team with the same name is replaced as described under "Install a bundle".
 
 `rig bootstrap <bundle-path>` also accepts archives and uses the same bundle
@@ -537,8 +544,9 @@ rig bundle history [--rig <name>] [--since <iso>] [--json]
 
 Lists the install audit records in `bundle-audit.jsonl` in the OpenRig home (default `~/.openrig`): when, the outcome,
 the rig and the bundle path.
-`--rig` filters by target rig name and `--since` by install time. Installs through `rig bundle install`,
-`rig bootstrap <archive>` and `rig up <link>` are recorded; `rig up <local archive>` isn't.
+`--rig` filters by target rig name and `--since` by install time. Every door that installs or launches an archive is
+recorded: `rig bundle install`, `rig bootstrap <archive>`, `rig up` with a link or a local archive, the MCP tool `rig_up`,
+and `POST /api/bootstrap/apply`. A `rig up --host` launch is recorded in the history of the machine it launched on.
 
 ---
 
