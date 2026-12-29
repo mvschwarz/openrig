@@ -448,13 +448,15 @@ export class MissionControlWriteContract {
       }
     }
 
-    // A drop's notice to the asker: written and woken, written but not woken, not written (each miss is on the dropped row), or not
-    // owed (the asker dropped it).
+    // A drop's notice to the asker: written with its wake staged (delivery follows the commit) or held by the asker's guard, written
+    // but its wake not staged, not written (each miss is on the dropped row), or not owed (the asker dropped it). Never "told":
+    // staging isn't delivery.
     // Set inside the transaction's callback, which TypeScript's narrowing doesn't follow.
     const notice = dropNotice as ReturnType<QueueRepository["returnDropToAsker"]> | null;
     if (notice && "noticeId" in notice) {
       notifyAttempted = true;
-      notifyResult = notice.woken ? `asker-notified:${notice.noticeId}` : `asker-notice-not-woken:${notice.noticeId}: ${notice.why}`;
+      notifyResult = notice.wake === "not-staged" ? `asker-notice-not-woken:${notice.noticeId}: ${notice.why}`
+        : `asker-notice-${notice.wake}:${notice.noticeId}`;
     }
     else if (notice && "failed" in notice) { notifyAttempted = true; notifyResult = `failed:${notice.failed}`; }
     return {

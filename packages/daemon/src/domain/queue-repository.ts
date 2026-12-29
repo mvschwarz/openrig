@@ -7154,7 +7154,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
    *  notice that can't be written is said on the dropped row, and the drop stands. Call inside the drop's transaction, with its
    *  notify envelope active. */
   returnDropToAsker(input: { dropped: QueueItem; actorSession: string; reason: string; identityProvenance?: string | null }):
-    { noticeId: string; woken: true } | { noticeId: string; woken: false; why: string } | { skipped: string } | { failed: string } {
+    { noticeId: string; wake: "staged" | "held" } | { noticeId: string; wake: "not-staged"; why: string } | { skipped: string } | { failed: string } {
     const { dropped, actorSession, reason } = input;
     const asker = dropped.sourceSession;
     if (asker === actorSession) return { skipped: "the asker dropped it" };
@@ -7174,23 +7174,26 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
         tags: (dropped.tags ?? []).filter((tag) => /^(project|mission|slice):/.test(tag)),
       }))();
       this.eventBus.registerPersistedWithinActiveEnvelope(created.persistedEvent);
-      // OpenRig wrote this row, so its wake comes from OpenRig, as for a conversation's returned close. A wake that can't be staged
-      // leaves the notice written but not woken: said on both rows, never as told.
+      // OpenRig wrote this row, so its wake comes from OpenRig, as for a conversation's returned close. What's known here is only
+      // the wake's staging: staged for delivery after the commit, held by the asker's guard (as any wake to them is), or not staged
+      // (said on both rows). Staging isn't delivery, so none of these says the asker was told.
       let why: string | null = null;
+      let held = false;
       if (!this.outbox) why = "no wake path is attached";
       else {
         try {
           this.db.transaction(() => this.stageWakeIntent(noticeId, OPENRIG_SENDER, asker, sideEffectProvenance(input.identityProvenance ?? null), undefined, "openrig"))();
-          this.deliverWakeIntentAfterCommit(`${WAKE_INTENT_PREFIX}${noticeId}`);
+          held = this.outbox.getById(`${WAKE_INTENT_PREFIX}${noticeId}`)?.deliveryState === "retained";
+          if (!held) this.deliverWakeIntentAfterCommit(`${WAKE_INTENT_PREFIX}${noticeId}`);
         } catch (err) {
           why = err instanceof Error ? err.message : String(err);
           this.recordNudgeAttempt(noticeId, `${WAKE_NOT_RETAINED}${why}`);
         }
       }
-      if (why === null) return { noticeId, woken: true };
+      if (why === null) return { noticeId, wake: held ? "held" : "staged" };
       this.transitionLog.append({ qitemId: dropped.qitemId, state: "done", actorSession: "daemon@system",
         transitionNote: `OpenRig wrote ${asker} a notice that this was canceled (${noticeId}) but couldn't wake them for it (${why}); the drop stands.` });
-      return { noticeId, woken: false, why };
+      return { noticeId, wake: "not-staged", why };
     } catch (error) {
       const why = error instanceof Error ? error.message : String(error);
       this.transitionLog.append({ qitemId: dropped.qitemId, state: "done", actorSession: "daemon@system",
