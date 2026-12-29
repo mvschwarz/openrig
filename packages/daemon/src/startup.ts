@@ -47,6 +47,7 @@ import { migrate } from "./db/migrate.js";
 // P8: apply the CANONICAL migration list — the single source of truth (db/all-migrations.ts),
 // never an inline copy that can drift out of sync with the daemon's schema.
 import { ALL_MIGRATIONS } from "./db/all-migrations.js";
+import { clearOrphanedRequestChoices } from "./domain/queue-erasure.js";
 import { RigRepository } from "./domain/rig-repository.js";
 import { SessionRegistry } from "./domain/session-registry.js";
 import { deriveCanonicalSessionName, isHumanSeatSessionRef, parseSessionName } from "./domain/session-name.js";
@@ -64,7 +65,7 @@ import { setDaemonTmuxAttachCommand, setDaemonTmuxControl, setDaemonTmuxServer, 
 import { wireTerminalReachability } from "./domain/terminal-server-seats.js";
 import { selectTmuxServer, type TmuxServerMode } from "./domain/tmux-server-selection.js";
 import { CmuxAdapter } from "./adapters/cmux.js";
-import { execArgvCommand, execCommand, execTmuxCommand } from "./adapters/tmux-exec.js";
+import { execArgvCommand, execCommand, execShellCommand, execTmuxCommand } from "./adapters/tmux-exec.js";
 import { tmuxControlExec } from "./adapters/tmux-control.js";
 import { boundedProbeExec } from "./adapters/bounded-probe-exec.js";
 import { execPreflightCommand } from "./adapters/preflight-exec.js";
@@ -83,7 +84,7 @@ import { codexDaemonSupportProbe } from "./domain/codex-daemon-support.js";
 import { claudeConfigRootFor, declaredRuntimeHomes, seatRuntimeHome } from "./domain/seat-runtime-home.js";
 import { readWatchdogUsageLimitState } from "./domain/watchdog-usage-limit.js";
 import { seatRuntimeDir } from "./domain/seat-runtime-dir.js";
-import { codexNetworkDefaultReader } from "./domain/codex-network-default.js";
+import { codexNetworkDefaultReader, readCodexHookList } from "./domain/codex-network-default.js";
 import { codexUsageReader } from "./domain/provider/codex-usage-reader.js";
 import { CodexUsageWindows } from "./domain/provider/codex-usage-windows.js";
 import { ProviderAccountReadingsStore } from "./domain/provider/provider-account-readings.js";
@@ -422,6 +423,13 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const db = createDb(dbPath);
   const endMigrations = beginStartupPhase("migrations");
   migrate(db, ALL_MIGRATIONS);
+  // A question's choices and tags an earlier Core's erasure left on its network receipt (a rollback, then this Core again).
+  try {
+    const cleared = clearOrphanedRequestChoices(db);
+    if (cleared > 0) console.log(`[network] cleared the questions and tags of ${cleared} erased network request(s)`);
+  } catch (error) {
+    console.warn(`[network] couldn't clear erased network requests' questions: ${(error as Error).message}`);
+  }
   const migrationsTiming = endMigrations();
   // #3895: from here on a worker thread takes the WAL checkpoints, so their fsyncs don't stop the event loop.
   const walCheckpointer = await startWalCheckpointer(db);
@@ -1202,7 +1210,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // Services infrastructure (RigEnv) — created early so restore/bootstrap can use it
   const { ComposeServicesAdapter } = await import("./adapters/compose-services-adapter.js");
   const { ServiceOrchestrator } = await import("./domain/service-orchestrator.js");
-  const composeAdapter = new ComposeServicesAdapter(opts?.tmuxExec ?? execCommand);
+  const composeAdapter = new ComposeServicesAdapter(opts?.tmuxExec ?? execShellCommand);
   const serviceOrchestrator = new ServiceOrchestrator({ rigRepo, composeAdapter });
 
   // Filled after the pod-aware instantiator is constructed below. Keeping this
@@ -2190,6 +2198,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     runtimeAdapters: runtimeAdaptersMap,
     transcriptStore,
     runnerChannel,
+    codexHookList: (cwd, home) => readCodexHookList({ cwd, codexHome: home, launchPath: process.env.PATH, home: daemonHome }),
+    codexRunningHomes: readRunningCodexHomes,
     sessionTransport: (() => {
       const t = new SessionTransport({
         runnerChannel,

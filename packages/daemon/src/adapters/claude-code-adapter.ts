@@ -1230,8 +1230,10 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const observation = { target: binding.tmuxPane, tmux: this.tmux, listProcesses: () => rows, selectedExecutable: launch.executable,
       scriptLaunch: launch.scriptLaunch, selectedScript: launch.selectedScript, consoleProcesses };
     const own = await observeClaudePaneProcess({ ...observation, expectedToken: launch.token });
-    // Once readiness has pinned this launch's process, a replacement naming the same conversation is not its own.
-    if (own && (!launch.evidence || mergeNativeProcessEvidence(launch.evidence, nativeProcessEvidence(own)))) return "own";
+    // A Claude naming this launch's conversation is its own occupant, as before #5577, whichever process it is: a changed
+    // process with the same conversation isn't treated as another. An actually different conversation, Codex, and the
+    // readiness and launch identity checks still decide the rest.
+    if (own) return "own";
     if (consoleUnavailable) return "unknown";
     if (looksReady) return "another";
     const native = await observeClaudePaneRuntime(observation);

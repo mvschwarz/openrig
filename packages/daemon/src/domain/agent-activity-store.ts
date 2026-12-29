@@ -662,6 +662,13 @@ export class AgentActivityStore {
     };
   }
 
+  /** #5208: the newest recent record of a session that `accept` takes, by the emitter's order, or null. A later record of
+   *  another kind (a prompt seen in the pane) doesn't hide it. As recorded: whose it is and how old, the caller judges. */
+  latestRecorded(input: { nodeId: string; sessionName: string | null }, accept: (activity: AgentActivity) => boolean): AgentActivity | null {
+    return this.latestBySourceOrder(input.nodeId, input.sessionName && physicalSessionName(this.db, input.sessionName),
+      (payload) => payload?.activity != null && accept(payload.activity))?.payload?.activity ?? null;
+  }
+
   /** Compare accepted event identities for the occupant already verified by the conditional send. */
   compareExpectedActivity(identity: ExpectedConversation, generation: string, expected: ExpectedActivity,
     now = this.now()): ActivityCondition | "occupant_changed" {
