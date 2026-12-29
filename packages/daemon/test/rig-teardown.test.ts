@@ -2302,8 +2302,9 @@ describe.skipIf(process.platform === "win32")("rig down under typing protection"
       runtime === "codex" ? "codex" : "claude", stateFile].map(shellQuote).join(" ") + "; ";
     // The shell's prompt is set on the shell itself, because /bin/sh's own differs by platform (dash shows `$ `, macOS's bash 3.2
     // `sh-3.2$ `), and a PS1 in the session's environment doesn't reach it: tmux starts this command with `sh -c`, and bash unsets
-    // PS1 in a shell that isn't interactive.
-    await tmux("new-session", "-d", "-s", NAME, "-e", `OPENRIG_NODE_ID=${node.id}`, ...(opts.staysOnTerm ? ["-e", "QO_ON_TERM=stay"] : []), `${agent}exec env 'PS1=$ ' /bin/sh -i`);
+    // PS1 in a shell that isn't interactive. An empty HISTFILE keeps bash from writing its history into `home` when
+    // kill-server hangs it up, which would race the rmSync in close().
+    await tmux("new-session", "-d", "-s", NAME, "-e", `OPENRIG_NODE_ID=${node.id}`, ...(opts.staysOnTerm ? ["-e", "QO_ON_TERM=stay"] : []), `${agent}exec env 'PS1=$ ' HISTFILE= /bin/sh -i`);
     const pane = (await tmux("list-panes", "-t", `=${NAME}:`, "-F", "#{pane_id}")).split("\n")[0]!;
     const session = sessionRegistry.registerSession(node.id, NAME);
     sessionRegistry.updateStatus(session.id, "running");
