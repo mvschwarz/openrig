@@ -14,7 +14,12 @@ import { reconcileSkillLoadout, resolveSkillLoadout } from "../src/domain/skill-
 import { recordSeatSkillWrite, seatSkillLocation, seatSkillPaths, writeSeatSkillCatalog, writeSeatSkillRouter } from "../src/domain/seat-skill-storage.js";
 import { applySeatSkills, inspectSeatSkills, type SeatRef, type SeatSkillSender } from "../src/domain/seat-skill-apply.js";
 import { skillsRoutes } from "../src/routes/skills.js";
+import { RigRepository } from "../src/domain/rig-repository.js";
+import { SessionRegistry } from "../src/domain/session-registry.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
+// Imported with the file, not inside a test: loading the whole app the first time takes longer than a test's own timeout
+// on a loaded machine, and that time isn't the test's.
+import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -165,10 +170,7 @@ describe("discussion #5420: a seat's skills in four separate states", () => {
 });
 
 describe("discussion #5420: the seat routes and the audit carry the comparison", () => {
-  async function seatWithoutRecipe(name: string) {
-    const { createFullTestDb, createTestApp } = await import("./helpers/test-app.js");
-    const { RigRepository } = await import("../src/domain/rig-repository.js");
-    const { SessionRegistry } = await import("../src/domain/session-registry.js");
+  function seatWithoutRecipe(name: string) {
     const db = createFullTestDb();
     dbs.push(db);
     migrate(db, ALL_MIGRATIONS);
@@ -184,7 +186,7 @@ describe("discussion #5420: the seat routes and the audit carry the comparison",
   }
 
   it("GET /seat and POST /seat/apply compare with today's spec, and say why when it can't be read", async () => {
-    const s = await seatWithoutRecipe("seat-states-routes");
+    const s = seatWithoutRecipe("seat-states-routes");
     const { app } = s.createTestApp(s.db);
     const read = await app.request(`/api/skills/seat?session=${encodeURIComponent(s.session)}`, { headers: { Host: "127.0.0.1:7433" } });
     expect(read.status).toBe(200);
@@ -199,7 +201,7 @@ describe("discussion #5420: the seat routes and the audit carry the comparison",
   });
 
   it("GET /audit lists each seat that keeps its own skills with the same comparison, outside its findings", async () => {
-    const s = await seatWithoutRecipe("seat-states-audit");
+    const s = seatWithoutRecipe("seat-states-audit");
     const home = scratch("seat-states-audit-home-");
     const app = new Hono();
     app.use("*", async (c, next) => {
