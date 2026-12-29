@@ -613,17 +613,20 @@ function couldBeQueueNoteReceipt({ actorSession, transitionNote }: QueueNote): b
     || /^relinquished: ownership moved to .+ for transfer .+ \(archive [a-f0-9]{12}\); fenced: awaiting reconciliation$/.test(transitionNote)
     || /^runner-permission-(?:taken-by-hook|call-resolved|tool-completed): /.test(transitionNote)) return true;
 
-  // A filing correction's own record (addTags with remove): its two lists exactly as that write prints them.
-  const changed = /^tags changed: removed (\[.*\]); added (\[.*\])$/.exec(transitionNote);
-  if (changed) {
-    try {
-      const [removed, added] = [JSON.parse(changed[1]!), JSON.parse(changed[2]!)] as unknown[];
-      const tagList = (v: unknown) => Array.isArray(v) && v.every(tag => typeof tag === "string");
-      return tagList(removed) && (removed as unknown[]).length > 0 && tagList(added)
-        && transitionNote === `tags changed: removed ${JSON.stringify(removed)}; added ${JSON.stringify(added)}`;
-    } catch {
-      return false;
+  // A filing correction's own record (addTags with remove): its two lists exactly as that write prints them. A tag's text can itself
+  // hold "; added [", so each place the two lists could meet is tried until both read back exactly.
+  const changedPrefix = "tags changed: removed ";
+  if (transitionNote.startsWith(changedPrefix)) {
+    const rest = transitionNote.slice(changedPrefix.length);
+    const tagList = (v: unknown): v is string[] => Array.isArray(v) && v.every(tag => typeof tag === "string");
+    for (let at = rest.indexOf("; added ["); at !== -1; at = rest.indexOf("; added [", at + 1)) {
+      try {
+        const removed: unknown = JSON.parse(rest.slice(0, at)), added: unknown = JSON.parse(rest.slice(at + "; added ".length));
+        if (tagList(removed) && removed.length > 0 && tagList(added)
+          && transitionNote === `${changedPrefix}${JSON.stringify(removed)}; added ${JSON.stringify(added)}`) return true;
+      } catch { /* not this split */ }
     }
+    return false;
   }
   const tagsPrefix = "tags added: ";
   const answerPrefix = "human-answer-recorded: ";

@@ -2600,6 +2600,15 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
           { add: opts.add, ...(opts.remove.length ? { remove: opts.remove } : {}), ...(expectFiling !== undefined ? { expectFilingTransitionId: expectFiling } : {}) });
         const added = res.status < 400 && Array.isArray(res.data?.added) ? res.data.added as string[] : undefined;
         if (!added) return printQueueItemResult(client, qitemId, opts.json ?? false, res.data, res.status);
+        // A daemon from before --remove adds the tags and answers without `removed`: the removal didn't happen, so say so, never "Changed".
+        if (opts.remove.length && !Array.isArray(res.data?.removed)) {
+          const notRemoved = `Not removed from ${qitemId}: ${[...new Set(opts.remove)].join(", ")}. This daemon doesn't take --remove (it's older than this CLI), so nothing was removed.`;
+          if (opts.json) console.log(JSON.stringify(res.data));
+          else console.log(added.length > 0 ? `Added to ${qitemId}: ${added.join(", ")}` : `Nothing added: ${qitemId} already has ${[...new Set(opts.add)].join(", ")}`);
+          console.error(notRemoved);
+          process.exitCode = 1;
+          return;
+        }
         if (opts.json) { console.log(JSON.stringify(res.data)); return; }
         if (opts.remove.length) {
           const removed = Array.isArray(res.data?.removed) ? res.data.removed as string[] : [];

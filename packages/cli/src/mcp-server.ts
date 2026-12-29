@@ -3930,10 +3930,25 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     },
     async ({ qitemId, add, remove, expectFilingTransitionId }) => {
       try {
-        const denied = await itemOutOfScope(qitemId);
+        // Changing an item's tags changes the item, so its owner must be in scope, as rig_queue_update and rig_queue_handoff need.
+        const denied = await itemOutOfScope(qitemId, "owner");
         if (denied) return denied;
-        return mapResult(await client.post(`/api/queue/${encodeURIComponent(qitemId)}/tags`, { add: add ?? [], ...(remove?.length ? { remove } : {}),
-          ...(expectFilingTransitionId !== undefined ? { expectFilingTransitionId } : {}) }), undefined, { structured: true });
+        // The caller's tags pass as create's and handoff's do (callerTags): never a conversation-key tag, which only OpenRig adds. A dropped
+        // tag is never a refusal: with nothing left to write, the answer says so and nothing is sent.
+        const kept = callerTags(add, !!access?.external) ?? [];
+        if (!kept.length && !remove?.length && add?.length) {
+          const data = { qitemId, added: [], dropped: add, message: "Nothing was written: these tags are OpenRig's own record (a conversation's key, or a provenance tag) and aren't added by a caller." };
+          return { content: [{ type: "text" as const, text: JSON.stringify(data) }], structuredContent: data };
+        }
+        const res = await client.post(`/api/queue/${encodeURIComponent(qitemId)}/tags`, { add: kept, ...(remove?.length ? { remove } : {}),
+          ...(expectFilingTransitionId !== undefined ? { expectFilingTransitionId } : {}) });
+        // A daemon from before remove adds the tags and answers without `removed`: the removal didn't happen, and the answer says so.
+        if (remove?.length && res.status < 400 && !Array.isArray((res.data as { removed?: unknown } | null)?.removed)) {
+          const data = { ...(res.data as Record<string, unknown>), notRemoved: remove,
+            message: `Nothing was removed: this daemon doesn't take remove (it's older than this server), so ${remove.join(", ")} stayed as they were.` };
+          return { content: [{ type: "text" as const, text: JSON.stringify(data) }], structuredContent: data };
+        }
+        return mapResult(res, undefined, { structured: true });
       } catch (err) {
         return caught(err);
       }

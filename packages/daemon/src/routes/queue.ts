@@ -3902,7 +3902,7 @@ export function queueRoutes(opts: {
         return c.json({ error: "invalid_wait_seconds", message: `waitSeconds must be an integer from 0 to ${ceiling}` }, 400);
       }
     }
-    const { item, parked, waited } = await waitForQueueItem(repo, getEventBus(c), qitemId, seconds, c.req.raw.signal);
+    const { item, filingTransitionId, parked, waited } = await waitForQueueItem(repo, getEventBus(c), qitemId, seconds, c.req.raw.signal);
     // #3269: a caller that names its sender learns when its own item with this id is another row here. Read after the
     // wait, so the answer says where that item is now.
     const sender = c.req.query("sender")?.trim();
@@ -3933,8 +3933,9 @@ export function queueRoutes(opts: {
       // `rig queue clear-timer` expects to clear.
       ...(item.state === "blocked" ? { parkWake: repo.getParkWakeStatus(qitemId) } : {}),
       // The version of where it's filed (the transition that last changed its project, mission or slice; null for none since it was
-      // created): what `rig queue tag --expect-filing` and rig_queue_tag's expectFilingTransitionId take from this read.
-      filingTransitionId: repo.filingTransitionId(qitemId),
+      // created): what `rig queue tag --expect-filing` and rig_queue_tag's expectFilingTransitionId take from this read. Read with the
+      // item itself, so it's the version of these tags.
+      filingTransitionId,
       // Unclaimed work: whether its seat is listening, and whether anything can hear it now. A failed read omits it.
       ...(item.state === "pending" ? (() => {
         try { const { code: _code, ...reachability } = destinationReachability(repo, item.destinationSession); return { reachability }; }

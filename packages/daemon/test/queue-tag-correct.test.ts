@@ -36,6 +36,25 @@ describe("correcting where a queue row is filed", () => {
   const updates = (qitemId: string) => (db.prepare("SELECT payload FROM events WHERE type = 'queue.updated'").all() as Array<{ payload: string }>)
     .map((r) => JSON.parse(r.payload)).filter((p) => p.qitemId === qitemId);
 
+  it("answers a waiting read with the filing version of the tags it read, though a correction lands before that read resumes", async () => {
+    const item = await row(["mission:old"]);
+    repo.claim({ qitemId: item.qitemId, destinationSession: "builder@rig" });
+    const before = (await (await app.request(`/api/queue/${item.qitemId}`)).json() as Record<string, any>).filingTransitionId;
+    const waiting = app.request(`/api/queue/${item.qitemId}?waitSeconds=5`);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    // One synchronous step: the close answers the waiting read, and a correction lands before that read resumes.
+    repo.update({ qitemId: item.qitemId, actorSession: "builder@rig", state: "done", closureReason: "no-follow-on" });
+    repo.addTags({ qitemId: item.qitemId, actorSession: "desk@rig", tags: ["mission:new"], remove: ["mission:old"] });
+    const read = await (await waiting).json() as Record<string, any>;
+    expect(read.state).toBe("done");
+    expect(read.tags).toContain("mission:old");
+    expect(read.filingTransitionId, "the version of the tags this read holds").toBe(before);
+    const now = await (await app.request(`/api/queue/${item.qitemId}`)).json() as Record<string, any>;
+    expect(now.tags).toContain("mission:new");
+    expect(typeof now.filingTransitionId).toBe("number");
+    expect(now.filingTransitionId).not.toBe(before);
+  });
+
   it("moves a row from one mission to another on the same row, in one write, keeping its other tags, state and claim", async () => {
     const item = await row(["project:p", "mission:release", "slice:notes", "pr-42"]);
     repo.claim({ qitemId: item.qitemId, destinationSession: "builder@rig" });

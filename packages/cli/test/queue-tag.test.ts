@@ -72,6 +72,15 @@ describe("rig queue tag", () => {
     expect(process.exitCode).toBeUndefined();
   });
 
+  it("says the removal didn't happen when an older daemon answers without removed, never Changed", async () => {
+    // A daemon from before --remove adds the tags and ignores remove: its answer has added but no removed.
+    const { deps } = makeDeps({ status: 200, data: { qitemId: "qitem-1", added: ["mission:film"] } });
+    await run(deps, "qitem-1", "--remove", "mission:release", "--add", "mission:film");
+    expect(out).toEqual(["Added to qitem-1: mission:film"]);
+    expect(errors).toEqual(["Not removed from qitem-1: mission:release. This daemon doesn't take --remove (it's older than this CLI), so nothing was removed."]);
+    expect(process.exitCode).toBe(1);
+  });
+
   it("says a correction is already in place, and asks for a tag when given neither flag", async () => {
     const { deps } = makeDeps({ status: 200, data: { qitemId: "qitem-1", added: [], removed: [], changed: false } });
     await run(deps, "qitem-1", "--remove", "mission:release", "--add", "mission:film");

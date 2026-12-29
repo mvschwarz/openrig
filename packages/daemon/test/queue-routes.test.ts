@@ -1862,16 +1862,17 @@ describe("queue routes", () => {
       });
     });
 
-    it("reads a filing correction's own record as receipt-shaped, like a tag addition's, not as someone's note", async () => {
+    // A tag's own text can hold "; added [", so where the record's two lists meet isn't found by the first or last match.
+    it.each([["mission:new"], ["mission:new]; added [x"]])("reads a filing correction's own record as receipt-shaped, like a tag addition's, not as someone's note (adding %s)", async (tag) => {
       const row = await create();
       queueRepo.addTags({ qitemId: row.qitemId, actorSession: "a@r", tags: ["mission:old"] });
       queueRepo.claim({ qitemId: row.qitemId, destinationSession: "b@r" });
       const tags = await app.request(`/api/queue/${row.qitemId}/tags`, {
         method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "a@r" },
-        body: JSON.stringify({ add: ["mission:new"], remove: ["mission:old"] }),
+        body: JSON.stringify({ add: [tag], remove: ["mission:old"] }),
       });
       expect(tags.status).toBe(200);
-      const note = `tags changed: removed ["mission:old"]; added ["mission:new"]`;
+      const note = `tags changed: removed ["mission:old"]; added ${JSON.stringify([tag])}`;
       const read = (await show(row.qitemId)).notesSinceClaim;
       expect(read).toMatchObject({ count: 0, ambiguous: { kind: "note-or-receipt", count: 1, latest: { actorSession: "a@r", excerpt: note } } });
       expect(read).not.toHaveProperty("latest");
