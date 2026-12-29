@@ -159,8 +159,17 @@ describe("rig daemon start, once the OS manager has this home's daemon", () => {
     await startDaemon({ port: 7433, host: "127.0.0.1", byHand: true }, byHand.deps);
     expect(w.spawn.mock.calls[0]).toEqual(byHand.spawn.mock.calls[0]);
     const lines = error.mock.calls.map((call) => String(call[0]));
-    expect(lines).toContain("systemd user unit openrig-daemon-abc.service couldn't be asked whether it runs the daemon (systemctl --user show timed out after 5 s), so this start ran the daemon by hand. Startup through it is still set up, not turned off; this daemon doesn't run under it, so it won't come back after a crash. If systemd user unit openrig-daemon-abc.service starts one too, that start ends on the held port without restarting it. rig daemon status shows what it says once it answers.");
+    expect(lines).toContain("systemd user unit openrig-daemon-abc.service couldn't be asked whether it runs the daemon (systemctl --user show timed out after 5 s), so this start ran the daemon by hand. Startup through it is still set up, not turned off; this daemon doesn't run under it, so it won't come back after a crash. If systemd user unit openrig-daemon-abc.service starts one too, that start finds port 7433 held and ends without restarting it. rig daemon status shows what it says once it answers.");
     expect(lines.join("\n")).not.toMatch(/--port|--no-kernel|startup is off|turned it off/);
+    // daemon.port 0: this start picks a free port, and the manager's own start would pick one of its own, so it never finds this held.
+    const any = world();
+    any.deps.pickFreePort = async () => 46123;
+    (any.manager.mainPid as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ unknown: "systemctl --user show timed out after 5 s" });
+    error.mockClear();
+    expect(await startDaemon({ port: 0, host: "127.0.0.1" }, any.deps)).toMatchObject({ port: 46123 });
+    const anyLines = error.mock.calls.map((call) => String(call[0])).join("\n");
+    expect(anyLines).toContain("If systemd user unit openrig-daemon-abc.service starts one too, that start picks its own free port (daemon.port is 0), so it doesn't find this daemon's port held.");
+    expect(anyLines).not.toContain("held and ends");
   });
 
   it("a daemon already running, with the manager's PID unreadable: already running, as before, and nothing is spawned", async () => {

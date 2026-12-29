@@ -440,14 +440,18 @@ export async function turnStartupOn(ctx: StartupControlDeps): Promise<boolean> {
 
   const after = await readStartupRegistration(probe);
   const atBoot = after.linger?.verdict === "yes" ? " and at boot" : "";
-  ctx.out(`On: the ${kind} ${placed.name} starts this home's daemon at login${atBoot}, starts it again after a crash, and runs it now (pid ${started.pid}). rig daemon start, stop and restart go through it.`);
+  // startDaemon ran it by hand when the manager couldn't be asked whether it runs the daemon (it said why): the registration is on,
+  // but the daemon running now isn't the manager's, so this is said as the partial outcome it is, never as "On".
+  const managed = started.managedBy !== undefined;
+  if (managed) ctx.out(`On: the ${kind} ${placed.name} starts this home's daemon at login${atBoot}, starts it again after a crash, and runs it now (pid ${started.pid}). rig daemon start, stop and restart go through it.`);
+  else ctx.err(`Partly on: the ${kind} ${placed.name} is written and turned on, so it starts this home's daemon at login${atBoot}, but the daemon running now (pid ${started.pid}) was started by hand, not by it, so it won't come back after a crash. rig daemon restart hands it to the ${kind} once rig daemon status shows the manager answering.`);
   const secrets = install.privateEnv.map(([name]) => name).filter((name) => SECRET_NAME.test(name));
   ctx.out(`  Recorded this shell's environment for it: ${install.privateEnv.length} more variables in ${envFile} (private, 0600)${secrets.length ? `, among them ${secrets.join(", ")}` : ""}. To change it later, run rig daemon startup on again from the shell it should have.`);
   for (const line of leftOutLines(install.leftOut)) ctx.out(line);
   for (const line of startupStatusLines(after, probe.user, { pid: started.pid })) ctx.out(line);
   const unknownHome = await readEarlierHomeUnknown(probe);
   if (unknownHome) ctx.out(homeUnknownWords(unknownHome, probe));
-  return true;
+  return managed;
 }
 
 /** `rig daemon startup off`: unload and remove this home's registration. A daemon the manager ran is stopped through it and

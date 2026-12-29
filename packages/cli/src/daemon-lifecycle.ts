@@ -1114,15 +1114,22 @@ async function managerRunning(deps: LifecycleDeps, pid: number): Promise<{ manag
   return main === pid ? { manager: lookup.manager } : undefined;
 }
 
+/** What the manager's own start does beside a daemon started by hand on `port`: with a fixed port it finds that port held and ends
+ *  without restarting it; with daemon.port 0 it picks a free port of its own (startManagedDaemon's anyPort), so it doesn't. */
+function besideByHand(subject: string, anyPort: boolean, port: number): string {
+  return anyPort ? `${subject} picks its own free port (daemon.port is 0), so it doesn't find this daemon's port held.`
+    : `${subject} finds port ${port} held and ends without restarting it.`;
+}
+
 /** Why a start ran the daemon by hand although this home has a registration, in words. */
-function byHandBecause(lookup: Exclude<DaemonManagerLookup, { state: "none" } | { state: "on" }>): string {
+function byHandBecause(lookup: Exclude<DaemonManagerLookup, { state: "none" } | { state: "on" }>, anyPort: boolean, port: number): string {
   if (lookup.state === "mismatch") {
     return `This home's ${lookup.manager.describe} doesn't match this install (${lookup.differences.join("; ")}), so this start ran the daemon by hand, as before: it won't come back after a crash. To update it to this install: rig daemon startup on`;
   }
   if (lookup.state === "off") {
     return `This home's ${lookup.manager.describe} is there but ${lookup.reason}, so this start ran the daemon by hand, as before. To turn it on: rig daemon startup on`;
   }
-  return `Whether an OS manager starts this home's daemon couldn't be read (${lookup.reason}), so this start ran it by hand, as before. If one does, its own start ends on the held port without restarting it.`;
+  return `Whether an OS manager starts this home's daemon couldn't be read (${lookup.reason}), so this start ran it by hand, as before. If one does, ${besideByHand("its own start", anyPort, port)}`;
 }
 
 /** The OS manager couldn't say whether it runs the daemon before this start asked it for anything: startDaemon then runs the
@@ -1133,8 +1140,8 @@ class ManagerUnreadBeforeStart extends Error {
 }
 
 /** Why a start ran the daemon by hand although the manager has this home's daemon: the manager couldn't be read. */
-function managerUnreadWords({ manager, reason }: ManagerUnreadBeforeStart): string {
-  return `${manager.describe} couldn't be asked whether it runs the daemon (${reason}), so this start ran the daemon by hand. Startup through it is still set up, not turned off; this daemon doesn't run under it, so it won't come back after a crash. If ${manager.describe} starts one too, that start ends on the held port without restarting it. rig daemon status shows what it says once it answers.`;
+function managerUnreadWords({ manager, reason }: ManagerUnreadBeforeStart, anyPort: boolean, port: number): string {
+  return `${manager.describe} couldn't be asked whether it runs the daemon (${reason}), so this start ran the daemon by hand. Startup through it is still set up, not turned off; this daemon doesn't run under it, so it won't come back after a crash. If ${manager.describe} starts one too, ${besideByHand("that start", anyPort, port)} rig daemon status shows what it says once it answers.`;
 }
 
 export async function startDaemon(opts: StartOptions, deps: LifecycleDeps): Promise<StartedDaemon> {
@@ -1161,12 +1168,12 @@ export async function startDaemon(opts: StartOptions, deps: LifecycleDeps): Prom
         if (!(error instanceof ManagerUnreadBeforeStart)) throw error;
         // Nothing was asked of the manager: the ordinary start, with the same options, reservation and checks.
         const started = await startOwnedDaemon(opts, deps, lock);
-        console.error(managerUnreadWords(error));
+        console.error(managerUnreadWords(error, opts.port === 0, started.port));
         return started;
       }
     }
     const started = await startOwnedDaemon(opts, deps, lock);
-    if (lookup && lookup.state !== "none") console.error(byHandBecause(lookup));
+    if (lookup && lookup.state !== "none") console.error(byHandBecause(lookup, opts.port === 0, started.port));
     return started;
   } catch (error) {
     preserve = error instanceof StartupChildPendingError;

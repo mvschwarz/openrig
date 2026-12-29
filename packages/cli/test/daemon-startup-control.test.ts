@@ -468,6 +468,18 @@ describe("rig daemon startup on, on Linux", () => {
     expect(world.alive.has(5000)).toBe(true);
   });
 
+  it("only the manager's PID read unknown when it's asked to start: the daemon runs by hand, said as partly on, never as on, and exits 1", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const world = linuxWorld({ handDaemon: true });
+    world.answer(`systemctl --user show ${world.unit} -p MainPID -p ActiveState`, ok("", 1, "Failed to connect to bus: Connection timed out\n"));
+    expect(await turnStartupOn(world.ctx)).toBe(false);
+    expect(world.manager.keys()).not.toContain(`systemctl --user start ${world.unit}`);   // nothing was asked of the manager
+    expect(world.spawn).toHaveBeenCalledOnce();                                             // the ordinary start, by hand
+    const pid = (world.spawn.mock.results[0]!.value as { pid: number }).pid;
+    expect(world.out.some((line) => line.startsWith("On:"))).toBe(false);
+    expect(world.err).toContain(`Partly on: the systemd user unit ${world.unit} is written and turned on, so it starts this home's daemon at login, but the daemon running now (pid ${pid}) was started by hand, not by it, so it won't come back after a crash. rig daemon restart hands it to the systemd user unit once rig daemon status shows the manager answering.`);
+  });
+
   it("systemd that won't start it: the person still has a daemon, started by hand again, and is told", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const world = linuxWorld({ handDaemon: true, startFails: true });
