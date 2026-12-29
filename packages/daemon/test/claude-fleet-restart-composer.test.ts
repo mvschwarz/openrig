@@ -24,6 +24,8 @@ describe("the fleet's composer check under the lease (#3766 fleet)", () => {
   let transport: SessionTransport;
   let plain = "";
   let styled: string | null = null;
+  /** The pane's capture never answers. */
+  let hangs = false;
   let activity: AgentActivityStore;
   /** What the route reads from its context: the real transport and repositories. */
   let context: Record<string, unknown>;
@@ -37,13 +39,13 @@ describe("the fleet's composer check under the lease (#3766 fleet)", () => {
     sessionRegistry.updateBinding(node.id, { tmuxSession: "worker@my-rig" });
     const tmux = {
       hasSession: async () => true, probeSession: async () => ({ state: "present" as const }), readWindow: async () => null,
-      capturePaneContent: async (_target: string, _lines: number, opts?: { escapeSequences?: boolean }) => opts?.escapeSequences ? styled ?? plain : plain,
+      capturePaneContent: async (_target: string, _lines: number, opts?: { escapeSequences?: boolean }) => hangs ? new Promise<string>(() => {}) : opts?.escapeSequences ? styled ?? plain : plain,
       getPaneCommand: async () => null, getPanePid: async () => null,
     } as unknown as TmuxAdapter;
     activity = new AgentActivityStore({ db, eventBus });
     transport = new SessionTransport({ db, rigRepo, sessionRegistry, tmuxAdapter: tmux, eventBus, agentActivityStore: activity });
     context = { rigRepo, sessionRegistry, eventBus, sessionTransport: transport };
-    plain = ""; styled = null;
+    plain = ""; styled = null; hangs = false;
   });
   afterEach(() => db.close());
 
@@ -85,6 +87,57 @@ describe("the fleet's composer check under the lease (#3766 fleet)", () => {
     expect(await transport.claudeComposerEmpty("worker@my-rig")).toMatchObject({ empty: false });
     plain = framed("❯ ");
     expect(await transport.claudeComposerEmpty("worker@my-rig")).toEqual({ empty: true, detail: "the input box reads empty" });
+  });
+
+  // #5480: a frame that names a Claude version OpenRig hasn't recorded isn't read, so an idle seat still showing its welcome
+  // banner isn't seen empty. `empty` and `detail` stay as they were (the continuation after a sign-in uses them too); the
+  // version is said beside them.
+  it("an empty box under an unrecorded version's banner: not empty, with that version; the detail is unchanged", async () => {
+    const banner = (version: string) => ["", ` ▐▛███▛█   Claude Code v${version}`, "▝▜██████▀  Opus 5.5 · Claude Max", " ▝▝   ▝▝   /work", ""].join("\n");
+    const unread = { empty: false, detail: "the input box doesn't read empty (unrecognized)" };
+    plain = banner("2.1.300") + framed("❯ ");
+    expect(await transport.claudeComposerEmpty("worker@my-rig")).toEqual({ ...unread, unrecordedVersion: "2.1.300" });
+    // The fleet's readiness under the lease, as the route wires it: the pane itself reads idle.
+    expect(await transport.waitUntilIdle("worker@my-rig", 2_000, undefined, { singleObservation: true, readinessFromPaneOnly: true }))
+      .toMatchObject({ ok: true });
+    expect(await fleetDeps({ get: (key: never) => context[key as string] }).readiness!("worker@my-rig", { paneOnly: true }))
+      .toEqual({ state: "draft", detail: unread.detail, unrecordedVersion: "2.1.300" });
+    // Two banners, a relaunch over an older one: the lower is the running one.
+    plain = banner("2.1.300") + banner("2.1.330") + framed("❯ ");
+    expect(await transport.claudeComposerEmpty("worker@my-rig")).toEqual({ ...unread, unrecordedVersion: "2.1.330" });
+    // A sentence's full stop isn't part of the version; the recorded one with a full stop is still the recorded one.
+    plain = "● You're on Claude Code v2.1.300.\n\n" + framed("❯ ");
+    expect(await transport.claudeComposerEmpty("worker@my-rig")).toEqual({ ...unread, unrecordedVersion: "2.1.300" });
+    plain = "● You're on Claude Code v2.1.296.\n\n" + framed("❯ ");
+    expect(await transport.claudeComposerEmpty("worker@my-rig")).toEqual(unread);
+    // The recorded version's banner, and a box that isn't recognized for another reason, name no version.
+    plain = banner("2.1.296") + framed("❯ ");
+    expect(await transport.claudeComposerEmpty("worker@my-rig")).toEqual({ empty: true, detail: "the input box reads empty" });
+    plain = banner("2.1.296") + "● Done.\n\n" + ACCEPT_EDITS + "\n";
+    expect(await transport.claudeComposerEmpty("worker@my-rig")).toEqual(unread);
+    // Claude relaunched between the plain capture and the styled one: the version is the one in the capture that was read.
+    plain = framed("❯ run the tests");
+    styled = banner("2.1.300") + framed(`❯ ${FAINT}run the tests${RESET}`);
+    expect(await transport.claudeComposerEmpty("worker@my-rig")).toEqual({ ...unread, unrecordedVersion: "2.1.300" });
+  });
+
+  // PR #5524 review: a timed-out observation says so, since it's no evidence about the seat; one after the box read empty
+  // doesn't, since the box was read.
+  it("a pane that doesn't answer in time is a timed-out reading, unless the box read empty before it", async () => {
+    plain = framed("❯ ");
+    let reads = 0, hangsFrom = 1;
+    const impatient = Object.create(transport, { waitUntilIdle: { value: (...args: Parameters<SessionTransport["waitUntilIdle"]>) => {
+      hangs = ++reads >= hangsFrom;
+      return transport.waitUntilIdle(args[0], 300, args[2], args[3]);
+    } } }) as SessionTransport;
+    const readiness = fleetDeps({ get: (key: never) => ({ ...context, sessionTransport: impatient })[key as string] }).readiness!;
+    for (const paneOnly of [false, true]) {
+      reads = 0;
+      expect(await readiness("worker@my-rig", { paneOnly })).toMatchObject({ state: "unknown", timedOut: true });
+    }
+    reads = 0; hangs = false; hangsFrom = 2;
+    const after = await readiness("worker@my-rig", { paneOnly: true });
+    expect([reads, after.state, after.timedOut]).toEqual([2, "unknown", undefined]);
   });
 
   // PR #4488 review, round 5 (4816367521): a short reply streaming with Claude's status row hidden, above an empty box. On

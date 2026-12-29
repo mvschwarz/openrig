@@ -172,6 +172,25 @@ test('opened from a repair receipt (check=1), the tab runs the check at once, so
   assert.ok(!plain.includes('POST'), 'opened plainly, it waits for Check it');
 });
 
+test('Check again reads what the agent is told again too, so the list and the text under it agree after a fix', async () => {
+  const reads = [];
+  // The selected piece (the first) gets new text: the text under the list must be the new one, not the old.
+  const fixed = { ...told, pieces: told.pieces.map((p) => (p.order === 2 ? { ...p, title: 'dev1-impl, repaired', text: 'Read /x/team/playbook.md first.' }
+    : p.order === 1 ? { ...p, text: 'Freshly repaired start text.' } : p)) };
+  const api = async (u, o) => {
+    if (u.endsWith('/check')) return { ok: true, seats: [{ findings: [] }] };
+    reads.push(u); return { ok: true, ...(reads.length === 1 ? told : fixed) };
+  };
+  const e = fakeEl({ innerHTML: '', contains: () => true, querySelector: () => null, addEventListener() {} });
+  await toldView(e, { id: 'dev1-impl@acme', name: 'dev1-impl' }, { api, href: () => '#', store: { get: (_k, d) => d, set() {} } }, new AbortController().signal, { check: true });
+  for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+  assert.equal(reads.length, 2, 'read once on arrival, and again after the check');
+  assert.match(e.innerHTML, /dev1-impl, repaired/);
+  assert.match(e.innerHTML, /OpenRig start/, 'the piece shown still draws');
+  assert.match(e.innerHTML, /Freshly repaired start text\./, 'the text under the list is the new read');
+  assert.doesNotMatch(e.innerHTML, new RegExp(told.pieces[0].text.split('\n').find((l) => l.trim().length > 8).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), 'and not the old');
+});
+
 test('the shell router keeps check=1 on a link to What it was told, so a receipt opens the tab with the check run', async () => {
   const { PLACES } = await import('../web/shell/registry.mjs');
   const { makeRouter } = await import('../web/shell/router.mjs');
