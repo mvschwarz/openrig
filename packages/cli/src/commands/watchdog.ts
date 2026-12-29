@@ -525,8 +525,8 @@ Examples:
   cmd
     .command("resume [jobId]")
     .description("Turn a paused job back on, by id, or with --rig/--session every paused job that selector would pause (a plain reminder paused by its id is resumed too; a job the selector wouldn't pause, such as a recovery, delivery or queue job paused by its id, is listed as still paused: resume it by id). Its schedule starts from now: it next fires one interval later, and the runs it missed are not replayed, except that a wake already marked on it wakes its owner once. The answer says when")
-    .option("--rig <rig>", "Resume every paused job that wakes a seat in this rig")
-    .option("--session <seat>", "Resume every paused job that wakes this seat")
+    .option("--rig <rig>", "Resume every paused plain reminder that wakes a seat in this rig; other paused jobs there are listed as still paused")
+    .option("--session <seat>", "Resume every paused plain reminder that wakes this seat; other paused jobs are listed as still paused")
     .option("--json", "JSON output for agents")
     .action(async (jobId: string | undefined, opts: { rig?: string; session?: string; json?: boolean }) => {
       const given = [jobId, opts.rig, opts.session].filter((v) => v !== undefined).length;

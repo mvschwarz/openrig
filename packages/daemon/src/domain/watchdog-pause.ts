@@ -143,6 +143,8 @@ export function pauseWatchdogJob(
   const marked = job.lastEvaluationAt !== null && Date.parse(job.lastEvaluationAt) === 0;
   let effect = pausedUntil && marked
     ? `Paused until ${pausedUntil}. It resumes on its own then. A wake is already marked on it, so it wakes its owner once at that resume, at ${next}, and follows its ${cadence}s interval after; ${missed}.`
+    : pausedUntil && next === null
+    ? `Paused until ${pausedUntil}. It resumes on its own then; its next fire after that is too far ahead to show a date (its ${cadence}s cadence is longer than a date can hold); ${missed}.`
     : pausedUntil
     ? `Paused until ${pausedUntil}. It resumes on its own then and next fires at ${next}, one ${cadence}s interval later; ${missed}.`
     : marked
@@ -173,10 +175,10 @@ export function resumeWatchdogJob(
   if (!resumed) {
     return {
       job, resumed: false, nextDueAt: projected.nextDueAt, dueNow: projected.dueNow,
-      effect: projected.nextDueAt
-        ? `It wasn't paused, so nothing changed. Next fire at ${projected.nextDueAt}.`
-        : projected.dueNow
-          ? "It wasn't paused, so nothing changed; it is due now."
+      effect: projected.dueNow
+        ? "It wasn't paused, so nothing changed; it is due now."
+        : projected.nextDueAt
+          ? `It wasn't paused, so nothing changed. Next fire at ${projected.nextDueAt}.`
           : `It wasn't paused, so nothing changed. Its next fire is too far ahead to show a date (its ${cadenceSeconds(job)}s cadence is longer than a date can hold).`,
     };
   }

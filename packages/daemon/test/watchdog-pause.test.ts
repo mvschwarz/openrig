@@ -610,6 +610,26 @@ describe("watchdog pause and resume", () => {
       expect(res.body.effect).toMatch(/too far ahead to show a date/);
       expect(res.body.effect).not.toMatch(/marked/);
     });
+
+    it("a timed pause whose next fire can't be a date says so, not 'next fires at null'", async () => {
+      const job = register();
+      db.prepare("UPDATE watchdog_jobs SET interval_seconds = ? WHERE job_id = ?").run(1e13, job.jobId);
+      const res = await post(`${job.jobId}/pause`, { until: new Date(Date.now() + 3_600_000).toISOString() });
+      expect(res.status).toBe(200);
+      expect(res.body.effect).toMatch(/too far ahead to show a date/);
+      expect(res.body.effect).not.toMatch(/null/);
+    });
+  });
+
+  describe("resume of a job that wasn't paused", () => {
+    it("says it is due now when it is overdue, not a past time", async () => {
+      const job = register({ intervalSeconds: 60 });
+      jobs.recordEvaluation(job.jobId, agoIso(600), true);
+      const res = await post(`${job.jobId}/resume`);
+      expect(res.body).toMatchObject({ resumed: false, dueNow: true });
+      expect(res.body.effect).toMatch(/it is due now/);
+      expect(res.body.effect).not.toMatch(/Next fire at/);
+    });
   });
 
   describe("projectedNextFire", () => {
