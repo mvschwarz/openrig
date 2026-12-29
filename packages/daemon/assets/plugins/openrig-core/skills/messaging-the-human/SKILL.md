@@ -195,7 +195,10 @@ That resumes a row blocked on the ask. For a row parked on the person itself,
 A **decision** with a few clear choices can carry `--human-questions-file <path>`:
 a JSON array of 1–4 questions, each
 `{"id", "question", "options": [{"id", "label", "recommended"?}]}` with 2–4
-options (labels up to 75 characters, at most one recommended). The TUI lists
+options (labels up to 75 characters, at most one recommended). Add `"irreversible": true` to a question, or to the one option, whose
+answer can't be undone once acted on: signing a lease or contract, granting bank or account access, paying, a notice to a landlord or
+a customer. Leave it off for choices that can be changed later, like a photo, a draft's wording or one of two dates. Surfaces may ask the
+person to confirm a marked answer; leaving it off never blocks anything. The TUI lists
 each question with its options, and Slack (when alerted) shows each as a row of buttons. Each click records that answer on the item, and
 the decision resolves once every question has one. You then receive one reply
 row listing the answers. In `humanAnswers`, clicked answers are option-id strings.
