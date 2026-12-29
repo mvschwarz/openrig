@@ -1811,20 +1811,29 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   // Reconnect: a network agent held offline that this host can bring back (row.actions). One press lifts the hold; its computer's next
   // connect brings it back with its history, so the page says what to paste there, and re-reads the roster now (the chip follows it; never
   // "connected" before the roster says so). Both buttons (head, under the box) are the same action.
-  // The agent as the roster has it now (followRoster keeps it current): Reconnect's answer names its address and owner from it.
-  let current = a;
+  // The agent as the roster has it now (followRoster keeps it current; null while the roster leaves it out): Reconnect's answer names its
+  // address and owner from it.
+  let current = /** @type {any} */ (a);
+  // Each successful press moves it on: a roster read begun before the press never shows or hides the buttons after it (its row predates
+  // the lifted hold, so it would offer Reconnect again and a second press could post twice).
+  let reconnectGen = 0;
   const pressReconnect = async () => {
+    // An agent the roster no longer lists has nothing to reconnect (its buttons are hidden; this guards a press already on its way).
+    if (!current) return;
+    const pressed = current;
     // The answer shows beside each button (the head's and the box's), so a press under the box never answers off screen.
     const btns = [...el.querySelectorAll("[data-net-reconnect]")], saids = [...el.querySelectorAll("[data-net-reconnect-said]")];
-    // Another member's agent comes back from their computer: the words say who runs the command.
-    // As the roster has the agent now (renamed or re-owned while the page was open), never the row the page opened with.
-    const owner = current.owner?.role === "member" && typeof current.owner?.label === "string" ? current.owner.label : "";
-    const seat = rigSeatOf(current.address);
-    const shown = netName(current);
     for (const b of btns) { b.disabled = true; b.textContent = NWORDS.reconnecting; }
     const r = await ctx.api(`/api/studio/network/${encodeURIComponent(id)}/reconnect`, { method: "POST", body: {} });
     if (signal.aborted) return;
     if (r?.ok === true) {
+      reconnectGen += 1;
+      // As the roster has the agent once the press is answered (renamed or re-owned while it was pending, or since the page opened), never
+      // the row the page opened with. Another member's agent comes back from their computer: the words say who runs the command.
+      const row = current ?? pressed;
+      const owner = row.owner?.role === "member" && typeof row.owner?.label === "string" ? row.owner.label : "";
+      const seat = rigSeatOf(row.address);
+      const shown = netName(row);
       // Ready again, and hidden until the roster offers Reconnect (a second hold in the same visit brings them back).
       for (const b of btns) { b.disabled = false; b.textContent = NWORDS.reconnect; b.hidden = true; }
       for (const said of saids) { said.hidden = false; render(seat ? html`<span>${NWORDS.bringBack(shown, owner)}</span> <code class="mono" data-net-bring-back>${NWORDS.bringBackPaste(shown, seat)}</code>` : html`${NWORDS.comesBack(shown)}`, said); }
@@ -1848,14 +1857,21 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   // (onRoster).
   let shownState = st.kind, onRoster = (/** @type {any} */ _now) => {};
   const followRoster = async () => {
+    const gen = reconnectGen;
     const l = await networkList(ctx); if (signal.aborted || l?.ok === false || (l?.why && l.stale !== true) || !Array.isArray(l?.agents)) return;
     const staleNow = l.stale === true && !!l.why;
     const notice = el.querySelector("[data-stale]");
     if (notice) { notice.textContent = staleNow ? NWORDS.asOf(String(l.why), l.asOf ? hhmm(l.asOf) : "") : ""; notice.hidden = !staleNow; }
     const now = l.agents.find((/** @type {any} */ x) => x.id === id);
-    onRoster(now); if (!now) return;
-    current = now;
-    for (const b of el.querySelectorAll("[data-net-reconnect]")) if (!b.disabled) b.hidden = !canReconnect(now);
+    onRoster(now);
+    // Read before a successful press: its row predates the lifted hold, so the buttons and the row Reconnect answers from stay as they are.
+    const fresh = gen === reconnectGen;
+    // A roster that leaves the agent out: nothing to reconnect, so both buttons go, and a press does nothing.
+    if (!now) { if (fresh) { current = null; for (const b of el.querySelectorAll("[data-net-reconnect]")) b.hidden = true; } return; }
+    if (fresh) {
+      current = now;
+      for (const b of el.querySelectorAll("[data-net-reconnect]")) if (!b.disabled) b.hidden = !canReconnect(now);
+    }
     // Renamed while the page is open: the same agent (its id, so its thread, drafts and sends stay), shown and linked at its new address.
     followAddress(el, now.address, { tabHref: (t) => ctx.href({ agent: `net:${now.address}`, tab: t }),
       refHref: (ref) => ctx.href({ agent: `net:${now.address}`, tab: "conv", ref }),
