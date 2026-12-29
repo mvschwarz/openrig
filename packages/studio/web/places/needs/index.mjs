@@ -19,6 +19,7 @@ import { personSub } from "../../shell/people.mjs";
 import { dayWords, sinceClock } from "../../shell/times.mjs";
 import { installCopy } from "../../kit/copy.mjs";
 import { addressAfter } from "../agents/address-view.mjs";   // the asker's network address, muted, after its name
+import { kernelNameOf } from "../agents/kernel-team.mjs";   // the kernel's members by their names (the one mapping)
 import { icon } from "../../kit/icons.mjs";
 import { pairedMachines, hasPaired } from "../../shell/paired.mjs";
 import { seatWorkHref } from "../work/fleet.mjs";
@@ -60,12 +61,12 @@ let liveDraw = /** @type {null | (() => void)} */ (null);
 const unhold = (k) => { const h = holds.get(k); if (!h) return false; clearTimeout(h.timer); clearInterval(h.tick); holds.delete(k); return true; };
 /** Hold one answer: send() runs undoMs later unless Undo (unhold) comes first. false when that card already holds one.
  *  @param {string} k @param {() => unknown} send */
-function holdAnswer(k, send) {
+function holdAnswer(k, send, words = ANSWER_WORDS.answering) {
   if (holds.has(k)) return false;
-  const h = { until: Date.now() + answerTiming.undoMs, timer: /** @type {any} */ (null), tick: /** @type {any} */ (null) };
+  const h = { until: Date.now() + answerTiming.undoMs, words, timer: /** @type {any} */ (null), tick: /** @type {any} */ (null) };
   h.timer = setTimeout(() => { if (holds.get(k) !== h) return; unhold(k); void Promise.resolve(send()).finally(() => liveDraw?.()); }, answerTiming.undoMs);
   // The countdown, in place on whichever page draws the card (a redraw draws it from the hold).
-  h.tick = setInterval(() => { for (const at of globalThis.document?.querySelectorAll?.(`[data-answering="${globalThis.CSS?.escape ? CSS.escape(k) : k}"]`) ?? []) at.textContent = ANSWER_WORDS.answering(secondsLeft(h)); }, 1000);
+  h.tick = setInterval(() => { for (const at of globalThis.document?.querySelectorAll?.(`[data-answering="${globalThis.CSS?.escape ? CSS.escape(k) : k}"]`) ?? []) at.textContent = h.words(secondsLeft(h)); }, 1000);
   h.tick?.unref?.();
   holds.set(k, h);
   return true;
@@ -368,6 +369,12 @@ export const WITHDRAW = { tell: (/** @type {string} */ asker) => `Decline it. Sa
   gone: (/** @type {string} */ asker) => `Decline it. ${asker} isn't here now, so it won't be told.`, note: "A note for yourself",
   // After that Decline, at once and once it's recorded: nobody is being told.
   goneTold: (/** @type {string} */ asker) => `${asker} isn't here now, so it wasn't told.` };
+/** An answer's receipt on an ask whose asker has left (senderGone): nobody was told, whatever the server's delivery says, so never "has been
+ *  told" or "Sent to" them. Already done and a closing step tick say it as Decline does (#5706). Null on any other card. @param {any} i */
+function goneToldOf(i) {
+  const f = i?.from;
+  return i?.senderGone ? WITHDRAW.goneTold(nameIn(f, pageNamed, f?.kind === "agent" ? f.name ?? whoWords(f) : whoWords(f))) : null;
+}
 /** The page's names (Live's one rule), kept by the last render for what's drawn outside its card loop (a decided card's note, a decline's
  *  note). @type {((a: string) => string) | null} */
 let pageNamed = null;
@@ -518,8 +525,8 @@ function replyBox(i, from, answered, draft = "", asking = false, named = pageNam
   return html`<label class="own"><span class=${asking ? "sub" : "vh"}>${asking ? "Add a note to this request" : "Your reply"}</span><textarea rows="2" data-keep=${keyOf(i)} data-reply=${keyOf(i)} maxlength="4000" placeholder=${asking ? "" : answered ? `Add a note for ${agent}…` : `Reply to ${agent}…`} .value=${live(draft)}></textarea></label><div class="row"><button class="btn sec sm" type="button" data-send=${keyOf(i)}>${asking ? "Add note" : "Send"}</button></div>`;
 }
 // The attribution stands as its own sentence after the answer ("Green."), so it reads "Answered as
-// you." / "Answered by you, in Slack." / "For Sam · answered as you.", never a lowercase fragment ("Green. as you." / "Green. you.").
-const answeredSentence = (a) => !a ? "" : /^For /.test(a) ? ` ${a}.` : a.startsWith("as ") ? ` Answered ${a}.` : ` Answered by ${a}.`;
+// you." / "Answered by you, in Slack." / "For Sam · answered as you." / "Answered on the network by Sam.", never a lowercase fragment ("Green. as you." / "Green. you.").
+const answeredSentence = (a) => !a ? "" : /^For /.test(a) ? ` ${a}.` : a.startsWith("as ") || a.startsWith("on the network") ? ` Answered ${a}.` : ` Answered by ${a}.`;
 /** A card Core just recorded as decided (it stays at the top of this view for the session). */
 // A decision that was saved links to it, quietly: "Saved to Decisions →"; one that
 // wasn't says the server's reason instead. The answer stands either way.
@@ -537,7 +544,7 @@ export const answerWords = (i, body, done = false) => done ? NWORDS.doneWords
   : typeof body?.text === "string" && body.text.trim() ? (i?.permission ? "Answered in your words." : DECIDED_WORDS.yourAnswer(body.text.trim()))
   : Object.values(body?.choices ?? {}).map((o) => (i?.ask?.questions ?? []).flatMap((q) => q.options).find((x) => x.id === o)?.label).filter(Boolean).join(", ") + ".";
 // "Answered · just now" (the card turns in place the moment the answer is in).
-const decidedCard = (n, title, ctx = null) => n.repair ? repairCard(n.repair, ctx) : html`<article class="ask-card"><div class="hd"><div><div class="meta"><span class="chip ok">${n.done ? NWORDS.done : "Answered"}</span><span class="sub" style="display:inline">${n.outcome === "already" ? "Already answered" : "just now"}</span></div><b>${title ?? "(no summary)"}</b><span class="sub">${n.words ?? ""}${answeredSentence(n.attribution)}${sentToLine(n)}</span>${savedLine(n, ctx)}${n.wordsKept ? html`<span class="sub" data-words-kept>${DECIDED_WORDS.wordsKept}</span><blockquote class="nd-unsent">${n.wordsKept}</blockquote><button class="or-link" type="button" data-copy=${n.wordsKept}>${NWORDS.copyAnswer}</button>` : nothing}${
+const decidedCard = (n, title, ctx = null) => n.repair ? repairCard(n.repair, ctx) : html`<article class="ask-card"><div class="hd"><div><div class="meta"><span class="chip ok">${n.done ? NWORDS.done : "Answered"}</span><span class="sub" style="display:inline">${n.outcome === "already" ? "Already answered" : "just now"}</span></div><b>${title ?? "(no summary)"}</b><span class="sub">${n.alreadyDone ? NWORDS.alreadyMarked : n.words ?? ""}${answeredSentence(n.attribution)}${n.kept ? ` ${NWORDS.keptOnAsk(n.sentTo ? sentToWords(n) : NWORDS.theAsker)}` : n.goneTold ? ` ${n.goneTold}` : n.alreadyDone ? (n.delivered && n.sentTo ? ` ${NWORDS.alreadyTold(sentToWords(n))}` : "") : sentToLine(n)}</span>${savedLine(n, ctx)}${n.wordsKept ? html`<span class="sub" data-words-kept>${DECIDED_WORDS.wordsKept}</span><blockquote class="nd-unsent">${n.wordsKept}</blockquote><button class="or-link" type="button" data-copy=${n.wordsKept}>${NWORDS.copyAnswer}</button>` : nothing}${
   // Team recovery: the work this answer was holding up, one click away (its item in Work, where its progress and result show).
   n.unblocks && ctx?.href ? html`<a class="lnk" data-unblocked href=${ctx.href({ item: n.unblocks })}>${DECIDED_WORDS.unblocked}</a>` : nothing}${
   n.sender?.address && ctx?.href ? html`<p class="muted" data-sender-terminal><a class="lnk" href=${ctx.href({ agent: n.sender.address, tab: "term" })}>${NWORDS.senderTerminal(agentName(n.sender, pageNamed))}</a></p>` : nothing}${nextLines(n.next)}</div></div></article>`;
@@ -566,7 +573,9 @@ const repairCard = (r, ctx) => html`<article class="ask-card" data-repair-outcom
 /** An answer's own states on the card: pressed, and refused with no reason of the server's. */
 export const ANSWER_WORDS = Object.freeze({ sending: "Sending…", notSent: "Not sent. Try again.",
   // An open card's A, while it holds: "Answering in 5 s · Undo" (Undo is the button after it).
-  answering: (/** @type {number} */ s) => `Answering in ${s} s ·`, undo: "Undo" });
+  answering: (/** @type {number} */ s) => `Answering in ${s} s ·`, undo: "Undo",
+  // A step's tick: nothing is answered from the person's side, so it says what's marked.
+  marking: (/** @type {number} */ s) => `Marking done in ${s} s ·` });
 export const DECIDED_WORDS = Object.freeze({ unblocked: "See the work it was holding up →",
   /** Picked options and own words both given: the picks were the answer. */
   wordsKept: "Your choice was sent. Your own words weren't sent with it.",
@@ -766,20 +775,63 @@ export function pickOptionsOf(i, data, layer = "") {
  *  seat by its KERNEL-WORDS name ("your Operator", "your Advisor"); any other agent by its seat's short name (dev-build); a person or
  *  anything else in Studio's usual words. @param {any} from */
 // OpenRig's own asks (a context repair) come from its own sender address: the card says "from OpenRig", never "from daemon".
+// machine: the card's own "· on <machine>": a two-part sender there is that machine's own agent, never "your", by its bare kernel name.
 /** OpenRig's own sender address (Core's OPENRIG_SENDER; the server's items.mjs names it too). */
 const OPENRIG_SENDER = "daemon@kernel";
-export const fromWords = (from, named = null) => from?.address === OPENRIG_SENDER ? "OpenRig" : fromWordsOf(from, named);
-const fromWordsOf = (from, named = null) => { const a = from?.kind === "agent" && typeof from.address === "string" ? from.address : "";
+export const fromWords = (from, named = null, machine = "") => from?.address === OPENRIG_SENDER ? "OpenRig" : fromWordsOf(from, named, machine);
+const fromWordsOf = (from, named = null, machine = "") => { const a = (from?.kind === "agent" || from?.kind === "unknown") && typeof from.address === "string" ? from.address : "";
   // Two askers on the page with one short name read apart, as Live names them: a live seat ("agent") or, as Core sends
   // another machine's sender, "unknown" with an address; a two- or three-part address alike.
   const apart = named && partyAddress(from) ? named(partyAddress(from)) : "";
   if (apart && apart.includes(" · ")) return apart;
+  if (machine && a && /^[^\s@]+@[^\s@]+$/.test(a) && kernelNameOf(a)) return /** @type {string} */ (kernelNameOf(a));
   return a && /^[^\s@]+@[^\s@]+(@[^\s@]+)?$/.test(a) ? seatWords(a) : whoWords(from); };
-/** An agent's seat in the person's words: a kernel seat as "your <Pod>" (KERNEL-WORDS), else its short name. @param {string} address */
-export const seatWords = (address) => { const [seat, rig] = String(address).split("@"), pod = seat.split("-")[0];
-  return rig === "kernel" && pod ? `your ${pod[0].toUpperCase()}${pod.slice(1)}` : seat; };
+/** An agent's seat in the person's words: a kernel member by its kernel name (kernelNameOf), "your Operator" for this computer's own
+ *  (a two-part address); another computer's (a three-part one) is never "your": "Operator · <its location>", the only place the card
+ *  names. Any other agent by its short name. @param {string} address */
+export const seatWords = (address) => { const [seat, , loc] = String(address).split("@"), k = kernelNameOf(address); return k ? (loc ? `${k} · ${loc}` : `your ${k}`) : seat; };
 /** A To-do (no questions, not an update) that can be answered here gets a one-click Done. @param {any} i @param {any} data */
 const todoDone = (i, data, layer = "") => !i?.update && kindKey(i) === "todo" && answerableHere(i, data, layer);
+/** "Already done": any other card that can be answered here, its work done another way. One press beside Later, held with Undo, then the
+ *  words "Already done." go to the asker as the answer. Not a To-do (its Done means it), nor a permission prompt (it takes a pick) or a
+ *  link request. @param {any} i @param {any} data */
+const alreadyDoneHere = (i, data, layer = "") => !i?.update && !todoDone(i, data, layer) && !i?.permission && !linkRequestOf(i) && answerableHere(i, data, layer);
+/** A step: a question its asker filed with an option of id "done". Each is one line on the card, ticked Done on its own; the card stays,
+ *  partly done, until every step is (or Already done settles the rest). @param {any} q */
+export const isStep = (q) => Array.isArray(q?.options) && q.options.some((/** @type {any} */ o) => o?.id === "done");
+const stepsOf = (/** @type {any} */ i) => (i?.ask?.questions ?? []).filter(isStep);
+/** Every question a step: no Decide and no words box, each step answers itself. @param {any} i */
+const stepsOnly = (i) => { const qs = i?.ask?.questions ?? []; return qs.length > 0 && qs.every(isStep); };
+/** Steps this page ticked since the last read: "<card key>\n<question id>". */
+const ticked = new Set();
+/** A step's other option (Not yet) Core confirmed, by "<item key>\n<question>": shown at once, before the next read carries it. */
+const stepAnswered = new Map();
+/** A step ticked: Core holds its "done", or, while Core holds no answer for it (a read without answers), this page sent it since the read.
+ *  An answer Core holds wins over the page's own mark (CodeRabbit on #5538). @param {any} i @param {string} q */
+const stepDone = (i, q) => { const a = i?.ask?.answers?.[q]; return a != null ? a === "done" : ticked.has(`${keyOf(i)}\n${q}`); };
+/** One card's step sends, one after another: two held steps can come due together, and their answers must land and be read in order
+ *  (an older partial answer never replaces the closed receipt of a newer one; CodeRabbit on #5538). @type {Map<string, Promise<unknown>>} */
+const turns = new Map();
+/** Runs send() after the card's earlier step sends have settled. @param {string} k @param {() => unknown} send */
+const inTurn = (k, send) => { const next = (turns.get(k) ?? Promise.resolve()).then(() => send(), () => send()); turns.set(k, next); return next; };
+/** A held step's key: one hold per step, so two steps can be held at once. */
+const stepHold = (/** @type {string} */ k, /** @type {string} */ q) => `${k}\nstep:${q}`;
+/** One step's line: Done once ticked (or the answer Core holds for it), "Marking done in 5 s · Undo" while held, else its Done button.
+ *  @param {any} i @param {any} q */
+function stepLine(i, q) {
+  return html`<div class="nd-step row" data-step-line=${q.id}>${stepMark(i, q)}<span class="nd-step-q">${q.question}</span></div>`;
+}
+/** A step's mark or controls, on its line and as a closed card's quick row when the card is that one step: there its Done is the step's
+ *  own, held with Undo, never a pick sent at once (CodeRabbit on #5538). @param {any} i @param {any} q */
+function stepMark(i, q) {
+  const k = keyOf(i), hk = stepHold(k, q.id), held = holds.get(hk), got = i.ask?.answers?.[q.id] ?? stepAnswered.get(`${k}\n${q.id}`);
+  return stepDone(i, q.id) ? html`<span class="chip ok">${NWORDS.done}</span>`
+    : got != null ? html`<span class="chip">${q.options.find((/** @type {any} */ o) => o.id === got)?.label ?? NWORDS.answered}</span>`
+    : held ? html`<span role="status" data-step-held=${q.id} data-answering=${hk} .textContent=${ANSWER_WORDS.marking(secondsLeft(held))}></span> <button class="or-link" type="button" data-undo=${hk}>${ANSWER_WORDS.undo}</button>`
+    : html`<button class="btn sec sm" type="button" data-step=${k} data-q=${q.id}>${NWORDS.done}</button>${
+      // The step's other options (its asker's Not yet), each sent as this step's answer at once (CodeRabbit on #5538).
+      q.options.filter((/** @type {any} */ o) => o.id !== "done").map((/** @type {any} */ o) => html` <button class="or-link" type="button" data-step-opt=${k} data-q=${q.id} data-o=${o.id}>${o.label}</button>`)}`;
+}
 export const answerableHere = (i, data, layer = "") => {
   const qs = i?.ask?.questions;
   const decided = layer === "decided" || i?.open === false && !!(i.ask?.recorded || i.ask?.answers);
@@ -843,8 +895,36 @@ export const everyoneTpl = (d) => (!d?.everyone ? nothing : html`<div class="nd-
 /** Whether the person was emailed about this card (the network mailed its owner; needs-notify.mjs). Nothing while it's being sent. */
 export const mailLine = (/** @type {any} */ i) => i?.mail?.state === "emailed" ? html`<p class="muted" data-mailed>${NWORDS.mailed(hhmm(i.mail.at))}</p>`
   : i?.mail?.state === "couldnt" ? html`<p class="warn" role="status" data-mail-failed>${NWORDS.mailFailed}</p>` : nothing;
+/** A card with ONE action of its own (i.action { label, href, external?, page? }, as a network's own card says it: "Connect a chat"): from whoever it speaks for,
+ *  its words, its action and Later; no answer box, Done, Ask or Decline, since there's nothing to answer or refuse. Once closed (History),
+ *  its closing words (i.closedLine), never "an answer was recorded". @param {any} i @param {any} r @param {any} data @param {any} named */
+function actionCard(i, r, data, named = null, n = null) {
+  // external: another site, in a new tab. page: a page of this site outside Studio (the network's own pages), loaded whole: the shell routes
+  // a plain same-site link inside Studio, where that page isn't a place.
+  const a = typeof i.action?.href === "string" && typeof i.action?.label === "string" ? i.action : null, ext = a?.external === true, page = !ext && a?.page === true;
+  const closed = r.layer === "decided" || i.open === false;
+  const canAct = data.canWrite !== false && !i.readOnly && !closed;
+  const from = i.asker ?? i.from, w = fromWords(from, named);
+  const go = a && !closed ? html`<a class="or-btn small primary" data-card-action href=${a.href} target=${ext ? "_blank" : page ? "_self" : nothing} rel=${ext ? "noopener" : nothing}>${a.label}${ext ? " ↗" : ""}</a>` : nothing;
+  const later = !canAct ? nothing : r.layer === "later" ? html`<button class="or-btn small" type="button" data-layer="current" data-id=${keyOf(i)}>Bring back</button>`
+    : r.layer === "current" ? html`<button class="or-btn small" type="button" data-layer="later" data-id=${keyOf(i)}>Later</button>` : nothing;
+  const text = i.ask?.detail || i.body || "";
+  // The same triage target as every card (arrow keys, L for Later, the selected card undimmed); it opens no answer controls.
+  const open = r.open === keyOf(i);
+  // A refused Later or Bring back (the layer write's { ok: false, why }) is said on the card, as on any card.
+  const refused = n?.outcome === "refused" && typeof n.why === "string" && n.why ? html`<p class="warn" role="status" data-refused>${n.why}</p>` : nothing;
+  return html`<article class="ask-card${open ? " open" : ""}" data-action-card=${keyOf(i)}><div class="hd" data-open=${keyOf(i)} role="button" tabindex="0" aria-expanded=${String(open)} aria-label="${open ? "Hide" : "Show"} the details of ${i.title ?? "this item"}"><div style="min-width:0"><div class="meta"><span class="chip ${closed ? "ok" : ""}">${closed ? NWORDS.done : kindOf(i)}</span><span class="sub" style="display:inline">from ${
+    w.includes(" · ") ? html`<span title=${partyAddress(from)}>${w}</span>` : w}${!closed && isNew(i) ? html` <span class="nd-new">${NWORDS.newWord}</span>` : nothing}</span></div><b class="ttl"><span>${i.title ?? ""}</span></b>${
+    closed ? (typeof i.closedLine === "string" && i.closedLine ? html`<p class="sub" data-closed-line>${i.closedLine}</p>` : nothing) : text ? html`<p class="sub" data-action-text>${text}</p>` : nothing}${refused}</div><span class="qa">${go}${later}</span></div></article>`;
+}
+/** Whether an item is drawn by the action card: a usable action (a non-empty href and label) on an item with nothing to answer, by what the
+ *  item is (no questions, no decision, no decision revision), never by whether it can still be answered, so a closed question keeps its
+ *  recorded answer. Anything else, a malformed action included, is drawn as on any card. @param {any} i */
+export const isActionCard = (i) => typeof i?.action?.href === "string" && i.action.href.trim() !== "" && typeof i.action.label === "string" && i.action.label.trim() !== ""
+  && !(i.ask?.questions?.length) && i.ask?.intent !== "decision" && !i.revision;
 function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = null, evidenceHtml = "") {
   if (i.recovery) return recoveryCard(i);
+  if (isActionCard(i)) return actionCard(i, r, data, named, notes.get(keyOf(i)) ?? null);
   const open = r.open === keyOf(i);
   const n = notes.get(keyOf(i));
   const qsList = i.ask?.questions ?? null;
@@ -855,13 +935,15 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
   if (n?.outcome === "recorded" || n?.outcome === "already") return decidedCard(n, i.title, ctx);
   if (n?.outcome === "elsewhere" && !decided) return elsewhereCard(n);   // in History, its card says how it was answered
   const picks = pickOptionsOf(i, data, r.layer);
+  const oneStep = picks.length && isStep(i.ask.questions[0]) ? i.ask.questions[0] : null;
   const there = !decided ? terminalHref(i, ctx) : "";
   const link = linkRequestOf(i) && !decided;
   const linkHref = link && !i.machine ? ctx.href({ agent: "add-machine" }) : "";
   const quick = open || (!canAct && !canAnswer && !linkHref && !there) ? nothing : html`<span class="qa">${linkHref ? html`<a class="btn sec sm" href=${linkHref} data-link-request>Open the link request</a>` : nothing}${
-    there ? html`<a class="btn sec sm" href=${there} data-answer-there>${NWORDS.answerThere}</a>` : nothing}${picks.map((p) => html`<button class="btn sec sm" type="button" data-pick=${keyOf(i)} data-q=${p.q} data-o=${p.o} >${p.label}${p.recommended ? html` <span class="rec">Recommended</span>` : nothing}</button>`)}${
+    there ? html`<a class="btn sec sm" href=${there} data-answer-there>${NWORDS.answerThere}</a>` : nothing}${oneStep ? stepMark(i, oneStep) : picks.map((p) => html`<button class="btn sec sm" type="button" data-pick=${keyOf(i)} data-q=${p.q} data-o=${p.o} >${p.label}${p.recommended ? html` <span class="rec">Recommended</span>` : nothing}</button>`)}${
     todoDone(i, data, r.layer) ? html`<button class="btn sec sm" type="button" data-done=${keyOf(i)}>${NWORDS.done}</button>` : nothing}${
     !picks.length && canAnswer && i.ask && !i.update && !i.permission && !there && !linkHref && !todoDone(i, data, r.layer) ? html`<button class="btn sec sm" type="button" data-answer-open=${keyOf(i)}>${NWORDS.answerOpen}</button>` : nothing}${
+    canAct && alreadyDoneHere(i, data, r.layer) && !holds.has(keyOf(i)) ? html`<button class="or-btn small" type="button" data-already=${keyOf(i)}>${NWORDS.alreadyDone}</button>` : nothing}${
     !canAct ? nothing : i.update ? updateButtons(i, "sm") : r.layer === "later" || r.layer === "withdrawn" ? html`<button class="or-btn small" type="button" data-layer="current" data-id=${keyOf(i)}>Bring back</button>` : html`<button class="or-btn small" type="button" data-layer="later" data-id=${keyOf(i)}>Later</button>`}</span>`;
   const from = i.asker ?? i.from;
   // A network item's card says where the ask came from ("from <agent> via the network", else "from the network"), in
@@ -874,8 +956,9 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
   const wsHref = i.stream && r.stream !== i.workstream ? needsHref(ctx, { stream: i.workstream, layer: r.layer }) : "";
   const streamLink = wsHref ? html` · <a class="nd-stream" href=${wsHref}>${i.stream.name}</a>` : i.stream && r.stream !== i.workstream ? ` · ${i.stream.name}` : nothing;
   const urgent = NWORDS.urgent[/** @type {"urgent"|"critical"} */ (i.urgency)];
-  const meta = html`<div class="meta"><span class="chip ${i.declined ? "" : decided ? "ok" : kindOf(i) === "Decide" ? "hot" : ""}">${i.declined ? NWORDS.declined : decided ? NWORDS.answered : kindOf(i)}</span>${i.for ? html`<span class="chip nd-for" data-for=${i.for.id}>${NWORDS.forName(i.for.name)}</span>` : nothing}${
-    ref ? html`<button class="or-ref" type="button" data-copy=${ref} aria-label=${NWORDS.copy(ref)}>${ref} ${trusted(icon("copy", { size: 11 }))}</button>` : nothing}<span class="sub" style="display:inline">${decided && (i.answeredIn?.at ?? i.ask?.recorded?.at) ? `${when(i.answeredIn?.at ?? i.ask.recorded.at)} · ` : ""}${i.network ? html`${netFromWords(i.network).replace(/^From /, "from ")}${addressAfter("to" in i.network ? i.network.toAddress : i.network.fromAddress)}` : html`from ${((w) => (w.includes(" · ") ? html`<span title=${partyAddress(from)}>${w}</span>` : w))(fromWords(from, named))}`}${i.askedIn === "conversation" && !i.for ? ` · ${NWORDS.forYou}` : ""}${i.machine ? ` · on ${i.machineName ?? i.machine}${i.asOf && Number.isFinite(Date.parse(i.asOf)) ? ` · as of ${hhmm(i.asOf)}` : ""}` : ""}${streamLink}${decided && i.answeredFor ? ` · ${recordedAnswerAttribution(i, named)}` : ""}${!decided ? cardTimes(i) : ""}${
+  const meta = html`<div class="meta"><span class="chip ${i.declined ? "" : decided ? "ok" : kindOf(i) === "Decide" ? "hot" : ""}">${i.declined ? NWORDS.declined : decided ? NWORDS.answered : kindOf(i)}</span>${
+    !decided && stepsOf(i).length ? html`<span class="sub nd-steps" style="display:inline" data-steps-done>${NWORDS.stepsDone(stepsOf(i).filter((/** @type {any} */ q) => stepDone(i, q.id)).length, stepsOf(i).length)}</span>` : nothing}${i.for ? html`<span class="chip nd-for" data-for=${i.for.id}>${NWORDS.forName(i.for.name)}</span>` : nothing}${
+    ref ? html`<button class="or-ref" type="button" data-copy=${ref} aria-label=${NWORDS.copy(ref)}>${ref} ${trusted(icon("copy", { size: 11 }))}</button>` : nothing}<span class="sub" style="display:inline">${decided && (i.answeredIn?.at ?? i.ask?.recorded?.at) ? `${when(i.answeredIn?.at ?? i.ask.recorded.at)} · ` : ""}${i.network ? html`${netFromWords(i.network).replace(/^From /, "from ")}${addressAfter("to" in i.network ? i.network.toAddress : i.network.fromAddress)}` : html`from ${((w) => (w.includes(" · ") ? html`<span title=${partyAddress(from)}>${w}</span>` : w))(fromWords(from, named, i.machine ? String(i.machine) : ""))}`}${i.askedIn === "conversation" && !i.for ? ` · ${NWORDS.forYou}` : ""}${i.machine ? ` · on ${i.machineName ?? i.machine}${i.asOf && Number.isFinite(Date.parse(i.asOf)) ? ` · as of ${hhmm(i.asOf)}` : ""}` : ""}${streamLink}${decided && i.answeredFor ? ` · ${recordedAnswerAttribution(i, named)}` : ""}${!decided ? cardTimes(i) : ""}${
     !decided && isNew(i) ? html` <span class="nd-new">${NWORDS.newWord}</span>` : nothing}${!decided && urgent ? html` <span class="nd-urgent">· ${urgent}</span>` : nothing}</span>${i.withdrawnBy ? html`<span class="chip">Withdrawn by ${nameIn(i.withdrawnBy, named, whoWords(i.withdrawnBy))}</span>` : nothing}${tourChip(i)}${
     i.declined?.reason ? html`<span class="sub nd-why" data-declined-why>${NWORDS.declinedWhy(i.declined.reason)}</span>` : nothing}</div>`;
   // A permission prompt's text is Core's brief to the agent relaying it ("Ask your person … rig seat decide-permission …"): the person sees
@@ -888,14 +971,14 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
     !open && n?.outcome === "refused" && n.why ? html`<p class="warn" role="status" data-refused>${n.why}</p>` : nothing}</div>${quick}</div>`;
   // A held answer (an open card's A) says so on any draw of its card, open or closed, with Undo, until it sends.
   const held = holds.get(keyOf(i));
-  const heldRow = held ? html`<div class="nd-quick" data-held=${keyOf(i)}><span role="status" data-answering=${keyOf(i)}>${ANSWER_WORDS.answering(secondsLeft(held))}</span> <button class="or-link" type="button" data-undo=${keyOf(i)}>${ANSWER_WORDS.undo}</button></div>` : nothing;
+  const heldRow = held ? html`<div class="nd-quick" data-held=${keyOf(i)}><span role="status" data-answering=${keyOf(i)} .textContent=${ANSWER_WORDS.answering(secondsLeft(held))}></span> <button class="or-link" type="button" data-undo=${keyOf(i)}>${ANSWER_WORDS.undo}</button></div>` : nothing;
   if (!open) return html`<article class="ask-card">${head}${heldRow}</article>`;
   const why = personText;
   // The text as card-parts.mjs splits it: read open (main), background folded, each option's result; else the whole text as one.
   const sp = rendered && typeof rendered === "object" && "mainText" in rendered ? /** @type {any} */ (rendered) : null;
   const mainHtml = sp ? sp.main : rendered, results = sp?.results && qsList?.length === 1 ? sp.results : null;
   const opts = qsList === null ? html`<p class="muted">This item's options can't be read. You can still answer in your own words.</p>`
-    : qsList.map((q) => html`${qsList.length > 1 ? html`<span class="lab">${q.question}</span>` : nothing}<div class="opts" role="group" aria-label=${q.question ?? ""}>${q.options.map((o) => html`<button class="opt" type="button" data-opt=${keyOf(i)} data-q=${q.id} data-o=${o.id} aria-pressed=${String(ch[q.id] === o.id)}><span class="radio"></span><span><b>${o.label}</b>${o.recommended ? html`<span class="rec">Recommended</span>` : nothing}${
+    : qsList.map((q) => isStep(q) && (qsList.length > 1 || stepsOnly(i)) ? stepLine(i, q) : html`${qsList.length > 1 ? html`<span class="lab">${q.question}</span>` : nothing}<div class="opts" role="group" aria-label=${q.question ?? ""}>${q.options.map((o) => html`<button class="opt" type="button" data-opt=${keyOf(i)} data-q=${q.id} data-o=${o.id} aria-pressed=${String(ch[q.id] === o.id)}><span class="radio"></span><span><b>${o.label}</b>${o.recommended ? html`<span class="rec">Recommended</span>` : nothing}${
       results?.get(o.id) ? html`<span class="opt-res" data-opt-result>${results.get(o.id)}</span>` : nothing}</span></button>`)}</div>`);
   // A parked item is an agent's row waiting on the person: it has no answer of its own here; the person replies in that agent's
   // conversation.
@@ -929,7 +1012,7 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
     i.senderGone?.note && !decided && i.open !== false ? html`<p class="muted" data-sender-gone>${i.senderGone.note}</p>` : nothing}${
     pathLine(i.path, true, named)}${mailLine(i)}${th?.open ? threadHtml(i, th, owner, ctx, String(notes.get(`tdraft:${keyOf(i)}`) ?? ""), notes.get("activity")?.get?.(owner.address) ?? null) : nothing}${
     decided ? html`${i.answeredIn ? conversationAnswerHtml(i, named) : recordedAnswerHtml(i, named)}${resumedHtml(i, ctx, named)}${workAtLink(i)}` : i.inTerminal ? inTerminalHtml(i, ctx) : link ? html`<p class="muted" data-link-request-note>${linkHref ? html`Accept or refuse this link on its own page, which says what the other Studio could then do on this machine. <a class="lnk" href=${linkHref} data-link-request>Open the link request →</a>`
-      : `This link request is for ${i.machineName ?? i.machine}. Open ${i.machineName ?? i.machine}'s own Studio to accept or refuse it.`}</p>` : answerable ? html`${opts}${i.contextRepair ? nothing : html`<label class="own"><span class="sub">Or answer in your own words</span><textarea rows="1" data-keep=${keyOf(i)} data-own=${keyOf(i)} maxlength="4000" .value=${live(String(notes.get(`own:${keyOf(i)}`) ?? ""))}></textarea></label>`}${
+      : `This link request is for ${i.machineName ?? i.machine}. Open ${i.machineName ?? i.machine}'s own Studio to accept or refuse it.`}</p>` : answerable ? html`${opts}${stepsOnly(i) || i.contextRepair ? nothing : html`<label class="own"><span class="sub">Or answer in your own words</span><textarea rows="1" data-keep=${keyOf(i)} data-own=${keyOf(i)} maxlength="4000" .value=${live(String(notes.get(`own:${keyOf(i)}`) ?? ""))}></textarea></label>`}${
       promptTerminal ? html`<p><a class="lnk" data-answer-there href=${promptTerminal}>${NWORDS.answerThere}</a></p>` : nothing}` : !canAnswer ? html`<p class="muted">${data.answerWhy ?? data.readOnlyWhy ?? "This can't be answered from here right now."}</p>` : i.parked && i.machine ? html`<p class="muted" data-parked-there>${NEXT_WORDS.parkedThere(nameIn(i.assignee, named, whoWords(i.assignee)), i.machineName ?? i.machine)} <a class="lnk" href=${seatWorkHref(i.machine, i.assignee.address, i.id)}>${NEXT_WORDS.parkedOpen}</a></p>`
       : i.parked ? html`<p class="muted" data-park-line>${PARK_WORDS.line(nameIn(i.assignee, named, whoWords(i.assignee)))} <a class="lnk" href=${ctx.href({ agent: i.assignee.address })}>${PARK_WORDS.talk(nameIn(i.assignee, named, whoWords(i.assignee)))}</a></p>` : i.ask?.intent === "update" ? html`<p class="muted">This is an update; it doesn't need an answer.</p>` : html`<p class="muted">This item can't be answered here. Ask ${nameIn(from, named, whoWords(from))} about it instead.</p>`}${
     note}${
@@ -939,9 +1022,10 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
       ? html`<div data-note-box=${keyOf(i)} ?hidden=${answerable && !notes.get(`ask-open:${keyOf(i)}`) && !String(notes.get(`draft:${keyOf(i)}`) ?? "").trim()}>${
         replyBox(i, from, answered, notes.has(`draft:${keyOf(i)}`) ? notes.get(`draft:${keyOf(i)}`) : (["failed", "uncertain", "changed"].includes(notes.get(`reply:${keyOf(i)}`)?.outcome) ? notes.get(`reply:${keyOf(i)}`).text ?? "" : ""), !!answerable, named)}</div>` : nothing}<div data-reply-status=${keyOf(i)} style="display:contents">${replyState(notes.get(`reply:${keyOf(i)}`), i.parked ? nameIn(i.assignee, named, whoWords(i.assignee)) : "")}</div>${
     // What Decide will save sits above it: it changes what Decide does, so it's read before the press, not after.
-    answerable && !promptPick ? decisionBits(i, notes, ch) : nothing}<div class="row">${
-    answerable ? html`<button class="btn pri" type="button" data-decide=${keyOf(i)}>${verb}</button>` : nothing}${
+    answerable && !promptPick && !stepsOnly(i) ? decisionBits(i, notes, ch) : nothing}<div class="row">${
+    answerable && !stepsOnly(i) ? html`<button class="btn pri" type="button" data-decide=${keyOf(i)}>${verb}</button>` : nothing}${
     todoDone(i, data, r.layer) ? html`<button class="btn sec" type="button" data-done=${keyOf(i)}>${NWORDS.done}</button>` : nothing}${
+    canAct && alreadyDoneHere(i, data, r.layer) && !holds.has(keyOf(i)) ? html`<button class="btn ghost" type="button" data-already=${keyOf(i)}>${NWORDS.alreadyDone}</button>` : nothing}${
     canAct && i.update ? updateButtons(i, "") : canAct && r.layer === "current" ? html`<button class="btn ghost" type="button" data-layer="later" data-id=${keyOf(i)}>Later</button>` : nothing}${
     // Where conversations aren't set up, 'Ask … about this' opens the card's reply box, not a dead conversation.
     // Without conversations, Ask opens this card's note box (the note lands on the asking agent's row, on its
@@ -1650,20 +1734,30 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // proxy can cut a long request, and its error read as 'refused'). Now a write gives up after answerTiming.writeMs and says it isn't confirmed;
     // the page then checks once on its own (recheckMs later) by sending the same answer again (same operation id and revision: Core takes it at most once,
     // and an answer that already landed comes back closed), and says plainly whether it was saved. The choice is kept throughout.
-    const answer = async (i, body, { quick = false, again = false, wordsKept = "", done = false } = {}) => {
+    const answer = async (i, body, { quick = false, again = false, wordsKept = "", done = false, already = false, step = false } = {}) => {
       unhold(keyOf(i));   // an answer sent another way (Decide) replaces a held one; the hold's own send has already let go
       // One operation id per intended answer at this revision: re-opening a changed item makes a new one.
       const key = `op:${keyOf(i)}:${i.revision}:${JSON.stringify(body)}`;
       const op = ctx.store.get(key) ?? opId(); ctx.store.set(key, op);
-      const dec0 = decisionOf(i, notes, body.choices ?? {});
+      // Already done and a step's tick aren't decisions: they carry none (the server writes no record for them either).
+      const dec0 = already || step || stepsOnly(i) ? null : decisionOf(i, notes, body.choices ?? {});
       const dec = dec0 && quick && !notes.has(`dkind:${keyOf(i)}`) ? { ...dec0, kind: "one-time" } : dec0;
       const sent = await writeApi("/api/places/needs/answer", { method: "POST", signal: AbortSignal.timeout(answerTiming.writeMs), body: { id: i.id, revision: i.revision, operationId: op, viewKey: viewOf(i), ...body,
+        // A step's tick carries the shape and the answers the page drew: the server takes it at Core's current revision only while nothing but
+        // other steps' done changed since (CodeRabbit on #5538).
+        ...(step && typeof i.shape === "string" ? { shape: i.shape, seen: i.ask?.answers ?? {} } : {}),
         ...(dec ? { decision: { ...(dec.title ? { title: dec.title } : {}), kind: dec.kind, ...(dec.kind === "standing" && dec.reach ? { reach: dec.reach.level } : {}) } } : {}), ...(i.machine ? { machine: i.machine } : {}) } });
       // "unread" (the item couldn't be read first, so THIS send went nowhere) is a definite no only for a first answer. After an unconfirmed
       // one (the automatic check, or the card still holding its receipt) an earlier send may have landed, so it stays unconfirmed.
       const recheck = again || notes.get(keyOf(i))?.answerUnconfirmed === true;
       const res = recheck && sent?.outcome === "unread" ? { ...sent, outcome: "unknown" } : sent;
-      const words = answerWords(i, body, done);
+      // The steps' receipt reads Core's answers as it returns them: "All N done" only when every step is, else how many were (an earlier
+      // Not yet from another surface stays one; CodeRabbit on #5538).
+      const stepAnswers = { ...(res?.item?.ask?.answers ?? {}), ...(body.choices ?? {}) }, stepsN = stepsOf(i).length;
+      const doneN = stepsOf(i).filter((q) => stepAnswers[q.id] === "done").length;
+      const allSteps = step && stepsOnly(i) ? (doneN === stepsN ? `${NWORDS.stepsAll(stepsN)}.` : `${NWORDS.stepsDone(doneN, stepsN)}.`) : null;
+      const allDone = !!allSteps && doneN === stepsN;
+      const words = already ? NWORDS.alreadyWords : allSteps ?? answerWords(i, body, done);
       // Decided only when the item Core returns after the answer is closed (the server's own cache rule).
       // An item still open keeps its remaining questions usable; a sent answer whose item couldn't be read afterwards is unconfirmed.
       // The check after an unconfirmed answer: the first one landed only when Core's closed item holds THIS answer. The server answers every closed item 'changed', whoever closed it (Slack, another person, the agent, a withdraw).
@@ -1680,10 +1774,18 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // An answer in the person's own words may be one of Your replies now, confirmed on its first send or found landed on a retry: its
       // count is read again on the next sidebar draw (the sidebar reads it only while it has none).
       if (closed && typeof body.text === "string" && body.text.trim()) { primingReplies = null; repliesCount = null; }
+      // A step ticked (a partial answer): it reads Done at once, before the next read carries Core's answer.
+      // Only a Done ticks a step; its Not yet is that step's answer, shown as such.
+      // Any other option Core confirmed (its returned item holds it) shows as that answer at once too (CodeRabbit on #5538).
+      if (!closed && step && res.ok) for (const [q, o] of Object.entries(body.choices ?? {})) {
+        if (o === "done") ticked.add(`${keyOf(i)}\n${q}`);
+        else if (res.item?.ask?.answers?.[q] === o) stepAnswered.set(`${keyOf(i)}\n${q}`, o);
+      }
       notes.set(keyOf(i), was ? { outcome: "elsewhere", title: i.title, layer: r.layer, workstream: i.workstream, words: typeof was.words === "string" ? was.words : "",
           place: was.place, at: typeof was.at === "string" ? was.at : null, asker: agentName(i.asker ?? i.from, pageNamed),
           typed: typeof body.text === "string" && body.text.trim() ? body.text.trim() : (Object.keys(body.choices ?? {}).length ? words.replace(/\.$/, "") : "") }
-        : closed ? { outcome: landed ? "already" : res.outcome, at: Date.now(), words, ...(done ? { done: true } : {}), attribution: recordedAnswerAttribution(res.item), sentTo: res.sentTo, ...(res.toConversation === true ? { toConversation: true, ...(res.notNotified === true ? { notNotified: true } : {}) } : {}), ...(res.passedOn === true ? { passedOn: true, judge: !!body.text } : {}), sentWho: res.item?.from ?? i.from, title: i.title, layer: r.layer,
+        : closed ? { outcome: landed ? "already" : res.outcome, at: Date.now(), words, ...(goneToldOf(i) ? { goneTold: goneToldOf(i) } : {}), ...(done || already || allDone ? { done: true } : {}), ...(already ? { alreadyDone: true } : {}), attribution: recordedAnswerAttribution(res.item), sentTo: res.sentTo,
+          ...(res.kept === true ? { kept: true } : res.delivered === true ? { delivered: true } : {}), ...(res.toConversation === true ? { toConversation: true, ...(res.notNotified === true ? { notNotified: true } : {}) } : {}), ...(res.passedOn === true ? { passedOn: true, judge: !!body.text } : {}), sentWho: res.item?.from ?? i.from, title: i.title, layer: r.layer,
           ...(res.repair && typeof res.repair === "object" ? { repair: res.repair } : {}),
           ...(localAgentSender(i) ? { sender: localAgentSender(i) } : {}),
           ...(Array.isArray(i.holdsUpIds) && typeof i.holdsUpIds[0] === "string" ? { unblocks: i.holdsUpIds[0] } : {}),
@@ -1693,7 +1795,9 @@ export default /** @satisfies {import("../../types").Place} */ ({
         : notSent ? { outcome: "notsent", answerNotSent: true, title: i.title, layer: r.layer, workstream: i.workstream, why: res.why ?? "This is closed now, so your answer wasn't sent.",
             typed: typeof body.text === "string" && body.text.trim() ? body.text.trim() : (Object.keys(body.choices ?? {}).length ? words : "") }
         : res.ok && !res.item ? { outcome: "unknown", answerUnconfirmed: true, title: i.title, layer: r.layer, workstream: i.workstream, why: again ? NOT_SAVED : CHECKING }
-        : res.ok ? { outcome: "partial", why: res.outcome === "already" ? "That was already answered. The rest still waits on you." : "Recorded. The rest still waits on you." }
+        : res.ok ? { outcome: "partial", why: res.outcome === "already" ? "That was already answered. The rest still waits on you."
+          : res.decision?.title ? NWORDS.partialSaved(res.decision.title)
+          : typeof res.decisionWhy === "string" && res.decisionWhy ? `Recorded. The rest still waits on you. ${res.decisionWhy}` : "Recorded. The rest still waits on you." }
         : (() => { const outcome = res.outcome ?? (res.status === 0 || res.status >= 500 ? "unknown" : res.status === 409 ? "changed" : res.status === 404 ? "gone" : "refused");
           // An unconfirmed answer (unknown, or a timeout) keeps its receipt too, so if Core closed the item, the warning
           // and Check stay after the next list read drops it.
@@ -1703,7 +1807,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
               ...(typeof res.terminalOf === "string" && res.terminalOf && !i.machine ? { terminalOf: res.terminalOf } : {}) } : {}),
             ...(outcome === "unknown" ? { answerUnconfirmed: true, title: i.title, layer: r.layer, workstream: i.workstream } : {}) }; })());
       // An unconfirmed answer keeps what it sent (same item revision and body, so the same operation id), for Check to send it again.
-      { const n = notes.get(keyOf(i)); if (n?.answerUnconfirmed === true) notes.set(keyOf(i), { ...n, replay: { i, body, quick } }); }
+      { const n = notes.get(keyOf(i)); if (n?.answerUnconfirmed === true) notes.set(keyOf(i), { ...n, replay: { i, body, quick, done, already, step } }); }
       if (closed) { chosen.delete(keyOf(i)); notes.delete(`own:${keyOf(i)}`); clearDraft(i); sessionDecided(ctx, keyOf(i)); }
       // It's in History now: the count goes up at once, and the next card takes its place (opened, when this one was).
       if (closed && r.layer !== "decided") {
@@ -1716,7 +1820,9 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // Unconfirmed: check once, on its own, while this answer is still the card's latest word; then redraw whichever view is showing.
       if (!again && notes.get(keyOf(i))?.outcome === "unknown") {
         const mine = notes.get(keyOf(i)), here = location.href;
-        const tm = /** @type {number | { unref?: () => void }} */ (setTimeout(async () => { if (notes.get(keyOf(i)) !== mine) return; await answer(i, body, { quick, again: true }); fresh();
+        const tm = /** @type {number | { unref?: () => void }} */ (setTimeout(async () => { const check = async () => { if (notes.get(keyOf(i)) !== mine) return false; await answer(i, body, { quick, done, already, step, again: true }); return true; };
+          // A step's check waits its card's turn, as every step send does, and looks again in that turn (CodeRabbit on #5538).
+          if (!(await (step ? inTurn(keyOf(i), check) : check()))) return; fresh();
           if (!signal.aborted) draw(); else if (location.href === here) ctx.go(location.pathname + location.search, { replace: true }); }, answerTiming.recheckMs));
         if (typeof tm === "object") tm.unref?.();   // in Node (the tests), a pending check never holds the process open
       }
@@ -1854,6 +1960,23 @@ export default /** @satisfies {import("../../types").Place} */ ({
         const it = find(ds.pick); if (!it) return;
         pressed(t); await act(() => answer(it, { choices: { [ds.q]: ds.o } }, { quick: true })); return;
       }
+      // Already done: held with Undo as A is, then the words "Already done." as the answer. A step's Done: its own hold (two steps can be
+      // held at once), then that one question's "done" and nothing else; once sent it's done.
+      if (ds.already) {
+        const it = find(ds.already); if (!it) return;
+        const k = keyOf(it);
+        if (holdAnswer(k, () => act(() => answer(it, { already: true, text: NWORDS.alreadyWords }, { quick: true, already: true })))) { draw(); /** @type {HTMLElement | null | undefined} */ (el.querySelector?.(`[data-undo="${CSS.escape(k)}"]`))?.focus?.(); }
+        return;
+      }
+      if (ds.step && ds.q) {
+        const it = find(ds.step); if (!it || stepDone(it, ds.q)) return;
+        if (holdAnswer(stepHold(keyOf(it), ds.q), () => inTurn(keyOf(it), () => act(async () => { const res = await answer(it, { choices: { [ds.q]: "done" } }, { quick: true, step: true }); return res; })), ANSWER_WORDS.marking)) draw();
+        return;
+      }
+      if (ds.stepOpt && ds.q && ds.o) {
+        const it = find(ds.stepOpt); if (!it || stepDone(it, ds.q)) return;
+        pressed(t); await inTurn(keyOf(it), () => act(() => answer(it, { choices: { [ds.q]: ds.o } }, { quick: true, step: true }))); return;
+      }
       if (ds.done) {
         const it = find(ds.done); if (!it) return;
         pressed(t); await act(() => answer(it, { text: NWORDS.doneWords }, { quick: true, done: true })); return;
@@ -1880,7 +2003,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (ds.more) { const w = el.querySelector(`[data-wd="${CSS.escape(ds.more)}"]`); w.hidden = !w.hidden; t.setAttribute("aria-expanded", String(!w.hidden)); if (!w.hidden) w.querySelector("input")?.focus(); return; }
       if (ds.withdraw) { const reason = /** @type {HTMLInputElement | null} */ (el.querySelector(`input[data-reason="${CSS.escape(ds.withdraw)}"]`))?.value.trim(); t.disabled = true;
         // The line shows at once while the asker is told (no line for 2.5 s), then says what happened.
-        const goneOf = (/** @type {any} */ x) => (x?.senderGone ? WITHDRAW.goneTold(nameIn(x.from, pageNamed, x.from?.kind === "agent" ? x.from.name ?? whoWords(x.from) : whoWords(x.from))) : null);
+        const goneOf = goneToldOf;
         notes.set("declined:last", { key: ds.withdraw, title: find(ds.withdraw)?.title ?? "", layer: r.layer, at: Date.now(), words: goneOf(find(ds.withdraw)) ?? NWORDS.declining }); draw();
         const res = await writeApi("/api/places/needs/layer", { method: "POST", body: { id: find(ds.withdraw)?.id ?? ds.withdraw, layer: "withdrawn", reason, viewKey: viewOf(find(ds.withdraw)), ...(find(ds.withdraw)?.machine ? { machine: find(ds.withdraw).machine } : {}) } }); if (res.ok === false) { notes.delete("declined:last"); notes.set(ds.withdraw, { outcome: "refused", why: res.why }); } else { const it = find(ds.withdraw), f = it?.from;
         notes.set("declined:last", { key: ds.withdraw, title: it?.title ?? "", layer: r.layer, at: Date.now(),
@@ -1933,7 +2056,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // with this answer, shown Decided and kept in Decided; a plain re-read only sees the card gone.
         const n = notes.get(ds.check);
         if (n?.answerUnconfirmed === true && n.replay) {
-          const here = location.href; await answer(n.replay.i, n.replay.body, { quick: n.replay.quick, again: true }); fresh();
+          const here = location.href; await answer(n.replay.i, n.replay.body, { quick: n.replay.quick, done: n.replay.done === true, already: n.replay.already === true, step: n.replay.step === true, again: true }); fresh();
           // As the automatic check does: a list read that redrew the view meanwhile has replaced this draw, so go to it again.
           if (!signal.aborted) draw(); else if (location.href === here) ctx.go(location.pathname + location.search, { replace: true });
           return;

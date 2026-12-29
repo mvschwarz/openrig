@@ -1604,6 +1604,15 @@ describe("StartupOrchestrator", () => {
     if (!compatible) expect(orch.canContinueStartup(seed.nodeId, seed.sessionId)).toBe(false);
   });
 
+  it("an exact resume that types nothing says so on its ready event (inputSent: false), for the hook bridge", async () => {
+    const seed = seedSession();
+    const result = await createOrchestrator().startNode(makeInput(seed, { adapter: mockAdapter(), isRestore: true, resumeToken: "requested-native", resumeType: "claude_id" }));
+    expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
+    expect(tmux.sendText).not.toHaveBeenCalled();
+    const ready = db.prepare("SELECT payload FROM events WHERE type = 'node.startup_ready' AND node_id = ? ORDER BY seq DESC LIMIT 1").get(seed.nodeId) as { payload: string };
+    expect(JSON.parse(ready.payload).inputSent).toBe(false);
+  });
+
   it.each(["missing", "late-hook"])("managed Claude resume checks final row agreement: %s", async (mode) => {
     const seed = seedSession();
     const token = "requested-native";
@@ -3243,6 +3252,9 @@ describe("StartupOrchestrator", () => {
     const prompt = vi.mocked(tmux.sendText).mock.calls[0]?.[1];
     expect(prompt).toContain("OpenRig-generated identity context (not a project task):");
     expect(prompt).toContain("run rig whoami --json and reply with your identity and readiness for an assignment");
+    // It typed its input: the ready event says so, and the hook bridge keeps waiting for that turn's Stop.
+    const ready = db.prepare("SELECT payload FROM events WHERE type = 'node.startup_ready' AND node_id = ? ORDER BY seq DESC LIMIT 1").get(seed.nodeId) as { payload: string };
+    expect(JSON.parse(ready.payload).inputSent).toBe(true);
     expect(deriveOriented(db, seed.nodeId)).toBe("n-a");
     const row = db.prepare("SELECT payload FROM events WHERE type='node.startup_pending'").get() as { payload: string };
     expect(JSON.parse(row.payload).startupProof).toEqual({ mode: "none", source: "default" });
