@@ -701,6 +701,8 @@ export function queueRoutes(opts: {
         : err.code === "qitem_not_blocked" ? 409
         : err.code === "qitem_already_terminal" ? 409
         : err.code === "relayed_answer_refused" ? 409
+        // A relay's expect no longer matches the ask (reworded after the caller read it); nothing was written.
+        : err.code === "subject_changed" ? 409
         // An update's expected state (--expect-state) no longer matches the row; nothing was written.
         : err.code === "qitem_state_changed" ? 409
         // OPR.0.4.6.MH3 Q-a: same minted id, different destination/source =
@@ -3194,7 +3196,12 @@ export function queueRoutes(opts: {
 
   app.post("/:qitemId/relayed-answer", async (c) => {
     const body = await c.req.json<Record<string, unknown> | null>().catch(() => null);
-    const { attributedTo, text, channel, questionId, optionId, answeredAt, actor } = body ?? {};
+    const { attributedTo, text, channel, questionId, optionId, answeredAt, actor, expect } = body ?? {};
+    // Optional: what the caller saw when it read the ask (its summary and its questions). Given, it must be whole.
+    const seen = expect as { summary?: unknown; humanQuestions?: unknown } | undefined;
+    if (expect !== undefined && (typeof expect !== "object" || expect === null || typeof seen?.summary !== "string" || !Array.isArray(seen?.humanQuestions))) {
+      return c.json({ error: "invalid_relayed_answer", message: "expect, when given, names the ask's summary (a string) and its humanQuestions (a list) as you read them." }, 400);
+    }
     if (typeof attributedTo !== "string" || !attributedTo.trim() || typeof text !== "string" || !text.trim()
       || typeof channel !== "string" || !channel.trim() || (questionId !== undefined && typeof questionId !== "string")
       || (optionId !== undefined && typeof optionId !== "string")
@@ -3210,7 +3217,8 @@ export function queueRoutes(opts: {
       return c.json(getRepo(c).writeRelayedAnswer({ qitemId: c.req.param("qitemId"), actorSession: identity.session,
         identityProvenance,
         writerRuntime: queueWriterRuntime(c, identity.session, identityProvenance),
-        relay: { attributedTo, text, channel, questionId, optionId, answeredAt } }));
+        relay: { attributedTo, text, channel, questionId, optionId, answeredAt },
+        ...(seen ? { expect: { summary: seen.summary as string, humanQuestions: seen.humanQuestions as never } } : {}) }));
     } catch (err) {
       return errorResponse(c, err);
     }
@@ -3522,6 +3530,9 @@ export function queueRoutes(opts: {
       listLocalAttention: () => repo.listAttention({ state: ["pending", "in-progress", "blocked"] }) as unknown as AttentionItem[],
       listSubscriptions: () => (store ? store.listFeedHostSubscriptions() : []),
       loadRegistry: registryLoader,
+      // The request's remote fetch, as every other cross-machine read takes it: a machine that dialed in (linked without Tailscale) is
+      // in the registry above at its channel URL, which only this fetch reaches, so with the bare fetch its people's questions never came.
+      fetchImpl: c.get("remoteFetchImpl" as never) as typeof fetch | undefined,
     }, c.req.query("host"));
     return c.json(payload);
   });

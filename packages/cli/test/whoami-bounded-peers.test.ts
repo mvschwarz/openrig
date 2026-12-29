@@ -284,7 +284,7 @@ describe("rig whoami --json: bounded peers (output.compact, output.whoami_peers)
     const bound = response(SMALL_PEERS);
     served = { ...bound, identity: { ...bound.identity, networkBinding } };
     expect(JSON.parse(await run("--json")).identity.networkBinding).toEqual(networkBinding);
-    expect(await run()).toContain("Network:    as dev-impl@big@host-1a2b3c4d on net7f3a9c at https://hub.example/mcp (query hidden) (experimental and unsupported).");
+    expect(await run()).toContain("Network:    as dev-impl@big@host-1a2b3c4d on net7f3a9c at https://hub.example/mcp (query hidden). rig network peers");
     expect(await run()).not.toContain("waiting for the hub's ids");
     expect(await run()).toContain("rig network request <peer> --id <request-id> --body-file <file> uses your own connection.");
     expect(await run()).toContain("Binding netb-00000000000000000002 remains available for explicit selection.");
