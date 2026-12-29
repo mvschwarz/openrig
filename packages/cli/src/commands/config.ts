@@ -4,6 +4,10 @@ import { initWorkspaceCommand } from "./config-init-workspace.js";
 import { readOpenRigUrl } from "../openrig-compat.js";
 import { DAEMON_RESTART_HINT } from "../daemon-restart-hint.js";
 
+/** The settings `rig daemon startup on` writes into the unit or agent (daemon-startup.ts): a daemon the OS manager starts
+ *  takes them from there, not from config.json. */
+const STARTUP_RECORDED_KEYS = new Set(["daemon.port", "daemon.host", "db.path", "transcripts.enabled", "transcripts.path"]);
+
 function formatRow(key: string, value: unknown): string {
   const hint = key === "daemon.host" ? " — daemon.host is a configuration value, not a listener list. See rig daemon status." : "";
   return `${key.padEnd(28)} ${value}${hint}`;
@@ -128,6 +132,8 @@ Keys:
   progress.scan_roots    name:/abs/path,name:/abs/path
   ui.timezone            IANA timezone for the TUI's times, the Feed's included (default America/Los_Angeles; reopen TUI after changing)
   ui.enabled             serve the web UI: the Studio when this install ships it (default on; restart the daemon)
+  press.enabled          Studio's daily Press reminders (default on; restart the daemon). Off stops the ones Studio
+                         registered and keeps their history; anyone else's are left alone
   ui.topology_remote_seats  TUI topology: read a remote rig's seats through this daemon inside a reachable
                          http-transport host, instead of the rig ps pointer (default off; reopen the TUI after changing)
   ui.preview.*           refresh_interval_seconds, max_pins, default_lines
@@ -313,7 +319,8 @@ Precedence: CLI flag > environment variable > config file > default`)
             ? `note: this saved '${key}' in ${store.configPath}; '${key}' is read at daemon boot, so the daemon at ${target} (OPENRIG_URL) uses it after its next restart only if that is the config.json it reads and its own environment doesn't set it; for a daemon on another machine, set it there and restart it there.`
             : resolved.source === "env"
               ? `note: '${key}' is read at daemon BOOT — the running daemon keeps its current value; the saved value remains masked after restart while the environment override is set.`
-              : `note: '${key}' is read at daemon BOOT — the running daemon keeps its current value; this takes effect on the next daemon restart (${DAEMON_RESTART_HINT}).`);
+              : `note: '${key}' is read at daemon BOOT — the running daemon keeps its current value; this takes effect on the next daemon restart (${DAEMON_RESTART_HINT}).`
+                + (STARTUP_RECORDED_KEYS.has(key) ? ` If OpenRig starts at login (rig daemon startup on), run rig daemon startup on instead: its unit or agent records '${key}', and a restart through it keeps the recorded value.` : ""));
           if (key === "terminal.tmux_server") console.error("note: surviving sessions keep their previous server until deliberately stopped; rig terminal status shows the effective selection and any pending migration.");
         }
         if (LIVE_POLL_KEYS.includes(key) && (await probeDaemonRunning())) {
