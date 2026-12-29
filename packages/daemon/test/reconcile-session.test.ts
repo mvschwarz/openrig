@@ -786,6 +786,37 @@ describe("a seat OpenRig launched keeps that launch's ownership through reconcil
     expect(current(node.id).origin).toBe("claimed");
   });
 
+  // A legacy row's window can't credit a later claimed handover's tenure (a handover successor is registered claimed with a
+  // `handover` tenure, and a discovered one stays claimed): that row's own generation accounts for it; with none recorded, the
+  // tie is unknown.
+  it.each([true, false])("a legacy row doesn't borrow a later claimed handover's tenure (its generation recorded: %s): claimed", async (recorded) => {
+    const { node, session } = launched();
+    const own = setup.sessionRegistry.currentOccupantTenure(node.id)!;
+    db.prepare("UPDATE sessions SET occupant_generation = NULL WHERE id = ?").run(session.id);
+    db.prepare("DELETE FROM occupant_tenures WHERE generation_uuid = ?").run(own.generationUuid);
+    const handover = setup.sessionRegistry.registerClaimedSession(node.id, sessionName, "handover", setup.sessionRegistry.reserveOccupantGeneration());
+    db.prepare("UPDATE sessions SET status = 'exited', created_at = datetime((SELECT created_at FROM sessions WHERE id = ?), '+1 second') WHERE id = ?").run(session.id, handover.id);
+    db.prepare("UPDATE occupant_tenures SET boot_at = (SELECT created_at FROM sessions WHERE id = ?) WHERE generation_uuid = ?")
+      .run(handover.id, setup.sessionRegistry.currentOccupantTenure(node.id)!.generationUuid);
+    if (!recorded) db.prepare("UPDATE sessions SET occupant_generation = NULL WHERE id = ?").run(handover.id);
+    const result = await service.reconcileSession({ sessionName });
+    expect(result.ok && result.result.launchOwnership).toMatchObject({ kept: false });
+    expect(current(node.id).origin).toBe("claimed");
+  });
+
+  // A tenure mark that can't be read on a migrated schema (not one known to predate the mark) isn't proof.
+  it("a tenure mark that can't be read isn't proof: claimed", async () => {
+    const { node } = launched();
+    const prepare = db.prepare.bind(db);
+    vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+      if (sql.includes("occupant_tenure_unknown = 1 AND rowid")) throw new Error("database disk image is malformed");
+      return prepare(sql);
+    }) as typeof db.prepare);
+    const result = await service.reconcileSession({ sessionName });
+    expect(result.ok && result.result.launchOwnership).toMatchObject({ kept: false });
+    expect(current(node.id).origin).toBe("claimed");
+  });
+
   // The adoption's own capture reads the live conversation first: a newer token it finds isn't covered by the launch's older one.
   it("a newer conversation the adoption captures is kept; the launch's older token isn't copied over it", async () => {
     const { node } = launched();

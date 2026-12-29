@@ -1206,27 +1206,36 @@ export class SessionRegistry {
   /** Whether the launch that registered a launched row is still the seat's occupant by the tenure ledger: its launch tenure
    *  has only no-launch adoptions after it (isOccupantContinuedByAdoption). The tenure is the row's own recorded generation;
    *  a row written before that was recorded is tied by time only when exactly one launch tenure was minted in its
-   *  registration's second or the next, and no other launched row of the node was registered in that window (whose tenure
-   *  it could be). A tenure marked unknown (`occupant_tenure_unknown`: its mint failed) on that row or any row registered since means
-   *  the ledger can't show what occupies the seat, so it isn't proof. False when it can't be tied. Throws on ledger faults,
-   *  as isOccupantContinuedByAdoption does. */
+   *  registration's second or the next that no other row registered in that window accounts for (each other row's own
+   *  recorded generation is its tenure; one with none recorded leaves it unknown). A tenure marked unknown (`occupant_tenure_unknown`: its mint failed) on that row or any row registered since means
+   *  the ledger can't show what occupies the seat, so it isn't proof; so is a mark that can't be read on a schema not known
+   *  to predate it (that throws). False when it can't be tied. Throws on ledger faults, as isOccupantContinuedByAdoption does. */
   launchContinuedByAdoption(nodeId: string, launched: { id: string; createdAt: string; generation: string | null }): boolean {
     const since = "(SELECT rowid FROM sessions WHERE id = ?)";
-    let unknownSince = false;
+    let unknownSince: boolean;
     try {
       unknownSince = !!this.db.prepare(`SELECT 1 FROM sessions WHERE node_id = ? AND occupant_tenure_unknown = 1 AND rowid >= ${since} LIMIT 1`)
         .get(nodeId, launched.id);
-    } catch { /* no column (before migration 209): nothing is marked */ }
+    } catch (e) {
+      // Only a schema known to predate the mark (209) has nothing marked; a mark that can't be read isn't proof.
+      if (!this.sessionMarkColumnKnownAbsent()) throw e;
+      unknownSince = false;
+    }
     if (unknownSince) return false;
     if (launched.generation) return this.isOccupantContinuedByAdoption(nodeId, launched.generation);
-    // Another launch registered in the window (an adoption's own tenure is `adopt`, which the window doesn't count).
-    const otherInWindow = this.db.prepare(`SELECT 1 FROM sessions WHERE node_id = ? AND origin = 'launched' AND rowid > ${since}
-      AND created_at <= datetime(?, '+1 second') LIMIT 1`).get(nodeId, launched.id, launched.createdAt);
-    if (otherInWindow) return false;
-    const rows = this.db.prepare(`SELECT generation_uuid FROM occupant_tenures WHERE node_id = ? AND kind <> 'adopt'
-      AND boot_at >= ? AND boot_at <= datetime(?, '+1 second')`).all(nodeId, launched.createdAt, launched.createdAt) as Array<{ generation_uuid: string }>;
+    // A row from before generations were recorded is tied by time to the one launch tenure in its window that no other row
+    // registered there accounts for: each other row's own recorded generation is its tenure, so it's not this row's to take.
+    // Another row in the window whose tenure can't be told (none recorded) leaves the tie unknown.
+    const others = this.db.prepare(`SELECT occupant_generation AS generation FROM sessions WHERE node_id = ? AND rowid > ${since}
+      AND created_at <= datetime(?, '+1 second')`).all(nodeId, launched.id, launched.createdAt) as Array<{ generation: string | null }>;
+    if (others.some((row) => !row.generation)) return false;
+    const accounted = new Set(others.map((row) => row.generation));
+    const rows = (this.db.prepare(`SELECT generation_uuid FROM occupant_tenures WHERE node_id = ? AND kind <> 'adopt'
+      AND boot_at >= ? AND boot_at <= datetime(?, '+1 second')`).all(nodeId, launched.createdAt, launched.createdAt) as Array<{ generation_uuid: string }>)
+      .filter((row) => !accounted.has(row.generation_uuid));
     return rows.length === 1 && this.isOccupantContinuedByAdoption(nodeId, rows[0]!.generation_uuid);
   }
+
 
   /** A session row registered for a process OpenRig launched, which a no-launch adoption registered as claimed: it takes back
    *  the launch's origin, its continuity (how that process started: the adoption's `adopted` stands for a process OpenRig
