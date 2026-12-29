@@ -307,3 +307,183 @@ test("Withdraw on a question in two parts closes the whole of it (closeAsk), as 
   assert.ok(sent, JSON.stringify(r.body));
   assert.equal(sent.closeAsk, true);
 });
+
+test("Already done: Core's answer with the words 'Already done.' (closeAsk on a question in two parts); no option, no other words", async () => {
+  const f = fake(), cfg = cfgOf();
+  f.laptop.set(ASK, ask({ humanQuestions: [...ask().humanQuestions, { id: "q2", question: "When?", options: [{ id: "n", label: "Now" }, { id: "l", label: "Later" }] }] }));
+  let it = await listed(f, cfg);
+  const r = await call(f.d, cfg, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, already: true, choices: { q1: "a" }, text: "SQLite", operationId: OP(40) } });
+  assert.equal(r.body.outcome, "recorded", JSON.stringify(r.body));
+  const sent = f.posts.filter((b) => b.verb === "answer");
+  assert.equal(sent.length, 1, "one answer");
+  assert.equal(sent[0].decision, "Already done."); assert.equal(sent[0].closeAsk, true); assert.equal(sent[0].optionId, undefined); assert.equal(sent[0].questionId, undefined);
+  // A one-question card: the same words, nothing extra.
+  const g = fake(), cfg2 = cfgOf();
+  it = await listed(g, cfg2);
+  await call(g.d, cfg2, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, already: true, operationId: OP(41) } });
+  const one = g.posts.find((b) => b.verb === "answer");
+  assert.equal(one.decision, "Already done."); assert.equal(one.closeAsk, undefined);
+});
+
+// Two steps ticked one after the other both land, though the page sent both at the revision it read (the first moved
+// Core's revision). A step's tick answers only that step, so it's taken at Core's current revision while the step is still open; any other
+// answer at a stale revision is still refused.
+test("steps: two ticks sent at the revision the page read both land; a real question's answer at that stale revision is still refused", async () => {
+  const f = fake(), cfg = cfgOf();
+  const step = (id, q) => ({ id, question: q, options: [{ id: "done", label: "Done" }, { id: "not-yet", label: "Not yet" }] });
+  f.laptop.set(ASK, ask({ humanQuestions: [step("copy", "Copy the archive"), step("check", "Check the backup ran"), step("nas", "Connect the NAS")], humanAnswers: {} }));
+  // Core as it is for a partial answer: the one question recorded, the revision moved, the ask open until every question has one.
+  f.d.post = async (_p, b) => {
+    f.posts.push(b);
+    const r = f.laptop.get(b.qitemId);
+    if (b.expectedRevision !== undefined && r.decisionRevision !== b.expectedRevision) return { status: 409, body: { error: "decision_revision_changed", message: "stale" } };
+    const answers = { ...(r.humanAnswers ?? {}), [b.questionId]: b.optionId }, n = Object.keys(answers).length;
+    // As Core does: tsUpdated moves with the answer (so Studio's own revision of an aggregate row moves too).
+    f.laptop.set(b.qitemId, { ...r, humanAnswers: answers, decisionRevision: `dr1-step${n}`, tsUpdated: `2026-12-09T01:0${n}:30Z`, ...(n === r.humanQuestions.length ? { state: "done" } : {}) });
+    return { status: 200, body: { ok: true, outcome: "recorded" } };
+  };
+  const it = await listed(f, cfg);
+  // The page sends the ask's shape it drew with a step's tick (CodeRabbit A1 on #5538): the step is taken at Core's revision only with it.
+  const one = await call(f.d, cfg, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, shape: it.shape, seen: it.ask?.answers ?? {}, choices: { copy: "done" }, operationId: OP(50) } });
+  const two = await call(f.d, cfg, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, shape: it.shape, seen: it.ask?.answers ?? {}, choices: { check: "done" }, operationId: OP(51) } });
+  assert.equal(one.body.outcome, "partial", JSON.stringify(one.body)); assert.equal(two.body.outcome, "partial", JSON.stringify(two.body));
+  assert.deepEqual(f.laptop.get(ASK).humanAnswers, { copy: "done", check: "done" });
+  // Words, or "not-yet" on a step, at the stale revision: refused as before (only a step's own Done is taken at Core's current revision).
+  const stale = await call(f.d, cfg, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, choices: { nas: "not-yet" }, operationId: OP(52) } });
+  assert.equal(stale.body.outcome, "changed");
+  assert.deepEqual(f.laptop.get(ASK).humanAnswers, { copy: "done", check: "done" });
+});
+
+// CodeRabbit on #5538 (12:44Z): a step's tick is taken at Core's current revision only while the ask reads as the person saw it; two ticks
+// in flight at once both land; a tick Core already recorded, sent again by the page's check, reads as landed.
+function stepsFake() {
+  const f = fake();
+  const step = (id, q) => ({ id, question: q, options: [{ id: "done", label: "Done" }, { id: "not-yet", label: "Not yet" }] });
+  f.laptop.set(ASK, ask({ humanQuestions: [step("copy", "Copy the archive"), step("check", "Check the backup ran"), step("nas", "Connect the NAS")], humanAnswers: {} }));
+  f.d.post = async (_p, b) => {
+    f.posts.push(b);
+    // Both requests read the row before either writes (the overlap), then Core checks each revision as it comes.
+    await new Promise((r) => setImmediate(r));
+    const r = f.laptop.get(b.qitemId);
+    if (b.expectedRevision !== undefined && r.decisionRevision !== b.expectedRevision) return { status: 409, body: { error: "decision_revision_changed", message: "stale" } };
+    const answers = { ...(r.humanAnswers ?? {}), [b.questionId]: b.optionId }, n = Object.keys(answers).length;
+    f.laptop.set(b.qitemId, { ...r, humanAnswers: answers, decisionRevision: `dr1-step${n}`, tsUpdated: `2026-12-09T01:0${n}:30Z`, ...(n === r.humanQuestions.length ? { state: "done" } : {}) });
+    return { status: 200, body: { ok: true, outcome: "recorded" } };
+  };
+  return f;
+}
+test("steps: two ticks in flight at once (both at the revision read before either wrote) both land; Core's refusal of the second is retried", async () => {
+  const f = stepsFake(), cfg = cfgOf();
+  const it = await listed(f, cfg);
+  const [one, two] = await Promise.all([
+    call(f.d, cfg, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, shape: it.shape, seen: it.ask?.answers ?? {}, choices: { copy: "done" }, operationId: OP(60) } }),
+    call(f.d, cfg, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, shape: it.shape, seen: it.ask?.answers ?? {}, choices: { check: "done" }, operationId: OP(61) } })]);
+  assert.deepEqual([one.body.outcome, two.body.outcome], ["partial", "partial"], JSON.stringify([one.body, two.body]));
+  assert.deepEqual(f.laptop.get(ASK).humanAnswers, { copy: "done", check: "done" });
+});
+test("steps: a tick on an ask reworded since the page read it is refused as changed; a tick with no shape keeps the revision check", async () => {
+  const f = stepsFake(), cfg = cfgOf();
+  const it = await listed(f, cfg);
+  f.laptop.set(ASK, { ...f.laptop.get(ASK), summary: "Set up the office storage, and the second site too", decisionRevision: "dr1-reworded" });
+  const r = await call(f.d, cfg, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, shape: it.shape, seen: it.ask?.answers ?? {}, choices: { copy: "done" }, operationId: OP(62) } });
+  assert.equal(r.body.outcome, "changed", JSON.stringify(r.body)); assert.equal(f.posts.filter((b) => b.verb === "answer").length, 0, "nothing sent");
+  const g = stepsFake(), cfg2 = cfgOf(), it2 = await listed(g, cfg2);
+  g.laptop.set(ASK, { ...g.laptop.get(ASK), humanAnswers: { nas: "done" }, decisionRevision: "dr1-other", tsUpdated: "2026-12-09T01:05:00Z" });   // as Core moves both
+  const bare = await call(g.d, cfg2, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it2.revision, choices: { copy: "done" }, operationId: OP(63) } });
+  assert.equal(bare.body.outcome, "changed", "the Conversation card sends no shape: its stale revision is refused, as before");
+});
+test("steps: a tick Core already recorded (its answer lost on the way) reads as landed on the page's check, never as changed", async () => {
+  const f = stepsFake(), cfg = cfgOf();
+  const it = await listed(f, cfg);
+  const body = { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, shape: it.shape, seen: it.ask?.answers ?? {}, choices: { copy: "done" }, operationId: OP(64) };
+  await call(f.d, cfg, { method: "POST", p: "answer", body });   // recorded; say the page never got this answer
+  const again = await call(f.d, cfg, { method: "POST", p: "answer", body });   // the page's check: the same answer, the same revision
+  assert.equal(again.body.ok, true, JSON.stringify(again.body)); assert.equal(again.body.outcome, "already");
+  assert.equal(again.body.item.ask.answers.copy, "done");
+  assert.equal(f.posts.filter((b) => b.verb === "answer").length, 1, "never sent twice");
+});
+
+// CodeRabbit's 15:01Z review of #5538.
+test("steps: a tick on an ask whose evidence changed while another step was done is refused as changed: the evidence is in the shape, so the tick keeps Core's revision check", async () => {
+  const f = stepsFake(), cfg = cfgOf();
+  f.laptop.set(ASK, { ...f.laptop.get(ASK), evidenceRef: "old-backup.png" });
+  const it = await listed(f, cfg);
+  // Another step done and the evidence replaced: Core's revision moves with both (it covers the evidence pointer).
+  f.laptop.set(ASK, { ...f.laptop.get(ASK), evidenceRef: "new-backup.png", humanAnswers: { check: "done" }, decisionRevision: "dr1-new-evidence", tsUpdated: "2026-12-09T01:08:00Z" });
+  const r = await call(f.d, cfg, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, shape: it.shape, seen: it.ask?.answers ?? {}, choices: { copy: "done" }, operationId: OP(70) } });
+  assert.equal(r.body.outcome, "changed", JSON.stringify(r.body)); assert.equal(f.posts.filter((b) => b.verb === "answer").length, 0, "nothing sent");
+});
+test("steps: a relay that moved Core's revision with no step newly done keeps the exact-revision check: the stale tick is refused", async () => {
+  const f = stepsFake(), cfg = cfgOf();
+  const it = await listed(f, cfg);
+  f.laptop.set(ASK, { ...f.laptop.get(ASK), decisionRevision: "dr1-relayed", tsUpdated: "2026-12-09T01:09:00Z" });   // a relay Studio can't see
+  const r = await call(f.d, cfg, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, shape: it.shape, seen: it.ask?.answers ?? {}, choices: { copy: "done" }, operationId: OP(71) } });
+  assert.equal(r.body.outcome, "changed", JSON.stringify(r.body)); assert.equal(f.posts.filter((b) => b.verb === "answer").length, 0);
+});
+test("steps: the last tick Core already holds, on a complete set still open (its return didn't finish), calls Core's resume, never a bare success", async () => {
+  const f = stepsFake(), cfg = cfgOf();
+  const it = await listed(f, cfg);
+  f.laptop.set(ASK, { ...f.laptop.get(ASK), humanAnswers: { copy: "done", check: "done", nas: "done" }, decisionRevision: "dr1-step3", tsUpdated: "2026-12-09T01:03:30Z" });   // saved, still open
+  const post = f.d.post;
+  f.d.post = async (p, b) => {
+    if (b.verb === "answer" && b.questionId === undefined && b.optionId === undefined && b.decision === undefined) {   // Core's resume
+      f.posts.push(b); f.laptop.set(b.qitemId, { ...f.laptop.get(b.qitemId), state: "done" });
+      return { status: 200, body: { ok: true, createdQitemId: "qitem-20261209010400-reply0001", answer: { outcome: "answered", unanswered: [] } } };
+    }
+    return post(p, b);
+  };
+  const r = await call(f.d, cfg, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, shape: it.shape, seen: it.ask?.answers ?? {}, choices: { nas: "done" }, operationId: OP(72) } });
+  const sent = f.posts.filter((b) => b.verb === "answer");
+  assert.equal(sent.length, 1, "one call: the resume"); assert.equal(sent[0].questionId, undefined); assert.equal(sent[0].optionId, undefined);
+  assert.equal(r.body.outcome, "recorded", JSON.stringify(r.body)); assert.equal(f.laptop.get(ASK).state, "done");
+});
+
+// CodeRabbit's 16:28Z review of #5538.
+test("steps: an agent's relay on another question, beside a step newly done, keeps the tick on Core's revision check: the stale tick is refused", async () => {
+  const f = stepsFake(), cfg = cfgOf();
+  const it = await listed(f, cfg);
+  f.laptop.set(ASK, { ...f.laptop.get(ASK), humanAnswers: { check: "done" }, decisionRevision: "dr1-relay-and-step", tsUpdated: "2026-12-09T01:09:00Z",
+    relayedAnswers: { relays: [{ kind: "relay", questionId: "copy", optionId: "not-yet", by: "dev-build@team", at: "2026-12-09T01:08:00Z" }], corrections: [], returnId: null } });
+  const r = await call(f.d, cfg, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, shape: it.shape, seen: it.ask?.answers ?? {}, choices: { copy: "done" }, operationId: OP(80) } });
+  assert.equal(r.body.outcome, "changed", JSON.stringify(r.body)); assert.equal(f.posts.filter((b) => b.verb === "answer").length, 0, "nothing sent");
+});
+test("steps: a typed answer the page drew is the same answer when its contents are: the tick is still taken at Core's revision", async () => {
+  const f = stepsFake(), cfg = cfgOf();
+  f.laptop.set(ASK, { ...f.laptop.get(ASK), humanAnswers: { nas: { text: "Use the old one", placement: "typed" } } });
+  const it = await listed(f, cfg);
+  f.laptop.set(ASK, { ...f.laptop.get(ASK), humanAnswers: { nas: { text: "Use the old one", placement: "typed" }, check: "done" }, decisionRevision: "dr1-check", tsUpdated: "2026-12-09T01:09:00Z" });
+  const r = await call(f.d, cfg, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, shape: it.shape, seen: JSON.parse(JSON.stringify(it.ask?.answers ?? {})), choices: { copy: "done" }, operationId: OP(81) } });
+  assert.notEqual(r.body.outcome, "changed", JSON.stringify(r.body)); assert.equal(f.laptop.get(ASK).humanAnswers.copy, "done");
+});
+test("steps: a complete set still open is resumed when the tick's seen already matches Core, and when the retry finds it complete", async () => {
+  const resumeOn = (f) => { const post = f.d.post; f.d.post = async (p, b) => {
+    if (b.verb === "answer" && b.questionId === undefined && b.optionId === undefined && b.decision === undefined) {
+      f.posts.push(b); f.laptop.set(b.qitemId, { ...f.laptop.get(b.qitemId), state: "done" });
+      return { status: 200, body: { ok: true, createdQitemId: "qitem-20261209011000-reply0002", answer: { outcome: "answered", unanswered: [] } } };
+    }
+    return post(p, b); }; };
+  // Seen equals Core's whole map: nothing new, so no revision bypass, but the open complete set is still resumed.
+  const f = stepsFake(), cfg = cfgOf(); resumeOn(f);
+  f.laptop.set(ASK, { ...f.laptop.get(ASK), humanAnswers: { copy: "done", check: "done", nas: "done" }, decisionRevision: "dr1-all3" });
+  const it = await listed(f, cfg);
+  const r = await call(f.d, cfg, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, shape: it.shape, seen: it.ask?.answers ?? {}, choices: { nas: "done" }, operationId: OP(82) } });
+  assert.equal(f.posts.filter((b) => b.verb === "answer" && b.questionId === undefined).length, 1, JSON.stringify(r.body)); assert.equal(f.laptop.get(ASK).state, "done");
+  // Another request stores the last step (its return lost) while this one is in flight: the handler reads the set incomplete, its own POST
+  // meets Core's refusal (the other request moved the revision), and the retry's read finds the set complete and open, so it resumes it.
+  const g = stepsFake(), cfg2 = cfgOf(); resumeOn(g);
+  g.laptop.set(ASK, { ...g.laptop.get(ASK), humanAnswers: { copy: "done", check: "done" }, decisionRevision: "dr1-two" });
+  const it2 = await listed(g, cfg2);
+  const inner = g.d.post; let raced = false;
+  g.d.post = async (p, b) => {
+    if (!raced && b.verb === "answer" && b.questionId === "nas") {
+      raced = true; g.posts.push(b);
+      g.laptop.set(ASK, { ...g.laptop.get(ASK), humanAnswers: { copy: "done", check: "done", nas: "done" }, decisionRevision: "dr1-three-open", tsUpdated: "2026-12-09T01:09:30Z" });
+      return { status: 409, body: { error: "decision_revision_changed", message: "stale" } };
+    }
+    return inner(p, b);
+  };
+  const r2 = await call(g.d, cfg2, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, machine: "laptop", revision: it2.revision, shape: it2.shape, seen: it2.ask?.answers ?? {}, choices: { nas: "done" }, operationId: OP(83) } });
+  const sent2 = g.posts.filter((b) => b.verb === "answer");
+  assert.deepEqual(sent2.map((b) => b.questionId ?? "resume"), ["nas", "resume"], JSON.stringify(r2.body));
+  assert.equal(g.laptop.get(ASK).state, "done");
+});

@@ -714,6 +714,12 @@ export class RigTeardownOrchestrator {
             : scope ?? { state: "unverified", message: "The native exit could not establish a safe scope capture; other processes left alone." });
         }
         if (!outcome) return null;
+        // Its agent was seen gone, or only its shell ran: the pane now shows that shell, which the guard lets the close below
+        // go past (noteAgentExit). An agent that may still be up (still running after KILL, its end not seen, not reached)
+        // leaves the close as it was: copy mode is left and the input read again, and text or an unreadable input stops it.
+        if (outcome.state === "exited" || outcome.state === "no_runtime") {
+          tmux.deliveryGuard?.noteAgentExit(session.nodeId, binding.tmuxPane);
+        }
         const at = { session: session.sessionName };
         if (outcome.state === "exited") return { ...at, path: outcome.path, detail: outcome.detail };
         if (outcome.state === "no_runtime") return { ...at, path: "graceful", detail: outcome.detail };

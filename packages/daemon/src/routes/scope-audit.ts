@@ -162,6 +162,33 @@ function sharedSliceNameFinding(missionsRoot: string, missionName: string, slice
   };
 }
 
+/**
+ * Advisory-only: slice folders of this mission (slices/ and closed/) that declare the same ID.
+ * Twin of the CLI's finding of the same name.
+ */
+function sharedSliceIdFindings(missionDir: string): AuditFinding[] {
+  const refsById = new Map<string, string[]>();
+  for (const bucket of ["slices", "closed"] as const) {
+    const root = path.join(missionDir, bucket);
+    if (!fs.existsSync(root)) continue;
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !/^(\d+)-(.+)$/.test(entry.name)) continue;
+      const id = nodeId(readNodeFrontmatter(path.join(root, entry.name)));
+      if (id) refsById.set(id, [...(refsById.get(id) ?? []), `${bucket}/${entry.name}`]);
+    }
+  }
+  return [...refsById]
+    .filter(([, refs]) => refs.length > 1)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([id, refs]) => ({
+      kind: "slice_id_shared",
+      severity: "low",
+      path: missionDir,
+      message: `Slices ${refs.sort().join(", ")} share the ID "${id}".`,
+      remediation: "Give each slice its own ID by editing its frontmatter. Advisory only — nothing is changed or blocked.",
+    }));
+}
+
 export function scopeAuditRoutes(): Hono {
   const app = new Hono();
 
@@ -241,6 +268,7 @@ export function scopeAuditRoutes(): Hono {
       const slicesDir = path.join(missionDir, "slices");
       const missionShadow = shadowedNodeFileFinding(missionDir, "mission");
       if (missionShadow) missionResult.findings.push(missionShadow);
+      missionResult.findings.push(...sharedSliceIdFindings(missionDir));
 
       const sliceResults: Array<{ name: string; result: ScopeAuditResult; attestations?: AttestationLineage }> = [];
 
