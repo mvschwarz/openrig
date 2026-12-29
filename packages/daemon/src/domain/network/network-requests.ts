@@ -1048,10 +1048,11 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     // A credential refused while reading back a taken id: the hub may already hold this request, even on a first try.
     if (outcome.error.kind === "revoked") return keptOpen(outcome.error);
     deps.db.prepare("UPDATE network_requests SET last_error = ? WHERE local_qitem_id = ?").run(legacyWords(receipt, outcome.error).slice(0, 500), requestId);
+    if (outcome.error.code === "outside_unavailable") noteOutsideWait(deps, receipt, outcome.error, now);
     if (isLegacy(receipt)) return reply(receipt, "unknown", legacyWords(receipt, outcome.error));
     return reply(receipt, "unknown", `${requestId} is recorded, and whether the hub has it yet is unknown (${outcome.error.message}). The connector checks hub item ${hubId} on its next pass and creates it there under the same id if it's missing. Retry only with the same --id.`);
   }
-  deps.db.prepare("UPDATE network_requests SET hub_created_at = ?, last_error = NULL WHERE local_qitem_id = ?").run(now().toISOString(), requestId);
+  confirmOnHub(deps, receipt, now);
   // A request recorded before requests were pinned, found on the hub: the hub's record says who it went to.
   if (isLegacy(receipt) && outcome.item.destinationConnection) {
     deps.db.prepare("UPDATE network_requests SET peer_connection = ? WHERE local_qitem_id = ? AND peer_connection IS NULL").run(outcome.item.destinationConnection, requestId);
@@ -1082,6 +1083,31 @@ function settle(deps: NetworkRequestDeps, receipt: RequestRow, outcome: string, 
 
 function noteError(deps: NetworkRequestDeps, receipt: RequestRow, message: string): void {
   deps.db.prepare("UPDATE network_requests SET last_error = ? WHERE local_qitem_id = ?").run(message.slice(0, 500), receipt.local_qitem_id);
+}
+
+/** An outside contact the hub can't reach just now (outside_unavailable: paused, not active yet, or catching up; nothing was
+ *  sent): the request waits under its id, and why is said on its own item, where `rig queue show` reads it. Each reason is
+ *  said once: a pass that finds the same reason again writes nothing. */
+const OUTSIDE_WAIT_LEAD = "The hub can't reach the outside contact";
+const outsideWait = (receipt: Pick<RequestRow, "peer">, error: HubError): string =>
+  `${OUTSIDE_WAIT_LEAD} ${receipt.peer} just now, so nothing was sent. This request waits and is tried again under the same id (${error.message}).`;
+/** The latest note OpenRig wrote on a request's own item, as its readers see it. */
+const latestOpenRigNote = (deps: Pick<NetworkRequestDeps, "queueRepo">, localId: string): string | null =>
+  deps.queueRepo.listTransitions(localId).filter((t) => t.actorSession === OPENRIG_SENDER && !!t.transitionNote?.trim()).at(-1)?.transitionNote ?? null;
+function noteOutsideWait(deps: NetworkRequestDeps, receipt: RequestRow, error: HubError, now: () => Date): void {
+  const words = outsideWait(receipt, error);
+  if (latestOpenRigNote(deps, receipt.local_qitem_id) === words) return;
+  writeLocal(deps, receipt, now, () => deps.queueRepo.update({ qitemId: receipt.local_qitem_id, actorSession: OPENRIG_SENDER, transitionNote: words }));
+}
+
+/** The hub has the request now: created, or found under its id. A wait said on its item for an outside contact is over, and
+ *  that's said once too, so its reader doesn't keep seeing the old reason. */
+function confirmOnHub(deps: NetworkRequestDeps, receipt: RequestRow, now: () => Date): void {
+  deps.db.prepare("UPDATE network_requests SET hub_created_at = ?, last_error = NULL WHERE local_qitem_id = ?").run(now().toISOString(), receipt.local_qitem_id);
+  // Only a request that met trouble before can have a wait said on it.
+  if (receipt.last_error === null || !latestOpenRigNote(deps, receipt.local_qitem_id)?.startsWith(OUTSIDE_WAIT_LEAD)) return;
+  writeLocal(deps, receipt, now, () => deps.queueRepo.update({ qitemId: receipt.local_qitem_id, actorSession: OPENRIG_SENDER,
+    transitionNote: `The wait for ${receipt.peer} is over: this request is on the hub as hub item ${receipt.hub_qitem_id}, and its answer comes back here.` }));
 }
 
 /** Only the hub's explicit wait travels. Arbitrary notes and question text never enter the receipt. */
@@ -1274,16 +1300,15 @@ export async function reconcileNetworkRequests(deps: NetworkRequestDeps, binding
       // A refused credential ends the pass, as on any other call: the connector marks the binding revoked.
       if (reached.error.kind === "revoked") throw reached.error;
       noteError(deps, receipt, legacyWords(receipt, reached.error));
-      // The hub stopped answering partway: the rest wait for the next pass, and the work taken in this pass stands. An outside
-      // contact the hub can't reach just now (outside_unavailable) is only this request's wait: the hub answered, so the
-      // binding's other requests go on, and the binding isn't read as unreachable for it.
-      if (reached.error.kind === "unavailable" && reached.error.code !== "outside_unavailable") return reached.error;
+      // An outside contact the hub can't reach just now (outside_unavailable) is only this request's wait, said on its own
+      // item: the hub answered, so the binding's other requests go on, and the binding isn't read as unreachable for it.
+      if (reached.error.code === "outside_unavailable") { noteOutsideWait(deps, receipt, reached.error, now); continue; }
+      // The hub stopped answering partway: the rest wait for the next pass, and the work taken in this pass stands.
+      if (reached.error.kind === "unavailable") return reached.error;
       continue;
     }
     const shown = reached.item;
-    if (!receipt.hub_created_at) {
-      deps.db.prepare("UPDATE network_requests SET hub_created_at = ?, last_error = NULL WHERE local_qitem_id = ?").run(now().toISOString(), receipt.local_qitem_id);
-    }
+    if (!receipt.hub_created_at) confirmOnHub(deps, receipt, now);
     // A request recorded before requests were pinned, which the hub holds: the hub's record says who it went to.
     if (isLegacy(receipt) && shown.destinationConnection) {
       deps.db.prepare("UPDATE network_requests SET peer_connection = ? WHERE local_qitem_id = ? AND peer_connection IS NULL").run(shown.destinationConnection, receipt.local_qitem_id);

@@ -4596,15 +4596,18 @@ describe("network connector", () => {
 
     // An outside contact the hub can't reach just now (outside_unavailable) is that one request's wait: the hub answered, so the
     // connector goes on with the binding's other requests in the same pass, and doesn't read the binding as unreachable or back
-    // it off. A create the hub doesn't answer at all still stops the pass, as before.
+    // it off. Why the request waits is said on its own item, where `rig queue show` reads it, once for each reason, and so is
+    // the end of the wait. A create the hub doesn't answer at all still stops the pass, as before.
     it("an outside contact the hub can't reach just now holds up only its own request: the others are read, and the binding isn't backed off", async () => {
       const b = bind();
       const contact = `outside:lnk${"d6".repeat(13)}`;
       hub.seats.set(contact, "con_outside-contact");
       const pausedId = networkHubRequestId(b, "req-out-paused");
       const paused = "The outside connection is temporarily unavailable. Existing work stays queued.";
-      hub.refuseCreate = (input) => input.qitemId === pausedId ? new HubError("unavailable", paused, "outside_unavailable") : null;
+      // The first create loses its connection, so its caller never saw the contact's words; the contact pauses after.
+      hub.refuseCreate = (input) => input.qitemId === pausedId ? new HubError("unavailable", "The hub couldn't be reached: socket hang up") : null;
       expect((await send(b.id, "req-out-paused", "Draft the launch post", contact)).state).toBe("unknown");
+      hub.refuseCreate = (input) => input.qitemId === pausedId ? new HubError("unavailable", paused, "outside_unavailable") : null;
       const member = await send(b.id, "req-member");
       expect(member.state).toBe("sent");
       answer(member.hubQitemId, { state: "done", closureReason: "no-follow-on", resolution: "Reviewed." });
@@ -4621,12 +4624,25 @@ describe("network connector", () => {
       expect(due).toMatchObject({ id: b.id, backoffMs: 30_000 });
       expect(due!.lastPass?.error).toBeUndefined();
       expect(bindings.get(b.id)!.lastError).toBeNull();
-      // The paused request waits in the hub's words, and is sent under the same id once the hub can reach the contact.
+      // The paused request waits, and says why on its own item, as the queue's transitions route gives it to rig queue show.
       expect(repo.getById("req-out-paused")!.state).toBe("blocked");
-      expect(db.prepare("SELECT outcome, last_error FROM network_requests WHERE local_qitem_id = ?").get("req-out-paused")).toEqual({ outcome: null, last_error: paused });
+      expect(db.prepare("SELECT outcome FROM network_requests WHERE local_qitem_id = ?").get("req-out-paused")).toEqual({ outcome: null });
+      const app = new Hono();
+      app.use("*", async (c, next) => { c.set("queueRepo" as never, repo as never); c.set("eventBus" as never, bus as never); await next(); });
+      app.route("/api/queue", queueRoutes());
+      const said = async () => ((await (await app.request("/api/queue/req-out-paused/transitions")).json()) as Array<{ actorSession: string; transitionNote: string | null }>)
+        .filter((t) => t.actorSession === OPENRIG_SENDER && !!t.transitionNote).map((t) => t.transitionNote);
+      const waits = `The hub can't reach the outside contact ${contact} just now, so nothing was sent. This request waits and is tried again under the same id (${paused}).`;
+      // Red before: the reason went only to the request's own receipt, which no queue reader shows.
+      expect((await said()).at(-1)).toBe(waits);
+      // A later pass that finds the same reason says nothing more.
+      await pass(b.id);
+      expect((await said()).filter((note) => note === waits)).toHaveLength(1);
+      // Once the hub can reach the contact, the request is sent under the same id, and its item says the wait is over.
       hub.refuseCreate = null;
       await pass(b.id);
       expect(hub.items.get(pausedId)).toMatchObject({ destinationSession: contact });
+      expect((await said()).at(-1)).toBe(`The wait for ${contact} is over: this request is on the hub as hub item ${pausedId}, and its answer comes back here.`);
       // A create the hub doesn't answer at all still stops the pass, and the request after it waits for the next one.
       const lostId = networkHubRequestId(b, "req-out-lost");
       hub.refuseCreate = (input) => input.qitemId === lostId ? new HubError("unavailable", "The hub couldn't be reached: socket hang up") : null;
