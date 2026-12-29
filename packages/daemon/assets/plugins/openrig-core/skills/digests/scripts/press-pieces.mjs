@@ -106,6 +106,12 @@ export function slugOf(name) {
 const safe = (u) => u.replace(/[\s()<>]/g, (c) => ({ " ": "%20", "(": "%28", ")": "%29", "<": "%3C", ">": "%3E" })[c] ?? encodeURIComponent(c));
 export function hrefOf(link, press = null) {
   const t = String(link?.target ?? "");
+  // A change made on another machine (changeLink's `elsewhere`) isn't in any folder this Studio reads: a hosted repo's goes to the
+  // forge's own compare page, and a local-only one has no address a reader here can open, so it stays words.
+  if (link?.elsewhere === true) {
+    const hosted = /^([\w.-]+\.[a-z]{2,})\/([\w.-]+)\/([\w.-]+)@([0-9a-f]{7,64})\.\.([0-9a-f]{7,64})$/i.exec(t);
+    return hosted ? `https://${hosted[1]}/${hosted[2]}/${hosted[3]}/compare/${hosted[4]}...${hosted[5]}` : null;
+  }
   if (/^https:\/\/\S/.test(t)) return safe(t);
   if (t.startsWith("/") && !t.startsWith("//")) return safe(t);
   // A Needs you ref by Studio's own rule (press.NEED_REF, never a copy here).
@@ -464,7 +470,8 @@ export function draftJournal(pressDir, { workstream, date, author, timeZone = "U
     note: "These are your notes, not the page: the posts since yesterday morning, last night's included. Write the journal as the story of the workstream's day in your own words, with the header above at the top (fill title and summary; drewOn lists the posts it draws on, the day before's as <that day>/<id>: take out any you don't use; link each post you lean on in the words), then write journal <your page>. " + COLOUR_WORDS.rule };
 }
 
-/** When the day's front page was last written (ms: its newest version's header `at`, else the file's time), or null when there's none.
+/** How far the day's front page tells (ms: its newest version's header `at`, the band's end its draft recorded, else the file's time for
+ *  an older page without one), or null when there's none.
  *  A version that can't be read still counts as written, at its file's time. */
 function frontPageWritten(pressDir, date, press) {
   const dir = path.join(pressDir, date);
@@ -621,7 +628,10 @@ export function draftFrontPage(pressDir, { date, author, timeZone, open = [], ne
   const couldnt = [...(unreadable.length ? [`${unreadable.length} piece(s) in the Press folder`] : []), ...(needsUnread ? ["what's waiting on people in Needs you"] : []), ...teamsUnread];
   // Work the band's figures count as finished is never a quiet day, whatever else the notes hold: the band and the page agree.
   const quiet = !journals.length && !other.length && !newWaiting.length && !unposted.length && !couldnt.length && !(figures?.finished > 0);
-  const header = headerBlock(press, { kind: "front-page", date, author, title: "", summary: "", drewOn: [...journals.filter(today).map((x) => `journal:${x.slug}`), ...other.filter(today).map((x) => x.slug)] });
+  // `at` is the band's end, the time the page tells up to, not when its file is written: a page drafted before its time and filed
+  // after it is still a part-day page (frontPageWritten reads this, and falls back to the file's time for a page without it).
+  const header = headerBlock(press, { kind: "front-page", date, author, title: "", summary: "", drewOn: [...journals.filter(today).map((x) => `journal:${x.slug}`), ...other.filter(today).map((x) => x.slug)],
+    at: new Date(to).toISOString().replace(/\.\d{3}Z$/, "Z") });
   // The starter page (the skill's template, its header and band in): the default the writer fills, quiet or busy, or sets aside.
   const page = already ? null : startPage({ quiet, header, bandWords: b.words, date, author, figures: figuresHtml(figures, open.length, Math.round((to - from) / 3600000)) });
   return { kind: "front-page", date, author, band: b, ...(figures ? { figures: { ...figures, waiting: open.length } } : {}),
