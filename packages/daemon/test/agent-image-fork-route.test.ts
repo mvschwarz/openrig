@@ -381,6 +381,17 @@ describe("agent-images fork composer route (OPR.0.4.3.05)", () => {
     expect(body.hint).toContain("--rig-root");
   });
 
+  it("a refusal that isn't the local agent ref's gets no --rig-root hint", async () => {
+    seedClaudeSource("dev-impl@src-rig", NATIVE_SECRET);
+    const addMember = vi.fn(async () => ({ ok: false, code: "preflight_failed",
+      errors: ["dev.forked: cwd /nowhere does not exist"], warnings: [] } as unknown as AddMemberOutcome));
+    const res = await post(buildApp({ addMember }), { sourceSession: "dev-impl@src-rig", rigId: "dst-rig", pod: "dev", member: "forked" });
+    expect(res.status).toBe(400);
+    const body = await res.json() as { errors: string[]; hint?: string };
+    expect(body.errors).toEqual(["dev.forked: cwd /nowhere does not exist"]);
+    expect(body.hint).toBeUndefined();
+  });
+
   it("missing required fields → 400", async () => {
     const app = buildApp({ addMember: vi.fn(async () => ({ ok: true } as unknown as AddMemberOutcome)) });
     const res = await post(app, { sourceSession: "x@y" });

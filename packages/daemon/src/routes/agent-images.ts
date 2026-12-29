@@ -360,10 +360,12 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
         : outcome.code === "member_conflict" ? 409
         : outcome.code === "edge_unresolved" || outcome.code === "validation_failed" || outcome.code === "preflight_failed" ? 400
         : 500;
-      // A refused preflight that resolved from the daemon's working folder (the rig's spec folder couldn't be read) says
-      // how to name the folder.
-      const hint = outcome.code === "preflight_failed" && rigRootUnknown
-        ? `OpenRig couldn't read ${sourceSession}'s recorded spec folder, so its agent ref was resolved from the daemon's working folder: pass --rig-root <the rig's spec folder>.`
+      // A local agent ref the preflight couldn't resolve from the daemon's working folder (the seat has no readable record
+      // of its spec folder) says how to name the folder. Any other refusal is left as it is: --rig-root wouldn't help it.
+      const refusedLocalRef = outcome.code === "preflight_failed" && rigRootUnknown && !!source.agentRef?.startsWith("local:")
+        && "errors" in outcome && Array.isArray(outcome.errors) && outcome.errors.some((error) => String(error).includes("agent_ref resolution failed"));
+      const hint = refusedLocalRef
+        ? `OpenRig has no record of ${sourceSession}'s spec folder, so its agent ref was resolved from the daemon's working folder: pass --rig-root <the rig's spec folder>.`
         : undefined;
       // A kept image is already pinned/protected even if launch failed — report
       // it honestly so the operator knows it was retained.
