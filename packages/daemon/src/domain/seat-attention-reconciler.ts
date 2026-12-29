@@ -713,8 +713,11 @@ export class SeatAttentionReconciler {
     const derived = this.getDerivedAttentionOutcome(session);
     // An acknowledged full-restore outcome no longer asks for attention; its recovery stays unproven.
     const derivedOutcome = derived?.acknowledged ? null : derived;
+    // An acknowledged full restore's pane identity stays unproven until live evidence clears it (the acknowledgment said so),
+    // so it still needs that proof after its startup attention is cleared.
     const identityClassActive = this.getActiveIdentityVerdict(session, sessionName,
-      startupClassActive || derivedOutcome?.source === "restore.subset_completed");
+      startupClassActive || derivedOutcome?.source === "restore.subset_completed"
+      || (derived?.acknowledged === true && derived.source === "restore.completed"));
 
     // The latest runtime hook still says the seat waits on a person (an approval, a picker, an elicitation) and nothing
     // newer was recorded. A prompt declined or answered with no hook after it reads that way for good, and sends stay
@@ -1019,12 +1022,22 @@ export class SeatAttentionReconciler {
     if (input.subject === null || this.restoreAckSubject(sessionName) !== input.subject) {
       return "the seat changed while it was checked (a newer occupant, binding or token, or a restore that includes it); rerun clear-attention for its current attention";
     }
+    // The binding itself, whatever code the strict check ended with (it may not have reached its binding step): one that
+    // already disagreed before the check didn't change during it, so the subject comparison above can't see it.
+    const bound = this.deps.db ? (this.deps.db.prepare("SELECT tmux_session FROM bindings WHERE node_id = ?").get(session.nodeId) as
+      { tmux_session: string | null } | undefined)?.tmux_session ?? null : null;
+    if (bound !== null && bound !== sessionName) {
+      return "the seat's binding disagrees with its latest session, so OpenRig can't tell which occupant this acknowledges";
+    }
     const { sessionRegistry, eventBus } = this.deps;
     eventBus.emit({ type: "restore.outcome_acknowledged", rigId: session.rigId, nodeId: session.nodeId, attemptId: outcome.attemptSeq,
       from: outcome.status, sessionId: session.id, reason, unproven: input.unproven });
     const clearedClasses: NonNullable<ClearAttentionResult["clearedClasses"]> = ["restore_outcome"];
     const evidence = { kind: "restore_outcome_acknowledged", state: outcome.status, reason };
-    if (input.hookClassActive && input.hook) {
+    // Only the hook the person saw: one recorded while the check ran (a new permission request) keeps its attention.
+    const hookNow = input.hookClassActive && input.hook ? this.deps.agentActivityStore.getLatestForNode({
+      nodeId: session.nodeId, sessionName, order: session.runtime === "claude-code" ? "source" : "arrival" }) : null;
+    if (input.hookClassActive && input.hook && hookNow?.eventSeq === input.hook.eventSeq) {
       this.clearWaitingHook(session, sessionName, input.hook, reason);
       clearedClasses.push("needs_input_hook");
     }

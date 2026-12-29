@@ -366,7 +366,11 @@ export class ResumeMetadataRefresher {
         if (!pane.ok) return undefined;
         target = pane.pane;
       }
-      const input = { target, tmux: this.tmuxAdapter, listProcesses: opts?.listProcesses ?? this.listClaudeProcesses };
+      // A proof's observations (`seen`) read a census that begins now, not a shared read already in flight; routine metadata
+      // reads keep the shared reader.
+      const listProcesses: NativeProcessLister | undefined = opts?.listProcesses ?? this.listClaudeProcesses
+        ?? (opts?.seen ? () => listNativeProcessesOrThrow({ fresh: true }) : undefined);
+      const input = { target, tmux: this.tmuxAdapter, listProcesses };
       const first = await observeClaudePaneRuntime(input);
       if (!first) return undefined;
       const seatHome = nodeId ? this.seatHome?.(nodeId, "claude-code") : undefined;

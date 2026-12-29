@@ -322,6 +322,45 @@ describe('full-restore acknowledgement when recovery cannot be proven', () => {
     expect(f.identities.getForNode(f.node.id)).toMatchObject({verdict:'mismatch', reason:'process_identity_ambiguous'});
   });
 
+  // After the acknowledgment the pane identity it reported unverified stays an attention class: only live evidence clears it.
+  it('an unproven pane identity stays in attention after its restore is acknowledged and its startup cleared', async () => {
+    const f = fixture('full', null, unsure());
+    f.db.prepare("UPDATE sessions SET startup_status = 'attention_required' WHERE session_name = ?").run(f.name);
+    // The ambiguous case: the check couldn't confirm the pane's process either way (unconfirmed), not a mismatch.
+    f.identities.upsert({nodeId:f.node.id, verdict:'unconfirmed', evidenceSource:'pane_process', reason:'process_identity_ambiguous',
+      evidence:{registeredPane:'%991', observedPid:991, observedCommand:'claude', matchedLayer:null}, sessionName:f.name, observedAt:new Date().toISOString()});
+    expect((await f.post(reason)).body).toMatchObject({clearedClasses:['restore_outcome', 'startup_status'], acknowledgment:{paneIdentity:'unverified'}});
+    const again = await f.post();
+    expect(again.body.code).not.toBe('not_in_attention');
+  });
+
+  // A binding that already disagreed before the check is refused whatever code the strict check ended with.
+  it.each([
+    ['the strict check was unavailable', undefined],
+    ['the strict check ended earlier (node_not_found)', {ok:false, code:'node_not_found', detail:'Node has no record in the latest restore.completed event.'}],
+  ] as const)('a binding that disagrees with the latest session is not acknowledged when %s', async (_case, says) => {
+    const f = fixture('full', null, says ? strictSays(says as never) : undefined);
+    f.registry.updateBinding(f.node.id, {tmuxSession:'other@attention-specimen', tmuxPane:'%5'});
+    const result = await f.post(reason);
+    expect(result.status).toBe(422);
+    expect(result.body.detail).toContain("Not acknowledged: the seat's binding disagrees with its latest session");
+    expect(acks(f)).toEqual([]);
+  });
+
+  // The hook the person saw is the one cleared: a permission request recorded while the check ran keeps its attention.
+  it('a permission request recorded while the check ran is not cleared; the restore is still acknowledged', async () => {
+    let f!: F;
+    let store!: AgentActivityStore;
+    f = fixture('full', null, unsure(() => { store.recordHookEvent({sessionName:f.name, runtime:'claude-code', hookEvent:'PermissionRequest', occurredAt:new Date().toISOString()}); }));
+    store = new AgentActivityStore({db:f.db, eventBus:f.bus});
+    store.recordHookEvent({sessionName:f.name, runtime:'claude-code', hookEvent:'PermissionPromptConfirmed', occurredAt:new Date(Date.now() - 60_000).toISOString()});
+    const result = await f.post(reason);
+    expect(result.status).toBe(200);
+    expect(result.body.clearedClasses).toEqual(['restore_outcome']);
+    expect(acks(f)).toHaveLength(1);
+    expect(store.getLatestForNode({sessionName:f.name})?.rawEvent).toBe('PermissionRequest');
+  });
+
   it('a restore that leaves this seat out, started while the check ran, does not change what is acknowledged', async () => {
     let f!: F;
     f = fixture('full', null, unsure(() => { f.bus.emit({type:'restore.started', rigId:f.rig.id, snapshotId:'s2',

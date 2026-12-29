@@ -598,6 +598,20 @@ it('#2682 n2: a momentarily unknown occupant generation does not erase the ended
  expect(prepPrompts(f)).toHaveLength(1);
 });
 
+// An occupant registered again by an adoption whose relation can't be read for a moment is not another occupant either: the
+// ended attempt's gate is kept, and no fresh request goes until it reads.
+it('#2682: an adoption relation unread for a moment does not erase the ended attempt: the busy seat is still held off after',async()=>{
+ let readable=true;
+ const f=fixture();const e=f.daemon(undefined,{sameOccupantByAdoption:()=>(readable?true:null)});
+ await endedPastCooldown(f,e);
+ f.hooks.busy=true;f.generation('generation-two');readable=false;
+ expect(await e.maybeAutoCompact(hs)).toMatchObject({triggered:false});
+ expect(prepPrompts(f)).toHaveLength(1);
+ readable=true;
+ expect(await e.maybeAutoCompact(hs)).toEqual({triggered:false,reason:'waiting_for_idle'});
+ expect(prepPrompts(f)).toHaveLength(1);
+});
+
 it('#2682 n3: a cancel after a submitted /compact leaves an ended record; after a restart its stop holds, not the busy-seat gate',async()=>{
  const f=fixture();const e=await compactedBy(f);e.cancelPreparation(seat);
  expect(JSON.parse(readFileSync(recordFile(e),'utf8'))).toMatchObject({phase:'ended',delivery:'delivered'});

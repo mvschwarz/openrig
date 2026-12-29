@@ -343,6 +343,22 @@ it('owed steps whose occupant relation can\'t be read are kept, not ended as rep
   expect(ended.mock.calls.map(([end]) => end.reason)).not.toContain('occupant_replaced');
 });
 
+// An attempt kept while its occupant relation can't be read is kept for a later poll to decide, and none of its input is
+// written meanwhile: it may belong to an earlier occupant. Once the relation reads as the same occupant, /compact goes once.
+it('an attempt whose occupant relation can\'t be read writes no /compact until it reads, then once', async () => {
+  const f = fixture();
+  let readable = false;
+  const e = f.daemon({sameOccupantByAdoption: () => (readable ? true : null)});
+  await e.maybeAutoCompact(high); completeMap(e);
+  f.generation('generation-two');
+  await e.maybeAutoCompact(high); await tick(e); e.reconcilePreparations();
+  expect(compacts(f)).toHaveLength(0);
+  expect(e.getPreparationState(seat)).not.toBeNull();
+  readable = true;
+  await e.maybeAutoCompact(high);
+  expect(compacts(f)).toHaveLength(1);
+});
+
 it('a restart while the steps wait keeps the wait: nothing goes early, the bound runs from the original write, and a report releases them', async () => {
   const f = fixture(); const first = await compact(f);
   f.advance(4 * 60_000); await tick(first);
@@ -809,6 +825,23 @@ it('an adoption relation unread at restart keeps the late watch through polls, t
   expect(compacts(f)).toHaveLength(1);
 });
 
+// Restart recovery reads the newest record's occupant relation once and decides from that one read: a later read that
+// faults can't end its owed work as replaced.
+it('restart recovery reads the occupant relation once: a fault on another read can\'t end the owed late watch', async () => {
+  const f = fixture(); const first = await compact(f, {}, conv);
+  f.advance(COMPACT_SIGNAL_WAIT_MS_DEFAULT); await tick(first);
+  expect(recordOf(first).phase).toBe('ended');
+  f.generation('generation-two');
+  const answers: Array<boolean | null> = [true, null];
+  const ended = vi.fn();
+  const restarted = f.daemon({sameOccupantByAdoption: () => (answers.length ? answers.shift()! : true), onCompactionDebtEnded: ended});
+  await tick(restarted);
+  expect(ended.mock.calls.map(([end]) => end.reason)).not.toContain('occupant_replaced');
+  f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  for (let i = 0; i < 6; i++) await tick(restarted);
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+});
+
 it('an operator\'s cancel after the /compact, with the adoption relation unread at restart, still holds once it reads', async () => {
   const f = fixture(); const first = await compact(f);
   f.advance(COMPACT_SIGNAL_WAIT_MS_DEFAULT);
@@ -852,7 +885,26 @@ it('a done record deferred for an unread relation recovers its uptake check and 
   await tick(restarted);
   expect((restarted as any).restoreUptake.has(seat)).toBe(true);
   const cooldown = (restarted as any).postCompactRestoreCooldownUntil.get(seat);
-  if (cooldown !== undefined) expect(cooldown).toBe(doneAt + (restarted as any).postCompactRestoreCooldownMs);
+  // The clock hasn't passed the cooldown's deadline, so a recovered cooldown must be there.
+  expect(cooldown).toBe(doneAt + (restarted as any).postCompactRestoreCooldownMs);
+});
+
+// A newer attempt supersedes a deferred done record's uptake check: once the relation reads, the record's late watch and cooldown
+// are recovered, but its uptake check isn't put back over the newer attempt's.
+it('a deferred done record superseded by a newer attempt doesn\'t bring its uptake check back once its relation reads', async () => {
+  const f = fixture(); const first = await doneAfterLateReport(f);
+  const older = recordOf(first).attemptId;
+  f.generation('generation-two');
+  let readable = false;
+  const restarted = f.daemon({sameOccupantByAdoption: () => (readable ? true : null)});
+  await tick(restarted);
+  expect((restarted as any).deferredDone.has(seat)).toBe(true);
+  f.advance((restarted as any).postCompactRestoreCooldownMs + 1);
+  await restarted.maybeAutoCompact(high);
+  expect(restarted.getPreparationState(seat)?.attemptId).not.toBe(older);
+  readable = true;
+  await tick(restarted);
+  expect((restarted as any).restoreUptake.get(seat)?.attemptId).not.toBe(older);
 });
 
 it('a cancel while a done record is deferred is durable: the next restart, once the relation reads, arms nothing again', async () => {

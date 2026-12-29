@@ -558,6 +558,7 @@ function deriveConversationUnverified(
   const requested = failed.requestedResumeToken;
   if (restore && !restore.retiredOccupant && restore.resumedRuntime === row.runtime && (restore.reconciledSeq ?? 0) > failed.seq
     && row.resume_token?.trim() === requested) return undefined;
+  if (restore && !restore.retiredOccupant && (restore.laterProofSeq ?? 0) > failed.seq && row.resume_token?.trim() === requested) return undefined;
   if (laterResumableStamp(db, row, row.session_id, requested, failed.createdAt)) return undefined;
   return { since: sqliteUtcToIso(failed.createdAt), detail: failed.error ?? "" };
 }
@@ -637,6 +638,8 @@ function deriveContinuityOutcome(
 
 interface RestoreProjection {
   outcome: NodeRestoreOutcome;
+  /** The seq of a later-proof reconciliation (#4443) of the projected attempt, when that's what settled it. */
+  laterProofSeq?: number;
   resumedRuntime?: "claude-code" | "codex" | "pi" | "omp";
   /** With `resumedRuntime`: the sequence of the strict reconcile receipt that set it, so a reader can order it. */
   reconciledSeq?: number;
@@ -721,11 +724,16 @@ function buildRestoreOutcomeMap(db: Database.Database, rigId?: string): Map<stri
         && (evidence.fgProcess === "claude" || evidence.fgProcess === "codex"
           || ((evidence.fgProcess === "pi" || evidence.fgProcess === "omp")
             && evidence.runner?.rpcConfirmed === true && evidence.runner?.identityConfirmed === true));
+      // #4443: a later proof of an unproven resume (settleUnprovenResume) is proof of the requested conversation too, for
+      // that attempt: it clears "conversation unverified" as a strict reconcile does, whatever second it was recorded in.
+      const laterProof = event.rigId === row.rig_id && event.nodeId === row.node_id && event.to === "resumed"
+        && event.from === "attention_required" && evidence?.source === "later_proof" && !!attempt && attempt.seq === event.attemptId;
       const key = restoreKey(row.rig_id, event.nodeId);
       map.set(key, {
         outcome: mapStatus(event.to),
         ...(strict ? { resumedRuntime: evidence!.fgProcess === "claude" ? "claude-code" as const : evidence!.fgProcess as "codex" | "pi" | "omp",
           reconciledSeq: row.seq } : {}),
+        ...(laterProof ? { laterProofSeq: row.seq } : {}),
       });
       // A zero attemptId names no attempt (every subset clear writes it): it acknowledges the outcome it
       // replaces, so it is as current as that outcome. With nothing replaced, it describes no attempt.

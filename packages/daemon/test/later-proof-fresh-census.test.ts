@@ -40,3 +40,27 @@ describe("a later proof's recheck reads a census that begins now", () => {
     expect(proven).toHaveBeenCalledTimes(settles);
   });
 });
+
+// A Claude proof's observations (`seen`) read a census that begins now as well, as the proof's own comment says; a routine
+// metadata read keeps the shared reader.
+describe("a Claude proof's observations read a census that begins now", () => {
+  beforeEach(() => { tables.shared = []; tables.now = []; });
+
+  it("with `seen` the census begins now; without it the shared read is used", async () => {
+    const { readProcessTableCensusNow, readProcessTable } = await import("../src/domain/process-table.js");
+    tables.shared = [row(100, 1, "-zsh")];
+    tables.now = [row(100, 1, "-zsh")];
+    const refresher = new ResumeMetadataRefresher({
+      sessionRegistry: { findResumeContextByName: () => undefined } as never,
+      tmuxAdapter: { listPanes: async () => [{ id: "%1" }], getPanePid: async () => 100 } as never,
+      sleep: async () => {}, log: () => {},
+    } as never);
+    vi.mocked(readProcessTableCensusNow).mockClear();
+    vi.mocked(readProcessTable).mockClear();
+    await refresher.captureClaudeSessionId("worker@rig");
+    expect(readProcessTableCensusNow).not.toHaveBeenCalled();
+    expect(readProcessTable).toHaveBeenCalled();
+    await refresher.captureClaudeSessionId("worker@rig", { seen: {} });
+    expect(readProcessTableCensusNow).toHaveBeenCalled();
+  });
+});

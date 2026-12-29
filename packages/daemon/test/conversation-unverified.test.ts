@@ -305,6 +305,18 @@ describe("an explicitly unproven resume, and its later proof", () => {
     expect(cleared).toHaveLength(1);
   }));
 
+  // The settle is proof of the requested conversation, whatever second it lands in: the status display drops "conversation
+  // unverified" at once, not only after a later-second stamp.
+  it("a later proof settled in the failure's own second clears 'conversation unverified' in the inventory too", withDb(async (db) => {
+    seedCodexSeat(db, { startupStatus: "attention_required" });
+    unprovenFailure(db, { resumeUnproven: true });
+    markedReceipt(new EventBus(db), true);
+    expect(read(db).conversationUnverified).toBeDefined();
+    expect((await settler(db)).settleUnprovenResume("sess1", LAUNCHED)).toBe(true);
+    expect(read(db)).toMatchObject({ restoreOutcome: "resumed", startupStatus: "ready" });
+    expect(read(db).conversationUnverified).toBeUndefined();
+  }));
+
   it.each([
     ["a restore result without the mark (a real failure)", { receiptMark: false, startMark: true, token: TOKEN }],
     ["a start without the mark", { receiptMark: true, startMark: false, token: TOKEN }],

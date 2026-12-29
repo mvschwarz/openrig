@@ -1207,10 +1207,12 @@ export class SessionRegistry {
     return this.launchFenceColumns;
   }
 
-  /** #3766: the seat's launch fence, when it applies: set, and set for the seat's current occupant generation (a new
-   *  occupant retires it; the generation check already refuses the old one's waiters and hooks). While the current
-   *  generation is unknown the fence is kept: only a known mismatch retires it. Null for an unfenced seat, whose paths
-   *  are unchanged. */
+  /** #3766: the seat's launch fence, when it applies: set, and set for the seat's current occupant (a new occupant
+   *  retires it; the generation check already refuses the old one's waiters and hooks). A no-launch adoption that
+   *  registers the same occupant again keeps it, with its process: the occupant is the fence's, so an earlier
+   *  generation's waiter the adoption admits still meets the process check. While the current generation, or its
+   *  relation to the fence's, is unknown the fence is kept: only a known different occupant retires it. Null for an
+   *  unfenced seat, whose paths are unchanged. */
   launchFence(nodeId: string): ClaudeLaunchFence | null {
     if (!this.hasLaunchFence()) return null;
     const row = this.db.prepare("SELECT launch_fence, launch_fence_generation FROM seat_hook_bridge WHERE node_id = ?")
@@ -1219,10 +1221,22 @@ export class SessionRegistry {
     // Only a KNOWN different generation retires the fence. An unknown one (null: a failed mint) keeps it, so a delayed
     // report from the earlier process of the same occupant still meets the process check.
     const current = this.currentOccupantTenure(nodeId)?.generationUuid ?? null;
-    if (current !== null && current !== row.launch_fence_generation) return null;
+    let adopted = false;
+    if (current !== null && current !== row.launch_fence_generation) {
+      let sameOccupant = true; // unread: kept
+      try { sameOccupant = row.launch_fence_generation !== null && this.isSameOccupantByAdoption(nodeId, row.launch_fence_generation, current); }
+      catch { /* a ledger fault keeps the fence */ }
+      if (!sameOccupant) return null;
+      adopted = true;
+    }
     const latest = this.db.prepare("SELECT resume_launch_process FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1")
       .get(nodeId) as { resume_launch_process: string | null } | undefined;
-    const process = launchedProcess(latest?.resume_launch_process);
+    // An adoption's own session row records no process: the occupant's canonical process is the one its launch published.
+    const published = !latest?.resume_launch_process && adopted && row.launch_fence === "required"
+      ? (this.db.prepare("SELECT resume_launch_process FROM sessions WHERE node_id = ? AND resume_launch_process IS NOT NULL ORDER BY id DESC LIMIT 1")
+        .get(nodeId) as { resume_launch_process: string | null } | undefined)
+      : latest;
+    const process = launchedProcess(published?.resume_launch_process);
     return { state: row.launch_fence, generation: row.launch_fence_generation, process: process ? { pid: process.pid, startedAt: process.startedAt } : null };
   }
 

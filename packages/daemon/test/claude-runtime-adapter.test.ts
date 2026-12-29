@@ -1656,6 +1656,18 @@ describe("Claude Code runtime adapter", () => {
         error: "Claude is waiting for project MCP server approval before the session can become interactive." });
     });
 
+    // A known gate waits on the person; it's attention, not a resume OpenRig couldn't prove.
+    it.each([
+      ["workspace trust", "Accessing workspace:\nYes, I trust this folder"],
+      ["a project MCP server's approval", "new MCP servers found in .mcp.json\nSelect any you wish to enable\nEnter to confirm"],
+    ])("isn't marked an unproven resume when Claude waits at %s", async (_gate, screen) => {
+      for (const paneCommand of [undefined, "node", "claude"]) {
+        const { result } = await run({ ...(paneCommand ? { paneCommand } : {}), screen: (read) => (read < 2 ? "" : screen) });
+        expect(result, String(paneCommand)).toMatchObject({ ok: false, recovery: "attention_required" });
+        expect(result, String(paneCommand)).not.toHaveProperty("resumeUnproven");
+      }
+    });
+
     it("marks the seat resumed when Claude draws its screen after the first window", async () => {
       const { result, reads } = await run({ screen: (read) => (read < 24 ? "" : tui) });
       expect(result).toMatchObject({ ok: true, resumeToken: "abc-123" });
