@@ -12,6 +12,10 @@ const waitedOn = (/** @type {unknown} */ v) => waitParts(String(v))?.head ?? Str
 const str = (/** @type {unknown} */ v) => (typeof v === "string" && v.trim() ? v.trim() : null);
 const known = (/** @type {unknown} */ v) => v !== undefined && v !== null && v !== IND;
 
+/** A slice is done when its outcome is accepted, as the TUI judges it (execution-model.ts outcomeComplete): configured readiness, ready,
+ *  and every item accepted. Closed or declared done alone isn't done; a closed slice whose outcome was accepted is. */
+export const accepted = (/** @type {any} */ f) => { const r = f.readiness, items = Array.isArray(r?.items) ? r.items : [];
+  return !!r?.configured && r.state === "ready" && items.length > 0 && items.every((/** @type {any} */ i) => i.state === "accepted"); };
 /** The TUI's state word for a slice, first match wins (execution-model.ts stateWord). */
 export function stateWord(/** @type {any} */ f) {
   const a = f.lane?.activity;
@@ -23,9 +27,9 @@ export function stateWord(/** @type {any} */ f) {
   if (f.work.length) return "assigned";
   const b = f.ladder?.recorded_status?.bucket, w = String(f.ladder?.recorded_status?.word ?? "").toLowerCase();
   if (b === "closed") return "closed";
-  // Outcomes as the TUI judges them: configured readiness, ready, every item accepted; reopened when an item was withdrawn or rejected.
+  // Reopened when an outcome item was withdrawn or rejected.
   const r = f.readiness, items = Array.isArray(r?.items) ? r.items : [];
-  if (r?.configured && r.state === "ready" && items.length && items.every((/** @type {any} */ i) => i.state === "accepted")) return "outcome complete";
+  if (accepted(f)) return "outcome complete";
   if (r?.configured && items.some((/** @type {any} */ i) => i.state === "withdrawn" || i.state === "rejected")) return "reopened";
   if (r?.configured) return "outcomes pending";
   if (w === "retired") return "retired";
@@ -42,7 +46,6 @@ export function problemOf(/** @type {any} */ f) {
   if (f.park && f.park.pickup_state && f.park.pickup_state !== "working") return `${f.park.pickup_state}${Number.isFinite(f.park.age_minutes) ? ` ${f.park.age_minutes} min` : ""}`;
   return null;
 }
-const DONE = new Set(["outcome complete", "closed", "declared done"]);
 /** Its next step (execution-model.ts nextText): ready, or after what it depends on; none once its outcome is complete, it's closed or
  *  worked, or a row holds it. */
 export function nextOf(/** @type {any} */ f) {
@@ -61,13 +64,14 @@ export function reduceExecution(/** @type {any} */ row) {
   const lanes = Array.isArray(row.q1_lanes) ? row.q1_lanes : [], parks = Array.isArray(row.q5_park) ? row.q5_park : [];
   const ready = new Map((row.readiness?.slices ?? []).map((/** @type {any} */ s) => [s.scope, s.readiness ?? null]));
   const pos = (/** @type {any} */ l) => { const i = q2.findIndex((s) => s.slice_id === l.slice_id || s.dir === l.dir); return i < 0 ? q2.length : i; };
+  const done = new WeakSet();   // the slices whose outcome is accepted (the TUI's done), kept off the page's payload
   const slices = [...row.q4_ladder].sort((a, b) => pos(a) - pos(b)).map((l) => {
     const seq = q2.find((s) => s.slice_id === l.slice_id || s.dir === l.dir) ?? null, care = q3.find((c) => c.slice_id === l.slice_id) ?? null;
     const lane = lanes.find((x) => x.slice === l.slice_id || x.slice === l.dir) ?? null, park = lane ? parks.find((p) => p.qitem_id === lane.qitem_id) ?? null : null;
     const work = Array.isArray(seq?.work_rows) && seq.work_rows.length ? seq.work_rows : lane ? [lane] : [];
     const f = /** @type {any} */ ({ id: l.slice_id, dir: l.dir, seq, lane, park, work, ladder: l, readiness: ready.get(l.dir) ?? null });
     f.problem = problemOf(f); f.state = stateWord(f); f.next = nextOf(f);
-    return {
+    const s = {
       id: str(l.slice_id), dir: str(l.dir), wave: known(care?.build_wave) ? care.build_wave : null, reviewModel: known(care?.review_model) ? care.review_model : null,
       dial: known(care?.planning_dial) ? care.planning_dial : null, outcomeKnown: !!f.readiness?.configured, state: f.state, mark: MARK[f.state] ?? "○", problem: f.problem, next: f.next,
       owners: [...new Set(work.map((/** @type {any} */ w) => String(w.seat ?? "").split("@")[0]).filter(Boolean))],
@@ -79,10 +83,15 @@ export function reduceExecution(/** @type {any} */ row) {
       ladder: RUNGS.map(([k, words]) => { const r = l[k] ?? {}, v = k === "built" ? (typeof r.candidate_sha === "string" && r.candidate_sha !== IND ? true : IND) : r.value;
         return { rung: words, state: v === true ? "yes" : v === false ? "no" : v === "NOT_APPLICABLE" ? "not applicable" : "not recorded", basis: str(r.basis) }; }),
     };
+    if (accepted(f)) done.add(s);
+    return s;
   });
-  const complete = slices.filter((s) => DONE.has(s.state));
+  // Done as the TUI counts it (overviewLines): an accepted outcome, never a close alone (CodeRabbit on #5474).
+  const complete = slices.filter((s) => done.has(s));
   const active = slices.filter((s) => s.work.length || s.problem);
-  const next = slices.find((s) => s.next === "ready to start") ?? slices.find((s) => !DONE.has(s.state) && !s.work.length);
+  // Next: ready to start, else the first slice that isn't done or worked, and isn't one the page folds away as closed (below).
+  const next = slices.find((s) => s.next === "ready to start")
+    ?? slices.find((s) => !done.has(s) && !s.work.length && s.state !== "closed" && s.state !== "declared done");
   const waves = /** @type {{ wave: string | null, reviewModel: string | null, slices: any[] }[]} */ ([]);
   // Closed slices (closed in place, or declared done) fold out of the waves, one click away.
   const shut = slices.filter((s) => s.state === "closed" || s.state === "declared done");
@@ -97,7 +106,7 @@ export function reduceExecution(/** @type {any} */ row) {
     next: next ? { id: next.id, dir: next.dir, words: next.next ?? null } : null,
     // With nothing next, why, in the TUI's words (execution-model.ts).
     nextWhy: next ? null : allDone ? "Every slice is done."
-      : slices.length && slices.every((s) => DONE.has(s.state) || s.work.length) ? "Waiting on the work in progress." : "Nothing lined up next yet.",
+      : active.length ? "Waiting on the work in progress." : "Nothing lined up next yet.",
     waves, closed: shut.map((s) => ({ id: s.id, dir: s.dir, state: s.state })), records: str(row.q4_records?.basis), derivedAt: str(row.derived_at),
   };
 }

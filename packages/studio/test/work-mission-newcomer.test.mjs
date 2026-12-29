@@ -143,9 +143,12 @@ test("How the work runs says what Core recorded in plain words, and nothing for 
   assert.match(text(h), /Now Nothing in progress right now\. Next First/);
   // The Progress cell says the count once, as rendered: the bar, then "0 of 1 slices done" (it said "1 of 5 [bar] 1 of 5 slices done").
   assert.equal(text(h).split("0 of 1").length - 1, 1, `the Progress cell repeats its count: ${text(h)}`);
-  // Nothing next: every slice done; the work in progress; or nothing lined up.
-  const done = reduceExecution({ q4_ladder: [ladder("01-a", "M.1", "closed", "closed")], q2_sequencing: [seq("01-a", "M.1")] });
+  // Nothing next: every slice done (its outcome accepted); the work in progress; or nothing lined up (a closed slice alone isn't done).
+  const done = reduceExecution({ q4_ladder: [ladder("01-a", "M.1")], q2_sequencing: [seq("01-a", "M.1")],
+    readiness: { slices: [{ scope: "01-a", readiness: { configured: true, state: "ready", items: [{ state: "accepted" }] } }] } });
   assert.equal(done.next, null); assert.equal(done.nextWhy, "Every slice is done.");
+  const shut = reduceExecution({ q4_ladder: [ladder("01-a", "M.1", "closed", "closed")], q2_sequencing: [seq("01-a", "M.1")] });
+  assert.equal(shut.next, null); assert.equal(shut.nextWhy, "Nothing lined up next yet.");
   const busy = reduceExecution({ q4_ladder: [ladder("01-a", "M.1")], q2_sequencing: [seq("01-a", "M.1", { work_rows: [{ qitem_id: "q", seat: "a@w", state: "in-progress" }] })] });
   assert.equal(busy.nextWhy, "Waiting on the work in progress.");
   assert.equal(reduceExecution({ q4_ladder: [] }).nextWhy, "Nothing lined up next yet.");
