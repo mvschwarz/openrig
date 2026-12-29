@@ -495,3 +495,23 @@ test("Needs you is read on the Studio's own local socket when its config names o
     assert.match(src, /readNeeds\(press, \{ port: cfg\.port, \.\.\.\(cfg\.localSocket \? \{ socket: cfg\.localSocket \} : \{\}\) \}\)/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("a post with Studio's discovery unavailable is still saved as today's team digest, said as unchecked and not on the Press, and doesn't fail", async () => {
+  const { execFile } = await import("node:child_process");
+  const script = fileURLToPath(new URL("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs", import.meta.url));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "digests-miss-")), cfg = path.join(dir, "studio.json"), draft = path.join(dir, "post.json");
+  try {
+    fs.writeFileSync(cfg, JSON.stringify({ roots: { work: dir }, dataDir: path.join(dir, "data") }));
+    fs.writeFileSync(draft, JSON.stringify({ title: "The launch notes", summary: "Ready to use.", team: "app-team", author: "lead@demo",
+      lines: [{ what: "Prepared the launch notes.", links: [] }] }));
+    // --studio names a folder with no Studio code in it: the lookup misses, as it does when the running Studio can't be found.
+    const nocode = path.join(dir, "nocode"); fs.mkdirSync(nocode);
+    const got = await new Promise((resolve) => execFile(process.execPath, [script, "write", "post", draft, "--studio", nocode, "--config", cfg, "--folder", path.join(dir, "editions"), "--tz", "UTC"],
+      { env: { ...process.env, OPENRIG_STUDIO_UI_DIR: "", OPENRIG_STUDIO_UI_CONFIG: "" } }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, stdout, stderr })));
+    assert.equal(got.code, 0, got.stderr);
+    assert.match(got.stdout, /^Written: .+teams[\\/]app-team[\\/].+ \(unchecked\)\. It's a team digest, not a Press post: Studio wasn't found, so the Press wasn't reached\./m, got.stdout);
+    assert.match(got.stderr, /doesn't hold Studio's code/); assert.match(got.stderr, /--studio/);
+    assert.doesNotMatch(got.stderr + got.stdout, /from before the Press/);
+    assert.equal(fs.readdirSync(path.join(dir, "editions", "teams", "app-team")).length > 0, true);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

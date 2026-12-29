@@ -1005,8 +1005,9 @@ async function main(argv) {
   // ---- the Press ----
   if (["post", "journal", "front-page"].includes(what) && (verb === "draft" || verb === "write")) {
     const press = await loadPress(where.dir);
-    // No Studio found is a lookup miss, said as one: never "from before the Press", which is only true of a Studio that was found.
-    if (!press && !studio) { console.error(`digests: ${where.why || notFoundWhy(where)} Nothing was written.`); process.exit(1); }
+    // No Studio found is a lookup miss, not an old Studio: a post is still saved as today's team digest where its folder is known, and said
+    // as unchecked and not on the Press, with what was looked for and the remedy. Never "from before the Press" for a lookup miss.
+    const missed = !press && !studio ? `${where.why || notFoundWhy(where)}` : "";
     const cfg = configOf(where.config), pf = pressFolderOf(press, cfg, flags);
     // The daily posts' records: in Studio's data folder, never in a Files root. Unknown data folder: none (windows start at the last post).
     const records = dailyRecordsOf(folders.data);
@@ -1076,7 +1077,7 @@ async function main(argv) {
         ...(empty && !wl.length ? { quiet: waiting.why ? `Nothing your team finished or moved today. Whether anything waits on a person isn't known (see notes): write the quiet-day post and say "Needs you wasn't checked for this post: open Needs you to see what's waiting on you." in place of the waiting line. ${QUIET_WORDS.howTo}`
           : `Nothing your team finished or moved today. Write the quiet-day post: ${QUIET_WORDS.howTo}`,
           waitingOnYou: (waiting.needs ?? []).map((n) => ({ ...(n.ref ? { ref: n.ref } : {}), title: n.title ?? n.ref ?? n.kind ?? "A question", link: n.link })) } : {}),
-        ...(press ? {} : { notes: [...(draft.notes ?? []), "This Studio is from before the Press: write post will file it as today's team digest."] }) });
+        ...(press ? {} : { notes: [...(draft.notes ?? []), missed ? `Studio wasn't found here (${missed}), so write post will save it as today's team digest, unchecked, and it won't be on the Press.` : "This Studio is from before the Press: write post will file it as today's team digest."] }) });
     }
     if (verb === "write" && !arg) { console.error(`write ${what} <file>`); process.exit(2); }
     if (what === "post") {
@@ -1090,11 +1091,11 @@ async function main(argv) {
       }
       const why = [...postGaps(draft), ...unmarked(draft)]; if (why.length) { console.error(`digests: not written:\n- ${why.join("\n- ")}`); process.exit(1); }
       if (!press) {   // an older Studio version without the Press: the same day, as its team digest
-        need(); console.error("digests: this Studio is from before the Press, so the post is filed as today's team digest.");
+        need(); console.error(missed ? `digests: ${missed} The post is saved as today's team digest instead, unchecked; it isn't on the Press.` : "digests: this Studio is from before the Press, so the post is filed as today's team digest.");
         const team = { schema: SCHEMA, kind: "team", date: draft.date, team: draft.team, author: draft.author, lines: draft.lines, ...(draft.label ? { label: draft.label } : {}) };
         const got = writeNext(path.join(folders.editions, "teams", draft.team), team, { studio });
         if (got.invalid) { console.error(`digests: not written:\n- ${got.invalid.join("\n- ")}`); process.exit(1); }
-        return say(`Written: ${got.file}${got.checked ? " (checked with Studio's own rules)" : " (unchecked)"}`);
+        return say(`Written: ${got.file}${got.checked ? " (checked with Studio's own rules)" : " (unchecked)"}${missed ? ". It's a team digest, not a Press post: Studio wasn't found, so the Press wasn't reached." : ""}`);
       }
       if (!pf.dir) { console.error(`digests: ${pf.why}`); process.exit(1); }
       const id = slugOf(draft.id) ?? slugOf(draft.team) ?? "team";
