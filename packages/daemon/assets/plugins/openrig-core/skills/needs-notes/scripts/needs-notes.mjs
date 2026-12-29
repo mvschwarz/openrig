@@ -103,6 +103,9 @@ export function gatherText(result, { all = false } = {}) {
   for (const p of due) {
     const n = p.notes ?? {};
     out.push(`# ${p.name} (${p.person}): ${p.due ? `due, ${p.why}` : `not due (${p.why})`}`, "");
+    // Unread notes or signals: no save command. A distill with no --observed marks everything up to the save as read, so it would skip,
+    // for good, cards nobody looked at; unread notes give it no revision to expect.
+    if (p.error || !p.read || !p.notes) { out.push("Their notes or signals couldn't be read, so don't save a distill for them now: gather again in a few minutes.", ""); continue; }
     out.push(n.text ? `Their notes now (revision ${n.revision}, ${n.bytes} bytes${n.last ? `; last changed ${n.last.at} by ${n.last.by}, ${n.last.kind}` : ""}):` : n.revision ? `Their notes are empty now (revision ${n.revision}${n.last ? `; last changed ${n.last.at} by ${n.last.by}, ${n.last.kind}` : ""}).` : "They have no notes yet (revision \"\": pass --expect \"\").");
     if (n.text) out.push("", n.text.trimEnd(), "");
     // Their own words win, however many versions ago they wrote them (Core keeps their last own edit apart from the history).

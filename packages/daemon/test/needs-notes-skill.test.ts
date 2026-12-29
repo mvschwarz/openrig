@@ -99,6 +99,19 @@ describe("needs-notes: gather", () => {
     expect(cardLine(card({ closed: { state: "done", as: "no-follow-on", at: "x", by: "someone else" } }))).toMatch(/: someone else closed it \(no-follow-on\)$/);
   });
 
+  // A distill saved with no --observed marks everything up to the save as read, so a save command after an unread signals read would skip,
+  // for good, cards nobody looked at. Its notes unread, it would expect no revision. Either way: no save command, and gather again.
+  it("prints no save command for a person whose signals or notes couldn't be read, even with --all; it says to gather again", () => {
+    const fail = (what: "signals" | "notes") => { const base = fakeRig({ people: [maya] });
+      return (args: string[]) => { if (args.join(" ").startsWith(what === "signals" ? "gateway human signals " : "gateway human notes show ")) throw new Error("daemon busy"); return base(args); }; };
+    for (const what of ["signals", "notes"] as const) {
+      const text = gatherText(gather(fail(what), { now: NOW }), { all: true });
+      expect(text).toContain(`${what} unreadable: daemon busy`);
+      expect(text).not.toContain("rig gateway human notes set");
+      expect(text).toContain("couldn't be read, so don't save a distill for them now: gather again");
+    }
+  });
+
   it("says nobody is due when nobody is, and names why for each", () => {
     const text = gatherText(gather(fakeRig({ people: [maya] }), { now: NOW }));
     expect(text).toBe("Nobody is due a distill. You're done.\nNot due: maya (nothing new).");
