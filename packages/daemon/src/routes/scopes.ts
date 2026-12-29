@@ -198,7 +198,10 @@ function createUnscopedScopeBoundary(missionsRoot: string): UnscopedScopeBoundar
       const res = resolveForIo(p, "dir");
       if (res.status === "escape") throw new ScopePathEscapeError(`Path is outside missions root: ${p}`);
       if (res.status === "missing") return [];
-      try { return fs.readdirSync(res.openPath); } catch { return []; }
+      try { return fs.readdirSync(res.openPath); } catch (e) {
+        if (rethrowReadErrors) throw e;
+        return [];
+      }
     },
     isDirectory: (p) => {
       const res = resolveForIo(p, "dir");

@@ -101,25 +101,52 @@ describe("/api/scopes reads only what the view returns", () => {
       fs.writeFileSync(path.join(outside, "secret-mission.yaml"), "metadata:\n  status: active\nslices: []\n");
       fs.writeFileSync(path.join(outside, "secret-progress.md"), "secret progress");
 
-      const escapeSlice = path.join(root, "release-x", "slices", "03-escape");
-      fs.mkdirSync(path.join(escapeSlice, "proof"), { recursive: true });
+      // Separate slice per escape vector so an earlier rejection cannot mask later reads.
+      const prdSlice = path.join(root, "release-x", "slices", "03a-prd-escape");
+      fs.mkdirSync(prdSlice, { recursive: true });
+      fs.writeFileSync(path.join(prdSlice, "SPEC.md"), "# PRD Esc\n");
+      fs.symlinkSync(path.join(outside, "secret-prd.md"), path.join(prdSlice, "IMPLEMENTATION-PRD.md"));
+
+      const proofSlice = path.join(root, "release-x", "slices", "03b-proof-escape");
+      fs.mkdirSync(path.join(proofSlice, "proof"), { recursive: true });
+      fs.writeFileSync(path.join(proofSlice, "SPEC.md"), "# Proof Esc\n\n## Proof contract\n\n- [ ] Works.\n");
+      fs.symlinkSync(path.join(outside, "secret-qa.md"), path.join(proofSlice, "proof", "qa.md"));
+
+      const lockedSlice = path.join(root, "release-x", "slices", "03c-locked-escape");
+      fs.mkdirSync(lockedSlice, { recursive: true });
       fs.writeFileSync(
-        path.join(escapeSlice, "SPEC.md"),
-        `---\nid: OPR.ESC\nlocked-artifacts:\n  - kind: spec\n    path: ${path.relative(escapeSlice, path.join(outside, "secret-prd.md"))}\n---\n\n# Esc\n`,
+        path.join(lockedSlice, "SPEC.md"),
+        `---\nid: OPR.ESC\nlocked-artifacts:\n  - kind: spec\n    path: ${path.relative(lockedSlice, path.join(outside, "secret-prd.md"))}\n---\n\n# Locked Esc\n`,
       );
-      fs.symlinkSync(path.join(outside, "secret-qa.md"), path.join(escapeSlice, "proof", "qa.md"));
-      fs.symlinkSync(path.join(outside, "secret-prd.md"), path.join(escapeSlice, "IMPLEMENTATION-PRD.md"));
-      fs.symlinkSync(path.join(outside, "secret-progress.md"), path.join(escapeSlice, "PROGRESS.md"));
+
+      const lockedSymlinkSlice = path.join(root, "release-x", "slices", "03d-locked-link");
+      fs.mkdirSync(lockedSymlinkSlice, { recursive: true });
+      fs.writeFileSync(
+        path.join(lockedSymlinkSlice, "SPEC.md"),
+        "---\nid: OPR.ESC.LINK\nlocked-artifacts:\n  - kind: spec\n    path: linked-spec.md\n---\n\n# Locked Link\n",
+      );
+      fs.symlinkSync(path.join(outside, "secret-prd.md"), path.join(lockedSymlinkSlice, "linked-spec.md"));
+
+      const progressSlice = path.join(root, "release-x", "slices", "03e-progress-escape");
+      fs.mkdirSync(progressSlice, { recursive: true });
+      fs.writeFileSync(path.join(progressSlice, "SPEC.md"), "# Progress Esc\n");
+      fs.symlinkSync(path.join(outside, "secret-progress.md"), path.join(progressSlice, "PROGRESS.md"));
+
       fs.symlinkSync(path.join(outside, "secret-mission.yaml"), path.join(root, "release-x", "mission.yaml"));
 
       reads.length = 0;
       const app = appWith(root, { registry: { ok: true, registry: { hosts: [] } } });
-      await app.request("/api/scopes?detail=1");
-      await app.request("/api/scopes?mission=release-x");
-      await app.request("/api/scopes/slice?mission=release-x&slice=03-escape");
-      await app.request("/api/scopes/narrative?mission=release-x&slice=03-escape");
-      await app.request("/api/scopes?counts=1");
-      await app.request("/api/scopes/fleet");
+      expect((await app.request("/api/scopes?detail=1")).status).toBe(200);
+      expect((await app.request("/api/scopes?mission=release-x")).status).toBe(200);
+      expect((await app.request("/api/scopes/slice?mission=release-x&slice=03a-prd-escape")).status).toBe(400);
+      expect((await app.request("/api/scopes/slice?mission=release-x&slice=03b-proof-escape")).status).toBe(400);
+      const lockedRes = await app.request("/api/scopes/slice?mission=release-x&slice=03c-locked-escape");
+      expect(lockedRes.status).toBe(200);
+      expect((await lockedRes.json() as { specShaShort: string | null }).specShaShort).toBeNull();
+      expect((await app.request("/api/scopes/slice?mission=release-x&slice=03d-locked-link")).status).toBe(400);
+      expect((await app.request("/api/scopes/narrative?mission=release-x&slice=03e-progress-escape")).status).toBe(400);
+      expect((await app.request("/api/scopes?counts=1")).status).toBe(200);
+      expect((await app.request("/api/scopes/fleet")).status).toBe(200);
 
       const leakedReads = reads.filter((p) => {
         const resolved = path.resolve(p);
@@ -134,6 +161,31 @@ describe("/api/scopes reads only what the view returns", () => {
       expect(leakedReads).toEqual([]);
     } finally {
       fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("propagates directory-read failures from missionIo so unreadable journals yield unknown readiness", async () => {
+    const sliceDir = path.join(root, "release-x", "slices", "01-thing");
+    const judgmentsDir = path.join(sliceDir, "proof", "judgments");
+    fs.mkdirSync(judgmentsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(root, "release-x", "mission.yaml"),
+      "kind: mission\nmetadata:\n  id: release-x\n  status: active\nproofPolicy:\n  judges:\n    - qa@test\ncomposition:\n  slices:\n    - ref: slices/01-thing/slice.yaml\n      order: 1\n      active: true\n",
+    );
+    fs.writeFileSync(path.join(sliceDir, "slice.yaml"), "metadata:\n  id: 01-thing\n");
+
+    failReaddir.path = judgmentsDir;
+    try {
+      const res = await appWith(root).request("/api/scopes?mission=release-x");
+      expect(res.status).toBe(200);
+      const body = await res.json() as {
+        readiness: { state: string; slices: Array<{ readiness: { state: string; issues: string[] } }> };
+      };
+      expect(body.readiness.state).toBe("unknown");
+      expect(body.readiness.slices[0]!.readiness.state).toBe("unknown");
+      expect(body.readiness.slices[0]!.readiness.issues.join(" ")).toContain("EACCES");
+    } finally {
+      failReaddir.path = null;
     }
   });
 });
