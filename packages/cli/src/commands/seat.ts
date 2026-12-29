@@ -34,6 +34,9 @@ function resumeTokenStdinExample(session: string, reason: string): string {
 
 interface SeatStatusResponse {
   nativeInput?: { input: boolean; wake: boolean; cancel: boolean; unresolved?: Record<string, unknown>[]; recovery?: string; target: { runId: string; nativeTurnId: string } | null };
+  /** #5208: the seat declares Codex PreToolUse or PostToolUse hooks; where each stands is read from its own route. */
+  declaresCodexToolHooks?: true;
+  codexToolHooks?: Array<{ resource: string; event?: string; matcher?: string; command?: string; written: string; trusted: string; enabled: string; inEffect: string; detail: string }>;
   /** What OpenRig's own refocus hook has recorded for this seat (Claude and Codex seats). */
   refocus?: { lastRecordedAt: string | null; currentConversation: boolean | "unknown"; noIdentity?: true; detail: string };
   permission_stop?: { state: "unavailable"; command: "unavailable"; origin: "unknown" }
@@ -383,7 +386,9 @@ function printHuman(status: SeatStatusResponse): void {
       : last ? `${last.state} on ${last.qitemId} at ${last.at}` : "none recorded"}. Work sent to it waits until that program reads its queue.`);
   } else {
     console.log(`Session: ${status.standby_stopped ? "standby (wakes for queued work)" : status.session_status === "running" && status.lifecycle_state === "attention_required"
-      ? "needs attention (its session record is running; rig ps shows it as att)" : display(status.session_status, "unknown")}`);
+      ? "needs attention (its session record is running; rig ps shows it as att)"
+      : status.lifecycle_state === "not_answering" ? "not answering (its session record is running, but its tmux server gives no answer)"
+      : display(status.session_status, "unknown")}`);
   }
   // Beside the lifecycle, as rig ps shows it: a shell where the seat's agent should be, not proof the agent stopped.
   const agent = status.agent_liveness;
@@ -428,6 +433,12 @@ function printHuman(status: SeatStatusResponse): void {
   } else if (observed) console.log(`Observed compactions: unknown (${observed.reason})`);
   if (observed?.managedAttemptContext) console.log(`  Managed attempt (${observed.managedAttemptContext.stage}, not counted above): ${observed.managedAttemptContext.detail}`);
   if (status.refocus) console.log(`Refocus: ${status.refocus.detail}`);
+  if (status.declaresCodexToolHooks && !status.codexToolHooks) console.log("Codex tool hooks: declared, but where they stand couldn't be read");
+  for (const hook of status.codexToolHooks ?? []) {
+    const what = !hook.event ? "" : ` ${hook.event}${hook.matcher !== undefined ? ` on ${terminalJson(hook.matcher)}` : ""} ${terminalJson(hook.command)} (${hook.event === "PreToolUse" ? "runs before the call and can stop it" : "runs after the call and can't prevent it"})`;
+    console.log(`Codex tool hook ${terminalJson(hook.resource)}${what}: written ${hook.written}, trusted ${hook.trusted}, turned on ${hook.enabled}, in effect ${hook.inEffect}`);
+    console.log(`  ${hook.detail}`);
+  }
   const reason = sessionReason(status.session_reason);
   if (reason) console.log(`Reason: ${reason}`);
   if (status.permissions?.account) {
@@ -928,6 +939,12 @@ Examples:
 
       const client = deps.clientFactory(getDaemonUrl(daemon));
       const res = await client.get<SeatStatusResponse | SeatStatusError>(`/api/seat/status/${encodeURIComponent(seat)}`);
+      if (res.status < 400 && (res.data as SeatStatusResponse).declaresCodexToolHooks) {
+        // The daemon asks Codex here, so it gets longer, and a failed read leaves the rest of the status as it is.
+        const hooks = await client.get<{ hooks?: SeatStatusResponse["codexToolHooks"] }>(`/api/seat/codex-tool-hooks/${encodeURIComponent(seat)}`, { timeoutMs: 15_000 })
+          .then((answer) => answer.status < 400 ? answer.data.hooks : undefined, () => undefined);
+        if (hooks) (res.data as SeatStatusResponse).codexToolHooks = hooks;
+      }
 
       if (opts.json) {
         console.log(terminalJson(res.data, 2));
@@ -1108,7 +1125,9 @@ identity remains unverified; a version number alone cannot clear it.
     let res;
     try {
       const route = `/api/seat/${path}/${encodeURIComponent(seat)}`;
-      res = path === "launch" || path === "continue" || path === "restart" || path === "restart-verify"
+      res = path === "stop" && body["stopScopes"] === true
+        ? await client.post<Record<string, unknown>>(route, body, { timeoutMs: 150_000 })
+        : path === "launch" || path === "continue" || path === "restart" || path === "restart-verify"
         ? await client.post<Record<string, unknown>>(route, body, { timeoutMs: 120_000 })
         // #260: a dynamic Claude mode waits up to 5 s for the capability query before the
         // daemon answers, so the 5 s default deadline would abort before its refusal arrives.
@@ -1175,6 +1194,10 @@ identity remains unverified; a version number alone cannot clear it.
       else printSeatError(error, error.message);
       process.exitCode = 1;
       return;
+    }
+    if (path === "stop" && body["stopScopes"] === true && res.status < 400 && !res.data["scopeStop"]) {
+      res = { ...res, status: 502, data: { ...res.data, ok: false, code: "scope_cleanup_unreported",
+        message: "The daemon did not report scope cleanup; the session may have stopped. Upgrade the daemon before using --stop-scopes." } };
     }
     // #5036: a JSON 404 from an older daemon's missing CAS route is the same unsupported signal as a thrown 404.
     // A current daemon also answers 404 for a business error (seat_not_found) with a body code; that must surface as the
@@ -2548,10 +2571,14 @@ Examples:
     .argument("<seat>", "Canonical session name or logical seat ref")
     .requiredOption("--reason <text>", "Audit reason recorded on the session.stopped event")
     .option("--operator <address>", "Operator recorded on the audit event")
+    .option("--stop-scopes", "Also stop this seat's observed systemd scope (Linux only); no process-name search")
     .option("--json", "JSON output for agents")
     .description("Stop exactly one managed seat: kills only a live seat's tmux session, or keeps a seat never started down (audited)")
     .addHelpText("after", `
-Siblings are untouched. A dead seat is refused (use rig seat clean), except a
+With --stop-scopes, also stop this seat's own systemd scope observed before the session kill (Linux only).
+If no own scope or running process is observed, cleanup is skipped; no leftovers are searched for. An unloaded unit counts as stopped.
+An already absent session succeeds with this flag, but cannot rediscover a scope from an earlier failed cleanup.
+Siblings are untouched. Without that flag a dead seat is refused (use rig seat clean), except a
 seat that declares keep_alive: its stop is recorded, so it stays down. A seat
 that has never started (created without launching, or whose starts all ended
 before they were ready) has nothing to kill: its stop and reason are recorded, so
@@ -2584,9 +2611,11 @@ Running counts still exclude the stopped seat; stopping every seat leaves the
 rig stopped. Examples:
   rig seat stop dev-impl@my-rig --reason "wave boundary retirement"
   rig seat stop dev.impl --reason "stuck occupant" --json`)
-    .action(async (seat: string, opts: { reason: string; operator?: string; json?: boolean }) => {
-      await runLifecycleVerb("stop", seat, { reason: opts.reason, operator: opts.operator }, opts, (data) => {
+    .action(async (seat: string, opts: { reason: string; operator?: string; json?: boolean; stopScopes?: boolean }) => {
+      await runLifecycleVerb("stop", seat, { reason: opts.reason, operator: opts.operator, ...(opts.stopScopes ? { stopScopes: true } : {}) }, opts, (data) => {
         const s = data["seat"] as { logicalId?: string; rigName?: string } | undefined;
+        const scope = data["scopeStop"] as { message?: string } | undefined;
+        if (scope?.message) console.log(scope.message);
         if (data["alreadyDown"] || data["beforeFirstStart"]) {
           console.log(`${String(data["message"])} (seat ${s?.logicalId}@${s?.rigName})`);
           return;

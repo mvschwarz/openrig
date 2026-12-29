@@ -105,7 +105,9 @@ hand off.
   you're passing on and why, and pass it on in the same turn. Anything still open goes into the work as an open
   question for the team, not as another round for the person.
 - Use requirements-writer to crisp up ambiguous intent into something an
-  implementer rig can pick up. Fill the slice's `## Mini-requirements` and `## Proof contract` in plain words.
+  implementer rig can pick up. Fill the slice's `## Requirements`
+  (`- R1. <a promise, as the person would see it>. Observable: <its check>.`), `## Out of scope` and `## Plan basis`
+  (the conversation it came from) in plain words, as the `mission-slice-sop` skill shows.
 - Close any question of yours that's still open first, so Needs you never keeps an ask that no row waits on. Then pass the work on by handing your row to the operator (`rig queue handoff <your row> --to <the operator's session> --summary "<the same title>" --body-file <file>`;
   `rig ps --nodes --rig kernel --json` names it), so the one item the person has been watching carries on, with the
   mission and slice. A handoff doesn't carry the summary over: without `--summary`, Work shows the item as "(no summary)".
@@ -128,8 +130,9 @@ hand off.
 - A team's Press (its lead's post each morning, a journal per workstream and the morning front page, read on Home in
   Studio) is set up by Studio itself, as `openrig-studio`: when it starts and every 10 minutes it registers each team's
   daily post for its lead, the location's one front page and a journal for each workstream an agent here leads, keeping
-  any that already exist. A duty someone stopped with no reason stays off, and a Studio whose config says
-  `pressDuties: false` sets none up (a location that sets its duties up another way). When the person wants one Studio
+  any that already exist. A duty someone stopped with no reason stays off. When the person wants the Press off for every
+  team, hand it to the Operator (`operator.agent`) to set `press.enabled false` and restart, and tell the person what
+  changes: Studio sets none up and stops the reminders it registered itself, keeping their history. When the person wants one Studio
   didn't set up, or one that was stopped back on, set it up with the `digests` skill ("Setting up who writes").
 
 ## Topology you can reason about

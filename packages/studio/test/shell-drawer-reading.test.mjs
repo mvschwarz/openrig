@@ -49,5 +49,5 @@ test("a page redraw never stops the same reading half way (a slow file can't sta
   assert.match(app, /S\.peekCtrl\?\.abort\(\); S\.peekCtrl = new AbortController\(\); const signal = S\.peekCtrl\.signal;/, "the reading's own abort, not the page's");
 });
 test("a link whose own handler took the click isn't followed too (a card opened its reading, then the page went to Files)", () => {
-  assert.match(app, /if \(t\.tagName === "A" && !e\.defaultPrevented\) \{\s*const h = t\.getAttribute\("href"\)/);
+  assert.match(app, /if \(t\.tagName === "A" && !e\.defaultPrevented && t\.dataset\.networkLink === undefined\) \{\s*const h = t\.getAttribute\("href"\)/);
 });

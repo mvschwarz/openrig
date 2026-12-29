@@ -4,7 +4,9 @@
 // row Core makes by id, a recovery finding (queue-recovery.ts recoveryId: qitem-recovery-<16 hex>). A row merely FROM daemon@kernel is not
 // housekeeping: Core files network requests, stream intake and gateway deliveries as daemon@kernel too.
 import { systemRow, classify } from "./items.mjs";
+import { isMirrored } from "./mirrored.mjs";
 const RECOVERY = /^qitem-recovery-[0-9a-f]{16}$/;
+const PERSON_PEER = /^network-peer:person-[a-z0-9]{16}(?:-[a-z0-9]{1,6})?@/;
 export function isOpenRigHousekeeping(row) {
   if (!row || typeof row !== "object") return false;
   return systemRow(row) || (typeof row.qitemId === "string" && RECOVERY.test(row.qitemId));
@@ -32,8 +34,8 @@ export function isOpenRigHousekeeping(row) {
 //                 openrig-notice:network-instructions (exact key). It's the seat's to read, not work a person asked for.
 //   relay        Core's network binding: the OUTBOUND record of a message a seat sent through the network hub to a PERSON ("To person:owner
 //                 via network hub: …"), to daemon@kernel, tagged network-direction:outbound, network-peer:person:<who> and
-//                 network-hub-item:qitem-netout-<id>. The message itself reaches that person in their Needs you, so this row only records that
-//                 it went. A request to a network AGENT (network-peer:<agent seat>) is real work ("Sent to <agent> through the network") and
+//                 network-hub-item:qitem-netout-<id>. The hub takes a person:<who> request as an email notice to that person (stored done,
+//                 never a card in the network's Needs you), so this row only records that it went. A request to a network AGENT (network-peer:<agent seat>) is real work ("Sent to <agent> through the network") and
 //                 stays, and so does an INBOUND hub row (a network request into a seat).
 //   correction   the person's own "Not right?" from Studio (tag studio-correction, summary "Not right: …", to the Operator): the line it
 //                 corrects moves in the library, so the request itself isn't the person's work (it was listed
@@ -60,6 +62,9 @@ export function workBookkeeping(row, who = {}) {
   if (kernel && NETWORK_INSTRUCTIONS.test(id) && tags.includes("openrig-notice:network-instructions")) return "network-instructions";
   if (row.destinationSession === "daemon@kernel" && tags.includes("network-direction:outbound") && tags.some((t) => HUB_ITEM.test(t))
     && tags.some((t) => t.startsWith("network-peer:person:"))) return "relay";
+  // The network copy of one of the box's questions (needs-notify mirrorPass, by its own request id): the box's card is the question, here
+  // and on the network; this outbound row only records that it went. A request a team agent sends a person's seat itself stays work.
+  if (tags.includes("network-direction:outbound") && tags.some((t) => PERSON_PEER.test(t)) && isMirrored(id)) return "relay";
   if (tags.includes("studio-correction") && String(row.summary ?? "").startsWith("Not right: ")) return "correction";
   return null;
 }
