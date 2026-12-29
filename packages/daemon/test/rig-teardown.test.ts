@@ -2300,8 +2300,10 @@ describe.skipIf(process.platform === "win32")("rig down under typing protection"
     // The agent runs under the pane's shell, which stays at its prompt once the agent has gone.
     const agent = runtime === "none" ? "" : [path.join(bin, runtime === "codex" ? "codex" : "claude"), path.join(bin, "agent.mjs"), composer,
       runtime === "codex" ? "codex" : "claude", stateFile].map(shellQuote).join(" ") + "; ";
-    // Its prompt is set, because /bin/sh's own differs by platform: dash shows `$ `, macOS's bash 3.2 `sh-3.2$ `.
-    await tmux("new-session", "-d", "-s", NAME, "-e", `OPENRIG_NODE_ID=${node.id}`, "-e", "PS1=$ ", ...(opts.staysOnTerm ? ["-e", "QO_ON_TERM=stay"] : []), `${agent}exec /bin/sh -i`);
+    // The shell's prompt is set on the shell itself, because /bin/sh's own differs by platform (dash shows `$ `, macOS's bash 3.2
+    // `sh-3.2$ `), and a PS1 in the session's environment doesn't reach it: tmux starts this command with `sh -c`, and bash unsets
+    // PS1 in a shell that isn't interactive.
+    await tmux("new-session", "-d", "-s", NAME, "-e", `OPENRIG_NODE_ID=${node.id}`, ...(opts.staysOnTerm ? ["-e", "QO_ON_TERM=stay"] : []), `${agent}exec env 'PS1=$ ' /bin/sh -i`);
     const pane = (await tmux("list-panes", "-t", `=${NAME}:`, "-F", "#{pane_id}")).split("\n")[0]!;
     const session = sessionRegistry.registerSession(node.id, NAME);
     sessionRegistry.updateStatus(session.id, "running");
