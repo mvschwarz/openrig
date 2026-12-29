@@ -34,6 +34,9 @@ function resumeTokenStdinExample(session: string, reason: string): string {
 
 interface SeatStatusResponse {
   nativeInput?: { input: boolean; wake: boolean; cancel: boolean; unresolved?: Record<string, unknown>[]; recovery?: string; target: { runId: string; nativeTurnId: string } | null };
+  /** #5208: the seat declares Codex PreToolUse or PostToolUse hooks; where each stands is read from its own route. */
+  declaresCodexToolHooks?: true;
+  codexToolHooks?: Array<{ resource: string; event?: string; matcher?: string; command?: string; written: string; trusted: string; enabled: string; inEffect: string; detail: string }>;
   /** What OpenRig's own refocus hook has recorded for this seat (Claude and Codex seats). */
   refocus?: { lastRecordedAt: string | null; currentConversation: boolean | "unknown"; noIdentity?: true; detail: string };
   permission_stop?: { state: "unavailable"; command: "unavailable"; origin: "unknown" }
@@ -146,6 +149,9 @@ interface SeatStatusError {
   processLimits?: Record<string, unknown>;
   /** #3915: a failed handover's warnings, raised before it failed. */
   warnings?: string[];
+  /** Stop progress returned by Core when a later launch check refuses. */
+  stopPhase?: string;
+  partialEffect?: boolean;
 }
 
 interface SeatHandoverPlan {
@@ -383,7 +389,9 @@ function printHuman(status: SeatStatusResponse): void {
       : last ? `${last.state} on ${last.qitemId} at ${last.at}` : "none recorded"}. Work sent to it waits until that program reads its queue.`);
   } else {
     console.log(`Session: ${status.standby_stopped ? "standby (wakes for queued work)" : status.session_status === "running" && status.lifecycle_state === "attention_required"
-      ? "needs attention (its session record is running; rig ps shows it as att)" : display(status.session_status, "unknown")}`);
+      ? "needs attention (its session record is running; rig ps shows it as att)"
+      : status.lifecycle_state === "not_answering" ? "not answering (its session record is running, but its tmux server gives no answer)"
+      : display(status.session_status, "unknown")}`);
   }
   // Beside the lifecycle, as rig ps shows it: a shell where the seat's agent should be, not proof the agent stopped.
   const agent = status.agent_liveness;
@@ -428,6 +436,12 @@ function printHuman(status: SeatStatusResponse): void {
   } else if (observed) console.log(`Observed compactions: unknown (${observed.reason})`);
   if (observed?.managedAttemptContext) console.log(`  Managed attempt (${observed.managedAttemptContext.stage}, not counted above): ${observed.managedAttemptContext.detail}`);
   if (status.refocus) console.log(`Refocus: ${status.refocus.detail}`);
+  if (status.declaresCodexToolHooks && !status.codexToolHooks) console.log("Codex tool hooks: declared, but where they stand couldn't be read");
+  for (const hook of status.codexToolHooks ?? []) {
+    const what = !hook.event ? "" : ` ${hook.event}${hook.matcher !== undefined ? ` on ${terminalJson(hook.matcher)}` : ""} ${terminalJson(hook.command)} (${hook.event === "PreToolUse" ? "runs before the call and can stop it" : "runs after the call and can't prevent it"})`;
+    console.log(`Codex tool hook ${terminalJson(hook.resource)}${what}: written ${hook.written}, trusted ${hook.trusted}, turned on ${hook.enabled}, in effect ${hook.inEffect}`);
+    console.log(`  ${hook.detail}`);
+  }
   const reason = sessionReason(status.session_reason);
   if (reason) console.log(`Reason: ${reason}`);
   if (status.permissions?.account) {
@@ -652,6 +666,12 @@ function printHumanSwitchClient(r: SeatSwitchClientResponse): void {
 
 function printSeatError(error: SeatStatusError, fallback: string): void {
   console.error(error.message ?? error.error ?? fallback);
+  if (error.partialEffect === true) {
+    console.error(`Stop progress: ${error.stopPhase?.replaceAll("_", " ") ?? "unknown"}; terminal changes may have occurred.`);
+  }
+  if (error.partialEffect === true) {
+    console.error("Detached clients may need their terminal view reopened.");
+  }
   if (error.guidance) {
     console.error(error.guidance);
   }
@@ -928,6 +948,12 @@ Examples:
 
       const client = deps.clientFactory(getDaemonUrl(daemon));
       const res = await client.get<SeatStatusResponse | SeatStatusError>(`/api/seat/status/${encodeURIComponent(seat)}`);
+      if (res.status < 400 && (res.data as SeatStatusResponse).declaresCodexToolHooks) {
+        // The daemon asks Codex here, so it gets longer, and a failed read leaves the rest of the status as it is.
+        const hooks = await client.get<{ hooks?: SeatStatusResponse["codexToolHooks"] }>(`/api/seat/codex-tool-hooks/${encodeURIComponent(seat)}`, { timeoutMs: 15_000 })
+          .then((answer) => answer.status < 400 ? answer.data.hooks : undefined, () => undefined);
+        if (hooks) (res.data as SeatStatusResponse).codexToolHooks = hooks;
+      }
 
       if (opts.json) {
         console.log(terminalJson(res.data, 2));
@@ -2254,7 +2280,10 @@ command from current settings; launch does not replay a stored wrapper command.
 The seat launch environment and managed executable selection still apply.
 Preview is a read-only snapshot, not a reservation or a native readiness check.
 A successful preview exits 0; inspect launchable to decide whether launch is allowed.
-Unreadable tmux produces complete:false and unknown eligibility unless already blocked.
+Required startup files are checked, including inherited and culture files: missing
+files block launch; an unverifiable file gives complete:false and a warning but doesn't
+change launchable, since execution also warns and proceeds. Unknown tmux state gives
+unknown eligibility unless already blocked. Execution rechecks files before stopping anything.
 Examples:
   rig seat launch dev.impl --fresh --plan --json
   rig seat launch dev-impl@my-rig --fresh --reason "deliberate blank restart"

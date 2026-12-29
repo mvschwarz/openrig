@@ -4,6 +4,7 @@ import { getDaemonStatus, getDaemonUrl , daemonStatusGuard} from "../daemon-life
 import { resolveRigHandle } from "../rig-handle.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
+import { printKeptSkills, printSkillWarnings } from "./kept-skills-output.js";
 
 export function removeCommand(depsOverride?: StatusDeps): Command {
   const cmd = new Command("remove").description("Remove a node from a running rig");
@@ -74,7 +75,14 @@ export function removeCommand(depsOverride?: StatusDeps): Command {
       if (typeof res.data["sessionKeptFor"] === "string") {
         console.log(`Session kept: owned by ${res.data["sessionKeptFor"]}`);
       }
+      printKeptSkills(strings(res.data["keptSkills"]));
+      printSkillWarnings(strings(res.data["skillWarnings"]));
     });
 
   return cmd;
+}
+
+/** A response field that should hold strings: those it holds, or none. */
+function strings(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
 }
