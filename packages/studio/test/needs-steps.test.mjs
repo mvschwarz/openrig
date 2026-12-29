@@ -107,6 +107,41 @@ test("a card of ONE step draws its step line, and its Done sends (no options tha
   assert.equal(s.posts.length, 1); assert.deepEqual(s.posts[0].choices, { copy: "done" });
   assert.match(e.innerHTML, /All 1 done\./);
 });
+test("a closed card of ONE step: its Done is the step's own, held 5 s with Undo (Marking done), never a pick sent at once (CodeRabbit on #5538)", async (t) => {
+  fake(t);
+  const id = "qitem-steps-one-closed", it = card(id, { ask: { intent: "decision", questions: [STEPS[1]], answers: {} } });
+  const s = studio("v-st6c", [it], (b) => ({ ok: true, outcome: "recorded", sentTo: "dev-build@team", delivered: true, item: { ...it, open: false, ask: { ...it.ask, answers: { ...b.choices } } } }));
+  const e = await s.open({});
+  assert.doesNotMatch(e.innerHTML, /data-pick=/, "a step's options are never picks");
+  assert.match(e.innerHTML, new RegExp(`data-step="${id}" data-q="copy"[^>]*>Done</button>`));
+  assert.match(e.innerHTML, new RegExp(`data-step-opt="${id}" data-q="copy" data-o="not-yet"`), "Not yet beside it");
+  // Taken back: nothing is sent.
+  await click(e, { step: id, q: "copy" }); await settle();
+  assert.match(e.innerHTML, /data-step-held="copy"[^>]*>Marking done in 5 s ·<\/span> <button class="or-link" type="button" data-undo="[^"]*">Undo</);
+  await click(e, { undo: `${id}\nstep:copy` }); await settle();
+  t.mock.timers.tick(10_000); await settle();
+  assert.equal(s.posts.length, 0);
+  // Again, and left: only the step's "done", after 5 s.
+  await click(e, { step: id, q: "copy" }); await settle();
+  t.mock.timers.tick(4999); await settle();
+  assert.equal(s.posts.length, 0, "nothing before 5 s");
+  t.mock.timers.tick(1); await settle();
+  assert.equal(s.posts.length, 1); assert.deepEqual(s.posts[0].choices, { copy: "done" }); assert.equal(s.posts[0].decision, undefined);
+});
+test("a step this page ticked reads what Core holds once a read carries another answer for it, and isn't counted done (CodeRabbit on #5538)", async (t) => {
+  fake(t);
+  const id = "qitem-steps-core-wins", items = [card(id)];
+  const s = studio("v-st6d", items);
+  let e = await s.open({ open: id });
+  await click(e, { step: id, q: "copy" }); await settle();
+  t.mock.timers.tick(5000); await settle();
+  assert.equal(s.posts.length, 1);
+  // Core now holds Not yet for that step (changed after the tick, the ask still open).
+  items[0] = card(id, { revision: "dr-3", ask: { intent: "decision", questions: STEPS, answers: { nas: "done", copy: "not-yet" } } });
+  e = await s.open({ open: id });
+  assert.match(e.innerHTML, /data-steps-done>1 of 3 done</);
+  assert.match(e.innerHTML, /data-step-line="copy"[^>]*><span class="chip">Not yet<\/span>/);
+});
 test("a step's tick carries the ask's shape the page drew (the server takes it at Core's revision only with it)", async (t) => {
   fake(t);
   const id = "qitem-steps-shape", s = studio("v-st7", [card(id, { shape: "a1:00000000000000aa" })]);

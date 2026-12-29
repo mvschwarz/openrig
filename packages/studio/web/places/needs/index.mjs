@@ -776,8 +776,9 @@ const stepsOnly = (i) => { const qs = i?.ask?.questions ?? []; return qs.length 
 const ticked = new Set();
 /** A step's other option (Not yet) Core confirmed, by "<item key>\n<question>": shown at once, before the next read carries it. */
 const stepAnswered = new Map();
-/** A step ticked: Core holds its "done", or this page sent it since the read. @param {any} i @param {string} q */
-const stepDone = (i, q) => i?.ask?.answers?.[q] === "done" || ticked.has(`${keyOf(i)}\n${q}`);
+/** A step ticked: Core holds its "done", or, while Core holds no answer for it (a read without answers), this page sent it since the read.
+ *  An answer Core holds wins over the page's own mark (CodeRabbit on #5538). @param {any} i @param {string} q */
+const stepDone = (i, q) => { const a = i?.ask?.answers?.[q]; return a != null ? a === "done" : ticked.has(`${keyOf(i)}\n${q}`); };
 /** One card's step sends, one after another: two held steps can come due together, and their answers must land and be read in order
  *  (an older partial answer never replaces the closed receipt of a newer one; CodeRabbit on #5538). @type {Map<string, Promise<unknown>>} */
 const turns = new Map();
@@ -788,14 +789,18 @@ const stepHold = (/** @type {string} */ k, /** @type {string} */ q) => `${k}\nst
 /** One step's line: Done once ticked (or the answer Core holds for it), "Marking done in 5 s · Undo" while held, else its Done button.
  *  @param {any} i @param {any} q */
 function stepLine(i, q) {
+  return html`<div class="nd-step row" data-step-line=${q.id}>${stepMark(i, q)}<span class="nd-step-q">${q.question}</span></div>`;
+}
+/** A step's mark or controls, on its line and as a closed card's quick row when the card is that one step: there its Done is the step's
+ *  own, held with Undo, never a pick sent at once (CodeRabbit on #5538). @param {any} i @param {any} q */
+function stepMark(i, q) {
   const k = keyOf(i), hk = stepHold(k, q.id), held = holds.get(hk), got = i.ask?.answers?.[q.id] ?? stepAnswered.get(`${k}\n${q.id}`);
-  const mark = stepDone(i, q.id) ? html`<span class="chip ok">${NWORDS.done}</span>`
+  return stepDone(i, q.id) ? html`<span class="chip ok">${NWORDS.done}</span>`
     : got != null ? html`<span class="chip">${q.options.find((/** @type {any} */ o) => o.id === got)?.label ?? NWORDS.answered}</span>`
     : held ? html`<span role="status" data-step-held=${q.id} data-answering=${hk} .textContent=${ANSWER_WORDS.marking(secondsLeft(held))}></span> <button class="or-link" type="button" data-undo=${hk}>${ANSWER_WORDS.undo}</button>`
     : html`<button class="btn sec sm" type="button" data-step=${k} data-q=${q.id}>${NWORDS.done}</button>${
       // The step's other options (its asker's Not yet), each sent as this step's answer at once (CodeRabbit on #5538).
       q.options.filter((/** @type {any} */ o) => o.id !== "done").map((/** @type {any} */ o) => html` <button class="or-link" type="button" data-step-opt=${k} data-q=${q.id} data-o=${o.id}>${o.label}</button>`)}`;
-  return html`<div class="nd-step row" data-step-line=${q.id}>${mark}<span class="nd-step-q">${q.question}</span></div>`;
 }
 export const answerableHere = (i, data, layer = "") => {
   const qs = i?.ask?.questions;
@@ -872,11 +877,12 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
   if (n?.outcome === "recorded" || n?.outcome === "already") return decidedCard(n, i.title, ctx);
   if (n?.outcome === "elsewhere" && !decided) return elsewhereCard(n);   // in History, its card says how it was answered
   const picks = pickOptionsOf(i, data, r.layer);
+  const oneStep = picks.length && isStep(i.ask.questions[0]) ? i.ask.questions[0] : null;
   const there = !decided ? terminalHref(i, ctx) : "";
   const link = linkRequestOf(i) && !decided;
   const linkHref = link && !i.machine ? ctx.href({ agent: "add-machine" }) : "";
   const quick = open || (!canAct && !canAnswer && !linkHref && !there) ? nothing : html`<span class="qa">${linkHref ? html`<a class="btn sec sm" href=${linkHref} data-link-request>Open the link request</a>` : nothing}${
-    there ? html`<a class="btn sec sm" href=${there} data-answer-there>${NWORDS.answerThere}</a>` : nothing}${picks.map((p) => html`<button class="btn sec sm" type="button" data-pick=${keyOf(i)} data-q=${p.q} data-o=${p.o} >${p.label}${p.recommended ? html` <span class="rec">Recommended</span>` : nothing}</button>`)}${
+    there ? html`<a class="btn sec sm" href=${there} data-answer-there>${NWORDS.answerThere}</a>` : nothing}${oneStep ? stepMark(i, oneStep) : picks.map((p) => html`<button class="btn sec sm" type="button" data-pick=${keyOf(i)} data-q=${p.q} data-o=${p.o} >${p.label}${p.recommended ? html` <span class="rec">Recommended</span>` : nothing}</button>`)}${
     todoDone(i, data, r.layer) ? html`<button class="btn sec sm" type="button" data-done=${keyOf(i)}>${NWORDS.done}</button>` : nothing}${
     !picks.length && canAnswer && i.ask && !i.update && !i.permission && !there && !linkHref && !todoDone(i, data, r.layer) ? html`<button class="btn sec sm" type="button" data-answer-open=${keyOf(i)}>${NWORDS.answerOpen}</button>` : nothing}${
     canAct && alreadyDoneHere(i, data, r.layer) && !holds.has(keyOf(i)) ? html`<button class="or-btn small" type="button" data-already=${keyOf(i)}>${NWORDS.alreadyDone}</button>` : nothing}${

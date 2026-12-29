@@ -914,3 +914,21 @@ test("a mixed Decide's record is the answer set Core holds after it: another per
   const rec = JSON.parse(core.stream.find((s) => s.streamItemId === d.body.decision.id).body);
   assert.match(rec.decision, /SQLite/); assert.match(rec.decision, /Backups share/, "the answer set the completeness check saw");
 });
+
+test("a mixed Decide's record follows a correction Core holds by its post-write read, over the choice that was sent (CodeRabbit on #5538)", async () => {
+  const core = mixedCore(), cfg = cfgOf(), r0 = core.rows.get(ASK);
+  const q2 = { id: "q2", question: "Where should the archive go?", options: [{ id: "a", label: "Archive share" }, { id: "b", label: "Backups share" }] };
+  core.rows.set(ASK, { ...r0, humanQuestions: [r0.humanQuestions[0], q2, r0.humanQuestions[1]], humanAnswers: {} });
+  const it = (await call(needs, core.d, cfg, { p: "/items" })).body.items.find((i) => i.id === ASK);
+  // Maya answers both real questions; before Studio reads the ask back, another answer corrects q1.
+  const inner = core.d.post;
+  core.d.post = async (p, b) => { const r = await inner(p, b);
+    if (p === "/api/mission-control/action" && b.verb === "answer" && b.questionId === "q2") { const row = core.rows.get(ASK); core.rows.set(ASK, { ...row, humanAnswers: { ...row.humanAnswers, q1: "pg" }, decisionRevision: "rm-fix" }); }
+    return r; };
+  const d = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, choices: { q1: "sqlite", q2: "a" }, operationId: "op-mixed-0203", viewKey: "maya", decision: { kind: "one-time" } } });
+  assert.ok(d.body.decision?.id, JSON.stringify(d.body));
+  assert.equal(d.body.item.ask.answers.q1, "pg", "the page gets the corrected answer");
+  const rec = JSON.parse(core.stream.find((s) => s.streamItemId === d.body.decision.id).body);
+  assert.match(rec.decision, /Postgres/, "the record says what the page got"); assert.doesNotMatch(rec.decision, /SQLite/);
+  assert.match(rec.decision, /Archive share/);
+});
