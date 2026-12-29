@@ -12,9 +12,10 @@ import { OpenShellDriver } from "../src/adapters/openshell-driver.js";
 import type { ProjectionPlan } from "../src/domain/projection-planner.js";
 import { CommunityHarnessRuntimeAdapter } from "../src/adapters/community-harness-runtime-adapter.js";
 import type { NodeBinding } from "../src/domain/runtime-adapter.js";
+import { stepWallClock } from "./helpers/wall-step.js";
 
 const cleanup: Array<() => unknown> = [];
-afterEach(() => { for (const close of cleanup.splice(0).reverse()) close(); });
+afterEach(() => { vi.unstubAllGlobals(); for (const close of cleanup.splice(0).reverse()) close(); });
 async function fixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "environment-startup-")));
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
@@ -284,6 +285,17 @@ it.each(["unavailable", "different-generation", "stopped", "ready-at-shell"])("c
   const adapter = new CommunityHarnessRuntimeAdapter("openshell-claude", { environmentStartup: f.startup,
     tmux: { ...f.tmux, hasSession: async () => true, getPaneCommand: async () => kind === "ready-at-shell" ? "bash" : "node" } });
   expect((await adapter.checkReady(f.binding)).ready).toBe(kind === "ready-at-shell");
+});
+it("a wall-clock step doesn't end the native identity wait before the guest answers", async () => {
+  const f = await fixture(), wall = stepWallClock(31_000);
+  let identityReads = 0;
+  const prepared = f.guest.getMockImplementation()!;
+  f.guest.mockImplementation(async (binding, args) => {
+    if (args[0] === "--identity" && ++identityReads === 1) { wall.step(); throw new Error("guest identity not up yet"); }
+    return prepared(binding, args);
+  });
+  expect((await f.startup.launch(f.binding, {}, f.tmux)).ok).toBe(true);
+  expect(identityReads).toBe(2);
 });
 it("passes generated first input through verified guest files and execs the short viewer command", async () => {
   const f = await fixture();

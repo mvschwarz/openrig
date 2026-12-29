@@ -232,8 +232,9 @@ daemon applies the same eight-day bound to any sender.
 The event marks the Claude provider pool as limited and preserves a current
 `agentActivity.reason` of `usage_limit` over a cached idle reading. It does not
 count as a request for human input; a newer permission prompt still takes
-precedence in the seat's activity display. Conflicting seat windows retain the
-existing `explicit_unknown` host diagnosis.
+precedence in the seat's activity display. Current readings whose windows
+conflict retain the existing `explicit_unknown` host diagnosis; an old reading
+no longer causes one.
 
 Pending work handled by the wake ladder uses the existing local Claude pool
 (the one-account-per-host assumption), with separate pools for seats that

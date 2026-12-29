@@ -77,8 +77,9 @@ describe("auto-mode startup content requires the launched Claude identity", () =
       ok: good, content: good ? [{ kind: "content", text: payload }] : [], submit: good ? [{ kind: "submit", keys: ["Enter"] }] : [],
     });
     // Readiness brackets content; the completion identity observation takes a fresh pair too, and so does the launch's
-    // own record of what it started (#3766).
-    if (good && !resumes) expect(listProcesses).toHaveBeenCalledTimes(8);
+    // own record of what it started (#3766). The content's own check that the agent hasn't exited to its shell reads the
+    // table once more, as tmux names the launch script's shell in front.
+    if (good && !resumes) expect(listProcesses).toHaveBeenCalledTimes(9);
     // #3766 slice 03: a managed launch passes on the launcher it selected (the PATH `claude`), not only the file it froze,
     // and that is what the launch's record names.
     if (good && isNative) expect(sessionRegistry.claudeLaunch(session.id)).toMatchObject({ launcher: "/fixture/.local/bin/claude", by: "startup" });
