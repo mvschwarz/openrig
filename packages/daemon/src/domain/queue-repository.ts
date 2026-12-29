@@ -7612,7 +7612,11 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     if (isBlockerLive(currentState)) return null;
     const transitions = this.transitionLog.listForQitem(qitemId);
     let closing = null;
-    for (let i = transitions.length - 1; i >= 0 && transitions[i]!.state === currentState; i--) closing = transitions[i]!;
+    let i = transitions.length - 1;
+    for (; i >= 0 && transitions[i]!.state === currentState; i--) closing = transitions[i]!;
+    // A history containing only late notes does not establish who closed the work. A closure record or an observed
+    // boundary from another state does; do not credit the first surviving note's writer when that boundary is missing.
+    if (closing && closing.closureReason === null && i < 0) return null;
     return closing;
   }
 
@@ -11295,16 +11299,18 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
       || !row.closure_target || (row.closure_reason !== "handed_off_to"
         && !(row.closure_reason === "superseded" && row.closure_target.startsWith("qitem-")))) return undefined;
     const target = row.closure_target;
+    const foreignTarget = /^qitem-[^@]+@[^@]+$/.test(target);
+    let checkIncomplete = false;
     try {
       if (row.closure_reason === "superseded"
         ? this.db.prepare("SELECT 1 FROM queue_items WHERE qitem_id = ?").get(target)
         : hasLinkedSuccessor(this.db, row.qitem_id, target)) return undefined;
     } catch {
-      // Optional reporting must not fail a close that has already committed,
-      // or describe an unavailable lookup as proof of a missing local row.
-      return undefined;
+      // Optional reporting must not fail a close that has already committed, or describe an
+      // unavailable lookup as proof of a missing local row. A supersession says the check didn't finish.
+      if (row.closure_reason !== "superseded") return undefined;
+      checkIncomplete = true;
     }
-    const foreignTarget = /^qitem-[^@]+@[^@]+$/.test(target);
     // #3269: a successor the target answered with under its own id is recorded as custody-verified on the source.
     let verified = false;
     try {
@@ -11322,8 +11328,10 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
       reason: "no-live-local-successor",
       message: row.closure_reason === "superseded"
         ? `Successor custody for '${target}' is unverified on this daemon: ${foreignTarget
-          ? "the recorded successor is on another host; read it there"
-          : "no local row with this ID was found; reconcile the recorded successor by ID"}. This row records supersession, not proof of transfer or pickup.`
+          ? "the recorded successor is on another host and was not checked here; read it there"
+          : checkIncomplete
+            ? "the local lookup for this ID could not be completed, so its presence is unknown; check it again by ID"
+            : "this host has no row with this ID. An ID without @host is read as this host's: check it for a typo, or, for a successor on another host, record it as <id>@<host>"}. This row records supersession, not proof of transfer or pickup.`
         : foreignTarget
         ? `Successor custody for '${target}' is unverified on this daemon: the successor is named on that host, and this daemon cannot read its custody. This closure records a handoff claim, not proof of transfer or pickup. Use 'rig queue handoff' or 'handoff-and-complete' with '--to <seat@rig>'; add '--host <registered-host>' for another host instead of manually closing to the successor ID; a local handoff is atomic, across hosts the successor is created first and the source closed after, and an uncertain result is reconciled by its exact id, since re-running the same handoff is idempotent.`
         : `Successor custody for '${target}' is unverified on this daemon: no local row with this source's lineage was found. A successor may exist on another host. This closure records a handoff claim, not proof of transfer or pickup; reconcile the successor by ID. Use 'rig queue handoff' or 'handoff-and-complete' with '--to <seat@rig>'; add '--host <registered-host>' for another host instead of manually closing to the successor ID; a local handoff is atomic, across hosts the successor is created first and the source closed after, and an uncertain result is reconciled by its exact id, since re-running the same handoff is idempotent.`,

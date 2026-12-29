@@ -67,3 +67,25 @@ test("another computer's agents say where they run: its person's name for it, el
   assert.match(tree, /Other computers .*Advisor Mac mini .*dev-build another computer/);
   assert.doesNotMatch(tree.slice(tree.indexOf("Other computers")), /\bOpenRig\b/, "never the app's name as a place");
 });
+
+test("an agent's group can come from its network: a coding project's session sits with the coding agents in the list and the tree", async () => {
+  const { groupOf, GROUPS } = await import("../web/kit/topology.mjs");
+  assert.equal(groupOf({ app: "claude", group: "coding" }), "coding");
+  assert.equal(groupOf({ app: "claude" }), "chat", "no group: its app's");
+  assert.equal(groupOf({ app: "claude", group: "somewhere" }), "chat", "a group that isn't one of the five: its app's");
+  assert.deepEqual([...GROUPS], ["chat", "coding", "personal", "elsewhere", "internet"]);
+  const net = { network: { id: "netg4", name: "OpenRig network" }, agents: [
+    { id: "p1", name: "Claude Code Project 1", app: "claude", group: "coding", lastCallAt: ago(0.2) }, { id: "c1", name: "Trip planner", app: "claude", lastCallAt: ago(0.3) }] };
+  const m = buildModel({ hereName: "Mac mini", agents: MAC, net, owner: false });
+  assert.deepEqual(m.locations.find((l) => l.key === "coding")?.rows.map((r) => r.name), ["Claude Code Project 1"]);
+  assert.deepEqual(m.locations.find((l) => l.key === "chat")?.rows.map((r) => r.name), ["Trip planner"]);
+  const tree = topologyOf(m);
+  assert.deepEqual(tree.nodes.find((n) => n.id === "apps:coding")?.children.map((c) => c.name), ["Claude Code Project 1"]);
+  assert.deepEqual(tree.nodes.find((n) => n.id === "apps:chat")?.children.map((c) => c.name), ["Trip planner"]);
+});
+
+test("a network agent's own page places it by the same rule (its breadcrumb names the group it's listed in)", async () => {
+  const fs = await import("node:fs");
+  const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
+  assert.match(src.slice(src.indexOf("function networkAgent(")), /where = groupOf\(\{ app: app\?\.id \?\? a\.app \?\? null, group: a\.group \}\)/);
+});
