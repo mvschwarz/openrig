@@ -49,6 +49,8 @@ interface Seat {
   name: string; run: (...a: string[]) => Promise<string>; file: string; store: TranscriptStore; svc: SeatStructuralActivityService;
   // end of the last real rotation (1000-line) and structural (20-line) capture
   lastEnd: { rotation: number; structural: number }; listings: { live: number; max: number }; failCaptures: { on: boolean };
+  // captures that reached tmux and haven't returned yet
+  inFlight: { rotation: number; structural: number };
   rotationCalls: { all: number; failed: number };
   // every structural sweep that ran (a timer tick that found one in flight is not a sweep), with the verdict it left
   sweeps: Array<{ at: number; end: number; obs: string | null }>;
@@ -67,6 +69,7 @@ async function seat(name: string, opts: { history: number; screen: string; listi
   const lastEnd = { rotation: 0, structural: 0 };
   const listings = { live: 0, max: 0 };
   const failCaptures = { on: false };
+  const inFlight = { rotation: 0, structural: 0 };
   const rotationCalls = { all: 0, failed: 0 };
   const adapter = new TmuxAdapter(async () => { throw new Error("argv only"); }, undefined, async (argv) => {
     const args = argv.slice(1);
@@ -75,6 +78,8 @@ async function seat(name: string, opts: { history: number; screen: string; listi
     if (capture && failCaptures.on) { if (args.includes("-1000")) rotationCalls.failed += 1; throw new Error("injected capture failure"); }
     const listing = args[0] === "list-windows";
     if (listing) { listings.live += 1; listings.max = Math.max(listings.max, listings.live); }
+    const kind = capture ? (args.includes("-1000") ? "rotation" : "structural") : null;
+    if (kind) inFlight[kind] += 1;
     try {
       // The delay is a real child: the listing stays a live process for its whole duration.
       const out = listing && opts.listingDelayS
@@ -83,7 +88,7 @@ async function seat(name: string, opts: { history: number; screen: string; listi
       if (capture) lastEnd[args.includes("-1000") ? "rotation" : "structural"] = Date.now();
       if (capture && args.includes("-1000") && opts.rotationResultDelayMs) await wait(opts.rotationResultDelayMs);
       return out;
-    } finally { if (listing) listings.live -= 1; }
+    } finally { if (listing) listings.live -= 1; if (kind) inFlight[kind] -= 1; }
   });
   if (opts.noActivityHints) Object.defineProperty(adapter, "readAllSessionWindowActivity", { value: undefined });
   await run("new-session", "-d", "-s", name, "-x", "100", "-y", "20", "sh", "-c", `${opts.screen}; exec sleep 100000`);
@@ -121,7 +126,7 @@ async function seat(name: string, opts: { history: number; screen: string; listi
   });
   svc.start(db, 1000);
   return {
-    name, run, file, store, svc, lastEnd, listings, failCaptures, rotationCalls, sweeps, ticks,
+    name, run, file, store, svc, lastEnd, listings, failCaptures, inFlight, rotationCalls, sweeps, ticks,
     done: async () => { svc.stop(); stopTranscriptRotation(name); await run("kill-server").catch(() => {}); db.close(); rmSync(root, { recursive: true, force: true }); },
   };
 }
@@ -267,9 +272,13 @@ describe.skipIf(!nativeAvailable).concurrent("silent text changes on an idle sea
     const s = await seat(`fail${how.length}-s@r`, { history: 2000, screen: PROMPT });
     seats.push(s);
     await wait(9000);
-    const lastStructural = s.lastEnd.structural, lastRotation = s.lastEnd.rotation;
     await act(s);
     const t0 = Date.now();
+    // The seat's last real captures, read once the failure is in effect and every capture that reached tmux before it has
+    // returned. One that finished after an earlier read is still a real capture, and ingest is honestly live for the stale
+    // window after it. A capture that starts after the failure fails, and never moves these.
+    await vi.waitFor(() => expect(s.inFlight.rotation + s.inFlight.structural).toBe(0), { timeout: 20_000, interval: 10 });
+    const lastStructural = s.lastEnd.structural, lastRotation = s.lastEnd.rotation;
     // Each reader notices at its next capture: every due one on a tree that reads them all, the full read on one that
     // skips quiet panes. Counted from when that capture is due.
     const sweep = await nth(s.sweeps, Math.max(t0, lastStructural + FULL_READ_MS), 2);
@@ -283,7 +292,8 @@ describe.skipIf(!nativeAvailable).concurrent("silent text changes on an idle sea
     record(row);
     expect(row.verdictDroppedAtSweep, "verdict dropped by the end of the second sweep once a capture is due").toBe(true);
     expect(row.rotationFailedAtTick, `rotation failed by tick ${TRANSCRIPT_TICKS} once a capture is due`).toBe(true);
-    expect(row.ingestStaleAtTick, "ingest not live once the last capture is past the stale window").toBe(true);
+    expect(row.ingestStaleAtTick, `ingest not live once the last capture is past the stale window: ${JSON.stringify({
+      health: staleTick?.health ?? null, lastRotation, t0, staleTickAt: staleTick?.at ?? null })}`).toBe(true);
   }, WAIT_MS + 50_000);
 
   it("list-windows delayed 8 s: one listing alive at a time, captures carry on", async () => {
