@@ -101,11 +101,16 @@ escalates to whoever holds that address then; edit the spec to use the new name 
 Returns from another host addressed as `old@rig@thishost` can still land at the old name. Update those senders' return
 routes through their owning host; local rename does not rewrite another host's configuration.
 
-If an open notice about waiting work can no longer be read as a list, it can close too early after its creator was renamed.
-The work itself stays and can get a new notice when it has waited long enough.
+If an open notice about waiting work can no longer be read as a list and its recorded creator name was released,
+the notice stays open: its rows cannot be identified safely. Repair its list before expecting automatic resolution.
 
-An open notice about unreachable work stays with its owner when its rows have different creators after a rename and the
-owner's rig still exists; only count changes are recorded. A new notice goes to a reachable recovery agent or operator.
+An MCP token-file request already in flight keeps the seat name it resolved before the rename. The updated grant
+applies to later requests; it does not rebind a request already running under the earlier name.
+
+A restore that maps a saved seat onto a different node after a rename can use the saved seat's skill-storage identity.
+Inspect the mapped seat's skill loadout before using it; rename does not reconcile that cross-node mapping.
+
+A stream item written after a rename with an older timestamp can remain hidden from the renamed reader.
 
 To return to the earlier name, stop the renamed seat and run a new preview and rename in the opposite direction.
 The earlier name must be free. If another seat has taken it, choose another free name or resolve that seat through

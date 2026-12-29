@@ -4392,6 +4392,9 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
         inboundReplyTo: ask.qitemId, nudge: input.nudge, ...identity };
       let created: ReturnType<QueueRepository["createWithinTransaction"]>;
       try {
+        const destination = slackSeatAddress(this.db, "source", ask.qitemId, ask.sourceSession);
+        if (destination === null) return { qitemId, created: false };
+        create.destinationSession = destination;
         created = this.createWithinTransaction(create);
       } catch (error) {
         // The asker's rig isn't known here: no progress line can go back, and the step stays recorded on the ask (the full answer is kept

@@ -12,7 +12,7 @@ type SettingKey = typeof HOST_SEAT_SETTINGS[number];
 type Reference = { key: string; from: string; to: string };
 export type SeatRenameConfigMove =
   | (Reference & { kind: "setting"; key: SettingKey; file: string; source: "file" | "default" })
-  | (Reference & { kind: "slack"; file: string })
+  | (Reference & { kind: "slack"; file: string; previous?: SlackConnectorConfig })
   | (Reference & { kind: "gateway" });
 export type GatewaySeatRenameMove = Extract<SeatRenameConfigMove, { kind: "gateway" }>;
 export interface SeatRenameConfiguration { moves: SeatRenameConfigMove[]; blocked: string[] }
@@ -70,7 +70,8 @@ export function previewSeatRenameConfiguration(from: string, to: string, opts: {
   }
   const cfg = loadConfig(opts.home, { strict: true });
   try {
-    moves.push(...previewSlackSeatRename(cfg, from, to).map(({ kind: _kind, ...entry }) => ({ ...entry, kind: "slack" as const, file: configPathFor(opts.home) })));
+    moves.push(...previewSlackSeatRename(cfg, from, to).map(({ kind: _kind, ...entry }, index) => ({ ...entry, kind: "slack" as const,
+      file: configPathFor(opts.home), ...(index === 0 ? { previous: cfg } : {}) })));
   } catch (error) { blocked.push(`Slack settings: ${error instanceof Error ? error.message : String(error)}`); }
   try { moves.push(...(opts.liveSlack?.(from, to) ?? [])); }
   catch (error) { blocked.push(`Running Slack gateway: ${error instanceof Error ? error.message : String(error)}`); }
@@ -85,7 +86,11 @@ export function readSeatRenameConfigMove(value: Record<string, unknown>): SeatRe
   const slackKey = /^(inboundDestination|botInbox\.destination|channelMap\[\d+\]\.(match|inbound)|outboundDestinations\[\d+\])$/.test(ref.key);
   if (value.kind === "gateway" && (slackKey || ref.key === "inbound")) return { ...ref, kind: "gateway" };
   if (typeof value.file !== "string" || !isAbsolute(value.file)) throw new Error("Pending seat configuration file is unreadable; nothing launched");
-  if (value.kind === "slack" && slackKey && configPathFor(dirname(value.file)) === value.file) return { ...ref, kind: "slack", file: value.file };
+  if (value.kind === "slack" && slackKey && configPathFor(dirname(value.file)) === value.file) {
+    const previous = value.previous as SlackConnectorConfig | undefined;
+    if (previous !== undefined) validateConfig(previous);
+    return { ...ref, kind: "slack", file: value.file, ...(previous === undefined ? {} : { previous }) };
+  }
   const key = HOST_SEAT_SETTINGS.find(key => key === ref.key);
   if (value.kind === "setting" && key && (value.source === "file" || value.source === "default"))
     return { ...ref, key, kind: "setting", file: value.file, source: value.source };
@@ -97,7 +102,15 @@ export function applySeatRenameConfigMove(move: SeatRenameConfigMove, from: stri
   operatorBinding?: (from: string, resolved: string) => void): void {
   if (move.kind === "gateway") { gateway?.(move); return; } // No live wire: its next construction reads the carried native files.
   if (move.kind === "slack") {
-    const home = dirname(move.file), cfg = loadConfig(home, { strict: true });
+    const home = dirname(move.file);
+    let cfg: SlackConnectorConfig;
+    try { cfg = loadConfig(home, { strict: true }); }
+    catch (error) {
+      // The journal commits before the native in-place save. Only malformed JSON can be its partial write;
+      // unreadable files and valid later edits still use the ordinary strict/native behavior.
+      if (!(error instanceof Error && error.cause instanceof SyntaxError) || !move.previous) throw error;
+      cfg = structuredClone(move.previous);
+    }
     if (applySlackSeatRename(cfg, { from, to })) {
       checkSlackSave(cfg, home);
       saveConfig(cfg, home);

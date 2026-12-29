@@ -137,6 +137,31 @@ describe("the native rename API", () => {
       outboundDestinations:[destination,"dev-peer@demo"]});
   });
 
+  it.each(["ordinary", "symlink", "hardlink"])("recovers an interrupted real Slack save without replacing its %s file", async kind => {
+    saveConfig({ ...DEFAULT_CONFIG, inboundDestination: source, sourceLabel: "kept label" }, home);
+    const file = configPathFor(home), linked = join(home, "linked-slack.json");
+    if (kind === "symlink") { fs.renameSync(file, linked); fs.symlinkSync(linked, file); }
+    if (kind === "hardlink") fs.linkSync(file, linked);
+    fs.chmodSync(file, 0o640);
+    const before = fs.statSync(file), write = fs.writeFileSync;
+    const fault = vi.spyOn(fs, "writeFileSync").mockImplementation((...args) => {
+      if (args[0] === file) { write(file, '{"inboundDestination":'); throw new Error("interrupted real Slack save"); }
+      return write(...args);
+    });
+    const body = { source, to: "build.maker", renameId: "interrupted-slack", reason: "role", operator: "owner@demo" };
+    expect((await request(body)).status).toBe(409);
+    expect(db.prepare("SELECT path_moves_pending FROM seat_renames WHERE rename_id=?").get(body.renameId)).toEqual({ path_moves_pending: 1 });
+    expect(() => loadConfig(home, { strict: true })).toThrow();
+    fault.mockRestore();
+    expect((await request(body)).status).toBe(200);
+    expect(loadConfig(home, { strict: true })).toMatchObject({ inboundDestination: destination, sourceLabel: "kept label" });
+    const after = fs.statSync(file);
+    expect([after.ino, after.dev, after.mode]).toEqual([before.ino, before.dev, before.mode]);
+    if (kind === "symlink") expect(fs.lstatSync(file).isSymbolicLink()).toBe(true);
+    if (kind !== "ordinary") expect(fs.readFileSync(linked, "utf8")).toBe(fs.readFileSync(file, "utf8"));
+    expect(db.prepare("SELECT path_moves_pending FROM seat_renames WHERE rename_id=?").get(body.renameId)).toEqual({ path_moves_pending: 0 });
+  });
+
   it.each(["collision", "newer map field", "newer reactions", "newer unfurl"])("refuses unsavable Slack changes before committing: %s", async kind => {
     const cfg = { ...DEFAULT_CONFIG, inboundDestination: source,
       channelMap: [{ match: source, channel: "C1" }, ...(kind === "collision" ? [{ match: destination, channel: "C2" }] : [])],

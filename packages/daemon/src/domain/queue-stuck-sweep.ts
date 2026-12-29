@@ -2872,6 +2872,9 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         // unreadable tags), it carries every unresolved row.
         const readable = backlogRowsOf(last.body);
         const onlyFrom = markedCreator(last.tags); // Already-resolved notice metadata; never reinterpret it as a creator row.
+        // A released creator spelling no longer identifies one seat. An unreadable list cannot prove which
+        // rows this notice stood for; keep its custody until the list can be repaired rather than call it resolved.
+        if (readable === null && onlyFrom !== null && unattributedSessionAddress(deps.db, onlyFrom) === null) continue;
         const stoodFor = readable ?? new Set((deps.db.prepare(`SELECT qitem_id AS qitemId, source_session AS sourceSession FROM queue_items WHERE destination_session = ?
             AND state = 'pending' AND claimed_at IS NULL
             AND NOT (json_valid(tags) AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?))`)
@@ -3229,10 +3232,10 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       if (openNotice) {
         const noticeRow = indexed(() => deps.queueRepo.getById(openNotice.qitemId, { waiting: false }));
         if (noticeRow && ["pending", "in-progress", "blocked"].includes(noticeRow.state)) {
+          const target = unreachableNoticeTarget(group.destination, group.creator);
           const creatorChanged = unattributedSessionAddress(deps.db, group.source) === null
-            && reachableNoticeTarget(group.creator, group.destination)
-            && (!noticeRow.handedOffFrom || noticeRow.sourceSession === "stuck-sweep@system")
-            && noticeRow.destinationSession !== group.creator && !isHumanTarget(noticeRow.destinationSession)
+            && target !== null && !noticeRow.handedOffFrom
+            && noticeRow.destinationSession !== target && !isHumanTarget(noticeRow.destinationSession)
             && ![(deps.resolveRecoveryAgentSeat ?? resolveRecoveryAgentSeat)(), (deps.resolveOperatorSeat ?? resolveOperatorSeat)()]
               .includes(noticeRow.destinationSession);
           if (noticeRow.state === "pending" && !noticeRow.claimedAt

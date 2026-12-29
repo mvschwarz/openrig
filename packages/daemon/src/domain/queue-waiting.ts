@@ -26,7 +26,7 @@ export { reusedStatement };
  * The existing (qitem_id, transition_id) index serves both newest-first reads
  * and predecessor lookups; no history-wide window is needed. A long excluded tail still has to be visited. */
 function meaningfulTransitionPredicate(hasWakes: boolean, includeIntakeUpdates = false): string {
-  return `(t.actor_session NOT IN ('watchdog@system', 'wake-ladder@system', 'daemon@kernel', 'daemon@system')
+  return `(t.actor_session NOT IN ('watchdog@system', 'wake-ladder@system', 'daemon@kernel', 'daemon@system', 'system:seat-rename')
     ${includeIntakeUpdates ? `OR (t.actor_session = 'daemon@kernel'
       AND t.transition_note GLOB 'Stream observation added: *'
       AND EXISTS (SELECT 1 FROM queue_items q, json_each(q.tags) tag

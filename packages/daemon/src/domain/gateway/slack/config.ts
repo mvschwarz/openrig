@@ -137,7 +137,7 @@ export function loadConfig(home?: string, opts: { strict?: boolean } = {}): Slac
     raw = JSON.parse(fs.readFileSync(p, "utf8")) as Partial<SlackConnectorConfig> & { alertTag?: unknown };
   } catch (error) {
     if (opts.strict && (error as NodeJS.ErrnoException).code !== "ENOENT") {
-      throw new Error(`Cannot inspect Slack settings at ${p}; repair or make that file readable before renaming a seat`);
+      throw new Error(`Cannot inspect Slack settings at ${p}; repair or make that file readable before renaming a seat`, { cause: error });
     }
     return { ...DEFAULT_CONFIG };
   }
