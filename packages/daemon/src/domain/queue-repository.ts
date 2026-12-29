@@ -7184,7 +7184,9 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
         try {
           this.db.transaction(() => this.stageWakeIntent(noticeId, OPENRIG_SENDER, asker, sideEffectProvenance(input.identityProvenance ?? null), undefined, "openrig"))();
           held = this.outbox.getById(`${WAKE_INTENT_PREFIX}${noticeId}`)?.deliveryState === "retained";
-          if (!held) this.deliverWakeIntentAfterCommit(`${WAKE_INTENT_PREFIX}${noticeId}`);
+          // A held wake goes the same way: delivery types nothing for it and records its held receipt on the notice row
+          // (`retained:typing_guard`), which tells it apart from a stuck row.
+          this.deliverWakeIntentAfterCommit(`${WAKE_INTENT_PREFIX}${noticeId}`);
         } catch (err) {
           why = err instanceof Error ? err.message : String(err);
           this.recordNudgeAttempt(noticeId, `${WAKE_NOT_RETAINED}${why}`);

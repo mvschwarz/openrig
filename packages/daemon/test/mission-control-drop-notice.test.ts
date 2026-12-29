@@ -60,6 +60,11 @@ describe("a mission-control drop tells the asker", () => {
     expect(result.notifyResult).toMatch(/^asker-notice-held:qitem-dropped-[0-9a-f]+$/);
     const noticeId = String(result.notifyResult).replace("asker-notice-held:", "");
     expect(db.prepare("SELECT delivery_state FROM outbox_entries WHERE outbox_id = ?").get(`wake-intent-${noticeId}`)).toEqual({ delivery_state: "retained" });
+    // The held wake's receipt is on the notice row, as for any wake the guard holds, once the after-commit delivery has run:
+    // nothing is typed, and the row reads as held at the seat (which the stuck sweep leaves alone), not as stuck.
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(db.prepare("SELECT last_nudge_result FROM queue_items WHERE qitem_id = ?").get(noticeId)).toEqual({ last_nudge_result: "retained:typing_guard" });
+    expect(queueRepo.waitingView(noticeId)?.nextBackstop).toMatchObject({ mechanism: "held by the seat's typing guard", held: true });
   });
 
   it("a notice whose wake can't be staged is written but not woken: said in the result and on the dropped row, never as told", async () => {
