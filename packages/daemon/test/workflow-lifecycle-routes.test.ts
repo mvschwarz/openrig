@@ -345,15 +345,21 @@ describe("S06 lifecycle HTTP surface", () => {
     const failed = await failedBranches(1);
     const occurrenceId = failed.occurrences[0]!;
     const realList = runtime.instanceStore.listFailureOccurrences.bind(runtime.instanceStore);
+    const resolveSpy = vi.spyOn(runtime.instanceStore, "resolveFailureOccurrence");
     let afterWinner: ReturnType<typeof recoveryRows> | undefined;
-    vi.spyOn(runtime.instanceStore, "listFailureOccurrences").mockImplementationOnce((id, status) => {
-      const stale = realList(id, status);
-      // Commit the winning resolution before the losing resume starts its transaction.
-      db.prepare(
-        `UPDATE workflow_failure_occurrences SET status = 'resolved' WHERE instance_id = ? AND occurrence_id = ?`,
-      ).run(id, occurrenceId);
-      afterWinner = recoveryRows();
-      return stale;
+    let reads = 0;
+    vi.spyOn(runtime.instanceStore, "listFailureOccurrences").mockImplementation((id, status) => {
+      reads += 1;
+      const rows = realList(id, status);
+      if (reads === 2) {
+        // Commit the winning resolution after resumeFailureOccurrence's pre-check read
+        // and before the losing transaction executes resolveFailureOccurrence().
+        db.prepare(
+          `UPDATE workflow_failure_occurrences SET status = 'resolved' WHERE instance_id = ? AND occurrence_id = ?`,
+        ).run(id, occurrenceId);
+        afterWinner = recoveryRows();
+      }
+      return rows;
     });
     try {
       const res = await app.request(`/api/workflow/${failed.instanceId}/resume`, {
@@ -361,6 +367,7 @@ describe("S06 lifecycle HTTP surface", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ occurrenceId, actorSession: "orch@rig", decision: "retry" }),
       });
+      expect(resolveSpy).toHaveBeenCalledTimes(1);
       expect(res.status).toBe(409);
       expect(await res.json()).toMatchObject({
         error: "failure_occurrence_not_unresolved",
