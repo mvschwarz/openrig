@@ -99,6 +99,7 @@ import {
   planMissionMembershipSetActive,
   type MissionCompositionEdit,
 } from "../lib/scope/mission-composition.js";
+import { isPlaceholderOnlyBlock } from "../lib/scope/scaffold-placeholder.js";
 
 // ---------------------------------------------------------------------
 // Shared helpers
@@ -2651,13 +2652,14 @@ function ensureCurrentSpec(dir: string, nodePath: string | null, fallbackName: s
 function ensureConventionFrontmatter(specPath: string, fallbackName: string): void {
   const content = fs.readFileSync(specPath, "utf8");
   const { frontmatter, body } = splitFrontmatter(content);
-  const h2Intent = /^## Intent\s*\n+([\s\S]*?)(?=\n## |$)/m.exec(body)?.[1]?.trim();
+  const h2Intent = /^## Intent[ \t]*\r?\n([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(body)?.[1]?.trim();
   const h1 = /^#\s+(.+)$/m.exec(body)?.[1]?.trim();
   const updates: Record<string, unknown> = {};
   if (!(typeof frontmatter.intent === "string" && frontmatter.intent.trim().length > 0)) {
     preserveMalformedFrontmatterValue(frontmatter, updates, "intent");
-    updates.intent = h2Intent && !/^\[.*\]$/.test(h2Intent)
-      ? h2Intent
+    // One line: the slice indexer reads every frontmatter line, indented ones too, as its own field.
+    updates.intent = h2Intent && !isPlaceholderOnlyBlock(h2Intent)
+      ? h2Intent.replace(/\s+/g, " ")
       : h1 ?? titleFromSlug(fallbackName.replace(/^\d+-/, ""));
   }
   if (!Array.isArray(frontmatter.depends_on)) {
