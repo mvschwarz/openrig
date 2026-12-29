@@ -37,7 +37,7 @@ async function listen(server: http.Server, protocol = "http:"): Promise<string> 
   return `${protocol}//127.0.0.1:${address.port}`;
 }
 
-async function fixture(mode: "allow" | "deny" | "deny-html" | "hang-connect" | "hang-health" = "allow", tlsMode: "none" | "target" | "both" = "none") {
+async function fixture(mode: "allow" | "deny" | "deny-html" | "hang-connect" | "hang-health" | "truncate-on-close" = "allow", tlsMode: "none" | "target" | "both" = "none") {
   let tlsOptions: https.ServerOptions | undefined;
   let ca: string | undefined;
   if (tlsMode !== "none") {
@@ -66,6 +66,11 @@ async function fixture(mode: "allow" | "deny" | "deny-html" | "hang-connect" | "
       return;
     }
     if (req.url === "/hang") return;
+    if (req.url === "/large") {
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ items: Array.from({ length: 500 }, (_, i) => `fixture-item-${i}-${"x".repeat(40)}`) }));
+      return;
+    }
     if (req.url === "/stream") {
       res.writeHead(200, { "Content-Type": "text/event-stream" });
       res.write("data: first\n\n");
@@ -107,6 +112,24 @@ async function fixture(mode: "allow" | "deny" | "deny-html" | "hang-connect" | "
     const upstream = net.connect(Number(url.port), url.hostname, () => {
       client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
       if (head.length) upstream.write(head);
+      if (mode === "truncate-on-close") {
+        // Like the Claude Code sandbox proxy (#4969): once the daemon closes its end of the tunnel, only the first
+        // 8192 bytes reach the client. An open tunnel relays the whole response.
+        client.pipe(upstream);
+        let pending = Buffer.alloc(0);
+        let sent = 0;
+        let flush: NodeJS.Timeout | undefined;
+        upstream.on("data", (chunk: Buffer) => {
+          pending = Buffer.concat([pending, chunk]);
+          clearTimeout(flush);
+          flush = setTimeout(() => { sent += pending.length; client.write(pending); pending = Buffer.alloc(0); }, 50);
+        });
+        upstream.once("end", () => {
+          clearTimeout(flush);
+          client.end(pending.subarray(0, Math.max(0, 8192 - sent)));
+        });
+        return;
+      }
       client.pipe(upstream).pipe(client);
     });
     tunnels.add(upstream);
@@ -253,6 +276,17 @@ describe("daemon requests through the sandbox's supplied HTTP proxy", () => {
     await expect.poll(() => f.tunnels.size).toBe(0);
     expect(f.requests).toHaveLength(1);
     expect(f.connects).toHaveLength(1);
+  });
+
+  // #4969: a proxy that relays only 8 KiB of a tunnel the daemon closed must not cut a larger response.
+  it.each([5_000, 405_000])("reads a response over 8 KiB whole through a proxy that truncates closed tunnels at %i ms", async (timeoutMs) => {
+    const f = await fixture("truncate-on-close");
+    f.configure();
+    const result = await new DaemonClient(f.target, { timeoutMs }).get<{ items: string[] }>("/large");
+    expect(result.data.items).toHaveLength(500);
+    expect(f.requests).toHaveLength(1);
+    expect(f.connects).toHaveLength(1);
+    await expect.poll(() => f.tunnels.size).toBe(0);
   });
 
   it.each([5_000, 405_000].flatMap(timeoutMs => (["deny", "deny-html"] as const)

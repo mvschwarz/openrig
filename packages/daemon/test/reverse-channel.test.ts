@@ -42,9 +42,13 @@ const until = async (cond: () => boolean, ms = 5_000) => {
 };
 
 // ---- the peer's own daemon (stand-in) ----
-interface PeerCall { method: string; path: string; authorization?: string; session?: string; relay?: string; body?: Record<string, unknown> }
+interface PeerCall { method: string; path: string; authorization?: string; session?: string; relay?: string; provenance?: string; by?: string;
+  range?: string; body?: Record<string, unknown> }
 const peerCalls: PeerCall[] = [];
+/** The peer's shared-folder conflict answer, which must come back to the home's caller byte for byte. */
+const PEER_CONFLICT = '{"ok":false,"conflict":true,"content":"peer words\\n","mtime":1797200009999}';
 let holdSend: Promise<void> | null = null;
+let holdWrite: Promise<void> | null = null;
 let holdRead: Promise<void> | null = null;
 async function peerDaemon(): Promise<number> {
   const app = new Hono();
@@ -52,7 +56,8 @@ async function peerDaemon(): Promise<number> {
   app.use("*", async (c, next) => {
     const body = c.req.method === "POST" ? await c.req.raw.clone().json().catch(() => undefined) as Record<string, unknown> : undefined;
     peerCalls.push({ method: c.req.method, path: c.req.url.replace(/^https?:\/\/[^/]+/, ""), authorization: c.req.header("authorization"),
-      session: c.req.header("x-openrig-session"), relay: c.req.header("x-openrig-relay"), body });
+      session: c.req.header("x-openrig-session"), relay: c.req.header("x-openrig-relay"), provenance: c.req.header("x-openrig-provenance"),
+      by: c.req.header("x-openrig-by"), range: c.req.header("range"), body });
     if (c.req.header("authorization") !== `Bearer ${PEER_LOCAL_TOKEN}`) return c.json({ error: "unauthorized" }, 401);
     await next();
   });
@@ -60,7 +65,17 @@ async function peerDaemon(): Promise<number> {
   app.get("/api/queue/list", (c) => c.json({ rows: [{ qitemId: "q1", destinationSession: c.req.query("destinationSession") }] }, 200,
     { "X-OpenRig-Limit": c.req.query("limit") ?? "", "X-OpenRig-Truncated": "true" }));
   app.get("/api/admin-only", (c) => c.json({ secret: "should never cross" }));
-  app.get("/api/files/asset", () => new Response(PNG_BYTES, { headers: { "content-type": "image/png" } }));
+  app.get("/api/files/asset", (c) => {
+    const m = /^bytes=(\d+)-(\d+)$/.exec(c.req.header("range") ?? "");
+    if (!m) return new Response(PNG_BYTES, { headers: { "content-type": "image/png", "accept-ranges": "bytes" } });
+    const [start, end] = [Number(m[1]), Number(m[2])];
+    return new Response(PNG_BYTES.subarray(start, end + 1), { status: 206,
+      headers: { "content-type": "image/png", "accept-ranges": "bytes", "content-range": `bytes ${start}-${end}/${PNG_BYTES.length}` } });
+  });
+  app.post("/api/files/write", async () => {
+    if (holdWrite) await holdWrite;
+    return new Response(PEER_CONFLICT, { status: 409, headers: { "content-type": "application/json" } });
+  });
   app.post("/api/transport/send", async (c) => {
     if (holdSend) await holdSend;
     const body = await c.req.json() as { session: string };
@@ -143,7 +158,7 @@ beforeAll(async () => {
 });
 afterAll(async () => { dialer?.abort(); for (const s of servers) s.close(); setSelfHostId(null); });
 afterEach(async () => {
-  holdSend = null; holdRead = null; refuseDials = false;
+  holdSend = null; holdRead = null; holdWrite = null; refuseDials = false;
   await stopDialer().catch(() => {});
   // The home never dialed the peer: the only outbound call it may make is to the ordinary http host.
   expect(homeDialsOut.filter((u) => new URL(u).host !== "vps.test:7433")).toEqual([]);
@@ -193,6 +208,52 @@ describe("reverse channel: what rides it", () => {
     expect(Buffer.from(await image.arrayBuffer()).equals(PNG_BYTES)).toBe(true);
     const ps = await via(`${reverseHostUrl("mini")}/api/ps`, { headers: { authorization: `Bearer ${LINK_TOKEN}` } });
     expect(await ps.json()).toEqual([{ rigId: "peer-rig", name: "peer-rig", nodeCount: 2 }]);
+  });
+
+  it("a save to the peer's shared folder rides the channel with its stamp and person, and the peer's 409 comes back unchanged", async () => {
+    startDialer();
+    await until(() => hub.isConnected("mini"));
+    const by = '{"person":"pat"}';
+    const res = await home("/api/files/write?host=mini", { method: "POST",
+      headers: { "Content-Type": "application/json", "X-OpenRig-Session": "lead@lab", "x-openrig-by": by },
+      body: JSON.stringify({ root: "writing", path: "a.md", content: "words from b", baseMtime: 1 }) });
+    expect(res.status).toBe(409);
+    expect(await res.text()).toBe(PEER_CONFLICT);
+    const call = peerCalls.find((c) => c.path === "/api/files/write")!;
+    // The provenance crosses too, so the peer records relay:v1 rather than downgrading the actor to a claim.
+    expect(call).toMatchObject({ method: "POST", authorization: `Bearer ${PEER_LOCAL_TOKEN}`, session: "lead@lab", relay: "host-home",
+      provenance: "transport:v1", by });
+    expect(call.body).toEqual({ root: "writing", path: "a.md", content: "words from b", baseMtime: 1 });
+  });
+
+  it("a file's raw bytes through the home's edge: identical bytes, whole and as a range", async () => {
+    startDialer();
+    await until(() => hub.isConnected("mini"));
+    const whole = await home("/api/files/asset?root=r&path=a.png&host=mini");
+    expect(whole.status).toBe(200);
+    expect(whole.headers.get("content-type")).toBe("image/png");
+    expect(Buffer.from(await whole.arrayBuffer()).equals(PNG_BYTES)).toBe(true);
+    const part = await home("/api/files/asset?root=r&path=a.png&host=mini", { headers: { Range: "bytes=8-11" } });
+    expect(part.status).toBe(206);
+    expect(part.headers.get("content-range")).toBe(`bytes 8-11/${PNG_BYTES.length}`);
+    expect(part.headers.get("accept-ranges")).toBe("bytes");
+    expect(Buffer.from(await part.arrayBuffer()).equals(PNG_BYTES.subarray(8, 12))).toBe(true);
+    expect(peerCalls.map((c) => c.range)).toEqual([undefined, "bytes=8-11"]);
+  });
+
+  it("a channel that drops with a save in flight: the save is indeterminate, never 'not saved'", async () => {
+    let release!: () => void;
+    holdWrite = new Promise<void>((r) => { release = r; });
+    startDialer();
+    await until(() => hub.isConnected("mini"));
+    const inFlight = home("/api/files/write?host=mini", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ root: "writing", path: "a.md", content: "x", baseMtime: 1 }) });
+    await until(() => peerCalls.some((c) => c.path === "/api/files/write"));
+    hub.detach("mini", 1012, "simulated drop");
+    const res = await inFlight;
+    expect(res.status).toBe(502);
+    expect(await res.json()).toMatchObject({ error: "remote_write_indeterminate", outcome: "indeterminate", hostId: "mini" });
+    release();
   });
 
   it("an ordinary http host in the same registry still goes out through the ordinary fetch, unchanged", async () => {

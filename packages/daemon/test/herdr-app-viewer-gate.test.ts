@@ -118,6 +118,19 @@ describe.skipIf(!tmuxBin)("the generated herdr-app viewer (real tmux): nothing r
     expect(await cell()).toContain("reopen it with rig terminal open rig:demo");
   }, 30_000);
 
+  // Why OpenRig never takes a gate file back: once the cell has seen it, the writable tile runs and no longer reads it.
+  it("a gate the cell has already seen can't be taken back: removing its file leaves the writable tile taking input", async () => {
+    const gate = join(dir, "n7.shown");
+    await start(viewerArgv(pane(false), "n7", gateAt(gate)));
+    writeFileSync(gate, "");
+    expect(await until(() => tileReady("writable"))).toBe(true);
+    rmSync(gate);
+    await new Promise((r) => setTimeout(r, 1_000));
+    await paste("AFTER-REMOVAL");
+    expect(await until(async () => (await shown()).includes("AFTER-REMOVAL"))).toBe(true);
+    expect(await clients()).toHaveLength(1);
+  }, 30_000);
+
   // The path people use: keys typed in the cell.
   it("typed keys reach the seat after the gate, and keys typed before it never do", async () => {
     const gate = join(dir, "n6.shown");

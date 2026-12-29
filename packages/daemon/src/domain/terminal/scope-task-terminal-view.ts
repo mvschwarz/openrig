@@ -214,6 +214,7 @@ export function readScopedTaskTerminalView(db: Database.Database, view: string, 
     }
     return [key, { count: candidates.length, byMission }] as const;
   }) : []);
+  // A read only, so deferred: it takes no writer (createDb's default reserves one).
   return db.transaction(() => {
     const issues = new Set<string>();
     const selected: Array<{ qitem_id: string; destination_session: string; state: string }> = [];
@@ -265,7 +266,7 @@ export function readScopedTaskTerminalView(db: Database.Database, view: string, 
     selected.sort((a, b) => a.qitem_id.localeCompare(b.qitem_id));
     return projectTaskOwners({ kind, id, name,
       complete: issues.size === 0, issues: [...issues] }, selected, resolveSeat);
-  })();
+  }).deferred();
 }
 
 

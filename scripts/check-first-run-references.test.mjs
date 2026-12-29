@@ -73,6 +73,19 @@ test("template addresses and user paths do not masquerade as concrete references
   assert.equal(result.checked.filter((r) => r.kind === "seat").length, 0);
 });
 
+test("a Markdown link to a Studio or machine path is not a repository file; a missing relative link still fails", async (t) => {
+  const f = fixture(t, "[Demo page](/home/<you>/<project>/index.html)\n[Demo app](/apps/<app>)\n[gone](missing.md)");
+  const result = await checkReferences(f.root, f.scope, f.authority);
+  assert.deepEqual(result.failures.map((r) => [r.kind, r.value]), [["link", "missing.md"]]);
+});
+
+test("a person's address is not a team's seat; a seat on an unknown team still fails", async (t) => {
+  const f = fixture(t, '`human@host` `human@kernel` `ada@external` `dev-build@starter` `dev-build@hostt`');
+  const result = await checkReferences(f.root, f.scope, f.authority);
+  assert.deepEqual(result.failures.map((r) => r.value), ["dev-build@hostt"]);
+  assert.equal(result.checked.filter((r) => r.kind === "seat").length, 1);
+});
+
 test("external workshop is explicitly unchecked, while unknown teams fail", async (t) => {
   const f = fixture(t, '`rig up workshop` `orch-lead@workshop` `rig up workshopp`');
   const result = await checkReferences(f.root, f.scope, f.authority);

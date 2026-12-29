@@ -1,3 +1,4 @@
+import { windowsPowerShell } from "@openrig/daemon/windows-launch";
 import { Command } from "commander";
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -9,6 +10,7 @@ import { processIdentity } from "../local-daemon-owner.js";
 import { getOpenRigHome, readOpenRigEnv } from "../openrig-compat.js";
 import { answerCommand, runAcpAssignment, type AcpQueue } from "../acp/connector.js";
 import { findRunProcesses } from "../acp/run-processes.js";
+import { requestCancel, watchCancelRequest } from "../acp/cancel-request.js";
 import { serveAcpAgent, SESSION_TAG, TeamRefused, type TeamAsk, type TeamConnection, type TeamQueue } from "../acp/agent-server.js";
 import { canonicalRunId } from "./run-id.js";
 import { StreamJsonRpcPeer } from "../acp/json-rpc-stdio.js";
@@ -179,13 +181,21 @@ function readRun(lookupId: string): RunFile | undefined {
 /** A process's start time, the discriminator the CLI already uses for daemon ownership (pids get reused). `ps` from PATH,
  *  as the other process readers use it: the setuid /bin/ps can't run in a sandbox (macOS CI runs a plain copy). */
 export function processStart(pid: number): string | undefined {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
   try {
+    if (process.platform === "win32") {
+      const script = `$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; (Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().ToFileTimeUtc().ToString()`;
+      const output = execFileSync(windowsPowerShell(),
+        ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
+        { encoding: "utf8", windowsHide: true, timeout: 5000, maxBuffer: 64 * 1024, stdio: ["ignore", "pipe", "pipe"] }).trim();
+      return /^\d+$/.test(output) ? output : undefined;
+    }
     return processIdentity(execFileSync("ps", ["-o", "uid=", "-o", "lstart=", "-p", String(pid)], { encoding: "utf8", env: { ...process.env, LC_ALL: "C" } }))?.start;
   } catch { return undefined; }
 }
 
 /** The run is live only while it hasn't ended and its pid is still the process that started it. */
-function liveConnector(run: RunFile): boolean {
+function liveConnector(run: RunFile): run is RunFile & { processStart: string } {
   return !run.endedAt && run.processStart !== undefined && processStart(run.pid) === run.processStart;
 }
 
@@ -252,6 +262,11 @@ Guide: rig context get reference/acp-agents.md`)
         if (interrupts === 1) { console.error("\n[rig acp] cancel requested; Ctrl-C again to detach without waiting"); cancel(); } else detach();
       };
       process.on("SIGINT", onInterrupt);
+      const stopCancelWatch = process.platform === "win32"
+        ? watchCancelRequest(join(runsDir(), `${runId}.cancel.json`), runFile.processStart, () => {
+          console.error("\n[rig acp] cancel requested; waiting for the agent's acknowledgement");
+          cancel();
+        }) : () => {};
       console.error(`[rig acp] run ${runId} for ${qitemId}; cancel with Ctrl-C or rig acp cancel ${runId}`);
       try {
         const outcome = await runAcpAssignment(daemonAcpQueue(client), {
@@ -265,6 +280,7 @@ Guide: rig context get reference/acp-agents.md`)
         console.error(`rig acp run: ${(error as Error).message}`);
         process.exitCode = 1;
       } finally {
+        stopCancelWatch();
         process.removeListener("SIGINT", onInterrupt);
         writeRun({ ...runFile, endedAt: new Date().toISOString() });
       }
@@ -332,7 +348,10 @@ Guide: rig context get reference/acp-agents.md#openrig-as-an-agent-in-acp-apps`)
     .action((runId: string) => {
       const run = readRun(runId);
       if (!run || !liveConnector(run)) { console.error(`No running rig acp run ${runId}`); process.exitCode = 1; return; }
-      process.kill(run.pid, "SIGINT");
+      if (process.platform === "win32") {
+        if (!/^acp-[\w-]+$/.test(run.runId)) { console.error(`Invalid recorded ACP run ID for ${runId}`); process.exitCode = 1; return; }
+        requestCancel(join(runsDir(), `${run.runId}.cancel.json`), run.processStart);
+      } else process.kill(run.pid, "SIGINT");
       console.log(`Cancel requested for ${runId}; its row ${run.qitemId} records what the agent acknowledges`);
     });
 

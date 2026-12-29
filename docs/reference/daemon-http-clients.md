@@ -49,11 +49,20 @@ in the case named:
 | `listeners` | The daemon's HTTP sockets as bound, each with `address` and `port`. The guest activity listener isn't included. |
 | `stuckSweep`, `wakeLadder` | The heartbeats of the stuck sweep and the wake ladder, when they run. In `stuckSweep`, `findingsRouted` counts the findings created since the daemon started (an open finding a later pass finds again is not counted again), `findingsOpen` is how many finding rows were still open after the last pass, and `lastOutcome` is `findings` when the last pass created, found again or closed one, with no failed create, no finding left without a route and no task left for a later pass (otherwise it's `failed` or `partial`, as below). A complete pass with none of those actions is `clean`. Since 0.7.31 a pass with no failed create is `partial` when it left findings without a route (`findingsUndelivered`) or left tasks for later passes under `queue.stuck_sweep_max_rows_per_pass` (default 200; 0 means no cap), and `candidatesDeferred` counts the tasks left for later passes. The cap bounds the tasks a pass routes findings for: the pass still reads every task and records the overdue ones, except a task whose seat's delivery is held by an active [delivery drain](#per-rig-delivery-drain), which it skips. |
 | `terminals` | Whether the daemon reaches its tmux server, from what it last observed (healthz doesn't call tmux). `state` is `ok`, `degraded` (a server doesn't answer) or `unknown` (none observed yet, or a server's last reading couldn't be made); each entry of `servers` has `socket`, `state` (`reachable`, `unreachable`, or `unknown` when the return probe couldn't be read: not held, with the loss it was watching in `lastLoss`), `since` (when that state began), `lastCheckedAt`, `transitions`, and in `cause` the tmux diagnostic while unreachable or why the reading is unknown. `status` stays `"ok"`: the daemon is up even when its terminals can't be reached. |
+| `studio` | While the web UI is on and the daemon manages Studio. `state` is `starting`, `ready`, `failed` or `stopping`. A ready Studio has `url`, the address a person opens, `upstream` (the running Studio page's own local address), `mode` (always `local`), `apps.version` and `served` (`origins` and `publicOrigins`). A failed one has `reason`, and `command` when there's a command to run. `notice` and `serveConfig` appear when Core has one. [Local Studio](studio-local-install.md#finding-the-address-for-another-computer) describes the address fields. |
 | `backgroundWork` | Running seats with a positively observed missing pane or session. Each entry has `nodeId`, `rigId`, `sessionName`, `state: "unknown"`, `reason`, `observedAt`, and `processes`: previously sampled descendants still matching their process identity, with PID, start time and executable name only. Arguments and paths are omitted. The list is not exhaustive: sampling gaps, unavailable process information, unobserved descendants, restarts and reparenting can leave it empty even when work remains. No process is stopped. `backgroundWorkUnavailable: true` means the diagnostic itself could not be read. |
 
 ## Node detail
 
 `GET /api/rigs/<rigId>/nodes/<logicalId>` includes `latestHookActivity` when the runtime hook store is available and the seat has a canonical session. The field keeps the accepted event sequence and occupant provenance independently of the pane and motion projection in `agentActivity`. A missing hook reads `null`. The [browser access boundary](browser-access.md) applies to this read.
+
+## Bulk rig nodes
+
+`GET /api/rigs/nodes` returns `{ rigs: Record<string, NodeInventoryEntry[]> }`, projecting the same per-rig payload as `GET /api/rigs/<rigId>/nodes` for each selected rig. It accepts `?full=true`, `?refresh=true`, `?model=false`, `?includeArchived=true`, and `?ids=...`:
+
+- Omitted `ids` or empty/whitespace-only `ids` (`?ids=`): selects all non-archived rigs (or includes archived rigs when `?includeArchived=true`).
+- Non-empty `ids` (`?ids=a,b`): splits on `,`, trims each token, drops empty tokens, and deduplicates preserving first-seen order. `?ids=,` has no non-empty tokens and selects no rigs (`{ rigs: {} }`).
+- Unknown rig IDs in `ids` are omitted from `rigs`; existing rigs with no nodes are included with `[]`; explicit `ids` can select archived rigs even without `?includeArchived=true`.
 
 ## Bearer tokens
 
@@ -140,8 +149,8 @@ The `GET /api/terminal/<name>` routes, the websocket included, answer `{ "error"
 for a well-formed but unaccepted Host. It cannot pass a malformed Host or a refused Origin; see
 [Browser access](browser-access.md).
 
-The terminal WebSocket API is available even when `ui.enabled` is false. That setting controls Core's own
-web UI pages and assets, so a separate UI or client can use terminals while those remain off. The existing
+The terminal WebSocket API is available even when `ui.enabled` is false. That setting controls Studio and
+the older web UI's pages and assets, so a separate UI or client can use terminals while those remain off. The existing
 terminal bearer and [Browser access](browser-access.md) rules still apply.
 
 ## Bearer tokens for another machine
@@ -168,7 +177,21 @@ When a machine's daemon sits behind something that needs its own headers, such a
 
 ## Conditional terminal input
 
-`POST /api/transport/send-expected` accepts `session`, `text`, `expectedIdentity` and an optional `expectedActivity`.
+`POST /api/transport/send-expected` accepts `session`, `text`, `expectedIdentity`, optional `expectedActivity`,
+and optional `deliverNowOrNotAtAll` (boolean, default false).
+An older daemon can accept this endpoint while ignoring `deliverNowOrNotAtAll`. A client requiring now-or-not-at-all
+delivery must establish support for the option before sending, for example from a known build containing it.
+If support is unknown or absent, the client must report that limitation and not send the input.
+With `deliverNowOrNotAtAll: true`, a new admission that would have to wait returns HTTP 409 with `ok: false`, `sent: false`
+and a reason identifying the hold, draft, busy input lease, idle wait or pending native input. For that new admission,
+no message or expected-identity constraint is kept for later delivery, and no input is issued.
+Reusing an existing native request ID returns its existing receipt before this new-admission refusal, unless the ID
+has a stored activity condition: that reuse returns `delivery_already_attempted` before receipt lookup, even when
+the retry omits the condition. Neither result withdraws or cancels the original input still pending for the runner.
+Immediate delivery keeps the ordinary input checks. If input may already have started before a later check refuses it,
+the response instead reports `inputPhase: "attempted"` or `"written"`; it does not claim cancellation and never retries that input.
+Omitting the option or setting it to false preserves ordinary retention behavior. An ordinary activity-bound send whose load-buffer fails is recorded as `failed` (retryable) rather than `indeterminate`, because no input was issued.
+
 Use the event's `seq` and `activity.generation` from the daemon's event stream as `expectedActivity.eventSeq` and
 `expectedActivity.occupantGeneration`. The node detail exposes the latest stored hook's identity as
 `agentActivity.eventSeq` when it can read that hook.
@@ -449,7 +472,8 @@ recorded answer and linked work". The steps below add no route and no promise; e
 3. **Check support, then read what needs the person.** Every app call sends `Authorization: Bearer orapp_…`.
    `GET /api/apps/v1/capabilities` returns `contract: openrig.core-app` and `version: 1`. An older daemon may return an
    ordinary 404, which means the job is unavailable. `GET /api/apps/v1/needs-me?actor=<person>` lists the current
-   structured asks in that person's Feed perspective. `GET /api/apps/v1/requests/<requestId>?actor=<person>` gives one
+   structured asks in that person's Feed perspective, and `&view=all` adds everyone else's, which a colleague may answer
+   as themselves. `GET /api/apps/v1/requests/<requestId>?actor=<person>` gives one
    in full: its body, the actual question and option ids, the answers so far, the opaque `decisionRevision` and the
    episode. Show the options as they are: an ask with no structured questions has `answer: null` and an
    `unsupportedReason`, and no questions are inferred from its text.
@@ -569,7 +593,9 @@ Detail reads remain separate; clients need not fetch every body just to label co
   `{"ok":true,"session":"<session>","stage":"preparing","attemptId":"<id>"}` once the daemon admits
   your attempt. The receipt confirms admission to preparation only. Use the returned session in
   `GET /api/compaction/state?session=<session>` and match `preparation.attemptId` to follow that attempt
-  and see whether `/compact` was submitted. A concurrent request refused as `409 already_in_progress`
+  and see whether `/compact` was submitted. If the attempt ends with no confirmed compaction (no report from the
+  seat and no compaction boundary in its transcript), `preparation` no longer holds it: the same ID is in
+  `unconfirmedCompaction.attemptId`, with `reason` `no_compact_boundary`, so match the ID there too. A concurrent request refused as `409 already_in_progress`
   receives no attempt ID. If the 202 response is lost, the request may still be running. Inspect state
   and the seat before taking further action. Do not retry automatically or assume a new ID in seat state
   belongs to the lost request. Omitting `earlyAck` or sending `false` uses the blocking response.
@@ -587,6 +613,11 @@ Detail reads remain separate; clients need not fetch every body just to label co
 - **A seat's new work:** since 0.7.31, `GET /api/queue/wait?seat=<session>&since=<cursor>&waitSeconds=<0-50>` returns
   the seat's new pending work without claiming it, as `rig queue wait` does. A `waitSeconds` that isn't a whole number from 0 to 50
   returns `invalid_wait_seconds`, and a `since` that isn't empty or a whole number returns `invalid_since` (an empty one counts as none).
+- **Several seats' items, before the limit:** `party=<seat>` (repeatable) on `GET /api/queue/list` keeps only the
+  items one of those seats sent or is sent, each by its current addresses, and applies with the other filters before
+  `limit`, so other seats' items never fill the page. `seat=<seat>` (repeatable) on `GET /api/attention` does the same
+  for the queue's asks and parks: only the asks one of those seats sent, and the rows one of them holds parked on a
+  person, before its 1,000-row bound. A network member's MCP connection reads its room this way.
 - **A rig's queue history:** `GET /api/queue/list?rig=<rig>&updatedSince=<ISO time>&sort=updated` returns the
   rig's queue items (any whose source or destination seat is in the rig) updated at or after that time: open items
   (`pending`, `in-progress`, `blocked`) first, then the rest by latest update. `limit` defaults to 100 and has no
@@ -643,7 +674,13 @@ Detail reads remain separate; clients need not fetch every body just to label co
       before sending again;
     - `unavailable` (the machine wasn't reached), `auth-failed`, or `refused` (the machine's own error).
   - **Refused before any connection:** an unknown host (404) or an ssh-registered one (409), and on a send to another
-    machine `expectedIdentity`, `submitOnly` and `deliveryId` (400).
+    machine `submitOnly` and `expectedActivity` (400).
+  - **A checked send** (`expectedIdentity`, with a `deliveryId`) goes to that machine's `/api/transport/send-expected`,
+    which checks the conversation and gives the id one effect as it does for its own seats. A machine without that route
+    answers 404, nothing is sent, and the outcome is `unsupported`. `identityContract`, `checkedIdentity` and `outboxIds`
+    come back at the top level. A refused repeat (`refused`, with that machine's `reason` under `remote`) carries
+    `guidance`; its `sent:false` and `inputPhase` describe this request, not the earlier send under the id, so branch on
+    `reason` and never make a fresh id from them. A `deliveryId` without `expectedIdentity` is forwarded but not claimed.
   - **The seat's reply:** read `GET /api/transcripts/<session>/tail?host=<id>`, which the read-through passes to that
     machine.
   - Without `host`, or with one naming this machine, both routes work as before.
@@ -675,20 +712,33 @@ Detail reads remain separate; clients need not fetch every body just to label co
   `null`), and optionally `evidence`, `expectedEvidence`, `subject`, `operationId`, `replace`, `project` and
   `projectRoot`. The judge is the request's sender identity. The response is `judgment`, the slice's `readiness`,
   `replayed` and `notification`: 201 for a new judgment, 200 when an `operationId` replays an earlier one.
+  Artifact judgments may include a writer-captured `subjectHash: { ref, sha256 }`.
+  Readiness items and their per-judge views include advisory `subjectCoverage`;
+  see [proof subject coverage](sdlc-conventions.md) for its states and file boundary.
 - **`POST /api/workflow/instantiate`** requires `specPath`, `rootObjective` and `createdBySession`, and takes
   `entryOwnerSession`, `targetRig` and `scope` (see [Project workspace](project-workspace.md) for `scope`).
   Success is 201 with `instance`, `spec`, `entryQitemId` and `entryOwnerSession`, any `advisories`, and
   `scopeIgnored` when a scope wasn't applied. The instance keeps `rootObjective`, which every instance read returns
   (`/api/workflow/list`, `/api/workflow/<id>` and its `trace`). An instance started before it was kept reads `null`.
 - **A workflow step's label.** A spec step can carry an optional `label`, a short name for a person ("QA pass"). `GET /api/workflow/<id>` returns it in `startedSpec.spec.steps[].label`, the spec the run started with. Match it by step id: the instance's `currentStepId`, each `frontierPackets[].stepId`, or a trace entry's `stepId`. A step without a label, or a step the started spec doesn't list (the run's file was edited or its graph revised since it started), shows its `id`. A label is display only: the step's `objective` stays its instruction. A daemon from before labels refuses a labelled spec with `spec_unknown_key`.
-- **`GET /api/workflow/list`** accepts exact `project`, `mission`, `slice`, `rig` (the bound rig), and `name` (the workflow name) filters, repeatable `tag` filters on the instance's free-form scope tags, and `limit` from 1 to 10,000. Filters combine with AND and apply before the limit; results keep their existing oldest-first order. Instances without the requested scope or binding do not match. Without these filters, existing list behavior is unchanged.
+- **`GET /api/workflow/list`** accepts exact `project`, `mission`, `slice`, `rig` (the bound rig), and `name` (the workflow name) filters, repeatable `tag` filters on the instance's free-form scope tags, and `limit` from 1 to 10,000. Filters combine with AND and apply before the limit; results keep their existing oldest-first order. Instances without the requested scope or binding do not match. Without these filters, existing list behavior is unchanged. `finished=counts` returns `{ counts, instances }` instead of an array: `counts` has `total` and one number per status for every match, and `instances` leaves out completed and aborted ones, which the daemon then doesn't inspect. It combines with the filters, and `limit` bounds only `instances`. A daemon from before it ignores the parameter and returns the array.
 - **`GET /api/provider/usage`** returns `{ hostUsage }`, this host's usage rows (`host: "local"`, a `provider`
   and a `state`). A Claude row's `windows` are the seats' status-line readings, one entry per reading, each with
   its `window`, `usedPercent`, `resetsAt`, `asOf` and `seatSession`. A Codex row has `windows: []`. Treating the
   readings as one account rests on the deployment assumption the row's `provenance` names (one account per
-  host), not on a measured identity. Readings whose reset times disagree are reported as `anomalies`, and the
-  row's `state` can then be `explicit_unknown`. Show the row's `state`, `anomalies` and each reading's seat and
-  `asOf` as reported, rather than merging readings that happen to match.
+  host), not on a measured identity. Only current readings decide a Claude row's `state`: a percentage from 0 to
+  100, a reset that hasn't passed, and not yet past the reading's own freshness limit (15 minutes after `asOf` when it has none).
+  Two exceptions: an old 100% whose reset is still ahead keeps the row `limited`, unless a current reading of the
+  same `window` exists, and so does fresh limit evidence from the provider (a seat's usage-limit failure). A `limited`
+  Claude row has `resetsAt` only when the reset of every window that is, or may be, at its limit is known. Current
+  readings whose reset times disagree are reported as `anomalies`, and the row's `state` can then be
+  `explicit_unknown`. A current 100% whose reset time can't be read still makes the row `limited`, with no `resetsAt`.
+  When no reading can decide, fresh limit evidence from the provider keeps the row `limited`; without it, the row is
+  `explicit_unknown`. The row is also `explicit_unknown`, never `ok`, when one of its windows has no usable reading and
+  nothing else makes it `nearing` or `limited`. `unknownReason` says why; it starts with `stale_reading:` for an old
+  reading or a passed reset, and with `unreadable_reading:` for a value that can't be read, which it names. Readings
+  that don't decide stay in `windows`. The row says nothing about paid credits. Show the row's `state`, `anomalies` and
+  each reading's seat and `asOf` as reported, rather than merging readings that happen to match.
 - **Slack channels and people:** `GET /api/gateway/slack/channels` and `GET /api/gateway/slack/users` each return
   one page from Slack, read with the daemon's configured bot token, which never leaves the daemon. Channels are
   public and unarchived, as `{ id, name, isMember }`; people are `{ id, name, realName, displayName, isBot,
@@ -782,10 +832,32 @@ These routes use the existing terminal bearer token.
    Neither home selection proves an authenticated account; `accountHome.authentication` remains
    `"unconfirmed"`. A `daemon_environment` home is the daemon fallback, not a seat setting;
    `native_default` means the runtime default.
+
+   When the snapshot saved more than one possible conversation for the seat (a capture after a reboot, when
+   none was running), name one of them. `historySessionId` must be one of the candidates it saved for this seat,
+   the same session-row IDs a launch plan lists for it; any other row answers `history_not_candidate`, naming the
+   candidates. Nothing else picks one: the history list, its validation and the ordinary review still answer
+   `source_unavailable`. The ID is OpenRig's saved session row, not the native conversation ID.
+
+   The preview also returns `savedSettings`: for `model`, `effort`, `cwd` and `codexProfile`, the value the
+   snapshot saved for the seat (`saved`), the value this resume passes (`applied`) and whether they match (`matches`), with
+   `allMatch`. It compares OpenRig's saved records (`basis: "snapshot_seat_record"`), not what the original
+   process ran. For `model`, `effort` and `codexProfile`, `null` passes none, so the runtime's default applies.
+   The applied `cwd` is never `null`. A seat with no cwd resumes in `"."`, the daemon's own working directory, which the
+   seat's terminal starts in, and the resume passes `"."` to the runtime. `cwd.saved` stays the saved record, `null`
+   when the snapshot saved none. `cwd.matches` treats an absent cwd as `"."` and otherwise compares the recorded folder
+   strings, so a seat with no cwd saved and none now matches, and a different saved folder cleared since doesn't.
+   `settingsSource.cwd` names the seat's own cwd, `null` when it has none. The runtime home stays under `settingsSource`.
+
+   Add `keepModel=<model>` to launch a model for this attempt only, such as the one the original process ran. The
+   preview then reports `settingsSource.model` as `{ "value": <model>, "source": "kept_for_this_launch",
+   "insteadOf": <seat's model> }`, and its `revision` covers it.
 2. POST to the same `/original` path, without query fields, with `action: "resume"`, `snapshotId`,
    `historySessionId`, that `revision`, an `operationId` UUID, and `expectedOriginal` containing the banked
    `nodeId`, `sessionName`, `runtime` (`claude-code` or `codex`) and `nativeId`.
    Keep native conversation IDs in the private bank and request body. They are not returned in diagnostics.
+   Send the same `keepModel` the preview had. A revision reviewed without it doesn't stand for a request with it,
+   or the other way round. The result reports `keptModel: { model, insteadOf }`; the seat's saved model doesn't change.
 
 It resumes only while the seat's recorded session still names the banked conversation. A `/clear`, `/resume`
 or new conversation in that seat normally records a different one, and so does a changed resume type or
@@ -800,13 +872,17 @@ present agent. An unknown one is reported, not refused, and its diagnostics carr
 `source_unavailable`, also naming `rig snapshot <rig>`, and a resume request returns a partial
 `original_changed` result.
 
-The operation keeps the current model, cwd, effort and permission choices. The reviewed
+The operation keeps the current model (or the reviewed `keepModel`, for this attempt only), cwd, effort and
+permission choices. The reviewed
 `settingsSource.runtimeHome.uses` plan can first apply the selected original's recorded home as a new
 revision before launch, rather than using the current home reported by `settingsSource.accountHome`.
 Its original-only native effect uses the retained history and existing selected-history ownership checks.
 A positively established matching original already running returns `code: "already_running_original"`
-and `nativeEffect: false`. A confirmed resume returns
-`code: "resumed"`, with `sourceSessionId`, `resultSessionId` and `operationId`.
+and `nativeEffect: false`. A retry of the same operation (same `operationId` and input) gets just that. Any other
+request also gets `review`: `"current"` when it matches the current review, `"changed"` with a `message` when it doesn't,
+or `"unknown"` with a `message` when it can't be checked because the seat's record, such as its permission choice,
+can't be read.
+A confirmed resume returns `code: "resumed"`, with `sourceSessionId`, `resultSessionId` and `operationId`.
 
 An unavailable source, changed selection, different occupant, restoring-only result or unconfirmed native
 identity returns a partial result. Existing occupants stay in place. This selected operation never substitutes
@@ -821,8 +897,15 @@ the check does not borrow another home's copy or change the running process's ac
 
 Retain the operation ID after a timeout. Repeating that same request first reconciles current native identity;
 it reports a matching running original or `operation_unconfirmed`, and never dispatches that operation again.
+If an earlier attempt with that review wrote the selected original's recorded home to the seat, and that write is still
+the seat's latest home record, `operation_unconfirmed` names it in `runtimeHome.written` (`home`, `revision`) with
+`notPutBack: "outcome_unknown"`. If the seat's home record can't be read, `runtimeHome.written` is `"unknown"`.
 The correlation survives daemon restart. An operation ID reused with different input returns
 `operation_conflict`. Inspect the recorded operation and seat before selecting any new attempt.
+A request that gets as far as reserving its operation ID keeps that ID, even if a later check refuses it. Different
+input under a reserved ID returns `operation_conflict`. Repeating the same input never starts a second launch: it may
+repeat the earlier selection or identity refusal, find the original already running, or return `operation_unconfirmed`.
+Inspect the operation and the seat before choosing a new attempt with a new UUID.
 
 A source-level fixture pass establishes the tested ownership, selection and reporting paths. Actual native
 conversation usefulness and authenticated-account continuity need a qualified runtime observation.
@@ -870,3 +953,61 @@ HTTP 503 rather than claiming absence. A missing/invalid rig or seat path segmen
 
 This read does not prove that a seat is active, summarize or excerpt its notes, enumerate
 other files, or write a recap. Existing daemon read-access conventions apply.
+
+
+## Read what a seat was told, and check it
+
+`GET /api/context/seat?seat=<session-name>` (or `?seat=<logical-id>&rig=<rig>`) returns the context a seat received, in
+the order it meets it; `GET /api/rigs/:rigId/nodes/:logicalId/context` is the same read by node. `rig context seat` prints it.
+Each piece has an `order`, a `channel` (`guidance`: files its runtime loads before the first turn; `skills`; `resources`;
+`first-input`: the generated identity block and startup text typed in; `pulled`: commands it is told to run for more
+context), a `kind`, a `title`, its `source` (`layer`, `path`, and `describe` in plain words), the file and lines it sits in,
+its `text` (bounded), `bytes`, `sha256` and `notes`. The seat's own guidance file is split into OpenRig's managed blocks,
+each named by the startup file it was written from, and the text written around them. The read is built from the seat's
+launch record and the files on disk now; a launch-record file that isn't in the guidance file now says so in `notes`. Each block
+carries its standing (`block`) as a start decides it from OpenRig's write records: OpenRig's own text is refreshed from its source
+(a source that changed since the launch says so in `notes`), and a block a person edited since OpenRig wrote it is kept, so the
+seat reads that text. A seat with no launch record shows only what is on disk.
+
+For a Claude Code seat, the files the runtime loads by itself follow its documented order (code.claude.com/docs/en/memory):
+this machine's managed `CLAUDE.md`, the user's `~/.claude/CLAUDE.md` and their `~/.claude/rules` files, then from the highest folder
+down (never the filesystem root) each folder's `CLAUDE.md`, `.claude/CLAUDE.md` and `CLAUDE.local.md`; after the seat's own file come
+its folder's `.claude/CLAUDE.md`, `.claude/rules` files and `CLAUDE.local.md`. A rule with a `paths` field loads only when the agent
+touches a matching file, so it isn't listed; a rule is shown without its frontmatter, as Claude Code loads it, and a linked rule
+outside the seat's folder is noted as waiting for the one-time approval of external imports. Each `@path` a file imports is read right after it, up to four hops, as a piece of
+its own; one that isn't there is noted on the importing piece (`imports`, `found: false`), and the check reports it. For a Codex
+seat, the user's `~/.codex/AGENTS.md` and each folder's `AGENTS.md` above the seat's. Codex 0.164 and later may get OpenRig's
+blocks with the launch (its developer instructions) rather than in `AGENTS.md`, and no launch record says which; when its `AGENTS.md`
+holds no blocks, they are shown from their sources and the check reports nothing missing.
+
+`POST /api/context/check` with `{"rig": "<rig id or name>"}` checks every seat of a rig, or `{"seat": "<session name>"}` one
+seat; `rig context check` prints it and exits 1 when it finds a gap. A finding is a `gap` or a `note` (a path from another
+machine's layout, worth a look but not broken here). It checks paths in the text (not in code fences, and not paths the text
+says to create), `rig context get|profile <ref>` refs against the context library as `rig context get` resolves them, skill
+names the text tells the seat to use, and routing evals: a seat's `ROUTING.yaml` in its topology folder lists sample tasks
+and the skill each should reach (`tasks: [{task, expect}]`); a case is a gap when the seat doesn't have the skill or the skill has
+no description, and a note when another skill's description only carries the task's words better (a word count, not the model). A
+managed block a start rewrites is checked as its source has it, since that is what the next start writes; a block a start keeps is
+checked as it stands. A `rig context profile <ref>` also needs the pack to declare atoms.
+
+Where exactly one answer is right, a finding carries a `repair`: one line of one file, at the text's source (the seat's own
+guidance text outside OpenRig's blocks or in a block a person edited, or a block's startup file), never a file built into OpenRig, and never a `CLAUDE.md` or
+`AGENTS.md` more than this agent reads (the user's own, or one in a folder above the seat's): those findings say what to decide. The daemon keeps each
+repair under `$OPENRIG_HOME/state/context-repairs/<id>.json`; the id stays the same for the same change.
+`GET /api/context/repairs/:id` reads one. `POST /api/context/repairs/:id/apply` (`rig context repair apply <id>`) applies it; the
+record names who asked (`by`: the seat in `X-OpenRig-Session`, which a seat's `rig` sends, or none from a person's own terminal).
+The header is how OpenRig names a caller, not authentication, so nothing is refused for it. Apply refuses a file outside the seat's
+context sources, a link, a line inside a block a start rewrites, or a file that
+changed since the check read it (HTTP 409 with `changed`), writes the line, and checks the seat again (`gone`). `takesEffect`
+(and `effectAt`, `next-start` or `rig-up`, on the repair) says when the change reaches the agent: a block's source when a launch or restore (`rig up --existing`) rewrites the block, not an in-place restart; its own guidance file for
+certain at its next start, though its running session may be shown the change sooner. `POST /api/context/repairs/:id/undo`
+(`rig context repair undo <id>`) puts an applied repair's line back, under the same rules (recording who asked, the same files), and
+checks again (`back`: the gap is found again). It finds the line where the repair wrote it, or, if other edits moved it, as the
+only line with that text; otherwise it refuses with HTTP 409 `line_moved` and names the line to put back by hand.
+
+To put a repair in front of a person, `POST /api/context/repairs/:id/propose` with `{ "person": "<their id>" }` files a Needs you
+decision for them: the diff in its body, the file it changes as its evidence, and Accept and Not now as its options; a `context-repair:<id>` tag. A seat that sends it is the asker, and the answer wakes it; otherwise OpenRig asks. While
+a repair's card is open, proposing it again returns that card. `rig context check --propose <person>` and
+`rig context repair propose <id> --to <person>` use it. When the person's answer is Accept, from any surface, the daemon applies
+the repair under the same checks, records it on the repair (`applied`: when, the queue's attribution of the answer, and
+whether the gap is gone) and notes the outcome on the row while it is live. Not now changes nothing.

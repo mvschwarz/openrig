@@ -25,6 +25,7 @@ export function compactCommand(depsOverride?: CompactDeps): Command {
     .option("--json", "JSON output for agents")
     .option("--skip-map", "Claude: skip the restore-map prerequisite once; ignored for Pi")
     .option("--cancel", "Claude only: disarm managed preparation or pending restore/audit; cannot undo a submitted /compact")
+    .option("--rearm", "Claude only: clear automatic threshold deduplication without sending input")
     .option("--state", "Show the current state without triggering (Claude preparation/map/deadline; Pi runner-sidecar state)")
     .addHelpText("after", `
 Examples:
@@ -45,14 +46,20 @@ map named by preparation, published atomically with its completion marker. This
 checks completion identity, not map quality. Manual preparation and idle wait share
 180 seconds; expiry disarms that attempt. --state shows the map/deadline/reason,
 the preparation prompt's delivery, and the /compact result: "submitted, unconfirmed"
-means /compact and Enter reached the seat; OpenRig does not check that compaction
-then ran. Ordinary approvals during preparation can be answered within that same deadline;
+means /compact and Enter reached the seat. The restore steps then wait for the seat's
+own report of the compaction, or its compaction boundary in the seat's transcript; with
+neither, the attempt ends unconfirmed with no restore sent, and --state shows
+unconfirmedCompaction (with mapPath and what to do). Ordinary approvals during preparation can be answered within that same deadline;
 OpenRig does not answer them. Automatic /compact, like manual, is sent only to an idle seat.
 --cancel disarms preparation and pending restore/audit prompts without sending input.
+--state reports automaticThresholdLatched when threshold deduplication holds a seat.
+After an attempt and its restore finish, --rearm clears that latch without sending input;
+the automatic policy, cooldown, deduplication window and idle checks still apply.
 An already submitted /compact stays unconfirmed: cancellation cannot undo it or prove
 it never ran. No restore request follows cancellation: check the pane before retrying.
 If it compacted or you cannot tell, send a normal restore request naming preparation.mapPath
-from --state, asking it to skip reading if it did not compact; a retry would compact it again.
+(or unconfirmedCompaction.mapPath, read from --state before --cancel, which clears it), asking it to skip reading
+if it did not compact; a retry would compact it again.
 An explicit retry still waits for the live pane to be idle; no automatic retry follows
 cancellation. --skip-map skips only the map requirement for this one
 manual request. Cancel an active preparation before retrying or using --skip-map.
@@ -66,7 +73,12 @@ moment with an empty box, with the same map and no new preparation prompt. A hel
 attempt stops on a fresh sample below the threshold or from another conversation
 (below_threshold_while_prepared), once usage has risen 15 points since its request
 or two hours after its map was ready (prepared_map_stale), or when its map no longer
-reads ready (preparation_incomplete).
+reads ready (preparation_incomplete). Any attempt, held or not, sends no /compact once
+the seat reports it compacted on its own since the attempt began
+(seat_compacted_on_its_own). Its restore steps still follow, as after a managed /compact:
+the restore request names the attempt's completed map (with --skip-map, only one the
+seat completed anyway) and says no /compact was sent. A map still being written is
+waited for, as before.
 After an attempt stops with its request delivered, the next automatic request for the
 same conversation waits for an idle seat, across a daemon restart too, for up to the
 restart-recovery window (6 hours by default) after that attempt stopped. An unfinished
@@ -107,9 +119,9 @@ is recorded; --state then reports unsupported and later triggers refuse.
     clientFactory: (url: string) => new DaemonClient(url),
   };
 
-  cmd.action(async (session: string, opts: { json?: boolean; skipMap?: boolean; cancel?: boolean; state?: boolean }) => {
-    if ([opts.skipMap, opts.cancel, opts.state].filter(Boolean).length > 1) {
-      console.error("Choose only one of --skip-map, --cancel or --state."); process.exitCode = 1; return;
+  cmd.action(async (session: string, opts: { json?: boolean; skipMap?: boolean; cancel?: boolean; rearm?: boolean; state?: boolean }) => {
+    if ([opts.skipMap, opts.cancel, opts.rearm, opts.state].filter(Boolean).length > 1) {
+      console.error("Choose only one of --skip-map, --cancel, --rearm or --state."); process.exitCode = 1; return;
     }
     const deps = getDepsF();
 
@@ -122,7 +134,7 @@ is recorded; --state then reports unsupported and later triggers refuse.
 
     const client = deps.clientFactory(getDaemonUrl(status));
     const res = opts.state ? await client.get<Record<string, unknown>>(`/api/compaction/state?session=${encodeURIComponent(session)}`, { headers: terminalAuthHeaders() }) : await client.post<Record<string, unknown>>(
-      opts.cancel ? "/api/compaction/cancel" : "/api/compaction/trigger",
+      opts.cancel ? "/api/compaction/cancel" : opts.rearm ? "/api/compaction/rearm" : "/api/compaction/trigger",
       { session, ...(opts.skipMap ? { skipMap: true } : {}) },
       { headers: terminalAuthHeaders(), timeoutMs: MANUAL_COMPACT_REQUEST_TIMEOUT_MS },
     );
@@ -144,7 +156,7 @@ is recorded; --state then reports unsupported and later triggers refuse.
       return;
     }
 
-    if (opts.state || opts.cancel) {
+    if (opts.state || opts.cancel || opts.rearm) {
       if (opts.state && res.data["runtime"] === "pi") {
         const state = res.data["state"] as { status?: string; attemptId?: string | null; phase?: string } | undefined;
         const uncertainty = state?.status !== "uncertain" ? ""

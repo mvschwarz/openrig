@@ -92,6 +92,16 @@ describe("an unsigned send to one team seat says it created no task or return ro
     expect(String(body.warning)).not.toContain("--return-route auto");
   });
 
+  // An unsigned "catch me up" to a kernel seat was answered in that seat's pane, which the asker could only read by capturing
+  // it. The notice says where the answer to the declared-sender task comes back, and how to read it whole.
+  it("the sign-it notice says the seat's answer comes back on that task, read whole with rig queue show --full", async () => {
+    const advisor = [{ sessionName: "advisor-lead@kernel", rigName: "kernel" }];
+    const body = (await (await post({ sessions: advisor, result: { ...sent, sessionName: "advisor-lead@kernel" } })).json()) as Record<string, unknown>;
+    expect(String(body.warning)).toContain("rig queue create --source <you>@external");
+    expect(String(body.warning)).toContain("The seat's answer comes back on that task, not on its screen: once the task is closed, "
+      + "`rig queue show <id> --full`, with the ID the create printed, gives who closed it and their whole note.");
+  });
+
   // Whether the destination is a terminal seat is read from the destination, as send() reads it, not from the result: a raw
   // send, --dangerously-interact or an MCP rig_send carries no exactText, so the result never says envelopeOmitted.
   const shell = [{ sessionName: "shell@my-team", rigName: "my-team" }];
@@ -125,6 +135,34 @@ describe("an unsigned send to one team seat says it created no task or return ro
 
   it("adds nothing to a signed send", async () => {
     const body = (await (await post({ sessions: team, result: sent, sender: "dev-qa@my-team" })).json()) as Record<string, unknown>;
+    expect(body.warning).toBeUndefined();
+  });
+
+  // From a plain shell on this host, the CLI names this machine's default person as the send's default return route (or says
+  // why there's none). The receipt says which: the route the message carries, or that none is attached and how to set one.
+  it("with a default return route, says the questions can come back to that person, and that the route approves nothing", async () => {
+    const body = (await (await post({ sessions: team, result: sent, extra: { defaultReturnRoute: "ada@external" } })).json()) as Record<string, unknown>;
+    const warning = String(body.warning);
+    expect(warning).toContain("dev-impl@my-team has no way of knowing who sent it");
+    expect(warning).toContain("Its default return route is ada@external, the receiving daemon's default person");
+    expect(warning).toContain("dev-impl@my-team's questions go to ada@external's Needs you");
+    expect(warning).toContain("approves nothing");
+    expect(warning).not.toContain("can't send its questions back");
+    expect(warning).toContain(ROUTED); // recording the goal as a task still signs it and tracks it
+  });
+
+  it("with no default person, says no return route is attached and how to set one", async () => {
+    const body = (await (await post({ sessions: team, result: sent, extra: { noDefaultReturnRoute: "no person is registered" } })).json()) as Record<string, unknown>;
+    const warning = String(body.warning);
+    expect(warning).toContain("can't send its questions back to this conversation");
+    expect(warning).toContain("No return route is attached: no person is registered.");
+    expect(warning).toContain("rig gateway human add <your id>");
+    expect(warning).toContain("rig gateway default <id>");
+    expect(warning).toContain(ROUTED);
+  });
+
+  it("ignores a default return route on a signed send", async () => {
+    const body = (await (await post({ sessions: team, result: sent, sender: "dev-qa@my-team", extra: { defaultReturnRoute: "ada@external" } })).json()) as Record<string, unknown>;
     expect(body.warning).toBeUndefined();
   });
 

@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Kit: a whole-card link's text above its cover</title>
+<link rel="stylesheet" href="/web/kit/tokens.css"><link rel="stylesheet" href="/web/kit/components.css"></head>
+<body style="padding:24px;width:640px">
+<!-- Automation (agent-browser, Playwright) refused to click a card's name or a tree row, "Element is
+     covered by <::after>": the whole-card cover is the link's own ::after, drawn above its text. The text now sits in .or-cover-text (or
+     .or-tree-label) above it. A hit test at the text must land on the text; one at the card's empty corner must still land on the link. -->
+<div class="or-agent-cards" style="width:320px"><article class="or-agent-card" id="agent"><div class="or-agent-card-head"><span class="or-agent-card-mark" aria-hidden="true"></span><div class="or-agent-card-who">
+  <a class="or-agent-card-name" href="#a" id="agent-link"><span class="or-cover-text" id="agent-text">research-lead</span></a><div class="or-agent-card-meta">Claude Code · yours</div></div></div>
+  <p class="or-agent-card-state">Idle for 40 min</p></article></div>
+<div style="width:320px;margin-top:16px"><article class="or-card link" id="card"><div class="or-card-thumb"></div><div class="or-card-body">
+  <a class="or-card-link" href="#c" id="card-link"><span class="or-cover-text" id="card-text">Projects</span></a><p>Every project on this Studio.</p></div></article></div>
+<nav class="or-tree" aria-label="Agents" style="width:240px;margin-top:16px"><div class="or-tree-row" id="row"><a class="or-tree-item" href="#t" id="tree-link"><span class="or-tree-label" id="tree-text">All agents</span></a></div></nav>
+<script type="module">
+const center = (el) => { const r = el.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; };
+const at = ([x, y]) => document.elementFromPoint(x, y);
+const corner = (el) => { const r = el.getBoundingClientRect(); return [r.right - 6, r.bottom - 6]; };
+window.harness = { run: async () => {
+  const checks = [];
+  const check = (name, ok, detail = "") => checks.push({ name, ok: !!ok, detail });
+  for (const [what, text, link, box] of [["agent card name", "agent-text", "agent-link", "agent"], ["link card", "card-text", "card-link", "card"], ["tree row", "tree-text", "tree-link", "row"]]) {
+    const t = document.getElementById(text), l = document.getElementById(link), b = document.getElementById(box);
+    const hit = at(center(t));
+    check(`${what}: a hit test at its text lands on the text, not the cover`, hit === t, hit ? `${hit.tagName}#${hit.id}` : "nothing");
+    check(`${what}: the text is inside its link, so a click there follows it`, t.closest("a") === l);
+    const edge = at(corner(b));
+    check(`${what}: the rest of it is still the link's cover`, edge === l || l.contains(edge), edge ? `${edge.tagName}#${edge.id}` : "nothing");
+  }
+  return checks;
+} };
+window.harnessReady = true;
+</script>
+</body></html>

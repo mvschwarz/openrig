@@ -208,6 +208,8 @@ describe("OPR.0.4.0.25 — rig ps token-safe defaults", () => {
   let server: http.Server;
   let port: number;
   let savedSessionName: string | undefined;
+  // The kernel's status, served only by the tests that set it (otherwise 404, as a daemon without a kernel answers).
+  let kernelStatus: Record<string, unknown> | null = null;
 
   beforeAll(async () => {
     savedSessionName = process.env.OPENRIG_SESSION_NAME;
@@ -221,6 +223,9 @@ describe("OPR.0.4.0.25 — rig ps token-safe defaults", () => {
       } else if (req.url?.split("?")[0] === "/api/ps" && req.method === "GET") {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify(PS_DATA));
+      } else if (req.url === "/api/kernel/status" && req.method === "GET" && kernelStatus) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(kernelStatus));
       } else {
         res.writeHead(404, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "not found" }));
@@ -635,6 +640,51 @@ describe("OPR.0.4.0.25 — rig ps token-safe defaults", () => {
     } finally { node.latestError = previous; }
   });
 
+  // #5275: a kernel boot whose queue worker's startup turn failed on its Claude sign-in. Its recorded error says to continue the
+  // seat; with the kernel's sign-in unconfirmed, its one recovery is the fresh launch, so every view shows that instead.
+  it.each(["compact", "full", "json"])("#5275: a kernel seat whose Claude sign-in failed shows that failure and the fresh launch in %s node output", async mode => {
+    const seat = "queue-worker@kernel";
+    const recorded = "Claude is running but cannot continue until the user logs in.; The seat hasn't read its startup context. "
+      + "Continuing delivers the whole startup again, the refused turn included.; "
+      + `After resolving it in ${seat}, run: rig seat continue '${seat}'`;
+    const shown = `provider_auth_error (authentication_failed). Claude sign-in failed for ${seat}. Once Claude's login is in place (a stored `
+      + "login, or CLAUDE_CODE_OAUTH_TOKEN exported in your shell's startup files), start it again in a new terminal. A token exported in "
+      + "your shell's startup files never reaches the old terminal, which rig seat continue, rig seat restart and a daemon restart keep. "
+      + `Start it with: rig seat launch ${seat} --fresh --stop --reason "Claude sign-in"`;
+    const worker = { ...makeFatNode("rig-k", "kernel", "queue.worker", { needsAttention: true, startupStatus: "attention_required",
+      lifecycleState: "attention_required", latestError: recorded }),
+      agentActivity: { state: "unknown", reason: "provider_auth_error", evidenceSource: "runtime_hook", sampledAt: "2026-12-22T23:00:00Z",
+        evidence: null, rawEvent: "StopFailure", rawSubtype: "authentication_failed", stale: false } };
+    PS_DATA.push({ rigId: "rig-k", name: "kernel", rigName: "kernel", nodeCount: 1, runningCount: 1, status: "running",
+      lifecycleState: "attention_required", uptime: "5m", latestSnapshot: null });
+    NODES_BY_RIG["rig-k"] = [worker];
+    kernelStatus = { kernel_state: "bootstrap_failed", sign_in_unconfirmed: "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.",
+      agents: [{ session_name: seat, runtime: "claude-code", startup_status: "attention_required" }] };
+    try {
+      const { logs } = await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "--rig", "kernel", ...(mode === "full" ? ["--full"] : mode === "json" ? ["--json"] : [])]);
+      });
+      const output = logs.join("\n");
+      expect(output).not.toContain(`rig seat continue '${seat}'`);
+      if (mode === "json") {
+        expect((JSON.parse(output) as Array<Record<string, unknown>>).find(n => n.canonicalSessionName === seat)?.latestError).toBe(shown);
+      } else {
+        expect(output).toContain(`Startup details (${seat}): ${shown}`);
+        expect(output.split("\n").find(line => line.includes(seat) && !line.startsWith("Startup details"))).toContain("provider_auth_error");
+      }
+      // A kernel whose sign-in was confirmed keeps the seat's recorded error and its continue advice.
+      kernelStatus = { kernel_state: "bootstrap_failed", agents: kernelStatus.agents };
+      const confirmed = await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "--rig", "kernel", ...(mode === "json" ? ["--json"] : [])]);
+      });
+      expect(confirmed.logs.join("\n")).toContain(`rig seat continue '${seat}'`);
+    } finally {
+      PS_DATA.pop();
+      delete NODES_BY_RIG["rig-k"];
+      kernelStatus = null;
+    }
+  });
+
   it("compact default human table uses compact columns and omits full-only columns", async () => {
     const { logs } = await captureLogs(async () => {
       await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A"]);
@@ -807,6 +857,29 @@ describe("OPR.0.4.0.25 — rig ps token-safe defaults", () => {
     } finally {
       RIG_A_NODES.splice(RIG_A_NODES.length - extra.length);
     }
+  });
+
+  // A seat recorded running whose tmux server doesn't answer: "no answer" in the narrow cells, "not answering" as its
+  // reason, and a Terminal line in place of the liveness one.
+  it("shows a seat whose tmux server doesn't answer as not answering, not running and not merely unconfirmed", async () => {
+    const at = "2026-12-24T06:03:30.000Z";
+    const node = { ...makeFatNode("rig-a", "openrig-build", "ops.frozen", { lifecycleState: "not_answering", activityState: "unknown", activityReason: "tmux_unavailable" }), storedSessionStatus: "running",
+      identityVerdict: { verdict: "tmux_unavailable", reason: "tmux_not_answering", observedAt: at } };
+    RIG_A_NODES.push(node as unknown as typeof RIG_A_NODES[number]);
+    try {
+      for (const view of [[], ["--full"]]) {
+        const { logs } = await captureLogs(async () => {
+          await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "--rig", "openrig-build", ...view]);
+        });
+        const out = logs.join("\n");
+        const row = out.split("\n").find((line) => line.includes("ops-frozen@"))!;
+        expect(row).toContain("no answer");
+        expect(row).toContain("not answering");
+        expect(row).not.toMatch(/\brunning\b|\brun\b|liveness unconfirmed/);
+        expect(out).toContain(`Terminal (ops-frozen@openrig-build): not answering: recorded running, but its tmux server gave no answer at the last check (${at}). Nothing can be typed into it until it answers.`);
+        expect(out).not.toContain("Liveness (ops-frozen@");
+      }
+    } finally { RIG_A_NODES.pop(); }
   });
 
   // Slice 60: Hermes was killed and its pane's shell lived on; the seat read "run" before and after. The daemon's

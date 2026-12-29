@@ -426,6 +426,35 @@ describe("compaction routes — POST /api/compaction/trigger", () => {
     expect((await state.json()).preparation.status).toBe("compact-sent");
   });
 
+  it("rearm rejects an active attempt and unsupported runtimes without sending input", async () => {
+    seed();
+    const { app, sentTexts, enforcer } = buildApp();
+    await enforcer.maybeAutoCompact({ sessionName: "dev-impl@my-rig", runtime: "claude-code", usedPercentage: 90 });
+    const sent = sentTexts.length;
+    const request = (session: string) => app.request("/api/compaction/rearm", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ session }) });
+    expect((await request("dev-impl@my-rig")).status).toBe(409);
+    expect((await request("dev-qa@my-rig")).status).toBe(422);
+    expect(sentTexts).toHaveLength(sent);
+    enforcer.cancelPreparation("dev-impl@my-rig");
+    expect((await request("dev-impl@my-rig")).status).toBe(200);
+    expect(sentTexts).toHaveLength(sent);
+  });
+
+  it("rearms the current physical session when the logical address has a historical row", async () => {
+    const rig = rigRepo.createRig("my-rig");
+    const node = rigRepo.addNode(rig.id, "dev.impl", { role: "worker", runtime: "claude-code" });
+    const old = sessionRegistry.registerSession(node.id, "dev-impl@my-rig");
+    sessionRegistry.updateStatus(old.id, "stopped");
+    const current = sessionRegistry.registerSession(node.id, "phys-dev-tmux", "initial", null, { keptBoundName: true });
+    sessionRegistry.updateStatus(current.id, "running");
+    sessionRegistry.updateBinding(node.id, { tmuxSession: "phys-dev-tmux" });
+    const { app, enforcer } = buildApp();
+    const rearm = vi.spyOn(enforcer, "rearmAutomaticThreshold");
+    const res = await app.request("/api/compaction/rearm", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ session: "dev-impl@my-rig" }) });
+    expect(res.status).toBe(200);
+    expect(rearm).toHaveBeenCalledWith("phys-dev-tmux");
+  });
+
   it("state shows why a new automatic preparation waits for a live conversation, and until when (#4839)", async () => {
     seed();
     let messageAt = 0;
@@ -440,6 +469,22 @@ describe("compaction routes — POST /api/compaction/trigger", () => {
       activity: { route: "written_send", sender: "alice@external", at: new Date(messageAt).toISOString() } });
     expect(Date.parse(body.liveConversationDelay.deadlineAt) - Date.parse(body.liveConversationDelay.dueSince)).toBe(10 * 60_000);
     expect(sentTexts).toHaveLength(0);
+  });
+
+  it("state asked by a seat's address shows the preparation kept under its physical session name", async () => {
+    const rig = rigRepo.createRig("my-rig");
+    const node = rigRepo.addNode(rig.id, "dev.impl", { role: "worker", runtime: "claude-code" });
+    const s = sessionRegistry.registerSession(node.id, "phys-dev-tmux", "initial", null, { keptBoundName: true });
+    sessionRegistry.updateStatus(s.id, "running");
+    sessionRegistry.updateBinding(node.id, { tmuxSession: "phys-dev-tmux" });
+    const { app, enforcer } = buildApp();
+    await enforcer.maybeAutoCompact({ sessionName: "phys-dev-tmux", runtime: "claude-code", usedPercentage: 90 });
+    const kept = enforcer.getPreparationState("phys-dev-tmux");
+    expect(kept).not.toBeNull();
+    const body = await (await app.request("/api/compaction/state?session=dev-impl@my-rig")).json();
+    // Red before this change: the address's own name was read, so no preparation showed.
+    expect(body.session).toBe("dev-impl@my-rig");
+    expect(body.preparation).toMatchObject({ attemptId: kept!.attemptId });
   });
 
   it("state asked by a seat's address shows the delay kept under its physical session name (#4839)", async () => {
@@ -477,6 +522,45 @@ describe("compaction routes — POST /api/compaction/trigger", () => {
     expect((await cancel.json()).preparation).toMatchObject({ status: "stopped", reason: "preparation_cancelled" });
     const state = await app.request("/api/compaction/state?session=dev-impl@my-rig");
     expect((await state.json()).preparation.status).toBe("stopped");
+    expect(sentTexts.filter(t => t.startsWith("/compact"))).toHaveLength(0);
+  });
+
+  // Red before: the cancel route called cancelPreparation without picking the seat's record up, so after a restart, before any
+  // poll reached the seat, an unconfirmed attempt's late watch stayed armed on disk (compaction-unconfirmed-recovery.test.ts).
+  it("cancel picks the seat's record up before cancelling, as a state read does", async () => {
+    seed();
+    const { app, enforcer } = buildApp();
+    const recover = vi.spyOn(enforcer, "recoverSeat");
+    const cancelled = vi.spyOn(enforcer, "cancelPreparation");
+    const cancel = await app.request("/api/compaction/cancel", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session: "dev-impl@my-rig" }),
+    });
+    expect(cancel.status).toBe(200);
+    expect(recover).toHaveBeenCalledWith(expect.objectContaining({ sessionName: "dev-impl@my-rig", runtime: "claude-code" }));
+    expect(recover.mock.invocationCallOrder[0]).toBeLessThan(cancelled.mock.invocationCallOrder[0]!);
+  });
+
+  // Red before: the route cancelled under the seat's address, while the attempt is kept under its physical session name (the
+  // context monitor's), so it answered ok and the attempt went on.
+  it("cancel by a seat's address ends the attempt kept under its physical session name", async () => {
+    const rig = rigRepo.createRig("my-rig");
+    const node = rigRepo.addNode(rig.id, "dev.impl", { role: "worker", runtime: "claude-code" });
+    const s = sessionRegistry.registerSession(node.id, "phys-dev-tmux", "initial", null, { keptBoundName: true });
+    sessionRegistry.updateStatus(s.id, "running");
+    sessionRegistry.updateBinding(node.id, { tmuxSession: "phys-dev-tmux" });
+    const { app, sentTexts, enforcer } = buildApp({ completeMap: false });
+    await enforcer.maybeAutoCompact({ sessionName: "phys-dev-tmux", runtime: "claude-code", usedPercentage: 90 });
+    expect(enforcer.getPreparationState("phys-dev-tmux")).not.toBeNull();
+    const cancelled = vi.spyOn(enforcer, "cancelPreparation");
+    const cancel = await app.request("/api/compaction/cancel", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session: "dev-impl@my-rig" }),
+    });
+    expect(cancel.status).toBe(200);
+    expect(cancelled).toHaveBeenCalledWith("phys-dev-tmux");
+    expect((await cancel.json()).preparation).toMatchObject({ status: "stopped", reason: "preparation_cancelled" });
+    expect(enforcer.getPreparationState("phys-dev-tmux")).toMatchObject({ status: "stopped", reason: "preparation_cancelled" });
     expect(sentTexts.filter(t => t.startsWith("/compact"))).toHaveLength(0);
   });
 

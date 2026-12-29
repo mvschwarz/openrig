@@ -22,6 +22,7 @@ import { cn } from "../../lib/utils.js";
 import { VELLUM_CARD } from "./vellum.js";
 import { useFleet } from "../../hooks/useFleet.js";
 import { useHosts } from "../../hooks/useHosts.js";
+import { appPath } from "@/lib/app-path";
 
 function BandHostChip({ hostId }: { hostId: string }) {
   return (
@@ -85,7 +86,7 @@ export function FleetBand() {
       ) : (
         <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-on-surface-variant">quiet</span>
       )}
-      <a href="/fleet" data-testid="fleet-band-open" className="font-mono text-[10px] uppercase text-on-surface hover:underline">
+      <a href={appPath("/fleet")} data-testid="fleet-band-open" className="font-mono text-[10px] uppercase text-on-surface hover:underline">
         open fleet →
       </a>
     </div>

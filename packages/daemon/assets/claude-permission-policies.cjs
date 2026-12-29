@@ -48,7 +48,7 @@ const RECEIVING_AGENT_NO_ASK = ["Bash(rig seat decide-permission:*)"];
 // command's options that take no value. The argument walk skips values of all other options, including a value that
 // looks like the read flag (`--reason --plan`), and accepts joined values (`--reason=why --plan`).
 const LIFECYCLE_READ_FLAGS = {
-  "up": { read: "--plan", flags: ["--non-interruptive", "--no-non-interruptive", "--yes", "--existing", "--json"] },
+  "up": { read: "--plan", flags: ["--non-interruptive", "--no-non-interruptive", "--yes", "--existing", "--skip-version-check", "--json"] },
   "launch": { read: "--plan", flags: ["--json"] },
   "bootstrap": { read: "--plan", flags: ["--yes", "--skip-version-check", "--force", "--json"] },
   "bundle install": { read: "--plan", flags: ["--non-interruptive", "--no-non-interruptive", "--yes", "--skip-version-check", "--force", "--json"] },
@@ -57,7 +57,7 @@ const LIFECYCLE_READ_FLAGS = {
   "seat launch": { read: "--plan", flags: ["--fresh", "--stop", "--recap", "--json"] },
   "seat restart": { read: "--plan", flags: ["--keep-conversation", "--verify", "--restart-anyway", "--all-rigs", "--detach", "--json"] },
   "setup": { read: "--dry-run", flags: ["--json", "--full", "--no-herdr", "--ghostty", "--no-ghostty"] },
-  "compact": { read: "--state", flags: ["--json", "--skip-map", "--cancel"] },
+  "compact": { read: "--state", flags: ["--json", "--skip-map", "--cancel", "--rearm"] },
 };
 
 module.exports = { KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ALLOW, TEAM_CLAUDE_ASK, RECEIVING_AGENT_NO_ASK, LIFECYCLE_READ_FLAGS };

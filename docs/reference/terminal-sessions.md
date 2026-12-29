@@ -265,17 +265,20 @@ before retrying. `rig terminal status` gives Rex about a second to answer.
 # From within an Orca terminal, use that terminal's workspace:
 rig terminal open saved:kernel --provider orca
 
-# From another macOS shell, select an existing workspace explicitly:
+# From another shell on the same machine, select an existing workspace explicitly:
 rig terminal open future-rig --provider orca --orca-workspace 'path:/path/to/worktree' --json
 ```
 
-This experimental provider is macOS-only and was tested with **Orca 1.4.263**.
-Run it on the same Mac and under the same account as the running OpenRig daemon
+This experimental provider supports macOS and Linux. WSL2 is untested, and
+native Windows is not supported. It was tested on macOS with **Orca 1.4.263**, and on one Linux setup
+(Pop!_OS 24.04, the Orca 1.4.304 AppImage).
+Run it on the same machine and under the same account as the running OpenRig daemon
 and Orca desktop. Register the [Orca CLI](https://orca.dev/docs/cli/reference)
-in Orca's settings if needed, and use `orca worktree ps --json` to find workspace
+in Orca's settings if needed. If its command is not on `PATH`, as with a Linux
+AppImage, set `ORCA_CLI_COMMAND` to it. Use `orca worktree ps --json` to find workspace
 selectors. The OpenRig for Orca plugin and Herdr are not required.
 
-Run `rig tui` directly in a macOS Orca terminal and choose **Open terminals**
+Run `rig tui` directly in an Orca terminal on macOS or Linux and choose **Open terminals**
 to open the view in that Orca workspace. **Topology** prepares a fresh plan on
 click; **Terminals** lets you preview the plan before opening. OpenRig asks Orca
 to show the first new tab only if the plan still matches and the calling terminal
@@ -297,7 +300,7 @@ read-only views. Orca placement runs on the CLI side and does not change setup
 or the daemon API. Remote seats and remote Orca workspaces are not supported.
 
 To close a split Orca tab all at once, click the **×** on the tab itself.
-With a terminal pane focused, Orca's default **⌘W** closes that pane instead.
+With a terminal pane focused, Orca's close-pane shortcut (**⌘W** by default on macOS) closes that pane instead.
 Closing the Orca tab disconnects the viewers without stopping the OpenRig seats.
 
 The CLI opens without requesting focus by default; Orca may still activate a
@@ -794,18 +797,39 @@ Send `POST /api/transport/send-expected` with the ordinary send body and a requi
 buffer preparation immediately before paste, and before Enter after any wait.
 A retained input stores the constraint in its outbox receipt; committed dispatch
 and reuse of its delivery ID cannot select a different original conversation or
-omit the stored constraint. Delivery IDs still do not deduplicate explicit input.
+omit the stored constraint. A delivery ID sent with the expectation names one input:
+once it may have been typed, a repeat returns 409 (`delivery_already_attempted`)
+and types nothing, and a retry after a positive no-input failure goes once. On
+that refusal, `sent:false` and `inputPhase:"not_reached"` describe the refused
+request, not the earlier send under the ID: branch on `reason`, and don't make a
+fresh ID from those two fields. A new ID is a separate, second input, not a retry.
+When the refusal came while an earlier send under the ID was still in progress, that send's own result decides:
+if it ended `sent:false` with `inputPhase:"not_reached"` and kept nothing (a now-or-not-at-all refusal keeps no
+receipt), retry under the same ID, and it goes once. If that result is unknown or says input may have happened,
+inspect the conversation, and don't send the input again under any ID.
 Success adds `identityContract:1` and `checkedIdentity`. Retained is not sent;
 `checkedIdentity` is an observation at an input boundary, not model consumption.
 If replacement is observed after paste, the result reports `inputPhase:"written"`
 and `sent:true`, with Enter refused. Inspect that input before deciding what to do.
+
+The optional boolean `deliverNowOrNotAtAll` defaults to false. Set it to true to deliver immediately or report
+not sent when a new admission would have to wait, without saving its message or expected-identity constraint
+for later delivery. Reusing an existing native ID can return its receipt or `delivery_already_attempted` for a stored
+activity condition; neither cancels or withdraws the original pending input. See the
+[daemon HTTP client exceptions](daemon-http-clients.md#conditional-terminal-input).
+Held seats, protected drafts, busy input leases, idle waits and queued native input still
+obey their input checks; this option never bypasses them. If input may already have happened before a later
+check refuses it, the result reports `inputPhase:"attempted"` or `"written"` and never retries that input.
 
 Malformed expectations return 400 (`invalid_expected_identity`). A different
 observed identity returns 409 (`expected_identity_mismatch`); a missing or
 unverified identity returns 409 (`expected_identity_unavailable`). Conflicting
 reuse of a delivery ID returns 409 (`delivery_identity_conflict`). No conditional
 operation falls back to the replacement. Use these dedicated paths when detecting
-support: older daemons return 404 instead of silently ignoring an unknown field.
+conditional endpoint support: older daemons return 404. This does not establish support for
+`deliverNowOrNotAtAll`: a daemon that already accepts the endpoint can ignore that field.
+Clients requiring now-or-not-at-all delivery must establish option support before sending, for example from a known
+build containing it. If support is unknown or absent, report that limitation and do not send the input.
 Ordinary reads and sends without an expectation or an ID bound by an earlier
 conditional send keep their existing behavior. Reusing a bound ID also carries
 its stored constraint when the caller omits the expectation.

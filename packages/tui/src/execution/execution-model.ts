@@ -175,29 +175,47 @@ function sliceFacts(execution: ExecutionViewSnap, scopes: readonly MissionScopes
   const care = execution.q3_care ?? [];
   const lanes = execution.q1_lanes ?? [];
   const parks = execution.q5_park ?? [];
+  // Preserve find's first-match ordering even when an id and directory match
+  // different rows. The projections can contain multiple rows per slice.
+  function firstIndex<T>(rows: readonly T[], key: (row: T) => unknown): Map<unknown, number> {
+    const result = new Map<unknown, number>();
+    rows.forEach((row, index) => { const value = key(row); if (!result.has(value)) result.set(value, index); });
+    return result;
+  }
+  const seqIds = firstIndex(seq, row => row["slice_id"]);
+  const seqDirs = firstIndex(seq, row => row["dir"]);
+  const scopeRows = missionScopes?.slices ?? [];
+  const scopeIds = firstIndex(scopeRows, row => row.id);
+  const scopeDirs = firstIndex(scopeRows, row => row.dirName);
+  const laneSlices = firstIndex(lanes, row => row["slice"]);
+  const careIds = firstIndex(care, row => row["slice_id"]);
+  const parkIds = firstIndex(parks, row => row["qitem_id"]);
+  const readinessRows = execution.readiness?.slices ?? [];
+  const readinessScopes = firstIndex(readinessRows, row => row.scope);
+  const earliest = (a: number | undefined, b: number | undefined): number => Math.min(a ?? Infinity, b ?? Infinity);
   return (execution.q4_ladder ?? []).map((ladder, index) => {
     const id = str(ladder["slice_id"] ?? ladder["dir"]);
     const dir = str(ladder["dir"], id);
     const cells = Object.fromEntries(RUNGS.map((rung) => [rung, rungCell(ladder, rung)])) as Record<Rung, RungCell>;
-    const seqIndex = seq.findIndex((item) => item["slice_id"] === id || item["dir"] === dir);
-    const scope = missionScopes?.slices.find((slice) => slice.id === id || slice.dirName === dir) ?? null;
-    const lane = lanes.find((candidate) => candidate["slice"] === id || candidate["slice"] === dir) ?? null;
+    const seqIndex = earliest(seqIds.get(id), seqDirs.get(dir));
+    const scope = scopeRows[earliest(scopeIds.get(id), scopeDirs.get(dir))] ?? null;
+    const lane = lanes[earliest(laneSlices.get(id), laneSlices.get(dir))] ?? null;
     return {
       id,
       dir,
       name: sliceName(scope, dir),
-      order: seqIndex >= 0 ? seqIndex : seq.length + index,
+      order: Number.isFinite(seqIndex) ? seqIndex : seq.length + index,
       ladder,
-      readiness: execution.readiness?.slices.find(s => s.scope === dir)?.readiness ?? scope?.readiness ?? null,
+      readiness: readinessRows[readinessScopes.get(dir) ?? -1]?.readiness ?? scope?.readiness ?? null,
       cells,
       rank: reachedRank(cells),
-      sequencing: seqIndex >= 0 ? seq[seqIndex]! : null,
-      care: care.find((item) => item["slice_id"] === id) ?? null,
+      sequencing: seq[seqIndex] ?? null,
+      care: care[careIds.get(id) ?? -1] ?? null,
       scope,
       lane,
       work: Array.isArray(seq[seqIndex]?.["work_rows"]) ? seq[seqIndex]!["work_rows"] as Array<Record<string, unknown>> : lane ? [lane] : [],
       plannedOwners: (seq[seqIndex]?.["planned_owners"] ?? []) as Array<{ component: string; owner: string; source: string }>,
-      park: lane ? parks.find((item) => item["qitem_id"] === lane["qitem_id"]) ?? null : null,
+      park: lane ? parks[parkIds.get(lane["qitem_id"]) ?? -1] ?? null : null,
     };
   }).sort((a, b) => a.order - b.order);
 }
@@ -345,9 +363,10 @@ function nextText(slice: SliceFacts): string | null {
   return null;
 }
 
+/** The slice's build wave, or "" when none is recorded: then no wave label shows. */
 function waveOf(slice: SliceFacts): string {
   const wave = slice.care?.["build_wave"];
-  return typeof wave === "string" && wave !== INDETERMINATE ? wave : "no wave declared";
+  return typeof wave === "string" && wave !== INDETERMINATE ? wave : "";
 }
 
 // ---- rows ----------------------------------------------------------------------
@@ -364,7 +383,7 @@ function countWords(slices: SliceFacts[]): string {
 }
 
 function waveTitle(wave: string, members: SliceFacts[]): string {
-  return `WAVE ${wave} · ${members.length} slice${members.length === 1 ? "" : "s"} · ${countWords(members)}`;
+  return `${wave ? `WAVE ${wave} · ` : ""}${members.length} slice${members.length === 1 ? "" : "s"} · ${countWords(members)}`;
 }
 
 function stateMark(word: string): string {
@@ -386,7 +405,7 @@ function graphNode(slice: SliceFacts, width: number, planned: string | null): Co
   const state = stateWord(slice);
   const owners = assigneeText(slice);
   const deps = slice.sequencing?.["depends_on"];
-  const after = Array.isArray(deps) ? deps.map(String).join(", ") || "none declared" : "unknown";
+  const after = Array.isArray(deps) ? deps.map(String).join(", ") || "nothing" : "—";
   const cell = (text: string, token: Token): ContentLine => semantic([
     { text: "│", token: "chrome" }, { text: padCell(" " + text, inside), token }, { text: "│", token: "chrome" },
   ], width);
@@ -514,14 +533,18 @@ function overviewLines(execution: ExecutionViewSnap, scopes: readonly MissionSco
   const allComplete = slices.length > 0 && done === slices.length;
   const next = slices.find(slice => nextText(slice) === "ready to start") ?? slices.find(slice => !outcomeComplete(slice) && !slice.work.length && !explicitCloseWord(slice));
   const unknown = slices.filter(slice => !slice.readiness?.configured).length;
-  const missionState = allComplete ? "OUTCOMES COMPLETE" : "OUTCOMES OPEN";
+  // A mission with no slices has nothing in progress: the header says so, in the word the lesson teaches (Studio shows that lesson here).
+  const missionState = !slices.length ? "NO SLICES YET" : allComplete ? "DONE" : "IN PROGRESS";
   const missionToken: Token = problems ? "warn" : allComplete ? "ok" : "dim";
-  const nowText = active.length ? active.map(slice => `${slice.id} · ${assigneeText(slice) ?? "owner unknown"} · ${stateWord(slice)}`).join("; ") : "no open slice work in this read";
-  const nextValue = next ? `${next.id} · ${nextText(next) ?? "dependency eligibility unknown"}`
-    : allComplete ? "outcomes complete; release decision separate"
-    : active.length ? "await current work; outcomes remain open"
-    : "next eligibility unknown";
-  const progress = `${done}/${slices.length} outcomes complete · ${live} working${problems ? ` · ${problems} waiting` : ""}${unknown ? ` · ${unknown} proof unknown` : ""}`;
+  const nowText = active.length ? active.map(slice => `${slice.id} · ${assigneeText(slice) ?? "owner unknown"} · ${stateWord(slice)}`).join("; ") : "Nothing in progress right now.";
+  // The next slice, with its reason only when the view records one; Studio's Work says the same words.
+  const nextReason = next ? nextText(next) : null;
+  const nextValue = next ? (nextReason ? `${next.id} · ${nextReason}` : next.id)
+    : allComplete ? "Every slice is done."
+    : active.length ? "Waiting on the work in progress."
+    : "Nothing lined up next yet.";
+  // Only what's happening: a part with nothing in it drops out (each slice's own evidence says what isn't proven yet).
+  const progress = [`${done} of ${slices.length} slices done`, live ? `${live} working` : "", problems ? `${problems} waiting` : ""].filter(Boolean).join(" · ");
   const fact = (label: string, value: string, token: Token): ContentLine => semantic([
     { text: `  ${label.padEnd(10)}`, token: "dim", bold: true },
     { text: value, token },
@@ -595,7 +618,7 @@ function waveDetail(execution: ExecutionViewSnap, scopes: readonly MissionScopes
   const members = slices.filter((slice) => waveOf(slice) === wave);
   if (members.length === 0) return null;
   return [
-    { text: `${execution.mission} · wave ${wave} · all ${members.length} rows` },
+    { text: `${execution.mission}${wave ? ` · wave ${wave}` : ""} · all ${members.length} rows` },
     ...planningLines(execution, width),
     ...waveRows(execution, wave, members, width, true),
     { text: "" },
@@ -735,7 +758,7 @@ function sliceDetail(
   if (slice.park) typedRows.push(cardField("park", `${str(slice.park["pickup_state"], INDETERMINATE)} · wake ${str(slice.park["wake_target"], "none armed")}`));
 
   const dependencies: ContentLine[] = [
-    cardField("wave", waveOf(slice)),
+    ...(waveOf(slice) ? [cardField("wave", waveOf(slice))] : []),
     cardField("depends on", deps.join(", ") || "none"),
     cardField("unlocks", unlocks.join(", ") || "none"),
     cardField("next", nextText(slice) ?? "no next transition derived"),
@@ -754,7 +777,7 @@ function sliceDetail(
   const identity = slice.scope
     ? scopeIdentityLines(slice.scope, execution.mission, width)
     : [
-      { text: clip(`${slice.id} · ${slice.name} · ${stateMark(stateWord(slice))} ${stateWord(slice)} · wave ${waveOf(slice)}`, width) },
+      { text: clip(`${slice.id} · ${slice.name} · ${stateMark(stateWord(slice))} ${stateWord(slice)}${waveOf(slice) ? ` · wave ${waveOf(slice)}` : ""}`, width) },
     ];
   const authored = slice.scope
     ? scopeContractLines(slice.scope, { ...scopeOpts, width })
@@ -919,7 +942,7 @@ export function executionSliceStripLines(
     : nextText(slice) ?? (slice.lane ? (waitingOn(slice.lane) ? `waiting on ${waitingOn(slice.lane)}, see the waiting row above` : "in progress on the lane above") : "nothing the projection can sequence");
   return [
     { text: "" },
-    sectionRule(`EXECUTION · ${problem ? stateWord(slice) : liveWord} · wave ${waveOf(slice)}`, width),
+    sectionRule(`EXECUTION · ${problem ? stateWord(slice) : liveWord}${waveOf(slice) ? ` · wave ${waveOf(slice)}` : ""}`, width),
     ...workflowOverview(execution, width),
     { text: `  declared    ${declaredWord} (slice file)` },
     actionRow(slice.readiness?.configured ? `proof ${slice.readiness.state} · inspect judgments and evidence` : `evidence    ${evidence}`, open("evidence"), width),

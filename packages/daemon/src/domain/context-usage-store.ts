@@ -4,10 +4,11 @@ import { physicalSessionName } from "./session-registry.js";
 import Database from "better-sqlite3";
 import { join } from "node:path";
 import os from "node:os";
-import { closeSync, existsSync, openSync, readFileSync, readSync, statSync, unlinkSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, statSync, unlinkSync } from "node:fs";
 import { resolveCodexDbPaths } from "./codex-thread-id.js";
-import { declaredRuntimeHomes } from "./seat-runtime-home.js";
+import { seatRuntimeHomeBySession, type CodexObservationHome } from "./seat-runtime-home.js";
 import type { ContextUsage, ContextUnknownReason } from "./types.js";
+import type { ObservationPass } from "./process-observation-pass.js";
 import { hasPiUsageEntriesTable } from "./pi-usage-entries-store.js";
 import { parseSqliteUtcMs } from "./sqlite-time.js";
 import { contextSampleOwnership } from "./context-sample-ownership.js";
@@ -26,6 +27,8 @@ export interface ContextUsageStoreOpts {
   codexHomeDir?: string | null;
   /** Explicit CODEX_HOME. codexHomeDir above is the legacy OS-home input. */
   codexHome?: string;
+  /** The running process's observed Codex home, separately from its next-launch selection. */
+  resolveCodexObservationHome?: (sessionName: string, pass?: ObservationPass) => Promise<CodexObservationHome>;
   /** Legacy option retained for callers; ownership no longer follows timestamps. */
   resolveOccupantBootAt?: (nodeId: string) => string | null;
   /** Resolve the current writer generation; defaults to the session registry. */
@@ -101,20 +104,45 @@ interface CodexTokenCountEvent {
   };
 }
 
+/** Minimum interval between sweeps of idle Codex state readers. */
+const CODEX_STATE_PATHS_TTL_MS = 5_000;
+/** A kept connection nobody has read for this long is closed by a later thread lookup, even when its selected home
+ *  has no database left. The sweep runs at most once per CODEX_STATE_PATHS_TTL_MS. With no later lookup, unused
+ *  connections stay open until the process exits. Running seats retain readers; stopped-seat observations use
+ *  short-lived reads and release the seat's earlier claims. */
+const CODEX_STATE_READER_IDLE_MS = 120_000;
+interface CodexStateReader {
+  dev: number;
+  ino: number;
+  db: Database.Database;
+  select: Database.Statement;
+  used: number;
+  sessions: Set<string>;
+}
+type CodexReaderUse = { kind: "cached"; session?: string } | { kind: "short-lived" };
+
 export class ContextUsageStore {
   readonly db: Database.Database;
   private stateDir: string;
   private codexHomeDir: string | null;
   private codexHome?: string;
+  private readonly resolveCodexObservationHome?: ContextUsageStoreOpts["resolveCodexObservationHome"];
 
   private readonly runnerObservations?: Pick<AgentActivityStore, "getRunnerObservation">;
   private readonly resolveOccupantGeneration?: (nodeId: string) => string | null;
+  /** Readonly connections to Codex state databases, kept across reads. The context monitor looks up every Codex
+   *  seat's thread on every poll; opening a database costs far more than the lookup, and a readonly open of a WAL
+   *  database no other process holds rebuilds its index. A connection is reused only while its path names the same file. */
+  private readonly codexStateReaders = new Map<string, CodexStateReader>();
+  /** When idle kept connections were last looked for (at most once per CODEX_STATE_PATHS_TTL_MS). */
+  private codexStateSweptAt = 0;
   constructor(db: Database.Database, opts: ContextUsageStoreOpts) {
     this.db = db;
     this.runnerObservations = opts.runnerObservations;
     this.stateDir = opts.stateDir;
     this.codexHomeDir = opts.codexHomeDir ?? safeHomeDir();
     this.codexHome = opts.codexHome;
+    this.resolveCodexObservationHome = opts.resolveCodexObservationHome;
     this.resolveOccupantGeneration = opts.resolveOccupantGeneration;
   }
 
@@ -184,10 +212,14 @@ export class ContextUsageStore {
 
   /** Read the latest Codex token_count event for a thread and normalize it. */
   readCodexAndNormalize(input: { threadId: string | null | undefined; sessionName: string }): ContextUsage {
+    return this.readCodexInHome(input, seatRuntimeHomeBySession(this.db, input.sessionName, "codex"));
+  }
+
+  private readCodexInHome(input: { threadId: string | null | undefined; sessionName: string }, home?: string,
+    use: CodexReaderUse = { kind: "cached", session: input.sessionName }): ContextUsage {
     const threadId = input.threadId?.trim();
     if (!threadId) return this.unknownUsage("no_data");
-
-    const thread = this.readCodexThread(threadId);
+    const thread = this.readCodexThread(threadId, home, use);
     if (!thread?.rollout_path) return this.unknownUsage("no_data");
 
     const tokenEvent = this.readLatestCodexTokenCount(thread.rollout_path);
@@ -199,6 +231,27 @@ export class ContextUsageStore {
       threadId,
       transcriptPath: thread.rollout_path,
     });
+  }
+
+  /** Live callers resolve the running home before reading; explicit/historical reads stay synchronous. */
+  async readObservedCodexAndNormalize(input: { threadId: string | null | undefined; sessionName: string }, pass?: ObservationPass): Promise<ContextUsage> {
+    this.sweepCodexStateReaders();
+    if (!input.threadId?.trim()) return this.unknownUsage("no_data");
+    if (!this.resolveCodexObservationHome) return this.readCodexAndNormalize(input);
+    const selected = await this.resolveCodexObservationHome(input.sessionName, pass);
+    if (selected.kind !== "home") this.releaseCodexSessionReaders(input.sessionName);
+    return selected.kind === "unknown" ? this.unknownUsage("no_data") : this.readCodexInHome(input, selected.home,
+      selected.kind === "stopped" ? { kind: "short-lived" } : { kind: "cached", session: input.sessionName });
+  }
+
+  async readObservedCodexTranscriptPathForSession(threadId: string | null | undefined, sessionName: string): Promise<string | null> {
+    this.sweepCodexStateReaders();
+    if (!threadId) return null;
+    if (!this.resolveCodexObservationHome) return this.readCodexTranscriptPathForSession(threadId, sessionName);
+    const selected = await this.resolveCodexObservationHome(sessionName);
+    if (selected.kind !== "home") this.releaseCodexSessionReaders(sessionName);
+    return selected.kind === "unknown" ? null : this.readCodexThread(threadId, selected.home,
+      selected.kind === "stopped" ? { kind: "short-lived" } : { kind: "cached", session: sessionName })?.rollout_path ?? null;
   }
 
   /** Read a Pi seat's own spend from the usage entries its runner already posts, and normalize it. Pi posts no
@@ -254,6 +307,13 @@ export class ContextUsageStore {
   /** Resolve an explicitly selected native thread, even before its first token count. */
   readCodexTranscriptPath(threadId: string, codexHome?: string): string | null {
     return this.readCodexThread(threadId, codexHome)?.rollout_path ?? null;
+  }
+
+  /** Read the recorded seat's transcript in its effective home, even before its first token count.
+   *  A copied thread UUID in another seat's home is not evidence for this session. */
+  readCodexTranscriptPathForSession(threadId: string | null | undefined, sessionName: string): string | null {
+    if (!threadId) return null;
+    return this.readCodexThread(threadId, seatRuntimeHomeBySession(this.db, sessionName, "codex"), { kind: "cached", session: sessionName })?.rollout_path ?? null;
   }
 
   /** Normalize raw sidecar data into a ContextUsage record. */
@@ -601,76 +661,189 @@ export class ContextUsageStore {
     }
   }
 
-  private readCodexThread(threadId: string, codexHome?: string): CodexThreadRow | null {
-    // A qualified seat read is confined to the same home as its PID/start-time evidence.
-    // Unqualified telemetry readers keep their existing multi-home discovery.
-    const paths = codexHome ? resolveCodexDbPaths("", "state", undefined, codexHome) : this.resolveCodexStateDbPaths();
+  private readCodexThread(threadId: string, codexHome?: string, use: CodexReaderUse = { kind: "cached" }): CodexThreadRow | null {
+    // A known seat supplies its own home. Without seat evidence, only the daemon's default is searched;
+    // unrelated declarations (including stopped seats) must not open and keep private databases.
+    const selected = codexHome ?? this.codexHome;
+    const paths = selected || this.codexHomeDir
+      ? resolveCodexDbPaths(this.codexHomeDir ?? "", "state", undefined, selected)
+      : [];
+    if (use.kind === "cached" && use.session) this.releaseCodexSessionReaders(use.session, new Set(paths));
+    return this.findCodexThread(threadId, paths, use);
+  }
+
+  private findCodexThread(threadId: string, paths: string[], use: CodexReaderUse): CodexThreadRow | null {
+    this.sweepCodexStateReaders();
     for (const dbPath of paths) {
-      try {
-        const codexDb = new Database(dbPath, { readonly: true });
+      if (use.kind === "short-lived") {
+        let db: Database.Database | undefined;
         try {
-          const row = codexDb.prepare(
-            "SELECT id, rollout_path FROM threads WHERE id = ? LIMIT 1",
-          ).get(threadId) as CodexThreadRow | undefined;
+          db = new Database(dbPath, { readonly: true });
+          const row = db.prepare("SELECT id, rollout_path FROM threads WHERE id = ? LIMIT 1").get(threadId) as CodexThreadRow | undefined;
           if (row?.rollout_path) return row;
-        } finally {
-          codexDb.close();
-        }
-      } catch {
+        } catch { /* A missing or unreadable historical database is no reading. */ }
+        finally { db?.close(); }
         continue;
+      }
+      const reader = this.codexStateReader(dbPath, use.session);
+      if (!reader) continue;
+      try {
+        const row = reader.select.get(threadId) as CodexThreadRow | undefined;
+        if (row?.rollout_path) return row;
+      } catch {
+        this.dropCodexStateReader(dbPath);
       }
     }
     return null;
   }
 
-  private resolveCodexStateDbPaths(): string[] {
-    const daemon = this.codexHome || this.codexHomeDir ? resolveCodexDbPaths(this.codexHomeDir ?? "", "state", undefined, this.codexHome) : [];
-    // Unqualified telemetry discovery searches declared homes after the daemon's.
-    // Qualified native-identity reads supply one explicit home instead (copies may share a UUID).
-    const seats = declaredRuntimeHomes(this.db, "codex").flatMap(home => resolveCodexDbPaths("", "state", undefined, home));
-    return [...new Set([...daemon, ...seats])];
+  /** A stopped/unknown seat releases its claim without evicting readers another running seat still uses. */
+  private releaseCodexSessionReaders(session: string, keep = new Set<string>()): void {
+    for (const [path, reader] of this.codexStateReaders) {
+      if (!keep.has(path) && reader.sessions.delete(session) && reader.sessions.size === 0) this.dropCodexStateReader(path);
+    }
   }
 
-  private readLatestCodexTokenCount(rolloutPath: string): CodexTokenCountEvent | null {
-    let content: string;
+  private sweepCodexStateReaders(): void {
+    const now = Date.now();
+    if (now - this.codexStateSweptAt >= CODEX_STATE_PATHS_TTL_MS || now < this.codexStateSweptAt) {
+      this.codexStateSweptAt = now;
+      for (const [path, kept] of this.codexStateReaders) if (now - kept.used > CODEX_STATE_READER_IDLE_MS) this.dropCodexStateReader(path);
+    }
+  }
+
+  private codexStateReader(dbPath: string, session?: string): CodexStateReader | null {
+    const now = Date.now();
+    let file: { dev: number; ino: number };
     try {
-      content = this.readTail(rolloutPath, 4_000_000);
+      file = statSync(dbPath);
+    } catch {
+      this.dropCodexStateReader(dbPath);
+      return null;
+    }
+    const kept = this.codexStateReaders.get(dbPath);
+    if (kept && kept.dev === file.dev && kept.ino === file.ino) {
+      kept.used = now;
+      if (session) kept.sessions.add(session);
+      return kept;
+    }
+    this.dropCodexStateReader(dbPath);
+    try {
+      const db = new Database(dbPath, { readonly: true });
+      try {
+        const reader = { dev: file.dev, ino: file.ino, db, select: db.prepare("SELECT id, rollout_path FROM threads WHERE id = ? LIMIT 1"), used: now,
+          sessions: new Set(session ? [session] : []) };
+        this.codexStateReaders.set(dbPath, reader);
+        return reader;
+      } catch {
+        db.close();
+        return null;
+      }
     } catch {
       return null;
     }
-
-    const lines = content.trimEnd().split("\n").reverse();
-    for (const line of lines) {
-      if (!line.includes("\"token_count\"")) continue;
-      try {
-        const parsed = JSON.parse(line) as CodexTokenCountEvent;
-        if (parsed.payload?.type === "token_count") {
-          // Native Codex also writes quota-only updates under token_count.
-          // They carry no context measurement and must not replace its timestamp.
-          if (parsed.payload.info == null && parsed.payload.rate_limits != null) continue;
-          return parsed;
-        }
-      } catch {
-        continue;
-      }
-    }
-
-    return null;
   }
 
-  private readTail(filePath: string, maxBytes: number): string {
-    const stat = statSync(filePath);
-    const start = Math.max(0, stat.size - maxBytes);
-    const length = stat.size - start;
-    const fd = openSync(filePath, "r");
+  private dropCodexStateReader(dbPath: string): void {
+    const kept = this.codexStateReaders.get(dbPath);
+    if (!kept) return;
+    this.codexStateReaders.delete(dbPath);
+    try { kept.db.close(); } catch { /* Already closed. */ }
+  }
+
+  /** The newest token_count with a context measurement in the rollout's last CODEX_TOKEN_TAIL_BYTES. The context
+   *  monitor reads it for every Codex seat on every poll, synchronously, and it is nearly always among the last lines:
+   *  the read starts with a short tail and widens it fourfold until it finds one or covers the whole tail, so a seat
+   *  costs a short read instead of decoding megabytes. Each window's answer is the whole tail's: every line after the
+   *  one found lies inside the window, and a narrower window's first line, which may be cut, is never used. */
+  private readLatestCodexTokenCount(rolloutPath: string): CodexTokenCountEvent | null {
+    // Any failure to open, read or close the rollout is no reading (null), as it was when the tail was read in one call:
+    // the close is inside this catch, so a close that fails after a good read still gives null.
     try {
-      const buffer = Buffer.alloc(length);
-      readSync(fd, buffer, 0, length, start);
-      return buffer.toString("utf-8");
-    } finally {
-      closeSync(fd);
+      const fd = openSync(rolloutPath, "r");
+      try {
+        const size = fstatSync(fd).size;
+        for (let window = Math.min(CODEX_TOKEN_FIRST_WINDOW_BYTES, CODEX_TOKEN_TAIL_BYTES); ; window = Math.min(CODEX_TOKEN_TAIL_BYTES, window * 4)) {
+          const start = Math.max(0, size - window);
+          const buffer = Buffer.alloc(size - start);
+          readSync(fd, buffer, 0, buffer.length, start);
+          const whole = start === 0 || window >= CODEX_TOKEN_TAIL_BYTES;
+          // The whole tail keeps its first line, as this read always did.
+          const found = latestCodexTokenCountIn(buffer, !whole);
+          if (found || whole) return found;
+        }
+      } finally {
+        closeSync(fd);
+      }
+    } catch {
+      return null;
     }
   }
+}
+
+/** The tail a Codex token read covers, and the first, short window it tries. */
+const CODEX_TOKEN_TAIL_BYTES = 4_000_000;
+const CODEX_TOKEN_FIRST_WINDOW_BYTES = 64 * 1024;
+
+const TOKEN_COUNT_MARKER = Buffer.from("\"token_count\"");
+
+/** latestCodexTokenCount over a rollout window's bytes, decoding only the lines that name token_count: a window is mostly
+ *  other events (tool output, messages), and decoding all of it on every poll is the cost. Lines end at a newline byte,
+ *  which UTF-8 never uses inside a character, so each line decodes as it would from the whole window. `skipFirst` drops
+ *  the window's first line, which a read that starts inside the file may have cut. */
+function latestCodexTokenCountIn(buffer: Buffer, skipFirst: boolean): CodexTokenCountEvent | null {
+  const firstEnd = skipFirst ? buffer.indexOf(0x0a) : -1;
+  if (skipFirst && firstEnd < 0) return null;
+  let newest = true;
+  for (let at = buffer.lastIndexOf(TOKEN_COUNT_MARKER); at >= 0;) {
+    const lineStart = buffer.lastIndexOf(0x0a, at) + 1;
+    if (skipFirst && lineStart <= firstEnd) break;
+    const newline = buffer.indexOf(0x0a, at);
+    let line = buffer.toString("utf-8", lineStart, newline < 0 ? buffer.length : newline);
+    // The whole-window read trimmed the window's end (trimEnd: every Unicode space and line end) before splitting it, so
+    // the last line with any content lost its trailing spaces. Only the newest marked line can be that line.
+    if (newest && onlySpacesAfter(buffer, newline)) line = line.trimEnd();
+    newest = false;
+    const found = latestCodexTokenCount([line]);
+    if (found) return found;
+    if (lineStart === 0) break;
+    at = buffer.lastIndexOf(TOKEN_COUNT_MARKER, lineStart - 1);
+  }
+  return null;
+}
+
+/** Whether everything after `newline` (a line end's index, or -1 for none) is what String.prototype.trim removes. Bytes
+ *  are checked first: any ASCII byte other than a space or control space ends the check without decoding. */
+function onlySpacesAfter(buffer: Buffer, newline: number): boolean {
+  if (newline < 0) return true;
+  let ascii = true;
+  for (let i = newline + 1; i < buffer.length; i++) {
+    const byte = buffer[i]!;
+    if (byte === 0x20 || (byte >= 0x09 && byte <= 0x0d)) continue;
+    if (byte < 0x80) return false;
+    ascii = false;
+  }
+  return ascii || buffer.toString("utf-8", newline + 1).trim() === "";
+}
+
+/** The newest token_count line, of these rollout lines in file order, that carries a context measurement. */
+function latestCodexTokenCount(lines: string[]): CodexTokenCountEvent | null {
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index]!;
+    if (!line.includes("\"token_count\"")) continue;
+    try {
+      const parsed = JSON.parse(line) as CodexTokenCountEvent;
+      if (parsed.payload?.type === "token_count") {
+        // Native Codex also writes quota-only updates under token_count.
+        // They carry no context measurement and must not replace its timestamp.
+        if (parsed.payload.info == null && parsed.payload.rate_limits != null) continue;
+        return parsed;
+      }
+    } catch {
+      continue;
+    }
+  }
+  return null;
 }
 
 function clampPercentage(value: number): number {

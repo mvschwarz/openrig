@@ -62,6 +62,9 @@ export interface ResolvedNodeConfig {
   resolvedSpecName: string;
   resolvedSpecVersion: string;
   resolvedSpecHash: string;
+  /** What the agent is for, in one person-facing line: the spec's `summary`, else the profile's, else null. Never the
+   *  spec's `description`, which is longer and written for agents. */
+  agentSummary: string | null;
   /**
    * Per-seat activity-detection tuning. Forwarded verbatim from
    * `profile.activity` after agent-manifest normalization. Currently
@@ -446,6 +449,7 @@ export function resolveNodeConfig(ctx: ResolutionContext): ResolutionResult {
       resolvedSpecName: spec.name,
       resolvedSpecVersion: spec.version,
       resolvedSpecHash: baseSpec.hash,
+      agentSummary: summaryText(spec.summary) ?? summaryText(profile.summary) ?? null,
       // Slice 15 — pass through the parsed activity block (or undefined
       // when the profile didn't declare one). NodeLauncher applies the
       // default 3s when this is missing.
@@ -454,6 +458,11 @@ export function resolveNodeConfig(ctx: ResolutionContext): ResolutionResult {
       ...(skillWarnings.length ? { skillWarnings } : {}),
     },
   };
+}
+
+/** A declared summary as shown: trimmed text, or undefined for one that is absent, blank or not text. */
+function summaryText(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
 function realDir(path: string): string {

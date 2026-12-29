@@ -1,0 +1,13 @@
+{
+  "schema": "openrig.studio-briefing.v1",
+  "id": "2026-11-16-r1",
+  "date": "2026-11-16",
+  "revision": 1,
+  "kind": "daily",
+  "title": "The bakery's first week",
+  "author": "harbor-lead@harbor",
+  "writtenAt": "2026-11-16T15:00Z",
+  "sections": [
+    { "id": "week", "workstream": null, "author": "harbor-lead@harbor", "headline": "The shop is set up", "done": "Every page loads." }
+  ]
+}

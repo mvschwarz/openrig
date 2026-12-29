@@ -1,0 +1,29 @@
+{
+  "schema": "openrig.studio-briefing.v1",
+  "id": "2026-12-01-r1",
+  "date": "2026-12-01",
+  "revision": 1,
+  "kind": "daily",
+  "title": "Booking reached four cafés",
+  "author": "harbor-lead@harbor",
+  "writtenAt": "2026-12-01T15:00Z",
+  "standfirst": "The first wave moved to the new booking flow without a rollback.",
+  "sections": [
+    {
+      "id": "booking",
+      "workstream": "booking",
+      "author": "harbor-lead@harbor",
+      "lead": true,
+      "headline": "Four cafés are on the new booking flow",
+      "done": "The first wave moved overnight and every check passed.",
+      "next": "Eight more cafés on Tuesday and Wednesday."
+    },
+    {
+      "id": "payments",
+      "workstream": "payments",
+      "author": "harbor-lead@harbor",
+      "headline": "Test orders started",
+      "done": "The first test payout reached one café."
+    }
+  ]
+}

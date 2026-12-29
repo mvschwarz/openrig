@@ -37,7 +37,7 @@ one does not deprecate the others. Nothing below deletes or overrides an existin
 | **PRODUCT / MISSION PREPARATION** | **The product-management pass** — the layer above planning, run by the advisor/PM seat before planners touch a mission. The build is a lossy compression pipeline (PM intent → planner spec → builder code); nothing leaks downward by proximity, so this pass grounds in the raw sources, synthesizes ONE scope of record, presents owner decisions decision-ready, mints slices at plan time, deposits the full design contract INLINE in each design-bearing spec (owner words verbatim, settled decisions, evidence, shape of done, anti-goals), routes the complete reading list and internet-research assignments from the spec itself, frames each slice's planning-dial rung with its reason, and rereads every spec as the narrow downstream reader. The measuring stick: SPEC.md alone, plus what it explicitly routes to, reproduces the intent in a reader with none of the author's context. Full reference: `product-management-pass.md`. |
 | **PLAN** | **The planning dial** — planning rigor is a spectrum chosen per piece: P0 mini-requirements and pointers (simple, reversible work) · P1 an authored spec with a proof contract (the default) · P2 plus a research round before the spec freezes, run BEFORE build dispatch · P3 plus an adversarial pass by a non-author, judged against product goals, landing amendments with proof-contract teeth · P4 plus a blind from-scratch design diffed against priors before proceeding. Dial up by what the piece is, exactly as build care is priced below. Full reference: `planning-dial.md`. |
 | **BUILD** | **Part A, the simple flow** (below — the default) · **product-journey components** — a mission-selectable menu for greenfield work, drift recovery, public journey probes, one evidence-gated look at the layer below, minimal repair, independent QA/review, integration, and installed smoke; compose only what the work needs in mission/slice YAML, never as a new mode or mandatory pipeline. Full reference: `product-journey-sdlc.md` · **the wave model** — slices build in parallel in disjoint file territories, an integrator merges serially, and independent review fires once per wave (two reviewers with different vantages, never the writers; fix rounds re-earn verdicts at one final revision; per-slice discipline stays failing-test-first and verify-by-effect). The wave IS the care dial: what shares a wave decides how much review each piece gets · **Part B, the rigorous overlay** (below — only when assigned). These combine: a wave can carry one Part-B piece. Full wave reference: `wave-sdlc.md`. |
-| **DISPATCH DATA** | **The execution-data conventions (S27)** — three tiny data disciplines that make execution state derivable instead of hand-tabulated, consumed by `rig view show execution`. **EC-1, edges in frontmatter:** every open slice carries its build-order edges in `depends_on:` (an inline JSON array; an explicit `[]` is a statement, absence is INDETERMINATE), and the execution view's sequencing reads them as edges. Proof readiness and eligibility use only `slice.yaml`'s `execution.depends_on`; frontmatter-only edges stay advisory there (#1372). `rig scope slice create` keeps the two paths apart: `--depends-on` writes the advisory SPEC frontmatter list, and `--execution-depends-on` writes `slice.yaml` `execution.depends_on` (#3615). On an existing slice, `rig scope slice set <slice> --execution-depends-on <ids...>` replaces that list with the same sibling and self checks, and `--clear-execution-depends-on` removes it; the output says when proof readiness can't read the edges (a cycle or an unknown sibling). Proof readiness and the project lifecycle compiler both resolve an edge by a sibling's own identity first, else by the dot-ID one sibling declares in its `SPEC.md`; a dot-ID two slices declare resolves to nothing. Recorded edges never make a slice runnable; lifecycle eligibility also needs its execution contract. When `slice.yaml` carries `execution.depends_on`, that list takes precedence; soft/serialization edges are one machine-readable Territory line, exactly `SOFT-AFTER: [ids] — reason`. In `rig view show execution`, each `readiness.slices[]` entry says which applied in `dependsOnBasis`: `slice.yaml` (its list, `[]` included), `frontmatter-advisory` (an inline JSON array in the SPEC frontmatter only), `frontmatter-unparsed` (a frontmatter list in another form, not read as edges) or `not-recorded` (no order recorded: INDETERMINATE, not none). In all but `slice.yaml`, eligibility assumes no recorded edges. **EC-2, wave-as-data:** wave composition + review model live in `mission.yaml` `arrangement.waves` (`{id, slices, review_model?}`, or `{id, lanes: {<lane>: [...]}}`; a slice may also name its wave in `slice.yaml` `execution.wave`, which the view reads first). `rig scope mission set <mission> --wave <id> --slices <a,b>` sets a wave's slices (adding the wave when absent, keeping its other keys), `--lane <name>` sets one lane of a lane-shaped wave, and it never writes a `slices` list beside a wave's lanes. A wave is composition, not dispatch. `rig scope slice set <slice> --owner <component>=<member>@<rig>` sets a planned owner in `slice.yaml` `sdlc.components[]` (`--clear-owner <component>` removes one): planned metadata the view shows, not a queue assignment. Each setter edits only its field, keeps comments and other keys, writes nothing on a rerun, leaves a file it can't parse untouched, and prints what the view now reads. Only when the mission has no `mission.yaml`, or it is malformed, does the view fall back to the legacy form: the newest queue row tagged `format:wave-map-v1` and `mission:<mission>` whose body carries one fenced ```json block (`{format:"wave-map-v1", mission, waves:[{id, slices, serialized_order?, review_model?}]}`) — composition only, never status labels (status derives at read time); the planning dial recorded at lock surfaces as the frontmatter field `approved-spec-dial:` beside the approve stamp. **EC-3, dispatch names the worktree:** build batons carry the exact body line `worktree_path=<path>` from dispatch onward — it is Q1's join key; batons without it join by naming only and the view marks them `fragile_join`. **Lanes:** Q1 lists each in-progress row as a lane; a row parked on `external:<what>` also appears as a waiting lane, marked `waiting: {on}`. `external:` records an outside dependency (a review, a decision, a capacity limit, a lifecycle step); it does not mean an outside party owns all the work, or that the parked seat is the slice's builder. The views show it as a waiting row (the seat, the blocker, a link to the row), not as the slice's assignment. It yields to an in-progress lane on the same slice, and it is not counted in `lanes_live`, so `q1_lanes` can be longer than `lanes_live`. Rows parked on a qitem, a human seat, or a `fold:`/`auth:` gate are not lanes. Existing batons are never rewritten. |
+| **DISPATCH DATA** | **The execution-data conventions** — three tiny data disciplines that make execution state derivable instead of hand-tabulated, consumed by `rig view show execution`. **EC-1, edges in frontmatter:** every open slice carries its build-order edges in `depends_on:` (an inline JSON array; an explicit `[]` is a statement, absence is INDETERMINATE), and the execution view's sequencing reads them as edges. Proof readiness and eligibility use only `slice.yaml`'s `execution.depends_on`; frontmatter-only edges stay advisory there (#1372). `rig scope slice create` keeps the two paths apart: `--depends-on` writes the advisory SPEC frontmatter list, and `--execution-depends-on` writes `slice.yaml` `execution.depends_on` (#3615). On an existing slice, `rig scope slice set <slice> --execution-depends-on <ids...>` replaces that list with the same sibling and self checks, and `--clear-execution-depends-on` removes it; the output says when proof readiness can't read the edges (a cycle or an unknown sibling). Proof readiness and the project lifecycle compiler both resolve an edge by a sibling's own identity first, else by the dot-ID one sibling declares in its `SPEC.md`; a dot-ID two slices declare resolves to nothing. Recorded edges never make a slice runnable; lifecycle eligibility also needs its execution contract. When `slice.yaml` carries `execution.depends_on`, that list takes precedence; soft/serialization edges are one machine-readable Territory line, exactly `SOFT-AFTER: [ids] — reason`. In `rig view show execution`, each `readiness.slices[]` entry says which applied in `dependsOnBasis`: `slice.yaml` (its list, `[]` included), `frontmatter-advisory` (an inline JSON array in the SPEC frontmatter only), `frontmatter-unparsed` (a frontmatter list in another form, not read as edges) or `not-recorded` (no order recorded: INDETERMINATE, not none). In all but `slice.yaml`, eligibility assumes no recorded edges. **EC-2, wave-as-data:** wave composition + review model live in `mission.yaml` `arrangement.waves` (`{id, slices, review_model?}`, or `{id, lanes: {<lane>: [...]}}`; a slice may also name its wave in `slice.yaml` `execution.wave`, which the view reads first). `rig scope mission set <mission> --wave <id> --slices <a,b>` sets a wave's slices (adding the wave when absent, keeping its other keys), `--lane <name>` sets one lane of a lane-shaped wave, and it never writes a `slices` list beside a wave's lanes. A wave is composition, not dispatch. `rig scope slice set <slice> --owner <component>=<member>@<rig>` sets a planned owner in `slice.yaml` `sdlc.components[]` (`--clear-owner <component>` removes one): planned metadata the view shows, not a queue assignment. Each setter edits only its field, keeps comments and other keys, writes nothing on a rerun, leaves a file it can't parse untouched, and prints what the view now reads. Only when the mission has no `mission.yaml`, or it is malformed, does the view fall back to the legacy form: the newest queue row tagged `format:wave-map-v1` and `mission:<mission>` whose body carries one fenced ```json block (`{format:"wave-map-v1", mission, waves:[{id, slices, serialized_order?, review_model?}]}`) — composition only, never status labels (status derives at read time); the planning dial recorded at lock surfaces as the frontmatter field `approved-spec-dial:` beside the approve stamp. **EC-3, dispatch names the worktree:** build batons carry the exact body line `worktree_path=<path>` from dispatch onward — it is Q1's join key; batons without it join by naming only and the view marks them `fragile_join`. **Lanes:** Q1 lists each in-progress row as a lane; a row parked on `external:<what>` also appears as a waiting lane, marked `waiting: {on}`. `external:` records an outside dependency (a review, a decision, a capacity limit, a lifecycle step); it does not mean an outside party owns all the work, or that the parked seat is the slice's builder. The views show it as a waiting row (the seat, the blocker, a link to the row), not as the slice's assignment. It yields to an in-progress lane on the same slice, and it is not counted in `lanes_live`, so `q1_lanes` can be longer than `lanes_live`. Rows parked on a qitem, a human seat, or a `fold:`/`auth:` gate are not lanes. Existing batons are never rewritten. |
 | **RELEASE** | The release ceremony conventions (publication identity, honest release notes) and the CAPABILITY-DELTA LIFECYCLE LAW: each release's delta is authored at the fence and bound to the exact candidate, then reconciled to the published cut. Expiry requires both the canon header naming the absorbed delta and a distinct successor delta existing; a draft header alone is insufficient. Verify the actual boundary event and stop citing an expired delta. Full statement: `release-boundary.md` §6. |
 | **BOUNDARY** | **The release boundary** — housekeeping run once per fence so the next release starts clean: seats reset or re-primed per their continuity needs, memory distilled (keep what changed a decision recently), every queue swept by destination and dispositioned, substrate torn down, boards frozen as records, a clean-box baseline captured. A checklist of judgment guides, not gates. Full reference: `release-boundary.md`. |
 
@@ -74,6 +74,14 @@ when selected by the project/mission/slice composition or an explicit owner
 assignment; for a wave, at its authored boundary. Available roles never add gates.
 The authority lookup is `product-journey-sdlc.md#resolve-the-selected-path`.
 Bring work with evidence that its promised user outcome actually works.
+
+The builder carries the whole goal. Whoever assigns the work gives the builder
+the goal, what good looks like and the context it needs, and the builder takes
+it end to end. When QA is selected, its loop stays inside that same assignment:
+QA finds a problem, fixes it or hands it back to the builder, and tests again,
+until the work does what it should. A fix inside the loop is not a new approval
+round; review, when selected, reads the result at the end of the loop. A5 gives
+a starting point for sizing those checks to the work's risk.
 
 For a release mission, `mission.yaml` also names the Git strategy before build
 work starts: the branch/ref that is cumulative integration truth
@@ -112,19 +120,20 @@ Each slice directory carries:
 - **`SPEC.md`** — the one authored node file. Its frontmatter carries
   `intent:` and may carry `depends_on:` as a list of sibling work-node IDs;
   `depends_on` orders siblings and is never followed by the path-only context
-  trace. The body opens with the three convention sections, in this order and
-  with these exact headings:
+  trace. The body opens with `## Intent`, then the three sections Studio's
+  Work reads (the plan and proof shape, below):
   - **`## Intent`** — the recorded intent, verbatim. The UI projects this
     text as the INTENT section.
-  - **`## Mini-requirements`** — the concise, one-glance requirement tier
-    (numbered list). This is the human operator's first structured catchpoint;
-    approval starts here.
-  - **`## Proof contract`** — a checkbox list of promised deliverables (see
-    B1). The UI's DELIVERED section pairs each item with its proof.
-  - Since 2026-11-15 the scope audit also accepts, in place of those two lists,
-    a single `## Requirements` list of bullets that start `R<n>.` and carry
-    their proof after `Observable:`; the scaffold and `rig proof` still use the
-    two lists.
+  - **`## Requirements`** — one bullet per promise, numbered and carrying its
+    check: `- R1. <the promise>. Observable: <what someone could see or run>.`
+    This is the human operator's first structured catchpoint; approval starts
+    here, and each R pairs with its `## R<n>` section in PROOF.md.
+  - **`## Out of scope`** — what the slice deliberately doesn't do.
+  - **`## Plan basis`** — `- Record: <where the plan comes from>` and
+    `- Applies to: <what of it this slice covers>`.
+  - An older slice's `## Mini-requirements` (a numbered list) and
+    `## Proof contract` (a checkbox list, B1) still read in the scope audit,
+    `rig proof` and the review composer; new slices use the R list.
 - **`PROGRESS.md`** — the slice's current delivery state and retained outcome
   log. Record material changes with links to proof; historical checkboxes are
   testimony, not current acceptance authority. For a selected proof policy,
@@ -204,6 +213,80 @@ status checklists. An artifact can identify non-code work without a fabricated
 commit. Evidence capture (`proof add`), policy acceptance, higher outcome
 judgment and publication are distinct. This optional component does not select
 Part B or add a mandatory review gate.
+
+For an artifact subject, `rig proof judge --subject artifact:artifacts/page.html`
+captures a SHA-256 of that whole file under the selected project root. Absolute
+paths inside that root also work. The receipt's optional `subjectHash` records
+the project-relative file and digest; callers do not supply it. Every
+new capture leaves an explicit or inherited subject pathname with a literal `..`
+segment unhashed. Evidence keeps its normal relative-path resolution; a stored
+subject ref inferred from evidence uses that evidence's canonical pathname.
+When a correction supplies no subject and the preceding receipt has no subject
+hash, it also records no hash; an explicit subject can establish a new baseline.
+Every proof read recomputes `subjectCoverage` for the item's and each judge's latest
+receipt: `covered`, `changed`, `missing`, `unknown` (unreadable or recorded for a different scope), or `not-recorded`
+(no baseline, including older receipts and non-file subjects). A subject outside
+the project is not read. Failure to hash a subject never prevents recording a
+verdict. Coverage is advisory and preserves the original verdict and readiness
+rules. Whole-file evidence and subject hashes use bounded chunks; addressed
+Markdown evidence still binds only its selected section, while its subject hash
+describes the whole file.
+A receipt recorded for a different scope reports unknown for both item and judge
+coverage before its subject is read, including when no hash was recorded. Same-scope
+item or policy changes retain their existing file coverage.
+The same whole-file coverage applies when that subject was inferred from a
+section reference: edits elsewhere in the file keep the section's acceptance
+but change coverage and its readiness revision. Without a recorded subject
+hash on a same-scope receipt, the earlier readiness revision basis stays unchanged.
+
+A workflow step can opt into this advisory read beside its acceptance fields:
+
+```yaml
+acceptance:
+  candidate: page-v1
+  verdicts: [CLEAR]
+  evidence_ref: proof/review.md
+  proof_subject:
+    ref: ../artifacts/page.html
+    scope: ../missions/release/slices/01-build
+```
+
+Both paths are relative to the file that authors the step: the standalone
+workflow file, `project.yaml` for a project profile, `mission.yaml` for mission
+steps (extend, override or legacy), or `slice.yaml` for slice execution steps.
+Compilation resolves each step's paths at that boundary; inherited profile
+steps retain their project base when a mission extends them.
+All authored acceptance contracts share the required candidate, verdicts and
+evidence_ref check. The same check validates `proof_subject` when declared.
+Slice contracts without `proof_subject` keep extra keys allowed; standalone,
+project-profile, mission workflow and opted-in slice contracts reject them.
+
+The instance's `scope.stepSlices` selects the slice under its recorded mission
+source first; `proof_subject.scope` is only a fallback for steps without that
+binding, including ordinary workflows. The subject must resolve within that
+slice's owning project. A non-slice directory, missing readable proof contract,
+unresolved ref, missing scope binding, unreadable ledger or invalid slice read
+reports `unknown`, never a positive result or an assertion that no judgments exist.
+A bound member's real directory and `slice.yaml` must still match their recorded
+paths; a missing or linked manifest, or a changed location, reports unknown even
+when it remains within the mission.
+A bound member whose parent is not `slices` can be read with judgments it already
+holds, but `rig proof judge` cannot record a new one there (`slice_required`).
+
+The existing workflow projection response and frontier inspection add
+`proofSubject` only for an opted-in step. The read reuses that slice's readiness:
+it shows the newest current item judgment naming the file, its original verdict,
+item readiness and current file coverage separately. It does not use a superseded
+item receipt or scan other slice ledgers. A readable file without a current
+matching judgment is `not-recorded`; an older matching receipt without a hash
+also reports `not-recorded`. A previously hashed file that is deleted reports
+`missing`. Inspection and replay refresh the view without recording a decision.
+This is the selected latest judgment's coverage, not an aggregate of all judges'
+coverage when `everyJudge` is enabled.
+Coverage never holds advancement or changes a verdict. Existing acceptance
+candidate/verdict/evidence checks remain in force, and steps without the opt-in
+keep their existing behavior. No maker exclusion or reviewer-independence rule
+is enforced by this read.
 
 A judgment binds the slice's path, the item's text and the policy. A policy edit
 that keeps the judging actor listed and `everyJudge` unchanged, such as adding a
@@ -352,6 +435,21 @@ mini-requirements may BE the whole specification — the convention sections mus
 present so the slice projects, but their contents scale to the work. Gates
 are losslessness checks on the decompression from intent to delivery, not
 paperwork. Scaffolding emits the sections; it must never mint ceremony.
+
+**Size the checks to the risk.** Risk is what a mistake would cost and how
+hard it would be to undo. Whoever assigns the work, or chooses its checks, can
+start here; it is a starting point, not a gate:
+
+- **Low risk:** tests green, then merge.
+- **Medium risk:** one review from someone outside the pod that built the work,
+  plus a walk-through of the real user path on a test environment.
+- **High risk:** review, plus QA on the exact commit being shipped.
+
+Checks that a project, mission or slice has selected for itself still apply
+(`product-journey-sdlc.md#resolve-the-selected-path`). This guide doesn't
+change who may publish or what the work's owner decides, high risk doesn't
+select Part B, and following it doesn't require running the task as a workflow.
+
 ## A6. The audit (advisory, fail-open — always)
 
 `rig scope audit --mission <name>` (and the advisory `sdlc_convention_sections`
@@ -363,6 +461,17 @@ All of them **record and advise — they never block a write path and never
 change the exit code**. (`rig scope audit` exits 1 only on high-severity
 structural findings, such as a missing `PROGRESS.md` or id.) Unknown is
 reported as unknown, not failure.
+
+**Stuck work at a refocus.** When an orchestrator refocuses on a mission (after
+compaction, say, or when the work crosses a major boundary), it reads what
+already exists: that mission's `rig scope audit --mission <name>` results, and
+the stuck-work tasks OpenRig has already raised about its work (the stuck-work
+sweep's findings, and a workflow's `stuck_overdue` exceptions). For each item
+that still matters, it acts once, on the route the work already has: it
+resolves the item, or hands it to whoever should act. A sweep finding is a task
+that points at the stuck work, not a second assignment of it: act on the stuck
+work rather than opening another task for it.
+
 ## A7. Where the knowledge lives (the four pointers)
 
 - **This document** — the SSOT.
@@ -378,7 +487,11 @@ reported as unknown, not failure.
 - **Skill**: `mission-slice-sop` teaches **Part A**, the light default. **Part B**
   is defined below and applies only when assigned — never self-selected.
 - **Bootstrap**: the shipped `pm` rig culture points its seats at the skill
-  and this document; the generic `openrig-start.md` overlay no longer does.
+  and this document. The default `openrig-start.md` overlay carries one light
+  pointer, under `## Continuing work`: record continuing work as a mission and
+  slices with `rig scope`, follow the `mission-slice-sop` skill, and start with
+  the light default of one mission and one slice. It carries nothing of the
+  heavy flow: no plan-lock steps and no routing to other skills.
 
 # PART B — THE RIGOROUS OVERLAY (assigned only)
 
@@ -402,7 +515,60 @@ intent → mini-requirements + proof contract → (UI slices: mockups)
       → proof-lock (rig scope slice approve --scope delivery)
 ```
 
-## B1. The proof contract format
+## B0. Requirements and PROOF.md (the shape Studio reads)
+
+SPEC.md's `## Requirements` is the plan's list of promises; PROOF.md answers
+each one under its own heading. Studio's Work counts "N of M proven" from
+these. It doesn't count the older lists: an older numbered list shows as
+written, under "Requirements aren't numbered yet".
+
+```markdown
+## Requirements
+
+- R1. A new visitor can book a class. Observable: booking the 9:00 class shows it under My bookings.
+- R2. A booking can be cancelled up to an hour before. Observable: cancelling frees the place for the next visitor.
+```
+
+```markdown
+## R1
+Verdict: Proven
+Evidence:
+- proof/booking-confirmed.png
+How: A new visitor booked the 9:00 class and saw it under My bookings; checked on a phone-width window only.
+
+## R2
+Verdict: Changed
+Change:
+  kind: what
+  was: A booking can be cancelled up to an hour before.
+  to: A booking can be cancelled up to two hours before.
+  why: The studio needs the time to offer the place.
+  agreed: decision-20270115-1000-cancel-window
+Now: Not yet
+Evidence:
+How: Not tested yet.
+
+## Result
+
+Visitors can book classes; cancelling is next.
+```
+
+- Headings are exactly `## R<n>`, nothing after the number. `Verdict:` is
+  `Proven`, `Not yet`, `Changed` or `Dropped`.
+- An R keeps its number when its wording changes: `Verdict: Changed` with a
+  `Change:` block (`kind: what` needs `agreed:`; `kind: how`, an
+  implementation choice, needs only `why:`) and `Now: Proven | Not yet`. The
+  new wording goes into SPEC.md's R as well.
+- A dropped R is `Verdict: Dropped` with a `Change:` block holding `why:` and
+  `agreed:`; outside the block they aren't read, and Work shows the R as Not
+  known.
+- `Evidence:` lines are relative paths under `proof/`, URLs or work items.
+  `rig proof add <slice> … --evidences R1` records an artifact against an R.
+- A new slice's scaffold writes these sections with their guidance and an
+  example R1 inside comments, which neither the audit nor Studio reads: Work
+  shows a plan not yet written, with no sample words.
+
+## B1. The older proof contract format
 
 `## Proof contract` is a markdown checkbox list; each item is one promised
 deliverable, written as an observable outcome:

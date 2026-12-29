@@ -3,7 +3,7 @@
 // default is Core's, so a difference is named in one place instead of drifting.
 
 import { unansweredQuestions, type HumanQuestion } from "./human-questions.js";
-import { isTypedGateBlocker, typedGateBlockerPrefix } from "./queue-blocker.js";
+import { hostBlockerFormHint, isTypedGateBlocker, typedGateBlockerPrefix } from "./queue-blocker.js";
 import { isBlockerLive, REOPEN_GUARDED_STATES, type QueueState } from "./queue-states.js";
 
 /** The fields of a queue item the rules read. Each store maps its own record to this. */
@@ -146,11 +146,13 @@ export type BlockerDecision =
  * Core's classification of a park's blocker. A person keeps the host's own park rules. A typed gate is never looked up
  * as an item, but a bare prefix with no gate body is malformed. Any other name is looked up as an item, whatever its
  * prefix: one found must be open, and a missing `qitem-…` id is refused. A missing name of any other shape is kept as a
- * legacy gate name, with advice that no local item will resume the wait.
+ * legacy gate name, with advice that no local item will resume the wait; a missing blank name gets advice of its own.
  */
 export function decideBlocker(on: string, parkedId: string, lookup: (id: string) => WorkItem | null, isPerson: (id: string) => boolean): BlockerDecision {
-  // A blank blocker is kept, with its own advice rather than a gate name's; the host can add what will wake the item.
-  if (on.trim().length === 0) {
+  // A blank blocker no item answers to is kept, with its own advice rather than a gate name's; the host can add what
+  // will wake the item. A host that takes a caller's own id can hold an item whose id is blank: that is a blocker like
+  // any other, so one that's closed is refused below.
+  if (on.trim().length === 0 && !lookup(on)) {
     return { kind: "admit", advisory: { code: "blank_blocker",
       message: `${parkedId} is parked on a blank blocker, which names nothing that can clear it. To name what it waits on, park it again with --on <blocker>.` } };
   }
@@ -173,7 +175,7 @@ export function decideBlocker(on: string, parkedId: string, lookup: (id: string)
       message: `blocked_on '${on}' is a bare '${typedPrefix}' prefix with no gate body. A typed gate blocker must name its gate (e.g. fold:one-home+attestation).` } };
   }
   return { kind: "admit", advisory: { code: "blocker_no_local_item",
-    message: `No queue item named ${on} was found on this daemon, so no local task will resume ${parkedId} automatically when that wait ends; the park keeps ${on} as a gate name. If ${on} is a task on another machine, park on external:<host>/<id> with --wake-after <duration> or --wake-watchdog <job-id>: the wake is a reminder to check the remote task, not an automatic watch of it.` } };
+    message: `No queue item named ${on} was found on this daemon, so no local task will resume ${parkedId} automatically when that wait ends; the park keeps ${on} as a gate name. If ${on} is a task on another machine, park on external:<host>/<id> with --wake-after <duration> or --wake-watchdog <job-id>: the wake is a reminder to check the remote task, not an automatic watch of it.${hostBlockerFormHint(on)}` } };
 }
 
 // ---- A blocker that closes --------------------------------------------------------------------------------------

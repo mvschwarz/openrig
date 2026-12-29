@@ -8,11 +8,42 @@ import { reportTmuxServerLimit, tmuxServerStartCommand } from "@openrig/daemon/t
 import { encodeTmuxViewerProof, parseTmuxViewerProof, TMUX_VIEWER_PROOF_OPTION, qualifiesTmuxViewer, tmuxViewerCloseArgs, TMUX_VIEWER_OPTION_SNAPSHOT, TMUX_VIEWER_KEPT } from "@openrig/daemon/terminal-viewer-guard";
 import { DaemonTimeoutError, terminalAuthHeaders, type DaemonClient } from "./client.js";
 import { shellQuote } from "./cross-host-executor.js";
+import { ConfigStore } from "./config-store.js";
 import { prepareHerdrLaunchConfig } from "./herdr-launch-config.js";
-import { assertLocalTmux, isLocalTmuxHost, readTmuxServerArgs, tmuxAttachArgv } from "./tmux-attachment.js";
+import { assertLocalTmux, isLocalTmuxHost, readTmuxServerArgs, tmuxAttachArgv, resolveNativeAttachment } from "./tmux-attachment.js";
+import { NativeSessionBindingError } from "@openrig/daemon/windows-launch";
 import { openRexView } from "./terminal-window-rex.js";
 import { findLiveHerdrWorkspace, fixedSizeWorkspaceNote, type HerdrTab, type LiveWorkspaceSearch } from "@openrig/daemon/herdr-live-workspace";
 import type { FollowControls, OpenAllResult, OpenAllRigResult, OpenViewResult } from "./commands/terminal.js";
+
+/** Named macOS terminal for `--window`. Empty keeps automatic detection (#5642). */
+export type MacosTerminalApp = "" | "ghostty" | "terminal" | "iterm2";
+
+export const MACOS_TERMINAL_APP_CHOICES = ["", "ghostty", "terminal", "iterm2"] as const;
+
+/** Read and validate `terminal.macos_app`; unknown values throw with the config message. */
+export function resolveMacosTerminalApp(raw: unknown): MacosTerminalApp {
+  if (raw === undefined || raw === null) return "";
+  const value = String(raw);
+  if ((MACOS_TERMINAL_APP_CHOICES as readonly string[]).includes(value)) return value as MacosTerminalApp;
+  throw new Error(`Invalid value for terminal.macos_app: must be "", "ghostty", "terminal", or "iterm2", got "${value}"`);
+}
+
+function readConfiguredMacosApp(): MacosTerminalApp {
+  try {
+    // resolve() warns about an invalid file or env value and falls back to "" (automatic detection).
+    return new ConfigStore().resolve().terminal.macosApp as MacosTerminalApp;
+  } catch (error) {
+    // A malformed config.json throws before env values are read, so read an explicit env choice here.
+    const reason = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`[openrig-config] terminal.macos_app could not be resolved: ${reason}; using OPENRIG_TERMINAL_MACOS_APP or automatic detection\n`);
+    try {
+      return resolveMacosTerminalApp(process.env.OPENRIG_TERMINAL_MACOS_APP);
+    } catch {
+      return "";
+    }
+  }
+}
 
 // The daemon opens every rig of a bulk Herdr open one after another and answers once, so the bulk
 // request gets a longer deadline than a single open. A longer wait neither speeds nor cancels it.
@@ -49,6 +80,8 @@ export interface WindowDeps {
   /** Hosting terminal measurement also works for an agent shell tool with piped stdio. */
   columns?(): Promise<number | undefined>;
   notice?(message: string): void;
+  /** Named macOS terminal app for new windows; unset/"" keeps automatic detection. */
+  macosApp?: MacosTerminalApp;
 }
 
 export function defaultWindowDeps(): WindowDeps {
@@ -77,6 +110,7 @@ export function defaultWindowDeps(): WindowDeps {
     id: () => randomUUID().slice(0, 12),
     notice: message => process.stderr.write(`${message}\n`),
     herdrConfig: (socketPath, columns) => prepareHerdrLaunchConfig(env, socketPath, columns),
+    macosApp: readConfiguredMacosApp(),
     columns: async () => {
       if (process.stdout.isTTY && process.stdout.columns > 0) return process.stdout.columns;
       try {
@@ -154,28 +188,45 @@ async function windowLauncher(deps: WindowDeps, notes: string[]): Promise<((comm
   if (host === "herdr" || inHerdrPane(deps.env)) return { currentHerdr: true };
   if (deps.env["SSH_CONNECTION"] || deps.env["SSH_CLIENT"] || deps.env["SSH_TTY"]) return "This is an SSH session; no desktop window is opened over SSH.";
   if (deps.platform === "darwin") {
-    const inGhostty = host === "ghostty" || host === "com.mitchellh.ghostty";
-    const inTerminal = host === "Apple_Terminal" || host === "com.apple.Terminal";
-    const newApp = !inGhostty && !inTerminal;
-    // Desktop shell tools need no stdin TTY, but a background job must not summon an app.
-    if (newApp && (await deps.exec("/bin/launchctl", ["managername"]).catch(() => "")).trim() !== "Aqua") {
-      return "No local macOS desktop session could be confirmed.";
-    }
-    const app = !inTerminal ? ["/Applications/Ghostty.app", path.join(deps.env["HOME"] ?? homedir(), "Applications/Ghostty.app")].find(deps.exists) : undefined;
-    let ghostty = false;
-    if (app) {
+    const choice = resolveMacosTerminalApp(deps.macosApp ?? "");
+    const findApp = (...names: string[]) => names.flatMap(name => [
+      `/Applications/${name}`,
+      path.join(deps.env["HOME"] ?? homedir(), "Applications", name),
+    ]).find(deps.exists);
+    const ghosttyScriptable = async (app: string): Promise<boolean> => {
       try {
         const version = await deps.exec("/usr/libexec/PlistBuddy", ["-c", "Print :CFBundleShortVersionString", path.join(app, "Contents/Info.plist")]);
         const [major, minor] = version.trim().split(".").map(Number);
-        ghostty = major! > 1 || (major === 1 && minor! >= 3);
-      } catch { /* No other app is a substitute for the hosting terminal. */ }
+        return major! > 1 || (major === 1 && minor! >= 3);
+      } catch { /* No other app is a substitute for the hosting terminal. */ return false; }
+    };
+    interface MacosTerminalSpec {
+      label: string;
+      hosts: readonly string[];
+      /** Empty means always present (Terminal); otherwise `missingError` explains an absent bundle. */
+      bundles: readonly string[];
+      missingError?: string;
+      /** Ghostty only: refuse when the found bundle is not scriptable (1.3+). */
+      requireScriptable: boolean;
+      script: (newApp: boolean) => string;
+      hostedNote: string;
+      surface: (reported: string) => string;
     }
-    if (inGhostty && !ghostty) return "The installed Ghostty does not provide a supported scripting interface (1.3 or newer required).";
-    if (app && !ghostty) notes.push("The installed Ghostty could not be confirmed to support scripting (1.3 or newer required); using Terminal for this desktop caller.");
-    const permissionNotice = `It is fine to click Allow if macOS asks to control ${ghostty ? "Ghostty" : "Terminal"}; this lets OpenRig open the view they asked for.`;
-    if (newApp) notes.push(`Tell the person: ${permissionNotice} The app uses its own new-window size because this caller has no scriptable terminal window to copy.`);
-    // A tab group shares bounds: copying its current bounds also leaves the original unchanged.
-    const script = ghostty ? `on run argv
+    // iTerm2 uses its AppleScript dictionary (`create window/tab with default profile command …`):
+    // it runs the attach command in the new session and returns a surface, the same Automation class
+    // as Ghostty and Terminal. The dictionary is marked deprecated in favour of the Python API, but
+    // that API needs a separate runtime and is not a fit for this one-shot launcher.
+    const macosTerminals: Record<Exclude<MacosTerminalApp, "">, MacosTerminalSpec> = {
+      ghostty: {
+        label: "Ghostty",
+        hosts: ["ghostty", "com.mitchellh.ghostty"],
+        bundles: ["Ghostty.app"],
+        missingError: "Ghostty is not installed at /Applications/Ghostty.app or ~/Applications/Ghostty.app.",
+        requireScriptable: true,
+        hostedNote: "Ghostty keeps the person's window size; layout uses the hosting terminal's measured width when available.",
+        surface: reported => reported,
+        // A tab group shares bounds: copying its current bounds also leaves the original unchanged.
+        script: newApp => `on run argv
 tell application "Ghostty"
   set cfg to new surface configuration
   set command of cfg to item 1 of argv
@@ -191,7 +242,16 @@ tell application "Ghostty"
     return "window"
   end if
 end tell
-end run` : `on run argv
+end run`,
+      },
+      terminal: {
+        label: "Terminal",
+        hosts: ["Apple_Terminal", "com.apple.Terminal"],
+        bundles: [],
+        requireScriptable: false,
+        hostedNote: "The new Terminal view copies the person's front-window bounds when available; existing window settings were kept.",
+        surface: () => "window",
+        script: newApp => `on run argv
 tell application "Terminal"
   set personBounds to missing value
   ${newApp ? "-- No hosting Terminal window: keep the new-window profile defaults." : "if (count of windows) > 0 then set personBounds to bounds of front window"}
@@ -202,18 +262,77 @@ tell application "Terminal"
   activate
   return "window:" & (number of columns of viewTab)
 end tell
-end run`;
+end run`,
+      },
+      iterm2: {
+        label: "iTerm2",
+        hosts: ["iTerm.app", "com.googlecode.iterm2"],
+        bundles: ["iTerm.app"],
+        missingError: "iTerm2 is not installed at /Applications/iTerm.app or ~/Applications/iTerm.app.",
+        requireScriptable: false,
+        hostedNote: "iTerm2 keeps the person's window size; layout uses the hosting terminal's measured width when available.",
+        surface: reported => reported.startsWith("tab") ? "tab" : "window",
+        script: newApp => `on run argv
+tell application "iTerm"
+  if ${newApp ? "false" : "(count of windows) > 0"} then
+    set w to current window
+    tell w
+      create tab with default profile command (item 1 of argv)
+    end tell
+    set cols to columns of current session of w
+    activate
+    return "tab:" & cols
+  else
+    set newWindow to (create window with default profile command (item 1 of argv))
+    set cols to columns of current session of newWindow
+    activate
+    return "window:" & cols
+  end if
+end tell
+end run`,
+      },
+    };
+    const GHOSTTY_UNSCRIPTABLE = "The installed Ghostty does not provide a supported scripting interface (1.3 or newer required).";
+    const unavailable = async (spec: MacosTerminalSpec): Promise<"missing" | "unscriptable" | null> => {
+      if (!spec.bundles.length) return null;
+      const appPath = findApp(...spec.bundles);
+      if (!appPath) return "missing";
+      return spec.requireScriptable && !(await ghosttyScriptable(appPath)) ? "unscriptable" : null;
+    };
+
+    // An explicit choice is the only candidate and wins over detection, including an installed Ghostty.
+    // Unset: Terminal when called from Terminal, otherwise Ghostty if scriptable, then Terminal.
+    const inTerminal = macosTerminals.terminal.hosts.includes(host ?? "");
+    const candidates = choice ? [macosTerminals[choice]]
+      : inTerminal ? [macosTerminals.terminal]
+      : [macosTerminals.ghostty, macosTerminals.terminal];
+    const newApp = !candidates.some(candidate => candidate.hosts.includes(host ?? ""));
+    // Desktop shell tools need no stdin TTY, but a background job must not summon an app.
+    if (newApp && (await deps.exec("/bin/launchctl", ["managername"]).catch(() => "")).trim() !== "Aqua") {
+      return "No local macOS desktop session could be confirmed.";
+    }
+    let chosen: MacosTerminalSpec | undefined;
+    for (const candidate of candidates) {
+      const reason = await unavailable(candidate);
+      if (!reason) { chosen = candidate; break; }
+      if (choice) return reason === "missing" ? candidate.missingError! : GHOSTTY_UNSCRIPTABLE;
+      if (candidate.hosts.includes(host ?? "")) return GHOSTTY_UNSCRIPTABLE;
+      if (reason === "unscriptable") notes.push("The installed Ghostty could not be confirmed to support scripting (1.3 or newer required); using Terminal for this desktop caller.");
+    }
+    // An unavailable explicit choice returned above; unset candidates end with Terminal, which is always present.
+    const spec = chosen!;
+    const permissionNotice = `It is fine to click Allow if macOS asks to control ${spec.label}; this lets OpenRig open the view they asked for.`;
+    if (newApp) notes.push(`Tell the person: ${permissionNotice} The app uses its own new-window size because this caller has no scriptable terminal window to copy.`);
+    const script = spec.script(newApp);
     // A denied/uncertain Automation request is returned once, never replayed in another app.
     return async command => {
       if (newApp) deps.notice?.(permissionNotice);
       const reported = (await deps.exec("/usr/bin/osascript", ["-e", script, command], 120_000)).trim();
       const columns = Number(reported.split(":")[1]);
       notes.push(newApp
-        ? `${ghostty ? "Ghostty" : "Terminal"} opened a new window using its own profile settings; no existing window was resized.`
-        : ghostty
-        ? "Ghostty keeps the person's window size; layout uses the hosting terminal's measured width when available."
-        : "The new Terminal view copies the person's front-window bounds when available; existing window settings were kept.");
-      return { app: ghostty ? "Ghostty" : "Terminal", surface: ghostty ? reported : "window", ...(Number.isSafeInteger(columns) && columns > 0 ? { columns } : newApp ? { columns: undefined } : {}) };
+        ? `${spec.label} opened a new window using its own profile settings; no existing window was resized.`
+        : spec.hostedNote);
+      return { app: spec.label, surface: spec.surface(reported), ...(Number.isSafeInteger(columns) && columns > 0 ? { columns } : newApp ? { columns: undefined } : {}) };
     };
   }
   if (deps.platform !== "linux") return `No supported desktop launcher on ${deps.platform}.`;
@@ -247,20 +366,25 @@ async function windowsTerminal(deps: WindowDeps): Promise<string | { terminal: s
 }
 
 /** wt.exe arguments for one new window: a tab per composed page, a pane per local seat attached in place with psmux. */
-function windowsTerminalWindow(composed: Preview["composed"]) {
+async function windowsTerminalWindow(composed: Preview["composed"], deps: WindowDeps) {
   const server = readTmuxServerArgs(composed.localTmuxServer);
   const degraded = [...composed.degraded];
-  const opened: string[] = [];
-  const pages = composed.pages.map(page => page.flatMap(pane => {
+  const pages = (await Promise.all(composed.pages.map(async page => (await Promise.all(page.map(async pane => {
     if (pane.host) {
       degraded.push({ seat: pane.seat, host: pane.host, reason: "Windows Terminal views attach local seats only; open this seat on its own host." });
       return [];
     }
-    opened.push(pane.seat);
     // A local tile's argv carries its session and the daemon's tmux (tile-attach.ts: sh,-c,script,name,session,tmux,...server).
     const argv = pane.attachArgv!;
-    return [{ title: pane.label, argv: tmuxAttachArgv({ session: argv[4]!, command: [argv[5]!], serverArgs: server, readOnly: pane.readOnly }, "win32") }];
-  })).filter(page => page.length);
+    try {
+      const target = await resolveNativeAttachment({ session: argv[4]!, command: [argv[5]!], serverArgs: server, readOnly: pane.readOnly }, deps.exec);
+      return [{ seat: pane.seat, title: pane.label, argv: tmuxAttachArgv(target, "win32") }];
+    } catch (error) {
+      if (!(error instanceof NativeSessionBindingError)) throw error;
+      degraded.push({ seat: pane.seat, host: "local", reason: error.message });
+      return [];
+    }
+  }))).flat()))).filter(page => page.length);
   // wt.exe splits its command line at every unescaped ';'.
   const literal = (word: string) => word.replaceAll(";", "\\;");
   const pane = (tile: { title: string; argv: string[] }) => ["--title", literal(tile.title.replace(/[\0-\x1f]/g, " ")), "--suppressApplicationTitle", ...tile.argv.map(literal)];
@@ -280,7 +404,7 @@ function windowsTerminalWindow(composed: Preview["composed"]) {
     }
   }
   if (pages.length > 1) args.push(";", "focus-tab", "--target", "0");
-  return { args, opened, degraded, pages: pages.length };
+  return { args, opened: pages.flatMap(page => page.map(tile => tile.seat)), degraded, pages: pages.length };
 }
 
 /** One Windows Terminal window: a tab per composed page, a pane per seat attached in place with psmux. Source sessions stay intact. */
@@ -294,7 +418,7 @@ async function openWindowsTerminalView(client: DaemonClient, view: string, deps:
   const { composed, planId } = preview.data;
   if (expectedPlan !== undefined && expectedPlan !== planId) return failure("tmux", "The terminal view changed since preview. Refresh the preview before opening.");
   await assertLocalTmux(client, preview.data.tmux?.mode, "The window launcher must run on the daemon's own desktop; its instance identity could not be confirmed locally.");
-  const { args, opened, degraded, pages } = windowsTerminalWindow(composed);
+  const { args, opened, degraded, pages } = await windowsTerminalWindow(composed, deps);
   if (!pages) return { ...refused("No conversations are attachable."), absent: composed.absent, degraded };
   try {
     await deps.launch(host.terminal, args);
@@ -349,7 +473,14 @@ async function openAllWindowsTerminalWindows(client: DaemonClient, deps: WindowD
       continue;
     }
     const { composed, skipped = [] } = previewRes.data;
-    const { args, opened, degraded, pages } = windowsTerminalWindow(composed);
+    let window: Awaited<ReturnType<typeof windowsTerminalWindow>>;
+    try {
+      window = await windowsTerminalWindow(composed, deps);
+    } catch (err) {
+      failed(err instanceof Error ? err.message : String(err), { code: "terminal_window_failed", absent: composed.absent, degraded: composed.degraded, skipped });
+      continue;
+    }
+    const { args, opened, degraded, pages } = window;
     if (!pages) {
       const outcome = skipped.length > 0 && composed.absent.length === 0 ? "skipped" : "absent";
       rigs.push({ rig, rigId: identity.id, view, outcome, opened: [], absent: composed.absent, degraded, skipped });

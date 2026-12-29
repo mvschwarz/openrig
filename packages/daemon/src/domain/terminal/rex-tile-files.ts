@@ -16,19 +16,37 @@ const shellQuote = (s: string) => `'${s.replace(/'/g, `'"'"'`)}'`;
 /** The file's script: report the resume record when Rex gave this block a token, then exec the attach program, so the
  *  reported pid stays the tile's own. `printf` is a shell builtin, so the token never shows in the process list. */
 export function rexTileScript(file: string, attachArgv: readonly string[]): string {
-  const argv = [REX_TILE_SHELL, file].map((arg) => Buffer.from(arg, "utf8").toString("base64")).join(",");
+  return resumeScript([REX_TILE_SHELL, file], attachArgv,
+    "# An OpenRig view tile in Rex: tells Rex how to restart it, then attaches to the seat. Written by the OpenRig daemon.");
+}
+
+/** A script that reports `resumeArgv` as its program-resume record (OSC 7577) when its terminal host gave it a token,
+ *  then execs `program`. Rex and herdr-core read the same record; `resumeArgv` is the short command that runs this
+ *  script again. */
+export function resumeScript(resumeArgv: readonly string[], program: readonly string[], comment: string): string {
+  const argv = resumeArgv.map((arg) => Buffer.from(arg, "utf8").toString("base64")).join(",");
   return [
     "#!/bin/sh",
-    "# An OpenRig view tile in Rex: tells Rex how to restart it, then attaches to the seat. Written by the OpenRig daemon.",
+    comment,
     'if [ -n "$OSC7577_TOKEN" ]; then',
     `  body="pid=$$:time=$(date +%s):argv=${argv}"`,
     '  mac=$(printf \'%s:%s\' "$body" "$OSC7577_TOKEN" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64)',
     "  { printf '\\033]7577;%s:mac=%s\\033\\\\' \"$body\" \"$mac\" > /dev/tty; } 2>/dev/null",
     "fi",
     "unset OSC7577_TOKEN",
-    `exec ${attachArgv.map(shellQuote).join(" ")}`,
+    `exec ${program.map(shellQuote).join(" ")}`,
     "",
   ].join("\n");
+}
+
+/** Writes `script` to `file` atomically, leaving a file that already holds it as it is. */
+export function writeResumeScript(file: string, script: string): void {
+  try {
+    if (readFileSync(file, "utf8") === script) return;
+  } catch { /* not written yet */ }
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(tmp, script, { mode: 0o600 });
+  renameSync(tmp, file);
 }
 
 /** The folder Rex's trust rule names, with links resolved: Rex checks a resumed path after following them. */
@@ -49,13 +67,7 @@ export function rexTileOwner(view: Pick<ComposedView, "id" | "viewDescriptor">, 
 export function writeRexTileFile(dir: string, attachArgv: readonly string[], owner: string): string {
   const name = createHash("sha256").update(JSON.stringify([owner, attachArgv])).digest("hex").slice(0, 32);
   const file = path.join(dir, `${name}.sh`);
-  const script = rexTileScript(file, attachArgv);
-  try {
-    if (readFileSync(file, "utf8") === script) return file;
-  } catch { /* not written yet */ }
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmp, script, { mode: 0o600 });
-  renameSync(tmp, file);
+  writeResumeScript(file, rexTileScript(file, attachArgv));
   return file;
 }
 

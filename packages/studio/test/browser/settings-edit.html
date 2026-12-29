@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Settings: change one on this computer</title>
+<link rel="stylesheet" href="/web/kit/tokens.css"><link rel="stylesheet" href="/web/kit/components.css"><link rel="stylesheet" href="/web/shell/studio.css"></head>
+<body><main id="main"></main>
+<!-- The Settings place's real main, through the real api() over a stubbed wire shaped as the host answers (server/places/settings.mjs):
+     Change where Core allows it, the input by Core's rules, the read-back after a save, Core's refusal in its words, reset, cancel. -->
+<script type="module">
+import place, { SWORDS } from "/web/places/settings/index.mjs";
+import { api } from "/web/shell/api.mjs";
+const entries = {
+  "ui.timezone": { key: "ui.timezone", group: "general", value: "America/Los_Angeles", source: "file", visibility: "shown", edit: { type: "string", format: "an IANA time zone, like Europe/Berlin" } },
+  "daemon.port": { key: "daemon.port", group: "general", value: 7433, defaultValue: 7433, source: "default", visibility: "shown", restart: true, edit: { type: "integer", range: { min: 1, max: 65535 } } },
+  "ui.compact": { key: "ui.compact", group: "general", value: false, defaultValue: false, source: "default", visibility: "shown", edit: { type: "boolean" } },
+  "daemon.host": { key: "daemon.host", group: "general", value: "127.0.0.1", source: "env", visibility: "shown", fromEnv: true },
+  "slack.bot_token": { key: "slack.bot_token", group: "slack", source: "file", visibility: "withheld", reason: "Credential contents are withheld." },
+};
+const posts = [];
+const wire = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+window.fetch = async (u, init = {}) => {
+  const p = new URL(String(u), location.href).pathname;
+  if (p === "/api/places/settings/" && (init.method ?? "GET") === "GET")
+    return wire(200, { ok: true, machine: null, canChange: true, observedAt: "2026-01-01T10:00:00.000Z", sources: [], exclusions: [],
+      groups: [{ id: "general", entries: ["ui.timezone", "daemon.port", "ui.compact", "daemon.host"].map((k) => entries[k]) }, { id: "slack", entries: [entries["slack.bot_token"]] }] });
+  if (p === "/api/places/settings/set" || p === "/api/places/settings/reset") {
+    const b = JSON.parse(init.body); posts.push([p.split("/").pop(), b]);
+    if (b.key === "daemon.port" && !/^\d+$/.test(b.value)) return wire(400, { ok: false, why: "daemon.port must be a whole number from 1 to 65535" });
+    const e = entries[b.key];
+    if (b.key === "ui.compact" && p.endsWith("/set")) { e.value = b.value === "true"; e.source = "file"; return wire(200, { ok: true, unread: true }); }   // saved, read again failed
+    if (p.endsWith("/reset")) { e.value = null; e.source = "default"; return wire(200, { ok: true, entry: { ...e } }); }
+    e.value = b.key === "daemon.port" ? Number(b.value) : b.key === "ui.compact" ? b.value === "true" : b.value; e.source = "file";
+    return wire(200, { ok: true, entry: { ...e }, ...(e.restart ? { restart: true } : {}) });
+  }
+  return wire(404, {});
+};
+const ctx = { workspace: "bench-box", api, href: () => "/settings" };
+const until = async (f, ms = 3000) => { const t0 = Date.now(); while (!f() && Date.now() - t0 < ms) await new Promise((r) => setTimeout(r, 20)); return f(); };
+window.harness = {
+  async run() {
+    const out = [], check = (name, ok, detail = "") => out.push({ name, ok: !!ok, detail: String(detail).slice(0, 300) });
+    const main = document.getElementById("main");
+    await place.main(main, {}, ctx, new AbortController().signal);
+    await until(() => !!main.querySelector("[data-settings-group]"));
+    const row = (k) => main.querySelector(`[data-setting="${k}"]`);
+    check("Change on each setting Core allows, never on a withheld or environment-set one", !!row("ui.timezone").querySelector("[data-setting-edit]") && !!row("daemon.port").querySelector("[data-setting-edit]")
+      && !row("daemon.host").querySelector("[data-setting-edit]") && !row("slack.bot_token").querySelector("[data-setting-edit]") && row("daemon.host").textContent.includes(SWORDS.fromEnv), main.textContent);
+    check("the lede says how to change one", main.textContent.includes(SWORDS.changeHere));
+    check("the value and Change have a gap; a default ends its sentence", getComputedStyle(row("ui.compact").querySelector("[data-setting-edit]")).marginLeft !== "0px"
+      && (row("ui.timezone").textContent.includes("Default:") ? /Default: [^.]+\./.test(row("ui.timezone").textContent) : true), row("ui.timezone").textContent);
+    // 1. A change: the input holds the current value; Save sends key and value; the row shows Core's read-back and Saved.
+    row("ui.timezone").querySelector("[data-setting-edit]").click();
+    await until(() => !!row("ui.timezone").querySelector("[data-setting-input]"));
+    const tz = row("ui.timezone").querySelector("[data-setting-input]");
+    check("the input starts with the current value", tz.value === "America/Los_Angeles", tz.value);
+    tz.value = "Europe/Berlin"; row("ui.timezone").querySelector("[data-setting-save]").click();
+    await until(() => !!row("ui.timezone").querySelector("[data-setting-said]"));
+    check("a save sends exactly the key and the new value", JSON.stringify(posts.at(-1)) === JSON.stringify(["set", { key: "ui.timezone", value: "Europe/Berlin" }]), JSON.stringify(posts));
+    check("after the save: the value as read back, Saved, the editor closed", row("ui.timezone").textContent.includes("Europe/Berlin") && row("ui.timezone").textContent.includes(SWORDS.saved)
+      && !row("ui.timezone").querySelector("[data-setting-input]"), row("ui.timezone").textContent);
+    // 2. A setting applied at a restart says so after the save, and nothing more happens.
+    row("daemon.port").querySelector("[data-setting-edit]").click(); await until(() => !!row("daemon.port").querySelector("[data-setting-input]"));
+    const port = row("daemon.port").querySelector("[data-setting-input]");
+    check("a number setting gets a number input in Core's range", port.type === "number" && port.min === "1" && port.max === "65535" && row("daemon.port").textContent.includes("From 1 to 65535."), port.outerHTML);
+    check("Change puts the cursor in the input", document.activeElement === port, document.activeElement?.outerHTML);
+    // 3. Core refuses: its words, the editor stays open with what was typed.
+    port.value = "seventy"; port.type = "text"; port.value = "seventy"; row("daemon.port").querySelector("[data-setting-save]").click();
+    await until(() => !!row("daemon.port").querySelector("[data-setting-said]"));
+    const said = row("daemon.port").querySelector("[data-setting-said]");
+    check("Core's refusal in Core's words, as an alert; the editor stays open", said?.textContent === "daemon.port must be a whole number from 1 to 65535" && said.getAttribute("role") === "alert"
+      && !!row("daemon.port").querySelector("[data-setting-input]"), row("daemon.port").textContent);
+    row("daemon.port").querySelector("[data-setting-input]").value = "7500"; row("daemon.port").querySelector("[data-setting-save]").click();
+    await until(() => row("daemon.port").textContent.includes(SWORDS.savedRestart));
+    check("a restart setting: Saved, and when it takes effect; nothing restarts", row("daemon.port").textContent.includes("7500") && row("daemon.port").textContent.includes(SWORDS.savedRestart), row("daemon.port").textContent);
+    // An emptied number field (the browser drops "abc"): said here, never sent to Core.
+    row("daemon.port").querySelector("[data-setting-edit]").click(); await until(() => !!row("daemon.port").querySelector("[data-setting-input]") && !row("daemon.port").querySelector("[data-setting-said]"));
+    const sentBefore = posts.length; row("daemon.port").querySelector("[data-setting-input]").value = ""; row("daemon.port").querySelector("[data-setting-save]").click();
+    await until(() => !!row("daemon.port").querySelector("[data-setting-said]"));
+    check("an empty number field: 'Enter a whole number.', and nothing is sent", row("daemon.port").querySelector("[data-setting-said]")?.textContent === SWORDS.wholeNumber && posts.length === sentBefore, row("daemon.port").textContent);
+    row("daemon.port").querySelector("[data-setting-cancel]").click(); await until(() => !row("daemon.port").querySelector("[data-setting-input]"));
+    // 4. Yes/No; then reset back to the default; then cancel leaves it as it was.
+    row("ui.compact").querySelector("[data-setting-edit]").click(); await until(() => !!row("ui.compact").querySelector("select[data-setting-input]"));
+    const yn = row("ui.compact").querySelector("select[data-setting-input]");
+    check("a Yes/No setting gets Yes and No", [...yn.options].map((o) => o.textContent).join("/") === "Yes/No" && yn.value === "false");
+    row("ui.compact").querySelector("[data-setting-cancel]").click(); await until(() => !row("ui.compact").querySelector("[data-setting-input]"));
+    check("Cancel closes it and sends nothing", posts.filter(([, b]) => b.key === "ui.compact").length === 0);
+    row("ui.compact").querySelector("[data-setting-edit]").click(); await until(() => !!row("ui.compact").querySelector("select[data-setting-input]"));
+    row("ui.compact").querySelector("select[data-setting-input]").value = "true"; row("ui.compact").querySelector("[data-setting-save]").click();
+    await until(() => !!row("ui.compact").querySelector("[data-setting-said]"));
+    check("saved but not read back: the page reads the settings again, so the row shows Yes beside Saved, never the old No", row("ui.compact").querySelector("[data-value]")?.textContent === "Yes"
+      && row("ui.compact").textContent.includes(SWORDS.saved), row("ui.compact").textContent);
+    row("ui.timezone").querySelector("[data-setting-edit]").click(); await until(() => !!row("ui.timezone").querySelector("[data-setting-reset]"));
+    row("ui.timezone").querySelector("[data-setting-reset]").click();
+    await until(() => row("ui.timezone").textContent.includes(SWORDS.empty));
+    check("Reset to default: Core's DELETE path, and the row reads Not set", JSON.stringify(posts.at(-1)) === JSON.stringify(["reset", { key: "ui.timezone" }]) && row("ui.timezone").textContent.includes(SWORDS.empty), row("ui.timezone").textContent);
+    return out;
+  },
+};
+window.harnessReady = true;
+</script></body></html>

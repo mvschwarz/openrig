@@ -11,7 +11,7 @@ import { restoreExistingRigUnattended } from "../src/domain/existing-rig-restore
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 
 describe("real automatic kernel restore and manual-up race", () => {
-  it.each(["auto-first", "manual-first", "auto-rehydrate", "auto-first-fresh", "auto-first-blank-cwd"])("restores once: %s", async mode => {
+  it.each(["auto-first", "manual-first", "auto-rehydrate", "auto-first-fresh", "auto-first-blank-cwd", "auto-first-pruned"])("restores once: %s", async mode => {
     const db = createFullTestDb();
     const name = "operator-agent@kernel", token = "00000000-0000-4000-8000-000000001078";
     const live = new Set([name]);
@@ -109,6 +109,18 @@ describe("real automatic kernel restore and manual-up race", () => {
           expect(JSON.stringify(body)).not.toMatch(/rig down|guard_target_changed|rig_not_stopped/);
         }
         expect(await automatic).toEqual({ errors: [] });
+        if (mode === "auto-first-pruned") {
+          // #5237: a prune after the restore finished must leave the snapshot that restore is recognised by.
+          snapshotCapture.captureSnapshot(rig.id, "manual");
+          const pruned = await app.request(`/api/rigs/${rig.id}/snapshots/prune`, { method: "POST",
+            headers: { "content-type": "application/json" }, body: JSON.stringify({ keep: 1, apply: true }) });
+          expect(pruned.status).toBe(200);
+          const again = await up();
+          const body = await again.json();
+          expect(again.status, JSON.stringify(body)).toBe(200);
+          expect(body.warnings[0]).toContain("no second restore was started");
+          expect((await pruned.json()).retain).toMatchObject([{ reason: "newest" }, { reason: "restore_attempt" }]);
+        }
       }
       await new Promise<void>(r => setImmediate(r));
       const status = tracker.getStatus();

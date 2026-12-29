@@ -1,13 +1,47 @@
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { refuseEnterDuringLaunch } from "./helpers/launch-cleanup-guard.js";
 import { PsmuxAdapter, defaultPsmuxFileOps } from "../src/adapters/psmux.js";
+import { hasOnlyWindowsTerminalResponseDraft, renderWindowsLaunchArgv } from "../src/adapters/windows-launch.js";
 
 describe("PsmuxAdapter staged launch", () => {
   let dir: string | undefined;
   afterEach(() => { if (dir) rmSync(dir, { recursive: true, force: true }); });
+
+  it("recognizes only a colour reply alone in the ruled Codex box", () => {
+    const rule = "─".repeat(80);
+    const reply = "› ]11;rgb:0000/0000/0000\\";
+    const pane = (rows: string[]) => [...rows, rule, "  GPT-6.3-Astra default · C:\\work"].join("\r\n");
+    expect(hasOnlyWindowsTerminalResponseDraft(pane([rule, reply]))).toBe(true);
+    expect(hasOnlyWindowsTerminalResponseDraft(pane([reply]))).toBe(false);
+    expect(hasOnlyWindowsTerminalResponseDraft(pane(["• Done", reply]))).toBe(false);
+    expect(hasOnlyWindowsTerminalResponseDraft(pane([rule, "› my draft", "  " + reply]))).toBe(false);
+    expect(hasOnlyWindowsTerminalResponseDraft(pane([rule, reply, "  my draft"]))).toBe(false);
+  });
+
+  it.runIf(process.platform === "win32").each([0, 23])("returns child exit %i to a cmd pane", async (status) => {
+    dir = mkdtempSync(join(tmpdir(), "psmux-staged-"));
+    const script = join(dir, "openrig-tmux-send-123-01234567-89ab-cdef-0123-456789abcdef.txt");
+    const names = [script, join(dir, "paste-buffer")];
+    const adapter = new PsmuxAdapter(async () => { throw new Error("no shell"); }, {
+      ...defaultPsmuxFileOps(),
+      tmpName: () => names.shift()!,
+      writeFile: async (file, content) => writeFileSync(file, content, { flag: "wx" }),
+    }, async argv => argv.includes("#{pane_current_command}") ? "cmd.exe\n" : "");
+    const session = "owned-session";
+    const command = renderWindowsLaunchArgv([process.execPath, "-e", `process.exit(${status})`]);
+    expect(await adapter.sendShellCommand(session, command)).toEqual({ ok: true });
+    const invocation = adapter.stagedLaunchTypedLine(session);
+    const bridge = spawnSync(process.env.ComSpec!, ["/d", "/s", "/c", `"${invocation}"`], {
+      cwd: dir, windowsHide: true, windowsVerbatimArguments: true, timeout: 10_000, encoding: "utf8",
+    });
+    expect(bridge.error).toBeUndefined();
+    expect(bridge.status, bridge.stderr).toBe(status);
+    expect(existsSync(script)).toBe(false);
+  });
 
   it("records the launch it staged once Enter succeeds, as the base adapter does", async () => {
     dir = mkdtempSync(join(tmpdir(), "psmux-staged-"));

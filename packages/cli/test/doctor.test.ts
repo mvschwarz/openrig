@@ -75,6 +75,17 @@ describe("runDoctorChecks", () => {
     expect(runDoctorChecks(base).checks.find((c) => c.name === "tmux_capture")).toMatchObject({ status: "pass" });
   });
 
+  it("gives native Windows guidance when the capture probe fails", () => {
+    const base = makeDeps();
+    const deps = makeDeps({ platform: "win32", exec: (cmd, opts) => {
+      if (cmd.includes("capture-pane -p")) throw new Error("capture failed");
+      return base.exec(cmd, opts);
+    } });
+    const check = runDoctorChecks(deps).checks.find(c => c.name === "tmux_capture");
+    expect(check).toMatchObject({ status: "fail", fix: expect.stringContaining("psmux") });
+    expect(check?.fix).not.toContain("/usr/local/bin");
+  });
+
   it("daemon dist missing -> fail with guidance", () => {
     const deps = makeDeps({ exists: () => false });
     const { checks } = runDoctorChecks(deps);
@@ -185,6 +196,7 @@ describe("runDoctorChecks", () => {
   // A Codex sandbox refused to start the check's process; "tmux not found" sent the agent to install a tmux it had.
   it.each(["EPERM", "EACCES"])("tmux refused permission to run (%s) -> says so, not 'not found' or install", (code) => {
     const deps = makeDeps({
+      platform: "win32",
       exec: (cmd: string) => {
         if (cmd === "tmux -V") throw Object.assign(new Error(`spawnSync /bin/sh ${code}`), { code });
         return "";
@@ -195,6 +207,7 @@ describe("runDoctorChecks", () => {
     expect(tmuxCheck?.status).toBe("fail");
     expect(tmuxCheck?.message).toBe(`tmux couldn't be run from this shell (spawnSync /bin/sh ${code}).`);
     expect(tmuxCheck?.message).not.toContain("not found");
+    expect(tmuxCheck?.fix).toContain("Get-Command tmux");
     expect(tmuxCheck?.fix).not.toContain("brew install");
   });
 
@@ -1175,6 +1188,12 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
     expect(row?.fix).toContain(`or set OPENRIG_RIG_BIN to ${RIG} in the environment the app starts with`);
     // A restart doesn't retry the plugin's failed server; a reconnect does.
     expect(row?.fix).toContain("Then reconnect the plugin's server where the app has /mcp (openrig, Reconnect)");
+    // Claude Desktop reads PATH only when it starts, so the fix says to quit and reopen it, and its plugin starts a bare node, so
+    // the login PATH needs node's folder whichever way rig is found.
+    expect(row?.fix).toContain("Claude Desktop reads PATH only when it starts: once PATH is set, quit it and open it again.");
+    expect(row?.fix).toContain("Claude Desktop also starts the openrig plugin's server and hooks with a bare node, so its login PATH needs node's folder too");
+    // In the order a person follows: node's folder goes on the login PATH before Desktop is quit and reopened.
+    expect(row!.fix!.indexOf("needs node's folder too")).toBeLessThan(row!.fix!.indexOf("quit it and open it again"));
     expect(row?.fix).not.toContain("restart the app");
     // The check starts from the app's PATH, as this row does: a login shell run from this terminal inherits rig's folder.
     expect(row?.fix).toContain("Check with: rig doctor (after the PATH change this row reads OK; an OPENRIG_RIG_BIN set only for the app isn't visible here).");
@@ -1459,7 +1478,7 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
     expect(row).toMatchObject({ status: "warn" });
     expect(row?.message).toContain(`A login shell (zsh -l) finds rig at ${RIG}, but it doesn't start with that shell's PATH (/usr/bin/env: 'node': No such file or directory)`);
     expect(row?.fix).toContain(`in ~/.zprofile: export PATH="${nvm}:$PATH"`);
-    expect(row?.fix).toContain("then restart the app");
+    expect(row?.fix).toContain("then restart the app (Claude Desktop: quit it and open it again, since it reads PATH only when it starts)");
     expect(row?.fix).toContain("Check with: rig doctor (after the PATH change this row reads OK; an OPENRIG_RIG_BIN set only for the app isn't visible here).");
     // This terminal's rig from another install than the one running doctor: the check names the rig just run instead.
     const other = check({ rigLookup: { ...lookup({ login: `${NPM_BIN}:/usr/bin:/bin`, rigs: [RIG] }), ...broken } });

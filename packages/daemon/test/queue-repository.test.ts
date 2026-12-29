@@ -324,6 +324,37 @@ describe("QueueRepository", () => {
     expect(repo.getById(onAbsent.qitemId)).toMatchObject({ state: "blocked", blockedOn: "fc-4868-not-here" });
   });
 
+  // A caller's own id can be blank (spaces only): that row is a queue item like any other, so a park on it gets the same
+  // liveness check, and only a blank name no row answers to is the blank blocker with its own advice.
+  it("a row whose custom id is only spaces is a blocker like any other: a park on it closed is refused, live is kept and released by its close", async () => {
+    const blankId = "   ";
+    await repo.create({ sourceSession: "alice@rig", destinationSession: "bob@rig", body: "blocker", qitemId: blankId });
+    expect(repo.getById(blankId)).toMatchObject({ qitemId: blankId, state: "pending" });
+    // Live: the park is kept, and the blocker's close releases it, as for any local item.
+    const onLive = await repo.create({ sourceSession: "alice@rig", destinationSession: "bob@rig", body: "work" });
+    repo.update({ qitemId: onLive.qitemId, actorSession: "bob@rig", state: "blocked", blockedOn: blankId });
+    expect(repo.getById(onLive.qitemId)).toMatchObject({ state: "blocked", blockedOn: blankId });
+    repo.claim({ qitemId: blankId, destinationSession: "bob@rig" });
+    repo.update({ qitemId: blankId, actorSession: "bob@rig", state: "done", closureReason: "no-follow-on" });
+    expect(repo.getById(onLive.qitemId)!.state, "released by its blocker's close").toBe("pending");
+    // Closed: a new park on it is refused, as on a closed qitem- or custom id; it would never be released.
+    const onClosed = await repo.create({ sourceSession: "alice@rig", destinationSession: "bob@rig", body: "work" });
+    let caught: unknown;
+    try {
+      repo.update({ qitemId: onClosed.qitemId, actorSession: "bob@rig", state: "blocked", blockedOn: blankId });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(QueueRepositoryError);
+    expect((caught as QueueRepositoryError).code).toBe("blocker_not_live");
+    expect((caught as QueueRepositoryError).meta).toMatchObject({ rejectedBlocker: blankId, blockerState: "done" });
+    expect(repo.getById(onClosed.qitemId)!.state, "the refused park writes nothing").toBe("pending");
+    // A blank name with no row is still the blank blocker: the park is kept (its advice is the route's).
+    const onUnmatched = await repo.create({ sourceSession: "alice@rig", destinationSession: "bob@rig", body: "work" });
+    repo.update({ qitemId: onUnmatched.qitemId, actorSession: "bob@rig", state: "blocked", blockedOn: "  " });
+    expect(repo.getById(onUnmatched.qitemId)).toMatchObject({ state: "blocked", blockedOn: "  " });
+  });
+
   // 0.5.1-53 Atom 1b(iii) — propagate-completion. blocked_on PROMISES "A waits until B completes";
   // that promise never fired (the desk sat on a done blocker for hours). When B reaches a terminal
   // state, the rows blocked ON it must auto-unpark — the semantic blocked_on always owed.
@@ -393,6 +424,23 @@ describe("QueueRepository", () => {
     expect(closed.handoffAdvisory?.message).toContain("supersession");
   });
 
+  it("a superseded close tells a target absent on this host from a target on another host", async () => {
+    const make = () => repo.create({ sourceSession: "alice@rig", destinationSession: "bob@rig", body: "old", nudge: false });
+    const absent = await make();
+    const absentClosed = repo.update({ qitemId: absent.qitemId, actorSession: "bob@rig", state: "canceled",
+      closureReason: "superseded", closureTarget: "qitem-typo" });
+    expect(absentClosed.handoffAdvisory?.message).toContain("this host has no row with this ID");
+    expect(absentClosed.handoffAdvisory?.message).toContain("typo");
+    // An ID without @host may still name a successor created on another host: point at <id>@<host>.
+    expect(absentClosed.handoffAdvisory?.message).toContain("for a successor on another host, record it as <id>@<host>");
+    expect(absentClosed.handoffAdvisory?.message).not.toContain("cannot be on another host");
+    const foreign = await make();
+    const foreignClosed = repo.update({ qitemId: foreign.qitemId, actorSession: "bob@rig", state: "canceled",
+      closureReason: "superseded", closureTarget: "qitem-replacement@far-host" });
+    expect(foreignClosed.handoffAdvisory?.message).toContain("another host and was not checked here");
+    expect(foreignClosed.handoffAdvisory?.message).not.toContain("typo");
+  });
+
   it("a superseded close accepts an unlinked replacement by its local ID without an advisory", async () => {
     const source = await repo.create({ sourceSession: "alice@rig", destinationSession: "bob@rig", body: "old", nudge: false });
     const replacement = await repo.create({ sourceSession: "other@rig", destinationSession: "next@rig", body: "replacement", nudge: false });
@@ -403,7 +451,7 @@ describe("QueueRepository", () => {
     expect(repo.getById(source.qitemId)?.handoffAdvisory).toBeUndefined();
   });
 
-  it("an unavailable supersession advisory lookup does not fail a committed close", async () => {
+  it("an unavailable supersession advisory lookup does not fail a committed close, and says the check did not finish", async () => {
     const item = await repo.create({ sourceSession: "alice@rig", destinationSession: "bob@rig", body: "old", nudge: false });
     const prepare = db.prepare.bind(db);
     const lookup = vi.spyOn(db, "prepare").mockImplementation((sql) => {
@@ -412,8 +460,10 @@ describe("QueueRepository", () => {
     });
     try {
       expect(repo.update({ qitemId: item.qitemId, actorSession: "bob@rig", state: "canceled",
-        closureReason: "superseded", closureTarget: "qitem-replacement@far-host" })).toMatchObject({ state: "canceled" });
-      expect(repo.getById(item.qitemId)?.handoffAdvisory).toBeUndefined();
+        closureReason: "superseded", closureTarget: "qitem-replacement" })).toMatchObject({ state: "canceled" });
+      const message = repo.getById(item.qitemId)?.handoffAdvisory?.message;
+      expect(message).toContain("could not be completed");
+      expect(message).not.toContain("typo");
     } finally { lookup.mockRestore(); }
     expect(repo.getById(item.qitemId)?.state).toBe("canceled");
   });

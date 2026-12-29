@@ -31,18 +31,24 @@ const string = (value: unknown, at: string): string => {
   return value;
 };
 
-/** Current authored advice. No component cursor, scheduler, cache or adoption write. */
-export function readWorkflowGuidance(input: GuidanceInput) {
-  const unknowns: string[] = [], sources: Source[] = [], stories: Array<{ address: string; text: string }> = [];
+type Edge = { from: string; to: string; when?: string };
+type Manifest = { kind: string; path: string; document: Mapping };
+export interface SdlcSelectionInput {
+  contextRefs?: string[];
+  binding?: Record<string, unknown> | null;
+  stepId?: string;
+}
+
+/** The one authored SDLC selection resolver, shared by guidance and the scopes read: project -> mission -> one explicit slice.
+ *  A narrower components list replaces the broader one and its edges; the catalog keeps the file that declared it. Reads only. */
+export function resolveSdlcSelection(input: SdlcSelectionInput) {
+  const unknowns: string[] = [], sources: Source[] = [], manifests: Manifest[] = [];
   const bound = Array.isArray(input.binding?.sources) ? input.binding.sources as Array<{kind: string; path: string; sha256: string}> : [];
   const refs = [...new Set([...(input.contextRefs ?? []), ...bound.filter(s => s.kind !== "slice").map(s => s.path)])];
-  const manifests: Array<{kind: string; path: string; document: Mapping}> = [];
-  let components: Component[] = [], edges: Array<{from: string; to: string; when?: string}> = [];
-  let selectionSource: string | null = null, catalogSource: string | null = null, catalog: Mapping | null = null;
-  let catalogPath: string | null = null, catalogHash: string | null = null;
-  let selected = false, selectionInvalid = false;
+  let components: Component[] = [], edges: Edge[] = [];
+  let selectionSource: string | null = null, catalogSource: string | null = null, edgesSource: string | null = null, catalog: Mapping | null = null;
+  let selected = false, invalid = false;
   let rawComponents: unknown, rawEdges: unknown = [];
-  const command = "rig workflow guidance " + quote(input.instanceId) + (input.packetId ? " --packet " + quote(input.packetId) : "");
   const readManifest = (kind: string, path: string) => {
     const text = readFileSync(path, "utf8"), sha256 = hash(text), prior = bound.find(s => resolve(s.path) === resolve(path));
     sources.push({kind, path, sha256, binding: !prior ? "not-bound" : prior.sha256 === sha256 ? "matches-bound" : "differs-from-bound"});
@@ -74,10 +80,10 @@ export function readWorkflowGuidance(input: GuidanceInput) {
       const at = source.path + "#sdlc", sdlc = mapping(source.document.sdlc, at);
       if ("catalog" in sdlc) { catalog = sdlc.catalog; catalogSource = source.path; }
       if ("components" in sdlc) {
-        rawComponents = sdlc.components; selectionSource = source.path;
+        rawComponents = sdlc.components; selectionSource = edgesSource = source.path;
         rawEdges = []; // Replacement never appends ancestor gates or edges.
       }
-      if ("edges" in sdlc) rawEdges = sdlc.edges;
+      if ("edges" in sdlc) { rawEdges = sdlc.edges; edgesSource = source.path; }
     }
     if (selected && !selectionSource) throw Error("Explicit SDLC selection has no components list; no default gates selected.");
     if (selected) {
@@ -98,7 +104,100 @@ export function readWorkflowGuidance(input: GuidanceInput) {
       });
     }
     for (const edge of edges) if (![edge.from, edge.to].every(id => components.some(c => c.id === id))) throw Error("SDLC edge names an unselected component: " + edge.from + " -> " + edge.to);
-  } catch (error) { selectionInvalid = true; unknowns.push(String(error)); }
+  } catch (error) { invalid = true; unknowns.push(String(error)); }
+  return {selected, invalid, manifests, sources, selectionSource, edgesSource, catalogSource, catalog, components, edges, unknowns};
+}
+export type SdlcSelection = ReturnType<typeof resolveSdlcSelection>;
+
+/** Resolves a valid selection's catalog and each selected component's addressed section. No fallback catalog. */
+export function resolveSdlcCatalog(selection: SdlcSelection, library?: ContextPackLibraryService) {
+  const unknowns: string[] = [], teaching: Array<Component & { address: string; text: string }> = [];
+  const {catalogSource, components} = selection;
+  let catalogPath: string | null = null, catalogHash: string | null = null;
+  try {
+    if (!selection.catalog || !catalogSource) throw Error("Selected SDLC catalog is missing; no fallback catalog chosen.");
+    const catalog = mapping(selection.catalog, catalogSource + "#sdlc.catalog");
+    const {ref, headerPath} = parseAddress(string(catalog.address, catalogSource + "#sdlc.catalog.address"));
+    if (catalog.root !== undefined && catalog.root !== "repository") throw Error("Unknown SDLC catalog root: " + String(catalog.root));
+    if (catalog.root === "repository") {
+      const repository = execFileSync("git", ["-C", dirname(catalogSource), "rev-parse", "--show-toplevel"], {encoding:"utf8", stdio:["ignore","pipe","pipe"], timeout:2000}).trim();
+      catalogPath = resolve(repository, ref);
+    } else if (ref.startsWith("$OPENRIG_HOME/")) {
+      if (!process.env.OPENRIG_HOME) throw Error("OPENRIG_HOME is unavailable for " + ref);
+      catalogPath = join(process.env.OPENRIG_HOME, ref.slice("$OPENRIG_HOME/".length));
+    } else if (isAbsolute(ref) || ref.startsWith("./") || ref.startsWith("../")) {
+      catalogPath = resolve(dirname(catalogSource), ref);
+    } else {
+      // Existing library owns pack refs. Unmatched refs are paths relative
+      // to the declaring manifest, never daemon cwd.
+      const entry = library?.list().filter(e => ref.startsWith(e.relativePath + "/")).sort((a,b) => b.relativePath.length - a.relativePath.length)[0];
+      if (entry) {
+        const file = ref.slice(entry.relativePath.length + 1);
+        if (!entry.files.some(f => f.path === file)) throw Error(ref + ": file is not declared by the context pack");
+        catalogPath = library!.resolveFileWithinPack(entry, file);
+      } else catalogPath = resolve(dirname(catalogSource), ref);
+    }
+    catalogPath = realpathSync(catalogPath);
+    const text = readFileSync(catalogPath, "utf8"); catalogHash = hash(text);
+    // Preserve prose verbatim; only address uniqueness matters to this reader.
+    resolveAddress(text, headerPath);
+    const sections = parseMarkdownSections(text).filter(s => headerPath.every((p,i) => s.headerPath[i] === p));
+    for (const c of components) {
+      const candidates = sections.filter(s => slugifyHeader(s.title) === slugifyHeader(c.id));
+      if (candidates.length !== 1) { unknowns.push(catalog.address + ": component " + c.id + " missing or ambiguous"); continue; }
+      const section = candidates[0]!;
+      teaching.push({...c, address: catalogPath + "#" + section.headerPath.join("/"), text: section.text});
+    }
+  } catch (error) { unknowns.push("SDLC catalog unavailable: " + String(error)); }
+  return {catalogPath, catalogHash, teaching, unknowns};
+}
+
+export type SdlcLevel = "project" | "mission" | "slice";
+/** Core's resolved selection as the scopes read returns it. */
+export interface SdlcSelectionRead {
+  status: "selected" | "part-a" | "unknown";
+  level: SdlcLevel | null;
+  source: string | null;
+  components: Component[];
+  edges: Edge[];
+  catalog: { address: string | null; root?: string; level: SdlcLevel | null; source: string; path: string | null } | null;
+  sources: Array<{ kind: string; path: string }>;
+  unknowns: string[];
+  basis: string;
+}
+
+/** The effective selection for display, without a workflow instance: the shared resolver, never the guidance renderer.
+ *  Selection is advice, not a cursor: no step, position or tier is derived, and nothing is written. `gaps` are problems
+ *  found while locating the chain (an unresolved project); any gap or unknown means status unknown, never Part A. */
+export function readSdlcSelection(input: { contextRefs: string[]; library?: ContextPackLibraryService; gaps?: string[] }): SdlcSelectionRead {
+  const s = resolveSdlcSelection({contextRefs: input.contextRefs});
+  const resolved = s.selected && !s.invalid ? resolveSdlcCatalog(s, input.library) : null;
+  const unknowns = [...(input.gaps ?? []), ...s.unknowns, ...(resolved?.unknowns ?? [])];
+  const levelOf = (file: string | null) => (s.sources.find(m => m.path === file)?.kind ?? null) as SdlcLevel | null;
+  const named = (file: string | null) => levelOf(file) + " (" + file + ")";
+  const raw = s.catalog && typeof s.catalog === "object" && !Array.isArray(s.catalog) ? s.catalog : null;
+  const status = unknowns.length ? "unknown" : s.selected ? "selected" : "part-a";
+  return {
+    status, level: levelOf(s.selectionSource), source: s.selectionSource,
+    // A malformed selection has no effective components; a valid one stays readable when only its catalog is unresolved.
+    components: s.invalid ? [] : s.components, edges: s.invalid ? [] : s.edges,
+    catalog: s.catalogSource ? {address: typeof raw?.address === "string" ? raw.address : null, ...(typeof raw?.root === "string" ? {root: raw.root} : {}),
+      level: levelOf(s.catalogSource), source: s.catalogSource, path: resolved?.catalogHash ? resolved.catalogPath : null} : null,
+    sources: s.sources.map(({kind, path}) => ({kind, path})),
+    unknowns,
+    basis: status === "unknown" ? "Not resolved: " + unknowns[0] + (unknowns.length > 1 ? " (and " + (unknowns.length - 1) + " more)" : "")
+      : status === "part-a" ? "No SDLC composition in " + (s.sources.length ? s.sources.map(m => m.kind + ".yaml").join(", ") : "any manifest (none present)") + "; Part A applies."
+      : "Components from " + named(s.selectionSource) + (s.edgesSource && s.edgesSource !== s.selectionSource ? "; edges from " + named(s.edgesSource) : "")
+        + "; catalog from " + named(s.catalogSource) + ".",
+  };
+}
+
+/** Current authored advice. No component cursor, scheduler, cache or adoption write. */
+export function readWorkflowGuidance(input: GuidanceInput) {
+  const selection = resolveSdlcSelection(input);
+  const {selected, sources, manifests, selectionSource, catalogSource, catalog, components, edges} = selection;
+  const unknowns = [...selection.unknowns], stories: Array<{ address: string; text: string }> = [];
+  const command = "rig workflow guidance " + quote(input.instanceId) + (input.packetId ? " --packet " + quote(input.packetId) : "");
 
   if (selected) for (const source of manifests) {
     try {
@@ -111,43 +210,12 @@ export function readWorkflowGuidance(input: GuidanceInput) {
         text: typeof intent === "string" ? intent : resolveAddress(text, ["intent"]).text});
     } catch (error) { unknowns.push(source.path + ": original intent unavailable: " + String(error)); }
   }
-  const teaching: Array<Component & { address: string; text: string }> = [];
-  if (selected && !selectionInvalid) {
-    try {
-      if (!catalog || !catalogSource) throw Error("Selected SDLC catalog is missing; no fallback catalog chosen.");
-      catalog = mapping(catalog, catalogSource + "#sdlc.catalog");
-      const {ref, headerPath} = parseAddress(string(catalog.address, catalogSource + "#sdlc.catalog.address"));
-      if (catalog.root !== undefined && catalog.root !== "repository") throw Error("Unknown SDLC catalog root: " + String(catalog.root));
-      if (catalog.root === "repository") {
-        const repository = execFileSync("git", ["-C", dirname(catalogSource), "rev-parse", "--show-toplevel"], {encoding:"utf8", stdio:["ignore","pipe","pipe"], timeout:2000}).trim();
-        catalogPath = resolve(repository, ref);
-      } else if (ref.startsWith("$OPENRIG_HOME/")) {
-        if (!process.env.OPENRIG_HOME) throw Error("OPENRIG_HOME is unavailable for " + ref);
-        catalogPath = join(process.env.OPENRIG_HOME, ref.slice("$OPENRIG_HOME/".length));
-      } else if (isAbsolute(ref) || ref.startsWith("./") || ref.startsWith("../")) {
-        catalogPath = resolve(dirname(catalogSource), ref);
-      } else {
-        // Existing library owns pack refs. Unmatched refs are paths relative
-        // to the declaring manifest, never daemon cwd.
-        const entry = input.library?.list().filter(e => ref.startsWith(e.relativePath + "/")).sort((a,b) => b.relativePath.length - a.relativePath.length)[0];
-        if (entry) {
-          const file = ref.slice(entry.relativePath.length + 1);
-          if (!entry.files.some(f => f.path === file)) throw Error(ref + ": file is not declared by the context pack");
-          catalogPath = input.library!.resolveFileWithinPack(entry, file);
-        } else catalogPath = resolve(dirname(catalogSource), ref);
-      }
-      catalogPath = realpathSync(catalogPath);
-      const text = readFileSync(catalogPath, "utf8"); catalogHash = hash(text);
-      // Preserve prose verbatim; only address uniqueness matters to this reader.
-      resolveAddress(text, headerPath);
-      const sections = parseMarkdownSections(text).filter(s => headerPath.every((p,i) => s.headerPath[i] === p));
-      for (const c of components) {
-        const candidates = sections.filter(s => slugifyHeader(s.title) === slugifyHeader(c.id));
-        if (candidates.length !== 1) { unknowns.push(catalog.address + ": component " + c.id + " missing or ambiguous"); continue; }
-        const section = candidates[0]!;
-        teaching.push({...c, address: catalogPath + "#" + section.headerPath.join("/"), text: section.text});
-      }
-    } catch (error) { unknowns.push("SDLC catalog unavailable: " + String(error)); }
+  let catalogPath: string | null = null, catalogHash: string | null = null;
+  let teaching: Array<Component & { address: string; text: string }> = [];
+  if (selected && !selection.invalid) {
+    const resolved = resolveSdlcCatalog(selection, input.library);
+    ({catalogPath, catalogHash, teaching} = resolved);
+    unknowns.push(...resolved.unknowns);
   }
   const owned = teaching.filter(c => c.owner === input.ownerSession);
   const relevant = input.component ? teaching.filter(c => c.id === input.component) : owned;

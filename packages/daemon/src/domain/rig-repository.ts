@@ -348,6 +348,9 @@ interface NodeOptions {
   permissionPolicy?: string;
   claudePermissions?: import("./claude-permission-rules.js").ClaudePermissionRules;
   claudeAutoMode?: import("./claude-auto-mode.js").ClaudeAutoMode;
+  /** A seat a rig spec materializes (migration 214): with no explicit choice or policy, its Claude launches without a
+   *  permission flag. Direct callers that leave it out create a seat that keeps the acceptEdits floor. */
+  nativePermissionDefault?: boolean;
   /** A Claude seat's own subscription token file, by reference (spec `claude_token`). */
   claudeTokenRef?: ClaudeSeatTokenRef;
   claudeMcp?: ClaudeMcp;
@@ -378,6 +381,8 @@ interface NodeOptions {
   resolvedSpecName?: string;
   resolvedSpecVersion?: string;
   resolvedSpecHash?: string;
+  /** What the agent is for (the resolved spec's summary, else its profile's), kept with the resolved spec above. */
+  agentSummary?: string | null;
   /** Validated pod-aware source used to rebuild a fresh launch after restart. */
   launchRecipe?: NodeLaunchRecipe;
 }
@@ -492,7 +497,9 @@ export class RigRepository {
       if (mode !== null) throw new Error("Cannot persist seat_slice: database migration is required");
       return;
     }
-    this.db.prepare("UPDATE rigs SET seat_slice = ?, updated_at = ? WHERE id = ?").run(mode, new Date().toISOString(), rigId);
+    // A person's choice, including clearing it, replaces the built-in default.
+    const clearDefault = this.hasRigColumn("builtin_kernel_seat_slice") ? ", builtin_kernel_seat_slice = 0" : "";
+    this.db.prepare(`UPDATE rigs SET seat_slice = ?, updated_at = ?${clearDefault} WHERE id = ?`).run(mode, new Date().toISOString(), rigId);
   }
 
   getRigSeatSlice(rigId: string): SeatSliceMode | null {
@@ -508,6 +515,19 @@ export class RigRepository {
     const row = this.db.prepare("SELECT r.name AS name, r.seat_slice AS seat_slice FROM nodes n JOIN rigs r ON r.id = n.rig_id WHERE n.id = ?")
       .get(nodeId) as { name: string; seat_slice: string | null } | undefined;
     return row?.seat_slice === "rig" ? row.name : undefined;
+  }
+
+  /** Private provenance for a newly created built-in kernel, kept apart from an explicit seat_slice. */
+  setBuiltinKernelSeatSlice(rigId: string): void {
+    if (!this.hasRigColumn("builtin_kernel_seat_slice")) throw new Error("Cannot persist built-in kernel grouping: database migration is required");
+    this.db.prepare("UPDATE rigs SET builtin_kernel_seat_slice = 1 WHERE id = ?").run(rigId);
+  }
+
+  getNodeBuiltinKernelSeatSliceRig(nodeId: string): string | undefined {
+    if (!this.hasRigColumn("builtin_kernel_seat_slice")) return undefined;
+    const row = this.db.prepare("SELECT r.name AS name FROM nodes n JOIN rigs r ON r.id = n.rig_id WHERE n.id = ? AND r.builtin_kernel_seat_slice = 1 AND r.seat_slice IS NULL")
+      .get(nodeId) as { name: string } | undefined;
+    return row?.name;
   }
 
   /** Persist the rig-level `env:` block from the spec, or null to clear. */
@@ -885,6 +905,9 @@ export class RigRepository {
       throw new Error("claude_token needs the current database schema; the seat wasn't created");
     }
 
+    if (opts?.nativePermissionDefault && this.hasNodeColumn("native_permission_default")) {
+      this.db.prepare("UPDATE nodes SET native_permission_default = 1 WHERE id = ?").run(id);
+    }
     if (opts?.claudePermissions !== undefined) {
       if (opts.runtime !== "claude-code") throw new Error("claude_permissions requires a claude-code seat");
       this.db.prepare("UPDATE nodes SET claude_permissions_json = ? WHERE id = ?")
@@ -920,6 +943,7 @@ export class RigRepository {
     if (opts?.keepAlive) this.setNodeKeepAlive(id, true);
     if (opts?.statuslineThrottle) this.setNodeStatuslineThrottle(id, opts.statuslineThrottle);
     if (opts?.claudeRemoteControl != null) this.setNodeClaudeRemoteControl(id, opts.claudeRemoteControl);
+    if (opts?.agentSummary) this.setNodeAgentSummary(id, opts.agentSummary);
     if (opts?.pool) this.setNodePool(id, opts.pool);
 
     if (opts?.env && this.hasNodeColumn("env_json")) {
@@ -1152,6 +1176,13 @@ export class RigRepository {
   setNodeEnv(nodeId: string, env: SeatEnv | null): boolean {
     if (!this.hasNodeColumn("env_json")) return false;
     return this.db.prepare("UPDATE nodes SET env_json = ? WHERE id = ?").run(env ? JSON.stringify(env) : null, nodeId).changes > 0;
+  }
+
+  /** Set or clear (null) what a seat's agent is for. It follows the resolved spec: written with it at creation and at each
+   *  launch's refresh. A database without the column keeps nothing, and the node reads null. */
+  setNodeAgentSummary(nodeId: string, summary: string | null): boolean {
+    if (!this.hasNodeColumn("agent_summary")) return false;
+    return this.db.prepare("UPDATE nodes SET agent_summary = ? WHERE id = ?").run(summary, nodeId).changes > 0;
   }
 
   /** #3871: persist or clear (null) a Claude seat's Remote Control choice. Its launches read it. */

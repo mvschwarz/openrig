@@ -98,12 +98,24 @@
       ],
       "category": null
     },
+    "decisions": {
+      "edges": [
+        "plugin"
+      ],
+      "category": null
+    },
     "development-team": {
       "edges": [
         "canonical",
         "spec"
       ],
       "category": "pods"
+    },
+    "digests": {
+      "edges": [
+        "plugin"
+      ],
+      "category": null
     },
     "dogfood": {
       "edges": [

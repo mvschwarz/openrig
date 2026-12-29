@@ -1,0 +1,58 @@
+// The front page's band: the day's figures counted from the team's own records (its queue rows), never written by hand. Workstreams by
+// Studio's rule, the rigs and agents that finished work, the things finished and what needs the person. Pull requests and releases are
+// only the links the finished work carries, for the writer to check before counting them.
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { figuresOf, figuresHtml, startPage, TEMPLATES, FIGURES_FROM } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/press-pieces.mjs";
+
+const from = Date.parse("2026-03-09T07:00:00Z"), until = Date.parse("2026-03-10T07:00:00Z");
+const at = (h) => new Date(from + h * 3600000).toISOString();
+const row = (id, seat, h, o = {}) => ({ qitemId: id, destinationSession: seat, state: "done", tsUpdated: at(h), tags: [], ...o });
+const place = (r) => ({ workstream: (r.tags ?? []).find((t) => t.startsWith("workstream:"))?.slice(11) ?? null });
+
+test("figuresOf: finished work in the window, by the agents and rigs that finished it and the workstreams it was in", () => {
+  const rows = [
+    row("a", "builder@bakery", 1, { tags: ["workstream:menu"], resolution: "Merged https://github.com/example/shop/pull/7" }),
+    row("b", "builder@bakery", 2, { tags: ["workstream:menu"], evidenceRef: "https://github.com/example/shop/pull/7" }),
+    row("c", "checker@bakery", 3, { tags: ["workstream:booking"], resolution: "Reviewed https://github.com/example/shop/pull/8" }),
+    row("d", "lead@kitchen", 4, { closingTransition: { transitionNote: "Shipped https://github.com/example/shop/releases/tag/v1.2.0" } }),
+    row("e", "lead@kitchen", 5, { closureReason: "canceled" }),           // withdrawn: not work done
+    row("f", "lead@kitchen", 6, { closureReason: "superseded" }),         // replaced by another row
+    row("g", "lead@kitchen", 7, { state: "in-progress" }),                // not finished
+    row("h", "ada@external", 8),                                          // a person's queue, not an agent
+    row("i", "lead@kitchen", -1),                                         // before the window
+    row("j", "lead@kitchen", 25),                                         // after it
+  ];
+  const f = figuresOf(rows, { from, until, place });
+  assert.deepEqual(f, { finished: 4, agents: 3, rigs: 2, workstreams: 2,
+    pullRequests: ["https://github.com/example/shop/pull/7", "https://github.com/example/shop/pull/8"],
+    releases: ["https://github.com/example/shop/releases/tag/v1.2.0"] }, "a pull request linked twice is one link; a review's link is listed too, for the writer to check");
+  assert.equal(figuresOf(rows, { from, until }).workstreams, null, "no rule: no workstream count, never a guess");
+  assert.equal(figuresOf(rows, { from, until, place, partial: true }).partial, true);
+});
+
+test("figuresHtml: the band's list, plural or one, a + where the read stopped at its limit, and what needs the person only when anything does", () => {
+  const html = figuresHtml({ finished: 318, agents: 140, rigs: 41, workstreams: 12, pullRequests: [], releases: [] }, 3);
+  assert.equal(html, `<ul class="figures" data-figures>\n      <li><b>12</b>workstreams</li>\n      <li><b>41</b>rigs</li>\n      <li><b>140</b>agents doing work</li>\n      <li><b>318</b>things finished</li>\n      <li><b>3</b>things need you</li>\n    </ul>\n    <p class="figures-from" data-figures-from>${FIGURES_FROM(24)}</p>`);
+  assert.equal(FIGURES_FROM(24), "Counted from this computer's own work records, for these 24 hours.", "the page says what was counted, and over which hours");
+  assert.match(figuresHtml({ finished: 3, agents: 1, rigs: 1, workstreams: 1 }, 0, 27), /for these 27 hours\./, "a page written late names its own longer window");
+  const one = figuresHtml({ finished: 1, agents: 1, rigs: 1, workstreams: 1, partial: false }, 1);
+  assert.match(one, /<b>1<\/b>workstream<\/li>/); assert.match(one, /<b>1<\/b>thing finished/); assert.match(one, /<b>1<\/b>thing needs you/);
+  assert.doesNotMatch(figuresHtml({ finished: 2, agents: 1, rigs: 1, workstreams: null }, 0), /workstream|need/, "no rule and nothing waiting: neither is said");
+  assert.match(figuresHtml({ finished: 5000, agents: 9, rigs: 2, workstreams: 3, partial: true }, 0), /<b>5,000\+<\/b>things finished/);
+  assert.equal(figuresHtml(null, 3), "", "no figures read: none drawn");
+});
+
+test("the starter page: its band takes the draft's figures, and with none there's no figures list and no placeholder left", () => {
+  const f = figuresHtml({ finished: 318, agents: 140, rigs: 41, workstreams: 12 }, 3);
+  const page = startPage({ quiet: false, header: "<!--h-->", bandWords: "Since yesterday morning · 24 hours", figures: f });
+  assert.ok(page.includes(f), "the figures in the band");
+  const none = startPage({ quiet: false, header: "<!--h-->", bandWords: "Since yesterday morning · 24 hours" });
+  assert.ok(!none.includes("<!--figures-->") && !none.includes("data-figures"));
+  // Each story's headline links to its workstream's journal, so a reader can tap it to go down a level.
+  const t = fs.readFileSync(`${TEMPLATES}/front-page.html`, "utf8");
+  const heads = [...t.matchAll(/<article data-story[^>]*data-workstream="([a-z-]+)"[^]*?<h2>([^]*?)<\/h2>/g)];
+  assert.ok(heads.length >= 3);
+  for (const [, ws, h] of heads) assert.match(h, new RegExp(`^<a href="/home/\\d{4}-\\d{2}-\\d{2}/journals/${ws}">`), `the ${ws} headline links to its journal`);
+});

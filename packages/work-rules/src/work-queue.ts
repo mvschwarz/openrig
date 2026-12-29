@@ -216,16 +216,19 @@ export class WorkQueue {
       if (this.store.get(successorId) || this.store.retired(successorId)) {
         refuse({ code: "qitem_id_reuse", message: `qitem ${successorId} already exists: use a new id for a handoff` });
       }
-      const closed = this.move(item, actor, "handed-off", `handed off to ${to}`,
+      this.move(item, actor, "handed-off", `handed off to ${to}`,
         { closureReason: "handed_off_to", closureTarget: to, handedOffTo: to, blockedOn: null });
       const successor: WorkItem = { id: successorId, state: "pending", source: actor, destination: to, body: opts.body ?? item.body,
         blockedOn: null, closureReason: null, closureTarget: null, handedOffTo: null, handedOffFrom: id, claimedBy: null };
       this.store.insert(successor);
       this.store.appendTransition({ itemId: successorId, at: this.host.now(), actor, from: null, to: "pending", note: `handed off from ${id}` });
+      // The source as stored once its successor exists: a store may record the link on the source when the successor is
+      // written (the hub names the successor's id as the source's closure target), so the earlier read is out of date.
+      const source = this.must(id);
       const out: Pick<Changed, "intents" | "unstaged"> = { intents: [] };
       this.stage({ id: `handed-off:${successorId}`, itemId: successorId, to, reason: "handed-off" }, out);
-      this.releaseWaiters(closed, actor, out);
-      return { item: closed, successor: this.must(successorId), ...out };
+      this.releaseWaiters(source, actor, out);
+      return { item: source, successor: this.must(successorId), ...out };
     });
   }
 

@@ -24,8 +24,8 @@ function makeCmd(deps: PsDeps): Command {
   return prog;
 }
 
-function mockRegistry(hosts: Array<Record<string, unknown>>) {
-  return () => ({ ok: true as const, registry: { hosts } });
+function mockRegistry(hosts: Array<Record<string, unknown>>, reverseHosts?: Array<Record<string, unknown>>) {
+  return () => ({ ok: true as const, registry: reverseHosts ? { hosts, reverseHosts } : { hosts } });
 }
 
 async function captureLogs(fn: () => Promise<void>): Promise<{ stdout: string[]; stderr: string[] }> {
@@ -68,6 +68,40 @@ describe("rig ps --host HTTP", () => {
     expect(client._calls.length).toBeGreaterThanOrEqual(1);
     expect(client._calls[0]!.path).toContain("/api/ps");
     expect(client._calls[0]!.headers?.Authorization).toBe("Bearer remote-secret-123");
+  });
+
+  // #5275: one registered host's kernel seat whose Claude sign-in failed while that kernel's sign-in is unconfirmed. Its fresh
+  // launch acts on the daemon of the shell it runs in, so the recovery names the host, in --json and in the Startup details line.
+  it("--nodes names the host a kernel seat whose sign-in failed lives on, in its recovery", async () => {
+    vi.stubEnv("HOST_B_TOKEN", "remote-secret");
+    const seat = "queue-worker@kernel";
+    const recorded = "Claude is running but cannot continue until the user logs in.; The seat hasn't read its startup context. "
+      + "Continuing delivers the whole startup again, the refused turn included.; "
+      + `After resolving it in ${seat}, run: rig seat continue '${seat}'`;
+    const client = mockClient({
+      "/api/ps": { status: 200, data: [{ rigId: "k1", name: "kernel", rigName: "kernel" }] },
+      "/api/rigs/k1/nodes": { status: 200, data: [{ rigId: "k1", rigName: "kernel", logicalId: "queue.worker", canonicalSessionName: seat,
+        runtime: "claude-code", needsAttention: true, startupStatus: "attention_required", latestError: recorded,
+        agentActivity: { state: "unknown", reason: "provider_auth_error", evidenceSource: "runtime_hook", rawEvent: "StopFailure",
+          rawSubtype: "authentication_failed", stale: false } }] },
+      "/api/kernel/status": { status: 200, data: { kernel_state: "bootstrap_failed", agents: [{ session_name: seat, runtime: "claude-code" }],
+        sign_in_unconfirmed: "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran." } },
+    });
+    const deps: PsDeps = { lifecycleDeps: {} as PsDeps["lifecycleDeps"], clientFactory: () => client,
+      hostRegistryLoader: mockRegistry([{ id: "host-b", transport: "http", url: "http://x", bearer_env: "HOST_B_TOKEN" }]) };
+    const onHost = `On host host-b, start it with: rig seat launch ${seat} --fresh --stop --reason "Claude sign-in"`;
+    const json = await captureLogs(async () => {
+      await makeCmd(deps).parseAsync(["node", "rig", "ps", "--host", "host-b", "--nodes", "--rig", "kernel", "--json"]);
+    });
+    const latestError = (JSON.parse(json.stdout.join("")) as Array<{ latestError: string }>)[0]!.latestError;
+    expect(latestError).toContain(onHost);
+    expect(latestError).not.toContain(`rig seat continue '${seat}'`);
+    const text = await captureLogs(async () => {
+      await makeCmd(deps).parseAsync(["node", "rig", "ps", "--host", "host-b", "--nodes", "--rig", "kernel"]);
+    });
+    expect(text.stdout.join("\n")).toContain(`Startup details (${seat}): provider_auth_error (authentication_failed).`);
+    expect(text.stdout.join("\n")).toContain(onHost);
+    expect(text.stdout.join("\n")).not.toContain("Start it with: rig seat launch");
   });
 
   it("--nodes calls /api/rigs/:rigId/nodes with bearer", async () => {
@@ -237,7 +271,7 @@ describe("rig ps --host HTTP", () => {
     vi.stubEnv("HOST_B_TOKEN", "tok");
     const client = mockClient({
       "/api/ps": { status: 200, data: [{ rigId: "r1", name: "alpha" }] },
-      "/api/rigs/r1/nodes": { status: 200, data: [
+      "/api/rigs/r1/nodes?model=false": { status: 200, data: [
         { logicalId: "dev.a", rigName: "alpha", runtime: "claude-code" },
         { logicalId: "dev.b", rigName: "alpha", runtime: "codex" },
         { logicalId: "dev.c", rigName: "alpha", runtime: "claude-code" },
@@ -559,6 +593,43 @@ describe("rig ps --all-hosts fan-out", () => {
     expect(byId["ssh-d"]).toBe("unsupported-transport");
   });
 
+  // #5275: a host's kernel seat whose Claude sign-in failed while that kernel's sign-in is unconfirmed reads as rig ps shows it on
+  // that host: the failure and its fresh launch, not the recorded startup error that says to continue it.
+  it("fan-out --nodes -A gives a host's kernel seat whose sign-in failed only the fresh launch, from that host's kernel status", async () => {
+    vi.stubEnv("TOK_B", "secret-b");
+    const seat = "queue-worker@kernel";
+    const recorded = "Claude is running but cannot continue until the user logs in.; The seat hasn't read its startup context. "
+      + "Continuing delivers the whole startup again, the refused turn included.; "
+      + `After resolving it in ${seat}, run: rig seat continue '${seat}'`;
+    for (const signedIn of [false, true]) {
+      const client = mockClient({
+        "/api/ps": { status: 200, data: [{ rigId: "k1", name: "kernel", rigName: "kernel" }] },
+        "/api/rigs/k1/nodes": { status: 200, data: [{ rigId: "k1", rigName: "kernel", logicalId: "queue.worker", canonicalSessionName: seat,
+          runtime: "claude-code", needsAttention: true, startupStatus: "attention_required", latestError: recorded,
+          agentActivity: { state: "unknown", reason: "provider_auth_error", evidenceSource: "runtime_hook", rawEvent: "StopFailure",
+            rawSubtype: "authentication_failed", stale: false } }] },
+        "/api/kernel/status": { status: 200, data: { kernel_state: "bootstrap_failed", agents: [{ session_name: seat, runtime: "claude-code" }],
+          ...(signedIn ? {} : { sign_in_unconfirmed: "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran." }) } },
+      });
+      const deps: PsDeps = { lifecycleDeps: {} as PsDeps["lifecycleDeps"], clientFactory: () => client,
+        hostRegistryLoader: mockRegistry([{ id: "host-b", transport: "http", url: "http://b", bearer_env: "TOK_B" }]) };
+      const { stdout } = await captureLogs(async () => {
+        await makeCmd(deps).parseAsync(["node", "rig", "ps", "--all-hosts", "--nodes", "-A", "--json"]);
+      });
+      const latestError = JSON.parse(stdout.join("")).items[0].latestError as string;
+      if (signedIn) expect(latestError).toBe(recorded);
+      else {
+        expect(latestError).not.toContain(`rig seat continue '${seat}'`);
+        // rig seat launch acts on the daemon of the shell it runs in, and this machine may have a seat of the same name: the
+        // recovery says which host to run it on, never as a bare command for this one.
+        expect(latestError).toContain(`On host host-b, start it with: rig seat launch ${seat} --fresh --stop --reason "Claude sign-in"`);
+        expect(latestError).not.toContain("Start it with: rig seat launch");
+      }
+      // The kernel's status is read from that host, with its bearer.
+      expect(client._calls.find(call => call.path === "/api/kernel/status")?.headers?.Authorization).toBe("Bearer secret-b");
+    }
+  });
+
   // OPR.0.4.4.21 rev1-r2 B1 — the SECURITY pin: explicit --fields on the
   // full fan-out ladder projects ONLY the named fields (+ the hostId origin
   // carriage) — resume material can never survive a projection.
@@ -654,5 +725,135 @@ describe("rig ps --all-hosts fan-out", () => {
     });
     expect(stderr.join("\n")).toContain("bogus");
     expect(client._calls).toHaveLength(0);
+  });
+
+  it("fan-out --all-hosts and --hosts include dial-home (transport: reverse) hosts via the local daemon relay", async () => {
+    vi.stubEnv("TOK_B", "secret-b");
+    vi.stubEnv("OPENRIG_URL", "http://127.0.0.1:7433");
+    vi.stubEnv("OPENRIG_AUTH_BEARER_TOKEN", "home-operator");
+    vi.stubEnv("OPENRIG_HEADERS_FILE", "");
+    const seenBaseUrls: string[] = [];
+    const seenAuthByUrl = new Map<string, string | undefined>();
+    const clientFactory = (baseUrl?: string) => {
+      const url = baseUrl ?? "";
+      seenBaseUrls.push(url);
+      const rigName = url.includes("/api/hosts/mini/via") ? "mini-rig" : "vps-rig";
+      const c = mockClient({
+        "/api/ps": { status: 200, data: [{ rigId: `${rigName}-id`, name: rigName, rigName, nodeCount: 1, runningCount: 1, status: "running" }] },
+        [`/api/rigs/${rigName}-id/nodes`]: {
+          status: 200,
+          data: [{ rigId: `${rigName}-id`, rigName, logicalId: "dev.impl", sessionStatus: "running" }],
+        },
+      });
+      const origGet = c.get;
+      c.get = async <T>(p: string, opts?: { headers?: Record<string, string> }) => {
+        seenAuthByUrl.set(url, opts?.headers?.Authorization);
+        return origGet<T>(p, opts);
+      };
+      return c;
+    };
+    const deps: PsDeps = {
+      lifecycleDeps: {} as PsDeps["lifecycleDeps"],
+      clientFactory,
+      hostRegistryLoader: mockRegistry(
+        [
+          { id: "host-b", transport: "http", url: "http://b:7433", bearer_env: "TOK_B" },
+          { id: "ssh-d", transport: "ssh", target: "d.local" },
+        ],
+        [
+          { id: "mini", transport: "reverse", bearer_file: "/h/secrets/host-mini.token" },
+        ],
+      ),
+    };
+
+    process.exitCode = undefined;
+    const allRes = await captureLogs(async () => {
+      await makeCmd(deps).parseAsync(["node", "rig", "ps", "--all-hosts", "--json"]);
+    });
+    expect(process.exitCode).toBe(3);
+    const allParsed = JSON.parse(allRes.stdout.join(""));
+    expect(allParsed.items.map((i: { hostId: string; name: string }) => `${i.hostId}:${i.name}`).sort()).toEqual([
+      "host-b:vps-rig",
+      "mini:mini-rig",
+    ]);
+    const allById = Object.fromEntries(allParsed.hosts.map((h: { hostId: string; status: string }) => [h.hostId, h.status]));
+    expect(allById).toEqual({ "host-b": "ok", mini: "ok", "ssh-d": "unsupported-transport" });
+    expect(seenBaseUrls).toContain("http://127.0.0.1:7433/api/hosts/mini/via");
+    expect(seenAuthByUrl.get("http://127.0.0.1:7433/api/hosts/mini/via")).toBe("Bearer home-operator");
+
+    seenBaseUrls.length = 0;
+    process.exitCode = undefined;
+    const onlyReverse = await captureLogs(async () => {
+      await makeCmd(deps).parseAsync(["node", "rig", "ps", "--hosts", "mini", "--nodes", "-A", "--json"]);
+    });
+    expect(process.exitCode).toBeUndefined();
+    expect(onlyReverse.stderr).toEqual([]);
+    const reverseParsed = JSON.parse(onlyReverse.stdout.join(""));
+    expect(reverseParsed.items).toEqual([expect.objectContaining({ hostId: "mini", rigName: "mini-rig", logicalId: "dev.impl" })]);
+    expect(reverseParsed.hosts).toEqual([expect.objectContaining({ hostId: "mini", status: "ok" })]);
+    expect(seenBaseUrls).toEqual(["http://127.0.0.1:7433/api/hosts/mini/via"]);
+
+    // When a reverse host's channel is offline (relay returns 503), fan-out keeps live hosts and marks the reverse leg failed.
+    const offlineDeps: PsDeps = {
+      lifecycleDeps: {} as PsDeps["lifecycleDeps"],
+      clientFactory: (baseUrl?: string) => (baseUrl ?? "").includes("/api/hosts/mini/via")
+        ? mockClient({ "/api/ps": { status: 503, data: { error: "host_offline" } } })
+        : mockClient({ "/api/ps": { status: 200, data: [{ rigId: "vps-rig-id", name: "vps-rig", status: "running" }] } }),
+      hostRegistryLoader: mockRegistry(
+        [{ id: "host-b", transport: "http", url: "http://b:7433", bearer_env: "TOK_B" }],
+        [{ id: "mini", transport: "reverse", bearer_file: "/h/secrets/host-mini.token" }],
+      ),
+    };
+    process.exitCode = undefined;
+    const partialRes = await captureLogs(async () => {
+      await makeCmd(offlineDeps).parseAsync(["node", "rig", "ps", "--all-hosts", "--json"]);
+    });
+    const partialParsed = JSON.parse(partialRes.stdout.join(""));
+    expect(partialParsed.items).toEqual([expect.objectContaining({ hostId: "host-b", name: "vps-rig" })]);
+    const partialById = Object.fromEntries(partialParsed.hosts.map((h: { hostId: string; status: string }) => [h.hostId, h.status]));
+    expect(partialById).toEqual({ "host-b": "ok", mini: "unreachable" });
+    expect(process.exitCode).toBe(3);
+  });
+
+  it("fan-out isolates reverse relay setup failures to the reverse host leg (direct --hosts still succeeds)", async () => {
+    const fs = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const badHome = fs.mkdtempSync(path.join(os.tmpdir(), "ps-bad-cfg-"));
+    try {
+      fs.writeFileSync(path.join(badHome, "config.json"), "{ not-valid-json");
+      vi.stubEnv("OPENRIG_HOME", badHome);
+      vi.stubEnv("OPENRIG_URL", "");
+      vi.stubEnv("OPENRIG_HEADERS_FILE", "");
+      vi.stubEnv("TOK_B", "secret-b");
+      const deps: PsDeps = {
+        lifecycleDeps: {} as PsDeps["lifecycleDeps"],
+        clientFactory: () => mockClient({
+          "/api/ps": { status: 200, data: [{ rigId: "vps-rig-id", name: "vps-rig", status: "running" }] },
+        }),
+        hostRegistryLoader: mockRegistry(
+          [{ id: "host-b", transport: "http", url: "http://b:7433", bearer_env: "TOK_B" }],
+          [{ id: "mini", transport: "reverse", bearer_file: "/h/secrets/host-mini.token" }],
+        ),
+      };
+
+      process.exitCode = undefined;
+      const directOnly = await captureLogs(async () => {
+        await makeCmd(deps).parseAsync(["node", "rig", "ps", "--hosts", "host-b", "--json"]);
+      });
+      expect(process.exitCode).toBeUndefined();
+      expect(JSON.parse(directOnly.stdout.join("")).hosts).toEqual([expect.objectContaining({ hostId: "host-b", status: "ok" })]);
+
+      process.exitCode = undefined;
+      const allHosts = await captureLogs(async () => {
+        await makeCmd(deps).parseAsync(["node", "rig", "ps", "--all-hosts", "--json"]);
+      });
+      expect(process.exitCode).toBe(3);
+      const parsed = JSON.parse(allHosts.stdout.join(""));
+      const byId = Object.fromEntries(parsed.hosts.map((h: { hostId: string; status: string }) => [h.hostId, h.status]));
+      expect(byId).toEqual({ "host-b": "ok", mini: "unreachable" });
+    } finally {
+      fs.rmSync(badHome, { recursive: true, force: true });
+    }
   });
 });

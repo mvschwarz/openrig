@@ -2,7 +2,7 @@ import { expectedActivity, expectedConversation, EXPECTED_ACTIVITY_SUPERSEDED, t
 import { Hono, type Context } from "hono";
 import { CAPTURE_INPUT_BOX_DEADLINE_MS, CAPTURE_READABLE_BUDGET_MS, type SessionTransport, type TargetSpec } from "../domain/session-transport.js";
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
-import { requireSenderIdentity, resolveRecordedIdentity, transportSenderSession } from "./require-sender-identity.js";
+import { localSeatAddress, requireSenderIdentity, resolveRecordedIdentity, transportSenderSession } from "./require-sender-identity.js";
 import { OCCUPANT_GENERATION_HEADER, runtimeSwitchCustodyRefusal } from "./runtime-switch-custody.js";
 import { runtimeSwitchCommittedSince, runtimeSwitchSummary } from "../domain/seat-runtime-switch-service.js";
 import type Database from "better-sqlite3";
@@ -37,12 +37,23 @@ function talkDeps(c: Context): TalkDeps {
   };
 }
 
+/** The wait checks each seat's send makes, made once before anything is sent: the send route and the broadcast route give
+ *  the same 400 answer for a wait that can't be used, so a fan-out isn't a 200 with every seat failed. */
+function waitForIdleRefusal(body: { waitForIdleMs?: unknown; force?: boolean }): { ok: false; reason: "invalid_wait_for_idle"; error: string } | null {
+  if (body.waitForIdleMs === undefined) return null;
+  if (body.force) return { ok: false, reason: "invalid_wait_for_idle", error: "--wait-for-idle cannot be combined with force. No text was sent." };
+  if (typeof body.waitForIdleMs !== "number" || !Number.isFinite(body.waitForIdleMs) || body.waitForIdleMs <= 0) {
+    return { ok: false, reason: "invalid_wait_for_idle", error: "waitForIdleMs must be a positive number. No text was sent." };
+  }
+  return null;
+}
+
 // S2 (OPR.0.5.4.3) — the sender-side half of two-ended honesty: appended to any
 // unattributed delivery's success payload and surfaced by the CLI renderers.
 // Held to the S1 truthfulness bar for a success payload: what happened, what the
 // recipient cannot know, and the concrete fix (sign).
 const UNKNOWN_SENDER_NOTICE =
-  "Delivered without sender identity: this request carried no X-OpenRig-Session header, so your recipient has no way of knowing who sent it. Follow up and sign it: from a seat shell the header stamps automatically; from anywhere else, send it as a declared sender, `rig queue create --source <you>@external --destination <seat> --summary \"<one line>\" --body-file <file>` (recorded as declared; a registered human gets a reply route), or join this shell to a seat, `eval \"$(rig attach --self --rig <rigId> --node <logicalId> --print-env)\"`, so its sends carry that seat's name (`rig attach --help` covers adding a new member).";
+  "Delivered without sender identity: this request carried no X-OpenRig-Session header, so your recipient has no way of knowing who sent it. Follow up and sign it: from a seat shell the header stamps automatically; from anywhere else, send it as a declared sender, `rig queue create --source <you>@external --destination <seat> --summary \"<one line>\" --body-file <file>` (recorded as declared; a registered human gets a reply route). The seat's answer comes back on that task, not on its screen: once the task is closed, `rig queue show <id> --full`, with the ID the create printed, gives who closed it and their whole note. Or join this shell to a seat, `eval \"$(rig attach --self --rig <rigId> --node <logicalId> --print-env)\"`, so its sends carry that seat's name (`rig attach --help` covers adding a new member).";
 
 
 // A fan-out where every recipient holds the text hasn't delivered yet, but the text still arrives unsigned.
@@ -52,11 +63,20 @@ const UNKNOWN_SENDER_HELD_NOTICE = UNKNOWN_SENDER_NOTICE.replace(/^Delivered/, "
 const KERNEL_RIG = "kernel";
 
 /** An unsigned send to one agent seat on a team: how a person's own agent, with no address OpenRig issued it, hands its team
- *  the goal. A message creates no task and no return route, so the seat's questions can't come back to that conversation.
+ *  the goal. A message creates no task and no return route, so the seat's questions can't come back to that conversation. From
+ *  a plain shell with a default person, the message names that person as its default return route, and this notice says so.
  *  The queue create that carries one also signs the work, with the address it issues. Chosen from who sent it and where it
  *  went, never from the message's text; the transport's own result is reported as it is. */
-function unroutedHandoverNotice(seat: string): string {
-  return `This message carries no sender identity, so ${seat} has no way of knowing who sent it, and it created no queue task and no return route, so ${seat} can't send its questions back to this conversation. If you're handing ${seat} work, record the same goal as a queue task, which also signs it: \`rig queue create --destination ${seat} --return-route auto --summary "<the goal in a sentence>" --body-file <file>\`. Say in the body that it's the goal you just sent, so ${seat} takes it as the same work, not a second assignment. OpenRig prints the address it issues this conversation: use it for this work from then on.`;
+function unroutedHandoverNotice(seat: string, fallback: { route?: string; noRoute?: string } = {}): string {
+  const record = `record the same goal as a queue task, which also signs it: \`rig queue create --destination ${seat} --return-route auto --summary "<the goal in a sentence>" --body-file <file>\`. Say in the body that it's the goal you just sent, so ${seat} takes it as the same work, not a second assignment. OpenRig prints the address it issues this conversation: use it for this work from then on.`;
+  // From a plain shell with a default person, the message names that person as its default return route (send.ts).
+  if (fallback.route) {
+    return `This message carries no sender identity, so ${seat} has no way of knowing who sent it, and it created no queue task. Its default return route is ${fallback.route}, the receiving daemon's default person: the message tells ${seat} to ask there, so ${seat}'s questions go to ${fallback.route}'s Needs you and the answers come back to ${seat}. The route only carries questions and answers; it approves nothing. To track this as work answered in this conversation instead, ${record}`;
+  }
+  const none = fallback.noRoute
+    ? ` No return route is attached: ${fallback.noRoute.replace(/\.$/, "")}. To give sends from a plain shell one, register yourself, \`rig gateway human add <your id> --display-name "<your name>" --delivery-class <A|B|C|D>\`, or choose the default person, \`rig gateway default <id>\`.`
+    : "";
+  return `This message carries no sender identity, so ${seat} has no way of knowing who sent it, and it created no queue task and no return route, so ${seat} can't send its questions back to this conversation.${none} If you're handing ${seat} work, ${record}`;
 }
 
 /** The same send relayed from another host (`rig send --host`, MCP `rig_send` with a host). A queue task created from there
@@ -74,6 +94,20 @@ function crossHostUnroutedNotice(seat: string): string {
 // sender renders "From: <marker>" as its first line.
 const UNKNOWN_SENDER_MARKER = wrapPaneEnvelope(undefined, "", "").split("\n")[0]!.replace(/^From: /, "");
 
+/**
+ * A line whose first non-whitespace character is `!` runs as a shell command when typed into a Claude Code prompt (bash
+ * mode). The From/To envelope keeps an ordinary send's text off the start of the prompt; a send typed exactly as given
+ * (`rig send --raw`, its --to/--pod/--rig fan-out, the MCP rig_send tool) has no envelope. Such a send still goes ahead,
+ * and its result carries this warning. CR acts as Enter in the pane, so CR, LF and CRLF each start a line.
+ */
+export function rawShellLineWarning(text: string): string | null {
+  if (!text.split(/\r\n|\r|\n/).some((line) => /^\s*!/.test(line))) return null;
+  return "A line of this message starts with \"!\" and goes in exactly as given, with no From/To envelope: a Claude Code prompt may run it as a shell command in the target's environment. If that isn't what you meant, check the target's screen (rig capture) and reword the line. From the CLI, an ordinary message (without --raw) adds the envelope at an agent seat; a terminal seat gets the exact text either way. To answer a prompt on purpose from the CLI, use --dangerously-interact --reason \"<why>\".";
+}
+
+const joinWarnings = (...warnings: Array<string | null | undefined>): string | undefined =>
+  warnings.filter((warning): warning is string => !!warning).join(" ") || undefined;
+
 export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
   const router = new Hono();
 
@@ -87,6 +121,7 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       deliveryId?: string;
       expectedIdentity?: unknown;
       expectedActivity?: unknown;
+      deliverNowOrNotAtAll?: boolean;
       text: string;
       verify?: boolean;
       force?: boolean;
@@ -104,6 +139,11 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       /** Set by a client that relayed this send from another host (`rig send --host`, MCP `rig_send` with a host): the
        *  caller's conversation isn't on this host. It changes only the unsigned-sender notice below. */
       fromAnotherHost?: boolean;
+      /** Set by `rig send` from a plain shell on this machine: its default person (`<id>@external`), which the message names as
+       *  its default return route (the envelope's reply line). Or, with none, why (noDefaultReturnRoute). Each changes only the
+       *  unsigned-sender notice below; neither is a sender or a queue route, and neither approves anything. */
+      defaultReturnRoute?: string;
+      noDefaultReturnRoute?: string;
       /** A registered machine whose seat this send is for (Talk): this daemon sends it there as `rig send --host` would.
        *  Absent, or naming this machine, it's an ordinary local send. */
       host?: string;
@@ -146,22 +186,8 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
         error: "--dangerously-interact requires --reason explaining why the prompt is being driven. No text was sent.",
       }, 400);
     }
-    if (body.waitForIdleMs !== undefined) {
-      if (body.force) {
-        return c.json({
-          ok: false,
-          reason: "invalid_wait_for_idle",
-          error: "--wait-for-idle cannot be combined with force. No text was sent.",
-        }, 400);
-      }
-      if (typeof body.waitForIdleMs !== "number" || !Number.isFinite(body.waitForIdleMs) || body.waitForIdleMs <= 0) {
-        return c.json({
-          ok: false,
-          reason: "invalid_wait_for_idle",
-          error: "waitForIdleMs must be a positive number. No text was sent.",
-        }, 400);
-      }
-    }
+    const badWait = waitForIdleRefusal(body);
+    if (badWait) return c.json(badWait, 400);
 
     // P21 I4 + S2 (OPR.0.5.4.3): the actor (the --dangerously-interact override AUDIT actor) is
     // DERIVED from the transport header, never body.actorSession. A body claim that DIFFERS is
@@ -185,21 +211,26 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     const switchHeld = runtimeSwitchCustodyRefusal(db, derivedActor, c.req.header(OCCUPANT_GENERATION_HEADER));
     if (switchHeld) return c.json(switchHeld.body, switchHeld.status);
 
-    // Talk: a seat on another registered machine. That machine's own route delivers it, so its guards and outcomes decide;
-    // the local-only modes (an expected-identity send, an Enter-only retry, a delivery id) aren't carried there.
+    // Talk: a seat on another registered machine. That machine's own route delivers it, so its guards and outcomes decide.
+    // A delivery id and an expected conversation go with it, and that machine's outbox and identity check answer them, as
+    // they answer a local checked send. The Enter-only retry and an activity condition stay this machine's own.
     const host = remoteHost(body.host);
     if (host) {
-      if (expectedIdentity || body.submitOnly || body.deliveryId !== undefined) {
+      if (body.submitOnly || activity) {
         return c.json({ ok: false, host, reason: "remote_send_unsupported_option",
-          error: "A send to another machine's seat takes a plain message: expectedIdentity, submitOnly and deliveryId apply to this machine's seats only. No text was sent." }, 400);
+          error: "A send to another machine's seat can't take submitOnly or an activity condition: they apply to this machine's seats only. No text was sent." }, 400);
       }
       const reply = await sendToRemoteSeat({ host, session: body.session, text: body.text, sender: derivedActor,
         senderIssuedConversation: !!db && !!derivedActor && isIssuedConversationAddress(db, derivedActor), verify: body.verify,
         force: body.force, waitForIdleMs: body.waitForIdleMs, dangerouslyInteract: body.dangerouslyInteract,
-        typeWithoutChecking: body.typeWithoutChecking, reason: body.reason, urgent: body.urgent === true, readsBack: body.readsBack === true }, talkDeps(c));
+        typeWithoutChecking: body.typeWithoutChecking, reason: body.reason, urgent: body.urgent === true, readsBack: body.readsBack === true,
+        deliveryId: body.deliveryId, expectedIdentity }, talkDeps(c));
       return c.json(reply.body, reply.status);
     }
 
+    // A seat at this machine's own location is this machine's. A sender that hasn't learned this
+    // machine's id sends the address whole; one that has drops the location itself, and this matches it.
+    if (body.session) body.session = localSeatAddress(body.session, db);
     const resolved = await transport.resolveSessions({ session: body.session });
     if (!resolved.ok) {
       // Status is best-effort teaching only after transport finds no receiver.
@@ -271,6 +302,7 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     const result = await transport.send(body.session, text, {
       deliveryId: body.deliveryId,
       expectedIdentity,
+      ...(expectedIdentity && body.deliverNowOrNotAtAll === true ? { deliverNowOrNotAtAll: true } : {}),
       ...(activity ? { expectedActivity: activity } : {}),
       verify: body.verify,
       force: body.force,
@@ -296,6 +328,9 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     // agent's message, and recorded as its own.
     const self = !!derivedActor && resolved.sessions.length === 1 && resolved.sessions[0]!.sessionName === derivedActor;
     if (self) Object.assign(result, { fromDestinationSeat: true });
+    // A send with no exactText is typed as given (raw, or MCP rig_send). Keys for a prompt and the bare Enter are exempt.
+    const shellLine = exactText === undefined && !body.dangerouslyInteract && !body.submitOnly ? rawShellLineWarning(text) : null;
+    if (shellLine && (result.ok || result.outcome === "retained")) result.warning = joinWarnings(result.warning, shellLine);
     if (result.outcome === "retained") return c.json(result);
 
     if (!result.ok) {
@@ -312,11 +347,13 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
         retained_quota_full: 409,
         delivery_already_attempted: 409,
         delivery_in_progress: 409,
+        native_input_pending: 409,
         delivery_indeterminate: 409,
         override_input_present: 409,
         draft_input_busy: 409,
         draft_input_unknown: 409,
         draft_input_changed: 409,
+        draft_held_behind_earlier: 409,
         draft_hold_expired: 409,
         draft_wake_superseded: 409,
         session_missing: 404,
@@ -392,7 +429,9 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       };
       const relayed = body.fromAnotherHost === true;
       const notice = only && only.rigName !== KERNEL_RIG && message && !terminal(only.sessionName)
-        ? (relayed ? crossHostUnroutedNotice : unroutedHandoverNotice)(only.sessionName)
+        ? relayed ? crossHostUnroutedNotice(only.sessionName) : unroutedHandoverNotice(only.sessionName, {
+          ...(typeof body.defaultReturnRoute === "string" && body.defaultReturnRoute.trim() ? { route: body.defaultReturnRoute.trim() } : {}),
+          ...(typeof body.noDefaultReturnRoute === "string" && body.noDefaultReturnRoute.trim() ? { noRoute: body.noDefaultReturnRoute.trim() } : {}) })
         : relayed ? UNKNOWN_SENDER_RELAYED_NOTICE : UNKNOWN_SENDER_NOTICE;
       result.warning = result.warning ? `${result.warning} ${notice}` : notice;
     }
@@ -424,6 +463,8 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       const reply = await captureRemoteSeat(host, forward as Record<string, unknown>, talkDeps(c));
       return c.json(reply.body, reply.status);
     }
+    // As for a send: a seat at this machine's own location is this machine's.
+    if (body.session) body.session = localSeatAddress(body.session, c.get("db" as never) as Database.Database | undefined);
     // Read an agent seat's input box only when the request asks: `rig capture` and the MCP tool do; send --verify and
     // walk read only the pane text. The same readers learn when a pane is too small to show a prompt.
     const inputBox = body.inputBox === true;
@@ -507,6 +548,9 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     if (!body.text) {
       return c.json({ error: "Missing required field: text" }, 400);
     }
+    // Each seat refuses a wait it can't use, so the fan-out answers it once, as the send route does, before any seat is sent to.
+    const badWait = waitForIdleRefusal(body);
+    if (badWait) return c.json(badWait, 400);
 
     // P21 I4 + S2 (OPR.0.5.4.3): the --dangerously-interact override AUDIT actor is DERIVED from the
     // transport header (see /send). An absent header no longer refuses — the send proceeds and the
@@ -598,10 +642,14 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     // S2 (OPR.0.5.4.3) sender-side honesty: an unattributed fan-out's response carries the
     // sign-it notice for the CLI renderers to surface. Attributed fan-outs are unchanged. A fan-out that reached nobody
     // (an unknown rig, every send refused) doesn't carry it, but a retained send is typed later and is still unsigned.
-    if (!derivedActor && result.sent + (result.retained ?? 0) > 0) {
-      return c.json({ ...result, warning: result.sent > 0 ? UNKNOWN_SENDER_NOTICE : UNKNOWN_SENDER_HELD_NOTICE });
-    }
-    return c.json(result);
+    // A fan-out without envelopeSender (`rig send --raw --to/--pod/--rig`) types the text as given: it carries the same
+    // warning as a raw single send. `rig broadcast` always sets envelopeSender.
+    const reached = result.sent + (result.retained ?? 0) > 0;
+    const shellLine = reached && (body.envelopeSender === undefined || body.envelopeSender === null) && !body.dangerouslyInteract
+      ? rawShellLineWarning(body.text) : null;
+    const unsigned = !derivedActor && reached ? (result.sent > 0 ? UNKNOWN_SENDER_NOTICE : UNKNOWN_SENDER_HELD_NOTICE) : null;
+    const warning = joinWarnings(shellLine, unsigned);
+    return c.json(warning ? { ...result, warning } : result);
   });
 
   return router;

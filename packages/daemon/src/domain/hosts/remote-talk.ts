@@ -4,6 +4,7 @@
 // remote daemon runs its own /api/transport routes unchanged, so its resolution, its prompt and input guards and its
 // delivery outcomes are the ones that decide. Nothing here makes a queue row.
 import type { RunnerReceipt } from "../outbox-handler.js";
+import type { ExpectedConversation } from "../expected-conversation.js";
 import { wrapPaneEnvelope } from "../../lib/pane-envelope.js";
 import { getSelfHostId } from "./fanout-contract.js";
 import { loadHostRegistry, resolveHost, type HostRegistryLoadResult, type HttpHostEntry } from "./hosts-registry-reader.js";
@@ -57,7 +58,24 @@ export interface RemoteSendInput {
   urgent?: boolean;
   /** The caller shows the sender this seat's conversation (Talk reads it back). */
   readsBack?: boolean;
+  /** A checked send, as that machine's own conditional send takes it. Its outbox gives a delivery id one effect: a repeat is
+   *  answered there and never typed again. The expected conversation is checked there too, where the conversation lives. */
+  deliveryId?: string;
+  expectedIdentity?: ExpectedConversation;
 }
+
+/** What a refused repeat under a delivery id means for the person, by that machine's reason. Nothing was typed this time
+ *  either way. A retry of the same message, after that machine established that nothing was typed, isn't refused at all. */
+const REPEATED_DELIVERY_GUIDANCE: Record<string, string> = {
+  // The earlier send may still be typing, or sit unsubmitted in the input line, so its absence from the conversation proves
+  // nothing; a new id would type a second copy. This refusal's sent:false and inputPhase describe this request only.
+  delivery_already_attempted: "This request typed nothing. That machine has an earlier send under this delivery id that may "
+    + "already have been typed, or may still be in progress: check its own result, the seat's conversation and its input line. "
+    + "Don't send it again under a new delivery id because it isn't in the conversation yet; a new id is a separate, second "
+    + "input, not a retry. sent:false and inputPhase here describe this request, not the earlier send.",
+  delivery_identity_conflict: "Nothing was typed: that machine has a different message, or another conversation, under this "
+    + "delivery id. A different message needs a new delivery id.",
+};
 
 /** Send to a seat on a registered machine: the message is wrapped here as `rig send --host` wraps it, with the sender as
  *  its origin triple (member@rig@<this machine>), then the machine's own /api/transport/send delivers it. The answer
@@ -68,7 +86,11 @@ export interface RemoteSendInput {
  *    It may have been delivered: never read it as failed, and look at the seat before sending again;
  *  - `unavailable`: the request never reached that machine;
  *  - `auth-failed`: this daemon's bearer for that machine won't resolve, or the machine refused it;
- *  - `refused`: the machine answered with an error of its own. */
+ *  - `refused`: the machine answered with an error of its own;
+ *  - `unsupported`: a send with an expected conversation reached a machine whose OpenRig has no checked send. Nothing was sent.
+ *  A checked send goes to that machine's /api/transport/send-expected, a separate path that an older machine answers with 404
+ *  instead of ignoring the check. Its answer's identityContract, checkedIdentity and outboxIds are given at the top level, as a
+ *  local checked send gives them. */
 export async function sendToRemoteSeat(input: RemoteSendInput, deps: TalkDeps = {}): Promise<TalkReply> {
   const target = talkHost(input.host, deps);
   if (!target.ok) return target.reply;
@@ -85,10 +107,13 @@ export async function sendToRemoteSeat(input: RemoteSendInput, deps: TalkDeps = 
   const raw = input.dangerouslyInteract === true;
   const text = raw ? input.text : wrapPaneEnvelope(origin, input.session, input.text, { stampISO: stamp, senderIssuedConversation: input.senderIssuedConversation });
   const sentLine = raw ? null : text.split("\n").find((line) => line.startsWith("Sent: ")) ?? null;
-  const res = await remoteJsonRequest(target.host, "/api/transport/send", {
+  const checked = input.expectedIdentity !== undefined;
+  const res = await remoteJsonRequest(target.host, checked ? "/api/transport/send-expected" : "/api/transport/send", {
     method: "POST",
     timeoutMs: REMOTE_SEND_TIMEOUT_MS + (input.waitForIdleMs ?? 0),
     body: {
+      ...(input.deliveryId !== undefined ? { deliveryId: input.deliveryId } : {}),
+      ...(checked ? { expectedIdentity: input.expectedIdentity } : {}),
       session: input.session, text, exactText: raw ? undefined : input.text, verify: input.verify, force: input.force,
       waitForIdleMs: input.waitForIdleMs, dangerouslyInteract: input.dangerouslyInteract, typeWithoutChecking: input.typeWithoutChecking,
       reason: input.reason, actorSession: input.sender, ...(input.urgent ? { urgent: true } : {}),
@@ -130,17 +155,26 @@ export async function sendToRemoteSeat(input: RemoteSendInput, deps: TalkDeps = 
       return unconfirmed("The remote did not confirm delivery.", payload, res.status);
     }
     const outcome = typeof remote.outcome === "string" ? remote.outcome : remote.ok ? "delivered" : "not_delivered";
-    return { status: 200, body: { ok: remote.ok, ...base, outcome, remote } };
+    const receipt = Object.fromEntries((["identityContract", "checkedIdentity", "outboxIds"] as const)
+      .filter((key) => remote[key] !== undefined).map((key) => [key, remote[key]]));
+    return { status: 200, body: { ok: remote.ok, ...base, outcome, ...receipt, remote } };
   }
   if (res.kind === "http") {
+    // An older machine has no checked-send path: its API answers an unknown path 404 `not_found` (a missing seat names a reason).
+    if (checked && res.status === 404 && remote?.error === "not_found" && typeof remote.reason !== "string") {
+      return { status: 409, body: { ok: false, ...base, outcome: "unsupported", sent: false, reason: "remote_checked_send_unsupported",
+        error: `Host '${input.host}' runs an OpenRig without a checked send, so nothing was sent. Update OpenRig there, or send without an expected conversation.` } };
+    }
     const noInput = remote?.sent === false && remote.inputPhase === "not_reached";
     const inputIssued = remote?.sent === true || remote?.inputPhase === "attempted"
       || remote?.inputPhase === "written" || remote?.inputPhase === "submitted";
     if (nativeUnknown || remote?.outcome === "unconfirmed" || inputIssued || (!noInput && res.status! >= 500)) {
       return unconfirmed(res.detail, payload, res.status);
     }
+    const reason = typeof remote?.reason === "string" ? remote.reason : "";
+    const guidance = input.deliveryId !== undefined && Object.hasOwn(REPEATED_DELIVERY_GUIDANCE, reason) ? REPEATED_DELIVERY_GUIDANCE[reason] : undefined;
     return { status: 502, body: { ok: false, ...base, outcome: "refused", remoteStatus: res.status,
-      remote: res.payload ?? null, error: res.detail || `HTTP ${res.status}` } };
+      remote: res.payload ?? null, error: res.detail || `HTTP ${res.status}`, ...(guidance ? { guidance } : {}) } };
   }
   if (res.kind === "bearer") return { status: 502, body: { ok: false, ...base, outcome: "auth-failed", error: res.detail } };
   if (requestNeverConnected(res)) {

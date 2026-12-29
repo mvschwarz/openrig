@@ -2,7 +2,7 @@ import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RUL
 import type { ClaudePermissionRules } from "../domain/claude-permission-rules.js";
 import { claudeAutoModeForLaunch, type ClaudeAutoModeChoice } from "../domain/claude-auto-mode.js";
 import { compactionPacketLaunchEnv, managedRestoreReadRules, restoreSessionUserHome, withManagedRestoreReads, type RestoreReadPolicy } from "../domain/managed-restore-read-access.js";
-import { operationalLaunchArgs, teamRosterEditRules, replacedTeamRosterEditRules, withAllowRules } from "./kernel-authority.js";
+import { decisionsReaderRules, operationalLaunchArgs, teamRosterEditRules, replacedTeamRosterEditRules, withAllowRules } from "./kernel-authority.js";
 import { transportClaudeSettings } from "./claude-settings-transport.js";
 import type { ClaudeLaunchTelemetry } from "./claude-launch-telemetry.js";
 import { claudeMcpArgs, type ClaudeMcp } from "../domain/claude-mcp.js";
@@ -14,7 +14,7 @@ import { shellQuote } from "./shell-quote.js";
 import { claudeResumeLaunchEnv, claudeResumeLaunchPrefix, commandEnvPrefix } from "./claude-resume-launch.js";
 import { claudePostureFlag, claudeClassicRendererEnvPrefix } from "./yolo-mode.js";
 import { assessNativeResumeProbe, CLAUDE_PROCESS_ONLY_RESUME, claudeForkRejection, claudeResumeSignInEvidence, claudeResumeSignInMessage, hasClaudeDrawnInput, noConversationFoundOwner, outputAfterStagedLaunch } from "../domain/native-resume-probe.js";
-import { observeClaudePaneRuntime, observeClaudeResumeLaunch, verifyClaudePaneProcess, verifyPaneIdleShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
+import { latchingConsoleReader, observeClaudePaneRuntime, observeClaudeResumeLaunch, verifyClaudePaneProcess, verifyPaneIdleShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
 import { observeClaudePermission, type AppliedLaunchObservation } from "../domain/permission-drift.js";
 import { automaticPermissionFallbackWarning, unresolvedClaudePermissionModes, type AutomaticPermissionFallback } from "../domain/native-permission-selection.js";
 import type { ClaudeManagedLaunch } from "../domain/claude-managed-launch.js";
@@ -103,6 +103,8 @@ export class ClaudeResumeAdapter {
     occupantGeneration?: string,
     observeClaudeReopen?: boolean,
     script?: string,
+    /** A seat on Claude's own mode: no permission flag, as on its fresh launch. */
+    claudeNativeDefault?: boolean,
     automaticPermissionFallback?: AutomaticPermissionFallback,
   ): Promise<ResumeResult> {
     if (!this.canResume(resumeType, resumeToken)) {
@@ -153,7 +155,7 @@ export class ClaudeResumeAdapter {
       hookBridge: nodeId ? (await this.options.hookBridgeLaunch?.(nodeId,
         (managed ? managed.selectedScript ?? managed.executable : script ?? executable) ?? undefined)) === true : false,
       remoteControl: nodeId ? this.options.remoteControlLaunch?.(nodeId) ?? null : null };
-    const posture = claudePostureFlag(process.env, resolvedPosture, selectedPermissionMode);
+    const posture = claudePostureFlag(process.env, resolvedPosture, selectedPermissionMode, claudeNativeDefault);
     const autoMode = claudeAutoModeForLaunch(claudeAutoMode);
     if (autoMode.warning) tokenWarnings.push(autoMode.warning);
     const restorePolicy = this.options.restoreReadPolicy?.() ?? {};
@@ -176,7 +178,7 @@ export class ClaudeResumeAdapter {
     const replacedRosterRules = replacedTeamRosterEditRules(restorePolicy.workspaceRoot);
     const seatPolicy = claudePermissions !== undefined ? composedSeatPermissionPolicy(launchArgs) : undefined;
     let nativeArgs = resumedClaudeArguments(continuation, ["--permission-mode", selectedPermissionMode!, ...launchArgs, ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), ...(advisor ? ["--advisor", advisor] : []), ...mcpArgs, ...additionArgs, "--resume", resumeToken!], resumeToken!, effort, posture, autoMode.block ?? null, settingsSeat, seatPolicy,
-      continuation?.args ? [...managedRestoreReadRules(restoreContext), ...rosterRules] : [],
+      continuation?.args ? [...managedRestoreReadRules(restoreContext), ...rosterRules, ...decisionsReaderRules(choice)] : [],
       replacedRosterRules);
     const sentNative = !!managed || !!(continuation?.args && executable);
     if (seatPolicy && continuation?.args && sentNative && !sendsSeatPermissionPolicy(nativeArgs, seatPolicy, settingsSeat)) tokenWarnings.push(CONTINUATION_RULES_NOT_APPLIED);
@@ -304,10 +306,18 @@ export class ClaudeResumeAdapter {
       const screen = outputAfterStagedLaunch(content, fork.typedLine);
       return screen !== null && hasClaudeDrawnInput(screen);
     };
+    // Every console read of this resume: after one slow failure it asks no more.
+    const latched = latchingConsoleReader();
+    let consoleFailures = 0;
+    const consoleProcesses: typeof latched = async (pid) => {
+      const members = await latched(pid);
+      if (members === null) consoleFailures++;
+      return members;
+    };
     const observedReady = async (content: string): Promise<ResumeResult> => {
       if (!readyFrame(content)) return { ok: true };
       const process = await observeClaudeResumeLaunch({ target: tmuxSessionName, tmux: this.tmux,
-        listProcesses: this.options.listProcesses, token: resumeToken });
+        listProcesses: this.options.listProcesses, consoleProcesses, token: resumeToken });
       return process ? { ok: true, launchedProcess: process, claudeReopenReady: true } : { ok: true };
     };
 
@@ -400,15 +410,10 @@ export class ClaudeResumeAdapter {
     // (or behind a shell label, below), after the untrusted screen classifiers have had their say.
     const mayBeWrappedComposer = finalProbe.status === "inconclusive"
       || (finalProbe.status === "failed" && finalProbe.code === "returned_to_shell");
+    const observation = { target: tmuxSessionName, tmux: this.tmux, listProcesses: this.options.listProcesses, consoleProcesses,
+      expectedToken: resumeToken, selectedExecutable: selected?.executable, selectedScript: selected?.selectedScript };
     if (/(^|\n)\s*❯/.test(finalScreen) && mayBeWrappedComposer) {
-      const identity = await verifyClaudePaneProcess({
-        target: tmuxSessionName,
-        tmux: this.tmux,
-        ...(this.options.listProcesses ? { listProcesses: this.options.listProcesses } : {}),
-        expectedToken: resumeToken,
-        selectedExecutable: selected?.executable,
-        selectedScript: selected?.selectedScript,
-      });
+      const identity = await verifyClaudePaneProcess(observation);
       if (identity) {
         const verifiedProbe = assessNativeResumeProbe({
           runtime: "claude-code",
@@ -432,7 +437,7 @@ export class ClaudeResumeAdapter {
       // A shell that hasn't read the launch yet (a new pane's shell still running its startup files) is idle the same
       // way; the launch's own script, still there, tells them apart.
       const unread = this.tmux.stagedLaunchUnread?.(tmuxSessionName) === true;
-      if (!unread && await verifyPaneIdleShell({ target: tmuxSessionName, tmux: this.tmux,
+      if (!unread && await verifyPaneIdleShell({ target: tmuxSessionName, tmux: this.tmux, consoleProcesses,
         ...(this.options.listProcesses ? { listProcesses: this.options.listProcesses } : {}) })) {
         return {
           ok: false,
@@ -443,8 +448,7 @@ export class ClaudeResumeAdapter {
       // #2508: a launch subshell that didn't exec Claude (an rc alias or function, or a fallen-back environment
       // correction) keeps the shell as the label. A proven Claude naming this resume beneath it is the foreground
       // runtime, as a `claude` label is, before its prompt shows.
-      const identity = await verifyClaudePaneProcess({ target: tmuxSessionName, tmux: this.tmux,
-        ...(this.options.listProcesses ? { listProcesses: this.options.listProcesses } : {}), expectedToken: resumeToken });
+      const identity = await verifyClaudePaneProcess(observation);
       if (identity) {
         return { ok: true, ...(identity.process.startedAt
           ? { launchedProcess: { pid: identity.process.pid, startedAt: identity.process.startedAt } } : {}) };
@@ -465,10 +469,15 @@ export class ClaudeResumeAdapter {
     // report. Either way the report names the refusal row, never the screen, whose refused turn may be startup text.
     if (finalProbe.code === "login_required") {
       const evidence = claudeResumeSignInEvidence(finalProbe);
-      const lineage = { target: tmuxSessionName, tmux: this.tmux, ...(this.options.listProcesses ? { listProcesses: this.options.listProcesses } : {}) };
+      const lineage = { target: tmuxSessionName, tmux: this.tmux, consoleProcesses,
+        ...(this.options.listProcesses ? { listProcesses: this.options.listProcesses } : {}) };
       const atIdleShell = this.tmux.stagedLaunchUnread?.(tmuxSessionName) !== true && await verifyPaneIdleShell(lineage);
-      const anotherConversation = !atIdleShell && !await verifyClaudePaneProcess({ ...lineage, expectedToken: resumeToken })
-        && await observeClaudePaneRuntime(lineage) !== null;
+      const failuresBefore = consoleFailures;
+      // A console that couldn't be read leaves the pane's Claude unidentified, not another conversation's.
+      // The launch's own Claude is checked by its selected executable and script; any other Claude in the pane is another's.
+      const anotherConversation = !atIdleShell && !await verifyClaudePaneProcess({ ...lineage, expectedToken: resumeToken,
+        selectedExecutable: selected?.executable, selectedScript: selected?.selectedScript })
+        && consoleFailures === failuresBefore && await observeClaudePaneRuntime(lineage) !== null;
       return {
         ok: false,
         code: "attention_required",

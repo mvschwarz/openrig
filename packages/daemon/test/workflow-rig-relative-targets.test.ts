@@ -748,7 +748,10 @@ ${graph ? "      depends_on: [watch]\n" : ""}` : ""}`;
     const before = state(started.instance.instanceId); const packets = count();
     await expect(runtime.project({ instanceId: started.instance.instanceId, currentPacketId: started.entryQitemId,
       actorSession: "ops-watcher@rig-a", exit: "done" })).rejects.toMatchObject({ code: "unknown_destination_rig" });
-    expect(state(started.instance.instanceId)).toEqual(before); expect(count()).toBe(packets);
+    // The step can't advance until its target is bound, so the declared rescue owner is told; nothing else is written.
+    const notices = db.prepare("SELECT destination_session FROM queue_items WHERE qitem_id LIKE 'qitem-workflow-refusal-%'").all();
+    expect(notices).toEqual([{ destination_session: "ops-rescue@rig-a" }]);
+    expect(state(started.instance.instanceId)).toEqual(before); expect(count()).toBe(packets + notices.length);
   });
   it.each([false, true])("resume retains an unresolved template without a new packet (graph=%s)", async graph => {
     const started = await start(spec("ops-watcher@{rig}", graph ? "ops-finisher@rig-a" : undefined, graph), "ops-watcher@rig-a");

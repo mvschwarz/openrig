@@ -1,0 +1,200 @@
+// Files through the template layer, as one browser: a fake ctx whose reads the test controls.
+// It covers what a person meets: the sidebar's top-level places (this location's folders, pinned folders), the browser (breadcrumb, a
+// folder's rows from the reads, a file opened in the main area or beside it for a quick look), Pin, a fresh read updating in place with
+// focus kept, markup in any value drawn as text, the viewer (text, Markdown, PDF, pictures), Files not answering said with Try again, and
+// leaving (abort) stopping the draw. It also carries the Node tests that drew Files with stand-in elements before (a files-not-answering
+// test and a PDF view test).
+import files from "/web/places/files/index.mjs";
+import { api } from "/web/shell/api.mjs";
+
+const XSS = "<img src=x onerror=alert(1)>";
+const NOT = { ok: false, status: 503, why: "Files isn't answering just now. Try again in a moment." };
+const $ = (id) => document.getElementById(id);
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const fresh = (id) => { const old = $(id), el = document.createElement("div"); el.id = id; old.replaceWith(el); return el; };
+const href = ({ file, peek }) => `#/files/${file.root}/${file.path}${peek?.file ? `?peek=${peek.file.root}:${peek.file.path}` : ""}`;
+const H = { reads: [] };
+const WS = `harness-${Date.now()}`;   // its own pins key, so a run never meets an earlier run's pins
+// ctx: answer(url, init) is what every read answers; reads are logged as [url, fresh].
+const ctxOf = (answer, extra = {}) => ({ href, workspace: WS, refreshSidebar() {}, api: async (u, init) => { H.reads.push([u, init?.fresh]); return answer(u, init); }, ...extra });
+const sig = () => new AbortController().signal;
+const ROOTS = { roots: [{ id: "work", name: "work" }, { id: "media" }] };
+const tree = (entries) => (u) => (u.startsWith("/api/studio/files/roots") ? ROOTS : { entries });
+const crumbs = (el) => [...el.querySelectorAll(".or-crumbs li")].map((li) => li.textContent.trim()).join(" > ");
+
+window.harness = { H, files };
+window.harness.run = async () => {
+  const out = [], check = (name, ok, detail = "") => out.push({ name, ok: !!ok, detail: String(detail).slice(0, 300) });
+
+  // 1. The sidebar: only the top-level places. This location, its shared folders (the open one current), no folder contents.
+  let side = fresh("side");
+  await files.sidebar(side, { root: "work", path: "docs" }, ctxOf(tree([{ name: "notes.md", dir: false }])), sig());
+  const rows = () => [...side.querySelectorAll(".or-tree-item")].map((a) => `${a.textContent.trim()}${a.getAttribute("aria-current") ? `*${a.getAttribute("aria-current")}` : ""}`).join("|");
+  check("sidebar: this location, then its shared folders; the open one marked, nothing inside it", rows() === `${WS}|work*true|media` && !/notes\.md/.test(side.textContent), rows());
+  check("sidebar: a shared folder links to its top", side.querySelector('[data-key="root:media"] a')?.getAttribute("href") === "#/files/media/");
+  check("sidebar: only the roots (and the paired-machines list) were read", H.reads.every(([u]) => u.startsWith("/api/studio/files/roots") || u === "/api/places/machines/"), JSON.stringify(H.reads));
+
+  // 2. A fresh read updates in place: rows are the same nodes, focus stays.
+  const row = side.querySelector('[data-key="root:media"] a'); row.dataset.mark = "kept"; row.focus();
+  await files.sidebar(side, { root: "work", path: "docs" }, ctxOf((u) => ({ roots: [...ROOTS.roots, { id: "shots" }] })), sig());
+  check("a fresh read: the new folder arrives, existing rows are the same nodes", side.querySelector('[data-key="root:shots"]') && side.querySelector('[data-key="root:media"] a') === row && row.dataset.mark === "kept");
+  check("a fresh read: focus stays on the row", document.activeElement === row);
+
+  // 3. The browser: a breadcrumb, the folder's rows, folders opening here and files beside it for a quick look; Pin.
+  let main = fresh("main");
+  await files.main(main, { root: "work", path: "docs/plans" }, ctxOf(tree([{ name: "old", dir: true }, { name: "plan.md", dir: false, size: 3174, changed: new Date().toISOString() }, { name: "a.png", dir: false, size: 2_400_000 }])), sig());
+  check("the breadcrumb: this location, the shared folder, each folder; the last isn't a link", crumbs(main) === `${WS} > work > docs > plans` && !main.querySelector(".or-crumbs li:last-child a")
+    && main.querySelector(".or-crumbs li:nth-child(3) a")?.getAttribute("href") === "#/files/work/docs", crumbs(main));
+  check("the head: the folder's name and what's in it", main.querySelector(".v2-title")?.textContent === "plans" && main.querySelector(".v2-sub")?.textContent === "1 folder, 2 files");
+  const cells = [...main.querySelectorAll(".fl-table tbody tr")].map((tr) => [...tr.querySelectorAll("td")].map((td) => td.textContent.trim()).join(" / ")).join(" | ");
+  check("the rows: name, when it changed (day first), size; a folder's own time and size are left empty", /^old \/ {2}\/ {2}\| plan\.md \/ Today, \d{1,2}:\d{2} [AP]M \/ 3\.1 KB \| a\.png \/ {2}\/ 2\.3 MB$/.test(cells), cells);
+  check("a folder opens here; a file opens beside it for a quick look", main.querySelector(".fl-table a")?.getAttribute("href") === "#/files/work/docs/plans/old"
+    && main.querySelectorAll(".fl-table a")[1]?.getAttribute("href") === "#/files/work/docs/plans?peek=work:docs/plans/plan.md");
+  const pin = () => main.querySelector(".fl-pin");
+  check("Pin, not yet pinned", pin()?.textContent.trim() === "Pin" && pin().getAttribute("aria-pressed") === "false");
+  pin().click(); await wait(20);
+  check("Pin pins the folder: Pinned, and kept for this machine", pin()?.textContent.trim() === "Pinned" && pin().getAttribute("aria-pressed") === "true"
+    && localStorage.getItem(`studio:${WS}:files:pins`) === JSON.stringify([{ root: "work", path: "docs/plans" }]));
+  side = fresh("side");
+  await files.sidebar(side, { root: "work", path: "docs/plans" }, ctxOf(tree([])), sig());
+  check("the sidebar lists it under Pinned, current, with its shared folder", side.querySelector(".or-tree-head")?.textContent === "Pinned" && side.querySelector('[data-key="pin:work:docs/plans"] a')?.getAttribute("aria-current") === "page"
+    && side.querySelector('[data-key="pin:work:docs/plans"]').textContent.trim() === "planswork", side.querySelector('[data-key="pin:work:docs/plans"]')?.textContent);
+  pin().click(); await wait(20);
+  check("Pinned again unpins it", pin()?.textContent.trim() === "Pin" && localStorage.getItem(`studio:${WS}:files:pins`) === "[]");
+  localStorage.removeItem(`studio:${WS}:files:pins`);
+  main = fresh("main");
+  await files.main(main, { root: "work", path: "empty" }, ctxOf(tree([])), sig());
+  check("an empty folder says so", main.querySelector(".v2-sub")?.textContent === "This folder is empty." && !main.querySelector("table"));
+
+  // 4. Files not answering: Reading, then not answering with Try again; Try again reads again.
+  side = fresh("side"); let release;
+  const gate = new Promise((r) => { release = r; });
+  const first = files.sidebar(side, { root: "work", path: "" }, ctxOf(async () => { await gate; return ROOTS; }), sig()); await wait(10);
+  check("a blank sidebar says it's reading while the read is pending", /Reading the files…/.test(side.textContent));
+  release(); await first;
+  main = fresh("main"); let mode = "down", calls = 0;
+  await files.main(main, { root: "work", path: "docs" }, ctxOf(async () => { calls++; return mode === "down" ? NOT : { entries: [{ name: "notes.md", dir: false }] }; }), sig());
+  check("not answering: said with Try again, never as a missing or empty folder, or taken for a file", /Files isn't answering just now/.test(main.textContent) && main.querySelector("[data-retry]")
+    && !/isn't available here|couldn't be read|No folders|empty/.test(main.textContent));
+  mode = "up"; main.querySelector("[data-retry]").click(); await wait(30);
+  check("Try again reads the folder again", /notes\.md/.test(main.textContent) && calls === 2, calls);
+
+  // 5. A picture that won't load in the quick look: its failed load asks the folder, fresh.
+  for (const [answer, says] of [[NOT, true], [{ ok: false, status: 404, why: "That folder couldn't be read." }, false]]) {
+    const v = fresh("main"); H.reads = [];
+    await files.peek(v, { file: { root: "work", path: "shots/one.png" } }, ctxOf(() => answer), sig());
+    const shown = !!v.querySelector("#pv img"), before = H.reads.length;
+    for (let i = 0; i < 40 && H.reads.length === 0; i++) await wait(25);   // the browser's own failed load (the test server has no such file)
+    await wait(30);
+    check(`quick look picture (${says ? "not answering" : "a real miss"}): shown at once, its failed load asks the folder fresh`, shown && before === 0 && JSON.stringify(H.reads) === JSON.stringify([["/api/studio/files/tree?root=work&path=shots", true]]), JSON.stringify(H.reads));
+    check(`quick look picture (${says ? "not answering" : "a real miss"}): ${says ? "says so with Try again" : "keeps the browser's own broken view"}`, says ? /Files isn't answering just now/.test(v.textContent) && v.querySelector("#pv [data-retry]") : !!v.querySelector("#pv img"));
+  }
+
+  // 6. The viewer: a file opened in the main area. An inline PDF, DOCX keeps Open the file, a miss says so.
+  const fileView = async (name, status = 415, peek = false) => { const v = fresh("main"); const c = ctxOf((u) => (u.includes("/tree") ? { ok: false, status: 404 } : { ok: false, status, why: "Unavailable" }));
+    if (peek) await files.peek(v, { file: { root: "media", path: name } }, c, sig()); else await files.main(v, { root: "media", path: name }, c, sig()); return v; };
+  let v = await fileView("report.pdf"), fr = v.querySelector("#fv iframe");
+  check("PDF: inline, with Open the file", fr?.title === "report.pdf" && fr.getAttribute("src") === "/api/studio/files/raw?root=media&path=report.pdf" && /Open the file/.test(v.textContent), fr?.outerHTML);
+  check("a file in the main area: its name, and Download", v.querySelector(".v2-title")?.textContent === "report.pdf"
+    && v.querySelector('.v2-switches a[download="report.pdf"]')?.getAttribute("href") === "/api/studio/files/raw?root=media&path=report.pdf");
+  v = await fileView("report.pdf", 415, true);
+  // The kicker is the readable place (none for a file at the root), never the path in capitals; the header names the file.
+  check("PDF in the quick look", v.querySelector("#pv iframe") && !v.querySelector(".lab"));
+  v = await fileView("report.docx");
+  check("DOCX: no preview, Open the file", /No preview for this kind of file/.test(v.textContent) && !v.querySelector("iframe") && v.querySelector('.fprev a[target="_blank"]'));
+  v = await fileView("missing.pdf", 404);
+  check("a missing file says it isn't available", /This file isn't available here\. Unavailable/.test(v.textContent) && !v.querySelector("iframe"));
+  check("the breadcrumb names the location, the shared folder and the file", crumbs(v) === `${WS} > media > missing.pdf`, crumbs(v));
+
+  // 7. Text and Markdown: the file's own markup stays text; Markdown renders (escape-first) through the one trusted part.
+  const read = (text, over = {}) => ctxOf((u) => (u.includes("/tree") ? { ok: false, status: 404 } : u.includes("/files/read") ? { text, ...over } : { ok: false }));
+  main = fresh("main");
+  await files.main(main, { root: "work", path: `docs/${XSS}/a.txt` }, read(`line one\n${XSS}`, { truncated: true }), sig());
+  check("a text file: its markup is text, the breadcrumb too", !main.querySelector("img") && main.querySelector("pre.term")?.textContent === `line one\n${XSS}` && crumbs(main) === `${WS} > work > docs > ${XSS} > a.txt`, crumbs(main));
+  check("a large file says it shows the start", /Showing the start of this file\. Open all of it/.test(main.textContent) && main.querySelector("p.sub a.or-link")?.getAttribute("target") === "_blank");
+  main = fresh("main");
+  await files.main(main, { root: "work", path: "docs/plan.md" }, read(`# Plan\n\nPick **A4**.\n\n<script>window.PWN=1</script> ${XSS}`), sig());
+  check("Markdown renders, raw HTML in it stays text", main.querySelector("article.doc h1")?.textContent === "Plan" && main.querySelector("article.doc strong")?.textContent === "A4"
+    && !main.querySelector("article.doc script, article.doc img") && main.querySelector("article.doc").textContent.includes("<script>") && !window.PWN, main.querySelector("article.doc")?.innerHTML.slice(0, 200));
+  v = fresh("main");
+  await files.peek(v, { file: { root: "work", path: "docs/plan.md" } }, read("# Plan"), sig());
+  check("Markdown in the quick look is compact", v.querySelector("#pv article.doc")?.getAttribute("style") === "font-size:15px");
+
+  // 8. Markup in names is text; no folders shared says so; with folders shared and none chosen, they're the first page.
+  side = fresh("side");
+  await files.sidebar(side, { root: "work", path: "" }, ctxOf(() => ({ roots: [{ id: "work", name: XSS }] })), sig());
+  check("markup in a folder's name is text, never an element (sidebar)", !side.querySelector("img") && side.textContent.includes(XSS), side.textContent);
+  main = fresh("main");
+  await files.main(main, { root: "work", path: "" }, ctxOf(tree([{ name: XSS, dir: true }])), sig());
+  check("markup in a folder's name is text, never an element (browser)", !main.querySelector("img") && main.querySelector(".fl-table").textContent.includes(XSS));
+  main = fresh("main");
+  await files.main(main, { root: "", path: "" }, ctxOf(() => ({ ok: false, why: "No folders are shared on this Studio." })), sig());
+  check("no folders shared: said plainly, never 'choose a file'", /No folders are shared on this Studio\./.test(main.textContent) && !/Choose a file/.test(main.textContent));
+  main = fresh("main");
+  await files.main(main, { root: "", path: "" }, ctxOf(tree([])), sig());
+  check("folders shared, none chosen: they're the browser's first page", main.querySelector(".v2-sub")?.textContent === "2 folders shared on this machine"
+    && [...main.querySelectorAll(".fl-table a")].map((a) => a.getAttribute("href")).join(" ") === "#/files/work/ #/files/media/" && !/Choose a file/.test(main.textContent));
+
+  // 9. Leaving: an aborted draw draws nothing more and reads nothing more.
+  side = fresh("side"); const lc = new AbortController(); let rel; const g = new Promise((r) => { rel = r; });
+  H.reads = [];
+  const pending = files.sidebar(side, { root: "work", path: "docs" }, ctxOf(async (u) => { await g; return tree([{ name: "x", dir: false }])(u); }), lc.signal);
+  await wait(10); lc.abort(); rel(); await pending; const n = H.reads.length; await wait(200);
+  check("leaving: nothing is drawn after the route's signal aborts", /Reading the files…/.test(side.textContent) && !side.querySelector(".or-tree"), side.textContent);
+  check("leaving: no reads after the route's signal aborts", H.reads.length === n && n === 1, `${n} -> ${H.reads.length}`);
+  // 10. Another machine's file, in a folder its Core lists as taking changes: Edit, type, Save goes through this Studio's write with the
+  // version it was opened at, and the machine holds one new version. A change made there since: the save is refused (nothing saved) and the
+  // person's text stays. A save that may have gone through keeps Save off. A folder that doesn't take changes stays read only.
+  const A = { text: "first line\n", mtime: 1000, versions: 1, posts: [] };
+  // The host's answers as the wire carries them, read through the page's real api() (web/shell/api.mjs), never a ctx.api stub: a field
+  // api() drops (as it once dropped the save's code) is dropped here too.
+  const wire = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  const host = async (u, init) => {
+    if (u === "/api/places/machines/") return wire(200, { machines: [{ id: "lab", name: "Lab box", reach: "ok" }] });
+    if (u === "/api/places/machinefiles/lab/roots") return wire(200, { roots: [{ id: "m:lab:notes", name: "notes", ...(A.rootsWrites === undefined ? {} : { writes: A.rootsWrites }) }] });
+    if (u.startsWith("/api/places/machinefiles/lab/tree")) return wire(404, { ok: false, why: "Not here." });
+    if (u.startsWith("/api/places/machinefiles/lab/read")) return wire(200, { text: A.text, truncated: false, mtime: A.mtime });
+    if (u === "/api/studio/files/write" && init?.method === "POST") {
+      const b = JSON.parse(init.body); A.posts.push(b);
+      if (A.mode === "maybe") return wire(503, { ok: false, code: "maybe_saved", why: "It may have been saved. Open the file again to check before saving again." });
+      if (b.baseMtime !== A.mtime) return wire(409, { ok: false, conflict: true, why: "It changed since you opened it, so nothing was saved.", text: A.text, mtime: A.mtime });
+      A.text = b.content; A.mtime += 1; A.versions += 1; return wire(200, { ok: true, mtime: A.mtime, rev: "a".repeat(40) });
+    }
+    return wire(404, { ok: false, why: "Not a Studio route." });
+  };
+  const realFetch = window.fetch;
+  const pairedCtx = (rootsWrites) => { A.rootsWrites = rootsWrites; window.fetch = host; return ctxOf((u, init) => api(u, init)); };
+  const openPaired = async (writes) => { const v = fresh("main"); await files.main(v, { root: "m:lab:notes", path: "plan.md" }, pairedCtx(writes), sig()); return v; };
+  const type = (v, text) => { const box = v.querySelector("textarea[data-file-text]"); box.value = text; box.dispatchEvent(new Event("input", { bubbles: true })); };
+  const until = async (fn, ms = 2000) => { const t0 = Date.now(); while (!fn() && Date.now() - t0 < ms) await wait(20); return fn(); };
+  let pv = await openPaired(true);
+  check("another machine's writable folder: Edit offered, where it is said, no read-only line", pv.querySelector("[data-file-edit]") && /On Lab box\. Saving here changes it there\./.test(pv.textContent) && !/Read only/.test(pv.textContent), pv.textContent);
+  pv.querySelector("[data-file-edit]").click(); await until(() => pv.querySelector("textarea[data-file-text]"));
+  check("Edit: the whole text in a box, with Save and Cancel", pv.querySelector("textarea[data-file-text]")?.value === "first line\n" && pv.querySelector("[data-file-save]") && pv.querySelector("[data-file-cancel]"));
+  type(pv, "first line\nsecond line from the browser\n"); pv.querySelector("[data-file-save]").click();
+  await until(() => /Saved on Lab box\./.test(pv.textContent));
+  check("Save: one write, this Studio's own route, with the version it was opened at", A.posts.length === 1 && A.posts[0].root === "m:lab:notes" && A.posts[0].path === "plan.md" && A.posts[0].baseMtime === 1000 && A.posts[0].content === "first line\nsecond line from the browser\n", JSON.stringify(A.posts));
+  check("Save: the machine holds one new version, and the page says it's saved and shows the new text", A.versions === 2 && /Saved on Lab box\./.test(pv.textContent) && /second line from the browser/.test(pv.textContent) && !pv.querySelector("textarea"), pv.textContent);
+  // A stale save: opened at one version, the file changed there before Save.
+  pv = await openPaired(true); pv.querySelector("[data-file-edit]").click(); await until(() => pv.querySelector("textarea[data-file-text]"));
+  A.text = "changed on the lab box\n"; A.mtime += 5;   // someone changed it there
+  type(pv, "my stale edit\n"); pv.querySelector("[data-file-save]").click();
+  await until(() => /It changed since you opened it/.test(pv.textContent));
+  check("a stale save: refused in the machine's words, nothing saved, the person's text kept and Save still there", /It changed since you opened it, so nothing was saved\./.test(pv.textContent)
+    && A.text === "changed on the lab box\n" && A.versions === 2 && pv.querySelector("textarea[data-file-text]")?.value === "my stale edit\n" && !pv.querySelector("[data-file-save]").disabled, `${A.text}|${A.versions}`);
+  // A save that may have gone through: said, and Save stays off (a second press would read the person's own words as someone else's).
+  pv = await openPaired(true); pv.querySelector("[data-file-edit]").click(); await until(() => pv.querySelector("textarea[data-file-text]"));
+  A.mode = "maybe"; type(pv, "uncertain\n"); pv.querySelector("[data-file-save]").click();
+  await until(() => /It may have been saved/.test(pv.textContent)); A.mode = "";
+  check("a save that may have gone through: said, Save off, text kept", /It may have been saved/.test(pv.textContent) && pv.querySelector("[data-file-save]").disabled && pv.querySelector("textarea[data-file-text]")?.value === "uncertain\n");
+  // Read-only controls: the folder says writes: false, or says nothing.
+  for (const w of [false, undefined]) {
+    const ro = await openPaired(w);
+    check(`a folder that ${w === false ? "doesn't take changes" : "says nothing about changes"}: read only, no Edit`, !ro.querySelector("[data-file-edit]") && /Read only: change it on Lab box\./.test(ro.textContent), ro.textContent);
+  }
+
+  window.fetch = realFetch;
+  fresh("main"); fresh("side");
+  return out;
+};
+window.harnessReady = true;
