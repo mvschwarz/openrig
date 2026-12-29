@@ -50,7 +50,7 @@ import { deferredCoreSkillCopyNoteForNode, retireSeatCoreSkillCopiesForNode, sea
 import { recordConversationPromptForNode, recordForkConversationPromptForNode, seatLaunchAdditionsForLaunch } from "./seat-launch-additions.js";
 import { inspectStartupStagedText, startupNoInputLine, startupOwnCollapsedPaste, STARTUP_UNCONFIRMED_REASON } from "./startup-submission-evidence.js";
 import { abandonOpenHandoverAttempt, closeHandoverAttempt, openHandoverAttempt, recordFailedHandoverAttempt, type SeatHandoverAttempt } from "./seat-handover-attempts.js";
-import { mergeNativeProcessEvidence, nativeProcessEvidence, claudeCommandForkParent, explainNativeRejection, listNativeProcesses, nativeCandidateCount, observeClaudePaneProcess, observeClaudePaneRuntime, unwitnessedClaudeRow, verifyAgentExitedToShell, verifyClaudePaneProcess, type NativeProcessLister } from "./native-process-lineage.js";
+import { mergeNativeProcessEvidence, nativeProcessEvidence, observeLaunchedAgentProcess, claudeCommandForkParent, explainNativeRejection, listNativeProcesses, nativeCandidateCount, observeClaudePaneProcess, observeClaudePaneRuntime, unwitnessedClaudeRow, verifyAgentExitedToShell, verifyClaudePaneProcess, type NativeProcessLister } from "./native-process-lineage.js";
 import { readClaudePidSessionId } from "./resume-metadata-refresher.js";
 import { claudeConfigRootFor } from "./seat-runtime-home.js";
 import nodePath from "node:path";
@@ -2009,6 +2009,13 @@ export class SeatHandoverService {
       });
     }
 
+    // The successor's agent process, which this handover launched: read before the panes are exchanged (an exchange moves the
+    // process, keeping its pid and start time) and recorded on the launched row, so a later no-launch reconcile can prove the
+    // seat's live process is still this launch's. A successor OpenRig didn't launch (discovered) records none.
+    const launchProcess = input.reportedSource.mode !== "discovered"
+      ? await observeLaunchedAgentProcess({ runtime: input.node.runtime ?? null, target: discovered.tmuxPane || discovered.tmuxSession,
+        tmux: this.tmuxAdapter, listProcesses: this.listProcesses })
+      : null;
     if (input.beforeCommit) {
       const exchange = await input.beforeCommit();
       if (!exchange.ok) {
@@ -2020,6 +2027,7 @@ export class SeatHandoverService {
       }
     }
     const committed = this.commit({
+      launchProcess,
       seatRef: input.seatRef,
       status: input.status,
       node: input.node,
@@ -2499,6 +2507,8 @@ export class SeatHandoverService {
   }
 
   private commit(input: {
+    /** The successor's agent process as this handover launched it, or null when it couldn't be read (or wasn't launched here). */
+    launchProcess?: { pid: number; startedAt: string } | null;
     seatRef: string;
     status: SeatStatus;
     node: NodeRow;
@@ -2588,6 +2598,7 @@ export class SeatHandoverService {
       // Keep the handover tenure/ready registration; only discovered successors are adopted.
       if (input.reportedSource.mode !== "discovered") {
         this.db.prepare("UPDATE sessions SET origin = 'launched' WHERE id = ?").run(newSession.id);
+        if (input.launchProcess) this.sessionRegistry.recordLaunchProcess(newSession.id, input.launchProcess);
         // It was launched in the seat's saved folder (the successor launch's node.cwd).
         this.sessionRegistry.recordLaunchedCwd(newSession.id, input.node.cwd);
         // A successor launched for a community harness records it with its launch's runner and hook declarations, as a start does,

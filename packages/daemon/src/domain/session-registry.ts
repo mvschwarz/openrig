@@ -1140,8 +1140,9 @@ export class SessionRegistry {
   }
 
   /** The processes OpenRig's own launch recorded for a session row: a Claude launch (`claude_launch`), the process a resume
-   *  launch was proved on (`resume_launch_process`) and a Codex resume launch's proven process (codexResumeAnchor). Each
-   *  holds a pid and its start time. */
+   *  launch was proved on (`resume_launch_process`), a Codex resume launch's proven process (codexResumeAnchor) and the
+   *  process a launch observed starting where none of those hold it (`launch_process`: a fresh Codex launch, a successor).
+   *  Each holds a pid and its start time. */
   private recordedLaunchProcesses(row: Record<string, unknown>): Array<{ pid: number; startedAt: string }> {
     const found: Array<{ pid: number; startedAt: string }> = [];
     const claude = parseClaudeLaunchRecord(typeof row.claude_launch === "string" ? row.claude_launch : null);
@@ -1150,7 +1151,16 @@ export class SessionRegistry {
     if (resumed) found.push({ pid: resumed.pid, startedAt: resumed.startedAt });
     const anchor = codexResumeAnchor(row as Parameters<typeof codexResumeAnchor>[0]);
     if (anchor) found.push(anchor);
+    const started = launchedProcess(typeof row.launch_process === "string" ? row.launch_process : null);
+    if (started) found.push({ pid: started.pid, startedAt: started.startedAt });
     return found;
+  }
+
+  /** The agent process OpenRig's launch observed starting for this session (`launch_process`), where no other launch record
+   *  holds it. Best-effort: a database without the column records nothing. */
+  recordLaunchProcess(sessionId: string, process: { pid: number; startedAt: string }): void {
+    try { this.db.prepare("UPDATE sessions SET launch_process = ? WHERE id = ?").run(JSON.stringify({ pid: process.pid, startedAt: process.startedAt }), sessionId); }
+    catch { /* no column on this database: nothing to record */ }
   }
 
   /** The node's newest `launched` session row whose recorded launch process is this process (the same pid with the same
@@ -1185,7 +1195,7 @@ export class SessionRegistry {
     const current = this.db.prepare("SELECT * FROM sessions WHERE id = ?").get(sessionId) as Record<string, unknown> | undefined;
     if (!launched || !current || launched.origin !== "launched") throw new Error("the launched session to restore from isn't recorded as launched");
     const carry = (names: readonly string[]) => names.filter((name) => columns.has(name) && current[name] == null && launched[name] != null);
-    const receipts = carry(["launched_cwd", "claude_launch", "launch_result_file", "agent_app", "agent_runner", "agent_activity_hooks"]);
+    const receipts = carry(["launched_cwd", "claude_launch", "launch_process", "launch_result_file", "agent_app", "agent_runner", "agent_activity_hooks"]);
     // The conversation's resume metadata moves as one: only onto a row with no token of its own, or with the same token.
     const resume = ["resume_type", "resume_token", "resume_provenance", "resume_last_verified", "resume_last_probe_status",
       "resume_launch_token", "resume_rotated_from", "resume_rotated_process", "resume_launch_process"];

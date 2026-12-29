@@ -8,7 +8,7 @@ import { nonInterruptiveNotice } from "../adapters/non-interruptive.js";
 import { planModelAliasNotice } from "../adapters/yolo-mode.js";
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
-import type { SessionRegistry } from "./session-registry.js";
+import { codexResumeAnchor, type SessionRegistry } from "./session-registry.js";
 import type { EventBus } from "./event-bus.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
 import { isClaudeResumeType } from "../adapters/claude-resume.js";
@@ -35,7 +35,7 @@ import { resolveReadinessTimeoutMs } from "./readiness-timeout.js";
 import { describeUnrunLaunch, withUnrunLaunch } from "./unrun-launch.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { shellQuote } from "../adapters/shell-quote.js";
-import { claudeCommandSessionToken, observeClaudePaneRuntime, observeClaudeResumeLaunch, processArgv, verifyAgentExitedToShell, verifyClaudePaneRuntime, verifyPaneEmptyShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "./native-process-lineage.js";
+import { claudeCommandSessionToken, observeClaudePaneRuntime, observeLaunchedAgentProcess, observeClaudeResumeLaunch, processArgv, verifyAgentExitedToShell, verifyClaudePaneRuntime, verifyPaneEmptyShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "./native-process-lineage.js";
 import { readNativeProcessLaunch, type NativeProcessLaunch } from "./native-process-arguments.js";
 import { claudeVersion } from "./hook-bridge.js";
 import { isCustomLauncherScript, isVersionFile, launcherTarget, resolveClaudeLauncher, runningClaudeFile, versionOfRunningFile } from "./claude-launch-record.js";
@@ -1152,6 +1152,8 @@ export class StartupOrchestrator {
         if (activityGrantId) new ActivityGrantStore(this.db).revoke({ grantId: activityGrantId }, "readiness_failed");
         const hasPendingReadinessWork = getPendingReadinessWork();
         if (isAttentionRequiredReadinessCode(readiness.code)) {
+          // Stopped at a prompt, its process running: the completion observation below doesn't run, so read it here.
+          await this.recordCodexLaunchProcess(input.adapter.runtime, input.sessionId, input.binding.tmuxPane ?? input.binding.tmuxSession ?? null);
           if (appliedLaunch && launchGeneration) {
             this.appliedLaunchStore.recordGeneration(launchGeneration, appliedLaunch);
           }
@@ -1477,6 +1479,9 @@ export class StartupOrchestrator {
           undefined, false, undefined, false, "identity_verification", false, undefined,
           emptyShell ? "returned_to_shell" : "runtime_identity_unverified");
       } else {
+        // The completion observation's own read of the process a Codex launch started (no second read).
+        const observed = identity.nativeProcess;
+        if (input.adapter.runtime === "codex" && observed?.startedAt) this.recordCodexLaunchProcessOf(input.sessionId, { pid: observed.pid, startedAt: observed.startedAt });
         forkIdentityVerified = !!forkReadyProcess && identity.nativeProcess?.pid === forkReadyProcess.pid
           && identity.nativeProcess.startedAt === forkReadyProcess.startedAt && session?.resumeToken === fork?.resume_token;
       }
@@ -1528,6 +1533,32 @@ export class StartupOrchestrator {
     const evidence = input.skipHarnessLaunch && input.adapter.runtime === "claude-code"
       ? this.sessionRegistry.claudeReadinessOptions(input.sessionId) : undefined;
     return evidence ? input.adapter.checkReady(input.binding, evidence) : input.adapter.checkReady(input.binding);
+  }
+
+  /** A Codex launch whose process no other record holds (a fresh launch, or a resume the adapter couldn't prove, so no resume
+   *  anchor): the process it started. A ready launch records it from the completion observation's own read; one stopped at a
+   *  prompt (where that observation doesn't run) reads it here once startup has waited for it. A later no-launch
+   *  reconcile or the launch-ownership repair proves by it that the seat's live process is still its launch's. Best-effort:
+   *  nothing is recorded when the process can't be read twice alike. */
+  private async recordCodexLaunchProcess(runtime: string | null, sessionId: string, target: string | null): Promise<void> {
+    if (runtime !== "codex" || !target || this.hasCodexResumeAnchor(sessionId)) return;
+    try {
+      const started = await observeLaunchedAgentProcess({ runtime, target, tmux: this.tmuxAdapter, listProcesses: this.listProcesses });
+      if (started) this.recordCodexLaunchProcessOf(sessionId, started);
+    } catch { /* best-effort: without it, a later reconcile can't prove the launch and the seat is claimed */ }
+  }
+
+  /** Records a Codex launch's process already read, unless a proven resume's anchor holds it. Best-effort. */
+  private recordCodexLaunchProcessOf(sessionId: string, process: { pid: number; startedAt: string }): void {
+    try { if (!this.hasCodexResumeAnchor(sessionId)) this.sessionRegistry.recordLaunchProcess(sessionId, process); }
+    catch { /* best-effort */ }
+  }
+
+  private hasCodexResumeAnchor(sessionId: string): boolean {
+    try {
+      return !!codexResumeAnchor(this.db.prepare("SELECT resume_token, resume_rotated_from, resume_rotated_process FROM sessions WHERE id = ?")
+        .get(sessionId) as Parameters<typeof codexResumeAnchor>[0]);
+    } catch { return false; }
   }
 
   private async waitForReady(

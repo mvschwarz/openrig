@@ -701,6 +701,21 @@ describe("a seat OpenRig launched keeps that launch's ownership through reconcil
     for (const method of ["createSession", "killSession", "sendText", "sendKeys"]) expect(spy.calls[method] ?? []).toEqual([]);
   });
 
+  // A fresh Codex launch (and a successor) records the process it started in `launch_process`: the same proof holds.
+  it("a fresh Codex seat, proven by the process its launch recorded, stays launched", async () => {
+    const rig = setup.rigRepo.createRig("owned");
+    const node = setup.rigRepo.addNode(rig.id, "worker", { runtime: "codex", cwd: "/work/repo", podId: null });
+    const session = setup.sessionRegistry.registerSession(node.id, sessionName);
+    setup.sessionRegistry.updateStatus(session.id, "running");
+    setup.sessionRegistry.updateBinding(node.id, { tmuxSession: sessionName, tmuxPane: "%1" });
+    setup.sessionRegistry.recordLaunchProcess(session.id, { pid: 901, startedAt: started });
+    rows = [shell, { ...codex("unused"), command: "codex -C /work/repo", argv: ["codex", "-C", "/work/repo"] }];
+    const result = await service.reconcileSession({ sessionName });
+    expect(result.ok && result.result.launchOwnership).toEqual({ kept: true, launchedSessionId: session.id });
+    expect(current(node.id)).toMatchObject({ origin: "launched" });
+    expect(JSON.parse(String(current(node.id).launch_process))).toEqual({ pid: 901, startedAt: started });
+  });
+
   it("a different process in the pane (the same name, started later) is claimed, and the result says why", async () => {
     const { node } = launched();
     rows = [shell, claude("Sat Jan  1 13:30:00 2000")];

@@ -1395,6 +1395,24 @@ export async function observeClaudePaneRuntime(input: Omit<Parameters<typeof obs
   } catch { return null; }
 }
 
+/** The agent process an OpenRig launch started in `target` (a pane or session), read twice alike with its start time: a
+ *  Claude Code or Codex process in the pane's tree. Its pid and start time identify that one process; they're what a launch
+ *  records, and what proves later that a live process is the one the launch started. Null when it can't be read so. */
+export async function observeLaunchedAgentProcess(input: {
+  runtime: string | null;
+  target: string;
+  tmux: Parameters<typeof verifyClaudePaneRuntime>[0]["tmux"] & Parameters<typeof verifyCodexPaneProcess>[0]["tmux"];
+  listProcesses?: NativeProcessLister;
+}): Promise<{ pid: number; startedAt: string } | null> {
+  const base = { target: input.target, tmux: input.tmux, ...(input.listProcesses ? { listProcesses: input.listProcesses } : {}) };
+  try {
+    const observed = input.runtime === "claude-code" ? await verifyClaudePaneRuntime(base)
+      : input.runtime === "codex" ? await verifyCodexPaneProcess({ ...base, requireArgv: true }) : null;
+    const pid = observed?.process.pid, startedAt = observed?.process.startedAt;
+    return observed && Number.isInteger(pid) && startedAt ? { pid: pid!, startedAt } : null;
+  } catch { return null; }
+}
+
 /** Stable runtime occupancy only; never a substitute for exact resume proof. */
 export async function verifyClaudePaneRuntime(input: Parameters<typeof observeClaudePaneRuntime>[0]): Promise<NativeProcessObservation | null> {
   const first = await observeClaudePaneRuntime(input);

@@ -10,7 +10,7 @@ import type { TmuxAdapter } from "../adapters/tmux.js";
 import type { TranscriptStore } from "./transcript-store.js";
 import { startTmuxTranscriptCapture } from "./transcript-capture.js";
 import { deriveResumeToken, type ResumeTokenCaptureDeps } from "./resume-token-capture.js";
-import { verifyClaudePaneRuntime, verifyCodexPaneProcess, type NativeProcessLister } from "./native-process-lineage.js";
+import { observeLaunchedAgentProcess, verifyClaudePaneRuntime, verifyCodexPaneProcess, type NativeProcessLister } from "./native-process-lineage.js";
 import {
   observeSolePane,
   paneObservationVerdict,
@@ -485,13 +485,8 @@ export class ClaimService {
     if (runtime !== "claude-code" && runtime !== "codex") {
       return { missing: `OpenRig records a launch's process only for Claude Code and Codex seats, and this seat's runtime is ${runtime ?? "unknown"}` };
     }
-    const input = { target, tmux: this.tmuxAdapter, listProcesses: this.listProcesses };
-    let observed: Awaited<ReturnType<typeof verifyClaudePaneRuntime>> = null;
-    try { observed = runtime === "claude-code" ? await verifyClaudePaneRuntime(input) : await verifyCodexPaneProcess({ ...input, requireArgv: true }); }
-    catch { observed = null; }
-    const pid = observed?.process.pid, startedAt = observed?.process.startedAt;
-    if (!observed || !Number.isInteger(pid) || !startedAt) return { missing: `the live ${runtime} process and its start time couldn't be read the same way twice` };
-    const process = { pid: pid!, startedAt };
+    const process = await observeLaunchedAgentProcess({ runtime, target, tmux: this.tmuxAdapter, listProcesses: this.listProcesses });
+    if (!process) return { missing: `the live ${runtime} process and its start time couldn't be read the same way twice` };
     const launched = this.launchStillOccupying(nodeId, process);
     return "missing" in launched ? launched : { launchedSessionId: launched.launchedSessionId, process };
   }
