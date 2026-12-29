@@ -13,7 +13,9 @@ const ctx = {
   href: (r) => `#${new URLSearchParams(Object.entries(r).filter(([, v]) => typeof v === "string")).toString()}`,
   store: { get: (k, d) => (store.has(k) ? store.get(k) : d), set: (k, v) => store.set(k, v) },
   api: async (path, opts = {}) => {
-    if (path.endsWith("/wake-request")) { (H.wakeRequests ??= []).push(opts.body); return H.wakeAnswer ?? { ok: true, request: `qitem-wake-${opts.body.id}` }; }
+    // wakeHold: the queue request hasn't answered yet (the person may leave meanwhile).
+    if (path.endsWith("/wake-request")) { (H.wakeRequests ??= []).push(opts.body); const hold = H.wakeHold; H.wakeHold = null; if (hold) await hold;
+      return H.wakeAnswer ?? { ok: true, request: `qitem-wake-${opts.body.id}` }; }
     if (path.endsWith("/send")) {
       // sendHold: the send hasn't answered yet; noEcho: the record doesn't have the message yet; sendFail: refused.
       const hold = H.sendHold; H.sendHold = null; if (hold) await hold;
@@ -311,8 +313,34 @@ window.harness.run = async () => {
   check("asleep: after a reload, still in its queue", !!pend()?.matches("[data-queued]"), pend()?.textContent);
   H.messages = [...H.messages, { from: "agent", text: "Something else.", at: new Date(Date.now() + 1000).toISOString(), id: "m-wake-3" }]; await h.wait(2400);
   check("asleep: an unrelated line never takes the queued words away", !!pend()?.matches("[data-queued]"), pend()?.textContent ?? "");
+  // The same words from someone else in the record aren't its hand-off: the queued words stay (CodeRabbit on #5747).
+  H.messages = [...H.messages, { from: "me", by: "sam@external", text: "Are you there?", at: new Date(Date.now() + 1500).toISOString(), id: "m-wake-3b" }]; await h.wait(2400);
+  check("asleep: the same words sent by someone else never take the queued words away", !!pend()?.matches("[data-queued]"), pend()?.textContent ?? "");
   H.messages = [...H.messages, { from: "other", sender: "you", handoff: true, qitemId: `qitem-wake-${H.wakeRequests[0].id}`, text: "Are you there?", at: new Date(Date.now() + 2000).toISOString(), id: "m-wake-4" }]; await h.wait(2400);
   check("asleep: once its request is in the record, the queued words go", !pend(), pend()?.textContent ?? "");
+  // A queue request whose answer is unknown stays a queue request across a reload: Send again files the same request (its id, its words and
+  // what they were about), never a chat send that could deliver them twice (CodeRabbit on #5747).
+  H.messages = [msg(1)]; H.wakeRequests = []; H.sent = []; _forgetConversations(); store.clear();
+  await h.open();
+  h.ta().value = "Still there?"; h.ta().dispatchEvent(new Event("input")); document.querySelector("#send").requestSubmit(); await h.wait(300);
+  H.wakeAnswer = { ok: false, status: 502, unknown: true, why: "We couldn't confirm it went in the queue." };
+  pend()?.querySelector("[data-wake-request]")?.click(); await h.wait(300);
+  H.wakeAnswer = null;
+  h.leave(); _forgetConversations(); await h.open({ echoLateMs: 0 }); await h.wait(300);   // a reload, with Send again showing at once
+  document.querySelector("#cv [data-pending] [data-resend]")?.click(); await h.wait(300);
+  check("asleep: an unknown queue request's Send again, after a reload, files the same request and sends no chat message",
+    H.wakeRequests.length === 2 && H.wakeRequests[1].id === H.wakeRequests[0].id && H.wakeRequests[1].text === H.wakeRequests[0].text
+      && /^About \(qitem-20261227000000-abcd\): The plan\n\nStill there\?$/.test(H.wakeRequests[1].text) && H.sent.length === 0 && !!pend()?.matches("[data-queued]"),
+    `${JSON.stringify(H.wakeRequests)} sent=${JSON.stringify(H.sent)} ${pend()?.textContent ?? ""}`);
+  // A person who leaves while the queue request is on its way finds it filed when they come back, never failed with the queue action again.
+  H.messages = [msg(1)]; H.wakeRequests = []; _forgetConversations(); store.clear();
+  await h.open();
+  h.ta().value = "Are you awake?"; h.ta().dispatchEvent(new Event("input")); document.querySelector("#send").requestSubmit(); await h.wait(300);
+  let letGo = () => {}; H.wakeHold = new Promise((r) => { letGo = r; });
+  pend()?.querySelector("[data-wake-request]")?.click(); await h.wait(100);
+  h.leave(); letGo(); await h.wait(100);
+  await h.open(); await h.wait(300);
+  check("asleep: a queue request that lands after the person left is kept as filed", !!pend()?.matches("[data-queued]") && !pend()?.querySelector("[data-wake-request]"), pend()?.textContent ?? "(none)");
   H.sendAsleep = false; H.noEcho = false; agent.about = undefined;
   h.leave();
   return out;

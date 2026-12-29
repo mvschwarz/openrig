@@ -1183,7 +1183,7 @@ export function deliveredBlocks(text, { person = null } = {}) {
     // The whole body must be Core's nudge (never a relayed one: a network hub's prefix is someone else's words), and its original stays.
     const nudge = openrig && !q ? nudgeLine(body) : null;
     if (nudge) { out.push({ sender: "OpenRig", handoff: false, summary: nudge, event: true, original: m[0].replace(/^\n/, "") }); continue; }
-    out.push({ sender: openrig ? "OpenRig" : seat[1], ...(openrig ? {} : { address: m[1].trim() }), handoff: !!q, summary: summary.slice(0, 200), original: m[0].replace(/^\n/, "") });
+    out.push({ sender: openrig ? "OpenRig" : seat[1], ...(openrig ? {} : { address: m[1].trim() }), handoff: !!q, ...(q ? { qitemId: q[1] } : {}), summary: summary.slice(0, 200), original: m[0].replace(/^\n/, "") });
   }
   if (!found) return null;
   textPart(t.slice(at));
@@ -2618,7 +2618,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // into a seat's startup).
     if (_by && !blocks) return [{ ...plain, sent: true, ...sentBy(_by, labels) }];
     return blocks ? blocks.map((b) => (b.person ? { from: "me", text: b.summary, at: m.at } : b.event ? { from: "other", sender: b.sender, handoff: false, text: b.summary, event: true, original: b.original, at: m.at }
-      : { from: "other", ...personSender(b, labels), handoff: b.handoff, original: b.original, at: m.at })) : [plain];
+      // A hand-off carries its queue id, so the page can tell its own queue request's arrival from words that only match (CodeRabbit on #5747).
+      : { from: "other", ...personSender(b, labels), handoff: b.handoff, ...(b.qitemId ? { qitemId: b.qitemId } : {}), original: b.original, at: m.at })) : [plain];
   });
   // A person's answer handed to the lead would read "Handoff from <customer id> ·
   // <customer id>@external answered: …". A person (an @external address) is named the way answeredTitle names them: "You" for this

@@ -907,15 +907,21 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   const unconfirmedKey = "unconfirmed:" + key;
   if (!state.echoes) {
     const saved = drafts.get(unconfirmedKey, null);
+    // A queue request's echo (queue: its words went, or may have gone, as a queue request) keeps what it needs to go the same way again: its
+    // id and its whole context line (the host's 4,000-character bound, never a shorter cut that dropped a long proposal's reference).
+    const wid = (/** @type {any} */ e) => typeof e.wid === "string" && /^[a-f0-9]{16,40}$/.test(e.wid);
+    const line = (/** @type {any} */ e) => (typeof e.line === "string" ? e.line.slice(0, 4000) : "");
     state.echoes = (Array.isArray(saved) ? saved : []).filter((e) => e && typeof e.text === "string" && e.text && Number.isFinite(e.at) && Number.isFinite(e.before) && Date.now() - e.at < UNCONFIRMED_MAX_MS)
-      .slice(-UNCONFIRMED_KEPT).map((e) => e.phase === "failed" ? { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "failed", why: typeof e.why === "string" ? e.why : "",
-          ...(e.noWake === true && typeof e.wid === "string" && /^[a-f0-9]{16,40}$/.test(e.wid) ? { noWake: true, wid: e.wid, line: typeof e.line === "string" ? e.line.slice(0, 600) : "" } : {}) }
-        : e.phase === "queued" && typeof e.wid === "string" && /^[a-f0-9]{16,40}$/.test(e.wid) ? { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "queued", durable: true, wid: e.wid }
-        : { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "unconfirmed", durable: true });
+      .slice(-UNCONFIRMED_KEPT).map((e) => { const q = (e.queue === true || e.phase === "queued") && wid(e) ? { queue: true, wid: e.wid, line: line(e) } : {};
+        return e.phase === "failed" ? { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "failed", why: typeof e.why === "string" ? e.why : "",
+          ...(e.noWake === true && wid(e) ? { noWake: true, wid: e.wid, line: line(e) } : {}), ...q }
+        : e.phase === "queued" && wid(e) ? { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "queued", durable: true, ...q }
+        : { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "unconfirmed", durable: true, ...q }; });
   }
   const keepUnconfirmed = () => { const u = state.echoes.filter((e) => (e.durable && e.phase !== "sent") || e.phase === "failed").slice(-UNCONFIRMED_KEPT)
-    .map(({ text, at, before, phase, why, noWake, wid, line }) => (phase === "failed" ? { text, at, before, phase, why: why ?? "", ...(noWake ? { noWake: true, wid, line: line ?? "" } : {}) }
-      : phase === "queued" ? { text, at, before, phase, wid } : { text, at, before }));
+    .map(({ text, at, before, phase, why, noWake, wid, line, queue }) => { const q = queue === true && typeof wid === "string" ? { queue: true, wid, line: line ?? "" } : {};
+      return phase === "failed" ? { text, at, before, phase, why: why ?? "", ...(noWake ? { noWake: true, wid, line: line ?? "" } : {}), ...q }
+        : phase === "queued" ? { text, at, before, phase, wid, ...q } : { text, at, before, ...q }; });
     drafts.set(unconfirmedKey, u.length ? u : ""); };
   form.text.oninput = () => { drafts.set(draftKey, form.text.value); opts.onDraft?.(form.text.value); if (state.status === ARRIVE_WORDS.kept) { state.status = ""; out.textContent = ""; }
     // An unconfirmed (or old pending) request's hold lets go once its words are edited, and its stored copy of the words goes with it: the
@@ -1163,7 +1169,9 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     const slid = mayHaveSlid ? state.echoes.filter((e) => echoSlide(messages, e)).length : 0;
     // A queue request's words go once its request is in the record (the hand-off carries its own id), whatever this page heard.
     const filed = (/** @type {any} */ e) => typeof e.wid === "string" && messages.some((m) => m?.handoff === true && m.qitemId === `qitem-wake-${e.wid}`);
-    const had = state.echoes.length; state.echoes = state.echoes.filter((e) => !echoArrived(messages, e) && !filed(e) && !(e.durable && (e.phase === "unconfirmed" || e.phase === "queued") && Date.now() - e.at >= UNCONFIRMED_MAX_MS));
+    // A queue request's echo goes on its own hand-off only (its id); the same words from anyone else aren't its arrival (CodeRabbit on #5747).
+    const arrived = (/** @type {any} */ e) => (e.queue === true ? filed(e) : echoArrived(messages, e) || filed(e));
+    const had = state.echoes.length; state.echoes = state.echoes.filter((e) => !arrived(e) && !(e.durable && (e.phase === "unconfirmed" || e.phase === "queued") && Date.now() - e.at >= UNCONFIRMED_MAX_MS));
     if (slid || state.echoes.length !== had) keepUnconfirmed();
     const lateMs = opts.echoLateMs ?? ECHO_LATE_MS;   // echoLateMs: the browser harness's short clock
     const isLate = (e) => Date.now() - e.at >= lateMs;
@@ -1299,28 +1307,39 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   if (v2) form.text.addEventListener("keydown", (/** @type {KeyboardEvent} */ e) => {
     if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.altKey) return;
     e.preventDefault(); const b = /** @type {HTMLButtonElement | null} */ (form.querySelector("button[type=submit]")); if (b && !b.disabled) form.requestSubmit(); }, { signal });
+  // One queue request for a sleeping agent's words (its id, made when the send was refused, so a second press or a Send again files the same
+  // request). Its result goes on the echo and is kept before the page's own check, so a person who left meanwhile finds it as it is
+  // (CodeRabbit on #5747); only the drawing waits for the page.
+  const fileQueue = (/** @type {any} */ w) => {
+    if (!api.wakeRequest || w.busy || typeof w.wid !== "string") return;
+    w.busy = true; w.queue = true;
+    (async () => {
+      const r = await Promise.resolve(api.wakeRequest((w.line ?? "") + w.text, w.wid)).catch(() => null);
+      w.busy = false;
+      // Filed: the words stay, in its queue, until the agent picks it up. No answer (or a 5xx): maybe filed, kept, still a queue request.
+      if (r?.ok === true) { w.phase = "queued"; delete w.noWake; w.durable = true; state.status = QUEUED_LINE(a.name); }
+      else if (r?.unknown || r?.ok === false && (r.status === 0 || r.status >= 500)) { w.phase = "unconfirmed"; delete w.noWake; w.durable = true; state.status = ""; }
+      else state.status = r?.why || "It couldn't be put in the queue just now. Try again.";
+      keepUnconfirmed();
+      if (signal.aborted) return;
+      controls(); await draw({ local: true });
+    })();
+  };
   cv.addEventListener("click", (e) => {
     if (/** @type {HTMLElement} */ (e.target)?.closest?.("[data-say-hello]")) { send(HELLO.text(a.name), false); return; }
     const wr = /** @type {HTMLElement} */ (e.target)?.closest?.("[data-wake-request]");
     if (wr) {
       const w = state.echoes.find((x) => String(x.id) === wr.getAttribute("data-wake-request") && x.noWake);
-      if (!w || !api.wakeRequest || w.busy) return;
-      w.busy = true;
-      (async () => {
-        const r = await Promise.resolve(api.wakeRequest((w.line ?? "") + w.text, w.wid)).catch(() => null);
-        w.busy = false; if (signal.aborted) return;
-        // Filed: the words stay, in its queue, until the agent picks it up. No answer (or a 5xx): maybe filed, kept, with no second try.
-        if (r?.ok === true) { w.phase = "queued"; delete w.noWake; w.durable = true; state.status = QUEUED_LINE(a.name); }
-        else if (r?.unknown || r?.ok === false && (r.status === 0 || r.status >= 500)) { w.phase = "unconfirmed"; delete w.noWake; w.durable = true; state.status = ""; }
-        else state.status = r?.why || "It couldn't be put in the queue just now. Try again.";
-        keepUnconfirmed(); controls(); await draw({ local: true });
-      })();
+      if (w) fileQueue(w);
       return;
     }
     const b = /** @type {HTMLElement} */ (e.target)?.closest?.("[data-resend]");
     // By the bubble's own id, never its place in the list (which a read can change under the click).
     const echo = b ? state.echoes.find((x) => String(x.id) === b.getAttribute("data-resend")) : null;
-    if (echo?.phase === "unconfirmed" || echo?.phase === "failed") send(echo.text, false, echo);
+    // A queue request's Send again files the same request again (its id and words: Core gives back the one it has), never a chat send that
+    // could deliver the words twice (CodeRabbit on #5747).
+    if (echo?.phase === "unconfirmed" && echo.queue === true && typeof echo.wid === "string") fileQueue(echo);
+    else if (echo?.phase === "unconfirmed" || echo?.phase === "failed") send(echo.text, false, echo);
   });
   controls();   // the composer is usable while the first read is still loading
   await draw();
