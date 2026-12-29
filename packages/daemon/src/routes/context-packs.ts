@@ -21,14 +21,16 @@ import { extname, isAbsolute, join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import type { ContextPackLibraryService } from "../domain/context-packs/context-pack-library-service.js";
 import { assembleBundle, assemblePlainFiles } from "../domain/context-packs/bundle-assembler.js";
-import { ContextPackError, type ContextPackAtom, type ContextPackEntry } from "../domain/context-packs/context-pack-types.js";
+import { ContextPackError, isContextProfileRuntime, type ContextPackAtom, type ContextPackEntry } from "../domain/context-packs/context-pack-types.js";
 import { parseManifest } from "../domain/context-packs/manifest-parser.js";
-import { composeNamedProfile, composeProfile, ProfileComposeError, type ComposeInput, type ComposeRuntime, type ComposeSituation } from "../domain/context-packs/profile-composer.js";
+import { composeNamedProfile, composeProfile, ProfileComposeError, type ComposeInput, type ComposeSituation } from "../domain/context-packs/profile-composer.js";
+import { BUILT_IN_RUNTIMES, loadCommunityHarnessPreset } from "../domain/community-harness-presets.js";
 import { isSeatRecapAddress, makeProfileReadFile, sourceKindForAddress, SourceResolutionError, type ProfileSourceRoots, type SourceReadRecord } from "../domain/context-packs/profile-source-resolver.js";
 import { AddressResolutionError, parseAddress, resolveAddress } from "../domain/markdown-address.js";
 import { SettingsStore, resolveLegacyTopologyRigsRoot } from "../domain/user-settings/settings-store.js";
 import { traceTopologyChain } from "../domain/topology-trace.js";
 import { RecapWriteError, writeSeatRecapAt } from "../domain/context-packs/seat-recap-store.js";
+import { resolveLibraryAddress } from "../domain/context-packs/library-address.js";
 
 interface ComposeBody {
   outRef?: string;
@@ -294,71 +296,8 @@ export function contextPacksRoutes(): Hono {
     if (!lib) return c.json({ error: "context_pack_library_unavailable" }, 503);
     const address = c.req.query("address");
     if (!address) return c.json({ error: "missing_address", message: "address is required: <pack-ref>/<file>[#H2-slug[/H3-slug]]" }, 400);
-
-    let parsed;
-    try {
-      parsed = parseAddress(address);
-    } catch (err) {
-      return c.json({ error: "invalid_address", message: (err as Error).message }, 400);
-    }
-
-    // Longest-prefix pack match: pack refs and file paths share '/', so the
-    // library index decides the split — never a guess. BORROWED INVARIANT,
-    // named here because this loop's correctness rests on it (r1 4c rec): the
-    // scanner does NOT recurse into a pack directory, so no pack ref can be a
-    // segment-boundary prefix of another and this loop matches AT MOST ONE
-    // pack. If sub-pack indexing is ever added, this split becomes ambiguous —
-    // the no-nested-packs pin in context-pack-address-route.test.ts goes red
-    // there so the change cannot land silently.
-    const entries = lib.list();
-    const segments = parsed.ref.split("/");
-    let entry: ContextPackEntry | undefined;
-    let filePath = "";
-    for (let cut = segments.length - 1; cut >= 1; cut--) {
-      const candidateRef = segments.slice(0, cut).join("/");
-      const found = entries.find((e) => e.relativePath === candidateRef);
-      if (found) {
-        entry = found;
-        filePath = segments.slice(cut).join("/");
-        break;
-      }
-    }
-    if (!entry) {
-      return c.json({ error: "pack_not_found", message: `no library pack matches any prefix of '${parsed.ref}' — run 'rig context list' for the available refs` }, 404);
-    }
-    if (filePath.length === 0) {
-      return c.json({ error: "missing_file_path", message: `'${parsed.ref}' names pack '${entry.relativePath}' but no file within it — the addressable unit is the file: <pack-ref>/<file>[#...]` }, 400);
-    }
-    const declared = entry.files.find((f) => f.path === filePath);
-    if (!declared) {
-      return c.json({ error: "file_not_in_pack", message: `pack '${entry.relativePath}' declares no file '${filePath}' — declared: ${entry.files.map((f) => f.path).join(", ")}` }, 404);
-    }
-    let fileText: string;
-    try {
-      fileText = readFileSync(lib.resolveFileWithinPack(entry, filePath), "utf-8");
-    } catch (err) {
-      return c.json({ error: "file_unreadable", message: `pack '${entry.relativePath}' file '${filePath}': ${(err as Error).message}` }, 422);
-    }
-    if (parsed.headerPath.length === 0) {
-      return c.json({ address, packRef: entry.relativePath, filePath, text: fileText });
-    }
-    try {
-      const section = resolveAddress(fileText, parsed.headerPath);
-      return c.json({
-        address,
-        packRef: entry.relativePath,
-        filePath,
-        headerPath: section.headerPath,
-        headerLine: section.headerLine,
-        text: section.text,
-        ownText: section.ownText,
-      });
-    } catch (err) {
-      if (err instanceof AddressResolutionError) {
-        return c.json({ error: "address_unresolved", message: `${parsed.ref}: ${err.message}` }, 422);
-      }
-      throw err;
-    }
+    const resolved = resolveLibraryAddress(lib, address);
+    return resolved.ok ? c.json(resolved.body) : c.json(resolved.body, resolved.status);
   });
 
   // OPR.0.5.3.5 Atom 4b — GET /library/by-ref/profile?ref=&situation=&runtime=
@@ -378,9 +317,10 @@ export function contextPacksRoutes(): Hono {
     if (situation !== "fresh" && situation !== "handover" && situation !== "post-compaction") {
       return c.json({ error: "invalid_situation", message: `situation must be fresh | handover | post-compaction (got: ${situation ?? "(missing)"})` }, 400);
     }
-    const runtime = c.req.query("runtime");
-    if (runtime !== "claude" && runtime !== "codex") {
-      return c.json({ error: "invalid_runtime", message: `runtime must be claude | codex (got: ${runtime ?? "(missing)"})` }, 400);
+    const requestedRuntime = c.req.query("runtime");
+    const runtime = requestedRuntime === "claude-code" ? "claude" : requestedRuntime;
+    if ((runtime !== "any" && !isContextProfileRuntime(runtime)) || (runtime !== "claude" && !BUILT_IN_RUNTIMES.has(runtime) && !loadCommunityHarnessPreset(runtime).ok)) {
+      return c.json({ error: "invalid_runtime", message: `Unknown context profile runtime '${requestedRuntime ?? "(missing)"}'; use a built-in runtime or a registered community harness.` }, 400);
     }
     const budgetRaw = c.req.query("budget");
     let budgetTokens: number | undefined;
@@ -431,6 +371,10 @@ export function contextPacksRoutes(): Hono {
     const contextAtoms: Partial<Record<"project" | "mission" | "seat" | "slice", ContextPackAtom[]>> = {};
     const workMeta = new Map<string, { altitude: "project" | "mission" | "seat" | "slice"; source: "default" | "manifest" }>();
     const warnings: string[] = [];
+    if (runtime === "any")
+      warnings.push('Community harness "any" collides with the runtime-independent context selector "any"; composing only runtime-independent atoms. Rename the preset to select runtime-specific content.');
+    if (runtime === "claude" && loadCommunityHarnessPreset(runtime).ok)
+      warnings.push('Community harness "claude" collides with the reserved context profile alias "claude"; composing built-in Claude content. Rename the preset to select it as a community runtime.');
     const SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
     const rig = c.req.query("rig");
     const seat = c.req.query("seat");
@@ -648,7 +592,7 @@ export function contextPacksRoutes(): Hono {
       const composeInput: ComposeInput = {
         atoms,
         situation: situation as ComposeSituation,
-        runtime: runtime as ComposeRuntime,
+        runtime,
         ...(budgetTokens !== undefined ? { budgetTokens } : {}),
         readFile: makeProfileReadFile({
           packDir: entry.sourcePath,

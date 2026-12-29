@@ -53,6 +53,17 @@ export interface ParkWakeStatus {
   /** Absolute due time derived from canonical watchdog metadata. Present only
    *  for a timer or a dependent of the sanctioned usage-limit timer blocker. */
   expiresAt?: string;
+  /** #4712: the row's `blocked_on` chain comes back to a row it already passed, so no row on it will release the
+   *  next. The loop as walked from the blocker, first row repeated at the end (`Y -> X -> Y`). A blocker wake in a loop
+   *  is never live; a timer or watchdog keeps its own liveness and still carries the loop. */
+  blockerLoop?: string[];
+  /** #4712: with `blockerLoop`, every row from the blocker through the loop, each once (the rows leading into the loop
+   *  included): the dependency path whose changes renew a loop finding. */
+  blockerPath?: string[];
+  /** #4712: the loop check couldn't be read this time: whether the row is in a loop is unknown, not "no loop". The rest
+   *  of the status (kind, liveness, delivery) is read as usual, except that a blocker wake is not live: its release
+   *  depends on the chain that couldn't be read. A timer or watchdog keeps its own liveness. */
+  blockerLoopUnavailable?: true;
 }
 
 interface WakeRow {
@@ -71,6 +82,8 @@ export class QueueWakeRepository {
   /** One lookup statement for this connection, prepared on first use: history reads call it once per transition, and
    *  compiling it each time dominated their cost. It holds no result; every call reads afresh. */
   private lookup: Database.Statement | undefined;
+  /** #4712: one step of a blocker walk, prepared on first use and reused for every step. */
+  private blockerStep: Database.Statement | undefined;
 
   constructor(private readonly db: Database.Database, private readonly isPersonAddress: (value: string) => boolean = (value) => {
     if (!value.includes("@")) return false;
@@ -157,10 +170,19 @@ export class QueueWakeRepository {
       // Older parks on custom queue IDs have no wake receipt, although the
       // blocker transition still unparks them. Only an existing live row is
       // evidence of that continuation; typed gates and missing rows are not.
-      if (current?.state !== "blocked" || !current.blocked_on || current.blocked_on === qitemId
-        || isTypedGateBlocker(current.blocked_on) || this.isPersonAddress(current.blocked_on)
-        || !this.isLive("blocker", current.blocked_on)) return null;
-      return { kind: "blocker", ref: current.blocked_on, phase: "armed", live: true, deliveryStatus: null, unconsumed: false };
+      if (current?.state !== "blocked" || !current.blocked_on
+        || isTypedGateBlocker(current.blocked_on) || this.isPersonAddress(current.blocked_on)) return null;
+      // #4712: a row parked on itself, or on a row whose chain loops, is shown with its loop: never live.
+      const blockedOn = current.blocked_on;
+      const { walk, unavailable } = this.loopCheck(() => this.blockerWalk(blockedOn));
+      if (walk) {
+        return { kind: "blocker", ref: current.blocked_on, phase: "armed", live: false, deliveryStatus: null, unconsumed: false,
+          blockerLoop: walk.loop, blockerPath: walk.path };
+      }
+      if (current.blocked_on === qitemId || !this.isLive("blocker", current.blocked_on)) return null;
+      // An open blocker whose chain couldn't be read may still loop: its release is unknown, so the hold isn't live.
+      return { kind: "blocker", ref: current.blocked_on, phase: "armed", live: !unavailable, deliveryStatus: null, unconsumed: false,
+        ...(unavailable ? { blockerLoopUnavailable: true as const } : {}) };
     }
     const fired = this.db.prepare(
       `SELECT * FROM ${this.localWakes}
@@ -180,18 +202,61 @@ export class QueueWakeRepository {
     // A retained attempt (held back by the typing guard) was not delivered, so it doesn't consume a one-shot wake:
     // the backstop is still live and nothing awaits the owner. The attempt stays in the history.
     const heldBack = fired?.delivery_status === "retained" && !repeating;
+    // #4712: the loop comes from the row's current `blocked_on` chain whatever wakes it: a timer or watchdog still wakes
+    // the owner (its liveness is its own), but the blocker it waits on will never release it. A blocker wake in a loop is
+    // never live, and neither is one whose loop check couldn't be read (an unknown loop isn't a release). One walk per read.
+    const loop = this.loopCheck(() => {
+      const loopRef = current?.state === "blocked" && current.blocked_on && !isTypedGateBlocker(current.blocked_on)
+        && !this.isPersonAddress(current.blocked_on) ? current.blocked_on : kind === "blocker" ? armed.wake_ref : null;
+      return loopRef === null ? null : this.blockerWalk(loopRef);
+    });
+    const walk = loop.walk;
     return {
       kind,
       ref: armed.wake_ref,
       armedTransitionId: armed.transition_id,
       phase: fired ? "fired" : "armed",
-      live: fired && !repeating && !heldBack ? false : this.isLive(kind, armed.wake_ref),
+      live: fired && !repeating && !heldBack ? false : kind === "blocker" && (walk || loop.unavailable) ? false : this.isLive(kind, armed.wake_ref),
       deliveryStatus: fired?.delivery_status ?? null,
       unconsumed: fired !== undefined && !heldBack && state === "blocked",
       ...(intervalSeconds !== undefined ? { intervalSeconds } : {}),
       ...(repeating ? { recoveryOwner: "queue-stuck-sweep" as const } : {}),
       ...(expiresAt ? { expiresAt } : {}),
+      ...(walk ? { blockerLoop: walk.loop, blockerPath: walk.path } : {}),
+      ...(loop.unavailable ? { blockerLoopUnavailable: true as const } : {}),
     };
+  }
+
+  /** #4712: the loop check is a read beside the wake, not part of it. When it can't be read (a person-address or row
+   *  lookup fails), the wake is still reported, marked `blockerLoopUnavailable` rather than read as having no loop. */
+  private loopCheck(read: () => { loop: string[]; path: string[] } | null):
+    { walk: { loop: string[]; path: string[] } | null; unavailable: boolean } {
+    try {
+      return { walk: read(), unavailable: false };
+    } catch {
+      return { walk: null, unavailable: true };
+    }
+  }
+
+  /** #4712: follow `blocked_on` from `ref` through rows that are themselves `blocked` on another queue row. When the walk
+   *  comes back to a row it already passed, that loop never lifts: returns the loop as walked, first row repeated at the
+   *  end, and the whole path from `ref` (each row once), which takes in the rows leading into the loop.
+   *  A chain that reaches a row that isn't blocked, a typed gate, a person or a missing row returns null. */
+  blockerWalk(ref: string): { loop: string[]; path: string[] } | null {
+    this.blockerStep ??= this.db.prepare("SELECT state, blocked_on FROM queue_items WHERE qitem_id = ?");
+    const path: string[] = [];
+    const position = new Map<string, number>();
+    let current = ref;
+    for (;;) {
+      const seen = position.get(current);
+      if (seen !== undefined) return { loop: [...path.slice(seen), current], path };
+      position.set(current, path.length);
+      path.push(current);
+      const row = this.blockerStep.get(current) as { state: string; blocked_on: string | null } | undefined;
+      if (row?.state !== "blocked" || !row.blocked_on || isTypedGateBlocker(row.blocked_on)
+        || this.isPersonAddress(row.blocked_on)) return null;
+      current = row.blocked_on;
+    }
   }
 
   /** A blocked row whose current wake is an attached, active `periodic-reminder` aimed at the row's own owner, which

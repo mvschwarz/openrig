@@ -42,7 +42,7 @@ const SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 export async function composeWorlds(input: {
   client: DaemonClient;
   selections: Array<{ selection: SystemWorldContextSelection; from: "system" | "project" }>;
-  runtime: "claude" | "codex";
+  runtime: string;
   seat?: { rig: string; seat: string };
   work?: WorldWork;
   resolveRef: (ref: string) => Promise<string>;
@@ -51,7 +51,8 @@ export async function composeWorlds(input: {
   const work = input.work && "mission" in input.work && SEGMENT.test(input.work.mission) && SEGMENT.test(input.work.slice) ? input.work : undefined;
   const workLimit = input.work && "limit" in input.work ? input.work.limit : undefined;
   for (const { selection, from } of input.selections) {
-    const declared = selection.profiles?.[input.runtime] ?? null;
+    const declared = input.runtime === "claude" || input.runtime === "codex"
+      ? selection.profiles?.[input.runtime] ?? null : null;
     const base: WorldContent = { ref: selection.ref, from, profile: null, pieces: [] };
     let relativePath: string;
     try {

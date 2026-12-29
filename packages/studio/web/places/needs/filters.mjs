@@ -43,6 +43,15 @@ export const NWORDS = {
   acknowledged: (/** @type {string} */ title) => `Acknowledged: ${title}.`, hidden: (/** @type {string} */ title) => `Hidden: ${title}.`,
   // A To-do's one click: it's done (sent to the asker as the answer "Done.").
   done: "Done", doneWords: "Done.",
+  // "Already done", beside Later on any card that can be answered here: its work got done another way. Core records the words as the
+  // answer and sends them to the asker, which checks (the server's ALREADY_DONE_WORDS).
+  alreadyDone: "Already done", alreadyWords: "Already done.", alreadyMarked: "Marked already done.", alreadyTold: (/** @type {string} */ asker) => `${asker} has been told.`,
+  // A card of steps (each question offers "done"): how far it is, and once every step is ticked.
+  stepsDone: (/** @type {number} */ done, /** @type {number} */ of) => `${done} of ${of} done`, stepsAll: (/** @type {number} */ of) => `All ${of} done`,
+  // Core kept the answer on the ask (this OpenRig doesn't know the asker's team), so nothing was passed on: never "told" (CodeRabbit A2 on #5538).
+  keptOnAsk: (/** @type {string} */ asker) => `It's kept on the ask: this OpenRig doesn't know ${asker}'s team, so it wasn't passed on.`, theAsker: "the asker",
+  // A mixed card's Decide saved its Decision while steps are still open.
+  partialSaved: (/** @type {string} */ title) => `Recorded and saved to Decisions as "${title}". The steps still wait on you.`,
   // A search with nothing in this view, when another view has matching cards: where they are, one click away.
   elsewhere: (/** @type {number} */ n, /** @type {string} */ view) => `${n === 1 ? "1 card matches" : `${n} cards match`} in ${view}.`,
   chose: (/** @type {string} */ who, /** @type {string} */ what) => `${capFirst(who)} chose: ${what}`,
@@ -394,7 +403,10 @@ export const rowWorthShowing = (/** @type {{ key: string, count: number }[]} */ 
 export function choseWords(i, named = null) {
   if (i.answeredIn) { const line = conversationAnsweredLine(i, "", named); return line.length > 80 ? `${line.slice(0, 79)}…` : line; }
   const r = i.ask?.recorded, by = r?.by ?? i.delegatedDecision?.by ?? null;
-  const who = !by ? "" : by.kind === "you" ? "You" : by.kind === "agent" ? agentName(by, named) : by.name || "Someone";
+  // Answered in the network's Needs you: the person Core credited, else whom the network named (networkName), never the seat Core recorded
+  // it as (work/view.mjs networkAnswerer says the same).
+  const net = r?.via !== "network" ? null : by?.kind === "you" ? "You" : by?.kind === "person" && by.name ? by.name : r.networkName || "Someone on the network";
+  const who = net ?? (!by ? "" : by.kind === "you" ? "You" : by.kind === "agent" ? agentName(by, named) : by.name || "Someone");
   const labels = Object.entries(i.ask?.answers ?? {}).map(([q, o]) => (i.ask?.questions ?? []).find((x) => x.id === q)?.options.find((x) => x.id === o)?.label).filter(Boolean);
   const what = labels.length ? labels.join(", ") : typeof r?.text === "string" ? r.text.trim().split("\n")[0] : "";
   if (!who) return "";

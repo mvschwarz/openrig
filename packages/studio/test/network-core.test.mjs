@@ -5,7 +5,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import createCoreNetwork, { WHY } from "../modules/network/core.mjs";
+import createCoreNetwork, { WHY, PERSON_SEAT } from "../modules/network/core.mjs";
 import { createHost, loadConfig } from "../server/host.mjs";
 
 // 0.8.2's address: <pod-seat>@<rig>@<location>, a computer seat's Core session name and its machine's id; the binding carries its network.
@@ -55,6 +55,40 @@ function fakeCore({ bindings = [binding()], team = TEAM, rows = [], post = null,
   const postFn = async (p, b) => { calls.push(["POST", p, b]); return post ? post(p, b) : { status: 201, body: { localQitemId: b.requestId, hubQitemId: "qitem-netout-x", peer: b.peer, state: "sent", message: "sent", sourceSession: LEAD_LOCAL } }; };
   return { state, calls, deps: { get, post: postFn, lead: LEAD_LOCAL, ownSeats: () => [LEAD_HUB], secret: Buffer.alloc(32, 7), log: () => {} } };
 }
+
+test("this machine's own seat listed under another address (its location named after binding) is still its own, by its connection, and listed once", async () => {
+  // The binding holds the address it was bound with; the hub lists the same connection under the newer one (pod-seat@rig@<named location>).
+  const MOVED = `${LEAD_LOCAL}@north-box`;
+  const team = { ...TEAM, seats: [entry(MOVED, "workshop-lead", { connection: "con_lead" }), entry(ANSWERER, "qa-answerer", { connection: "con_answerer" })] };
+  const c = fakeCore({ team });
+  const before = await createCoreNetwork({}, c.deps).agents();
+  assert.deepEqual(before.agents.map((a) => a.address), [MOVED, ANSWERER], "by address alone, the machine's own seat comes back as a network agent (the twice-listed agents)");
+  const n = createCoreNetwork({}, { ...c.deps, ownConnections: () => ["con_lead"] }), r = await n.agents();
+  assert.deepEqual(r.agents.map((a) => a.address), [ANSWERER], "its connection says it's this machine's own: listed once, as a local agent");
+  assert.equal(n.matchSeats([MOVED, ANSWERER]).ids.length, 1, "never placed under another machine either");
+  assert.equal(n.addressFor("con_lead"), null); assert.equal(n.idFor("con_lead"), null);
+  assert.equal(n.addressFor("con_answerer"), ANSWERER, "another agent's connection still names it");
+  // The computer another agent runs on, as the hub says it (runsOn.machine), for Agents' "on <computer>".
+  const placed = createCoreNetwork({}, { ...fakeCore({ team: { ...TEAM, seats: [entry(ANSWERER, "qa-answerer", { connection: "con_answerer", runsOn: { machine: "Mac mini" } })] } }).deps });
+  assert.equal((await placed.agents()).agents[0].place, "Mac mini");
+  assert.deepEqual(r.ownConnectionNames, { con_lead: "workshop-lead" }, "its listed name by its connection, for About");
+});
+
+test("Sent: a request to this machine's own seat listed under another address keeps its row and name, with no link Agents would refuse", async () => {
+  const MOVED = `${LEAD_LOCAL}@north-box`;
+  const team = { ...TEAM, seats: [entry(MOVED, "workshop-lead", { connection: "con_lead" }), entry(ANSWERER, "qa-answerer", { connection: "con_answerer" })] };
+  const pinned = (r, connection) => ({ ...r, tags: [...r.tags, `network-peer-connection:${connection}`] });
+  const rows = [pinned(row("qitem-20261206073000-0123456789abcdef", MOVED, "To the moved seat"), "con_lead"),
+    row("qitem-20261206072000-fedcba9876543210", MOVED, "Older, by its address", { tsCreated: "2026-12-06T07:20:00.000Z" }),
+    pinned(row("qitem-20261206071000-1111111111111111", ANSWERER, "To the answerer", { tsCreated: "2026-12-06T07:10:00.000Z" }), "con_answerer")];
+  const c = fakeCore({ team, rows }), n = createCoreNetwork({}, { ...c.deps, ownConnections: () => ["con_lead"] });
+  const moved = (await createCoreNetwork({}, c.deps).agents()).agents.find((a) => a.address === MOVED).id;
+  assert.equal((await n.requests(moved)).why, WHY.unknownAgent, "its id is this machine's own, so Agents can't open it");
+  const answerer = (await n.agents()).agents.find((a) => a.address === ANSWERER).id;
+  const s = (await n.sent()).sent;
+  assert.deepEqual(s.map((x) => [x.summary, x.agentName, x.agentId, x.agentAddress]), [["To the moved seat", "workshop-lead", null, undefined],
+    ["Older, by its address", "workshop-lead (matched by address only)", null, undefined], ["To the answerer", "qa-answerer", answerer, ANSWERER]]);
+});
 
 test("agents: the network's agents through the lead's binding; own seat and people's Studios left out; the network's id and the agent a send comes from", async () => {
   const c = fakeCore(), n = createCoreNetwork({}, c.deps);
@@ -992,7 +1026,7 @@ test("the pinned send and a person notice: the host's request check takes person
   const { OWNER_NOTICE, ADDRESS } = await import("../modules/network/core.mjs");
   const src = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
   const def = src.slice(src.indexOf("const NET_REQUEST_FIELDS"), src.indexOf("const daemonPost"));
-  const networkRequest = new Function("OWNER_NOTICE", "NETWORK_ADDRESS", `${def}; return networkRequest;`)(OWNER_NOTICE, ADDRESS);
+  const networkRequest = new Function("OWNER_NOTICE", "NETWORK_ADDRESS", "PERSON_SEAT", `${def}; return networkRequest;`)(OWNER_NOTICE, ADDRESS, PERSON_SEAT);
   const p = "/api/network/bindings/netb-0001/requests", notice = { requestId: "qitem-20261220000000-0123456789abcdef", body: "https://studio.example.test/needs", summary: "asker=build" };
   // Red before: only person:owner passed, so every named person's notice (needs-notify's person:<name>) was refused by the host.
   assert.equal(networkRequest(p, { ...notice, peer: "person:Blair" }), true);
@@ -1117,6 +1151,34 @@ test("kernel agents on another computer: the network's real label, else <Name> �
   assert.equal(here.rows.find((x) => x.id === "advisor-lead@kernel")?.name, "Advisor");
 });
 
+test("this computer's own kernel agent listed under another address is still its own by its connection: its plain kernel name, no place (CodeRabbit on #5330)", async () => {
+  const c = kernelCore(); c.deps.ownConnections = () => ["con_adv5e6f"];   // NAMED is this computer's Advisor, listed under a new address
+  const n = createCoreNetwork({}, c.deps); await n.agents();
+  assert.equal(n.nameFor(NAMED), "Advisor", "not 'Advisor · Studio desk': it has no other place");
+  assert.equal(n.nameFor(THEIR_OP), "Operator · Studio desk", "another computer's keeps its place");
+});
+
+test("this computer's own kernel agent: About's 'as' names it the same on both network modules, by its address or its connection (CodeRabbit on #5330)", async () => {
+  const { leadNetworkOf } = await import("../server/host.mjs");
+  const { default: createServerNetwork } = await import("../modules/network/server.mjs");
+  // Core's module: the Advisor bound here (ADV_HUB, label "advisor-lead"), and NAMED, this computer's Advisor listed under another address.
+  const c = kernelCore(); c.deps.ownConnections = () => ["con_adv5e6f"];
+  const core = await createCoreNetwork({}, c.deps).agents();
+  // The server module, given the same member as its own.
+  const RIG = "n-cus-aaaaaaaa01", dir = fs.mkdtempSync(path.join(os.tmpdir(), "net-")), keyFile = path.join(dir, "studio.key");
+  fs.writeFileSync(keyFile, "conn01.cus_AAAAAAAA01.s3cr3t-value-never-shown-0123456789\n"); fs.chmodSync(keyFile, 0o600);
+  const team = { rig: { name: RIG, displayName: "Bench" }, seats: [{ session: ADV_HUB, logicalId: "kernel.advisor", runtime: "terminal", kind: "agent", sessionStatus: "running", activity: {}, label: "advisor-lead" }] };
+  const fetchImpl = async (_u, init) => { const b = JSON.parse(init.body); if (!("id" in b)) return new Response(null, { status: 202 });
+    const result = b.method === "initialize" ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "openrig" } }
+      : b.params?.name === "rig_team" ? { content: [{ type: "text", text: JSON.stringify(team) }], structuredContent: team } : { content: [{ type: "text", text: "[]" }], structuredContent: { items: [] } };
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: b.id, result }), { status: 200, headers: { "content-type": "application/json" } }); };
+  const server = await createServerNetwork({}, { binding: { endpoint: "https://network-mcp.openrig.ai/n/example01/mcp", keyFile, expectNetwork: RIG, seat: `cus-aaaaaaaa01-studio-maya@${RIG}` },
+    fetchImpl, log: () => {}, ownSeats: () => [ADV_HUB] }).agents();
+  assert.equal(leadNetworkOf(server, [ADV_HUB])?.as, "Advisor", "the server module");
+  assert.equal(leadNetworkOf(core, [ADV_HUB])?.as, "Advisor", "Core's module, by its address: never 'advisor-lead'");
+  assert.equal(leadNetworkOf(core, ["advisor-lead@kernel@elsewhere"], ["con_adv5e6f"])?.as, "Advisor", "Core's module, by its connection");
+});
+
 test("a send from a computer's Studio: from your Operator (the bound seat, sentAsAddress), said by that name, never as the team's lead agent", async (t) => {
   const r = await createCoreNetwork({}, kernelCore().deps).agents();
   assert.deepEqual([r.sentAs, r.sentAsAddress], ["Operator", OP_HUB]);
@@ -1144,4 +1206,34 @@ test("the composer's line for any other sender is 0.8.4's: a lead, a renamed lea
   assert.equal(sentAsLine("bench-answer", "dev-build", null, "Bench", false, "dev-build@alpha@host-1a2b3c4d"), "bench-answer sees this from dev-build.");
   assert.equal(sentAsLine("bench-answer", "workshop-lead", LEAD_LOCAL, "Bench"), "bench-answer sees this from workshop-lead, your team's lead agent.", "no seat: as before");
   assert.equal(sentAsLine("bench-answer", "daemon", null, "Bench", false, "daemon@kernel@host-abcd1234"), "bench-answer sees this from daemon.", "OpenRig's own sender is no kernel member");
+});
+
+// #5330: a kernel row's generated name is kept whole on the server too, in Work's titles and the sent list.
+test("a kernel agent's generated name stays whole in Work's titles and the sent list, on the server as on the page; another agent's label is still cut (#5330)", async (t) => {
+  const { listedName } = await import("../web/places/agents/names.mjs");
+  const KOP = "operator-agent@kernel@host-4c5d6e7f", PAT = "pat-codex@chats@codex", CON_K = "con_opacme1", CON_P = "con_patcdx1";
+  const team = teamOf([entry(KOP, "operator-agent", { connection: CON_K, runsOn: { machine: "Acme's OpenRig team lead (acme)" } }),
+    entry(PAT, "pat-codex (Pat's agent, invited)", { connection: CON_P })]);
+  const rows = [peerRow("qitem-20261228160000-aaaaaaaaaaaaaaaa", KOP, "To the kernel's Operator", CON_K), peerRow("qitem-20261228160100-bbbbbbbbbbbbbbbb", PAT, "To Pat's", CON_P)];
+  const whole = "Operator · Acme's OpenRig team lead (acme)";
+  assert.equal(listedName(whole, KOP), whole, "a kernel address: never parsed");
+  assert.equal(listedName("pat-codex (Pat's agent, invited)", PAT), "pat-codex");
+  assert.equal(listedName(whole, null), "acme", "no address: read as any label, as before");
+  const get = await serveCore(t, fakeCore({ team, rows }));
+  const sent = (await (await get("/api/studio/network/sent")).json()).sent.map((x) => x.agentName).sort();
+  assert.deepEqual(sent, [whole, "pat-codex"]);
+  // Work's titles name an agent through the host's netName: the same helper, by the row's address.
+  const host = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
+  assert.match(host, /const netName = \(session, connection\) => \{ try \{ const n = net\?\.nameFor\?\.\(session, connection\); return typeof n === "string" && n \? listedName\(n, session\) : null;/);
+});
+
+test("a kernel member whose network label is its seat with whose it is reads its generated name; a real label loses only its whose (#5330)", async () => {
+  const A = "advisor-lead@kernel@host-6a7b8c9d", O = "operator-agent@kernel@host-6a7b8c9d";
+  const team = teamOf([entry(A, "advisor-lead (the network owner's agent)", { connection: "con_adv6a7b", runsOn: { machine: "Back office" } }),
+    entry(O, "Night shift (Sam's agent, invited)", { connection: "con_op6a7b", runsOn: { machine: "Back office" } })]);
+  const n = createCoreNetwork({}, fakeCore({ team }).deps), r = await n.agents();
+  assert.deepEqual([A, O].map((x) => r.agents.find((a) => a.address === x)?.name), ["Advisor · Back office", "Night shift"]);
+  assert.deepEqual([A, O].map((x) => n.nameFor(x)), ["Advisor · Back office", "Night shift"]);
+  // Whose it is still comes from the label, never from the name.
+  assert.equal(r.agents.find((a) => a.address === A)?.label, "advisor-lead (the network owner's agent)");
 });

@@ -23,8 +23,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { parse as parseYaml } from "yaml";
 import type { Policy, PolicyJob, PolicyEvaluation } from "./types.js";
 import { BACKGROUND_SHELL_GRACE_MINUTES } from "../queue-pickup.js";
+import type { SeatReminder } from "./seat-pool.js";
 import { deliveryReachedSeat, historyRecordedAt, type WatchdogHistoryEntry } from "../watchdog-history-log.js";
 import { runSyncSiteWhenSlow } from "../sync-site-wrap.js";
+import { blockerLoopLines, type ParkWakeDiagnosis } from "../parked-query.js";
 
 /** Structural view of the shipped SeatParkedDiagnosis (parked-query.ts). */
 export interface ParkedSeatDiagnosisView {
@@ -38,7 +40,8 @@ export interface ParkedSeatDiagnosisView {
   };
   obligations: {
     items: Array<{ qitemId: string; state: string; summary: string | null }>;
-    held: Array<{ qitemId: string; healthy: boolean }>;
+    /** `wake.blockerLoop` (#4712): the row's blocker waits in a loop of rows blocked on each other. */
+    held: Array<{ qitemId: string; healthy: boolean; blockedOn?: string | null; wake?: ParkWakeDiagnosis | null }>;
   };
 }
 
@@ -86,9 +89,12 @@ export interface ParkedOwnerConsumerDeps {
     /** The same answer as recoveryOwnsWake for all of a seat's rows at once, the ids it owns: one read pass for the
      *  whole set instead of one per row. Preferred when present. */
     recoveryOwnedAmong?: (qitemIds: string[]) => ReadonlySet<string>;
-    /** #4502: the seat's rows inside the dispatch window of an active seat pool whose model the seat is: the pool acts on
-     *  them, so they are left out of the reminder. Without it, or when it throws, every row counts. */
-    inPoolDispatchWindow?: (sessionName: string, qitemIds: string[]) => ReadonlySet<string>;
+    /** #4502: the seat's rows an active seat pool whose model the seat is acts on: those inside its dispatch window and,
+     *  while the pool is not draining and has a live agent within `max`, those it owns by its tag whatever its capacity;
+     *  past the window, only until an agent has been free for a whole evaluation or a few more evaluations have passed.
+     *  A row the last reminder to the seat's occupant named (`lastReminder`) isn't owned again in the same wait.
+     *  They are left out of the reminder. Without it, or when it throws, every row counts. */
+    inPoolDispatchWindow?: (sessionName: string, qitemIds: string[], lastReminder: () => SeatReminder | null) => ReadonlySet<string>;
   };
   /** Optional attempt provenance; the transport still binds the actual recipient. */
   occupantGeneration?: (sessionName: string) => string | null;
@@ -182,6 +188,13 @@ export function parkedOwnerSpecYaml(rigName: string, priorSpecYaml?: string | nu
 
 // ── The row-note contract (stable prefixes; parsed here and queried by the S01
 //    ladder arm via the NUDGE_FAIL prefix on last_nudge_result) ──
+/** #4712: the reminder names each held row whose blocker waits in a loop, and how to break it. */
+function loopNote(held: ParkedSeatDiagnosisView["obligations"]["held"]): string {
+  const lines = blockerLoopLines(held.map((h) => ({ qitemId: h.qitemId, blockedOn: h.blockedOn, wake: h.wake ?? null })));
+  return lines.length === 0 ? ""
+    : `${lines.join(" ")} Close one row in the loop, or re-park it (rig queue block <id> --on <the work it waits for>). `;
+}
+
 export const RESERVE_PREFIX = "parked-owner wake reserved:";
 export const CLOSE_PREFIX = "parked-owner episode closed:";
 export const REFUSED_PREFIX = "parked-owner wake delivery refused:";
@@ -339,6 +352,9 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
           const reason = String(n["deliveryReason"] ?? e.deliveryStatus);
           // The parked policy retries after its own stage clears; the generic wake ladder must not interrupt restore.
           if (reason.includes(PARKED_OWNER_COMPACTION_PENDING)) continue;
+          // An unresolved recipient before input is retried by this policy against a fresh occupant sample.
+          // Keep the failed attempt in history without handing its rows to failed-wake recovery.
+          if (n["deliveryInputPhase"] === "not_reached" && n["deliveryRecipientUnresolved"] === true) continue;
           try {
             const recorded = deps.rows.listTransitions(primary).some(t =>
               (t.transitionNote?.startsWith(REFUSED_PREFIX) || t.transitionNote?.startsWith(FAILED_PREFIX)) && keyOfNote(t.transitionNote!) === key);
@@ -544,10 +560,22 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
             const stillOpen = ids.filter((id) => fresh.has(id));
             const owned = deps.rows.recoveryOwnedAmong?.(stillOpen)
               ?? new Set(stillOpen.filter((id) => deps.rows.recoveryOwnsWake?.(id)));
-            // #4502: a row the seat's pool is about to move stays the pool's while it is inside the pool's dispatch window.
+            let generation: string | null;
+            try { generation = deps.occupantGeneration?.(seat.sessionName) ?? null; }
+            catch {
+              // A failed lookup is not an initially unknown occupant: defer this seat instead of sending unbound.
+              skipped.push({ seat: seat.sessionName, why: "occupant-generation-unreadable" });
+              return undefined;
+            }
+            // #4502: a row the seat's pool is about to move stays the pool's while it is inside the pool's dispatch window, or
+            // while the pool has a live agent within `max` and owns the row by its tag, whatever its capacity now; past the
+            // window, only until an agent has been free a whole evaluation or a few more evaluations have passed
+            // (seatPoolOwnedRows). A row the last reminder to this occupant named isn't owned again in that wait: left out,
+            // it would miss that reminder's escalation. The skip reads `pool-dispatch-window` in both cases.
             let pooled: ReadonlySet<string> = new Set();
             try {
-              if (deps.rows.inPoolDispatchWindow && stillOpen.length > 0) pooled = deps.rows.inPoolDispatchWindow(seat.sessionName, stillOpen);
+              if (deps.rows.inPoolDispatchWindow && stillOpen.length > 0) pooled = deps.rows.inPoolDispatchWindow(seat.sessionName, stillOpen,
+                () => lastReminder(seat.sessionName, generation));
             } catch { /* a window that can't be read leaves every row in the reminder */ }
             const namedIds = stillOpen.filter((id) => !owned.has(id) && !pooled.has(id));
             if (namedIds.length === 0) {
@@ -560,7 +588,6 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
 
             const idsHash = idsHashOf(namedIds);
             const primaryRow = namedIds[0]!;
-            const generation = deps.occupantGeneration?.(seat.sessionName) ?? null;
             let transitions: RowTransitionView[] = [];
             try { transitions = deps.rows.listTransitions(primaryRow); } catch { /* missing history cannot prove success or refusal */ }
             const matches = (key: string) => key.startsWith(`${seat.sessionName}|${idsHash}#`);
@@ -674,6 +701,7 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
             const message =
               `${observation} ${namedIds.length} open ` +
               `obligation${namedIds.length === 1 ? "" : "s"}: ${namedIds.join(", ")}. ` +
+              loopNote(seat.obligations.held.filter((h) => namedIds.includes(h.qitemId))) +
               `Resume the work or update each row honestly (close, park-with-wake, or hand off). ` +
               `If you're waiting on a person's answer to a question you sent them as a row, don't ask again: read that question first ` +
               `(rig queue show <question id>), and if it's answered, carry on with their words; otherwise hold the row on that question with ` +
@@ -688,7 +716,7 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
                 (newSinceLastWake.length > 0 ? `, new since then: ${newSinceLastWake.join(", ")}` : "") + ".");
             return {
               action: "send",
-              target: { session: seat.sessionName },
+              target: { session: seat.sessionName, ...(generation === null ? {} : { occupantGeneration: generation }) },
               message,
               notes: {
                 episodeKey,

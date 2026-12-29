@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import createNetwork, { checkBinding, readKey, CAVEAT_STATES, WHY, STUDIO_CAVEAT } from "../modules/network/server.mjs";
+import createNetwork, { checkBinding, readKey, CAVEAT_STATES, WHY, STUDIO_CAVEAT, ADDRESS_ONLY } from "../modules/network/server.mjs";
 
 const RIG = "n-cus-aaaaaaaa01";
 const KEY = "conn01.cus_AAAAAAAA01.s3cr3t-value-never-shown-0123456789";
@@ -857,4 +857,80 @@ test("one send, by id: no send by a typed address; an id the list doesn't hold i
   await net.agents();
   assert.equal((await net.send("not-a-listed-id", { text: "x" })).why, WHY.unknownAgent);
   assert.equal(creates.length, 0);
+});
+
+test("this workspace's own seat the hub lists under another address (its location named since binding) is folded out by its connection", async () => {
+  // The binding still holds team-lead@acme@host-1a2b3c4d; the hub lists the same connection under team-lead@acme-labs@host-1a2b3c4d.
+  const team = { ...TEAM_082, seats: TEAM_082.seats.map((x) => (x.connection === "con_lead01" ? { ...x, session: A_LEAD_RENAMED } : x)) };
+  const by = (o) => createNetwork({}, { binding: binding(), fetchImpl: fakeHub({ tools: { rig_team: ok(team) } }).fetchImpl, log: () => {}, ownSeats: () => [A_LEAD], ...o });
+  assert.ok((await by({}).agents()).agents.some((a) => a.address === A_LEAD_RENAMED), "by address alone it comes back as a network agent");
+  const net = by({ ownConnections: () => ["con_lead01"] }), r = await net.agents();
+  assert.ok(!r.agents.some((a) => a.address === A_LEAD_RENAMED), "its connection says it's this workspace's own");
+  assert.ok(r.agents.some((a) => a.address === A_TWIN), "another computer's lead of the same name stays");
+  const broken = by({ ownConnections: () => { throw new Error("down"); } });
+  assert.ok((await broken.agents()).agents.some((a) => a.address === A_LEAD_RENAMED), "an unreadable ownConnections folds nothing extra");
+});
+
+test("Sent: an older request to this workspace's own seat, recorded by address only at the address the hub now lists for it, keeps its row and name with no link Agents would refuse", async () => {
+  // The hub lists the binding's seat (its connection con_lead01) under its renamed address; an older row recorded that address only.
+  const team = { ...TEAM_082, seats: TEAM_082.seats.map((x) => (x.connection === "con_lead01" ? { ...x, session: A_LEAD_RENAMED } : x)) };
+  const row = (id, dest, created) => ({ qitemId: `qitem-sent-${id}`, sourceSession: ME, destinationSession: dest, state: "pending", tsCreated: created, tsUpdated: created, summary: id });
+  const rows = [row("to-own", A_LEAD_RENAMED, "2026-12-06T07:30:00Z"), row("to-twin", A_TWIN, "2026-12-06T07:20:00Z")];
+  const net = createNetwork({}, { binding: binding(), fetchImpl: fakeHub({ tools: { rig_team: ok(team), rig_queue_list: () => ok(rows) } }).fetchImpl, log: () => {},
+    ownSeats: () => [A_LEAD], ownConnections: () => ["con_lead01"] });
+  const twin = (await net.agents()).agents.find((a) => a.address === A_TWIN).id;
+  // Red before: the own seat's row carried that seat's id, so Work linked a conversation Agents opens on "This network agent isn't available here."
+  assert.deepEqual((await net.sent()).sent.map((q) => [q.summary, q.agentName, q.agentId ?? null, q.addressOnly ?? false]), [
+    ["to-own", `lead (${ADDRESS_ONLY})`, null, true],
+    ["to-twin", `lead on the second computer (${ADDRESS_ONLY})`, twin, true],
+  ]);
+});
+
+test("Sent: a request recorded with this workspace's own seat's connection, at an address its binding doesn't hold, stays listed by name with no link; one to the binding's own address stays left out", async () => {
+  // The hub lists the binding's seat (its connection con_lead01) under its renamed address, where a request was sent to it.
+  const team = { ...TEAM_082, seats: TEAM_082.seats.map((x) => (x.connection === "con_lead01" ? { ...x, session: A_LEAD_RENAMED } : x)) };
+  const row = (id, dest, connection, created) => ({ qitemId: `qitem-sent-${id}`, sourceSession: ME, destinationSession: dest, destinationConnection: connection,
+    state: "pending", tsCreated: created, tsUpdated: created, summary: id });
+  const rows = [row("to-own", A_LEAD_RENAMED, "con_lead01", "2026-12-06T07:30:00Z"), row("to-own-bound", A_LEAD, "con_lead01", "2026-12-06T07:25:00Z"),
+    row("to-twin", A_TWIN, "con_twin01", "2026-12-06T07:20:00Z")];
+  const net = createNetwork({}, { binding: binding(), fetchImpl: fakeHub({ tools: { rig_team: ok(team), rig_queue_list: () => ok(rows) } }).fetchImpl, log: () => {},
+    ownSeats: () => [A_LEAD], ownConnections: () => ["con_lead01"] });
+  const twin = (await net.agents()).agents.find((a) => a.address === A_TWIN).id;
+  // Red before: the request to the renamed address was left out of Sent, though it was sent there and the base listed it.
+  assert.deepEqual((await net.sent()).sent.map((q) => [q.summary, q.agentName, q.agentId ?? null, q.addressOnly ?? false]), [
+    ["to-own", "lead", null, false],
+    ["to-twin", "lead on the second computer", twin, false],
+  ]);
+});
+
+test("a kernel member's label is read for its name here too, so its whose never rides along in the Agents list, titles or Sent (#5330)", async () => {
+  const KOP = `operator-agent@kernel@${AT}`;
+  const team = { ...TEAM, seats: [...TEAM.seats, { session: KOP, logicalId: "kernel.operator", runtime: "terminal", kind: "agent", sessionStatus: "running", activity: {},
+    label: "Night shift (Sam's agent, invited)" }] };
+  const rows = [{ qitemId: "qitem-sent-kop", sourceSession: ME, destinationSession: KOP, state: "pending", tsCreated: "2026-11-16T03:00:00Z", tsUpdated: "2026-11-16T03:00:00Z",
+    summary: "Ask the night shift", fieldsElided: ["body"] }];
+  const hub = fakeHub({ tools: { rig_team: ok(team), rig_queue_list: () => ok(rows) } });
+  const net = createNetwork({}, { binding: binding(), fetchImpl: hub.fetchImpl, log: () => {} });
+  const agents = (await net.agents()).agents, k = agents.find((a) => a.address === KOP);
+  assert.equal(k?.name, "Night shift"); assert.equal(k.label, "Night shift (Sam's agent, invited)", "the label itself stays verbatim, for whose");
+  assert.equal(net.nameFor(KOP), "Night shift");
+  assert.equal((await net.sent()).sent.find((q) => q.summary === "Ask the night shift")?.agentName, "Night shift");
+  assert.equal(agents.find((a) => a.address === TOMAS)?.name, "tomas-claude (Tomas's assistant, invited)", "any other member's name is as before");
+});
+
+test("a kernel member here is named as the Core network module names one: '<Name> · <its machine>', else its location; this Studio's own reads its kernel name alone (#5330)", async () => {
+  const KOP = "operator-agent@kernel@cloud1", KQW = "queue-worker@kernel@cloud2", KOWN = "advisor-lead@kernel@cloud3";
+  const team = { ...TEAM, seats: [...TEAM.seats,
+    { session: KOP, logicalId: "kernel.operator", runtime: "terminal", kind: "agent", sessionStatus: "running", activity: {}, label: "operator-agent", runsOn: { machine: "Mac mini" } },
+    { session: KQW, logicalId: "kernel.queue", runtime: "terminal", kind: "agent", sessionStatus: "running", activity: {}, label: "queue-worker" },
+    { session: KOWN, logicalId: "kernel.advisor", runtime: "terminal", kind: "agent", sessionStatus: "running", activity: {}, label: "advisor-lead" }] };
+  const rows = [{ qitemId: "qitem-sent-kop2", sourceSession: ME, destinationSession: KOP, state: "pending", tsCreated: "2026-11-16T03:00:00Z", tsUpdated: "2026-11-16T03:00:00Z",
+    summary: "Ask the Operator", fieldsElided: ["body"] }];
+  const hub = fakeHub({ tools: { rig_team: ok(team), rig_queue_list: () => ok(rows) } });
+  const net = createNetwork({}, { binding: binding(), fetchImpl: hub.fetchImpl, log: () => {}, ownSeats: () => [KOWN] });
+  const r = await net.agents();
+  assert.deepEqual([KOP, KQW].map((a) => r.agents.find((x) => x.address === a)?.name), ["Operator · Mac mini", "Queue worker · cloud2"]);
+  assert.equal(net.nameFor(KOP), "Operator · Mac mini");
+  assert.equal(r.ownNames?.[KOWN], "Advisor", "this Studio's own kernel agent: its kernel name alone");
+  assert.equal((await net.sent()).sent.find((q) => q.summary === "Ask the Operator")?.agentName, "Operator · Mac mini");
 });
