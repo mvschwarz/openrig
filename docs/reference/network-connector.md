@@ -223,7 +223,8 @@ rig network invite "<their name>" [--agent <kind>] [--network <network>] [--id <
   After joining, they go straight to connecting it.
 - The link works once and lasts 7 days. Cancel or resend it on the network's People page.
 - `--id` is your own id for the invitation. The same id gives the same link again. Left out, `invite` makes a new one
-  and prints it. An id whose invitation was used, cancelled or has expired says so, and gives no link.
+  and prints it, also when the request fails, in a command that asks for the same invitation again. An id whose
+  invitation was used, cancelled or has expired says so, and gives no link.
 - The account refuses an invitation when the person who enrolled this computer is no longer in the network, or when
   the network already has 25 invitations waiting. It says which.
 - With several enrollments, `--network` chooses one, as for `connect`.

@@ -9,7 +9,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
+import { ErrorCode, JSONRPCMessageSchema, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { hubFailure, hubFirstContact, type HubConnect, type HubSession } from "../src/domain/network/hub-client.js";
 import { networkRoutes } from "../src/routes/network.js";
@@ -90,6 +90,33 @@ describe("the first contact sorts what connectMcpHub throws", () => {
     const T = "abc\uD800def";
     const at = await hubFirstContact(failing(new TypeError(`fetch failed for ${T}`)), "https://hub.example/mcp", T);
     expect(at.result).toBe("unreachable"); expect(at.why).not.toContain(T); expect(at.why).toContain("[token removed]");
+  });
+
+  it("a token as long as a binding admits never makes the warning throw: words without it come back whole, words with it never show it", async () => {
+    const T = "a".repeat(8191) + "Z";   // 8192 bytes, the most a binding admits
+    const HUB = "https://hub.invented.example/mcp";
+    expect(await hubFirstContact(failing(new TypeError("fetch failed")), HUB, T)).toEqual({ result: "unreachable", why: "fetch failed" });
+    const listing = (raw: unknown): HubConnect => async (_url, token) => ({ offers: async () => { throw hubFailure(raw, token); }, end: async () => {} } as unknown as HubSession);
+    for (const contact of [failing(new TypeError(`fetch failed for ${T}`)), listing(new TypeError(`fetch failed for ${T}`))]) {
+      const at = await hubFirstContact(contact, HUB, T);
+      expect(at.result).toBe("unreachable"); expect(at.why).not.toMatch(/aaaaaaaa/); expect(at.why).toContain("couldn't be checked for the token");
+    }
+  });
+
+  it("a 200 marked JSON that isn't JSON, or isn't an MCP message, answered: unexpected, with a fixed reason that quotes none of the body", async () => {
+    const T = "tok-secret-123";
+    const HUB = "https://hub.invented.example/mcp";
+    // As the SDK's transport meets them: the body's own parse (V8 quotes its start), and its check of the message's shape.
+    const parsed = await new Response(`${T} is not json`, { headers: { "content-type": "application/json" } }).json().catch((e: unknown) => e);
+    const shaped = (() => { try { JSONRPCMessageSchema.parse({ ok: true, jsonrpc: T }); return null; } catch (e) { return e; } })();
+    expect(parsed).toBeInstanceOf(SyntaxError); expect(String((parsed as Error).message)).toContain("tok-secret"); expect(shaped).toBeInstanceOf(Error);
+    const listing = (raw: unknown): HubConnect => async (_url, token) => ({ offers: async () => { throw hubFailure(raw, token); }, end: async () => {} } as unknown as HubSession);
+    for (const raw of [parsed, shaped]) {
+      expect(hubFailure(raw, T).message).not.toContain("tok-secret");
+      for (const contact of [failing(raw), listing(raw)]) {
+        expect(await hubFirstContact(contact, HUB, T)).toEqual({ result: "unexpected", why: "it answered, but not with MCP (its answer, sent as JSON, isn't an MCP message)" });
+      }
+    }
   });
 
   it("an answer offering rig_team is a hub; one without it is unexpected", async () => {

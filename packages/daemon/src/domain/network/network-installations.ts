@@ -945,7 +945,8 @@ export class NetworkInstallationStore {
     const answer = await this.call(installation.site, "POST", "/api/connector/invite", key,
       { instance: this.instance(), name, op_id: opId, ...(agent ? { agent } : {}) }, this.deadline());
     const body = (answer.body ?? {}) as Record<string, unknown>;
-    const said = typeof body.message === "string" && body.message.trim() ? body.message.trim().slice(0, 300) : "";
+    // The account's words reach a terminal: displayText takes out terminal sequences and control characters before the cut.
+    const said = typeof body.message === "string" ? displayText(body.message, 300) : "";
     if (answer.status === 200 && body.state === "invited" && typeof body.link === "string" && /^https?:\/\/[^\s]+\/join#t=\S+$/.test(body.link)) {
       return { enrollment: installation.id, network: installation.network, state: "invited", link: body.link,
         member: typeof body.member === "string" ? body.member : null, expiresAt: typeof body.expiresAt === "string" ? body.expiresAt : null,

@@ -1,7 +1,8 @@
 import { Command } from "commander";
 import { lstatSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { DaemonClient, operatorAuthHeaders } from "../client.js";
+import { DaemonClient, operatorAuthHeaders, type DaemonResponse } from "../client.js";
+import { renderCaughtTransportError } from "../cli-error.js";
 import { getDaemonStatus, getDaemonUrl, daemonStatusGuard, type LifecycleDeps } from "../daemon-lifecycle.js";
 import { resolveSenderSession } from "../sender-identity.js";
 import { realDeps } from "./daemon.js";
@@ -412,7 +413,7 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
         // connected when it wasn't: the exact problem, and what to do about it.
         const fc = bound.firstContact;
         if (fc?.result === "unreachable") return `Saved ${line(bound)}\nNot connected yet: the hub couldn't be reached just now (${fc.why}). The connector keeps trying; rig network status shows whether it connects.`;
-        if (fc?.result === "unexpected") return `Saved ${line(bound)}\nNot connected: on first contact, ${opts.hub} didn't answer the way an OpenRig network hub does (${fc.why}). Check the hub's MCP URL with whoever runs the network; if it's wrong, run rig network disconnect ${seat} and connect again with the right one. rig network status shows whether it connects.`;
+        if (fc?.result === "unexpected") return `Saved ${line(bound)}\nNot connected: on first contact, ${shownHubUrl(opts.hub!)} didn't answer the way an OpenRig network hub does (${fc.why}). Check the hub's MCP URL with whoever runs the network; if it's wrong, run rig network disconnect ${seat} and connect again with the right one. rig network status shows whether it connects.`;
         if (fc?.result === "refused") return `Saved ${line(bound)}\nNot connected: on first contact, the hub refused this token. Ask whoever runs the network for a new one, then run rig network disconnect ${seat} and connect again with it. rig network status shows whether it connects.`;
         const waiting = !bound.connectionId || !bound.networkId
           ? `\nIt takes no work until the hub gives its ids (its connection and network), which the connector asks for on its first pass; rig network status shows where it stands.`
@@ -662,10 +663,23 @@ resend it on the network's People page.`)
       const opId = opts.id ?? `invite-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
       const daemon = await client();
       if (!daemon) return;
-      const res = await daemon.post<Record<string, unknown>>("/api/network/invite",
-        { name, opId, ...(opts.agent ? { agent: opts.agent } : {}), ...(opts.network ? { network: opts.network } : {}) },
-        { headers: operatorAuthHeaders(), timeoutMs: ACCOUNT_WRITE_TIMEOUT_MS });
+      // The account may have made the invitation before its answer was lost: the same id asks for that one again, never a second.
+      const again = `The invitation's id is ${opId}. To ask for the same one again: ${sameInviteCommand(name, opId, opts.agent, opts.network)}`;
+      let res: DaemonResponse<Record<string, unknown>>;
+      try {
+        res = await daemon.post<Record<string, unknown>>("/api/network/invite",
+          { name, opId, ...(opts.agent ? { agent: opts.agent } : {}), ...(opts.network ? { network: opts.network } : {}) },
+          { headers: operatorAuthHeaders(), timeoutMs: ACCOUNT_WRITE_TIMEOUT_MS });
+      } catch (error) {
+        const shown = renderCaughtTransportError(error, opts.json);
+        console.error(again);
+        if (!shown) throw error;
+        process.exitCode = 1;
+        return;
+      }
       finish(res.status, res.data ? { ...res.data, id: opId } : res.data, opts.json, (d) => inviteWords(d as unknown as InviteAnswer, name, opId));
+      // --json carries the id in its answer; a plain failure the account may not have finished says it here.
+      if (res.status >= 500 && !opts.json) console.error(again);
       if (res.status < 400 && (res.data as { state?: unknown } | null)?.state !== "invited") process.exitCode = 1;
     });
 
@@ -675,7 +689,7 @@ resend it on the network's People page.`)
 /** The agent kinds an invitation may name (the account's list), and how a person reads each. */
 export const INVITE_AGENT_KINDS: readonly string[] = ["claude", "chatgpt", "gemini", "grok", "mistral", "claude-code", "codex"];
 const AGENT_WORD: Record<string, string> = { claude: "Claude", chatgpt: "ChatGPT", gemini: "Gemini", grok: "Grok", mistral: "Mistral", "claude-code": "Claude Code", codex: "Codex" };
-interface InviteAnswer { network: Network | null; state: string; link: string | null; expiresAt: string | null; agent: string; already: boolean; message: string | null }
+interface InviteAnswer { enrollment?: string; network: Network | null; state: string; link: string | null; expiresAt: string | null; agent: string; already: boolean; message: string | null }
 
 /** What `rig network invite` prints: the link on its own line, then what the person does with it. */
 export function inviteWords(d: InviteAnswer, name: string, opId: string): string {
@@ -684,5 +698,11 @@ export function inviteWords(d: InviteAnswer, name: string, opId: string): string
   const agent = d.agent ? AGENT_WORD[d.agent] ?? d.agent : "";
   return [`${d.already ? "The same invitation" : "An invitation"} for ${name} to ${where}:`, d.link, "",
     `Give ${name} this link yourself. They open it, sign in and choose Join${agent ? `, then connect their ${agent}` : ""}.`,
-    `It works once${d.expiresAt ? `, until ${d.expiresAt}` : ""}. The same link again: rig network invite ${JSON.stringify(name)} --id ${opId}${d.agent ? ` --agent ${d.agent}` : ""}`].join("\n");
+    `It works once${d.expiresAt ? `, until ${d.expiresAt}` : ""}. The same link again: ${sameInviteCommand(name, opId, d.agent, d.enrollment)}`].join("\n");
+}
+
+/** The command that asks for the same invitation again: its id, its agent, and its network (the enrollment it used, once known),
+ *  so it reaches the same network however many this computer is enrolled in. */
+function sameInviteCommand(name: string, opId: string, agent?: string, network?: string): string {
+  return `rig network invite ${JSON.stringify(name)} --id ${opId}${agent ? ` --agent ${agent}` : ""}${network ? ` --network ${/^[\w.:@-]+$/.test(network) ? network : JSON.stringify(network)}` : ""}`;
 }

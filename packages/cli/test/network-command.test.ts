@@ -11,6 +11,7 @@ import { hubFailure, type HubConnect, type HubSession } from "../../daemon/src/d
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { networkCommand, shownHubUrl, type NetworkDeps } from "../src/commands/network.js";
 import { STATE_FILE, type LifecycleDeps } from "../src/daemon-lifecycle.js";
+import { DaemonConnectionError } from "../src/client.js";
 import { ALL_MIGRATIONS } from "../../daemon/src/db/all-migrations.js";
 import { migrate } from "../../daemon/src/db/migrate.js";
 import { RigRepository } from "../../daemon/src/domain/rig-repository.js";
@@ -1116,6 +1117,54 @@ it("rig network invite prints the link to give the person and what they do with 
   await cli().parseAsync(["node", "rig", "network", "invite", "Dana", "--agent", "slack"]);
   expect(process.exitCode).toBe(1);
   expect(String(err.mock.calls.at(-1)?.[0])).toContain("'slack' isn't an agent an invitation can name");
+});
+
+it("rig network invite's same-link command names the enrollment it used, and running it gives the same link", async () => {
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "enroll", CODE, ...SITE]);
+  await cli().parseAsync(["node", "rig", "network", "invite", "Dana", "--id", "dana-1", "--json"]);
+  const enrollment = JSON.parse(String(out.mock.calls.at(-1)?.[0])).enrollment as string;
+  expect(enrollment).toBeTruthy();
+  await cli().parseAsync(["node", "rig", "network", "invite", "Dana", "--id", "dana-1", "--agent", "chatgpt"]);
+  const text = String(out.mock.calls.at(-1)?.[0]);
+  expect(text).toContain(`The same link again: rig network invite "Dana" --id dana-1 --agent chatgpt --network ${enrollment}`);
+  await cli().parseAsync(["node", "rig", "network", "invite", "Dana", "--id", "dana-1", "--agent", "chatgpt", "--network", enrollment]);
+  expect(process.exitCode).toBeUndefined();
+  expect(String(out.mock.calls.at(-1)?.[0])).toContain("\nhttps://account.example/join#t=mi2.dana-1.sig\n");
+});
+
+it("rig network invite keeps its id when the request fails: an account that can't answer, a lost daemon answer, or any other failure still prints the id to ask again with", async () => {
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "enroll", CODE, ...SITE]);
+  app = routesWith(null, (async (url: string, init: { method: string; body: string }) => new URL(url).pathname === "/api/connector/invite"
+    ? { status: 503, json: async () => ({ error: "unavailable" }) } : accountFetch(url, init)) as typeof accountFetch);
+  await cli().parseAsync(["node", "rig", "network", "invite", "Dana", "--agent", "chatgpt"]);
+  expect(process.exitCode).toBe(2);
+  expect(printed(err)).toMatch(/rig network invite "Dana" --id invite-[a-z0-9]+-[a-z0-9]+ --agent chatgpt/);
+  process.exitCode = undefined;
+  err.mockClear();
+  const lost = { clientFactory: () => ({ post: async () => { throw new DaemonConnectionError("socket hang up"); } }) as never };
+  await cli({}, lost).parseAsync(["node", "rig", "network", "invite", "Dana", "--network", "team-b"]);
+  expect(process.exitCode).toBe(1);
+  expect(printed(err)).toMatch(/rig network invite "Dana" --id invite-[a-z0-9]+-[a-z0-9]+ --network team-b/);
+  process.exitCode = undefined;
+  err.mockClear();
+  const broken = { clientFactory: () => ({ post: async () => { throw new Error("unexpected failure"); } }) as never };
+  await expect(cli({}, broken).parseAsync(["node", "rig", "network", "invite", "Dana", "--id", "dana-9"])).rejects.toThrow("unexpected failure");
+  expect(printed(err)).toContain('rig network invite "Dana" --id dana-9');
+});
+
+it("connect --hub's unexpected-answer warning hides the hub URL's query and fragment, as its status line does", async () => {
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  app = routesWith(null, accountFetch, async () => ({ offers: async () => false, end: async () => {} }) as never);
+  await cli({ "/t": "participant-token" }).parseAsync(["node", "rig", "network", "connect", SEAT, "--hub", "https://hub.invented.example/mcp?key=pasted-secret#frag-secret",
+    "--token-file", "/t", "--as", OWN]);
+  const said = printed(out, err);
+  expect(said).toContain("Not connected: on first contact, https://hub.invented.example/mcp (query and fragment hidden) didn't answer the way an OpenRig network hub does");
+  expect(said).not.toContain("pasted-secret"); expect(said).not.toContain("frag-secret");
 });
 
 it("connect --hub saves the binding whatever the first contact found, and says 'saved', never 'connected', with the exact problem", async () => {

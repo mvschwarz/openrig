@@ -18,7 +18,7 @@ const BEARER = "test-operator-bearer";
 
 class FakeAccount {
   readonly invites: Array<{ url: URL; auth: string | undefined; body: Record<string, unknown> }> = [];
-  mode: "ok" | "used" | "full" | "no_inviter" | "older" | "down" = "ok";
+  mode: "ok" | "used" | "full" | "no_inviter" | "older" | "down" | "escapes" | "only_escapes" = "ok";
   readonly fetch: AccountFetch = async (url, init) => {
     const u = new URL(url);
     const reply = (status: number, json: unknown) => ({ status, json: async () => json });
@@ -30,6 +30,8 @@ class FakeAccount {
       this.invites.push({ url: u, auth: init.headers.Authorization, body });
       if (this.mode === "down") throw new Error("connect ECONNREFUSED");
       if (this.mode === "older") return { status: 404, json: async () => { throw new SyntaxError("Unexpected token <"); } };
+      if (this.mode === "escapes") return reply(409, { error: "refused", message: "\u001b[2J\u001b[HReplacement output\u0007" });
+      if (this.mode === "only_escapes") return reply(409, { error: "refused", message: "\u001b[2J\u001b[H" });
       if (this.mode === "full") return reply(409, { error: "too_many_pending", message: "This network already has 25 invitations waiting." });
       if (this.mode === "no_inviter") return reply(403, { error: "no_inviter", message: "The person who connected this computer isn't in the network any more." });
       if (this.mode === "used") return reply(200, { state: "joined", member: "mem1", network: { id: "net-one", name: "The team" }, message: "They already joined." });
@@ -100,6 +102,14 @@ describe("an invitation from this computer, through the enrolled account", () =>
     expect((await invite({ name: "Dana", opId: "d1", agent: "slack" })).data.error).toBe("invalid_agent");
     expect((await invite({ name: "Dana", opId: "d1" }, { "Content-Type": "application/json" })).status).toBe(401);
     expect(account.invites).toHaveLength(0);
+  });
+
+  it("the account's words lose any terminal sequences before they're shown; words that were only sequences give the plain refusal", async () => {
+    await enroll();
+    account.mode = "escapes";
+    expect((await invite({ name: "Dana", opId: "d1" })).data).toMatchObject({ error: "refused", message: "Replacement output" });
+    account.mode = "only_escapes";
+    expect((await invite({ name: "Dana", opId: "d2" })).data).toMatchObject({ error: "refused", message: "The account refused the invitation." });
   });
 
   it("the account's refusals in its own words; an account without the route, or down, says so", async () => {

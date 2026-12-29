@@ -176,12 +176,25 @@ function tokenPattern(token: string): RegExp | null {
   for (const ch of token) parts.push(`(?:${ch.replace(/[.*+?^${}()|[\]\\\/]/g, "\\$&")}|${[...bytes.encode(ch)].map((b) => `%${hex(b)}`).join("")})`);
   try { return new RegExp(parts.join(""), "g"); } catch { return null; }
 }
-/** text with every copy of the token taken out, as sent or as a URL spells it. Run before any shortening, so a cut can't leave part of it. */
+/** text with every copy of the token taken out, as sent or as a URL spells it. Run before any shortening, so a cut can't leave part of it.
+ *  Text shorter than the token's characters can't hold it. A long token's pattern can fail as it runs (V8 compiles it then, and a
+ *  long one overflows its stack): the words are then withheld whole, so the warning still comes back and never carries the token. */
 export function withoutToken(text: string, token: string): string {
-  if (!token) return text;
-  const pattern = tokenPattern(token);
-  return pattern ? text.replace(pattern, "[token removed]") : text.split(token).join("[token removed]");
+  if (!token || text.length < [...token].length) return text;
+  try {
+    const pattern = tokenPattern(token);
+    return pattern ? text.replace(pattern, "[token removed]") : text.split(token).join("[token removed]");
+  } catch {
+    return "[its words are withheld: they couldn't be checked for the token]";
+  }
 }
+/** An answer marked as JSON that isn't (the body's own parse throws a SyntaxError, whose words quote the body's start) or isn't an MCP
+ *  message (the SDK's shape check throws a ZodError, whose words can quote its values). The hub's URL answered, so it isn't one that
+ *  couldn't be reached; and neither error's words are shown, as they can carry part of what the hub echoed. */
+function unreadableAnswer(error: unknown): boolean {
+  return error instanceof SyntaxError || (error instanceof Error && error.name === "ZodError");
+}
+const UNREADABLE_ANSWER = "its answer, sent as JSON, isn't an MCP message";
 /** A first contact's failure, sorted, from what connectMcpHub throws (a HubError keeping what the hub answered) or the SDK's own error. */
 function contactFailure(error: unknown, token = ""): { result: "unexpected" | "refused" | "unreachable"; why: string } {
   const status = error instanceof StreamableHTTPError && typeof error.code === "number" ? error.code : error instanceof HubError ? error.answered?.status : undefined;
@@ -191,6 +204,7 @@ function contactFailure(error: unknown, token = ""): { result: "unexpected" | "r
   // answer's firstContact or the CLI's warning.
   const message = withoutToken(error instanceof Error ? error.message : String(error), token);
   if (status === 401 || (error instanceof HubError && error.kind === "revoked")) return { result: "refused", why: "it refused this token" };
+  if (unreadableAnswer(error)) return { result: "unexpected", why: `it answered, but not with MCP (${UNREADABLE_ANSWER})` };
   // The SDK's -1: an answer that isn't MCP (a web page's 200, say).
   if (status === -1) return { result: "unexpected", why: `it answered, but not with MCP (${message.replace(/^The hub couldn't be reached: /, "").replace(/^Streamable HTTP error: /, "").slice(0, 160)})` };
   if (status !== undefined && status >= 300 && status < 400) return { result: "unexpected", why: `it redirected to another address (${status})` };
@@ -225,6 +239,8 @@ export function hubFailure(error: unknown, token = ""): HubError {
   if (error instanceof McpError && error.code !== ErrorCode.ConnectionClosed && error.code !== ErrorCode.RequestTimeout) {
     return new HubError("unavailable", `The hub answered with an error: ${message.slice(0, 500)}`, undefined, undefined, { mcpError: true });
   }
+  // Sorted as the SDK's -1 is (an answer that isn't MCP), in fixed words.
+  if (unreadableAnswer(error)) return new HubError("unavailable", `The hub couldn't be reached: ${UNREADABLE_ANSWER}`, undefined, undefined, { status: -1 });
   const grantUnavailable = error instanceof StreamableHTTPError && error.code === 503 && GRANT_UNAVAILABLE_BODY.test(error.message);
   return new HubError("unavailable", `The hub couldn't be reached: ${message.slice(0, 300)}`, grantUnavailable ? "grant_authority_unavailable" : undefined, undefined,
     error instanceof StreamableHTTPError && typeof error.code === "number" ? { status: error.code } : undefined);
