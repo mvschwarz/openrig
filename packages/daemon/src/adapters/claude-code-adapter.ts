@@ -2290,6 +2290,9 @@ export interface ClaudeSelfReportRead {
   isAlive?(pid: number): boolean;
   /** When the file was last written (ms). Default: its stat. Binds a PID's file to the process that holds the PID now. */
   mtimeMs?(path: string): number;
+  /** The file's bytes and its write time read through one open descriptor (as readClaudePidSessionId reads), so a report
+   *  that replaces the file between two path reads can't pair its new time with the old bytes. Preferred when present. */
+  readWithStat?(path: string): { text: string; mtimeMs: number };
 }
 
 const defaultSelfReportRead: ClaudeSelfReportRead = {
@@ -2297,6 +2300,14 @@ const defaultSelfReportRead: ClaudeSelfReportRead = {
   readFile: (p) => fs.readFileSync(p, "utf8"),
   isAlive: (pid) => { try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; } },
   mtimeMs: (p) => fs.statSync(p).mtimeMs,
+  readWithStat: (p) => {
+    const fd = fs.openSync(p, "r");
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.size > 64 * 1024) throw new Error("not a session file");
+      return { text: fs.readFileSync(fd, "utf8"), mtimeMs: stat.mtimeMs };
+    } finally { fs.closeSync(fd); }
+  },
 };
 
 /** The seat's verified native Claude PID for the self-report read: only from a verified verdict for this same session.
@@ -2317,13 +2328,25 @@ export async function claudeDialogHeldByCurrentProcess(input: {
   /** A census that begins now (readProcessTableCensusNow), not a shared read already in flight. */
   census: () => Promise<Array<{ pid: number; startedAt?: string }>>;
   owns: () => boolean;
+  /** Each census's deadline: one that hasn't answered by then (or fails) counts as unread, so the send goes ahead. */
+  censusTimeoutMs?: number;
 }): Promise<boolean> {
   const { pid, startedAt } = input;
   if (pid === undefined || !startedAt || Number.isNaN(Date.parse(startedAt))) return false;
+  // The in-memory check first: an ordinary send to a seat with no dialog reported runs no process read.
+  if (!input.owns()) return false;
+  const deadline = input.censusTimeoutMs ?? 1_000;
   const current = async () => {
-    const row = (await input.census()).find((r) => r.pid === pid);
-    return !!row?.startedAt && Date.parse(row.startedAt) === Date.parse(startedAt);
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), deadline); timer.unref?.(); });
+    try {
+      const rows = await Promise.race([input.census(), late]);
+      if (!rows) return false; // late: unread, and a later answer is ignored
+      const row = rows.find((r) => r.pid === pid);
+      return !!row?.startedAt && Date.parse(row.startedAt) === Date.parse(startedAt);
+    } finally { clearTimeout(timer); }
   };
+  // Bracketed: the verified process holds the PID before and after a fresh read of its report.
   try { return await current() && input.owns() && await current(); } catch { return false; }
 }
 
@@ -2354,12 +2377,14 @@ export function readClaudeSelfReportEvidence(input: {
     if (input.pid !== undefined && (read.isAlive ?? defaultSelfReportRead.isAlive!)(input.pid)) {
       try {
         const file = nodePath.join(input.sessionsDir, `${input.pid}.json`);
-        const record = JSON.parse(read.readFile(file)) as
+        // The bytes and their write time from one descriptor when the reader offers it (the default does).
+        const together = read.readWithStat ? read.readWithStat(file) : null;
+        const record = JSON.parse(together ? together.text : read.readFile(file)) as
           { pid?: unknown; status?: unknown; statusUpdatedAt?: unknown };
         if (record.pid === input.pid && typeof record.status === "string" && typeof record.statusUpdatedAt === "number") {
           const started = input.pidStartedAt ? Date.parse(input.pidStartedAt) : Number.NaN;
-          let written = Number.NaN;
-          try { written = (read.mtimeMs ?? defaultSelfReportRead.mtimeMs!)(file); } catch { /* unread: not bound */ }
+          let written = together ? together.mtimeMs : Number.NaN;
+          if (!together) { try { written = (read.mtimeMs ?? defaultSelfReportRead.mtimeMs!)(file); } catch { /* unread: not bound */ } }
           // As readClaudePidSessionId binds it: written at or after the process's start, with no allowance. The send gate
           // also re-reads the process table around its read (startup.ts), so a reused PID's leftover file can't hold a send.
           const bound = Number.isFinite(started) && Number.isFinite(written) && written >= started;

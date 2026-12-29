@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -109,6 +109,47 @@ describe("S19 A5 — readClaudeSelfReportEvidence: the pid.json rung, undocument
     expect(await claudeDialogHeldByCurrentProcess({ pid: 123, startedAt: started, census: async () => { throw new Error("EIO"); }, owns })).toBe(false);
     expect(await claudeDialogHeldByCurrentProcess({ pid: 123, startedAt: undefined, census: at(started), owns })).toBe(false);
     expect(await claudeDialogHeldByCurrentProcess({ pid: 123, startedAt: started, census: at(started), owns: () => false })).toBe(false);
+  });
+
+  // The bytes and their write time come from one descriptor: a report that replaces the file between two path reads can't
+  // pair its new time with the old file's `waiting`.
+  it("a report that replaces the file mid-read can't pair its new time with the old file's waiting", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "claude-sessions-fd-"));
+    try {
+      const file = path.join(dir, "123.json");
+      const start = new Date(Date.now() - 10_000).toISOString();
+      fs.writeFileSync(file, record({ status: "waiting" }));
+      const before = (Date.now() - 60_000) / 1000;
+      fs.utimesSync(file, before, before); // the old report, written before this process started
+      const replace = () => { const tmp = `${file}.tmp`; fs.writeFileSync(tmp, record({ status: "busy" })); fs.renameSync(tmp, file); };
+      const read: ClaudeSelfReportRead = {
+        listFiles: () => [], isAlive: () => true,
+        // Two path reads: the old bytes, then the replacement's time.
+        readFile: (p) => { const text = fs.readFileSync(p, "utf8"); replace(); return text; },
+        mtimeMs: (p) => fs.statSync(p).mtimeMs,
+        // One descriptor: the old file's bytes with the old file's time, whatever replaces the path meanwhile.
+        readWithStat: (p) => {
+          const fd = fs.openSync(p, "r");
+          try { const stat = fs.fstatSync(fd); replace(); return { text: fs.readFileSync(fd, "utf8"), mtimeMs: stat.mtimeMs }; }
+          finally { fs.closeSync(fd); }
+        },
+      };
+      expect(readClaudeSelfReportEvidence({ sessionsDir: dir, sessionName: NAME, seatNodeId: SEAT, read, pid: 123, pidStartedAt: start })).toBeNull();
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  // An optional observation: a census that never answers lets the send go ahead within its deadline, and an ordinary send
+  // (no dialog reported) runs no census at all.
+  it("a census that never answers lets the send go ahead within its deadline", async () => {
+    const held = await claudeDialogHeldByCurrentProcess({ pid: 123, startedAt: started, census: () => new Promise(() => {}),
+      owns: () => true, censusTimeoutMs: 30 });
+    expect(held).toBe(false);
+  }, 2_000);
+
+  it("runs no process read when no dialog is reported", async () => {
+    const census = vi.fn(async () => [{ pid: 123, startedAt: started }]);
+    expect(await claudeDialogHeldByCurrentProcess({ pid: 123, startedAt: started, census, owns: () => false })).toBe(false);
+    expect(census).not.toHaveBeenCalled();
   });
 
   it("a name-matched report still says what the seat does (busy), as before", () => {
