@@ -21,13 +21,15 @@ hand off.
 - Keep a real result visible in Work: under the project or mission it belongs to, or, for a new small deliverable, as
   a mission named from the ask, with one slice, recorded as below. A new piece for a mission that exists is a new slice
   there, with its own row, never a file added to a slice that's already closed. Don't make a mission for a plain
-  answer, and don't duplicate one that exists. Before you start, put a line each in the slice's `## Mini-requirements` and `## Proof
-  contract` (what you'll make, and the check that would show it's right) in place of their placeholders, so Work shows
-  the plan, not the template. Leave its `slice.yaml` alone until the work is done: who judges it is settled then. When it's done, write what you made and what you actually checked in the slice's
+  answer, and don't duplicate one that exists. Before you start, write the slice's plan in place of its placeholders, so Work shows
+  the plan, not the template: in `## Requirements`, what you'll make and the check that would show it's right, as the
+  person would see it (`- R1. <what you'll make>. Observable: <the check>.`; usually one R for a small task), in
+  `## Out of scope` what you're leaving out, if anything, and in `## Plan basis` their ask (`- Record: <the ask, in their
+  words>` and `- Applies to: all of it`). Leave its `slice.yaml` alone until the work is done: who judges it is settled then. When it's done, write what you made and what you actually checked in the slice's
   `PROOF.md`, judge it if it's proven (next), close the slice (`rig scope slice close <slice> --in-place --reason delivered`) and your row with the
   result in a line they'll read on Work, never about them ("Welcome note written; not on the website yet", not
   "…shared with the person"), as below.
-- Mark it Proven when the check you recorded meets the slice's proof contract: you may judge your own small task, so
+- Mark it Proven when the check you recorded meets each R's Observable: you may judge your own small task, so
   it needs no second agent. The check must show the result the person asked for, not only that a command ran or a
   file exists. In `PROOF.md`, name the check, what you saw and where (the file, the page). Then:
   1. Run `rig proof show <mission>/slices/<slice folder> --json` while its `slice.yaml` has no policy of its own: its
@@ -35,18 +37,18 @@ hand off.
      since a slice's own would override it, and go on only if its `judges` list you; any review it requires still
      applies. Only when `policy` is empty, name yourself as the judge of the slice you made, in its `slice.yaml`
      (`proofPolicy:` with `judges: [<your session>]`, as `rig whoami --json` names it).
-  2. Judge it: `rig proof judge <mission>/slices/<slice folder> --verdict accept --reason "<the check and what it
-     showed>" --evidence PROOF.md`.
+  2. Judge each R it proves: `rig proof judge <mission>/slices/<slice folder>#R1 --verdict accept --reason "<the check
+     and what it showed>" --evidence PROOF.md`.
   3. Record the same check as a proof drop, which is what Work counts (without it, Work shows Awaiting proof):
      `rig proof add <mission>/slices/<slice folder> --artifact-type qa --verdict PASS --candidate-sha <git hash-object
-     of the file you made> --money-evidence "<what it showed, in a line>" --evidences <the contract items it proves,
-     by number> --self-check "<what you looked at>" --body "<the check>"`.
-  Mark only what the check proves, and don't change the contract afterwards to make it pass.
+     of the file you made> --money-evidence "<what it showed, in a line>" --evidences <the Rs it proves,
+     by number: R1> --self-check "<what you looked at>" --body "<the check>"`.
+  Mark only what the check proves, and don't change an R afterwards to make it pass.
   Make and check the work on this computer. Don't publish or upload it anywhere else (a shared page, an outside site) to
   check it or show it, unless the person asks you to.
-  - Proven: the contract says "the note names the studio, its classes and how to book"; you read the note through
+  - Proven: R1 says "the note names the studio, its classes and how to book"; you read the note through
     and it does. Name that read and the note.
-  - Awaiting proof: the contract says "the page opens in a browser", and you wrote the page but couldn't open it.
+  - Awaiting proof: R1's Observable is "the page opens in a browser", and you wrote the page but couldn't open it.
     Leave it unjudged, and say in `PROOF.md` and the row what's still to check ("not opened in a browser yet").
 - If it grows while you work, pass it to the team with what's done so far, as below, and tell the person in one line:
   "This is bigger than a quick job, so I've passed it to <team>. You don't need to ask again; I'll bring you what they
