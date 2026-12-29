@@ -16,6 +16,7 @@ import { layoutGraph, installCanvas } from "./graph-canvas.mjs";   // the Graph 
 import { sparkline } from "../../kit/sparkline.mjs";
 import { sinceWords, shortAsOf } from "../../shell/times.mjs";
 import { HOSTED_RIG } from "./agent-page.mjs";
+import { herdrAppHref } from "./agent-page.mjs";
 import { EWORDS } from "./everything.mjs";
 import { announceSignIn } from "./signin-banner.mjs";
 import { dayMonth, KERNEL_RIG, LWORDS, FILTERS, FILTER_WORDS, buildModel, rigsOf, podsOf, inFilter, needsLook, quietOffline, worstOf, stateCounts, rowsIn, parseScope, scopeKey, search, saysOf, agentsLink, hereSubOf, hereLocationOf, asksFrom, topologyOf } from "./locations.mjs";
@@ -25,7 +26,7 @@ import { walkTopology, TWORDS, studioPath } from "../../kit/topology.mjs";
 import { otherMachinesAgents, hereName, addMachineView, hhmm, forgetMachines } from "./machines.mjs";
 import { incomingLinks, forgetSlot } from "./link.mjs";   // a Studio asking to link this machine: its confirm; Forget a linked one
 import { SIGNIN_CHANNEL, SIGNIN_KEY } from "./signin-banner.mjs";   // a sign-in anywhere reads the roster again
-import { networkList, netRowKeeper, noNetwork, pinsOf, kept, distinctNames, HERDR_LABEL, HERDR_TIP, HERDR_DESKTOP_TIP, HERDR_OPENED, HERDR_OPENED_SOME, HERDR_DOWN, herdrFailed } from "./index.mjs";
+import { networkList, netRowKeeper, noNetwork, pinsOf, kept, distinctNames, HERDR_LABEL, HERDR_TIP, HERDR_APP_TIP, HERDR_DESKTOP_TIP, HERDR_OPENED, HERDR_OPENED_SOME, HERDR_DOWN, herdrFailed } from "./index.mjs";
 import { reachState, shouldCheckQuietly, NOT_REACHABLE, notReachablePanel, ADDRESSES_LINE, BLOCKED, BLOCKED_PANEL, NOT_ALLOWED_PANEL, TRY_AGAIN, OPEN_TO_CHECK, OLDER_CORE } from "../../shell/reach.mjs";
 
 // ---- words ("Location", never Machines, workspace or server) --------------------------------------
@@ -758,12 +759,15 @@ export function locationTpl(/** @type {any} */ model, l, /** @type {any} */ ctx,
 // ---- Herdr's "Open all terminals", for this machine's location and a rig on it --------------------------------------------------
 async function herdrAt(/** @type {any} */ ctx, /** @type {AbortSignal} */ signal) {
   const h = await ctx.api("/api/studio/terminal/herdr", { signal }).catch(() => null);
+  // The Herdr app on this Studio: the terminals open here, in Studio.
+  if (h?.app === true) return "app";
   if (h?.herdr === "desktop") return "desktop";
   if (h?.herdr === "forwarded" && (await ctx.api("/api/studio/place", { signal }).catch(() => null))?.team === "/team/") return "forwarded";
   return null;
 }
 function herdrButton(/** @type {any} */ ctx, /** @type {string | null} */ at, /** @type {string} */ rig, /** @type {{ busy: boolean, said: string }} */ st, /** @type {() => void} */ redraw, /** @type {AbortSignal} */ signal) {
   if (!at) return nothing;
+  if (at === "app") return html`<a class="or-btn small" href=${herdrAppHref(rig)} title=${HERDR_APP_TIP}>${HERDR_LABEL}</a>`;
   if (at === "forwarded") return rig ? nothing : html`<a class="or-btn small" href="/team/" target="_blank" rel="noopener" title=${HERDR_TIP}>${HERDR_LABEL} ↗</a>`;
   const where = ctx.workspace || "this computer";
   const go = async () => {

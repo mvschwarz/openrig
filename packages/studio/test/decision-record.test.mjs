@@ -104,21 +104,30 @@ test("an asker's proposal: on its own line, inline in a one-line body, or a topi
 });
 
 // The ask's area and the reach within it.
-import { reachScope, reachesIn, reachOf, areaKey, areaOf } from "../server/places/lib/decision-record.mjs";
-test("a reach within the ask's area; asked-in round-trips; work with no project keeps its tags", () => {
+import { reachScope, reachesIn, reachOf, areaKey, areaOf, defaultReach } from "../server/places/lib/decision-record.mjs";
+test("a reach within the ask's area; asked-in round-trips; a mission with no project is an area", () => {
   const area = { project: "p", mission: "m", slice: "s" };
   assert.deepEqual(reachScope(area, "mission"), { project: "p", mission: "m" });
   assert.deepEqual(reachScope(area, "slice"), area);
   assert.deepEqual(reachScope(area, "project"), { project: "p" });
   assert.deepEqual(reachScope({ project: "p" }, "slice"), { project: "p" }, "a level the area lacks gives the nearest it has");
-  assert.deepEqual(reachScope({ mission: "m", slice: "s" }, "project"), { mission: "m", slice: "s" });
+  // A kernel's ask: a mission and slice, no project. The mission is the widest level it has.
+  assert.deepEqual(reachScope({ mission: "m", slice: "s" }, "project"), { mission: "m" });
+  assert.deepEqual(reachScope({ mission: "m", slice: "s" }, "mission"), { mission: "m" });
+  assert.deepEqual(reachScope({ mission: "m", slice: "s" }, "slice"), { mission: "m", slice: "s" });
+  assert.deepEqual(reachScope({}, "mission"), {});
+  assert.deepEqual(reachesIn({ mission: "m", slice: "s" }), ["slice", "mission"]);
+  assert.equal(defaultReach({ mission: "m", slice: "s" }), "mission"); assert.equal(defaultReach({ project: "p" }), "project"); assert.equal(defaultReach({}), "rig");
   assert.deepEqual(reachesIn(area), ["slice", "mission", "project"]);
   assert.deepEqual(reachesIn({ project: "p" }), ["project"]);
-  assert.deepEqual(reachesIn({ mission: "m" }), []);
+  assert.deepEqual(reachesIn({ mission: "m" }), ["mission"]); assert.deepEqual(reachesIn({}), []);
   assert.equal(reachOf({ project: "p", mission: "m" }), "mission"); assert.equal(reachOf({ rig: "r" }), null);
-  assert.equal(areaKey(area), "p/m/s"); assert.deepEqual(areaOf("p/m"), { project: "p", mission: "m" }); assert.equal(areaKey({ mission: "m" }), undefined);
+  assert.equal(areaKey(area), "p/m/s"); assert.deepEqual(areaOf("p/m"), { project: "p", mission: "m" }); assert.equal(areaKey({ mission: "m" }), "/m"); assert.equal(areaKey({ mission: "m", slice: "s" }), "/m/s"); assert.deepEqual(areaOf("/m/s"), { mission: "m", slice: "s" }); assert.equal(areaKey({ slice: "s" }), undefined);
   const rec = { id: "decision-20261123-0441-importer-database", title: "T: x", decision: "x", kind: "standing", "decided-by": "Maya", at: "2026-11-23T04:41:00.000Z", project: "p", mission: "m", "asked-in": "p/m/s" };
   const back = parse(format(rec));
   assert.equal(back.ok, true); assert.equal(back.rec["asked-in"], "p/m/s");
   assert.equal(validate({ ...rec, "asked-in": "p/../s" }).ok, false);
+  const kernel = parse(format({ ...rec, project: undefined, "asked-in": "/m/s" }));
+  assert.equal(kernel.ok, true); assert.deepEqual(toApi(kernel.rec).askedIn, { mission: "m", slice: "s" });
+  assert.equal(validate({ ...rec, "asked-in": "/" }).ok, false); assert.equal(validate({ ...rec, "asked-in": "//s" }).ok, false);
 });

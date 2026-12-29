@@ -76,11 +76,11 @@ describe("Slack sweep selection", () => {
   it("builds full views only after exact episode receipts and absent notifications are excluded", async () => {
     row("ordinary"); row("posted"); receipt("posted", notify("posted"));
     row("fresh"); const old = notify("fresh"); receipt("fresh", old); const current = notify("fresh");
-    const waiting = vi.spyOn(repo, "waitingView"); const get = vi.spyOn(repo, "getById");
+    const waiting = vi.spyOn(repo, "waitingView"); const get = vi.spyOn(repo, "getByIds");
     const selected = await ports().listHumanAlerts({});
     expect(selected.map(q => q.notificationKey)).toEqual([current]);
     // One full row read, for the fresh episode only. It skips the waiting projection, which an alert doesn't use.
-    expect(get.mock.calls).toEqual([["fresh", { waiting: false }]]);
+    expect(get.mock.calls).toEqual([[["fresh"], { waiting: false }]]);
     expect(waiting).not.toHaveBeenCalled();
   });
 
@@ -122,8 +122,9 @@ describe("Slack sweep selection", () => {
 
   it.each(["missing", "inactive"])("never returns a %s survivor", async (mode) => {
     row("changed"); notify("changed");
-    const get = repo.getById.bind(repo);
-    vi.spyOn(repo, "getById").mockImplementation(id => mode === "missing" ? null : { ...get(id)!, state: "done" });
+    const get = repo.getByIds.bind(repo);
+    vi.spyOn(repo, "getByIds").mockImplementation((ids, opts) => new Map(mode === "missing" ? []
+      : [...get(ids, opts)].map(([id, item]) => [id, { ...item, state: "done" as const }])));
     expect(await ports().listHumanAlerts({})).toEqual([]);
   });
 
@@ -131,7 +132,7 @@ describe("Slack sweep selection", () => {
     row("unreadable"); notify("unreadable");
     const fail = () => { throw new Error("fixture read unavailable"); };
     if (where === "selection") vi.spyOn(db, "prepare").mockImplementation(fail);
-    if (where === "row") vi.spyOn(repo, "getById").mockImplementation(fail);
+    if (where === "row") vi.spyOn(repo, "getByIds").mockImplementation(fail);
     await expect(ports().listHumanAlerts({})).rejects.toThrow("fixture read unavailable");
   });
 

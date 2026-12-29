@@ -8,7 +8,11 @@ import { html, svg, render, nothing, repeat } from "../../shell/tpl.mjs";
 import { glyph, whoWords, when, TOUR_WORDS, titleHtml, namedWords, namesFor, partyAddress } from "./view.mjs";
 import { pairedNow } from "../../shell/paired.mjs";   // other machines paired: an empty view here isn't the fleet's, so no empty-success line
 import { peekDoc } from "./services.mjs";
+import { plainTitle } from "./library.mjs";   // a mission's own name, without the scaffold's "Mission — " prefix (as the library and tree say it)
+import { teachNewMission } from "./teaching.mjs";   // a new mission's first step, taught once then folded (as Work teaches its terms)
 import { waitParts, blockerOf } from "./blocker.mjs";   // what a row waits on, in plain words (never a raw id)   // a document card's plain click reads it in the one drawer
+import { proofChanged } from "./proof-changed.mjs";   // a changed promise whose proof may not apply: never Proven on its row
+export { proofChanged };
 
 // Template twins of view.mjs's string helpers, with the same markup and words (view.mjs converts on its own; these keep this file working
 // whichever form it lands in): the slice/mission glyph, who in words with the seat in a tooltip, a title whose item ids read 'item', the Tour line.
@@ -449,7 +453,7 @@ export function slicePage(d, ctx) {
   const proofNote = s.proofWhy && !s.specWhy ? html`<p class="sub" role="note">${s.proofWhy === "missing" ? "No proof written yet." : `The proof can't be read (${s.proofWhy}).`}</p>` : "";
   const files = [fileLink(ctx, s.specFile, "SPEC"), fileLink(ctx, s.proofFile, "PROOF"), fileLink(ctx, s.progressFile, "History")].filter(Boolean);
   const endedNote = m.ended ? endedBanner({ ...m.ended, open: 0 }) : "";   // A slice of an ended mission keeps its own records, under the banner
-  const crumb = html`<div class="crumb2 wk-crumb"><a class="row" style="gap:5px" href="${missionHref(ctx, m)}">${gi("mission")}<span>${m.title ?? m.id}</span></a><span aria-hidden="true">/</span><b style="color:var(--ink);font-weight:500" class="row">${gi("slice")}<span>${sliceName(s.title)}</span></b></div>`;
+  const crumb = html`<div class="crumb2 wk-crumb"><a class="row" style="gap:5px" href="${missionHref(ctx, m)}">${gi("mission")}<span>${plainTitle(m.title) || m.id}</span></a><span aria-hidden="true">/</span><b style="color:var(--ink);font-weight:500" class="row">${gi("slice")}<span>${sliceName(s.title)}</span></b></div>`;
   const buttons = html`<span class="row" style="gap:8px">${s.folder ? html`<a class="btn ghost sm" href="${ctx.href({ file: s.folder })}">Open its folder</a>` : ""}</span>`;
   // A proposal needs no promises, proof or plan basis yet, so one without numbered requirements reads calmly as a
   // proposal (who, why, the ask, its real open work, its files), never 'Requirements aren't numbered' or missing-plan warnings.
@@ -530,10 +534,10 @@ export function spacePage(d, ctx, { table, items = [], kind = "space" } = {}) {
     : html`<h3 class="h3s">Lately</h3>${table ? table(items, ctx, { empty: pairedNow(ctx) ? "" : "Nothing here.", named }) : ""}<p class="sub">Everything recorded in this ${space ? "space" : "mission"}.</p>`;
   // When the mission's work couldn't be read, the table says so above it, so "Not known" reads as a read that failed, not as nothing.
   const unread = (d.slices ?? []).some((/** @type {any} */ s) => s.runUnknown) ? html`<p class="sub" role="note" data-work-unread>${d.itemsWhy || PLAN_WORDS.workUnread}</p>` : "";
-  const sliceList = space ? (all.length ? html`<h3 class="h3s">Slices</h3><div class="relcards">${repeat(all, (s, i) => cardKeys[i], card)}</div>` : "") : html`${executionHtml(d, ctx, named)}${d.lwAside ? "" : html`<h3 class="h3s">Slices</h3>${unread}${sliceTable(d, ctx, named)}`}${driftHtml(d, ctx, named)}`;
+  const sliceList = space ? (all.length ? html`<h3 class="h3s">Slices</h3><div class="relcards">${repeat(all, (s, i) => cardKeys[i], card)}</div>` : "") : html`${!d.lwVisual && missionUnstarted(d) ? teachNewMission() : executionHtml(d, ctx, named)}${d.lwAside ? "" : html`<h3 class="h3s">Slices</h3>${unread}${sliceTable(d, ctx, named)}`}${driftHtml(d, ctx, named)}`;
   const fileList = Array.isArray(m.files) && m.files.length ? filesHtml(m, ctx) : "";
   const here = who.size ? html`<h3 class="h3s">Who's here</h3><p class="row" style="gap:6px 10px;flex-wrap:wrap">${[...who.values()].map((a) => whoHtml(a, named))}</p>` : "";
-  return html`${space ? endedBanner(m.ended) : ""}<div class="row sb"><div><span class="lab">${space ? "Space" : "Mission"}</span><h2 class="t" style="margin-top:4px">${m.title ?? m.id}</h2>${missionIntent(m, ctx)}${space && !ended ? html`<p class="sub">Ongoing work: no finish line.</p>` : ""}</div><span class="row" style="gap:8px">${m.folder ? html`<a class="btn ghost sm" href="${ctx.href({ file: m.folder })}">Open its folder</a>` : ""}</span></div>${d.lwUnder ? html`<div data-lw-under></div>` : ""}${
+  return html`${space ? endedBanner(m.ended) : ""}<div class="row sb"><div><span class="lab">${space ? "Space" : "Mission"}</span><h2 class="t" style="margin-top:4px">${plainTitle(m.title) || m.id}</h2>${missionIntent(m, ctx)}${space && !ended ? html`<p class="sub">Ongoing work: no finish line.</p>` : ""}</div><span class="row" style="gap:8px">${m.folder ? html`<a class="btn ghost sm" href="${ctx.href({ file: m.folder })}">Open its folder</a>` : ""}</span></div>${d.lwUnder ? html`<div data-lw-under></div>` : ""}${
     space && m.shape?.statusWords === "Shipped" ? html`<p>${chip("Shipped")}</p>` : ""}${needsYou}${space ? html`${lately}${sliceList}` : html`${sliceList}${lately}`}${fileList}${here}`;
 }
 
@@ -542,10 +546,11 @@ export function spacePage(d, ctx, { table, items = [], kind = "space" } = {}) {
 export function whereWords(s) {
   if (s.past) return /** @type {Record<string, string>} */ ({ planned: "Planned", building: "Building", review: "In review", qa: "In QA", proven: "Proven" })[s.past] ?? "Planned";   // Live's replay (live-work.mjs missionAt)
   const sc = s.scope, r = s.run;
-  if (sc && sc.total && sc.paired === sc.total) return "Proven";
+  // A changed promise whose proof may not apply is Changed, even when Core's pairing is complete.
+  if (sc && sc.total && sc.paired === sc.total) return proofChanged(s) ? "Changed" : "Proven";
   // Core has no proof contract for it (0 of 0, a legacy slice) and Studio's own plan-and-proof read has every requirement proven: Proven, not
   // "Awaiting proof". A contract Core does count still decides.
-  if (sc && !sc.total && s.stage?.key === "done") return "Proven";
+  if (sc && !sc.total && s.stage?.key === "done") return proofChanged(s) ? "Changed" : "Proven";
   if (r?.stuck) return "Stuck";
   if (!sc && s.stage?.key && s.stage.key !== "unknown") return stageWords(s);
   // Its work wasn't read (the host's runUnknown): where it is isn't known. Never "Planned" or "Paused" from an empty list.
@@ -564,7 +569,8 @@ export function sliceStep(sl, { owners = null } = {}) {
   if (sl.past) return sl.past;
   const w = whereWords(sl);
   // A review that's stuck is still a review: it stays In review, marked stuck there.
-  return w === "Proven" ? "proven" : sl.qaLinked || w === "Awaiting proof" ? "qa" : w === "In review" || (w === "Stuck" && sl.run?.open && sl.reviewLinked) || sl.stage?.key === "review" ? "review"
+  // Changed: its work is done and its proof needs another look, so it waits at QA beside Awaiting proof.
+  return w === "Proven" ? "proven" : sl.qaLinked || w === "Awaiting proof" || w === "Changed" ? "qa" : w === "In review" || (w === "Stuck" && sl.run?.open && sl.reviewLinked) || sl.stage?.key === "review" ? "review"
     : w === "Building" || w === "Stuck" || w === "Paused" || sl.run?.open || owners?.length ? "building" : "planned";
 }
 /** Since when a slice has been in its step (Live's board), from the records that set it (server lib/scope-read.mjs runOf's since): In review
@@ -587,30 +593,60 @@ export const sliceRank = (/** @type {any} */ s) => {
   const w = whereWords(s);
   return s.run?.stuck || s.run?.needsYou ? 0 : w === "Proven" || w === "Done" ? 3 : s.run?.open ? 1 : 2;
 };
+/** The slice table's proof column in a person's words: its heading "Proven", taught once in the heading's title; each slice "Proven" (every
+ *  promise has its proof), "Changed" (its words changed, so its proof can't count yet) or "Not yet", never a count, "unknown" or a blank. */
+export const PROVEN_WORDS = Object.freeze({
+  head: "Proven", teach: "Proven: every promise this slice makes has its proof. Changed: its words changed, so its proof needs another look.",
+  proven: "Proven", changed: "Changed", notYet: "Not yet",
+  of: (/** @type {any} */ s) => {
+    // Changed first: after a what-change, the recorded verdicts can all still say Proven while their applicability to the new wording is
+    // unknown. That's Studio's own reading (planproof's derive, spread onto the slice): counts.applicabilityUnknown, and the stage's code
+    // { key: "unknown", reason: "changed" }, never its sentence. Core's scope.stage is a string (the SPEC's own stage) and never says changed.
+    if (proofChanged(s)) return PROVEN_WORDS.changed;
+    // No proof contract in Core (0 of 0, an older slice) and Studio's own reading has every promise proven: Proven, as its Where says.
+    if (s?.scope && !s.scope.total && s?.stage?.key === "done") return PROVEN_WORDS.proven;
+    const c = s?.scope, total = c ? c.total : s?.total, done = c ? c.paired : s?.proven;
+    if (Number.isFinite(total) && total > 0 && done === total) return PROVEN_WORDS.proven;
+    return PROVEN_WORDS.notYet;
+  },
+});
 /** A mission's slices as a table: slice | owner | where it is | next step and who it waits on | proof | last movement. Every name links. */
 export function sliceTable(d, ctx, named = missionNames(d)) {
   const m = d.mission, slices = [...(d.slices ?? [])].filter((s) => !s.proposed).sort((a, b) => sliceRank(a) - sliceRank(b));
   if (!slices.length) return html`<p class="sub">No slices yet.</p>`;
-  const proof = (/** @type {any} */ s) => (s.scope ? (s.scope.total ? `${s.scope.paired} of ${s.scope.total}` : "—") : s.total ? `${s.proven ?? 0} of ${s.total}` : "—");
+  const proof = (/** @type {any} */ s) => PROVEN_WORDS.of(s);
   const owner = (/** @type {any} */ s) => (s.run?.owner?.kind === "agent" ? whoHtml(s.run.owner, named) : s.run?.owner?.name ? s.run.owner.name : s.run?.noOne ? html`<span class="wk-warnw">No one on this</span>` : html`<span class="muted">—</span>`);
   // The next step sits under the slice's name (at a laptop's width six columns crushed every cell): the item, then who it waits on.
   const next = (/** @type {any} */ s) => { const n = s.run?.next; if (!n) return "";
     const who = n.blockedOn ? html`waits on ${waitsHtml(n.blockedOn, ctx, named)}` : n.who ? html`waits on ${n.who.kind === "you" ? "you" : whoHtml(n.who, named)}` : "";
     return html`<span class="wk-snext" title=${String(n.title ?? "")}><span class="lab">Next</span> <a class="wk-snextl" href="${ctx.href({ item: n.id })}">${titleHtml(n.title)}</a>${who ? html` <span class="sub" style="display:inline">· ${who}</span>` : ""}</span>`; };
-  const tone = (/** @type {string} */ w) => (w === "Stuck" ? "bad" : w === "Proven" ? "ok" : w === "Paused" || w === "Awaiting proof" ? "wait" : w === "Not known" ? "muted" : "");
-  return html`<div class="card tblw wk-slicesw"><table class="tbl wk-slices"><thead><tr><th>Slice</th><th class="wk-c-where">Where</th><th class="wk-c-owner">Owner</th><th class="wk-c-proof">Proof</th><th class="wk-c-moved">Moved</th></tr></thead><tbody>${
+  const tone = (/** @type {string} */ w) => (w === "Stuck" ? "bad" : w === "Proven" ? "ok" : w === "Paused" || w === "Awaiting proof" || w === "Changed" ? "wait" : w === "Not known" ? "muted" : "");
+  return html`<div class="card tblw wk-slicesw"><table class="tbl wk-slices"><thead><tr><th>Slice</th><th class="wk-c-where">Where</th><th class="wk-c-owner">Owner</th><th class="wk-c-proof" title=${PROVEN_WORDS.teach}>${PROVEN_WORDS.head}</th><th class="wk-c-moved">Moved</th></tr></thead><tbody>${
     repeat(slices, (s) => s.key, (s) => { const w = whereWords(s);
       return html`<tr data-slice=${s.key}><td><a class="lnk wk-sname" href="${missionHref(ctx, m, { slice: s.key })}">${sliceName(s.title)}</a>${
         s.intent ? html`<span class="sub wk-sintent">${s.intent}</span>` : ""}${next(s)}</td><td class=${`wk-c-where ${tone(w)}`}>${w}</td><td class="wk-c-owner">${owner(s)}</td><td class="wk-c-proof">${proof(s)}</td><td class="wk-c-moved">${ago(s.run?.last?.at) || html`<span class="muted">—</span>`}</td></tr>`; })}</tbody></table></div>`;
 }
+/** A mission with nothing started yet: no slices, or every one still Planned by its own records and none done or worked in Core's view.
+ *  A slice whose work wasn't read isn't Planned, so a read that failed never reads as a new mission; nor does a mission whose work was read
+ *  only in part (itemsKnown false: a slice's run then comes from the rows that could be read), nor one whose execution view Core couldn't
+ *  supply (executionWhy, a paired machine's mission): unknown is never "not started", and its notice stays. */
+export function missionUnstarted(d) {
+  const slices = (d?.slices ?? []).filter((/** @type {any} */ s) => !s.proposed), x = d?.mission?.execution;
+  if (!x && typeof d?.mission?.executionWhy === "string" && d.mission.executionWhy) return false;
+  if (d?.itemsKnown === false) return false;
+  if (slices.some((/** @type {any} */ s) => s.past)) return false;   // Live's replay of a past moment draws its own view
+  if (x && (x.complete || x.now?.length)) return false;
+  return slices.every((/** @type {any} */ s) => whereWords(s) === "Planned" && !sliceClosed(s));
+}
 /** The words for how the mission's work runs (Core's execution view, as the TUI says it). */
 export const EXEC_WORDS = Object.freeze({
-  head: "How the work runs", open: "Outcomes open", complete: "Outcomes complete", now: "Now", next: "Next", progress: "Progress",
-  nowNone: "No open slice work in this read.", noWave: "no wave declared", closed: (/** @type {number} */ n) => `Closed (${n})`,
+  head: "How the work runs", open: "In progress", complete: "Done", now: "Now", next: "Next", progress: "Progress",
+  nowNone: "Nothing in progress right now.", closed: (/** @type {number} */ n) => `Closed (${n})`,
   paused: (/** @type {number} */ n) => `Paused, no one on ${n === 1 ? "it" : "them"}:`,
   unread: (/** @type {number} */ n) => `Where ${n === 1 ? "this slice is" : "these are"} isn't known yet (${n === 1 ? "its" : "their"} work wasn't read):`,
-  progressLine: (/** @type {any} */ x) => [`${x.complete}/${x.total} outcomes complete`, `${x.working} working`, x.waiting ? `${x.waiting} waiting` : "", x.proofUnknown ? `${x.proofUnknown} proof unknown` : ""].filter(Boolean).join(" · "),
-  after: (/** @type {string[] | null} */ a) => (a === null ? "unknown" : a.length ? a.join(", ") : "none declared"),
+  // Only what's happening: a part with nothing in it drops out (a slice's own Proof cell says what isn't proven yet).
+  progressLine: (/** @type {any} */ x) => [`${x.complete} of ${x.total} slices done`, x.working ? `${x.working} working` : "", x.waiting ? `${x.waiting} waiting` : ""].filter(Boolean).join(" · "),
+  after: (/** @type {string[] | null} */ a) => (a === null ? "—" : a.length ? a.join(", ") : "nothing"),
 });
 /** How the mission's work runs, from Core's execution view (the host's lib/exec-view.mjs, the TUI's own reduction): the outcome line, Now /
  *  Next / Progress, then each wave (with its review model) and its slices in plan order (state, what holds it, owner, what it comes after),
@@ -624,15 +660,30 @@ export function executionHtml(d, ctx, named = missionNames(d)) {
   const ex = new Map((x?.waves ?? []).flatMap((w) => w.slices).map((/** @type {any} */ e) => [e.dir, e]));
   const exOf = (/** @type {any} */ sl) => sl.past ? null : ex.get(sl.key) ?? [...ex.values()].find((e) => e.id && (e.id === sl.id)) ?? null;
   const closedDirs = new Set((x?.closed ?? []).map((/** @type {any} */ c) => c.dir));
+  // What a slice comes after, by that slice's name ("After Prices on a phone", never "After M.3.1"): the execution view's depends_on names
+  // a slice by its folder or its id. An exact folder first, then an id; a name only when exactly one slice is meant, else the reference
+  // as written (two slices sharing an id is an ambiguity, never a guess at one of them).
+  const one = (/** @type {any[]} */ xs) => (xs.length === 1 ? xs[0] : null);
+  const sliceFor = (/** @type {string} */ ref) => {
+    const all = d.slices ?? [], byKey = all.filter((k) => k.key === ref);
+    if (byKey.length) return one(byKey);
+    const byId = all.filter((k) => k.id === ref);
+    if (byId.length) return one(byId);
+    const entries = [...ex.values()], viaDir = entries.filter((v) => v.dir === ref), via = one(viaDir.length ? viaDir : entries.filter((v) => v.id === ref));
+    if (!via) return null;
+    const atDir = all.filter((k) => k.key === via.dir);
+    return atDir.length ? one(atDir) : via.id ? one(all.filter((k) => k.id === via.id)) : null;
+  };
+  const afterName = (/** @type {string} */ ref) => { const sl = sliceFor(ref); return sl ? String(sliceName(sl.title ?? sl.key)) : ref; };
   const link = (/** @type {any} */ sl) => html`<a class="lnk" href="${missionHref(ctx, m, { slice: sl.key })}">${sliceName(sl.title ?? sl.key)}</a>`;
   const counts = (/** @type {any[]} */ xs) => { const t = new Map(); for (const s of xs) t.set(s.state, (t.get(s.state) ?? 0) + 1); return [...t].sort((a, b) => b[1] - a[1]).map(([w, n]) => `${n} ${w}`).join(", "); };
   const glance = x ? (() => { const pct = x.total ? Math.round((x.complete / x.total) * 100) : 0;
     const nowLink = (/** @type {any} */ n) => { const sl = slices.find((k) => k.key === n.dir || (n.id && k.id === n.id)); return sl ? link(sl) : n.dir ?? n.id; };
     return html`<div class="wk-glance wk-xglance" role="list">
-      <div role="listitem"><span class="lab">${EXEC_WORDS.progress}</span><b>${x.complete} of ${x.total}</b><span class="wk-bar" aria-hidden="true"><i style=${`width:${pct}%`}></i></span><span class="sub">${EXEC_WORDS.progressLine(x)}</span></div>
+      <div role="listitem"><span class="lab">${EXEC_WORDS.progress}</span><span class="wk-bar" aria-hidden="true"><i style=${`width:${pct}%`}></i></span><span class="sub">${EXEC_WORDS.progressLine(x)}</span></div>
       <div role="listitem"><span class="lab">${EXEC_WORDS.now}</span>${x.now.length ? html`<b>${x.now.length} slice${x.now.length === 1 ? "" : "s"} with work</b><span class="sub">${counts(x.now)}</span><span class="wk-xnow">${
         x.now.slice(0, 3).map((n) => html`<span title=${`${n.owners.join(", ") || "owner unknown"} · ${n.state}`}>${nowLink(n)}</span>`)}</span>` : html`<span class="sub">${EXEC_WORDS.nowNone}</span>`}</div>
-      <div role="listitem"><span class="lab">${EXEC_WORDS.next}</span>${x.next ? html`<span>${nowLink(x.next)}</span><span class="sub">${x.next.words}</span>` : html`<span class="sub">${x.nextWhy}</span>`}</div>
+      <div role="listitem"><span class="lab">${EXEC_WORDS.next}</span>${x.next ? html`<span>${nowLink(x.next)}</span>${x.next.words ? html`<span class="sub">${x.next.words}</span>` : ""}` : html`<span class="sub">${x.nextWhy}</span>`}</div>
     </div>`; })() : "";
   // The step board (a diagram helps a person follow how the work moves): each slice in the
   // column its records put it in, never a guess. Proven: every promised item has its proof (Core). In QA: its open work waits at a QA gate, or its work closed as done and its proof isn't recorded yet (Awaiting proof)
@@ -665,7 +716,7 @@ export function executionHtml(d, ctx, named = missionNames(d)) {
       <div class="wk-bname">${link(sl)}</div>
       <div class="wk-bstate" title=${problem ? `${state} · ${problem}` : state}>${told && e.mark ? html`<span aria-hidden="true">${e.mark}</span> ` : ""}${state}${problem ? html` · <span class="wk-xprob">${problem}</span>` : ""}</div>
       ${owners.length || (sl.run?.noOne && !sl.runUnknown) ? html`<div class="sub wk-bmeta" title=${owners.join(", ")}>${owners.length ? owners.map((o) => named(String(o))).join(", ") : html`<span class="wk-warnw">No one on this</span>`}</div>` : ""}
-      ${after || e?.wave ? html`<div class="sub wk-bmeta">${after ? `After ${after.join(", ")}` : ""}${after && e?.wave ? " · " : ""}${e?.wave ? `Wave ${e.wave}` : ""}</div>` : ""}
+      ${after || e?.wave ? html`<div class="sub wk-bmeta">${after ? `After ${after.map(afterName).join(", ")}` : ""}${after && e?.wave ? " · " : ""}${e?.wave ? `Wave ${e.wave}` : ""}</div>` : ""}
       ${d.lwPieces ? html`<div class="wk-bpcs">${d.lwPieces(sl)}</div>` : ""}</div>`; };
   const steps = /** @type {[string, string][]} */ ([["planned", "Planned"], ["building", "Building"], ["review", "In review"], ["qa", "In QA"], ["proven", "Proven"]]);
   const by = new Map(steps.map(([k]) => [k, /** @type {any[]} */ ([])])); for (const sl of live) by.get(stepOf(sl))?.push(sl);

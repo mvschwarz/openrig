@@ -7,9 +7,9 @@ const M = globalThis.marked;
 // The same places as a Press page's frame (server/places/lib/press-read.mjs, the registry's places), so a post and a page link the same.
 export const STUDIO_PATH = /^\/(?:home|needs|work|agents|people|files|apps|accounts|settings)(?=[/?#]|$)[^\s\\]*$/;
 // studioFallback (an agent's text: Needs you's card body, Work's How it ended) links only addresses a place really opens: a Work item or
-// decision, a Needs you ref, an app, an agent, a Press piece. Any other path that isn't a file reads "(not available)", never a dead Studio
+// decision, a code result's change (/work/change/<repo>@<base>..<revision>), a Needs you ref, an app, an agent, a Press piece. Any other path that isn't a file reads "(not available)", never a dead Studio
 // page (e.g. /home/ubuntu/app/report.md used to link Home's "nothing at this address").
-export const FALLBACK_PATH = /^\/(?:work\/(?:item|decision)\/[A-Za-z0-9][\w.:-]{0,160}|needs(?:\/[A-Za-z0-9][\w-]{0,160})?(?:\?ref=[\w#-]{1,40})?|apps\/[A-Za-z0-9][\w-]{0,80}|agents\/[^\s/?#]{1,200}|home\/\d{4}-\d{2}-\d{2}(?:\/(?:front-page|journals\/[\w-]{1,80}|posts\/[\w.-]{1,120}))?)(?:[?#][^\s\\]*)?$/;
+export const FALLBACK_PATH = /^\/(?:work\/(?:item|decision)\/[A-Za-z0-9][\w.:-]{0,160}|work\/change\/[A-Za-z0-9][\w.\/-]{0,200}@(?:[0-9a-f]{7,64}\.\.)?[0-9a-f]{7,64}|needs(?:\/[A-Za-z0-9][\w-]{0,160})?(?:\?ref=[\w#-]{1,40})?|apps\/[A-Za-z0-9][\w-]{0,80}|agents\/[^\s/?#]{1,200}|home\/\d{4}-\d{2}-\d{2}(?:\/(?:front-page|journals\/[\w-]{1,80}|posts\/[\w.-]{1,120}))?)(?:[?#][^\s\\]*)?$/;
 /** One app in Apps (/apps/<id>): a Studio link wherever a lead's Markdown is drawn (Conversation, Needs you, Work), since the hand-over
  *  skill tells leads to link what they made this way. No file path starts with /apps/, so it never shadows a file. */
 export const APP_PATH = /^\/apps\/[a-z0-9][a-z0-9-]{0,63}(?:[/?#][^\s\\]*)?$/;
@@ -59,11 +59,19 @@ export const withPaths = (text, found) => String(text ?? "").split(/(```[\s\S]*?
 // and a person's own lines stay as typed. Files and item bodies keep Markdown's own paragraphs.
 /**
  * @param {string} src
- * @param {{ ctx?: { href(target: Record<string, any>): string }, file?: { root: string, path: string } | null, toFile?: (f: { root: string, path: string }) => string, signal?: AbortSignal, cache?: Map<string, any>, breaks?: boolean, studioLinks?: boolean, studioFallback?: boolean, appLinks?: boolean, back?: string | null, quiet?: boolean, seat?: string, pathLinks?: boolean | null, localFiles?: boolean }} [opts]
+ * @param {{ ctx?: { href(target: Record<string, any>): string }, file?: { root: string, path: string } | null, toFile?: (f: { root: string, path: string }) => string, signal?: AbortSignal, cache?: Map<string, any>, breaks?: boolean, studioLinks?: boolean, studioFallback?: boolean, appLinks?: boolean, back?: string | null, quiet?: boolean, seat?: string, pathLinks?: boolean | null, localFiles?: boolean, relativeLinks?: boolean }} [opts]
  * @returns {Promise<string>} escape-first HTML
  */
-export async function markdown(src, { ctx, file = null, toFile = (f) => ctx.href({ file: f }), signal, cache = new Map(), breaks = false, studioLinks = false, studioFallback = false, appLinks = true, back = null, quiet = false, seat = null, pathLinks = false, localFiles = true, resolveMs = RESOLVE_MS } = {}) {
+export async function markdown(src, { ctx, file = null, toFile = (f) => ctx.href({ file: f }), signal, cache = new Map(), breaks = false, studioLinks = false, studioFallback = false, appLinks = true, back = null, quiet = false, seat = null, pathLinks = false, localFiles = true, relativeLinks = true, resolveMs = RESOLVE_MS } = {}) {
   const parser = new M.Marked({ gfm: true, breaks });
+  // Only ~~text~~ strikes through. GFM in marked also takes a single ~ pair, and agents write home paths (~/proj) all the time: an
+  // answer naming two of them came out crossed out between them. A lone run of ~ that doesn't open ~~text~~ is just text.
+  parser.use({ tokenizer: { del(src) {
+    const m = /^~~(?=[^\s~])([\s\S]*?[^\s~])~~(?=[^~]|$)/.exec(src);
+    if (m) return { type: "del", raw: m[0], text: m[1], tokens: this.lexer.inlineTokens(m[1]) };
+    const run = /^~+/.exec(src);
+    return run ? { type: "text", raw: run[0], text: run[0] } : false;
+  } } });
   // A SPEC's front matter rendered as a giant heading (its closing '---' made the YAML a
   // setext heading). In a file, it's a quiet metadata block above the document instead.
   const fm = file ? frontMatter(src) : { meta: null, body: String(src ?? "") };
@@ -96,6 +104,8 @@ export async function markdown(src, { ctx, file = null, toFile = (f) => ctx.href
       // localFiles false (another machine's text): its paths name that machine's files, never this Studio's, so a link or image path is its
       // words, unchecked and never loaded (a path that also existed here opened this machine's file).
       if (!localFiles) { links.set(href, { text: true, target: href }); continue; }
+      // relativeLinks false (text with no source file to resolve from): a relative target is its words; an absolute one still goes through Files.
+      if (!relativeLinks && !href.startsWith("/")) { links.set(href, { text: true, target: href }); continue; }
       const key = JSON.stringify([file?.root, file?.path, href, file ? null : seat]);
       if (!cache.has(key) && cache.size >= 128) { links.set(href, { unchecked: true }); continue; }
       if (!cache.has(key)) cache.set(key, (async () => {
@@ -138,6 +148,10 @@ export async function markdown(src, { ctx, file = null, toFile = (f) => ctx.href
     return `<a class="lnkin" href="${esc(dest)}">${label}</a>`;
   };
   renderer.link = link;
+  // A diff reads as the lines it changes: added in green, removed in red, each line its own (a repair's before and after).
+  const code = renderer.code.bind(renderer);
+  renderer.code = (text, lang, escaped) => String(lang ?? "").trim() !== "diff" ? code(text, lang, escaped)
+    : `<pre class="md-diff"><code>${String(text).split("\n").map((l) => `<span class="${/^\+(?!\+\+ )/.test(l) ? "add" : /^-(?!-- )/.test(l) ? "del" : ""}">${esc(l)}</span>`).join("\n")}</code></pre>`;
   // Only a checked file in an existing Files root may load inline. External, missing, SVG and HTML references stay explicit links/text.
   renderer.image = (href, title, text) => {
     const f = links.get(String(href))?.file;

@@ -58,6 +58,18 @@ test("the person's words and Claude's words only: no tool calls, tool output, th
   assert.equal(assistantText(RECORDS[2]), "First answer");
 });
 
+test("a tagged block ahead of the person's words doesn't hide them", () => {
+  const msg = (...texts) => ({ type: "user", message: { role: "user", content: texts.map((text) => ({ type: "text", text })) } });
+  const reminder = "<system-reminder>\nContext from the app\n</system-reminder>";
+  const paste = '<pasted_content id="1">\nsome log\n</pasted_content id="1">';
+  assert.equal(humanText(msg(reminder, "Add a dark mode")), "Add a dark mode", "as the Claude desktop app records it");
+  assert.equal(humanText(msg(reminder, reminder, "Add a dark mode", "and keep light as default")), "Add a dark mode\nand keep light as default");
+  assert.equal(humanText(msg("What is this?", paste)), `What is this?\n${paste}`, "a paste after their words stays");
+  assert.equal(humanText(msg(reminder)), null, "only a tagged block");
+  assert.equal(humanText(msg(reminder, paste)), null, "only tagged blocks");
+  assert.equal(humanText(msg(reminder, "From: lead@team\nTo: you@team\nhello")), null, "OpenRig's delivery still never shows");
+});
+
 test("the cited exchange: two messages before, the cited one, three after; Claude's turn in one piece; its folder and date", async () => {
   const s = sessions(), f = await sessionFile(`${s.file}#${s.offsets[6]}`, s.root);
   assert.ok("file" in f, f.why);

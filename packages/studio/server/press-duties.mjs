@@ -14,7 +14,9 @@
 // old lead-registered shape, which a handover stops) moves to openrig-studio: an identical spec and target,
 // registered for the time left to its next due, read back, and only then the old one stopped; on any failure the original stays.
 //
-// `pressDuties: false` in the Studio config turns this off: a location whose duties are set up another way keeps them as they are.
+// `pressDuties: false` in the Studio config turns this off (OpenRig writes it there from its `press.enabled false` setting): nothing is
+// registered, and the reminders openrig-studio registered are stopped with a reason, so Core keeps their history and a later start with the
+// Press on sets them up again. Anyone else's reminder, and another Studio's (one naming another --config), is left as it is.
 //
 // A team's post goes to the seat the skill itself treats as the pod's lead (podsOf): its <pod>-lead seat, else the pod's first seat in
 // Core's order. An older skill settles only that seat's post to a day after it fires; any other seat's would keep firing every few hours.
@@ -54,6 +56,7 @@ import { PRESS_DUTY_JOBS } from "./places/lib/items.mjs";
 import { pressDir } from "./places/lib/press.mjs";
 import { storeFor } from "./places/lib/context.mjs";
 import { STREAM } from "./places/lib/workstreams.mjs";
+import { zoneOf } from "./places/lib/press-read.mjs";
 
 export const REGISTRAR = "openrig-studio";
 export const CHECK_EVERY_MS = 10 * 60_000;
@@ -182,6 +185,98 @@ export function dueOf(/** @type {any} */ j) {
   return Number.isFinite(base) && every >= 1 ? base + every * 1000 : null;
 }
 const POST_DUE = /digests\.mjs draft post --pod [A-Za-z0-9]/;
+
+/** z when it's an IANA zone name this machine knows, else null. */
+function validZone(/** @type {unknown} */ z) {
+  if (typeof z !== "string" || !z || z.length > 64) return null;
+  try { new Intl.DateTimeFormat("en-US", { timeZone: z }); return z; } catch { return null; }
+}
+// Keeping Press duties on their times. The digests skill re-times a post or journal reminder when its lead drafts, measured from the
+// job's last evaluation. When the lead drafts right after the reminder fires, before the watchdog has recorded that firing, the skill
+// reads the evaluation before it and sets about two days, so the next one lands a day late. A lead that writes from its own job never
+// drafts from the reminder, so its journal keeps its first-fire interval. So each check puts every Press duty on its next time in the
+// owner's zone, whoever wrote and however, and across a clock change.
+/** Each settled kind's time in the owner's zone, as the digests skill sets them (POST_AT, JOURNAL_AT, FRONT_AT): [hour, minute]. */
+export const PRESS_SLOTS = Object.freeze({ post: [5, 0], journal: [6, 0], "front-page": [7, 0] });
+/** Whether a reminder's spec runs with this Studio's --config (configFile), as a whole argument (bare or single-quoted, then a space, a
+ *  quote or the end), never a longer path that starts the same; with no configFile (one Studio), every spec is this host's. */
+export function configHere(/** @type {unknown} */ spec, /** @type {string | null | undefined} */ configFile) {
+  if (!configFile) return true;
+  const e = String(configFile).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`--config (?:'${e}'|${e})(?=[\\s'"]|$)`).test(String(spec ?? ""));
+}
+const SLOT_KIND = /digests\.mjs draft (post|journal|front-page)(?![\w.-])/;
+/** Wall-clock parts of instant `t` in zone `tz`. */
+function wallOf(/** @type {string} */ tz, /** @type {number} */ t) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: tz, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit" }).formatToParts(new Date(t)).map((x) => [x.type, x.value]));
+  return { y: Number(p.year), m: Number(p.month), d: Number(p.day), h: Number(p.hour), mi: Number(p.minute), s: Number(p.second) };
+}
+/** The instant of local hh:mm on local calendar day y-m-d in zone tz (two passes, so a clock change that day is honoured). */
+export function localInstant(/** @type {string} */ tz, /** @type {number} */ y, /** @type {number} */ m, /** @type {number} */ d, /** @type {number} */ hh, /** @type {number} */ mm) {
+  const target = Date.UTC(y, m - 1, d, hh, mm);
+  const offset = (/** @type {number} */ u) => { const w = wallOf(tz, u); return Date.UTC(w.y, w.m - 1, w.d, w.h, w.mi, w.s) - u; };
+  let t = target - offset(target);
+  t = target - offset(t);
+  return t;
+}
+/** The next hh:mm in zone tz strictly after `after` (ms), by local calendar day, so a 23- or 25-hour day is never skipped or doubled. */
+export function nextSlot(/** @type {string} */ tz, /** @type {number} */ after, /** @type {number} */ hh, /** @type {number} */ mm) {
+  const w = wallOf(tz, after);
+  for (let k = 0; k < 3; k++) {
+    const day = new Date(Date.UTC(w.y, w.m - 1, w.d + k));
+    const t = localInstant(tz, day.getUTCFullYear(), day.getUTCMonth() + 1, day.getUTCDate(), hh, mm);
+    if (t > after) return t;
+  }
+  return null;
+}
+/**
+ * Which of Studio's own Press duties to re-time now, and to what: [{ jobId, kind, from, to, at }] (to: the interval in seconds that lands it
+ * on its next time, measured as rig watchdog update measures, from its last evaluation, else its registration). A duty already due or
+ * firing is left alone: its firing isn't recorded yet, and measuring from the evaluation before it is what put jobs two days out. Every
+ * active Press reminder on this location: Studio's own for this host (configFile: this Studio's --config, when one is in the spec), and a
+ * seat's (a lead that set up its own journal keeps the same first-fire interval otherwise). A re-time only moves its time; it never stops
+ * or takes over a seat's duty. Another Studio's on the same machine is that Studio's to keep. No owner zone: none (a reminder moves
+ * only to a saved zone, as the skill's).
+ * seats: the canonical session names on this Studio's roster (coreRoster), or null when it wasn't read.
+ * @param {any[]} jobs @param {{ tz: string | null, now?: number, configFile?: string | null, seats?: Set<string> | null }} o
+ */
+export function retimes(jobs, { tz, now = Date.now(), configFile = null, seats = null }) {
+  if (!validZone(tz)) return [];
+  const here = (/** @type {any} */ j) => configHere(j.specYaml, configFile);
+  const list = Array.isArray(jobs) ? jobs : [];
+  const out = [];
+  for (const j of list) {
+    if (!j || j.policy !== "periodic-reminder" || j.state !== "active") continue;
+    // Studio's own (this host's only), or a seat's; never another registrar's.
+    // A seat's only when it targets a seat of this Studio's own roster (seats) AND its spec is this Studio's (here: its --config, when this
+    // Studio has one). A shared roster isn't ownership: two Studios on one Core with different configs and owner zones would otherwise move
+    // a seat's reminder back and forth between their zones. No roster read: Studio's own only.
+    const studio = j.registeredBySession === REGISTRAR;
+    if (studio ? !(ours(j) && here(j)) : !(/^[^\s@]+@[^\s@]+$/.test(String(j.registeredBySession ?? "")) && !!seats && seats.has(String(j.targetSession ?? "")) && here(j))) continue;
+    const kind = /** @type {keyof typeof PRESS_SLOTS | undefined} */ (SLOT_KIND.exec(String(j.specYaml ?? ""))?.[1]);
+    if (!kind) continue;
+    const base = Date.parse(j.lastEvaluationAt || j.registeredAt || ""), due = dueOf(j);
+    if (!Number.isFinite(base) || due === null || due <= now) continue;
+    const [hh, mm] = PRESS_SLOTS[kind];
+    // A front page keeps 07:00 in the zone its own reminder names (--tz), the zone its run reads its day in; a zone change goes through setup.
+    const named = kind === "front-page" ? /digests\.mjs draft front-page --tz ([A-Za-z0-9_+\-\/]+)/.exec(String(j.specYaml ?? ""))?.[1] : undefined;
+    const zone = named && validZone(named) ? named : /** @type {string} */ (tz);
+    const want = nextSlot(zone, now, hh, mm);
+    // The slot just passed, by local calendar day: today's when it's already gone, else yesterday's.
+    const w = wallOf(zone, now);
+    let last = localInstant(zone, w.y, w.m, w.d, hh, mm);
+    if (last > now) { const y = new Date(Date.UTC(w.y, w.m - 1, w.d - 1)); last = localInstant(zone, y.getUTCFullYear(), y.getUTCMonth() + 1, y.getUTCDate(), hh, mm); }
+    // Not yet fired for that slot (its last evaluation is before it) and due before the next one: that slot's firing, a little late.
+    // It's left to fire today; moving it to the next slot would skip the day.
+    if (want !== null && base < last - 60_000 && due < want) continue;
+    if (want === null || Math.abs(due - want) < 60_000) continue;
+    const to = Math.round((want - base) / 1000);
+    if (to < 60) continue;
+    out.push({ jobId: j.jobId, kind, from: Number(j.intervalSeconds), to, at: new Date(want).toISOString() });
+  }
+  return out;
+}
 /** The next team post and the next front page among active Press duties, each the soonest still ahead of `now`: { post: { lead, at } |
  *  null, front: { at, lead? } | null } (at: ISO). A duty already due (firing, or about to be re-timed) says nothing. @param {any[]} jobs */
 export function nextDue(jobs, now = Date.now()) {
@@ -454,10 +549,68 @@ export function pressDuties({ readRoster, rig = rigCli(), skill = skillCli(), cf
   // Off when the config says so, and when Home shows a paired machine's Press (press.mjs pressDir from): that Press is written on its own
   // machine, by its own duties there; here it's a read-only copy, and nothing here writes into it.
   const dutiesOff = () => cfg.pressDuties === false || !!pressDir(cfg).from;
+  // Only this host's own: every Studio on a machine registers as openrig-studio, so a duty another Studio set up (its own registry, its
+  // own config) is never this one's to stop or move. Studio's setup writes its --config into each reminder it registers.
+  // The skill writes `--config <path as one shell word>` into the reminder's message (a JSON string in its spec), and the word is followed by
+  // what each template there writes after it: " gives" (journal), ", write" / ", then", or the sentence's last "." (digests.mjs reminder()), so
+  // a "." or "," that follows any other way is part of another Studio's path. The path is compared whole: /srv/studio.json is not /srv/studio.json.other, and a path with an
+  // apostrophe, a backslash or spaces is found the way the skill quoted it.
+  const messageOf = (/** @type {string} */ spec) => {
+    const m = /^message: (.*)$/m.exec(spec);
+    if (m) { try { const v = JSON.parse(m[1]); if (typeof v === "string") return v; } catch { /* not JSON: the spec as written */ } }
+    return spec;
+  };
+  const shellWord = (/** @type {string} */ p) => (/^[\w@%+=:,./-]+$/.test(p) ? p : `'${p.replace(/'/g, "'\\''")}'`);
+  const mineHere = (/** @type {any} */ x) => {
+    if (!configFile) return true;
+    const msg = messageOf(String(x.specYaml ?? "")), words = [shellWord(configFile), `'${configFile}'`];
+    // The arguments start after the command's "digests.mjs draft ": the skill's own path before it is written unquoted, so it is never read.
+    // Each search resumes after the shell word just named, so a "--config " written inside another Studio's quoted path is never read.
+    for (let i = msg.indexOf("--config ", Math.max(0, msg.indexOf("digests.mjs draft "))), rest = ""; i >= 0; i = msg.indexOf("--config ", i + 9 + (/^(?:'[^']*'|\\.|[^\s'\\])*/.exec(rest)?.[0].length ?? 0))) {
+      rest = msg.slice(i + 9);
+      if (words.some((w) => rest.startsWith(w) && /^(?:$|\.$|, (?:write|then) | gives )/.test(rest.slice(w.length)))) return true;
+    }
+    return false;
+  };
+  /** The Press is off: stop openrig-studio's active reminders (one naming no --config is taken as this host's). The checks end once all
+   *  are stopped; an unread watchdog or a refused stop is tried again at the next one. */
+  async function retire() {
+    const jobs = await duties();
+    if (!jobs) { note("watchdog", "unread", "the watchdog list couldn't be read, so no reminder was stopped; trying again at the next check"); return; }
+    note("watchdog", "read", "");
+    const left = [];
+    for (const j of jobs.filter((x) => ours(x) && (mineHere(x) || !x.specYaml.includes("--config ")))) {
+      const r = await rig(["watchdog", "stop", String(j.jobId), "--reason", "the Press was turned off (press.enabled false)"], { env: envAs(REGISTRAR, env) });
+      if (r.code !== 0) left.push(j.jobId); else log(`studio-ui: Press duties: the Press is off, so reminder ${j.jobId} was stopped`);
+    }
+    seen = null;
+    if (left.length) note("off", "kept", `the Press is off, but reminder ${left.join(", ")} couldn't be stopped; trying again at the next check`);
+    else { last.delete("off"); said.delete("off"); stop(); }
+  }
+  /** Put Studio's own Press duties on their times (retimes), every check, before anything else: a duty off its time is fixed within one
+   *  check, whatever else this round finds or skips. */
+  async function retimeOwn(/** @type {any[] | null} */ nodes) {
+    const tz = zoneOf(cfg);
+    if (!tz) return;
+    const jobs = await duties().catch(() => null);
+    if (!jobs) return;
+    const seats = Array.isArray(nodes) ? new Set(nodes.map((n) => String(n?.canonicalSessionName ?? "")).filter(Boolean)) : null;
+    for (const x of retimes(jobs, { tz, now: now(), configFile, seats })) {
+      const key = `retime:${x.jobId}`;
+      try {
+        const d = parse(await rig(["watchdog", "update", String(x.jobId), "--interval-seconds", String(x.to), "--json"], { env: envAs(REGISTRAR, env) }));
+        if (d === null) { note(key, "failed", `the ${x.kind} duty ${x.jobId} couldn't be re-timed; trying at the next check`); continue; }
+        seen = null;
+        note(key, "retimed", `the ${x.kind} duty ${x.jobId} was put back on its time, ${x.at} (its interval was ${x.from} s, now ${x.to} s)`, { jobIds: [x.jobId] });
+      } catch (e) { note(key, "failed", `the ${x.kind} duty ${x.jobId}: ${String(/** @type {any} */ (e)?.name || "error")}; trying at the next check`); }
+    }
+  }
   async function round() {
+    if (cfg.pressDuties === false) return retire();
     if (dutiesOff()) return;
     stoppedCache = undefined;
     const nodes = await readRoster().catch(() => null);
+    await retimeOwn(nodes);
     if (!nodes) { note("roster", "unread", "Core's roster couldn't be read; trying again at the next check"); return; }
     note("roster", "read", "");
     const { teams, unled } = podsOf(nodes);
@@ -575,9 +728,6 @@ export function pressDuties({ readRoster, rig = rigCli(), skill = skillCli(), cf
     async function ensureJournals() {
       const journalRe = (/** @type {string} */ id) => new RegExp(`digests\\.mjs draft journal ${esc(id)}(?![\\w.-])`);
       const idOf = (/** @type {any} */ spec) => /digests\.mjs draft journal ([a-z0-9]+(?:-[a-z0-9]+)*)(?![\w.-])/.exec(String(spec ?? ""))?.[1] ?? null;
-      // Only this host's own: every Studio on a machine registers as openrig-studio, so a journal duty another Studio set up (its own
-      // registry, its own config) is never this one's to stop or move. Studio's setup writes its --config into each reminder it registers.
-      const mineHere = (/** @type {any} */ x) => !configFile || String(x.specYaml ?? "").includes(`--config ${configFile}`) || String(x.specYaml ?? "").includes(`--config '${configFile}'`);
       if (ledIds && jobs) {
         let left = 0;
         for (const j of jobs.filter((x) => ours(x) && mineHere(x) && idOf(x.specYaml) && !ledIds.has(/** @type {string} */ (idOf(x.specYaml))))) {
@@ -628,7 +778,7 @@ export function pressDuties({ readRoster, rig = rigCli(), skill = skillCli(), cf
   const check = () => (flight ??= round().catch(() => {}).finally(() => { flight = null; }));
   /** @type {ReturnType<typeof setInterval> | null} */
   let timer = null;
-  const start = () => { if (timer || dutiesOff()) return; check(); timer = setInterval(check, everyMs); timer.unref?.(); };
+  const start = () => { if (timer || (cfg.pressDuties !== false && pressDir(cfg).from)) return; check(); timer = setInterval(check, everyMs); timer.unref?.(); };
   const stop = () => { if (timer) clearInterval(timer); timer = null; };
   /** An operator that starts a team with `rig up` itself (not through Studio's install) left the team
    *  without its Press duties until the next 10-minute check, while the operator had already told the person "the Press is on". The host
