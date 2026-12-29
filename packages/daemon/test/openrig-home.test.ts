@@ -51,20 +51,24 @@ describe("the OpenRig home with an empty or unset HOME", () => {
 os.userInfo = (...a) => ({ ...real(...a), homedir: ${JSON.stringify(accountHome)} });\n`);
     const transcript = join(scratch, "t.jsonl");
     writeFileSync(transcript, "x".repeat(10));
-    const shared = "/tmp/.openrig";
-    const sharedBefore = existsSync(shared);
-    const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, OPENRIG_SESSION_NAME: "home-test@rig", OPENRIG_REFOCUS_ENABLED: "1",
+    // A seat name no other run uses: the old fallback (/tmp/.openrig) is shared, so the test looks for, and removes, only
+    // the state files that carry this name, never the folder or anyone else's state.
+    const token = `home-test-${process.pid}-${Date.now()}`;
+    const shared = "/tmp/.openrig/refocus";
+    const ours = () => { try { return readdirSync(shared).filter((name) => name.includes(token)); } catch { return []; } };
+    const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, OPENRIG_SESSION_NAME: `${token}@rig`, OPENRIG_REFOCUS_ENABLED: "1",
       OPENRIG_REFOCUS_BYTES: "1000000", OPENRIG_REFOCUS_TREES: "work", OPENRIG_REFOCUS_WORK_NODE: scratch };
     const run = spawnSync(process.execPath, ["--require", preload, REFOCUS], {
       encoding: "utf8", env, cwd: scratch,
-      input: JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "home-test", transcript_path: transcript, prompt: "hello" }),
+      input: JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: token, transcript_path: transcript, prompt: "hello" }),
     });
-    const wroteShared = !sharedBefore && existsSync(shared);
-    if (wroteShared) rmSync(shared, { recursive: true, force: true });   // main's fallback; leave /tmp as it was
+    const leaked = ours();
+    for (const name of leaked) rmSync(join(shared, name), { recursive: true, force: true });
     expect(run.status, run.stderr).toBe(0);
-    expect(wroteShared).toBe(false);
-    expect(existsSync(join(accountHome, ".openrig", "refocus"))).toBe(true);
-    expect(readdirSync(join(accountHome, ".openrig", "refocus")).length).toBeGreaterThan(0);
+    expect(leaked).toEqual([]);
+    const mine = join(accountHome, ".openrig", "refocus");
+    expect(existsSync(mine)).toBe(true);
+    expect(readdirSync(mine).some((name) => name.includes(token))).toBe(true);
   });
 
   it("digests keeps its reminder specs in OPENRIG_HOME", async () => {
@@ -74,22 +78,74 @@ os.userInfo = (...a) => ({ ...real(...a), homedir: ${JSON.stringify(accountHome)
     expect(digests.digestSpecDir!({ "spec-dir": "/elsewhere" }, { OPENRIG_HOME: "/srv/openrig-home" })).toBe("/elsewhere");
   });
 
-  it("no script finds the OpenRig home with a bare homedir(), an empty HOME, or a /tmp fallback", () => {
+  // The rule as every copy must apply it, run where the platform can be set: a set, non-empty HOME wins; USERPROFILE
+  // only when HOME is absent or empty, and only on Windows; then the account's home; OPENRIG_HOME (or RIGGED_HOME) first.
+  const CASES: Array<[string, NodeJS.ProcessEnv, string, string]> = [
+    ["HOME set, Windows: HOME wins over USERPROFILE", { HOME: "D:/work-home", USERPROFILE: "C:/Users/pat" }, "win32", "D:/work-home"],
+    ["HOME empty, Windows: USERPROFILE", { HOME: "", USERPROFILE: "C:/Users/pat" }, "win32", "C:/Users/pat"],
+    ["HOME absent, Windows: USERPROFILE", { USERPROFILE: "C:/Users/pat" }, "win32", "C:/Users/pat"],
+    ["HOME empty, Linux: the account's home, never USERPROFILE", { HOME: "", USERPROFILE: "C:/Users/pat" }, "linux", "ACCOUNT"],
+    ["HOME set, Linux", { HOME: "/home/pat" }, "linux", "/home/pat"],
+  ];
+  const ACCOUNT = userInfo().homedir;
+
+  it("the shared rule: HOME first, USERPROFILE only for a missing or empty HOME on Windows, then the account's home", () => {
+    const shared = join(ASSETS, "plugins/openrig-core/hooks/scripts/openrig-home.cjs");
+    for (const [what, env, platform, want] of CASES) {
+      // The module reads process.platform when called, so each case runs with the platform it names.
+      const run = spawnSync(process.execPath, ["-e", `Object.defineProperty(process, "platform", { value: ${JSON.stringify(platform)} });
+const m = require(${JSON.stringify(shared)}); process.stdout.write(JSON.stringify([m.userHome(${JSON.stringify(env)}), m.openrigHome(${JSON.stringify(env)})]));`], { encoding: "utf8" });
+      const home = want === "ACCOUNT" ? ACCOUNT : want;
+      expect(JSON.parse(run.stdout || "null"), `${what}: ${run.stderr}`).toEqual([home, join(home, ".openrig")]);
+    }
+  });
+
+  it("Studio's copy follows it: an existing ~ Files root stays on HOME when USERPROFILE is also set on Windows", () => {
+    const studio = join(REPO, "packages/studio/server/openrig-home.mjs");
+    const run = spawnSync(process.execPath, ["--input-type=module", "-e", `Object.defineProperty(process, "platform", { value: "win32" });
+const m = await import(${JSON.stringify(studio)}); process.stdout.write(m.userHome({ HOME: "D:/work-home", USERPROFILE: "C:/Users/pat" }));`], { encoding: "utf8" });
+    expect(run.stdout, run.stderr).toBe("D:/work-home");
+  });
+
+  // Files that run on their own can't require openrig-home.cjs, so each carries its marked rule block, which must be the
+  // shared one byte for byte. Any other file that works out a home is a failure here, as is an old pattern.
+  const RULE = /\/\/ openrig-home rule[^\n]*\n[\s\S]*?\/\/ end openrig-home rule\n/;
+  const COPIES = [
+    "packages/daemon/assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs",
+    "packages/daemon/assets/claude-hook-bridge.cjs",
+    "packages/daemon/assets/plugins/openrig/hooks/scripts/claude-hook-bridge.cjs",
+    "packages/daemon/assets/plugins/openrig-core/skills/claude-compaction-restore/scripts/precompact-hook.mjs",
+    "packages/daemon/assets/plugins/openrig-core/skills/claude-compaction-restore/scripts/restore-from-jsonl.mjs",
+    "packages/daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs",
+    "packages/studio/server/openrig-home.mjs",
+    "packages/cli/src/bin-wrapper.ts",
+  ];
+
+  it("every file that can't require the shared rule carries it unchanged, and no other file works out a home itself", () => {
+    const canonical = readFileSync(join(ASSETS, "plugins/openrig-core/hooks/scripts/openrig-home.cjs"), "utf8").match(RULE)?.[0];
+    expect(canonical).toBeTruthy();
+    for (const file of COPIES) expect(readFileSync(join(REPO, file), "utf8").match(RULE)?.[0], file).toBe(canonical);
+
     const roots = ["packages/daemon/src", "packages/daemon/assets", "packages/cli/src", "packages/studio/server"].map((p) => join(REPO, p));
     const banned: Array<[RegExp, string]> = [
       [/homedir\(\),\s*["']\.openrig["']/, "joins .openrig to os.homedir(), which echoes an empty HOME"],
       [/HOME\s*(?:\|\||\?\?)\s*["']\/tmp["']/, "falls back to /tmp for a missing HOME"],
       [/HOME\s*\?\?\s*["']["']\s*,\s*["']\.openrig["']/, "joins .openrig to an empty HOME"],
       [/HOME["']?\]?\s*\?\?\s*["']~["']\s*,\s*["']\.openrig["']/, "joins .openrig to a literal ~"],
+      // Windows: a set HOME wins; USERPROFILE is only the fallback for a missing or empty HOME.
+      [/USERPROFILE\s*\|\|\s*(?:env\.)?HOME|first\(env\.USERPROFILE,\s*env\.HOME\)/, "prefers USERPROFILE over a set HOME"],
     ];
+    const allowed = new Set([...COPIES, "packages/daemon/assets/plugins/openrig-core/hooks/scripts/openrig-home.cjs"]);
     const found: string[] = [];
     const walk = (dir: string): void => {
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
         const file = join(dir, entry.name);
         if (entry.isDirectory()) { if (entry.name !== "node_modules" && entry.name !== "dist") walk(file); continue; }
         if (!/\.(c|m)?[jt]s$/.test(entry.name) || /\.d\.c?ts$/.test(entry.name)) continue;
-        readFileSync(file, "utf8").split("\n").forEach((line, i) => {
-          for (const [re, why] of banned) if (re.test(line)) found.push(`${relative(REPO, file)}:${i + 1} ${why}`);
+        const rel = relative(REPO, file);
+        const text = readFileSync(file, "utf8").replace(allowed.has(rel) ? RULE : /$^/, "");
+        text.split("\n").forEach((line, i) => {
+          for (const [re, why] of banned) if (re.test(line)) found.push(`${rel}:${i + 1} ${why}`);
         });
       }
     };
