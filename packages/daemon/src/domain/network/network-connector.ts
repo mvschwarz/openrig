@@ -25,6 +25,7 @@ import type { AllowlistRoot } from "../files/path-safety.js";
 import { carriedRequesterWaitNote, carriedRequesterWaitVersion, networkRequestContinuation, noteEndedBindingRequests, reconcileNetworkRequests } from "./network-requests.js";
 import { resolveSessionNodeId } from "../queue-owner.js";
 import { awaitingReconnectWords, networkLocalOf, type NetworkInstallationStore } from "./network-installations.js";
+import { hubDeadline } from "./hub-deadline.js";
 import { giveNetworkInstructions } from "./network-instructions.js";
 
 /** OpenRig's own sender: the connector creates the local item for the hub's requester, who is named first in it. */
@@ -98,6 +99,8 @@ export interface NetworkConnectorDeps {
   now?: () => Date;
   log?: (line: string) => void;
   passTimeoutMs?: number;
+  /** How often a hub deadline reads the wall clock (hub-deadline.ts). Default 1 s; tests make it short. */
+  deadlineCheckMs?: number;
   reportLimit?: number;
   /** How long one read of the network's sharing guidance may take (network-instructions.ts GUIDANCE_READ_TIMEOUT_MS). */
   guidanceTimeoutMs?: number;
@@ -144,12 +147,8 @@ export async function checkNetworkInbound(deps: NetworkConnectorDeps, binding: N
   let token: string;
   try { token = readNetworkCredential(deps.home, binding.id, binding.credentialRevision); } catch { return { error: "credential" }; }
   const timeoutMs = opts.timeoutMs ?? INBOUND_CHECK_TIMEOUT_MS;
-  const startedAt = performance.now();
-  const deadline = new AbortController();
-  const timer = setTimeout(() => deadline.abort(), timeoutMs);
-  timer.unref?.();
-  const onStop = () => deadline.abort();
-  opts.signal?.addEventListener("abort", onStop, { once: true });
+  // Counted on the wall clock too, so a machine suspended under the look ends it when it resumes (hub-deadline.ts).
+  const deadline = hubDeadline(timeoutMs, { signal: opts.signal, wallNow: () => (deps.now ?? (() => new Date()))().getTime(), checkMs: deps.deadlineCheckMs });
   let hub: HubSession | null = null;
   try {
     hub = await (deps.connect ?? connectMcpHub)(binding.hubUrl, token, deadline.signal);
@@ -157,14 +156,13 @@ export async function checkNetworkInbound(deps: NetworkConnectorDeps, binding: N
     if (opts.signal?.aborted || !current()) return { error: "ended" };
     // The deadline closes the connection under a call still waiting; an answer that came back anyway is too late to use.
     // The elapsed time decides too: a busy process can finish reading the answer before the deadline's timer has run.
-    if (deadline.signal.aborted || performance.now() - startedAt >= timeoutMs) return { error: "unavailable" };
+    if (deadline.expired()) return { error: "unavailable" };
     return { pending: binding.connectionId ? items.filter((item) => item.destinationConnection === binding.connectionId).map((item) => item.qitemId) : [] };
   } catch (error) {
     if (opts.signal?.aborted || !current()) return { error: "ended" };
     return { error: error instanceof HubError ? error.kind : "unavailable" };
   } finally {
-    clearTimeout(timer);
-    opts.signal?.removeEventListener("abort", onStop);
+    deadline.end();
     await hub?.end().catch(() => {});
   }
 }
@@ -272,12 +270,12 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
   }
 
   const timeoutMs = deps.passTimeoutMs ?? PASS_TIMEOUT_MS;
-  const deadline = new AbortController();
-  const timer = setTimeout(() => deadline.abort(), timeoutMs);
-  timer.unref?.();
-  const onStop = () => deadline.abort();
-  if (opts.signal?.aborted) deadline.abort();
-  opts.signal?.addEventListener("abort", onStop, { once: true });
+  // Counted on the wall clock too: a machine suspended in the middle of a hub call ends the pass when it resumes, rather
+  // than after the deadline's full time awake, which a machine woken for 30 s at a time never has (hub-deadline.ts).
+  // The setup above counts toward the pass's shares, as it always has.
+  const setupMs = performance.now() - started;
+  const deadline = hubDeadline(timeoutMs, { signal: opts.signal, wallNow: () => now().getTime(), checkMs: deps.deadlineCheckMs });
+  const used = () => setupMs + deadline.elapsedMs();
   // Checked before every take, and again just before a local item is made: an ended binding, the pass's deadline or
   // the connector's stop starts no local work, even when a hub answer arrives late. Nor does a binding carried to another
   // seat meanwhile (carryHeldBinding): this pass's destination is the seat it left, so nothing more is made or reported
@@ -285,11 +283,10 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
   const seat = binding.nodeId;
   const live = () => {
     const now = deps.bindings.get(binding.id);
-    return !deadline.signal.aborted && currentRevision() && now?.state === "active" && now.nodeId === seat;
+    return !deadline.expired() && currentRevision() && now?.state === "active" && now.nodeId === seat;
   };
   // New work is claimed only before intake's share of the deadline; an item already claimed still becomes local work.
-  const intakeUntil = started + timeoutMs * INTAKE_SHARE;
-  const taking = () => live() && performance.now() < intakeUntil;
+  const taking = () => live() && used() < timeoutMs * INTAKE_SHARE;
 
   let hub: HubSession | null = null;
   try {
@@ -386,7 +383,7 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
       }
     }
     // Report back what happened locally, for the items this binding holds. A revoked binding never gets here.
-    if (live()) await reportBack(deps, binding, hub, now, result, live, started + timeoutMs * REPORT_SHARE);
+    if (live()) await reportBack(deps, binding, hub, now, result, live, () => used() >= timeoutMs * REPORT_SHARE);
     // Then the requests this seat sent through the hub: a create whose answer was lost, and each answer that arrived.
     // `live()` includes the credential revision, so a replaced credential stops this between requests.
     const unread = live() ? await reconcileNetworkRequests(deps, binding, hub, now, live) : null;
@@ -456,8 +453,7 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
     }
     return { ...result, error: error.kind, ...(settingUp ? { settingUp } : {}) };
   } finally {
-    clearTimeout(timer);
-    opts.signal?.removeEventListener("abort", onStop);
+    deadline.end();
     await hub?.end();
   }
 }
@@ -737,9 +733,9 @@ export function networkClosedElsewhere(db: Database.Database, bindingId: string)
     .map((row) => ({ hubItem: row.hub_qitem_id, localItem: row.local_qitem_id, note: row.last_error }));
 }
 
-/** `until`: on the `performance.now()` clock, the time after which no new receipt is started. */
+/** `pastShare`: whether the pass is past reporting's share of its deadline, after which no new receipt is started. */
 async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, hub: HubSession, now: () => Date, result: NetworkPassResult,
-  live: () => boolean, until: number): Promise<void> {
+  live: () => boolean, pastShare: () => boolean): Promise<void> {
   // What closes a hub item comes first (a local item that ended, handed on, or whose record is gone), then a pickup to
   // send, then a queued note. An item still open here with every note sent has nothing to report and only takes its turn.
   // An item handed on along a chain that's still open here isn't closing yet, so it takes its turn with the open ones
@@ -770,7 +766,7 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
       .run(now().toISOString(), outcome ?? null, lastError, receipt.local_qitem_id);
   for (const receipt of open) {
     // Past the reporting share of the deadline: the rest keep their place for the next pass.
-    if (performance.now() >= until) break;
+    if (pastShare()) break;
     deps.db.prepare("UPDATE network_receipts SET checked_at = ? WHERE local_qitem_id = ?").run(now().toISOString(), receipt.local_qitem_id);
     try {
       const local = deps.queueRepo.getById(receipt.local_qitem_id);

@@ -22,6 +22,7 @@ import { networkLocalOf, type NetworkInstallationStore } from "./network-install
 import { closeEndedNetworkInstructions } from "./network-instructions.js";
 import { filesWait, networkFileLines, networkInboundRoot, networkSendRoot, readNetworkSendFile, receiveNetworkFiles, stageNetworkSendFile, type NetworkSendFile } from "./network-files.js";
 import type { AllowlistRoot } from "../files/path-safety.js";
+import { hubDeadline } from "./hub-deadline.js";
 
 export interface NetworkRequestDeps {
   db: Database.Database;
@@ -247,9 +248,8 @@ function hubRefusal(error: unknown): unknown {
 async function withHub<T>(deps: Pick<NetworkRequestDeps, "connect" | "hubTimeoutMs">, binding: NetworkBinding, token: string,
   use: (hub: HubSession) => Promise<T>): Promise<T> {
   const timeoutMs = deps.hubTimeoutMs ?? HUB_TIMEOUT_MS;
-  const deadline = new AbortController();
-  const timer = setTimeout(() => deadline.abort(), timeoutMs);
-  timer.unref?.();
+  // Counted on the wall clock too, so a machine suspended under the call ends it on resume (hub-deadline.ts).
+  const deadline = hubDeadline(timeoutMs);
   let hub: HubSession | null = null;
   try {
     hub = await (deps.connect ?? connectMcpHub)(binding.hubUrl, token, deadline.signal);
@@ -258,7 +258,7 @@ async function withHub<T>(deps: Pick<NetworkRequestDeps, "connect" | "hubTimeout
     if (deadline.signal.aborted) throw new HubError("unavailable", `The hub didn't answer within ${timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)} s` : `${timeoutMs} ms`}.`);
     throw error;
   } finally {
-    clearTimeout(timer);
+    deadline.end();
     await hub?.end();
   }
 }
