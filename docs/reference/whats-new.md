@@ -342,7 +342,7 @@ Upgrading from 0.7.x? Read [0.8.0's Before you upgrade](https://github.com/mvsch
 - An agent's address is `pod-seat@rig@location`, where the location is its machine's id, for example `dev-lead@acme@host-1a2b3c4d`. Add `@<network id>` only to name a network; crossing networks isn't supported yet.
 - The network tracks each agent by its connection, not its name. A request stays with the connection it was sent to, so someone who takes that name later never receives it.
 - From a connected seat, `rig queue create --destination <pod-seat@rig@location>` sends a network request.
-- ~~`rig whoami` and `rig network status` show the seat's address, its network and hub, why a seat is held, and whether it has read its network's standing instructions.~~ *Corrected on December 27, 2026:* `rig network status` shows all of these. `rig whoami` shows the seat's address, its network and hub, but not why a seat is held or whether it has read its standing instructions.
+- ~~`rig whoami` and `rig network status` show the seat's address, its network and hub, why a seat is held, and whether it has read its network's standing instructions.~~ *Corrected on December 27, 2026:* `rig whoami` shows the seat's address, its network and hub. `rig network status` shows whether a seat that isn't held has read its standing instructions, and why a seat is held as its `last error` once the connector's next pass records it; `rig network status --json` gives that at once, as `held`.
 - With `--host`, `rig send`, `rig capture` and `rig transcript` pass an address whose location this machine doesn't know whole to that host.
 
 ([#5186](https://github.com/mvschwarz/openrig/pull/5186), [#5221](https://github.com/mvschwarz/openrig/pull/5221))

@@ -399,10 +399,14 @@ it's first held, and its result says it goes once the input is clear.
   - messages held before this behaviour;
   - `hold`-mode messages;
   - other held reasons;
+  - a message the seat's held-message quota has no room for when it's held: it takes
+    its sender's place, as any held message does, and its result says to retry it;
   - queue wakes, which have their own retry;
   - messages from OpenRig's own senders (the daemon, `system:*` actors, watchdogs).
 - Leaving those modes (to `off`, `sends-only` or `hold`), or moving to one that holds a
-  marked message, leaves it held until a mode that lets it through is on again.
+  marked message, leaves it held until a mode that lets it through is on again. One the
+  pass already gave to the seat's hook bridge isn't held back by the change: the bridge
+  still delivers it once, or hands it back to be typed.
 - Releasing `hold` tells the seat once what was held, with `rig seat held-messages`.
   Nothing held is typed. That notice is one best-effort attempt when the release takes
   effect: a daemon restart before then, or the notice itself being held, leaves no

@@ -150,7 +150,9 @@ export function checkAbi({ nodeVersion, loadNativeAddon, openNativeDatabase, pla
       } else if (opened.code === "ERR_DLOPEN_FAILED") {
         lines = [`The native binary for ${target} in better-sqlite3`, "could not be loaded (damaged, or built for another system).",
           "", ...FIX_REINSTALL, "",
-          "On Linux, if the detail below names GLIBC, reinstalling", "won't help: this binary needs glibc 2.34 or later."];
+          "On Linux, if the detail below names a GLIBC_ version,", "reinstalling won't help: this binary needs glibc 2.34",
+          "or later. If it names GLIBCXX_, the system's C++ library", "(libstdc++) is older than this binary needs, and",
+          "reinstalling won't help either: update libstdc++."];
       } else {
         lines = ["better-sqlite3 loaded but could not open a database.", `Current: ${nodeVersion} on ${target}`, "", ...FIX_REINSTALL,
           "If that fails, use Node 22 or 24."];

@@ -997,8 +997,9 @@ repair under `$OPENRIG_HOME/state/context-repairs/<id>.json`; the id stays the s
 `GET /api/context/repairs/:id` reads one. `POST /api/context/repairs/:id/apply` (`rig context repair apply <id>`) applies it; the
 record names who asked (`by`: the seat in `X-OpenRig-Session`, which a seat's `rig` sends, or none from a person's own terminal).
 The header is how OpenRig names a caller, not authentication. When the daemon runs with `OPENRIG_AUTH_BEARER_TOKEN`, propose, apply
-and undo take a seat on this machine (`rig` run from a seat here) or that token, so a person's own terminal needs the token set;
-anything else gets HTTP 401 `unauthorized`. Without the token, nothing is refused for the header. Apply refuses a file outside the seat's
+and undo take that token, or a request from this machine whose header names a seat and no other host, as `rig` run from a seat here
+sends; the daemon doesn't check that the seat exists. A person's own terminal names no seat, so it needs the token set; anything
+else gets HTTP 401 `unauthorized`. Without the token, nothing is refused for the header. Apply refuses a file outside the seat's
 context sources, a link, a line inside a block a start rewrites, or a file that
 changed since the check read it (HTTP 409 with `changed`), writes the line, and checks the seat again (`gone`). `takesEffect`
 (and `effectAt`, `next-start` or `rig-up`, on the repair) says when the change reaches the agent: a block's source when a launch or restore (`rig up --existing`) rewrites the block, not an in-place restart; its own guidance file for

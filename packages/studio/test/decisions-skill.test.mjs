@@ -127,6 +127,10 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+// The script quotes its own path for the shell when the path needs it (decisions.mjs SELF); a test that reads a printed command
+// compares against the same quoting, so a temporary folder or a checkout path with a quote or a space reads the same.
+const shellQuoted = (p) => /[\s'"\\$`!*?[\](){}<>|&;]/.test(p) ? `'${p.replaceAll("'", "'\\''")}'` : p;
+
 test("the script runs as a program through a path with a space and through a symlink", () => {
   const src = fileURLToPath(new URL("../../daemon/assets/plugins/openrig-core/skills/decisions/scripts/decisions.mjs", import.meta.url));
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "decisions skill "));
@@ -141,7 +145,7 @@ test("the script runs as a program through a path with a space and through a sym
       const out = execFileSync(process.execPath, [p], { encoding: "utf8", env: { ...process.env, RIG_BIN: fake } });
       assert.match(out, /No work in progress/, p);
       // Its follow-up names the script by the real path node ran, through the symlink too, quoted for the shell (this one has a space).
-      assert.ok(out.includes(`\`node '${fs.realpathSync(spaced)}' show <id>\``), out);
+      assert.ok(out.includes(`\`node ${shellQuoted(fs.realpathSync(spaced))} show <id>\``), out);
     }
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
@@ -217,9 +221,9 @@ test("cite prints only its outcome; outside a seat the script says so in one lin
     const env = { ...process.env, RIG_BIN: fake };
     // This fake can't list decisions, so the status isn't confirmed: cited anyway, and said so (an unknown never stops the work).
     const out = execFileSync(process.execPath, [src, "cite", "decision-20261123-0910-db", "qitem-w"], { encoding: "utf8", env });
-    const self = out.trim().match(/^Cited decision-20261123-0910-db on qitem-w; its current status couldn't be confirmed \(the decisions couldn't be read: .*\), so check `node (\S+) show decision-20261123-0910-db` later\.$/)?.[1];
+    const self = out.trim().match(/^Cited decision-20261123-0910-db on qitem-w; its current status couldn't be confirmed \(the decisions couldn't be read: .*\), so check `node (.+) show decision-20261123-0910-db` later\.$/)?.[1];
     // The command names this script by its real path, the one the allow rules for a Claude seat name: never a placeholder.
-    assert.equal(self, fs.realpathSync(src));
+    assert.equal(self, shellQuoted(fs.realpathSync(src)));
     assert.doesNotMatch(out, /Other work is already linked/);
     let err = "";
     try { execFileSync(process.execPath, [src], { encoding: "utf8", env, stdio: ["ignore", "pipe", "pipe"] }); } catch (e) { err = String(e.stderr); }

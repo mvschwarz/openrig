@@ -1094,8 +1094,9 @@ a possible action. That part only reports, and only a complete report is printed
 one that fails, is partial or takes longer than a second prints nothing. The stop
 goes ahead either way, and `rig doctor` shows the same for seats already stopped,
 partial reports included ([edge types](edge-types.md)). Known issue: on a small,
-busy machine `rig down` may list nothing while `rig doctor` says "Not checked";
-check the seats' open rows with `rig queue list --destination <seat>`.
+busy machine `rig down` may list nothing while `rig doctor` says "Not checked".
+`rig queue list --destination <seat>` shows the open rows addressed to a seat, but
+not the ones whose return route names it, which the report also lists.
 For example, to stop starter:
 
 ```sh

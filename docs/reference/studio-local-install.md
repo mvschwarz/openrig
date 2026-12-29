@@ -29,7 +29,7 @@ Install ttyd as [its README](https://github.com/tsl0922/ttyd#installation) descr
 - on Linux with snap, `sudo snap install ttyd --classic`;
 - otherwise, a prebuilt binary from the project's [releases page](https://github.com/tsl0922/ttyd/releases).
 
-Studio finds ttyd on the PATH the daemon starts with, or at the absolute path that `STUDIO_TTYD_BIN` gives there. It checks once, when Studio starts, so after you install ttyd, start Studio again by restarting the daemon the way it runs: through its service manager if one runs it (`systemctl --user restart openrig-daemon`, or `launchctl kickstart -k gui/$(id -u)/local.openrig.daemon`), otherwise `rig daemon stop && rig daemon start` with the options it was started with, such as `--db`.
+Studio finds ttyd on the PATH the daemon starts with, or at the absolute path that `STUDIO_TTYD_BIN` gives there. It checks once, when Studio starts, so after you install ttyd, start Studio again by restarting the daemon with `rig daemon restart`, which goes through the OS service manager when one runs it (`rig daemon startup on`). A daemon no manager runs is restarted with OpenRig's configured settings, so if you started it by hand with other options, such as `--db`, use `rig daemon stop`, then `rig daemon start` with those options.
 
 ### Herdr in the browser needs ttyd and Herdr
 
