@@ -50,26 +50,12 @@ function withoutConversationKeys(tags: string[], prefix: string): string[] {
   return tags.filter((tag) => !tag.startsWith(prefix));
 }
 
-/** A handoff's tags. --tags replaces the source's tags (with --gate's added). --gate alone changes the gate, never the work: the
- *  successor keeps the source's own tags (the project, mission and slice Studio's Work counts it by) with only its gate: tags
- *  replaced, read from the source row. A source that can't be read leaves just the gate, and says so. Neither: undefined, and the
- *  daemon copies the source's tags as they are. */
-async function handoffTags(client: Pick<DaemonClient, "get">, qitemId: string, gateTags: string[], explicitTags: string[], keyPrefix: string): Promise<string[] | undefined> {
-  const dedupe = (xs: string[]) => [...new Set(xs)];
-  let base = explicitTags;
-  if (gateTags.length > 0 && explicitTags.length === 0) {
-    let kept: string[] | null = null;
-    try {
-      const src = await client.get<{ tags?: unknown }>(`/api/queue/${encodeURIComponent(qitemId)}`);
-      const raw = src.status === 200 ? src.data?.tags : undefined;
-      if (Array.isArray(raw)) kept = raw.filter((t): t is string => typeof t === "string" && !t.startsWith("gate:"));
-      else if (src.status === 200 && raw == null) kept = [];
-    } catch { kept = null; }
-    if (kept) base = kept;
-    else process.stderr.write(`warning: rig queue handoff couldn't read ${qitemId}'s tags, so the new item carries only ${gateTags.join(", ")}; give the work's project:, mission: and slice: tags with --tags if it needs them.\n`);
-  }
-  const tags = dedupe(withoutConversationKeys([...gateTags, ...base], keyPrefix));
-  return tags.length > 0 ? tags : undefined;
+/** A handoff's tags. --tags replaces the source's tags (with --gate's added). --gate alone changes the gate, never the work: it sends
+ *  the gate with keepTags, and the daemon, which holds the source row, keeps that row's own tags (the project, mission and slice
+ *  Studio's Work counts it by) with only its gate: tags replaced. Neither: no tags, and the daemon copies the source's as they are. */
+function handoffTags(gateTags: string[], explicitTags: string[], keyPrefix: string): { tags?: string[]; keepTags?: true } {
+  const tags = [...new Set(withoutConversationKeys([...gateTags, ...explicitTags], keyPrefix))];
+  return { ...(tags.length > 0 ? { tags } : {}), ...(gateTags.length > 0 && explicitTags.length === 0 ? { keepTags: true as const } : {}) };
 }
 
 /** The conversation key lives in the hook bridge script, about 60 KB of CommonJS that Node reads for its exports at every
@@ -2896,7 +2882,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
       // The new item keeps the work's return route, so it takes no conversation's key from here (only OpenRig records one).
       const keyPrefix = (await conversationKeys()).CONVERSATION_KEY_TAG_PREFIX;
       await withClient(deps, async (client) => {
-        const tags = await handoffTags(client, qitemId, gateTags, explicitTags, keyPrefix);
+        const { tags, keepTags } = handoffTags(gateTags, explicitTags, keyPrefix);
         const res = await client.post<unknown>(`/api/queue/${encodeURIComponent(qitemId)}/handoff`, {
           toSession: hostResolved.destination,
           body: resolvedBody,
@@ -2907,6 +2893,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
           priority: opts.priority,
           tier: opts.tier,
           tags,
+          ...(keepTags ? { keepTags } : {}),
           targetRepo: opts.targetRepo,
           nudge: opts.nudge,
           ...(hostResolved.hostId !== undefined ? { hostId: hostResolved.hostId } : {}),
@@ -3010,7 +2997,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
       // The new item keeps the work's return route, so it takes no conversation's key from here (only OpenRig records one).
       const keyPrefix = (await conversationKeys()).CONVERSATION_KEY_TAG_PREFIX;
       await withClient(deps, async (client) => {
-        const tags = await handoffTags(client, qitemId, gateTags, explicitTags, keyPrefix);
+        const { tags, keepTags } = handoffTags(gateTags, explicitTags, keyPrefix);
         const res = await client.post<unknown>(`/api/queue/${encodeURIComponent(qitemId)}/handoff-and-complete`, {
           toSession: hostResolved.destination,
           body: resolvedBody,
@@ -3022,6 +3009,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
           priority: opts.priority,
           tier: opts.tier,
           tags,
+          ...(keepTags ? { keepTags } : {}),
           targetRepo: opts.targetRepo,
           nudge: opts.nudge,
           ...(hostResolved.hostId !== undefined ? { hostId: hostResolved.hostId } : {}),

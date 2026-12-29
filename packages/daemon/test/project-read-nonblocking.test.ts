@@ -76,3 +76,25 @@ it("regular files and links to regular files read as before", () => {
     expect(project(listed, id)).toMatchObject({ aliases: [`${id}-old`], sourcePath: expect.stringContaining(id) });
   }
 });
+
+// the mission scanner checked a mission's SPEC.md by its path, then opened the path again,
+// so a file swapped for a FIFO between the two held the read. The child's statSync says "a regular file" for that SPEC.md (the check
+// before the swap); the read must still not wait on what it opens: that mission is unread, and the scan says it's incomplete.
+it.skipIf(process.platform === "win32")("a mission SPEC.md swapped for a FIFO after its check doesn't hold the scan: it's incomplete, not a wait", () => {
+  const ws = workspace(ws => {
+    fs.mkdirSync(path.join(ws, "alpha", "missions", "other"), { recursive: true });
+    fifo(path.join(ws, "alpha", "missions", "other", "SPEC.md"));
+  });
+  const runner = path.join(ws, "scan.mjs");
+  fs.writeFileSync(runner, `import fs from "node:fs";
+const [root, real] = process.argv.slice(2);
+const swapped = root + "/other/SPEC.md", stat = fs.statSync;
+fs.statSync = (file, opts) => stat(String(file) === swapped ? real : file, opts);
+const { inspectWorkNodeDirs } = await import(${JSON.stringify(new URL("../src/domain/current-work.ts", import.meta.url).href)});
+process.stdout.write(JSON.stringify(inspectWorkNodeDirs(root, "wanted")));`);
+  const result = spawnSync(process.execPath, ["--import", "tsx", runner, path.join(ws, "alpha", "missions"), path.join(ws, "alpha", "SPEC.md")],
+    { encoding: "utf8", timeout: 10_000 });
+  expect(result.error, "the mission scan blocked").toBeUndefined();
+  expect(result.status, result.stderr).toBe(0);
+  expect(JSON.parse(result.stdout)).toEqual({ ok: true, matches: [], incomplete: true });
+});

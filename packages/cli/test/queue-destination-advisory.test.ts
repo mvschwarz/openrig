@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { Hono } from "hono";
@@ -163,6 +164,7 @@ describe("queue create scope advisories preserve admission and output", () => {
     }
     setSelfHostId(savedHost);
     vi.restoreAllMocks();
+    syncBuiltinESMExports();   // the spies' originals back in node:fs's named exports too
     vi.unstubAllEnvs();
     process.exitCode = savedExit;
     fs.rmSync(scratch, { recursive: true, force: true });
@@ -1586,6 +1588,15 @@ describe("queue create scope advisories preserve admission and output", () => {
     const unchanged = preserveAuthored(source);
     const read = fs.readFileSync.bind(fs);
     let faults = 0;
+    // The fault comes where the scan meets the file: a read by its path, or the open a descriptor read starts with.
+    const open = fs.openSync.bind(fs);
+    vi.spyOn(fs, "openSync").mockImplementation(((...args: unknown[]) => {
+      if (String(args[0]) === file) {
+        faults++;
+        throw Object.assign(new Error("fixture extra SPEC read failed"), { code: row.code });
+      }
+      return (open as (...input: unknown[]) => unknown)(...args);
+    }) as typeof fs.openSync);
     vi.spyOn(fs, "readFileSync").mockImplementation(((...args: unknown[]) => {
       if (String(args[0]) === file) {
         faults++;
@@ -1593,6 +1604,8 @@ describe("queue create scope advisories preserve admission and output", () => {
       }
       return (read as (...input: unknown[]) => unknown)(...args);
     }) as typeof fs.readFileSync);
+    // The daemon's descriptor read takes node:fs's named exports; a spy here is on its default object, so copy it there.
+    syncBuiltinESMExports();
     const args = row.level === "mission" ? ["--mission", row.wanted] : ["--mission", "release", "--slice", row.wanted];
     const tags = row.level === "mission"
       ? ["mission:DUP.MISSION", "project:alpha"] : ["mission:release", "slice:DUP.SLICE", "project:alpha"];
@@ -1665,6 +1678,15 @@ describe("queue create scope advisories preserve admission and output", () => {
     expect(fs.statSync(file).isFile()).toBe(true);
     const read = fs.readFileSync.bind(fs);
     let faults = 0;
+    // The fault comes where the scan meets the file: a read by its path, or the open a descriptor read starts with.
+    const open = fs.openSync.bind(fs);
+    vi.spyOn(fs, "openSync").mockImplementation(((...args: unknown[]) => {
+      if (String(args[0]) === file) {
+        faults++;
+        throw Object.assign(new Error("fixture SPEC read failed"), { code: row.code });
+      }
+      return (open as (...input: unknown[]) => unknown)(...args);
+    }) as typeof fs.openSync);
     vi.spyOn(fs, "readFileSync").mockImplementation(((...args: unknown[]) => {
       if (String(args[0]) === file) {
         faults++;
@@ -1672,6 +1694,8 @@ describe("queue create scope advisories preserve admission and output", () => {
       }
       return (read as (...input: unknown[]) => unknown)(...args);
     }) as typeof fs.readFileSync);
+    // The daemon's descriptor read takes node:fs's named exports; a spy here is on its default object, so copy it there.
+    syncBuiltinESMExports();
     await create(source.app, ["--mission", row.mission, "--slice", row.slice, "--tags", "project:alpha"], true);
     committed(source, "qitem-create-contract", [`mission:${row.mission}`, `slice:${row.slice}`, "project:alpha"]);
     expect(faults).toBeGreaterThan(0);

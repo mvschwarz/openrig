@@ -43,6 +43,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type Database from "better-sqlite3";
 import { parseFrontmatter } from "./slices/slice-indexer.js";
+import { readRegularText } from "./workspace/project-catalog.js";
 import { reanchorBuiltinStartupFile } from "./builtin-startup-files.js";
 import { isRosterReadyNotice } from "./roster-ready-notice.js";
 import { queueLabelLine } from "./queue-display.js";
@@ -295,7 +296,9 @@ export function inspectWorkNodeDirs(
     } else {
       let raw: string;
       try {
-        raw = fs.readFileSync(file, "utf8");
+        // Read what was opened, never the path again: a SPEC.md swapped for a FIFO after the check above would hold a path
+        // read. readRegularText opens without blocking and refuses a descriptor that isn't a regular file.
+        raw = readRegularText(file);
       } catch (err) {
         const code = (err as NodeJS.ErrnoException)?.code;
         if (code !== "ENOENT" && code !== "ENOTDIR") incomplete = true;

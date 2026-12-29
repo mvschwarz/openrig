@@ -442,6 +442,16 @@ export function queueRoutes(opts: {
       return null;
     }
   }
+  /** A handoff sent with keepTags (`rig queue handoff --gate` alone): the gate changes, never the work. The successor takes the source
+   *  row's own tags as this daemon holds them (its project, mission and slice), with its gate: tags replaced by the given ones and no
+   *  conversation's key, so it never depends on the caller having read the source first. -> the tags to use. */
+  function keptSourceTags(c: { get: (key: string) => unknown }, qitemId: string, given: string[] | undefined): string[] | undefined {
+    const source = getRepo(c).getById(qitemId)?.tags;
+    if (!Array.isArray(source)) return given;
+    const kept = source.filter((tag) => typeof tag === "string" && !tag.startsWith("gate:") && !isConversationKeyTag(tag));
+    const tags = [...new Set([...(given ?? []), ...kept])];
+    return tags.length > 0 ? tags : undefined;
+  }
   /** Where a handoff's scope tags came from, for its advisory: the source's, when none are given or the given ones carry the
    *  source's own project:, mission: and slice: (as `--gate` alone sends them, with only the gate changed); else these tags. */
   function scopeTagSource(given: string[] | null | undefined, source: string[] | null): "inherited" | "explicit" {
@@ -3030,6 +3040,7 @@ export function queueRoutes(opts: {
       // "" / "local" = today's local transactional path, byte-identical.
       hostId?: string;
     }>().catch(() => ({} as never));
+    if ((body as { keepTags?: unknown }).keepTags === true) body.tags = keptSourceTags(c, qitemId, body.tags);
     // The new item keeps the work's issued address, so a conversation's key is kept only as for a create.
     body.tags = keptConversationKeys(c, body.tags);
     { const split = splitWholeAddress(body, "toSession"); if (split) return c.json(split, 400); }
@@ -3150,6 +3161,7 @@ export function queueRoutes(opts: {
       // OPR.0.4.6.MH3 FR-1: the out-of-band host envelope (BR-1).
       hostId?: string;
     }>().catch(() => ({} as never));
+    if ((body as { keepTags?: unknown }).keepTags === true) body.tags = keptSourceTags(c, qitemId, body.tags);
     body.tags = keptConversationKeys(c, body.tags);
     { const split = splitWholeAddress(body, "toSession"); if (split) return c.json(split, 400); }
     // P21 I3: the handoff-and-complete actor is the transport header, never body.fromSession.

@@ -3957,6 +3957,21 @@ describe("queue routes", () => {
       const h = await handed.json() as { created: { qitemId: string }; advisories?: Array<{ code: string }> };
       expect(tagsOf(h.created.qitemId)).toEqual(["mission:pottery-website", "slice:01-site", "gate:build", "project:alpha"]);
       expect((h.advisories ?? []).map((a) => a.code)).toContain("project_from_mission");
+
+      // --gate alone (keepTags): the daemon keeps the source row's own tags with only its gate replaced, from the row it holds, so
+      // the successor never depends on the caller reading the source first. Both hand-on verbs.
+      for (const verb of ["handoff", "handoff-and-complete"]) {
+        const from = await create(["slice:01-site"]);
+        db.prepare("UPDATE queue_items SET tags = ? WHERE qitem_id = ?").run(JSON.stringify(["mission:pottery-website", "slice:01-site", "gate:build"]), from.qitemId);
+        await app.request(`/api/queue/${from.qitemId}/claim`, { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "build@starter" },
+          body: JSON.stringify({ destinationSession: "build@starter" }) });
+        const kept = await app.request(`/api/queue/${from.qitemId}/${verb}`, { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "build@starter" },
+          body: JSON.stringify({ toSession: "review@starter", summary: "review v1", nudge: false, tags: ["gate:review"], keepTags: true,
+            ...(verb === "handoff-and-complete" ? { resolution: "built v1" } : {}) }) });
+        expect(kept.status, verb).toBe(201);
+        const k = await kept.json() as { created: { qitemId: string } };
+        expect(tagsOf(k.created.qitemId), verb).toEqual(["gate:review", "mission:pottery-website", "slice:01-site", "project:alpha"]);
+      }
     });
 
     // A FIFO where the inference reads (a project's root SPEC.md, or its project.yaml) never holds the write. A root source that

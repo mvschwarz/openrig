@@ -771,9 +771,9 @@ configurations, as below; do not take the pin from a cached page summary.
     latest review found. When you handed on the Advisor's task, the lead hands
     it back to you with the result: hand it on to the Advisor as step 9 says,
     under the title the person has watched on Work. When the lead's summary ends
-    "; sent to their conversation", start the body with "Already sent to their
-    conversation.", which is how the Advisor knows not to tell them again. The
-    Advisor tells the person and closes it. A close by itself reaches no one.
+    "; sent to their conversation", start the body with "Also sent to their
+    conversation.", so the Advisor can say it's there too. The Advisor tells
+    the person and closes it. A close by itself reaches no one.
     That hand-on is your whole report: the person hears it once, from the
     Advisor, so don't also tell them here, and the link below goes in the
     result you hand on. Otherwise tell them here. Work a review sent
