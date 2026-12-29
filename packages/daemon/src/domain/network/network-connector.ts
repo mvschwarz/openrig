@@ -1282,12 +1282,13 @@ export class NetworkConnectorService {
     let grace: ReturnType<typeof setTimeout> | null = null;
     if (cutoff && graceMs > 0) grace = setTimeout(() => cutoff.abort(), graceMs);
     else cutoff?.abort();
-    try {
-      await Promise.all([this.inFlight, this.removalInFlight, this.startResync, ...checks]);
-    } finally {
-      if (grace) clearTimeout(grace);
-      cutoff?.abort();
-    }
+    // A pass or removal that fails here doesn't end the step early: the others still settle, with their grace. The first
+    // failure is the step's once they all have, so the daemon's stop still records it.
+    const settled = await Promise.allSettled([this.inFlight, this.removalInFlight, this.startResync, ...checks]);
+    if (grace) clearTimeout(grace);
+    cutoff?.abort();
+    const failed = settled.find((result): result is PromiseRejectedResult => result.status === "rejected");
+    if (failed) throw failed.reason;
   }
 
   /** New work is waiting on the hub for these bindings: the same due signal as a ready result. */

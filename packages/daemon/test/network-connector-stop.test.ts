@@ -286,6 +286,44 @@ it("an answer that arrives within the grace is stored before the step ends: a re
   expect(lines.join("\n")).not.toContain(STOPPED);
 });
 
+it("a pass that fails here during the stop doesn't cut the grace short: the start's answer is still stored, and then the step reports the failure", async () => {
+  seat("dev", "a");
+  const { binding } = await connected("dev-a@lab");
+  // Its owner reconnected it, so the start's answer carries a new key: stored only if the list keeps its grace.
+  account.reconnect("con_1");
+  const release = hold();
+  // Once the stop begins, recording the pass's outcome fails here (a local write error), so its round fails.
+  let broken = false;
+  const failing = new Proxy(bindings, {
+    get(target, key) {
+      if (key === "recordError" && broken) return () => { throw new Error("disk I/O error"); };
+      const value = Reflect.get(target, key, target) as unknown;
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  let connects = 0;
+  const service = started({ bindings: failing, connect: (_url, _token, signal) => {
+    connects++;
+    // The hub never answers: the stop closes the call.
+    return new Promise<never>((_resolve, reject) => signal?.addEventListener("abort", () => reject(new Error("closed")), { once: true }));
+  } });
+  await vi.waitFor(() => { expect(account.lists).toHaveLength(2); expect(connects).toBe(1); }, WAIT);
+  broken = true;
+  const stop = service.stop();
+  const stopping = watch(stop);
+  await advance(1_000);
+  // Red before: the pass's failure ended the step at once, and the cutoff closed the start's list with it.
+  expect(stopping.settled).toBe(false);
+  expect(account.closed).toBe(0);
+  release();
+  await flush();
+  expect(stopping.settled).toBe(true);
+  await expect(stop).rejects.toThrow("disk I/O error");
+  expect(bindings.get(binding.id)).toMatchObject({ state: "active", connectionId: "con_1", credentialRevision: 1 });
+  expect(readNetworkCredential(home, binding.id, 1)).toBe("bear-2");
+  expect(lines.join("\n")).not.toContain(STOPPED);
+});
+
 it("the key the account spent on an answer still out when the grace ends is lost: the next start's list gets no key, and the binding waits in the existing words with nothing half-written", async () => {
   const { id, enrollment } = await waitingForKey();
   const release = hold();
