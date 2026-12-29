@@ -460,8 +460,11 @@ const headTpl = (/** @type {{ crumbs?: any, kicker?: string, ic?: any, title: an
 export function firstAction(model, lead) {
   /** @type {{ r: any, team: string, rig: boolean }[]} */ const leads = [];
   for (const l of model?.locations ?? []) for (const r of l.rows ?? []) {
+    // The kernel's lead by its identity (its seat's rig, pod-seat@kernel), never by a location's display name: "Talk to Advisor" whatever
+    // its location is called ("Kernel (Manager)", or an older name). Any other lead's row as before (its rig, else its team's name).
     // A team with its own name is "your Build and check team"; only a bare rig name reads as "the starter rig".
-    if (lead && r.id === lead && !r.net) leads.push({ r, team: String(r.rigLabel || r.rig || l.team || l.name || ""), rig: !!r.rig && !r.rigLabel });
+    const rig = String(r.rig || (String(r.id ?? "").split("@")[1] === KERNEL_RIG ? KERNEL_RIG : ""));
+    if (lead && r.id === lead && !r.net) leads.push({ r, team: String(r.rigLabel || rig || l.team || l.name || ""), rig: !!rig && !r.rigLabel });
   }
   if (!leads.length) return { kind: "add" };
   const t = (/** @type {any} */ x) => { const v = Date.parse(x ?? ""); return Number.isFinite(v) ? v : -Infinity; };

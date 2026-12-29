@@ -20,7 +20,7 @@ import { stripVTControlCharacters as stripVT } from "node:util";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { resolveFileReference } from "./file-reference.mjs";
 import { HOST_ID as MACHINE_ID, machineRootOf } from "./places/machinefiles.mjs";   // a paired machine's id and shared-folder id: one rule
-import { splitRosterName } from "../web/places/agents/names.mjs";
+import { splitRosterName, listedName } from "../web/places/agents/names.mjs";
 import { shownAddress } from "../web/places/agents/address.mjs";
 import { isNotSignedInBanner } from "../web/places/agents/signin-banner.mjs";
 import { displaySummary } from "./places/lib/items.mjs";
@@ -3144,7 +3144,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           ...(cfg.hiddenPeople?.length ? { hiddenPeople: [...cfg.hiddenPeople] } : {}) };
         // A network agent's listed name for Work's titles, never its address. With the connection Core's row records (its requester's or
         // its recipient's): that agent's, wherever its address is now, never whoever holds the row's address since.
-        const netName = (session, connection) => { try { const n = net?.nameFor?.(session, connection); return typeof n === "string" && n ? splitRosterName(n).name || n : null; } catch { return null; } };
+        const netName = (session, connection) => { try { const n = net?.nameFor?.(session, connection); return typeof n === "string" && n ? listedName(n, session) : null; } catch { return null; } };
         // A network agent's id in the network module, so a page can say which machine a same-named agent runs on: by the row's connection
         // when it records one (idFor; a module without it names none, never the address's holder), else by its address (matchSeats).
         const netId = (session, connection) => { try {
@@ -3215,7 +3215,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           return json(res, 200, { sent: (r?.sent ?? []).map((x) => ({ id: String(x.id), agentId: typeof x.agentId === "string" && x.agentId ? x.agentId : null,
             // The agent's address where it is now (a listed one), for the name's tooltip.
             ...(x.agentId && shownAddress(x.agentAddress) ? { agentAddress: x.agentAddress } : {}),
-            agentName: splitRosterName(String(x.agentName ?? "")).name || String(x.agentName ?? ""), agentApp: typeof x.agentApp === "string" && x.agentApp ? x.agentApp : null,
+            agentName: listedName(x.agentName, x.agentAddress), agentApp: typeof x.agentApp === "string" && x.agentApp ? x.agentApp : null,
             summary: typeof x.summary === "string" && x.summary ? x.summary : null, state: String(x.state ?? ""), at: String(x.at ?? ""), claimedAt: iso(x.claimedAt), answeredAt: iso(x.answeredAt), closureReason: typeof x.closureReason === "string" && /^[a-z_]{1,40}$/.test(x.closureReason) ? x.closureReason : null,
             ...(x.summaryTruncated === true ? { summaryTruncated: true } : {}),   // the summary was really cut
             // Named by its address alone (a row from before rows carried the agent's connection): its agentName says so too.
