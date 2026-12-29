@@ -208,6 +208,9 @@ export function agentOf(n, machineId) {
     lastActivity: [n.lastActivityAt, n.lastActivity].find((v) => typeof v === "string" && !Number.isNaN(Date.parse(v))) ?? null };
 }
 
+/** The mark on a machine list whose read went wrong (a symbol, so it never reaches a page's JSON). */
+const LIST_FAILED = Symbol("list read failed");
+
 export function createMachines({ now = Date.now, keepFile = null } = {}) {
   let list = null, listFlight = null;
   const byMachine = new Map(), flights = new Map(), nameTried = new Map();   // nameTried: when names() last started a background read
@@ -262,8 +265,9 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     if (list && now() - list.at < LIST_MS) return list.value;
     return (listFlight ??= (async () => {
       const r = await daemon("/api/hosts").catch(() => ({ status: 0, body: null }));
-      // A failed read isn't kept: the next one asks again. The machines last listed still answer their own agents' reads (below).
-      if (r.status !== 200 || !Array.isArray(r.body?.hosts)) return { machines: [], why: WORDS.list };
+      // A failed read isn't kept: the next one asks again. The machines last listed still answer their own agents' reads (below). LIST_FAILED
+      // (never sent to a page): the read went wrong (anything but a Core with no list, 404), so a count built on it isn't a sure one.
+      if (r.status !== 200 || !Array.isArray(r.body?.hosts)) return { machines: [], why: WORDS.list, ...(r.status === 404 ? {} : { [LIST_FAILED]: true }) };
       // Only http entries and machines that dial in: Core's read-through refuses an SSH-declared host. 'local' is Core's own name for this machine,
       // and an entry Core marks self: true is this machine too (a registry entry that names its own daemon): it's listed once, as this machine.
       const seen = new Set(), seenAt = new Set(), out = [];
@@ -274,8 +278,10 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
         // Core's own name for the machine (hosts[].name, its configured name, else its hostname, else its rig; null when unknown),
         // first; then the entry note; then the tree's fallback (names.mjs pairedNameOf) where a page needs one. Two Cores on one box
         // share a hostname: they're told apart below.
-        // A Core name that's only the entry's own id (Core fell back to it) is no name: the note's name wins then (a machine
-        // read "Unnamed machine" though its note named it).
+        // machine-name.js (host.name, then hostname, then a single rig, then null) never falls back to the entry's id, so a
+        // Core-reported name equal to it is a real name (#5104) - reported, not necessarily Core's own: the network directory
+        // can fill the name in too. On that collision the entry note still wins when one is written - an explicit display name
+        // beats a name that only mirrors the id; with no note the Core-reported name itself shows (named, below).
         const coreName = typeof h.name === "string" ? h.name.replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, 60) : "";
         const name = coreName && coreName !== h.id ? coreName : nameOf(h.notes) ?? (coreName || null);
         // The same Core added twice (one address under two entries) is one machine: listed once, under its first entry.
@@ -285,7 +291,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
         const link = h.transport === "reverse" && ["connected", "down", "refused", "never-connected"].includes(h.link?.state) ? { link: h.link.state } : {};
         if (h.transport === "reverse") given.add(h.id); else given.delete(h.id);
         const shown = nameFor({ id: h.id, name: name ?? undefined, unnamed: !name }, byMachine.get(h.id)?.value.agents, !!name);
-        const named = given.has(h.id) || shown !== h.id;
+        const named = given.has(h.id) || !!name || shown !== h.id;
         const ssh = sshOf(h.notes);
         seen.add(h.id); out.push({ id: h.id, name: named ? shown : UNNAMED_MACHINE, ...(named ? {} : { unnamed: true }), reach: h.status === "reachable" || h.status === "unreachable" ? h.status : "unknown", ...(page ? { page } : {}), ...(ssh ? { ssh } : {}), ...terminalOf(h), ...link,
           // The machine's own id as its network's directory names it (Core's machineId: the id it declared, learned or reports over its
@@ -386,10 +392,12 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       nameTried.set(m.id, now()); agents(daemon, m.id).catch(() => {});
     }
     // Every machine by the name its pages use (names.mjs pairedNameOf: Core's or the note's, else its one rig as last read, else its id),
-    // so Needs you's "on <machine>" matches the tree.
+    // so Needs you's "on <machine>" matches the tree. The card's rule applies here too (#5104): a machine the card names - a
+    // Core-reported name equal to the entry's id among them - is named, never "Unnamed machine" beside its named card.
     // The bare id isn't a name to show here (a notice says "One of your machines…" instead), so a machine with neither a name nor one known
     // rig is left out, as before.
-    return new Map((list?.value.machines ?? []).map((m) => [m.id, nameFor(m, byMachine.get(m.id)?.value.agents)]).filter(([id, n]) => n !== id || given.has(id)));
+    return new Map((list?.value.machines ?? []).map((m) => [m, nameFor(m, byMachine.get(m.id)?.value.agents)])
+      .filter(([m, n]) => n !== m.id || given.has(m.id) || !m.unnamed).map(([m, n]) => [m.id, n]));
   };
   handle.agents = agents;
   // A paired machine's Terminal (host.mjs: its info route and terminalUpgrade): the machine as home's registry lists it now, with Core's
@@ -419,6 +427,8 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
   handle.useKeepFile = useKeepFile;
   // Needs you's conditions (team recovery, host.mjs recoveryFor) read the same kept list and agents, never a second read path.
   handle.machinesOf = machines; handle.agentsOf = agents;
+  /** Whether a list machinesOf answered came from a read that went wrong (team recovery's unread), not a Core with no list. @param {any} v */
+  handle.listFailed = (v) => v?.[LIST_FAILED] === true;
   return handle;
 }
 

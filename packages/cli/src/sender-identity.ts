@@ -2,6 +2,7 @@ import { readOpenRigEnv } from "./openrig-compat.js";
 import { execFileSync } from "node:child_process";
 import type Database from "better-sqlite3";
 import { openLocalDbReadonly } from "./local-db.js";
+import { callerOwnsPane, tmuxPanePid } from "./caller-pane.js";
 
 export type TmuxIdentityReader = (pane: string, option: string) => string | undefined;
 
@@ -70,7 +71,8 @@ export function resolveSenderSession(
   const pane = process.env.TMUX_PANE?.trim();
   if (!pane) return undefined;
   if (paneSeat?.pane === pane && paneSeat.tmuxReader === tmuxReader && paneSeat.isBound === isBound) return paneSeat.session;
-  const session = boundPaneSeat(pane, tmuxReader, isBound);
+  // Only the caller's own pane: without TMUX, the default server's pane with this id may be another, bound seat.
+  const session = callerOwnsPane(pane, { panePid: tmuxPanePid }) ? boundPaneSeat(pane, tmuxReader, isBound) : undefined;
   paneSeat = { pane, tmuxReader, isBound, session };
   return session;
 }

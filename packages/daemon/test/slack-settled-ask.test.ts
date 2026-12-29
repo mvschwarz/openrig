@@ -149,6 +149,37 @@ describe("posted asks follow settlement outside Slack", () => {
     expect(repo.listTransitions(item.qitemId).some((transition) => transition.transitionNote === note)).toBe(true);
   });
 
+  it("bounds the settled fallback text when the status and a long original fallback don't fit together", async () => {
+    const item = await postAsk();
+    // A fallback that fit when posted, near the post-time budget.
+    messages[0]!.text = "&lt;" + "brief ".repeat(640) + messages[0]!.text;
+    const original = messages[0]!.text;
+    repo.update({ qitemId: item.qitemId, actorSession: "author@rig", state: "done",
+      closureReason: "no-follow-on", transitionNote: "Closed after review. ".repeat(45) });
+    await vi.waitFor(() => expect(updates).toHaveLength(1));
+    const text = String(updates[0]!.text);
+    const blocks = updates[0]!.blocks as Array<{ block_id?: string; elements?: Array<{ text: string }> }>;
+    const status = blocks.find((block) => block.block_id === "or-settled")!.elements![0]!.text;
+    expect(text.length).toBeLessThanOrEqual(3900);
+    expect(text.startsWith(status + "\n&lt;brief brief")).toBe(true);
+    expect(text.endsWith("…")).toBe(true);
+    expect(original.startsWith(text.slice(status.length + 1, -1))).toBe(true);
+  });
+
+  it("doesn't retry an edit Slack refused as msg_too_long until a restart", async () => {
+    const item = await postAsk();
+    apiHook = (method) => method === "chat.update" ? response({ ok: false, error: "msg_too_long" }) : undefined;
+    repo.update({ qitemId: item.qitemId, actorSession: "author@rig", state: "done", closureReason: "no-follow-on" });
+    await vi.waitFor(() => expect(logs.join("\n")).toContain("msg_too_long"));
+    const edits = () => methods.filter((m) => m === "chat.update").length;
+    repo.update({ qitemId: item.qitemId, actorSession: "author@rig", transitionNote: "Follow-up note." });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(edits()).toBe(1);
+    expect(wire.status?.()).toMatchObject({ settlement: { pending: 0 } });
+    wire.stop(); apiHook = undefined; start();
+    await vi.waitFor(() => expect(updates).toHaveLength(1));
+  });
+
   it("labels a done denial as Denied while retaining its stored closure reason", async () => {
     const item = await postAsk();
     repo.update({ qitemId: item.qitemId, actorSession: human, state: "done", closureReason: "denied" });
@@ -547,6 +578,49 @@ describe("posted asks follow settlement outside Slack", () => {
     await vi.waitFor(() => expect(updates).toHaveLength(1));
     expect(messages[0]!.text).not.toContain("Reply in this thread after this question");
     expect(postCount).toBe(1);
+  });
+
+  // A row parked on a person and moved to another seat still waiting on that person (a seat move, or a network binding's
+  // carry) still asks them the same question, and their answer still resumes it. Red before: the move settled the card as
+  // Handled and took its answer hints away while the question was still open.
+  it("keeps a person's park open when its row moves to another seat still waiting on that person, and settles it once their answer resumes the row there", async () => {
+    const item = await repo.create({ sourceSession: "author@rig", destinationSession: "worker@rig", summary: "Work", body: "Work", nudge: false });
+    repo.update({ qitemId: item.qitemId, actorSession: "worker@rig", state: "blocked", blockedOn: human,
+      summary: "May I proceed?", evidenceRef: "https://example.com/proof" });
+    const ports = makeQueuePorts(repo, { loadHumanRegistry: () => registry });
+    const [alert] = await ports.listHumanAlerts({});
+    expect(wire.dispatcher.dispatch("post_message", human, alert)).toMatchObject({ ok: true });
+    await vi.waitFor(() => expect(repo.currentHumanRequiredEpisode(item.qitemId)?.receipt?.messageTs).toBe("1.000001"));
+    repo.routeToFallbackKeepingWait(item.qitemId, "worker-two@rig", "moved with its seat", { expectState: "blocked" });
+    await new Promise((r) => setTimeout(r, 25));
+    expect(updates).toHaveLength(0);
+    expect(messages[0]!.text).toContain("Reply in this thread after this question");
+    expect(await ports.listHumanAlerts({})).toEqual([]);
+    const contract = new MissionControlWriteContract({ db, eventBus: bus, queueRepo: repo, actionLog: new MissionControlActionLog(db) });
+    expect(await makeHumanReplyResolver(repo, contract)({ qitemId: item.qitemId, actorSession: human, decision: "Go ahead.",
+      messageTs: "2.000001", typedReply: true })).toBe("resolved");
+    expect(repo.getById(item.qitemId)).toMatchObject({ state: "in-progress", destinationSession: "worker-two@rig" });
+    await vi.waitFor(() => expect(updates).toHaveLength(1));
+    expect(messages[0]!.text).toMatch(/^Answered/);
+    expect(postCount).toBe(1);
+  });
+
+  // A reroute that leaves the row with a person moved the work on. The reserved human seat counts as a person, as the queue
+  // reads one, even when no registered entity has its name. Red before: only a registered entity counted, so the card stayed open.
+  it("settles a person's park as Handled when its row is rerouted to the reserved human seat, human@kernel, which no registered entity names", async () => {
+    const item = await repo.create({ sourceSession: "author@rig", destinationSession: "worker@rig", summary: "Work", body: "Work", nudge: false });
+    repo.update({ qitemId: item.qitemId, actorSession: "worker@rig", state: "blocked", blockedOn: human,
+      summary: "May I proceed?", evidenceRef: "https://example.com/proof" });
+    const ports = makeQueuePorts(repo, { loadHumanRegistry: () => registry });
+    const [alert] = await ports.listHumanAlerts({});
+    expect(wire.dispatcher.dispatch("post_message", human, alert)).toMatchObject({ ok: true });
+    await vi.waitFor(() => expect(repo.currentHumanRequiredEpisode(item.qitemId)?.receipt?.messageTs).toBe("1.000001"));
+    expect(registry.entities.some((entity) => entity.entityId === "human")).toBe(false);
+    repo.routeToFallbackKeepingWait(item.qitemId, "human@kernel", "moved to the operator", { expectState: "blocked" });
+    // A restart revisits every posted ask, so the card is read with the reroute in place.
+    wire.stop(); start();
+    await vi.waitFor(() => expect(updates).toHaveLength(1));
+    expect(messages[0]!.text).toMatch(/^Handled/);
   });
 
   it("does not let six permanent read failures starve an ordinary primary", async () => {

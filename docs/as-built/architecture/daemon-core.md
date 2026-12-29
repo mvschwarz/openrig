@@ -9,8 +9,8 @@ applies-when: |
   graph, the SQLite schema/migration set, or the route-mount surface.
 siblings: [coordination-primitive.md, agent-spec-and-startup.md, lifecycle-snapshot-restore.md]
 prerequisite-reads: [../README.md]
-last-verified-against-source: e8f0ab340db773392ec8be75b072d1c0f3068a50
-last-updated: 2026-10-08
+last-verified-against-source: e3172a4d1bce3599dba6d0d054204818b94a617a
+last-updated: 2026-12-24
 ---
 
 # Daemon Core — Wiring, DB, Migrations, Startup
@@ -20,7 +20,7 @@ OpenRig is a local control plane for multi-agent coding topologies. The daemon
 (`@openrig/cli`), the terminal UI (`@openrig/tui`), the web UI (`@openrig/ui`)
 and the MCP server all sit on top of.
 
-> Verified against source at main `e8f0ab340db773392ec8be75b072d1c0f3068a50`. Each count below sits beside the
+> Verified against source at main `e3172a4d1bce3599dba6d0d054204818b94a617a`. Each count below sits beside the
 > command that produces it; run the command from the repository root to refresh
 > it.
 
@@ -29,7 +29,7 @@ and the MCP server all sit on top of.
 For what OpenRig is and how its packages fit together, read `ARCHITECTURE.md` at
 the repository root. This module covers the daemon's own wiring.
 
-### Source footprint at `e8f0ab340db773392ec8be75b072d1c0f3068a50`
+### Source footprint at `e3172a4d1bce3599dba6d0d054204818b94a617a`
 
 The footprint counts use non-test TypeScript files under each package's `src/`
 (tests live in separate `packages/*/test/` directories):
@@ -37,29 +37,30 @@ The footprint counts use non-test TypeScript files under each package's `src/`
 
 | Metric | Count | Directory or command |
 |---|---|---|
-| All packages | **1205** | `packages/*/src` |
-| Daemon | **660** (**431** under `domain/`, **29** under `adapters/`) | `packages/daemon/src`, `…/src/domain`, `…/src/adapters` |
-| CLI | **174** | `packages/cli/src` |
-| Web UI | **304** | `packages/ui/src` |
-| TUI | **67** | `packages/tui/src` |
-| Database migrations | **96** (`001_core_schema.ts` … `097_thread_part_map.ts`; no `093`) | `git ls-files packages/daemon/src/db/migrations \| wc -l` |
-| Files in `routes/` | **68**, of which **65** create a Hono router | `git ls-files packages/daemon/src/routes \| wc -l`; `git grep -l 'new Hono' -- packages/daemon/src/routes \| wc -l` |
-| `app.route(...)` mounts in `server.ts` | **69** | `grep -c 'app.route(' packages/daemon/src/server.ts` |
-| Top-level `rig` commands | **87** | `grep -c 'program.addCommand(' packages/cli/src/index.ts` |
-| MCP tools | **18**, all named `rig_*` | `grep -c 'server.tool(' packages/cli/src/mcp-server.ts` |
-| Runtime adapter classes | **5**: Claude Code, Codex, Pi, Stub, Terminal | `git grep -l 'implements RuntimeAdapter' packages/daemon/src \| wc -l` |
+| All packages | **1938** | `packages/*/src` |
+| Daemon | **1282** (**794** under `domain/`, **66** under `adapters/`) | `packages/daemon/src`, `…/src/domain`, `…/src/adapters` |
+| CLI | **253** | `packages/cli/src` |
+| Web UI | **312** | `packages/ui/src` |
+| TUI | **80** | `packages/tui/src` |
+| Database migrations | **264** (`001_core_schema.ts` … `239_queue_item_close_evidence.ts`; some numbers unused, some shared by several files) | `git ls-files packages/daemon/src/db/migrations \| wc -l` |
+| Files in `routes/` | **81**, of which **74** create a Hono router | `git ls-files packages/daemon/src/routes \| wc -l`; `git grep -l 'new Hono' -- packages/daemon/src/routes \| wc -l` |
+| `app.route(...)` mounts in `server.ts` | **79** (78 in `createApp`, 1 in `createGuestActivityApp`) | `grep -c 'app.route(' packages/daemon/src/server.ts` |
+| Top-level `rig` commands | **96** | `grep -c 'program.addCommand(' packages/cli/src/index.ts` |
+| MCP tools | **44**, all named `rig_*` | `grep -c 'server.registerTool(' packages/cli/src/mcp-server.ts` |
+| Runtime adapter classes | **7**: Claude Code, Codex, community harness, Oh My Pi TUI, Pi, Stub, Terminal | `git grep -l 'implements RuntimeAdapter' packages/daemon/src \| wc -l` |
 
 `OmpRuntimeAdapter` (Oh My Pi) extends `PiRuntimeAdapter`, so the daemon wires
-six runtime keys — `claude-code`, `codex`, `pi`, `omp`, `stub`, `terminal`
-(`startup.ts:989`).
+seven built-in runtime keys — `claude-code`, `codex`, `pi`, `omp`, `omp-tui`, `stub`, `terminal`
+(`startup.ts:1755`–`1764`); `withCommunityHarnessResolver` supplies an adapter for each installed
+community harness preset (`adapters/community-harness-runtime-adapter.ts:420`).
 
 ### The stack
 
 ```text
-CLI (87 top-level commands) / TUI / web UI / MCP (24 tools)
+CLI (96 top-level commands) / TUI / web UI / MCP (44 tools)
       |
       v
-Hono daemon routes (69 app.route() mounts + direct handlers for /healthz,
+Hono daemon routes (79 app.route() mounts + direct handlers for /healthz,
                     spec export, unknown /api paths and the static UI)
       |
       +-- rigspec routes (pod-aware and legacy spec formats)
@@ -73,11 +74,11 @@ Hono daemon routes (69 app.route() mounts + direct handlers for /healthz,
       +-- coordination routes (stream / queue / workflow / mission control)
       |
       v
-Framework-free domain services (431 files under packages/daemon/src/domain)
+Framework-free domain services (794 files under packages/daemon/src/domain)
       |
-      +-- SQLite state (96 migrations)
+      +-- SQLite state (264 migrations)
       +-- tmux / cmux / resume adapters
-      +-- runtime adapters (Claude Code / Codex / Pi / Oh My Pi / Stub / Terminal)
+      +-- runtime adapters (Claude Code / Codex / Pi / Oh My Pi / Oh My Pi TUI / Stub / Terminal / community harnesses)
       +-- rig environment services (compose adapter, service readiness, orchestrator)
       +-- transport / transcript / chat / ask layers
       +-- whoami identity service (including context usage)
@@ -88,12 +89,12 @@ handoff → inspect/attach → work → repeat`.
 
 ## 2. Database schema
 
-The migrations live in `packages/daemon/src/db/migrations/` (96 files,
-`001_core_schema.ts` … `097_thread_part_map.ts`, with no `093`).
+The migrations live in `packages/daemon/src/db/migrations/` (264 files,
+`001_core_schema.ts` … `239_queue_item_close_evidence.ts`; some numbers are unused and some are shared by several files).
 `ALL_MIGRATIONS` (`packages/daemon/src/db/all-migrations.ts`) is every file there, found when the module loads, and `createDaemon`
-applies them with `migrate(db, ALL_MIGRATIONS)` (`startup.ts:298`). `migrate.ts`
-sorts them by name (`:29`) and records each applied name in `schema_migrations`
-(`:15`).
+applies them with `migrate(db, ALL_MIGRATIONS)` (`startup.ts:422`). `migrate.ts`
+sorts them by name (`:58`) and records each applied name in `schema_migrations`
+(`:38`).
 
 ### Core state tables
 
@@ -138,11 +139,11 @@ in `003_events.ts`, `snapshots` (serialized rig state) in `004_snapshots.ts`, an
 - `040_workflow_specs_diagnostic.ts` — `ALTER TABLE workflow_specs ADD COLUMN`
   for parser/validator diagnostics (no new table).
 
-Migrations `041`–`092` and `094`–`097` continue in the same directory; list them with
+Migrations from `041` on continue in the same directory, up to `239`; list them with
 `git ls-files packages/daemon/src/db/migrations`. `095_rig_non_interruptive.ts` adds
 `rigs.non_interruptive` (0 or 1, default 0), the saved per-rig choice behind
 `rig up --non-interruptive`; `096_rig_install_root.ts` adds `rigs.install_root`, the rig's
-bundle materialization folder (`rig-repository.ts:169`). The newest, `097_thread_part_map.ts`,
+bundle materialization folder (`rig-repository.ts:446`). `097_thread_part_map.ts`
 adds `thread_part_map`, which maps each message OpenRig posts into an ask's Slack thread to
 that ask and its seat.
 
@@ -154,82 +155,86 @@ The package, bootstrap and discovery tables remain: `packages`
 
 ## 3. Route-mount surface
 
-`createApp(deps)` (`packages/daemon/src/server.ts:442`) mounts **69**
-`app.route()` route groups (`server.ts:723`–`839`) plus direct handlers:
-`GET /healthz` (`:664`), `GET /api/rigs/:rigId/spec` (`handleExportYaml`,
-`:735`), `GET /api/rigs/:rigId/spec.json` (`handleExportJson`, `:736`), a JSON
-`404 not_found` for any other `/api/*` path (`:844`), and the static/deep-link
-`app.get("*")` catch-all (`:853`).
+`createApp(deps)` (`packages/daemon/src/server.ts:576`) mounts **78**
+`app.route()` route groups (`server.ts:958`–`1131`) plus direct handlers:
+`GET /healthz` (`:869`), `POST /api/studio/extensions/:kind/:id/disable` (`:959`), the
+`GET /api/operations/capabilities`, `/api/team-operations/capabilities` and
+`/api/member-connection/capabilities` reads (`:977`–`981`), `GET /api/rigs/:rigId/spec` (`handleExportYaml`,
+`:997`), `GET /api/rigs/:rigId/spec.json` (`handleExportJson`, `:998`), a JSON
+`404 not_found` for any other `/api/*` path (`:1136`), and the static/deep-link
+`app.get("*")` catch-all (`:1146`).
 
-The 69 is the count of `app.route(` lines in `server.ts`; `packages/daemon/src/routes/`
-has 68 files, 65 of which create a Hono router.
+`server.ts` has 79 `app.route(` lines (one is `createGuestActivityApp`'s, `:572`); `packages/daemon/src/routes/`
+has 81 files, 74 of which create a Hono router.
 
 Mount families include the rig, session and spec routes plus the coordination
-routes (`/api/stream` `server.ts:783`, `/api/queue` `:784`, `/api/workflow`
-`:789`, `missionControlRoutes(...)` `:792`), `/api/seat` (`:781`, the seat
+routes (`/api/stream` `server.ts:1057`, `/api/queue` `:1058`, `/api/workflow`
+`:1065`, `missionControlRoutes(...)` `:1072`), `/api/seat` (`:1054`, the seat
 lifecycle verbs such as handover, launch, continue, stop and the typing guard),
-`/api/startup` (`:747`), `/api/terminal` (`:809`), `/api/telemetry` (`:822`),
-`/api/health-summary` (`:829`), `/api/rigs/:rigId/env` (`:835`) and
-`/api/restore-check` (`:836`). List every mount with
+`/api/startup` (`:1010`), `/api/terminal` (`:1094`), `/api/telemetry` (`:1107`),
+`/api/health-summary` (`:1114`), `/api/rigs/:rigId/env` (`:1127`) and
+`/api/restore-check` (`:1128`). List every mount with
 `grep -n 'app.route(' packages/daemon/src/server.ts`.
 
 Before the routes, `createApp` installs middleware in this order: the request-phase
-observer (`:497`), JSON body-parse error tracking, which turns a malformed body into
-`400 invalid_json` (`:499`), dependency injection, route timing, slow-operation
-recording, the browser boundary on `/api/*` (`:647`, Host and Origin checks; see
-`OPENRIG_ALLOWED_HOSTS` and `OPENRIG_ALLOWED_ORIGINS`), and host read-through.
+observer (`:654`), JSON body-parse error tracking, which turns a malformed body into
+`400 invalid_json` (`:656`), dependency injection, route timing, slow-operation
+recording, mutation tracing, the reverse-channel context (when a reverse hub exists), the browser
+boundary on `/api/*` (`:852`, Host and Origin checks; see
+`OPENRIG_ALLOWED_HOSTS` and `OPENRIG_ALLOWED_ORIGINS`), and host read-through (`:867`).
 
-`createAppWithWebSocket(deps)` (`server.ts:1049`) sets `enableNodeWebSocket` and
+`createAppWithWebSocket(deps)` (`server.ts:1232`) sets `enableNodeWebSocket` and
 calls `createApp`, which registers the terminal WebSocket (`registerTerminalWs`,
-`server.ts:898`) whether or not the web UI is enabled: `ui.enabled` controls only
+`server.ts:1023`) whether or not the web UI is enabled: `ui.enabled` controls only
 the web UI's pages and assets. The terminal route keeps its bearer check
 (`terminalAuthMiddleware`) behind the `/api` browser boundary.
 
 ## 4. Startup sequence (`createDaemon`)
 
-`createDaemon(opts?)` is `packages/daemon/src/startup.ts:287` (async, returns
-`DaemonResult`). It returns `{ app, db, deps, contextMonitor, eventLoopMonitor,
-injectWebSocket }` (`startup.ts:2506`). In source order, it:
+`createDaemon(opts?)` is `packages/daemon/src/startup.ts:399` (async, returns
+`DaemonResult`). It returns `{ app, db, deps, contextMonitor, eventLoopMonitor, injectWebSocket,
+closeWebSocketConnections, closeTerminalSessions, wakeRecovery, walCheckpointer, providerCredentialNames }`
+(`startup.ts:3797`). In source order, it:
 
-1. Opens SQLite and applies all 96 migrations (`migrate(db, ALL_MIGRATIONS)`,
-   `startup.ts:298`).
-2. Constructs the coordination stores early: `StreamStore` (`:330`),
-   `QueueRepository` (`:428`) and `OutboxHandler` (`:443`).
-3. Constructs `TranscriptStore` (`:555`) and the rig environment services
-   `ComposeServicesAdapter` and `ServiceOrchestrator` (`:644`–`645`).
-4. Constructs `StartupOrchestrator` (`:776`) and the runtime adapters:
-   `ClaudeCodeAdapter` (`:778`), `CodexRuntimeAdapter` (`:779`),
-   `PiRuntimeAdapter` (`:782`), `OmpRuntimeAdapter` (`:783`) and
-   `StubRuntimeAdapter` (`:788`); the terminal adapter is created inline in the
-   runtime adapter maps (`:989`, `:1259`).
-5. Constructs `PodRigInstantiator` (`:985`), `PodBundleSourceResolver` (`:1014`)
-   and `BootstrapOrchestrator` (`:1016`).
-6. Constructs `ContextUsageStore` (`:1095`), `ResumeMetadataRefresher`
-   (`:1129`), `SpecReviewService` (`:1154`) and `WhoamiService` (`:1157`).
-7. Builds `AppDeps` (`const deps: AppDeps`, `:1191`). `SessionTransport`
-   (`:1262`), `ChatRepository` (`:1296`), `InboxHandler` (`:1300`), `AskService`
-   (`:1349`) and `SpecLibraryService` (`:1387`) are constructed inside that
+1. Opens SQLite and applies all 264 migrations (`migrate(db, ALL_MIGRATIONS)`,
+   `startup.ts:422`).
+2. Constructs the coordination stores early: `StreamStore` (`:469`),
+   `QueueRepository` (`:631`) and `OutboxHandler` (`:657`).
+3. Constructs `TranscriptStore` (`:902`) and the rig environment services
+   `ComposeServicesAdapter` and `ServiceOrchestrator` (`:1186`–`1187`).
+4. Constructs `StartupOrchestrator` (`:1393`) and the runtime adapters:
+   `ClaudeCodeAdapter` (`:1438`), `CodexRuntimeAdapter` (`:1440`),
+   `PiRuntimeAdapter` (`:1459`), `OmpRuntimeAdapter` (`:1460`), `OmpTuiRuntimeAdapter` (`:1461`) and
+   `StubRuntimeAdapter` (`:1473`); the terminal adapter is created inline in the
+   runtime adapter maps (`:1663`, `:1762`).
+5. Constructs `PodRigInstantiator` (`:1656`), `PodBundleSourceResolver` (`:1721`)
+   and `BootstrapOrchestrator` (`:1723`).
+6. Constructs `ContextUsageStore` (`:1869`), `ResumeMetadataRefresher`
+   (`:1955`), `SpecReviewService` (`:1986`) and `WhoamiService` (`:1989`).
+7. Builds `AppDeps` (`const deps: AppDeps`, `:2036`). `SessionTransport`
+   (`:2141`), `ChatRepository` (`:2193`), `InboxHandler` (`:2205`), `AskService`
+   (`:2252`) and `SpecLibraryService` (`:2292`) are constructed inside that
    object literal. `InboxHandler` receives the same queue repository instance
    (`queueRepoInstance`) that serves `/api/queue`, so absorbed inbox items and the
    queue route write to one store.
-8. Constructs `ContextMonitor` (`:2407`), then assigns later fields onto `deps`
-   (among them the terminal service, the request-phase observer and the gateway
-   subsystem).
-9. Calls `createAppWithWebSocket(deps)` (`startup.ts:2504`) to mount the full
+8. Assigns later fields onto `deps` (among them the terminal service, `:2783`), constructs
+   `ContextMonitor` (`:3619`), then assigns more (among them the request-phase observer, `:3700`,
+   and the gateway subsystem, `:3744`).
+9. Calls `createAppWithWebSocket(deps)` (`startup.ts:3760`) to mount the full
    route tree.
 
 Node inventory is a set of functions (`getNodeInventory` and friends in
 `domain/node-inventory.ts`), imported where needed rather than constructed at
 startup.
 
-The daemon entrypoint `packages/daemon/src/index.ts:306` calls
+The daemon entrypoint `packages/daemon/src/index.ts:475` calls
 `createDaemon({ dbPath, bearerToken, terminalBearerToken, … })`.
 
 ## 5. Test files
 
-A static count of tracked test files at `e8f0ab340db773392ec8be75b072d1c0f3068a50` (no pass counts are claimed
-here; CI runs the suites in `.github/workflows/tests.yml`): daemon **927**,
-CLI **261**, web UI **198**, TUI **105**
+A static count of tracked test files at `e3172a4d1bce3599dba6d0d054204818b94a617a` (no pass counts are claimed
+here; CI runs the suites in `.github/workflows/tests.yml`): daemon **2010**,
+CLI **516**, web UI **211**, TUI **147**
 (`git ls-files 'packages/<package>/**/*.test.ts' 'packages/<package>/**/*.test.tsx' | wc -l`).
 
 ## See also
