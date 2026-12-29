@@ -17,8 +17,13 @@ export interface CodexToolHookHandler { type: "command"; command: string; timeou
 /** One handler per group: Codex trusts, turns off and positions each handler on its own, so each declared one is its own hook. */
 export interface CodexToolHookGroup { matcher?: string; hooks: [CodexToolHookHandler] }
 export interface CodexToolHook { event: CodexToolHookEvent; group: CodexToolHookGroup }
-/** One hook OpenRig wrote, and the seats whose declaration it is. Seats that share a Codex home share an equal hook. */
-interface WrittenToolHook extends CodexToolHook { seats: string[] }
+/** One hook OpenRig wrote, and the seats whose declaration it is. Seats that share a Codex home share an equal hook. The rest
+ *  is only in the record kept while config.toml changes, and says what that change does to the hook:
+ *  - `change`: config.toml gets a hook that wasn't recorded ("new") or one that was ("again"), or loses it ("out");
+ *  - `left`: the seat that stops declaring it;
+ *  - `off`: it takes over the "off" of a hook remembered in `off`. */
+interface WrittenToolHook extends CodexToolHook { seats: string[]; change?: (typeof CHANGES)[number]; left?: string; off?: true }
+const CHANGES = ["new", "again", "out"] as const;
 /** `off`: hooks a person had turned off when their last declaration went away, so declaring one again keeps it off. */
 export interface CodexToolHookRecord { schema: 1; hooks: WrittenToolHook[]; off: CodexToolHook[] }
 
@@ -92,9 +97,10 @@ export function parseCodexToolHookRecord(saved: string | undefined): CodexToolHo
   return {
     schema: 1,
     hooks: value.hooks.map((hook: unknown) => {
-      const seats = isRecord(hook) ? hook.seats : undefined;
-      if (!Array.isArray(seats) || !seats.every((seat) => typeof seat === "string")) throw new Error("unsupported tool-hook record");
-      return { ...readHook(hook), seats: seats as string[] };
+      const { seats, change, left, off } = isRecord(hook) ? hook : {};
+      if (!Array.isArray(seats) || !seats.every((seat) => typeof seat === "string") || ![undefined, ...CHANGES].includes(change as never)
+        || (left !== undefined && typeof left !== "string") || (off !== undefined && off !== true)) throw new Error("unsupported tool-hook record");
+      return { ...readHook(hook), seats: seats as string[], ...({ change, left, off } as Pick<WrittenToolHook, "change" | "left" | "off">) };
     }),
     off: value.off.map(readHook),
   };
@@ -110,6 +116,20 @@ const sameHook = (a: CodexToolHook, b: CodexToolHook) => a.event === b.event && 
 const sameTarget = (a: CodexToolHook, b: CodexToolHook) => a.event === b.event && a.group.matcher === b.group.matcher
   && a.group.hooks[0].command === b.group.hooks[0].command;
 
+/** The record as config.toml now has it. A launch that stopped, or whose write failed, can leave the one it kept while
+ *  config.toml changed. That change counts as made only when all of it is in the file. Otherwise the seat that was leaving a
+ *  hook still has it, and a new hook that isn't there was never written. One that is there counts as OpenRig's, even if the
+ *  person wrote it since: the file can't tell the two apart. A record that says nothing of a change is taken as it is. */
+function settledRecord(record: CodexToolHookRecord, inFile: (hook: CodexToolHook) => boolean): CodexToolHookRecord {
+  if (!record.hooks.some((hook) => hook.change || hook.left !== undefined || hook.off)) return record;
+  const changes = record.hooks.filter((hook) => hook.change), made = changes.length > 0 && changes.every((hook) => inFile(hook) === (hook.change !== "out"));
+  const hooks = record.hooks.filter((hook) => made || hook.change !== "new" || inFile(hook))
+    .map(({ event, group, seats, left }) => ({ event, group, seats: made || left === undefined ? seats : [...seats, left] })).filter((hook) => hook.seats.length > 0);
+  // A recorded hook that is in the file has its own choice there. One that isn't still needs the "off" it is remembered with.
+  const off = [...record.off, ...record.hooks.filter((hook) => hook.off)].filter((hook) => !inFile(hook) || !hooks.some((kept) => sameHook(kept, hook)));
+  return { schema: 1, hooks, off: off.map(({ event, group }) => ({ event, group })) };
+}
+
 /** One event's groups after the change, each with the position it had (null: new), and whether a written one starts turned off. */
 export interface ToolHookEventPlan { event: CodexToolHookEvent; groups: Array<{ from: number | null; group: unknown; off?: boolean }> }
 
@@ -123,15 +143,18 @@ export interface ToolHookEventPlan { event: CodexToolHookEvent; groups: Array<{ 
  * - a new one goes after every existing group, because Codex keys trust and "off" by position;
  * - a group equal to one the person wrote is theirs: it isn't written twice, and is never removed.
  * With `partial` (a declaration couldn't be read), nothing of this seat's is replaced or removed.
+ * `during` is the record to keep while config.toml changes: the new one, and what the change does to each hook.
  */
 export function planCodexToolHooks(input: {
   groupsOf: (event: CodexToolHookEvent) => unknown[];
   turnedOff: (event: CodexToolHookEvent, group: number) => boolean;
   record: CodexToolHookRecord; seat: string; declared: CodexToolHook[]; partial?: boolean;
-}): { events: ToolHookEventPlan[]; record: CodexToolHookRecord } {
+}): { events: ToolHookEventPlan[]; record: CodexToolHookRecord; during: CodexToolHookRecord } {
   const { seat } = input;
-  let hooks: WrittenToolHook[] = input.record.hooks.map((hook) => ({ ...hook, seats: [...hook.seats] }));
-  let off = [...input.record.off];
+  const isIn = (groups: unknown[], hook: CodexToolHook) => groups.some((candidate) => sameToolHookGroup(candidate, hook.group));
+  const settled = settledRecord(input.record, (hook) => isIn(input.groupsOf(hook.event), hook));
+  let hooks = settled.hooks.map((hook) => ({ ...hook, seats: [...hook.seats] }));
+  let off = [...settled.off];
   const events: ToolHookEventPlan[] = [];
   for (const event of CODEX_TOOL_HOOK_EVENTS) {
     const existing = input.groupsOf(event);
@@ -198,7 +221,15 @@ export function planCodexToolHooks(input: {
     }
     if (next.length !== existing.length || next.some((entry, index) => entry.from !== index || entry.group !== existing[index])) events.push({ event, groups: next });
   }
-  return { events, record: { schema: 1, hooks, off } };
+  const during = [...settled.hooks, ...hooks.filter((hook) => !settled.hooks.some((old) => sameHook(old, hook)))].map(({ event, group }): WrittenToolHook => {
+    const hook = { event, group }, old = settled.hooks.find((other) => sameHook(other, hook)), kept = hooks.find((other) => sameHook(other, hook));
+    const after = events.find((plan) => plan.event === event)?.groups, was = isIn(input.groupsOf(event), hook);
+    const will = after ? isIn(after.map((entry) => entry.group), hook) : was;
+    return { ...hook, seats: kept?.seats ?? [], ...(was === will ? {} : { change: was ? "out" : old ? "again" : "new" }),
+      ...(old?.seats.includes(seat) && !kept?.seats.includes(seat) ? { left: seat } : {}),
+      ...(after?.some((entry) => entry.off && sameToolHookGroup(entry.group, group)) && settled.off.some((other) => sameTarget(other, hook)) ? { off: true } : {}) };
+  });
+  return { events, record: { schema: 1, hooks, off }, during: { schema: 1, hooks: during, off } };
 }
 
 /** Parsed inline `hooks` without the groups OpenRig wrote for a seat's declaration. */
