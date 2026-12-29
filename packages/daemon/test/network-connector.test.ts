@@ -220,8 +220,9 @@ class FakeHub {
       },
       release: async (id, note) => {
         const item = get(id);
-        if (item.state !== "in-progress" || item.claimedByConnection !== this.self.connection) throw new HubError("refused", `qitem ${id} isn't this holder's to give back`);
-        Object.assign(item, { state: "pending", claimedByConnection: null });
+        if (item.state !== "in-progress" || (item.claimedByConnection && item.claimedByConnection !== this.self.connection)) throw new HubError("refused", `qitem ${id} isn't this holder's to give back`);
+        // As the hub's own update does: the state moves, and the claim's fields stay as they were.
+        item.state = "pending";
         item.notes.push(note);
       },
       block: async (id, blockedOn) => {
@@ -462,6 +463,66 @@ describe("network connector", () => {
     expect([local!.state, local!.closureReason]).toEqual(["done", "canceled"]);
     expect(networkClosedElsewhere(db, b.id).map((r) => r.hubItem)).toEqual(["hub-dead2"]);
     expect(hub.items.get("hub-dead2")!.claimedByConnection, "the other holder keeps it").toBe("con_someone_else");
+  });
+  it("a take given back stands down only on the hub's positive word: no holder named is given back, a state it doesn't know is left", async () => {
+    refusingRepo();
+    const b = bind();
+    hub.add("hub-dead3");
+    await pass(b.id);
+    const item = hub.items.get("hub-dead3")!;
+    // Claimed again with no holder named: not proof that someone else has it.
+    Object.assign(item, { state: "in-progress", claimedByConnection: null });
+    await pass(b.id);
+    const [local] = runs("hub-dead3");
+    expect([local!.state, item.state]).toEqual(["pending", "pending"]);
+    expect(item.notes.filter((n) => n === NOT_WOKEN_NOTE)).toHaveLength(2);
+    // A state this connector doesn't know: nothing is done on it, and the receipt stays open.
+    Object.assign(item, { state: "reviewing" });
+    await pass(b.id);
+    expect([runs("hub-dead3")[0]!.state, item.state]).toEqual(["pending", "reviewing"]);
+    expect(networkClosedElsewhere(db, b.id)).toEqual([]);
+  });
+  it("takes given back never hide the work behind them: a later request is still taken while 25 wait first in the list", async () => {
+    refusingRepo();
+    const b = bind();
+    for (let i = 0; i < 25; i++) hub.add(`hub-wait-${i}`);
+    await pass(b.id);
+    expect([...hub.items.values()].filter((i) => i.state === "pending")).toHaveLength(25);
+    hub.add("hub-later");
+    await pass(b.id);
+    expect(runs("hub-later"), "reached past the 25 given back").toHaveLength(1);
+    // The 25 aren't taken again.
+    for (let i = 0; i < 25; i++) expect(runs(`hub-wait-${i}`)).toHaveLength(1);
+  });
+  it("a take given back that someone else claims, then the seat takes here, stands down: no pickup is said for it", async () => {
+    refusingRepo();
+    const b = bind();
+    hub.add("hub-dead4");
+    await pass(b.id);
+    const item = hub.items.get("hub-dead4")!;
+    Object.assign(item, { state: "in-progress", claimedByConnection: "con_someone_else" });
+    const [local] = runs("hub-dead4");
+    repo.claim({ qitemId: local!.qitemId, destinationSession: "dev-impl@lab" });
+    await pass(b.id);
+    expect([runs("hub-dead4")[0]!.state, runs("hub-dead4")[0]!.closureReason]).toEqual(["done", "canceled"]);
+    expect(item.notes.some((n) => n.startsWith("Picked up by the local seat at ")), "no pickup on another's item").toBe(false);
+    expect(item.claimedByConnection).toBe("con_someone_else");
+  });
+  it("a refused-wake take the seat claims while the hub answers isn't given back: its pickup is reported", async () => {
+    refusingRepo();
+    const b = bind();
+    hub.add("hub-dead5");
+    // The take, then the seat's own claim lands during reportBack's read of the hub item.
+    hub.duringShow = (id) => {
+      const [local] = runs(id);
+      if (local && !local.claimedAt) repo.claim({ qitemId: local.qitemId, destinationSession: "dev-impl@lab" });
+    };
+    await pass(b.id);
+    hub.duringShow = null;
+    const item = hub.items.get("hub-dead5")!;
+    expect(item.state).toBe("in-progress");
+    expect(item.notes).not.toContain(NOT_WOKEN_NOTE);
+    expect(item.notes.some((n) => n.startsWith("Picked up by the local seat at "))).toBe(true);
   });
 
   it("takes a hub item into the bound seat once, says where it came from first, then carries pickup and the result back in order", async () => {
