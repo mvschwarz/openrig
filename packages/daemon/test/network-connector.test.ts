@@ -27,7 +27,7 @@ import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamable
 import { connectMcpHub, HubError, hubAttachments, hubFailure, parseHubToolResult, readHubPolicy, type HubAttachment, type HubCloseResult, type HubConnect, type HubItem, type HubSession } from "../src/domain/network/hub-client.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { networkRoutes } from "../src/routes/network.js";
-import { checkNetworkInbound, NetworkConnectorService, networkBindingsReadyAfter, networkClosedElsewhere, networkLocalItemId, runNetworkBindingPass, type NetworkConnectorDeps } from "../src/domain/network/network-connector.js";
+import { checkNetworkInbound, NetworkConnectorService, networkBindingsReadyAfter, networkClosedElsewhere, networkLocalItemId, runNetworkBindingPass, NOT_WOKEN_NOTE, type NetworkConnectorDeps } from "../src/domain/network/network-connector.js";
 import { listNetworkPeers, networkHubRequestId, networkRequestBlocker, noteEndedBindingRequests, originateNetworkRequest } from "../src/domain/network/network-requests.js";
 import { currentNetworkInstructions, GUIDANCE_RECHECK_MS, NETWORK_INSTRUCTIONS_TAG, networkInstructionsState } from "../src/domain/network/network-instructions.js";
 import { runQueueRetentionSweep } from "../src/domain/queue-retention.js";
@@ -217,6 +217,12 @@ class FakeHub {
       note: async (id, note) => {
         if (this.failNote.delete(id)) throw new HubError("unavailable", "The hub couldn't be reached: socket hang up");
         get(id).notes.push(note);
+      },
+      release: async (id, note) => {
+        const item = get(id);
+        if (item.state !== "in-progress" || item.claimedByConnection !== this.self.connection) throw new HubError("refused", `qitem ${id} isn't this holder's to give back`);
+        Object.assign(item, { state: "pending", claimedByConnection: null });
+        item.notes.push(note);
       },
       block: async (id, blockedOn) => {
         const item = get(id);
@@ -410,6 +416,52 @@ describe("network connector", () => {
     const work = deriveWorkCandidates([local!], join(home, "missions"), { getRow: () => null, continuationOf: () => null });
     expect(work.next).toHaveLength(1);
     expect(work.next[0]).not.toHaveProperty("openrigNotice");
+  });
+
+  // A seat whose agent had exited (its Claude Code stopped at a first-run prompt): the connector took its person's request and the
+  // hub read it as work in progress at once, while the seat's wake was refused ("The bound foreground is an idle shell with no
+  // receiving child. No text was sent."). A take whose wake was refused is given back.
+  const refusingRepo = () => {
+    // A seat with its pane, so the wake reaches the transport and the transport refuses.
+    const node = db.prepare("SELECT node_id FROM sessions WHERE session_name = 'dev-impl@lab'").get() as { node_id: string };
+    db.prepare("INSERT INTO bindings (id, node_id, tmux_session, tmux_pane) VALUES ('b-impl', ?, 'dev-impl@lab', '%1')").run(node.node_id);
+    const refuse = { send: async () => ({ ok: false, sent: false, inputPhase: "not_reached" as const,
+      error: "Refused: The bound foreground is an idle shell with no receiving child. No text was sent." }) };
+    repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: humanEntities }),
+      resolveOccupantGeneration: (session) => occupants.get(session) ?? null, transport: refuse });
+    deps = { ...deps, queueRepo: repo };
+  };
+  it("a take whose wake is refused is given back: the hub reads it waiting, once, until the seat takes it here", async () => {
+    refusingRepo();
+    const b = bind();
+    hub.add("hub-dead");
+    await pass(b.id);
+    const [local] = runs("hub-dead");
+    expect(local!.lastNudgeResult).toBe("failed:Refused: The bound foreground is an idle shell with no receiving child. No text was sent.");
+    const item = hub.items.get("hub-dead")!;
+    expect(item.state, "never read as work in progress while nobody has it").toBe("pending");
+    expect(item.notes).toEqual([NOT_WOKEN_NOTE]);
+    // The next pass doesn't take it again or say it twice.
+    await pass(b.id);
+    expect([item.state, item.notes.filter((n) => n === NOT_WOKEN_NOTE).length]).toEqual(["pending", 1]);
+    expect(runs("hub-dead")).toHaveLength(1);
+    // The seat is back and takes it here: the connector claims it again, and the requester reads it picked up.
+    repo.claim({ qitemId: local!.qitemId, destinationSession: "dev-impl@lab" });
+    await pass(b.id);
+    expect(item.state).toBe("in-progress");
+    expect(item.notes.some((n) => n.startsWith("Picked up by the local seat at "))).toBe(true);
+  });
+  it("a take given back that someone else on the network takes or closes meanwhile stands down here, so the seat never does it too", async () => {
+    refusingRepo();
+    const b = bind();
+    hub.add("hub-dead2");
+    await pass(b.id);
+    Object.assign(hub.items.get("hub-dead2")!, { state: "in-progress", claimedByConnection: "con_someone_else" });
+    await pass(b.id);
+    const [local] = runs("hub-dead2");
+    expect([local!.state, local!.closureReason]).toEqual(["done", "canceled"]);
+    expect(networkClosedElsewhere(db, b.id).map((r) => r.hubItem)).toEqual(["hub-dead2"]);
+    expect(hub.items.get("hub-dead2")!.claimedByConnection, "the other holder keeps it").toBe("con_someone_else");
   });
 
   it("takes a hub item into the bound seat once, says where it came from first, then carries pickup and the result back in order", async () => {
