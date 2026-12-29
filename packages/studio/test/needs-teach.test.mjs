@@ -93,10 +93,12 @@ test("while a press is out both buttons wait, and a press is ignored until it's 
   assert.match(src, /if \(ds\.signal\) \{ if \(notes\.get\(`teach:\$\{ds\.id\}`\)\?\.busy\) return;/);
 });
 
-test("a More/Fewer or Undo answered after the person left Needs you is kept, never drawn over the next page", () => {
+test("a More/Fewer or Undo answered after the person left Needs you is drawn on the page open now for that view, never on the one left", () => {
   const src = fs.readFileSync(new URL("../web/places/needs/index.mjs", import.meta.url), "utf8");
   for (const key of ["signal", "notesUndo"]) {
     const line = src.split("\n").find((l) => l.trimStart().startsWith(`if (ds.${key}) {`)) ?? "";
-    assert.match(line, /if \(!signal\.aborted\) draw\(\); return; \}$/, key);
+    assert.match(line, /drawLive\(\); return; \}$/, key);
   }
+  assert.match(src, /const drawLive = \(\) => \{ if \(!signal\.aborted\) draw\(\); else liveDraws\.get\(view\)\?\.\(\); \};/);
+  assert.match(src, /liveDraws\.set\(view, draw\); signal\.addEventListener\("abort", \(\) => \{ if \(liveDraws\.get\(view\) === draw\) liveDraws\.delete\(view\); \}, \{ once: true \}\);/);
 });

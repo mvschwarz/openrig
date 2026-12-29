@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, rmSync, statSync, readFileSync, existsSync, mkdirSync, chmodSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -199,5 +199,21 @@ describe("undo with nothing to undo", () => {
       const r = undoPersonNotes("maya", { of: "abc123", by: "maya@external" }, home);
       expect(r).toMatchObject({ ok: false, code: "nothing_to_undo" });
     } finally { rmSync(home, { recursive: true, force: true }); }
+  });
+});
+
+describe("a cut read saved at the moment it ends", () => {
+  it("keeps its card cursor when `observed` equals the save time, so the next read goes on from that card", () => {
+    const home = mkdtempSync(join(tmpdir(), "notes-cursor-equal-"));
+    vi.useFakeTimers(); vi.setSystemTime(new Date("2026-12-26T12:00:00.000Z"));
+    try {
+      expect(writePersonNotes("maya", { text: "- x\n", by: "operator-agent@kernel", kind: "distill", reason: "r", observed: "2026-12-26T12:00:00.000Z", observedAfter: "q-0499" }, home)).toMatchObject({ ok: true });
+      expect(readPersonNotes("maya", home)).toMatchObject({ observedThrough: "2026-12-26T12:00:00.000Z", observedAfter: "q-0499" });
+      // A later end than the save is clamped to the save, and its cursor goes with it (it named cards past what was read).
+      vi.setSystemTime(new Date("2026-12-26T12:05:00.000Z"));
+      const r = readPersonNotes("maya", home); if (!r.ok) throw new Error("unreadable");
+      writePersonNotes("maya", { text: "- y\n", by: "operator-agent@kernel", kind: "distill", reason: "r", expect: r.revision, observed: "2026-12-26T13:00:00.000Z", observedAfter: "q-0600" }, home);
+      expect(readPersonNotes("maya", home)).toMatchObject({ observedThrough: "2026-12-26T12:05:00.000Z", observedAfter: null });
+    } finally { vi.useRealTimers(); rmSync(home, { recursive: true, force: true }); }
   });
 });

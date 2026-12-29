@@ -145,7 +145,7 @@ function commit(personId: string, home: string, text: string, change: Omit<Notes
   // everything before it.
   // A read cut inside one moment also names its last card, kept only with the end it belongs to.
   const looked: Pick<HistoryFile, "observedAt" | "observedThrough" | "observedAfter"> = change.kind === "distill"
-    ? { observedAt: at, observedThrough: observed && observed < at ? observed : at, observedAfter: observed && observed < at && observedAfter ? observedAfter : null }
+    ? { observedAt: at, observedThrough: observed && observed < at ? observed : at, observedAfter: observed && observed <= at && observedAfter ? observedAfter : null }
     : { observedAt: now.observedAt, observedThrough: now.observedThrough, observedAfter: now.observedAfter };
   const current = now.last ? { ...now.last, ...(now.exists ? { text: now.text } : {}) } : null;
   if (text === now.text) {

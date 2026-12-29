@@ -196,6 +196,27 @@ describe("a person's signals", () => {
     expect(again.auditedAt).toBe(first.auditedAt);
   });
 
+  it("a person's own words that happen to start with 'answered' are their answer", async () => {
+    const f = fixture();
+    const plain = (await f.repo.create({ sourceSession: ASKER, destinationSession: PERSON, body: "b", summary: "Which day?", humanIntent: "decision",
+      evidenceRef: "/fixture", nudge: false })).qitemId;
+    await f.contract.act({ verb: "answer", qitemId: plain, actorSession: PERSON, decision: "answered Monday" });
+    const read = personSignals(f.db, "maya", { since: "2026-01-01T00:00:00.000Z", now: f.now });
+    if (!read.ok) throw new Error(read.error);
+    expect(read.cards.find((x) => x.title === "Which day?")?.answer).toEqual({ words: "answered Monday" });
+  });
+
+  it("on a card two people answered, each question's answer is its own answerer's: never someone else's in the person's signal", async () => {
+    const f = fixture();
+    const two = (await f.repo.create({ sourceSession: ASKER, destinationSession: PERSON, body: "b", summary: "Two calls", humanIntent: "decision", evidenceRef: "/fixture",
+      humanQuestions: [questions[0]!, { id: "q2", question: "Ship it?", options: [{ id: "go", label: "Ship it" }, { id: "wait", label: "Not yet" }] }], nudge: false })).qitemId;
+    await f.contract.act({ verb: "answer", qitemId: two, actorSession: PERSON, questionId: "q1", optionId: "yes" });
+    await f.contract.act({ verb: "answer", qitemId: two, actorSession: "rosa@external", questionId: "q2", optionId: "wait" });
+    const read = personSignals(f.db, "maya", { since: "2026-01-01T00:00:00.000Z", now: f.now });
+    if (!read.ok) throw new Error(read.error);
+    expect(read.cards.find((x) => x.title === "Two calls")?.answer).toEqual({ choices: ["Merge it"] });
+  });
+
   it("an answer to an ask with no questions keeps the person's words", async () => {
     const f = fixture();
     const plain = (await f.repo.create({ sourceSession: ASKER, destinationSession: PERSON, body: "b", summary: "When should we ship?", humanIntent: "decision",

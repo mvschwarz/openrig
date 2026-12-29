@@ -124,6 +124,15 @@ describe("needs-notes: gather", () => {
     expect(text).not.toContain("rig gateway human notes set");
   });
 
+  // A cut read's rest waits for no week: the saved card cursor makes the person due again as soon as one signal is there.
+  it("a person whose last read was cut at its limit is due with any signal left, however recent the look", () => {
+    const one = read([card({ signals: [{ signal: "more", at: "2026-12-26T11:00:00.000Z" }] })]);
+    const looked = { last: { at: "2026-12-26T11:30:00.000Z" }, observedAt: "2026-12-26T11:30:00.000Z" };
+    expect(isDue(one, looked, NOW)).toMatchObject({ due: false });
+    expect(isDue(one, { ...looked, observedAfter: "q-0499" }, NOW)).toMatchObject({ due: true, why: "1 new signal, the rest of a read cut at its limit" });
+    expect(isDue(read([]), { ...looked, observedAfter: "q-0499" }, NOW)).toMatchObject({ due: false, why: "nothing new" });
+  });
+
   it("says nobody is due when nobody is, and names why for each", () => {
     const text = gatherText(gather(fakeRig({ people: [maya] }), { now: NOW }));
     expect(text).toBe("Nobody is due a distill. You're done.\nNot due: maya (nothing new).");

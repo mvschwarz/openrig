@@ -45,11 +45,13 @@ export function ownLines(n) {
 const lastLook = (notes) => [notes?.last?.at, notes?.observedAt].map((t) => (typeof t === "string" ? Date.parse(t) : NaN)).filter(Number.isFinite).sort((a, b) => b - a)[0] ?? null;
 
 /** Whether a distill is due: DUE_SIGNALS or more new signals, or a week since the notes were last looked at (since the oldest card,
- *  before the first distill) with at least one. */
+ *  before the first distill) with at least one, or any left of a read cut at its limit (the notes keep its card cursor, observedAfter,
+ *  until a distill saves the rest). */
 export function isDue(read, notes, now = Date.now()) {
   const n = signalCount(read);
   if (n >= DUE_SIGNALS) return { due: true, signals: n, why: `${n} new signals` };
   if (n === 0) return { due: false, signals: 0, why: "nothing new" };
+  if (typeof notes?.observedAfter === "string" && notes.observedAfter) return { due: true, signals: n, why: `${n} new signal${n === 1 ? "" : "s"}, the rest of a read cut at its limit` };
   const last = lastLook(notes);
   const oldest = Math.min(...(read.cards ?? []).map((c) => Date.parse(c.createdAt)).filter(Number.isFinite));
   const from = last ?? (Number.isFinite(oldest) ? oldest : now);

@@ -103,6 +103,9 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
   const answerBy = db.prepare(`SELECT actor_session AS who FROM mission_control_actions WHERE qitem_id = ? AND action_verb IN ('answer', 'approve', 'deny', 'resolve')
     UNION SELECT actor_session AS who FROM queue_transitions WHERE qitem_id = ? AND transition_note LIKE 'human-answer-recorded:%'
     UNION SELECT actor_session AS who FROM queue_transitions WHERE qitem_id = ? AND owner_notification_kind = 'human-decision-resolved'`);
+  const ANSWER_NOTE = "human-answer-recorded: ";
+  const answerNotes = db.prepare(`SELECT actor_session AS who, transition_note AS note FROM queue_transitions WHERE qitem_id = ? AND transition_note LIKE 'human-answer-recorded:%'
+    ORDER BY transition_id`);
   const closingOf = db.prepare(`SELECT ts, state, closure_target, actor_session FROM queue_transitions
     WHERE qitem_id = ? AND state IN ('done', 'failed', 'handed-off', 'denied', 'canceled') ORDER BY transition_id DESC LIMIT 1`);
   const firstByPerson = db.prepare("SELECT MIN(ts) AS ts FROM queue_transitions WHERE qitem_id = ? AND actor_session = ? AND transition_note != 'created'");
@@ -130,7 +133,15 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
     const answers = parse<Record<string, unknown>>(r.human_answers, {});
     const choices: string[] = [];
     let typed: string | undefined;
+    // Each question's answer is its answerer's: a recorded answer names who gave it (human-answer-recorded), and one someone else gave
+    // isn't the person's, even when they answered another question on the card.
+    const answeredBy = new Map<string, string>();
+    for (const t of answerNotes.all(id) as Array<{ who: string | null; note: string }>) {
+      const q = parse<{ questionId?: unknown }>(t.note.slice(ANSWER_NOTE.length), {})?.questionId;
+      if (typeof q === "string" && typeof t.who === "string") answeredBy.set(q, t.who);
+    }
     for (const [qid, v] of Object.entries(answers ?? {})) {
+      if (answeredBy.has(qid) && answeredBy.get(qid) !== address) continue;
       if (typeof v === "string") {
         const label = questions.find((q) => q.id === qid)?.options?.find((o) => o.id === v)?.label;
         choices.push(label ?? v);
@@ -141,7 +152,9 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
     // An ask with no questions keeps no structured answer: the person's words are on their answer itself.
     const answering = acts.filter((a) => a.action_verb === "answer" || a.action_verb === "approve" || a.action_verb === "deny" || a.action_verb === "resolve");
     if (!choices.length && !typed && !questions.length) {
-      const said = [...answering].reverse().map((a) => a.reason).find((t) => typeof t === "string" && t.trim() && !/^answered \S+$/.test(t.trim()));
+      // Core's own reason for a question's answer is "answered <question id>"; with no questions there's none, so the words are theirs.
+      const generated = new Set(questions.map((q) => `answered ${q.id}`));
+      const said = [...answering].reverse().map((a) => a.reason).find((t) => typeof t === "string" && t.trim() && !generated.has(t.trim()));
       typed = words(said);
     }
     // Who answered, from every record of it: the acts (Studio, the CLI, a Slack reply bound to its sender) and the answer journal, where a

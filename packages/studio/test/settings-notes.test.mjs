@@ -287,15 +287,31 @@ test("the notes page lists no routing-only person (the config's hiddenPeople), y
   assert.equal(direct.code, 200); assert.equal(direct.body.person.id, "rosa");
 });
 
-/** The page run in the fake DOM: its click and input handlers, the box's value, and a fake sessionStorage. */
+/** The value a drawn template binds to the notes box (`.value=${…}`), or undefined when it draws no box. @param {any} v @returns {any} */
+function boxBinding(v) {
+  if (Array.isArray(v)) { for (const x of v) { const b = boxBinding(x); if (b !== undefined) return b; } return undefined; }
+  if (!v || typeof v !== "object" || !Array.isArray(v.strings) || !Array.isArray(v.values)) return undefined;
+  for (let i = 0; i < v.values.length; i++) {
+    // In the box's own tag (other bindings may split it): the text since its opening, with no ">" yet, ends in ".value=".
+    if (/<textarea data-bring-text[^>]*\.value=$/.test(v.strings.slice(0, i + 1).join("\u0000"))) return v.values[i];
+    const b = boxBinding(v.values[i]); if (b !== undefined) return b;
+  }
+  return undefined;
+}
+
+/** The page run in the fake DOM: its click and input handlers, the box (its value set from the page's own .value binding when that
+ *  changes, as lit sets it; `typed` is what the person typed before), and a fake sessionStorage. */
 async function livePage(/** @type {any} */ api, { typed = "- My own words\n", storage = new Map() } = {}) {
   const { fakeEl } = await import("./browser/tpl-string.mjs");
   const { bringMain } = await import("../web/places/settings/notes.mjs");
   const box = { value: typed, focus() {} };
   /** @type {Record<string, any>} */ const on = {};
   const el = fakeEl({}); const make = el.ownerDocument.createElement;
+  let bound = /** @type {any} */ (undefined);
   el.ownerDocument.createElement = () => { const r = make(); r.addEventListener = (/** @type {string} */ t, /** @type {any} */ fn) => { on[t] = fn; };
-    r.querySelector = (/** @type {string} */ s) => s === "[data-bring-text]" ? box : null; return r; };
+    r.querySelector = (/** @type {string} */ s) => s === "[data-bring-text]" ? box : null;
+    const drawIt = r._$litPart$._$AI; r._$litPart$._$AI = (/** @type {any} */ v) => { drawIt(v); const b = boxBinding(v); if (b !== undefined && b !== bound) box.value = b; bound = b; };
+    return r; };
   const prev = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
   Object.defineProperty(globalThis, "sessionStorage", { configurable: true, value: { getItem: (/** @type {string} */ k) => storage.get(k) ?? null,
     setItem: (/** @type {string} */ k, /** @type {string} */ v) => { storage.set(k, v); }, removeItem: (/** @type {string} */ k) => { storage.delete(k); } } });
@@ -326,7 +342,7 @@ test("an unanswered save counts as saved only when the notes now hold exactly th
     const p = await livePage(async (/** @type {string} */ _u, /** @type {any} */ o) => o?.method === "POST" ? { ok: false, unconfirmed: true, why: NOTES_WORDS.unconfirmedSave }
       : page({ ...(mine ? {} : { me: { id: "rosa", name: "Rosa" } }), notes: { ...page().notes, ...(++reads > 1 ? { text: stored, revision: "lan000" } : {}) } }));
     try {
-      await p.press("bringEdit"); await p.press("bringSave");
+      await p.press("bringEdit"); p.type("- My own words\n"); await p.press("bringSave");
       const h = p.html();
       if (expect === "keeps") { assert.match(h, /data-bring-said>Studio couldn't tell whether that was saved/); assert.match(h, /data-bring-text/); }
       else if (expect === "saved") assert.match(h, /data-bring-said>Saved\.</);
@@ -342,12 +358,13 @@ test("what's typed in the notes, and the version it started from, come back afte
   try { await first.press("bringEdit"); first.type("- Typed before the reload\n"); } finally { first.done(); }
   assert.equal(storage.size, 1, "kept in this tab");
   let reads = 0; const posts = /** @type {any[]} */ ([]);
-  // The box holds what lit's .value binding puts there (the fake DOM doesn't run it): the draft, if the page drew it.
+  // Nothing typed this time: the box holds only what the page binds to it.
   const again = await livePage(async (/** @type {string} */ _u, /** @type {any} */ o) => o?.method === "POST" ? (posts.push(o.body), { ok: true, changed: true, revision: "def456", told: null })
-    : ++reads === 1 ? page({ notes: { ...page().notes, text: "- Someone's newer line\n", revision: "zzz999" } }) : page(), { storage, typed: "- Typed before the reload\n" });
+    : ++reads === 1 ? page({ notes: { ...page().notes, text: "- Someone's newer line\n", revision: "zzz999" } }) : page(), { storage, typed: "" });
   try {
     const h = again.html();
     assert.match(h, /<textarea data-bring-text/, "back in Edit");
+    assert.equal(again.box.value, "- Typed before the reload\n", "the box shows the draft, never the saved notes");
     assert.match(h, /data-bring-newer/, "from the version it started on: the newer notes are shown first");
     await again.press("bringKeepMine"); await again.press("bringSave");
     assert.deepEqual(posts[0], { person: "maya", text: "- Typed before the reload\n", expect: "zzz999" }, "the draft, saved over the newer notes on purpose");
@@ -355,4 +372,14 @@ test("what's typed in the notes, and the version it started from, come back afte
   } finally { again.done(); }
   const third = await livePage(async () => page(), { storage });
   try { await third.press("bringEdit"); third.type("- Second thoughts\n"); await third.press("bringCancel"); assert.equal(storage.size, 0, "Cancel drops it"); } finally { third.done(); }
+});
+
+test("a save reads back the person it changed, by address, even if another tab now views as someone else", async () => {
+  const urls = /** @type {string[]} */ ([]);
+  const p = await livePage(async (/** @type {string} */ u, /** @type {any} */ o) => { if (o?.method === "POST") return { ok: true, changed: true, revision: "def456", told: null };
+    urls.push(u); return urls.length === 1 ? page() : page({ person: { id: "rosa", name: "Rosa" } }); });
+  try {
+    await p.press("bringEdit"); await p.press("bringSave");
+    assert.deepEqual(urls, ["/api/places/settings/notes", "/api/places/settings/notes/maya"]);
+  } finally { p.done(); }
 });

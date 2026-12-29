@@ -19,14 +19,16 @@ node <this skill's folder>/scripts/needs-notes.mjs gather
 ```
 
 For each person it says whether a distill is due: 10 or more new signals (one per card) since their notes were last looked at, or a week
-with at least one. A distill that keeps the notes as they are still counts as a look.
+with at least one, or any signal left of a read cut at its limit (the rest is due at once). A distill that keeps the notes as they are
+still counts as a look.
 For each one due, it prints their notes now (with the revision you'll need), their own policy, and what they did with each card since then:
 - their answer and how fast;
 - Later, Declined with their reason, Already done;
 - "more like this" and "fewer like this", with any words they gave;
 - cards left open a week (a weak "didn't need this").
 
-`gather <person>` shows one person, due or not; `--json` gives the same as data. Nobody due: you're done.
+`gather <person>` shows one person, due or not; `--json` gives the same as data. Nobody due and every read worked: you're done. A
+person whose notes or signals couldn't be read is named as such: save nothing for them, and gather again in a few minutes.
 
 ## 2. Rewrite their notes
 

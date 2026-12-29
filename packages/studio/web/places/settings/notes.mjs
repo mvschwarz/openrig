@@ -101,6 +101,8 @@ export async function bringMain(el, route, ctx, signal) {
   const st = { editing: false, busy: false, said: null, draft: null, base: undefined, open: new Set(), href: (id) => ctx.href({ settings: { notes: id } }) };
   const draw = () => { if (!signal.aborted) render(bringTpl(d, st), root); };
   const who = String(d?.person?.id ?? "");
+  // A change's read-back is of the person it changed, by address: another tab's "Viewing as" can't swap the person under the draft.
+  const loadWho = () => (who ? Promise.resolve(ctx.api(`/api/places/settings/notes/${encodeURIComponent(who)}`, { signal })).catch(() => null) : load());
   // A draft from before a reload: back in Edit with its words, from the version it started on (a newer one is shown first).
   const kept = d?.ok && d.canEdit && who ? readDraft(who) : null;
   if (kept) { st.editing = true; st.draft = kept.text; st.base = kept.base; }
@@ -112,9 +114,9 @@ export async function bringMain(el, route, ctx, signal) {
     const r = await Promise.resolve(ctx.api(path, { method: "POST", body })).catch(() => null);
     if (signal.aborted) return;
     const name = String(d?.person?.name ?? "");
-    if (r?.ok) { closed(); st.said = { text: doneWords(r, name, done) }; d = await load(); if (signal.aborted) return; }
+    if (r?.ok) { closed(); st.said = { text: doneWords(r, name, done) }; d = await loadWho(); if (signal.aborted) return; }
     else {
-      const again = await load(); if (signal.aborted) return; if (again?.ok) d = again;
+      const again = await loadWho(); if (signal.aborted) return; if (again?.ok) d = again;
       // A save Core never answered whose exact words are now the notes (Core keeps the text as sent): it went through. On someone else's
       // notes, whether they were told isn't known (only Core's answer says), so the page says so.
       if (r?.unconfirmed && body?.text !== undefined && again?.ok && String(again.notes?.text ?? "") === String(body.text)) {
