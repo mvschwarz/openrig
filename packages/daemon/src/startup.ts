@@ -3083,6 +3083,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         sessionTransport,
         outbox: outboxHandlerInstance,
         wakeStandby: (destination, owed) => seatColdStarter.wakeStandby(destination, owed),
+        wakeReceiverFor: (destination) => queueRepoInstance.wakeReceiverFor(destination),
         readUsageLimitState,
         isTerminalSeat: (sessionName) => isBoundTerminalSeat(db, sessionName),
         hasPendingPostCompactStage: (sessionName) => deps.compactionEnforcer?.hasPendingPostCompactStage(sessionName) ?? false,
