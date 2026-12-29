@@ -796,6 +796,25 @@ export class SeatActivityService {
     return seat.arbitrated;
   }
 
+  /** Whether a Claude dialog owns this seat's input now (a settings panel, a picker), by the seat's own current-process
+   *  report (Claude's `waiting`), read afresh through the self-report rung's reader, for the send gate. Only positive
+   *  evidence holds: the report is bound to the current process (readClaudeSelfReportEvidence), its rung is trusted, it is
+   *  newer than the seat's latest hook, and no usage limit is held (Claude's status also reads `waiting` at the limit's
+   *  own menu). Anything unread, older or untrusted is false, so an unknown seat still takes the delivery. */
+  claudeDialogOwnsInput(seatNodeId: string, sessionName: string): boolean {
+    try {
+      const seat = this.ladder.get(seatNodeId);
+      if (!seat || seat.retired || seat.inventory?.runtime !== "claude-code" || !this.selfReportReader) return false;
+      if (!seat.inventory.rungs.some((r) => r.rung === "self-report") || this.rungTrust(seat, "self-report") !== "authoritative") return false;
+      const report = this.selfReportReader(sessionName, seatNodeId);
+      if (!report || (report.needsInput?.count ?? 0) <= 0) return false;
+      this.arbitrate(seat);
+      if (seat.arbitrated.usageLimit) return false;
+      const hook = this.latestByRung(seat, "lifecycle-hooks");
+      return !hook || Date.parse(report.observedAt) > Date.parse(hook.observedAt ?? "");
+    } catch { return false; }
+  }
+
   /** This oracle's pane check of a Codex seat's hook-raised permission requests, for the readers that would otherwise
    *  hold the raw request hook until the turn's next hook (the wake ladder, the send gate). "blocked" while a request is
    *  on screen or its pane can't be read; "unknown" until a read lands at least the grace after `raisedAt`, the latest
@@ -1215,13 +1234,19 @@ export class SeatActivityService {
     // reads "waiting" at the limit's own menu, which isn't a person's question. After a restart the limit is held with no
     // hook evidence yet, so without this the menu read as needs-input. A limit that couldn't be read back (unread) leaves
     // the status in charge, so a real question isn't hidden.
+    const chromeOk = !!chrome?.needsInput && this.rungTrust(seat, "needs-input-chrome") === "authoritative";
+    const hooksOk = !!hooksEv?.needsInput && this.rungTrust(seat, "lifecycle-hooks") === "authoritative";
+    const selfOk = !!selfEv?.needsInput && this.rungTrust(seat, "self-report") === "authoritative" && !usageLimit;
+    // A Claude hook's idle or running report carries an explicit zero ("nothing asked"), and a dialog opened after it (/config,
+    // say) fires no hook. The seat's own current-process report of a dialog (readClaudeSelfReportEvidence binds it) that is
+    // newer than that zero therefore decides; every other case keeps the rungs' order.
+    const positive = (ev: typeof chrome) => (ev?.needsInput?.count ?? 0) > 0;
+    const selfDialogAfterHook = selfOk && positive(selfEv) && !!hooksEv && !positive(hooksEv)
+      && Date.parse(selfEv!.observedAt) > Date.parse(hooksEv.observedAt ?? "");
     const decider =
-      chrome?.needsInput && this.rungTrust(seat, "needs-input-chrome") === "authoritative"
-        ? chrome
-        : hooksEv?.needsInput && this.rungTrust(seat, "lifecycle-hooks") === "authoritative"
-          ? hooksEv
-          : selfEv?.needsInput && this.rungTrust(seat, "self-report") === "authoritative" && !usageLimit
-            ? selfEv
+      chromeOk ? chrome
+        : hooksOk && !selfDialogAfterHook ? hooksEv
+          : selfOk ? selfEv
             : null;
     const confirmedCount = [...seat.permissions.values()].filter(p => p.confirmed).length;
     const permissionTracked = (seat.inventory?.runtime === "codex" || seat.inventory?.runtime === "claude-code")

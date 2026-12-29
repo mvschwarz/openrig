@@ -75,10 +75,24 @@ describe("S19 A5 — readClaudeSelfReportEvidence: the pid.json rung, undocument
     expect(readClaudeSelfReportEvidence(input(readOf({ "1.json": record({ status: "busy" }) })))!.backgroundWork).toBeUndefined();
   });
 
-  it("waiting → needs-input count+reason (Claude's dialog state — kept OUT of the activity enum)", () => {
-    const ev = readClaudeSelfReportEvidence(input(readOf({ "1.json": record({ status: "waiting" }) })))!;
+  // A dialog owns input (Claude's `waiting`) only by the current process's own report: the verified PID's file, written at
+  // or after that process started. A name match, or a PID file older than its process, may be a leftover, and reads unknown.
+  const started = "2026-12-29T01:30:00Z";
+  const bound = (mtime: number) => ({ ...readOf({ "123.json": record({ status: "waiting" }) }), isAlive: () => true, mtimeMs: () => mtime });
+  it("waiting from the current process's own file → needs-input count+reason (kept OUT of the activity enum)", () => {
+    const ev = readClaudeSelfReportEvidence({ ...input(bound(Date.parse(started) + 5_000)), pid: 123, pidStartedAt: started })!;
     expect(ev.activity).toBeUndefined();
     expect(ev.needsInput!.count).toBe(1);
+  });
+
+  it("waiting matched only by name, or from a PID file written before its process started, reads unknown", () => {
+    expect(readClaudeSelfReportEvidence(input(readOf({ "1.json": record({ status: "waiting" }) })))).toBeNull();
+    expect(readClaudeSelfReportEvidence({ ...input(bound(Date.parse(started) - 60_000)), pid: 123, pidStartedAt: started })).toBeNull();
+    expect(readClaudeSelfReportEvidence({ ...input(bound(Date.parse(started) + 5_000)), pid: 123 })).toBeNull();
+  });
+
+  it("a name-matched report still says what the seat does (busy), as before", () => {
+    expect(readClaudeSelfReportEvidence(input(readOf({ "1.json": record({ status: "busy" }) })))!.activity).toBe("working");
   });
 
   it("resolves by the seat's canonical NAME; other seats' files never match; the freshest record wins", () => {
@@ -145,6 +159,40 @@ describe("S19 A5 — production wiring: the sweep auto-declares, consults self-r
     const s = svc.getSeatState(SEAT)!;
     expect(s.activity).toBe("working");
     expect(s.decidedBy).toBe("self-report"); // pid.json above sampling (r3 over r1)
+  });
+
+  // A dialog opened after the last hook (Claude's /config settings panel fires none): the seat's own current-process
+  // report of it, newer than the idle hook's explicit zero, decides needs-input, and the send gate's question says so too.
+  // A hook newer than that report (a new turn after the dialog closed) decides again; an unread report holds nothing.
+  it("a dialog the seat reports after its last idle hook reads as needs-input, and the send gate holds on it", async () => {
+    const clock = { now: 5_000_000 };
+    let report: "waiting" | "none" = "waiting";
+    let reportedAt = clock.now;
+    const svc = new SeatActivityService({
+      tmux: { readPaneLastActivity: async () => clock.now / 1000 - 10 }, defaultWindowSeconds: 3, now: () => new Date(clock.now),
+      selfReportReader: (sessionName, seatNodeId) => report === "waiting"
+        ? { seatNodeId, sessionName, rung: "self-report", sourceId: "claude:pid-json", seq: reportedAt,
+          observedAt: new Date(reportedAt).toISOString(), needsInput: { count: 1, reason: "dialog owns input" } }
+        : null,
+    });
+    const db = { prepare: () => ({ all: () => [{ session_name: NAME, node_id: SEAT, runtime: "claude-code", attachment_type: "tmux" }] }) } as unknown as Database.Database;
+    const hook = (at: number, seq: number) => svc.reportEvidence({ seatNodeId: SEAT, sessionName: NAME, rung: "lifecycle-hooks", sourceId: "claude:hooks",
+      seq, observedAt: new Date(at).toISOString(), activity: "idle-at-prompt", needsInput: { count: 0, reason: null } });
+    await svc.pollAllRunningTmuxSeats(db);
+    hook(clock.now - 30_000, 1);
+    clock.now += 1_000; reportedAt = clock.now; await svc.pollAllRunningTmuxSeats(db);
+    let state = svc.getSeatState(SEAT)!;
+    expect(state.needsInput.count).toBe(1);
+    expect(state.needsInputEvidence?.rung).toBe("self-report");
+    expect(svc.claudeDialogOwnsInput(SEAT, NAME)).toBe(true);
+    // A new turn's hook after the dialog's report decides again.
+    clock.now += 1_000; hook(clock.now, 2); await svc.pollAllRunningTmuxSeats(db);
+    state = svc.getSeatState(SEAT)!;
+    expect(state.needsInput.count).toBe(0);
+    expect(svc.claudeDialogOwnsInput(SEAT, NAME)).toBe(false);
+    // Nothing read holds nothing.
+    report = "none";
+    expect(svc.claudeDialogOwnsInput(SEAT, NAME)).toBe(false);
   });
 
   it("reader null (unreadable file) → SILENT fall to sampling, no error, honest idle", async () => {

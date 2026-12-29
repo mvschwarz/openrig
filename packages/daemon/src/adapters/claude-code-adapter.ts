@@ -2288,12 +2288,15 @@ export interface ClaudeSelfReportRead {
   readFile(path: string): string;
   /** Whether a process with this PID is running. Default: signal 0 (a process we may not signal still exists). */
   isAlive?(pid: number): boolean;
+  /** When the file was last written (ms). Default: its stat. Binds a PID's file to the process that holds the PID now. */
+  mtimeMs?(path: string): number;
 }
 
 const defaultSelfReportRead: ClaudeSelfReportRead = {
   listFiles: (dir) => fs.readdirSync(dir),
   readFile: (p) => fs.readFileSync(p, "utf8"),
   isAlive: (pid) => { try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; } },
+  mtimeMs: (p) => fs.statSync(p).mtimeMs,
 };
 
 /** The seat's verified native Claude PID for the self-report read: only from a verified verdict for this same session.
@@ -2319,17 +2322,29 @@ export function readClaudeSelfReportEvidence(input: {
   /** The seat's verified native Claude PID. Its own `<pid>.json` is the seat's, whatever its `name` (the conversation
    *  title, which `/rename` changes) says, while a process holds that PID; verifiedSelfReportPid names the limit. */
   pid?: number;
+  /** That process's start time, from the same verified verdict. With it, the PID's file counts as this process's only when
+   *  it was written at or after that start (as readClaudePidSessionId binds it), so a surviving file from an earlier process
+   *  that held the PID isn't read as this one's. */
+  pidStartedAt?: string;
   read?: ClaudeSelfReportRead;
 }): import("../domain/activity-taxonomy.js").ActivityEvidence | null {
   const read = input.read ?? defaultSelfReportRead;
   try {
-    let best: { status: string; statusUpdatedAt: number; file: string } | null = null;
+    // `bound`: read from the current process's own file, written at or after that process started. Only a bound report's
+    // `waiting` says a dialog owns input now; a name match (or a PID file older than its process) can be a leftover.
+    let best: { status: string; statusUpdatedAt: number; file: string; bound: boolean } | null = null;
     if (input.pid !== undefined && (read.isAlive ?? defaultSelfReportRead.isAlive!)(input.pid)) {
       try {
-        const record = JSON.parse(read.readFile(nodePath.join(input.sessionsDir, `${input.pid}.json`))) as
+        const file = nodePath.join(input.sessionsDir, `${input.pid}.json`);
+        const record = JSON.parse(read.readFile(file)) as
           { pid?: unknown; status?: unknown; statusUpdatedAt?: unknown };
         if (record.pid === input.pid && typeof record.status === "string" && typeof record.statusUpdatedAt === "number") {
-          best = { status: record.status, statusUpdatedAt: record.statusUpdatedAt, file: `${input.pid}.json` };
+          const started = input.pidStartedAt ? Date.parse(input.pidStartedAt) : Number.NaN;
+          let written = Number.NaN;
+          try { written = (read.mtimeMs ?? defaultSelfReportRead.mtimeMs!)(file); } catch { /* unread: not bound */ }
+          // `ps` reports a start to the second, so a file written within that second still counts.
+          const bound = Number.isFinite(started) && Number.isFinite(written) && written >= started - 1000;
+          best = { status: record.status, statusUpdatedAt: record.statusUpdatedAt, file: `${input.pid}.json`, bound };
         }
       } catch { /* no file for this process: the name match below, as before */ }
     }
@@ -2344,7 +2359,7 @@ export function readClaudeSelfReportEvidence(input: {
       if (record.name !== input.sessionName) continue;
       if (typeof record.status !== "string" || typeof record.statusUpdatedAt !== "number") continue;
       if (!best || record.statusUpdatedAt > best.statusUpdatedAt) {
-        best = { status: record.status, statusUpdatedAt: record.statusUpdatedAt, file };
+        best = { status: record.status, statusUpdatedAt: record.statusUpdatedAt, file, bound: false };
       }
     }
     if (!best) return null;
@@ -2365,7 +2380,8 @@ export function readClaudeSelfReportEvidence(input: {
       case "shell":
         return { ...base, activity: "idle-at-prompt", backgroundWork: true };
       case "waiting":
-        return { ...base, needsInput: { count: 1, reason: "dialog owns input" } };
+        // Only the current process's own report says a dialog owns input now; any other `waiting` reads as unknown.
+        return best.bound ? { ...base, needsInput: { count: 1, reason: "dialog owns input" } } : null;
       default:
         return null; // unknown vocabulary — undocumented internal, never guess
     }

@@ -14,7 +14,7 @@ const border = "─────────────────────�
 const framed = (prompt: string) => ["● Done.", border, prompt, border, "⏵⏵ accept edits on (shift+tab to cycle) · ← for agents"].join("\n");
 const permission = "Do you want to proceed?\n❯ 1. Yes\n  2. No\nEnter to select · ↑/↓ to navigate · Esc to cancel";
 
-async function sendAfterHook(event: "Stop" | "UserPromptSubmit", pane: string) {
+async function sendAfterHook(event: "Stop" | "UserPromptSubmit", pane: string, dialogOwnsInput?: boolean) {
   const db = createFullTestDb();
   try {
     const repo = new RigRepository(db), registry = new SessionRegistry(db), rig = repo.createRig("idle-dialog");
@@ -38,14 +38,33 @@ async function sendAfterHook(event: "Stop" | "UserPromptSubmit", pane: string) {
       getPaneCommand: async () => "claude", getPanePid: async () => null, listPanes: async () => [],
       hasSessionEnv: async () => false, capturePaneContent: capture, sendText: paste, sendKeys: keys,
     } as unknown as TmuxAdapter;
+    const asked: Array<[string, string]> = [];
     const transport = new SessionTransport({ db, rigRepo: repo, sessionRegistry: registry, tmuxAdapter: adapter,
-      agentActivityStore: store, now: () => now, sleep: async () => undefined, activityEndpointFile: () => null });
+      agentActivityStore: store, now: () => now, sleep: async () => undefined, activityEndpointFile: () => null,
+      ...(dialogOwnsInput === undefined ? {} : { claudeDialogOwnsInput: (nodeId: string, sessionName: string) => {
+        asked.push([nodeId, sessionName]); return dialogOwnsInput; } }) });
     const result = await transport.send(name, "Ordinary synthetic peer message");
-    return { result, paste: paste.mock.calls.length, keys: keys.mock.calls.length, captures: capture.mock.calls.length };
+    return { result, paste: paste.mock.calls.length, keys: keys.mock.calls.length, captures: capture.mock.calls.length, asked, nodeId: node.id };
   } finally { db.close(); }
 }
 
 describe("a fresh idle hook doesn't let a send type into a current Claude dialog", () => {
+  // Claude's settings panel (/config) fires no hook and no screen reader recognises it. The seat's own report that a dialog
+  // owns its input holds the send, with nothing typed; without that report the send goes ahead, as before.
+  const settings = framed("Settings  Search settings…\n  Auto-compact   true\n  Theme          Dark mode");
+  it("a dialog the seat itself reports holds the send, with nothing typed or pressed", async () => {
+    const sent = await sendAfterHook("Stop", settings, true);
+    expect(sent.result).toMatchObject({ ok: false, reason: "target_needs_input" });
+    expect(sent.paste).toBe(0);
+    expect(sent.keys).toBe(0);
+    expect(sent.asked).toEqual([[sent.nodeId, "worker-a@idle-dialog"]]);
+  });
+
+  it("without the seat's own report of a dialog, the same screen takes the send, as before", async () => {
+    expect((await sendAfterHook("Stop", settings, false)).result.ok).toBe(true);
+    expect((await sendAfterHook("Stop", settings)).result.ok).toBe(true);
+  });
+
   it("a permission selector opened after Stop refuses the send, with nothing typed or pressed", async () => {
     const sent = await sendAfterHook("Stop", permission);
     expect(sent.result).toMatchObject({ ok: false, reason: "target_needs_input" });
