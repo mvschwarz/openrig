@@ -174,8 +174,10 @@ Root: `rig`; declared option: `-V, --version`.
 |---|---|---|
 | `rig status` | — | `--json` |
 
-`rig status --json` prints one object: `daemon`, `kernel`, `workspaceRoot`, `rigs` and `cmux`.
-`daemon.reachable` has three values. `true`: the daemon answered its health probe (it may still
+`rig status --json` prints one object: `daemon`, `kernel`, `workspaceRoot`, `rigs`, `cmux` and `version`.
+`version.installed` is the installed OpenRig as `rig --version` prints it, `version.daemon` the running daemon's in the
+same form, from the build stamp its `/healthz` reports (`null` when it reported none or wasn't read), and `version.same`
+whether they're the same build (`null` when that can't be told). `daemon.reachable` has three values. `true`: the daemon answered its health probe (it may still
 report `healthy: false`, and may carry a `reason` and `eventLoop` evidence). `false`: positively down
 (`state` is `stopped` or `stale`). `null`: not confirmed (`state` is `unverified`, or `running`
 with `reason: "unresponsive"` because `/healthz` did not answer). When `reachable` is not `true`,
@@ -189,7 +191,11 @@ and `terminal` is `configured`, `operator`, `absent` or `unknown` (see
 [Bearer tokens](../reference/daemon-http-clients.md#bearer-tokens)). `rig daemon start` and `rig daemon status` print
 the same as one line. `rig daemon status` also prints the addresses the daemon listens on and its bind plan, and warns
 when a listener outside loopback and the tailnet has no operator or terminal bearer check, or when one is on a public
-address (with the fix); `rig doctor`'s `daemon_exposure` check gives the same public-address warning. `rig daemon status`
+address (with the fix); `rig doctor`'s `daemon_exposure` check gives the same public-address warning. Its `Version:`
+line names the running daemon's version beside the installed one. When the daemon on this machine is older, it says the
+daemon hasn't been restarted since the upgrade and how to finish it: `rig daemon restart`, or `rig daemon startup on` when
+this home's login registration doesn't match this install. A newer daemon is named as newer, with no restart advice, and
+a daemon that reports no version reads `unknown`; a stopped one shows the installed version only. `rig daemon status`
 ends with `Starts at login: yes/no/unknown`, which names the launchd agent or systemd user unit for this home and says
 whether it matches this install and this shell's environment. `rig daemon startup on` registers this home's daemon with the
 OS manager (a systemd user unit or a launchd agent, plus a private environment file) and hands it the running daemon;

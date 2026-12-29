@@ -1,0 +1,93 @@
+// Which OpenRig the running daemon is, beside the one installed (what `rig --version` prints), for `rig daemon status` and
+// `rig status --json`. The daemon's version is the build stamp its /healthz reports (every packaged daemon since 0.4.4),
+// which status already reads; a daemon that reports none is unknown, never guessed.
+import { BUILD_INFO } from "./build-info.js";
+import { CLI_SEMVER, formatCliVersion } from "./version.js";
+import type { DaemonBuild } from "./daemon-lifecycle.js";
+import type { StartupRegistration } from "./daemon-startup.js";
+import { DAEMON_RESTART_HINT } from "./daemon-restart-hint.js";
+
+export interface InstalledBuild { semver: string; commit: string | null; dirty: boolean | null }
+
+const INSTALLED: InstalledBuild = { semver: CLI_SEMVER, commit: BUILD_INFO.commit, dirty: BUILD_INFO.dirty };
+
+export interface RunningVersion {
+  /** As `rig --version` prints it. */
+  installed: string;
+  /** The daemon's, in the same form; null when it didn't report one. */
+  daemon: string | null;
+  /** null when it can't be told: the daemon reported no version, or only one side is a stamped build. */
+  same: boolean | null;
+}
+
+const shown = (semver: string, commit: string | null | undefined, dirty: boolean | null | undefined) =>
+  formatCliVersion(semver, { semver, commit: commit ?? null, dirty: dirty ?? null, builtAt: null });
+
+/** The same version and commit is the same build (a shorter commit matches a longer one it begins, as the TUI's check does). */
+export function runningVersion(daemon: DaemonBuild | undefined, installed: InstalledBuild = INSTALLED): RunningVersion {
+  const mine = shown(installed.semver, installed.commit, installed.dirty);
+  if (!daemon) return { installed: mine, daemon: null, same: null };
+  const theirs = shown(daemon.semver, daemon.commit, daemon.dirty);
+  if (daemon.semver !== installed.semver) return { installed: mine, daemon: theirs, same: false };
+  if (!daemon.commit || !installed.commit) return { installed: mine, daemon: theirs, same: daemon.commit || installed.commit ? null : true };
+  return { installed: mine, daemon: theirs, same: daemon.commit.startsWith(installed.commit) || installed.commit.startsWith(daemon.commit) };
+}
+
+/** Semver precedence: above 0 when `a` is the newer, 0 when they're equal (build metadata aside), null when either isn't
+ *  `x.y.z` with an optional pre-release. */
+export function compareSemver(a: string, b: string): number | null {
+  const parse = (v: string) => /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(v);
+  const x = parse(a);
+  const y = parse(b);
+  if (!x || !y) return null;
+  for (let i = 1; i <= 3; i++) if (Number(x[i]) !== Number(y[i])) return Number(x[i]) - Number(y[i]);
+  const [xPre, yPre] = [x[4], y[4]];
+  if (xPre === yPre) return 0;
+  if (xPre === undefined) return 1;
+  if (yPre === undefined) return -1;
+  const [p, q] = [xPre.split("."), yPre.split(".")];
+  for (let i = 0; i < Math.min(p.length, q.length); i++) {
+    if (p[i] === q[i]) continue;
+    const [pn, qn] = [/^\d+$/.test(p[i]!), /^\d+$/.test(q[i]!)];
+    if (pn && qn) return Number(p[i]) - Number(q[i]);
+    if (pn !== qn) return pn ? -1 : 1;
+    return p[i]! < q[i]! ? -1 : 1;
+  }
+  return p.length - q.length;
+}
+
+export interface FinishContext {
+  /** This machine runs the daemon read (its state file, or a local OPENRIG_URL), so a restart from here replaces it. */
+  local: boolean;
+  /** This home's login registration (rig daemon startup), when it was read. */
+  registration?: Pick<StartupRegistration, "manager" | "matches">;
+}
+
+/** The lines `rig daemon status` prints under a running daemon. Only a local daemon older than the installed version gets
+ *  "finish the upgrade": a newer one would be replaced by the older, and one elsewhere isn't this install's to restart. */
+export function runningVersionLines(daemon: DaemonBuild | undefined, context: FinishContext, installed: InstalledBuild = INSTALLED): string[] {
+  const version = runningVersion(daemon, installed);
+  if (version.daemon === null) return [`  Version: unknown (the daemon didn't report it); the installed version is ${version.installed}`];
+  if (version.same) return [`  Version: ${version.daemon}, the same as the installed version`];
+  const order = version.same === false && context.local ? compareSemver(installed.semver, daemon!.semver) : null;
+  if (order !== null && order < 0) {
+    return [`  Version: the daemon runs ${version.daemon}, newer than the installed version, ${version.installed}: a restart would start the older one.`];
+  }
+  if (order === null || order === 0) return [`  Version: the daemon runs ${version.daemon}; the installed version is ${version.installed}`];
+  // `rig daemon restart` goes through the OS manager when it runs the daemon. A registration that doesn't match this install
+  // would restart what it records, so `rig daemon startup on` updates it to this install and restarts the daemon through it.
+  const { registration } = context;
+  const kind = registration?.manager === "launchd" ? "launchd agent" : "systemd user unit";
+  const finish = registration?.manager && registration.matches?.verdict === "no"
+    ? `\`rig daemon startup on\`, which updates the ${kind} to this install and restarts the daemon through it`
+    : DAEMON_RESTART_HINT;
+  return [
+    `  Version: the daemon runs ${version.daemon}, but the installed version is ${version.installed}: the daemon hasn't been restarted since the upgrade.`,
+    `  Finish the upgrade with: ${finish}; the seats keep running.`,
+  ];
+}
+
+/** The line `rig daemon status` prints when the daemon isn't running. */
+export function installedVersionLine(installed: InstalledBuild = INSTALLED): string {
+  return `  Installed version: ${runningVersion(undefined, installed).installed}`;
+}

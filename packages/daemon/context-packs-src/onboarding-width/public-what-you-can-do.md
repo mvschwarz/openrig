@@ -1502,6 +1502,9 @@ version, from checking the environment to a useful report to the OpenRig team.
   Since 0.7.30 `rig daemon status` also shows the addresses the daemon listens on, warns when a listener
   is on a public address (or on `0.0.0.0` or `::` on a machine with a public address) and gives the fix,
   and warns when a listener outside loopback and the tailnet has no operator or terminal bearer check.
+  Its `Version:` line says which OpenRig the running daemon is, beside the installed one (`rig --version`); when
+  the daemon is older it says how to finish the upgrade, and a daemon that reports no version reads unknown.
+  `rig status --json` carries both as `version`.
   Since 0.7.15 start gives the child it started a 180-second readiness budget, with a progress
   line about every 20 s: let it finish rather than starting again. Synchronous work can run past
   the budget, and it isn't a cure for a slow start. `rig config set daemon.start_readiness_wait_seconds <seconds>`
