@@ -48,7 +48,8 @@ import type { EdgeOpOutcome } from "../domain/rig-edge-ops.js";
 import type { RigLifecycleService } from "../domain/rig-lifecycle-service.js";
 import type { SelfAttachService } from "../domain/self-attach-service.js";
 import { reserveOperation, validOperationId } from "../domain/operation-correlation.js";
-import { projectRigNodesPayload } from "./sessions.js";
+import { projectRigsNodesPayload } from "./sessions.js";
+import { restoreRefusalNext } from "../domain/existing-rig-restore.js";
 
 export const rigsRoutes = new Hono();
 
@@ -210,10 +211,10 @@ rigsRoutes.get("/nodes", observeInventoryHandler, async (c) => {
   const full = c.req.query("full") === "true" || refresh;
   const skipModel = c.req.query("model") === "false";
   const assignedByDest = rigIds.length > 0 ? readAssignedWorkBySession(repo.db) : undefined;
+  // Each rig's rows are built as its own /nodes route builds them; the model observation is made once for all of them.
+  const built = await projectRigsNodesPayload(c, rigIds, { full, skipModel, assignedByDest });
   const rigs: Record<string, unknown[]> = {};
-  for (const rigId of rigIds) {
-    rigs[rigId] = await projectRigNodesPayload(c, rigId, { full, skipModel, assignedByDest });
-  }
+  for (const rigId of rigIds) rigs[rigId] = built.get(rigId)!;
   return c.json({ rigs });
 });
 
@@ -482,11 +483,13 @@ rigsRoutes.post("/:id/archive", async (c) => {
       ? "attention_required"
       : entry.lifecycleState
   ));
-  if ((lifecycleState === "running" || lifecycleState === "degraded") && !force) {
+  if ((lifecycleState === "running" || lifecycleState === "degraded" || lifecycleState === "not_answering") && !force) {
     return c.json({
       error: {
-        fact: `Rig '${rig.rig.name}' is ${lifecycleState} (it has live sessions).`,
-        consequence: "Archiving it would hide a rig with running seats from the default view.",
+        fact: lifecycleState === "not_answering" ? `Rig '${rig.rig.name}' is not answering (its sessions are recorded running).`
+          : `Rig '${rig.rig.name}' is ${lifecycleState} (it has live sessions).`,
+        consequence: lifecycleState === "not_answering" ? "Archiving it would hide a rig whose seats are recorded running from the default view."
+          : "Archiving it would hide a rig with running seats from the default view.",
         action: `Stop it first ('rig down ${rigId}'), or re-run with --force to archive anyway.`,
       },
     }, 409);
@@ -677,7 +680,7 @@ rigsRoutes.post("/:id/up", async (c) => {
     const eligibility = assessCurrentStateRehydrateEligibility(repo.db, rig);
     if (!eligibility.ok) {
       return c.json({
-        error: `Rig "${rig.rig.name}" exists but ${staleSnapshot ? "its restore snapshots name an older occupant" : "has no restore-usable snapshot"} and current DB state is insufficient for rehydrate. Start fresh with: rig up <spec-path>`,
+        error: `Rig "${rig.rig.name}" exists but ${staleSnapshot ? "its restore snapshots name an older occupant" : "has no restore-usable snapshot"} and current DB state is insufficient for rehydrate. ${restoreRefusalNext(rig.rig.name, { noSnapshot: !staleSnapshot })}`,
         code: "no_snapshot",
         blockers: eligibility.blockers,
       }, 404);

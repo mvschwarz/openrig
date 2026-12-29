@@ -12,7 +12,8 @@ import { resolveActiveOccupantRow, resolveActiveSnapshotSession } from "./active
 import { followCurrentSeatSession, type CurrentSeatSessionFollow } from "./rehydrate-eligibility.js";
 import { carriesDownSeatResumeSources, SnapshotRepository } from "./snapshot-repository.js";
 import type { NodeInventoryEntry, NodeDetailEntry, NodeDetailPeer, NodeDetailEdge, NodeDetailCompactSpec, NodeRestoreOutcome, NodeOriented, NodeLifecycleState, Binding, RestoreResult, NodeRecoveryGuidance, Snapshot, Session, WorkspaceSpec, SeatIdentityVerdict, SeatIdentityVerdictKind, AgentActivity, SeatActivity } from "./types.js";
-import { identityVerdictConfirmsSessionMissing, identityVerdictConfirmsExecutorStopped, identityVerdictDownranksRunning } from "./types.js";
+import { identityVerdictConfirmsSessionMissing, identityVerdictConfirmsExecutorStopped, identityVerdictDownranksRunning,
+  identityVerdictNotAnswering } from "./types.js";
 import { isShellForeground } from "./shell-classifier.js";
 import { resolveSeatEffort } from "./seat-effort.js";
 import { SeatIdentityStore } from "./seat-identity-store.js";
@@ -32,6 +33,8 @@ import { DEFAULT_STRUCTURAL_STALE_MS, type StructuralObservation } from "./seat-
 import { RigRepository, findLatestUsableSnapshot, findLatestUsableSnapshotsForAllRigs } from "./rig-repository.js";
 import { hasCompleteGuidanceBlock, seatGuidanceFile } from "./restore-guidance.js";
 import { resolveNodeWorkspace } from "./workspace/workspace-resolver.js";
+import { standingWithheldPaste } from "./outbox-handler.js";
+import { resolveGuardTarget } from "./seat-delivery-guard.js";
 import { deriveCanonicalSessionName } from "./session-name.js";
 import {
   buildCodexResumeDisplay,
@@ -458,6 +461,8 @@ export function deriveNodeLifecycleState(input: {
    *  `attention_required` (no false-green). `verified`, `tmux_unavailable`,
    *  and an absent verdict leave the projection unchanged. */
   identityVerdict?: SeatIdentityVerdictKind | null;
+  /** The verdict's reason: TMUX_NOT_ANSWERING_REASON makes a `running` session read `not_answering`. */
+  identityReason?: string | null;
   /** What an explicit relaunch resumes when the snapshot's choice predates the seat's current session
    *  (followCurrentSeatSession), so recoverable says what `rig launch <rig> <seat>` will do. */
   currentSeatSession?: CurrentSeatSessionFollow;
@@ -478,6 +483,8 @@ export function deriveNodeLifecycleState(input: {
     // mismatch/pane-missing verdict down-ranks to attention_required so a
     // dead/orphaned/squatted pane never surfaces as healthy green.
     if (identityVerdictDownranksRunning(input.identityVerdict)) return "attention_required";
+    // Its tmux server doesn't answer: recorded running, but nothing can reach it now. Not stopped either.
+    if (identityVerdictNotAnswering({ reason: input.identityReason })) return "not_answering";
     return "running";
   }
   if (input.currentSeatSession?.kind === "resume") return "recoverable";
@@ -1291,6 +1298,7 @@ function buildInventoryItem(
     nodeId: row.node_id,
     usableSnapshot,
     identityVerdict: identityVerdict?.verdict ?? null,
+    identityReason: identityVerdict?.reason ?? null,
     currentSeatSession: sessionStatus !== "running"
       ? psCurrentSeatSession(db, row.rig_id, row.node_id, row.runtime, row.restore_policy, usableSnapshot, launchSnapshotByRig, freshOccupantRelationsByRig) : undefined,
   });
@@ -1397,6 +1405,7 @@ function buildInventoryItem(
     ...(agentLiveness ? { agentLiveness } : {}),
     ...(conversationUnverified ? { conversationUnverified } : {}),
     heldReason: deriveHeldReason(db, row.rig_id, row.node_id, sessionStatus),
+    ...inputHolds(db, row.node_id, row.session_name),
     ...(row.handover_at ? startedWithoutRequired(db, row.node_id, row.session_id) : {}),
   };
   return {
@@ -1404,6 +1413,21 @@ function buildInventoryItem(
     codexResolution,
     codexDaemonOptOut: recordedLaunch?.daemonOptOut,
   };
+}
+
+/** What the seat's input holds while OpenRig's own paste there stands unsubmitted (standingWithheldPaste); nothing otherwise.
+ *  Read only for a seat whose typing guard is on, where the draft-aware checks run, so every other seat costs one indexed
+ *  lookup; a guard turned off since hides it here, and `rig seat held-messages` still shows it. Only a paste made for the
+ *  seat's current occupant and pane, as the guard binds them. */
+function inputHolds(db: Database.Database, nodeId: string, sessionName: string | null): { inputHolds?: string } {
+  if (!sessionName) return {};
+  let current: ReturnType<typeof resolveGuardTarget> = null;
+  try {
+    if (!db.prepare("SELECT 1 FROM seat_delivery_guards WHERE node_id = ? AND (desired != 0 OR effective != 0)").get(nodeId)) return {};
+    current = resolveGuardTarget(db, nodeId);
+  } catch { return {}; }
+  const standing = standingWithheldPaste(db, nodeId, [sessionName], current);
+  return standing ? { inputHolds: standing.notice } : {};
 }
 
 /** The explicit relaunch's current-session decision for a seat that isn't running, read from this projection's snapshot
@@ -2582,9 +2606,9 @@ function withFinishedTurn(entry: NodeInventoryEntry, store: Partial<Pick<AgentAc
   return { ...entry, finishedTurnAt: turn ? turn.eventAt ?? turn.sampledAt : null };
 }
 
-/** This sweep couldn't reach the seat's tmux, so whether it still runs is unknown. */
+/** This sweep couldn't reach the seat's tmux (or its server didn't answer), so whether it still runs is unknown. */
 function unseenByTmux(entry: NodeInventoryEntry): boolean {
-  return entry.identityVerdict?.reason === "tmux_unavailable";
+  return entry.identityVerdict?.reason === "tmux_unavailable" || identityVerdictNotAnswering(entry.identityVerdict);
 }
 
 /** A seat whose tmux this sweep couldn't reach may be gone: an idle reading is the last thing it said, not what it is
