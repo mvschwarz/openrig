@@ -900,10 +900,10 @@ describe("context-report grant scope", () => {
     const wrapped = launch.wrap("ctx-launch");
     expect(wrapped).toContain(marker);
     // The acknowledgement write belongs to the SUCCESS branch.
-    const successBranch = wrapped.slice(0, wrapped.indexOf("else tmux set-environment"));
+    const successBranch = wrapped.slice(0, wrapped.indexOf("else printf"));
     expect(successBranch).toContain(`${marker} 1`);
     // The failure branch must not claim a delivery.
-    expect(wrapped.slice(wrapped.indexOf("else tmux set-environment"))).not.toContain(marker);
+    expect(wrapped.slice(wrapped.indexOf("else printf"))).not.toContain(marker);
   });
 
   it("writes the unreceived marker in the native-Windows context step when the private value is absent", async () => {

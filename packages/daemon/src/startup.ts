@@ -1761,7 +1761,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     "omp-tui": ompTuiAdapter,
     "stub": stubAdapter,
     "terminal": new (await import("./adapters/terminal-adapter.js")).TerminalAdapter(),
-  }, { tmux: tmuxAdapter, seatLaunchEnvironment, environmentStartup, piAdapter, runnerGrants });
+  }, { tmux: tmuxAdapter, seatLaunchEnvironment, environmentStartup, piAdapter, runnerGrants,
+    // Same revocation as the fresh-launch adapters above: a relaunch (cold-start, kernel restore,
+    // keep-alive) must drop a kept context credential just as surely when its preset no longer opts in.
+    revokeUnoptedContextGrants: (nodeId, reason) => new ActivityGrantStore(db).revokeContextScopeForNode(nodeId, reason) });
   // #2829 slice 1 — the cold-start launcher, now that the runtime adapters exist:
   // a resume needs its adapter to verify continuity and relaunch the harness (the
   // door fails closed to awaiting-decision without one), as the HTTP launch routes do.
