@@ -499,6 +499,18 @@ export type AddHumanResult =
   | { ok: true; path: string; fragment: HumanFragment }
   | { ok: false; error: string };
 
+/** An earlier person's Needs you notes still under their id, moved into the archive as removal moves them (`<id>.<stamp>.notes`, a
+ *  collision-safe name), so a re-add never reads them and they stay recoverable. -> the archived path, or why it couldn't move */
+function archiveLeftNotes(entityId: string, notesDir: string, home: string): { ok: true; path: string } | { ok: false; error: string } {
+  const archiveDir = join(humansDir(home), ".archive");
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  let to = join(archiveDir, `${entityId}.${stamp}.notes`);
+  for (let n = 1; existsSync(to); n++) to = join(archiveDir, `${entityId}.${stamp}-${n}.notes`);
+  try { mkdirSync(archiveDir, { recursive: true }); renameSync(notesDir, to); }
+  catch (err) { return { ok: false, error: (err as Error).message }; }
+  return { ok: true, path: to };
+}
+
 /** The verb-add writer: validate (add-time) -> atomic write the ONE fragment file ->
  *  re-project. Operators never hand-create the fragment YAML; the verb owns it.
  *  NO SILENT CLOBBER (mirrors hosts-registry addHostEntry): an existing entityId is
@@ -525,10 +537,12 @@ export function addHumanFragment(
   const conflict = handleConflict(v.fragment, home);
   if (conflict) return { ok: false, error: conflict };
   // A new person with an id whose earlier person's Needs you notes are still live (their removal couldn't move them) would read them
-  // as their own: refused, with the folder to move.
+  // as their own. They go to the archive first, beside the earlier person's record, where they stay; the add
+  // stops, with the folder to move, only when that move fails.
   const leftNotes = join(home, "gateway", "notes", v.fragment.entityId);
   if (!existsSync(file) && existsSync(leftNotes)) {
-    return { ok: false, error: `"${v.fragment.entityId}" was someone's id before, and their Needs you notes are still at ${leftNotes} (they weren't moved when that person was removed). Move that folder aside (for example into ${join(humansDir(home), ".archive")}), then add the person again, so they don't start with someone else's notes.` };
+    const moved = archiveLeftNotes(v.fragment.entityId, leftNotes, home);
+    if (!moved.ok) return { ok: false, error: `"${v.fragment.entityId}" was someone's id before, and their Needs you notes are still at ${leftNotes} (they couldn't be moved to the archive: ${moved.error}). Move that folder aside (for example into ${join(humansDir(home), ".archive")}), then add the person again, so they don't start with someone else's notes.` };
   }
   const w = atomicWrite(file, stringifyYaml(v.fragment));
   if (!w.ok) return { ok: false, error: w.error };
@@ -628,8 +642,8 @@ export type SetHumanFieldResult =
 
 export type RemoveHumanResult =
   | { ok: true; removed: string; archivedPath: string; orphanRecordPath?: string;
-      /** Their Needs you notes couldn't be moved with the record: where they still are, and what to do. A re-add of the id is refused
-       *  until they're moved (it would hand the new person the old one's notes). */
+      /** Their Needs you notes couldn't be moved with the record: where they still are, and what to do. A re-add of the id moves them
+       *  to the archive first, and is refused only if that move fails too (it would hand the new person the old one's notes). */
       notesLeft?: { path: string; error: string } }
   | { ok: false; error: string; inflight?: InflightItem[] };
 
@@ -993,8 +1007,8 @@ export function removeHumanFragment(
     rmSync(availabilityChangePath(entityId, home), { force: true });
     // Their Needs you notes (person-notes.ts, gateway/notes/<id>/) go with the archived fragment: kept, never inherited by a re-add.
     const notesDir = join(home, "gateway", "notes", entityId);
-    // The person is removed either way. A folder that can't move stays where it is, and the result says so; a re-add of the id is
-    // refused until it's moved (addHumanFragment).
+    // The person is removed either way. A folder that can't move stays where it is, and the result says so; a re-add of the id
+    // moves it to the archive first, and stops only if that fails too (addHumanFragment).
     if (existsSync(notesDir)) {
       try { renameSync(notesDir, archivedPath.replace(/\.yaml$/, ".notes")); }
       catch (err) { notesLeft = { path: notesDir, error: `their Needs you notes couldn't be moved (${(err as Error).message}); move ${notesDir} aside before anyone else gets the id "${entityId}"` }; }
