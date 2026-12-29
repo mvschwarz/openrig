@@ -14,6 +14,7 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { sendReceipt, type SendOpts, type SendResult } from "../src/domain/session-transport.js";
 import { makeWatchdogDeliver } from "../src/domain/watchdog-delivery.js";
+import { PARKED_OWNER_POLICY_NAME } from "../src/domain/policies/parked-owner-consumer.js";
 import { ProviderHoldReconciler } from "../src/domain/provider-hold-reconciler.js";
 import type { AgentActivity } from "../src/domain/types.js";
 
@@ -111,5 +112,20 @@ describe("wake records: inline review controls", () => {
     expect(outcome).toMatchObject({ recipientChanged: true, transportAttemptId: "transport-attempt-1" });
     expect(db.prepare("SELECT fact, transport_attempt_id FROM wake_attempts").get())
       .toEqual({ fact: "not-delivered", transport_attempt_id: "transport-attempt-1" });
+  });
+
+  // A parked-owner reminder the guard refuses before any input (its target changed, or can't be told) is
+  // unresolved, and the transport already named its attempt: the record keeps that id, so the wake still joins its delivery evidence.
+  it.each(["guard_target_changed", "guard_target_unknown"])("a parked-owner reminder refused by the guard (%s) keeps the transport's attempt id on its record", async (reason) => {
+    db = cloneAllMigrationsTestDb();
+    const deliver = makeWatchdogDeliver({ sessionTransport: { send: async (_s: string, _t: string, opts?: SendOpts) => {
+      opts?.onDeliveryEvidence?.("transport-attempt-2");
+      return { ok: false, sessionName: "seat-a@stub", sent: false, inputPhase: "not_reached", reason };
+    } } as never });
+    const gate = gateFor(() => ({ nodeId: "node-1", generation: null, sessionName: "seat-a@stub" }));
+    const outcome = await recordWatchdogWakes(deliver, gate)({ targetSession: "seat-a@stub", message: "check in" },
+      { policy: PARKED_OWNER_POLICY_NAME, jobId: "job-2", occurrenceId: "occ-2" } as never);
+    expect(outcome).toMatchObject({ transportAttemptId: "transport-attempt-2" });
+    expect(db.prepare("SELECT transport_attempt_id FROM wake_attempts").get()).toEqual({ transport_attempt_id: "transport-attempt-2" });
   });
 });

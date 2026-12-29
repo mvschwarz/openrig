@@ -239,7 +239,8 @@ export function makeWatchdogDeliver(deps: {
       }
       if (source.policy === PARKED_OWNER_POLICY_NAME && UNRESOLVED_GUARD_TARGET.has(result.reason ?? "")
         && result.sent === false && result.inputPhase !== "attempted" && result.inputPhase !== "written") {
-        return unresolved();
+        // A guard-target refusal: nothing reached the seat, but its attempt id still joins this attempt to its delivery evidence.
+        return { ...unresolved(), ...evidence };
       }
       const fact = readSendOutcome(result, writtenFact(result));
       // A held reminder keeps the transport's own reason (what held it), as a failure does, so its history can name it.
