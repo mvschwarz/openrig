@@ -97,15 +97,43 @@ describe("the retry's other current wakes", () => {
     (outbox_id, sender_session, destination_session, body, tags, urgency, ts_dispatched, audit_pointer, delivery_state)
     VALUES (?, 'peer@teamb', ?, 'wake', ?, 'routine', ?, ?, ?)`).run(outboxId, SEAT, JSON.stringify(tags), new Date().toISOString(), qitemId, state);
 
-  it("leaves a row whose un-park blocker intent failed before input to the retry", async () => {
+  // A row parked and resumed for real: the resume's transition is the id its blocker intent carries.
+  const unpark = async (qitemId: string) => {
+    await queue.update({ qitemId, actorSession: SEAT, state: "blocked", blockedOn: "external:wait", transitionNote: "parked" });
+    await queue.update({ qitemId, actorSession: "peer@teamb", state: "pending", transitionNote: "resumed" });
+    return (db.prepare("SELECT MAX(transition_id) AS id FROM queue_transitions WHERE qitem_id = ? AND state = 'pending'").get(qitemId) as { id: number }).id;
+  };
+  // The unpark's intent as delivery leaves it after a failure: failed, with or without the typed pre-input proof.
+  const failIntent = (outboxId: string, qitemId: string, proof: boolean) => {
+    db.prepare("DELETE FROM outbox_entries WHERE outbox_id = ?").run(outboxId);
+    intent(outboxId, qitemId, "failed", proof ? ["queue:wake-pre-input-failure"] : []);
+    db.prepare("UPDATE queue_items SET last_nudge_result = 'failed:Refused: no receiving child', claimed_at = NULL WHERE qitem_id = ?").run(qitemId);
+  };
+
+  it("leaves a row whose current un-park intent failed before input to the retry", async () => {
     bindSeat();
-    const unparked = await row("Unparked", "failed:Refused: no receiving child");
-    intent("wake-intent-blocker-42", unparked, "failed", ["queue:wake-pre-input-failure"]);
+    const unparked = await row("Unparked", null);
+    failIntent(`wake-intent-blocker-${await unpark(unparked)}`, unparked, true);
     const listed = await row("Listed", "failed:Session gone", "in-progress");
     db.prepare("UPDATE queue_items SET claimed_at = ? WHERE qitem_id = ?").run(new Date().toISOString(), listed);
     const body = (db.prepare("SELECT body FROM queue_items WHERE qitem_id = ?").get(queue.noticeMissedWakes(SEAT)!) as { body: string }).body;
     expect(body).toContain(listed);
     expect(body).not.toContain(unparked);
+  });
+
+  // An earlier un-park's proven failure is superseded by the row's later un-park, whose wake failed without the proof:
+  // delivery wouldn't re-send either, so the notice lists the row.
+  it("lists a row whose only proven failure is a superseded un-park's", async () => {
+    bindSeat();
+    const q = await row("Parked twice", null);
+    const first = await unpark(q);
+    failIntent(`wake-intent-blocker-${first}`, q, true);
+    const second = await unpark(q);
+    expect(second).toBeGreaterThan(first);
+    failIntent(`wake-intent-blocker-${second}`, q, false);
+    const id = queue.noticeMissedWakes(SEAT);
+    expect(id).not.toBeNull();
+    expect((db.prepare("SELECT body FROM queue_items WHERE qitem_id = ?").get(id!) as { body: string }).body).toContain(q);
   });
 
   it("leaves a row whose retry is in flight to it", async () => {

@@ -10646,14 +10646,20 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
   }
 
   /** Whether the reachable-seat retry (retryUnroutableWakesOnReachable) owns this row's missed wake, by the same reads it
-   *  uses: a pending, unclaimed row that wasn't handed off, retryable at a reachable seat, whose wake recorded no route, or one
-   *  of whose wake intents (its own or an un-park's blocker intent) failed with typed proof it never reached input, or is in
-   *  flight now (a claimed retry is `sending`, its proof tag cleared, before its transport answers). */
+   *  uses: a pending, unclaimed row that wasn't handed off, retryable at a reachable seat, whose wake recorded no route, or
+   *  whose current wake intent (its own, or its latest un-park's) failed with typed proof it never reached input, or one of
+   *  whose intents is in flight now (a claimed retry is `sending`, its proof tag cleared, before its transport answers). */
   private reachableRetryOwns(row: QueueItem, now: Date): boolean {
     if (row.state !== "pending" || row.handedOffFrom || !this.reachableWakeRetryable(row, now)) return false;
     if (this.unroutableWakeRetryable(row, now)) return true;
-    return this.wakeIntentsOf(row.qitemId).some((intent) => intent.delivery_state === "sending"
-      || (intent.delivery_state === "failed" && this.outbox?.getById(intent.outbox_id)?.tags?.includes(WAKE_PRE_INPUT_FAILURE_TAG) === true));
+    return this.wakeIntentsOf(row.qitemId).some((intent) => {
+      if (intent.delivery_state === "sending") return true;
+      if (intent.delivery_state !== "failed") return false;
+      // Only a failed intent delivery would still send: the current one (currentWakeIntent, as delivery checks before it
+      // claims), with the proof. A superseded one, such as an earlier unpark's, is never re-sent, so it covers nothing.
+      const entry = this.outbox?.getById(intent.outbox_id);
+      return !!entry && entry.tags?.includes(WAKE_PRE_INPUT_FAILURE_TAG) === true && this.currentWakeIntent(entry);
+    });
   }
 
   /** A row's wake intents: its own and an un-park's blocker intents, by the row they wake. */
