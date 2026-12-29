@@ -2683,7 +2683,7 @@ describe("network connector", () => {
     expect(bindings.get(fast.id)!.lastError).toBeNull();
   });
 
-  // A hosted machine that suspends when idle (a Sprite): one suspended in the middle of a pass's hub call resumed for 30 s at a
+  // A machine that suspends when idle: one suspended in the middle of a pass's hub call resumed for 30 s at a
   // time, never long enough for a 60-second deadline counted only while running, and the request waited for a manual wake.
   it("a pass stalled when its machine suspends ends when the machine resumes, and the next pass takes the request through to its answer", async () => {
     const b = bind();

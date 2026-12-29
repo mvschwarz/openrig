@@ -1,6 +1,6 @@
 // A deadline for a call to a network hub or account that a suspended machine can't stretch. A timer (setTimeout) and
 // performance.now() count only time the machine is running: a hosted machine that suspends in the middle of a call
-// (a Sprite after 30 s idle, a paused VM) resumes with the call still waiting on a connection the far end dropped long
+// (a cloud machine that sleeps after 30 s idle, a paused VM) resumes with the call still waiting on a connection the far end dropped long
 // ago, and a 60-second deadline then needs 60 more seconds awake. A machine woken for 30 s at a time never gets them,
 // so the call, and the connector's whole round behind it, never ends. This deadline also reads the wall clock, which
 // the machine's clock sync moves forward on resume: whichever clock has run past the limit ends the call, checked
