@@ -2589,7 +2589,8 @@ export class RunnerCore {
       setImmediate(() => this.pumpManaged());
       this.turn += 1;
       this.epochSteers.clear(); this.personSteers.clear(); this.nativeQueues = null;
-      this.nativeTurn = { id: `pi-invocation-${++this.nativeEpoch}`, accepted: [String(this.turn)], owned: this.pendingManagedStart || retriedWake?.retryOwned === true };
+      // A person who typed during the backoff may have started this run, and their prompt sets pendingManagedStart too.
+      this.nativeTurn = { id: `pi-invocation-${++this.nativeEpoch}`, accepted: [String(this.turn)], owned: !retriedWake?.contaminated && (this.pendingManagedStart || retriedWake?.retryOwned === true) };
       if (retriedWake) retriedWake.retryTurnId = this.nativeTurn.id;
       this.reportNativeTurn("opened");
       for (const entry of this.pendingNativeInputs) {

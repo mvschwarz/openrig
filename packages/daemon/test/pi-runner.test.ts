@@ -2212,6 +2212,24 @@ describe("managed Pi input and attributed wake", () => {
     expect(f.posts).toContainEqual(expect.objectContaining({ type: "result", requestId: "question", nativeTurnId: "pi-invocation-1",
       result: expect.objectContaining({ completion: "interrupted", nativeTurnId: "pi-invocation-2" }) }));
   });
+  it("a person's run started during the backoff is not cancellable through the retrying wake", async () => {
+    const f = managed(undefined, async () => ({ confirmed: true }), undefined, true, false);
+    await f.core.acceptRunnerRequest(f.frame("question", 1, "wake"));
+    f.response("question"); f.event("agent_start");
+    f.event("message_end", { message: { role: "assistant", content: [], stopReason: "error" } });
+    f.event("agent_end", { willRetry: true });
+    f.event("auto_retry_start", { attempt: 1 });
+    f.core.handleUserBlock("person prompt");
+    const person = f.rpc.find(command => command.message === "person prompt")!;
+    f.event("response", { id: person.id, success: true, data: { disposition: "started" } });
+    f.event("agent_start");
+    await f.core.acceptRunnerRequest({ version: 1, runId: "run", requestId: "cancel-person", sequence: 2, kind: "cancel",
+      payload: { target: { runId: "run", nativeTurnId: "pi-invocation-2" } } });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(f.rpc.filter(command => command.type === "abort")).toHaveLength(0);
+    expect(f.posts).toContainEqual(expect.objectContaining({ type: "rejected", requestId: "cancel-person",
+      result: expect.objectContaining({ reason: "native_turn_ownership_unknown", applied: false }) }));
+  });
   it("a failed auto_retry_end ends a retrying wake without agent_settled", async () => {
     const f = managed(undefined, undefined, undefined, true, false);
     await f.core.acceptRunnerRequest(f.frame("question", 1, "wake"));
