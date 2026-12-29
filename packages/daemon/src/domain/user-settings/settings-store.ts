@@ -143,6 +143,8 @@ export const SETTINGS_VALID_KEYS = [
   "ui.timezone",
   // The web UI pages and assets are off unless this is true (read at daemon start).
   "ui.enabled",
+  // Studio's daily Press reminders; false stops the ones Studio registered. Read at every Studio start.
+  "press.enabled",
   // A sign-in door's settings file for the managed Studio. This release has no sign-in door, so a set value keeps Studio off (with the
   // reason) rather than run without the sign-in it asks for; read at every Studio start. Default unset: the local owner's Studio.
   "studio.environment_file",
@@ -229,6 +231,8 @@ export const SETTINGS_VALID_KEYS = [
   "terminal.history_limit",
   "terminal.fixed_geometry",
   "terminal.inherit_tmux_environment",
+  // macOS window launcher app choice; CLI-read, twin of the CLI key (#5642).
+  "terminal.macos_app",
   // Slice 15 (OPR.0.7.0.15) — compact command-output defaults; CLI-read, twin of the CLI key.
   "output.compact",
   "output.whoami_peers",
@@ -275,6 +279,9 @@ export const SETTINGS_VALID_KEYS = [
   // only its id (queue-erasure). 0 (default) keeps them.
   "retention.closed_content_days",
   "retention.closed_metadata_days",
+  // A completed send-log message's text goes N days after it was sent (queue-retention scrubAgedSendLogText); who, to whom,
+  // when and the outcome stay. 90 by default; 0 keeps the text. Nothing goes in the first 14 days after it arrives.
+  "retention.send_log_text_days",
   // Where queue erasure appends each erased id and action (JSON lines), for replaying after a restore; empty keeps none.
   "retention.erasure_ledger",
   "retention.watchdog_keep_per_job",
@@ -348,6 +355,7 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "ui.preview.max_pins": { primary: "OPENRIG_UI_PREVIEW_MAX_PINS" },
   "ui.timezone": { primary: "OPENRIG_UI_TIMEZONE" },
   "ui.enabled": { primary: "OPENRIG_UI_ENABLED" },
+  "press.enabled": { primary: "OPENRIG_PRESS_ENABLED" },
   "studio.environment_file": { primary: "OPENRIG_STUDIO_ENVIRONMENT_FILE" },
   "ui.topology_remote_seats": { primary: "OPENRIG_UI_TOPOLOGY_REMOTE_SEATS" },
   "ui.preview.default_lines": { primary: "OPENRIG_UI_PREVIEW_DEFAULT_LINES" },
@@ -401,6 +409,7 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "terminal.history_limit": { primary: "OPENRIG_TERMINAL_HISTORY_LIMIT" },
   "terminal.fixed_geometry": { primary: "OPENRIG_TERMINAL_FIXED_GEOMETRY" },
   "terminal.inherit_tmux_environment": { primary: "OPENRIG_TERMINAL_INHERIT_TMUX_ENVIRONMENT" },
+  "terminal.macos_app": { primary: "OPENRIG_TERMINAL_MACOS_APP" },
   "output.compact": { primary: "OPENRIG_OUTPUT_COMPACT" },
   "output.whoami_peers": { primary: "OPENRIG_OUTPUT_WHOAMI_PEERS" },
   "output.rebuild_recaps": { primary: "OPENRIG_OUTPUT_REBUILD_RECAPS" },
@@ -429,6 +438,7 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "retention.events_days": { primary: "OPENRIG_RETENTION_EVENTS_DAYS" },
   "retention.closed_content_days": { primary: "OPENRIG_RETENTION_CLOSED_CONTENT_DAYS" },
   "retention.closed_metadata_days": { primary: "OPENRIG_RETENTION_CLOSED_METADATA_DAYS" },
+  "retention.send_log_text_days": { primary: "OPENRIG_RETENTION_SEND_LOG_TEXT_DAYS" },
   "retention.erasure_ledger": { primary: "OPENRIG_RETENTION_ERASURE_LEDGER" },
   "retention.watchdog_keep_per_job": { primary: "OPENRIG_RETENTION_WATCHDOG_KEEP_PER_JOB" },
   "retention.stream_days": { primary: "OPENRIG_RETENTION_STREAM_DAYS" },
@@ -487,6 +497,7 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "ui.preview.max_pins": ["ui", "preview", "maxPins"],
   "ui.timezone": ["ui", "timezone"],
   "ui.enabled": ["ui", "enabled"],
+  "press.enabled": ["press", "enabled"],
   "studio.environment_file": ["studio", "environmentFile"],
   "ui.topology_remote_seats": ["ui", "topologyRemoteSeats"],
   "ui.preview.default_lines": ["ui", "preview", "defaultLines"],
@@ -533,6 +544,7 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "terminal.history_limit": ["terminal", "historyLimit"],
   "terminal.fixed_geometry": ["terminal", "fixedGeometry"],
   "terminal.inherit_tmux_environment": ["terminal", "inheritTmuxEnvironment"],
+  "terminal.macos_app": ["terminal", "macosApp"],
   "output.compact": ["output", "compact"],
   "output.whoami_peers": ["output", "whoamiPeers"],
   "output.rebuild_recaps": ["output", "rebuildRecaps"],
@@ -560,6 +572,7 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "retention.events_days": ["retention", "eventsDays"],
   "retention.closed_content_days": ["retention", "closedContentDays"],
   "retention.closed_metadata_days": ["retention", "closedMetadataDays"],
+  "retention.send_log_text_days": ["retention", "sendLogTextDays"],
   "retention.erasure_ledger": ["retention", "erasureLedger"],
   "retention.watchdog_keep_per_job": ["retention", "watchdogKeepPerJob"],
   "retention.stream_days": ["retention", "streamDays"],
@@ -884,6 +897,7 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case "ui.preview.default_lines": return 50;
     case "ui.timezone": return "America/Los_Angeles";
     case "ui.enabled": return true;
+    case "press.enabled": return true;
     case "studio.environment_file": return "";
     case "ui.topology_remote_seats": return false;
     case "recovery.auto_drive_provider_prompts": return false;
@@ -943,6 +957,7 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case "terminal.history_limit": return 10000;
     case "terminal.fixed_geometry": return false;
     case "terminal.inherit_tmux_environment": return false;
+    case "terminal.macos_app": return "";
     case "output.compact": return false;
     case "output.whoami_peers": return 8;
     case "output.rebuild_recaps": return 3;
@@ -977,6 +992,7 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case "retention.events_days": return 0; // 0 = keep; pruning is opt-in
     case "retention.closed_content_days": return 0; // 0 = keep; closed-work erasure is opt-in
     case "retention.closed_metadata_days": return 0;
+    case "retention.send_log_text_days": return 90; // 0 = keep the text
     case "retention.erasure_ledger": return ""; // empty = keep no ledger
     case "retention.watchdog_keep_per_job": return 50;
     case "retention.stream_days": return 30;
@@ -1028,6 +1044,7 @@ function choiceConstraint(choices: readonly string[], message: (raw: string) => 
   });
 }
 const PROVIDER_SELECTED_CHOICES: readonly string[] = ["", "claude", "codex", "claude,codex", "codex,claude"];
+const MACOS_APP_CHOICES: readonly string[] = ["", "ghostty", "terminal", "iterm2"];
 
 function positiveIntegerConstraint(key: string) {
   return (raw: string, coerced: string | number | boolean): void => {
@@ -1093,6 +1110,12 @@ const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
   "policies.seat_scale.opt_in_rigs": seatScaleRigListConstraint,
   "terminal.tmux_server": choiceConstraint(["inherit", "isolated"],
     (raw) => `Invalid value for terminal.tmux_server: must be "inherit" or "isolated", got "${raw}"`),
+  // Check the typed value: a hand-edited ["iterm2"] stringifies to a valid raw.
+  "terminal.macos_app": described({ choices: MACOS_APP_CHOICES }, (raw, value) => {
+    if (typeof value !== "string" || !MACOS_APP_CHOICES.includes(value)) {
+      throw new Error(`Invalid value for terminal.macos_app: must be "", "ghostty", "terminal", or "iterm2", got "${raw}"`);
+    }
+  }),
   // #4166 review: the daemon must reject what the CLI's retryInteger rejects, so both
   // writers stay in lockstep (same bounds, same style as the seat_scale entries above).
   "transport.retry_enabled": (_raw, value) => {
@@ -1304,6 +1327,14 @@ const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
   "retention.closed_metadata_days": (raw, coerced) => {
     if (!/^-?\d+$/.test((raw ?? "").trim()) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 0) {
       throw new Error(`Invalid value for retention.closed_metadata_days: must be an integer >= 0 (0 keeps the rows), got "${raw}"`);
+    }
+  },
+  "retention.send_log_text_days": (raw, coerced) => {
+    // A saved 1000000000000000000000 reads back from the file as the number 1e21, written "1e+21": the same whole number,
+    // so it's kept, never swapped for the 90-day default that would remove text this setting keeps.
+    const r = (raw ?? "").trim();
+    if (!(/^-?\d+$/.test(r) || r === String(coerced)) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 0) {
+      throw new Error(`Invalid value for retention.send_log_text_days: must be an integer >= 0 (0 keeps the text), got "${raw}"`);
     }
   },
   // Empty (the default) keeps no erasure ledger; otherwise an absolute file path, kept outside the backed-up data.
@@ -1735,7 +1766,13 @@ export class SettingsStore {
     }
     const fc = this.readConfigFile();
     const wr = this.resolveWorkspaceRootRaw(fc);
-    const coerced = coerceAndValidate(key, value, wr);
+    let coerced = coerceAndValidate(key, value, wr);
+    // The empty default leaves this key as text. Save valid limits as numbers
+    // for the CLI while preserving the API's handling of other inputs.
+    if (key === "ui.terminal.max_live_terminals" && /^\d+$/.test(value.trim())) {
+      const limit = Number(value);
+      if (Number.isSafeInteger(limit) && limit > 0) coerced = limit;
+    }
     setNestedValue(fc, KEY_TO_PATH[key], coerced);
     if (key === "health.context_pressure.warning_percent" || key === "health.context_pressure.critical_percent") {
       const warning = getNestedValue(fc, KEY_TO_PATH["health.context_pressure.warning_percent"])

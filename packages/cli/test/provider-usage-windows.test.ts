@@ -126,6 +126,21 @@ describe("rig provider status — usage windows", () => {
     ].join("\n"));
   });
 
+  it("#5203 credits: availability as served, unlimited and spend control on their own, the balance verbatim, the facts' own time; JSON verbatim", async () => {
+    const fresh = { credits: { hasCredits: true, unlimited: false, balance: "0012.3400" }, spendControlReached: false,
+      observedAt: "2026-10-12T20:00:00.000Z", freshness: "fresh", creditAvailability: "available", availabilityReason: "reported hasCredits: true" };
+    const none = { credits: null, spendControlReached: null, observedAt: "2026-10-12T20:00:00.000Z", freshness: "stale",
+      freshnessReason: "a later read exists", creditAvailability: "unknown", availabilityReason: "not a current reading (a later read exists)" };
+    model = { ...MODEL, usage: [{ ...READING, codexCredits: fresh }, { ...READING, codexCredits: none }, READING] };
+    const { out } = await run(["status"], port);
+    expect(out).toContain("    limit evidence: rate_limit_reached\n    credits: available (reported hasCredits: true) · unlimited no · balance \"0012.3400\" (as reported) · spend control reached no · observed 2026-10-12T20:00:00.000Z (fresh)\n");
+    expect(out).toContain("    credits: unknown (not a current reading (a later read exists)) · unlimited not reported · balance not reported · spend control reached not reported · observed 2026-10-12T20:00:00.000Z (stale: a later read exists)");
+    // A row without the field (an older daemon) prints no credits line: three rows, two lines.
+    expect(out.match(/ credits: /g)).toHaveLength(2);
+    expect(out).not.toMatch(/charged|can run|cannot run/);
+    expect(JSON.parse((await run(["status", "--json"], port)).out)).toEqual(model);
+  });
+
   it("reading history: a retained row's label, a window's expectation, the last exhaustion, the account link and the profile", async () => {
     const win = { ...READING.windows[0], level: "unknown", levelReason: "reset passed at R; a new reading is needed",
       expectation: { expectedFullSince: "R", note: "planning, not a reading: expected to have been replenished at its reset; current remaining isn't observed, and use since the reset is unknown" } };
@@ -256,6 +271,25 @@ describe("rig provider status — usage windows", () => {
       "    weekly (weekly)  90% left  unknown (Claude seats report different windows (possibly different logins): a@rig, b@rig)  resets 2026-10-14T09:00:00.000Z  observed 2026-10-12T20:00:00.000Z by seat a@rig (fresh)",
       "      seat b@rig reports 10% left  resets 2026-10-16T09:00:00.000Z  observed 2026-10-12T19:59:00.000Z",
     ].join("\n"));
+  });
+
+  it("#5537: an unreadable percentage prints ?% left with the reason, for the window and for a seat that disagrees", async () => {
+    const reason = "reported 250, not a percentage from 0 to 100";
+    model = { ...MODEL, usage: [{ ...READING, windows: [{ ...READING.windows[0], usedPercent: 250, remainingPercent: null, level: "unknown", levelReason: reason,
+      disagreeingSeats: [250, -5, null, 0].map((usedPercent, i) => ({ seatSession: `s${i}@rig`, usedPercent, resetsAt: null, observedAt: "2026-10-12T19:59:00.000Z" })) }] }] };
+    const { out } = await run(["status"], port);
+    expect(out).toContain(`?% left  unknown (${reason})`);
+    for (const seat of ["s0@rig", "s1@rig", "s2@rig"]) expect(out).toContain(`seat ${seat} reports ?% left`);
+    expect(out).toContain("seat s3@rig reports 100% left");
+  });
+
+  it("#5537: a Claude token row prints its paid-use fact with the reason and its time; a row without it prints none", async () => {
+    const claudeCredits = { observedAt: "2026-10-12T20:00:00.000Z", freshness: "fresh", creditAvailability: "available",
+      availabilityReason: "the provider reports overage allowed (overageStatus: allowed)" };
+    model = { ...MODEL, usage: [{ ...READING, provider: "claude", claudeCredits }, { ...READING, provider: "claude" }] };
+    const { out } = await run(["status"], port);
+    expect(out).toContain("    credits: available (the provider reports overage allowed (overageStatus: allowed)) · observed 2026-10-12T20:00:00.000Z");
+    expect(out.match(/ credits: /g)).toHaveLength(1);
   });
 
   it("a Claude identity refresh that failed says the identity is from the last refresh that worked; no seat yet says so", async () => {

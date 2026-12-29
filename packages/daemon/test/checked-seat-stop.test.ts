@@ -133,6 +133,19 @@ describe("seat-stop.v1 checked stop", () => {
     expect(await accepted.json()).toMatchObject({ ok: true, sessionId: a.session.id });
   });
 
+  it.each(["running", "detached"])("refuses a checked stop when the seat's last session name has passed to a %s seat", async (held) => {
+    const a = seat("dev.a");
+    registry.markIntentionallyStopped(a.session.id);
+    registry.clearBinding(a.node.id);
+    const b = seat("dev.b");
+    db.prepare("UPDATE sessions SET session_name = ? WHERE id = ?").run(a.name, b.session.id);
+    registry.updateBinding(b.node.id, { tmuxSession: a.name });
+    registry.updateStatus(b.session.id, held);
+    expect(await stop("dev.a", expected("dev.a"))).toMatchObject({ ok: false, code: "session_not_live" });
+    expect(commands.filter((command) => command.includes("kill-session"))).toEqual([]);
+    expect(status(b.session.id)).toBe(held);
+  });
+
   it("refuses checked stop when the delivery guard is unavailable", async () => {
     const a = seat("dev.a"); const selected = expected(a.name);
     adapter.deliveryGuard = undefined;

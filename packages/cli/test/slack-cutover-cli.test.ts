@@ -3,7 +3,7 @@
 // verbs (enable/disable) route to the daemon, where the seeding rule executes before the wire
 // goes live. setup/status ride the daemon-homed config surface unchanged.
 import { afterEach, describe, it, expect, vi } from "vitest";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:http";
@@ -266,6 +266,26 @@ describe("Slack verify reports optional capabilities from granted scopes", () =>
 });
 
 describe("Slack status separates local configuration from bounded daemon observation", () => {
+  it.each(["https://selected.test", "https://other.test"])("keeps inherited headers scoped to %s", async origin => {
+    const { deps, logs } = makeDeps({ clientFactory: undefined });
+    const file = join(deps.home!, "door.headers");
+    writeFileSync(file, "X-Door-Pass: fixture\n", { mode: 0o600 });
+    vi.stubEnv("OPENRIG_URL", origin);
+    vi.stubEnv("OPENRIG_HEADERS_FILE", file);
+    const request = vi.fn(async (_url: string, _init?: RequestInit) => Response.json({ state: "active" }));
+    vi.stubGlobal("fetch", request);
+    try {
+      await run(slackCommand(deps), ["status", "--url", "https://selected.test/prefix", "--json"]);
+      expect(JSON.parse(logs[0]!).observation.state).toBe("active");
+      const [url, init] = request.mock.calls.at(-1)!;
+      expect(url).toBe("https://selected.test/prefix/api/gateway/slack/status");
+      expect(new Headers(init?.headers).get("X-Door-Pass")).toBe(origin === "https://selected.test" ? "fixture" : null);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("retains local JSON fields and reports the observed socket and pending interval without Slack I/O", async () => {
     const get=vi.fn(async <T>(path:string,opts:unknown)=>{
       expect(path).toBe("/api/gateway/slack/status");expect(opts).toEqual({timeoutMs:900});

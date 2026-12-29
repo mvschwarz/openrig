@@ -43,6 +43,7 @@
 //   a Work item        /work/item/<qitem id>; a mission /work/mission/<id>?project=<p>; a slice /work/slice/<id>?project=<p>&mission=<m>
 //   a decision         /work/decision/<id>
 //   an app             /apps/<app id>                            (its key in Studio's app registry)
+//   a change           /work/change/<repo>@<base>..<revision>     (a code result's commits, read from a checkout here; #tests for its tests)
 //   a file or folder   /files/<root>/<path>                      (<root>: a Files root's name in studio-ui.json; each segment URL-encoded)
 //   an agent           /agents/<session>                          (its Conversation; ?tab=work | term | knows | about for another tab)
 //   anything outside   an absolute https:// link; it opens in a new tab
