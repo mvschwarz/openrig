@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
@@ -97,13 +97,20 @@ describe("each notes change has its own id", () => {
       expect(r).toMatchObject({ ok: true, notesLeft: { path: dir } });
       expect(r.ok && r.notesLeft?.error).toMatch(/move .* aside before anyone else gets the id "rosa"/);
       expect(readdirSync(join(home, "gateway", "humans", ".archive")).some((f) => f.startsWith("rosa.") && f.endsWith(".yaml"))).toBe(true);
-      // Someone new under the id would read the old person's notes as theirs: refused until the folder is moved.
+      // Someone new under the id first moves the old notes to the archive. The move fails here too, so the
+      // add stops, with the folder to move, and nothing of the new person is written.
       const again = addHumanFragment({ entityId: "rosa", class: "human", displayName: "Rosa Two", address: "rosa@external", connectorBindings: [], prefs: { deliveryClass: "B" } }, home);
       expect(again).toMatchObject({ ok: false });
-      expect(!again.ok && again.error).toMatch(/their Needs you notes are still at .*Move that folder aside/);
+      expect(!again.ok && again.error).toMatch(/their Needs you notes are still at .*couldn't be moved to the archive.*Move that folder aside/);
+      expect(existsSync(join(home, "gateway", "humans", "rosa.yaml"))).toBe(false);
     } finally { chmodSync(dir, 0o700); }
-    renameSync(dir, join(home, "rosa-old-notes"));
+    // Once it can move: the add moves the old notes to the archive, where they stay, and the new person starts with none.
     expect(addHumanFragment({ entityId: "rosa", class: "human", displayName: "Rosa Two", address: "rosa@external", connectorBindings: [], prefs: { deliveryClass: "B" } }, home).ok).toBe(true);
+    expect(existsSync(dir)).toBe(false);
+    const kept = readdirSync(join(home, "gateway", "humans", ".archive")).filter((f) => f.startsWith("rosa.") && f.endsWith(".notes"));
+    expect(kept).toHaveLength(1);
+    expect(readFileSync(join(home, "gateway", "humans", ".archive", kept[0]!, "notes.md"), "utf8")).toContain("Bring Rosa refunds");
+    expect(readPersonNotes("rosa", home)).toMatchObject({ ok: true, text: "" });
   });
 
   it("removing a person archives their notes; someone re-added under the id starts with none", async () => {
