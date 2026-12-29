@@ -257,7 +257,7 @@ test("the page: an exit while it's open redraws it stopped (Restart in place); i
   const index = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
   const ap = fs.readFileSync(new URL("../web/places/agents/agent-page.mjs", import.meta.url), "utf8");
   assert.match(index, /const stoppedNow = \(\/\*\* @type \{any\} \*\/ x\) => OFFLINE_STATES\.has\(x\?\.state\) \|\| x\?\.about\?\.shellBlocked === true;/);
-  assert.match(index, /if \(!stopped && !need && stoppedNow\(a\)\) \{ refreshStopped\(\); return; \}/);
+  assert.match(index, /if \(!stopped && !need && !sleeping\(\) && stoppedNow\(a\)\) \{ refreshStopped\(\); return; \}/);
   assert.match(index, /r\?\.agents\?\.some\(\(x\) => x\.id === a\.id && stoppedNow\(x\)\)/);
   assert.match(ap, /cur\?\.about\?\.shellBlocked === true\n\s+&& \(await ctx\.api\(`\/api\/studio\/agents\/\$\{encodeURIComponent\(a\.id\)\}\/typing\?fresh=1`/);
   const term = index.slice(index.indexOf("async function terminal("), index.indexOf("\n}\n", index.indexOf("async function terminal(")));

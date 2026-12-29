@@ -392,7 +392,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // back in the composer, unsent, once it runs again (the redraw followReturn makes).
     // Asleep isn't stopped: Core stopped it while idle and new work wakes it, so its Conversation stays open, with no Restart line (a failed
     // wake is stopped: Restart is the way forward there).
-    const asleep = !!a.about?.sleep && a.about.sleep.state !== "wake_failed";
+    const sleeping = () => !!a.about?.sleep && a.about.sleep.state !== "wake_failed", asleep = sleeping();   // sleeping(): now, as the live read moves it
     // Where this machine offers no shell, an agent that has dropped to its shell (about.shellBlocked) is stopped too: its terminal takes no
     // typing there, so the same line and Restart, in place, keep the person from being stuck.
     const stoppedNow = (/** @type {any} */ x) => OFFLINE_STATES.has(x?.state) || x?.about?.shellBlocked === true;
@@ -459,7 +459,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const busyRecovery = () => recoveryEditing(el, globalThis.document?.activeElement);
     let stopRead = false;
     const refreshStopped = () => {
-      if (stopped || need || asleep || !stoppedNow(a) || signal.aborted || busyRecovery() || stopRead) return;
+      if (stopped || need || sleeping() || !stoppedNow(a) || signal.aborted || busyRecovery() || stopRead) return;
       stopRead = true;
       Promise.resolve(ctx.api("/api/studio/agents", { signal, fresh: true })).then((r) => {
         stopRead = false;
@@ -475,7 +475,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
         chip(); refreshAsks(); drawLimit();
         // The page may have opened while it ran. A confirmed stop changes its available actions too, not just its state chip. The draft
         // is already kept on input; wait for active editing, then redraw from a fresh roster so Restart and the kept words appear.
-        if (!stopped && !need && !asleep && stoppedNow(a)) { refreshStopped(); return; }
+        // A wake that fails while it's open (the live read's sleep, CodeRabbit on #5747) is a stop like any: the line and Restart.
+        if (!stopped && !need && !sleeping() && stoppedNow(a)) { refreshStopped(); return; }
         if (a.about?.activity === "working") el.querySelector(".v2a-note[data-signin-hint]")?.remove(); el.dispatchEvent(new CustomEvent("agent-state", { bubbles: true }));
       },
     });

@@ -236,6 +236,11 @@ export function nowLine(el, /** @type {any} */ a, /** @type {any} */ ctx, /** @t
       if (x.usageLimit) a.about.usageLimit = x.usageLimit; else delete a.about.usageLimit;
       moved = true;
     }
+    // And its sleep (null: not asleep now), so a wake that starts, fails or ends while the page is open shows in its state (CodeRabbit on #5747).
+    if (x.sleep !== undefined && a.about && JSON.stringify(a.about.sleep ?? null) !== JSON.stringify(x.sleep)) {
+      if (x.sleep) a.about.sleep = x.sleep; else delete a.about.sleep;
+      moved = true;
+    }
     if (moved) onState?.();
     if (x.chat?.cursor) cursor = x.chat.cursor;
     // What it's doing for the person (saysOf: never its upkeep, a notice's answer or queue bookkeeping); a read with only upkeep keeps the line.
