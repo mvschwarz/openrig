@@ -7662,9 +7662,12 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
 
   /** The parked rows of `owner` whose current park this job wakes (QueueWakeRepository.findCurrentParkRowsByWatchdog):
    *  at a queue-only seat the reminder is noted on them, never another row (#3076). */
-  /** Whether the watchdog job is a queue park's timer (QueueWakeRepository.isParkWakeJob), not an ordinary periodic reminder. */
+  /** Whether the watchdog job is a timer a park generated (`findQitemsByGeneratedTimer`), owed only while its rows are parked.
+   *  An operator's own periodic reminder isn't one, even when rows were attached to it (`--wake-watchdog`): while an
+   *  attachment is current its rows are found as parked, and once it ends the reminder is its own recurring duty again
+   *  (`isScheduledDuty`). */
   isParkWakeJob(jobId: string): boolean {
-    return this.wakeRepo.isParkWakeJob(jobId);
+    return this.wakeRepo.findQitemsByGeneratedTimer(jobId).length > 0;
   }
 
   parkedRowsOwnedBy(jobId: string, owner: string): string[] {

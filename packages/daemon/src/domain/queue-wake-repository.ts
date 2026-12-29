@@ -344,13 +344,6 @@ export class QueueWakeRepository {
    *  by a queue-only seat's delivery (#3076), where the reminder becomes a note on these rows, never typed. An active
    *  recurring reminder attached with --wake-watchdog isn't consumed here: each occurrence notes the row while it stays
    *  parked, rather than becoming a second assignment. A generated one-shot timer still is. */
-  /** Whether this watchdog job is a queue park's timer: some park armed it as its wake (as `findCurrentParkRowsByWatchdog`
-   *  reads, current or past). An ordinary periodic reminder never is. */
-  isParkWakeJob(jobId: string): boolean {
-    if (!this.available) return false;
-    return !!this.db.prepare(`SELECT 1 FROM ${this.localWakes} WHERE wake_ref = ? AND phase = 'armed' AND wake_kind IN ('watchdog', 'timer') LIMIT 1`).get(jobId);
-  }
-
   findCurrentParkRowsByWatchdog(jobId: string, owner: string): string[] {
     if (!this.available) return [];
     return this.db.prepare(
