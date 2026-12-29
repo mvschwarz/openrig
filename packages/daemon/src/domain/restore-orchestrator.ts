@@ -805,7 +805,10 @@ export class RestoreOrchestrator {
         }
         const replacement = replacements.find(target => target.nodeId === entry.node.id);
         const kernelSeat = kernelRecovery?.seats.find(seat => seat.nodeId === entry.node.id);
-        const nodeOpts = kernelSeat ? { ...opts, kernelSeat: { attemptId, seat: kernelSeat } } : opts;
+        // OpenRig's own kernel agents come back with the computer, from their startup files: one whose runtime finds no
+        // conversation to resume starts fresh, rather than staying at a shell where nothing runs it again.
+        const nodeOpts = { ...opts, ...(kernelSeat ? { kernelSeat: { attemptId, seat: kernelSeat } } : {}),
+          ...(rig.rig.name === "kernel" ? { freshOnMissingConversation: true } : {}) };
         const result = await this.restoreNodeWithCompensation(entry, rigId, snapshotId, snapshot.data, nodeOpts, restoreWarnings, stoppedNodeIds.has(entry.node.id));
         nodeResults.push(result);
         if (replacement && (this.db.prepare("SELECT status FROM sessions WHERE id = ?").get(replacement.sessionId) as { status: string } | undefined)?.status === "exited") {
@@ -3105,6 +3108,11 @@ export class RestoreOrchestrator {
     const resumeWithoutContext = isPodAware && !startupCtx && replayContained && startupRuntime !== null && startupRuntime !== "terminal";
     // A failed context-free pod resume names the missing saved plan; legacy fresh starts have no saved plan to replay.
     const noContextFresh = "This seat has no saved startup context, and no command records one for it yet, so no fresh start is offered here.";
+    // Whether a failed context-free resume can be offered a fresh start is read from the seat's live saved context, as the fresh launch
+    // reads it (and as the pre-launch check does), never only the snapshot's: a context saved since the snapshot makes that start good.
+    // A seat recreated after the snapshot runs under the node its launch registered, so its context is read there.
+    const noFreshStart = (): boolean => resumeWithoutContext
+      && !this.db.prepare("SELECT 1 FROM node_startup_context WHERE node_id = ? LIMIT 1").get(launchResult?.session.nodeId ?? node.id);
     const legacyFreshWithoutContext = !isPodAware && !startupCtx && !resumeRequested
       && startupRuntime !== null && startupRuntime !== "terminal";
     const replayCtx: NodeStartupSnapshot | null = startupCtx
@@ -3281,7 +3289,8 @@ export class RestoreOrchestrator {
             const sourceFiles = contained && !restoreEnvironmentContext ? launchGuidance ?? [] : withContextEntryFloor(replayCtx.resolvedStartupFiles.map((f) => reanchorBuiltinStartupFile(f, undefined, undefined, existsFn)));
             const sourceActions = contained ? [] : replayCtx.startupActions;
             const filteredEntries = sourceEntries.filter((e) => {
-              if (!existsFn(e.absolutePath)) {
+              // A missing tool-hook declaration goes on: the adapter reads "couldn't be read" and keeps the seat's hooks (#5208).
+              if (!existsFn(e.absolutePath) && e.resourceType !== "codex_tool_hooks") {
                 warnings?.push(`Restore: missing projection entry ${e.absolutePath} (skipped)`);
                 return false;
               }
@@ -3439,7 +3448,9 @@ export class RestoreOrchestrator {
                 && resumeRequested
                 && this.launchedSessionMatchesSnapshotResume(launchResult.session.id, resumeType, resumeToken);
               if (startupResult.freshAfterMissingConversation) {
-                warnings?.push(`${node.logicalId} was stopped before it ever started, and its runtime found no conversation to resume, so it was started fresh.`);
+                warnings?.push(this.rigRepo.getRig(rigId)?.rig.name === "kernel"
+                  ? `${node.logicalId} is one of OpenRig's own kernel agents, and its runtime found no conversation to resume, so it was started fresh with its startup files.`
+                  : `${node.logicalId} was stopped before it ever started, and its runtime found no conversation to resume, so it was started fresh.`);
               }
               if (isPodAware && resumeRequested && startupResult.continuityOutcome === "fresh" && !nativeContinuityProved
                 && !startupResult.freshAfterMissingConversation) {
@@ -3451,12 +3462,15 @@ export class RestoreOrchestrator {
                 // unknown-but-possibly-valid continuity never reaches here
                 // (continuityOutcome would not be "fresh").
                 { const kept = await rollbackOwnBlank(); if (kept) return kept; }
+                const none = noFreshStart();
                 return {
                   nodeId: node.id,
                   logicalId: node.logicalId,
                   status: "awaiting-decision",
                   stage: "resume_rolled_back",
-                  error: resumeWithoutContext
+                  // A seat with no saved startup context can't be started fresh, so `rig up` and `rig start` offer it none.
+                  ...(none ? { noStartupContext: true as const } : {}),
+                  error: none
                     ? `Original session unresumable: resume attempted but the runtime reported fresh continuity. The blank session was rolled back; no session is running. ${noContextFresh}`
                     : `Original session unresumable: resume attempted but the runtime reported fresh continuity. The blank session was rolled back; no session is running. If that degradation is acceptable, start only this seat fresh: ${this.freshSeatCommand(rigId, data, node.logicalId)}.`,
                 };
@@ -3497,8 +3511,10 @@ export class RestoreOrchestrator {
               if (startupResult.missingConversation) {
                 { const kept = await rollbackOwnBlank(); if (kept) return kept; }
                 if (startupResult.claudeForkUnavailable) {
+                  const none = noFreshStart();
                   return { nodeId: node.id, logicalId: node.logicalId, status: "awaiting-decision",
-                    stage: "resume_rolled_back", error: startupResult.errors.join("; ") };
+                    stage: "resume_rolled_back", ...(none ? { noStartupContext: true as const } : {}),
+                    error: `${startupResult.errors.join("; ")}${none ? ` ${noContextFresh}` : ""}` };
                 }
                 // The records can't tell a seat that was never used from one whose conversation is elsewhere (a moved
                 // account or folder), so the seat waits for the person who knows, with the steps that start it fresh. A kept
@@ -3507,12 +3523,14 @@ export class RestoreOrchestrator {
                 const steps = opts?.keepPane ? `in two steps: ${this.stopSeatCommand(rigId, data, node.logicalId)}, then ${fresh}` : `in one step: ${fresh}`;
                 // Claude's own "No conversation found" can come from an older Claude Code than the one that saved it.
                 const update = node.runtime === "claude-code" ? ` ${CLAUDE_UPDATE_AND_RETRY}` : "";
+                const none = noFreshStart();
                 return {
                   nodeId: node.id,
                   logicalId: node.logicalId,
                   status: "awaiting-decision",
                   stage: "resume_rolled_back",
-                  error: resumeWithoutContext
+                  ...(none ? { noStartupContext: true as const } : {}),
+                  error: none
                     ? `Original session unresumable: ${startupResult.errors.join("; ")}. The blank session was rolled back; no session is running.${update} ${noContextFresh} Restore the original session manually.`
                     : `Original session unresumable: ${startupResult.errors.join("; ")}. The blank session was rolled back; no session is running.${update} OpenRig's records can't tell whether this conversation was ever used. If you know this seat was never used, nothing is lost by starting only this seat fresh, ${steps}. Otherwise restore the original session manually.`,
                 };

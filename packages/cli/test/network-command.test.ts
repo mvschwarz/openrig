@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Command } from "commander";
 import { Hono } from "hono";
 import Database from "better-sqlite3";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NetworkBindingStore } from "../../daemon/src/domain/network/network-bindings.js";
@@ -878,6 +878,22 @@ it("sends a request through the calling seat when only the peer is named, and th
   expect(posts.at(-1)?.url).toBe("/api/network/bindings/netb-fixture/requests");
   expect(JSON.parse(String(out.mock.calls.at(-1)?.[0]))).toMatchObject({ ref: "netb-fixture", peer: "lead@team", requestId: "req-2" });
   expect(process.exitCode).toBeUndefined();
+});
+
+it("--file sends the file's absolute path for the daemon to read in its shared roots; without it, no file is sent", async () => {
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  hubRequests();
+  const ask = join(home, "ask.md");
+  writeFileSync(ask, "Read the plan.");
+  vi.stubEnv("OPENRIG_SESSION_NAME", "dev-impl@lab");
+  const cwd = process.cwd();
+  process.chdir(home);
+  try {
+    await cli().parseAsync(["node", "rig", "network", "request", "lead@team", "--id", "req-f1", "--body-file", ask, "--file", "plan.pdf", "--json"]);
+  } finally { process.chdir(cwd); }
+  expect(JSON.parse(String(out.mock.calls.at(-1)?.[0]))).toMatchObject({ requestId: "req-f1", file: join(realpathSync(home), "plan.pdf") });
+  await cli().parseAsync(["node", "rig", "network", "request", "lead@team", "--id", "req-f2", "--body-file", ask, "--json"]);
+  expect(JSON.parse(String(out.mock.calls.at(-1)?.[0]))).not.toHaveProperty("file");
 });
 
 it("shows the binding or seat as optional in each verb's usage", () => {

@@ -9,8 +9,6 @@ participants.
 The connector opens no port: your daemon makes every connection outward, and the hub never connects to your machine. Work the hub
 sends that participant runs on your seat, under your accounts, and the result goes back to the hub item.
 
-**The network connector is experimental and unsupported.** Use it only if you choose to, at your own risk.
-
 ## Addresses and connections
 
 - **An agent's address on a network is `pod-seat@rig@location`:** the seat's name here, `pod-seat@rig`, at this
@@ -300,11 +298,15 @@ then names the notice, and `rig whoami` names it too, so the seat can read it ag
    for the seat. If the hub refuses the close and it cannot be confirmed, the finding is taken as ordinary work.
    A finding about anything else is also taken like any other item.
 
-To answer, close the local item with your result:
+To answer, write your result to a file (not through a shell), then close the local item with it:
 
 ```bash
-rig queue update <local item> --state done --closure-reason no-follow-on --resolution "<your answer>"
+rig queue update <local item> --state done --closure-reason no-follow-on --resolution-file <that file>
 ```
+
+The file is read as written, so quotes, backticks or `$( )` in an answer stay text. `--resolution-file -` reads the
+answer from stdin. A seat whose `rig` predates `--resolution-file` puts the answer in single quotes after `--resolution`
+instead, writing each `'` in it as `'\''`.
 
 ### A file with an answer
 

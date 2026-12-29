@@ -61,8 +61,9 @@ export interface WithheldPaste {
   /** The reading that withheld the Enter, or null when the input couldn't be read: its state, any collapsed label it showed,
    *  whether the cursor was at the end, whether its composer frame was the one read before the paste, and its row count. */
   reading: { state: "empty" | "text"; label: string | null; cursorAtEnd: boolean; frameMatched: boolean; rows: number } | null;
-  /** The refusal: draft_input_changed (the input didn't hold only this paste), draft_input_unknown, or draft_wake_superseded
-   *  (a queue wake whose row moved on between its paste and its Enter). */
+  /** The refusal: draft_input_changed (the input didn't hold only this paste), draft_input_unknown, draft_wake_superseded
+   *  (a queue wake whose row moved on between its paste and its Enter), or target_needs_input (a prompt opened there
+   *  between its paste and its Enter). */
   reason: string;
   /** When OpenRig later pressed Enter on it and no read then showed whether the seat took it. Kept so the report stays
    *  true once a daemon restart forgets the guard's record; it settles nothing and never allows an Enter. */
@@ -680,6 +681,15 @@ export class SeatDeliveryGuard {
     lease.freshLifecyclePane = pane;
   }
 
+  /** psmux addresses a pane by its session's name, so a runtime switch's rename gives a pane a new address. A fresh
+   * standing its launch noted moves with it; none is granted. */
+  moveFreshLifecyclePane(nodeId: string, from: string, to: string): void {
+    const lease = this.scope.getStore()?.get(nodeId);
+    if (!lease?.active || !lease.lifecycle) throw new DeliveryGuardError("guard_lease_required", "A fresh pane requires its creation lifecycle lease.");
+    this.assertCurrent(nodeId, lease);
+    if (lease.freshLifecyclePane === from) lease.freshLifecyclePane = to;
+  }
+
   private ownsFreshInput(lease: Lease): boolean {
     return !!lease.lifecycle && !!lease.freshLifecyclePane
       && (lease.target.pane === null || lease.target.pane === lease.freshLifecyclePane);
@@ -990,7 +1000,8 @@ export class SeatDeliveryGuard {
   }
 
   /** This lease's own paste stays in the input with no Enter for a reason the guard's own read didn't find (`reason`:
-   *  draft_wake_superseded, a queue wake whose row moved on between its paste and its Enter). It's kept as a paste whose
+   *  draft_wake_superseded, a queue wake whose row moved on between its paste and its Enter; target_needs_input, a prompt
+   *  that opened there after this delivery submitted the guard's own earlier paste). It's kept as a paste whose
    *  Enter the guard withheld, with what the input shows now: named while it stands, and submitted by a later delivery or
    *  the bounded follow-up only while the input shows exactly it. An input read empty holds nothing to keep. */
   async keepOwnPaste(name: string, reason: string): Promise<void> {
