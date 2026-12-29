@@ -18,7 +18,7 @@ import { SeatRenameLifecycle } from "../src/domain/seat-rename-lifecycle.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { runStuckSweep, createStuckSweepStatus, STUCK_SWEEP_FINDING_TAG, findingDedupTag } from "../src/domain/queue-stuck-sweep.js";
 import { DEFAULT_CONFIG, INHERIT_INBOUND_DESTINATION, configPathFor, loadConfig, saveConfig } from "../src/domain/gateway/slack/config.js";
-import { applySeatRenameConfigMove, previewSeatRenameConfiguration } from "../src/domain/seat-rename-config.js";
+import { applySeatRenameConfigMove, previewSeatRenameConfiguration, journalSeatRenameConfigMoves } from "../src/domain/seat-rename-config.js";
 
 const OLD = "dev-maker@demo", NEW = "build-maker@demo", NEW2 = "qa-maker@demo", PEER = "dev-peer@other";
 
@@ -180,9 +180,10 @@ describe("rename preserves stuck-sweep recovery through creator changes", () => 
       channelMap: [{ match: OLD, channel: "C1", inbound: OLD }], outboundDestinations: [OLD, PEER] }, home);
     const plan = previewSeatRenameConfiguration(OLD, NEW, { home });
     expect(plan.moves.length).toBe(3);
+    const recordedMoves = journalSeatRenameConfigMoves(plan.moves);
     // Simulate O_TRUNC 0-byte crash before writing any bytes
     fs.writeFileSync(configPathFor(home), "");
-    for (const move of plan.moves) applySeatRenameConfigMove(move, OLD, NEW);
+    for (const move of recordedMoves) applySeatRenameConfigMove(move, OLD, NEW);
     const recovered = loadConfig(home, { strict: true });
     expect(recovered).toMatchObject({ inboundDestination: INHERIT_INBOUND_DESTINATION, sourceLabel: "multi",
       channelMap: [{ match: NEW, channel: "C1", inbound: NEW }], outboundDestinations: [NEW, PEER] });

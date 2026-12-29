@@ -2,6 +2,14 @@ import type Database from "better-sqlite3";
 import { shellQuote } from "../adapters/shell-quote.js";
 import { SessionAddressConflict } from "./session-address-conflict.js";
 
+/** All reads outside move recovery omit private snapshots. A completed file drops only its own retry data. */
+export function readSeatRenameRecord<T = unknown>(text: string, completedFile?: string): T {
+  return JSON.parse(text, function (key, value) {
+    return key === "previous" && this.kind === "slack" && (completedFile === undefined || this.file === completedFile)
+      ? undefined : value;
+  }) as T;
+}
+
 export class SeatRenamePendingError extends SessionAddressConflict {
   override readonly code = "rename_committed_moves_pending";
   constructor(readonly renameId: string, readonly retryCommand: string, address: string) {
@@ -23,7 +31,7 @@ export function pendingSeatRenameError(db: Database.Database, nodeId: string, ad
     .get(nodeId, address ?? null, address ?? null) as { rename_id: string; from_session: string; to_logical_id: string; request_json: string } | undefined;
   if (!row) return null;
   let request: { reason?: unknown; actor?: unknown } = {};
-  try { request = JSON.parse(row.request_json) ?? {}; } catch { /* The pending receipt still refuses admission. */ }
+  try { request = readSeatRenameRecord<typeof request>(row.request_json) ?? {}; } catch { /* The pending receipt still refuses admission. */ }
   const audit = typeof request.reason === "string" && typeof request.actor === "string" ? { reason: request.reason, actor: request.actor } : {};
   return new SeatRenamePendingError(row.rename_id, seatRenameRetryCommand({ source: row.from_session,
     to: row.to_logical_id, renameId: row.rename_id, ...audit }), address ?? row.from_session);

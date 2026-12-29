@@ -70,12 +70,22 @@ export function previewSeatRenameConfiguration(from: string, to: string, opts: {
   }
   const cfg = loadConfig(opts.home, { strict: true });
   try {
-    moves.push(...previewSlackSeatRename(cfg, from, to).map(({ kind: _kind, ...entry }, index) => ({ ...entry, kind: "slack" as const,
-      file: configPathFor(opts.home), ...(index === 0 ? { previous: cfg } : {}) })));
+    moves.push(...previewSlackSeatRename(cfg, from, to).map(({ kind: _kind, ...entry }) => ({ ...entry, kind: "slack" as const,
+      file: configPathFor(opts.home) })));
   } catch (error) { blocked.push(`Slack settings: ${error instanceof Error ? error.message : String(error)}`); }
   try { moves.push(...(opts.liveSlack?.(from, to) ?? [])); }
   catch (error) { blocked.push(`Running Slack gateway: ${error instanceof Error ? error.message : String(error)}`); }
   return { moves, blocked };
+}
+
+/** Capture only at commit, in the retry journal; never attach connector contents to a preview or receipt. */
+export function journalSeatRenameConfigMoves<T extends { kind: string; file?: string }>(moves: T[]): T[] {
+  const captured = new Set<string>();
+  return moves.map(move => {
+    if (move.kind !== "slack" || !move.file || captured.has(move.file)) return move;
+    captured.add(move.file);
+    return { ...move, previous: loadConfig(dirname(move.file), { strict: true }) };
+  });
 }
 
 /** Decode the existing receipt's move list; older receipts contain only file/directory entries. */

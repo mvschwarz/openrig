@@ -4,8 +4,9 @@ import type Database from "better-sqlite3";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { parseSessionName } from "./session-name.js";
 import { applySeatRenameConfigMove, readSeatRenameConfigMove, type SeatRenameConfigMove } from "./seat-rename-config.js";
+import { readSeatRenameRecord } from "./seat-rename-pending.js";
 
-export { SeatRenamePendingError, pendingSeatRenameError, seatRenameRetryCommand, assertNoPendingSeatAddressReuse, hasPendingSeatRenamePaths, assertNoPendingSeatPathReuse } from "./seat-rename-pending.js";
+export { SeatRenamePendingError, pendingSeatRenameError, seatRenameRetryCommand, assertNoPendingSeatAddressReuse, hasPendingSeatRenamePaths, assertNoPendingSeatPathReuse, readSeatRenameRecord } from "./seat-rename-pending.js";
 
 export interface SeatRenamePath {
   from: string;
@@ -122,14 +123,24 @@ export function finishPendingSeatRenamePaths(db: Database.Database, nodeId: stri
   move: (from: string, to: string) => void = renameSync, completed?: (from: string, to: string) => void,
   beforeMove?: (from: string) => void, configuration: (move: SeatRenameConfigMove, from: string, to: string) => void = applySeatRenameConfigMove): void {
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='seat_renames'").get()) return;
-  const pending = db.prepare("SELECT rename_id,request_json,from_session,to_session FROM seat_renames WHERE node_id=? AND path_moves_pending=1 ORDER BY seq")
-    .all(nodeId) as Array<{ rename_id: string; request_json: string; from_session: string; to_session: string }>;
+  const pending = db.prepare("SELECT rename_id,request_json,result_json,from_session,to_session FROM seat_renames WHERE node_id=? AND path_moves_pending=1 ORDER BY seq")
+    .all(nodeId) as Array<{ rename_id: string; request_json: string; result_json: string; from_session: string; to_session: string }>;
   for (const row of pending) {
     const moves = readMoves(row.request_json);
     for (const pair of moves.filter(isSeatRenamePath)) assertOrdinaryAncestors(dirname(pair.to), pair.root);
     beforeMove?.(row.from_session);
     for (const pair of moves) {
-      if (!isSeatRenamePath(pair)) { configuration(pair, row.from_session, row.to_session); continue; }
+      if (!isSeatRenamePath(pair)) {
+        configuration(pair, row.from_session, row.to_session);
+        if (pair.kind === "slack" && pair.previous !== undefined) {
+          // The native save returned: forget this file's snapshot now, even if a later move or completion fails.
+          row.request_json = JSON.stringify(readSeatRenameRecord(row.request_json, pair.file));
+          row.result_json = JSON.stringify(readSeatRenameRecord(row.result_json, pair.file));
+          db.prepare("UPDATE seat_renames SET request_json=?,result_json=? WHERE rename_id=? AND node_id=?")
+            .run(row.request_json, row.result_json, row.rename_id, nodeId);
+        }
+        continue;
+      }
       if (!pair.source) continue; // Nothing existed to carry at acceptance.
       assertOrdinaryAncestors(dirname(pair.to), pair.root);
       const parent = stat(dirname(pair.to));

@@ -7,9 +7,9 @@ import { renameAddress, renamedRigSpec, renameSeatDefinition } from "./seat-rena
 import { RigRepository } from "./rig-repository.js";
 import { PodRepository } from "./pod-repository.js";
 import { slackSeatBindingFacts } from "./gateway/slack/seat-identity.js";
-import { previewSeatRenameConfiguration, type SeatRenameConfiguration, type SeatRenameConfigMove } from "./seat-rename-config.js";
+import { previewSeatRenameConfiguration, journalSeatRenameConfigMoves, type SeatRenameConfiguration, type SeatRenameConfigMove } from "./seat-rename-config.js";
 import type { SeatDeliveryGuard } from "./seat-delivery-guard.js";
-import { finishPendingSeatRenamePaths, assertNoPendingSeatPathReuse, previewSeatTopologyMove, previewSeatRenamePaths, isSeatRenamePath, type SeatRenameMove } from "./seat-rename-paths.js";
+import { finishPendingSeatRenamePaths, assertNoPendingSeatPathReuse, previewSeatTopologyMove, previewSeatRenamePaths, isSeatRenamePath, readSeatRenameRecord, type SeatRenameMove } from "./seat-rename-paths.js";
 import { assertNoPendingSeatCompaction, previewSeatOwnedFiles } from "./seat-rename-files.js";
 import { mcpTokenFilePath, pinGrantSeatIdentities, previewGrantSeatIdentities } from "./mcp-grant-store.js";
 
@@ -141,14 +141,14 @@ export class SeatRenameLifecycle {
 
   async apply(input: { renameId: string; plan: SeatRenameLifecyclePlan; reason: string; actor: string }): Promise<SeatRenameLifecycleResult> {
     if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(input.renameId) || !input.reason.trim() || !input.actor.trim()) throw new Error("rename needs a retry id, reason and actor");
-    const request = json(input);
+    const request = json(readSeatRenameRecord(json(input)));
     return this.guard.lifecycle([input.plan.nodeId], async () => {
       const prior = this.db.prepare("SELECT request_json,result_json FROM seat_renames WHERE rename_id=?").get(input.renameId) as
         { request_json: string; result_json: string } | undefined;
       if (prior) {
-        if (prior.request_json !== request) throw new Error("rename id reused for a different request");
+        if (json(readSeatRenameRecord(prior.request_json)) !== request) throw new Error("rename id reused for a different request");
         finishPendingSeatRenamePaths(this.db, input.plan.nodeId, this.folders.move, this.folders.native?.invalidate, this.folders.native?.beforeMove, this.folders.native?.applyConfigMove);
-        return JSON.parse(prior.result_json) as SeatRenameLifecycleResult;
+        return readSeatRenameRecord<SeatRenameLifecycleResult>(prior.result_json);
       }
       const plan = input.plan;
       const observed = await this.preview(plan.nodeId, plan.to);
@@ -169,7 +169,9 @@ export class SeatRenameLifecycle {
         this.identity.carry(plan.work, plan.nextSession, input.renameId, () => {
           renameSeatDefinition(this.db, plan.nodeId, plan.to, plan.sessionId);
           this.db.prepare(`INSERT INTO seat_renames(rename_id,node_id,from_logical_id,to_logical_id,from_session,to_session,request_json,result_json,path_moves_pending)
-            VALUES (?,?,?,?,?,?,?,?,?)`).run(input.renameId, plan.nodeId, plan.logicalId, plan.to, plan.from, plan.nextSession, request, json(result), this.folders.native || plan.moves.some(move => !isSeatRenamePath(move) || move.source) ? 1 : 0);
+            VALUES (?,?,?,?,?,?,?,?,?)`).run(input.renameId, plan.nodeId, plan.logicalId, plan.to, plan.from, plan.nextSession,
+              json({ ...input, plan: { ...plan, moves: journalSeatRenameConfigMoves(plan.moves) } }), json(result),
+              this.folders.native || plan.moves.some(move => !isSeatRenamePath(move) || move.source) ? 1 : 0);
         }, () => {
           this.assertInboxClear(plan.from);
           if (json(this.configuration(plan.from, plan.nextSession)) !== json({ moves: plan.moves.filter(move => !isSeatRenamePath(move)), blocked: plan.configurationBlocked ?? [] }))
@@ -207,7 +209,7 @@ export class SeatRenameLifecycle {
   async retry(input: { renameId: string; source: string; to: string; reason: string; actor: string }): Promise<SeatRenameLifecycleResult | null> {
     const row = this.db.prepare("SELECT request_json FROM seat_renames WHERE rename_id=?").get(input.renameId) as { request_json: string } | undefined;
     if (!row) return null;
-    const request = JSON.parse(row.request_json) as Parameters<SeatRenameLifecycle["apply"]>[0];
+    const request = readSeatRenameRecord<Parameters<SeatRenameLifecycle["apply"]>[0]>(row.request_json);
     if (!matchesSeatRenameRequest(request, input)) throw new Error("rename id reused for a different request");
     return this.apply(request);
   }

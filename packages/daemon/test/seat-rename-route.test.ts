@@ -97,6 +97,78 @@ describe("the native rename API", () => {
     expect((await request({ source, to: "build.maker", renameId: "missing-actor", reason: "role" })).status).toBe(400);
   });
 
+  const unrelatedSlack = () => {
+    const cfg = { ...DEFAULT_CONFIG, inboundDestination: source,
+      secretsEnvFile: "/fixture/other-seat.env", queueUrl: "https://fixture.invalid/other-queue",
+      channelMap: [{ match: "dev-other@other", channel: "C_UNRELATED_SEAT" }], futureField: "unrelated-authored-value" };
+    saveConfig(cfg, home);
+  };
+  const expectNoSlackSnapshot = (value: unknown) => {
+    const text = JSON.stringify(value);
+    for (const unrelated of ["/fixture/other-seat.env", "https://fixture.invalid/other-queue", "C_UNRELATED_SEAT", "unrelated-authored-value", '"previous":'])
+      expect(text).not.toContain(unrelated);
+  };
+
+  it("keeps unrelated Slack configuration out of an actor-free preview", async () => {
+    unrelatedSlack();
+    const response = await request({ source, to: "build.maker", dryRun: true });
+    expect(response.status).toBe(200);
+    const preview = await response.json();
+    expect(preview.moves).toContainEqual({ kind: "slack", key: "inboundDestination", file: configPathFor(home), from: source, to: destination });
+    expectNoSlackSnapshot(preview);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM seat_renames").get()).toEqual({ n: 0 });
+  });
+
+  it("keeps unrelated Slack configuration out of initial and retried receipts", async () => {
+    unrelatedSlack();
+    const body = { source, to: "build.maker", renameId: "private-receipt", reason: "role", operator: "owner@demo" };
+    for (let i = 0; i < 2; i++) {
+      const response = await request(body);
+      expect(response.status).toBe(200);
+      expectNoSlackSnapshot(await response.json());
+    }
+  });
+
+  it("removes the private Slack snapshot from both journal columns after an interrupted save finishes", async () => {
+    unrelatedSlack();
+    const file = configPathFor(home), write = fs.writeFileSync;
+    const fault = vi.spyOn(fs, "writeFileSync").mockImplementation((...args) => {
+      if (args[0] === file) { write(file, '{"inboundDestination":'); throw new Error("interrupted real Slack save"); }
+      return write(...args);
+    });
+    const body = { source, to: "build.maker", renameId: "private-journal", reason: "role", operator: "owner@demo" };
+    expect((await request(body)).status).toBe(409);
+    const pending = db.prepare("SELECT request_json,result_json,path_moves_pending FROM seat_renames WHERE rename_id=?").get(body.renameId) as
+      { request_json: string; result_json: string; path_moves_pending: number };
+    expect(pending.path_moves_pending).toBe(1);
+    expect(JSON.parse(pending.request_json).plan.moves.find((m: { kind: string }) => m.kind === "slack").previous)
+      .toMatchObject({ secretsEnvFile: "/fixture/other-seat.env", channelMap: [{ channel: "C_UNRELATED_SEAT" }] });
+    expectNoSlackSnapshot(JSON.parse(pending.result_json));
+    fault.mockRestore();
+    const response = await request(body);
+    expect(response.status).toBe(200);
+    expectNoSlackSnapshot(await response.json());
+    const finished = db.prepare("SELECT request_json,result_json,path_moves_pending FROM seat_renames WHERE rename_id=?").get(body.renameId) as typeof pending;
+    expect(finished.path_moves_pending).toBe(0);
+    expectNoSlackSnapshot(JSON.parse(finished.request_json));
+    expectNoSlackSnapshot(JSON.parse(finished.result_json));
+    expect(loadConfig(home, { strict: true })).toMatchObject({ inboundDestination: destination, secretsEnvFile: "/fixture/other-seat.env",
+      channelMap: [{ match: "dev-other@other", channel: "C_UNRELATED_SEAT" }], futureField: "unrelated-authored-value" });
+  });
+
+  it("drops the private snapshot once Slack is saved even if a later completion step fails", async () => {
+    unrelatedSlack();
+    invalidate.mockImplementationOnce(() => { throw new Error("completion interrupted after Slack save"); });
+    const body = { source, to: "build.maker", renameId: "private-after-save", reason: "role", operator: "owner@demo" };
+    expect((await request(body)).status).toBe(409);
+    const pending = db.prepare("SELECT request_json,result_json,path_moves_pending FROM seat_renames WHERE rename_id=?").get(body.renameId) as
+      { request_json: string; result_json: string; path_moves_pending: number };
+    expect(pending.path_moves_pending).toBe(1);
+    expectNoSlackSnapshot(pending);
+    expect(loadConfig(home, { strict: true }).inboundDestination).toBe(destination);
+    expect((await request(body)).status).toBe(200);
+  });
+
   it("does not change Mission Control when a hand edit removed its setting from the recorded moves", async () => {
     const settings = new SettingsStore(join(home, "config.json"));
     settings.set("workspace.operator_seat_name", "alex@external");

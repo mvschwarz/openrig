@@ -16,7 +16,7 @@ import { join } from "node:path";
 import { getCompatibleOpenRigPath, getOpenRigHome } from "../openrig-compat.js";
 import { localSeatAddress, transportSenderSession } from "./require-sender-identity.js";
 import type { SeatResolution } from "../domain/seat-move-work.js";
-import { seatRenameRetryCommand } from "../domain/seat-rename-paths.js";
+import { seatRenameRetryCommand, readSeatRenameRecord } from "../domain/seat-rename-paths.js";
 
 /** No caller-supplied filesystem paths or plan objects. The daemon previews and applies its own native facts. */
 export async function renameSeat(c: Context, resolveSeat: (ref: string) => SeatResolution) {
@@ -66,7 +66,7 @@ export async function renameSeat(c: Context, resolveSeat: (ref: string) => SeatR
     return c.json({ ok: true, ...await service.apply({ renameId, plan, reason, actor }) });
   } catch (error) {
     const committed = dryRun ? undefined : repo.db.prepare("SELECT request_json,path_moves_pending FROM seat_renames WHERE rename_id=?").get(renameId) as { request_json: string; path_moves_pending: number } | undefined;
-    const recorded = committed ? JSON.parse(committed.request_json) as Parameters<SeatRenameLifecycle["apply"]>[0] : undefined;
+    const recorded = committed ? readSeatRenameRecord<Parameters<SeatRenameLifecycle["apply"]>[0]>(committed.request_json) : undefined;
     const sameRequest = recorded && matchesSeatRenameRequest(recorded, { source, to: body.to, reason, actor });
     if (committed?.path_moves_pending && sameRequest) return c.json({ ok: false, code: "rename_committed_moves_pending", renameId,
       retryCommand: seatRenameRetryCommand({ source, to: body.to, renameId, reason, actor }),
