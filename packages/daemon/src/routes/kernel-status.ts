@@ -82,5 +82,7 @@ function statusBody(tracker: KernelBootTracker) {
     ...(status.existingRestore ? { existing_restore: status.existingRestore } : {}),
     // Why a runtime the kernel started has an unconfirmed sign-in (its check couldn't decide).
     ...(status.signInUnconfirmed ? { sign_in_unconfirmed: status.signInUnconfirmed } : {}),
+    // Why this home's seats run on a tmux server of its own, when the home chose it itself at its first kernel boot.
+    ...(status.tmuxServerNote ? { tmux_server_note: status.tmuxServerNote } : {}),
   };
 }

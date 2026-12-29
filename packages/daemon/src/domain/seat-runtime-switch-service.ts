@@ -56,6 +56,7 @@ import { listNativeProcessCensus, retiringRuntimeChain, verifyClaudePaneRuntime,
 import { readProcessChildrenNow } from "./process-table.js";
 import { descendants, isCodexNodeScript, isStagedLaunchScript } from "./seat-restart-in-place.js";
 import { terminatePaneInPlace } from "./pane-cutover.js";
+import { verifyAgentExitedToShell, type NativeProcessLister } from "./native-process-lineage.js";
 import { inspectStartupStagedText, settleOwnStartupPaste, STARTUP_SUBMIT_CAPTURE_LINES, STARTUP_SUBMIT_RETRIES, waitForClaudeInputBox } from "./startup-submission-evidence.js";
 import { SEAT_FOLDER_ENV_NAMES, recordSeatFolderEnvInSession, seatFolderEnvWarning, seatFolderEnvWarningIn } from "./seat-launch-environment.js";
 import { classifyPaneActivity, screenWithoutPromptSuggestion } from "./session-transport.js";
@@ -114,6 +115,8 @@ export interface SeatRuntimeSwitchDeps {
   confirmPollMs?: number;
   sleep?: (ms: number) => Promise<void>;
   now?: () => Date;
+  /** The process table the agent-exited check reads; the live one when absent. */
+  listProcesses?: NativeProcessLister;
 }
 
 export interface SetRuntimeInput {
@@ -1028,6 +1031,12 @@ export class SeatRuntimeSwitchService {
   private async sendRuntimeInput(session: string, text: string, runtime: string): Promise<{ ok: boolean; message?: string }> {
     let received: PreparedInput | undefined;
     let submitting = false;
+    // A recovery can send the activation long after the switch, and an agent that has exited to its shell since would get it
+    // as shell commands. When that's seen, nothing is typed and the switch keeps its attention.
+    if (runtime !== "terminal" && await verifyAgentExitedToShell({ target: session, tmux: this.deps.tmuxAdapter,
+      ...(this.deps.listProcesses ? { listProcesses: this.deps.listProcesses } : {}) })) {
+      return { ok: false, message: `the ${runtime} agent in ${session} has exited to its shell, so nothing was typed (the shell would run it as commands)` };
+    }
     try {
       if (runtime === "omp-tui") {
         const adapter = this.deps.runtimeAdapters?.["omp-tui"];

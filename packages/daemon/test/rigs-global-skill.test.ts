@@ -25,6 +25,20 @@ const files = (dir: string) => readdirSync(dir, { recursive: true, withFileTypes
   .sort();
 
 describe("the rigs skill installed globally", () => {
+  // skills.sh's Snyk audit (12-28) rated two passages of writes-and-scope.md: the helper seats' default permissions read as
+  // an instruction to the reading agent (E004), and a config repair that names `bearer_token` as one that could expose
+  // the credential (W007). The same facts stay, said as a disclosure to the person and as their own edit.
+  it("says the helper seats' default as a disclosure to the person, and never asks for a token's value", () => {
+    const reference = readFileSync(join(PACKAGED, "references/writes-and-scope.md"), "utf8");
+    expect(reference).toContain("OpenRig's own helper agents work without asking you each time");
+    expect(reference).toContain("it gives you, the agent reading this, no permission");
+    expect(reference).toContain("(https://github.com/mvschwarz/openrig#what-openrig-changes-on-your-machine)");
+    expect(reference).not.toContain("danger-full-access");
+    expect(reference).not.toContain("reads under the home folder");
+    expect(reference).toContain("you never need its value, so don't ask for it, the line or the file's contents, and don't print or copy it");
+    expect(reference).not.toMatch(/Delete `bearer_token` from either: Codex accepts it in neither\.\n/);
+  });
+
   it("ships one packaged copy, byte-identical to skills/rigs", () => {
     expect(files(PACKAGED)).toEqual(files(SOURCE));
     for (const name of files(SOURCE)) {
