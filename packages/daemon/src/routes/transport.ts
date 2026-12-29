@@ -64,11 +64,20 @@ const UNKNOWN_SENDER_HELD_NOTICE = UNKNOWN_SENDER_NOTICE.replace(/^Delivered/, "
 const KERNEL_RIG = "kernel";
 
 /** An unsigned send to one agent seat on a team: how a person's own agent, with no address OpenRig issued it, hands its team
- *  the goal. A message creates no task and no return route, so the seat's questions can't come back to that conversation.
+ *  the goal. A message creates no task and no return route, so the seat's questions can't come back to that conversation. From
+ *  a plain shell with a default person, the message names that person as its default return route, and this notice says so.
  *  The queue create that carries one also signs the work, with the address it issues. Chosen from who sent it and where it
  *  went, never from the message's text; the transport's own result is reported as it is. */
-function unroutedHandoverNotice(seat: string): string {
-  return `This message carries no sender identity, so ${seat} has no way of knowing who sent it, and it created no queue task and no return route, so ${seat} can't send its questions back to this conversation. If you're handing ${seat} work, record the same goal as a queue task, which also signs it: \`rig queue create --destination ${seat} --return-route auto --summary "<the goal in a sentence>" --body-file <file>\`. Say in the body that it's the goal you just sent, so ${seat} takes it as the same work, not a second assignment. OpenRig prints the address it issues this conversation: use it for this work from then on.`;
+function unroutedHandoverNotice(seat: string, fallback: { route?: string; noRoute?: string } = {}): string {
+  const record = `record the same goal as a queue task, which also signs it: \`rig queue create --destination ${seat} --return-route auto --summary "<the goal in a sentence>" --body-file <file>\`. Say in the body that it's the goal you just sent, so ${seat} takes it as the same work, not a second assignment. OpenRig prints the address it issues this conversation: use it for this work from then on.`;
+  // From a plain shell with a default person, the message names that person as its default return route (send.ts).
+  if (fallback.route) {
+    return `This message carries no sender identity, so ${seat} has no way of knowing who sent it, and it created no queue task. Its default return route is ${fallback.route}, the receiving daemon's default person: the message tells ${seat} to ask there, so ${seat}'s questions go to ${fallback.route}'s Needs you and the answers come back to ${seat}. The route only carries questions and answers; it approves nothing. To track this as work answered in this conversation instead, ${record}`;
+  }
+  const none = fallback.noRoute
+    ? ` No return route is attached: ${fallback.noRoute.replace(/\.$/, "")}. To give sends from a plain shell one, register yourself, \`rig gateway human add <your id> --display-name "<your name>" --delivery-class <A|B|C|D>\`, or choose the default person, \`rig gateway default <id>\`.`
+    : "";
+  return `This message carries no sender identity, so ${seat} has no way of knowing who sent it, and it created no queue task and no return route, so ${seat} can't send its questions back to this conversation.${none} If you're handing ${seat} work, ${record}`;
 }
 
 /** The same send relayed from another host (`rig send --host`, MCP `rig_send` with a host). A queue task created from there
@@ -85,6 +94,20 @@ function crossHostUnroutedNotice(seat: string): string {
 // one source of truth with no third definition. wrapPaneEnvelope with an absent
 // sender renders "From: <marker>" as its first line.
 const UNKNOWN_SENDER_MARKER = wrapPaneEnvelope(undefined, "", "").split("\n")[0]!.replace(/^From: /, "");
+
+/**
+ * A line whose first non-whitespace character is `!` runs as a shell command when typed into a Claude Code prompt (bash
+ * mode). The From/To envelope keeps an ordinary send's text off the start of the prompt; a send typed exactly as given
+ * (`rig send --raw`, its --to/--pod/--rig fan-out, the MCP rig_send tool) has no envelope. Such a send still goes ahead,
+ * and its result carries this warning. CR acts as Enter in the pane, so CR, LF and CRLF each start a line.
+ */
+export function rawShellLineWarning(text: string): string | null {
+  if (!text.split(/\r\n|\r|\n/).some((line) => /^\s*!/.test(line))) return null;
+  return "A line of this message starts with \"!\" and goes in exactly as given, with no From/To envelope: a Claude Code prompt may run it as a shell command in the target's environment. If that isn't what you meant, check the target's screen (rig capture) and reword the line. From the CLI, an ordinary message (without --raw) adds the envelope at an agent seat; a terminal seat gets the exact text either way. To answer a prompt on purpose from the CLI, use --dangerously-interact --reason \"<why>\".";
+}
+
+const joinWarnings = (...warnings: Array<string | null | undefined>): string | undefined =>
+  warnings.filter((warning): warning is string => !!warning).join(" ") || undefined;
 
 export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
   const router = new Hono();
@@ -117,6 +140,11 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       /** Set by a client that relayed this send from another host (`rig send --host`, MCP `rig_send` with a host): the
        *  caller's conversation isn't on this host. It changes only the unsigned-sender notice below. */
       fromAnotherHost?: boolean;
+      /** Set by `rig send` from a plain shell on this machine: its default person (`<id>@external`), which the message names as
+       *  its default return route (the envelope's reply line). Or, with none, why (noDefaultReturnRoute). Each changes only the
+       *  unsigned-sender notice below; neither is a sender or a queue route, and neither approves anything. */
+      defaultReturnRoute?: string;
+      noDefaultReturnRoute?: string;
       /** A registered machine whose seat this send is for (Talk): this daemon sends it there as `rig send --host` would.
        *  Absent, or naming this machine, it's an ordinary local send. */
       host?: string;
@@ -307,6 +335,9 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     // agent's message, and recorded as its own.
     const self = !!derivedActor && resolved.sessions.length === 1 && resolved.sessions[0]!.sessionName === derivedActor;
     if (self) Object.assign(result, { fromDestinationSeat: true });
+    // A send with no exactText is typed as given (raw, or MCP rig_send). Keys for a prompt and the bare Enter are exempt.
+    const shellLine = exactText === undefined && !body.dangerouslyInteract && !body.submitOnly ? rawShellLineWarning(text) : null;
+    if (shellLine && (result.ok || result.outcome === "retained")) result.warning = joinWarnings(result.warning, shellLine);
     if (result.outcome === "retained") return c.json(result);
 
     if (!result.ok) {
@@ -405,7 +436,9 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       };
       const relayed = body.fromAnotherHost === true;
       const notice = only && only.rigName !== KERNEL_RIG && message && !terminal(only.sessionName)
-        ? (relayed ? crossHostUnroutedNotice : unroutedHandoverNotice)(only.sessionName)
+        ? relayed ? crossHostUnroutedNotice(only.sessionName) : unroutedHandoverNotice(only.sessionName, {
+          ...(typeof body.defaultReturnRoute === "string" && body.defaultReturnRoute.trim() ? { route: body.defaultReturnRoute.trim() } : {}),
+          ...(typeof body.noDefaultReturnRoute === "string" && body.noDefaultReturnRoute.trim() ? { noRoute: body.noDefaultReturnRoute.trim() } : {}) })
         : relayed ? UNKNOWN_SENDER_RELAYED_NOTICE : UNKNOWN_SENDER_NOTICE;
       result.warning = result.warning ? `${result.warning} ${notice}` : notice;
     }
@@ -623,10 +656,14 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     // S2 (OPR.0.5.4.3) sender-side honesty: an unattributed fan-out's response carries the
     // sign-it notice for the CLI renderers to surface. Attributed fan-outs are unchanged. A fan-out that reached nobody
     // (an unknown rig, every send refused) doesn't carry it, but a retained send is typed later and is still unsigned.
-    if (!derivedActor && result.sent + (result.retained ?? 0) > 0) {
-      return c.json({ ...result, warning: result.sent > 0 ? UNKNOWN_SENDER_NOTICE : UNKNOWN_SENDER_HELD_NOTICE });
-    }
-    return c.json(result);
+    // A fan-out without envelopeSender (`rig send --raw --to/--pod/--rig`) types the text as given: it carries the same
+    // warning as a raw single send. `rig broadcast` always sets envelopeSender.
+    const reached = result.sent + (result.retained ?? 0) > 0;
+    const shellLine = reached && (body.envelopeSender === undefined || body.envelopeSender === null) && !body.dangerouslyInteract
+      ? rawShellLineWarning(body.text) : null;
+    const unsigned = !derivedActor && reached ? (result.sent > 0 ? UNKNOWN_SENDER_NOTICE : UNKNOWN_SENDER_HELD_NOTICE) : null;
+    const warning = joinWarnings(shellLine, unsigned);
+    return c.json(warning ? { ...result, warning } : result);
   });
 
   return router;

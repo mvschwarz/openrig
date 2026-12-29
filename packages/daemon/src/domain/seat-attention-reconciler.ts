@@ -11,14 +11,15 @@ import type { AgentActivity, SeatIdentityVerdict } from "./types.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
 import { classifyPaneRuntimeMatch, tmuxUnavailableIdentity } from "./seat-identity-reconciler.js";
 import { SeatIdentityStore } from "./seat-identity-store.js";
-import { mergeNativeProcessEvidence, nativeProcessEvidence, nativeProcessIdentityChanged, nativeProcessContradicts, explainNativeRejection, subtreeNamesClaudeExecutable, observeClaudeDelivery, observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, verifyClaudePaneProcess, verifyClaudePaneRuntime, verifyCodexPaneProcess, verifyPaneIdleShell, type NativeProcessRow, type NativeProcessLister, type ClaudeResumeRotation, findExactNativeResumeProcess, listNativeProcesses, listNativeProcessesOrThrow } from "./native-process-lineage.js";
+import { windowsClaudePaneLabel, mergeNativeProcessEvidence, nativeProcessEvidence, nativeProcessIdentityChanged, nativeProcessContradicts, explainNativeRejection, subtreeNamesClaudeExecutable, observeClaudeDelivery, observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, verifyClaudePaneProcess, verifyClaudePaneRuntime, verifyCodexPaneProcess, verifyPaneIdleShell, type NativeProcessRow, type NativeProcessLister, type ClaudeResumeRotation, findExactNativeResumeProcess, listNativeProcesses, listNativeProcessesOrThrow } from "./native-process-lineage.js";
+import { readWindowsConsoleProcesses } from "./windows-process-facts.js";
 import { isShellForeground } from "./shell-classifier.js";
 import { communityHarnessOf } from "./built-in-runtimes.js";
 import { sessionCommunityHarnessSelect } from "./session-registry.js";
 import { readReadyFreshLaunchFences } from "./fresh-occupant-relation.js";
 import type { HarnessLaunchResult } from "./runtime-adapter.js";
 
-type PaneIdentityTmux = Pick<TmuxAdapter, "listPanes" | "getPanePid" | "getPaneCommand">;
+type PaneIdentityTmux = Pick<TmuxAdapter, "listPanes" | "getPanePid" | "getPaneCommand"> & Partial<Pick<TmuxAdapter, "isNativeWindows">>;
 type ProcessRow = NativeProcessRow;
 type LaunchedExecutable = Extract<HarnessLaunchResult, { ok: true }>["launchedExecutable"];
 
@@ -52,6 +53,16 @@ function storedCodexRecord(db: Database.Database, nodeId: string): { token: stri
   } catch { return "unreadable"; }
 }
 
+/** A missing or unreadable token must fail the recheck even when there was no rotation. */
+function storedClaudeRecordMatches(db: Database.Database, nodeId: string, token: string, rotation: ClaudeResumeRotation | null): boolean {
+  try {
+    const row = db.prepare(
+      `SELECT ${CLAUDE_RESUME_ROTATION_COLUMNS} FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1`,
+    ).get(nodeId) as Parameters<typeof claudeResumeRotation>[0];
+    return row?.resume_token === token && JSON.stringify(claudeResumeRotation(row)) === JSON.stringify(rotation);
+  } catch { return false; }
+}
+
 /** Data from a pane, a process or the seat's record is printed with control characters replaced, so it cannot move the
  *  cursor, overwrite earlier text or start a line of its own. */
 function printable(value: string): string {
@@ -68,7 +79,7 @@ function recordedConversation(token: string): string {
 /** Which process check ran, so the explanation can run the same one on its snapshot. */
 type LineageVariant = "codex" | "claude_conversation" | "claude_runtime" | "claude_exact_resume";
 
-/** Which part of the process check failed, for the message. The pane label only routes the check to the process
+/** Which part of the process check failed, for the message. Outside Windows, the pane label only routes the check to the process
  *  tree; it is never the reason the check failed. The seat's recorded conversation is shown by its first eight
  *  characters; a conversation the check read from a launch is described, never printed (the readers are heuristics).
  *  The check is re-run on one snapshot of the process table: if it passes there, the process, pane or pid may have
@@ -82,11 +93,13 @@ async function describeLineageFailure(input: {
   target: string;
   tmux: PaneIdentityTmux;
   listProcesses?: NativeProcessLister;
+  consoleProcesses?: typeof readWindowsConsoleProcesses;
   expectedToken: string | null;
   rotation: ClaudeResumeRotation | null;
   launchedExecutable?: LaunchedExecutable;
   /** The check required a resume (`requireExactResumeLineage`), not just a runtime. */
   exact: boolean;
+  labelRule?: "startup" | "exact";
 }): Promise<string | null> {
   const records = input.expectedToken ? `the seat records ${recordedConversation(input.expectedToken)}` : "the seat records no conversation";
   const agree = input.expectedToken ? ". Clearing needs the two to agree" : "";
@@ -101,8 +114,13 @@ async function describeLineageFailure(input: {
       frozenExecutable: executable?.path, claudeLaunchPaths: executable?.isScript === true })))()).catch((): NativeProcessRow[] => []) : [];
     if (!pid || !rows.some((row) => row.pid === pid)) return "The pane's process could not be found in the process listing (the listing may have failed), so the runtime could not be verified";
     const observation = { target: input.target, tmux: input.tmux, listProcesses: () => rows, ...nativeOptions };
+    let checkedConsole = false;
+    const consoleProcesses = (panePid: number) => {
+      checkedConsole = true;
+      return (input.consoleProcesses ?? readWindowsConsoleProcesses)(panePid);
+    };
     const passes = input.variant === "codex" ? !!await observeCodexPaneProcess({ ...observation, expectedToken: input.expectedToken, requireResume: input.exact, requireArgv: true, rotation: input.rotation })
-      : input.variant === "claude_conversation" ? !!await observeClaudePaneProcess({ ...observation, expectedToken: input.expectedToken, rotation: input.rotation })
+      : input.variant === "claude_conversation" ? !!await observeClaudePaneProcess({ ...observation, labelRule: input.labelRule, consoleProcesses, expectedToken: input.expectedToken, rotation: input.rotation })
       : input.variant === "claude_runtime" ? !!await observeClaudePaneRuntime(observation)
       : !!(input.expectedToken && findExactNativeResumeProcess(rows, pid, "claude-code", input.expectedToken, input.rotation));
     if (passes) {
@@ -111,12 +129,13 @@ async function describeLineageFailure(input: {
       if (panes.length > 1) return `The session now has ${panes.length} panes, so the runtime could not be verified for the seat's pane`;
       return `A re-read now finds the ${runtimeName} process the check wanted, so the pane, pid or process may have changed during the check`;
     }
+    if (checkedConsole) return "The Claude process could not be verified on the pane's console";
     // The exact-resume Claude check searches the pane's whole process subtree for a Claude executable anywhere in
     // argv, and reads argv its own way, so the single-process rejection tests below do not mirror it. It is worded
     // specifically only when that same recognizer finds no Claude row at all.
     if (input.variant === "claude_exact_resume") {
       if (subtreeNamesClaudeExecutable(rows, pid)) return "A process in the pane's tree names a Claude executable and could not be verified against the stored conversation";
-      return await verifyPaneIdleShell(observation)
+      return await verifyPaneIdleShell({ ...observation, consoleProcesses: input.consoleProcesses })
         ? "The pane's foreground is an idle shell, and no process in its tree names a Claude executable"
         : "No process in the pane's process tree names a Claude executable";
     }
@@ -126,7 +145,8 @@ async function describeLineageFailure(input: {
     switch (rejection.kind) {
       case "no_single_process": {
         if (input.runtime === "claude-code") {
-          const delivery = await observeClaudeDelivery({ ...observation, expectedToken: input.expectedToken, rotation: input.rotation }, { unknownKeepsIdle: false });
+          const delivery = await observeClaudeDelivery({ ...observation, expectedToken: input.expectedToken, rotation: input.rotation },
+            { unknownKeepsIdle: false, consoleProcesses: input.consoleProcesses });
           if (delivery.state === "idle_shell") return "The pane's foreground is an idle shell";
           if (delivery.state === "conflict") return delivery.detail;
           return "The pane's foreground does not hold exactly one process the check recognises as Claude";
@@ -167,6 +187,7 @@ export async function rebindAndVerifyPaneIdentity(input: {
    *  stored rotation instead. */
   resumeRotation?: ClaudeResumeRotation | null;
   listProcesses?: NativeProcessLister;
+  consoleProcesses?: typeof readWindowsConsoleProcesses;
   /** The executable frozen by this launch, including its script form; never rediscover the launch choice. */
   launchedExecutable?: LaunchedExecutable;
   /** On a failed process check, read the process table again to say which part failed (default true).
@@ -184,19 +205,31 @@ export async function rebindAndVerifyPaneIdentity(input: {
   // those. Otherwise the record, `null` (no stored conversation), or `"unreadable"`.
   const entryRecord = input.runtime === "codex" && !input.requireExactResumeLineage && input.expectedResumeToken
     ? storedCodexRecord(input.db, input.nodeId) : undefined;
+  const windowsClaude = input.runtime === "claude-code" && input.tmux.isNativeWindows === true;
+  const windowsRotation = windowsClaude && !input.requireExactResumeLineage && input.expectedResumeToken
+    ? storedRotation(input.db, input.nodeId, input.expectedResumeToken) : undefined;
   const now = () => (input.now ?? (() => new Date()))().toISOString();
   let observedAt: string;
   const identityStore = new SeatIdentityStore(input.db);
   let sessionObserved = false;
-  const unavailable = (error: unknown): PaneIdentityReconcileResult => {
+  /** `keepBlocking`: a stored verdict that keeps the pane in identity attention (keepsStoredVerdict, below) stays. */
+  const unavailable = (error: unknown, keepBlocking = false): PaneIdentityReconcileResult => {
     const sampledAt = now();
-    if (!input.assertCurrent || input.assertCurrent()) {
+    if ((!input.assertCurrent || input.assertCurrent()) && !(keepBlocking && keepsStoredVerdict())) {
       identityStore.upsert(tmuxUnavailableIdentity({ nodeId: input.nodeId, runtime: input.runtime,
         sessionName: input.sessionName, observedAt: sampledAt,
         registeredPane: input.sessionRegistry.getBindingForNode(input.nodeId)?.tmuxPane ?? null,
         db: input.db, retainStopped: !sessionObserved }));
     }
     return { ok: false, reason: "tmux_unavailable", detail: `tmux pane identity lookup failed: ${error instanceof Error ? error.message : String(error)}` };
+  };
+  // On native Windows, a Claude check that found no proof (`process_identity_ambiguous`) never replaces a stored verdict
+  // that keeps the seat's pane in identity attention whatever its startup state (getActiveIdentityVerdict), nor moves the binding.
+  const keepsStoredVerdict = () => {
+    const stored = windowsClaude ? identityStore.getForNode(input.nodeId) : null;
+    return !!stored && stored.sessionName === input.sessionName
+      && stored.evidence.registeredPane === (input.sessionRegistry.getBindingForNode(input.nodeId)?.tmuxPane ?? null)
+      && (stored.verdict === "mismatch" || stored.verdict === "pane_missing");
   };
   let panes: Awaited<ReturnType<PaneIdentityTmux["listPanes"]>>;
   try {
@@ -254,6 +287,7 @@ export async function rebindAndVerifyPaneIdentity(input: {
   const strictNativeLineage = input.requireExactResumeLineage === true
     && expectedResumeToken !== null
     && (input.runtime === "claude-code" || input.runtime === "codex");
+  const windowsLabel = windowsClaude ? windowsClaudePaneLabel(command) : null;
   const claudeWrapper = input.runtime === "claude-code"
     && runtimeMatch === "mismatch" && isShellForeground(normalizedCommand);
   // A native install may report its version as the pane label. This selects
@@ -267,7 +301,11 @@ export async function rebindAndVerifyPaneIdentity(input: {
     && input.requireExactResumeLineage !== true
     && !!input.launchedExecutable?.script
     && /^node(?:\.exe)?$/.test(normalizedCommand);
-  const claudeProcessProof = claudeWrapper || claudeVersionLabel || claudeNodeScript;
+  const claudeChildLabel = (windowsLabel === "child" || windowsLabel === "node") && !claudeNodeScript && !input.requireExactResumeLineage
+    && expectedResumeToken !== null;
+  const claudeProcessProof = claudeWrapper || claudeVersionLabel || claudeNodeScript || claudeChildLabel;
+  // As before, an exact resume is not proved behind a shell label: its caller can take the shell's prompt for Claude's.
+  const labelRule = input.requireExactResumeLineage ? "exact" as const : claudeChildLabel ? "startup" as const : undefined;
   let processReadFailure: string | undefined;
   const processSamples: NativeProcessRow[][] = [];
   let nativeIdentityChanged = false;
@@ -357,15 +395,26 @@ export async function rebindAndVerifyPaneIdentity(input: {
     runtimeMatch = "match";
     // A Windows pane's proof also reads the pane's foreground name (observeNativePaneProcess); without it, none passes.
     const observation = { target: pane.id, tmux: { ...observationTmux, getPaneCommand: (target: string) => input.tmux.getPaneCommand(target) },
+      consoleProcesses: input.consoleProcesses, labelRule,
       listProcesses, selectedExecutable: input.launchedExecutable?.path, scriptLaunch: input.launchedExecutable?.isScript,
       selectedScript: input.launchedExecutable?.script };
     const native = expectedResumeToken !== null
       ? await verifyObservedNative(() => observeClaudePaneProcess({ ...observation, expectedToken: expectedResumeToken,
-        rotation: input.requireExactResumeLineage ? input.resumeRotation ?? null : storedRotation(input.db, input.nodeId, expectedResumeToken) }))
+        rotation: windowsRotation !== undefined ? windowsRotation
+          : input.requireExactResumeLineage ? input.resumeRotation ?? null : storedRotation(input.db, input.nodeId, expectedResumeToken) }))
       : !input.requireExactResumeLineage ? await verifyObservedNative(() => observeClaudePaneRuntime(observation)) : null;
-    if (processReadFailure) return unavailable(processReadFailure);
     const current = await recheckPane();
-    if (!current.ok) return unavailable(current.error);
+    // Before anything is written, a failed read included: a check of a conversation the seat no longer holds is dropped.
+    if (windowsRotation !== undefined && !storedClaudeRecordMatches(input.db, input.nodeId, expectedResumeToken!, windowsRotation)) {
+      return { ok: false, reason: "identity_unverified", detail: "The seat's recorded conversation changed or could not be read. Nothing was published." };
+    }
+    // A failed listing, or a pane PID that can't be read again, is unknown, as on main: startup takes "unavailable" as a
+    // warning. Under a child label it never replaces a stored mismatch or pane_missing.
+    if (processReadFailure) return unavailable(processReadFailure, claudeChildLabel);
+    if (!current.ok) return unavailable(current.error, claudeChildLabel);
+    if (claudeChildLabel && !current.sameProcess) {
+      return { ok: false, reason: "identity_unverified", detail: "The pane changed during the check. Nothing was published." };
+    }
     nativeIdentityChanged ||= !current.sameProcess;
     if (native?.panePid === pid && current.sameProcess) { lineageMatch = native.process; paneStartedAt = native.paneStartedAt; }
   } else if (runtimeMatch === "match" && strictNativeLineage) {
@@ -387,7 +436,7 @@ export async function rebindAndVerifyPaneIdentity(input: {
   }
   const runtimeAmbiguous = input.runtime === "codex" || claudeProcessProof ? lineageMatch === null : runtimeMatch === "match" && (strictNativeLineage
     ? lineageMatch === null
-    : input.runtime === "claude-code" && !normalizedCommand.includes("claude"));
+    : input.runtime === "claude-code" && (windowsClaude ? windowsLabel !== "claude" : !normalizedCommand.includes("claude")));
   // Reuse only the verifier's existing samples. An early null proof can leave
   // one sample: it can identify another runtime, but cannot prove an idle shell.
   const nativeRuntime = input.runtime === "codex" ? "codex" : "claude-code";
@@ -426,13 +475,15 @@ export async function rebindAndVerifyPaneIdentity(input: {
   };
 
   if (input.assertCurrent && !input.assertCurrent()) return { ok: false, reason: "identity_unverified", detail: "Selected seat changed during native proof" };
+  // A check that keeps the stored verdict publishes nothing, and still explains its refusal below.
+  const kept = verdict.reason === "process_identity_ambiguous" && keepsStoredVerdict();
   // A rejected sample must leave the newer verdict and its binding together.
-  const published = input.db.transaction(() => {
+  const published = !kept && input.db.transaction(() => {
     if (!identityStore.upsert(verdict)) return false;
     input.sessionRegistry.updateBinding(input.nodeId, { tmuxSession: input.sessionName, tmuxPane: pane.id });
     return true;
   })();
-  if (!published) {
+  if (!published && !kept) {
     const newer = identityStore.getForNode(input.nodeId);
     const binding = input.sessionRegistry.getBindingForNode(input.nodeId);
     // A label-only sweep records the pane process in observedPid.
@@ -453,7 +504,7 @@ export async function rebindAndVerifyPaneIdentity(input: {
 
   if (verdict.verdict === "mismatch" || runtimeAmbiguous) {
     if (runtimeAmbiguous) {
-      // A process check ran for Codex, a Claude launch wrapper or version label, and an exact-resume Claude: name the part that failed.
+      // A process check ran for Codex, a Claude launch wrapper, version label or child label, and an exact-resume Claude: name the part that failed.
       const exact = input.requireExactResumeLineage === true;
       // The same variant, token and rotation the failed check used.
       const variant: LineageVariant | null = input.runtime === "codex" ? "codex"
@@ -464,6 +515,7 @@ export async function rebindAndVerifyPaneIdentity(input: {
         : input.resumeRotation ?? null;
       const failedCheck = input.explainFailure !== false && variant !== null && (input.runtime === "codex" || input.runtime === "claude-code")
         ? await describeLineageFailure({ variant, runtime: input.runtime, sessionName: input.sessionName, target: pane.id, tmux: input.tmux, listProcesses: input.listProcesses,
+          consoleProcesses: input.consoleProcesses, labelRule,
           exact, expectedToken: expectedResumeToken, rotation, launchedExecutable: input.launchedExecutable })
         : null;
       return {

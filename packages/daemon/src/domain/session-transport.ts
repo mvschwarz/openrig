@@ -38,7 +38,7 @@ import {
   type ComposerSnapshot,
 } from "./composer-prompts.js";
 export { inspectStartupStagedText } from "./startup-submission-evidence.js";
-import { HELD_RETRY_NOT_ADMITTED, OutboxHandler, OutboxHandlerError } from "./outbox-handler.js";
+import { HELD_RETRY_NOT_ADMITTED, OutboxHandler, OutboxHandlerError, WATCHDOG_OCCURRENCE_PREFIX } from "./outbox-handler.js";
 import { declaredCapabilities, readSendOutcome, type WrittenFact } from "./connection-contract.js";
 import { confirmedUnwrittenRetry, DraftAwareDelivery, type GuardedDeliverySummary, type QueueWakeFacts } from "./draft-aware-delivery.js";
 import type Database from "better-sqlite3";
@@ -1584,6 +1584,48 @@ function countEnvelopeOccurrences(transcript: string, expected: string, promptCl
   return count;
 }
 
+// Codex draws a submitted envelope flush left, with indented continuation rows.
+const CODEX_DRAWN_HEADER = new RegExp(String.raw`^[${composerPromptClassForRuntime("codex")}] (## From: .+)$`);
+
+function drawnEnvelopeText(text: string, source: boolean): string {
+  const row = (line: string) => line.trim().replace(/^(?:## |> |———$)/, "");
+  let fence = "";
+  return text.split(/\r?\n/).map(line => {
+    // Only the sent Markdown has outer fences. A shorter fence inside one is literal text.
+    if (source) {
+      const marker = /^ {0,3}(`{3,}(?=[^`]*$)|~{3,})/.exec(line)?.[1];
+      if (fence && (!marker?.startsWith(fence) || line.trim() !== marker)) return row(line);
+      if (marker) {
+        fence = fence ? "" : marker;
+        return "";
+      }
+      // Code is drawn as written: set it aside while the markers around it are removed.
+      const code: string[] = [];
+      line = line.replace(/^---$/, "").replace(/^[-*+] /, "• ")
+        .replace(/(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)/g, (_span, _ticks, body: string) => `\0${code.push(body) - 1}\0`)
+        .replace(/\[([^\]]+)\]\(/g, "$1 (")
+        .replace(/(?<!\S)(\*\*?)(\S(?:.*?\S)?)\1/g, "$2")
+        .replace(/\0(\d+)\0/g, (_mark, at) => code[Number(at)]!);
+    }
+    return row(line);
+  }).join(" ").replace(/\s+/g, " ").trim();
+}
+
+/** Count each drawn header once when its rows, from the header to some row boundary, read as the expected text,
+ *  whatever is drawn below it. */
+function countDrawnEnvelopes(pane: string, expected: string): number {
+  const lines = pane.split(/\r?\n/);
+  let count = 0;
+  lines.forEach((line, at) => {
+    const header = CODEX_DRAWN_HEADER.exec(line)?.[1];
+    if (header === undefined) return;
+    for (let end = at + 1; end <= lines.length; end++) {
+      if (drawnEnvelopeText([header, ...lines.slice(at + 1, end)].join("\n"), false) === expected) { count++; return; }
+    }
+  });
+  return count;
+}
+
 /** The last prompt marker owns the current input region. Never count it or its
  * continuation lines as submitted transcript, in either capture. If a capture
  * ends at a historical prompt with no later input marker, leave it unconfirmed. */
@@ -2351,7 +2393,10 @@ export interface SendOpts {
   /** Internal: a message the seat's hook bridge couldn't deliver, typed under its own outbox id (sent as its committed
    *  id) with the admission it was queued with, taken back from the bridge under the seat's lease. Never accepted from the
    *  public transport route. */
-  hookBridgeFallback?: { nodeId: string; reason: string; admission: AdmissionInput | null };
+  hookBridgeFallback?: { nodeId: string; reason: string; admission: AdmissionInput | null;
+    /** Told the attempt's result while the seat's lease is still held: the fallback puts its row back there, so nothing
+     *  queued behind it is claimed first. */
+    whileLeased?: (result: SendResult) => void };
   /** Internal, evidence only: told why the seat's hook bridge couldn't take this send when it goes to typed delivery
    *  instead, so the send's delivery record can say so. It asks nothing of the write. */
   onHookBridgeUnavailable?: (reason: string) => void;
@@ -3700,8 +3745,18 @@ export class SessionTransport {
         // held again by a drain or a pending restore (#3991), read under the lease and again at the paste. A mode change
         // doesn't hold one the bridge already has: its pass admitted it, and it goes once, as the bridge's waiter would.
         const admitted = row.heldRetry ? this.heldRetryAdmission : undefined;
+        // The seat's tmux server didn't answer, and nothing was typed: a plain message is put back for the bridge inside the
+        // same lease, ahead of anything a waiting poll could claim.
+        let keptForBridge = false;
+        const keepForBridge = (attempt: SendResult) => {
+          if (attempt.reason === "tmux_unavailable" && attempt.sent === false && attempt.inputPhase === "not_reached"
+            && !row.queueWake && !outboxId.startsWith(WATCHDOG_OCCURRENCE_PREFIX)) {
+            keptForBridge = bridge.queued(nodeId).some((queued) => queued.outboxId === outboxId)
+              || bridge.requeue(nodeId, entry.destinationSession, row, "the seat's tmux server didn't answer, so nothing was typed");
+          }
+        };
         const result = await this.send(entry.destinationSession, entry.body, { committedOutboxIds: [outboxId],
-          hookBridgeFallback: { nodeId, reason, admission: row.admission }, actorSession: entry.senderSession,
+          hookBridgeFallback: { nodeId, reason, admission: row.admission, whileLeased: keepForBridge }, actorSession: entry.senderSession,
           wake: { decider: "hook-bridge-fallback", kind: "message", subject: outboxId, evidenceKey: "fallback" },
           ...(entry.auditPointer ? { auditPointer: entry.auditPointer } : {}),
           ...(admitted ? { retryAdmission: () => admitted(entry.destinationSession) } : {}) });
@@ -3714,6 +3769,11 @@ export class SessionTransport {
         }
         // A drain that began since the selection holds it: untouched, and what's behind it may still go.
         if (result.reason === "delivery_drain_held") continue;
+        // The seat's tmux server didn't answer, and nothing was typed: a plain message stays the bridge's (put back if the
+        // handback had taken it), for a later turn boundary or sweep to deliver once, with every check. A queue wake isn't
+        // kept, an explicit (drain-exempt) one included (the wake ladder sends it again), nor a watchdog duty (its own receipt retries it, and never late). The seat's
+        // loop stops, so nothing behind it overtakes it.
+        if (keptForBridge) break;
         // Its wake no longer applies: ended not delivered at the handback.
         if (result.reason === "draft_wake_superseded" && result.sent === false) { typed.push({ outboxId, result }); continue; }
         if (result.reason === "guard_target_changed" && result.sent === false) {
@@ -3907,7 +3967,13 @@ export class SessionTransport {
         }
       }
       let bridgeWarning: string | undefined;
-      const result = await guard.operation<SendResult>(sessionName, async () => {
+      // A hook-bridge fallback settles its own row inside this lease (bridge.requeue), before a waiting poll can claim another.
+      const whileLeased = <A extends unknown[]>(attempt: (...args: A) => Promise<SendResult>) => async (...args: A): Promise<SendResult> => {
+        const settled = await attempt(...args);
+        opts?.hookBridgeFallback?.whileLeased?.(settled);
+        return settled;
+      };
+      const result = await guard.operation<SendResult>(sessionName, whileLeased(async () => {
         // A held message's retry re-reads its own admission here, under the lease, before any route is chosen.
         if (opts?.retryAdmission) {
           let admitted = false;
@@ -4007,7 +4073,7 @@ export class SessionTransport {
             || state === "sending" && !memberOpts.activityDeliveryClaims?.has(id);
         })) return this.guardedDelivery.send(sessionName, memberText, memberOpts, currentIds, false);
         return this.sendUnguarded(sessionName, memberText, memberOpts);
-      }, async target => {
+      }), whileLeased(async target => {
         if (opts?.submitOnly) return { ok: false, sessionName, sent: false, reason: "typing_guard_enabled", error: "Typing guard prevents submit-only; no Enter was sent." };
         if (opts?.deliverNowOrNotAtAll) return { ok: false, sessionName, sent: false, inputPhase: "not_reached",
           reason: "typing_guard_enabled", error: "Typing guard requires this send to wait. No input or expected-identity constraint was retained." };
@@ -4050,7 +4116,7 @@ export class SessionTransport {
           });
         }
         return retainedResult();
-      }, admission, { deliverNowOrNotAtAll: opts?.deliverNowOrNotAtAll });
+      }), admission, { deliverNowOrNotAtAll: opts?.deliverNowOrNotAtAll });
       if (bridgeWarning) result.warning = [bridgeWarning, result.warning].filter(Boolean).join(" ");
       if (result.ok && result.sent !== false) {
         await this.reconcileStartupReadiness(sessionName).catch(() => {});
@@ -5385,8 +5451,15 @@ export class SessionTransport {
           : (pane: string | null) => envelope ? verificationTranscript(pane, promptClass)
             : normalizeVerificationText(verificationTranscript(pane, promptClass));
         const count = envelope ? (pane: string, expected: string) => countEnvelopeOccurrences(pane, expected, promptClass) : countOccurrences;
-        const preCount = count(transcript(preVerifyContent), snippet);
-        const postCount = count(transcript(content), snippet);
+        const postTranscript = transcript(content);
+        let preCount = count(transcript(preVerifyContent), snippet);
+        let postCount = count(postTranscript, snippet);
+        if (runtime === "codex" && envelope && preVerifyContent?.trim()) {
+          // A redraw can hide the composer, making the last historical prompt look like input. Keep it in the baseline.
+          const drawn = drawnEnvelopeText(text, true);
+          preCount += countDrawnEnvelopes(preVerifyContent, drawn);
+          postCount += countDrawnEnvelopes(postTranscript, drawn);
+        }
         // An audited prompt answer reads no box (no extra read is added for it), so it reads unconfirmed; it never
         // falls back to the count below.
         const inputBox = boxBefore && inputBoxRuntime
@@ -6244,7 +6317,10 @@ export class SessionTransport {
     if (latest.stale === true) {
       return withEnv(`producer link STALE — the last activity hook arrived ${ageText} (beyond the store window); the seat has gone quiet or its hooks stopped firing`);
     }
-    return `a recent activity hook exists but the live pane probe could not confirm idle (possible identity mismatch between the seat env, the DB, and the stored payload)`;
+    // A recent hook with no generation verdict. Say what it shows: its state and the age of its event (the producer's
+    // time). Nothing here compared identities, and the readiness may come from this hook rather than from the pane.
+    const eventAge = !Number.isFinite(ageMs) ? "at an unknown time" : ageMs < 0 ? "ahead of this daemon's clock" : `${Math.round(ageMs / 1000)}s ago`;
+    return `hook received — the latest activity hook reports state ${latest.state} for an event ${eventAge}`;
   }
 
   // Record actor/reason with the actual readiness, never a fabricated prompt classification.
