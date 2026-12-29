@@ -79,6 +79,8 @@ export class InstallEngine {
         if (this.fs.exists(entry.targetPath)) {
           const relativePath = path.relative(targetRoot, entry.targetPath);
           backupPath = path.join(backupRoot, relativePath);
+          // Two entries can write the same file: the first backup holds the original and has to stay.
+          while (this.fs.exists(backupPath)) backupPath += ".next";
           this.fs.mkdirp(path.dirname(backupPath));
           this.fs.copyFile(entry.targetPath, backupPath);
           beforeHash = hashContent(this.fs.readFile(entry.targetPath));
@@ -144,12 +146,14 @@ export class InstallEngine {
     const applyEntries = entries.filter((e) => e.action !== "rollback");
     // Check the entire install before undoing any of it. The journal records
     // whole files, so even edits outside a managed block need to be kept.
-    // Two entries can write the same file: only the last one says what the install left there.
-    const lastEntries = new Map(applyEntries.map((entry) => [entry.targetPath, entry])).values();
-    for (const entry of lastEntries) {
+    for (const entry of applyEntries) {
       if (entry.backupPath && !this.fs.exists(entry.backupPath)) {
         throw new RollbackConflictError(`Cannot roll back ${entry.targetPath}: missing backup ${entry.backupPath}`);
       }
+    }
+    // Two entries can write the same file: only the last one says what the install left there.
+    const lastEntries = new Map(applyEntries.map((entry) => [entry.targetPath, entry])).values();
+    for (const entry of lastEntries) {
       if (entry.afterHash && this.fs.exists(entry.targetPath) && hashContent(this.fs.readFile(entry.targetPath)) !== entry.afterHash) {
         throw new RollbackConflictError(`Cannot roll back ${entry.targetPath}: file changed since install`);
       }

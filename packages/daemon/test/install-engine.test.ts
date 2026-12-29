@@ -316,7 +316,22 @@ describe("InstallEngine", () => {
     },
   );
 
-  it("rolls back an install that wrote one file twice", () => {
+  it.each(["Original", null])("rolls back an install that wrote one file twice (before: %s)", (original) => {
+    const pkg = seedPackage();
+    const targetPath = path.join(repoRoot, "AGENTS.md");
+    if (original !== null) fs.writeFileSync(targetPath, original);
+    const entries = ["First notes", "Second notes"].map((text, i) =>
+      makeEntry({ exportType: "guidance", targetPath, sourcePath: writeSource(`input-${i}.md`, text) }));
+    const engine = new InstallEngine(installRepo, realFs(tmpDir));
+    const install = engine.apply(makePolicy(entries), makePlan(entries), pkg.id, repoRoot);
+
+    engine.rollback(install.installId);
+
+    expect(fs.existsSync(targetPath) ? fs.readFileSync(targetPath, "utf-8") : null).toBe(original);
+    expect(installRepo.getInstall(install.installId)?.status).toBe("rolled_back");
+  });
+
+  it("refuses a rollback when the first of two backups is missing", () => {
     const pkg = seedPackage();
     const targetPath = path.join(repoRoot, "AGENTS.md");
     fs.writeFileSync(targetPath, "Original");
@@ -324,9 +339,11 @@ describe("InstallEngine", () => {
       makeEntry({ exportType: "guidance", targetPath, sourcePath: writeSource(`input-${i}.md`, text) }));
     const engine = new InstallEngine(installRepo, realFs(tmpDir));
     const install = engine.apply(makePolicy(entries), makePlan(entries), pkg.id, repoRoot);
+    fs.unlinkSync(install.applied[0]!.backupPath!);
+    const before = fs.readFileSync(targetPath, "utf-8");
 
-    expect(engine.rollback(install.installId).restored).toContain(targetPath);
-    expect(installRepo.getInstall(install.installId)?.status).toBe("rolled_back");
+    expect(() => engine.rollback(install.installId)).toThrow("missing backup");
+    expect(fs.readFileSync(targetPath, "utf-8")).toBe(before);
   });
 
   // Test 8: Rollback restores from backup
