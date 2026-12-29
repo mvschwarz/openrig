@@ -2308,8 +2308,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const name = kernel?.name ?? label;
           const whatFor = str(typeof node?.agentSummary === "string" ? node.agentSummary.trim() : null, 300) ?? kernel?.whatFor ?? null;
           // Asleep (Core stopped it while idle; new work wakes it): its Conversation stays open, so a message can be sent (and a queue request
-          // wakes it). Its history shows once it's awake (its record is read only from a running agent yet).
-          const sleepy = about.sleep && about.sleep.state !== "wake_failed" && a.conversationWhy === "not-running";
+          // wakes it). Its history shows once it's awake (its record is read only from a running agent yet). Only a runtime whose
+          // conversation Studio reads (CHAT_RUNTIMES): sleeping never opens a tab it wouldn't offer awake (a Pi seat; CodeRabbit on #5747).
+          const sleepy = about.sleep && about.sleep.state !== "wake_failed" && a.conversationWhy === "not-running" && CHAT_RUNTIMES.has(a.app);
           const open = sleepy ? (({ conversationWhy, ...rest }) => ({ ...rest, capabilities: { ...a.capabilities, conversation: true } }))(a) : a;
           return { ...open, ...(name ? { name, seatName: a.name } : {}), about: { ...about, ...(whatFor ? { whatFor } : {}) } };
         });

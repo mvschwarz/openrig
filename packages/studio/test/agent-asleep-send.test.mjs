@@ -8,10 +8,12 @@ const CFG = { port: 0, daemon: "http://daemon.invalid", bearer: "", workspace: "
   appsRoot: null, roots: {}, paneGeometry: async () => null, origins: [], dataDir: null };
 const AGENTS = [{ key: "agent-aaa", seat: "lead@team", runtime: "claude-code", logicalId: "lead.orch", available: true, conversation: "conv-1", state: "running" },
   { key: "agent-ccc", seat: "helper@team", runtime: "claude-code", logicalId: "dev.helper", available: false, conversation: "conv-3", state: "exited" },
-  { key: "agent-ddd", seat: "parked@team", runtime: "claude-code", logicalId: "dev.parked", available: false, conversation: "conv-4", state: "exited" }];
+  { key: "agent-ddd", seat: "parked@team", runtime: "claude-code", logicalId: "dev.parked", available: false, conversation: "conv-4", state: "exited" },
+  { key: "agent-eee", seat: "pi@team", runtime: "pi", logicalId: "dev.pi", available: false, conversation: "conv-5", state: "exited" }];
 const NODES = [{ canonicalSessionName: "lead@team", logicalId: "lead.orch", sessionStatus: "running" },
   { canonicalSessionName: "helper@team", logicalId: "dev.helper", sessionStatus: "exited", intentionallyStopped: true, standbyStopped: true },
-  { canonicalSessionName: "parked@team", logicalId: "dev.parked", sessionStatus: "exited", intentionallyStopped: true }];
+  { canonicalSessionName: "parked@team", logicalId: "dev.parked", sessionStatus: "exited", intentionallyStopped: true },
+  { canonicalSessionName: "pi@team", logicalId: "dev.pi", sessionStatus: "exited", intentionallyStopped: true, standbyStopped: true }];
 
 async function serve(t, { answer, cfg = {} }) {
   const calls = [];
@@ -43,6 +45,10 @@ test("asleep: its Conversation stays open (a message can wake it); a person's st
   assert.equal(helper.capabilities.conversation, true); assert.equal(helper.conversationWhy, undefined);
   assert.equal(parked.about.sleep, undefined);
   assert.equal(parked.capabilities.conversation, false); assert.equal(parked.conversationWhy, "not-running");
+  // Sleeping doesn't open a Conversation Studio can't read: a Pi seat asleep keeps its tab closed, as awake (CodeRabbit on #5747).
+  const pi = r.agents.find((a) => a.id === "pi@team");
+  assert.equal(pi.about.sleep?.state, "asleep");
+  assert.equal(pi.capabilities.conversation, false); assert.ok(pi.conversationWhy);
 });
 
 test("a machine that can't wake it from a message yet: asleep, can't wake, the update line only on a machine the person runs", async (t) => {
