@@ -1913,6 +1913,7 @@ describe("network connector", () => {
     });
 
     // A hosted machine that suspends under a look: its timer counts only time running, so the wall clock's jump on resume ends it.
+    // Simulated: a jump of the wall clock the look reads, with the running clock barely moving.
     it("a look waiting on the hub when its machine suspends ends when the machine resumes", async () => {
       const b = bind();
       const clock = { ms: Date.now() };
@@ -2683,8 +2684,9 @@ describe("network connector", () => {
     expect(bindings.get(fast.id)!.lastError).toBeNull();
   });
 
-  // A machine that suspends when idle: one suspended in the middle of a pass's hub call resumed for 30 s at a
-  // time, never long enough for a 60-second deadline counted only while running, and the request waited for a manual wake.
+  // A machine that suspends when idle: one suspended in the middle of a pass's hub call wakes for 30 s at a time, and a
+  // 60-second deadline counted only while running gathers its time only across later wakes, so the request waited. Simulated:
+  // the wall clock jumps while the running clock barely moves, and the later pass is run by hand.
   it("a pass stalled when its machine suspends ends when the machine resumes, and the next pass takes the request through to its answer", async () => {
     const b = bind();
     const clock = { ms: Date.now() };
