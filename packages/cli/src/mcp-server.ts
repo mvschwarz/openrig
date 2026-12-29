@@ -443,6 +443,9 @@ function namesParty(fields: Record<string, unknown>): boolean {
     || fields.state === "blocked" || (typeof fields.closureTarget === "string" && /^qitem-|@/.test(fields.closureTarget));
 }
 
+/** An outside contact's wait as an external caller reads it: the fact, without the contact or the hub's words. */
+const OUTSIDE_UNAVAILABLE_WAIT = "The hub can't reach this request's outside contact just now, so nothing was sent. It's tried again under the same id.";
+
 /** What a hidden closure target's note says instead: the fact, without the party. */
 const OUT_OF_SCOPE_NOTE: Readonly<Record<string, string>> = {
   handed_off_to: "handed off (out of scope)", escalation: "escalated (out of scope)", superseded: "superseded (out of scope)",
@@ -493,10 +496,14 @@ function projectForExternal<T>(row: T, view: ExternalView): T {
     }
   }
   if (fields.blockedOn != null && !shows(fields.blockedOn)) fields.blockedOn = null;
-  // A network wait can refer to another daemon's item. This caller's view grants no reach by such a reference.
+  // A network wait can refer to another daemon's item. This caller's view grants no reach by such a reference. An outside
+  // contact the hub can't reach just now names no item, so it keeps its kind, in words that name no party.
   const genericNetworkWait = (value: unknown) => value && typeof value === "object"
-    ? { kind: "another-request", hubQitemId: null, localQitemId: null, blockerState: null,
-      observedAt: (value as { observedAt?: unknown }).observedAt } : undefined;
+    ? (value as { kind?: unknown }).kind === "outside-unavailable"
+      ? { kind: "outside-unavailable", hubQitemId: null, localQitemId: null, blockerState: null, message: OUTSIDE_UNAVAILABLE_WAIT,
+        observedAt: (value as { observedAt?: unknown }).observedAt }
+      : { kind: "another-request", hubQitemId: null, localQitemId: null, blockerState: null,
+        observedAt: (value as { observedAt?: unknown }).observedAt } : undefined;
   if (fields.networkWait) fields.networkWait = genericNetworkWait(fields.networkWait);
   if (fields.closingTransition) fields.closingTransition = projectForExternal(fields.closingTransition, view);
   // The daemon's custody advisory names the target in its target and its message.

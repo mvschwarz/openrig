@@ -1086,28 +1086,49 @@ function noteError(deps: NetworkRequestDeps, receipt: RequestRow, message: strin
 }
 
 /** An outside contact the hub can't reach just now (outside_unavailable: paused, not active yet, or catching up; nothing was
- *  sent): the request waits under its id, and why is said on its own item, where `rig queue show` reads it. Each reason is
- *  said once: a pass that finds the same reason again writes nothing. */
-const OUTSIDE_WAIT_LEAD = "The hub can't reach the outside contact";
+ *  sent): the request waits under its id. Why is its network wait (`outside-unavailable`, kept in remote_wait), which every
+ *  read of the request shows as `networkWait` (rig queue show, the list, and the seat's own wait's blocker), and its history
+ *  says it once when it starts and once when it ends. It holds only while the hub doesn't have the request: each decision
+ *  reads the request as it is now, never a copy from before an await, so an attempt answered after another one landed
+ *  never says it waits. */
 const outsideWait = (receipt: Pick<RequestRow, "peer">, error: HubError): string =>
-  `${OUTSIDE_WAIT_LEAD} ${receipt.peer} just now, so nothing was sent. This request waits and is tried again under the same id (${error.message}).`;
-/** The latest note OpenRig wrote on a request's own item, as its readers see it. */
-const latestOpenRigNote = (deps: Pick<NetworkRequestDeps, "queueRepo">, localId: string): string | null =>
-  deps.queueRepo.listTransitions(localId).filter((t) => t.actorSession === OPENRIG_SENDER && !!t.transitionNote?.trim()).at(-1)?.transitionNote ?? null;
+  `The hub can't reach the outside contact ${receipt.peer} just now, so nothing was sent. This request waits and is tried again under the same id (${error.message}).`;
+const storedWait = (value: string | null | undefined): NetworkWait | null => {
+  try { return JSON.parse(value ?? "null") as NetworkWait | null; } catch { return null; }
+};
 function noteOutsideWait(deps: NetworkRequestDeps, receipt: RequestRow, error: HubError, now: () => Date): void {
-  const words = outsideWait(receipt, error);
-  if (latestOpenRigNote(deps, receipt.local_qitem_id) === words) return;
-  writeLocal(deps, receipt, now, () => deps.queueRepo.update({ qitemId: receipt.local_qitem_id, actorSession: OPENRIG_SENDER, transitionNote: words }));
+  if (!Object.hasOwn(receipt, "remote_wait")) return; // Older minimal databases have no requester-question schema.
+  const message = outsideWait(receipt, error);
+  // Settled, or on the hub already (another attempt got there first): it doesn't wait.
+  const current = deps.db.prepare("SELECT remote_wait FROM network_requests WHERE local_qitem_id = ? AND settled_at IS NULL AND hub_created_at IS NULL")
+    .get(receipt.local_qitem_id) as { remote_wait: string | null } | undefined;
+  if (!current) return;
+  const prior = storedWait(current.remote_wait);
+  // Said once for each reason: the same reason found again writes nothing to the history.
+  if ((prior?.kind !== "outside-unavailable" || prior.message !== message) && !writeLocal(deps, receipt, now,
+    () => deps.queueRepo.update({ qitemId: receipt.local_qitem_id, actorSession: OPENRIG_SENDER, transitionNote: message }))) return;
+  const wait: NetworkWait = { kind: "outside-unavailable", hubQitemId: null, localQitemId: null, blockerState: null, message, observedAt: now().toISOString() };
+  deps.db.prepare("UPDATE network_requests SET remote_wait = ? WHERE local_qitem_id = ? AND settled_at IS NULL AND hub_created_at IS NULL")
+    .run(JSON.stringify(wait), receipt.local_qitem_id);
+  receipt.remote_wait = JSON.stringify(wait);
 }
 
-/** The hub has the request now: created, or found under its id. A wait said on its item for an outside contact is over, and
- *  that's said once too, so its reader doesn't keep seeing the old reason. */
+/** The hub has the request: a wait for its outside contact, recorded by this attempt or another, is over. Read as the request
+ *  is now, and said once. */
+function endOutsideWait(deps: NetworkRequestDeps, receipt: RequestRow, now: () => Date): void {
+  if (!Object.hasOwn(receipt, "remote_wait")) return;
+  const current = deps.db.prepare("SELECT remote_wait FROM network_requests WHERE local_qitem_id = ?").get(receipt.local_qitem_id) as { remote_wait: string | null } | undefined;
+  if (storedWait(current?.remote_wait)?.kind !== "outside-unavailable") return;
+  if (!writeLocal(deps, receipt, now, () => deps.queueRepo.update({ qitemId: receipt.local_qitem_id, actorSession: OPENRIG_SENDER,
+    transitionNote: `The wait for ${receipt.peer} is over: this request is on the hub as hub item ${receipt.hub_qitem_id}, and its answer comes back here.` }))) return;
+  deps.db.prepare("UPDATE network_requests SET remote_wait = NULL WHERE local_qitem_id = ?").run(receipt.local_qitem_id);
+  receipt.remote_wait = null;
+}
+
+/** The hub has the request now: created, or found under its id. */
 function confirmOnHub(deps: NetworkRequestDeps, receipt: RequestRow, now: () => Date): void {
   deps.db.prepare("UPDATE network_requests SET hub_created_at = ?, last_error = NULL WHERE local_qitem_id = ?").run(now().toISOString(), receipt.local_qitem_id);
-  // Only a request that met trouble before can have a wait said on it.
-  if (receipt.last_error === null || !latestOpenRigNote(deps, receipt.local_qitem_id)?.startsWith(OUTSIDE_WAIT_LEAD)) return;
-  writeLocal(deps, receipt, now, () => deps.queueRepo.update({ qitemId: receipt.local_qitem_id, actorSession: OPENRIG_SENDER,
-    transitionNote: `The wait for ${receipt.peer} is over: this request is on the hub as hub item ${receipt.hub_qitem_id}, and its answer comes back here.` }));
+  endOutsideWait(deps, receipt, now);
 }
 
 /** Only the hub's explicit wait travels. Arbitrary notes and question text never enter the receipt. */
@@ -1300,15 +1321,17 @@ export async function reconcileNetworkRequests(deps: NetworkRequestDeps, binding
       // A refused credential ends the pass, as on any other call: the connector marks the binding revoked.
       if (reached.error.kind === "revoked") throw reached.error;
       noteError(deps, receipt, legacyWords(receipt, reached.error));
-      // An outside contact the hub can't reach just now (outside_unavailable) is only this request's wait, said on its own
-      // item: the hub answered, so the binding's other requests go on, and the binding isn't read as unreachable for it.
+      // An outside contact the hub can't reach just now (outside_unavailable) is only this request's wait, its networkWait:
+      // the hub answered, so the binding's other requests go on, and the binding isn't read as unreachable for it.
       if (reached.error.code === "outside_unavailable") { noteOutsideWait(deps, receipt, reached.error, now); continue; }
       // The hub stopped answering partway: the rest wait for the next pass, and the work taken in this pass stands.
       if (reached.error.kind === "unavailable") return reached.error;
       continue;
     }
     const shown = reached.item;
+    // Confirmed before this pass, or now: either way, a wait for its outside contact that's still recorded is over.
     if (!receipt.hub_created_at) confirmOnHub(deps, receipt, now);
+    else endOutsideWait(deps, receipt, now);
     // A request recorded before requests were pinned, which the hub holds: the hub's record says who it went to.
     if (isLegacy(receipt) && shown.destinationConnection) {
       deps.db.prepare("UPDATE network_requests SET peer_connection = ? WHERE local_qitem_id = ? AND peer_connection IS NULL").run(shown.destinationConnection, receipt.local_qitem_id);

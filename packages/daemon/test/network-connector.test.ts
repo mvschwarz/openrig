@@ -76,6 +76,9 @@ class FakeHub {
   duringOffers: (() => void) | null = null;
   /** Runs right after a create stores a new item, before it answers. */
   afterCreate: ((id: string) => void) | null = null;
+  /** Runs while a create is on its way to the hub, before the hub decides anything about it; the create waits for what it
+   *  returns. Another attempt at the same request can run here: this create's answer then comes after that one's. */
+  duringCreate: ((id: string) => void | Promise<void>) | null = null;
   /** A create the hub refuses before writing anything (a requester question while one is open, say). */
   refuseCreate: ((input: { qitemId: string; requesterOf?: string }) => HubError | null) | null = null;
   /** Runs while a connection is being set up, before it's ready. */
@@ -253,6 +256,7 @@ class FakeHub {
       // (by connection) returns the stored item (with a warning when the body differs), other parties are refused, and an
       // unknown agent is refused.
       create: async (input) => {
+        if (this.duringCreate) await this.duringCreate(input.qitemId);
         // A request to the participant's own person (askPerson): no destination; the hub routes it to that person's seat.
         if (input.askPerson) {
           this.creates++;
@@ -3717,6 +3721,26 @@ describe("network connector", () => {
     };
     const answer = (hubId: string, fields: Partial<HubItem>) => Object.assign(hub.items.get(hubId)!, fields);
     const outcome = (requestId: string) => db.prepare("SELECT outcome FROM network_requests WHERE local_qitem_id = ?").get(requestId);
+    /** What every read of a request says through the queue's own routes: its item (rig queue show, and its JSON), its row in
+     *  the list (rig queue list), the wait its seat holds for it (the continuation, whose blocker is the request), and the notes
+     *  OpenRig wrote in its history (rig queue transitions). */
+    const reads = async (requestId: string, continuationId: string) => {
+      const app = new Hono();
+      app.use("*", async (c, next) => { c.set("queueRepo" as never, repo as never); c.set("eventBus" as never, bus as never); await next(); });
+      app.route("/api/queue", queueRoutes());
+      type Wait = { kind: string; message?: string } | undefined;
+      const get = async <T>(path: string): Promise<T> => (await app.request(path)).json() as Promise<T>;
+      const item = await get<{ state: string; networkWait?: Wait }>(`/api/queue/${requestId}`);
+      const listed = (await get<Array<{ qitemId: string; networkWait?: Wait }>>(`/api/queue/list?compact=1&limit=-1&destinationSession=${OPENRIG_SENDER}`))
+        .find((row) => row.qitemId === requestId);
+      const held = await get<{ waiting?: { blocker?: { ref: string; networkWait?: Wait } | null } }>(`/api/queue/${continuationId}`);
+      const history = await get<Array<{ actorSession: string; transitionNote: string | null }>>(`/api/queue/${requestId}/transitions`);
+      return { state: item.state, show: item.networkWait, list: listed?.networkWait, seat: held.waiting?.blocker?.networkWait,
+        notes: history.filter((t) => t.actorSession === OPENRIG_SENDER && !!t.transitionNote).map((t) => t.transitionNote!) };
+    };
+    const waitsFor = (contact: string, words: string) =>
+      `The hub can't reach the outside contact ${contact} just now, so nothing was sent. This request waits and is tried again under the same id (${words}).`;
+    const waitOver = (contact: string, hubId: string) => `The wait for ${contact} is over: this request is on the hub as hub item ${hubId}, and its answer comes back here.`;
 
 
     describe("automatic request continuation", () => {
@@ -4596,8 +4620,8 @@ describe("network connector", () => {
 
     // An outside contact the hub can't reach just now (outside_unavailable) is that one request's wait: the hub answered, so the
     // connector goes on with the binding's other requests in the same pass, and doesn't read the binding as unreachable or back
-    // it off. Why the request waits is said on its own item, where `rig queue show` reads it, once for each reason, and so is
-    // the end of the wait. A create the hub doesn't answer at all still stops the pass, as before.
+    // it off. Every read of the request says why it waits (its networkWait, and its history once for each reason) until the hub
+    // has it. A create the hub doesn't answer at all still stops the pass, as before.
     it("an outside contact the hub can't reach just now holds up only its own request: the others are read, and the binding isn't backed off", async () => {
       const b = bind();
       const contact = `outside:lnk${"d6".repeat(13)}`;
@@ -4606,7 +4630,8 @@ describe("network connector", () => {
       const paused = "The outside connection is temporarily unavailable. Existing work stays queued.";
       // The first create loses its connection, so its caller never saw the contact's words; the contact pauses after.
       hub.refuseCreate = (input) => input.qitemId === pausedId ? new HubError("unavailable", "The hub couldn't be reached: socket hang up") : null;
-      expect((await send(b.id, "req-out-paused", "Draft the launch post", contact)).state).toBe("unknown");
+      const first = await send(b.id, "req-out-paused", "Draft the launch post", contact);
+      expect(first.state).toBe("unknown");
       hub.refuseCreate = (input) => input.qitemId === pausedId ? new HubError("unavailable", paused, "outside_unavailable") : null;
       const member = await send(b.id, "req-member");
       expect(member.state).toBe("sent");
@@ -4624,25 +4649,25 @@ describe("network connector", () => {
       expect(due).toMatchObject({ id: b.id, backoffMs: 30_000 });
       expect(due!.lastPass?.error).toBeUndefined();
       expect(bindings.get(b.id)!.lastError).toBeNull();
-      // The paused request waits, and says why on its own item, as the queue's transitions route gives it to rig queue show.
-      expect(repo.getById("req-out-paused")!.state).toBe("blocked");
-      expect(db.prepare("SELECT outcome FROM network_requests WHERE local_qitem_id = ?").get("req-out-paused")).toEqual({ outcome: null });
-      const app = new Hono();
-      app.use("*", async (c, next) => { c.set("queueRepo" as never, repo as never); c.set("eventBus" as never, bus as never); await next(); });
-      app.route("/api/queue", queueRoutes());
-      const said = async () => ((await (await app.request("/api/queue/req-out-paused/transitions")).json()) as Array<{ actorSession: string; transitionNote: string | null }>)
-        .filter((t) => t.actorSession === OPENRIG_SENDER && !!t.transitionNote).map((t) => t.transitionNote);
-      const waits = `The hub can't reach the outside contact ${contact} just now, so nothing was sent. This request waits and is tried again under the same id (${paused}).`;
-      // Red before: the reason went only to the request's own receipt, which no queue reader shows.
-      expect((await said()).at(-1)).toBe(waits);
+      // The paused request waits, and every read of it says why: rig queue show and its JSON, the list, the wait its seat holds,
+      // and its history.
+      expect(outcome("req-out-paused")).toEqual({ outcome: null });
+      const waits = waitsFor(contact, paused);
+      const waiting = { kind: "outside-unavailable", message: waits };
+      // Red before: the reason went only to the request's history, which rig queue show doesn't read (the request is never
+      // claimed, so its item carries no notes), and none of the other reads carried it.
+      expect(await reads("req-out-paused", first.continuationQitemId!)).toMatchObject({ state: "blocked", show: waiting, list: waiting, seat: waiting, notes: [waits] });
       // A later pass that finds the same reason says nothing more.
       await pass(b.id);
-      expect((await said()).filter((note) => note === waits)).toHaveLength(1);
-      // Once the hub can reach the contact, the request is sent under the same id, and its item says the wait is over.
+      expect(await reads("req-out-paused", first.continuationQitemId!)).toMatchObject({ show: waiting, notes: [waits] });
+      // Once the hub can reach the contact, the request is sent under the same id: no read says it waits, and its history says
+      // the wait is over.
       hub.refuseCreate = null;
       await pass(b.id);
       expect(hub.items.get(pausedId)).toMatchObject({ destinationSession: contact });
-      expect((await said()).at(-1)).toBe(`The wait for ${contact} is over: this request is on the hub as hub item ${pausedId}, and its answer comes back here.`);
+      const sent = await reads("req-out-paused", first.continuationQitemId!);
+      expect([sent.show, sent.list, sent.seat]).toEqual([undefined, undefined, undefined]);
+      expect(sent.notes).toEqual([waits, waitOver(contact, pausedId)]);
       // A create the hub doesn't answer at all still stops the pass, and the request after it waits for the next one.
       const lostId = networkHubRequestId(b, "req-out-lost");
       hub.refuseCreate = (input) => input.qitemId === lostId ? new HubError("unavailable", "The hub couldn't be reached: socket hang up") : null;
@@ -4653,6 +4678,87 @@ describe("network connector", () => {
       turn.run("2020-01-04T00:00:00.000Z", "req-member-after");
       expect((await pass(b.id)).error).toBe("unavailable");
       expect(repo.getById("req-member-after")!.state).toBe("blocked");
+    });
+
+    // Two attempts at one request can overlap: the seat's command and the connector's pass. Whichever answer comes last, every
+    // read of the request agrees with the hub, and the next pass leaves it so, with no second item for the request.
+    it("an outside contact's wait recorded while the command's create was on its way ends when that create lands", async () => {
+      const b = bind();
+      const contact = `outside:lnk${"f7".repeat(13)}`;
+      hub.seats.set(contact, "con_outside-contact");
+      const hubId = networkHubRequestId(b, "req-out-overlap");
+      const paused = "This network is catching up. Nothing new was sent.";
+      let reachable = true;
+      hub.refuseCreate = (input) => input.qitemId === hubId && !reachable ? new HubError("unavailable", paused, "outside_unavailable") : null;
+      // While the command's first create is on its way, the contact pauses and a pass tries the request: the hub can't reach
+      // it. Then the contact is back, and the command's create lands.
+      let overlapped = false;
+      hub.duringCreate = async (id) => {
+        if (id !== hubId || overlapped) return;
+        overlapped = true;
+        reachable = false;
+        await pass(b.id);
+        reachable = true;
+      };
+      const sent = await send(b.id, "req-out-overlap", "Draft the launch post", contact);
+      hub.duringCreate = null;
+      expect(sent.state).toBe("sent");
+      expect(overlapped).toBe(true);
+      const landed = await reads("req-out-overlap", sent.continuationQitemId!);
+      // Red before: the command read its copy of the request from before the pass, so the pass's wait stayed the request's
+      // last word though the hub has it.
+      expect(landed.notes).toEqual([waitsFor(contact, paused), waitOver(contact, hubId)]);
+      expect([landed.show, landed.list, landed.seat]).toEqual([undefined, undefined, undefined]);
+      // The next pass finds it on the hub: nothing is created again, and nothing says it waits.
+      const creates = hub.creates;
+      await pass(b.id);
+      expect(hub.creates).toBe(creates);
+      expect(runs(hubId)).toHaveLength(1);
+      const later = await reads("req-out-overlap", sent.continuationQitemId!);
+      expect(later.notes).toEqual([waitsFor(contact, paused), waitOver(contact, hubId)]);
+      expect([later.show, later.list, later.seat]).toEqual([undefined, undefined, undefined]);
+    });
+
+    it("an outside contact's late 'can't reach' answer, after another attempt landed, never says the request waits", async () => {
+      const b = bind();
+      const contact = `outside:lnk${"b3".repeat(13)}`;
+      hub.seats.set(contact, "con_outside-contact");
+      const hubId = networkHubRequestId(b, "req-out-late");
+      const paused = "The outside connection is temporarily unavailable. Existing work stays queued.";
+      // The first create's connection is lost: the request is recorded, not confirmed.
+      hub.refuseCreate = (input) => input.qitemId === hubId ? new HubError("unavailable", "The hub couldn't be reached: socket hang up") : null;
+      const first = await send(b.id, "req-out-late", "Draft the launch post", contact);
+      expect(first.state).toBe("unknown");
+      // A pass tries it while the contact is paused. Before that answer arrives, the seat's own retry gets through, and the
+      // pass's answer comes after.
+      let late = false;
+      hub.refuseCreate = (input) => input.qitemId === hubId && late ? new HubError("unavailable", paused, "outside_unavailable") : null;
+      let retried: Awaited<ReturnType<typeof send>> | undefined;
+      let overlapped = false;
+      hub.duringCreate = async (id) => {
+        if (id !== hubId || overlapped) return;
+        overlapped = true;
+        retried = await send(b.id, "req-out-late", "Draft the launch post", contact);
+        late = true;
+      };
+      await pass(b.id);
+      hub.duringCreate = null;
+      hub.refuseCreate = null;
+      expect(retried?.state).toBe("sent");
+      expect(late).toBe(true);
+      const landed = await reads("req-out-late", first.continuationQitemId!);
+      // Red before: the pass's late answer was noted after the hub had the request, so the request's last word said nothing
+      // was sent and it waits.
+      expect(landed.notes).toEqual([]);
+      expect([landed.show, landed.list, landed.seat]).toEqual([undefined, undefined, undefined]);
+      // The next pass finds it on the hub: nothing is created again, and nothing says it waits.
+      const creates = hub.creates;
+      await pass(b.id);
+      expect(hub.creates).toBe(creates);
+      expect(runs(hubId)).toHaveLength(1);
+      const later = await reads("req-out-late", first.continuationQitemId!);
+      expect(later.notes).toEqual([]);
+      expect([later.show, later.list, later.seat]).toEqual([undefined, undefined, undefined]);
     });
 
     // A request to the seat's own person, askPerson (a Studio's Approve asks this way): no peer and no team lookup; its

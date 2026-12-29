@@ -1720,6 +1720,22 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
     expect((await asExternal("rig_queue_list", { all: true })).text).not.toContain("SECRET");
   });
 
+  it("projects an outside contact's wait as that wait, without the contact or the hub's words", async () => {
+    const { asExternal, mine } = await externalAndLead();
+    const id = await mine("Network work");
+    db.prepare("UPDATE queue_items SET destination_session = 'daemon@kernel' WHERE qitem_id = ?").run(id);
+    const wait = { kind: "outside-unavailable", hubQitemId: null, localQitemId: null, blockerState: null, observedAt: "2026-01-01T00:00:00.000Z",
+      message: "The hub can't reach the outside contact outside:lnkSECRET just now, so nothing was sent. This request waits and is tried again under the same id (SECRET words)." };
+    db.prepare(`INSERT INTO network_requests (local_qitem_id,binding_id,node_id,hub_url,hub_seat,peer,hub_qitem_id,body_sha256,created_at,remote_wait)
+      VALUES (?, 'binding-fixture', 'node-fixture', 'https://hub.example/mcp', 'member@hub', 'peer@hub', 'qitem-remote', 'hash', '2026-01-01', ?)`).run(id, JSON.stringify(wait));
+    // Red before: it read as a wait on another request, which isn't what it waits on.
+    const shown = await asExternal("rig_queue_show", { qitemId: id });
+    expect(shown.structured.item).toMatchObject({ networkWait: { kind: "outside-unavailable", hubQitemId: null, localQitemId: null, blockerState: null,
+      message: "The hub can't reach this request's outside contact just now, so nothing was sent. It's tried again under the same id.", observedAt: wait.observedAt } });
+    expect(shown.text).not.toContain("SECRET");
+    expect((await asExternal("rig_queue_list", { all: true })).text).not.toContain("SECRET");
+  });
+
   it("shows only note counts and times to an external caller and keeps the owner's previews", async () => {
     const { asExternal, mine } = await externalAndLead();
     const qitemId = await mine("Review the draft");
