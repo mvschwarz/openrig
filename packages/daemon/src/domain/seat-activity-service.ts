@@ -810,8 +810,14 @@ export class SeatActivityService {
       if (!report || (report.needsInput?.count ?? 0) <= 0) return false;
       this.arbitrate(seat);
       if (seat.arbitrated.usageLimit) return false;
+      const reported = Date.parse(report.observedAt);
       const hook = this.latestByRung(seat, "lifecycle-hooks");
-      return !hook || Date.parse(report.observedAt) > Date.parse(hook.observedAt ?? "");
+      if (hook && !(reported > Date.parse(hook.observedAt ?? ""))) return false;
+      // A newer screen read that finds nothing asked (a permission prompt seen to clear, say) outranks it, as it does in the
+      // arbiter. A dialog reported after that read still holds.
+      const chrome = this.latestByRung(seat, "needs-input-chrome");
+      if (chrome?.needsInput && (chrome.needsInput.count ?? 0) === 0 && !(reported > Date.parse(chrome.observedAt ?? ""))) return false;
+      return true;
     } catch { return false; }
   }
 

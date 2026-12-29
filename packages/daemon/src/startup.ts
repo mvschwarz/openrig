@@ -129,7 +129,8 @@ import { PodBundleSourceResolver } from "./domain/bundle-source-resolver.js";
 import { PsProjectionService } from "./domain/ps-projection.js";
 import { SeatActivityService } from "./domain/seat-activity-service.js";
 import { restoredRunnerHookEvidence, restoredUsageLimitEvidence } from "./routes/activity.js";
-import { readClaudeSelfReportEvidence, verifiedSelfReportPid, type SharedLegacyCollectorCheck } from "./adapters/claude-code-adapter.js";
+import { readProcessTableCensusNow } from "./domain/process-table.js";
+import { claudeDialogHeldByCurrentProcess, readClaudeSelfReportEvidence, verifiedSelfReportPid, type SharedLegacyCollectorCheck } from "./adapters/claude-code-adapter.js";
 import { replaceFile } from "./adapters/replace-file.js";
 import { stageCodexActivityRelay } from "./adapters/codex-activity-relay.js";
 import { SeatStructuralActivityService } from "./domain/seat-structural-activity-service.js";
@@ -2187,7 +2188,15 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     sessionTransport: (() => {
       const t = new SessionTransport({
         // A Claude dialog the seat itself reports (its own current process's `waiting`) holds a send, as a recognised one does.
-        claudeDialogOwnsInput: (nodeId, sessionName) => seatActivityService.claudeDialogOwnsInput(nodeId, sessionName),
+        // Bracketed by fresh process reads (a census that begins now) before and after: the verified PID still holds the
+        // verdict's own start time, so a reused PID's leftover file can't hold a send.
+        claudeDialogOwnsInput: (nodeId, sessionName) => {
+          const verdict = selfReportIdentities.getForNode(nodeId);
+          const pid = verifiedSelfReportPid(verdict, sessionName);
+          return claudeDialogHeldByCurrentProcess({ pid, startedAt: pid !== undefined ? verdict?.evidence.observedPidStartedAt ?? undefined : undefined,
+            census: async () => (await readProcessTableCensusNow()).rows,
+            owns: () => seatActivityService.claudeDialogOwnsInput(nodeId, sessionName) });
+        },
         runnerChannel,
         contextUsageStore,
         db,

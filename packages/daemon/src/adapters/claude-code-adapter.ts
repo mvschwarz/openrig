@@ -2301,12 +2301,30 @@ const defaultSelfReportRead: ClaudeSelfReportRead = {
 
 /** The seat's verified native Claude PID for the self-report read: only from a verified verdict for this same session.
  *  It names the last verified process, until the next completed reconciliation. The reconciler polls every 5 s but runs
- *  one pass at a time, so a slow pass leaves the stored verdict older than that. Until then the reader checks only that
- *  some process holds the PID (signal 0) and that its `<pid>.json` records the same `pid`; nothing binds the file to the
- *  process's start. So if the process ended and its number was reused, a surviving old file for that PID still reads as
- *  the seat's. */
+ *  one pass at a time, so a slow pass leaves the stored verdict older than that. With the same verdict's start time
+ *  (`pidStartedAt`), the reader binds the file to the process: written at or after that start. A dialog's `waiting` holds
+ *  a send only after the send gate also finds that PID with that start in fresh process reads before and after it. */
 export function verifiedSelfReportPid(verdict: SeatIdentityVerdict | null | undefined, sessionName: string): number | undefined {
   return verdict?.verdict === "verified" && verdict.sessionName === sessionName ? verdict.evidence.observedPid ?? undefined : undefined;
+}
+
+/** Whether a Claude dialog holds a send, bracketed by fresh process reads: the verified PID holds the verdict's own start
+ *  time in a census before `owns` is asked and in another after, so a reused PID's leftover `waiting` file can't hold a
+ *  send. Anything unread or different is false: unknown still delivers. */
+export async function claudeDialogHeldByCurrentProcess(input: {
+  pid: number | undefined;
+  startedAt: string | undefined;
+  /** A census that begins now (readProcessTableCensusNow), not a shared read already in flight. */
+  census: () => Promise<Array<{ pid: number; startedAt?: string }>>;
+  owns: () => boolean;
+}): Promise<boolean> {
+  const { pid, startedAt } = input;
+  if (pid === undefined || !startedAt || Number.isNaN(Date.parse(startedAt))) return false;
+  const current = async () => {
+    const row = (await input.census()).find((r) => r.pid === pid);
+    return !!row?.startedAt && Date.parse(row.startedAt) === Date.parse(startedAt);
+  };
+  try { return await current() && input.owns() && await current(); } catch { return false; }
 }
 
 /** Read the freshest self-report for `sessionName` as ladder evidence, or null.
@@ -2342,8 +2360,9 @@ export function readClaudeSelfReportEvidence(input: {
           const started = input.pidStartedAt ? Date.parse(input.pidStartedAt) : Number.NaN;
           let written = Number.NaN;
           try { written = (read.mtimeMs ?? defaultSelfReportRead.mtimeMs!)(file); } catch { /* unread: not bound */ }
-          // `ps` reports a start to the second, so a file written within that second still counts.
-          const bound = Number.isFinite(started) && Number.isFinite(written) && written >= started - 1000;
+          // As readClaudePidSessionId binds it: written at or after the process's start, with no allowance. The send gate
+          // also re-reads the process table around its read (startup.ts), so a reused PID's leftover file can't hold a send.
+          const bound = Number.isFinite(started) && Number.isFinite(written) && written >= started;
           best = { status: record.status, statusUpdatedAt: record.statusUpdatedAt, file: `${input.pid}.json`, bound };
         }
       } catch { /* no file for this process: the name match below, as before */ }

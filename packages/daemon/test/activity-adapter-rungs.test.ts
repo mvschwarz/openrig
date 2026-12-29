@@ -10,7 +10,7 @@ import {
   PI_ACTIVITY_RUNG_INVENTORY,
   runtimeRungInventory,
 } from "../src/domain/activity-taxonomy.js";
-import { readClaudeSelfReportEvidence, verifiedSelfReportPid, type ClaudeSelfReportRead } from "../src/adapters/claude-code-adapter.js";
+import { claudeDialogHeldByCurrentProcess, readClaudeSelfReportEvidence, verifiedSelfReportPid, type ClaudeSelfReportRead } from "../src/adapters/claude-code-adapter.js";
 import { SeatActivityService } from "../src/domain/seat-activity-service.js";
 
 // OPR.0.5.5.19 A5 — per-harness rung inventories + the Claude self-report rung (r3) +
@@ -89,6 +89,26 @@ describe("S19 A5 — readClaudeSelfReportEvidence: the pid.json rung, undocument
     expect(readClaudeSelfReportEvidence(input(readOf({ "1.json": record({ status: "waiting" }) })))).toBeNull();
     expect(readClaudeSelfReportEvidence({ ...input(bound(Date.parse(started) - 60_000)), pid: 123, pidStartedAt: started })).toBeNull();
     expect(readClaudeSelfReportEvidence({ ...input(bound(Date.parse(started) + 5_000)), pid: 123 })).toBeNull();
+  });
+
+  it("a PID file written before its process started, even within that second, isn't the process's", () => {
+    expect(readClaudeSelfReportEvidence({ ...input(bound(Date.parse(started) - 500)), pid: 123, pidStartedAt: started })).toBeNull();
+  });
+
+  it("a dialog holds a send only while fresh process reads before and after find the verified PID with its own start", async () => {
+    const owns = () => true;
+    const at = (startedAt: string) => async () => [{ pid: 123, startedAt }];
+    expect(await claudeDialogHeldByCurrentProcess({ pid: 123, startedAt: started, census: at(started), owns })).toBe(true);
+    // The PID now belongs to a process that started later: its leftover file isn't this one's.
+    expect(await claudeDialogHeldByCurrentProcess({ pid: 123, startedAt: started, census: at("2026-12-29T02:00:00Z"), owns })).toBe(false);
+    // Replaced during the read.
+    let reads = 0;
+    const replaced = async () => [{ pid: 123, startedAt: reads++ === 0 ? started : "2026-12-29T02:00:00Z" }];
+    expect(await claudeDialogHeldByCurrentProcess({ pid: 123, startedAt: started, census: replaced, owns })).toBe(false);
+    // Unread, or no verified start: unknown delivers.
+    expect(await claudeDialogHeldByCurrentProcess({ pid: 123, startedAt: started, census: async () => { throw new Error("EIO"); }, owns })).toBe(false);
+    expect(await claudeDialogHeldByCurrentProcess({ pid: 123, startedAt: undefined, census: at(started), owns })).toBe(false);
+    expect(await claudeDialogHeldByCurrentProcess({ pid: 123, startedAt: started, census: at(started), owns: () => false })).toBe(false);
   });
 
   it("a name-matched report still says what the seat does (busy), as before", () => {
@@ -193,6 +213,28 @@ describe("S19 A5 — production wiring: the sweep auto-declares, consults self-r
     // Nothing read holds nothing.
     report = "none";
     expect(svc.claudeDialogOwnsInput(SEAT, NAME)).toBe(false);
+  });
+
+  // A newer screen read that finds nothing asked (a seen prompt cleared) outranks the same retained report, as in the
+  // arbiter; a dialog Claude reports after that read still holds.
+  it("a newer screen read that finds nothing asked outranks an older dialog report; a later dialog still holds", async () => {
+    const clock = { now: 6_000_000 };
+    let reportedAt = clock.now;
+    const svc = new SeatActivityService({
+      tmux: { readPaneLastActivity: async () => clock.now / 1000 - 10 }, defaultWindowSeconds: 3, now: () => new Date(clock.now),
+      selfReportReader: (sessionName, seatNodeId) => ({ seatNodeId, sessionName, rung: "self-report", sourceId: "claude:pid-json", seq: reportedAt,
+        observedAt: new Date(reportedAt).toISOString(), needsInput: { count: 1, reason: "dialog owns input" } }),
+    });
+    const db = { prepare: () => ({ all: () => [{ session_name: NAME, node_id: SEAT, runtime: "claude-code", attachment_type: "tmux" }] }) } as unknown as Database.Database;
+    await svc.pollAllRunningTmuxSeats(db);
+    svc.reportEvidence({ seatNodeId: SEAT, sessionName: NAME, rung: "lifecycle-hooks", sourceId: "claude:hooks", seq: 1,
+      observedAt: new Date(clock.now - 60_000).toISOString(), activity: "idle-at-prompt", needsInput: { count: 0, reason: null } });
+    clock.now += 1_000;
+    svc.reportEvidence({ seatNodeId: SEAT, sessionName: NAME, rung: "needs-input-chrome", sourceId: "claude:chrome", seq: 1,
+      observedAt: new Date(clock.now).toISOString(), needsInput: { count: 0, reason: null } });
+    expect(svc.claudeDialogOwnsInput(SEAT, NAME)).toBe(false);
+    clock.now += 1_000; reportedAt = clock.now;
+    expect(svc.claudeDialogOwnsInput(SEAT, NAME)).toBe(true);
   });
 
   it("reader null (unreadable file) → SILENT fall to sampling, no error, honest idle", async () => {

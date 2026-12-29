@@ -1,4 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { SessionTransport } from "../src/domain/session-transport.js";
 import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -14,7 +16,7 @@ const border = "─────────────────────�
 const framed = (prompt: string) => ["● Done.", border, prompt, border, "⏵⏵ accept edits on (shift+tab to cycle) · ← for agents"].join("\n");
 const permission = "Do you want to proceed?\n❯ 1. Yes\n  2. No\nEnter to select · ↑/↓ to navigate · Esc to cancel";
 
-async function sendAfterHook(event: "Stop" | "UserPromptSubmit", pane: string, dialogOwnsInput?: boolean) {
+async function sendAfterHook(event: "Stop" | "UserPromptSubmit", pane: string, dialogOwnsInput?: boolean, cursor?: { x: number; y: number }) {
   const db = createFullTestDb();
   try {
     const repo = new RigRepository(db), registry = new SessionRegistry(db), rig = repo.createRig("idle-dialog");
@@ -36,6 +38,7 @@ async function sendAfterHook(event: "Stop" | "UserPromptSubmit", pane: string, d
     const capture = vi.fn(async () => pane);
     const adapter = { hasSession: async () => true, probeSession: async () => ({ state: "present" as const }),
       getPaneCommand: async () => "claude", getPanePid: async () => null, listPanes: async () => [],
+      ...(cursor ? { getPaneCursorPosition: async () => ({ ...cursor, width: 120, height: 40 }) } : {}),
       hasSessionEnv: async () => false, capturePaneContent: capture, sendText: paste, sendKeys: keys,
     } as unknown as TmuxAdapter;
     const asked: Array<[string, string]> = [];
@@ -51,13 +54,26 @@ async function sendAfterHook(event: "Stop" | "UserPromptSubmit", pane: string, d
 describe("a fresh idle hook doesn't let a send type into a current Claude dialog", () => {
   // Claude's settings panel (/config) fires no hook and no screen reader recognises it. The seat's own report that a dialog
   // owns its input holds the send, with nothing typed; without that report the send goes ahead, as before.
-  const settings = framed("Settings  Search settings…\n  Auto-compact   true\n  Theme          Dark mode");
+  // The panel replaces Claude's input box, so no composer is on screen.
+  const settings = ["● Done.", " Settings  Status   Config   Usage", "", "  Search settings…", "  Auto-compact      true",
+    "  Theme             Dark mode", "", "  Esc to close"].join("\n");
   it("a dialog the seat itself reports holds the send, with nothing typed or pressed", async () => {
     const sent = await sendAfterHook("Stop", settings, true);
     expect(sent.result).toMatchObject({ ok: false, reason: "target_needs_input" });
     expect(sent.paste).toBe(0);
     expect(sent.keys).toBe(0);
     expect(sent.asked).toEqual([[sent.nodeId, "worker-a@idle-dialog"]]);
+  });
+
+  // Closing the panel fires no hook, and Claude may not rewrite its status at once: its input box back on screen is the
+  // hold's exit, so the send goes ahead.
+  it("an input box back on screen ends the hold, even while the seat's report still says a dialog", async () => {
+    // A recorded idle Claude screen, styled as a capture with -e returns it, with the cursor in its input box.
+    const lines = readFileSync(join(import.meta.dirname, "fixtures/input-box/claude-code-2.1.296/openrig-seat-accept-edits-idle.txt"), "utf8")
+      .replace(/\n$/, "").split("\n");
+    const row = lines.findLastIndex((line) => line.startsWith("❯"));
+    const sent = await sendAfterHook("Stop", "\x1b[0m" + lines.join("\n"), true, { x: 2, y: row });
+    expect(sent.result.ok).toBe(true);
   });
 
   it("without the seat's own report of a dialog, the same screen takes the send, as before", async () => {

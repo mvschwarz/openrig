@@ -2681,7 +2681,7 @@ export interface TransportReadinessChecker {
 interface SessionTransportDeps {
   /** Whether a Claude dialog owns the seat's input now, by the seat's own current-process report
    *  (SeatActivityService.claudeDialogOwnsInput). Only its positive answer holds a send; absent or false changes nothing. */
-  claudeDialogOwnsInput?: (nodeId: string, sessionName: string) => boolean;
+  claudeDialogOwnsInput?: (nodeId: string, sessionName: string) => boolean | Promise<boolean>;
   runnerChannel?: RunnerChannel;
   contextUsageStore?: ContextUsageStore;
   db: Database.Database;
@@ -2748,7 +2748,7 @@ interface SessionReconciliationSnapshot {
 
 export class SessionTransport {
   private readonly runnerChannel?: RunnerChannel;
-  private readonly claudeDialogOwnsInput?: (nodeId: string, sessionName: string) => boolean;
+  private readonly claudeDialogOwnsInput?: (nodeId: string, sessionName: string) => boolean | Promise<boolean>;
   private contextUsageStore?: ContextUsageStore;
   readonly db: Database.Database;
   readonly guardedDelivery?: DraftAwareDelivery;
@@ -5922,9 +5922,15 @@ export class SessionTransport {
     // A Claude dialog no screen reader recognises (its settings panel, say) fires no hook, so the last hook still reads idle.
     // The seat's own current-process report that a dialog owns input holds the send as a dialog does: nothing is typed into
     // it. Only that positive report holds; an unread or older one changes nothing.
-    if (input.runtime === "claude-code" && binding?.nodeId && this.claudeDialogOwnsInput?.(binding.nodeId, input.sessionName)) {
-      return { ...(hookActivity ?? { evidenceSource: "pane_heuristic" as const, evidence: null }), state: "needs_input",
-        reason: "selection_prompt", sampledAt: now.toISOString(), evidence: "Claude reports a dialog owns its input" };
+    // Claude's input box recognised on screen is the hold's exit: no dialog covers it, whether or not Claude has rewritten its
+    // status since the dialog closed (closing one fires no hook).
+    if (input.runtime === "claude-code" && binding?.nodeId && await this.claudeDialogOwnsInput?.(binding.nodeId, input.sessionName)) {
+      const box = await this.capture(input.sessionName, { inputBox: true }).catch(() => null);
+      const shown = box?.ok ? box.inputBox?.status : undefined;
+      if (shown !== "empty" && shown !== "typed" && shown !== "likely-suggestion" && shown !== "typed-with-suggestion") {
+        return { ...(hookActivity ?? { evidenceSource: "pane_heuristic" as const, evidence: null }), state: "needs_input",
+          reason: "selection_prompt", sampledAt: now.toISOString(), evidence: "Claude reports a dialog owns its input" };
+      }
     }
     // Pane-only readiness never lets a hook authorise a send, but a fresh hook showing work or a
     // waiting person still refuses one, as it does for every other send.
