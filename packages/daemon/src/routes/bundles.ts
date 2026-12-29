@@ -66,13 +66,6 @@ interface CompatibilityFailure {
   description: string;
 }
 
-/**
- * Run the install-time compatibility check (Item 2 Checkpoint 3.3). Returns
- * an array of failures (one per kind), or null if all checks pass. Missing
- * fields in compat are no-ops (daemon-only check when min_cli_version absent;
- * full pass when both absent). cliVersion undefined skips the CLI check
- * silently (pre-Item-2 CLIs don't send it; honest backward compat).
- */
 /** A launch door's words for one version shortfall: the declared minimum, the installed version, that compatibility isn't assured,
  *  and how to meet it. It never says what the request did (a plan, a failed or blocked launch get it too): the result says that,
  *  and it never calls a launch checked-compatible. */
@@ -81,6 +74,13 @@ function versionShortfallWarning(f: CompatibilityFailure): string {
   return `This bundle declares a minimum OpenRig ${which} version of ${f.required}, and this ${which} is ${f.actual}, so compatibility isn't assured. This version shortfall does not block this request. To meet it, upgrade OpenRig to ${f.required} or later (npm i -g @openrig/cli@latest), then restart the daemon (rig daemon stop, then rig daemon start).`;
 }
 
+/**
+ * Run the install-time compatibility check (Item 2 Checkpoint 3.3). Returns
+ * an array of failures (one per kind), or null if all checks pass. Missing
+ * fields in compat are no-ops (daemon-only check when min_cli_version absent;
+ * full pass when both absent). cliVersion undefined skips the CLI check
+ * silently (pre-Item-2 CLIs don't send it; honest backward compat).
+ */
 function checkBundleCompatibility(
   compat: BundleCompatibility | undefined,
   daemonVersion: string,
