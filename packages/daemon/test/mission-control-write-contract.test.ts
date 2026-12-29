@@ -123,7 +123,8 @@ describe("MissionControlWriteContract (PL-005 Phase A; atomic 7-verb)", () => {
     expect(notice!.summary).toBe("Canceled: test summary (FR-4 human-routed fixture)");
     expect(notice!.body).toContain("canceled by human@r: stale work");
     expect(notice!.body).toContain(`In reply to: ${qitemId}`);
-    expect(result).toMatchObject({ notifyAttempted: true, notifyResult: `asker-notified:${notice!.qitem_id}` });
+    // This harness attaches no wake path, so the notice is written but not woken, and the result says so.
+    expect(result).toMatchObject({ notifyAttempted: true, notifyResult: `asker-notice-not-woken:${notice!.qitem_id}: no wake path is attached` });
   });
 
   it("drop by the asker itself tells no one", async () => {

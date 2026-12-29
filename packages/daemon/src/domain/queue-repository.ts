@@ -7154,7 +7154,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
    *  notice that can't be written is said on the dropped row, and the drop stands. Call inside the drop's transaction, with its
    *  notify envelope active. */
   returnDropToAsker(input: { dropped: QueueItem; actorSession: string; reason: string; identityProvenance?: string | null }):
-    { noticeId: string } | { skipped: string } | { failed: string } {
+    { noticeId: string; woken: true } | { noticeId: string; woken: false; why: string } | { skipped: string } | { failed: string } {
     const { dropped, actorSession, reason } = input;
     const asker = dropped.sourceSession;
     if (asker === actorSession) return { skipped: "the asker dropped it" };
@@ -7165,23 +7165,32 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     try {
       if (!this.canRecordDestination(asker)) throw new QueueRepositoryError("unknown_destination", `${asker} isn't an address this queue can record`);
       // A savepoint: a create that fails part-way leaves nothing behind, so a miss is only ever the note below.
+      // A note names its work (a person's notice must, convention C3); to a person it's an update, not a new decision.
       const created = this.db.transaction(() => this.createInTransactionalContext({
         qitemId: noticeId, sourceSession: actorSession, destinationSession: asker, inboundReplyTo: dropped.qitemId,
+        evidenceRef: `rig queue show ${dropped.qitemId}`, ...(this.isPersonAddress(asker) ? { humanIntent: "update" as const } : {}),
         body: `${what} was canceled by ${actorSession}: ${reason}\n\n---\nIn reply to: ${dropped.qitemId}\nDropped in mission control; nothing more comes of it.`,
         summary: `Canceled: ${what}`,
         tags: (dropped.tags ?? []).filter((tag) => /^(project|mission|slice):/.test(tag)),
       }))();
       this.eventBus.registerPersistedWithinActiveEnvelope(created.persistedEvent);
-      // OpenRig wrote this row, so its wake comes from OpenRig, as for a conversation's returned close.
-      if (this.outbox) {
+      // OpenRig wrote this row, so its wake comes from OpenRig, as for a conversation's returned close. A wake that can't be staged
+      // leaves the notice written but not woken: said on both rows, never as told.
+      let why: string | null = null;
+      if (!this.outbox) why = "no wake path is attached";
+      else {
         try {
           this.db.transaction(() => this.stageWakeIntent(noticeId, OPENRIG_SENDER, asker, sideEffectProvenance(input.identityProvenance ?? null), undefined, "openrig"))();
           this.deliverWakeIntentAfterCommit(`${WAKE_INTENT_PREFIX}${noticeId}`);
         } catch (err) {
-          this.recordNudgeAttempt(noticeId, `${WAKE_NOT_RETAINED}${err instanceof Error ? err.message : String(err)}`);
+          why = err instanceof Error ? err.message : String(err);
+          this.recordNudgeAttempt(noticeId, `${WAKE_NOT_RETAINED}${why}`);
         }
       }
-      return { noticeId };
+      if (why === null) return { noticeId, woken: true };
+      this.transitionLog.append({ qitemId: dropped.qitemId, state: "done", actorSession: "daemon@system",
+        transitionNote: `OpenRig wrote ${asker} a notice that this was canceled (${noticeId}) but couldn't wake them for it (${why}); the drop stands.` });
+      return { noticeId, woken: false, why };
     } catch (error) {
       const why = error instanceof Error ? error.message : String(error);
       this.transitionLog.append({ qitemId: dropped.qitemId, state: "done", actorSession: "daemon@system",
