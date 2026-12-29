@@ -14,6 +14,7 @@ import { levelAdmits } from "../src/domain/seat-delivery-guard.js";
 import { makeWatchdogDeliver, remoteSeatOfTarget, type RemoteReminderRow } from "../src/domain/watchdog-delivery.js";
 import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import { getStagedPull } from "../src/domain/queue-pull.js";
+import { withWatchdogReceipts } from "../src/domain/watchdog-delivery-receipts.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const LOCAL = { incoming: { socket: { remoteAddress: "127.0.0.1" } } };
@@ -62,7 +63,7 @@ function deliverVia(app: Hono) {
   } as never);
   const run = (target: string, occurrenceId = "occ-1") => deliver({ targetSession: target, message: "Check the release notes.",
     recordQueueDelivery: (d: unknown) => recorded.push(d) } as never, { jobId: "job-1", policy: "periodic-reminder", occurrenceId });
-  return { typed, recorded, run };
+  return { typed, recorded, run, deliver };
 }
 
 describe("a watchdog reminder for a seat on another installation", () => {
@@ -78,15 +79,16 @@ describe("a watchdog reminder for a seat on another installation", () => {
     expect(f.typed).toEqual([]);
   });
 
-  // Staged for a host that pulls is not delivered: no row or wake exists there until that host collects it. The occurrence
-  // stays owed with nothing typed, every try is the same staged row, and the try after the host collected it is the delivery.
+  // Staged for a host that pulls is not a confirmed delivery until that host's acknowledgement of collecting it is recorded
+  // here. Before that the try settles as not delivered, nothing typed here, and every try is the same staged row; the try
+  // after the acknowledgement is the delivery.
   // The receiving host accepts the staged row through its pull route and wakes the seat as OpenRig's own notice.
-  it("is staged for a host that pulls, owed until that host collects it, then delivered; the pulled row wakes as OpenRig's", async () => {
+  it("is staged for a host that pulls, a delivery once its collection is acknowledged here; the pulled row wakes as OpenRig's", async () => {
     const d = daemon();
     const f = deliverVia(d.app);
     const waiting = await as("host-sender", () => f.run("dev@rig-c@pull-c"));
     expect(waiting).toMatchObject({ status: "failed", sent: false, inputPhase: "not_reached" });
-    expect((waiting as { error: string }).error).toContain("hasn't collected it yet");
+    expect((waiting as { error: string }).error).toContain("its collection isn't confirmed here yet");
     expect(await as("host-sender", () => f.run("dev@rig-c@pull-c"))).toMatchObject({ status: "failed" });
     expect((d.db.prepare("SELECT COUNT(*) AS n FROM queue_pull_staged").get() as { n: number }).n).toBe(1);
     expect(f.recorded).toEqual([]);
@@ -106,6 +108,14 @@ describe("a watchdog reminder for a seat on another installation", () => {
     const reminder = { source: tags.includes("queue:wake-trigger:openrig") ? "openrig" as const : "agent" as const, urgent: false };
     expect(levelAdmits("queue-only", reminder)).toBe(false);
     expect(levelAdmits("openrig-urgent", reminder)).toBe(true);
+
+    // Collected there, but its acknowledgement hasn't reached the sender: the try isn't a confirmed delivery, and its words
+    // say collection may already have happened, never that it hasn't.
+    const unconfirmed = await as("host-sender", () => f.run("dev@rig-c@pull-c"));
+    expect(unconfirmed).toMatchObject({ status: "failed", sent: false, inputPhase: "not_reached" });
+    expect((unconfirmed as { error: string }).error).toContain("may have and its acknowledgement hasn't arrived");
+    expect((unconfirmed as { error: string }).error).toContain("Nothing was typed here");
+    expect(f.recorded).toEqual([]);
 
     // The sender records that collection (the receiver's acknowledgement), and the next try of the occurrence is delivered.
     const ack = await as("host-sender", () => d.app.request("/api/queue/pull/v2/ack", { method: "POST", headers: { "Content-Type": "application/json" },
@@ -163,5 +173,43 @@ describe("the receiving host", () => {
     const agentRow = { source: source(intentTags(agent.d.db, agent.row.qitemId)), urgent: false };
     expect(levelAdmits("queue-only", agentRow)).toBe(true);
     expect(levelAdmits("openrig-urgent", agentRow)).toBe(false);
+  });
+});
+
+// The watchdog's own retry lifetime applies to a staged reminder as to any other: its tries end by the ordinary budget, the
+// staged row stays for the pulling host, and a later acknowledgement doesn't reopen the ended occurrence.
+describe("a reminder staged for a pulling host, through the receipt accounting", () => {
+  it("ends after its ordinary tries while the stage stays to collect; a later acknowledgement doesn't reopen it", async () => {
+    const d = daemon();
+    const f = deliverVia(d.app);
+    let deliveries = 0;
+    const counted = (async (request: never, source: never) => { deliveries++; return as("host-sender", () => (f.deliver as (r: never, s: never) => Promise<unknown>)(request, source)); });
+    const receipts = withWatchdogReceipts(counted as never, { outbox: new OutboxHandler(d.db), retryIntervalSeconds: 300, retryCap: 1 });
+    const source = { policy: "periodic-reminder", jobId: "job-1", occurrenceId: "occ-life" } as never;
+    const request = { targetSession: "dev@rig-c@pull-c", message: "Check the release notes." } as never;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const later = () => vi.setSystemTime(Date.now() + 301_000);
+    try {
+      const first = await receipts(request, source) as { status: string; nextAction?: string };
+      expect(first.status).toBe("failed");
+      expect(first.nextAction).toContain("remains owed");
+      later();
+      const second = await receipts(request, source) as { status: string; nextAction?: string };
+      expect(second.status).toBe("failed");
+      expect(second.nextAction).toContain("retry budget exhausted");
+      expect(deliveries).toBe(2);
+      // The stage stays for that host to collect.
+      const staged = d.db.prepare("SELECT qitem_id, accepted_at FROM queue_pull_staged").all() as Array<{ qitem_id: string; accepted_at: string | null }>;
+      expect(staged).toHaveLength(1);
+      expect(staged[0]!.accepted_at).toBeNull();
+      // A later acknowledgement records the collection on the stage only; the ended occurrence stays ended.
+      const { digest } = getStagedPull(d.db, staged[0]!.qitem_id)!;
+      const ack = await as("host-sender", () => d.app.request("/api/queue/pull/v2/ack", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ for: "pull-c", expectedSenderHostId: "host-sender", acks: [{ qitemId: staged[0]!.qitem_id, digest, localQitemId: "qitem-there" }] }) }, LOCAL));
+      expect((await ack.json() as { results: Array<{ outcome: string }> }).results[0]!.outcome).toBe("accepted");
+      later();
+      expect(await receipts(request, source)).toMatchObject({ status: "failed" });
+      expect(deliveries).toBe(2);
+    } finally { vi.useRealTimers(); }
   });
 });

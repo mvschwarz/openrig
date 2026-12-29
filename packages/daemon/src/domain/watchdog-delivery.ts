@@ -160,7 +160,8 @@ export function makeWatchdogDeliver(deps: {
 
   /** The reminder as one row on the seat's host, by the occurrence's id. Any row that id holds there, open or already done,
    *  is this occurrence's (its create may have succeeded while the answer was lost), so it's never made a second time. For a
-   *  host that pulls, the row staged here is it: delivered once that host has collected it, owed until then. */
+   *  host that pulls, the row staged here is it: a try is a delivery once that host's acknowledgement of collecting it is
+   *  recorded here; before that, the try isn't, within the occurrence's ordinary retries. */
   const remoteRow = async (remote: { hostId: string; session: string }, message: string, source: WatchdogDeliverySource,
     recordDelivery?: DeliveryRequest["recordQueueDelivery"]): Promise<DeliveryOutcome> => {
     const failed = (error: string): DeliveryOutcome => ({ status: "failed", sent: false, inputPhase: "not_reached", error });
@@ -172,10 +173,12 @@ export function makeWatchdogDeliver(deps: {
         body: formatWatchdogDeliveryMessage(source, message), summary: `Watchdog (${source.policy}): ${sliceWholeChars(firstLine, 160)}`,
         tags: ["watchdog", `watchdog-job:${source.jobId}`, `policy:${source.policy}`], nudge: true });
       const body = (res.body && typeof res.body === "object" ? res.body : {}) as Record<string, unknown>;
-      // Staged here for a host that pulls and not collected yet: no row or wake exists there, so the occurrence stays owed,
-      // with nothing typed. Each try offers the same staged row, and the try after that host collects it is the delivery.
+      // Staged here for a host that pulls, with no acknowledgement of its collection recorded here. That host may not have
+      // collected it, or may have (its row and wake made) with the acknowledgement lost. Either way it isn't a confirmed
+      // delivery: this try settles as not delivered, with nothing typed here, and the occurrence's ordinary retries offer the
+      // same staged row. The row stays staged for that host to collect after those retries end too.
       if (body.staged === true && body.state !== "accepted") {
-        return failed(`The reminder is staged here for ${remote.hostId}, which receives by pull, and it hasn't collected it yet. It's the same row at every try, delivered once that host collects it. Nothing was typed here.`);
+        return failed(`The reminder is staged here for ${remote.hostId}, which receives by pull, and its collection isn't confirmed here yet: that host may not have collected it, or may have and its acknowledgement hasn't arrived. This reminder's later tries offer the same staged row, and it stays staged for that host to collect even after they end. Nothing was typed here.`);
       }
       if (res.status >= 200 && res.status < 300) {
         const storedId = typeof body.qitemId === "string" ? body.qitemId : qitemId;
