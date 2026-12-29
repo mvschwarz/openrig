@@ -2917,6 +2917,22 @@ describe("network connector", () => {
       expect(repo.getById(work.qitemId)).toMatchObject({ state: "blocked", blockedOn: "optional-question" });
     });
 
+    // A handoff that keeps the wait moves it to the successor, while the question still names the original work as its
+    // requester: the pass still finds the question by the wait and the receipt, so the requester sees the question wait,
+    // never the generic held note.
+    it("CR a question wait handed off with its wait kept still reads as the question, not as held", async () => {
+      hub.requesterQuestions = true;
+      const { binding, work } = await incoming();
+      const sent = await originateNetworkRequest(deps, binding, { requesterOf: work.qitemId, requestId: "handoff-question", body: "Which audience?" });
+      const { created } = await repo.handoff({ qitemId: work.qitemId, fromSession: "dev-impl@lab", toSession: "review@lab", nudge: false,
+        keepWait: { transitionNote: "Moved with its wait." } });
+      expect(repo.getById(created.qitemId)).toMatchObject({ state: "blocked", blockedOn: "handoff-question" });
+      Object.assign(hub.items.get("hub-work")!, { state: "in-progress", blockedOn: null });
+      await runNetworkBindingPass(deps, binding);
+      expect(hub.items.get("hub-work")).toMatchObject({ state: "blocked", blockedOn: sent.hubQitemId });
+      expect(hub.items.get("hub-work")!.notes).not.toContain("Held on the connected OpenRig.");
+    });
+
     it("CR wait reporting preserves another hub dependency", async () => {
       hub.requesterQuestions = true;
       const { binding, work } = await incoming();

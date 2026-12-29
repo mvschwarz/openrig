@@ -811,10 +811,11 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
         continue;
       }
       if (end.state === "blocked") {
-        // A requester question has an explicit receipt relation, looked up only when the wait names a blocker. Other local
-        // dependencies, a timer-only wait and notes stay private.
-        const question = end.blockedOn ? deps.db.prepare("SELECT hub_qitem_id FROM network_requests WHERE local_qitem_id = ? AND requester_local_qitem_id = ? AND requester_hub_qitem_id = ? AND hub_created_at IS NOT NULL AND settled_at IS NULL")
-          .get(end.blockedOn, end.qitemId, receipt.hub_qitem_id) as { hub_qitem_id: string } | undefined : undefined;
+        // A requester question has an explicit receipt relation, looked up only when the wait names a blocker: the question the
+        // wait names, asked of this receipt's hub item. Not by its local requester, which a handoff that keeps the wait leaves on
+        // the original item. Other local dependencies, a timer-only wait and notes stay private.
+        const question = end.blockedOn ? deps.db.prepare("SELECT hub_qitem_id FROM network_requests WHERE local_qitem_id = ? AND requester_hub_qitem_id = ? AND hub_created_at IS NOT NULL AND settled_at IS NULL")
+          .get(end.blockedOn, receipt.hub_qitem_id) as { hub_qitem_id: string } | undefined : undefined;
         if (!question && !receipt.held_sent_at) {
           // Parked on anything else: the requester hears only that it's held, once, never what it waits on, so a held
           // request never reads as one that hasn't started. Its result (or a pickup) follows as usual.
