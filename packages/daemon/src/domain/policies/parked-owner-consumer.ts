@@ -89,6 +89,9 @@ export interface ParkedOwnerConsumerDeps {
     /** The same answer as recoveryOwnsWake for all of a seat's rows at once, the ids it owns: one read pass for the
      *  whole set instead of one per row. Preferred when present. */
     recoveryOwnedAmong?: (qitemIds: string[]) => ReadonlySet<string>;
+    /** Whether a recovery row exists for the row's wake. An owned row with none is a failed wake the stuck sweep reports, and
+     *  the skip says that, never that a recovery owns it. Absent, the skip keeps its recovery wording. */
+    hasWakeRecovery?: (qitemId: string) => boolean;
     /** #4502: the seat's rows an active seat pool whose model the seat is acts on: those inside its dispatch window and,
      *  while the pool is not draining and has a live agent within `max`, those it owns by its tag whatever its capacity;
      *  past the window, only until an agent has been free for a whole evaluation or a few more evaluations have passed.
@@ -581,7 +584,10 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
             if (namedIds.length === 0) {
               const why = stillOpen.some((id) => !owned.has(id) && pooled.has(id))
                 ? "pool-dispatch-window"
-                : ids.some(id => fresh.has(id)) ? "recovery-already-owns-wake" : "obligation-closed-between-derive-and-wake";
+                : ids.some(id => fresh.has(id))
+                  ? (!deps.rows.hasWakeRecovery || stillOpen.some((id) => owned.has(id) && deps.rows.hasWakeRecovery!(id))
+                    ? "recovery-already-owns-wake" : "failed-wake-reported-by-stuck-sweep")
+                  : "obligation-closed-between-derive-and-wake";
               skipped.push({ seat: seat.sessionName, why });
               return undefined;
             }

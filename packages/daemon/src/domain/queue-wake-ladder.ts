@@ -497,6 +497,11 @@ function heldCreatedRow(row: HeldRowFacts): boolean {
 /** A producer-retired prompt alert no longer owns wake continuation. Keep this
  * exception identical for the consumer, executing ladder and waiting readback;
  * other terminal dispositions (including manual closure) retain ownership. */
+/** Whether a recovery row exists for this row's wake (open or closed): what "a recovery owns the wake" can name. */
+export function hasWakeRecovery(db: Database.Database, qitemId: string): boolean {
+  try { return findWakeRecovery(db, qitemId) != null; } catch { return false; }
+}
+
 function findWakeRecovery(db: Database.Database, qitemId: string) {
   const recovery = findQueueRecovery(db, qitemId);
   if (!recovery || ["pending", "in-progress", "blocked"].includes(recovery.state)) return recovery;

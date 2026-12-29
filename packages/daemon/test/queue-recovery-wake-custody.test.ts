@@ -4,7 +4,7 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { makeParkedOwnerConsumerPolicy, makeRigAnchor, PARKED_OWNER_POLICY_NAME, FAILED_PREFIX, NUDGE_FAIL_PREFIX } from "../src/domain/policies/parked-owner-consumer.js";
 import type { PolicyJob } from "../src/domain/policies/types.js";
-import { queueRecoveryOwnsWake, readWakeLadderBackstop, PROMPT_ALERT_TAG } from "../src/domain/queue-wake-ladder.js";
+import { queueRecoveryOwnsWake, hasWakeRecovery, readWakeLadderBackstop, PROMPT_ALERT_TAG } from "../src/domain/queue-wake-ladder.js";
 import { findQueueRecovery, recoveryTag } from "../src/domain/queue-recovery.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
@@ -25,7 +25,7 @@ describe("closed recovery wake custody", () => {
   });
   afterEach(() => { db.close(); vi.useRealTimers(); vi.unstubAllEnvs(); });
 
-  async function fixture({ closed = true, prompt = false, failedReminder = false } = {}) {
+  async function fixture({ closed = true, prompt = false, failedReminder = false, recovery: withRecovery = true } = {}) {
     const task = await repo.create({ sourceSession: "lead@fixture", destinationSession: seat, body: "build it", nudge: false });
     repo.claim({ qitemId: task.qitemId, destinationSession: seat });
     if (failedReminder) {
@@ -35,9 +35,10 @@ describe("closed recovery wake custody", () => {
       repo.recordNudgeAttempt(task.qitemId, `${NUDGE_FAIL_PREFIX} — transport unavailable`);
     }
     vi.setSystemTime(at(360));
-    const recovery = await repo.create({ sourceSession: "lead@fixture", destinationSession: "lead@fixture", body: "stalled after claim",
-      tags: [prompt ? PROMPT_ALERT_TAG : "stuck-sweep-finding", `stuck-sweep:stalled-after-claim:${task.qitemId}`, recoveryTag(task.qitemId)], nudge: false });
-    if (closed) await repo.update({ qitemId: recovery.qitemId, actorSession: "lead@fixture", state: "done", closureReason: "no-follow-on",
+    const recovery = withRecovery ? await repo.create({ sourceSession: "lead@fixture", destinationSession: "lead@fixture", body: "stalled after claim",
+      tags: [prompt ? PROMPT_ALERT_TAG : "stuck-sweep-finding", `stuck-sweep:stalled-after-claim:${task.qitemId}`, recoveryTag(task.qitemId)], nudge: false })
+      : null as never;
+    if (withRecovery && closed) await repo.update({ qitemId: recovery.qitemId, actorSession: "lead@fixture", state: "done", closureReason: "no-follow-on",
       transitionNote: prompt ? "prompt escalation retired: the seat's prompt read clear; not a delivery receipt" : "healthy wait" });
     const policy = makeParkedOwnerConsumerPolicy({
       diagnoseRig: () => ({ seats: [{ sessionName: seat, parked: true,
@@ -50,6 +51,7 @@ describe("closed recovery wake custody", () => {
         listTransitions: x => repo.listTransitions(x), appendNote: () => ({ ok: true }),
         recordNudgeResult: (x, result) => repo.recordNudgeAttempt(x, result), listOpenIds: () => [task.qitemId],
         recoveryOwnsWake: x => queueRecoveryOwnsWake(db, repo.getById(x)),
+        hasWakeRecovery: x => hasWakeRecovery(db, x),
       },
     });
     const job = { jobId: "fixture-job", policy: PARKED_OWNER_POLICY_NAME, target: { session: makeRigAnchor("fixture") }, context: {} } as PolicyJob;
@@ -80,6 +82,24 @@ describe("closed recovery wake custody", () => {
     expect((await f.evaluate()).action).toBe("send");
     expect(readWakeLadderBackstop(db, f.task.qitemId)?.mechanism).toBe("queue-recovery:resolved");
     expect(findQueueRecovery(db, f.task.qitemId)).toMatchObject({ qitemId: f.recovery.qitemId, state: "done" });
+  });
+
+  // A failed owner wake with no recovery row is still left to the stuck sweep (no second wake), but the skip says that, not
+  // that a recovery owns it: none exists.
+  it("a failed owner wake with no recovery row is skipped as the stuck sweep's, never as a recovery's", async () => {
+    const f = await fixture({ failedReminder: true, recovery: false });
+    expect(queueRecoveryOwnsWake(db, repo.getById(f.task.qitemId))).toBe(true);
+    const result = await f.evaluate();
+    expect(result.action).toBe("skip");
+    expect(JSON.stringify(result)).toContain("failed-wake-reported-by-stuck-sweep");
+    expect(JSON.stringify(result)).not.toContain("recovery-already-owns-wake");
+  });
+
+  it("an open recovery row's custody is still named as the recovery's", async () => {
+    const f = await fixture({ closed: false });
+    const result = await f.evaluate();
+    expect(result.action).toBe("skip");
+    expect(JSON.stringify(result)).toContain("recovery-already-owns-wake");
   });
 
   it("keeps an open finding's custody beyond the interval", async () => {
