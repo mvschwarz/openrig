@@ -11,6 +11,7 @@ import path from "node:path";
 import { spawn, execFile } from "node:child_process";
 import { linkedViewer } from "./bind-people.mjs";
 import { SELF_WORDS, nameOf, idOfName, ownFullName } from "./add-self.mjs";
+import { REMOVE_WORDS, removeRefusal, refusalError, recordRemoval, removedIds, configGone, configuredCustomer } from "./remove-person.mjs";
 import { Readable, pipeline } from "node:stream";
 import net from "node:net";
 import { homedir } from "node:os";
@@ -1186,7 +1187,7 @@ export function deliveredBlocks(text, { person = null } = {}) {
 const LIVE_VIEWER_MS = 2_000;
 /** p, or fallback once ms pass (p goes on; a rejection is the fallback). */
 const soonOr = (p, ms, fallback) => { let timer; return Promise.race([Promise.resolve(p).catch(() => fallback), new Promise((ok) => { timer = setTimeout(ok, ms, fallback); })]).finally(() => clearTimeout(timer)); };
-export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files = null, network = undefined, places = null, now = Date.now, configFile = null, reloader = null, addHuman: addHumanOpt = null, onRoots = null, fullName: fullNameOpt = null } = {}) {
+export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files = null, network = undefined, places = null, now = Date.now, configFile = null, reloader = null, addHuman: addHumanOpt = null, removeHuman: removeHumanOpt = null, onRoots = null, fullName: fullNameOpt = null } = {}) {
   // A new lead, customer seat, owner or set of human principals in the config file applies without a restart (configReloader).
   const reloadConfig = reloader ?? configReloader(cfg, configFile, { onRoots });
   // This Studio has no sign-in: "desk" is its only mode. A config that names another one never gets here (loadConfig refuses it);
@@ -1905,14 +1906,21 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // answers are attributed to. Not authentication. Precedence: this browser's pick > config person > the
   // ONE human Core lists > none (a choice still to make).
   let humansCache = { at: 0, list: null };
+  // Each change to Core's people (a removal, an add) starts a new generation: a read begun before it answers into its own request only, so
+  // a removal is never undone in the cache by a list Core gave before it.
+  let humansGen = 0;
+  const peopleChanged = () => { humansGen++; humansCache = { at: 0, list: null }; };
   // The computer user's full name, for "Add me" (add-self.mjs ownFullName): read once, never failing the page.
   let ownNameRead = /** @type {Promise<string> | null} */ (null);
   const ownName = () => (ownNameRead ??= Promise.resolve((fullNameOpt ?? ownFullName)()).then((n) => (typeof n === "string" ? n : ""), () => ""));
   const humans = async () => {
     if (Date.now() - humansCache.at < 30e3 && humansCache.list) return humansCache.list;
+    const gen = humansGen;
     const g = await daemon("/api/gateway/connections");
-    const list = Array.isArray(g.body?.humans) ? g.body.humans.filter((h) => typeof h?.entityId === "string" && h.entityId).map((h) => ({ id: h.entityId, name: String(h.displayName ?? h.name ?? h.label ?? h.entityId), ...(typeof h.email === "string" ? { email: h.email } : {}), ...(typeof h.address === "string" && h.address ? { address: h.address } : {}) })) : null;
-    humansCache = { at: Date.now(), list }; return list;
+    // Core lists no one when it can't read its people (registry unavailable): that's unknown, never "nobody", so it proves no one gone.
+    const list = g.body?.registry?.state !== "unavailable" && Array.isArray(g.body?.humans) ? g.body.humans.filter((h) => typeof h?.entityId === "string" && h.entityId).map((h) => ({ id: h.entityId, name: String(h.displayName ?? h.name ?? h.label ?? h.entityId), ...(typeof h.email === "string" ? { email: h.email } : {}), ...(typeof h.address === "string" && h.address ? { address: h.address } : {}) })) : null;
+    if (gen === humansGen) humansCache = { at: Date.now(), list };
+    return list;
   };
   // Core's person through `rig gateway human add`, as this host's own user (People's Add me).
   const addHuman = (/** @type {string} */ id, /** @type {string} */ name) => new Promise((resolve, reject) => {
@@ -1980,8 +1988,20 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // Who is who: with no sign-in, every request that reaches this host is this computer's owner on its own page. There's no verified
   // e-mail; the configured person or Core's only person stands for them.
   // personOf: who this request is shown as (the person pick is a VIEW and may set it). actorOf: who it acts as.
+  // Core removes a person its own way (`rig gateway human remove`, never --force: it refuses while they have open conversations or rows).
+  // Never from a test, for the same reason as addHuman: a test passes its own removeHuman.
+  const removeHuman = (/** @type {string} */ id) => new Promise((resolve, reject) => {
+    if (process.env.NODE_TEST_CONTEXT) { reject(new Error("a test can't remove a person through the real rig: pass removeHuman")); return; }
+    execFile("rig", ["gateway", "human", "remove", id], { timeout: 20_000, env: process.env },
+      (err, _out, errOut) => (err ? reject(refusalError(errOut || err.message)) : resolve(undefined)));
+  });
+  // The person or customer the config names stands only while Core lists them: one removed here (People's Remove) isn't "you" any more,
+  // and Core refuses writes from them, so nobody is until a person is chosen. A list that couldn't be read keeps the config (unknown, not gone).
+  // Whom this Studio removed (its history, and each removal since): one of them stays gone even when Core lists no one now.
+  const removedHere = removedIds(cfg.dataDir);
   const actorOf = async (_req) => {
     const list = await humans();
+    if (cfg.person && configGone(list, cfg.person, removedHere)) return { id: null, source: null, configGone: cfg.person };
     if (cfg.person) return { id: cfg.person, source: "config" };
     if (list && list.length === 1) return { id: list[0].id, source: "only" };
     return { id: null, source: null };
@@ -2950,6 +2970,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const who = await personOf(req), list = await humans(); const tPeople = performance.now();
         res.setHeader("server-timing", `people;dur=${(tPeople - t0).toFixed(1)}`);
         const person = who.id ? { id: who.id, name: list?.find((h) => h.id === who.id)?.name ?? who.id, source: who.source } : null;
+        // Viewing as is offered with two or more people, and also when nobody is you though someone is listed (the configured person was
+        // removed): the page says to choose who you are there.
         // A self-hosted Studio's network (no network module, no configured account link): what openrig.ai names for this computer's installation, asked with its
         // own key and kept (studio-reach.mjs network()); never more than a short wait on a page load. None: "No network". Unknown: nothing.
         // The chooser's list on a self-hosted Studio: each enrollment's network, connected ones first so a
@@ -2983,7 +3005,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // A machine page has no lead of its own to ask (the lead lives in the account's Studio): no lead, and it says where home is.
         // home: false when this Studio has no folder for the Press (no Files root): Home stays hidden until the Press has something there.
         const account = await accountOf();
-        return json(res, 200, { ...UI, ...(exposed().length ? { exposed: { why: EXPOSED_WORDS.band } } : {}), ...(networkUnread.length ? { networkUnread } : {}), workspace: cfg.workspace, lead: !cfg.machinePage ? cfg.lead : null, owner: true, ...(cfg.machinePage ? { machinePage: cfg.machinePage, onMachinePage: true } : {}), me: { name: viewer.name }, person, choosable: (list?.length ?? 0) > 1, ...(account ? { account } : {}), ...(cfg.fleet ? { fleet: true } : {}), ...(pressDir(cfg).dir ? {} : { home: false }), ...(cfg.terminalWs === true ? { terminalWs: true } : {}), ...(cfg.noShell === true ? { noShell: true } : {}), ...(zoneOf(cfg) ? { teamZone: zoneOf(cfg) } : {}), ...(deskNet.known && !deskNet.none ? { network: true, networks: deskNetworks(deskNet.networks), ...(deskNet.stale ? { networksStale: true, networksAsOf: Number.isFinite(deskNet.asOf) ? new Date(deskNet.asOf).toISOString() : null } : {}),
+        return json(res, 200, { ...UI, ...(exposed().length ? { exposed: { why: EXPOSED_WORDS.band } } : {}), ...(networkUnread.length ? { networkUnread } : {}), workspace: cfg.workspace, lead: !cfg.machinePage ? cfg.lead : null, owner: true, ...(cfg.machinePage ? { machinePage: cfg.machinePage, onMachinePage: true } : {}), me: { name: viewer.name }, person, choosable: (list?.length ?? 0) > 1 || (!person && (list?.length ?? 0) > 0), ...(account ? { account } : {}), ...(cfg.fleet ? { fleet: true } : {}), ...(pressDir(cfg).dir ? {} : { home: false }), ...(cfg.terminalWs === true ? { terminalWs: true } : {}), ...(cfg.noShell === true ? { noShell: true } : {}), ...(zoneOf(cfg) ? { teamZone: zoneOf(cfg) } : {}), ...(deskNet.known && !deskNet.none ? { network: true, networks: deskNetworks(deskNet.networks), ...(deskNet.stale ? { networksStale: true, networksAsOf: Number.isFinite(deskNet.asOf) ? new Date(deskNet.asOf).toISOString() : null } : {}),
           // The live binding (Core's, the one the roster reads) beside the enrollments: the header names it when no enrollment is connected
           // or the list is stale (old enrollments that read disconnected while the team's binding is live). The list stays as it is.
           // Only a binding read live now: a hub out of reach (stale: Core's last roster) adds nothing here, so the header says what the list
@@ -3011,17 +3033,17 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         let b; try { b = JSON.parse(await readBody(req) || "{}"); } catch { return json(res, 400, { ok: false, why: SELF_WORDS.badName, reason: "bad_name" }); }
         const name = nameOf(b?.name); if (!name) return json(res, 400, { ok: false, why: SELF_WORDS.badName, reason: "bad_name" });
         const turn = addSelfTurn.then(async () => {
-          humansCache.at = 0; const list = await humans();
+          peopleChanged(); const list = await humans();
           if (!Array.isArray(list)) return { code: 503, body: { ok: false, why: SELF_WORDS.unread, reason: "unread" } };
           if (list.length) return { code: 409, body: { ok: false, why: SELF_WORDS.someone, reason: "someone" } };
           const id = idOfName(name);
           try { await (addHumanOpt ?? addHuman)(id, name); }
           catch (e) {
             // The same person already in Core (another Studio tab, or a run that ended before it answered): that's done, not a failure.
-            humansCache.at = 0; const now = await humans().catch(() => null);
+            peopleChanged(); const now = await humans().catch(() => null);
             if (!now?.some((h) => h.id === id)) return { code: 502, body: { ok: false, why: SELF_WORDS.failed(String(/** @type {any} */ (e)?.message ?? "").replace(/[.\s]+$/, "")), reason: "rig" } };
           }
-          humansCache.at = 0;
+          peopleChanged();
           return { code: 200, id, body: { ok: true, person: id, name } };
         });
         addSelfTurn = turn.catch(() => {});
@@ -3029,6 +3051,50 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         if (out.code !== 200) return json(res, out.code, out.body);
         await setPick(res, req, /** @type {string} */ (out.id));
         return res.end(JSON.stringify(out.body));
+      }
+      // Remove a person this machine holds (remove-person.mjs): anyone here may, anyone this machine holds, the person this browser views as
+      // and the one the config names included. It notes when and whom the page was viewing as, never who acted (there's no sign-in).
+      // Core's refusal (open work, or work it couldn't check) is said as it is.
+      if (p === "/api/studio/people/remove" && req.method === "POST") {
+        let b; try { b = JSON.parse(await readBody(req) || "{}"); } catch { return json(res, 400, { ok: false, why: REMOVE_WORDS.failed, reason: "bad_request" }); }
+        const id = typeof b?.person === "string" ? b.person : "";
+        peopleChanged(); const list = await humans();
+        if (!Array.isArray(list)) return json(res, 503, { ok: false, why: REMOVE_WORDS.failed, reason: "unread" });
+        const h = list.find((x) => x.id === id);
+        if (!h || cfg.hiddenPeople?.includes(id)) return json(res, 404, { ok: false, why: REMOVE_WORDS.unknown, reason: "unknown" });
+        // The confirm named someone: an id can be removed and added again, so the person it named must be the one Core lists under it now.
+        if (typeof b?.name === "string" && b.name !== (h.name || id)) return json(res, 409, { ok: false, why: REMOVE_WORDS.changed, reason: "changed", code: "changed" });
+        // No guards: this Studio has no sign-in, so the person it views as proves nothing about who acted, and Core's own remove (not forced)
+        // decides, refusing while they have open work or it can't check. Afterwards a pick of them is ignored (personOf), and the person or
+        // customer the config names, if it was them, stands no more (actorOf): nobody is "you" until a person is chosen, and the answer says so.
+        const name = h.name || id, who = await personOf(req);
+        const viewingAs = who?.id ? (list.find((x) => x.id === who.id)?.name ?? who.id) : null;
+        const named = cfg.person === id || cfg.customer === `${id}@external`, last = !list.some((x) => x.id !== id);
+        const rec = { id, name, viewingAs, at: new Date(now()).toISOString() };
+        let late = false;
+        try { await (removeHumanOpt ?? removeHuman)(id); }
+        catch (e) {
+          const why = /** @type {any} */ (e)?.refusal ?? removeRefusal(String(/** @type {any} */ (e)?.message ?? ""));
+          // rig failed without a refusal (a timeout, say): Core may have removed them anyway. Its list says which; never "didn't work" for a
+          // removal that happened. (Core's refusals, open work and couldn't check, are made before anything changes.)
+          late = why === "archived";
+          const happened = late || (why === "failed" && await (async () => { peopleChanged(); const after = await humans(); return Array.isArray(after) && !after.some((x) => x.id === id); })());
+          if (why !== "gone" && !happened) return json(res, why === "failed" ? 502 : 409, { ok: false, why: why === "busy" ? REMOVE_WORDS.busy(name) : why === "unread" ? REMOVE_WORDS.unread(name) : REMOVE_WORDS.failed, reason: why });
+        }
+        peopleChanged(); removedHere.add(id);
+        // What this Studio knows: when, and whom the page was viewing as (a view, not who acted). A history that can't be written doesn't undo
+        // the removal: it's said.
+        const recorded = recordRemoval(cfg.dataDir, rec);
+        console.error(`studio-ui: removed ${name} (${id}) from this machine${viewingAs ? ` (the page was viewing as ${viewingAs})` : ""}${recorded ? "" : "; not noted in removed-people.json"}`);
+        // The config named them: who acts now, worked out as the writes will (actorOf, then the configured customer, then nobody), never assumed.
+        const after = named ? await humans() : null;
+        const actorNow = named ? (await actorOf(req).catch(() => null))?.id ?? null : null;
+        const customerNow = named ? configuredCustomer(cfg.customer, after, removedHere) : null;
+        const nobodyListed = Array.isArray(after) && after.length === 0;
+        const acts = !named ? [] : actorNow ? [REMOVE_WORDS.actsAs(name, after?.find((x) => x.id === actorNow)?.name ?? actorNow)]
+          : customerNow ? [REMOVE_WORDS.actsAs(name, customerNow)] : nobodyListed ? [REMOVE_WORDS.wasConfiguredLast] : [REMOVE_WORDS.wasConfigured(name)];
+        const said = [recorded ? (last ? REMOVE_WORDS.doneLast(name) : REMOVE_WORDS.done(name)) : REMOVE_WORDS.unrecorded(name), ...acts].join(" ");
+        return json(res, 200, { ok: true, person: id, said: late ? `${said} ${REMOVE_WORDS.archivedLate}` : said, ...(recorded ? {} : { recorded: false }), ...(named ? { configNames: true } : {}) });
       }
       if (p === "/api/studio/person" && req.method === "POST") {
         let b; try { b = JSON.parse(await readBody(req) || "{}"); } catch { return json(res, 400, { ok: false, why: "Not a valid choice." }); }
@@ -3051,7 +3117,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // unattributed person. With no one registered Core's every view shows everything, so Needs you lists the team's asks (the operator
         // sends them to human@host then), and an answer is recorded as human@host, never refused for want of a person to choose.
         const unregistered = Array.isArray(people) && people.length === 0 && !entityId;
-        const configured = /^[a-z0-9][a-z0-9._-]{0,79}@[a-z0-9][a-z0-9-]{0,79}$/.test(String(cfg.customer ?? "")) ? cfg.customer : null;
+        // A configured customer who is a person Core no longer lists (removed here) records nothing: Core would refuse them.
+        const configured = configuredCustomer(cfg.customer, people, removedHere);
         const actorSession = !actorEntityId && configured ? configured : unregistered && !actorEntityId ? UNATTRIBUTED_PERSON : null;
         const viewId = entityId ?? (unregistered ? UNATTRIBUTED_VIEW : null);
         const v = { ...viewer, ownerName: cfg.owner?.name ? String(cfg.owner.name) : null, entityId: viewId, viewEntityId: viewId, ...(unregistered && viewId === UNATTRIBUTED_VIEW ? { unattributed: true } : {}), actorEntityId, actorSession, actorLocal: true, name: people?.find((h) => h.id === viewId)?.name ?? null, people: (people ?? []).map(({ id, name }) => ({ id, name })),
