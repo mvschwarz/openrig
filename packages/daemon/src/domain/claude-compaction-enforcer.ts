@@ -1079,8 +1079,6 @@ export interface LiveConversationDelayState {
 
 /** What an automatic attempt returns while it is held, its map complete, until a window opens (#2682). */
 const PREPARED_AWAITING_WINDOW = "prepared_awaiting_window";
-/** A guard reason, never a stop: the attempt's occupant relation can't be read, so its input waits for a later poll. */
-const OCCUPANT_UNREAD = "occupant_relation_unread";
 /** Refusals of the /compact before any input that hold a completed map instead of stopping it: a draft in the box (in
  *  the receipt or thrown by the guard) and a pane in a tmux mode. Every other refusal stops as before. */
 const HOLD_REASONS = new Set(["draft_input_busy", "draft_input_unknown", "draft_input_changed", "pane_in_mode"]);
@@ -1446,12 +1444,17 @@ export class ClaudeCompactionEnforcer {
   }
 
   /** Whether the attempt's occupant and the seat's live one are known generations whose relation can't be read now.
-   *  Reconciliation keeps such an attempt for a later poll to decide (it may belong to an earlier occupant), so none of
-   *  its input is written meanwhile: neither the preparation request nor /compact. */
+   *  Reconciliation keeps such an attempt (only a known replacement ends it), and its input still goes: delivered and
+   *  reported, since unknown is not evidence of another occupant. */
   private occupantUnread(session: string, attempt: PreparationAttempt): boolean {
     const generation = this.liveGeneration(session);
     return generation !== null && attempt.occupantGeneration !== null && generation !== attempt.occupantGeneration
       && this.occupantRelation(session, attempt.occupantGeneration, generation) === "unknown";
+  }
+
+  private reportOccupantUnread(session: string, attempt: PreparationAttempt, stage: "preparation" | "compact"): void {
+    if (this.occupantUnread(session, attempt)) console.warn("[compaction] delivering while the occupant relation can't be read",
+      { sessionName: session, attemptId: attempt.attemptId, stage });
   }
 
   /** #2682: before a fresh automatic preparation after an attempt that ended with its request delivered, for the same
@@ -1469,8 +1472,8 @@ export class ClaudeCompactionEnforcer {
     const ended = this.lastEnded.get(session);
     if (!ended) return null;
     const live = this.liveGeneration(session);
-    // A generation, or an adoption relation, that reads unknown for a moment is not another occupant: the ended attempt
-    // is kept, and a fresh request waits (below). Only a known replacement ends it.
+    // A generation, or an adoption relation, that reads unknown for a moment is not another occupant: the ended attempt's
+    // gate is kept, with its idle check (below). Only a known replacement ends it.
     const relation = live === null ? "unknown" : this.occupantRelation(session, ended.occupantGeneration, live);
     if (ended.occupantGeneration === null || relation === "replaced"
       || (ended.sessionId && input.sessionId && ended.sessionId !== input.sessionId)
@@ -1488,9 +1491,8 @@ export class ClaudeCompactionEnforcer {
     if (attempt && !unsentReplacement && (attempt.status !== "stopped" || attempt.cancelled || attempt.compact !== "not_sent")) return null;
     // The stopped attempt's cooldown holds after a restart too.
     if (this.now() - ended.endedAt < this.autoRetryAfterStopMs) return { triggered: false, reason: "preparation_stopped" };
-    // With no occupant to name, no attempt could begin (it would stop as occupant_generation_unavailable and drop this one);
-    // with one whose relation to the ended attempt's can't be read, none begins yet either.
-    if (live === null || relation === "unknown") return { triggered: false, reason: "occupant_generation_unavailable" };
+    // With no occupant to name, no attempt could begin (it would stop as occupant_generation_unavailable and drop this one).
+    if (live === null) return { triggered: false, reason: "occupant_generation_unavailable" };
     // One readiness read, with no wait after it: this runs inside the monitor's serial poll, so a busy seat must not hold
     // the other seats' polls. A busy seat, or a read that fails, waits for a later poll.
     let idle: { ok: boolean };
@@ -2759,8 +2761,6 @@ export class ClaudeCompactionEnforcer {
   }
 
   private async deliverPreparation(input: EnforcerInput, attempt: PreparationAttempt): Promise<void> {
-    // Kept for a later poll to decide: nothing is sent, and no send is counted.
-    if (this.occupantUnread(input.sessionName, attempt)) return;
     if (attempt.sends >= PREP_SEND_ATTEMPTS_MAX) { this.stopPreparation(input.sessionName, "send_failed"); return; }
     attempt.sends++;
     // Mark waiting BEFORE the await: concurrent polls cannot replay an in-flight delivery.
@@ -2781,8 +2781,7 @@ export class ClaudeCompactionEnforcer {
         this.reconcilePreparations();
         if (this.pendingPreCompactPrep.get(input.sessionName) !== attempt || attempt.controller.signal.aborted || attempt.status === "stopped")
           throw new DeliveryGuardError("preparation_stopped", "This compaction attempt ended before preparation input.");
-        if (this.occupantUnread(input.sessionName, attempt))
-          throw new DeliveryGuardError(OCCUPANT_UNREAD, "This attempt's occupant can't be told from the seat's now; nothing was written.");
+        this.reportOccupantUnread(input.sessionName, attempt, "preparation");
         this.checkAttemptPolicy(input, attempt);
         // At the write, a retry included: from here a restart reads this prompt as possibly delivered and never resends it.
         if (!marked) { marked = true; this.persist(input.sessionName, attempt.attemptId, { delivery: "pending", sends: attempt.sends }); }
@@ -2804,7 +2803,7 @@ export class ClaudeCompactionEnforcer {
     const writeAttempted = prep?.inputPhase === "attempted" || prep?.inputPhase === "written" || prep?.sent === true;
     // `not_reached` is a positive pre-input result: a guard refusal before any write, such as a draft hold.
     const notSent = !writeAttempted && (prep?.outcome === "retained" || prep?.inputPhase === "not_reached"
-      || ["preparation_stopped", OCCUPANT_UNREAD, "terminal_policy_refused", "terminal_policy_unavailable", "target_needs_input", "session_missing", "typing_guard_enabled", "mid_work", "tmux_unavailable"].includes(prep?.reason ?? "")
+      || ["preparation_stopped", "terminal_policy_refused", "terminal_policy_unavailable", "target_needs_input", "session_missing", "typing_guard_enabled", "mid_work", "tmux_unavailable"].includes(prep?.reason ?? "")
       || (prep?.sent === false && ["target_runtime_not_running", "target_runtime_unverified", "target_runtime_conflict", "transport_unavailable"].includes(prep.reason ?? "")));
     // Record this attempt's effect even if cancellation/retry happened during the await.
     // Neither a failed response nor its loss proves no paste/Enter. Never replay uncertainty.
@@ -2833,8 +2832,7 @@ export class ClaudeCompactionEnforcer {
       this.checkAttemptPolicy(input, attempt);
       if (this.pendingPreCompactPrep.get(input.sessionName) !== attempt || attempt.status !== "waiting" || attempt.controller.signal.aborted)
         throw new DeliveryGuardError(attempt.reason ?? "preparation_stopped", "Compaction preparation ended; no further input is authorized.");
-      if (this.occupantUnread(input.sessionName, attempt))
-        throw new DeliveryGuardError(OCCUPANT_UNREAD, "This attempt's occupant can't be told from the seat's now; /compact was not submitted.");
+
       if (!skipMap && !this.mapReady(attempt, true)) throw new DeliveryGuardError("preparation_incomplete", "This attempt's restore map is incomplete; /compact was not submitted.");
     };
     // Asked before any of /compact is written, never between its paste and its Enter: withholding the Enter then would
@@ -2862,6 +2860,7 @@ export class ClaudeCompactionEnforcer {
     const beforeWrite = () => {
       check();
       if (!pasted) checkNotCompacted();
+      if (!marked) this.reportOccupantUnread(input.sessionName, attempt, "compact");
       if (!marked) {
         marked = true; attempt.compactInFlight = true;
         // #3389: the write's start, before it: a seat that compacts at once reports a time no earlier than this.
@@ -2917,10 +2916,6 @@ export class ClaudeCompactionEnforcer {
       // Explicit global draft refusal is reported by the idle preflight, before a draft_* input exception.
       const policyDraftHold = result.reason === "target_needs_input" && result.activity?.reason === "prompt_draft"
         && result.activity.evidenceSource === "pane_heuristic" && (result.heldInputBox === "typed" || result.heldInputBox === "typed-with-suggestion");
-      // An occupant that can't be told now keeps the attempt armed for a later poll, as reconciliation does.
-      if (notSent && result.reason === OCCUPANT_UNREAD && !compactedOnItsOwn && this.pendingPreCompactPrep.get(input.sessionName) === attempt) {
-        return { ok: false, reason: "waiting_for_idle", deferredBy: { reason: OCCUPANT_UNREAD } };
-      }
       const windowReason = policyDraftHold ? "draft_input_busy" : result.reason;
       if (notSent && typeof windowReason === "string" && HOLD_REASONS.has(windowReason) && this.holdPrepared(input.sessionName, attempt, windowReason)) {
         return { ok: false, reason: PREPARED_AWAITING_WINDOW };

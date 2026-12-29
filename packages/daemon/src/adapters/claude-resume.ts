@@ -494,7 +494,8 @@ export class ClaudeResumeAdapter {
       code: "attention_required",
       message: `Claude resume could not be verified; launch retained: ${finalProbe.detail}`,
       evidence: finalContent.split("\n").slice(-12).join("\n"),
-      resumeUnproven: true,
+      // A known gate (workspace trust, a project MCP server's approval) waits on the person: attention, not an unproven resume.
+      ...(finalProbe.code !== "trust_gate" && finalProbe.code !== "mcp_gate" ? { resumeUnproven: true as const } : {}),
     };
   }
 }

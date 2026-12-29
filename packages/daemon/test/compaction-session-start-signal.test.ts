@@ -343,20 +343,17 @@ it('owed steps whose occupant relation can\'t be read are kept, not ended as rep
   expect(ended.mock.calls.map(([end]) => end.reason)).not.toContain('occupant_replaced');
 });
 
-// An attempt kept while its occupant relation can't be read is kept for a later poll to decide, and none of its input is
-// written meanwhile: it may belong to an earlier occupant. Once the relation reads as the same occupant, /compact goes once.
-it('an attempt whose occupant relation can\'t be read writes no /compact until it reads, then once', async () => {
+// An attempt whose occupant relation can't be read is kept (only a known replacement ends it), and its input still goes:
+// unknown is not evidence of another occupant. The delivery is reported, once per write.
+it('an attempt whose occupant relation can\'t be read still delivers its /compact once, and says so', async () => {
   const f = fixture();
-  let readable = false;
-  const e = f.daemon({sameOccupantByAdoption: () => (readable ? true : null)});
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const e = f.daemon({sameOccupantByAdoption: () => null});
   await e.maybeAutoCompact(high); completeMap(e);
   f.generation('generation-two');
-  await e.maybeAutoCompact(high); await tick(e); e.reconcilePreparations();
-  expect(compacts(f)).toHaveLength(0);
-  expect(e.getPreparationState(seat)).not.toBeNull();
-  readable = true;
   await e.maybeAutoCompact(high);
   expect(compacts(f)).toHaveLength(1);
+  expect(warn.mock.calls.filter(([m]) => String(m).includes("occupant relation can't be read"))).toHaveLength(1);
 });
 
 it('a restart while the steps wait keeps the wait: nothing goes early, the bound runs from the original write, and a report releases them', async () => {
