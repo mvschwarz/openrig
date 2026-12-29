@@ -271,12 +271,12 @@ cited here by number with the code that carries them):
   `.yaml`/`.yml`/`.rigbundle`/`.rigtopology` extension is a rig name
   (`packages/daemon/src/domain/up-command-router.ts:49–50`). Unless
   `--existing` is given, the CLI checks the spec library first
-  (`packages/cli/src/commands/up.ts:429–466`): a library name launches that
+  (`packages/cli/src/commands/up.ts:433–470`): a library name launches that
   spec fresh, and names any archived rig of that name with the way to bring
-  it back instead (`up.ts:455–461`); a name that matches both an active rig
-  and a library spec is refused as ambiguous (`up.ts:444`). When
+  it back instead (`up.ts:459–465`); a name that matches both an active rig
+  and a library spec is refused as ambiguous (`up.ts:448`). When
   `first-project` resolves to the built-in `starter` spec, these checks also
-  apply to `starter` (`up.ts:440`). The daemon gives MCP `rig_up` and other
+  apply to `starter` (`up.ts:444`). The daemon gives MCP `rig_up` and other
   HTTP callers the same library answer
   (`packages/daemon/src/routes/up.ts:252–264`). Any other name restores the
   rig of that name: the daemon prefers an active one
