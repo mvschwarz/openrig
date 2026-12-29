@@ -63,11 +63,20 @@ const UNKNOWN_SENDER_HELD_NOTICE = UNKNOWN_SENDER_NOTICE.replace(/^Delivered/, "
 const KERNEL_RIG = "kernel";
 
 /** An unsigned send to one agent seat on a team: how a person's own agent, with no address OpenRig issued it, hands its team
- *  the goal. A message creates no task and no return route, so the seat's questions can't come back to that conversation.
+ *  the goal. A message creates no task and no return route, so the seat's questions can't come back to that conversation. From
+ *  a plain shell with a default person, the message names that person as its default return route, and this notice says so.
  *  The queue create that carries one also signs the work, with the address it issues. Chosen from who sent it and where it
  *  went, never from the message's text; the transport's own result is reported as it is. */
-function unroutedHandoverNotice(seat: string): string {
-  return `This message carries no sender identity, so ${seat} has no way of knowing who sent it, and it created no queue task and no return route, so ${seat} can't send its questions back to this conversation. If you're handing ${seat} work, record the same goal as a queue task, which also signs it: \`rig queue create --destination ${seat} --return-route auto --summary "<the goal in a sentence>" --body-file <file>\`. Say in the body that it's the goal you just sent, so ${seat} takes it as the same work, not a second assignment. OpenRig prints the address it issues this conversation: use it for this work from then on.`;
+function unroutedHandoverNotice(seat: string, fallback: { route?: string; noRoute?: string } = {}): string {
+  const record = `record the same goal as a queue task, which also signs it: \`rig queue create --destination ${seat} --return-route auto --summary "<the goal in a sentence>" --body-file <file>\`. Say in the body that it's the goal you just sent, so ${seat} takes it as the same work, not a second assignment. OpenRig prints the address it issues this conversation: use it for this work from then on.`;
+  // From a plain shell with a default person, the message names that person as its default return route (send.ts).
+  if (fallback.route) {
+    return `This message carries no sender identity, so ${seat} has no way of knowing who sent it, and it created no queue task. Its default return route is ${fallback.route}, the receiving daemon's default person: the message tells ${seat} to ask there, so ${seat}'s questions go to ${fallback.route}'s Needs you and the answers come back to ${seat}. The route only carries questions and answers; it approves nothing. To track this as work answered in this conversation instead, ${record}`;
+  }
+  const none = fallback.noRoute
+    ? ` No return route is attached: ${fallback.noRoute.replace(/\.$/, "")}. To give sends from a plain shell one, register yourself, \`rig gateway human add <your id> --display-name "<your name>" --delivery-class <A|B|C|D>\`, or choose the default person, \`rig gateway default <id>\`.`
+    : "";
+  return `This message carries no sender identity, so ${seat} has no way of knowing who sent it, and it created no queue task and no return route, so ${seat} can't send its questions back to this conversation.${none} If you're handing ${seat} work, ${record}`;
 }
 
 /** The same send relayed from another host (`rig send --host`, MCP `rig_send` with a host). A queue task created from there
@@ -118,6 +127,11 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       /** Set by a client that relayed this send from another host (`rig send --host`, MCP `rig_send` with a host): the
        *  caller's conversation isn't on this host. It changes only the unsigned-sender notice below. */
       fromAnotherHost?: boolean;
+      /** Set by `rig send` from a plain shell on this machine: its default person (`<id>@external`), which the message names as
+       *  its default return route (the envelope's reply line). Or, with none, why (noDefaultReturnRoute). Each changes only the
+       *  unsigned-sender notice below; neither is a sender or a queue route, and neither approves anything. */
+      defaultReturnRoute?: string;
+      noDefaultReturnRoute?: string;
       /** A registered machine whose seat this send is for (Talk): this daemon sends it there as `rig send --host` would.
        *  Absent, or naming this machine, it's an ordinary local send. */
       host?: string;
@@ -424,7 +438,9 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       };
       const relayed = body.fromAnotherHost === true;
       const notice = only && only.rigName !== KERNEL_RIG && message && !terminal(only.sessionName)
-        ? (relayed ? crossHostUnroutedNotice : unroutedHandoverNotice)(only.sessionName)
+        ? relayed ? crossHostUnroutedNotice(only.sessionName) : unroutedHandoverNotice(only.sessionName, {
+          ...(typeof body.defaultReturnRoute === "string" && body.defaultReturnRoute.trim() ? { route: body.defaultReturnRoute.trim() } : {}),
+          ...(typeof body.noDefaultReturnRoute === "string" && body.noDefaultReturnRoute.trim() ? { noRoute: body.noDefaultReturnRoute.trim() } : {}) })
         : relayed ? UNKNOWN_SENDER_RELAYED_NOTICE : UNKNOWN_SENDER_NOTICE;
       result.warning = result.warning ? `${result.warning} ${notice}` : notice;
     }

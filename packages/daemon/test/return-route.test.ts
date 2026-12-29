@@ -743,7 +743,13 @@ describe("first-user return route", () => {
       expect(body).toContain("rig capture 'dev review@starter'");
       expect(body).toContain(`rig send 'dev review@starter' "<key>" --dangerously-interact --reason 'task ${relayId}: <their words>'`);
       expect(body).toContain(`OPENRIG_SESSION_NAME='front@kernel' rig queue claim '${relayId}'`);
-      expect(body).toContain("--resolution '<their words>'");
+      expect(body).toContain(`OPENRIG_SESSION_NAME='front@kernel' rig queue update '${relayId}' --state done --closure-reason no-follow-on --resolution-file <that file>`);
+      expect(body).toContain("write their words to a file exactly as they gave them (not through a shell)");
+      // A seat kept across an upgrade can still run a rig from before --resolution-file, so the task names the single-quoted
+      // form for that rig, after the file form, without a ready-made command to copy.
+      expect(body).toContain("The file is read as written, so nothing in their words is run or changed. If that rig has no "
+        + "--resolution-file, use --resolution with their words in single quotes instead, writing each ' in them as '\\''.");
+      expect(body).not.toContain("--resolution '<their words>'");
       expect(body).toContain("writing each ' in them as '\\''");
       // Following that rule, words with an apostrophe, a dollar sign and a backtick reach the command unchanged.
       const words = "yes, but it's $HOME and `date` only";

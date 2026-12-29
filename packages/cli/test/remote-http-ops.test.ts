@@ -21,8 +21,8 @@ function mockClient(responses: Record<string, { status: number; data: unknown }>
   } as unknown as DaemonClient & { _calls: typeof calls };
 }
 
-function mockRegistry(hosts: Array<Record<string, unknown>>) {
-  return () => ({ ok: true as const, registry: { hosts } });
+function mockRegistry(hosts: Array<Record<string, unknown>>, reverseHosts?: Array<Record<string, unknown>>) {
+  return () => ({ ok: true as const, registry: reverseHosts ? { hosts, reverseHosts } : { hosts } });
 }
 
 async function captureLogs(fn: () => Promise<void>): Promise<{ stdout: string[]; stderr: string[]; exitCode: number | undefined }> {
@@ -389,6 +389,78 @@ describe("rig whoami --all-hosts fan-out", () => {
     });
     expect(stderr.some((s) => s.includes("unknown host ids"))).toBe(true);
     expect(exitCode).toBe(1);
+  });
+
+  it("includes dial-home (transport: reverse) hosts in --all-hosts and --hosts via the local daemon relay", async () => {
+    vi.stubEnv("HOST_B_TOKEN", "remote-tok");
+    vi.stubEnv("OPENRIG_URL", "http://127.0.0.1:7433");
+    vi.stubEnv("OPENRIG_AUTH_BEARER_TOKEN", "home-operator");
+    vi.stubEnv("OPENRIG_HEADERS_FILE", "");
+    const seenBaseUrls: string[] = [];
+    const seenAuthByUrl = new Map<string, string | undefined>();
+    const clientFactory = (baseUrl?: string) => {
+      const url = baseUrl ?? "";
+      seenBaseUrls.push(url);
+      const isReverse = url.includes("/api/hosts/mini/via");
+      const c = mockClient({
+        "/api/info": { status: 200, data: { installRoot: isReverse ? "/opt/mini" : "/opt/vps" } },
+        "/api/ps": { status: 200, data: [{ rigId: isReverse ? "r-mini" : "r-vps", name: isReverse ? "mini-rig" : "vps-rig" }] },
+      });
+      const origGet = c.get;
+      c.get = async <T>(p: string, opts?: { headers?: Record<string, string>; timeoutMs?: number }) => {
+        seenAuthByUrl.set(url, opts?.headers?.Authorization);
+        return origGet<T>(p, opts);
+      };
+      return c;
+    };
+    const { whoamiCommand } = await import("../src/commands/whoami.js");
+    const makeProg = () => {
+      const prog = new Command();
+      prog.exitOverride();
+      prog.addCommand(whoamiCommand({
+        lifecycleDeps: {} as any,
+        clientFactory,
+        hostRegistryLoader: mockRegistry(
+          [
+            { id: "host-a", transport: "http", url: "http://a:7433", bearer_env: "HOST_B_TOKEN" },
+            { id: "ssh-only", transport: "ssh", target: "vm.local" },
+          ],
+          [
+            { id: "mini", transport: "reverse", bearer_file: "/h/secrets/host-mini.token" },
+          ],
+        ),
+      } as any));
+      return prog;
+    };
+
+    const all = await captureLogs(async () => {
+      await makeProg().parseAsync(["node", "rig", "whoami", "--all-hosts", "--json"]);
+    });
+    expect(all.exitCode).toBeUndefined();
+    const allParsed = JSON.parse(all.stdout.join(""));
+    expect(allParsed.hosts.map((h: { host: string }) => h.host)).toEqual(["host-a", "mini"]);
+    expect(allParsed.hosts[1]).toMatchObject({
+      host: "mini",
+      ok: true,
+      identity: {
+        url: "http://127.0.0.1:7433/api/hosts/mini/via",
+        installRoot: "/opt/mini",
+        rigs: [{ id: "r-mini", name: "mini-rig" }],
+      },
+    });
+    expect(seenBaseUrls).toContain("http://127.0.0.1:7433/api/hosts/mini/via");
+    expect(seenAuthByUrl.get("http://127.0.0.1:7433/api/hosts/mini/via")).toBe("Bearer home-operator");
+
+    seenBaseUrls.length = 0;
+    const onlyMini = await captureLogs(async () => {
+      await makeProg().parseAsync(["node", "rig", "whoami", "--hosts", "mini", "--json"]);
+    });
+    expect(onlyMini.exitCode).toBeUndefined();
+    expect(onlyMini.stderr).toEqual([]);
+    const miniParsed = JSON.parse(onlyMini.stdout.join(""));
+    expect(miniParsed.hosts).toHaveLength(1);
+    expect(miniParsed.hosts[0]).toMatchObject({ host: "mini", ok: true, identity: { installRoot: "/opt/mini" } });
+    expect(seenBaseUrls).toEqual(["http://127.0.0.1:7433/api/hosts/mini/via"]);
   });
 });
 

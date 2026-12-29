@@ -889,6 +889,7 @@ describe("transport routes", () => {
         tmuxAdapter: tmux,
         sleep,
         waitForIdlePollMs: 1,
+        monotonicNow: () => Date.now(),
       });
       const app = createApp({ sessionTransport: transport });
 
