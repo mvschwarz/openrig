@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type Database from "better-sqlite3";
-import { ExternalInstallExecutor, type TaggedAction } from "../src/domain/external-install-executor.js";
+import { ExternalInstallExecutor, INSTALL_STDOUT_JOURNAL_MAX_BYTES, type TaggedAction } from "../src/domain/external-install-executor.js";
 import type { ExternalInstallAction } from "../src/domain/external-install-planner.js";
 import type { ExecFn } from "../src/adapters/tmux.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
@@ -64,6 +64,34 @@ describe("ExternalInstallExecutor", () => {
     const result = summary.completed[0]!;
     expect(result.stdout).toBe("ok");
     expect(result.durationMs).toBeGreaterThanOrEqual(0);
+  });
+
+  it("caps journaled installer stdout at the journal byte ceiling", async () => {
+    seedBootstrapRun(db, "bs-cap");
+    const oversized = "x".repeat(INSTALL_STDOUT_JOURNAL_MAX_BYTES + 4096);
+    const exec = vi.fn(async () => oversized) as unknown as ExecFn;
+    const executor = new ExternalInstallExecutor({ exec, db });
+
+    const summary = await executor.execute("bs-cap", [
+      { action: makeAction({ requirementName: "verbose-tool" }), approved: true },
+    ]);
+
+    expect(summary.completed).toHaveLength(1);
+    expect(Buffer.byteLength(summary.completed[0]!.stdout!, "utf8")).toBe(INSTALL_STDOUT_JOURNAL_MAX_BYTES);
+  });
+
+  it("caps journaled failure diagnostics at the journal byte ceiling", async () => {
+    seedBootstrapRun(db, "bs-failcap");
+    const oversized = "z".repeat(INSTALL_STDOUT_JOURNAL_MAX_BYTES + 4096);
+    const exec = vi.fn(async () => { throw new Error(oversized); }) as unknown as ExecFn;
+    const executor = new ExternalInstallExecutor({ exec, db });
+
+    const summary = await executor.execute("bs-failcap", [
+      { action: makeAction({ requirementName: "noisy-failure" }), approved: true },
+    ]);
+
+    expect(summary.failed).toHaveLength(1);
+    expect(Buffer.byteLength(summary.failed[0]!.errorMessage!, "utf8")).toBe(INSTALL_STDOUT_JOURNAL_MAX_BYTES);
   });
 
   // T3: Failure journaled with errorMessage, status='failed'
