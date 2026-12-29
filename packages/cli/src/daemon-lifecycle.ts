@@ -326,7 +326,7 @@ export function statusGuardMessage(status: DaemonStatus): DaemonNotRunningError 
 /** B8-1b — THE precheck chokepoint: returns true when the command should make its real request
  *  ({@link daemonMayAnswer}); otherwise prints the epistemic-matched 3-part (+ the wrong-home sibling
  *  hint when present), sets exit 1, returns false. Replaces the ~55 hand-rolled verbatim guards. */
-export function daemonStatusGuard(status: DaemonStatus, opts?: { json?: boolean }): boolean {
+export function daemonStatusGuard(status: DaemonStatus, opts?: { json?: boolean; retry?: string }): boolean {
   if (daemonMayAnswer(status)) return true;
   printStatusGuard(status, opts);
   process.exitCode = 1;
@@ -344,8 +344,12 @@ export function statusGuardCode(status: DaemonStatus): "daemon_not_running" | "d
 
 /** The guard's words for a daemon that can't answer, without failing the command: for one that goes on anyway, as
  *  `rig mcp serve` over stdio does when an app starts it before the daemon. */
-export function printStatusGuard(status: DaemonStatus, opts?: { json?: boolean }): void {
-  const err = statusGuardMessage(status);
+export function printStatusGuard(status: DaemonStatus, opts?: { json?: boolean; retry?: string }): void {
+  const base = statusGuardMessage(status);
+  // retry: the command a person runs again once the daemon is up ("rig ui open"): the plain next step for a stopped daemon, rather
+  // than the general one (a person who just set up by hand has nothing for rig up to start yet).
+  const err = opts?.retry && (status.state === "stopped" || status.state === "stale")
+    ? { ...base, action: `Start it with 'rig daemon start', then run '${opts.retry}' again.` } : base;
   if (opts?.json) {
     // The transport errors' shape (#4101), with `message` as in every other CLI error: a script branches on `code`.
     console.log(JSON.stringify({ ok: false, error: { code: statusGuardCode(status), outcome: "not_delivered", message: err.fact, ...err } }));

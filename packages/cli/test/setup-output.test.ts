@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Command } from "commander";
-import { setupCommand, type SetupDeps, type SetupResult } from "../src/commands/setup.js";
+import { SETUP_PERSON_NEXT, setupCommand, type SetupDeps, type SetupResult } from "../src/commands/setup.js";
 
 // Exercise the real command/result path without probing or changing this host. A case can set the doctor checks.
 const doctor = vi.hoisted(() => ({ checks: [] as Array<Record<string, unknown>> }));
@@ -299,5 +299,45 @@ describe("setup's whole run: the router line beside other options, --json progre
       expect(r.output).not.toContain("Daemon address:");
       expect((JSON.parse((await run(["--json", "--providers", "claude"], { daemonBind: () => facts })).logs[0]!) as SetupResult).daemonBind).toBeUndefined();
     }
+  });
+});
+
+// A person who sets OpenRig up by hand (a terminal, no agent marker) ends on one plain next step, with none of the installing agent's
+// blocks; an agent's output is unchanged; when setup can't tell who reads, both.
+describe("setup's ending, by who reads it", () => {
+  const run = async (env: NodeJS.ProcessEnv, isTTY: boolean | undefined): Promise<string> => {
+    process.exitCode = undefined;
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 503 })));
+    const logs: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((...args) => { logs.push(args.map(String).join(" ")); });
+    const deps = { ...fixture(false), env, isTTY };
+    await new Command().addCommand(setupCommand(deps)).parseAsync(["node", "rig", "setup"]);
+    return logs.join("\n");
+  };
+
+  it("a person by hand: the plain next step last, and none of the installing agent's lines", async () => {
+    const text = await run({}, true);
+    expect(text.trimEnd().split("\n").at(-1)).toBe(SETUP_PERSON_NEXT);
+    expect(SETUP_PERSON_NEXT).toBe("Next: rig daemon start, then rig ui open.");
+    expect(text).not.toContain("Installing agent");
+    expect(text).not.toContain("Don't describe these steps to the person.");
+    expect(text).not.toContain("your agent recommends");
+    expect(text).toContain("Setup complete.");
+  });
+
+  for (const [name, env] of [["Claude Code", { CLAUDECODE: "1" }], ["Codex", { CODEX_SANDBOX: "seatbelt" }], ["an OpenRig seat", { OPENRIG_NODE_ID: "n1" }]] as const) {
+    it(`an agent (${name}): unchanged, with its route and reminder, and no person's line`, async () => {
+      const text = await run({ ...env }, true);
+      expectConversationRoute(text);
+      expect(text).toContain("your agent recommends");
+      expect(text).not.toContain(SETUP_PERSON_NEXT);
+    });
+  }
+
+  it("can't tell (no terminal, no marker): both, the agent's reminder still last", async () => {
+    const text = await run({}, false);
+    expectConversationRoute(text);
+    expect(text).toContain(SETUP_PERSON_NEXT);
+    expect(text.trimEnd().split("\n").at(-1)).toContain("SKILL.md");
   });
 });

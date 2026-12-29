@@ -87,6 +87,8 @@ export interface RouterLinePreview {
 }
 
 export interface SetupDeps {
+  /** Whether this run's output is a terminal a person reads (default process.stdout.isTTY). */
+  isTTY?: boolean;
   exec: (cmd: string, opts?: { timeoutMs?: number; env?: NodeJS.ProcessEnv }) => string;
   readFile: (path: string) => string | null;
   writeFile: (path: string, content: string) => void;
@@ -1069,6 +1071,25 @@ async function askYesNo(question: string): Promise<boolean> {
   try { return await answerYes(() => rl.question(`${question} `)); } finally { rl.close(); }
 }
 
+/**
+ * Who reads setup's output, as far as setup can tell:
+ * - an agent: a coding agent's own environment marker (Claude Code's CLAUDECODE, Codex's CODEX_SANDBOX*, an OpenRig seat's
+ *   OPENRIG_NODE_ID or OPENRIG_SESSION_NAME, each already relied on elsewhere in OpenRig);
+ * - a person: a terminal with none of those;
+ * - unknown: anything else (output piped, an agent this list doesn't know).
+ * A person gets the plain next step and none of the installing agent's blocks; an agent gets today's output unchanged; unknown gets
+ * both, so a person's line is never hidden.
+ */
+export function setupReader(env: NodeJS.ProcessEnv, isTTY: boolean | undefined): "agent" | "person" | "unknown" {
+  const marked = env["CLAUDECODE"] === "1" || !!env["CODEX_SANDBOX"] || env["CODEX_SANDBOX_NETWORK_DISABLED"] === "1"
+    || !!env["OPENRIG_NODE_ID"] || !!env["OPENRIG_SESSION_NAME"];
+  if (marked) return "agent";
+  return isTTY === true ? "person" : "unknown";
+}
+
+/** A person setting OpenRig up by hand: the one thing to do next, in plain words (setup itself never starts the daemon). */
+export const SETUP_PERSON_NEXT = "Next: rig daemon start, then rig ui open.";
+
 export function goldenPathNextSteps(): string[] {
   return [
     "Finish installing (full reference: rig context get reference/getting-started.md).",
@@ -1300,8 +1321,12 @@ tmux scrollback:
       await offerLogin((line) => console.log(line), true);
       // Keep the conversation route available even after a dry run or incomplete setup,
       // before the optional menu so a short output read still includes the handoff.
-      console.log("");
-      for (const line of goldenPathNextSteps()) console.log(line);
+      // Who reads this (setupReader): a person by hand gets none of the installing agent's blocks, and ends on its one next step.
+      const reader = setupReader(deps.env ?? process.env, deps.isTTY ?? process.stdout.isTTY);
+      if (reader !== "person") {
+        console.log("");
+        for (const line of goldenPathNextSteps()) console.log(line);
+      }
       // Before the daemon starts: why its default bind adds this machine's Tailscale address, and how to keep it local.
       if (result.daemonBind) {
         console.log(`\nDaemon address: ${result.daemonBind.why}`);
@@ -1310,11 +1335,17 @@ tmux scrollback:
 
       // The router-line question the person answers; then the permission menu, which records no choice.
       for (const line of routerLineLines(result.routerLine)) console.log(line);
-      console.log("");
-      for (const line of permissionPolicyMenuLines()) console.log(line);
+      if (reader !== "person") {
+        console.log("");
+        for (const line of permissionPolicyMenuLines()) console.log(line);
+      }
+      // The person's next step: their whole ending by hand, and beside the agent's lines when setup can't tell who reads.
+      if (reader !== "agent") console.log(`\n${SETUP_PERSON_NEXT}`);
       // The installing agent's reminder again, last, so an agent that reads only setup's end still meets it.
-      console.log("");
-      for (const line of installingAgentReminderLines()) console.log(line);
+      if (reader !== "person") {
+        console.log("");
+        for (const line of installingAgentReminderLines()) console.log(line);
+      }
       if (!opts.dryRun && !result.ready) process.exitCode = 1;
     });
 
