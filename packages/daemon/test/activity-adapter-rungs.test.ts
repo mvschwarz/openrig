@@ -105,6 +105,18 @@ describe("S19 A5 — readClaudeSelfReportEvidence: the pid.json rung, undocument
     let reads = 0;
     const replaced = async () => [{ pid: 123, startedAt: reads++ === 0 ? started : "2026-12-29T02:00:00Z" }];
     expect(await claudeDialogHeldByCurrentProcess({ pid: 123, startedAt: started, census: replaced, owns })).toBe(false);
+    // The seat's verified identity moves to another process while a census runs: the report `owns` reads is that process's,
+    // while both censuses check the first, so the hold doesn't stand. The same identity throughout still holds.
+    const other = { pid: 456, startedAt: "2026-12-29T02:00:00Z" };
+    for (const moveAt of [1, 2]) {
+      let censuses = 0;
+      const census = async () => { censuses++; return [{ pid: 123, startedAt: started }, { pid: 456, startedAt: other.startedAt }]; };
+      const identity = () => (censuses >= moveAt ? other : { pid: 123, startedAt: started });
+      expect(await claudeDialogHeldByCurrentProcess({ pid: 123, startedAt: started, census, owns, identity })).toBe(false);
+    }
+    expect(await claudeDialogHeldByCurrentProcess({ pid: 123, startedAt: started, census: at(started), owns, identity: () => ({ pid: 123, startedAt: started }) })).toBe(true);
+    // Same PID, a different start: a different process.
+    expect(await claudeDialogHeldByCurrentProcess({ pid: 123, startedAt: started, census: at(started), owns, identity: () => ({ pid: 123, startedAt: other.startedAt }) })).toBe(false);
     // Unread, or no verified start: unknown delivers.
     expect(await claudeDialogHeldByCurrentProcess({ pid: 123, startedAt: started, census: async () => { throw new Error("EIO"); }, owns })).toBe(false);
     expect(await claudeDialogHeldByCurrentProcess({ pid: 123, startedAt: undefined, census: at(started), owns })).toBe(false);
@@ -274,8 +286,20 @@ describe("S19 A5 — production wiring: the sweep auto-declares, consults self-r
     svc.reportEvidence({ seatNodeId: SEAT, sessionName: NAME, rung: "needs-input-chrome", sourceId: "claude:chrome", seq: 1,
       observedAt: new Date(clock.now).toISOString(), needsInput: { count: 0, reason: null } });
     expect(svc.claudeDialogOwnsInput(SEAT, NAME)).toBe(false);
+    await svc.pollAllRunningTmuxSeats(db);
+    expect(svc.getSeatState(SEAT)!.needsInput.count).toBe(0);
     clock.now += 1_000; reportedAt = clock.now;
     expect(svc.claudeDialogOwnsInput(SEAT, NAME)).toBe(true);
+    // The seat's state agrees with the send gate: the later dialog report reads as needs-input, not the older clear read.
+    await svc.pollAllRunningTmuxSeats(db);
+    expect(svc.getSeatState(SEAT)!.needsInput.count).toBe(1);
+    expect(svc.getSeatState(SEAT)!.needsInput.reason).toBe("dialog owns input");
+    // A screen read newer than that report decides again.
+    clock.now += 1_000;
+    svc.reportEvidence({ seatNodeId: SEAT, sessionName: NAME, rung: "needs-input-chrome", sourceId: "claude:chrome", seq: 2,
+      observedAt: new Date(clock.now).toISOString(), needsInput: { count: 0, reason: null } });
+    await svc.pollAllRunningTmuxSeats(db);
+    expect(svc.getSeatState(SEAT)!.needsInput.count).toBe(0);
   });
 
   it("reader null (unreadable file) → SILENT fall to sampling, no error, honest idle", async () => {

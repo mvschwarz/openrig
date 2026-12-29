@@ -2191,9 +2191,15 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         // Bracketed by fresh process reads (a census that begins now) before and after: the verified PID still holds the
         // verdict's own start time, so a reused PID's leftover file can't hold a send.
         claudeDialogOwnsInput: (nodeId, sessionName) => {
-          const verdict = selfReportIdentities.getForNode(nodeId);
-          const pid = verifiedSelfReportPid(verdict, sessionName);
-          return claudeDialogHeldByCurrentProcess({ pid, startedAt: pid !== undefined ? verdict?.evidence.observedPidStartedAt ?? undefined : undefined,
+          // The PID and start the censuses check, read again after each: a verdict that moved to another process meanwhile
+          // means the report isn't the checked process's, so it holds nothing.
+          const identity = () => {
+            const verdict = selfReportIdentities.getForNode(nodeId);
+            const pid = verifiedSelfReportPid(verdict, sessionName);
+            return { pid, startedAt: pid !== undefined ? verdict?.evidence.observedPidStartedAt ?? undefined : undefined };
+          };
+          const { pid, startedAt } = identity();
+          return claudeDialogHeldByCurrentProcess({ pid, startedAt, identity,
             census: async () => (await readProcessTableCensusNow()).rows,
             owns: () => seatActivityService.claudeDialogOwnsInput(nodeId, sessionName) });
         },

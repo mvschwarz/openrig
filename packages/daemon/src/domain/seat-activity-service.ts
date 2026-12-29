@@ -1249,8 +1249,12 @@ export class SeatActivityService {
     const positive = (ev: typeof chrome) => (ev?.needsInput?.count ?? 0) > 0;
     const selfDialogAfterHook = selfOk && positive(selfEv) && !!hooksEv && !positive(hooksEv)
       && Date.parse(selfEv!.observedAt) > Date.parse(hooksEv.observedAt ?? "");
+    // The same for a screen read that found nothing asked: a dialog reported after it decides, as the send gate's question
+    // (claudeDialogOwnsInput) already holds. A positive read, or a clear one newer than the report, still decides.
+    const selfDialogAfterChrome = selfOk && positive(selfEv) && chromeOk && !positive(chrome)
+      && Date.parse(selfEv!.observedAt) > Date.parse(chrome!.observedAt ?? "");
     const decider =
-      chromeOk ? chrome
+      chromeOk && !selfDialogAfterChrome ? chrome
         : hooksOk && !selfDialogAfterHook ? hooksEv
           : selfOk ? selfEv
             : null;

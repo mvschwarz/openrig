@@ -16,7 +16,8 @@ const border = "─────────────────────�
 const framed = (prompt: string) => ["● Done.", border, prompt, border, "⏵⏵ accept edits on (shift+tab to cycle) · ← for agents"].join("\n");
 const permission = "Do you want to proceed?\n❯ 1. Yes\n  2. No\nEnter to select · ↑/↓ to navigate · Esc to cancel";
 
-async function sendAfterHook(event: "Stop" | "UserPromptSubmit", pane: string, dialogOwnsInput?: boolean, cursor?: { x: number; y: number }) {
+async function sendAfterHook(event: "Stop" | "UserPromptSubmit", pane: string, dialogOwnsInput?: boolean, cursor?: { x: number; y: number },
+  bound?: { pane: string; screen: string }) {
   const db = createFullTestDb();
   try {
     const repo = new RigRepository(db), registry = new SessionRegistry(db), rig = repo.createRig("idle-dialog");
@@ -24,7 +25,7 @@ async function sendAfterHook(event: "Stop" | "UserPromptSubmit", pane: string, d
     const name = "worker-a@idle-dialog";
     const session = registry.registerSession(node.id, name);
     registry.updateStatus(session.id, "running");
-    registry.updateBinding(node.id, { tmuxSession: name });
+    registry.updateBinding(node.id, { tmuxSession: name, ...(bound ? { tmuxPane: bound.pane } : {}) });
     const generation = registry.currentOccupantTenure(node.id)!.generationUuid;
     const now = new Date("2026-11-11T03:40:00Z");
     const store = new AgentActivityStore({ db, eventBus: new EventBus(db), now: () => now,
@@ -35,7 +36,8 @@ async function sendAfterHook(event: "Stop" | "UserPromptSubmit", pane: string, d
     expect(store.recordHookEvent({ runtime: "claude-code", sessionName: name, hookEvent: event, generation,
       occurredAt: new Date(now.getTime() - 1_000).toISOString() }).ok).toBe(true);
     const paste = vi.fn(async () => ({ ok: true as const })), keys = vi.fn(async () => ({ ok: true as const }));
-    const capture = vi.fn(async () => pane);
+    // `pane` is what the session's active pane shows; a bound pane, when given, shows its own screen.
+    const capture = vi.fn(async (target: string) => (bound && target === bound.pane ? bound.screen : pane));
     const adapter = { hasSession: async () => true, probeSession: async () => ({ state: "present" as const }),
       getPaneCommand: async () => "claude", getPanePid: async () => null, listPanes: async () => [],
       ...(cursor ? { getPaneCursorPosition: async () => ({ ...cursor, width: 120, height: 40 }) } : {}),
@@ -74,6 +76,20 @@ describe("a fresh idle hook doesn't let a send type into a current Claude dialog
     const row = lines.findLastIndex((line) => line.startsWith("❯"));
     const sent = await sendAfterHook("Stop", "\x1b[0m" + lines.join("\n"), true, { x: 2, y: row });
     expect(sent.result.ok).toBe(true);
+  });
+
+  // The send goes to the bound pane, so that pane's screen decides: an input box in a sibling pane that happens to be active
+  // doesn't end the hold, and a sibling's shell doesn't keep a bound pane that shows its box held.
+  it("reads the bound pane, not the session's active sibling, for the input box that ends the hold", async () => {
+    const lines = readFileSync(join(import.meta.dirname, "fixtures/input-box/claude-code-2.1.296/openrig-seat-accept-edits-idle.txt"), "utf8")
+      .replace(/\n$/, "").split("\n");
+    const row = lines.findLastIndex((line) => line.startsWith("❯"));
+    const idle = "\x1b[0m" + lines.join("\n");
+    const held = await sendAfterHook("Stop", idle, true, { x: 2, y: row }, { pane: "%7", screen: settings });
+    expect(held.result).toMatchObject({ ok: false, reason: "target_needs_input" });
+    expect(held.paste).toBe(0);
+    const freed = await sendAfterHook("Stop", "$ ", true, { x: 2, y: row }, { pane: "%7", screen: idle });
+    expect(freed.result.ok).toBe(true);
   });
 
   it("without the seat's own report of a dialog, the same screen takes the send, as before", async () => {

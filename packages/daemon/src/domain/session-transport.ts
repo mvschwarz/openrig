@@ -5925,8 +5925,10 @@ export class SessionTransport {
     // Claude's input box recognised on screen is the hold's exit: no dialog covers it, whether or not Claude has rewritten its
     // status since the dialog closed (closing one fires no hook).
     if (input.runtime === "claude-code" && binding?.nodeId && await this.claudeDialogOwnsInput?.(binding.nodeId, input.sessionName)) {
-      const box = await this.capture(input.sessionName, { inputBox: true }).catch(() => null);
-      const shown = box?.ok ? box.inputBox?.status : undefined;
+      // The pane a send goes to: the bound pane when there's a binding (a sibling pane's box says nothing about it), else the session.
+      const target = binding?.pane ?? input.sessionName;
+      const box = await this.captureInputBox(target, "claude-code", { remainingMs: INPUT_BOX_READ_DEADLINE_MS }, target !== input.sessionName).catch(() => null);
+      const shown = box?.status;
       if (shown !== "empty" && shown !== "typed" && shown !== "likely-suggestion" && shown !== "typed-with-suggestion") {
         return { ...(hookActivity ?? { evidenceSource: "pane_heuristic" as const, evidence: null }), state: "needs_input",
           reason: "selection_prompt", sampledAt: now.toISOString(), evidence: "Claude reports a dialog owns its input" };

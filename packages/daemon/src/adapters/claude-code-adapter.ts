@@ -2328,6 +2328,9 @@ export async function claudeDialogHeldByCurrentProcess(input: {
   /** A census that begins now (readProcessTableCensusNow), not a shared read already in flight. */
   census: () => Promise<Array<{ pid: number; startedAt?: string }>>;
   owns: () => boolean;
+  /** The seat's verified identity as it stands now (the PID and start `owns` reads by). Read after each census: when it no
+   *  longer names this PID with this start, the report `owns` reads isn't the process the censuses checked, so nothing holds. */
+  identity?: () => { pid: number | undefined; startedAt: string | undefined };
   /** Each census's deadline: one that hasn't answered by then (or fails) counts as unread, so the send goes ahead. */
   censusTimeoutMs?: number;
 }): Promise<boolean> {
@@ -2346,8 +2349,14 @@ export async function claudeDialogHeldByCurrentProcess(input: {
       return !!row?.startedAt && Date.parse(row.startedAt) === Date.parse(startedAt);
     } finally { clearTimeout(timer); }
   };
-  // Bracketed: the verified process holds the PID before and after a fresh read of its report.
-  try { return await current() && input.owns() && await current(); } catch { return false; }
+  const same = () => {
+    if (!input.identity) return true;
+    const now = input.identity();
+    return now.pid === pid && !!now.startedAt && Date.parse(now.startedAt) === Date.parse(startedAt);
+  };
+  // Bracketed: the verified process holds the PID before and after a fresh read of its report, and the identity `owns` reads
+  // by is still that process after each wait.
+  try { return await current() && same() && input.owns() && await current() && same(); } catch { return false; }
 }
 
 /** Read the freshest self-report for `sessionName` as ladder evidence, or null.
