@@ -403,16 +403,18 @@ export const notesChangeRow = (i, notes, ctx) => {
   const k = keyOf(i), said = notes.get(`notes-undo:${k}`), href = ctx?.href ? ctx.href({ settings: { notes: true } }) : "/settings/notes";
   return html`<p class="muted nd-notes-change" data-notes-change=${k}>${said?.ok ? html`${NOTES_CHANGE_WORDS.undone} ` : html`${said ? html`${said.why} ` : nothing}<button class="btn ghost sm" type="button" data-notes-undo=${k} data-person=${i.notesChange.person} data-of=${i.notesChange.revision}>${NOTES_CHANGE_WORDS.undo}</button> `}<a class="or-link" href=${href}>${NOTES_CHANGE_WORDS.see}</a></p>`;
 };
-/** The pair shows on a card addressed to the person themselves, on this machine, where they can act; never on a link request, and never on
- *  a context repair OpenRig's context check asks about (its asks don't come from the notes, so "fewer like this" would change nothing). */
+/** The pair shows on a card addressed to the person themselves, on this machine, where they can act; never on a link request, never on
+ *  a context repair OpenRig's context check asks about (its asks don't come from the notes, so "fewer like this" would change nothing),
+ *  and never on a card asked in a conversation (its row is the conversation's, not the person's, so the feedback route refuses it). */
 export const canTeach = (/** @type {any} */ i, /** @type {any} */ data, /** @type {boolean} */ canAct) =>
-  !!canAct && data?.canWrite !== false && !linkRequestOf(i) && !i?.machine && i?.assignee?.kind === "you" && !i?.notesChange && !i?.contextRepair;
+  !!canAct && data?.canWrite !== false && !linkRequestOf(i) && !i?.machine && i?.assignee?.kind === "you" && !i?.notesChange && !i?.contextRepair
+  && i?.askedIn !== "conversation";
 /** The pair, or what came of a press: the noted line (a press that went through stays: it can't be taken back here), or why it wasn't
  *  recorded, with the pair still there to try again. @param {any} i @param {Map<string, any>} notes */
 export const teachRow = (i, notes) => {
   const k = keyOf(i), said = notes.get(`teach:${k}`);
   return html`<p class="muted nd-teach" data-teach=${k} title=${TEACH_WORDS.title}>${said?.ok ? TEACH_WORDS.noted(said.signal)
-    : html`${said ? html`${said.why} ` : nothing}<button class="or-link" type="button" data-signal="fewer" data-id=${k}>${TEACH_WORDS.fewer}</button> · <button class="or-link" type="button" data-signal="more" data-id=${k}>${TEACH_WORDS.more}</button>`}</p>`;
+    : html`${said?.why ? html`${said.why} ` : nothing}<button class="or-link" type="button" data-signal="fewer" data-id=${k} ?disabled=${!!said?.busy}>${TEACH_WORDS.fewer}</button> · <button class="or-link" type="button" data-signal="more" data-id=${k} ?disabled=${!!said?.busy}>${TEACH_WORDS.more}</button>`}</p>`;
 };
 const updateButtons = (i, size) => html`<button class="btn ghost ${size}" type="button" data-layer="later" data-id=${keyOf(i)}>Acknowledge</button><button class="btn ghost ${size}" type="button" data-layer="withdrawn" data-id=${keyOf(i)}>Hide</button>`;
 
@@ -1995,10 +1997,11 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // A recovery card's Dismiss: for everyone, until its cause changes. A refusal means the card has gone already; the read shows it.
       if (ds.dismissRecovery) { t.disabled = true; await writeApi("/api/places/needs/recovery-dismiss", { method: "POST", body: { id: ds.dismissRecovery } }); fresh(); ctx.refreshSidebar?.()?.catch?.(() => {}); ctx.go(location.pathname + location.search, { replace: true }); return; }
       // Undo an agent's change to the person's notes, from its update: What I bring you's own undo, by the revision the update names.
-      if (ds.notesUndo) { t.disabled = true; const res = await writeApi("/api/places/settings/notes/undo", { method: "POST", body: { person: ds.person, of: ds.of } }); t.disabled = false; notes.set(`notes-undo:${ds.notesUndo}`, res.ok === false ? { ok: false, why: res.why ?? "That wasn't undone." } : { ok: true }); draw(); return; }
+      if (ds.notesUndo) { t.disabled = true; const res = await writeApi("/api/places/settings/notes/undo", { method: "POST", body: { person: ds.person, of: ds.of } }); t.disabled = false; notes.set(`notes-undo:${ds.notesUndo}`, res.ok === false ? { ok: false, why: res.why ?? "That wasn't undone." } : { ok: true }); if (!signal.aborted) draw(); return; }
       // Fewer or More like this: one signal for the person's notes. The card stays as it is; the pair becomes the line saying it was noted.
-      // Both presses enable their button again once answered: after a failure the row keeps it (lit reuses the element) to try again.
-      if (ds.signal) { const it = find(ds.id); t.disabled = true; const res = await writeApi("/api/places/needs/feedback", { method: "POST", body: { id: it?.id ?? ds.id, signal: ds.signal, viewKey: viewOf(it) } }); t.disabled = false; notes.set(`teach:${ds.id}`, res.ok === false ? { ok: false, why: res.why ?? "That wasn't recorded." } : { ok: true, signal: ds.signal }); draw(); return; }
+      // One press at a time for the pair: both wait (busy) until it's answered, then the row says what came of it, or offers both again.
+      // Answered after the person left the page, it's kept and not drawn (the page's sidebar dimming would land on the next page).
+      if (ds.signal) { if (notes.get(`teach:${ds.id}`)?.busy) return; const it = find(ds.id); notes.set(`teach:${ds.id}`, { busy: true }); draw(); const res = await writeApi("/api/places/needs/feedback", { method: "POST", body: { id: it?.id ?? ds.id, signal: ds.signal, viewKey: viewOf(it) } }); notes.set(`teach:${ds.id}`, res.ok === false ? { ok: false, why: res.why ?? "That wasn't recorded." } : { ok: true, signal: ds.signal }); if (!signal.aborted) draw(); return; }
       if (ds.layer) { t.disabled = true; const res = await writeApi("/api/places/needs/layer", { method: "POST", body: { id: find(ds.id)?.id ?? ds.id, layer: ds.layer, viewKey: viewOf(find(ds.id)), ...(find(ds.id)?.machine ? { machine: find(ds.id).machine } : {}) } }); if (res.ok === false) notes.set(ds.id, { outcome: "refused", why: res.why }); await moved(t, ds.id, res); return; }
       if (ds.more) { const w = el.querySelector(`[data-wd="${CSS.escape(ds.more)}"]`); w.hidden = !w.hidden; t.setAttribute("aria-expanded", String(!w.hidden)); if (!w.hidden) w.querySelector("input")?.focus(); return; }
       if (ds.withdraw) { const reason = /** @type {HTMLInputElement | null} */ (el.querySelector(`input[data-reason="${CSS.escape(ds.withdraw)}"]`))?.value.trim(); t.disabled = true;

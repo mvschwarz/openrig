@@ -26,6 +26,8 @@ export const BRING_WORDS = Object.freeze({
   kindsOf: /** @type {Record<string, string>} */ ({ person: "their own edit", edit: "an edit", distill: "an update from what they did", undo: "an undo" }),
   undo: "Undo this change", undone: "Undone. Your notes are back as they were before it.",
   notTold: (/** @type {string} */ name) => `Saved, but ${name} couldn't be told just now. Tell them yourself.`,
+  // A save whose answer was lost but whose words are now the notes: it went through, and whether they were told isn't known.
+  toldUnknown: (/** @type {string} */ name) => `Saved, but Studio couldn't confirm ${name} was told. Tell them yourself if they should know.`,
   edit: "Edit", save: "Save", cancel: "Cancel", saving: "Saving…", saved: "Saved.",
   earlier: "Earlier versions", show: "Show", hide: "Hide",
   others: "Other people's notes", failed: "That didn't go through. Try again.",
@@ -42,6 +44,20 @@ const whoWords = (/** @type {any} */ change, /** @type {string | null} */ viewer
 
 /** What the page says after a change: its usual words, unless the person it was for couldn't be told of it (Core's told: false). */
 export const doneWords = (/** @type {any} */ r, /** @type {string} */ name, /** @type {string} */ done) => r?.told === false ? BRING_WORDS.notTold(name) : done;
+
+// What's typed in the notes, with the version it started from, kept in this tab as it's written, so Studio's update Reload (or any
+// reload) gives it back in Edit, from that version. Dropped on a save that went through, and on Cancel. Without storage, the page works
+// as before.
+export const NOTES_DRAFT_PREFIX = "openrig.notes.draft:";
+const draftStore = () => { try { return globalThis.sessionStorage ?? null; } catch { return null; } };
+const draftKey = (/** @type {string} */ id) => `${NOTES_DRAFT_PREFIX}${globalThis.location?.origin ?? ""}|${id}`;
+/** @returns {{ text: string, base: string } | null} */
+function readDraft(/** @type {string} */ id) {
+  try { const v = JSON.parse(draftStore()?.getItem(draftKey(id)) ?? "null"); return v && typeof v.text === "string" && typeof v.base === "string" ? { text: v.text, base: v.base } : null; }
+  catch { return null; }
+}
+const keepDraft = (/** @type {string} */ id, /** @type {string} */ text, /** @type {string} */ base) => { try { draftStore()?.setItem(draftKey(id), JSON.stringify({ text, base })); } catch { /* full or refused: the page still holds it */ } };
+const dropDraft = (/** @type {string} */ id) => { try { draftStore()?.removeItem(draftKey(id)); } catch { /* nothing kept */ } };
 
 /** The page. @param {any} d the server's answer @param {{ editing: boolean, busy: boolean, said: { text: string, bad?: boolean } | null, draft: string | null, base?: string, open: Set<string>, href: (id: string) => string }} st */
 export function bringTpl(d, st) {
@@ -63,7 +79,7 @@ export function bringTpl(d, st) {
     ${st.said ? html`<p class="sub" role=${st.said.bad ? "alert" : "status"} data-bring-said>${st.said.text}</p>` : nothing}
     ${newer ? html`<div class="card" style="padding:var(--or-space-3);margin-bottom:var(--or-space-2)" data-bring-newer><p class="sub">${BRING_WORDS.newer}</p><div style="white-space:pre-wrap">${n?.text || "—"}</div>
       <div class="row" style="margin-top:var(--or-space-2)"><button class="btn sec sm" type="button" data-bring-from-newer ?disabled=${st.busy}>${BRING_WORDS.fromNewer}</button><button class="btn ghost sm" type="button" data-bring-keep-mine ?disabled=${st.busy}>${BRING_WORDS.keepMine}</button></div></div>` : nothing}
-    ${st.editing ? html`<div class="card" style="padding:var(--or-space-3)"><textarea data-bring-text rows="14" maxlength="6144" style="width:100%;font:inherit" .value=${st.draft ?? n?.text ?? ""}></textarea>
+    ${st.editing ? html`<div class="card" style="padding:var(--or-space-3)"><textarea data-bring-text rows="14" maxlength="6144" style="width:100%;font:inherit" ?readonly=${st.busy} .value=${st.draft ?? n?.text ?? ""}></textarea>
       <div class="row" style="margin-top:var(--or-space-2)"><button class="btn pri sm" type="button" data-bring-save ?disabled=${st.busy || newer}>${st.busy ? BRING_WORDS.saving : BRING_WORDS.save}</button><button class="btn ghost sm" type="button" data-bring-cancel ?disabled=${st.busy}>${BRING_WORDS.cancel}</button></div></div>`
     : html`<div class="card" style="padding:var(--or-space-3);white-space:pre-wrap" data-bring-notes>${n?.text ? n.text : html`<span class="sub">${mine ? BRING_WORDS.empty : BRING_WORDS.emptyOf(p.name)}</span>`}</div>
       ${d.canEdit ? html`<div class="row" style="margin-top:var(--or-space-2)"><button class="btn sec sm" type="button" data-bring-edit>${BRING_WORDS.edit}</button></div>` : nothing}`}
@@ -84,30 +100,44 @@ export async function bringMain(el, route, ctx, signal) {
   /** @type {{ editing: boolean, busy: boolean, said: { text: string, bad?: boolean } | null, draft: string | null, base?: string, open: Set<string>, href: (id: string) => string }} */
   const st = { editing: false, busy: false, said: null, draft: null, base: undefined, open: new Set(), href: (id) => ctx.href({ settings: { notes: id } }) };
   const draw = () => { if (!signal.aborted) render(bringTpl(d, st), root); };
+  const who = String(d?.person?.id ?? "");
+  // A draft from before a reload: back in Edit with its words, from the version it started on (a newer one is shown first).
+  const kept = d?.ok && d.canEdit && who ? readDraft(who) : null;
+  if (kept) { st.editing = true; st.draft = kept.text; st.base = kept.base; }
+  const closed = () => { st.editing = false; st.draft = null; st.base = undefined; if (who) dropDraft(who); };
+  // Busy from the press until the notes are read back: the box is read-only and nothing else can be pressed, so no edit lands between
+  // the save and what it reads back.
   const send = async (/** @type {string} */ path, /** @type {any} */ body, /** @type {string} */ done) => {
     st.busy = true; draw();
     const r = await Promise.resolve(ctx.api(path, { method: "POST", body })).catch(() => null);
-    st.busy = false; if (signal.aborted) return;
-    if (r?.ok) { st.editing = false; st.draft = null; st.base = undefined; st.said = { text: doneWords(r, String(d?.person?.name ?? ""), done) }; d = await load(); if (signal.aborted) return; }
+    if (signal.aborted) return;
+    const name = String(d?.person?.name ?? "");
+    if (r?.ok) { closed(); st.said = { text: doneWords(r, name, done) }; d = await load(); if (signal.aborted) return; }
     else {
       const again = await load(); if (signal.aborted) return; if (again?.ok) d = again;
-      // A save Core never answered whose words are now the notes: it went through, so it's saved, not "changed since you started".
-      if (r?.unconfirmed && body?.text !== undefined && again?.ok && String(again.notes?.text ?? "").trimEnd() === String(body.text).trimEnd()) {
-        st.editing = false; st.draft = null; st.base = undefined; st.said = { text: done };
+      // A save Core never answered whose exact words are now the notes (Core keeps the text as sent): it went through. On someone else's
+      // notes, whether they were told isn't known (only Core's answer says), so the page says so.
+      if (r?.unconfirmed && body?.text !== undefined && again?.ok && String(again.notes?.text ?? "") === String(body.text)) {
+        closed(); st.said = { text: again.me?.id && again.me.id === again.person?.id ? done : BRING_WORDS.toldUnknown(name) };
       } else st.said = { text: String(r?.why || BRING_WORDS.failed), bad: true };
     }
-    draw();
+    st.busy = false; draw();
   };
+  root.addEventListener("input", (e) => {
+    const t = /** @type {any} */ (e.target);
+    if (!who || !st.editing || !t?.matches?.("[data-bring-text]")) return;
+    st.draft = String(t.value ?? ""); keepDraft(who, st.draft, st.base ?? d?.notes?.revision ?? "");
+  });
   root.addEventListener("click", (e) => {
     const t = /** @type {HTMLElement | null} */ (/** @type {HTMLElement} */ (e.target)?.closest?.("button"));
     if (!t || st.busy || !d?.ok) return;
     const ds = t.dataset;
     if ("bringEdit" in ds) { st.editing = true; st.said = null; st.base = d.notes?.revision ?? ""; draw(); /** @type {HTMLTextAreaElement | null} */ (root.querySelector("[data-bring-text]"))?.focus(); }
-    else if ("bringCancel" in ds) { st.editing = false; st.draft = null; st.base = undefined; st.said = null; draw(); }
+    else if ("bringCancel" in ds) { closed(); st.said = null; draw(); }
     // The newer version, taken: as the draft's start (its words replace the draft), or as what the draft now replaces (the person's own
     // words kept, saved over them on purpose).
-    else if ("bringFromNewer" in ds) { st.draft = d.notes?.text ?? ""; st.base = d.notes?.revision ?? ""; st.said = null; draw(); }
-    else if ("bringKeepMine" in ds) { st.draft = /** @type {HTMLTextAreaElement | null} */ (root.querySelector("[data-bring-text]"))?.value ?? st.draft; st.base = d.notes?.revision ?? ""; st.said = null; draw(); }
+    else if ("bringFromNewer" in ds) { st.draft = d.notes?.text ?? ""; st.base = d.notes?.revision ?? ""; st.said = null; keepDraft(who, st.draft, st.base); draw(); }
+    else if ("bringKeepMine" in ds) { st.draft = /** @type {HTMLTextAreaElement | null} */ (root.querySelector("[data-bring-text]"))?.value ?? st.draft; st.base = d.notes?.revision ?? ""; st.said = null; keepDraft(who, st.draft ?? "", st.base); draw(); }
     else if ("bringSave" in ds) {
       const text = /** @type {HTMLTextAreaElement | null} */ (root.querySelector("[data-bring-text]"))?.value ?? "";
       st.draft = text;   // kept if the save is refused (a newer version came in): the person's words stay in the box

@@ -79,3 +79,24 @@ test("a press that didn't go through says why and keeps its buttons to try again
   undo.set(`notes-undo:${i.id}`, { ok: true });
   assert.doesNotMatch(toHtml(notesChangeRow(i, undo, null)), /data-notes-undo=/);
 });
+
+// A conversation's card, both buttons while one press is out, and a press answered after leaving the page.
+test("never on a card asked in a conversation: its row is the conversation's, so a press could only be refused", () => {
+  assert.equal(canTeach({ ...mine, askedIn: "conversation" }, data, true), false);
+});
+
+test("while a press is out both buttons wait, and a press is ignored until it's answered", () => {
+  const notes = new Map([[`teach:${mine.id}`, { busy: true }]]);
+  const html = toHtml(teachRow(mine, notes));
+  assert.match(html, /data-signal="fewer"[^>]*disabled[^>]*>Fewer like this<\/button> · <button[^>]*data-signal="more"[^>]*disabled/);
+  const src = fs.readFileSync(new URL("../web/places/needs/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /if \(ds\.signal\) \{ if \(notes\.get\(`teach:\$\{ds\.id\}`\)\?\.busy\) return;/);
+});
+
+test("a More/Fewer or Undo answered after the person left Needs you is kept, never drawn over the next page", () => {
+  const src = fs.readFileSync(new URL("../web/places/needs/index.mjs", import.meta.url), "utf8");
+  for (const key of ["signal", "notesUndo"]) {
+    const line = src.split("\n").find((l) => l.trimStart().startsWith(`if (ds.${key}) {`)) ?? "";
+    assert.match(line, /if \(!signal\.aborted\) draw\(\); return; \}$/, key);
+  }
+});

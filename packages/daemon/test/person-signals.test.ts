@@ -159,6 +159,43 @@ describe("a person's signals", () => {
     expect(read.counts.answered).toBe(2);
   });
 
+  // A direct correction replaces the relayed answer it corrects, with a question or without one.
+  it("a relayed answer the person corrected directly is read as corrected, never as both", async () => {
+    const f = fixture();
+    const picked = await f.ask("Merge the release notes");
+    f.repo.writeRelayedAnswer({ qitemId: picked, actorSession: ASKER, nudge: false,
+      relay: { attributedTo: PERSON, channel: "slack", questionId: "q1", optionId: "yes", text: "Merge it" } });
+    f.repo.writeRelayedAnswer({ qitemId: picked, actorSession: PERSON, nudge: false, direct: { questionId: "q1", optionId: "no" } });
+    const plain = (await f.repo.create({ sourceSession: ASKER, destinationSession: PERSON, body: "b", summary: "When do we ship?", humanIntent: "decision",
+      evidenceRef: "/fixture", nudge: false })).qitemId;
+    f.repo.writeRelayedAnswer({ qitemId: plain, actorSession: ASKER, nudge: false, relay: { attributedTo: PERSON, channel: "slack", text: "Ship Friday" } });
+    f.repo.writeRelayedAnswer({ qitemId: plain, actorSession: PERSON, nudge: false, direct: { text: "Ship Monday" } });
+    const read = personSignals(f.db, "maya", { since: "2026-01-01T00:00:00.000Z", now: f.now });
+    if (!read.ok) throw new Error(read.error);
+    expect(read.cards.find((x) => x.title === "Merge the release notes")?.answer).toEqual({ choices: ["Not yet"] });
+    expect(read.cards.find((x) => x.title === "When do we ship?")?.answer).toEqual({ words: "Ship Monday" });
+  });
+
+  it("a context repair OpenRig's context check asks about teaches nothing: not read, not stale", async () => {
+    const f = fixture();
+    const repair = await f.ask("Fix the missing context", ["context-repair:0123456789abcdef"]);
+    f.age(repair, "2026-12-18T12:00:00.000Z");
+    const read = personSignals(f.db, "maya", { since: "2026-12-01T00:00:00.000Z", now: f.now });
+    if (!read.ok) throw new Error(read.error);
+    expect(read.cards.map((c) => c.title)).not.toContain("Fix the missing context");
+    expect(read.counts.stale).toBe(0);
+  });
+
+  it("a repeated signal answers with the first one's record and its time, writing nothing", async () => {
+    const f = fixture();
+    const card = await f.ask("Refund over $500");
+    const first = await f.contract.act({ verb: "feedback", qitemId: card, actorSession: PERSON, signal: "more" });
+    await new Promise((ok) => setTimeout(ok, 5));
+    const again = await f.contract.act({ verb: "feedback", qitemId: card, actorSession: PERSON, signal: "more" });
+    expect(again.actionId).toBe(first.actionId);
+    expect(again.auditedAt).toBe(first.auditedAt);
+  });
+
   it("an answer to an ask with no questions keeps the person's words", async () => {
     const f = fixture();
     const plain = (await f.repo.create({ sourceSession: ASKER, destinationSession: PERSON, body: "b", summary: "When should we ship?", humanIntent: "decision",

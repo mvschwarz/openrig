@@ -473,14 +473,16 @@ export class MissionControlWriteContract {
     input = this.asActor(input, null, source).input;
     const snapshot = snapshotQitem(source);
     const evaluatedAt = this.now().toISOString();
+    // The record's own time: this request's, or the first signal's when it's that one again (nothing is written).
+    let auditedAt = evaluatedAt;
     const words = typeof input.annotation === "string" && input.annotation.trim() ? input.annotation.trim().slice(0, 600) : null;
     let actionEntry: ReturnType<MissionControlActionLog["record"]> | null = null;
     const persistedEvents: PersistedEvent[] = [];
     this.db.transaction(() => {
       // One signal of a kind per person and card: a second tap (a reload shows the pair again) is the same signal, answered with the first.
-      const earlier = this.db.prepare(`SELECT action_id FROM mission_control_actions WHERE qitem_id = ? AND actor_session = ? AND action_verb = 'feedback'
-        AND json_extract(audit_notes_json, '$.signal') = ? ORDER BY acted_at LIMIT 1`).get(input.qitemId, input.actorSession, signal) as { action_id: string } | undefined;
-      if (earlier) { actionEntry = { actionId: earlier.action_id } as ReturnType<MissionControlActionLog["record"]>; return; }
+      const earlier = this.db.prepare(`SELECT action_id, acted_at FROM mission_control_actions WHERE qitem_id = ? AND actor_session = ? AND action_verb = 'feedback'
+        AND json_extract(audit_notes_json, '$.signal') = ? ORDER BY acted_at LIMIT 1`).get(input.qitemId, input.actorSession, signal) as { action_id: string; acted_at: string } | undefined;
+      if (earlier) { actionEntry = { actionId: earlier.action_id } as ReturnType<MissionControlActionLog["record"]>; auditedAt = earlier.acted_at; return; }
       actionEntry = this.actionLog.record({
         actionVerb: "feedback", qitemId: input.qitemId, actorSession: input.actorSession, actedAt: evaluatedAt,
         beforeState: snapshot, afterState: snapshot, annotation: words, auditNotes: { ...(input.auditNotes ?? {}), signal },
@@ -491,7 +493,7 @@ export class MissionControlWriteContract {
     })();
     for (const e of persistedEvents) this.eventBus.notifySubscribers(e);
     return { actionId: actionEntry!.actionId, verb: "feedback", qitemId: input.qitemId, closedQitem: this.queueRepo.getById(input.qitemId),
-      createdQitemId: null, notifyAttempted: false, notifyResult: null, auditedAt: evaluatedAt };
+      createdQitemId: null, notifyAttempted: false, notifyResult: null, auditedAt };
   }
 
   /**

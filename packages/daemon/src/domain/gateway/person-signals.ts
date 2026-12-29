@@ -81,7 +81,7 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
           AND m.actor_session = ?), '')) AS touch
       FROM queue_items
       WHERE destination_session = ? AND source_session != ?
-        AND (tags IS NULL OR (tags NOT LIKE '%"person-notes"%' AND tags NOT LIKE '%"stuck-sweep-finding"%'))
+        AND (tags IS NULL OR (tags NOT LIKE '%"person-notes"%' AND tags NOT LIKE '%"stuck-sweep-finding"%' AND tags NOT LIKE '%"context-repair%'))
         AND (ts_created >= ? OR ts_updated >= ?
         OR qitem_id IN (SELECT qitem_id FROM mission_control_actions WHERE actor_session = ? AND acted_at >= ?)
         OR (state IN ('pending', 'in-progress', 'blocked') AND MAX(COALESCE(ts_updated, ts_created), COALESCE((SELECT MAX(acted_at)
@@ -149,13 +149,17 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
     // when a record says they gave it; one only someone else gave is set apart. With no record of who answered at all (a card from
     // before answers were recorded), it stays the person's.
     const journal = parse<{ relays?: Array<{ by?: unknown; questionId?: unknown; optionId?: unknown; text?: unknown }>;
-      directAnswers?: Array<{ by?: unknown }>; corrections?: Array<{ by?: unknown }> }>(r.relayed_answers, {});
+      directAnswers?: Array<{ by?: unknown }>; corrections?: Array<{ by?: unknown; questionId?: unknown; optionId?: unknown; text?: unknown }> }>(r.relayed_answers, {});
     const said = [...(journal?.relays ?? []), ...(journal?.directAnswers ?? []), ...(journal?.corrections ?? [])].filter((e) => typeof e?.by === "string");
     const recorded = (answerBy.all(id, id, id) as Array<{ who: string | null }>).map((x) => x.who).filter((w): w is string => typeof w === "string");
     const saidByThem = said.some((e) => e.by === address) || recorded.includes(address);
     const saidByOther = said.some((e) => e.by !== address) || recorded.some((w) => w !== address);
-    // A relayed answer the person gave: its choice and words are theirs too (a relay keeps its answer in the journal, not on the row).
-    for (const e of journal?.relays ?? []) {
+    // A relayed answer the person gave: its choice and words are theirs too (a relay keeps its answer in the journal, not on the row). A
+    // direct correction to a relay replaces it (the relay stays in the journal's history): the latest one for that question is the answer.
+    const corrected = new Map<unknown, NonNullable<typeof journal.corrections>[number]>();
+    for (const c of journal?.corrections ?? []) corrected.set(c?.questionId ?? null, c);
+    for (const relay of journal?.relays ?? []) {
+      const e = corrected.get(relay?.questionId ?? null) ?? relay;
       if (e?.by !== address) continue;
       const label = typeof e.optionId === "string" ? questions.find((q) => q.id === e.questionId)?.options?.find((o) => o.id === e.optionId)?.label ?? e.optionId : undefined;
       if (label && !choices.includes(label)) choices.push(label);

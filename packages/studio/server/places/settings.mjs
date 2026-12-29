@@ -117,7 +117,10 @@ async function notesRead(daemon, viewer, id, cfg) {
   const me = people.find((/** @type {any} */ x) => x.id === meId) ?? null;
   const who = id ? people.find((/** @type {any} */ x) => x.id === id) : me;
   if (id && !who) return [404, { ok: false, why: NOTES_WORDS.noPerson }];
-  const base = { ok: true, me: me ? { id: me.id, name: me.name } : null, people };
+  // The list to choose from leaves out routing-only people (the config's hiddenPeople), as every list of people here does; their notes
+  // still open by address (hiding is display only).
+  const hidden = new Set(Array.isArray(viewer?.hiddenPeople) ? viewer.hiddenPeople : []);
+  const base = { ok: true, me: me ? { id: me.id, name: me.name } : null, people: people.filter((/** @type {any} */ x) => !hidden.has(x.id)) };
   if (!who) return [200, { ...base, person: null, notes: null, canEdit: false }];
   const nr = await daemon.get(`/api/gateway/human/${encodeURIComponent(who.id)}/notes`).catch(() => null);
   if (nr?.status !== 200 || !nr.body?.ok) return [503, { ok: false, why: NOTES_WORDS.unread }];
