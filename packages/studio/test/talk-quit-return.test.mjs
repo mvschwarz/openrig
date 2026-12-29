@@ -40,6 +40,7 @@ test("CodeRabbit on #5770, second round: a return is the pane's own reading (fro
   front = "unknown";
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(back, 0, "an unread pane isn't a return either: it keeps following");
+  assert.equal(quitAgents.has(a.id), true, "and the quit mark stays");
   front = "agent";
   await new Promise((r) => setTimeout(r, 60));
   ac.abort();

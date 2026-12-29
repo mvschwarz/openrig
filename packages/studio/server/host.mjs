@@ -1897,6 +1897,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   /** Whether this agent's terminal takes typing now: "on" everywhere a shell is allowed. Where this machine offers no shell (noShell), "gone"
    *  while its pane shows a shell, and "unknown" while that can't be read: a line this machine holds fails closed, so a pane that may be a
    *  shell never takes keys (the screen still streams). */
+  /** What's in front by the pane's own reading only ("agent", "shell", or "unknown" when tmux can't say), never Core's: a page confirms an
+   *  agent's return from this, and Core's reading may be from before a quit (CodeRabbit on #5770). Kept pane readings serve a poll. */
+  const paneFront = async (/** @type {string} */ seat, { fresh = false } = {}) => {
+    const p = paneSeats.get(seat);
+    if (!fresh && p && now() - p.at < PANE_TTL_MS) return p.shell ? "shell" : "agent";
+    const command = await readPane(seat);
+    return command ? (isShellCommand(command) ? "shell" : "agent") : "unknown";
+  };
   const typingFrom = (/** @type {boolean | null} */ shell) => (cfg.noShell !== true ? "on" : shell === true ? "gone" : shell === null ? "unknown" : "on");
   const typingOf = async (/** @type {string} */ seat, { fresh = false } = {}) => {
     if (cfg.noShell !== true) return "on";
@@ -3670,10 +3678,13 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // whatever the roster says of the agent, since Core may already list it as not running.
         // ?fresh=1 (a Restart's confirm-time look) reads the pane now, never the polls' kept reading.
         // With what's in front, read from the pane on every machine (typing is "on" wherever a shell is allowed, without reading it): a page
-        // confirms an agent's return from front, never from typing (CodeRabbit on #5770).
+        // confirms an agent's return from front, never from typing (CodeRabbit on #5770). front is the pane's own reading only: Core's
+        // fallback, which typing keeps, may predate a quit, so an unread pane is "unknown" there (the KCBkc follow-up). One tmux read
+        // serves both (readPane shares a read in flight).
         if (what === "typing") {
-          const shell = await seatShell(a.seat, { fresh: url.searchParams.get("fresh") === "1" }).catch(() => null);
-          return json(res, 200, { typing: typingFrom(shell), front: shell === true ? "shell" : shell === false ? "agent" : "unknown" });
+          const fresh = url.searchParams.get("fresh") === "1";
+          const [front, shell] = await Promise.all([paneFront(a.seat, { fresh }).catch(() => "unknown"), seatShell(a.seat, { fresh }).catch(() => null)]);
+          return json(res, 200, { typing: typingFrom(shell), front });
         }
         // The pane size alone: the Terminal tab polls it while open, so a resize of the agent's real terminal reaches the view.
         if (what === "terminal-size") {

@@ -77,3 +77,23 @@ test("CodeRabbit on #5770, second round: the typing read also says what's in fro
   command = null;
   assert.deepEqual(await read(), { typing: "on", front: "unknown" }, "the pane and Core unread: unknown, never the agent");
 });
+
+test("CodeRabbit on #5770 (KCBkc follow-up): an unread pane is an unknown front even while Core still says the agent runs; typing keeps Core's reading", async (t) => {
+  // Core hasn't caught up with the quit: its list still has the agent running, with no shell in front.
+  const nodes = [{ logicalId: "dev.lead", canonicalSessionName: "lead@team", sessionStatus: "running", runtime: "claude-code", startupStatus: "ready" }];
+  const roster = { handle: async (_req, verb) => verb === "roster" ? [200, { groups: [{ agents: [{ key: "lead", seat: "lead@team", available: true, state: "running" }] }] }] : [404, {}] };
+  let panes = 0;
+  const serve = async (extra) => {
+    const cfg = { port: 0, daemon: "http://daemon.invalid", bearer: "", workspace: "Bench", lead: "lead@team", owner: { name: "Ada" }, writes: false,
+      roots: {}, origins: [], paneCommand: async () => { panes++; return null; }, ...extra };
+    const handler = await createHost(cfg, { boxChat: roster, fetchImpl: async (url) => new Response(JSON.stringify(nodes), { status: String(url).endsWith("/api/ps") ? 200 : 404 }) });
+    const server = http.createServer(handler);
+    await new Promise((r) => server.listen(0, "127.0.0.1", r)); cfg.port = server.address().port;
+    t.after(() => server.close());
+    return async () => (await fetch(`http://127.0.0.1:${cfg.port}/api/studio/agents/lead%40team/typing?fresh=1`)).json();
+  };
+  assert.deepEqual(await (await serve({}))(), { typing: "on", front: "unknown" }, "never 'agent' from Core's older reading");
+  assert.equal(panes, 1, "one tmux read serves front and typing");
+  // Where this machine offers no shell, typing still takes Core's reading (it runs: "on"); only front, the return's check, waits for the pane.
+  assert.deepEqual(await (await serve({ noShell: true }))(), { typing: "on", front: "unknown" });
+});
