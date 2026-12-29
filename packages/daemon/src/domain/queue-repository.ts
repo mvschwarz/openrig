@@ -206,6 +206,8 @@ const OWED_HELD_SENDER_NOTICES_UNINDEXED_SQL = owedHeldSenderNoticesSql("outbox_
 const WAKE_NOT_RETAINED = "failed:wake not retained: ";
 /** The notice a seat gets when it starts running again with rows whose wake failed (noticeMissedWakes). */
 export const MISSED_WAKE_NOTICE_TAG = "missed-wake-notice";
+/** A missed-wake notice's record of each row it covers, so a row is listed once. */
+export const MISSED_WAKE_COVERS_PREFIX = "missed-wake-of:";
 
 import { QUEUE_STATES, TERMINAL_QUEUE_STATES, isTerminalState, isHandoffKeptState, isBlockerLive,
   REOPEN_GUARDED_STATES, type QueueState } from "@openrig/work-rules/queue-states";
@@ -10601,33 +10603,60 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
    *  intent id is the row's), so the notice carries the wake for them. Rows whose wake reached the seat get nothing, and a
    *  seat with none gets no row. Returns the notice's id, or null. */
   noticeMissedWakes(sessionName: string): string | null {
-    const missed = this.db.prepare(`SELECT qitem_id, state, summary FROM queue_items WHERE destination_session = ?
-      AND state IN ('pending', 'in-progress') AND last_nudge_result LIKE 'failed:%'
-      AND (tags IS NULL OR tags NOT LIKE '%"${MISSED_WAKE_NOTICE_TAG}"%') ORDER BY ts_created, rowid`)
-      .all(sessionName) as Array<{ qitem_id: string; state: string; summary: string | null }>;
+    const now = new Date();
+    // Each row is listed once: a notice records the rows it covers in its tags (`missed-wake-of:<id>`), and a row any notice
+    // covered (open or closed) isn't listed again, at a repeated running status or a later start.
+    const candidates = this.db.prepare(`SELECT q.qitem_id FROM queue_items q WHERE q.destination_session = ?
+      AND q.state IN ('pending', 'in-progress') AND q.last_nudge_result LIKE 'failed:%'
+      AND (q.tags IS NULL OR q.tags NOT LIKE '%"${MISSED_WAKE_NOTICE_TAG}"%')
+      AND NOT EXISTS (SELECT 1 FROM queue_items n, json_each(n.tags) t WHERE n.tags IS NOT NULL AND t.value = '${MISSED_WAKE_COVERS_PREFIX}' || q.qitem_id)
+      ORDER BY q.ts_created, q.rowid`).all(sessionName) as Array<{ qitem_id: string }>;
+    // A row the reachable-seat retry owns (retryUnroutableWakesOnReachable: its own failed intent re-sent once the seat runs)
+    // is left to it, so each missed wake has one recovery.
+    const missed = candidates.map(({ qitem_id }) => this.getById(qitem_id)).filter((row): row is QueueItem => !!row && !this.reachableRetryOwns(row, now));
     if (missed.length === 0) return null;
-    const created = this.db.transaction(() => this.createWithinTransaction({
-      sourceSession: OPENRIG_SENDER,
-      destinationSession: sessionName,
-      wakeTrigger: "openrig",
-      summary: `${missed.length} queue row(s) for you couldn't wake you while you were down; check each`,
-      body: `${missed.length} open row(s) addressed to you got a wake that couldn't reach you before this start, and nothing woke you`
-        + " for them since. Check each one:\n"
-        + missed.map((row) => `- ${row.qitem_id} (${row.state})${row.summary ? `: ${row.summary}` : ""}: rig queue show ${row.qitem_id}`).join("\n"),
-      tags: [MISSED_WAKE_NOTICE_TAG],
-    }))();
-    this.eventBus.notifySubscribers(created.persistedEvent);
-    if (this.outbox) {
-      try {
-        // As create stages a pending row's wake: a savepoint removes a partial intent, and the row stays.
-        this.db.transaction(() => this.stageWakeIntent(created.qitemId, OPENRIG_SENDER, sessionName, null, undefined, "openrig"))();
-        this.deliverWakeIntentAfterCommit(`${WAKE_INTENT_PREFIX}${created.qitemId}`);
-      } catch (err) {
-        this.recordNudgeAttempt(created.qitemId, `${WAKE_NOT_RETAINED}${err instanceof Error ? err.message : String(err)}`);
+    let created: ReturnType<QueueRepository["createWithinTransaction"]> | null = null;
+    let staged = false;
+    // The notice and its wake intent commit together; its event and the wake's delivery follow the commit.
+    this.db.transaction(() => {
+      created = this.createWithinTransaction({
+        sourceSession: OPENRIG_SENDER,
+        destinationSession: sessionName,
+        wakeTrigger: "openrig",
+        summary: `${missed.length} queue row(s) for you couldn't wake you while you were down; check each`,
+        body: `${missed.length} open row(s) addressed to you got a wake that couldn't reach you before this start, and nothing woke you`
+          + " for them since. Check each one:\n"
+          + missed.map((row) => `- ${row.qitemId} (${row.state})${row.summary ? `: ${row.summary}` : ""}: rig queue show ${row.qitemId}`).join("\n"),
+        tags: [MISSED_WAKE_NOTICE_TAG, ...missed.map((row) => `${MISSED_WAKE_COVERS_PREFIX}${row.qitemId}`)],
+      });
+      if (this.outbox) {
+        try {
+          // As create stages a pending row's wake: a savepoint removes a partial intent, and the row stays.
+          this.db.transaction(() => this.stageWakeIntent(created!.qitemId, OPENRIG_SENDER, sessionName, null, undefined, "openrig"))();
+          staged = true;
+        } catch (err) {
+          this.recordNudgeAttempt(created!.qitemId, `${WAKE_NOT_RETAINED}${err instanceof Error ? err.message : String(err)}`);
+        }
       }
-    }
-    return created.qitemId;
+    })();
+    const notice = created as ReturnType<QueueRepository["createWithinTransaction"]> | null;
+    if (!notice) return null;
+    this.eventBus.notifySubscribers(notice.persistedEvent);
+    if (staged) this.deliverWakeIntentAfterCommit(`${WAKE_INTENT_PREFIX}${notice.qitemId}`);
+    return notice.qitemId;
   }
+
+  /** Whether the reachable-seat retry (retryUnroutableWakesOnReachable) owns this row's missed wake: a pending, unclaimed row
+   *  that wasn't handed off, retryable at a reachable seat, whose wake recorded no route or whose own failed intent carries
+   *  typed proof it never reached input. That retry re-sends the row's own wake once the seat runs. */
+  private reachableRetryOwns(row: QueueItem, now: Date): boolean {
+    if (row.state !== "pending" || row.handedOffFrom || !this.reachableWakeRetryable(row, now)) return false;
+    if (this.unroutableWakeRetryable(row, now)) return true;
+    if (!this.outbox) return false;
+    const entry = this.outbox.getById(`${WAKE_INTENT_PREFIX}${row.qitemId}`);
+    return entry?.deliveryState === "failed" && entry.tags?.includes(WAKE_PRE_INPUT_FAILURE_TAG) === true;
+  }
+
 
   /** One ordinary pending row for the destination when this call newly moved in-progress rows: it lists them with the
    *  commands to check each, and gets the wake a created pending row gets. Its id is recorded on the move's accepted
