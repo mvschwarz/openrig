@@ -51,12 +51,14 @@ export function textRouteReadiness(home: string, db: Database.Database | undefin
       verification = store.verification(person.entityId, route.connectorRef);
       lastTextAt = (db.prepare("SELECT MAX(created_at) AS at FROM text_reply_codes WHERE entity_id = ? AND connector_ref = ?")
         .get(person.entityId, route.connectorRef) as { at: string | null }).at;
-      // A text's receipt is its own: its notification key ends `#text:<connectorRef>` (matched whole, so phone-text never
-      // reads phone-text2's), on an item this person was texted about on this route.
-      lastAcceptedAt = (db.prepare(`SELECT MAX(ts) AS at FROM queue_transitions WHERE transition_note LIKE 'relay-owner-notification-accepted %'
-        AND instr(transition_note || ' ', ?) > 0
-        AND qitem_id IN (SELECT qitem_id FROM text_reply_codes WHERE entity_id = ? AND connector_ref = ? AND qitem_id IS NOT NULL)`)
-        .get(`#text:${route.connectorRef} `, person.entityId, route.connectorRef) as { at: string | null }).at;
+      // A text's receipt is this person's own: its notification key is the key of a text they were sent on this route,
+      // `<baseKey>#text:<connectorRef>`, matched whole (so phone-text never reads phone-text2's, and another person's text
+      // on the same item never reads as theirs).
+      lastAcceptedAt = (db.prepare(`SELECT MAX(t.ts) AS at FROM queue_transitions t WHERE t.transition_note LIKE 'relay-owner-notification-accepted %'
+        AND EXISTS (SELECT 1 FROM text_reply_codes c WHERE c.entity_id = ? AND c.connector_ref = ? AND c.qitem_id = t.qitem_id
+          AND c.notification_key IS NOT NULL
+          AND instr(t.transition_note || ' ', ' notification_key=' || c.notification_key || '#text:' || c.connector_ref || ' ') > 0)`)
+        .get(person.entityId, route.connectorRef) as { at: string | null }).at;
     } catch (error) {
       unread = error instanceof Error ? error.message : String(error);
     }

@@ -241,8 +241,9 @@ export function createTextBridge(opts: TextBridgeOptions): TextBridge {
     if (prior?.status === "sent") return { kind: "deduplicated" };
     const number = config.people[input.handle];
     if (!number) return { kind: "unknown-alias" };
-    // A `sending` with no `sent`: the earlier attempt may have gone out. Send once more, saying so.
-    const possiblyRepeated = prior?.status === "sending";
+    // A `sending` with no `sent`: the earlier attempt may have gone out. Send once more, saying so. A later definite
+    // refusal doesn't undo that: its `failed` record keeps the mark.
+    const possiblyRepeated = prior?.status === "sending" || (prior?.status === "failed" && prior.possiblyRepeated === true);
     const text = possiblyRepeated ? `${POSSIBLY_REPEATED_PREFIX}${input.text}` : input.text;
     const base = { deliveryId: input.deliveryId, handle: input.handle, payloadSha256: input.payloadSha256 };
     try {
@@ -256,9 +257,11 @@ export function createTextBridge(opts: TextBridgeOptions): TextBridge {
       const definite = error instanceof BackendSendError && error.definite;
       const detail = redactNumbers((error as Error).message);
       if (definite) {
-        // Certainly not sent: a replay sends it plainly. (If this record can't be saved, the replay says "possibly
-        // repeated", which is still honest.)
-        try { recordSend({ ...base, status: "failed", at: now().toISOString(), detail }); } catch { /* stays "sending" */ }
+        // Certainly not sent: a replay sends it plainly, unless an earlier attempt may have gone out. (If this record can't
+        // be saved, the replay says "possibly repeated", which is still honest.)
+        try {
+          recordSend({ ...base, status: "failed", at: now().toISOString(), detail, ...(possiblyRepeated ? { possiblyRepeated: true as const } : {}) });
+        } catch { /* stays "sending" */ }
       }
       log(`text ${input.deliveryId} for '${input.handle}' was not confirmed: ${detail}${definite ? "" : " (the backend may have taken it; a replay is marked possibly repeated)"}`);
       return { kind: "failed", definite, detail };
@@ -409,17 +412,22 @@ export function createTextBridge(opts: TextBridgeOptions): TextBridge {
 
     if (config.join && normalizePhrase(text) === normalizePhrase(config.join.phrase)) {
       const alias = config.join.alias;
-      const saved = recordJoinedPhone(configPath, alias, msg.from);
-      if (!saved.ok) {
+      const saved = recordJoinedPhone(configPath, config.join, msg.from);
+      if (!saved.ok && "superseded" in saved) {
+        // The setup step saved a newer phrase since this poll read the config: that one stands, and this text is ordinary.
+        reloadPeopleAndJoin();
+        log(`a replaced join phrase arrived from a phone ending in ${numberTail(msg.from)}; it wasn't used, and the newer phrase stays`);
+      } else if (!saved.ok) {
         log(`the join phrase arrived, but the config couldn't be saved (${saved.error}); the phrase stays usable and is tried again next poll`);
         return;
+      } else {
+        config = { ...config, people: saved.config.people, join: null };
+        const record: SeenRecord = { eventId, status: "join-pending", fp, alias, at: now().toISOString(), ...derived };
+        markSeen(record);
+        log(`the join phrase arrived from a phone ending in ${numberTail(msg.from)}: that phone is now '${alias}', and the phrase is used up`);
+        await completeJoin(record);
+        return;
       }
-      config = { ...config, people: saved.config.people, join: null };
-      const record: SeenRecord = { eventId, status: "join-pending", fp, alias, at: now().toISOString(), ...derived };
-      markSeen(record);
-      log(`the join phrase arrived from a phone ending in ${numberTail(msg.from)}: that phone is now '${alias}', and the phrase is used up`);
-      await completeJoin(record);
-      return;
     }
 
     const alias = aliasFor(msg.from);

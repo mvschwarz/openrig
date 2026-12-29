@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { eventIdFor, SEEN_LOG_FILE } from "../src/text-bridge/bridge.js";
+import { setJoinPhrase } from "../src/text-bridge/config.js";
 import {
   INBOUND_TOKEN,
   JOIN_DELIVERY_ID,
@@ -147,6 +148,10 @@ describe("text bridge: inbound", () => {
     expect(posts(INBOUND)[1]!.body.eventId).toMatch(/^glinet:9\.r-[0-9a-f]{12}$/);
   });
 
+});
+
+// A pure function: outside the harness blocks, so it runs alone (their afterEach closes a harness it never starts).
+describe("text bridge: event ids", () => {
   it("eventIdFor: the router's id wins; an id outside the daemon's pattern is hashed", () => {
     const msg = { id: "41", from: PAT_NUMBER, text: "x", time: null, index: null, sentAt: null };
     expect(eventIdFor("glinet", msg)).toEqual({ eventId: "glinet:41", derived: false });
@@ -182,6 +187,20 @@ describe("text bridge: join phrase", () => {
     // Privacy: the number is only in the config, never in the bridge's state files or log.
     for (const file of readdirSync(h.stateDir)) expect(readFileSync(join(h.stateDir, file), "utf8")).not.toContain("5550100");
     expect(h.logs.join("\n")).not.toContain("5550100");
+  });
+
+  it("a phrase replaced while a poll was running is left alone: the old phrase joins no one, and the new one stays", async () => {
+    h = await startHarness({ people: { "pat-phone": PAT_NUMBER }, join: { alias: "quinn-phone", phrase: "openrig join 4821" } });
+    h.router.inbox.push(received({ id: 70, body: "hello", date: "2026-12-17 10:00:00" }));
+    h.router.inbox.push(received({ id: 71, phone_number: OTHER_NUMBER, body: "openrig join 4821", date: "2026-12-17 10:05:00" }));
+    // The setup step saves a newer phrase while the bridge is forwarding Pat's text.
+    h.daemon.script.push(() => { setJoinPhrase(h.configPath, "sam-phone", "openrig join 5932"); return undefined; });
+    await h.bridge.pollOnce();
+    expect(posts(INBOUND).map((p) => p.body.text)).toEqual(["hello"]);
+    // Failure: the newer phrase cleared, and the replaced phrase maps quinn-phone to the other phone.
+    expect(config().join).toEqual({ alias: "sam-phone", phrase: "openrig join 5932" });
+    expect(config().people).toEqual({ "pat-phone": PAT_NUMBER });
+    expect(posts(JOINED)).toHaveLength(0);
   });
 
   it("the phrase again after use does nothing: from another phone it isn't forwarded; from the joined phone it's ordinary words", async () => {

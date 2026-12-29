@@ -563,6 +563,21 @@ describe("urgent text route beside the primary channel: whole capability through
       expect((await readiness(f)).body.textRoute).toMatchObject({ lastAcceptedAt: own!.ts });
     });
 
+    it("readiness: the route's last accepted text is this person's own, never another text's receipt on the same item and connector", async () => {
+      const f = await setupPat();
+      const alert = await askPat(f, { summary: "Approve the release now?", alert: true });
+      await deliver(f, 1);
+      textOf(f, alert.qitemId);
+      const key = `${baseKeyOf(f, alert.qitemId)}#text:${PHONE}`;
+      const own = f.queueRepo.listTransitions(alert.qitemId).find((t) => (t.transitionNote ?? "").startsWith(`relay-owner-notification-accepted notification_key=${key} `));
+      expect(own).toBeDefined();
+      f.queueRepo.db.prepare("INSERT INTO queue_transitions (qitem_id, ts, state, actor_session, transition_note) VALUES (?, ?, 'pending', 'daemon@kernel', ?)")
+        .run(alert.qitemId, "2099-01-01T00:00:00.000Z", `relay-owner-notification-accepted notification_key=${alert.qitemId}:999999#text:${PHONE} delivery_id=other connector_ref=${PHONE}`);
+      // Failure: 2099, the receipt of a text for another notification on the same item and connector (another person's)
+      // read as this person's.
+      expect((await readiness(f)).body.textRoute).toMatchObject({ lastAcceptedAt: own!.ts });
+    });
+
     it("readiness: a route whose record can't be read is indeterminate, with the reason, never awaiting-join", async () => {
       const f = await setupPat();
       const unreadable = vi.spyOn(TextRouteStore.prototype, "verification").mockImplementation(() => { throw new Error("database is locked"); });
@@ -1026,6 +1041,29 @@ describe("urgent text route beside the primary channel: whole capability through
       const reply = await postJson(`${restarted.baseUrl}/api/gateway/relay/inbound`, TOKENS.phoneIn,
         { eventId: "evt-p22-answer", sender: { handle: PAT_PHONE_HANDLE }, text: `${code} yes` });
       expect(reply).toMatchObject({ status: 200, body: { ok: true, qitemId: ask.qitemId, verb: "answer" } });
+    }, 40_000);
+
+    it.each([
+      ["paused", "text-route.paused", "true"],
+      ["removed", "text-route", "none"],
+    ])("a text kept while the bridge was down isn't sent after a restart once the person's route is %s", async (_state, key, value) => {
+      const f = await setupPat();
+      await f.phone.stop();
+      const ask = await askPat(f, { summary: "Approve the release now?", alert: true });
+      await sweepOutboundOnce(f.daemon);
+      const failureNotes = () => f.queueRepo.listTransitions(ask.qitemId)
+        .map((t) => parseRelayOwnerNotificationTransportFailed(t.transitionNote)).filter((n) => n !== null);
+      await waitForCondition(() => f.main.getCustodyRecords().length === 1 && failureNotes().length > 0 && pendingDecisions().length === 1);
+      expect(setTextRoute(PAT, key, value, OPENRIG_HOME).ok).toBe(true);
+
+      await f.phone.restart();
+      await f.running.stop();
+      await bootProductionDaemon({ dbPath: f.dbPath });
+      await waitForCondition(() => pendingDecisions().length === 0, 10_000);
+      // Failure: the kept text sent after the person paused or removed their texts ("nothing is texted while it's set"),
+      // or the primary post sent again.
+      expect(f.phone.getCustodyRecords()).toHaveLength(0);
+      expect(f.main.getCustodyRecords()).toHaveLength(1);
     }, 40_000);
   });
 

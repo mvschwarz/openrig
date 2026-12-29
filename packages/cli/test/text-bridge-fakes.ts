@@ -22,9 +22,10 @@ export const STRANGER_NUMBER = "+15550199";
 export const JOIN_DELIVERY_ID = "text-verify:pat:phone-text:2026-12-17T00:00:00.000Z";
 export const JOIN_TEXT = "OpenRig: texts are on for Pat. Reply A2 OK to confirm.";
 
-/** A deterministic stand-in for `openssl passwd`: the fake router computes the expected login hash the same way. */
+/** A stand-in for `openssl passwd` that only tells the test's password from any other (no hashing: nothing here is a
+ *  real credential). The fake router computes the expected login value the same way. */
 export function stubCryptSync(alg: string, salt: string, password: string): string {
-  return `$${alg}$${salt}$${createHash("sha256").update(password).digest("hex").slice(0, 22)}`;
+  return `$${alg}$${salt}$${password === ROUTER_PASSWORD ? "placeholder-match" : "placeholder-other"}`;
 }
 export const stubCrypt: CryptFn = async (alg, salt, password) => stubCryptSync(alg, salt, password);
 

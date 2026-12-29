@@ -66,6 +66,19 @@ describe("text bridge: outbound", () => {
     expect(h.router.sent).toEqual([{ phone_number: PAT_NUMBER, body: envelope.body }]);
   });
 
+  it("a definite refusal after an attempt that may have gone out keeps the warning: the next send still says possibly repeated", async () => {
+    h.router.dropNextSendAnswer();
+    expect((await postOutbound(h.bridgeUrl, envelope)).body).toMatchObject({ definite: false });
+    h.router.refuseNextSend();
+    expect((await postOutbound(h.bridgeUrl, envelope)).body).toMatchObject({ definite: true });
+    const third = await postOutbound(h.bridgeUrl, envelope);
+    expect(third.status).toBe(200);
+    // Failure: the refusal recorded as a plain "failed", so the third send goes out unmarked although the first may have
+    // reached the phone.
+    expect(third.body).toMatchObject({ ok: true, possiblyRepeated: true });
+    expect(h.router.sent.at(-1)).toEqual({ phone_number: PAT_NUMBER, body: `${POSSIBLY_REPEATED_PREFIX}${envelope.body}` });
+  });
+
   it("the same deliveryId with a different payload is a 409 and nothing more is sent", async () => {
     expect((await postOutbound(h.bridgeUrl, envelope)).status).toBe(200);
     const changed = await postOutbound(h.bridgeUrl, textEnvelope({ body: "[A7] something else" }));

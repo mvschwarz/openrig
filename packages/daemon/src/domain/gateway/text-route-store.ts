@@ -49,7 +49,8 @@ export function leadingReplyCode(text: string): string | null {
 export function stripLeadingReplyCode(text: string, code: string): string {
   const match = LEADING_CODE.exec(text);
   if (!match || match[1]!.toUpperCase() !== code.toUpperCase()) return text;
-  const rest = text.slice(match[0].length).replace(/^[\s:,.;)-]+/, "");
+  // Separators only: a hyphen or dot that starts a number ("-5", ".5") is part of the answer.
+  const rest = text.slice(match[0].length).replace(/^(?:[\s:,;)]|-(?![\d.])|\.(?!\d))+/, "");
   return rest.trim() ? rest : text;
 }
 

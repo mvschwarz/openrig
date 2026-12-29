@@ -77,6 +77,18 @@ describe("text bridge config", () => {
     }
   });
 
+  it("refuses a config that isn't valid JSON without quoting it, so no phone number reaches the terminal or the log", () => {
+    const path = join(dir, "bridge.json");
+    writePrivate(path, `{"people":{"pat-phone":${PAT_NUMBER}}}`);
+    const res = loadBridgeConfig(path);
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error).toMatch(/is not valid JSON/);
+      // Failure: the parser's message, which quotes the text around the error, number included.
+      expect(res.error).not.toContain("5550100");
+    }
+  });
+
   it("redacts number-like text to its last two digits", () => {
     expect(redactNumbers(`send to ${PAT_NUMBER} failed`)).toBe("send to <number ending 00> failed");
   });

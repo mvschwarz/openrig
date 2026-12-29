@@ -317,12 +317,17 @@ describe("reply codes (text-route-store.ts)", () => {
     ["A7 yes", "A7", "yes"],
     ["[a7]: no, wait for CI", "A7", "no, wait for CI"],
     ["A7 - ship it", "A7", "ship it"],
+    ["A7... yes", "A7", "yes"],
+    ["A7 -5 percent", "A7", "-5 percent"],
+    ["A7: .5", "A7", ".5"],
+    ["A7 -.5", "A7", "-.5"],
     ["A7", "A7", "A7"],
     ["A8 yes", "A7", "A8 yes"],
     ["yes A7", "A7", "yes A7"],
   ])("stripLeadingReplyCode(%j, %j) is %j", (text, code, words) => {
-    // Failure: the code kept in the answer on record ("A7 yes" for "yes"), another code or a trailing one removed, or a
-    // message that is only the code recorded as nothing.
+    // Failure: the code kept in the answer on record ("A7 yes" for "yes"), another code or a trailing one removed, a
+    // number's sign or decimal point removed with the separator ("-5 percent" recorded as "5 percent"), or a message that
+    // is only the code recorded as nothing.
     expect(stripLeadingReplyCode(text, code)).toBe(words);
   });
 

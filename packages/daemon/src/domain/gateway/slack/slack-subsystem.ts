@@ -1177,6 +1177,22 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
 
   const engineDeliver: SubsystemDeliverFn = async (decision) => {
     let p = ((decision as { payload?: unknown }).payload ?? {}) as OutboundPostPayload & { deliveryDeferralFire?: boolean };
+    // A text kept for a later attempt (the bridge was down, then a restart) goes only while the person's route still
+    // sends it: a pause or a removal since it was decided means no text. A routes file that can't be read is unknown, so
+    // the text goes as decided, and the log says why.
+    const textCarry = (p as RelayPayloadCarry).textRoute;
+    if (textCarry) {
+      const routes = readTextRoutesFile(opts.home);
+      if (routes.ok) {
+        const current = Object.hasOwn(routes.file.routes, textCarry.entityId) ? routes.file.routes[textCarry.entityId] : undefined;
+        if (!current || current.connectorRef !== textCarry.connectorRef || current.paused) {
+          log(`${decision.decisionId}: not texted: ${textCarry.entityId}'s text route was ${current?.paused ? "paused" : "removed or moved"} after this text was decided`);
+          return { ok: true as const };
+        }
+      } else {
+        log(`${decision.decisionId}: the text routes file couldn't be re-read (${routes.error}); sending the text as decided`);
+      }
+    }
     const relay = isRelayDecision(decision, p);
     const targetDeliver = targetDeliverFor(decision, p);
     if (relay) {

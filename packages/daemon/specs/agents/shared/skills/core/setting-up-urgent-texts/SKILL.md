@@ -95,6 +95,8 @@ Their quiet hours and availability apply to texts exactly as they do to Slack.
 
 Tell them this once:
 - **Start the reply with the code** from the text: `A7 yes`, `a7: no, wait until Monday`. It answers that question.
+- **One code per reply.** A reply that names two of their codes (`A7 yes, B2 no`) answers neither: it reaches the team as
+  words, like a reply without a code. Answer each question in its own text.
 - **A reply without a code still reaches the team,** but it answers nothing: it goes to the agent that asked (when only
   one question texted to them is open), otherwise to the agent that receives their Slack messages, which decides what
   they meant.

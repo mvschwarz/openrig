@@ -189,7 +189,9 @@ function readRawConfig(path: string): { ok: true; raw: Record<string, unknown> }
   try {
     raw = JSON.parse(text);
   } catch (error) {
-    return { ok: false, error: `config file ${path} is not valid JSON (${(error as Error).message})` };
+    // The parser's message quotes the text around the error, which can be a phone number: keep only where it is.
+    const at = /position \d+(?: \(line \d+ column \d+\))?/.exec((error as Error).message)?.[0];
+    return { ok: false, error: `config file ${path} is not valid JSON${at ? ` (at ${at})` : ""}` };
   }
   if (!isObj(raw)) return { ok: false, error: `config file ${path} must hold a JSON object` };
   return { ok: true, raw };
@@ -211,11 +213,12 @@ export function loadBridgeConfig(path: string): LoadedConfig {
 
 /** Change the config on disk: re-read it (keeping anything the person edited, and fields this version doesn't know),
  *  apply `change`, validate, and replace it atomically. The replacement keeps the file's owner-only mode. */
-function rewriteConfig(path: string, change: (raw: Record<string, unknown>) => void): LoadedConfig {
+function rewriteConfig(path: string, change: (raw: Record<string, unknown>) => boolean | void): LoadedConfig {
   const abs = resolve(path);
   const read = readRawConfig(abs);
   if (!read.ok) return read;
-  change(read.raw);
+  // `change` returns false to leave the file as it is.
+  if (change(read.raw) === false) return withPrivacyWarning(parseBridgeConfig(read.raw), abs);
   const parsed = parseBridgeConfig(read.raw);
   if (!parsed.ok) return parsed;
   try {
@@ -226,10 +229,18 @@ function rewriteConfig(path: string, change: (raw: Record<string, unknown>) => v
   return withPrivacyWarning(parsed, abs);
 }
 
-/** The join phrase arrived from `number`: it is now `alias` (an earlier alias for the same number is replaced), and the
- *  phrase is used up. */
-export function recordJoinedPhone(path: string, alias: string, number: string): LoadedConfig {
-  return rewriteConfig(path, (raw) => {
+/** The join phrase `matched` arrived from `number`: it is now `matched.alias` (an earlier alias for the same number is
+ *  replaced), and the phrase is used up. If the file holds another phrase by now (the setup step saved a newer one), the
+ *  file is left as it is and the result says `superseded`. */
+export function recordJoinedPhone(path: string, matched: { alias: string; phrase: string }, number: string):
+  LoadedConfig | { ok: false; superseded: true; error: string } {
+  let superseded = false;
+  const result = rewriteConfig(path, (raw) => {
+    if (!isObj(raw.join) || raw.join.alias !== matched.alias || raw.join.phrase !== matched.phrase) {
+      superseded = true;
+      return false;
+    }
+    const alias = matched.alias;
     const people: Record<string, unknown> = isObj(raw.people) ? { ...raw.people } : {};
     const key = normalizeNumber(number);
     for (const [other, n] of Object.entries(people)) {
@@ -239,6 +250,7 @@ export function recordJoinedPhone(path: string, alias: string, number: string): 
     raw.people = people;
     raw.join = null;
   });
+  return superseded ? { ok: false, superseded: true, error: "the join phrase was replaced" } : result;
 }
 
 /** Save a fresh join phrase for `alias` (the setup step), replacing any earlier unused one. */
