@@ -280,7 +280,7 @@ export function resumedClaudeArguments(launch: ClaudeContinuationLaunch | undefi
     }
     args.push(...posture.split(" "));
   }
-  // OpenRig's own Read grants (managedRestoreReadRules), which the captured settings can predate. Claude Code adds
+  // OpenRig's own grants (managedRestoreReadRules, the team's roster rules, the decisions reader's rules), which the captured settings can predate. Claude Code adds
   // --allowedTools rules to the ones in --settings, whether inline or a file, where a second --settings would replace the
   // first (2.1.330). The flag takes several values, so it goes just before --resume. A Claude that was itself continued
   // already carries them in its captured --allowedTools, so only the missing ones are added: argv doesn't grow each time.

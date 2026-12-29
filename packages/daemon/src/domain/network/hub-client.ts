@@ -30,6 +30,8 @@ export interface HubItem {
   successor?: string | null;
   /** The files the hub keeps with this item's answer, as rig_queue_show lists them (no bytes). Empty when it names none. */
   attachments?: HubAttachment[];
+  /** How many files a read of it brings, as a list row says (the hub's `files`): a row with any is read whole for them. */
+  fileCount?: number;
   /** A question to a person: each question's chosen option (questionId -> optionId), as the hub recorded the answer. */
   humanAnswers?: Record<string, unknown> | null;
   /** When the hub last changed the item (its answer, for a closed one). */
@@ -42,7 +44,13 @@ export interface HubItem {
 
 /** A file a hub keeps with an item's answer: its id (the same bytes on the same item are the same file), name, type as
  *  the hub read it from the bytes, size and sha256. */
-export interface HubAttachment { id: string; name: string; mimeType: string; size: number; sha256: string }
+export interface HubAttachment { id: string; name: string; mimeType: string; size: number; sha256: string;
+  /** Which side brought it, as the hub reads the request's hops: its asker's ("request") or its answer's. Absent on a hub that
+   *  doesn't say. */
+  side?: "request" | "answer" }
+
+/** One file read whole from the hub (rig_queue_show with fileId): its bytes as base64, and the sha256 the hub checked them by. */
+export interface HubFile { id: string; name: string; mimeType: string; size: number; sha256: string; data: string }
 
 /** One file a closing update sends with the answer, as base64. The hub types it by its first bytes. */
 export interface HubAttachmentInput { name: string; data: string }
@@ -56,7 +64,8 @@ export function hubAttachments(value: unknown): HubAttachment[] {
   return (Array.isArray(value) ? value : []).flatMap((entry) => {
     const a = (entry ?? {}) as Record<string, unknown>;
     return typeof a.id === "string" && typeof a.sha256 === "string"
-      ? [{ id: a.id, name: String(a.name ?? ""), mimeType: String(a.mimeType ?? ""), size: Number(a.size) || 0, sha256: a.sha256 }] : [];
+      ? [{ id: a.id, name: String(a.name ?? ""), mimeType: String(a.mimeType ?? ""), size: Number(a.size) || 0, sha256: a.sha256,
+        ...(a.side === "request" || a.side === "answer" ? { side: a.side } : {}) }] : [];
   });
 }
 
@@ -102,6 +111,9 @@ export interface HubSession {
   listOwned(state: "pending" | "in-progress" | "blocked", limit: number): Promise<HubItem[]>;
   claim(qitemId: string): Promise<void>;
   show(qitemId: string): Promise<HubItem>;
+  /** One file of an item, whole (rig_queue_show with fileId, where the hub offers it): what the hub refuses (a file not on the
+   *  item, an erased or damaged one) throws as a refusal. */
+  file(qitemId: string, fileId: string): Promise<HubFile>;
   note(qitemId: string, note: string): Promise<void>;
   /** Close the way the queue closes an item: done with a closure reason (no-follow-on, canceled or denied), or failed.
    *  `note` is the close's own transition note, when it has one. `attachments` goes only to a hub whose rig_queue_update
@@ -116,12 +128,12 @@ export interface HubSession {
   team(rigId?: string): Promise<HubTeam>;
   /** Create an item for a peer under an id the caller chose. The hub answers a retry of one that landed with the stored
    *  item, and `createWarning` when the retry's body wasn't saved. */
-  create(input: { qitemId: string; body: string; summary?: string | null;
+  create(input: { qitemId: string; body: string; summary?: string | null; attachments?: HubAttachmentInput[];
     /** A question to this participant's own person (askPerson): its 1-4 questions with options, and the tags the caller gave it. */
     humanQuestions?: readonly HumanQuestion[]; tags?: readonly string[] } &
     ({ destination: string; requesterOf?: never; askPerson?: never } | { requesterOf: string; destination?: never; askPerson?: never }
       /** A standalone question to this participant's own person: no destination, and the hub routes it to that person. */
-      | { askPerson: true; destination?: never; requesterOf?: never })): Promise<HubItem & { createWarning?: string }>;
+      | { askPerson: true; destination?: never; requesterOf?: never })): Promise<HubItem & { createWarning?: string } & Partial<HubCloseResult>>;
   /** Reflect one explicit requester-question dependency; the hub owns its eventual release. */
   block(qitemId: string, blockedOn: string): Promise<void>;
   /** Whether the hub offers this participant the tool, as its tool list says. A grant offers only the tools its
@@ -225,6 +237,7 @@ const item = (value: unknown): HubItem => {
     closureReason: typeof row.closureReason === "string" ? row.closureReason : null,
     blockedOn: typeof row.blockedOn === "string" ? row.blockedOn : null,
     requesterOf: typeof row.requesterOf === "string" ? row.requesterOf : null,
+    ...(Number.isInteger(row.files) && (row.files as number) > 0 ? { fileCount: row.files as number } : {}),
     ...(row.humanAnswers && typeof row.humanAnswers === "object" && !Array.isArray(row.humanAnswers) ? { humanAnswers: row.humanAnswers as Record<string, unknown> } : {}),
     ...(typeof row.updatedAt === "string" ? { updatedAt: row.updatedAt } : {}),
   };
@@ -283,6 +296,14 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
         ...(typeof shown?.answeredByPersonId === "string" && shown.answeredByPersonId ? { answeredByPersonId: shown.answeredByPersonId } : {}),
         ...(typeof shown?.answeredBy === "string" && shown.answeredBy.trim() ? { answeredBy: shown.answeredBy.trim() } : {}) };
     },
+    file: async (qitemId, fileId) => {
+      const read = await call("rig_queue_show", { qitemId, fileId }) as Record<string, unknown> | null;
+      const f = (read?.file ?? null) as Record<string, unknown> | null;
+      if (!f || typeof f.id !== "string" || typeof f.sha256 !== "string" || typeof f.data !== "string" || f.encoding !== "base64") {
+        throw new HubError("refused", "The hub's file wasn't one file with its bytes.");
+      }
+      return { id: f.id, name: String(f.name ?? ""), mimeType: String(f.mimeType ?? ""), size: Number(f.size) || 0, sha256: f.sha256, data: f.data };
+    },
     note: async (qitemId, note) => { await call("rig_queue_update", { qitemId, note }); },
     block: async (qitemId, blockedOn) => { await call("rig_queue_update", { qitemId, state: "blocked", blockedOn }); },
     answeredElsewhere: async (qitemId, input) => {
@@ -305,11 +326,18 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
     create: async (input) => {
       const created = await call("rig_queue_create", { qitemId: input.qitemId,
         ...(input.askPerson ? {} : input.requesterOf !== undefined ? { requesterOf: input.requesterOf } : { destination: input.destination }),
-        body: input.body, ...(input.summary ? { summary: input.summary } : {}),
+        body: input.body, ...(input.summary ? { summary: input.summary } : {}), ...(input.attachments?.length ? { attachments: input.attachments } : {}),
         ...(input.askPerson && input.humanQuestions?.length ? { humanQuestions: input.humanQuestions } : {}),
         ...(input.askPerson && input.tags?.length ? { tags: input.tags } : {}) }) as Record<string, unknown>;
       const warning = (created?.createWarning ?? null) as { code?: unknown } | null;
-      return { ...item(created), ...(typeof warning?.code === "string" ? { createWarning: warning.code } : {}) };
+      if (!input.attachments?.length) return { ...item(created), ...(typeof warning?.code === "string" ? { createWarning: warning.code } : {}) };
+      // A create says what became of its file as the hub's file outcome does: each kept one by its id,
+      // name, type and size (no sha256: the seat reads it back by its id), and each that didn't go under attachmentsNotSent.
+      const kept = (Array.isArray(created?.attachments) ? created.attachments : []) as Array<Record<string, unknown> | null>;
+      const refused = (Array.isArray(created?.attachmentsNotSent) ? created.attachmentsNotSent : []) as Array<Record<string, unknown> | null>;
+      return { ...item(created), ...(typeof warning?.code === "string" ? { createWarning: warning.code } : {}),
+        attachments: kept.flatMap((f) => typeof f?.id === "string" ? [{ id: f.id, name: String(f.name ?? ""), mimeType: String(f.mimeType ?? ""), size: Number(f.size) || 0, sha256: "" }] : []),
+        attachmentsRefused: refused.map((r) => ({ name: String(r?.name ?? ""), code: String(r?.code ?? ""), message: String(r?.message ?? "") })) };
     },
     policy: async () => readHubPolicy(await call("rig_policy", {})),
     offers: async (tool, inputProperty) => {

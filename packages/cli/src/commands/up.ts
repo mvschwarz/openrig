@@ -18,6 +18,10 @@ import type { StatusDeps } from "./status.js";
 import type { RemoteOpResult } from "../remote-host-ops.js";
 import { formatThreePart, type ThreePartRejection } from "./workflow-errors.js";
 
+/** The snapshot kinds OpenRig takes itself (snapshot-repository.ts: the pre-down and periodic captures, and EVENT_SNAPSHOT_KINDS). */
+const AUTOMATIC_SNAPSHOT_KINDS: ReadonlySet<string> = new Set(["auto-pre-down", "auto-periodic", "fresh-launch", "handover", "runtime-switch",
+  "provider-switch", "auto-rehydrate", "pre_restore"]);
+
 const LONG_RUNNING_UP_TIMEOUT_MS = 120_000;
 // Larger delays overflow Node's timer and become a one-millisecond timeout.
 const MAX_UP_TIMEOUT_MS = 2_147_483_647;
@@ -73,7 +77,7 @@ export function sourceLooksLikeTopology(source: string): boolean {
   if (/\.rigtopology$/i.test(source)) return true;
   // Name-form sources (no slash, no known extension) keep rig-name
   // semantics — never sniffed (same precedence as the daemon router).
-  if (!source.includes("/") && !source.match(/\.(ya?ml)$/i)) return false;
+  if (!/[\\/]/.test(source) && !source.match(/\.(ya?ml)$/i)) return false;
   try {
     const p = nodePath.resolve(source);
     if (!existsSync(p)) return false;
@@ -270,13 +274,13 @@ wait expires, check rig ps before deciding what to do next.
           return;
         }
         // The remote daemon restores a bare rig name from its own spec, so there is no launch for --env.
-        if (envOverrideBody && !source.includes("/") && !/\.(ya?ml|rigbundle|rigtopology)$/i.test(source)) {
+        if (envOverrideBody && !/[\\/]/.test(source) && !/\.(ya?ml|rigbundle|rigtopology)$/i.test(source)) {
           console.error("--env applies to a new launch from a rig spec or bundle. A restore keeps each seat's saved env:. "
             + `On host ${JSON.stringify(opts.host)}, run rig seat set-env <seat> KEY=VALUE --reason <text> against that host's daemon.`);
           process.exitCode = 1;
           return;
         }
-        if (rigName !== undefined && !source.includes("/") && !/\.(ya?ml|rigbundle|rigtopology)$/i.test(source)) {
+        if (rigName !== undefined && !/[\\/]/.test(source) && !/\.(ya?ml|rigbundle|rigtopology)$/i.test(source)) {
           console.error(HOST_RENAME_REFUSAL);
           process.exitCode = 1;
           return;
@@ -377,7 +381,7 @@ wait expires, check rig ps before deciding what to do next.
       // bare `factory.rigtopology` reaches the daemon's topology routing
       // instead of library/existing-rig name resolution. Extensionless
       // no-slash sources keep rig_name precedence byte-for-byte.
-      const isRigName = !source.includes("/") && !source.match(/\.(ya?ml|rigbundle|rigtopology)$/i);
+      const isRigName = !/[\\/]/.test(source) && !source.match(/\.(ya?ml|rigbundle|rigtopology)$/i);
       let sourceRef = isRigName ? source : nodePath.resolve(source);
 
       // If it looks like a name, check for library spec match
@@ -745,7 +749,13 @@ wait expires, check rig ps before deciding what to do next.
         // printed BEFORE the "Rig restored" line so it's visible in the typical
         // top-of-output scan.
         if (snapshotKind && snapshotKind !== "auto-pre-down") {
-          console.log(`Restoring from manual snapshot (kind=${snapshotKind}); no auto-pre-down snapshot available.`);
+          // A snapshot OpenRig took itself (a fresh launch, a handover, ...) is named automatic: only a `rig snapshot` is manual.
+          // Another kind (the snapshot API takes any name) is given by that name, with no claim about who took it.
+          console.log(snapshotKind === "manual"
+            ? `Restoring from manual snapshot (kind=${snapshotKind}); no auto-pre-down snapshot available.`
+            : AUTOMATIC_SNAPSHOT_KINDS.has(snapshotKind)
+              ? `Restoring from the automatic ${snapshotKind.replace(/^auto-/, "")} snapshot (kind=${snapshotKind}); no auto-pre-down snapshot available.`
+              : `Restoring from the snapshot of kind ${snapshotKind} (kind=${snapshotKind}); no auto-pre-down snapshot available.`);
         }
         console.log(`Rig "${rigName ?? rigId}" restored (ID: ${rigId})`);
         if (rigResult) console.log(`Result: ${rigResult}`);
