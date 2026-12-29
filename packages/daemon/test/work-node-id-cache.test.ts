@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { resolveWorkNodeDirs, workNodeIdCacheSizeForTests } from "../src/domain/current-work.js";
+import { inspectWorkNodeDirs, resolveWorkNodeDirs, workNodeIdCacheSizeForTests } from "../src/domain/current-work.js";
+import { execFileSync } from "node:child_process";
 import { parseFrontmatter } from "../src/domain/slices/slice-indexer.js";
 
 // The resolver as it was before its id cache: what every call must still answer.
@@ -168,5 +169,22 @@ describe("resolveWorkNodeDirs' SPEC id cache", () => {
     // An unreadable root leaves nothing behind.
     resolveWorkNodeDirs(join(root, "does-not-exist"), "missing");
     expect(workNodeIdCacheSizeForTests().roots).toBeLessThanOrEqual(256);
+  });
+});
+
+// A SPEC.md that isn't a regular file (a FIFO here) is never read: opening a FIFO for reading waits for a writer, and the
+// synchronous read would hold the daemon's request with it.
+describe("a SPEC.md that isn't a regular file", () => {
+  let root: string;
+  beforeEach(() => { root = fs.mkdtempSync(join(tmpdir(), "work-node-fifo-")); });
+  afterEach(() => { fs.rmSync(root, { recursive: true, force: true }); });
+  it("is skipped by both scanners without blocking, and makes the inspection incomplete", () => {
+    fs.mkdirSync(join(root, "01-piped"));
+    execFileSync("mkfifo", [join(root, "01-piped", "SPEC.md")]);
+    fs.mkdirSync(join(root, "02-plain"));
+    fs.writeFileSync(join(root, "02-plain", "SPEC.md"), "---\nid: plain\n---\n");
+    expect(resolveWorkNodeDirs(root, "plain")).toEqual([{ dir: "02-plain", form: "frontmatter id" }]);
+    const check = inspectWorkNodeDirs(root, "plain");
+    expect(check).toEqual({ ok: true, matches: [{ dir: "02-plain", form: "frontmatter id" }], incomplete: true });
   });
 });

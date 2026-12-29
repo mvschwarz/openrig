@@ -104,3 +104,11 @@ test("a mission in Live: a fresh plan that renames it and records its steps redr
   assert.ok(heading.length && heading.every((h) => h.includes("Renamed website") && !h.includes("New website")), heading.join("\n"));
   assert.ok(switches.length && switches.every((s) => />Diagram</.test(s)), switches.join("\n"));
 });
+
+test("a mission in Live: a fresh plan whose project was renamed redraws the heading's project name too", async () => {
+  // The cached plan names no project title (the heading shows the project's id); the host's names the project as it's called now.
+  const renamed = { ...plan(true), mission: { id: "site", title: "New website", project: "bakery", projectTitle: "Corner Bakery" } };
+  const { html } = await page({ mission: "site", project: "bakery", live: true }, { freshPlan: renamed });
+  const heading = html.match(/<ol class="lw-lad"[\s\S]*?<\/ol>/g) ?? [];
+  assert.ok(heading.length && heading.every((h) => h.includes("Corner Bakery")), heading.join("\n"));
+});

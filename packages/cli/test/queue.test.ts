@@ -1883,6 +1883,49 @@ describe("rig queue CLI", () => {
       ]);
       const handoff = calls.find((c) => c.path === "/api/queue/q-src/handoff");
       expect((handoff!.body as { tags: string[] }).tags).toEqual(["gate:guard"]);
+      expect((handoff!.body as { keepTags?: boolean }).keepTags).toBe(true);
+    });
+
+    // --gate alone used to replace the source's tags with just the gate, so a hand-on to review lost the work's project, mission
+    // and slice, and Studio's Work stopped counting it. The daemon keeps them from the source row it holds (keepTags); the CLI
+    // reads nothing first, so a failed read can't leave the successor with only its gate.
+    it("handoff --gate alone asks the daemon to keep the source's tags, and reads nothing first", async () => {
+      const { deps, calls } = makeDeps({
+        routes: { "POST /api/queue/q-src/handoff": { status: 201, data: { qitemId: "q-new" } } },
+      });
+      const program = createProgram({ queueDeps: deps });
+      program.exitOverride();
+      await program.parseAsync(["node", "rig", "queue", "handoff", "q-src", "--from", "dev@rig", "--to", "review@rig", "--gate", "review", "--summary", "review v1", "--json"]);
+      expect(calls.some((c) => c.path === "/api/queue/q-src" && c.method === "GET")).toBe(false);
+      const handoff = calls.find((c) => c.path === "/api/queue/q-src/handoff");
+      expect(handoff!.body).toMatchObject({ tags: ["gate:review"], keepTags: true });
+    });
+
+    it("handoff --gate with --tags still replaces the source's tags, as documented", async () => {
+      const { deps, calls } = makeDeps({
+        routes: {
+          "GET /api/queue/q-src": { status: 200, data: { qitemId: "q-src", tags: ["project:shop", "mission:site"] } },
+          "POST /api/queue/q-src/handoff": { status: 201, data: { qitemId: "q-new" } },
+        },
+      });
+      const program = createProgram({ queueDeps: deps });
+      program.exitOverride();
+      await program.parseAsync(["node", "rig", "queue", "handoff", "q-src", "--from", "dev@rig", "--to", "review@rig", "--gate", "review", "--tags", "slice:other", "--summary", "s", "--json"]);
+      expect(calls.some((c) => c.path === "/api/queue/q-src" && c.method === "GET")).toBe(false);
+      const handoff = calls.find((c) => c.path === "/api/queue/q-src/handoff");
+      expect((handoff!.body as { tags: string[] }).tags).toEqual(["gate:review", "slice:other"]);
+      expect((handoff!.body as { keepTags?: boolean }).keepTags).toBeUndefined();
+    });
+
+    it("handoff-and-complete --gate alone asks the daemon to keep the source's tags too", async () => {
+      const { deps, calls } = makeDeps({
+        routes: { "POST /api/queue/q-src/handoff-and-complete": { status: 201, data: { qitemId: "q-new" } } },
+      });
+      const program = createProgram({ queueDeps: deps });
+      program.exitOverride();
+      await program.parseAsync(["node", "rig", "queue", "handoff-and-complete", "q-src", "--from", "dev@rig", "--to", "review@rig", "--gate", "review", "--resolution", "built v1", "--summary", "s", "--json"]);
+      const handoff = calls.find((c) => c.path === "/api/queue/q-src/handoff-and-complete");
+      expect(handoff!.body).toMatchObject({ tags: ["gate:review"], keepTags: true });
     });
   });
 

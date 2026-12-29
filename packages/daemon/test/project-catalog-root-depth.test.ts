@@ -14,8 +14,10 @@
 import { describe, it, expect, vi } from "vitest";
 
 // The established hoisted node:fs importOriginal passthrough (same shape as
-// slice-indexer.test.ts): every export stays real, and only the three calls this
-// code path makes are answered for the fake paths below.
+// slice-indexer.test.ts): every export stays real, and only the calls this code path
+// makes are answered for the fake paths below. The catalog is read through a file
+// descriptor (opened without blocking, checked to be a regular file), so its open,
+// fstat, read and close are answered for one fake descriptor.
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
   const fake = (p: unknown) => {
@@ -26,7 +28,10 @@ vi.mock("node:fs", async (importOriginal) => {
     ...actual,
     existsSync: (p: fs.PathLike) => (fake(p) ? true : actual.existsSync(p)),
     readFileSync: ((p: unknown, ...rest: unknown[]) =>
-      String(p) === CATALOG ? catalogYaml : (actual.readFileSync as any)(p, ...rest)) as typeof actual.readFileSync,
+      String(p) === CATALOG || p === CATALOG_FD ? catalogYaml : (actual.readFileSync as any)(p, ...rest)) as typeof actual.readFileSync,
+    openSync: ((p: unknown, ...rest: unknown[]) => String(p) === CATALOG ? CATALOG_FD : (actual.openSync as any)(p, ...rest)) as typeof actual.openSync,
+    fstatSync: ((fd: unknown, ...rest: unknown[]) => fd === CATALOG_FD ? { isFile: () => true } : (actual.fstatSync as any)(fd, ...rest)) as typeof actual.fstatSync,
+    closeSync: ((fd: unknown) => fd === CATALOG_FD ? undefined : actual.closeSync(fd as number)) as typeof actual.closeSync,
     realpathSync: Object.assign(
       (p: unknown, ...rest: unknown[]) => (fake(p) ? String(p) : (actual.realpathSync as any)(p, ...rest)),
       { native: actual.realpathSync.native },
@@ -37,6 +42,8 @@ import type * as fs from "node:fs";
 import { readProjectCatalog, inferCatalogProject, ProjectReadError } from "../src/domain/workspace/project-catalog.js";
 
 const CATALOG = "/ws/workspace.yaml";
+// A descriptor number no real open returns in this process.
+const CATALOG_FD = 2_000_000_000;
 let catalogYaml = "";
 
 /** Roots are absolute, so path.resolve against the catalog's directory returns them untouched. */

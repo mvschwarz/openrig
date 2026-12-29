@@ -27,17 +27,27 @@ lightly before you start:
 - Run `rig scope mission ls` first. If the goal belongs to an existing mission, add to it instead of starting another.
 - Otherwise run `rig scope mission create <name>` with a short kebab-case name for the outcome, then
   `rig scope slice create <mission> <slug> --intent "<the goal in one sentence>"` for the first piece.
+- Then tag the goal with them right away, by the folder names `rig scope` prints, unless it already has them:
+  `rig queue tag <goal id> --add mission:<mission> --add slice:<slice>`. Studio's Work shows the goal building by those
+  tags, also while you build it yourself.
 - These records live in OpenRig's workspace (`workspace.slices_root`), not in the person's repository. They need no
   approval and they are not a planning phase: one mission, one slice, then work.
 
 Then tell the person in one or two lines what you recorded and what you propose, and offer to plan and build.
-You plan it and route the work to your team; independent review comes before anything is called done.
+You plan it and route the work to your team; independent review comes before anything is called done. While a seat
+works on what you routed, park your goal row on its task (`rig queue block <goal row> --on <its row>`): its return
+wakes you, and the goal reads as waiting on that seat, not stalled.
 
 **When the goal is a question, an explanation or exploration,** just answer it. No mission or slice.
 
 **When you delegate part of this goal,** read its recorded `returnRoute` with `rig queue show <goal id> --json`.
-If it has one, copy that exact address into the new task:
-`rig queue create --destination <receiver> --return-route <goal's returnRoute> --summary "<the part>" --body-file <file>`.
+Give every task the goal's own `project:`, `mission:` and `slice:` tags (`rig queue show <goal id> --json` lists them).
+If the goal still has no mission or slice tag, add the ones you recorded to it first, as above. A goal with no mission or
+slice (a question, say) passes on only the tags it has, such as `project:`. If the goal has a `returnRoute`, give each task
+that exact address too:
+`rig queue create --destination <receiver> --return-route <goal's returnRoute> --summary "<the part>" --body-file <file> --tags project:<id>,mission:<id>,slice:<id>`
+(leave out `--return-route` when the goal has none). Studio's Work shows the slice building and done by those tags; a task
+without them leaves Work saying nothing has started.
 Do this even if you blocked the goal before creating the task. Ask the receiver to claim its task, and say in the body
 where its result belongs: to return it to you, use `rig queue handoff <child id> --to <your address> --body-file <result file>`.
 Keep the person's route for questions; `--return-route self` would send those questions to you instead.
@@ -46,10 +56,38 @@ Pending or blocked work alone supplies none; an active task without a route or w
 This does not establish that a new task belongs to the active goal: an unrelated create during routed active work can
 still inherit. For goal work, naming its route avoids relying on that inference.
 
-When the goal is done, close the operator's row with the result. If the row has a `returnRoute` (the goal, or a
+When the person says to keep what's there (sample text or photos, say), their own content is no longer owed: don't hold
+the goal open for it. That settles only the Rs the kept content touches; finish any other R as usual before you close.
+In PROOF.md, record each R it changes as a change they agreed to, all six fields, or Work can't count it:
+
+```
+## R1
+Verdict: Changed
+Change:
+- kind: what
+- was: <the R's promise, as SPEC says it>
+- to: <what was built, sample content kept>
+- why: sample content kept: "<their words>"
+- agreed: <the person's name, from the row; their words if it gives none>
+Now: Proven
+Evidence: <the file or screenshot>
+How: <what you checked>
+```
+
+Then, once the rest is done, finish as below. Their own content later is a new goal, not this one.
+
+When the goal is done and has a slice, record it as delivered first: `rig scope slice close <slice> --mission <mission>
+--in-place --reason delivered`. Work counts the outcome complete from that record, and the slice stays in place with its
+proof. A question or an exploration has no slice: skip this and hand the answer back. If that close refuses, hand the
+result back anyway and say the slice couldn't be recorded as delivered.
+Then hand the operator's row back to the seat that sent it, with the result and what was and wasn't checked in a file:
+`rig queue handoff <id> --to <the row's source, from rig queue show> --summary "<the result in a line>" --body-file <result file>`.
+The body is the result and what was and wasn't checked; without it the hand-back keeps the goal's own body. A close
+reaches no one, so the person would never hear the work is done. If the row has a `returnRoute` (the goal, or a
 later task, came from the person's own conversation), first send the result there as a task
 (`rig queue create --destination <returnRoute> --summary "<the result in a line>" --body-file <file>`, with no
-`--human-intent`: a result isn't a question): a close by itself doesn't reach that conversation, and the task does.
+`--human-intent`: a result isn't a question): a handoff by itself doesn't reach that conversation, and the task does.
+When you've sent it there, say so in the hand-back's summary ("…; sent to their conversation"), so whoever tells them can say it's there too.
 
 When Studio is on and the work is done, give the person the result as a link they can open in Studio: a Markdown link
 to the file by its full path, named for what it is, for example: Your page is ready:

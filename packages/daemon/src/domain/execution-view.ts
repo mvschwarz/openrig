@@ -8,6 +8,7 @@ import { renderWorkflowProjectCommand } from "./workflow-projector.js";
 import { QueueWakeRepository } from "./queue-wake-repository.js";
 import { localQueueWakeSource, readWithCurrentParkBoundary } from "./current-park-arm.js";
 import { isTypedGateBlocker } from "./queue-repository.js";
+import { STUCK_SWEEP_FINDING_TAG } from "./queue-stuck-sweep.js";
 // S27 (OPR.0.5.6.27) — the execution view: one JSON document answering the six
 // execution questions (who-where, sequencing, care-dial, done-ness-by-rung, park
 // honesty, parallelism health), EVERY field derived at read time.
@@ -928,13 +929,15 @@ export async function buildExecutionView(deps: ExecutionViewDeps, opts?: {
   // yields to an in-progress lane on the same slice. Rows parked on a qitem, a
   // human seat, or a fold:/auth: gate are not lanes.
   const sliceKey = (slice: string): string => slices.find((s) => s.id === slice || s.dir === slice)?.dir ?? slice;
+  // A stuck-sweep finding carries the stuck row's work tags but is OpenRig's own check, never a lane on the slice (as in work_rows below).
+  const laneRows = rows.filter((r) => !parseTags(r.tags).includes(STUCK_SWEEP_FINDING_TAG));
   const activeSlices = new Set(
-    rows.filter((r) => r.state === "in-progress").flatMap((r) => sliceOfRow(r) ?? []).map(sliceKey),
+    laneRows.filter((r) => r.state === "in-progress").flatMap((r) => sliceOfRow(r) ?? []).map(sliceKey),
   );
   const isExternalPark = (r: QueueRowLite): boolean =>
     r.state === "blocked" && isTypedGateBlocker(r.blocked_on) && r.blocked_on!.startsWith("external:");
   let rowSliceStart = performance.now();
-  for (const r of rows.filter((r) => r.state === "in-progress" || (isExternalPark(r) && !activeSlices.has(sliceKey(sliceOfRow(r) ?? ""))))) {
+  for (const r of laneRows.filter((r) => r.state === "in-progress" || (isExternalPark(r) && !activeSlices.has(sliceKey(sliceOfRow(r) ?? ""))))) {
     if (performance.now() - rowSliceStart >= PROJECTION_SLICE_MS) {
       await new Promise<void>((resolve) => setImmediate(resolve));
       rowSliceStart = performance.now();
@@ -1242,10 +1245,12 @@ export async function buildExecutionView(deps: ExecutionViewDeps, opts?: {
     const softMatch = s.body.match(SOFT_AFTER_LINE);
     const softAfter = softMatch?.[1] ? softMatch[1].split(",").map((x) => x.trim()).filter(Boolean) : [];
     // Only LIVE rows can hold work blocked: stale blockedOn on a terminal row is
-    // record, not state, and must not govern dispatchability.
+    // record, not state, and must not govern dispatchability. A stuck-sweep finding is
+    // OpenRig's own check, never the slice's work, so a parked one doesn't block it either.
     const blockedRows = rows
       .filter((r) => (sliceOfRow(r) === s.id || sliceOfRow(r) === s.dir) && r.blocked_on
-        && ["pending", "in-progress", "blocked"].includes(r.state))
+        && ["pending", "in-progress", "blocked"].includes(r.state)
+        && !parseTags(r.tags).includes(STUCK_SWEEP_FINDING_TAG))
       .map((r) => ({ qitem_id: r.qitem_id, blocked_on: r.blocked_on }));
     const claimedLane = lanes.some((l) => l.slice === s.id || l.slice === s.dir);
     const ownFolded = (await ladderFor(s))["folded"] as Rung;
@@ -1297,8 +1302,11 @@ export async function buildExecutionView(deps: ExecutionViewDeps, opts?: {
       slice_id: s.id,
       dir: s.dir,
       planned_owners: arranged?.plannedOwners ?? [],
+      // A stuck-sweep finding carries the stuck row's work tags, but it is OpenRig's own check, not work on the slice: counted,
+      // it read a delivered slice as still assigned until the sweep closed it.
       work_rows: rows.filter(r => (sliceOfRow(r) === s.id || sliceOfRow(r) === s.dir)
-        && ["pending", "in-progress", "blocked"].includes(r.state))
+        && ["pending", "in-progress", "blocked"].includes(r.state)
+        && !parseTags(r.tags).includes(STUCK_SWEEP_FINDING_TAG))
         .sort((a, b) => b.ts_updated.localeCompare(a.ts_updated))
         .map(r => ({ qitem_id: r.qitem_id, seat: r.destination_session, state: r.state,
           summary: r.summary ?? null, blocked_on: r.blocked_on, claimed_at: r.claimed_at })),

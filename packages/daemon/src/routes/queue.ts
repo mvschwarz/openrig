@@ -55,6 +55,7 @@ import {
   resolveWorkNodeDirs,
   tagValues,
   evaluateCreateScope,
+  inspectWorkNodeDirs,
   skippedCreateScopeAdvisory,
   toCreateScopeAdvisory,
   type CreateScopeAdvisoryContext,
@@ -406,6 +407,58 @@ export function queueRoutes(opts: {
       const fact = destinationReachability(getRepo(c), row.destinationSession);
       return fact.listening === true || fact.wakeReceiver === "none" ? fact : null;
     } catch { return null; }
+  }
+  /** A row that names its mission but not its project gets the project written with it, when that mission's folder is in exactly
+   *  one project of this host's catalog. Studio's Work counts a mission's rows only by their project tag, and agents hand work on
+   *  with the mission they were given, so a row the mission already places is never left out for want of a tag. Nothing is guessed:
+   *  no mission, two missions, a mission in no project or in two, or a project whose missions can't be read, and the tags stay as
+   *  given. -> the tags with project:<id> added, and the advisory that says so; null when nothing is added. */
+  function projectFromMission(c: { get: (key: string) => unknown }, tags: string[] | null | undefined, verb: "create" | "handoff" | "handoff-and-complete"):
+    { tags: string[]; advisory: { code: "project_from_mission"; message: string } } | null {
+    try {
+      const flat = (tags ?? []).flatMap((tag) => tag.split(",").map((part) => part.trim())).filter(Boolean);
+      if (flat.some((tag) => tag.startsWith("project:")) || flat.includes(CROSS_HOST_TAG)) return null;
+      const missions = [...new Set(flat.filter((tag) => tag.startsWith("mission:")).map((tag) => tag.slice("mission:".length).trim()).filter(Boolean))];
+      if (missions.length !== 1) return null;
+      const mission = missions[0]!, found = new Set<string>();
+      // Read strictly: a catalog that's there but can't be read as a file (a link to nothing) throws, so nothing is added; only a
+      // catalog that isn't there at all keeps the uncatalogued fallback.
+      for (const project of listProjects(c as never, { strict: true }).projects) {
+        // A project whose identity or missions root couldn't be read (an unreadable or conflicting project.yaml) might hold this
+        // mission where its default folder can't show it: nothing is added. One that read with a later error (no work source, say)
+        // still has its missions folder: one that holds this mission too makes it ambiguous, never a reason to pick the other project.
+        if (project.missionsRootUnknown) return null;
+        if (!project.missionsRoot) continue;
+        const check = inspectWorkNodeDirs(project.missionsRoot, mission);
+        if (!check.ok) { if (check.code === "ENOENT" || check.code === "ENOTDIR") continue; return null; }
+        if (check.incomplete || check.matches.length > 1) return null;
+        if (check.matches.length === 1) found.add(project.id);
+      }
+      if (found.size !== 1) return null;
+      const projectId = [...found][0]!;
+      return { tags: [...(tags ?? []), `project:${projectId}`], advisory: { code: "project_from_mission",
+        message: `queue ${verb}: added project:${projectId}, the one project whose missions hold mission:${mission}, so Studio's Work counts this row.` } };
+    } catch {
+      return null;
+    }
+  }
+  /** A handoff sent with keepTags (`rig queue handoff --gate` alone): the gate changes, never the work. The successor takes the source
+   *  row's own tags as this daemon holds them (its project, mission and slice), with its gate: tags replaced by the given ones and no
+   *  conversation's key, so it never depends on the caller having read the source first. -> the tags to use. */
+  function keptSourceTags(c: { get: (key: string) => unknown }, qitemId: string, given: string[] | undefined): string[] | undefined {
+    const source = getRepo(c).getById(qitemId)?.tags;
+    if (!Array.isArray(source)) return given;
+    const kept = source.filter((tag) => typeof tag === "string" && !tag.startsWith("gate:") && !isConversationKeyTag(tag));
+    const tags = [...new Set([...(given ?? []), ...kept])];
+    return tags.length > 0 ? tags : undefined;
+  }
+  /** Where a handoff's scope tags came from, for its advisory: the source's, when none are given or the given ones carry the
+   *  source's own project:, mission: and slice: (as `--gate` alone sends them, with only the gate changed); else these tags. */
+  function scopeTagSource(given: string[] | null | undefined, source: string[] | null): "inherited" | "explicit" {
+    if (given == null) return "inherited";
+    const scope = (tags: string[] | null) => [...new Set((tags ?? []).flatMap((tag) => tag.split(",").map((part) => part.trim()))
+      .filter((tag) => /^(project|mission|slice):/.test(tag)))].sort().join("\n");
+    return source !== null && scope(given) === scope(source) ? "inherited" : "explicit";
   }
   function createScopeAdvisory(c: { get: (key: string) => unknown }, tags: string[] | null, context?: CreateScopeAdvisoryContext) {
     try {
@@ -1485,7 +1538,7 @@ export function queueRoutes(opts: {
       : null;
     const scopeAdvisory = scopeCheck ? toCreateScopeAdvisory(scopeCheck, {
       verb: terminalState === "done" ? "handoff-and-complete" : "handoff",
-      tagSource: hasAcceptedTags && acceptedTagsMatchRequest ? (body.tags == null ? "inherited" : "explicit") : "unknown",
+      tagSource: hasAcceptedTags && acceptedTagsMatchRequest ? scopeTagSource(body.tags, source.tags ?? null) : "unknown",
       delivery,
     }) : null;
     const advisories = [...(scopeAdvisory ? [scopeAdvisory] : []),
@@ -2031,6 +2084,7 @@ export function queueRoutes(opts: {
       let decision: PushDecision | null = null;
       let finalId = createId;
       let item!: Awaited<ReturnType<QueueRepository["create"]>>;
+      let projectAdvisory: { code: "project_from_mission"; message: string } | null = null;
       const routeAsAsked = route;
       for (let attempt = 0; ; attempt += 1) {
         // Decided before the write, and again inside its transaction: a push or pull of the same id between the two
@@ -2063,6 +2117,8 @@ export function queueRoutes(opts: {
         const decided = decision;
         // The blocker's read above was awaited: a runtime switch may have retired this occupant meanwhile.
         if (parseHostBlockerRef(body.blockedOn)) { const held = switchCustody(c, sourceSession); if (held) return held; }
+        const placed = projectFromMission(c, body.tags, "create");
+        if (placed) { body.tags = placed.tags; projectAdvisory = placed.advisory; }
         try {
           item = await getRepo(c).create({
           qitemId: finalId,
@@ -2171,7 +2227,8 @@ export function queueRoutes(opts: {
       const scopeAdvisory = !(body.tags ?? []).includes(CROSS_HOST_TAG) ? createScopeAdvisory(c, responseItem.tags) : null;
       const possibleMatchOf = possibleMatchesBeside(responseItem.qitemId).filter((id) => !possibleDuplicateOf.includes(id));
       const advisories = [destinationAdvisory(c, responseItem.destinationSession), reachabilityAdvisory(c, responseItem),
-        sharedChannelAskAdvisory(responseItem.destinationSession, body.humanIntent), scopeAdvisory,
+        // A same-id retry returns the stored row unchanged, so the project was added only when this call created it.
+        sharedChannelAskAdvisory(responseItem.destinationSession, body.humanIntent), created === false ? null : projectAdvisory, scopeAdvisory,
         parkRequested ? parkWithoutWakeAdvisory(responseItem, remoteBlocker) : null,
         parkRequested ? remoteBlockerUnknownAdvisory(getRepo(c), responseItem, remoteBlocker) : null,
         // A same-id retry returns the stored row unchanged: say the route wasn't kept only when that row has none.
@@ -2985,6 +3042,7 @@ export function queueRoutes(opts: {
       // "" / "local" = today's local transactional path, byte-identical.
       hostId?: string;
     }>().catch(() => ({} as never));
+    if ((body as { keepTags?: unknown }).keepTags === true) body.tags = keptSourceTags(c, qitemId, body.tags);
     // The new item keeps the work's issued address, so a conversation's key is kept only as for a create.
     body.tags = keptConversationKeys(c, body.tags);
     { const split = splitWholeAddress(body, "toSession"); if (split) return c.json(split, 400); }
@@ -3042,6 +3100,10 @@ export function queueRoutes(opts: {
     }
 
     const keptBefore = (() => { const row = getRepo(c).getById(qitemId); return row ? { state: row.state, records: getRepo(c).keptHandoffHistory(row) } : null; })();
+    // The successor keeps the work's project: given tags, or the source's when none are given, gain it from their mission.
+    const sourceTags = getRepo(c).getById(qitemId)?.tags ?? null;
+    const placed = projectFromMission(c, body.tags ?? sourceTags, "handoff");
+    const tagSource = scopeTagSource(body.tags, sourceTags);
     try {
       const result = await getRepo(c).handoff({
         qitemId,
@@ -3051,7 +3113,7 @@ export function queueRoutes(opts: {
         transitionNote: body.transitionNote,
         priority: body.priority,
         tier: body.tier,
-        tags: body.tags,
+        tags: placed?.tags ?? body.tags,
         targetRepo: body.targetRepo,
         summary: body.summary,
         evidenceRef: body.evidenceRef,
@@ -3067,10 +3129,10 @@ export function queueRoutes(opts: {
       const scope = scopeCheckRequested
         ? createScopeAdvisory(c, result.created.tags, {
           verb: "handoff",
-          tagSource: body.tags == null ? "inherited" : "explicit",
+          tagSource,
         })
         : null;
-      const advisories = [destination, scope, ...(keptBefore ? earlierHandoffAdvisories(qitemId, keptBefore.records, keptBefore.state) : [])].filter(Boolean);
+      const advisories = [destination, placed?.advisory ?? null, scope, ...(keptBefore ? earlierHandoffAdvisories(qitemId, keptBefore.records, keptBefore.state) : [])].filter(Boolean);
       return c.json({ ...result, ...(advisories.length > 0 ? { advisories } : {}),
         ...(scopeCheckRequested ? { [HANDOFF_SCOPE_CHECK_ACKNOWLEDGED]: true } : {}) }, 201);
     } catch (err) {
@@ -3101,6 +3163,7 @@ export function queueRoutes(opts: {
       // OPR.0.4.6.MH3 FR-1: the out-of-band host envelope (BR-1).
       hostId?: string;
     }>().catch(() => ({} as never));
+    if ((body as { keepTags?: unknown }).keepTags === true) body.tags = keptSourceTags(c, qitemId, body.tags);
     body.tags = keptConversationKeys(c, body.tags);
     { const split = splitWholeAddress(body, "toSession"); if (split) return c.json(split, 400); }
     // P21 I3: the handoff-and-complete actor is the transport header, never body.fromSession.
@@ -3157,6 +3220,10 @@ export function queueRoutes(opts: {
     }
 
     const keptBefore = (() => { const row = getRepo(c).getById(qitemId); return row ? { state: row.state, records: getRepo(c).keptHandoffHistory(row) } : null; })();
+    // The successor keeps the work's project: given tags, or the source's when none are given, gain it from their mission.
+    const sourceTags = getRepo(c).getById(qitemId)?.tags ?? null;
+    const placed = projectFromMission(c, body.tags ?? sourceTags, "handoff-and-complete");
+    const tagSource = scopeTagSource(body.tags, sourceTags);
     try {
       const result = await getRepo(c).handoffAndComplete({
         qitemId,
@@ -3167,7 +3234,7 @@ export function queueRoutes(opts: {
         resolution,
         priority: body.priority,
         tier: body.tier,
-        tags: body.tags,
+        tags: placed?.tags ?? body.tags,
         targetRepo: body.targetRepo,
         summary: body.summary,
         evidenceRef: body.evidenceRef,
@@ -3183,10 +3250,10 @@ export function queueRoutes(opts: {
       const scope = scopeCheckRequested
         ? createScopeAdvisory(c, result.created.tags, {
           verb: "handoff-and-complete",
-          tagSource: body.tags == null ? "inherited" : "explicit",
+          tagSource,
         })
         : null;
-      const advisories = [destination, scope, ...(keptBefore ? earlierHandoffAdvisories(qitemId, keptBefore.records, keptBefore.state) : [])].filter(Boolean);
+      const advisories = [destination, placed?.advisory ?? null, scope, ...(keptBefore ? earlierHandoffAdvisories(qitemId, keptBefore.records, keptBefore.state) : [])].filter(Boolean);
       return c.json({ ...result, ...(advisories.length > 0 ? { advisories } : {}),
         ...(scopeCheckRequested ? { [HANDOFF_SCOPE_CHECK_ACKNOWLEDGED]: true } : {}) }, 201);
     } catch (err) {

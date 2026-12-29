@@ -579,15 +579,20 @@ configurations, as below; do not take the pin from a cached page summary.
    not proof of what the person sees.
 9. **Hand the goal to the team's lead.** Once the lead's `startupStatus` is
    `ready`, give it the person's goal in their own words, with the folder, as
-   a queue row (`rig queue create --destination <lead> --summary "<the goal in a sentence>" --body-file <file>`) so
-   it is durable and wakes the lead. A row you create, this one or later work you give any team seat, says how its
+   a queue row (`rig queue create --destination <lead> --summary "<the goal in a sentence>" --body-file <file> --tags
+   project:<id>,mission:<id>,slice:<id>`) so it is durable and wakes the lead. Its summary is the title Work shows the
+   person: name the work in their words ("Pottery site: first version"), never "the user" or "the person". The tags are the goal's mission and slice
+   (the Advisor names them with the goal; `rig scope mission ls` shows them) and its project: Studio's Work shows the slice
+   building and done by them, so a row without them leaves Work saying nothing has started. A goal the person gave you
+   directly has none yet: leave mission and slice off, and the lead records them and adds them to the goal. A row you create, this one or later work you give any team seat, says how its
    result comes back, because nothing else wakes you: end its body with "When it's done, hand this row back to me with
-   the result, saying what was and wasn't checked: `rig queue handoff <this row's id> --to <your session> --summary
-   "<the result in a line>"`. Closing it doesn't reach me." When Studio is on, add "Your seats' prompts already
+   the result, saying what was and wasn't checked in the body: `rig queue handoff <this row's id> --to <your session> --summary
+   "<the result in a line>" --body-file <result file>`. Closing it doesn't reach me." When Studio is on, add "Your seats' prompts already
    show the person in Needs you, so don't file a question for one." The handoff wakes you; report it as in step 11. If the goal came to you as a queue task,
    hand that task to the lead instead, so the person's agent can follow it to
    the result: `rig queue handoff <id> --to <lead> --summary "<the goal in a sentence>"`
-   keeps its body, reply paragraph and return address included. Work the Advisor handed you is the item the person
+   keeps its body, reply paragraph, return address and tags included; when the task has no mission or slice tag yet and
+   the Advisor named them, add them with `--tags project:<id>,mission:<id>,slice:<id>`. Work the Advisor handed you is the item the person
    watches on Work, so keep its title: `--summary "<its summary, unchanged>"` (never "the person's …", never the
    folder), and give the folder in the body instead, with `--body-file`: the body it came with, then "Folder: <absolute
    path>", then the line above on how its result comes back. When that result comes back to you, the person is still
@@ -763,8 +768,15 @@ configurations, as below; do not take the pin from a cached page summary.
     permission mode.
 11. **Report the result from the record.** Follow the goal's task through its
     handoffs to the newest item, and read what the team produced and what its
-    latest review found. When you handed on the person's own task, that chain
-    brings it back to their agent; otherwise tell them here. Work a review sent
+    latest review found. When you handed on the Advisor's task, the lead hands
+    it back to you with the result: hand it on to the Advisor as step 9 says,
+    under the title the person has watched on Work. When the lead's summary ends
+    "; sent to their conversation", start the body with "Also sent to their
+    conversation.", so the Advisor can say it's there too. The Advisor tells
+    the person and closes it. A close by itself reaches no one.
+    That hand-on is your whole report: the person hears it once, from the
+    Advisor, so don't also tell them here, and the link below goes in the
+    result you hand on. Otherwise tell them here. Work a review sent
     back with something to fix isn't done, even when a commit exists: say what
     the review asked for.
     When Studio is on and the work is done, give the person the result as a

@@ -3,11 +3,13 @@ import * as path from "node:path";
 import { parse, YAMLParseError } from "yaml";
 import type { SettingsStore } from "../user-settings/settings-store.js";
 import { NODE_FILE_PRECEDENCE } from "../scope/node-file.js";
-import { inferCatalogProject, readProjectCatalog, readProjectCatalogWithRigs, readCatalogAliasReport, rigFromSession, selectCatalogProject, workspaceAliases, yamlObject, ProjectReadError, type IgnoredAlias } from "./project-catalog.js";
+import { type CatalogReadOptions, inferCatalogProject, readProjectCatalog, readProjectCatalogWithRigs, readCatalogAliasReport, readRegularText, rigFromSession, selectCatalogProject, workspaceAliases, yamlObject, ProjectReadError, type IgnoredAlias } from "./project-catalog.js";
 
 /** `aliases` are the former ids the project declares in its project.yaml; rows tagged with one are still this project's.
  *  `aliasWarnings` name the ones it declares that can't apply, and why (#3261). */
-export interface ProjectRead { id: string; root: string; name: string; sourcePath: string | null; missionsRoot: string; rigs?: string[] | null; rigsError?: string; aliases?: string[]; aliasWarnings?: string[]; error?: string }
+export interface ProjectRead { id: string; root: string; name: string; sourcePath: string | null; missionsRoot: string; rigs?: string[] | null; rigsError?: string; aliases?: string[]; aliasWarnings?: string[]; error?: string;
+  /** Set when the read failed before the project's identity and missions root were established: missionsRoot is then only the default. */
+  missionsRootUnknown?: true }
 /** Every id a project's rows can carry: its current id, then its declared former ids. */
 export function projectIds(p: Pick<ProjectRead, "id" | "aliases">): string[] { return [p.id, ...(p.aliases ?? [])]; }
 /** Whether an id is a project's current id or one of its declared former ids. */
@@ -32,7 +34,13 @@ export function workSource(root: string, dir: string, validate = true): string {
   if (!source) throw new ProjectReadError("source_unavailable", `No work source at ${dir}`);
   insideProject(root, source);
   if (!validate) return source;
-  const text = fs.readFileSync(source, "utf8");
+  let text: string;
+  try { text = readRegularText(source); }
+  catch (err) {
+    // A FIFO or a device would hold the read: it's a source that can't be read, never one to wait on.
+    if ((err as Error).message === "not a regular file") throw new ProjectReadError("source_unavailable", `The work source isn't a regular file: ${source}`);
+    throw err;
+  }
   if (text.startsWith("---")) {
     const end = text.indexOf("\n---", 3);
     if (end < 0) throw new ProjectReadError("source_invalid", `Unterminated frontmatter: ${source}`);
@@ -53,19 +61,38 @@ function declaredMissionsRoot(root: string, value: Record<string, any>): string 
   if (typeof missions !== "string" || path.isAbsolute(missions) || missions.split(/[\\/]/).includes("..")) throw new ProjectReadError("missions_root_escape", "Invalid project missions.root");
   return path.resolve(root, missions);
 }
+/** Whether anything is at `file`: only ENOENT from lstat means absent. A link to nothing, or anything but a regular file
+ *  (a FIFO would hold the read), is a project.yaml that can't be read, never a missing project, so catalog readers name
+ *  the project unavailable. Any other failure is thrown. */
+function present(file: string): boolean {
+  try { fs.lstatSync(file); }
+  catch (err) { if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return false; throw err; }
+  try {
+    if (!fs.statSync(file).isFile()) throw new ProjectReadError("manifest_unreadable", `project.yaml isn't a regular file: ${file}`);
+    return true;
+  }
+  catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") throw new ProjectReadError("manifest_unreadable", `project.yaml links to a file that isn't there (ENOENT): ${file}`);
+    throw err;
+  }
+}
 function projectEntry(id: string, root: string, aliases: string[] = [], aliasWarnings: string[] = [], onError?: (err: unknown) => void): ProjectRead {
   let p: ProjectRead = { id, root, name: id, sourcePath: null, missionsRoot: path.join(root, "missions"), aliases, ...(aliasWarnings.length ? { aliasWarnings } : {}) };
+  let established = false;
   try {
     p.root = fs.realpathSync(root);
     const manifest = path.join(p.root, "project.yaml");
-    const value = fs.existsSync(manifest) ? yamlObject(insideProject(p.root, manifest)) : {};
+    // Absent only when nothing is there: a dangling project.yaml link is a manifest that can't be read, never the defaults.
+    const value = present(manifest) ? yamlObject(insideProject(p.root, manifest)) : {};
     const declared = value.id ?? value.metadata?.id;
     if (declared && declared !== id) throw new ProjectReadError("project_identity_conflict", `Catalog ${id} conflicts with project identity ${declared}`);
     p.name = typeof value.metadata?.name === "string" ? value.metadata.name : id;
     p.missionsRoot = declaredMissionsRoot(p.root, value);
-    p.sourcePath = workSource(p.root, p.root);
+    // A missions folder outside the project stops the inference, as an unreadable project.yaml does.
     if (fs.existsSync(p.missionsRoot)) insideProject(p.root, p.missionsRoot);
-  } catch (err) { p.error = (err as Error).message; onError?.(err); }
+    established = true;
+    p.sourcePath = workSource(p.root, p.root);
+  } catch (err) { p.error = (err as Error).message; if (!established) p.missionsRootUnknown = true; onError?.(err); }
   return p;
 }
 function aliasesOf(aliases: Map<string, string>, id: string): string[] {
@@ -168,9 +195,11 @@ export function seatMissionsRoot(input: { workspaceRoot: string; catalogPath?: s
     return resolvesInside(real, missionsRoot) ? missionsRoot : null;
   } catch { return null; }
 }
-export function listProjects(c: Pick<ReadContext, "get">): { catalogPath: string; projects: ProjectRead[] } {
+/** The workspace's projects: its catalog's, or with no catalog at all, the workspace itself. A strict read refuses a catalog
+ *  that's there but can't be read as a file, instead of falling back (CatalogReadOptions). */
+export function listProjects(c: Pick<ReadContext, "get">, options?: CatalogReadOptions): { catalogPath: string; projects: ProjectRead[] } {
   const { workspace, catalog } = projectCatalogPaths(c);
-  const entries = readProjectCatalogWithRigs(catalog);
+  const entries = readProjectCatalogWithRigs(catalog, options);
   if (entries) {
     const report = readCatalogAliasReport(catalog);
     return { catalogPath: catalog, projects: entries.map(e => ({ ...projectEntry(e.id, path.resolve(path.dirname(catalog), e.root), aliasesOf(report.aliases, e.id), aliasWarningsOf(report.ignored, e.id)), rigs: e.rigs, ...(e.rigsError ? { rigsError: e.rigsError } : {}) })) };

@@ -1,9 +1,25 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+
+// A catalog that changes between two looks at it (the catalog-read race controls below). Armed for one path (and, if named, one
+// call), the first such look runs as usual, then the change is made; unarmed, every call is the real one, unchanged.
+const catalogRace = vi.hoisted(() => ({ path: "", on: "" as string, appear: () => {} }));
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  const watched = <K extends "existsSync" | "lstatSync" | "statSync" | "openSync">(name: K) => vi.fn((...args: unknown[]) => {
+    const armed = catalogRace.path !== "" && args[0] === catalogRace.path && (!catalogRace.on || catalogRace.on === name);
+    let result: unknown, failure: unknown, failed = false;
+    try { result = (actual[name] as (...a: unknown[]) => unknown)(...args); } catch (error) { failure = error; failed = true; }
+    if (armed) { catalogRace.path = ""; catalogRace.appear(); }
+    if (failed) throw failure;
+    return result;
+  });
+  return { ...actual, existsSync: watched("existsSync"), lstatSync: watched("lstatSync"), statSync: watched("statSync"), openSync: watched("openSync") };
+});
 import { Hono } from "hono";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -28,6 +44,8 @@ import { queueTargetRepoSchema } from "../src/db/migrations/039_queue_target_rep
 import { queueItemSummarySchema } from "../src/db/migrations/044_queue_item_summary.js";
 import { i3IdentityProvenanceSchema } from "../src/db/migrations/067_i3_identity_provenance.js";
 import { EventBus } from "../src/domain/event-bus.js";
+import { listProjects } from "../src/domain/workspace/project-read.js";
+import { ProjectReadError } from "../src/domain/workspace/project-catalog.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { InboxHandler } from "../src/domain/inbox-handler.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
@@ -3885,6 +3903,253 @@ describe("queue routes", () => {
       expect((candidateBody.workCandidates as { missionsOnHost: string[] }).missionsOnHost).toEqual(["release"]);
     });
 
+    // A first run: the team's rows named the mission but not the project, so Studio's Work never counted them and the
+    // slice stayed Planned after v1 was built. A row the mission already places gets its project written with it.
+    it("a row naming its mission but not its project gets the project the mission is in, when exactly one project holds it", async () => {
+      temporaryWorkspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "openrig-project-from-mission-")));
+      fs.writeFileSync(path.join(temporaryWorkspace, "workspace.yaml"), "projects:\n  - id: alpha\n    root: alpha\n  - id: beta\n    root: beta\n");
+      const mission = (project: string, dir: string, id: string) => {
+        const root = path.join(temporaryWorkspace!, project, "work-items", dir);
+        fs.mkdirSync(path.join(root, "slices", "01-site"), { recursive: true });
+        fs.writeFileSync(path.join(root, "SPEC.md"), `---\nid: ${id}\n---\n# ${dir}\n`);
+      };
+      for (const project of ["alpha", "beta"]) {
+        fs.mkdirSync(path.join(temporaryWorkspace, project), { recursive: true });
+        fs.writeFileSync(path.join(temporaryWorkspace, project, "project.yaml"), `id: ${project}\nmissions:\n  root: work-items\n`);
+        fs.writeFileSync(path.join(temporaryWorkspace, project, "SPEC.md"), `---\nid: ${project}\n---\n# ${project}\n`);
+      }
+      mission("alpha", "pottery-website", "OPR.99.0.1");
+      mission("alpha", "shared", "OPR.99.0.2");
+      mission("beta", "shared", "OPR.98.0.2");
+      app = buildApp({ eventBus: bus, queueRepo, inboxHandler: inbox, outboxHandler: outbox,
+        settingsStore: { resolveOne: (key) => ({ value: key === "workspace.root" ? temporaryWorkspace
+          : key === "workspace.catalog_path" ? path.join(temporaryWorkspace!, "workspace.yaml") : null }) } });
+      const create = async (tags: string[]) => {
+        const res = await app.request("/api/queue/create", { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "lead@starter" },
+          body: JSON.stringify({ sourceSession: "lead@starter", destinationSession: "build@starter", body: "build v1", tags, nudge: false }) });
+        expect(res.status).toBe(201);
+        return await res.json() as { qitemId: string; advisories?: Array<{ code: string; message: string }> };
+      };
+      const tagsOf = (id: string) => queueRepo.getById(id)!.tags;
+
+      // By folder or by the mission's recorded id: the one project that holds it.
+      const byFolder = await create(["mission:pottery-website", "slice:01-site"]);
+      expect(tagsOf(byFolder.qitemId)).toEqual(["mission:pottery-website", "slice:01-site", "project:alpha"]);
+      expect(byFolder.advisories).toEqual(expect.arrayContaining([{ code: "project_from_mission",
+        message: "queue create: added project:alpha, the one project whose missions hold mission:pottery-website, so Studio's Work counts this row." }]));
+      expect(tagsOf((await create(["mission:OPR.99.0.1"])).qitemId)).toEqual(["mission:OPR.99.0.1", "project:alpha"]);
+
+      // Never a guess: a mission in two projects, in none, two missions, or a project already named, and the tags stay as given.
+      for (const tags of [["mission:shared"], ["mission:nowhere"], ["mission:pottery-website", "mission:shared"], ["project:beta", "mission:pottery-website"], ["slice:01-site"]]) {
+        const r = await create(tags);
+        expect(tagsOf(r.qitemId)).toEqual(tags);
+        expect((r.advisories ?? []).some((a) => a.code === "project_from_mission")).toBe(false);
+      }
+
+      // A handoff with no tags keeps the source's, and gains the project from its mission too.
+      const src = await create(["slice:01-site"]);
+      db.prepare("UPDATE queue_items SET tags = ? WHERE qitem_id = ?").run(JSON.stringify(["mission:pottery-website", "slice:01-site", "gate:build"]), src.qitemId);
+      await app.request(`/api/queue/${src.qitemId}/claim`, { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "build@starter" },
+        body: JSON.stringify({ destinationSession: "build@starter" }) });
+      const handed = await app.request(`/api/queue/${src.qitemId}/handoff`, { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "build@starter" },
+        body: JSON.stringify({ toSession: "review@starter", summary: "review v1", nudge: false }) });
+      expect(handed.status).toBe(201);
+      const h = await handed.json() as { created: { qitemId: string }; advisories?: Array<{ code: string }> };
+      expect(tagsOf(h.created.qitemId)).toEqual(["mission:pottery-website", "slice:01-site", "gate:build", "project:alpha"]);
+      expect((h.advisories ?? []).map((a) => a.code)).toContain("project_from_mission");
+
+      // --gate alone (keepTags): the daemon keeps the source row's own tags with only its gate replaced, from the row it holds, so
+      // the successor never depends on the caller reading the source first. Both hand-on verbs.
+      for (const verb of ["handoff", "handoff-and-complete"]) {
+        const from = await create(["slice:01-site"]);
+        db.prepare("UPDATE queue_items SET tags = ? WHERE qitem_id = ?").run(JSON.stringify(["mission:pottery-website", "slice:01-site", "gate:build"]), from.qitemId);
+        await app.request(`/api/queue/${from.qitemId}/claim`, { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "build@starter" },
+          body: JSON.stringify({ destinationSession: "build@starter" }) });
+        const kept = await app.request(`/api/queue/${from.qitemId}/${verb}`, { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "build@starter" },
+          body: JSON.stringify({ toSession: "review@starter", summary: "review v1", nudge: false, tags: ["gate:review"], keepTags: true,
+            ...(verb === "handoff-and-complete" ? { resolution: "built v1" } : {}) }) });
+        expect(kept.status, verb).toBe(201);
+        const k = await kept.json() as { created: { qitemId: string } };
+        expect(tagsOf(k.created.qitemId), verb).toEqual(["gate:review", "mission:pottery-website", "slice:01-site", "project:alpha"]);
+      }
+    });
+
+    // A FIFO where the inference reads (a project's root SPEC.md, or its project.yaml) never holds the write. A root source that
+    // can't be read leaves that project's missions folder known, so the one project holding the mission is still found; a
+    // project.yaml that can't be read leaves it unknown, so nothing is added. project-read-nonblocking.test.ts bounds the reads.
+    it.skipIf(process.platform === "win32")("a mission-tagged write completes when a project's root SPEC.md or project.yaml is a FIFO, and adds a project only when it's certain", async () => {
+      temporaryWorkspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "openrig-project-from-mission-fifo-")));
+      fs.writeFileSync(path.join(temporaryWorkspace, "workspace.yaml"), "projects:\n  - id: alpha\n    root: alpha\n  - id: beta\n    root: beta\n");
+      for (const project of ["alpha", "beta"]) {
+        fs.mkdirSync(path.join(temporaryWorkspace, project, "missions"), { recursive: true });
+        fs.writeFileSync(path.join(temporaryWorkspace, project, "project.yaml"), `id: ${project}\n`);
+      }
+      fs.mkdirSync(path.join(temporaryWorkspace, "beta", "missions", "pottery-website"));
+      fs.writeFileSync(path.join(temporaryWorkspace, "beta", "missions", "pottery-website", "SPEC.md"), "---\nid: pottery\n---\n");
+      fs.writeFileSync(path.join(temporaryWorkspace, "beta", "SPEC.md"), "---\nid: beta\n---\n");
+      execFileSync("mkfifo", [path.join(temporaryWorkspace, "alpha", "SPEC.md")]);
+      app = buildApp({ eventBus: bus, queueRepo, inboxHandler: inbox, outboxHandler: outbox,
+        settingsStore: { resolveOne: (key) => ({ value: key === "workspace.root" ? temporaryWorkspace
+          : key === "workspace.catalog_path" ? path.join(temporaryWorkspace!, "workspace.yaml") : null }) } });
+      const create = async () => {
+        const res = await app.request("/api/queue/create", { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "lead@starter" },
+          body: JSON.stringify({ sourceSession: "lead@starter", destinationSession: "build@starter", body: "build v1", tags: ["mission:pottery-website"], nudge: false }) });
+        expect(res.status).toBe(201);
+        return queueRepo.getById((await res.json() as { qitemId: string }).qitemId)!.tags;
+      };
+      expect(await create()).toEqual(["mission:pottery-website", "project:beta"]);
+      fs.rmSync(path.join(temporaryWorkspace, "alpha", "project.yaml"));
+      execFileSync("mkfifo", [path.join(temporaryWorkspace, "alpha", "project.yaml")]);
+      expect(await create()).toEqual(["mission:pottery-website"]);
+    });
+
+    // In a walk, a second catalog project with no work source (its project.yaml read with an error) held the same mission folder, and
+    // the row was still given the first project: the errored one was skipped, not counted.
+    it("a mission also held by a project that reads with an error is ambiguous: no project is added", async () => {
+      temporaryWorkspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "openrig-project-from-mission-err-")));
+      fs.writeFileSync(path.join(temporaryWorkspace, "workspace.yaml"), "projects:\n  - id: alpha\n    root: alpha\n  - id: gamma\n    root: gamma\n");
+      for (const project of ["alpha", "gamma"]) {
+        fs.mkdirSync(path.join(temporaryWorkspace, project, "missions", "pottery-website", "slices", "01-site"), { recursive: true });
+        fs.writeFileSync(path.join(temporaryWorkspace, project, "project.yaml"), `id: ${project}\n`);
+        fs.writeFileSync(path.join(temporaryWorkspace, project, "missions", "pottery-website", "SPEC.md"), "# Pottery website\n");
+      }
+      fs.writeFileSync(path.join(temporaryWorkspace, "alpha", "SPEC.md"), "---\nid: alpha\n---\n# alpha\n");   // gamma has none: it reads with an error
+      app = buildApp({ eventBus: bus, queueRepo, inboxHandler: inbox, outboxHandler: outbox,
+        settingsStore: { resolveOne: (key) => ({ value: key === "workspace.root" ? temporaryWorkspace
+          : key === "workspace.catalog_path" ? path.join(temporaryWorkspace!, "workspace.yaml") : null }) } });
+      const res = await app.request("/api/queue/create", { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "lead@starter" },
+        body: JSON.stringify({ sourceSession: "lead@starter", destinationSession: "build@starter", body: "build v1", tags: ["mission:pottery-website"], nudge: false }) });
+      expect(res.status).toBe(201);
+      const r = await res.json() as { qitemId: string; advisories?: Array<{ code: string }> };
+      expect(queueRepo.getById(r.qitemId)!.tags).toEqual(["mission:pottery-website"]);
+      expect((r.advisories ?? []).some((a) => a.code === "project_from_mission")).toBe(false);
+    });
+
+    // A project.yaml that can't be read (or names another id) leaves only the default missions folder, which can't show a mission
+    // kept under a custom root: that project may hold it, so nothing is added, never the one project found elsewhere. And a same-id
+    // retry of a row created unfiled returns it unchanged: no advisory says a project was added.
+    it("a project whose missions root can't be read stops the inference; a retry that changed nothing says nothing was added", async () => {
+      temporaryWorkspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "openrig-project-from-mission-unknown-")));
+      fs.writeFileSync(path.join(temporaryWorkspace, "workspace.yaml"), "projects:\n  - id: alpha\n    root: alpha\n  - id: beta\n    root: beta\n");
+      for (const [project, folder] of [["alpha", "missions"], ["beta", "work-items"]] as const) {
+        fs.mkdirSync(path.join(temporaryWorkspace, project, folder, "pottery-website", "slices", "01-site"), { recursive: true });
+        fs.writeFileSync(path.join(temporaryWorkspace, project, folder, "pottery-website", "SPEC.md"), "# Pottery website\n");
+        fs.writeFileSync(path.join(temporaryWorkspace, project, "SPEC.md"), `---\nid: ${project}\n---\n# ${project}\n`);
+      }
+      fs.writeFileSync(path.join(temporaryWorkspace, "alpha", "project.yaml"), "id: alpha\n");
+      fs.writeFileSync(path.join(temporaryWorkspace, "beta", "project.yaml"), "id: beta\nmissions: [unclosed\n");   // unreadable: its work-items root is unknown
+      app = buildApp({ eventBus: bus, queueRepo, inboxHandler: inbox, outboxHandler: outbox,
+        settingsStore: { resolveOne: (key) => ({ value: key === "workspace.root" ? temporaryWorkspace
+          : key === "workspace.catalog_path" ? path.join(temporaryWorkspace!, "workspace.yaml") : null }) } });
+      const create = async (tags: string[], qitemId?: string) => {
+        const res = await app.request("/api/queue/create", { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "lead@starter" },
+          body: JSON.stringify({ sourceSession: "lead@starter", destinationSession: "build@starter", body: "build v1", tags, nudge: false, ...(qitemId ? { qitemId } : {}) }) });
+        expect([200, 201]).toContain(res.status);
+        return await res.json() as { qitemId: string; advisories?: Array<{ code: string }> };
+      };
+      const r = await create(["mission:pottery-website"]);
+      expect(queueRepo.getById(r.qitemId)!.tags).toEqual(["mission:pottery-website"]);
+      expect((r.advisories ?? []).some((a) => a.code === "project_from_mission")).toBe(false);
+
+      // beta repaired: the mission is now in two projects, still nothing added. Then beta's folder gone: alpha alone holds it, but a
+      // retry with the first row's id returns that row unfiled and says so by saying nothing.
+      fs.writeFileSync(path.join(temporaryWorkspace, "beta", "project.yaml"), "id: beta\nmissions:\n  root: work-items\n");
+      expect(queueRepo.getById((await create(["mission:pottery-website"])).qitemId)!.tags).toEqual(["mission:pottery-website"]);
+      fs.rmSync(path.join(temporaryWorkspace, "beta", "work-items"), { recursive: true });
+      const again = await create(["mission:pottery-website"], r.qitemId);
+      expect(again.qitemId).toBe(r.qitemId);
+      expect(queueRepo.getById(r.qitemId)!.tags).toEqual(["mission:pottery-website"]);
+      expect((again.advisories ?? []).some((a) => a.code === "project_from_mission")).toBe(false);
+      expect(queueRepo.getById((await create(["mission:pottery-website"])).qitemId)!.tags).toEqual(["mission:pottery-website", "project:alpha"]);
+    });
+
+    // The uncatalogued fallback is for a workspace with no catalog at all. A catalog that's there but can't be read as a file (a
+    // link to nothing) isn't that: nothing is added, never the workspace's own project. A link to a real catalog file is that catalog.
+    it.skipIf(process.platform === "win32")("a catalog that's a link to nothing adds no project; an absent one keeps the uncatalogued fallback", async () => {
+      temporaryWorkspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "openrig-project-from-mission-dangling-")));
+      fs.writeFileSync(path.join(temporaryWorkspace, "project.yaml"), "id: solo\n");
+      fs.mkdirSync(path.join(temporaryWorkspace, "missions", "pottery-website", "slices", "01-site"), { recursive: true });
+      fs.writeFileSync(path.join(temporaryWorkspace, "missions", "pottery-website", "SPEC.md"), "# Pottery website\n");
+      const catalog = path.join(temporaryWorkspace, "workspace.yaml");
+      app = buildApp({ eventBus: bus, queueRepo, inboxHandler: inbox, outboxHandler: outbox,
+        settingsStore: { resolveOne: (key) => ({ value: key === "workspace.root" ? temporaryWorkspace : key === "workspace.catalog_path" ? catalog : null }) } });
+      const create = async () => {
+        const res = await app.request("/api/queue/create", { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "lead@starter" },
+          body: JSON.stringify({ sourceSession: "lead@starter", destinationSession: "build@starter", body: "build v1", tags: ["mission:pottery-website"], nudge: false }) });
+        expect([200, 201]).toContain(res.status);
+        return queueRepo.getById(((await res.json()) as { qitemId: string }).qitemId)!.tags;
+      };
+      // No catalog: the workspace is its one project.
+      expect(await create()).toEqual(["mission:pottery-website", "project:solo"]);
+      // A catalog that links to nothing: nothing added.
+      fs.symlinkSync(path.join(temporaryWorkspace, "gone.yaml"), catalog);
+      expect(await create()).toEqual(["mission:pottery-website"]);
+      // The link now reaches a catalog that lists the project holding the mission: that catalog places it.
+      fs.mkdirSync(path.join(temporaryWorkspace, "alpha", "missions", "pottery-website"), { recursive: true });
+      fs.writeFileSync(path.join(temporaryWorkspace, "alpha", "missions", "pottery-website", "SPEC.md"), "# Pottery website\n");
+      fs.writeFileSync(path.join(temporaryWorkspace, "alpha", "project.yaml"), "id: alpha\n");
+      fs.writeFileSync(path.join(temporaryWorkspace, "gone.yaml"), "projects:\n  - id: alpha\n    root: alpha\n");
+      expect(await create()).toEqual(["mission:pottery-website", "project:alpha"]);
+    });
+
+    // The race the static control can't show: the catalog is absent at the first look and a link to nothing by the next. The
+    // catalog read decides absent-or-unreadable once, by its own open, so the fallback is never taken for a catalog that's there.
+    it.skipIf(process.platform === "win32")("a catalog that appears as a link to nothing between two looks at it adds no project", async () => {
+      temporaryWorkspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "openrig-project-from-mission-race-")));
+      fs.writeFileSync(path.join(temporaryWorkspace, "project.yaml"), "id: solo\n");
+      fs.mkdirSync(path.join(temporaryWorkspace, "missions", "pottery-website", "slices", "01-site"), { recursive: true });
+      fs.writeFileSync(path.join(temporaryWorkspace, "missions", "pottery-website", "SPEC.md"), "# Pottery website\n");
+      const catalog = path.join(temporaryWorkspace, "workspace.yaml");
+      app = buildApp({ eventBus: bus, queueRepo, inboxHandler: inbox, outboxHandler: outbox,
+        settingsStore: { resolveOne: (key) => ({ value: key === "workspace.root" ? temporaryWorkspace : key === "workspace.catalog_path" ? catalog : null }) } });
+      const create = async () => {
+        const res = await app.request("/api/queue/create", { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "lead@starter" },
+          body: JSON.stringify({ sourceSession: "lead@starter", destinationSession: "build@starter", body: "build v1", tags: ["mission:pottery-website"], nudge: false }) });
+        expect([200, 201]).toContain(res.status);
+        return queueRepo.getById(((await res.json()) as { qitemId: string }).qitemId)!.tags;
+      };
+      try {
+        catalogRace.path = catalog;
+        catalogRace.appear = () => fs.symlinkSync(path.join(temporaryWorkspace!, "gone.yaml"), catalog);
+        expect(await create()).toEqual(["mission:pottery-website"]);
+        expect(fs.lstatSync(catalog).isSymbolicLink()).toBe(true);   // the race happened: the link appeared mid-read
+      } finally { catalogRace.path = ""; }
+    });
+
+    // A catalog path through a regular file (ENOTDIR) isn't an absent catalog: inference adds nothing, and the write still lands.
+    it("a catalog path through a regular file adds no project", async () => {
+      temporaryWorkspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "openrig-project-from-mission-notdir-")));
+      fs.writeFileSync(path.join(temporaryWorkspace, "project.yaml"), "id: solo\n");
+      fs.mkdirSync(path.join(temporaryWorkspace, "missions", "pottery-website", "slices", "01-site"), { recursive: true });
+      fs.writeFileSync(path.join(temporaryWorkspace, "missions", "pottery-website", "SPEC.md"), "# Pottery website\n");
+      fs.writeFileSync(path.join(temporaryWorkspace, "settings"), "a plain file\n");
+      const catalog = path.join(temporaryWorkspace, "settings", "workspace.yaml");
+      app = buildApp({ eventBus: bus, queueRepo, inboxHandler: inbox, outboxHandler: outbox,
+        settingsStore: { resolveOne: (key) => ({ value: key === "workspace.root" ? temporaryWorkspace : key === "workspace.catalog_path" ? catalog : null }) } });
+      const res = await app.request("/api/queue/create", { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "lead@starter" },
+        body: JSON.stringify({ sourceSession: "lead@starter", destinationSession: "build@starter", body: "build v1", tags: ["mission:pottery-website"], nudge: false }) });
+      expect([200, 201]).toContain(res.status);
+      expect(queueRepo.getById(((await res.json()) as { qitemId: string }).qitemId)!.tags).toEqual(["mission:pottery-website"]);
+    });
+
+    // The default catalog read keeps its order: a catalog that's there and won't read is invalid, even if it's gone right after the
+    // failed read, never taken for no catalog (which would put the workspace in its place).
+    it.skipIf(process.platform === "win32")("a default catalog read that fails stays invalid when the catalog is removed right after", async () => {
+      temporaryWorkspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "openrig-catalog-read-then-gone-")));
+      fs.writeFileSync(path.join(temporaryWorkspace, "project.yaml"), "id: solo\n");
+      const catalog = path.join(temporaryWorkspace, "workspace.yaml");
+      execFileSync("mkfifo", [catalog]);   // there, but not a regular file: the read fails
+      const c = { get: () => ({ resolveOne: (key: string) => ({ value: key === "workspace.root" ? temporaryWorkspace : key === "workspace.catalog_path" ? catalog : null }) }) };
+      try {
+        catalogRace.path = catalog; catalogRace.on = "openSync";
+        catalogRace.appear = () => fs.rmSync(catalog);
+        let code = "";
+        try { listProjects(c as never); } catch (error) { code = (error as ProjectReadError).code; }
+        expect(code).toBe("workspace_catalog_invalid");
+        expect(fs.existsSync(catalog)).toBe(false);   // the removal happened, right after the open
+      } finally { catalogRace.path = ""; catalogRace.on = ""; }
+    });
+
     it("selects the seat's project as work-install does, or says why none was selected (#3320)", async () => {
       temporaryWorkspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "openrig-whoami-work-project-")));
       const catalog = path.join(temporaryWorkspace, "workspace.yaml");
@@ -4036,6 +4301,13 @@ describe("queue routes", () => {
         expect(claim.status).toBe(200);
         return qitemId;
       };
+      // A row written before the create route added a project from the mission (or by a path that doesn't), so its project
+      // is still inferred when it's read: written straight to the store.
+      const claimedUntagged = async (tags: string[]) => {
+        const row = await queueRepo.create({ sourceSession: "alice@r", destinationSession: "bob@r", body: "work", tags, nudge: false });
+        queueRepo.claim({ qitemId: row.qitemId, destinationSession: "bob@r" });
+        return row.qitemId;
+      };
       type Whoami = {
         currentWork: { workNodePath: string } | null;
         currentWorkBasis: string;
@@ -4056,10 +4328,19 @@ describe("queue routes", () => {
 
       it("infers the only catalog project when its entry lists this seat's rig", async () => {
         const slices = setup("projects:\n  - id: alpha\n    root: alpha\n    rigs: [r]\n");
-        await claimed(["mission:release", "slice:01-work"]);
+        await claimedUntagged(["mission:release", "slice:01-work"]);
         const body = await whoami();
         expect(body.currentWork?.workNodePath).toBe(slices.alpha);
         expect(body.currentWorkBasis).toContain(INFERRED);
+      });
+
+      it("a row created through the route names the one project whose missions hold its mission, so it resolves there", async () => {
+        const slices = setup("projects:\n  - id: alpha\n    root: alpha\n");
+        const qitemId = await claimed(["mission:release", "slice:01-work"]);
+        expect(queueRepo.getById(qitemId)!.tags).toEqual(["mission:release", "slice:01-work", "project:alpha"]);
+        const body = await whoami();
+        expect(body.currentWork?.workNodePath).toBe(slices.alpha);
+        expect(body.currentWorkBasis).not.toContain("inferred");
       });
 
       it("keeps the configured root, unlabelled, for a row whose mission only the configured root holds", async () => {
@@ -4102,7 +4383,7 @@ describe("queue routes", () => {
         { name: "the rig selects an unavailable project", catalog: RIG_SELECTS("gamma") },
       ])("keeps the configured root when $name", async ({ catalog }) => {
         setup(catalog);
-        await claimed(["mission:release", "slice:01-work"]);
+        await claimedUntagged(["mission:release", "slice:01-work"]);
         const body = await whoami();
         expect(body.currentWork).toBeNull();
         expect(body.currentWorkBasis).toContain("typed work did not resolve");
