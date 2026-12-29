@@ -158,17 +158,19 @@ async function renderExistingRestore(
     return c.json({ error: result.message }, 500);
   }
   if (!result.ok) {
-    if (result.code === "pre_restore_validation_failed") {
+    if (result.code === "pre_restore_validation_failed" || result.code === "service_boot_failed") {
+      const validationFailed = result.code === "pre_restore_validation_failed";
       return c.json({
-        status: "not_attempted",
+        status: result.result.rigResult,
         rigId,
         rigName,
         error: result.message,
         code: result.code,
         snapshotKind: snapshot.kind,
         ...result.result,
-        remediation: result.result.blockers?.map((blocker) => blocker.remediation) ?? [],
-      }, 409);
+        ...(joined ? { warnings: [...result.result.warnings, ...joinedWarning] } : {}),
+        ...(validationFailed ? { remediation: result.result.blockers?.map((blocker) => blocker.remediation) ?? [] } : {}),
+      }, validationFailed ? 409 : 400);
     }
     return c.json({ error: result.message, code: result.code, ...(joined ? { warnings: joinedWarning } : {}) }, result.code === "rig_not_stopped" ? 409 : 400);
   }
@@ -283,7 +285,7 @@ upRoutes.post("/", async (c) => {
     // environment, same topology). Bare names pass through untouched.
     const manifestDir = nodePath.dirname(resolvedSourceRef);
     const resolveEntrySource = (source: string): string =>
-      source.includes("/") || /\.(ya?ml|rigbundle|rigtopology)$/i.test(source)
+      /[\\/]/.test(source) || /\.(ya?ml|rigbundle|rigtopology)$/i.test(source)
         ? nodePath.resolve(manifestDir, source)
         : source;
 

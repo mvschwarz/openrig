@@ -20,10 +20,10 @@ const unent = (x) => x.replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&
 const row = (rows, k) => unent(toHtml(rows.find(([x]) => x === k)?.[1] ?? "").replace(/<[^>]+>/g, ""));
 
 test("About is offered for every local agent, beside only the tabs its capabilities allow", () => {
-  assert.deepEqual(tabsFor({ capabilities: { conversation: true, terminal: true, work: true } }).map(([id]) => id), ["conv", "term", "work", "knows", "about"]);
+  assert.deepEqual(tabsFor({ capabilities: { conversation: true, terminal: true, work: true } }).map(([id]) => id), ["conv", "term", "work", "knows", "told", "about"]);
   // Conversation never vanishes : it shows, and says why there's none.
-  assert.deepEqual(tabsFor({ capabilities: { conversation: false, terminal: false, work: true } }).map(([id]) => id), ["conv", "work", "knows", "about"]);
-  assert.deepEqual(tabsFor({}).map(([id]) => id), ["conv", "knows", "about"], "Knows (the seat's own knowledge, or why not) and About even when nothing else is reachable");
+  assert.deepEqual(tabsFor({ capabilities: { conversation: false, terminal: false, work: true } }).map(([id]) => id), ["conv", "work", "knows", "told", "about"]);
+  assert.deepEqual(tabsFor({}).map(([id]) => id), ["conv", "knows", "told", "about"], "Knows (the seat's own knowledge, or why not) and About even when nothing else is reachable");
 });
 
 test("no conversation yet: the tab says why with the one useful action, and the page opens on a tab that has something", async () => {
@@ -38,8 +38,10 @@ test("no conversation yet: the tab says why with the one useful action, and the 
   assert.match(h, /<a class="or-link" href="\/agents\/lead%40harbor\?tab=term">Open its terminal →<\/a>/);
   assert.match(unent(toHtml(convWhyTpl(lead({ conversationWhy: "not-running", capabilities: { conversation: false, terminal: false } }), ctx))), /lead isn't running, so there's no conversation to show/);
   assert.doesNotMatch(toHtml(convWhyTpl(lead({ conversationWhy: "not-running", capabilities: { conversation: false, terminal: false } }), ctx)), /Open its terminal/, "no Terminal: no link to one");
+  assert.match(unent(toHtml(convWhyTpl(lead({ conversationWhy: "no-record", app: "pi" }), ctx))), /lead's app \(pi\) keeps no conversation Studio can show/);
+  assert.doesNotMatch(unent(toHtml(convWhyTpl(lead({ conversationWhy: "no-record", app: "pi" }), ctx))), /couldn't be read|can't confirm/, "an unsupported runtime is said as such, never as a provenance failure");
   assert.match(unent(toHtml(convWhyTpl(lead({ conversationWhy: "no-record" }), ctx))), /lead's app keeps no conversation Studio can show/);
-  assert.match(unent(toHtml(convWhyTpl(lead({}), ctx))), new RegExp(CONV_WHY.unknown("lead").replace(/[.']/g, ".")), "an older host sends no reason");
+  assert.match(unent(toHtml(convWhyTpl(lead({}), ctx))), new RegExp(CONV_WHY.unknown({ name: "lead" }).replace(/[.']/g, ".")), "an older host sends no reason");
 });
 
 test("a network agent gets Conversation, Work and About, never a Terminal", () => {
@@ -143,7 +145,7 @@ test("GET /api/studio/agents adds `about` from Core's nodes (GET /api/ps, then t
   const get = await serve(t, { fetchImpl: d.fetchImpl });
   const { agents } = await get("/api/studio/agents");
   assert.deepEqual(agents.map((a) => [a.id, a.capabilities.conversation, a.state]), [["lead@team", true, "running"], ["dev-qa@team", false, "stopped"]], "the existing shape is kept");
-  assert.deepEqual(agents[0].about, { logicalId: "lead.orch", rigName: "team", runtime: "claude-code", model: "claude-opus-4-1", modelObservation: { model: "claude-opus-4-1", source: "transcript", at: "2026-11-15T20:00:00Z" }, lastActivity: "2026-11-15T20:01:00Z", activity: null, needsInput: null, promptCommand: null, promptProgram: null, folder: null, workdir: null, startedAt: null, rigId: "rig-1", signinNeeded: null, signinLost: false, hostSelfId: "host-abc", thisMachine: true, networkAlias: "lead@team@host-abc" });
+  assert.deepEqual(agents[0].about, { logicalId: "lead.orch", rigName: "team", runtime: "claude-code", model: "claude-opus-4-1", modelObservation: { model: "claude-opus-4-1", source: "transcript", at: "2026-11-15T20:00:00Z" }, lastActivity: "2026-11-15T20:01:00Z", activity: null, agentGone: false, shellBlocked: false, needsInput: null, promptCommand: null, promptProgram: null, folder: null, workdir: null, startedAt: null, rigId: "rig-1", signinNeeded: null, signinLost: false, hostSelfId: "host-abc", thisMachine: true, networkAlias: "lead@team@host-abc" });
   assert.deepEqual(agents[1].about, { logicalId: "build.qa", ...NULLS, networkAlias: null }, "a node Core doesn't list: Not known; only the LEAD gets an alias");
   assert.ok(!d.seen.includes("/api/rigs/rig-2/nodes"), "only the agents' own rigs are read");
   assert.ok(!JSON.stringify(agents).includes("nodeKind"));

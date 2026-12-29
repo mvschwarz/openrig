@@ -133,6 +133,11 @@ export(binding, artifactRequest) -> publicationReceipt
 shutdown(binding, execution, selectedEffect) -> effectReceipt
 ```
 
+Core does already have one internal seam of this kind, and it isn't a plug-in point: `EnvironmentDriver` version 1
+(`list`, `create`, `inspect`, `upload`, `read`, `download`; the driver owns provider calls and path mapping, and Core
+owns identity, intent and receipts). It has a single built-in implementation, OpenShell, with no loader for another;
+it supports only `baseRuntime: "claude-code"`, and only the `openshell-claude` runtime uses it.
+
 The provider implementation interprets its image/network/compute configuration. The runner interprets native protocol and control. Core would retain typed provenance and route the selected effects; it must not reinterpret arbitrary provider keys, leak secrets or collapse ownership into a stop boolean. Each mutating operation needs an attempt identity and reconciliation route; partial receipts remain useful after failure. Capability reporting must expose unsupported projection, cancellation, resume or cleanup rather than letting method names imply support.
 
 The most useful author evidence follows the real work path: exact resolved placement and native launch; delivered current context; authenticated work ownership; returned artifact bytes; exact resume boundary and consumed retained state; and final resource disposition. A parser pass, launcher success, viewer reconnect or same display name leaves the corresponding effect unconfirmed. These distinctions let an author implement and diagnose an integration; they do not create a new release gate or require another runtime campaign.

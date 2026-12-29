@@ -95,6 +95,22 @@ async function resolveImage(client: DaemonClient, nameOrId: string): Promise<Age
   return matches[0]!;
 }
 
+async function normalizeLineageArgs(client: DaemonClient, rawArgs: string[]): Promise<string[]> {
+  let libraryNames: Set<string> | null = null;
+  const needsLookup = rawArgs.some((entry) => entry.includes(",") || entry !== entry.trim());
+  if (needsLookup) {
+    const res = await client.get<AgentImageEntryWire[]>("/api/agent-images/library");
+    if (res.status !== 200 || !Array.isArray(res.data)) {
+      throw new Error(`Daemon returned HTTP ${res.status} for /api/agent-images/library`);
+    }
+    libraryNames = new Set(res.data.filter((e) => typeof e?.name === "string").map((e) => e.name));
+  }
+  return rawArgs.flatMap((entry) => {
+    if (libraryNames?.has(entry)) return [entry];
+    return entry.split(",").map((name) => name.trim()).filter((name) => name.length > 0);
+  });
+}
+
 export function agentImageCommand(depsOverride?: StatusDeps): Command {
   const cmd = new Command("agent-image")
     .description("Browse, snapshot, and manage agent images (PL-016)")
@@ -251,7 +267,10 @@ Examples:
           const n = Number(opts.estimatedTokens);
           if (Number.isFinite(n)) body["estimatedTokens"] = n;
         }
-        if (opts.lineage && opts.lineage.length > 0) body["lineage"] = opts.lineage;
+        if (opts.lineage && opts.lineage.length > 0) {
+          const lineage = await normalizeLineageArgs(client, opts.lineage);
+          if (lineage.length > 0) body["lineage"] = lineage;
+        }
         const res = await client.post<{ imageId: string; imagePath: string; manifest: { name: string; version: string; runtime: string } }>(
           "/api/agent-images/snapshot",
           body,
@@ -342,7 +361,7 @@ Examples:
     .action(async (opts: { dryRun?: boolean; force?: boolean; json?: boolean }) => {
       try {
         const client = await getClient();
-        const dryRun = opts.dryRun !== false && !opts.force;
+        const dryRun = !!opts.dryRun || !opts.force;
         const res = await client.post<PruneWire>("/api/agent-images/prune", {
           dryRun,
           force: !!opts.force,
@@ -364,6 +383,7 @@ Examples:
               console.log(`  ${p.imageName} v${p.imageVersion}: ${p.reasons.join(", ")}`);
               for (const ref of p.references) console.log(`    ↪ ${ref}`);
             }
+            if (opts.force) console.log("  Without --dry-run, --force deletes these too.");
           }
           if (evictable.length > 0) {
             console.log("");

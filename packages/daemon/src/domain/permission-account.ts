@@ -168,6 +168,13 @@ export function planPermissionAccount(db: Database.Database, nodeId: string, sea
       : "Extra writable roots for OpenRig's queue state, unless a read-only profile rules them out; git metadata folders on a fresh launch.");
     if (nativeArgument === "-s workspace-write") unknown.push("Codex network access: added at launch only if Codex's own configuration allows it; not read here.");
   }
+  // codex-approvals.ts: who answers this seat's approval requests, and the approval Codex 0.149.0 retired.
+  if (runtime === "codex" && (envelope ? envelope.approval === "on-request" : nativeArgument === "-s workspace-write")) {
+    openRigAdds.notes.push("Approval requests come to you: the launch passes -c approvals_reviewer=\"user\", unless a Codex config file for the seat names a reviewer. Without it, Codex 0.180.0 can hand them to automatic review, where a model decides.");
+  }
+  if (runtime === "codex" && envelope?.approval === "untrusted") {
+    openRigAdds.notes.push("Codex 0.149.0 and later no longer accept untrusted approval, so a launch on those versions stops before Codex starts and says to choose on-request or never.");
+  }
   // The kernel's Codex seats always get them (operationalLaunchArgs); other seats when the rig records non-interruptive.
   if ((runtime === "codex" && planned.kernelAuthority) || (refs.nonInterruptive && posture === "full_bypass")) {
     openRigAdds.notes.push("Non-interruptive: supported harness warnings are accepted or hidden with launch flags.");

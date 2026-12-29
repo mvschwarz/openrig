@@ -297,6 +297,66 @@ describe("Down CLI", () => {
   });
 
   // T1: down success -> exit 0
+  it.each([false, true])("reports an older daemon's missing scope outcome (json=%s)", async json => {
+    responseOverride = { status: 200, body: { rigId: "rig-1", sessionsKilled: 1, deleted: false, errors: [] } };
+    const { logs, exitCode } = await captureLogs(() => makeCmd().parseAsync([
+      "down", "rig-1", "--stop-scopes", ...(json ? ["--json"] : []),
+    ], { from: "user" }).then(() => {}));
+    expect(exitCode).toBe(2);
+    expect(logs.join("\n")).toContain("did not report scope cleanup");
+    if (json) expect(JSON.parse(logs[0]!).errors).toHaveLength(1);
+  });
+  it("forwards opt-in scope cleanup and succeeds when already stopped", async () => {
+    responseOverride = { status: 200, body: { rigId: "rig-1", sessionsKilled: 0, alreadyStopped: true, deleted: false,
+      errors: [], scopeStops: [{ session: "a@fixture", state: "not_scoped", message: "No running process" }] } };
+    let parseError: unknown;
+    const { logs, exitCode } = await captureLogs(() => makeCmd().parseAsync(["down", "rig-1", "--stop-scopes"], { from: "user" })
+      .then(() => {}, error => { parseError = error; }));
+    expect(parseError).toBeUndefined();
+    expect(lastBody).toMatchObject({ stopScopes: true });
+    expect(exitCode).toBeUndefined();
+    expect(logs.join("\n")).toContain("No running process");
+  });
+  it("allows the existing teardown window plus concurrent scope cleanup", async () => {
+    responseOverride = { status: 200, body: { rigId: "rig-1", sessionsKilled: 0, errors: [], scopeStops: [] } };
+    const post = vi.spyOn(DaemonClient.prototype, "post");
+    try {
+      await captureLogs(() => makeCmd().parseAsync(["down", "rig-1", "--stop-scopes", "--json"], { from: "user" }).then(() => {}));
+      expect(post).toHaveBeenCalledWith("/api/down", expect.objectContaining({ stopScopes: true }), { timeoutMs: 165_000 });
+    } finally { post.mockRestore(); }
+  });
+  for (const status of [409, 500]) it.each([false, true])(`retains partial scope reports and cause on HTTP ${status} (json=%s)`, async json => {
+    const body = { rigId: "rig-1", sessionsKilled: 1, snapshotId: null, deleted: false, deleteBlocked: status === 409,
+      alreadyStopped: false, errors: ["Kill failed for sibling: fixture failure"], scopeStops: [
+        { session: "a@fixture", state: "stopped", unit: "openrig-seat-a-1234.scope", message: "Captured scope stopped" },
+        { session: "b@fixture", state: "unverified", unit: "openrig-seat-b-5678.scope", message: "Target changed; scope left alone" },
+      ] };
+    responseOverride = { status, body };
+    const { logs, exitCode } = await captureLogs(() => makeCmd().parseAsync(["down", "rig-1", "--stop-scopes",
+      ...(status === 409 ? ["--delete"] : []), ...(json ? ["--json"] : [])], { from: "user" }).then(() => {}));
+    expect(exitCode).toBe(2);
+    if (json) expect(JSON.parse(logs[0]!)).toEqual(body);
+    else {
+      const printed = logs.join("\n");
+      expect(printed).toContain("fixture failure");
+      for (const report of body.scopeStops) {
+        expect(printed).toContain(report.session); expect(printed).toContain(report.unit); expect(printed).toContain(report.message);
+      }
+      expect(printed).not.toContain("unknown error");
+    }
+  });
+  it.each([
+    { body: { error: "legacy refusal" }, message: "legacy refusal" },
+    { body: { code: "legacy-refusal" }, message: "unknown error" },
+  ])("keeps an ordinary HTTP failure without scope reports ($message)", async ({ body, message }) => {
+    responseOverride = { status: 500, body };
+    let parseError: unknown;
+    const { logs, exitCode } = await captureLogs(() => makeCmd().parseAsync(["down", "rig-1"], { from: "user" })
+      .then(() => {}, error => { parseError = error; }));
+    expect(parseError).toBeUndefined(); expect(exitCode).toBe(2);
+    expect(logs.join("\n")).toContain(`Down failed: ${message}`);
+  });
+
   it("down success prints summary and exits 0", async () => {
     responseOverride = null;
     const { logs, exitCode } = await captureLogs(async () => {
@@ -339,7 +399,7 @@ describe("Down CLI", () => {
         keptSkills: [file],
       },
     };
-    const { logs } = await captureLogs(() => makeCmd().parseAsync(["node", "rig", "down", "rig-1"]));
+    const { logs } = await captureLogs(() => makeCmd().parseAsync(["node", "rig", "down", "rig-1"]).then(() => {}));
     expect(logs).toContain("Kept 1 team skill file(s) in the seats' own storage (edited, not recorded as OpenRig's, or a saved copy whose source has changed or can't be read):");
     expect(logs).toContain(`  ${file}`);
   });
