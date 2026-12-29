@@ -1,22 +1,26 @@
-// A person's Decide in Needs you becomes a decision record (every completed Decide).
+// A person's Decide in Needs you becomes a decision record (every completed Decide), with one exception: a context repair card
+// (item.contextRepair, Core's context-repair:<id> tag). Its Accept is an action with its own record and undo, not a team decision,
+// and a saved Decision went to the team's agents, who acted on it again; Not now decides nothing either. So neither is saved.
 // Called by Needs you's answer after Core recorded the answer and the item is closed. Only the person's own answer writes one: a delegated
 // agent decision isn't the person's answer. Another machine's item isn't recorded yet: Core's `act`, which keeps a record
 // from retention, needs the source row on this machine (a named v1 gap).
 import { writeRecord, invalidateDecisions } from "./decisions.mjs";
-import { askerArea } from "./decision-area.mjs";
-import { oneLine, proposalOf, REACH, reachScope, areaKey } from "./decision-record.mjs";
+import { askReach } from "./decision-area.mjs";
+import { oneLine, proposalOf, reachScope, areaKey } from "./decision-record.mjs";
 // ONE title rule for the card's "Saves as" and the record (a pure module, importable from both sides).
 import { savedTitle, subjectOf, decisionText } from "../../../web/places/needs/decision-title.mjs";
 
 /** The record for an answered item. `choices` {questionId: optionId} or `text` (a typed answer); `edit` the person's edits from the card
  *  ({ title?, kind?, reason? }). Returns writeRecord's answer, or { ok: false, why } without writing. */
 export async function recordFromAnswer(daemon, { it, choices, text, edit, person, name, actor, now = Date.now() }) {
-  if (!it?.id || it.ask?.intent === "update") return { ok: false, why: "not a decision" };
+  if (!it?.id || it.ask?.intent === "update" || it.contextRepair) return { ok: false, why: "not a decision" };
   const qs = it.ask?.questions ?? [];
   // A multi-question ask answered over several requests records every answer, in question order: Core's recorded answers
   // (the item's ask.answers, read before this one) plus this request's choices.
   const picked = { ...(it.ask?.answers && typeof it.ask.answers === "object" ? it.ask.answers : {}), ...(choices && typeof choices === "object" ? choices : {}) };
-  const chosen = qs.map((q) => q.options?.find((x) => x.id === picked[q.id])?.label).filter(Boolean);
+  // An option's label, or a typed answer's own words (Core keeps one as { kind: "typed-reply", text }; CodeRabbit on #5538).
+  const chosen = qs.map((q) => { const v = picked[q.id];
+    return q.options?.find((x) => x.id === v)?.label ?? (v && typeof v === "object" && typeof v.text === "string" && v.text.trim() ? v.text.trim() : undefined); }).filter(Boolean);
   const decision = decisionText(chosen, typeof text === "string" ? text : "");
   if (!decision) return { ok: false, why: "no answer to record" };
   const prop = proposalOf(it.ask?.detail, it.body);
@@ -31,13 +35,19 @@ export async function recordFromAnswer(daemon, { it, choices, text, edit, person
   // The asker: the row's sender when it's a seat (not a person's own @external address).
   const addr = typeof it.from?.address === "string" ? it.from.address : "";
   const asker = /^[A-Za-z0-9][\w.-]*@[A-Za-z0-9][\w.-]*$/.test(addr) && !addr.endsWith("@external") ? addr : undefined;
-  // An ask with no work tags of its own was asked from the asker's open work (decision-area.mjs), as the card showed it.
+  // The area and its reaches come from askReach, the function Needs you's card reads them from (the names route), so the save never
+  // keeps a reach the person wasn't shown: the ask's own project or mission (a kernel's asks carry a mission and no project), else the
+  // asker's open work (decision-area.mjs), else none.
   const own = { project: it.project ?? undefined, mission: it.mission ?? undefined, slice: it.mission ? it.slice ?? undefined : undefined };
-  const area = own.project || !asker ? own : (await askerArea(daemon, asker, now)) ?? own;
-  // Never save a reach the person wasn't shown. With no work area (no project), a Standing decision reaches the asker's whole
-  // rig; the card shows that and sends reach 'rig'. Without that acknowledgement it's saved one-time.
-  const kind = asked === "standing" && !area.project && edit?.reach !== "rig" ? "one-time" : asked;
-  const scope = reachScope(area, kind === "standing" ? (REACH.includes(edit?.reach) ? edit.reach : "mission") : "slice");
+  const rf = await askReach(daemon, { ...own, asker }, now);
+  const area = rf.area ?? own;
+  // With no area, a Standing decision reaches the asker's whole rig; the card shows that and sends reach 'rig'. Without that
+  // acknowledgement it's saved one-time. A reach the card didn't offer gets the card's default (the mission, else the project).
+  // Standing only with the reach the card showed (it sends the level on its "Applies to" line, or 'rig'): a card that showed no line
+  // sends none, and its Decide's own read may name an area the person never saw, so that's saved one-time (fail narrow). An asker whose
+  // rows couldn't be read gives no reach at all, so the answer is one-time whatever the card sent.
+  const kind = asked === "standing" && (rf.unread || !edit?.reach || (!rf.area && edit.reach !== "rig")) ? "one-time" : asked;
+  const scope = reachScope(area, kind === "standing" ? (rf.reaches.includes(edit?.reach) ? edit.reach : rf.reach) : "slice");
   invalidateDecisions();   // the next read shows it (and again after the write)
   const written = await writeRecord(daemon, {
     title, decision: decision.slice(0, 600), reason: oneLine(edit?.reason ?? "").slice(0, 600), kind,

@@ -23,6 +23,8 @@ export interface LocalStudioCompositionOptions {
   ownerTimeZone?: string;
   lead?: string;
   customer?: string;
+  /** The press.enabled setting, read at every Studio start. false: the UI config says pressDuties: false. */
+  pressEnabled?: boolean;
   roots: Record<string, string>;
   /** Root ids whose saves Studio keeps as Git versions (studio-host --versioned): only the writing folder Core made and put in
    *  Git (studioVersionedRoots). Absent or empty: no versioned roots. */
@@ -31,6 +33,9 @@ export interface LocalStudioCompositionOptions {
   teamRoots?: readonly TeamFolder[];
   bearerToken: string | null;
   terminalBearerToken: string | null;
+  /** The key this daemon carries an agent's drive, focus and annotations to Studio with (rig studio drive|focus|annotate): made once per
+   *  daemon process, kept in memory, given only to the UI process. Absent: Studio takes no agent's request. */
+  daemonKey?: string;
   /** The owner's Tailscale Serve addresses in front of the UI (studio-origins.ts); none when absent. */
   served?: ServedOrigins;
   environment: NodeJS.ProcessEnv;
@@ -189,6 +194,7 @@ export function localStudioComposition(options: LocalStudioCompositionOptions) {
     terminalWs: true, workspace: options.workspaceName, owner: studioOwner(options.ownerName, options.ownerTimeZone),
     ...(options.lead ? { lead: options.lead } : {}), ...(options.customer ? { customer: options.customer } : {}),
     agentRigs: "all", writes: true, appsRoot: options.appsRoot,
+    ...(options.pressEnabled === false ? { pressDuties: false } : {}),
     roots: studioFilesRoots(options.roots, options.teamRoots),
     ...(options.versioned?.length ? { versioned: options.versioned } : {}),
     studioDir: options.studioDir, sdkRuntime: sdkUrl,
@@ -216,9 +222,10 @@ export function localStudioComposition(options: LocalStudioCompositionOptions) {
       STUDIO_PROFILE: "", STUDIO_LOCAL_OWNER: undefined,
       OPENRIG_AUTH_BEARER_TOKEN: options.bearerToken ?? undefined,
       OPENRIG_TERMINAL_BEARER_TOKEN: options.terminalBearerToken ?? undefined,
+      OPENRIG_STUDIO_DAEMON_KEY: options.daemonKey ?? undefined,
     },
     sdkEnvironment: {
-      OPENRIG_AUTH_BEARER_TOKEN: undefined, OPENRIG_TERMINAL_BEARER_TOKEN: undefined,
+      OPENRIG_AUTH_BEARER_TOKEN: undefined, OPENRIG_TERMINAL_BEARER_TOKEN: undefined, OPENRIG_STUDIO_DAEMON_KEY: undefined,
       STUDIO_PROFILE: "", STUDIO_LOCAL_OWNER: "1",
       // The hosts provider (Connections, live state) needs to know which daemon is this box's own.
       STUDIO_HOSTS_DAEMON: options.daemonUrl,

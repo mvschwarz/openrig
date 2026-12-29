@@ -6,6 +6,18 @@ import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { Pane, bash, claude, claudePane, timing } from "./fixtures/runtime-exit-pane.js";
 
 describe("POST /api/down route", () => {
+  it.each([true, false, "true"])("accepts scope cleanup only on explicit boolean true (%s)", async flag => {
+    const db = createFullTestDb();
+    const setup = createTestApp(db);
+    const rig = setup.rigRepo.createRig("scopes");
+    const run = vi.spyOn(RigTeardownOrchestrator.prototype, "teardown");
+    try {
+      const res = await setup.app.request("/api/down", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rigId: rig.id, stopScopes: flag }) });
+      expect(res.status).toBe(200);
+      expect(run.mock.calls[0]?.[1]).toEqual({ delete: false, force: false, snapshot: false, ...(flag === true ? { stopScopes: true } : {}) });
+    } finally { run.mockRestore(); db.close(); }
+  });
   // R1: missing rigId -> 400
   it("returns 400 when rigId is missing", async () => {
     const { app } = createTestApp(createFullTestDb());
