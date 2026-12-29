@@ -388,7 +388,10 @@ export const rowWorthShowing = (/** @type {{ key: string, count: number }[]} */ 
 export function choseWords(i, named = null) {
   if (i.answeredIn) { const line = conversationAnsweredLine(i, "", named); return line.length > 80 ? `${line.slice(0, 79)}…` : line; }
   const r = i.ask?.recorded, by = r?.by ?? i.delegatedDecision?.by ?? null;
-  const who = !by ? "" : by.kind === "you" ? "You" : by.kind === "agent" ? agentName(by, named) : by.name || "Someone";
+  // Answered in the network's Needs you: the person Core credited, else whom the network named (networkName), never the seat Core recorded
+  // it as (work/view.mjs networkAnswerer says the same).
+  const net = r?.via !== "network" ? null : by?.kind === "you" ? "You" : by?.kind === "person" && by.name ? by.name : r.networkName || "Someone on the network";
+  const who = net ?? (!by ? "" : by.kind === "you" ? "You" : by.kind === "agent" ? agentName(by, named) : by.name || "Someone");
   const labels = Object.entries(i.ask?.answers ?? {}).map(([q, o]) => (i.ask?.questions ?? []).find((x) => x.id === q)?.options.find((x) => x.id === o)?.label).filter(Boolean);
   const what = labels.length ? labels.join(", ") : typeof r?.text === "string" ? r.text.trim().split("\n")[0] : "";
   if (!who) return "";

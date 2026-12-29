@@ -108,6 +108,7 @@ import { loadHostRegistry } from "./domain/hosts/hosts-registry-reader.js";
 import { jsonBodyErrorHandler, trackJsonBodyParseErrors } from "./middleware/json-body-error.js";
 import { getSelfHostId, getSelfHostIdSource } from "./domain/hosts/fanout-contract.js";
 import { contextPacksRoutes } from "./routes/context-packs.js";
+import { contextCheckRoutes } from "./routes/context-check.js";
 import { agentImagesRoutes } from "./routes/agent-images.js";
 import { communityHarnessesRoutes } from "./routes/community-harnesses.js";
 import type { SpecReviewService } from "./domain/spec-review-service.js";
@@ -148,7 +149,7 @@ import { closeWebSocketServer } from "./daemon-shutdown.js";
 import { createNodeWebSocket } from "@hono/node-ws";
 import { ReverseChannelHub, reverseChannelContext, registerReverseChannelRoute } from "./domain/hosts/reverse-channel.js";
 import { ReverseAttempts, registerAttemptRoutes } from "./domain/hosts/reverse-attempt.js";
-import { HomeDialer, reverseEntrance } from "./domain/hosts/home-dialer.js";
+import { createLinkToken, HomeDialer, reverseEntrance } from "./domain/hosts/home-dialer.js";
 import { authBearerTokenMiddleware } from "./middleware/auth-bearer-token.js";
 import { steeringRoutes } from "./routes/steering.js";
 import { healthSummaryRoutes } from "./routes/health-summary.js";
@@ -398,6 +399,8 @@ export interface AppDeps {
   /** Addresses already used by the running Studio; health exposes only its UI, never preview slots. */
   studioServed?: () => ServedOrigins;
   disableStudioExtension?: (kind: "app" | "provider", id: string) => Promise<{ archived: string; ready: boolean; url?: string }>;
+  /** Add an app to the running Studio (domain/studio-install-app.ts): its own SDK installer, then the runtime's report. */
+  installStudioApp?: (source: string, opts?: { provider?: string; replace?: boolean }) => Promise<import("./domain/studio-install-app.js").StudioAppInstall>;
   /** This machine's own extra names for the /api browser boundary (createDaemon wires the
    *  Tailscale MagicDNS self-name lookup). Absent: loopback, IP literals and OS names only. */
   selfNameDiscovery?: () => Promise<string[]>;
@@ -469,6 +472,9 @@ export interface AppDeps {
    *  booting the kernel; the route returns 503 with a clear message
    *  when the tracker isn't wired. */
   kernelBootTracker?: import("./domain/kernel-boot-tracker.js").KernelBootTracker;
+  /** The daemon's kernel boot again, on the same tracker, for a boot that stopped at auth_blocked
+   *  (POST /api/kernel/boot, and after the TUI's kernel setup). Wired beside the tracker. */
+  retryKernelBoot?: import("./domain/kernel-boot.js").KernelBootRetry;
   /** Slice 09 (OPR.0.3.2.9) — operator-context-mode bindings store.
    *  Optional: when absent, the rig-policy routes return 503. */
   rigModeStore?: import("./domain/rig-mode/rig-mode-store.js").RigModeStore;
@@ -803,6 +809,7 @@ export function createApp(deps: AppDeps): Hono {
     c.set("serviceOrchestrator" as never, deps.serviceOrchestrator);
     c.set("composeAdapter" as never, deps.composeAdapter);
     c.set("kernelBootTracker" as never, deps.kernelBootTracker);
+    c.set("retryKernelBoot" as never, deps.retryKernelBoot);
     c.set("rigModeStore" as never, deps.rigModeStore);
     c.set("operatingPosture" as never, deps.operatingPosture);
     c.set("db" as never, deps.rigRepo.db);
@@ -849,8 +856,11 @@ export function createApp(deps: AppDeps): Hono {
     const host = l.address === "0.0.0.0" || l.address === "::" ? "127.0.0.1" : l.address.includes(":") ? `[${l.address}]` : l.address;
     return `http://${host}:${l.port}`;
   };
+  // The link's token: the environment's operator token, else a private file the first link makes, read live by pairing and the
+  // dialer. The routes' bearer checks below keep the environment's token only, so making the file changes nobody's access.
+  const linkToken = createLinkToken(deps.missionControlBearerToken ?? null);
   const homeDialer = deps.homeDialer ?? new HomeDialer({
-    token: deps.missionControlBearerToken ?? null,
+    token: () => linkToken.current(),
     localProblem: () => (entrance.kind === "invalid" ? entrance.why : null),
     localUrl: () => (entrance.kind === "door" ? entrance.url : entrance.kind === "invalid" ? null : ownListener()),
     // A link attempt's pairing requests go to this daemon itself: before pairing the home holds no pass for this machine's door.
@@ -1033,6 +1043,26 @@ export function createApp(deps: AppDeps): Hono {
       }
     });
 
+  // Add an app: { source: an absolute app folder, provider?: an absolute provider folder, replace?: true to replace one already there }. The owner's own token, as the disable above.
+  app.post("/api/studio/apps/install",
+    authBearerTokenMiddleware({ expectedToken: deps.missionControlBearerToken ?? null }), async c => {
+      const body = await c.req.json().catch(() => null) as { source?: unknown; provider?: unknown; replace?: unknown } | null;
+      const source = typeof body?.source === "string" ? body.source : "", provider = typeof body?.provider === "string" ? body.provider : "";
+      if (!source || !nodePath.isAbsolute(source) || source.includes("\0") || (provider && (!nodePath.isAbsolute(provider) || provider.includes("\0"))))
+        return c.json({ error: "invalid_app_source", message: "Give the app's folder as an absolute path (and its provider's, if it has one)." }, 400);
+      if (!deps.installStudioApp) return c.json({ error: "studio_not_configured", message: "Managed Studio is not configured on this daemon." }, 503);
+      const opts = { ...(provider ? { provider } : {}), ...(body?.replace === true ? { replace: true } : {}) };
+      try { return c.json(await deps.installStudioApp(source, Object.keys(opts).length ? opts : undefined)); }
+      catch (error) {
+        if ((error as Error)?.name === "StudioAppRefused") return c.json({ error: "app_refused", message: (error as Error).message }, 422);
+        // Stopped partway (domain StudioAppStopped): not a refusal, since the app may be partly added.
+        if ((error as Error)?.name === "StudioAppStopped") return c.json({ error: "installer_stopped", message: (error as Error).message }, 500);
+        // Copied but not enabled (domain StudioAppPartial): the files are in the Studio, so not a refusal either.
+        if ((error as Error)?.name === "StudioAppPartial") return c.json({ error: "app_partly_added", message: (error as Error).message }, 409);
+        return c.json({ error: "studio_app_install_failed", message: error instanceof Error ? error.message : String(error) }, 500);
+      }
+    });
+
   app.route("/api/rigs/:rigId/delivery-drain", rigDeliveryDrainRoutes);
   app.get("/api/operations/capabilities", (c) => c.json({ contract: OPERATION_CONTRACT, kinds: OPERATION_KINDS }));
   app.get("/api/team-operations/capabilities", (c) => c.json(teamOperationsCapabilities()));
@@ -1102,6 +1132,7 @@ export function createApp(deps: AppDeps): Hono {
   app.route("/api/skills", skillsRoutes());
   app.route("/api/config", configRoutes());
   app.route("/api/context-packs", contextPacksRoutes());
+  app.route("/api/context", contextCheckRoutes({ operatorToken: deps.missionControlBearerToken ?? null }));
   app.route("/api/agent-images", agentImagesRoutes({
     specRoots: deps.agentImageSpecRoots ?? (() => []),
   }));
@@ -1137,7 +1168,7 @@ export function createApp(deps: AppDeps): Hono {
   // are deliberately open (pre-token bootstrap).
   app.route(
     "/api/hosts",
-    hostsRoutes({ bearerToken: deps.missionControlBearerToken ?? null, reverseHub, homeDialer }),
+    hostsRoutes({ bearerToken: deps.missionControlBearerToken ?? null, linkToken, reverseHub, homeDialer }),
   );
   // A selected local seat's connections to a remote hub (`rig network`): bindings, status and disconnect. Its writes carry
   // a participant's token, so they take the same operator-bearer posture as the hosts routes.

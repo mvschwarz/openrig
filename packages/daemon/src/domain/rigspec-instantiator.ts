@@ -402,6 +402,8 @@ interface PodInstantiatorDeps {
   claudeActivityAssets?: { relayPath?: string; manifestPath?: string };
   adapters: Record<string, RuntimeAdapter>;
   tmuxAdapter?: TmuxAdapter;
+  /** The process census the stopped-generation check reads before it starts an empty tmux server (tests inject one). */
+  readProcessCensus?: () => Promise<import("./process-table.js").ProcessTableCensus | null>;
   /** PL-016 Item 4: optional agent-image library so AgentSpec
    *  session_source: mode: agent_image entries can resolve to the
    *  image's resume token. Optional — when absent, agent_image session
@@ -1696,7 +1698,7 @@ export class PodRigInstantiator {
     const tmuxProbe = this.deps.tmuxAdapter?.probeSession?.bind(this.deps.tmuxAdapter);
     const priorGenerations = tmuxProbe ? this.deps.rigRepo.findUnarchivedRigsByName(rigSpec.name).map((rig) => rig.id) : [];
     if (priorGenerations.length > 0) {
-      const stopped = await confirmStoppedGenerations(this.db, priorGenerations, tmuxProbe!);
+      const stopped = await confirmStoppedGenerations(this.db, priorGenerations, tmuxProbe!, this.deps.tmuxAdapter?.startServer?.bind(this.deps.tmuxAdapter), this.deps.readProcessCensus);
       if (!stopped.ok) {
         return {
           ok: false,
@@ -3168,13 +3170,17 @@ export class PodRigInstantiator {
       }]
       : [...protectedFiltered, ...bootstrapLine];
 
+    // An agent image starts through the same native fork (see the session_source dispatch below).
+    const startsAsClaudeFork = input.member.runtime === "claude-code"
+      && (input.member.sessionSource?.mode === "fork" || input.member.sessionSource?.mode === "agent_image");
     const binding: NodeBinding = {
       id: launchResult.binding.id,
       nodeId: input.nodeId,
       tmuxSession: launchResult.binding.tmuxSession,
       tmuxWindow: null,
-      // Only the run-grant launch owners need this anchor; unrelated builtins keep their existing session target.
-      tmuxPane: input.member.runtime === "pi" || input.member.runtime === "omp" || input.member.runtime === "omp-tui" || isCommunityHarnessRuntime(input.member.runtime) ? launchResult.binding.tmuxPane : null,
+      // The run-grant launch owners need this anchor, and so does a Claude fork: its parent's history can scroll Claude's
+      // header off the screen, and then only the process in this pane proves it's ready. Others keep their session target.
+      tmuxPane: startsAsClaudeFork || input.member.runtime === "pi" || input.member.runtime === "omp" || input.member.runtime === "omp-tui" || isCommunityHarnessRuntime(input.member.runtime) ? launchResult.binding.tmuxPane : null,
       cmuxWorkspace: null,
       cmuxSurface: null,
       updatedAt: "",

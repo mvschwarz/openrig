@@ -128,7 +128,15 @@ test("isShellCommand and paneCommand: Core's shells (a login shell's '-' taken o
   assert.equal(await paneCommand("bad seat:x", { run: run("zsh") }), null, "a seat that isn't one name never reaches tmux");
   let asked = null;
   await paneCommand("lead@team", { run: (_cmd, args, o, cb) => { asked = { args, env: o.env }; cb(null, "zsh"); }, tmpdir: "/tmp/core-tmux" });
-  assert.deepEqual(asked.args, ["display-message", "-p", "-t", "=lead@team:", "#{pane_current_command}"], "the session's active pane, read only");
+  assert.deepEqual(asked.args, ["list-panes", "-t", "=lead@team:", "-F", "#{pane_current_command}"], "the panes Core's delivery checks, read only");
+  // With more than one pane, the active one may not be the registered pane Core types into, so none is read (the caller asks Core, which
+  // reads the registered pane) rather than allowing or refusing typing by the wrong pane.
+  assert.equal(await paneCommand("lead@team", { run: run("zsh\nclaude\n") }), null, "two panes: none read");
+  assert.equal(await paneCommand("lead@team", { run: run("claude\nzsh\n") }), null, "either order");
+  // A tmux that answers as a real one would for a window with two panes: display-message names the active pane alone, list-panes names
+  // both. Reading the active pane says "zsh" (a shell, by the wrong pane); this read sees two panes and reads none.
+  const twoPanes = (_cmd, args, _o, cb) => { cb(null, args[0] === "display-message" ? "zsh\n" : args[0] === "list-panes" ? "zsh\nclaude\n" : "", ""); return args; };
+  assert.equal(await paneCommand("lead@team", { run: twoPanes }), null, "two panes: not the active pane's command");
   assert.equal(asked.env.TMUX_TMPDIR, "/tmp/core-tmux"); assert.equal(asked.env.TMUX, undefined, "never $TMUX");
 });
 
@@ -268,4 +276,36 @@ test("a live read whose enrichment didn't read the seat carries neither flag, so
   nowLine({ addEventListener() {} }, a, { api: async () => ({ agents: [{ ...unread, chat: { changed: false } }] }) }, ac.signal, () => {}, { win: { document: { visibilityState: "visible" } }, paint: () => {}, everyMs: 10 });
   await settle(40); ac.abort();
   assert.equal(a.about.agentGone, true); assert.equal(a.about.shellBlocked, true, "the page keeps Stopped and Restart");
+});
+
+test("a still-listed seat that drops out of Core's enrichment keeps Not running on the next roster; a confirmed reading still clears it", async (t) => {
+  let clock = Date.now(), nodes = [node(SHELL)];
+  const cfg = { port: 0, daemon: "http://daemon.invalid", bearer: "", workspace: "Bench", lead: "lead@team", customer: null, owner: { name: "Ada" }, writes: false, appsRoot: null,
+    roots: {}, origins: [], dataDir: null, terminalWs: true, noShell: true, paneGeometry: async () => null, paneCommand: async () => null };
+  const chat = { handle: async (_req, verb) => (verb === "roster" ? [200, { groups: [{ agents: [seat] }] }] : [404, {}]) };
+  const handler = await createHost(cfg, { boxChat: chat, now: () => clock, fetchImpl: async (url) => new Response(JSON.stringify(String(url).endsWith("/api/ps") ? nodes : {}), { status: String(url).endsWith("/api/ps") ? 200 : 404 }) });
+  const server = http.createServer(handler); await new Promise((r) => server.listen(0, "127.0.0.1", r)); t.after(() => server.close()); cfg.port = server.address().port;
+  const about = async () => { clock += 11 * 60_000; const r = await fetch(`http://127.0.0.1:${cfg.port}/api/studio/agents`); assert.equal(r.status, 200); return (await r.json()).agents.find((a) => a.id === "lead@team").about; };
+  const first = await about();
+  assert.equal(first.agentGone, true); assert.equal(first.shellBlocked, true);
+  nodes = [];   // Core's list reads, but without this seat: unknown, not a return
+  const unread = await about();
+  assert.equal(unread.agentGone, true, "unknown never clears Not running"); assert.equal(unread.shellBlocked, true, "Restart stays in place");
+  nodes = [node()];   // Core reads the seat again, the agent in front
+  const back = await about();
+  assert.equal(back.agentGone, false, "a confirmed reading clears it"); assert.equal(back.shellBlocked, false);
+  nodes = [];   // unread again: nothing true to keep, and no running reading is made up
+  const after = await about();
+  assert.equal(Object.hasOwn(after, "agentGone"), false); assert.equal(Object.hasOwn(after, "shellBlocked"), false);
+});
+
+test("a terminal that opened unknown redraws once its reading is known, \"on\" (Type back) or \"gone\" (the stopped words); one in Type when typing stops", async () => {
+  const { typingRedraws } = await import("../web/places/agents/index.mjs");
+  assert.equal(typeof typingRedraws, "function");
+  assert.equal(typingRedraws("on", true), true);
+  assert.equal(typingRedraws("gone", true), true, "opened unknown, now a shell in front: the hint says it stopped, not that Studio can't tell");
+  assert.equal(typingRedraws("unknown", true), false, "still unknown: no redraw loop");
+  for (const said of ["off", "unknown", "gone"]) assert.equal(typingRedraws(said, false), true, said);
+  assert.equal(typingRedraws("on", false), false);
+  assert.equal(typingRedraws(null, false), false, "a paired machine's failed ask keeps its state");
 });

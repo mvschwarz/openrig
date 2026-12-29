@@ -2,7 +2,9 @@
 
 `terminal.tmux_server` controls where the daemon creates and reads managed seats.
 It accepts `inherit` (the default) or `isolated`. The environment override is
-`OPENRIG_TMUX_SERVER`.
+`OPENRIG_TMUX_SERVER`. One exception to the default: a new home whose first kernel
+boot finds another OpenRig home's seats on the server it would inherit gives itself
+an isolated server (see [Two instances on one machine](#two-instances-on-one-machine)).
 
 To keep managed seats out of your personal `tmux ls`, set this before starting a
 new instance, or before a deliberate restart of an existing daemon:
@@ -31,6 +33,50 @@ The `tmux` object reports `requestedMode` (read at the last startup), effective
 `mode`, `socketPath`, `serverArgs`, `migrationPending`, and `blockingSessions`.
 The settings browser shows the configured value; terminal status shows what the
 running daemon actually uses.
+
+## What OpenRig sets in tmux, and how to undo it
+
+Two parts of OpenRig change tmux, in different places.
+
+**`rig setup` writes a block to your tmux config** (`~/.tmux.conf`; on Windows, the psmux config file):
+
+```
+# OpenRig managed block
+set -g mouse on
+set -g history-limit 10000
+# End # OpenRig managed block
+```
+
+The history limit is `terminal.history_limit` (default 10000). A later `rig setup` replaces the block in place and
+leaves the rest of the file alone. tmux reads the file when a server starts, or when you run
+`tmux source-file ~/.tmux.conf`.
+
+**The daemon sets options on the tmux server it uses.** On each seat session it creates, it sets `mouse on`,
+`status` (from `terminal.status_bar`, default off) and `detach-on-destroy on`, for that session only. Once per daemon
+start, when it launches its first seat, it also sets two server-wide options: `set-clipboard on`, and a
+`copy-command` (`pbcopy` on macOS; on Linux `wl-copy` or `xclip -selection clipboard -i` when one is installed).
+With neither installed it leaves `copy-command` as it is: a command you set yourself keeps running, and with none set,
+tmux copies through OSC 52. With the default `terminal.tmux_server inherit` that server is your own default
+one (or the one whose `TMUX` the daemon started under), so these two apply to your own tmux sessions on it too. With
+`isolated`, they stay on OpenRig's own server. (On Windows, psmux gets `set-clipboard on` on each new seat session
+instead, and no `copy-command`.)
+
+**To remove the config block,** delete the lines from `# OpenRig managed block` through its `# End` line in
+the file setup wrote it to. That's `~/.tmux.conf`. On Windows it's the file psmux reads: `PSMUX_CONFIG_FILE` when that's
+set, otherwise the first of `~/.psmux.conf`, `~/.psmuxrc`, `~/.tmux.conf` and `~/.config/psmux/psmux.conf` that exists
+(`~/.tmux.conf` when none does). That changes what a tmux server reads at its next start; it doesn't change a server that's already
+running. A later `rig setup` writes the block back: setup has no option to leave it out. A running server keeps
+`mouse` and `history-limit` until it restarts, or until you set them yourself (for example `tmux set -g mouse off`;
+before tmux 3.7 a new `history-limit` reaches new panes only). `set -g` changes the server's default only: each seat
+session carries its own `mouse on` from the daemon, which the default doesn't override. To turn it off in one seat, run
+`tmux set-option -t <session> mouse off` on the seat's own server: from inside the seat, or from another shell with the
+server arguments `rig terminal status --json` reports (`tmux.serverArgs`, for example
+`tmux -S <socketPath> set-option -t <session> mouse off`). A plain `tmux` in another shell reaches your default server,
+which with `isolated` isn't the seat's: it can miss the session, or change a session of yours with the same name. The
+daemon sets it on again for each new seat session. The daemon's `set-clipboard` and `copy-command` don't
+come from the file, so removing the block doesn't affect them. They're set again after each daemon restart, so a
+change you make to them lasts until then. There's no setting that turns them off: to keep them off your own server,
+use `terminal.tmux_server isolated` for a new instance.
 
 ## Server identity and configuration
 
@@ -268,6 +314,39 @@ Use the same instance-specific environment for every subsequent command, includi
 `rig up`, `rig terminal status --json`, attachment and `rig daemon stop`. Do not
 reuse a database between these homes. Other inherited `OPENRIG_*` variables still
 apply; start from a shell without selectors for another running instance.
+
+Without isolation, two homes started from the same environment (two plain shells,
+or two shells in one tmux) share one tmux server, and every home names a seat's
+session the same way: each home's kernel has an `advisor-lead@kernel`. Every seat
+session OpenRig starts carries its home's `OPENRIG_HOME` in its own tmux
+environment, which is how one home tells another's sessions apart.
+
+A new home that nobody has set `terminal.tmux_server` for isolates itself at its
+first kernel boot when the server it would inherit already runs another home's
+seats: at least one session there names another existing OpenRig home. Its kernel
+then starts on a server of its own, the other home's seats aren't touched, and the
+home keeps that server at later starts. The daemon log says so on a `[tmux]` line,
+and `rig status` under its `Kernel:` line: why, and how to undo it. To undo it, run
+`rig config set terminal.tmux_server inherit`; it applies at a daemon restart once
+the home's seats are stopped, like any change of server. A value you set, in
+`config.json` or `OPENRIG_TMUX_SERVER`, always wins. A session that names no home,
+or one that can't be read, doesn't count, and a home with seats already registered
+doesn't move. Native Windows (psmux) has no server of a home's own and is unchanged.
+A home that can't keep a server of its own keeps `inherit` too: its socket path
+would be too long, or it can't create the socket's folder or keep its server
+record. Its kernel launch then says which home's session holds the name.
+
+When a home still shares the server (it had seats there already, its daemon was
+started with `--no-kernel`, as the TUI's start does, or `inherit` was set
+explicitly), its seats can't start under names another home holds. The launch
+fails and says which home's session holds the name; for the kernel, `rig status`
+shows that reason under `Kernel: bootstrap_failed`, and the daemon log has it on
+its `kernel-boot: tracker-state=bootstrap_failed` line. Isolate that home and
+restart its daemon, and its kernel boots on its own server; a kernel that already
+existed comes back with `rig up kernel --existing`. A home started with
+`--no-kernel` that still has no seats can isolate itself at a later daemon start
+that boots its kernel. A starting daemon doesn't take a session that another home
+started for one of its own seats: that seat reads as not on this server.
 
 The operating-system home, provider credentials and provider conversation history
 remain shared unless configured separately. This setting does not isolate the

@@ -242,6 +242,54 @@ describe("web UI default off (ui.enabled)", () => {
     expect(await missing.json()).toEqual({ error: "studio_extension_recovery_failed", message: 'This Studio has no provider extension named "example".' });
   });
 
+  it("adds an app with the owner's token, passing only absolute folders, and answers the Studio's report", async () => {
+    const deps = fixture({ webUiEnabled: true, missionControlBearerToken: TOKEN }); const app = createApp(deps);
+    const seen: Array<{ source: string; provider?: string }> = [];
+    deps.installStudioApp = async (source, opts) => { seen.push({ source, ...opts }); return { id: "releases", name: "Releases", state: "active", output: "" }; };
+    const url = "http://127.0.0.1/api/studio/apps/install";
+    const post = (body: unknown, auth = true) => app.request(url, { method: "POST",
+      headers: { "content-type": "application/json", ...(auth ? { Authorization: `Bearer ${TOKEN}` } : {}) }, body: JSON.stringify(body) });
+    expect((await post({ source: "/apps/releases" }, false)).status).toBe(401);
+    for (const body of [{}, { source: "apps/releases" }, { source: "/apps/a\0b" }, { source: "/apps/releases", provider: "provider" }]) {
+      const refused = await post(body);
+      expect(refused.status).toBe(400);
+      expect((await refused.json()).error).toBe("invalid_app_source");
+    }
+    expect(seen).toEqual([]);
+    const added = await post({ source: "/apps/releases", provider: "/apps/releases-provider" });
+    expect(added.status).toBe(200);
+    expect(await added.json()).toEqual({ id: "releases", name: "Releases", state: "active", output: "" });
+    expect(seen).toEqual([{ source: "/apps/releases", provider: "/apps/releases-provider" }]);
+    expect((await post({ source: "/apps/releases", replace: true })).status).toBe(200);
+    expect((await post({ source: "/apps/releases", replace: "yes" })).status).toBe(200);
+    expect(seen.slice(1)).toEqual([{ source: "/apps/releases", replace: true }, { source: "/apps/releases" }]);
+  });
+
+  it("adding an app: an unconfigured Studio, the installer's refusal verbatim, and other failures", async () => {
+    const deps = fixture({ webUiEnabled: true }); const app = createApp(deps);
+    const post = () => app.request("http://127.0.0.1/api/studio/apps/install", { method: "POST",
+      headers: { "content-type": "application/json" }, body: JSON.stringify({ source: "/apps/releases" }) });
+    expect((await post()).status).toBe(503);
+    deps.installStudioApp = async () => { throw Object.assign(new Error("app.json: entry \"dist/app.js\" does not exist"), { name: "StudioAppRefused" }); };
+    const refused = await post();
+    expect(refused.status).toBe(422);
+    expect(await refused.json()).toEqual({ error: "app_refused", message: "app.json: entry \"dist/app.js\" does not exist" });
+    deps.installStudioApp = async () => { throw new Error("This Studio has no SDK installer"); };
+    const failed = await post();
+    expect(failed.status).toBe(500);
+    expect((await failed.json()).error).toBe("studio_app_install_failed");
+    // Stopped partway: its own code, never a refusal (the app may be partly added).
+    deps.installStudioApp = async () => { throw Object.assign(new Error("The installer was stopped after 120 seconds before it finished."), { name: "StudioAppStopped" }); };
+    const stopped = await post();
+    expect(stopped.status).toBe(500);
+    expect(await stopped.json()).toEqual({ error: "installer_stopped", message: "The installer was stopped after 120 seconds before it finished." });
+    // Copied but not enabled: its own code, never a refusal (the files are in the Studio).
+    deps.installStudioApp = async () => { throw Object.assign(new Error("The app was installed but could not be enabled."), { name: "StudioAppPartial" }); };
+    const partial = await post();
+    expect(partial.status).toBe(409);
+    expect(await partial.json()).toEqual({ error: "app_partly_added", message: "The app was installed but could not be enabled." });
+  });
+
   it("reports the owned Studio startup state while Core remains healthy", async () => {
     const deps = fixture({ webUiEnabled: true, studioEntry: { state: "starting" } });
     const app = createApp(deps);

@@ -701,6 +701,8 @@ export function queueRoutes(opts: {
         : err.code === "qitem_not_blocked" ? 409
         : err.code === "qitem_already_terminal" ? 409
         : err.code === "relayed_answer_refused" ? 409
+        // A relay's expect no longer matches the ask (reworded after the caller read it); nothing was written.
+        : err.code === "subject_changed" ? 409
         // An update's expected state (--expect-state) no longer matches the row; nothing was written.
         : err.code === "qitem_state_changed" ? 409
         // OPR.0.4.6.MH3 Q-a: same minted id, different destination/source =
@@ -1612,6 +1614,8 @@ export function queueRoutes(opts: {
       returnRoute?: string;
       /** How a route carried from another host was established there. */
       returnRouteBasis?: string;
+      /** `self`: the caller's own address as the route, only when the create names none and inherits none. */
+      returnRouteFallback?: string;
     }>().catch(() => ({} as never));
     // #3269: the create body exactly as it arrived, before anything here adjusts it: a push records its digest, the same
     // digest a pull of the sender's staged copy carries, so a pull from the same sender matches only an identical item.
@@ -1910,6 +1914,26 @@ export function queueRoutes(opts: {
         const inherited = inheritedReturnRoute(db, sourceSession, body.destinationSession!, isConversation(sourceSession));
         if (inherited) route = { address: inherited, basis: "inherited" };
       }
+      // A proven local create: a client on this machine that named its seat in the sender header, not a forwarded create
+      // (the cross-host tag) or one whose sender names another host. Read here for the fallback, and below for its sender.
+      const relayedBy = c.req.header(RELAY_HEADER)?.trim();
+      const forwarded = (body.tags ?? []).includes(CROSS_HOST_TAG);
+      // A session naming another host than this one (a create through a loopback tunnel, say) isn't this host's own.
+      const namedHost = transportSenderSession(c)?.split("@")[2];
+      const provenLocal = fromLocalClient(c) && !forwarded && !!transportSenderSession(c) && !(namedHost && namedHost !== getSelfHostId());
+      // The order is a named route, then the work the caller holds, then a fallback the caller asks for: `self`
+      // takes its own address when that's an agent's queue address and no person's (a front door's seat, which lists its
+      // items). For a proven local create; or for a sender naming another host, with a known origin, which can't be a seat
+      // of this host's: its fallback goes back to that host, as the same item's pulled copy does. A pushed or forwarded
+      // create with a bare sender could name another team's same-named seat here, so it gets none. Anything else leaves the
+      // create with no route, as before; the fallback never refuses.
+      const senderHost = splitRoute(sourceSession).host;
+      const namesAnotherHost = !!senderHost && senderHost !== getSelfHostId() && c.req.header(ORIGIN_UNKNOWN_HEADER) !== "true";
+      if (requestedRoute === undefined && !route && body.returnRouteFallback === "self" && (provenLocal || namesAnotherHost) && isRouteAddress(sourceSession)) {
+        let person = true;
+        try { person = repo.isHumanDestination(sourceSession); } catch { /* unreadable registry: no fallback */ }
+        if (!person) route = { address: sourceSession, basis: "caller" };
+      }
       // A seat that names its own address (`self`, or itself by name) while it holds a person's conversation's work keeps it,
       // as named: that may be the person's choice. The create says whose route it isn't, so a seat that only wanted the
       // result back can retire it with its receiver and create a replacement naming the goal's route, asking for the result by handoff.
@@ -1922,11 +1946,6 @@ export function queueRoutes(opts: {
       // row, so a pull of the same item from the same sender later is matched to it. Anything else is unknown (null): a
       // request marked origin-unknown, whoever relayed it, a forward that reached this machine through a tunnel (it carries
       // the cross-host tag), or a bare body claim.
-      const relayedBy = c.req.header(RELAY_HEADER)?.trim();
-      const forwarded = (body.tags ?? []).includes(CROSS_HOST_TAG);
-      // A session naming another host than this one (a create through a loopback tunnel, say) isn't this host's own.
-      const namedHost = transportSenderSession(c)?.split("@")[2];
-      const provenLocal = fromLocalClient(c) && !forwarded && !!transportSenderSession(c) && !(namedHost && namedHost !== getSelfHostId());
       // A relay that carries origin-unknown provenance without the flag, or claimed provenance (a relay of a relay, where
       // the relay names only the last hop), has no known sender either.
       const carriedProvenance = c.req.header(IDENTITY_PROVENANCE_HEADER)?.trim();
@@ -2413,6 +2432,7 @@ export function queueRoutes(opts: {
       evidenceRef: optional<string>("evidenceRef", isString),
       nudge: optional<boolean>("nudge", (v) => typeof v === "boolean"),
       returnRoute: optional<string>("returnRoute", isString),
+      returnRouteFallback: optional<string>("returnRouteFallback", isString),
     };
     // A park isn't carried by pull (staging refuses it); an item staged with one by an earlier build is refused here too,
     // so it never arrives without its blocker or timer.
@@ -2428,6 +2448,16 @@ export function queueRoutes(opts: {
     // A carried return route names the entry as its source does, and is kept only when it is a queue address.
     const attributedRoute = fields.returnRoute ? attributeToEntry(fields.returnRoute, senderHostId, entry.id) : null;
     const route = attributedRoute && isRouteAddress(attributedRoute) ? attributedRoute : null;
+    // The sender's fallback (`self`, a front door's seat), as a push's receiver applies it: only when the create carries no
+    // route, the sender is an agent's queue address and no person's, and its origin is known (an unknown one's name may be
+    // another seat's here).
+    let fallback: string | null = null;
+    if (!fields.returnRoute && fields.returnRouteFallback === "self" && identityProvenance !== "origin-unknown:v1"
+      && isRouteAddress(sourceSession)) {
+      let person = true;
+      try { person = getRepo(c).isHumanDestination(sourceSession); } catch { /* unreadable registry: no fallback */ }
+      if (!person) fallback = sourceSession;
+    }
     // The sender names its own ids. A replyTo is kept only as the local row this entry's receipts map it to; one that
     // maps to nothing is dropped (and named in a tag), never read as an unrelated local row with the same id.
     const replyTo = fields.replyTo ? resolvePulledReference(getRepo(c).db, fields.replyTo, senderHostId) : null;
@@ -2446,6 +2476,8 @@ export function queueRoutes(opts: {
       ...(mismatch ? ["pull-sender-mismatch"] : []),
       ...(fields.replyTo && !replyTo ? [`pull-reply-to-unresolved:${fields.replyTo}`] : []),
     ], attributedRoute && !route ? routeNotCarriedMessage(attributedRoute) : null)!;
+    // The fallback is read above, never stored as a field of the row.
+    const { returnRouteFallback: _fallback, ...createFields } = fields;
     const createBody = { destinationSession: destination, body: text, targetRepo: fields.targetRepo };
     const inputRefusal = createInputRefusal(c, sourceSession, createBody);
     if (inputRefusal) return inputRefusal;
@@ -2458,7 +2490,7 @@ export function queueRoutes(opts: {
         digest: item.digest,
         ...(fields.replyTo && !replyTo && fields.humanIntent === "update" ? { unresolvedReplyTo: fields.replyTo } : {}),
         create: {
-          ...fields,
+          ...createFields,
           returnRoute: undefined,
           sourceSession,
           destinationSession: destination!,
@@ -2469,7 +2501,8 @@ export function queueRoutes(opts: {
           // A path the sender named is origin information: with no root grant here it never reads a file on this host.
           ...(fields.evidenceRef ? { evidenceRefRoots: [] } : {}),
           identityProvenance,
-          ...(route ? { returnRoute: route, returnRouteBasis: carriedRouteBasis(route, create.returnRouteBasis) } : {}),
+          ...(route ? { returnRoute: route, returnRouteBasis: carriedRouteBasis(route, create.returnRouteBasis) }
+            : fallback ? { returnRoute: fallback, returnRouteBasis: "caller" as const } : {}),
         },
       });
       // The finding says what happened to this item: delivered, here already, or not delivered (a conflict).
@@ -3163,7 +3196,12 @@ export function queueRoutes(opts: {
 
   app.post("/:qitemId/relayed-answer", async (c) => {
     const body = await c.req.json<Record<string, unknown> | null>().catch(() => null);
-    const { attributedTo, text, channel, questionId, optionId, answeredAt, actor } = body ?? {};
+    const { attributedTo, text, channel, questionId, optionId, answeredAt, actor, expect } = body ?? {};
+    // Optional: what the caller saw when it read the ask (its summary and its questions). Given, it must be whole.
+    const seen = expect as { summary?: unknown; humanQuestions?: unknown } | undefined;
+    if (expect !== undefined && (typeof expect !== "object" || expect === null || typeof seen?.summary !== "string" || !Array.isArray(seen?.humanQuestions))) {
+      return c.json({ error: "invalid_relayed_answer", message: "expect, when given, names the ask's summary (a string) and its humanQuestions (a list) as you read them." }, 400);
+    }
     if (typeof attributedTo !== "string" || !attributedTo.trim() || typeof text !== "string" || !text.trim()
       || typeof channel !== "string" || !channel.trim() || (questionId !== undefined && typeof questionId !== "string")
       || (optionId !== undefined && typeof optionId !== "string")
@@ -3179,7 +3217,8 @@ export function queueRoutes(opts: {
       return c.json(getRepo(c).writeRelayedAnswer({ qitemId: c.req.param("qitemId"), actorSession: identity.session,
         identityProvenance,
         writerRuntime: queueWriterRuntime(c, identity.session, identityProvenance),
-        relay: { attributedTo, text, channel, questionId, optionId, answeredAt } }));
+        relay: { attributedTo, text, channel, questionId, optionId, answeredAt },
+        ...(seen ? { expect: { summary: seen.summary as string, humanQuestions: seen.humanQuestions as never } } : {}) }));
     } catch (err) {
       return errorResponse(c, err);
     }
@@ -3491,6 +3530,9 @@ export function queueRoutes(opts: {
       listLocalAttention: () => repo.listAttention({ state: ["pending", "in-progress", "blocked"] }) as unknown as AttentionItem[],
       listSubscriptions: () => (store ? store.listFeedHostSubscriptions() : []),
       loadRegistry: registryLoader,
+      // The request's remote fetch, as every other cross-machine read takes it: a machine that dialed in (linked without Tailscale) is
+      // in the registry above at its channel URL, which only this fetch reaches, so with the bare fetch its people's questions never came.
+      fetchImpl: c.get("remoteFetchImpl" as never) as typeof fetch | undefined,
     }, c.req.query("host"));
     return c.json(payload);
   });

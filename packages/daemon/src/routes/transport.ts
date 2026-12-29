@@ -37,6 +37,17 @@ function talkDeps(c: Context): TalkDeps {
   };
 }
 
+/** The wait checks each seat's send makes, made once before anything is sent: the send route and the broadcast route give
+ *  the same 400 answer for a wait that can't be used, so a fan-out isn't a 200 with every seat failed. */
+function waitForIdleRefusal(body: { waitForIdleMs?: unknown; force?: boolean }): { ok: false; reason: "invalid_wait_for_idle"; error: string } | null {
+  if (body.waitForIdleMs === undefined) return null;
+  if (body.force) return { ok: false, reason: "invalid_wait_for_idle", error: "--wait-for-idle cannot be combined with force. No text was sent." };
+  if (typeof body.waitForIdleMs !== "number" || !Number.isFinite(body.waitForIdleMs) || body.waitForIdleMs <= 0) {
+    return { ok: false, reason: "invalid_wait_for_idle", error: "waitForIdleMs must be a positive number. No text was sent." };
+  }
+  return null;
+}
+
 // S2 (OPR.0.5.4.3) — the sender-side half of two-ended honesty: appended to any
 // unattributed delivery's success payload and surfaced by the CLI renderers.
 // Held to the S1 truthfulness bar for a success payload: what happened, what the
@@ -52,11 +63,20 @@ const UNKNOWN_SENDER_HELD_NOTICE = UNKNOWN_SENDER_NOTICE.replace(/^Delivered/, "
 const KERNEL_RIG = "kernel";
 
 /** An unsigned send to one agent seat on a team: how a person's own agent, with no address OpenRig issued it, hands its team
- *  the goal. A message creates no task and no return route, so the seat's questions can't come back to that conversation.
+ *  the goal. A message creates no task and no return route, so the seat's questions can't come back to that conversation. From
+ *  a plain shell with a default person, the message names that person as its default return route, and this notice says so.
  *  The queue create that carries one also signs the work, with the address it issues. Chosen from who sent it and where it
  *  went, never from the message's text; the transport's own result is reported as it is. */
-function unroutedHandoverNotice(seat: string): string {
-  return `This message carries no sender identity, so ${seat} has no way of knowing who sent it, and it created no queue task and no return route, so ${seat} can't send its questions back to this conversation. If you're handing ${seat} work, record the same goal as a queue task, which also signs it: \`rig queue create --destination ${seat} --return-route auto --summary "<the goal in a sentence>" --body-file <file>\`. Say in the body that it's the goal you just sent, so ${seat} takes it as the same work, not a second assignment. OpenRig prints the address it issues this conversation: use it for this work from then on.`;
+function unroutedHandoverNotice(seat: string, fallback: { route?: string; noRoute?: string } = {}): string {
+  const record = `record the same goal as a queue task, which also signs it: \`rig queue create --destination ${seat} --return-route auto --summary "<the goal in a sentence>" --body-file <file>\`. Say in the body that it's the goal you just sent, so ${seat} takes it as the same work, not a second assignment. OpenRig prints the address it issues this conversation: use it for this work from then on.`;
+  // From a plain shell with a default person, the message names that person as its default return route (send.ts).
+  if (fallback.route) {
+    return `This message carries no sender identity, so ${seat} has no way of knowing who sent it, and it created no queue task. Its default return route is ${fallback.route}, the receiving daemon's default person: the message tells ${seat} to ask there, so ${seat}'s questions go to ${fallback.route}'s Needs you and the answers come back to ${seat}. The route only carries questions and answers; it approves nothing. To track this as work answered in this conversation instead, ${record}`;
+  }
+  const none = fallback.noRoute
+    ? ` No return route is attached: ${fallback.noRoute.replace(/\.$/, "")}. To give sends from a plain shell one, register yourself, \`rig gateway human add <your id> --display-name "<your name>" --delivery-class <A|B|C|D>\`, or choose the default person, \`rig gateway default <id>\`.`
+    : "";
+  return `This message carries no sender identity, so ${seat} has no way of knowing who sent it, and it created no queue task and no return route, so ${seat} can't send its questions back to this conversation.${none} If you're handing ${seat} work, ${record}`;
 }
 
 /** The same send relayed from another host (`rig send --host`, MCP `rig_send` with a host). A queue task created from there
@@ -105,6 +125,11 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       /** Set by a client that relayed this send from another host (`rig send --host`, MCP `rig_send` with a host): the
        *  caller's conversation isn't on this host. It changes only the unsigned-sender notice below. */
       fromAnotherHost?: boolean;
+      /** Set by `rig send` from a plain shell on this machine: its default person (`<id>@external`), which the message names as
+       *  its default return route (the envelope's reply line). Or, with none, why (noDefaultReturnRoute). Each changes only the
+       *  unsigned-sender notice below; neither is a sender or a queue route, and neither approves anything. */
+      defaultReturnRoute?: string;
+      noDefaultReturnRoute?: string;
       /** A registered machine whose seat this send is for (Talk): this daemon sends it there as `rig send --host` would.
        *  Absent, or naming this machine, it's an ordinary local send. */
       host?: string;
@@ -147,22 +172,8 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
         error: "--dangerously-interact requires --reason explaining why the prompt is being driven. No text was sent.",
       }, 400);
     }
-    if (body.waitForIdleMs !== undefined) {
-      if (body.force) {
-        return c.json({
-          ok: false,
-          reason: "invalid_wait_for_idle",
-          error: "--wait-for-idle cannot be combined with force. No text was sent.",
-        }, 400);
-      }
-      if (typeof body.waitForIdleMs !== "number" || !Number.isFinite(body.waitForIdleMs) || body.waitForIdleMs <= 0) {
-        return c.json({
-          ok: false,
-          reason: "invalid_wait_for_idle",
-          error: "waitForIdleMs must be a positive number. No text was sent.",
-        }, 400);
-      }
-    }
+    const badWait = waitForIdleRefusal(body);
+    if (badWait) return c.json(badWait, 400);
 
     // P21 I4 + S2 (OPR.0.5.4.3): the actor (the --dangerously-interact override AUDIT actor) is
     // DERIVED from the transport header, never body.actorSession. A body claim that DIFFERS is
@@ -401,7 +412,9 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       };
       const relayed = body.fromAnotherHost === true;
       const notice = only && only.rigName !== KERNEL_RIG && message && !terminal(only.sessionName)
-        ? (relayed ? crossHostUnroutedNotice : unroutedHandoverNotice)(only.sessionName)
+        ? relayed ? crossHostUnroutedNotice(only.sessionName) : unroutedHandoverNotice(only.sessionName, {
+          ...(typeof body.defaultReturnRoute === "string" && body.defaultReturnRoute.trim() ? { route: body.defaultReturnRoute.trim() } : {}),
+          ...(typeof body.noDefaultReturnRoute === "string" && body.noDefaultReturnRoute.trim() ? { noRoute: body.noDefaultReturnRoute.trim() } : {}) })
         : relayed ? UNKNOWN_SENDER_RELAYED_NOTICE : UNKNOWN_SENDER_NOTICE;
       result.warning = result.warning ? `${result.warning} ${notice}` : notice;
     }
@@ -518,6 +531,9 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     if (!body.text) {
       return c.json({ error: "Missing required field: text" }, 400);
     }
+    // Each seat refuses a wait it can't use, so the fan-out answers it once, as the send route does, before any seat is sent to.
+    const badWait = waitForIdleRefusal(body);
+    if (badWait) return c.json(badWait, 400);
 
     // P21 I4 + S2 (OPR.0.5.4.3): the --dangerously-interact override AUDIT actor is DERIVED from the
     // transport header (see /send). An absent header no longer refuses — the send proceeds and the
