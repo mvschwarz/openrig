@@ -757,7 +757,9 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // A live attempt belonging to someone else has its link redacted. That does not make it an expired or failed attempt.
     const lastTry = (a, otherOpen = false) => (!otherOpen && a && (a.status === "failed" || (a.status === "waiting" && !openNow(a))) ? html`<p class="or-hint acct-say bad">${a.ambiguous === true ? W.ambiguous(a.account || W.codex.name) : REASON[a.reason] || REASON.failed}</p>` : nothing);
     // A provider signed in with a token from the environment: one state of its own, no Sign in, Sign out or account list.
-    const tokenCard = (p, P) => card(p, P.name, status("ok", W.token.chip), html`<p>${W.token.line(P.name)}</p><p class="or-hint">${W.token.hint}</p>`);
+    // Its note too (what a sign-in started, or what couldn't be checked for an agent that started): a token-backed card still runs the
+    // after-sign-in start, so it says what that did, as the other cards do.
+    const tokenCard = (p, P) => card(p, P.name, status("ok", W.token.chip), html`<p>${W.token.line(P.name)}</p><p class="or-hint">${W.token.hint}</p>${say(st.notes[p])}`);
     // The card's state word, by the same branch its body takes: an open sign-in waits for you, one being finished is signing in.
     const signinState = (cur, a, can, p) => (can && openNow(a) ? status("wait", W.state.waiting) : a?.status === "verifying" && !a.stale ? status("wait", W.state.finishing)
       : cur.signedIn ? status("ok", W.state.in) : cur.signedIn === false ? (seatSaysIn(st.data, p) ? status("ok", W.state.here) : null) : status("wait", "Couldn't check"));
