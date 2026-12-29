@@ -402,7 +402,7 @@ export class WatchdogJobsRepository {
             ? Math.round(usedPercentage / 100 * contextWindowSize) : null),
           sampledAt,
           fresh: Number.isFinite(sampledMs) && sampledMs <= now && now - sampledMs < CONTEXT_SAMPLE_FRESHNESS_MS };
-        if (usedPercentage != null) return runnerSample;
+        if (usedPercentage != null && runnerSample.fresh) return runnerSample;
       }
     }
     const row = this.db
