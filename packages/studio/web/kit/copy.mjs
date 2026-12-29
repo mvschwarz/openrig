@@ -29,7 +29,7 @@ export function installCopy(root = globalThis.document, opts = {}) {
       el.setAttribute("data-copied", "");
       clearTimeout(el._orCopyTimer);
       el._orCopyTimer = setTimeout(() => el.removeAttribute("data-copied"), ms);
-      say(copied(text));
+      say(el.getAttribute?.("data-copy-said") || copied(text));
     } catch { say(failed(text)); }
   };
   root.addEventListener("click", onClick);
