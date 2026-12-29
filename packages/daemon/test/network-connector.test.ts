@@ -3660,6 +3660,18 @@ describe("network connector", () => {
         expect(repo.getById(CARD)!.state).toBe("done");
       });
 
+      it("CodeRabbit on #5601: answered-elsewhere needs the operator's bearer like creating the request (its path is under the guarded one, not it)", async () => {
+        const { binding } = await incoming();
+        const app = new Hono();
+        app.use("*", async (c, next) => { c.set("rigRepo" as never, new RigRepository(db) as never); c.set("queueRepo" as never, repo as never); await next(); });
+        app.route("/api/network", networkRoutes({ home, hubConnect: hub.connect, bearerToken: "op-token" }));
+        const call = (path: string, auth = false) => app.request(`/api/network/bindings/${binding.id}${path}`, { method: "POST",
+          headers: { "content-type": "application/json", ...(auth ? { Authorization: "Bearer op-token" } : {}) }, body: "{}" });
+        expect((await call("/requests")).status).toBe(401);
+        expect((await call("/requests/qitem-20261226050100-1111111111111111/answered-elsewhere")).status).toBe(401);
+        expect((await call("/requests/qitem-20261226050100-1111111111111111/answered-elsewhere", true)).status).not.toBe(401);
+      });
+
       it("answered-elsewhere: still open is mirror_still_open; answered here closes the copy with the card's answer and who answered; a retry says already", async () => {
         const { post, card } = await setup();
         await card(CARD);
@@ -3826,6 +3838,98 @@ describe("network connector", () => {
         expect(note).not.toContain("answered here first");
         expect(note).toContain("already has part of its answer here");
         expect(repo.listTransitions(CARD).some((t) => (t.transitionNote ?? "").includes("already has part of its answer here"))).toBe(true);
+      });
+
+      it("CodeRabbit on #5601: a same-id retry after its person stops being a registered address returns what was sent", async () => {
+        const { post, card } = await setup();
+        await card(CARD, { humanQuestions: questions });
+        const first = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        // The registry can't be read now, so the card's address doesn't read as a person's.
+        const unreadable = vi.spyOn(repo, "isPersonAddress").mockReturnValue(false);
+        const again = await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
+        expect(again.status).toBe(201);
+        expect(await again.json()).toMatchObject({ localQitemId: R1, hubQitemId: first.hubQitemId });
+        expect(hub.personAsks).toHaveLength(1);
+        // A new request for the card is still checked, and refused.
+        expect((await (await post("/requests", { askPerson: true, requestId: "qitem-20261226050100-7777777777777777", mirrorOf: CARD })).json()).error).toBe("mirror_not_person_ask");
+        unreadable.mockRestore();
+      });
+
+      it("CodeRabbit on #5601: a relay corrected by the person goes to the network as the correction, not the relay", async () => {
+        const { post, card } = await setup();
+        await card(CARD, { humanQuestions: questions });
+        await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        repo.writeRelayedAnswer({ qitemId: CARD, actorSession: "reviewer@lab", relay: { attributedTo: MAYA, channel: "slack", questionId: "ship", optionId: "yes", text: "Ship them" } });
+        repo.writeRelayedAnswer({ qitemId: CARD, actorSession: MAYA, direct: { questionId: "ship", optionId: "no" } });
+        expect(repo.getById(CARD)!.humanAnswers).toMatchObject({ ship: "no" });
+        expect(await (await post(`/requests/${R1}/answered-elsewhere`, {})).json()).toEqual({ ok: true, outcome: "answered-here" });
+        expect(hub.elsewhere.at(-1)?.resolution).toContain("Not yet");
+        expect(hub.elsewhere.at(-1)?.resolution).not.toContain("Ship them");
+      });
+
+      it("CodeRabbit on #5601: a network answer to two questions is announced only once both are recorded; a refused second leaves nothing announced", async () => {
+        const { binding, post, card } = await setup();
+        const two = [...questions, { id: "when", question: "When?", options: [{ id: "today", label: "Today" }, { id: "later", label: "Later" }] }];
+        await card(CARD, { humanQuestions: two });
+        const r = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        const real = repo.writeRelayedAnswer.bind(repo);
+        let writes = 0;
+        vi.spyOn(repo, "writeRelayedAnswer").mockImplementation((input, envelope) => {
+          if (++writes === 2) throw new QueueRepositoryError("relayed_answer_refused", "refused on purpose");
+          return real(input, envelope);
+        });
+        // What a subscriber reads of the card whenever it's told the card changed.
+        const seen: number[] = [];
+        const stop = bus.subscribe((event) => {
+          if ((event as { qitemId?: string }).qitemId === CARD) seen.push(repo.getById(CARD)?.relayedAnswers?.relays.length ?? 0);
+        });
+        Object.assign(hub.items.get(r.hubQitemId)!, { state: "done", closureReason: "no-follow-on", resolution: "Ship them; Today", humanAnswers: { ship: "yes", when: "today" },
+          answeredByPersonId: "maya", answeredBy: "Maya" });
+        await pass(binding.id);
+        stop();
+        expect(writes).toBe(2);
+        expect(repo.getById(CARD)!.relayedAnswers?.relays ?? []).toHaveLength(0);
+        expect(seen.every((relays) => relays === 0)).toBe(true);
+      });
+
+      it("CodeRabbit on #5601: a card answered while the hub is asked isn't put on the network", async () => {
+        const { post, card } = await setup();
+        await card(CARD, { humanQuestions: questions });
+        hub.duringOffers = () => {
+          hub.duringOffers = null;
+          repo.writeRelayedAnswer({ qitemId: CARD, actorSession: "reviewer@lab", relay: { attributedTo: MAYA, channel: "slack", questionId: "ship", optionId: "yes", text: "Ship them" } });
+        };
+        const sent = await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
+        expect(await sent.json()).toMatchObject({ error: "mirror_closed" });
+        expect(hub.personAsks).toHaveLength(0);
+        expect(repo.getById(R1)).toBeFalsy();
+      });
+
+      it("CodeRabbit on #5601: a mirror request closed here while its card is open withdraws the network copy before the card is free again", async () => {
+        const { binding, post, card } = await setup();
+        await card(CARD, { humanQuestions: questions });
+        const r = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        db.prepare("UPDATE queue_items SET state = 'done', closure_reason = 'canceled' WHERE qitem_id = ?").run(R1);
+        await pass(binding.id);
+        expect(hub.items.get(r.hubQitemId)).toMatchObject({ state: "done", closureReason: "canceled" });
+        expect(repo.getById(CARD)!.state).toBe("pending");
+        // The card is free for one new request, which is its only live copy.
+        const R2 = "qitem-20261226050100-7777777777777777";
+        const again = await post("/requests", { askPerson: true, requestId: R2, mirrorOf: CARD });
+        expect(again.status).toBe(201);
+        expect([...hub.items.values()].filter((item) => item.state === "pending" && hub.personAsks.some((a) => a.qitemId === item.qitemId))).toHaveLength(1);
+      });
+
+      it("CodeRabbit on #5601: answered-elsewhere's retry returns the recorded outcome, whatever happened to the card since", async () => {
+        const { post, card } = await setup();
+        await card(CARD);
+        await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        repo.writeRelayedAnswer({ qitemId: CARD, actorSession: "reviewer@lab", relay: { attributedTo: MAYA, channel: "slack", text: "Ship them Monday" } });
+        expect(await (await post(`/requests/${R1}/answered-elsewhere`, {})).json()).toEqual({ ok: true, outcome: "answered-here" });
+        db.prepare("UPDATE queue_items SET state = 'pending', closure_reason = NULL WHERE qitem_id = ?").run(CARD);
+        expect(await (await post(`/requests/${R1}/answered-elsewhere`, {})).json()).toEqual({ ok: true, outcome: "answered-here", already: true });
+        db.prepare("DELETE FROM queue_items WHERE qitem_id = ?").run(CARD);
+        expect(await (await post(`/requests/${R1}/answered-elsewhere`, {})).json()).toEqual({ ok: true, outcome: "answered-here", already: true });
       });
 
       it("a same-id retry after the person is renamed, or their name stops being readable, returns what was sent: the first copy stands", async () => {

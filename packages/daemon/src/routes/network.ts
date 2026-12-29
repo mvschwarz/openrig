@@ -249,7 +249,9 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
 
   // A mirrored card answered or withdrawn here: its network copy closes from the card's own record. The body is empty; nothing
   // the caller sends is read (no words or answerer from outside the card).
-  router.post("/bindings/:id/requests/:requestId/answered-elsewhere", async (c) => {
+  // The operator's bearer on the route itself: router.use("/bindings/:id/requests") matches only that path, never this one under it
+  // (CodeRabbit on #5601: a caller without Authorization reached it and could close a mirrored card's network copy).
+  router.post("/bindings/:id/requests/:requestId/answered-elsewhere", requireAuth, async (c) => {
     try {
       const target = bound(c);
       const machineName = (() => { try { return opts?.hostname?.() ?? osHostname(); } catch { return ""; } })();

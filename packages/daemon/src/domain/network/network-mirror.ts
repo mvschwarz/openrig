@@ -56,7 +56,9 @@ export function mirrorCopy(queueRepo: QueueRepository, mirrorOf: unknown, regist
   if (typeof mirrorOf !== "string" || !QITEM_ID.test(mirrorOf.trim())) refuse("invalid_mirror", "mirrorOf names the local card's id (qitem-…).", 400);
   const card = queueRepo.getById((mirrorOf as string).trim());
   if (!card) return refuse("mirror_not_found", `${mirrorOf} isn't a card on this machine, so there's nothing to put on the network.`, 404);
-  if (!queueRepo.isPersonAddress(card.destinationSession) || queueRepo.isSharedChannel(card.destinationSession) || !queueRepo.takesRelayedAnswers(card)) {
+  // A retry of the same request keeps what it recorded: the card it names was checked when it was first sent, and its destination and kind
+  // don't change after (CodeRabbit on #5601: an unreadable human registry refused a retry before it could return the saved copy).
+  if (!opts.retry && (!queueRepo.isPersonAddress(card.destinationSession) || queueRepo.isSharedChannel(card.destinationSession) || !queueRepo.takesRelayedAnswers(card))) {
     refuse("mirror_not_person_ask", `${card.qitemId} isn't an ordinary question to a person (a permission request, a pairing request or an update is answered only here), so it has no network copy.`);
   }
   if (!opts.retry && (FINAL.has(card.state) || card.state === HANDED_ON)) refuse("mirror_closed", `${card.qitemId} is already closed, so it isn't put on the network.`);
@@ -141,12 +143,14 @@ export function mirrorAnswerOnCard(db: Database.Database, queueRepo: QueueReposi
     ? picks.map(({ q, option }) => ({ questionId: q.id, optionId: option!.id, text: option!.label }))
     : [{ text: words }];
   try {
-    db.transaction(() => {
+    // One envelope for every question's answer: they commit together, and nobody hears of one before all of them commit (CodeRabbit
+    // on #5601: a refused second answer rolled the first back after a subscriber had already read it).
+    queueRepo.withAnswerEnvelope((envelope) => {
       for (const relay of relays) {
         queueRepo.writeRelayedAnswer({ qitemId: card.qitemId, actorSession: recordedBy,
-          relay: { attributedTo: person, channel: "network", network, ...relay, ...(answeredAt ? { answeredAt } : {}) } });
+          relay: { attributedTo: person, channel: "network", network, ...relay, ...(answeredAt ? { answeredAt } : {}) } }, envelope);
       }
-    })();
+    });
     return "recorded";
   } catch (error) {
     // Answered here meanwhile is the card's own answer, kept; any other refusal leaves the card open with its reason.
@@ -181,8 +185,14 @@ export function mirrorOutcomeHere(queueRepo: QueueRepository, card: QueueItem, r
     return (optionId ? q?.options.find((o) => o.id === optionId)?.label : undefined) ?? text;
   };
   // A relayed or journaled answer: its words, and the person it's attributed to (a seat standing in for a network answerer has none).
+  // Each question's latest answer: a person's correction supersedes the relay or answer it corrects (CodeRabbit on #5601: a "Yes" relay
+  // corrected to "No" still went to the network as "Yes").
   const journal = card.relayedAnswers;
-  const kept = [...(journal?.directAnswers ?? []), ...(journal?.relays ?? [])];
+  const entries = [...(journal?.directAnswers ?? []), ...(journal?.relays ?? []), ...(journal?.corrections ?? [])]
+    .sort((x, y) => String(x.at ?? "").localeCompare(String(y.at ?? "")));
+  const latest = new Map<string, (typeof entries)[number]>();
+  for (const entry of entries) latest.set(entry.questionId ?? "", entry);
+  const kept = questions.length ? questions.map((q) => latest.get(q.id)).filter((a): a is (typeof entries)[number] => !!a) : [...latest.values()];
   if (kept.length) {
     const people = [...new Set(kept.map((a) => personOf(a.by)).filter((p): p is string => !!p))];
     return { kind: "answered", resolution: kept.map((a) => labelFor(a.questionId, a.optionId, a.text).trim()).filter(Boolean).join("; "),

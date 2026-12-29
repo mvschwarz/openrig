@@ -4098,6 +4098,15 @@ export class QueueRepository {
       || isHostPairingAsk(ask) || ask.tags?.includes("runner-permission") || ask.tags?.includes(PROMPT_ALERT_TAG));
   }
 
+  /** Several answer writes as one: they commit together or not at all, and their events and wakes go out only after that commit
+   *  (the envelope each write takes; mission control's answers use the same one). */
+  withAnswerEnvelope<T>(write: (envelope: { readonly register: NotifyRegister; readonly afterCommit: (wake: () => void) => void }) => T): T {
+    const wakes: Array<() => void> = [];
+    const result = this.eventBus.withNotifyEnvelope(register => write({ register, afterCommit: wake => { wakes.push(wake); } }));
+    for (const wake of wakes) wake();
+    return result;
+  }
+
   /** The history, linked return, close and wake intent commit together. */
   writeRelayedAnswer(input: RelayAnswerWrite, envelope?: {
     readonly register: NotifyRegister;

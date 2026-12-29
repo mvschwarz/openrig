@@ -508,7 +508,9 @@ it("the word \"network\" is a relayer's channel like any other; only Core's netw
   const [plain] = f.history();
   expect(plain).toMatchObject({ kind: "relayed-answer", by: person, channel: "network" });
   expect(plain).not.toHaveProperty("network");
-  expect(f.repo.getById(f.ask.qitemId)?.body ?? "").not.toContain("answered on the network");
+  // The relay writer renders the answer line into the ask's resolution, so that's where a network line would be (CodeRabbit on #5601).
+  expect(f.repo.getById(f.ask.qitemId)?.state).toBe("done");
+  expect(f.repo.getById(f.ask.qitemId)?.resolution ?? "").not.toContain("answered on the network");
 });
 
 it("Core's network record goes only with the channel \"network\", and only with it may the recording seat stand in for the answerer", async () => {
@@ -525,4 +527,5 @@ it("Core's network record goes only with the channel \"network\", and only with 
   expect(f.history()).toEqual([expect.objectContaining({ kind: "relayed-answer", by: relaySeat, recordedBy: relaySeat, channel: "network",
     network: { hubQitemId: "qitem-hub-1", answeredByName: "Robin" } })]);
   expect(f.repo.getById(f.ask.qitemId)?.state).toBe("done");
+  expect(f.repo.getById(f.ask.qitemId)?.resolution ?? "").toContain("answered on the network by Robin (hub item qitem-hub-1)");
 });

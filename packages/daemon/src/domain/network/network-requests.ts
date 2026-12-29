@@ -866,7 +866,13 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
       const raced = deps.db.prepare("SELECT * FROM network_requests WHERE local_qitem_id = ?").get(requestId) as RequestRow | undefined;
       const events: Parameters<QueueRepository["notifyCommitted"]>[0][number][] = [];
       if (raced) return { existing: raced, events };
-      if (mirrorOf) { const by = mirrorTakenBy(deps.db, mirrorOf, requestId); if (by) throw mirrorTaken(mirrorOf, by); }
+      if (mirrorOf) {
+        const by = mirrorTakenBy(deps.db, mirrorOf, requestId);
+        if (by) throw mirrorTaken(mirrorOf, by);
+        // The card is checked again where the request is recorded: answered or withdrawn while the hub was asked, it isn't put on
+        // the network (CodeRabbit on #5601). A retry never gets here; it reads its own receipt above.
+        mirrorCopy(deps.queueRepo, mirrorOf);
+      }
       // What may have changed for the caller while the hub was asked is checked where the request is recorded.
       try { input.beforeRecord?.(); } catch (error) { callerRefusal = error; throw error; }
       let requesterHub: string | null = null;
@@ -1111,6 +1117,28 @@ function result(receipt: RequestRow, state: NetworkRequestState, message: string
   return { localQitemId: receipt.local_qitem_id, hubQitemId: receipt.hub_qitem_id, peer: receipt.peer, state, message };
 }
 
+/** A mirror request closed here while its card is still open: its network copy is withdrawn, as a card withdrawn here withdraws it
+ *  (answeredElsewhereNetworkRequest). True when the slot may be released: the card isn't open, or the copy is closed or was never
+ *  there. False, with the reason on the receipt, when the hub didn't confirm. */
+async function withdrawMirrorCopy(deps: NetworkRequestDeps, hub: HubSession, receipt: RequestRow): Promise<boolean> {
+  const card = receipt.mirror_of ? deps.queueRepo.getById(receipt.mirror_of) : null;
+  if (!card || mirrorOutcomeHere(deps.queueRepo, card).kind !== "open") return true;
+  try {
+    let shown: HubItem | null = null;
+    try { shown = await hub.show(receipt.hub_qitem_id); }
+    catch (error) { if (!(error instanceof HubError) || error.code !== "qitem_not_found") throw error; }
+    if (shown && !HUB_FINAL.has(shown.state)) {
+      await hub.close(receipt.hub_qitem_id, { state: "done", closureReason: "canceled", resolution: "Withdrawn",
+        note: `The request that put this question on the network was closed where it was asked; ${card.qitemId} stays open there.` });
+    }
+    return true;
+  } catch (error) {
+    if (!(error instanceof HubError)) throw error;
+    noteError(deps, receipt, `Closed here, but its network copy couldn't be withdrawn yet (${error.message}), so ${card.qitemId} isn't free for another request until it is.`);
+    return false;
+  }
+}
+
 function settle(deps: NetworkRequestDeps, receipt: RequestRow, outcome: string, now: () => Date, lastError: string | null = null): void {
   releaseDeadContinuation(deps, receipt, outcome === "unknown" ? lastError ?? "The request cannot be reconciled here." : undefined);
   deps.db.prepare("UPDATE network_requests SET settled_at = ?, outcome = ?, last_error = ? WHERE local_qitem_id = ?")
@@ -1166,6 +1194,8 @@ function writeLocal(deps: NetworkRequestDeps, receipt: RequestRow, now: () => Da
     if (!(error instanceof QueueRepositoryError)) throw error;
     const message = priorError ? `${priorError}. ${error.message}` : error.message;
     const local = deps.queueRepo.getById(receipt.local_qitem_id);
+    // A mirror closed here settles in the pass, which withdraws its network copy first (withdrawMirrorCopy).
+    if (local && LOCAL_CLOSED.has(local.state) && receipt.mirror_of) return false;
     if (!local || LOCAL_CLOSED.has(local.state)) settle(deps, receipt, local ? "local_closed" : "unknown", now, priorError ? message.slice(0, 500) : null);
     else noteError(deps, receipt, message);
     return false;
@@ -1295,7 +1325,13 @@ export async function reconcileNetworkRequests(deps: NetworkRequestDeps, binding
     if (!local) { settle(deps, receipt, "unknown", now, "The local item is gone, so the answer has nowhere to land."); continue; }
     // Someone here closed it first: that disposition stands, and the hub item is left as it is. A held one closed here
     // settles the same way, which frees it from the line.
-    if (LOCAL_CLOSED.has(local.state)) { settle(deps, receipt, "local_closed", now); continue; }
+    if (LOCAL_CLOSED.has(local.state)) {
+      // A mirror's copy is withdrawn on the network before its card is free for another request, so an open card never has two
+      // live copies (CodeRabbit on #5601). A withdrawal the hub doesn't confirm keeps the slot; the next pass tries again.
+      if (receipt.mirror_of && !await withdrawMirrorCopy(deps, hub, receipt)) continue;
+      settle(deps, receipt, "local_closed", now);
+      continue;
+    }
     // Held until the person acts: out of the network flow, never shown or created again.
     if (isLegacyHeld(receipt)) continue;
     // Only a confirmed not-found means a create never landed. Any other refusal of the show (out of scope after a lost
@@ -1440,18 +1476,18 @@ export async function answeredElsewhereNetworkRequest(deps: NetworkRequestDeps, 
   const receipt = deps.db.prepare("SELECT * FROM network_requests WHERE local_qitem_id = ? AND binding_id = ?").get(requestId, binding.id) as RequestRow | undefined;
   if (!receipt) throw new NetworkBindingError("request_not_found", `${requestId} isn't a request sent through this binding.`, 404);
   if (!receipt.mirror_of) throw new NetworkBindingError("not_a_mirror", `${requestId} doesn't mirror a card, so there's no answer here to send.`, 404);
+  // Already done for this request: what was done, as recorded, whatever has happened to the card since (CodeRabbit on #5601).
+  if (receipt.settled_at) {
+    const was: MirrorAnsweredElsewhere = receipt.outcome === "answered_here" ? "answered-here" : receipt.outcome === "withdrawn_here" ? "withdrawn-here"
+      : receipt.outcome === "not_on_network" ? "not-on-network" : "closed-on-network";
+    return { ok: true, outcome: was, already: true };
+  }
   const card = deps.queueRepo.getById(receipt.mirror_of);
   if (!card) throw new NetworkBindingError("mirror_not_found", `${receipt.mirror_of} is no longer on this machine.`, 404);
   const here = mirrorOutcomeHere(deps.queueRepo, card);
   if (here.kind === "open") throw new NetworkBindingError("mirror_still_open", `${card.qitemId} is still open here, so its network copy stays open.`, 409);
   if (here.kind === "handed-on") {
     throw new NetworkBindingError("mirror_still_open", `${card.qitemId} was handed on${here.to ? ` to ${here.to}` : ""}, which still waits for the answer, so its network copy stays open.`, 409);
-  }
-  // Already done for this request: what was done, as recorded.
-  if (receipt.settled_at) {
-    const was: MirrorAnsweredElsewhere = receipt.outcome === "answered_here" ? "answered-here" : receipt.outcome === "withdrawn_here" ? "withdrawn-here"
-      : receipt.outcome === "not_on_network" ? "not-on-network" : "closed-on-network";
-    return { ok: true, outcome: was, already: true };
   }
   const machine = opts.machineName?.trim() || "this machine";
   const finish = (outcome: string, words: string): void => {
