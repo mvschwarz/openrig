@@ -13,19 +13,46 @@ const entries = {
   "ui.compact": { key: "ui.compact", group: "general", value: false, defaultValue: false, source: "default", visibility: "shown", edit: { type: "boolean" } },
   "daemon.host": { key: "daemon.host", group: "general", value: "127.0.0.1", source: "env", visibility: "shown", fromEnv: true },
   "slack.bot_token": { key: "slack.bot_token", group: "slack", source: "file", visibility: "withheld", reason: "Credential contents are withheld." },
+  "daemon.allowed_origins": { key: "daemon.allowed_origins", group: "general", value: "", defaultValue: "", source: "default", visibility: "shown", restart: true, edit: { type: "string" } },
+  "ui.theme": { key: "ui.theme", group: "general", value: "light", source: "file", visibility: "shown", edit: { type: "enum", choices: ["light", "dark"] } },
+  "daemon.allowed_hosts": { key: "daemon.allowed_hosts", group: "general", value: "", source: "file", visibility: "shown", edit: { type: "string" }, managed: { profile: "team-box", reason: "The profile decides which addresses reach this machine." } },
+  "ui.motto": { key: "ui.motto", group: "general", value: "first", source: "file", visibility: "shown", edit: { type: "string" } },
+  "ui.note": { key: "ui.note", group: "general", value: "old", source: "file", visibility: "shown", edit: { type: "string" } },
+  // CodeRabbit on #5651: a choice Core lists as empty (shown Not set) is a value to save; a confirmed save nothing reads back.
+  "ui.badge": { key: "ui.badge", group: "general", value: "a", source: "file", visibility: "shown", edit: { type: "enum", choices: ["", "a"] } },
+  "ui.flag": { key: "ui.flag", group: "general", value: "old-flag", source: "file", visibility: "shown", edit: { type: "string" } },
+  // A reset Core doesn't confirm, with the override still in the file when the page reads it again (CodeRabbit on #5651).
+  "ui.keep": { key: "ui.keep", group: "general", value: "kept-override", defaultValue: "", source: "file", visibility: "shown", edit: { type: "string" } },
 };
+// ui.note's save waits for release(), then answers as hold.answer says: "readback" (not confirmed; OpenRig reads the saved value), "unread"
+// (not confirmed; nothing reads back, the page's read fails too), or "ok" (saved).
+const hold = { answer: "readback", release: null };
+const net = { viewFails: false, mottoAnswers: false };   // the page's own read failing; ui.motto's save getting no answer until this is true
 const posts = [];
 const wire = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 window.fetch = async (u, init = {}) => {
   const p = new URL(String(u), location.href).pathname;
-  if (p === "/api/places/settings/" && (init.method ?? "GET") === "GET")
+  if (p === "/api/places/settings/" && (init.method ?? "GET") === "GET") {
+    if (net.viewFails) return wire(200, { ok: false, why: "The settings couldn't be read just now." });
     return wire(200, { ok: true, machine: null, canChange: true, observedAt: "2026-01-01T10:00:00.000Z", sources: [], exclusions: [],
-      groups: [{ id: "general", entries: ["ui.timezone", "daemon.port", "ui.compact", "daemon.host"].map((k) => entries[k]) }, { id: "slack", entries: [entries["slack.bot_token"]] }] });
+      groups: [{ id: "general", entries: ["ui.timezone", "daemon.port", "ui.compact", "daemon.host", "daemon.allowed_origins", "ui.theme", "daemon.allowed_hosts", "ui.motto", "ui.note", "ui.badge", "ui.flag", "ui.keep"].map((k) => ({ ...entries[k] })) }, { id: "slack", entries: [entries["slack.bot_token"]] }] }); }
   if (p === "/api/places/settings/set" || p === "/api/places/settings/reset") {
     const b = JSON.parse(init.body); posts.push([p.split("/").pop(), b]);
     if (b.key === "daemon.port" && !/^\d+$/.test(b.value)) return wire(400, { ok: false, why: "daemon.port must be a whole number from 1 to 65535" });
     const e = entries[b.key];
+    if (b.key === "ui.keep" && p.endsWith("/reset")) return wire(200, { ok: false, why: "OpenRig didn't confirm the change, and the setting couldn't be read again. Reload to see whether it changed.", unread: true });   // nothing cleared
+    if (b.key === "ui.flag") { e.value = b.value; net.viewFails = true; return wire(200, { ok: true, unread: true }); }   // saved; neither read back
     if (b.key === "ui.compact" && p.endsWith("/set")) { e.value = b.value === "true"; e.source = "file"; return wire(200, { ok: true, unread: true }); }   // saved, read again failed
+    // Sent, no answer from Core, and not read back: the host says it isn't known (the page reads the settings again).
+    if (b.key === "ui.note") {
+      await new Promise((r) => { hold.release = r; });
+      if (hold.answer === "unread") { net.viewFails = true; return wire(200, { ok: false, why: "x", unread: true }); }
+      entries["ui.note"].value = b.value;
+      return wire(200, { ok: hold.answer === "ok", ...(hold.answer === "ok" ? {} : { why: "OpenRig didn't confirm the change. The setting is shown as OpenRig reads it now." }), entry: { ...entries["ui.note"] } });
+    }
+    // ui.motto: the save gets no answer and nothing reads back (the host's { ok: false, unread: true }); nothing is changed.
+    if (b.key === "ui.motto" && !net.mottoAnswers) return wire(200, { ok: false, why: "OpenRig didn't confirm the change, and the setting couldn't be read again. Reload to see whether it changed.", unread: true });
+    if (b.key === "ui.theme") { e.value = b.value; return wire(200, { ok: false, why: "OpenRig didn't confirm the change, and the setting couldn't be read again. Reload to see whether it changed.", unread: true }); }
     if (p.endsWith("/reset")) { e.value = null; e.source = "default"; return wire(200, { ok: true, entry: { ...e } }); }
     e.value = b.key === "daemon.port" ? Number(b.value) : b.key === "ui.compact" ? b.value === "true" : b.value; e.source = "file";
     return wire(200, { ok: true, entry: { ...e }, ...(e.restart ? { restart: true } : {}) });
@@ -56,17 +83,20 @@ window.harness = {
     check("a save sends exactly the key and the new value", JSON.stringify(posts.at(-1)) === JSON.stringify(["set", { key: "ui.timezone", value: "Europe/Berlin" }]), JSON.stringify(posts));
     check("after the save: the value as read back, Saved, the editor closed", row("ui.timezone").textContent.includes("Europe/Berlin") && row("ui.timezone").textContent.includes(SWORDS.saved)
       && !row("ui.timezone").querySelector("[data-setting-input]"), row("ui.timezone").textContent);
+    // Keyboard: the editor closing leaves focus on the row's Change, never on the page (it fell to the body).
+    check("after the save, focus is on the row's Change", document.activeElement === row("ui.timezone").querySelector("[data-setting-edit]"), document.activeElement?.outerHTML?.slice(0, 120));
     // 2. A setting applied at a restart says so after the save, and nothing more happens.
     row("daemon.port").querySelector("[data-setting-edit]").click(); await until(() => !!row("daemon.port").querySelector("[data-setting-input]"));
     const port = row("daemon.port").querySelector("[data-setting-input]");
     check("a number setting gets a number input in Core's range", port.type === "number" && port.min === "1" && port.max === "65535" && row("daemon.port").textContent.includes("From 1 to 65535."), port.outerHTML);
     check("Change puts the cursor in the input", document.activeElement === port, document.activeElement?.outerHTML);
     // 3. Core refuses: its words, the editor stays open with what was typed.
-    port.value = "seventy"; port.type = "text"; port.value = "seventy"; row("daemon.port").querySelector("[data-setting-save]").click();
+    port.value = "seventy"; port.type = "text"; port.value = "seventy"; row("daemon.port").querySelector("[data-setting-save]").focus(); row("daemon.port").querySelector("[data-setting-save]").click();
     await until(() => !!row("daemon.port").querySelector("[data-setting-said]"));
     const said = row("daemon.port").querySelector("[data-setting-said]");
     check("Core's refusal in Core's words, as an alert; the editor stays open", said?.textContent === "daemon.port must be a whole number from 1 to 65535" && said.getAttribute("role") === "alert"
       && !!row("daemon.port").querySelector("[data-setting-input]"), row("daemon.port").textContent);
+    check("refused: focus is on the value to correct", document.activeElement === row("daemon.port").querySelector("[data-setting-input]"), document.activeElement?.outerHTML?.slice(0, 120));
     row("daemon.port").querySelector("[data-setting-input]").value = "7500"; row("daemon.port").querySelector("[data-setting-save]").click();
     await until(() => row("daemon.port").textContent.includes(SWORDS.savedRestart));
     check("a restart setting: Saved, and when it takes effect; nothing restarts", row("daemon.port").textContent.includes("7500") && row("daemon.port").textContent.includes(SWORDS.savedRestart), row("daemon.port").textContent);
@@ -82,6 +112,7 @@ window.harness = {
     check("a Yes/No setting gets Yes and No", [...yn.options].map((o) => o.textContent).join("/") === "Yes/No" && yn.value === "false");
     row("ui.compact").querySelector("[data-setting-cancel]").click(); await until(() => !row("ui.compact").querySelector("[data-setting-input]"));
     check("Cancel closes it and sends nothing", posts.filter(([, b]) => b.key === "ui.compact").length === 0);
+    check("after Cancel, focus is back on the row's Change", document.activeElement === row("ui.compact").querySelector("[data-setting-edit]"), document.activeElement?.outerHTML?.slice(0, 120));
     row("ui.compact").querySelector("[data-setting-edit]").click(); await until(() => !!row("ui.compact").querySelector("select[data-setting-input]"));
     row("ui.compact").querySelector("select[data-setting-input]").value = "true"; row("ui.compact").querySelector("[data-setting-save]").click();
     await until(() => !!row("ui.compact").querySelector("[data-setting-said]"));
@@ -91,6 +122,98 @@ window.harness = {
     row("ui.timezone").querySelector("[data-setting-reset]").click();
     await until(() => row("ui.timezone").textContent.includes(SWORDS.empty));
     check("Reset to default: Core's DELETE path, and the row reads Not set", JSON.stringify(posts.at(-1)) === JSON.stringify(["reset", { key: "ui.timezone" }]) && row("ui.timezone").textContent.includes(SWORDS.empty), row("ui.timezone").textContent);
+    // 5. Who can reach this computer: beside Save, when it takes effect and how to put it back; Save sends at once, no extra step.
+    const origins = () => row("daemon.allowed_origins");
+    origins().querySelector("[data-setting-edit]").click(); await until(() => !!origins().querySelector("[data-setting-input]"));
+    check("a door setting's editor says when it takes effect and how to put it back", origins().querySelector("[data-setting-door]")?.textContent === SWORDS.door("daemon.allowed_origins"), origins().textContent);
+    origins().querySelector("[data-setting-input]").value = "https://studio.example"; origins().querySelector("[data-setting-save]").click();
+    await until(() => !!origins().querySelector("[data-setting-said]"));
+    check("Save sends the value at once, then Saved with when it takes effect", JSON.stringify(posts.at(-1)) === JSON.stringify(["set", { key: "daemon.allowed_origins", value: "https://studio.example" }])
+      && origins().textContent.includes(SWORDS.savedRestart) && !origins().querySelector("[data-setting-input]"), origins().textContent);
+    // 6. Sent and not confirmed: the editor closes on the setting as the page reads it again, and says it wasn't confirmed.
+    const theme = () => row("ui.theme");
+    theme().querySelector("[data-setting-edit]").click(); await until(() => !!theme().querySelector("select[data-setting-input]"));
+    theme().querySelector("select[data-setting-input]").value = "dark"; theme().querySelector("[data-setting-save]").click();
+    await until(() => !!theme().querySelector("[data-setting-said]"));
+    check("not confirmed: the editor closes, the value as read again, and 'didn't confirm'", !theme().querySelector("[data-setting-input]") && theme().querySelector("[data-value]")?.textContent === "dark"
+      && theme().querySelector("[data-setting-said]")?.textContent === SWORDS.unconfirmed, theme().textContent);
+    // 7. A setting a profile manages: says so with the profile's reason, and Change is still there.
+    check("a profile's setting: the profile and its reason, and Change still there", !!row("daemon.allowed_hosts").querySelector("[data-setting-edit]")
+      && row("daemon.allowed_hosts").textContent.includes(SWORDS.managed("team-box")) && row("daemon.allowed_hosts").textContent.includes("The profile decides which addresses reach this machine."), row("daemon.allowed_hosts").textContent);
+    // 8. No answer and nothing reads back (the page's own read fails too): the typed value stays to check and save again; nothing is
+    //    sent again by itself; a second Save that's confirmed closes it.
+    const motto = () => row("ui.motto");
+    motto().querySelector("[data-setting-edit]").click(); await until(() => !!motto().querySelector("[data-setting-input]"));
+    net.viewFails = true;
+    motto().querySelector("[data-setting-input]").value = "a long new motto"; motto().querySelector("[data-setting-save]").focus(); motto().querySelector("[data-setting-save]").click();   // focus first, as a real click does
+    await until(() => !!motto().querySelector("[data-setting-said]"));
+    await new Promise((r) => setTimeout(r, 200));
+    check("not confirmed and not read back: the editor stays with the typed value, says so, and sent it once", motto().querySelector("[data-setting-input]")?.value === "a long new motto"
+      && motto().querySelector("[data-setting-said]")?.textContent === SWORDS.keptUnknown && posts.filter(([, b]) => b.key === "ui.motto").length === 1, motto().textContent);
+    // Keyboard: the editor stays open to save again, so focus goes to its value, never to the page (Save was disabled while sending).
+    check("kept: focus is on the typed value, ready to save again", document.activeElement === motto().querySelector("[data-setting-input]"), document.activeElement?.outerHTML?.slice(0, 120));
+    net.viewFails = false; net.mottoAnswers = true;
+    // The kept value, edited before saving again: the save sends the text in the editor now, never the kept draft (CodeRabbit on #5651).
+    { const kept = motto().querySelector("[data-setting-input]"); if (kept) kept.value = "a long new motto, edited"; }
+    motto().querySelector("[data-setting-save]")?.click();   // (absent when the editor closed and lost the value: the check below fails)
+    await until(() => motto().textContent.includes(SWORDS.saved) && !motto().querySelector("[data-setting-input]"));
+    check("saving it again, edited, confirmed: the edited text is sent, then closed with it and Saved", JSON.stringify(posts.at(-1)) === JSON.stringify(["set", { key: "ui.motto", value: "a long new motto, edited" }])
+      && motto().querySelector("[data-value]")?.textContent === "a long new motto, edited" && motto().textContent.includes(SWORDS.saved)
+      && posts.filter(([, b]) => b.key === "ui.motto").length === 2, motto().textContent);
+    // 9. Typed after Save, while the save is on its way: the newer text stays in the editor, said as not saved, and nothing sends it by
+    //    itself, whether OpenRig then reads the saved value, reads nothing, or confirms the save.
+    const note = () => row("ui.note");
+    for (const answer of ["readback", "unread", "ok"]) {
+      hold.answer = answer; net.viewFails = false;
+      if (!note().querySelector("[data-setting-input]")) { note().querySelector("[data-setting-edit]")?.click(); await until(() => !!note().querySelector("[data-setting-input]")); }
+      const sent = posts.filter(([, b]) => b.key === "ui.note").length;
+      note().querySelector("[data-setting-input]").value = `A-${answer}`; note().querySelector("[data-setting-save]").click();
+      await until(() => typeof hold.release === "function");
+      const input = note().querySelector("[data-setting-input]"); if (input) input.value = `B-${answer}`;   // typed while the save is pending
+      const release = hold.release; hold.release = null; release();
+      await until(() => !!note().querySelector("[data-setting-said]") && !note().querySelector("[data-setting-save]")?.disabled);
+      await new Promise((r) => setTimeout(r, 150));
+      check(`typed during an unconfirmed or confirmed save (${answer}): the newer text stays, said as not saved, and nothing more is sent`,
+        note().querySelector("[data-setting-input]")?.value === `B-${answer}` && note().querySelector("[data-setting-said]")?.textContent.includes(SWORDS.newerUnsent)
+        && posts.filter(([, b]) => b.key === "ui.note").length === sent + 1, `${note().textContent} | input=${note().querySelector("[data-setting-input]")?.value}`);
+    }
+    // 10. A save settles while the person has gone on to another row: focus stays where they put it, never pulled back to this editor.
+    hold.answer = "unread"; net.viewFails = false;
+    if (!note().querySelector("[data-setting-input]")) { note().querySelector("[data-setting-edit]")?.click(); await until(() => !!note().querySelector("[data-setting-input]")); }
+    note().querySelector("[data-setting-input]").value = "C"; note().querySelector("[data-setting-save]").focus(); note().querySelector("[data-setting-save]").click();
+    await until(() => typeof hold.release === "function");
+    const elsewhere = row("daemon.port").querySelector("[data-setting-edit]"); elsewhere?.focus();
+    { const release = hold.release; hold.release = null; release(); }
+    await until(() => !!note().querySelector("[data-setting-said]") && !note().querySelector("[data-setting-save]")?.disabled);
+    await new Promise((r) => setTimeout(r, 150));
+    check("a save that settles after the person moved on leaves their focus where it is", document.activeElement === elsewhere && !!elsewhere, document.activeElement?.outerHTML?.slice(0, 120));
+    // 11. A choice Core lists as empty ("Not set") is saved like any other choice; only the placeholder of an unset one is refused.
+    net.viewFails = false; hold.answer = "ok";
+    const badge = () => row("ui.badge");
+    badge().querySelector("[data-setting-edit]").click(); await until(() => !!badge().querySelector("select[data-setting-input]"));
+    const bsel = badge().querySelector("select[data-setting-input]"); bsel.value = ""; badge().querySelector("[data-setting-save]").click();
+    await until(() => !!badge().querySelector("[data-setting-said]"));
+    check("an empty choice Core lists is saved, never 'Choose a value first'", JSON.stringify(posts.at(-1)) === JSON.stringify(["set", { key: "ui.badge", value: "" }])
+      && badge().querySelector("[data-setting-said]")?.textContent === SWORDS.saved, badge().textContent);
+    // 12. Saved, and neither the answer nor the page's read gives the value back: the row never shows the old value beside Saved.
+    const flag = () => row("ui.flag");
+    flag().querySelector("[data-setting-edit]").click(); await until(() => !!flag().querySelector("[data-setting-input]"));
+    flag().querySelector("[data-setting-input]").value = "new-flag"; flag().querySelector("[data-setting-save]").click();
+    await until(() => !!flag().querySelector("[data-setting-said]"));
+    check("saved but not read back at all: Saved and reload, and the value said as not read, never the old one", flag().querySelector("[data-setting-said]")?.textContent === SWORDS.savedUnread
+      && !flag().textContent.includes("old-flag") && flag().querySelector("[data-value-unread]")?.textContent === SWORDS.unreadValue, flag().textContent);
+    // 13. A reset Core doesn't confirm, and the override is still in the file when the page reads it again: the editor stays, with Reset
+    //     to try again (for a setting that decides who reaches this computer, the override would otherwise stay in force at the next start).
+    net.viewFails = false;
+    const keep = () => row("ui.keep");
+    keep().querySelector("[data-setting-edit]").click(); await until(() => !!keep().querySelector("[data-setting-reset]"));
+    keep().querySelector("[data-setting-reset]").click();
+    await until(() => !!keep().querySelector("[data-setting-said]"));
+    await new Promise((r) => setTimeout(r, 150));
+    const kept = await until(() => keep().querySelector("[data-setting-said]")?.textContent === SWORDS.keptUnconfirmed && !keep().querySelector("[data-setting-reset]")?.disabled);
+    check("an unconfirmed reset with the override still in the file keeps the editor and its Reset", kept && !!keep().querySelector("[data-setting-input]")
+      && keep().querySelector("[data-setting-reset]")?.disabled === false && JSON.stringify(posts.at(-1)) === JSON.stringify(["reset", { key: "ui.keep" }]), keep().textContent);
+    net.viewFails = false;
     return out;
   },
 };

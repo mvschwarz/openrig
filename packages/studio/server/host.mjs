@@ -1418,19 +1418,22 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // which only ever goes to Core's files write for one machine and names who made it (x-openrig-by, from this Studio's sign-in).
   // Settings on this computer (places/settings.mjs): Core's POST /api/config/<key> with exactly { value: <text> }, and DELETE of the same
   // path (back to its default). Only for the settings place, which first checks the key against Core's own browser view (it can be written,
-  // it shows, no environment variable sets it). No other path, no other body; never Core's init-workspace.
-  const SETTING_PATH = /^\/api\/config\/[a-z][a-z0-9_.-]{0,159}$/;
-  const settingCall = async (/** @type {"POST" | "DELETE"} */ method, /** @type {string} */ p, /** @type {any} */ body) => {
+  // it shows, no environment variable sets it). No other path, no other body; never Core's init-workspace. A machine's feed setting carries
+  // that machine's id as written, capitals too. Each names who made it (x-openrig-by), for Core's record of the change.
+  const SETTING_PATH = /^\/api\/config\/[a-z][A-Za-z0-9_.-]{0,159}$/;
+  const settingCall = async (/** @type {"POST" | "DELETE"} */ method, /** @type {string} */ p, /** @type {any} */ body, /** @type {any} */ by) => {
     if (!SETTING_PATH.test(p) || p === "/api/config/init-workspace" || p.includes("..")) return { status: 403, body: { error: "not a write this machine makes" } };
     if (method === "POST" && !(body && typeof body === "object" && JSON.stringify(Object.keys(body)) === JSON.stringify(["value"]) && typeof body.value === "string" && body.value.length <= 4000))
       return { status: 403, body: { error: "not a write this machine makes" } };
     try {
       const r = await fetchImpl(cfg.daemon + p, { method, headers: { accept: "application/json", ...(method === "POST" ? { "content-type": "application/json" } : {}),
-        ...(cfg.bearer ? { authorization: `Bearer ${cfg.bearer}` } : {}) }, ...(method === "POST" ? { body: JSON.stringify({ value: body.value }) } : {}), signal: AbortSignal.timeout(15000) });
+        ...(cfg.bearer ? { authorization: `Bearer ${cfg.bearer}` } : {}), ...(byHeader(by) ? { "x-openrig-by": byHeader(by) } : {}) },
+        ...(method === "POST" ? { body: JSON.stringify({ value: body.value }) } : {}), signal: AbortSignal.timeout(15000) });
       return { status: r.status, body: await r.json().catch(() => null) };
     } catch { return { status: 0, body: null }; }   // sent and no answer: it may have been changed (the place reads it again)
   };
-  const settingsCore = { get: daemon, post: (/** @type {string} */ p, /** @type {any} */ b) => settingCall("POST", p, b), del: (/** @type {string} */ p) => settingCall("DELETE", p, null) };
+  const settingsCore = { get: daemon, post: (/** @type {string} */ p, /** @type {any} */ b, /** @type {any} */ by) => settingCall("POST", p, b, by),
+    del: (/** @type {string} */ p, /** @type {any} */ by) => settingCall("DELETE", p, null, by) };
   const mfCore = {
     get: daemon,
     post: async (/** @type {string} */ p, /** @type {any} */ body, /** @type {any} */ by) => {

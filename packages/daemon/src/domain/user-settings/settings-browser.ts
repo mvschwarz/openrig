@@ -12,7 +12,7 @@ import { describeDefaultReceiver, type DefaultReceiver } from "../default-receiv
 
 type Value = string | number | boolean | null;
 type State = "available" | "missing" | "malformed" | "unavailable";
-type Kind = "scalar" | "text" | "path" | "identity" | "url" | "names" | "paths" | "withheld";
+type Kind = "scalar" | "text" | "path" | "identity" | "url" | "names" | "paths" | "hosts" | "origins" | "withheld";
 /** Each is optional and separate: the rules a value must meet, whether a write route exists for the key, when a change is
  * known to take effect, and (above, on the entry) whether this caller is shown the value. None implies another. */
 export interface BrowserEntryMetadata extends SettingKeyDescription {
@@ -31,6 +31,8 @@ export interface BrowserEntry extends BrowserEntryMetadata {
   reason: string | null;
   scope: string;
   application: string;
+  /** Set by a profile that manages this machine (profile-managed.json): its name and why, each withheld (null) when unsafe. */
+  managed?: { profile: string | null; reason: string | null };
 }
 interface BrowserSource { id: string; state: State; path: string | null; detail: string; }
 
@@ -51,8 +53,66 @@ function kindFor(key: string): Kind {
   if (IDENTITIES.has(key)) return "identity";
   if (INSTRUCTIONS.has(key)) return "withheld";
   if (key === "files.allowlist" || key === "progress.scan_roots") return "paths";
+  // Who can reach this computer: shown when the list is one Core itself would use, so a person can see and change what they set.
+  if (key === "daemon.allowed_hosts") return "hosts";
+  if (key === "daemon.allowed_origins") return "origins";
   if (key === "recovery.provider_auth_env_allowlist" || key === "policies.idle_gate_qitem.opt_in_sessions" || key === "provider.selected") return "names";
   return "scalar";
+}
+
+/** What the settings view shows in place of a password in an allowlist entry's user part. */
+export const ALLOWLIST_MASK = "•••";
+// An entry's scheme and the rest of the entry, up to its ",". Its user part ends at that text's LAST "@", so a password holding an "@", a
+// space, "/", "?" or "#" (a malformed entry an environment value can carry unchecked) is masked whole. A later "@" masks more, never less.
+// Found by a scan linear in the text's length: each "://", then its scheme back over the run of scheme characters before it. (An unanchored
+// scheme pattern retried at every letter of a long value with no "://", and a rejected save quotes the caller's whole value.) Any "://"
+// masks its user part, whatever its scheme: Core's origin check accepts an entry by its "://", so one whose scheme doesn't start with a
+// letter, or has none, still hides its password.
+const SCHEME_CHAR = /[a-z0-9+.-]/i;
+const userAndHost = (auth: string) => {
+  const at = auth.lastIndexOf("@");
+  if (at < 0) return null;
+  const user = auth.slice(0, at), colon = user.indexOf(":");
+  return colon < 0 ? null : { name: user.slice(0, colon), password: user.slice(colon + 1), host: auth.slice(at + 1) };
+};
+/** An allowlist's text with each entry's password masked (display only; everything else as configured). @param text the configured list */
+export function maskAllowlist(text: string): string {
+  let out = "", from = 0;
+  for (let i = text.indexOf("://"); i >= 0; i = text.indexOf("://", i + 1)) {
+    if (i < from) continue;
+    let start = i; while (start > from && SCHEME_CHAR.test(text[start - 1]!)) start--;   // the run of scheme characters before the "://"
+    const comma = text.indexOf(",", i + 3), end = comma < 0 ? text.length : comma;
+    const scheme = text.slice(start, i + 3), u = userAndHost(text.slice(i + 3, end));
+    out += text.slice(from, start) + (u ? `${scheme}${u.name}:${ALLOWLIST_MASK}@${u.host}` : text.slice(start, end));
+    from = end; i = end - 1;
+  }
+  return out + text.slice(from);
+}
+/** An allowlist as the settings view shows it: a configured credential's value redacted, then each entry's password masked. The view and a
+ *  save's restore both use this, so an entry left as shown is recognised exactly. @param text the configured list @param redact the
+ *  configured credentials' redactor (readConnectionConfiguration's text) */
+// A C1 control character (U+0080-U+009F) shows as a space, as the redactor already shows C0 ones; the view, a save's restore and a
+// rejection all use this one transformation, so they stay in step.
+export const allowlistShown = (text: string, redact: (v: unknown) => string | null) => maskAllowlist(redact(text) ?? text).replace(/[\u0080-\u009f]/g, " ");
+/** The redactor the settings view uses on this machine. @param home OpenRig's home */
+export const allowlistRedactor = (home = getOpenRigHome()) => readConnectionConfiguration(home).text;
+/** A list saved from the settings view: an entry whose whole text is exactly what the view showed for a stored entry (its password masked,
+ *  a configured credential redacted) gets that stored entry back, so an entry left as shown never has the mask or a redaction written over
+ *  it. Stored entries that showed the same text are matched in the order they appear. Any other entry (changed, new, or with no stored
+ *  entry left that showed it) is saved as written. @param next the list as saved @param stored the list as configured now
+ *  @param redact the view's redactor (allowlistRedactor) */
+export function restoreMaskedAllowlist(next: string, stored: string, redact: (v: unknown) => string | null = () => null): string {
+  const shown = new Map<string, string[]>();
+  for (const item of stored.split(",")) {
+    // Trimmed like the saved entries below: a C1 character at an entry's end shows as a space, which a saved entry never keeps.
+    const entry = item.trim(), display = allowlistShown(entry, redact).trim();
+    if (entry && display !== entry) shown.set(display, [...(shown.get(display) ?? []), entry]);
+  }
+  if (!shown.size) return next;
+  return next.split(",").map((item) => {
+    const text = item.trim(), kept = shown.get(text)?.shift();
+    return kept === undefined ? item : item.replace(text, () => kept);   // a function: `$` in the stored text is never a replacement pattern
+  }).join(",");
 }
 
 /** Value/type policy first; credential and terminal-control checks are defense in depth.
@@ -64,7 +124,22 @@ function safeValue(value: unknown, kind: Kind, redact: (v: unknown) => string | 
   if (typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))) {
     return kind === "scalar" ? { value, reason: null } : hidden("Unexpected value type withheld.");
   }
+  // A list of names (a host's typing_off sessions): each item checked as one value of the same kind, shown joined, or the
+  // whole list withheld with the first item's reason. Never a list of anything but text.
+  if (Array.isArray(value) && (kind === "identity" || kind === "names")) {
+    if (!value.every((item) => typeof item === "string")) return hidden("Unexpected value type withheld.");
+    for (const item of value) {
+      const checked = safeValue(item, kind, redact);
+      if (checked.reason) return hidden(checked.reason);
+    }
+    return { value: value.join(", "), reason: null };
+  }
   if (typeof value !== "string") return hidden("Unexpected value type withheld.");
+  // The daemon's two allowlists: the person's own configured text, shown as it is (the page escapes it) and never withheld, so they can
+  // see and change what they set. Only a secret is masked: a configured credential's value (redact), and a password in an entry's user part.
+  if (kind === "hosts" || kind === "origins") {
+    return { value: allowlistShown(value, redact), reason: null };
+  }
   if (!value) return { value: "", reason: null };
   if (kind === "scalar") return hidden("Unreviewed string value withheld.");
   if (/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/u.test(value) || redact(value) !== value || value.includes("[redacted]")
@@ -91,6 +166,30 @@ function safeValue(value: unknown, kind: Kind, redact: (v: unknown) => string | 
     return hidden("Unexpected named-path contents withheld.");
   }
   return { value, reason: null };
+}
+
+/** The settings a profile that manages this machine sets, from `<home>/profile-managed.json`:
+ * `{ profile, source?, keys: [{ key, reason? }] }`. Read only, and only to note those settings (what a change means for the profile is its reason to say); it changes no
+ * value and refuses no write. A file that isn't that shape marks nothing and reads as malformed. */
+function profileManaged(home: string, redact: (v: unknown) => string | null) {
+  const path = join(home, "profile-managed.json");
+  const file = sourceFile(path);
+  const keys = new Map<string, NonNullable<BrowserEntry["managed"]>>();
+  if (file.bytes === null) return { path, state: file.state, keys };
+  try {
+    const raw = JSON.parse(file.bytes) as { profile?: unknown; keys?: unknown };
+    if (!raw || typeof raw !== "object" || Array.isArray(raw) || typeof raw.profile !== "string" || !raw.profile
+      || !Array.isArray(raw.keys) || raw.keys.length > 500) throw new Error("not a profile");
+    const profile = safeValue(raw.profile, "identity", redact).value as string | null;
+    for (const k of raw.keys as unknown[]) {
+      const item = k as { key?: unknown; reason?: unknown } | null;
+      if (!item || typeof item !== "object" || typeof item.key !== "string" || !item.key
+        || (item.reason !== undefined && typeof item.reason !== "string")) throw new Error("not a profile key");
+      const reason = typeof item.reason === "string" && item.reason ? safeValue(item.reason, "text", redact).value as string | null : null;
+      keys.set(item.key, { profile, reason });
+    }
+    return { path, state: "available" as State, keys };
+  } catch { return { path, state: "malformed" as State, keys: new Map() }; }
 }
 
 /** File state only. Resolution/defaulting stays with each existing domain owner. */
@@ -279,6 +378,14 @@ export function settingsBrowser(store: SettingsStore, gateway: Record<string, un
     }
   }
   policyLeaves(health, DEFAULT_HEALTH_POLICY);
+
+  // A profile that manages this machine: listed only when its file exists (no profile is the ordinary case).
+  const profile = profileManaged(home, redact);
+  if (profile.state !== "missing") {
+    sources.push({ id: "profile", state: profile.state, path: safePath(profile.path),
+      detail: "Settings a profile that manages this machine sets. A change here is still written; each key's reason says what it means for the profile." });
+  }
+  for (const e of entries) { const m = profile.keys.get(e.key); if (m) e.managed = m; }
   return { observedAt: new Date().toISOString(), home: safePath(home), sources, entries,
     exclusions: [
       "Rig/project/workflow/seat declarations remain in their owning Specs and rig views.",

@@ -13,7 +13,7 @@
 // agents stay on CLI-shell-out per the shipped openrig-user-settings skill.
 
 import { Hono } from "hono";
-import { settingsBrowser } from "../domain/user-settings/settings-browser.js";
+import { settingsBrowser, restoreMaskedAllowlist, allowlistShown, allowlistRedactor } from "../domain/user-settings/settings-browser.js";
 import { resolveDefaultReceiver, type DefaultReceiver } from "../domain/default-receiver.js";
 import type { QueueRepository } from "../domain/queue-repository.js";
 import {
@@ -27,6 +27,8 @@ import {
 import {
   ensureDefaultWorkspace,
 } from "../domain/workspace/default-workspace-scaffold.js";
+import { BY_HEADER } from "./require-sender-identity.js";
+import { personFromBy } from "../domain/files/studio-files.js";
 
 interface InitWorkspaceBody {
   root?: string;
@@ -37,7 +39,7 @@ interface InitWorkspaceBody {
 
 /** The event bus surface this route needs; the daemon's bus is wider than this. */
 interface SettingsEventBus {
-  emit?(event: { type: "settings.changed"; key: string; action: "set" | "reset" }): unknown;
+  emit?(event: { type: "settings.changed"; key: string; action: "set" | "reset"; by?: string }): unknown;
 }
 
 /**
@@ -47,9 +49,12 @@ interface SettingsEventBus {
  * find. Its own try/catch, and called after the write: this reads the database to allocate a sequence
  * number, and a failure here must not change the response to a write that already happened.
  */
-function recordSettingsChange(c: { get(key: never): unknown }, key: string, action: "set" | "reset"): void {
+function recordSettingsChange(c: { get(key: never): unknown; req: { header(name: string): string | undefined } }, key: string,
+  action: "set" | "reset"): void {
   try {
-    (c.get("eventBus" as never) as SettingsEventBus | undefined)?.emit?.({ type: "settings.changed", key, action });
+    // The person a Studio names for the change (x-openrig-by): a claim Core can't verify, recorded as who made it when given.
+    const by = personFromBy(c.req.header(BY_HEADER));
+    (c.get("eventBus" as never) as SettingsEventBus | undefined)?.emit?.({ type: "settings.changed", key, action, ...(by ? { by } : {}) });
   } catch (err) {
     console.error(`settings.changed for ${key} (${action}) could not be recorded:`, err);
   }
@@ -126,14 +131,22 @@ export function configRoutes(opts: { home?: string } = {}): Hono {
     if (typeof body.value !== "string") {
       return c.json({ error: "value_required", hint: "POST body must be { \"value\": <string> }" }, 400);
     }
+    const allowlist = key === "daemon.allowed_origins" || key === "daemon.allowed_hosts";
     try {
-      store.set(key, body.value);
+      // The settings view masks an allowlist entry's password: a list saved from it with that part unchanged keeps the stored password. Only
+      // a value from the settings file is restored: an environment value is never copied into the file this way.
+      const current = allowlist ? store.resolveOne(key as never) : null;
+      const value = allowlist ? restoreMaskedAllowlist(body.value, current?.source === "file" ? String(current.value ?? "") : "", allowlistRedactor(opts.home)) : body.value;
+      store.set(key, value);
       // After the save, never inside its outcome: publishing reads the database to allocate a sequence
       // number, and a failure there must not turn a write that happened into a 400 the client retries.
       if (isBoundarySettingKey(key)) recordSettingsChange(c, key, "set");
       return c.json({ ok: true, key, resolved: isDynamic ? store.resolveFeedHostSubscription(key) : store.resolveOne(key as never) });
     } catch (err) {
-      return c.json({ error: (err as Error).message }, 400);
+      // An allowlist's rejection quotes the entry it refused: as the view shows it (a configured credential redacted, a password masked), so
+      // a restored or typed secret never leaves Core.
+      const message = (err as Error).message;
+      return c.json({ error: allowlist ? allowlistShown(message, allowlistRedactor(opts.home)) : message }, 400);
     }
   });
 
