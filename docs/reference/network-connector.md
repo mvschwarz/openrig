@@ -556,8 +556,9 @@ Disconnected, revoked or unreadable hub requests remain open and unknown.
 
 The task belongs to the bound local seat recorded when the request was made, even if a different caller selected
 that binding. Ordinary handover at the same address keeps it; a later rename or pod move does not readdress it. Carrying
-the binding to the seat a rename made hands it on there (moved in place while it still waits); a retry names that task as
-`continuationSuccessorQitemId`.
+the binding to the seat a rename made takes the task there. A task still blocked while its request is unsettled moves
+in place and keeps its id, so a retry still names it as `continuationQitemId`. Any other is handed on to a new task at
+that seat, and a retry names that new task as `continuationSuccessorQitemId`.
 Existing stop, standby, input and capacity rules still govern delivery. An external MCP conversation is not
 promised a wake.
 
