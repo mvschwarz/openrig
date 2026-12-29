@@ -534,6 +534,21 @@ describe("CodeRabbit on #5770", () => {
     expect(await g.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: true });
   });
 
+  it("typed after an unknown line with the composer and its prompt row unreadable, ordinary words and Enter go (fail open)", async () => {
+    // Neither Core's composer reader nor the screen's prompt row can be read: the composer is never taken as known empty.
+    const g = new TalkGate({ ...probe({ screen: "Claude Code is drawing\n" }), composer: async () => null });
+    expect(await g.admit({ type: "keys", keys: ["Up"] })).toEqual({ ok: true });   // history: this viewer's line is unknown
+    expect(await g.admit({ type: "keys", keys: ["h", "e", "l", "l", "o", "Enter"] })).toEqual({ ok: true });
+    expect(await g.admit({ type: "keys", keys: ["Up"] })).toEqual({ ok: true });
+    expect(await g.admit({ type: "text", text: "thanks\r" })).toEqual({ ok: true });
+    // A known-empty composer before the frame still catches /exit typed after it (the reconstruction stays).
+    let shown: string | null = "";
+    const k = new TalkGate({ ...probe({ screen: composer("❯ ") }), composer: async () => shown });
+    expect(await k.admit({ type: "keys", keys: ["Up"] })).toEqual({ ok: true });
+    expect(await k.admit({ type: "keys", keys: ["/", "e", "x", "i", "t", "Enter"] })).toEqual({ ok: false, why: "leave", key: "/exit" });
+    shown = null;
+  });
+
   it("after input bypassed Talk (Full terminal), a held ! line is let go and the line is read from the screen", async () => {
     const g = new TalkGate(probe({ screen: composer("❯ ") }));
     expect(await g.admit({ type: "text", text: "!" })).toEqual({ ok: false, why: "bang" });

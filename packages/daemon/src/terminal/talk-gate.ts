@@ -295,10 +295,11 @@ export class TalkGate {
         if (line === null && unknownHere) return { ok: false, why: "unchecked" };
         let submits = line;
         if (line === null && tail !== "") {
-          // The composer before this frame, with what this frame typed after it: unreadable, it can't be checked.
+          // The composer before this frame, with what this frame typed after it. Unreadable, it's never taken as known empty: Enter checks what
+          // the screen shows (enter(null)), as before the fold, so ordinary words still go (fail open). Only the
+          // leave and suspend keys and shell input are refused, and a known composer still catches "/exit" typed after it.
           const base = (await this.composer()) ?? promptRowText(await this.screen());
-          if (base === null) return { ok: false, why: "unchecked" };
-          submits = base + tail;
+          submits = base === null ? null : base + tail;
         }
         const d = await this.enter(submits);
         tail = "";
