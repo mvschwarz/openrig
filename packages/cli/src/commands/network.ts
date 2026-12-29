@@ -41,13 +41,15 @@ interface Binding {
   instructions?: { item: string | null; state: "not_given" | "given" | "read" | "closed"; at: string | null; closedAs?: string | null; withoutGuidance?: boolean } | null;
   /** A seat on an account's network whose name breaks the network's rule: why, in the rule's words. */
   held?: string | null;
+  /** An active binding whose seat was removed or archived here: what to do, carry it or end it. */
+  retired?: string | null;
 }
 
 /** Where an active binding's standing instructions stand, on their own line: given isn't read. */
 function instructionsNote(b: Binding): string {
   const i = b.instructions;
   // A held seat takes no network work until it's renamed, and its last error says why.
-  if (!i || b.state !== "active" || b.held) return "";
+  if (!i || b.state !== "active" || b.held || b.retired) return "";
   const at = i.at ? ` ${i.at}` : "";
   if (i.state === "not_given") return "\n  standing instructions: not given yet; OpenRig gives them on the connector's next pass";
   // Given without the network's sharing guidance, because the hub's answer couldn't be read: OpenRig reads it again.
@@ -175,7 +177,9 @@ function line(b: Binding): string {
   const through = b.network?.network ? `  in ${networkName(b.network.network)}` : b.networkId ? `  in ${b.networkId}` : "";
   // A binding the hub hasn't given its ids yet takes no work: said where the person reads the binding.
   const ids = b.state === "active" && (b.connectionId === null || b.networkId === null) ? "  waiting for the hub's ids" : "";
-  return `${b.id}  ${b.localSession} -> ${b.hubSeat} at ${shownHubUrl(b.hubUrl)}${through}${plain}${ids}  ${state}${b.lastError && b.state === "active" ? `  last error: ${b.lastError}` : ""}${instructionsNote(b)}${conflicts}${accountNote(b)}${cleanup}`;
+  // A seat removed or archived here (a rename's rig down and up) works none of its requests until the binding is carried.
+  const retired = b.retired ? `\n  ${b.retired}` : "";
+  return `${b.id}  ${b.localSession} -> ${b.hubSeat} at ${shownHubUrl(b.hubUrl)}${through}${plain}${ids}  ${state}${b.lastError && b.state === "active" ? `  last error: ${b.lastError}` : ""}${retired}${instructionsNote(b)}${conflicts}${accountNote(b)}${cleanup}`;
 }
 
 /** An exact local connection identity, never a display name or a claim about the hub's thread: the participant is its

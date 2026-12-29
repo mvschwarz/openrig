@@ -6520,6 +6520,37 @@ describe("network connector", () => {
         expect(repo.getById(waitId)).toMatchObject({ state: "pending", destinationSession: NEW });
       });
 
+      // Red before: status read such a binding as active under the old seat, with nothing saying its requests went unworked.
+      it("status says a binding whose seat was removed or archived works none of its requests until it's carried, naming the carry and the disconnect", async () => {
+        const { held, oldNode, lab } = await heldSeat();
+        const other = bindings.list().find((b) => b.localSession === "dev-alex@crew")!;
+        const app = new Hono();
+        app.use("*", async (c, next) => { c.set("rigRepo" as never, new RigRepository(db) as never); c.set("queueRepo" as never, repo as never); await next(); });
+        app.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => HOST, accountTimeoutMs: 2000, hubConnect: connect }));
+        const retired = async (id: string) => ((await (await app.request("/api/network/bindings")).json()) as { bindings: Array<{ id: string; retired: string | null }> })
+          .bindings.find((b) => b.id === id)!.retired;
+        expect(await retired(held.id)).toBeNull();
+        expect(await retired(other.id)).toBeNull();
+        relaunchRenamed(lab, oldNode);
+        const words = (seat: string, id: string) => `${seat} was removed or archived here, so nobody works this binding's network requests: they wait until the binding is carried. If you renamed it, carry the binding: rig network connect <new seat> --binding ${id}. To end it instead: rig network disconnect ${id}.`;
+        expect(await retired(held.id)).toBe(words(OLD, held.id));
+        // Removed outright (rig shrink deletes the node, its sessions with it): the same words.
+        db.prepare("DELETE FROM sessions WHERE node_id = ?").run(oldNode);
+        db.prepare("DELETE FROM nodes WHERE id = ?").run(oldNode);
+        expect(await retired(held.id)).toBe(words(OLD, held.id));
+        // A seat that keeps the name rule, its rig taken down: the same words.
+        const rigs = new RigRepository(db);
+        rigs.archiveRig(rigs.listRigs().find((r) => r.name === "crew")!.id);
+        expect(await retired(other.id)).toBe(words("dev-alex@crew", other.id));
+        // Red before (review): rig up with nothing renamed launches the same name again, which takes the binding's requests by
+        // that name, so nothing is said; saying nobody works them would send a person to disconnect a binding that works.
+        seatIn(rigs.createRig("crew").id, "alex", "crew");
+        expect(await retired(other.id)).toBeNull();
+        // Carried to the renamed seat: nothing more to say.
+        expect((await carry(NEW, held.id)).status).toBe(200);
+        expect(await retired(held.id)).toBeNull();
+      });
+
       it("refuses, changing nothing, a binding that isn't held, a seat whose name breaks the rule, the held seat itself, and a seat already connected", async () => {
         const { held, oldNode, lab, local } = await heldSeat();
         relaunchRenamed(lab, oldNode);
@@ -6528,7 +6559,7 @@ describe("network connector", () => {
         const direct = bindings.create({ session: NEW, hubUrl: "https://hub.example/mcp", hubSeat: NEW_ADDRESS, token: "tok-direct" });
         const lists = account.lists.length;
         const refusals = [
-          [other.id, NEW, 409, "binding_not_held", `${other.id} isn't held: its seat dev-alex@crew keeps the network's name rule and is current here, so its work stays with it. Only a binding the network holds by its seat's name, or one whose seat is gone or archived, is carried.`],
+          [other.id, NEW, 409, "binding_not_held", `${other.id} isn't held: its seat dev-alex@crew keeps the network's name rule and is still current here, so its work stays with it. If ${NEW} is its rename, take dev-alex@crew away first (rig shrink, or rig down and rig up the renamed spec), then run this again.`],
           [held.id, dashed.session, 400, "seat_name_not_allowed", expect.stringMatching(/^dev-code-reviewer@lab can't join the network: its member 'code-reviewer' has a dash\. /)],
           [held.id, OLD, 409, "same_seat", `${held.id} is on ${OLD} already. Name the new seat the rename in its rig spec made.`],
           [held.id, NEW, 409, "seat_already_connected", `${NEW} is already connected (${direct.id}). Disconnect it first.`],

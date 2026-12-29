@@ -2,7 +2,7 @@ import { resolveQueueWriterIdentity } from "./queue-writer-runtime.js";
 import { Hono, type Context } from "hono";
 import type { RigRepository } from "../domain/rig-repository.js";
 import { NetworkBindingError, NetworkBindingStore } from "../domain/network/network-bindings.js";
-import { carryHeldBinding, networkClosedElsewhere } from "../domain/network/network-connector.js";
+import { carryHeldBinding, networkClosedElsewhere, retiredSeatNote } from "../domain/network/network-connector.js";
 import { directAddressProblem, networkLocalOf, NetworkInstallationStore, RenewedElsewhere, type AccountFetch } from "../domain/network/network-installations.js";
 import { listNetworkPeers, noteEndedBindingRequests, originateNetworkRequest } from "../domain/network/network-requests.js";
 import { closeEndedNetworkInstructions, networkInstructionsState } from "../domain/network/network-instructions.js";
@@ -72,9 +72,10 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
       const named = networkLocalOf(db(c), b.nodeId, true);
       return named.ok ? null : named.message;
     };
+    // An active binding whose seat was removed or archived here (a rename's rig down and up): `retired` says what to do.
     // Where each binding's standing instructions stand (network-instructions.ts): given isn't read.
     const bindings = store(c).list().map((b) => ({ ...b, closedElsewhere: networkClosedElsewhere(db(c), b.id), accountRemoval: enrolled.removalOf(b),
-      network: enrolled.networkOf(b), held: held(b), instructions: networkInstructionsState(db(c), b) }));
+      network: enrolled.networkOf(b), held: held(b), retired: retiredSeatNote(db(c), b), instructions: networkInstructionsState(db(c), b) }));
     return c.json({ bindings, installations: enrolled.list(), connector: connector?.snapshot() ?? null, inventory: inventory?.status() ?? null });
   });
 
