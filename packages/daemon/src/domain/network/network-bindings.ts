@@ -310,10 +310,14 @@ export class NetworkBindingStore {
 
   /** `connection` and `network` are the hub's ids for the participant: the account answers them with the bearer. A binding
    *  made with a hub URL and token learns them from the hub's first `rig_team` answer (its `you`, read by the connector),
-   *  and takes no work until then. One active binding per hub and connection. */
+   *  and takes no work until then. One active binding per hub and connection. `nodeId`, when given, is the seat the caller
+   *  found the session names and checked: if the session names another seat by now, nothing is bound. */
   create(input: { session: unknown; hubUrl: unknown; hubSeat: unknown; token: unknown; allowHttp?: unknown; connection?: unknown; network?: unknown;
-    installation?: { id: string; name: string; account: string }; provider?: unknown; removal?: unknown }): NetworkBinding {
+    installation?: { id: string; name: string; account: string }; provider?: unknown; removal?: unknown; nodeId?: string }): NetworkBinding {
     const { session, nodeId } = this.freeSeat(input.session);
+    if (input.nodeId !== undefined && nodeId !== input.nodeId) {
+      throw new NetworkBindingError("seat_changed", `The session name ${session} moved to another seat here before the binding was written, so nothing was bound. Connect the seat you mean by its current session name.`, 409);
+    }
     const allowHttp = input.allowHttp === true;
     const hubUrl = validHubUrl(input.hubUrl, allowHttp);
     const hubSeat = validHubSeat(input.hubSeat);

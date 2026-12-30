@@ -54,6 +54,8 @@ class FakeAccount {
   enrollNamesNetwork = true;
   unenrollOffered = true;
   down = false;
+  /** Runs once, before the next identities answer that lists a seat: something that happens here while the account answers. */
+  duringNextList: (() => void) | undefined;
   readonly calls: string[] = [];
   private seq = 0;
   private minted = 0;
@@ -95,6 +97,8 @@ class FakeAccount {
     if (path === "/api/connector/identities" && init.method === "PUT") {
       if (!install || install.ended || install.instance !== body.instance) return reply(401, { error: "not_enrolled" });
       install.delivered = true;
+      const during = body.participants!.length ? this.duringNextList : undefined;
+      if (during) { this.duringNextList = undefined; during(); }
       const participants = answerList(install, body.participants!, body.host!, () => `con_${++this.minted}`, (local) => `bear-${install.network}-${local.slice(0, local.indexOf("@"))}`);
       const handle = NETWORKS[install.network]!.handle;
       // An OpenRig 0.8.2 answer always names its network, an empty list's included.
@@ -235,6 +239,32 @@ it("with several networks, connect takes the named one, the seat's earlier one, 
   expect(label).toMatchObject({ status: 409, data: { error: "network_selection_needed" } });
   expect(await connect("dev-other@lab", "hhgamma")).toMatchObject({ status: 201, data: { hubUrl: "https://account.example/n/hhgamma/mcp" } });
   expect(await connect("dev-other@lab", "nope")).toMatchObject({ status: 404, data: { error: "network_not_found" } });
+});
+
+it("with several networks, a session name that moves while the account answers: the refusal's command connects the seat through the network this connect used", async () => {
+  await enroll("a.1");
+  await enroll("b.1");
+  // Seat a was adopted from a terminal named work-a, then launched as itself: both names give it, dev-a@lab is its current one.
+  const a = seat("a");
+  db.prepare("INSERT INTO sessions (id, node_id, session_name, status, created_at) VALUES ('s0-work-a', ?, 'work-a', 'stopped', '2026-01-01 00:00:00')").run(a);
+  const b = seat("b");
+  // Its latest connection was through Beta.
+  const beta = await connect("dev-a@lab", "hhbeta");
+  expect(beta.status).toBe(201);
+  expect((await post(`/bindings/${beta.data.id}/disconnect`, {})).status).toBe(200);
+  // Connecting through Alpha by its old name, another seat takes that name while the account answers.
+  account.duringNextList = () => {
+    db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('zz-work-a', ?, 'work-a', 'running')").run(b);
+  };
+  const refused = await connect("work-a", "hhalpha");
+  expect(refused).toMatchObject({ status: 409, data: { error: "seat_changed" } });
+  expect(refused.data.message).toContain("the session name work-a moved to another seat here, dev-b@lab, so nothing was bound.");
+  // A bare connect would choose Beta, the seat's latest connection, so the command names Alpha.
+  expect(refused.data.message).toContain("To connect dev-a@lab, run rig network connect dev-a@lab --network hhalpha.");
+  // Following it connects the seat through Alpha.
+  const [, session, network] = /run rig network connect (\S+) --network (\S+)\.$/.exec(refused.data.message)!;
+  const followed = await connect(session!, network!);
+  expect(followed).toMatchObject({ status: 201, data: { hubUrl: "https://account.example/n/hhalpha/mcp" } });
 });
 
 it("one enrollment keeps today's connect, with no selector", async () => {
