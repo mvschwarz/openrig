@@ -1132,13 +1132,12 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       const config = plan.events.length > 0 ? writeToolHookGroups(existing, document, configPath, plan.events) : existing;
       if (config !== existing) this.fs.mkdirp(nodePath.dirname(configPath));
       const next = `${JSON.stringify(plan.record, null, 2)}\n`;
-      const recorded = next !== saved && (saved !== undefined || plan.record.hooks.length > 0);
+      const recorded = config !== existing || (next !== saved && (saved !== undefined || plan.record.hooks.length > 0));
       if (config !== existing) {
         assertNoProfileChoicesMove(configPath, sources, plan.events);
         // The record names the old hooks and the new ones while config.toml changes: an unrecorded one left by a stop in
-        // between would read as the person's for good.
-        const before = record.hooks.filter((hook) => !plan.record.hooks.some((kept) => isDeepStrictEqual([kept.event, kept.group], [hook.event, hook.group])));
-        writeOwnedCodexRecord(recordPath, `${JSON.stringify({ ...plan.record, hooks: [...plan.record.hooks, ...before] }, null, 2)}\n`);
+        // between would read as the person's for good. It says what changes for each, so the next launch can tell if it did.
+        writeOwnedCodexRecord(recordPath, `${JSON.stringify(plan.during, null, 2)}\n`);
         try { this.writeCodexConfig(configPath, config); }
         catch (err) {
           // A write that fails partway can leave the file cut short: put its text back before the record. What isn't the
