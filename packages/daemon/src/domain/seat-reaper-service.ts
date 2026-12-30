@@ -109,23 +109,33 @@ export class SeatReaperService {
           for (const seat of seats) this.store.reset(seat.nodeId);
           continue;
         }
-        // A rig that isn't opted in to idle reaping still puts its on_demand seats to sleep after their work.
-        const candidates = settings.optInRigs.includes(rig.name) ? seats : seats.filter(seat => this.isOnDemand(seat.nodeId));
-        for (const seat of seats) if (!candidates.includes(seat)) this.store.reset(seat.nodeId);
-        if (candidates.length === 0) continue;
-        let workspace: WorkspaceProbe;
-        try {
-          const paths = reapWorkspacePaths(rig.workspace_json, seats.flatMap(s => s.cwd ? [s.cwd] : []));
-          workspace = await (this.deps.workspaceProbe ?? probeReapWorkspace)(paths);
-        } catch (error) {
-          if (!(error instanceof Error)) throw error;
-          workspace = "defer-probe-failed";
+        // On-demand seats sleep after their work in any rig that isn't protected; idle reaping keeps its opt-in rigs.
+        const onDemandSeats = seats.filter(seat => this.isOnDemand(seat.nodeId));
+        const idleSeats = settings.optInRigs.includes(rig.name) ? seats.filter(seat => !onDemandSeats.includes(seat)) : [];
+        for (const seat of seats) if (!onDemandSeats.includes(seat) && !idleSeats.includes(seat)) this.store.reset(seat.nodeId);
+        // The workspace check guards idle reaping only. A sleep after work deletes nothing (the workspace survives a standby
+        // stop), so on-demand seats are never probed: a repository the probe can't read must not stop them sleeping, or
+        // count as a failed pass.
+        let idleCandidates = idleSeats;
+        if (idleSeats.length > 0) {
+          let workspace: WorkspaceProbe;
+          try {
+            const paths = reapWorkspacePaths(rig.workspace_json, seats.flatMap(s => s.cwd ? [s.cwd] : []));
+            workspace = await (this.deps.workspaceProbe ?? probeReapWorkspace)(paths);
+          } catch (error) {
+            if (!(error instanceof Error)) throw error;
+            workspace = "defer-probe-failed";
+          }
+          if (workspace !== "clean") {
+            for (const seat of idleSeats) { this.store.reset(seat.nodeId); this.emitDecisionOnce(seat.nodeId, workspace, { rigId: rig.id }); }
+            this.failed ||= workspace === "defer-probe-failed"; idleCandidates = [];
+          }
         }
-        if (workspace !== "clean") {
-          for (const seat of candidates) { this.store.reset(seat.nodeId); this.emitDecisionOnce(seat.nodeId, workspace, { rigId: rig.id }); }
-          this.failed ||= workspace === "defer-probe-failed"; continue;
+        for (const seat of onDemandSeats) {
+          if (this.ended || this.shuttingDown) break;
+          await this.consider(seat, settings, async () => "clean" as WorkspaceProbe);
         }
-        for (const seat of candidates) {
+        for (const seat of idleCandidates) {
           if (this.ended || this.shuttingDown) break;
           await this.consider(seat, settings, async () => {
             const currentRig = z.object({ workspace_json: z.string().nullable() }).parse(
@@ -212,12 +222,17 @@ export class SeatReaperService {
         if ("code" in precondition || precondition.expected.nodeId !== seat.nodeId || precondition.expected.sessionId !== proof.session.id) {
           this.store.reset(seat.nodeId); this.failed = true; return;
         }
+        // A draft keeps an on_demand seat awake: read the input box before paying for the capture (and again just before
+        // the stop, below).
+        if (onDemand && await guard.inputPositivelyEmpty?.(current.canonicalSessionName) !== true) {
+          this.store.reset(seat.nodeId); this.emitDecisionOnce(seat.nodeId, "input-not-empty", common); return;
+        }
         const captured = await this.deps.capture(current);
         if (captured.outcome !== "captured" || captured.token !== proof.session.resume_token) {
           this.store.reset(seat.nodeId); this.failed = true;
           this.emitDecisionOnce(seat.nodeId, "defer-probe-failed", common); return;
         }
-        const workspace = await workspaceCheck();
+        const workspace = onDemand ? "clean" as const : await workspaceCheck();
         if (workspace !== "clean") {
           for (const member of getNodeInventory(this.deps.db, seat.rigId)) this.store.reset(member.nodeId);
           this.failed ||= workspace === "defer-probe-failed";

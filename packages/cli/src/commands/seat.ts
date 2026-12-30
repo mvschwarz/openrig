@@ -107,7 +107,8 @@ interface SeatStatusResponse {
     lastOwnQueueActionRead?: "read" | "unavailable" };
   standby_stopped?: true;
   on_demand?: true;
-  on_demand_sleep?: "on" | "seat_scale_off" | "observe_only" | "rig_protected" | "unknown";
+  on_demand_sleep?: "on" | "seat_scale_off" | "observe_only" | "rig_protected" | "reaper_stopped" | "unknown";
+  reaper_end?: string;
   /** The seat's state as `rig ps --nodes` shows it; absent from an older daemon. */
   lifecycle_state?: string;
   /** Beside the lifecycle: the identity check saw a shell in the pane's foreground and didn't verify the seat's agent. */
@@ -400,6 +401,7 @@ function printHuman(status: SeatStatusResponse): void {
       seat_scale_off: "but it doesn't sleep: seat scaling is off (policies.seat_scale.enabled)",
       observe_only: "but it doesn't sleep: seat scaling only observes (policies.seat_scale.observe)",
       rig_protected: "but it doesn't sleep: its rig is protected (policies.seat_scale.protected_rigs)",
+      reaper_stopped: `but it doesn't sleep: the seat reaper has stopped (${status.reaper_end ?? "its recorded end"}) until that's cleared; see seat-scaling.md`,
       unknown: "but whether it sleeps here couldn't be read",
     }[status.on_demand_sleep ?? "unknown"]}`);
   }

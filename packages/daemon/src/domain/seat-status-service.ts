@@ -67,7 +67,10 @@ export interface SeatStatus {
   on_demand?: true;
   /** Whether an on_demand seat actually sleeps here now: `on`, or why not (seat scaling is off, observe only, its rig is
    *  protected), or `unknown` when the settings can't be read. Only present with `on_demand`. */
-  on_demand_sleep?: "on" | "seat_scale_off" | "observe_only" | "rig_protected" | "unknown";
+  on_demand_sleep?: "on" | "seat_scale_off" | "observe_only" | "rig_protected" | "reaper_stopped" | "unknown";
+  /** With `reaper_stopped`: the reaper's recorded end (reap-cap, failed-passes, stop_uncertain), which stops all sleeping
+   *  until it's cleared (seat-scaling.md). */
+  reaper_end?: string;
   /** The seat's state as `rig ps --nodes` shows it (node-inventory's lifecycleState): `attention_required`, never
    *  `running`, while startup needs attention or the pane's process identity down-ranks it. */
   lifecycle_state: NodeInventoryEntry["lifecycleState"];
@@ -147,6 +150,16 @@ export class SeatStatusService {
     // shell's HOME. Explicit test/environment inputs retain their own roots.
     this.nativeHome = deps.env === undefined ? homedir()
       : (process.platform === "win32" ? readPlatformEnv(deps.env, "USERPROFILE") : undefined) || readPlatformEnv(deps.env, "HOME");
+  }
+
+  /** An on_demand seat's line: whether it sleeps here now, from the settings and the reaper's recorded end. */
+  private onDemandLine(rigName: string | null | undefined): Pick<SeatStatus, "on_demand" | "on_demand_sleep" | "reaper_end"> {
+    let end: string | null = null;
+    try {
+      end = (this.rigRepo.db.prepare("SELECT terminal_reason FROM seat_reaper_control WHERE singleton = 1").get() as { terminal_reason: string | null } | undefined)?.terminal_reason ?? null;
+    } catch { end = null; }
+    const sleep = onDemandSleep(rigName, this.readReaperSettings);
+    return { on_demand: true, ...(sleep === "on" && end ? { on_demand_sleep: "reaper_stopped" as const, reaper_end: end } : { on_demand_sleep: sleep }) };
   }
 
   getStatus(seatRef: string): SeatStatusResult {
@@ -262,7 +275,7 @@ export class SeatStatusService {
       session_status: entry.sessionStatus,
       ...(entry.externalAttachment ? { external_attachment: entry.externalAttachment } : {}),
       ...(entry.standbyStopped ? { standby_stopped: true as const } : {}),
-      ...(entry.onDemand ? { on_demand: true as const, on_demand_sleep: onDemandSleep(entry.rigName, this.readReaperSettings) } : {}),
+      ...(entry.onDemand ? this.onDemandLine(entry.rigName) : {}),
       lifecycle_state: entry.lifecycleState,
       ...(entry.agentLiveness ? { agent_liveness: entry.agentLiveness } : {}),
       ...(entry.conversationUnverified ? { conversation_unverified: entry.conversationUnverified } : {}),
