@@ -12,7 +12,15 @@ import { queueRoutes } from "../src/routes/queue.js";
 import type { HostRegistry } from "../src/domain/hosts/hosts-registry-reader.js";
 import { levelAdmits } from "../src/domain/seat-delivery-guard.js";
 import { makeWatchdogDeliver, remoteSeatOfTarget, type RemoteReminderRow } from "../src/domain/watchdog-delivery.js";
+import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
+import { getStagedPull } from "../src/domain/queue-pull.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+
+const LOCAL = { incoming: { socket: { remoteAddress: "127.0.0.1" } } };
+async function as<T>(hostId: string, fn: () => T | Promise<T>): Promise<T> {
+  setSelfHostId(hostId);
+  try { return await fn(); } finally { setSelfHostId(null); }
+}
 
 const REGISTRY: HostRegistry = {
   hosts: [{ id: "push-b", transport: "http", url: "http://push-b:7433" }],
@@ -70,13 +78,41 @@ describe("a watchdog reminder for a seat on another installation", () => {
     expect(f.typed).toEqual([]);
   });
 
-  it("is staged here for a host that pulls, and the same occurrence again is the same staged row", async () => {
+  // Staged for a host that pulls is not delivered: no row or wake exists there until that host collects it. The occurrence
+  // stays owed with nothing typed, every try is the same staged row, and the try after the host collected it is the delivery.
+  // The receiving host accepts the staged row through its pull route and wakes the seat as OpenRig's own notice.
+  it("is staged for a host that pulls, owed until that host collects it, then delivered; the pulled row wakes as OpenRig's", async () => {
     const d = daemon();
     const f = deliverVia(d.app);
-    expect(await f.run("dev@rig-c@pull-c")).toMatchObject({ status: "ok", code: "queued_as_row" });
-    expect(await f.run("dev@rig-c@pull-c")).toMatchObject({ status: "ok", code: "queued_as_row" });
+    const waiting = await as("host-sender", () => f.run("dev@rig-c@pull-c"));
+    expect(waiting).toMatchObject({ status: "failed", sent: false, inputPhase: "not_reached" });
+    expect((waiting as { error: string }).error).toContain("hasn't collected it yet");
+    expect(await as("host-sender", () => f.run("dev@rig-c@pull-c"))).toMatchObject({ status: "failed" });
     expect((d.db.prepare("SELECT COUNT(*) AS n FROM queue_pull_staged").get() as { n: number }).n).toBe(1);
+    expect(f.recorded).toEqual([]);
     expect(d.fetchSpy).not.toHaveBeenCalled();
+    const id = (d.db.prepare("SELECT qitem_id FROM queue_pull_staged").get() as { qitem_id: string }).qitem_id;
+    const staged = getStagedPull(d.db, id)!;
+
+    // The pulling host collects it through its own accept route.
+    const receiver = daemon({ hosts: [{ id: "dell", hostId: "host-sender", transport: "ssh", target: "dell.local", queue_pull: true }] });
+    const accepted = await as("host-pull-c", () => receiver.app.request("/api/queue/pull/accept", { method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ entry: "dell", senderHostId: "host-sender", item: { qitemId: id, digest: staged.digest, payload: staged.payload } }) }, LOCAL));
+    expect(accepted.status).toBe(200);
+    const { localQitemId } = await accepted.json() as { localQitemId: string };
+    const tags = JSON.parse((receiver.db.prepare("SELECT tags FROM outbox_entries WHERE outbox_id = ?").get(`wake-intent-${localQitemId}`) as { tags: string }).tags) as string[];
+    expect(tags).toContain("queue:wake-trigger:openrig");
+    const reminder = { source: tags.includes("queue:wake-trigger:openrig") ? "openrig" as const : "agent" as const, urgent: false };
+    expect(levelAdmits("queue-only", reminder)).toBe(false);
+    expect(levelAdmits("openrig-urgent", reminder)).toBe(true);
+
+    // The sender records that collection (the receiver's acknowledgement), and the next try of the occurrence is delivered.
+    const ack = await as("host-sender", () => d.app.request("/api/queue/pull/v2/ack", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ for: "pull-c", expectedSenderHostId: "host-sender", acks: [{ qitemId: id, digest: staged.digest, localQitemId }] }) }, LOCAL));
+    expect((await ack.json() as { results: Array<{ outcome: string }> }).results[0]!.outcome).toBe("accepted");
+    expect(await as("host-sender", () => f.run("dev@rig-c@pull-c"))).toMatchObject({ status: "ok", code: "queued_as_row", queuedQitemId: id });
+    expect(f.recorded).toHaveLength(1);
     expect(f.typed).toEqual([]);
   });
 

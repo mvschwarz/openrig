@@ -196,6 +196,13 @@ export function crossHostProvenanceTags(existing: string[] | undefined): string[
   return [...base, ...additions];
 }
 
+/** Whether a row was sent by OpenRig itself: its daemon here, or another host's daemon as `daemon@kernel@<host>` (pushed, or
+ *  pulled and attributed to its entry), such as a watchdog reminder for a seat on this host. Such a row is woken as OpenRig's,
+ *  as the same row created on its own host would be: the seat's guard treats it as an OpenRig notice, not an agent's input. */
+export function sentByOpenRig(sourceSession: string): boolean {
+  return isOpenRigSender(sourceSession.split("@").slice(0, 2).join("@"));
+}
+
 /**
  * #3018 — the identity a FORWARDING daemon relays to the host that keeps the record. The forwarded body
  * carries only a `sourceSession`, so the receiving daemon fell back to `claimed:v1`; the CLI's
@@ -2083,7 +2090,7 @@ export function queueRoutes(opts: {
         const decided = decision;
         // The blocker's read above was awaited: a runtime switch may have retired this occupant meanwhile.
         if (parseHostBlockerRef(body.blockedOn)) { const held = switchCustody(c, sourceSession); if (held) return held; }
-        const openRigSent = isOpenRigSender(sourceSession.split("@").slice(0, 2).join("@"));
+        const openRigSent = sentByOpenRig(sourceSession);
         try {
           item = await getRepo(c).create({
           qitemId: finalId,
@@ -2107,9 +2114,7 @@ export function queueRoutes(opts: {
           evidenceRef: body.evidenceRef,
           evidenceRefRoots: evidenceRefRootsFrom(c),
           nudge: (body as { nudge?: boolean }).nudge,
-          // A row OpenRig itself sent (its daemon here, or another host's daemon as `daemon@kernel@<host>`, such as a watchdog
-          // reminder for a seat on this host) is woken as OpenRig's, as the same row created on its own host would be: the
-          // seat's guard treats it as an OpenRig notice, not an agent's input.
+          // A row OpenRig itself sent is woken as OpenRig's (sentByOpenRig).
           ...(openRigSent ? { wakeTrigger: "openrig" as const } : {}),
           wakeWindow: !openRigSent, // #4490: an agent's own row may share its destination's wake window
           ...recorded, // P21 §4 era-stamp, plus the MCP adapter's caller on a direct attributed request (principal:v1)
@@ -2521,6 +2526,8 @@ export function queueRoutes(opts: {
           destinationSession: destination!,
           body: text!,
           tags,
+          // Pulled as pushed: a row OpenRig itself sent is woken as OpenRig's (sentByOpenRig).
+          ...(sentByOpenRig(sourceSession) ? { wakeTrigger: "openrig" as const } : {}),
           replyTo: replyTo ?? undefined,
           chainOfRecord,
           // A path the sender named is origin information: with no root grant here it never reads a file on this host.
