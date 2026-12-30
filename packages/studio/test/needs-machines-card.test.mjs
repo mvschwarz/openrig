@@ -4,6 +4,9 @@ import test, { beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import needs, { keyOf } from "../web/places/needs/index.mjs";
 import { fakeEl } from "./browser/tpl-string.mjs";
+import { answerTiming as decideTiming } from "../web/places/needs/index.mjs";
+// What Decide sends, not its hold (needs-quick-hold.test.mjs): here it sends at once.
+decideTiming.decideHoldMs = 0;
 
 let saved;
 beforeEach(() => { saved = { document: globalThis.document, location: globalThis.location, CSS: globalThis.CSS };

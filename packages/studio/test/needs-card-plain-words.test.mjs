@@ -8,6 +8,9 @@ import needs from "../web/places/needs/index.mjs";
 import { whoWords } from "../web/places/work/view.mjs";
 import { toItem } from "../server/places/lib/items.mjs";
 import { fakeEl } from "./browser/tpl-string.mjs";
+import { answerTiming as decideTiming } from "../web/places/needs/index.mjs";
+// What Decide sends, not its hold (needs-quick-hold.test.mjs): here it sends at once.
+decideTiming.decideHoldMs = 0;
 
 let saved;
 beforeEach(() => { saved = { document: globalThis.document, location: globalThis.location, CSS: globalThis.CSS };

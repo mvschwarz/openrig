@@ -45,7 +45,7 @@ test("a row parked on the person on another machine says where to answer it", ()
 test("Decide sends the picked options when there are any; the person's own words go when nothing is picked, and both is said", async () => {
   const fs = await import("node:fs");
   const page = fs.readFileSync(new URL("../web/places/needs/index.mjs", import.meta.url), "utf8");
-  assert.match(page, /const picked = Object\.keys\(ch\)\.length > 0;\n\s+pressed\(t\); await act\(\(\) => answer\(i, picked \? \{ choices: ch \} : \{ text: own \}, picked && own \? \{ wordsKept: own \} : \{\}\)\); return;/);
+  assert.match(page, /const picked = Object\.keys\(ch\)\.length > 0;[\s\S]*?const body = picked \? \{ choices: ch \} : \{ text: own \}, opts = picked && own \? \{ wordsKept: own \} : \{\};\n\s+const send = async \(\) => \{ deciding\.add\(k\); try \{ await act\(\(\) => answer\(i, body, opts\)\); \}/);
   assert.match(page, /const pressed = \(t\) => \{ t\.disabled = true; t\.setAttribute\?\.\("aria-busy", "true"\); t\.textContent = ANSWER_WORDS\.sending; \};/, "Sending… at once");
   // The words that weren't sent stay on the card, to copy (the box is cleared once the answer is recorded).
   assert.match(page, /data-words-kept>\$\{DECIDED_WORDS\.wordsKept\}<\/span><blockquote class="nd-unsent">\$\{n\.wordsKept\}<\/blockquote><button class="or-link" type="button" data-copy=\$\{n\.wordsKept\}>\$\{NWORDS\.copyAnswer\}<\/button>/, "as an unsent answer's words show elsewhere");

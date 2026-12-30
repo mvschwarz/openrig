@@ -198,7 +198,8 @@ test("a step's tick sends the answers the page drew beside its shape; a partial 
   const m = studio("v-st12", [mixed], () => ({ ok: true, outcome: "partial", decisionWhy: "This decision couldn't be saved to Decisions.", item: { ...mixed, revision: "dr-2", ask: { ...mixed.ask, answers: { where: "a" } } } }));
   const me = await m.open({ open: mixed.id });
   await click(me, { opt: mixed.id, q: "where", o: "a" }); await settle();
-  await click(me, { decide: mixed.id }); await settle();
+  // Decide holds its answer (decideHoldMs) with Undo before it sends, as every held answer does.
+  await click(me, { decide: mixed.id }); await settle(); t.mock.timers.tick(5000); await settle();
   assert.match(me.innerHTML, /Recorded\. The rest still waits on you\. This decision couldn't be saved to Decisions\./);
 });
 test("an unticked step offers its other options beside Done (Not yet), each sent as that step's answer; Not yet never reads as done (CodeRabbit on #5538)", async (t) => {

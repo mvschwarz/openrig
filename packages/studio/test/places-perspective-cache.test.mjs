@@ -6,6 +6,9 @@ import { fakeEl, toHtml as htmlString } from './browser/tpl-string.mjs';   // Wo
 
 // Place rendering loads its existing stylesheet; this data-isolation test does not need a browser DOM.
 let originalDocument;
+import { answerTiming as decideTiming } from "../web/places/needs/index.mjs";
+// What Decide sends, not its hold (needs-quick-hold.test.mjs): here it sends at once.
+decideTiming.decideHoldMs = 0;
 beforeEach(() => { originalDocument = globalThis.document; globalThis.document = { querySelector: () => ({}) }; });
 afterEach(() => { if (originalDocument === undefined) delete globalThis.document; else globalThis.document = originalDocument; });
 
