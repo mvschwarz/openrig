@@ -125,6 +125,11 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
       const checked = bindings.checkDirect({ session: body.session, hubUrl: body.hubUrl, hubSeat: body.hubSeat, token: body.token,
         allowHttp: body.allowHttp, provider: body.provider, removal: body.removal });
       const contact = await hubFirstContact(opts?.hubConnect ?? connectMcpHub, checked.hubUrl, checked.token, opts?.hubProbeTimeoutMs);
+      // Removed or archived while the hub answered: refused the same way, so no binding is saved for a seat nobody serves. The
+      // seat is resolved again as the create resolves it.
+      const atCreate = bindings.freeSeat(body.session);
+      const goneNow = seatGone(db(c), atCreate.nodeId);
+      if (goneNow) throw new NetworkBindingError("seat_not_current", goneSeatWords(atCreate.session, goneNow), 409);
       const made = bindings.create({ session: body.session, hubUrl: body.hubUrl, hubSeat: body.hubSeat, token: body.token, allowHttp: body.allowHttp, provider: body.provider, removal: body.removal });
       return c.json({ ...made, ...(contact && contact.result !== "hub" ? { firstContact: { result: contact.result, why: contact.why } } : {}) }, 201);
     } catch (error) { return refused(c, error); }
