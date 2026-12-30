@@ -7,7 +7,7 @@ import type { SeatDeliveryGuard } from "./seat-delivery-guard.js";
 import type { ResumeTokenDeriveResult } from "./resume-token-capture.js";
 import type { NodeInventoryEntry } from "./types.js";
 import { getNodeInventory } from "./node-inventory.js";
-import { reapEligibility, type ReaperActivity } from "./seat-reaper-eligibility.js";
+import { inputBoxMustReadEmpty, reapEligibility, type ReaperActivity } from "./seat-reaper-eligibility.js";
 import { readSeatReaperSettings, type SeatReaperSettings } from "./seat-reaper-settings.js";
 import { SeatReaperStore } from "./seat-reaper-store.js";
 import { reapWorkspacePaths, probeReapWorkspace, type WorkspaceProbe } from "./seat-reaper-workspace.js";
@@ -235,7 +235,7 @@ export class SeatReaperService {
         // the stop, below).
         // The quiet clock isn't reset for a draft: the box is read again each pass (a cheap read), so the seat sleeps once
         // it's empty, and the reason shown stays the draft rather than a fresh quiet window.
-        if (onDemand && await guard.inputPositivelyEmpty?.(current.canonicalSessionName) !== true) {
+        if (onDemand && inputBoxMustReadEmpty(current.runtime) && await guard.inputPositivelyEmpty?.(current.canonicalSessionName) !== true) {
           this.emitDecisionOnce(seat.nodeId, "input-not-empty", common); return;
         }
         const captured = await this.deps.capture(current);
@@ -271,7 +271,7 @@ export class SeatReaperService {
         // An on_demand seat sleeps minutes after its turn, when a person may be writing to it: its input box must read
         // positively empty, whatever its typing protection. Text, or a box that can't be read, keeps it awake (unknown
         // isn't empty), and the window starts again.
-        if (onDemand && await guard.inputPositivelyEmpty?.(current.canonicalSessionName) !== true) {
+        if (onDemand && inputBoxMustReadEmpty(current.runtime) && await guard.inputPositivelyEmpty?.(current.canonicalSessionName) !== true) {
           this.store.reset(seat.nodeId); this.emitDecisionOnce(seat.nodeId, "input-not-empty", common); return;
         }
         attempted = true;
