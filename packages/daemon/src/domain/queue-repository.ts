@@ -7148,6 +7148,62 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     }
   }
 
+  /** Mission control's drop of a request: the asker (the row's source) hears it was canceled, and why, as a conversation's close
+   *  goes back to the seat that asked (returnConversationClose): a row to the asker made in the drop's own transaction, its wake
+   *  from OpenRig staged there and delivered after the commit. None when the asker is the one dropping or is OpenRig itself. A
+   *  notice that can't be written is said on the dropped row, and the drop stands. Call inside the drop's transaction, with its
+   *  notify envelope active. */
+  returnDropToAsker(input: { dropped: QueueItem; actorSession: string; reason: string; identityProvenance?: string | null }):
+    { noticeId: string; wake: "staged" | "held" } | { noticeId: string; wake: "not-staged"; why: string } | { skipped: string } | { failed: string } {
+    const { dropped, actorSession, reason } = input;
+    const asker = dropped.sourceSession;
+    if (asker === actorSession) return { skipped: "the asker dropped it" };
+    if (isOpenRigSender(asker)) return { skipped: "OpenRig asked for it" };
+    const noticeId = `qitem-dropped-${createHash("sha256").update(dropped.qitemId).digest("hex").slice(0, 20)}`;
+    if (this.getById(noticeId)) return { skipped: "already told" };
+    const what = dropped.summary ?? dropped.qitemId;
+    try {
+      if (!this.canRecordDestination(asker)) throw new QueueRepositoryError("unknown_destination", `${asker} isn't an address this queue can record`);
+      // A savepoint: a create that fails part-way leaves nothing behind, so a miss is only ever the note below.
+      // A note names its work (a person's notice must, convention C3); to a person it's an update, not a new decision.
+      const created = this.db.transaction(() => this.createInTransactionalContext({
+        qitemId: noticeId, sourceSession: actorSession, destinationSession: asker, inboundReplyTo: dropped.qitemId,
+        evidenceRef: `rig queue show ${dropped.qitemId}`, ...(this.isPersonAddress(asker) ? { humanIntent: "update" as const } : {}),
+        body: `${what} was canceled by ${actorSession}: ${reason}\n\n---\nIn reply to: ${dropped.qitemId}\nDropped in mission control; nothing more comes of it.`,
+        summary: `Canceled: ${what}`,
+        tags: (dropped.tags ?? []).filter((tag) => /^(project|mission|slice):/.test(tag)),
+      }))();
+      this.eventBus.registerPersistedWithinActiveEnvelope(created.persistedEvent);
+      // OpenRig wrote this row, so its wake comes from OpenRig, as for a conversation's returned close. What's known here is only
+      // the wake's staging: staged for delivery after the commit, held by the asker's guard (as any wake to them is), or not staged
+      // (said on both rows). Staging isn't delivery, so none of these says the asker was told.
+      let why: string | null = null;
+      let held = false;
+      if (!this.outbox) why = "no wake path is attached";
+      else {
+        try {
+          this.db.transaction(() => this.stageWakeIntent(noticeId, OPENRIG_SENDER, asker, sideEffectProvenance(input.identityProvenance ?? null), undefined, "openrig"))();
+          held = this.outbox.getById(`${WAKE_INTENT_PREFIX}${noticeId}`)?.deliveryState === "retained";
+          // A held wake goes the same way: delivery types nothing for it and records its held receipt on the notice row
+          // (`retained:typing_guard`), which tells it apart from a stuck row.
+          this.deliverWakeIntentAfterCommit(`${WAKE_INTENT_PREFIX}${noticeId}`);
+        } catch (err) {
+          why = err instanceof Error ? err.message : String(err);
+          this.recordNudgeAttempt(noticeId, `${WAKE_NOT_RETAINED}${why}`);
+        }
+      }
+      if (why === null) return { noticeId, wake: held ? "held" : "staged" };
+      this.transitionLog.append({ qitemId: dropped.qitemId, state: "done", actorSession: "daemon@system",
+        transitionNote: `OpenRig wrote ${asker} a notice that this was canceled (${noticeId}) but couldn't wake them for it (${why}); the drop stands.` });
+      return { noticeId, wake: "not-staged", why };
+    } catch (error) {
+      const why = error instanceof Error ? error.message : String(error);
+      this.transitionLog.append({ qitemId: dropped.qitemId, state: "done", actorSession: "daemon@system",
+        transitionNote: `OpenRig couldn't tell ${asker} it was canceled (${why}); the drop stands.` });
+      return { failed: why };
+    }
+  }
+
   /** The person's answer to a team's question in their own conversation, given outside it (Studio's Needs you). It's the
    *  conversation's own close (done, no follow-on, their exact words as the resolution) made as the person, so the question
    *  settles once, whichever place answers first: the seat that asked gets their words back under the question's fixed
