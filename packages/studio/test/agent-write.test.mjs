@@ -367,3 +367,14 @@ test("behind a door that sends everyone to its sign-in, OpenRig's key-carrying r
   assert.equal(relayed.status, 403); await relayed.body?.cancel();
   assert.equal(seen.length, 1, "the relayed request never reached the app");
 });
+
+// The runtime merges a focus write into its one record and keeps the fields the write doesn't name. A write this route makes the app's own
+// (no surface named) must not take over another app's selection, view or note with it: the fields it leaves out are cleared then.
+test("focus: a write that takes the record over from another app clears the fields it doesn't name; over its own record it keeps them", async (t) => {
+  const other = await host(t, { focus: { surface: "notes", selection: ["row-9"], view: { page: "x" }, note: "theirs", at: "2026-12-26T03:00:00Z", by: null } });
+  await other.send("/api/studio/agent-write/quickstart/focus", { body: { selection: "row-3" } });
+  assert.deepEqual(other.seen.at(-1).body, { selection: "row-3", surface: "quickstart", view: null, note: null, by: SEAT });
+  const own = await host(t, { focus: { surface: "quickstart", selection: ["row-1"], view: { page: "team" }, note: "mine", at: "2026-12-26T03:00:00Z", by: null } });
+  await own.send("/api/studio/agent-write/quickstart/focus", { body: { view: { page: "home" } } });
+  assert.deepEqual(own.seen.at(-1).body, { view: { page: "home" }, surface: "quickstart", by: SEAT }, "its own record: the rest stays");
+});

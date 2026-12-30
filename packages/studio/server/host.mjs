@@ -3269,7 +3269,19 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       // out (a selection, a view or a note alone) is this app's too, so the agent's own read and --since find it; an explicit null stays no
       // app's, and a write naming no focus field gets the runtime's refusal as it is.
       const focusOwn = verb === "focus" && b.surface === undefined && ["selection", "view", "note"].some((k) => b[k] !== undefined);
-      body = JSON.stringify({ ...b, ...((verb === "drive" && typeof b.surface !== "string") || focusOwn ? { surface } : {}), by: seat });
+      // The runtime keeps the fields a write doesn't name, so a write that makes the record this app's must not inherit another app's
+      // selection, view or note: read the record first, and unless it's already this app's, clear (null) the ones this write leaves out.
+      // An unreadable record is treated as not this app's: the write says what this app shows, and nothing is carried over from unknown.
+      let cleared = {};
+      if (focusOwn) {
+        const held = await fetch(new URL(AGENT_VERB_PATH.focus, cfg.sdkRuntime), { signal: AbortSignal.timeout(5000) })
+          .then((r) => (r.ok ? r.json() : null)).catch(() => null);
+        const record = held && typeof held === "object" ? held.focus : undefined;
+        const another = record && typeof record === "object" && record.surface !== surface;
+        if (!held || another)
+          cleared = Object.fromEntries(["selection", "view", "note"].filter((k) => b[k] === undefined).map((k) => [k, null]));
+      }
+      body = JSON.stringify({ ...b, ...((verb === "drive" && typeof b.surface !== "string") || focusOwn ? { surface } : {}), ...cleared, by: seat });
     } else {
       for (const [k, v] of url.searchParams) target.searchParams.set(k, v);
       if (verb === "drive" && !target.searchParams.has("surface")) target.searchParams.set("surface", surface);
