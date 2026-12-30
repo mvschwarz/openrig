@@ -1,4 +1,4 @@
-import { CODEX_TURN_STATUS_PATTERN } from "../codex-pane-patterns.js";
+import { CODEX_TURN_STATUS_PATTERN, codexBoxTop } from "../codex-pane-patterns.js";
 import {
   AGENT_ACTIVITY_FRESHNESS_MS,
   type AgentActivityStore,
@@ -264,7 +264,7 @@ function isMostRecent(lines: string[], index: number): boolean {
         !isFenced(after, inputAt + 1 + offset);
     })) return false;
   }
-  const tail = inputAt < 0 ? after : after.slice(0, inputAt);
+  const tail = inputAt < 0 ? after : after.slice(0, codexBoxTop(after, inputAt));
   return tail.every((line) => /^\s*$/.test(line));
 }
 

@@ -135,8 +135,9 @@
   --or-chip-on: #2c2b26; --or-mark: #ffb84d; --or-idle: #5d5b55; --or-ready: #8fb2d6; --or-selected: #262622; --or-selected-ring: #3d3d36; --or-popover: #1d1d1a;
   --or-control-ring-open: #4a4a42; --or-guide: #23231f; --or-tile-ring-on: #6d6b62; --or-meter-track: #2c2c28; --or-chart-2: #8fb8de;
   --or-ok-ring: #3d5a2e;
-  /* Type: sans-serif only (no serif anywhere in the app); labels, table heads, tags and the terminal in mono capitals. */
-  --or-sans: "Helvetica Neue", Helvetica, Arial, sans-serif; --or-mono: "SF Mono", Menlo, monospace; --or-serif: var(--or-sans);
+  /* Type: sans-serif only (no serif anywhere in the app); labels, table heads, tags and the terminal in mono capitals.
+     -apple-system: without it an iPhone draws ↗ and ▶ as emoji tiles (1.35.2). */
+  --or-sans: "Helvetica Neue", Helvetica, Arial, -apple-system, sans-serif; --or-mono: "SF Mono", Menlo, monospace; --or-serif: var(--or-sans);
   --or-display-size: 24px; --or-display-lh: 32px; --or-display-weight: 500; --or-display-track: 0;
   --or-title-size: 24px;   --or-title-lh: 32px;   --or-title-weight: 500;   --or-title-track: 0;      /* page title */
   --or-agent-title-size: 22px; --or-agent-title-lh: 28px;                                               /* an agent's name on its page */

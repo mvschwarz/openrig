@@ -48,6 +48,45 @@ describe("selectCodexProviderAuth", () => {
   });
 });
 
+// A person who signed in with a setup token (CLAUDE_CODE_OAUTH_TOKEN): Claude Code doesn't pass that token to the commands it
+// runs, so setup run from its tool can't see the sign-in. The words say so and send them to their own terminal, as the rigs skill
+// does; someone not signed in at all still gets claude auth login. Nothing reads or asks for the token.
+describe("claude_auth inside Claude Code's tool", () => {
+  const notSignedIn = { exec: () => { throw new Error("not logged in"); } };
+  const TOKEN_WORDS = "If you signed in with a token, it isn't visible to commands Claude Code runs (Claude Code doesn't pass that token to them): "
+    + "run `rig setup` in your own terminal, where your token is set, with the options you used here (such as --providers or --no-herdr), so it "
+    + "checks and installs only what you chose. Then restart the daemon the way it's started, keeping its listener and bearer settings: through "
+    + "its service if systemd or launchd runs it, with the token in that service's environment, or with `rig daemon stop` and `rig daemon start` "
+    + "from that terminal (the team's agents keep running). Seats get the token when your shell's startup files export it; if you set it "
+    + "only in that terminal, also add CLAUDE_CODE_OAUTH_TOKEN to the daemon's `recovery.provider_auth_env_allowlist` before starting it, so it "
+    + "passes the token to every seat. It's a comma list: keep the names already there. If OPENRIG_RECOVERY_PROVIDER_AUTH_ENV_ALLOWLIST is set "
+    + "where the daemon starts, that list wins, so add the name there; otherwise `rig config get recovery.provider_auth_env_allowlist` shows the "
+    + "saved names, and `rig config set recovery.provider_auth_env_allowlist <those names>,CLAUDE_CODE_OAUTH_TOKEN` adds it. Claude seats that "
+    + "were already running get the token only once relaunched. This reaches seats on their default Claude login: a seat with its own account "
+    + "home signs in through that account and doesn't take the shared token, so sign it in there. Before you stop the daemon, check that the terminal you'll start it from "
+    + "also has the other credentials your seats use (the allowlist's other names): a daemon passes only what its own terminal has. "
+    + "If you haven't signed in, run `claude auth login` "
+    + "or open `claude` once, then rerun `rig setup`.";
+  it("inside the tool with no sign-in it can see: names the token case first, and keeps claude auth login for no sign-in", () => {
+    const check = checkClaudeAuth(deps({ ...notSignedIn, env: { CLAUDECODE: "1" } }), true);
+    expect(check.status).toBe("fail");
+    expect(check.fix).toBe(TOKEN_WORDS);
+  });
+  // The agent may already have started the daemon without the token: then rig daemon start refuses, and the running daemon still
+  // lacks it. The words cover that case with a stop first, as doctor's own fix does.
+  it("covers a daemon already running: restarted the way it's started, its service or the terminal, and the agents keep running", () => {
+    const fix = checkClaudeAuth(deps({ ...notSignedIn, env: { CLAUDECODE: "1" } }), true).fix;
+    expect(fix).toContain("restart the daemon the way it's started, keeping its listener and bearer settings");
+    expect(fix).toContain("with `rig daemon stop` and `rig daemon start` from that terminal (the team's agents keep running)");
+  });
+  it("in a terminal with no sign-in: claude auth login, as before", () => {
+    expect(checkClaudeAuth(deps({ ...notSignedIn, env: {} }), true).fix).toBe("Run `claude auth login` or open `claude` once to complete authentication, then rerun `rig setup`.");
+  });
+  it("signed in: unchanged, inside the tool or not", () => {
+    for (const env of [{ CLAUDECODE: "1" }, {}]) expect(checkClaudeAuth(deps({ env }), true)).toEqual({ name: "claude_auth", status: "pass", message: "Claude Code authentication available." });
+  });
+});
+
 describe("checkClaudeAuth and checkCodexAuth", () => {
   it("passes when the installed CLI auth probe succeeds", () => {
     expect(checkClaudeAuth(deps(), true).status).toBe("pass");

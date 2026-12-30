@@ -77,6 +77,29 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe("opt-in seat scope stop", () => {
+  it.each([false, true])("reports an older daemon's missing scope outcome (json=%s)", async json => {
+    const { logs, errors, exitCode } = await captureLogs(() => makeCommand(makeDeps({ status: 200, data: { ok: true,
+      sessionName: "worker@fixture" } }, [])).parseAsync([
+      "node", "rig", "seat", "stop", "worker@fixture", "--reason", "test", "--stop-scopes", ...(json ? ["--json"] : []),
+    ]));
+    expect(exitCode).toBe(2);
+    expect([...logs, ...errors].join("\n")).toContain("did not report scope cleanup");
+    if (json) expect(JSON.parse(logs[0]!)).toMatchObject({ ok: false, code: "scope_cleanup_unreported", sessionName: "worker@fixture" });
+  });
+  it("forwards the flag and prints the separate scope result", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const { logs, exitCode } = await captureLogs(() => makeCommand(makeDeps({ status: 200, data: { ok: true,
+      sessionName: "worker@fixture", seat: { logicalId: "worker", rigName: "fixture" },
+      scopeStop: { state: "stopped", message: "Scope stopped" } } }, calls)).parseAsync([
+      "node", "rig", "seat", "stop", "worker@fixture", "--reason", "test", "--stop-scopes",
+    ]));
+    expect(calls).toEqual([{ path: "/api/seat/stop/worker%40fixture", body: { reason: "test", operator: undefined, stopScopes: true } }]);
+    expect(logs.join("\n")).toContain("Scope stopped");
+    expect(exitCode).toBeUndefined();
+  });
+});
+
 describe("terminal interaction policy", () => {
   it("records the explicit preset and actor exceptions without changing native permissions", async () => {
     const calls: Array<{ path: string; body: unknown }> = [];
@@ -123,6 +146,33 @@ describe("#729 startup warnings", () => {
       expect(warn).not.toHaveBeenCalled();
     } else expect(warn).toHaveBeenCalledWith(`Warning: ${warning}`);
     expect(calls).toHaveLength(1);
+  });
+});
+
+describe("startup-file refusal after a partial stop", () => {
+  it.each(["none", "detach_attempted", "detached", "kill_attempted"])("prints stop progress %s in plain words and preserves JSON", async stopPhase => {
+    const partialEffect = stopPhase !== "none";
+    const data = { ok: false, code: "startup_file_missing", message: "The required startup file is missing.", partialEffect, stopPhase };
+    for (const json of [false, true]) {
+      const calls: Array<{ path: string; body: unknown }> = [];
+      const { logs, errors, exitCode } = await captureLogs(() => makeCommand(makeDeps({ status: 409, data }, calls)).parseAsync([
+        "node", "rig", "seat", "launch", "dev@fixture", "--fresh", "--stop", "--reason", "requested", ...(json ? ["--json"] : []),
+      ]));
+      expect(exitCode).toBe(1);
+      expect(calls).toHaveLength(1);
+      if (json) {
+        expect(JSON.parse(logs.join("\n"))).toEqual(data);
+        expect(errors).toEqual([]);
+      } else {
+        const text = errors.join("\n");
+        expect(text).toContain(data.message);
+        if (partialEffect) expect(text).toContain(`Stop progress: ${stopPhase.replaceAll("_", " ")}; terminal changes may have occurred.`);
+        else expect(text).not.toMatch(/Stop phase:|Stop progress:/);
+        expect(text).not.toContain("partial effect:");
+        if (partialEffect) expect(text).toContain("Detached clients may need their terminal view reopened");
+        else expect(text).not.toContain("terminal view reopened");
+      }
+    }
   });
 });
 
@@ -630,6 +680,94 @@ describe("rig seat set-env (#4273)", () => {
     });
     expect(refused.exitCode).toBe(1);
     expect(refused.errors.join("\n")).toContain("runtime home");
+  });
+
+  it("posts expectations to the distinct /set-env-cas route with expect and expectAbsent", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = makeDeps({ status: 200, data: { ok: true, seat, changed: true,
+      from: { RESOURCE_DIGEST: "B" }, saved: { RESOURCE_DIGEST: "A" }, nextLaunch: { RESOURCE_DIGEST: "A" }, running: "yes", effect: "Saved." } }, calls);
+    const { exitCode } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "set-env", "dev-impl@seat-rig", "RESOURCE_DIGEST=A",
+        "--expect", "RESOURCE_DIGEST=B", "--expect-absent", "NEW_KEY", "--reason", "rollback"]);
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.path).toBe("/api/seat/set-env-cas/dev-impl%40seat-rig");
+    expect(calls[0]!.body).toEqual({
+      set: ["RESOURCE_DIGEST=A"], unset: [], reason: "rollback",
+      expect: ["RESOURCE_DIGEST=B"], expectAbsent: ["NEW_KEY"],
+    });
+    expect(exitCode).toBeUndefined();
+  });
+
+  it("on a 404 from the CAS route reports an old daemon and never falls back to the unconditional route", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = makeDeps({ status: 404, data: {} }, calls);
+    const { logs, errors, exitCode } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "set-env", "dev.impl", "A=1",
+        "--expect", "A=2", "--reason", "x"]);
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.path).toBe("/api/seat/set-env-cas/dev.impl");
+    expect(exitCode).toBe(1);
+    const out = [...logs, ...errors].join("\n");
+    expect(out).toMatch(/does not support compare-and-set|set-env-cas/);
+    expect(out).toContain("Nothing was saved");
+  });
+
+  it("does not misclassify a current daemon's business 404 (seat_not_found) as a missing CAS route", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = makeDeps({ status: 404, data: { ok: false, code: "seat_not_found", message: 'Seat "nope" not found.' } }, calls);
+    const { logs, errors, exitCode } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "set-env", "nope", "A=1",
+        "--expect", "A=2", "--reason", "x"]);
+    });
+    expect(calls).toHaveLength(1);
+    expect(exitCode).toBe(1);
+    const out = [...logs, ...errors].join("\n");
+    expect(out).toContain("Seat \"nope\" not found.");
+    expect(out).not.toContain("env_cas_unsupported");
+    expect(out).not.toMatch(/does not support compare-and-set/);
+  });
+
+  it("treats a non-JSON 404 thrown by the client as the missing-route signal", async () => {
+    const deps: StatusDeps = {
+      lifecycleDeps: mockLifecycleDeps(),
+      clientFactory: () => ({
+        post: vi.fn(async () => { throw new DaemonResponseError(404, "404 Not Found"); }),
+      }) as unknown as ReturnType<StatusDeps["clientFactory"]>,
+    };
+    const { errors, exitCode } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "set-env", "dev.impl", "A=1",
+        "--expect", "A=2", "--reason", "x"]);
+    });
+    expect(exitCode).toBe(1);
+    expect(errors.join("\n")).toMatch(/does not support compare-and-set/);
+  });
+
+  it("does not claim a missing route when a 404 has an empty/unreadable body; the error propagates generically", async () => {
+    const deps: StatusDeps = {
+      lifecycleDeps: mockLifecycleDeps(),
+      clientFactory: () => ({
+        post: vi.fn(async () => { throw new DaemonResponseError(404, ""); }),
+      }) as unknown as ReturnType<StatusDeps["clientFactory"]>,
+    };
+    await expect(
+      makeCommand(deps).parseAsync(["node", "rig", "seat", "set-env", "dev.impl", "A=1",
+        "--expect", "A=2", "--reason", "x"]),
+    ).rejects.toBeInstanceOf(DaemonResponseError);
+  });
+
+  it("prints a conflict and exits non-zero without retrying when the CAS expectation mismatches", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = makeDeps({ status: 409, data: { ok: false, code: "env_expectation_conflict",
+      conflictingKeys: ["RESOURCE_DIGEST"], message: "Compare-and-set refused: ... keys RESOURCE_DIGEST ... Nothing was saved." } }, calls);
+    const { errors, exitCode } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "set-env", "dev.impl", "RESOURCE_DIGEST=A",
+        "--expect", "RESOURCE_DIGEST=B", "--reason", "rollback"]);
+    });
+    expect(calls).toHaveLength(1);
+    expect(exitCode).toBe(1);
+    expect(errors.join("\n")).toContain("RESOURCE_DIGEST");
   });
 });
 

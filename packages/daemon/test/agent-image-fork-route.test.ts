@@ -353,6 +353,69 @@ describe("agent-images fork composer route (OPR.0.4.3.05)", () => {
     });
   });
 
+  // 0.8.7: a seat whose rig uses a local agent ref (local:agents/impl) is resolved from the rig's own recorded spec folder,
+  // the root its recorded launch recipe holds (as a seat's own launch from that recipe resolves it), not the daemon's
+  // working folder. --rig-root stays an explicit override.
+  function recordRecipe(rigRoot: string): void {
+    const nodeId = (db.prepare("SELECT id FROM nodes WHERE logical_id = 'dev.impl'").get() as { id: string }).id;
+    db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?").run(JSON.stringify({ version: 1, rigRoot,
+      rigSpec: { version: "0.2", name: "src-rig", pods: [{ id: "dev", label: "dev",
+        members: [{ id: "impl", agentRef: "local:agents/impl", profile: "default", runtime: "claude-code", cwd: "." }] }] } }), nodeId);
+  }
+  const launched = () => vi.fn(async () => ({ ok: true as const,
+    result: { podId: "p1", podNamespace: "dev", node: { logicalId: "dev.forked", nodeId: "n2", status: "launched", sessionName: "forked@dst" } } } as unknown as AddMemberOutcome));
+
+  it("resolves the source seat's agent ref from its rig's recorded spec folder when no --rig-root is given", async () => {
+    seedClaudeSource("dev-impl@src-rig", NATIVE_SECRET);
+    recordRecipe("/work/specs/src-rig");
+    const addMember = launched();
+    const res = await post(buildApp({ addMember }), { sourceSession: "dev-impl@src-rig", rigId: "dst-rig", pod: "dev", member: "forked" });
+    expect(res.status).toBe(201);
+    expect(addMember.mock.calls[0]![3]).toBe("/work/specs/src-rig");
+  });
+
+  it("an explicit --rig-root still wins over the recorded spec folder", async () => {
+    seedClaudeSource("dev-impl@src-rig", NATIVE_SECRET);
+    recordRecipe("/work/specs/src-rig");
+    const addMember = launched();
+    await post(buildApp({ addMember }), { sourceSession: "dev-impl@src-rig", rigId: "dst-rig", pod: "dev", member: "forked", rigRoot: "/elsewhere" });
+    expect(addMember.mock.calls[0]![3]).toBe("/elsewhere");
+  });
+
+  it("without a readable recorded spec folder, a refused agent ref says to pass --rig-root", async () => {
+    seedClaudeSource("dev-impl@src-rig", NATIVE_SECRET);
+    const addMember = vi.fn(async () => ({ ok: false, code: "preflight_failed",
+      errors: ["dev.forked: agent_ref resolution failed: No agent.yaml found at ./agents/impl/agent.yaml"], warnings: [] } as unknown as AddMemberOutcome));
+    const res = await post(buildApp({ addMember }), { sourceSession: "dev-impl@src-rig", rigId: "dst-rig", pod: "dev", member: "forked" });
+    expect(res.status).toBe(400);
+    expect(addMember.mock.calls[0]![3]).toBe(".");
+    const body = await res.json() as { errors: string[]; hint?: string };
+    expect(body.errors.join("; ")).toContain("pass --rig-root <the rig's spec folder>");
+    expect(body.hint).toContain("--rig-root");
+  });
+
+  // A refusal that quotes a path (a working folder) can contain the phrase; only the member's own agent-ref failure counts.
+  it("a working-folder refusal whose path contains the agent-ref phrase gets no --rig-root hint", async () => {
+    seedClaudeSource("dev-impl@src-rig", NATIVE_SECRET);
+    const refusal = "cwd '/tmp/agent_ref resolution failed: x' does not exist for node 'dev.forked'";
+    const addMember = vi.fn(async () => ({ ok: false, code: "preflight_failed", errors: [refusal], warnings: [] } as unknown as AddMemberOutcome));
+    const res = await post(buildApp({ addMember }), { sourceSession: "dev-impl@src-rig", rigId: "dst-rig", pod: "dev", member: "forked" });
+    const body = await res.json() as { errors: string[]; hint?: string };
+    expect(body.errors).toEqual([refusal]);
+    expect(body.hint).toBeUndefined();
+  });
+
+  it("a refusal that isn't the local agent ref's gets no --rig-root hint", async () => {
+    seedClaudeSource("dev-impl@src-rig", NATIVE_SECRET);
+    const addMember = vi.fn(async () => ({ ok: false, code: "preflight_failed",
+      errors: ["dev.forked: cwd /nowhere does not exist"], warnings: [] } as unknown as AddMemberOutcome));
+    const res = await post(buildApp({ addMember }), { sourceSession: "dev-impl@src-rig", rigId: "dst-rig", pod: "dev", member: "forked" });
+    expect(res.status).toBe(400);
+    const body = await res.json() as { errors: string[]; hint?: string };
+    expect(body.errors).toEqual(["dev.forked: cwd /nowhere does not exist"]);
+    expect(body.hint).toBeUndefined();
+  });
+
   it("missing required fields → 400", async () => {
     const app = buildApp({ addMember: vi.fn(async () => ({ ok: true } as unknown as AddMemberOutcome)) });
     const res = await post(app, { sourceSession: "x@y" });
