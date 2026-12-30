@@ -1,6 +1,6 @@
 // Git owns history and merges. The context library serves an explicit selection;
 // a failed update never publishes a half-merged checkout as agent context.
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -20,7 +20,9 @@ interface Selection {
 
 function git(checkout: string, args: string[], extraEnv: NodeJS.ProcessEnv = {}): string {
   try {
-    return execFileSync("git", ["-C", checkout, ...args], {
+    // Automatic housekeeping can do foreground work even when Git asks it to detach.
+    const maintenance = args[0] === "fetch" || args[0] === "merge" ? ["-c", "maintenance.auto=false"] : [];
+    return execFileSync("git", ["-C", checkout, ...maintenance, ...args], {
       encoding: "utf8", timeout: 60_000, maxBuffer: 4 * 1024 * 1024,
       env: { ...process.env, ...extraEnv, LC_ALL: "C", GIT_TERMINAL_PROMPT: "0", GIT_MERGE_AUTOEDIT: "no" },
       stdio: ["ignore", "pipe", "pipe"],
@@ -270,6 +272,18 @@ export function updateGitContext(target: string) {
     // No autostash, reset, rebase, force, push or semantic conflict strategy.
     git(checkout, ["merge", "--no-edit", "@{upstream}"]);
     selectPack(checkout, selected.pack, target, selected.libraryRoot, selected);
+    // Keep Git's thresholds and opt-out, but let even its foreground preparation
+    // finish independently of the bounded fetch/merge and the successful selection.
+    if (optionalGit(checkout, ["config", "--bool", "--default", "true", "--get", "maintenance.auto"]) === "true") {
+      try {
+        const maintenance = spawn("git", ["-C", checkout, "maintenance", "run", "--auto"], {
+          detached: true, stdio: "ignore", windowsHide: true,
+          env: { ...process.env, LC_ALL: "C", GIT_TERMINAL_PROMPT: "0" },
+        });
+        maintenance.on("error", () => {}); // Best-effort housekeeping cannot undo a selected update.
+        maintenance.unref();
+      } catch { /* A synchronous spawn failure also leaves the successful selection intact. */ }
+    }
     return inspectGitContext(target);
   } finally { rmdirSync(lock); }
 }
