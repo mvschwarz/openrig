@@ -756,8 +756,18 @@ export class WatchdogPolicyEngine {
       this.jobsRepo.recordEvaluation(job.jobId, evaluatedAt, false);
       this.jobsRepo.setActionable(job.jobId, false, evaluatedAt);
       // Told once, then quiet while it repeats: an unresolved occupant, and an idle seat with no lead to tell.
-      const isQuiet = QUIET_SKIP_REASONS.has(outcome.reason) || ((outcome.reason === "occupant_generation_unresolved" || outcome.reason === "idle_lead_no_lead")
-        && this.historyLog.listForJob(job.jobId, 1)[0]?.skipReason === outcome.reason);
+      // An idle seat with no lead repeats only while the same seats are without a lead for the same reasons: a rig job's
+      // second such seat is recorded too.
+      const noLeadOf = (notes: unknown) => JSON.stringify(((notes as { noLead?: Array<{ seat: string; reason: string }> } | null | undefined)?.noLead ?? [])
+        .map((n) => [n.seat, n.reason]).sort());
+      // The job's last entry is read only for the reasons that repeat quietly, as before.
+      const repeats = (): boolean => {
+        const last = this.historyLog.listForJob(job.jobId, 1)[0];
+        return last?.skipReason === outcome.reason
+          && (outcome.reason !== "idle_lead_no_lead" || noLeadOf(last.evaluationNotes) === noLeadOf(outcome.notes));
+      };
+      const isQuiet = QUIET_SKIP_REASONS.has(outcome.reason)
+        || ((outcome.reason === "occupant_generation_unresolved" || outcome.reason === "idle_lead_no_lead") && repeats());
       if (isQuiet) {
         this.countQuiet(job.jobId, outcome.reason);
         return {

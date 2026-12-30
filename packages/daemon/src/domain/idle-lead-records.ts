@@ -61,17 +61,26 @@ export function idleLeadLastWorkChangeAt(db: Database.Database, addresses: reado
     for (const row of since) if (!isIdleLeadInformational(db, row.qitem_id)) return row.ts;
     return null;
   }
+  // Read newest first until a row that isn't only information: any number of newer notices can't hide the latest work.
   const rows = db.prepare(`SELECT q.qitem_id AS qitem_id, MAX(t.ts) AS ts FROM queue_items q JOIN queue_transitions t ON t.qitem_id = q.qitem_id
-     WHERE ${seat} GROUP BY q.qitem_id ORDER BY ts DESC LIMIT 50`).all(...addresses) as Array<{ qitem_id: string; ts: string }>;
-  return rows.find((row) => !isIdleLeadInformational(db, row.qitem_id))?.ts ?? null;
+     WHERE ${seat} GROUP BY q.qitem_id ORDER BY ts DESC`).iterate(...addresses) as IterableIterator<{ qitem_id: string; ts: string }>;
+  for (const row of rows) if (!isIdleLeadInformational(db, row.qitem_id)) return row.ts;
+  return null;
 }
 
-/** When the seat was last recorded doing anything other than idling (a durable `agent.activity` event), as ISO time. */
+/** When the seat was last recorded doing anything other than idling (a durable `agent.activity` event), as ISO time.
+ *  The event's time is SQLite's whole second, read as that second's end: a change in the same second as a notice (whose
+ *  time has milliseconds) then counts as after it, so a real episode boundary is never lost to the rounding. */
 export function idleLeadLastActiveAt(db: Database.Database, seatNodeId: string): string | null {
   const row = db.prepare(`SELECT created_at FROM events WHERE node_id = ? AND type = 'agent.activity'
       AND json_valid(payload) AND COALESCE(json_extract(payload, '$.activity.state'), '') NOT IN ('idle', '')
      ORDER BY seq DESC LIMIT 1`).get(seatNodeId) as { created_at: string } | undefined;
-  return row ? sqliteTimeToIso(row.created_at) : null;
+  return row ? endOfSecond(sqliteTimeToIso(row.created_at)) : null;
+}
+
+/** A whole-second ISO time (no fraction) as the last millisecond of that second; a time with a fraction passes through. */
+function endOfSecond(iso: string): string {
+  return /T\d{2}:\d{2}:\d{2}Z$/.test(iso) ? iso.replace(/Z$/, ".999Z") : iso;
 }
 
 /** When an idle lead notice about this seat was last sent, from the notice jobs' own history (the lead may be on another
@@ -99,6 +108,7 @@ export function idleLeadNoticeDeps(db: Database.Database, queue: QueueRepository
 }): IdleLeadNoticeDeps {
   return {
     seatsOf: (target) => idleLeadSeatsOf(db, target),
+    hostId: wiring.selfHostId,
     diagnoseSeat: (seat) => diagnoseSeatParked(wiring.diagnosis, seat),
     isInformational: (qitemId) => isIdleLeadInformational(db, qitemId),
     lastWorkChangeAt: (seat, after) => idleLeadLastWorkChangeAt(db, queue.sessionAddresses(seat.sessionName), after ?? null),

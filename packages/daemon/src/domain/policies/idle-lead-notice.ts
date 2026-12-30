@@ -50,15 +50,19 @@ export interface IdleLeadNoticeDeps {
   leadOf: (seat: IdleLeadSeat) => { owner: string | null; reason: string };
   /** Creates the notice row at the lead (same host, or through the queue's cross-host create). */
   notify: (notice: IdleLeadNotice) => Promise<{ ok: true; qitemId: string } | { ok: false; error: string }>;
+  /** This host's id, which the notice's id includes: two hosts with a seat of the same name don't make the same row. */
+  hostId?: () => string | null;
   now?: () => Date;
 }
 
 const later = (...times: Array<string | null | undefined>): string | null =>
   times.filter((t): t is string => !!t && Number.isFinite(Date.parse(t))).sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null;
 
-/** The notice's row id: one per seat and its last durable change, so a retry or a second daemon pass finds the same row. */
-export function idleLeadNoticeId(seat: string, lastDurableChange: string | null): string {
-  return `${IDLE_LEAD_NOTICE_ID_PREFIX}${createHash("sha256").update(`${seat}\n${lastDurableChange ?? "none"}`).digest("hex").slice(0, 20)}`;
+/** The notice's row id: one per host, seat and its last durable change, so a retry or a second daemon pass finds the same
+ *  row, and the same seat name on another host (whose notice may reach the same lead) makes another. */
+export function idleLeadNoticeId(seat: string, lastDurableChange: string | null, hostId: string | null = null): string {
+  const key = hostId ? `${hostId}\n${seat}\n${lastDurableChange ?? "none"}` : `${seat}\n${lastDurableChange ?? "none"}`;
+  return `${IDLE_LEAD_NOTICE_ID_PREFIX}${createHash("sha256").update(key).digest("hex").slice(0, 20)}`;
 }
 
 export function thresholdMinutesOf(job: Pick<PolicyJob, "context">): number {
@@ -96,7 +100,7 @@ export function makeIdleLeadNoticePolicy(deps: IdleLeadNoticeDeps): Policy {
         if (lastNotice && (!lastDurableChange || Date.parse(lastDurableChange) <= Date.parse(lastNotice))) continue;
         const lead = deps.leadOf(seat);
         if (!lead.owner) { noLead.push({ seat: seat.sessionName, reason: lead.reason }); continue; }
-        const qitemId = idleLeadNoticeId(seat.sessionName, lastDurableChange);
+        const qitemId = idleLeadNoticeId(seat.sessionName, lastDurableChange, deps.hostId?.() ?? null);
         const sent = await deps.notify({ qitemId, seat: seat.sessionName, lead: lead.owner, idleSince, thresholdMinutes });
         if (sent.ok) noticed.push({ seat: seat.sessionName, lead: lead.owner, qitemId: sent.qitemId, idleSince });
         else failed.push({ seat: seat.sessionName, lead: lead.owner, error: sent.error });

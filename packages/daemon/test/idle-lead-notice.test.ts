@@ -17,6 +17,9 @@ import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import { idleAtPromptWithNothingPending, idleWithNoWork, type SeatParkedDiagnosis } from "../src/domain/parked-query.js";
 import { rosterReadyNoticeId } from "../src/domain/roster-ready-notice.js";
 import { PARKED_UNCLAIMED_TAG } from "../src/domain/parked-owner-escalation.js";
+import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
+import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
+import { WatchdogPolicyEngine } from "../src/domain/watchdog-policy-engine.js";
 import {
   makeIdleLeadNoticePolicy, idleLeadNoticeId, IDLE_LEAD_NOTHING_NEW, IDLE_LEAD_NO_LEAD, type IdleLeadNoticeDeps, type IdleLeadNotice,
 } from "../src/domain/policies/idle-lead-notice.js";
@@ -168,6 +171,15 @@ describe("idle lead notice: one notice per episode", () => {
     expect(s.sent).toHaveLength(2);
   });
 
+  // The seat name is unique only on its host: the same name on another host, whose notice may reach the same lead, makes its
+  // own row, and a retry on one host finds its own.
+  it("a notice's id names its host, so the same seat name on two hosts makes two rows", async () => {
+    const onA = stub({ hostId: () => "host-a" }), onB = stub({ hostId: () => "host-b" });
+    await onA.policy.evaluate(job()); await onB.policy.evaluate(job());
+    expect(onA.sent[0]!.qitemId).not.toBe(onB.sent[0]!.qitemId);
+    expect(onA.sent[0]!.qitemId).toBe(idleLeadNoticeId("impl@team", null, "host-a"));
+  });
+
   it("an idle seat with no lead is told in the job's history, and nothing is sent", async () => {
     const s = stub({ leadOf: () => ({ owner: null, reason: "no escalation destination declared" }) });
     expect(await s.policy.evaluate(job())).toMatchObject({ reason: IDLE_LEAD_NO_LEAD, notes: { noLead: [{ seat: "impl@team", reason: "no escalation destination declared" }] } });
@@ -216,6 +228,12 @@ describe("idle lead notice: records, lead and delivery on a real database", () =
     // The last work change skips information.
     const change = idleLeadLastWorkChangeAt(db, ["dev-impl@team"]);
     expect(change).toBe((db.prepare("SELECT MAX(ts) AS ts FROM queue_transitions WHERE qitem_id = ?").get(work.qitemId) as { ts: string }).ts);
+    // Any number of newer notices don't hide the latest work.
+    for (let i = 0; i < 55; i++) {
+      await queue.create({ qitemId: `qitem-parked-unclaimed-${String(i).padStart(24, "0")}`, sourceSession: "x@team", destinationSession: "dev-impl@team",
+        body: "n", tags: [PARKED_UNCLAIMED_TAG], nudge: false });
+    }
+    expect(idleLeadLastWorkChangeAt(db, ["dev-impl@team"])).toBe(change);
     // Bounded: a change at or before the bound isn't read; one after it is.
     expect(idleLeadLastWorkChangeAt(db, ["dev-impl@team"], change)).toBeNull();
     expect(idleLeadLastWorkChangeAt(db, ["dev-impl@team"], new Date(Date.parse(change!) - 1).toISOString())).toBe(change);
@@ -227,7 +245,10 @@ describe("idle lead notice: records, lead and delivery on a real database", () =
       .run(null, node.id, JSON.stringify({ type: "agent.activity", activity: { state } }), createdAt);
     event("running", "2026-12-30 00:05:00");
     event("idle", "2026-12-30 00:06:00");
-    expect(idleLeadLastActiveAt(db, node.id)).toBe("2026-12-30T00:05:00Z");
+    // A whole-second time reads as that second's end (below).
+    expect(idleLeadLastActiveAt(db, node.id)).toBe("2026-12-30T00:05:00.999Z");
+    // So recorded activity in the same second as a notice (whose time has milliseconds) reads as after it.
+    expect(Date.parse(idleLeadLastActiveAt(db, node.id)!) > Date.parse("2026-12-30T00:05:00.100Z")).toBe(true);
     db.prepare(`INSERT INTO watchdog_jobs (job_id, policy, target_session, interval_seconds, registered_by_session, registered_at, spec_yaml, state)
       VALUES ('job-1', 'idle-lead-notice', 'dev-impl@team', 60, 'x@team', ?, 'policy: idle-lead-notice', 'active')`).run(at(0));
     db.prepare(`INSERT INTO watchdog_history (history_id, job_id, evaluated_at, outcome, skip_reason, evaluation_notes) VALUES ('h1', 'job-1', ?, 'skipped', 'idle_lead_noticed', ?)`)
@@ -307,5 +328,32 @@ describe("the shared idle rule", () => {
   it("is the diagnosis read for 'idle at its prompt with nothing to do'", () => {
     expect(idleWithNoWork(diagnosis())).toBe(true);
     expect(idleWithNoWork(diagnosis({ activity: { needsInput: { count: 0, reason: "usage limit reached" } } }))).toBe(false);
+  });
+});
+
+// The engine tells an idle seat with no lead once, then stays quiet while the same seats are without a lead for the same
+// reasons. A rig job's second such seat, or a new reason, is recorded again.
+describe("idle lead notice: the engine records a change in which seats have no lead", () => {
+  it("records the first no-lead pass, stays quiet while it repeats, and records a second seat without a lead", async () => {
+    const db = cloneAllMigrationsTestDb();
+    try {
+      const bus = new EventBus(db), jobsRepo = new WatchdogJobsRepository(db), log = new WatchdogHistoryLog(db);
+      let noLead: Array<{ seat: string; reason: string }> = [{ seat: "a@team", reason: "no escalation destination declared" }];
+      const policy = { name: "idle-lead-notice", evaluate: async () => ({ action: "skip" as const, reason: IDLE_LEAD_NO_LEAD, notes: { noLead } }) };
+      const engine = new WatchdogPolicyEngine({ jobsRepo, historyLog: log, eventBus: bus, deliver: async () => ({ status: "ok" }), additionalPolicies: [policy] });
+      const registered = jobsRepo.register({ policy: "idle-lead-notice", specYaml: "policy: idle-lead-notice\ntarget:\n  session: idle-lead-notice@team\n",
+        targetSession: "idle-lead-notice@team", intervalSeconds: 300, registeredBySession: "ops@kernel" });
+      const job = jobsRepo.getByIdOrThrow(registered.jobId);
+      await engine.evaluate(job);
+      await engine.evaluate(job);
+      expect(log.listForJob(job.jobId, 10)).toHaveLength(1);
+      noLead = [...noLead, { seat: "b@team", reason: "no escalation destination declared" }];
+      await engine.evaluate(job);
+      expect(log.listForJob(job.jobId, 10)).toHaveLength(2);
+      // The same two, listed in another order, is the same.
+      noLead = [...noLead].reverse();
+      await engine.evaluate(job);
+      expect(log.listForJob(job.jobId, 10)).toHaveLength(2);
+    } finally { db.close(); }
   });
 });
