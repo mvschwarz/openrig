@@ -1,0 +1,223 @@
+// App skills (the app skills contract): an app ships an agent skill; the agent a person picks for the app gets it, through the seat's managed
+// loadout with the app as one more owner (app:<id>); the old agent loses it on a switch or a clear; an update refreshes it; a removed app's
+// skill goes; the seat's own skills are never touched. Hermetic: a real filesystem, SQLite and reconciler; no runtime is launched.
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
+import { migrate } from "../src/db/migrate.js";
+import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { RigRepository } from "../src/domain/rig-repository.js";
+import { SessionRegistry } from "../src/domain/session-registry.js";
+import { seatSkillLocation, seatSkillPaths } from "../src/domain/seat-skill-storage.js";
+import { reconcileSkillLoadout, resolveSkillLoadout } from "../src/domain/skill-catalog.js";
+import { reconcileAppOwnersAtLaunch } from "../src/domain/seat-skill-apply.js";
+import { appFolder, appSkillsOf, AppAgentStore } from "../src/domain/studio-app-skills.js";
+import { refreshAppAgents, setAppAgent, type AppAgentDeps } from "../src/domain/studio-app-agent.js";
+
+const roots: string[] = [];
+const scratch = (name: string) => { const dir = mkdtempSync(join(tmpdir(), name)); roots.push(dir); return dir; };
+let savedHome: string | undefined;
+beforeEach(() => { savedHome = process.env["OPENRIG_HOME"]; process.env["OPENRIG_HOME"] = scratch("app-skills-home-"); });
+afterEach(() => {
+  if (savedHome === undefined) delete process.env["OPENRIG_HOME"]; else process.env["OPENRIG_HOME"] = savedHome;
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+const put = (root: string, files: Record<string, string>) => {
+  for (const [rel, text] of Object.entries(files)) { mkdirSync(dirname(join(root, rel)), { recursive: true }); writeFileSync(join(root, rel), text); }
+};
+/** A Studio workspace with Sketch added (extensions/apps/sketch) shipping one skill with a script. */
+function workspaceWithSketch(skillText = "---\nname: drawing-in-sketch\ndescription: Use when drawing in Sketch.\n---\n\nbody\n") {
+  const ws = scratch("app-skills-ws-");
+  put(join(ws, "extensions", "apps", "sketch"), {
+    "app.json": JSON.stringify({ id: "sketch", name: "Sketch", version: "1.0.0", skills: ["skills/drawing-in-sketch"] }),
+    "skills/drawing-in-sketch/SKILL.md": skillText,
+    "skills/drawing-in-sketch/scripts/sketch_kit.py": "print('sketch')\n",
+  });
+  return ws;
+}
+/** A catalog with one system skill every seat keeps (so an app's reconcile is seen to leave it alone). */
+function catalogWithSystem() {
+  const root = scratch("app-skills-cat-"), catalog = join(root, "skills");
+  put(catalog, { "queue-handoff/SKILL.md": "---\nname: queue-handoff\ndescription: Use when handing work on.\n---\n\nbody\n",
+    "catalog.yaml": "schema: openrig.skill-catalog/v1\nsystem: [queue-handoff]\n" });
+  const git = (...a: string[]) => execFileSync("git", ["-C", root, ...a], { encoding: "utf8" });
+  git("init", "-q"); git("config", "user.email", "t@openrig.invalid"); git("config", "user.name", "T"); git("add", "."); git("commit", "-qm", "c");
+  return catalog;
+}
+function world() {
+  const db = createFullTestDb();
+  migrate(db, ALL_MIGRATIONS);
+  const rigRepo = new RigRepository(db), reg = new SessionRegistry(db);
+  const rig = rigRepo.createRig("studio");
+  const claude = rigRepo.addNode(rig.id, "dev.claude", { runtime: "claude-code", cwd: "/project" });
+  const codex = rigRepo.addNode(rig.id, "dev.codex", { runtime: "codex", cwd: "/project" });
+  reg.registerSession(claude.id, "dev-claude@studio");
+  reg.registerSession(codex.id, "dev-codex@studio");
+  const ws = workspaceWithSketch(), catalogRoot = catalogWithSystem();
+  const deps: AppAgentDeps = { db, catalogRoot, appSkills: (id) => appSkillsOf(ws, id), occupantOf: () => null };
+  const claudeSkill = join(seatSkillPaths({ rigId: rig.id, logicalId: "dev.claude", runtime: "claude-code" }).skillsRoot, "drawing-in-sketch");
+  const codexSkill = join(seatSkillPaths({ rigId: rig.id, logicalId: "dev.codex", runtime: "codex" }).skillsRoot, "drawing-in-sketch");
+  const manifest = (logical: string, runtime: "claude-code" | "codex") =>
+    JSON.parse(readFileSync(seatSkillPaths({ rigId: rig.id, logicalId: logical, runtime }).manifestPath, "utf8"));
+  return { db, ws, deps, rig, claudeSkill, codexSkill, manifest };
+}
+
+describe("an app's declared skills (app.json skills, provisional)", () => {
+  it("reads each skill folder inside the app's folder, and refuses one outside it, a link, one with no SKILL.md, or a repeat", () => {
+    const ws = workspaceWithSketch();
+    const app = join(ws, "extensions", "apps", "sketch");
+    put(app, { "elsewhere/notes.md": "x" });
+    const outside = scratch("app-skills-outside-");
+    put(outside, { "evil/SKILL.md": "x" });
+    symlinkSync(join(outside, "evil"), join(app, "skills", "linked"));
+    writeFileSync(join(app, "app.json"), JSON.stringify({ id: "sketch", version: "2", skills: [
+      "skills/drawing-in-sketch", "../../../etc", "skills/linked", "elsewhere", ".", "/abs", "skills/drawing-in-sketch"] }));
+    const s = appSkillsOf(ws, "sketch")!;
+    expect(s.entries.map((e) => [e.id, e.revision, e.sourceRoot])).toEqual([["drawing-in-sketch", "app:sketch@2", app]]);
+    expect(s.entries[0]!.files).toHaveProperty("scripts/sketch_kit.py");
+    expect(s.refused.map((r) => r.path)).toEqual(["../../../etc", "skills/linked", "elsewhere", ".", "/abs", "skills/drawing-in-sketch"]);
+  });
+  it("finds an app the release ships by its app.json id, and none for an app that isn't here", () => {
+    const ws = scratch("app-skills-ws-");
+    put(join(ws, ".studio-release", "current", "studioApps", "apps", "sketch-folder"), { "app.json": JSON.stringify({ id: "sketch" }) });
+    expect(appFolder(ws, "sketch")).toBe(join(ws, ".studio-release", "current", "studioApps", "apps", "sketch-folder"));
+    expect(appSkillsOf(ws, "sketch")).toMatchObject({ entries: [], refused: [] });
+    expect(appSkillsOf(ws, "nope")).toBeNull();
+    expect(appFolder(ws, "../x")).toBeNull();
+  });
+});
+
+describe("picking an app's agent moves its skill, and nothing else of the seat's", () => {
+  it("Claude gets it as the app's own owner; switching to Codex moves it; clearing takes it away; the seat's system skill stays", async () => {
+    const w = world();
+    try {
+      const picked = await setAppAgent(w.deps, "sketch", "dev-claude@studio", "Rosa");
+      expect(picked).toMatchObject({ ok: true, skills: ["drawing-in-sketch"], removedFrom: null, givenTo: { seat: "dev-claude@studio" } });
+      expect(existsSync(join(w.claudeSkill, "SKILL.md"))).toBe(true);
+      expect(existsSync(join(w.claudeSkill, "scripts", "sketch_kit.py"))).toBe(true);
+      const m = w.manifest("dev.claude", "claude-code");
+      expect(m.topologySelections["app:sketch"]).toEqual(["drawing-in-sketch"]);
+      expect(m.skills.map((s: { id: string }) => s.id).sort()).toEqual(["drawing-in-sketch", "queue-handoff"]);
+      expect(new AppAgentStore(w.db).get("sketch")).toMatchObject({ logicalId: "dev.claude", setBy: "Rosa" });
+
+      const switched = await setAppAgent(w.deps, "sketch", "dev-codex@studio", "Noa");
+      expect(switched).toMatchObject({ ok: true, removedFrom: { seat: "dev-claude@studio" }, givenTo: { seat: "dev-codex@studio" } });
+      expect(existsSync(w.claudeSkill)).toBe(false);
+      expect(existsSync(join(w.codexSkill, "SKILL.md"))).toBe(true);
+      expect(w.manifest("dev.claude", "claude-code").topologySelections["app:sketch"]).toBeUndefined();
+      expect(w.manifest("dev.claude", "claude-code").skills.map((s: { id: string }) => s.id)).toEqual(["queue-handoff"]);
+
+      const cleared = await setAppAgent(w.deps, "sketch", null, "Noa");
+      expect(cleared).toMatchObject({ ok: true, agent: null, removedFrom: { seat: "dev-codex@studio" }, givenTo: null });
+      expect(existsSync(w.codexSkill)).toBe(false);
+      expect(new AppAgentStore(w.db).get("sketch")).toBeNull();
+    } finally { w.db.close(); }
+  });
+
+  it("an update refreshes the agent's copy; an app no longer installed loses its skill; the seat's own skill stays", async () => {
+    const w = world();
+    try {
+      await setAppAgent(w.deps, "sketch", "dev-claude@studio", "Rosa");
+      writeFileSync(join(w.ws, "extensions", "apps", "sketch", "skills", "drawing-in-sketch", "SKILL.md"), "---\nname: drawing-in-sketch\ndescription: v2\n---\n\nv2\n");
+      await refreshAppAgents(w.deps);
+      expect(readFileSync(join(w.claudeSkill, "SKILL.md"), "utf8")).toContain("v2");
+      rmSync(join(w.ws, "extensions", "apps", "sketch"), { recursive: true, force: true });
+      await refreshAppAgents(w.deps);
+      expect(existsSync(w.claudeSkill)).toBe(false);
+      expect(w.manifest("dev.claude", "claude-code").skills.map((s: { id: string }) => s.id)).toEqual(["queue-handoff"]);
+    } finally { w.db.close(); }
+  });
+
+  it("a running Claude seat is told to reload its plugins, once per move, and reads as live; with no session running it gets it at its next start", async () => {
+    const w = world();
+    try {
+      const reloads: string[] = [];
+      const running = { ...w.deps, occupantOf: () => "gen-1", reloadClaudePlugins: async (s: string) => { reloads.push(s); return true; } };
+      const picked = await setAppAgent(running, "sketch", "dev-claude@studio", "Rosa");
+      expect(picked).toMatchObject({ ok: true, givenTo: { seat: "dev-claude@studio", live: true } });
+      expect(reloads).toEqual(["dev-claude@studio"]);
+      const cleared = await setAppAgent(running, "sketch", null, "Rosa");
+      expect(cleared).toMatchObject({ ok: true, removedFrom: { seat: "dev-claude@studio", live: true } });
+      expect(reloads).toEqual(["dev-claude@studio", "dev-claude@studio"]);
+      const stopped = await setAppAgent(w.deps, "sketch", "dev-claude@studio", "Rosa");
+      expect(stopped).toMatchObject({ ok: true, givenTo: { live: false } });
+    } finally { w.db.close(); }
+  });
+
+  it("a Codex seat is sent its list again when it goes back to one it had before (with, without, with the app's skill)", async () => {
+    const w = world();
+    try {
+      const sent: string[] = [];
+      const sender = { send: async (_s: string, text: string) => { sent.push(text); return { ok: true, outcome: "delivered" as const }; } };
+      const running = { ...w.deps, occupantOf: () => "gen-1", sender };
+      expect(await setAppAgent(running, "sketch", "dev-codex@studio", "Rosa")).toMatchObject({ givenTo: { live: true } });
+      expect(await setAppAgent(running, "sketch", null, "Rosa")).toMatchObject({ removedFrom: { live: true } });
+      expect(await setAppAgent(running, "sketch", "dev-codex@studio", "Rosa")).toMatchObject({ givenTo: { live: true } });
+      expect(sent.map((t) => t.includes("drawing-in-sketch"))).toEqual([true, false, true]);
+    } finally { w.db.close(); }
+  });
+
+  it("refuses an app that isn't installed or a seat that isn't one, and changes nothing", async () => {
+    const w = world();
+    try {
+      expect(await setAppAgent(w.deps, "nope", "dev-claude@studio", "Rosa")).toMatchObject({ ok: false, status: 404, error: "app_not_installed" });
+      expect(await setAppAgent(w.deps, "sketch", "nobody@nowhere", "Rosa")).toMatchObject({ ok: false, status: 404, error: "seat_not_found" });
+      expect(new AppAgentStore(w.db).list()).toEqual([]);
+      expect(existsSync(w.claudeSkill)).toBe(false);
+    } finally { w.db.close(); }
+  });
+});
+
+describe("the routes", () => {
+  it("POST /api/studio/app-agents/:app takes { seat } or { seat: null }, and refuses anything else", async () => {
+    const db = createFullTestDb();
+    migrate(db, ALL_MIGRATIONS);
+    try {
+      const { app } = createTestApp(db);
+      const req = (body: unknown, id = "sketch") => app.request(`/api/studio/app-agents/${id}`, {
+        method: "POST", headers: { Host: "127.0.0.1:7433", "content-type": "application/json" }, body: JSON.stringify(body) });
+      expect((await req({})).status).toBe(400);
+      expect((await req({ seat: 5 })).status).toBe(400);
+      expect((await req({ seat: "x" }, "../bad")).status).toBe(404);
+      const list = await app.request("/api/studio/app-agents", { headers: { Host: "127.0.0.1:7433" } });
+      expect([200, 503]).toContain(list.status);
+    } finally { db.close(); }
+  });
+});
+
+describe("a launch and a runtime switch carry an app's skills from the app as it is now", () => {
+  it("an app updated or removed while nothing refreshed it: the launch gives the seat the app's skill as it is now, or none", async () => {
+    const w = world();
+    try {
+      await setAppAgent(w.deps, "sketch", "dev-claude@studio", "Rosa");
+      const paths = seatSkillPaths({ rigId: w.rig.id, logicalId: "dev.claude", runtime: "claude-code" });
+      const base = resolveSkillLoadout({ catalogRoot: w.deps.catalogRoot, topologySkills: [], projectSkills: [] });
+      if (!base.ok) throw new Error("catalog");
+      const launch = () => reconcileSkillLoadout({ loadout: base.loadout, runtime: "claude-code", cwd: "/project", apply: true,
+        topologyOwner: "dev-claude@studio", location: seatSkillLocation(paths, "claude-code") });
+      // The update moves Sketch's skill folder; the seat's record still names the old one.
+      const app = join(w.ws, "extensions", "apps", "sketch");
+      renameSync(join(app, "skills"), join(app, "skills-2"));
+      writeFileSync(join(app, "app.json"), JSON.stringify({ id: "sketch", version: "1.1.0", skills: ["skills-2/drawing-in-sketch"] }));
+      writeFileSync(join(app, "skills-2", "drawing-in-sketch", "SKILL.md"), "---\nname: drawing-in-sketch\ndescription: v1.1\n---\n\nv1.1\n");
+      // The seat's own reconcile alone keeps the copy it has: it starts, with the old skill.
+      expect(launch().ok).toBe(true);
+      expect(readFileSync(join(w.claudeSkill, "SKILL.md"), "utf8")).not.toContain("v1.1");
+      const resolver = (id: string) => w.deps.appSkills(id)?.entries ?? null;
+      expect(reconcileAppOwnersAtLaunch(base.loadout, paths.manifestPath, "claude-code", "/project", seatSkillLocation(paths, "claude-code"), resolver)).toEqual([]);
+      const m = w.manifest("dev.claude", "claude-code");
+      expect(m.skills.find((s: { id: string }) => s.id === "drawing-in-sketch").sourceDir).toBe(join(app, "skills-2", "drawing-in-sketch"));
+      expect(launch().ok).toBe(true);
+      expect(readFileSync(join(w.claudeSkill, "SKILL.md"), "utf8")).toContain("v1.1");
+      // Sketch removed: its skill goes at the next launch, and the launch still succeeds.
+      rmSync(app, { recursive: true, force: true });
+      expect(reconcileAppOwnersAtLaunch(base.loadout, paths.manifestPath, "claude-code", "/project", seatSkillLocation(paths, "claude-code"), resolver)).toEqual([]);
+      expect(launch().ok).toBe(true);
+      expect(existsSync(w.claudeSkill)).toBe(false);
+    } finally { w.db.close(); }
+  });
+});

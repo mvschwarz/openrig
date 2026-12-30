@@ -16,6 +16,9 @@ import { reanchorBuiltinStartupFile, reanchorShippedProjectionEntry } from "./bu
 import { ensureSeatSkillPlugin, seatCatalogKeptNote, seatSkillRejectionNotes, seatSkillLocation, seatSkillPaths, writeSeatSkillCatalog, type SeatSkillPaths } from "./seat-skill-storage.js";
 import { seatSkillsPointerStartupFile } from "./seat-skills-pointer.js";
 import { readSeatEffort } from "./seat-effort.js";
+import { reconcileAppOwner } from "./seat-skill-apply.js";
+import { AppAgentStore, appSkillsOf } from "./studio-app-skills.js";
+import { getOpenRigHome } from "../openrig-compat.js";
 import type { ClaudeManagedBlockFile } from "./managed-blocks.js";
 
 /** A seat's runtime for a switch: a built-in one, or a community harness's name, which its installed preset defines. */
@@ -233,6 +236,16 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
           }
         }
         if (!projection.ok) throw new Error(projection.errors.map((error) => `${error.code}: ${error.message}`).join("; "));
+        // The apps whose agent this seat is (the app skills contract) give the new runtime their skills too: the record names the seat, not
+        // its runtime, and the target runtime's storage starts without them. A failure is a note; the switch goes on.
+        const studio = process.env.OPENRIG_STUDIO_DIR || nodePath.join(input.openrigHome ?? getOpenRigHome(), "studio");
+        let agents: Array<{ appId: string }> = [];
+        try { agents = new AppAgentStore(input.db).list().filter((a) => a.rigId === input.node.rigId && a.logicalId === input.node.logicalId); }
+        catch { /* no record table on this daemon yet */ }
+        for (const { appId } of agents) {
+          const app = reconcileAppOwner(skillLoadout, appId, appSkillsOf(studio, appId)?.entries ?? [], skillRuntime, cwd, seatSkillLocation(seatSkills, skillRuntime));
+          if (!app.ok) notes.push(`app_skills_not_projected: ${appId}: ${app.errors.map((error) => `${error.code}: ${error.message}`).join("; ")}`);
+        }
         for (const receipt of projection.receipts.filter(isKeptPluginSkill)) notes.push(`plugin_skill_kept: ${receipt.id} (${receipt.target})`);
       }
       const projected = await adapter.project(plan, binding);

@@ -1,0 +1,112 @@
+// Picking an app's agent (the app skills contract): the record (studio-app-skills.ts AppAgentStore), then the app's skills moved through the
+// seats' managed loadouts (seat-skill-apply.ts reconcileAppSkills, then applySeatSkills for the router, a Codex seat's catalog and its send).
+// The old seat loses them, the new one gets them; no pick, no skill. Every other skill a seat has is untouched.
+import type Database from "better-sqlite3";
+import { applySeatSkills, reconcileAppSkills, resolveSeat, type SeatRef, type SeatSkillApplyResult, type SeatSkillSender } from "./seat-skill-apply.js";
+import { AppAgentStore, type AppAgent, type AppSkills } from "./studio-app-skills.js";
+import { getDefaultOpenRigPath } from "../openrig-compat.js";
+
+/** A seat by its rig and logical id (an app's record), at its latest session: null when it's gone. */
+export function seatOf(db: Database.Database, rigId: string, logicalId: string): SeatRef | null {
+  const row = db.prepare(`SELECT s.session_name AS sessionName FROM sessions s JOIN nodes n ON n.id = s.node_id
+    WHERE n.rig_id = ? AND n.logical_id = ? ORDER BY s.id DESC LIMIT 1`).get(rigId, logicalId) as { sessionName: string } | undefined;
+  if (!row) return null;
+  const r = resolveSeat(db, row.sessionName);
+  return r.ok ? r.seat : null;
+}
+
+export interface AppAgentDeps {
+  db: Database.Database;
+  catalogRoot: string;
+  /** The app's skills as installed now (studio-app-skills.ts appSkillsOf for this Studio's workspace). */
+  appSkills: (appId: string) => AppSkills | null;
+  /** A seat's running occupant (its generation), for the send. */
+  occupantOf: (nodeId: string) => string | null;
+  sender?: SeatSkillSender;
+  /** A running Claude Code seat reads its plugin's skills at launch; `/reload-plugins` makes it read them now (measured on Claude Code
+   *  2.1.356). Typed now or not at all, never over a person's draft: the answer is whether it was taken. */
+  reloadClaudePlugins?: (session: string) => Promise<boolean>;
+  actorSession?: string;
+  now?: () => Date;
+}
+
+export interface SeatMove {
+  seat: string; runtime: string; disk: SeatSkillApplyResult["disk"]; delivery: SeatSkillApplyResult["delivery"];
+  /** Whether the running agent has the change now: a Codex seat by its delivered catalog, a Claude seat by its plugin reload; false
+   *  means it gets it when it next starts. */
+  live: boolean;
+}
+export type SetAppAgentResult =
+  | { ok: true; agent: AppAgent | null; before: AppAgent | null; removedFrom: SeatMove | null; givenTo: SeatMove | null; skills: string[];
+      refused: AppSkills["refused"] }
+  | { ok: false; status: 400 | 404 | 409; error: string; message: string };
+
+/** The deps from the daemon's own parts: the skills catalog from settings, a seat's occupant from the registry, the send from the transport. */
+export function appAgentDepsOf(d: {
+  db: Database.Database; appSkills: (appId: string) => AppSkills | null;
+  settingsStore?: { resolveOne(key: string): { value: unknown } };
+  sessionRegistry: { currentOccupantTenure(nodeId: string): { generationUuid?: string | null } | null | undefined };
+  sessionTransport?: { send(session: string, text: string, opts: Record<string, unknown>): Promise<unknown> };
+}): AppAgentDeps {
+  const transport = d.sessionTransport;
+  return {
+    db: d.db, appSkills: d.appSkills,
+    catalogRoot: String(d.settingsStore?.resolveOne("skills.root").value ?? getDefaultOpenRigPath("skills")),
+    occupantOf: (nodeId) => d.sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid ?? null,
+    ...(transport ? { sender: { send: (session: string, text: string, opts: Record<string, unknown>) => transport.send(session, text, { ...opts, reason: "app skills" }) } as unknown as SeatSkillSender } : {}),
+    ...(transport ? { reloadClaudePlugins: async (session: string) => {
+      const r = await transport.send(session, "/reload-plugins", { deliverNowOrNotAtAll: true, reason: "app skills" }) as { ok?: boolean };
+      return r?.ok === true;
+    } } : {}),
+  };
+}
+
+const resolverFor = (deps: AppAgentDeps) => (appId: string) => deps.appSkills(appId)?.entries ?? null;
+
+async function refresh(deps: AppAgentDeps, seat: SeatRef, disk: SeatSkillApplyResult["disk"]): Promise<SeatMove> {
+  const applied = await applySeatSkills({
+    db: deps.db, seat, occupant: deps.occupantOf(seat.nodeId), catalogRoot: deps.catalogRoot, appSkills: resolverFor(deps),
+    ...(deps.sender ? { sender: deps.sender } : {}), ...(deps.actorSession ? { actorSession: deps.actorSession } : {}),
+  });
+  const occupant = deps.occupantOf(seat.nodeId);
+  const d = applied.delivery;
+  const live = seat.runtime === "codex" ? (d.state === "sent" && d.record.outcome === "delivered") || d.state === "already-delivered"
+    : seat.runtime === "claude-code" && disk.ok && !!occupant && !!deps.reloadClaudePlugins
+      ? await deps.reloadClaudePlugins(seat.sessionName).catch(() => false) : false;
+  return { seat: seat.sessionName, runtime: seat.runtime, disk: disk.ok ? applied.disk : disk, delivery: applied.delivery, live };
+}
+
+/** Set (a session) or clear (null) an app's agent, and move its skills. Any admitted person may; `by` is attribution only. */
+export async function setAppAgent(deps: AppAgentDeps, appId: string, session: string | null, by: string): Promise<SetAppAgentResult> {
+  const skills = deps.appSkills(appId);
+  if (!skills) return { ok: false, status: 404, error: "app_not_installed", message: `This Studio has no app ${appId}.` };
+  let seat: SeatRef | null = null;
+  if (session !== null) {
+    const r = resolveSeat(deps.db, session);
+    if (!r.ok) return { ok: false, status: r.unsupportedRuntime ? 409 : 404, error: r.unsupportedRuntime ? "unsupported_runtime" : "seat_not_found", message: r.error };
+    seat = r.seat;
+  }
+  const store = new AppAgentStore(deps.db, deps.now);
+  const before = store.set(appId, seat ? { rigId: seat.rigId, logicalId: seat.logicalId } : null, by);
+  const same = !!before && !!seat && before.rigId === seat.rigId && before.logicalId === seat.logicalId;
+  let removedFrom: SeatMove | null = null, givenTo: SeatMove | null = null;
+  if (before && !same) {
+    const old = seatOf(deps.db, before.rigId, before.logicalId);
+    if (old) removedFrom = await refresh(deps, old, reconcileAppSkills(old, appId, [], deps.catalogRoot));
+  }
+  if (seat) givenTo = await refresh(deps, seat, reconcileAppSkills(seat, appId, skills.entries, deps.catalogRoot));
+  return { ok: true, agent: store.get(appId), before, removedFrom, givenTo, skills: skills.entries.map((e) => e.id), refused: skills.refused };
+}
+
+/** Re-project every recorded app's skills from the app as it is now (an update, a moved release, a removed app), on its agent's seat:
+ *  at the daemon's start and after an app is added, updated, turned on or archived. An app that isn't installed any more loses its
+ *  skills (its record stays, so turning it back on gives them again). */
+export async function refreshAppAgents(deps: AppAgentDeps): Promise<SeatMove[]> {
+  const out: SeatMove[] = [];
+  for (const agent of new AppAgentStore(deps.db, deps.now).list()) {
+    const seat = seatOf(deps.db, agent.rigId, agent.logicalId);
+    if (!seat) continue;
+    out.push(await refresh(deps, seat, reconcileAppSkills(seat, agent.appId, deps.appSkills(agent.appId)?.entries ?? [], deps.catalogRoot)));
+  }
+  return out;
+}

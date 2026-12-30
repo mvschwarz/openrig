@@ -4,13 +4,18 @@ import type Database from "better-sqlite3";
 import { OutboxHandler, type OutboxEntry } from "./outbox-handler.js";
 import {
   inspectSkillDirectory, reconcileSkillLoadout, resolveSkillLoadout,
-  type CatalogSkill, type ReconcileSkillLoadoutResult, type SkillRuntime,
+  type CatalogSkill, type ReconcileSkillLoadoutResult, type SkillLoadout, type SkillLoadoutLocation, type SkillRuntime,
 } from "./skill-catalog.js";
 import type { SkillRejection } from "./skill-discovery.js";
 import { readFootprintAnswer, type FootprintAnswer } from "./footprint-choice.js";
 import type { SettingsStore } from "./user-settings/settings-store.js";
 import { scanSeatSkills, seatSkillLocation, seatSkillPaths, writeSeatSkillCatalog, type SeatSkillPaths, resolveSeatSkillRouter, writeSeatSkillRouter, type SeatSkillRouter } from "./seat-skill-storage.js";
 import { seatLaunchAdditionsReport, type SeatLaunchAdditionsReport } from "./seat-launch-additions.js";
+import { appOfOwner, appSkillOwner } from "./studio-app-skills.js";
+
+/** An app's skills as they are now, by its id: its loadout entries, [] when it ships none, null when the app isn't installed here (so its
+ *  skills go). Without one, a seat's app owners are kept as recorded. */
+export type AppSkillsResolver = (appId: string) => CatalogSkill[] | null;
 
 // OPR.0.7.0.13 (B) — the seat mode of `rig skill loadout`: inspect a seat's stored selection, or apply it and tell the
 // running seat. Disk state and delivery state are kept apart. A delivery is recorded against the catalog's digest AND
@@ -177,6 +182,8 @@ export async function applySeatSkills(input: {
   seat: SeatRef;
   occupant: string | null;
   catalogRoot: string;
+  /** The apps' skills as they are now, so an app owner's skills follow an update or the app's removal (studio-app-skills.ts). */
+  appSkills?: AppSkillsResolver;
   sender?: SeatSkillSender;
   waitForIdleMs?: number;
   /** Send this list again after a finished attempt that wasn't delivered (failed or unconfirmed), once a person has
@@ -188,7 +195,7 @@ export async function applySeatSkills(input: {
 }): Promise<SeatSkillApplyResult> {
   const { seat, db } = input;
   const paths = pathsOf(seat);
-  const disk = reconcileStoredSelection(seat, paths, input.catalogRoot);
+  const disk = reconcileStoredSelection(seat, paths, input.catalogRoot, input.appSkills);
   // The seat's generated router follows what is now in its storage, for either runtime. A router that isn't written
   // is reported (kept or refused) in the inspection; it never stops the apply.
   if (disk.ok && fs.existsSync(paths.root)) {
@@ -215,10 +222,13 @@ export async function applySeatSkills(input: {
   // Reserve and claim this attempt in one transaction, after reading the earlier ones: two overlapping calls can't
   // both get here, and the row exists before anything is sent.
   const reserved = db.transaction((): { send: string } | { state: SeatSkillApplyResult["delivery"] } => {
-    const attempts = attemptsFor(db, seat, occupant).filter((a) => a.digest === catalog.digest);
-    const delivered = attempts.find((a) => a.outcome === "delivered");
+    const all = attemptsFor(db, seat, occupant), attempts = all.filter((a) => a.digest === catalog.digest);
+    // The seat's latest list is what it reads now. A list it had before but has since been sent another one in place of (a skill
+    // given, taken away, then given again) is new to it again: sent anew, never "already delivered" from the earlier time.
+    const latest = all.at(-1), superseded = !!latest && latest.digest !== catalog.digest;
+    const delivered = superseded ? undefined : attempts.find((a) => a.outcome === "delivered");
     if (delivered) return { state: { state: "already-delivered", record: delivered } };
-    const last = attempts.at(-1);
+    const last = superseded ? undefined : attempts.at(-1);
     if (last?.outcome === "in-flight") return { state: { state: "attempt-in-flight", record: last } };
     if (last && !(input.resend && (last.outcome === "failed" || last.outcome === "unconfirmed"))) {
       return { state: { state: "earlier-attempt-unconfirmed", record: last } };
@@ -248,7 +258,7 @@ export async function applySeatSkills(input: {
 
 /** The seat's stored selection, from its own record: the catalog skills it selected (re-resolved against the catalog as it
  *  is now) and its plugin skills (re-inspected at their recorded sources), reconciled into its storage. */
-function reconcileStoredSelection(seat: SeatRef, paths: SeatSkillPaths, catalogRoot: string): SeatSkillApplyResult["disk"] {
+function reconcileStoredSelection(seat: SeatRef, paths: SeatSkillPaths, catalogRoot: string, appSkills?: AppSkillsResolver): SeatSkillApplyResult["disk"] {
   let manifest: { topologySelections?: Record<string, string[]>; projectSelection?: string[]; skills?: Array<Record<string, unknown>> };
   let raw: string;
   try { raw = fs.readFileSync(paths.manifestPath, "utf8"); } catch (err) {
@@ -263,9 +273,12 @@ function reconcileStoredSelection(seat: SeatRef, paths: SeatSkillPaths, catalogR
   } catch (err) {
     return { ok: false, selection: "unreadable", receipts: [], removed: [], errors: [`${paths.manifestPath}: ${(err as Error).message}`] };
   }
-  const owners = Object.keys(manifest.topologySelections ?? {});
+  // An app's owner (app:<id>) is reconciled on its own, from the app as it is now (below): never folded into the seat's own selection.
+  const selections = manifest.topologySelections ?? {};
+  const owners = Object.keys(selections).filter((o) => !appOfOwner(o));
+  const appOwners = Object.keys(selections).filter((o) => !!appOfOwner(o));
   const owner = owners[0] ?? seat.sessionName;
-  const selected = new Set(Object.values(manifest.topologySelections ?? {}).flat());
+  const selected = new Set(owners.flatMap((o) => selections[o] ?? []));
   const pluginEntries: CatalogSkill[] = [];
   for (const skill of manifest.skills ?? []) {
     const pluginId = /^plugin:([^@]+)/.exec(String(skill["revision"] ?? ""))?.[1];
@@ -282,5 +295,52 @@ function reconcileStoredSelection(seat: SeatRef, paths: SeatSkillPaths, catalogR
     loadout: { ...resolved.loadout, entries: [...resolved.loadout.entries, ...pluginEntries] },
     runtime: seat.runtime as SkillRuntime, cwd: seat.cwd, apply: true, topologyOwner: owner, location: seatSkillLocation(paths, seat.runtime),
   });
+  const out = { ok: projection.ok, selection: "reconciled" as const, receipts: projection.receipts, removed: projection.removed, errors: projection.errors.map((e) => `${e.code}: ${e.message}`) };
+  // Each app owner, from the app as it is now: an update refreshes its copies, a removed app's go. Without a resolver they're kept as recorded.
+  if (appSkills) {
+    for (const appOwner of appOwners) {
+      const appId = appOfOwner(appOwner)!;
+      const r = reconcileAppSkills(seat, appId, appSkills(appId) ?? [], catalogRoot);
+      out.ok = out.ok && r.ok; out.receipts.push(...r.receipts); out.removed.push(...r.removed); out.errors.push(...r.errors);
+    }
+  }
+  return out;
+}
+
+/** Give a seat one app's skills (entries), or take them away ([]), as the app's own owner in the seat's loadout. The seat's other skills
+ *  stay: its system skills are passed along as system (never under the app), its project selection is kept as installed, and every other
+ *  owner's selection is kept by its own record. The router, a Codex seat's catalog and its send are applySeatSkills', after this. */
+export function reconcileAppSkills(seat: SeatRef, appId: string, entries: CatalogSkill[], catalogRoot: string): SeatSkillApplyResult["disk"] {
+  const paths = pathsOf(seat);
+  const resolved = resolveSkillLoadout({ catalogRoot, topologySkills: [], projectSkills: [] });
+  if (!resolved.ok) return { ok: false, selection: "reconciled", receipts: [], removed: [], errors: resolved.errors.map((e) => `${e.code}: ${e.message}`) };
+  const projection = reconcileAppOwner(resolved.loadout, appId, entries, seat.runtime as SkillRuntime, seat.cwd, seatSkillLocation(paths, seat.runtime));
   return { ok: projection.ok, selection: "reconciled", receipts: projection.receipts, removed: projection.removed, errors: projection.errors.map((e) => `${e.code}: ${e.message}`) };
+}
+
+/** One app owner's reconcile on a seat's loadout: `base` gives the catalog's revision and system skills (kept as system, never the app's). */
+export function reconcileAppOwner(base: SkillLoadout, appId: string, entries: CatalogSkill[], runtime: SkillRuntime, cwd: string, location: SkillLoadoutLocation) {
+  const system = base.entries.filter((e) => e.selectedBy.includes("system") && !e.pluginId).map((e) => ({ ...e, selectedBy: ["system" as const] }));
+  return reconcileSkillLoadout({
+    loadout: { ...base, projectSelectionDeclared: false, projectSelection: [], entries: [...system, ...entries.map((e) => ({ ...e, selectedBy: ["topology" as const] }))] },
+    runtime, cwd, apply: true, topologyOwner: appSkillOwner(appId), location,
+  });
+}
+
+/** At a seat's launch, before its own reconcile (which carries every other owner's copy forward as recorded): each app that owns skills
+ *  on this seat is re-projected from the app as it is now (an update changed or moved its folder; a removed app gives none). A failure
+ *  is a warning: the seat still starts. */
+export function reconcileAppOwnersAtLaunch(base: SkillLoadout, manifestPath: string, runtime: SkillRuntime, cwd: string, location: SkillLoadoutLocation,
+  appSkills: AppSkillsResolver): string[] {
+  let owners: string[] = [];
+  try { owners = Object.keys((JSON.parse(fs.readFileSync(manifestPath, "utf8")) as { topologySelections?: Record<string, unknown> }).topologySelections ?? {}); }
+  catch { return []; }
+  const warnings: string[] = [];
+  for (const owner of owners) {
+    const appId = appOfOwner(owner);
+    if (!appId) continue;
+    const r = reconcileAppOwner(base, appId, appSkills(appId) ?? [], runtime, cwd, location);
+    if (!r.ok) warnings.push(`app_skills_not_refreshed: ${appId}: ${r.errors.map((e) => `${e.code}: ${e.message}`).join("; ")}`);
+  }
+  return warnings;
 }
