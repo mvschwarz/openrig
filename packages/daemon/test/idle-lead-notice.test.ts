@@ -47,12 +47,16 @@ const job = (target = "impl@team", context: Record<string, unknown> = {}) => ({ 
 /** The policy over stub records: the diagnosis, the durable times, and what was sent. */
 function stub(over: Partial<IdleLeadNoticeDeps> & { diag?: SeatParkedDiagnosis; nowMin?: number } = {}) {
   const sent: IdleLeadNotice[] = [];
-  const state = { lastNotice: null as string | null, lastWork: null as string | null, lastActive: null as string | null, nowMin: over.nowMin ?? 61 };
+  const state = { lastNotice: null as string | null, lastWork: null as string | null, lastActive: null as string | null, nowMin: over.nowMin ?? 61,
+    /** Each work-change read's lower bound (null: the whole history). */
+    workReads: [] as Array<string | null> };
   const deps: IdleLeadNoticeDeps = {
     seatsOf: () => [{ seatNodeId: "n-impl", sessionName: "impl@team" }],
     diagnoseSeat: () => over.diag ?? diagnosis(),
     isInformational: () => false,
-    lastWorkChangeAt: () => state.lastWork,
+    // As the record reads it: with a bound, only a change later than it.
+    lastWorkChangeAt: (_seat, after) => { state.workReads.push(after ?? null);
+      return state.lastWork && (!after || Date.parse(state.lastWork) > Date.parse(after)) ? state.lastWork : null; },
     lastActiveAt: () => state.lastActive,
     lastNoticeAt: () => state.lastNotice,
     leadOf: () => ({ owner: "lead@desk@host-b", reason: "escalates_to routed" }),
@@ -120,6 +124,26 @@ describe("idle lead notice: one notice per episode", () => {
     restarted.state.lastNotice = s.state.lastNotice;
     expect((await restarted.policy.evaluate(job())).reason).toBe(IDLE_LEAD_NOTHING_NEW);
     expect(restarted.sent).toEqual([]);
+  });
+
+  // A long-lived seat's whole history isn't read at every pass: a seat idle for less than the threshold needs no read, and
+  // after a notice only changes since the earlier of entering idle and that notice are.
+  it("reads the work history only when it can change the answer, and after a notice only since then", async () => {
+    const s = stub({ nowMin: 30 });
+    await s.policy.evaluate(job());
+    expect(s.state.workReads).toEqual([]);
+    s.state.nowMin = 61;
+    await s.policy.evaluate(job());
+    expect(s.sent).toHaveLength(1);
+    expect(s.state.workReads).toEqual([null]);
+    s.state.nowMin = 90;
+    expect((await s.policy.evaluate(job())).reason).toBe(IDLE_LEAD_NOTHING_NEW);
+    expect(s.state.workReads).toEqual([null, at(0)]);
+    // After a restart the seat entered idle after the notice: the bound is the notice.
+    const restarted = stub({ diag: diagnosis({ activity: { since: at(200) } }), nowMin: 400 });
+    restarted.state.lastNotice = s.state.lastNotice;
+    await restarted.policy.evaluate(job());
+    expect(restarted.state.workReads).toEqual([s.state.lastNotice]);
   });
 
   it("a durable work change after the notice starts a new episode, with its own row id", async () => {
@@ -192,6 +216,9 @@ describe("idle lead notice: records, lead and delivery on a real database", () =
     // The last work change skips information.
     const change = idleLeadLastWorkChangeAt(db, ["dev-impl@team"]);
     expect(change).toBe((db.prepare("SELECT MAX(ts) AS ts FROM queue_transitions WHERE qitem_id = ?").get(work.qitemId) as { ts: string }).ts);
+    // Bounded: a change at or before the bound isn't read; one after it is.
+    expect(idleLeadLastWorkChangeAt(db, ["dev-impl@team"], change)).toBeNull();
+    expect(idleLeadLastWorkChangeAt(db, ["dev-impl@team"], new Date(Date.parse(change!) - 1).toISOString())).toBe(change);
   });
 
   it("reads the last recorded activity and the last notice from durable records", () => {

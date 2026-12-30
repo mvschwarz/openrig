@@ -38,8 +38,10 @@ export interface IdleLeadNoticeDeps {
   diagnoseSeat: (seat: IdleLeadSeat) => SeatParkedDiagnosis;
   /** A row that informs its seat and isn't work (a notice OpenRig sent it). */
   isInformational: (qitemId: string) => boolean;
-  /** When the seat's work last changed, from durable records: the latest transition on an actionable row addressed to it. */
-  lastWorkChangeAt: (seat: IdleLeadSeat) => string | null;
+  /** When the seat's work last changed, from durable records: the latest transition on an actionable row addressed to it.
+   *  With `after`, only a change later than that is read (null when there's none): the policy passes it once nothing earlier
+   *  can change its answer, so a long-lived seat's whole history isn't read at every pass. */
+  lastWorkChangeAt: (seat: IdleLeadSeat, after?: string | null) => string | null;
   /** When the seat was last recorded doing something other than idling (a durable activity event), or null. */
   lastActiveAt: (seat: IdleLeadSeat) => string | null;
   /** When the latest idle notice about this seat was created, or null. */
@@ -76,14 +78,21 @@ export function makeIdleLeadNoticePolicy(deps: IdleLeadNoticeDeps): Policy {
       for (const seat of deps.seatsOf(job.target.session)) {
         const diagnosis = deps.diagnoseSeat(seat);
         if (!idleWithNoWork(diagnosis, deps.isInformational)) continue;
-        // The episode starts at the later of entering idle and the seat's last work change, never an old activity time.
-        const lastWork = deps.lastWorkChangeAt(seat);
-        const idleSince = later(diagnosis.activity.since, lastWork);
+        // The episode starts at the later of entering idle and the seat's last work change, never an old activity time. It's
+        // no earlier than entering idle, so a seat idle for less than the threshold needs no read.
+        const entered = diagnosis.activity.since && Number.isFinite(Date.parse(diagnosis.activity.since)) ? diagnosis.activity.since : null;
+        if (entered && now.getTime() - Date.parse(entered) < thresholdMinutes * 60_000) continue;
+        const lastNotice = deps.lastNoticeAt(seat);
+        // A work change no later than both entering idle and the last notice changes nothing below: not the episode's start,
+        // not whether a durable change came after the notice, and not the notice's id (the recorded activity then decides).
+        // So after a notice, only changes since that floor are read.
+        const floor = lastNotice && entered ? (Date.parse(entered) < Date.parse(lastNotice) ? entered : lastNotice) : null;
+        const lastWork = deps.lastWorkChangeAt(seat, floor);
+        const idleSince = later(entered, lastWork);
         if (!idleSince || now.getTime() - Date.parse(idleSince) < thresholdMinutes * 60_000) continue;
         // One notice per episode. Only a durable change after the seat's last notice (work, or recorded activity) starts
         // another: a daemon restart (which resets the live idle time) or the lead closing the notice doesn't.
         const lastDurableChange = later(lastWork, deps.lastActiveAt(seat));
-        const lastNotice = deps.lastNoticeAt(seat);
         if (lastNotice && (!lastDurableChange || Date.parse(lastDurableChange) <= Date.parse(lastNotice))) continue;
         const lead = deps.leadOf(seat);
         if (!lead.owner) { noLead.push({ seat: seat.sessionName, reason: lead.reason }); continue; }

@@ -46,12 +46,23 @@ export function isIdleLeadInformational(db: Database.Database, qitemId: string):
 }
 
 /** The latest transition on any row addressed to the seat (under any of its addresses) that isn't only information: when its
- *  work last changed (created, claimed, parked, handed on, finished). */
-export function idleLeadLastWorkChangeAt(db: Database.Database, addresses: readonly string[]): string | null {
+ *  work last changed (created, claimed, parked, handed on, finished). With `after` (an ISO time, as transitions record theirs),
+ *  only transitions later than it are read, through the transitions' time index. */
+export function idleLeadLastWorkChangeAt(db: Database.Database, addresses: readonly string[], after: string | null = null): string | null {
   if (!addresses.length) return null;
+  const seat = `q.destination_session IN (${addresses.map(() => "?").join(",")})`;
+  if (after) {
+    // Bounded, the read walks the transitions since the bound newest first, through their (ts, transition_id, qitem_id) index
+    // (CROSS JOIN keeps transitions first), and stops at the first on a row that isn't only information: its cost follows the
+    // activity since the bound, not the seat's whole history.
+    const since = db.prepare(`SELECT t.qitem_id AS qitem_id, t.ts AS ts FROM queue_transitions t
+       CROSS JOIN queue_items q ON q.qitem_id = t.qitem_id
+       WHERE t.ts > ? AND ${seat} ORDER BY t.ts DESC`).iterate(after, ...addresses) as IterableIterator<{ qitem_id: string; ts: string }>;
+    for (const row of since) if (!isIdleLeadInformational(db, row.qitem_id)) return row.ts;
+    return null;
+  }
   const rows = db.prepare(`SELECT q.qitem_id AS qitem_id, MAX(t.ts) AS ts FROM queue_items q JOIN queue_transitions t ON t.qitem_id = q.qitem_id
-     WHERE q.destination_session IN (${addresses.map(() => "?").join(",")}) GROUP BY q.qitem_id ORDER BY ts DESC LIMIT 50`)
-    .all(...addresses) as Array<{ qitem_id: string; ts: string }>;
+     WHERE ${seat} GROUP BY q.qitem_id ORDER BY ts DESC LIMIT 50`).all(...addresses) as Array<{ qitem_id: string; ts: string }>;
   return rows.find((row) => !isIdleLeadInformational(db, row.qitem_id))?.ts ?? null;
 }
 
@@ -90,7 +101,7 @@ export function idleLeadNoticeDeps(db: Database.Database, queue: QueueRepository
     seatsOf: (target) => idleLeadSeatsOf(db, target),
     diagnoseSeat: (seat) => diagnoseSeatParked(wiring.diagnosis, seat),
     isInformational: (qitemId) => isIdleLeadInformational(db, qitemId),
-    lastWorkChangeAt: (seat) => idleLeadLastWorkChangeAt(db, queue.sessionAddresses(seat.sessionName)),
+    lastWorkChangeAt: (seat, after) => idleLeadLastWorkChangeAt(db, queue.sessionAddresses(seat.sessionName), after ?? null),
     lastActiveAt: (seat) => idleLeadLastActiveAt(db, seat.seatNodeId),
     lastNoticeAt: (seat) => idleLeadLastNoticeAt(db, seat.sessionName),
     // Its delegation parent, else its one escalates_to seat, which may be on another host: this notice can go there.
