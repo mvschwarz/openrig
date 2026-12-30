@@ -1095,6 +1095,10 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     deps.db.prepare("UPDATE network_requests SET last_error = ? WHERE local_qitem_id = ?").run(legacyWords(receipt, outcome.error).slice(0, 500), requestId);
     if (outcome.error.code === "outside_unavailable") noteOutsideWait(deps, receipt, outcome.error, now);
     if (isLegacy(receipt)) return reply(receipt, "unknown", legacyWords(receipt, outcome.error));
+    // The binding ended while the hub answered (a disconnect or revoke during the create): no pass of its checks this request
+    // again, so the reply says what an ended binding's requests say, and what picks it up, never a next pass that won't come.
+    const after = deps.bindings.get(binding.id);
+    if (!after || after.state !== "active") return reply(receipt, "unknown", bindingEnded(receipt, after ?? binding));
     return reply(receipt, "unknown", `${requestId} is recorded, and whether the hub has it yet is unknown (${outcome.error.message}). The connector checks hub item ${hubId} on its next pass and creates it there under the same id if it's missing. Retry only with the same --id.`);
   }
   confirmOnHub(deps, receipt, now);
@@ -1155,9 +1159,14 @@ function noteOutsideWait(deps: NetworkRequestDeps, receipt: RequestRow, error: H
     if (open) settle(deps, receipt, local ? "local_closed" : "unknown", now, local ? null : "The local item is gone, so the answer has nowhere to land.");
     return;
   }
+  // The request as it is now, after the await: a replacement binding for the same seat and connection may have taken it over
+  // while the hub answered (reconcileNetworkRequests), and recorded its own wait. This answer is then an earlier attempt's, and
+  // the request's wait and words are its current binding's: nothing here changes them.
+  const owner = deps.db.prepare("SELECT binding_id FROM network_requests WHERE local_qitem_id = ?").get(receipt.local_qitem_id) as { binding_id: string } | undefined;
+  if (!owner || owner.binding_id !== receipt.binding_id) return;
   // The binding ended while the hub was answering (a disconnect or revoke during the create's await): the connector no longer
   // tries anything through it, so no wait that promises a retry is recorded. It's what the ended binding's requests already
-  // say: open, its answer unreadable here, and what picks it up (noteEndedRequest). Read now, after the await.
+  // say: open, its answer unreadable here, and what picks it up (noteEndedRequest).
   const binding = deps.bindings.get(receipt.binding_id);
   if (!binding || binding.state !== "active") {
     if (binding) noteEndedRequest(deps, receipt, binding);
@@ -1174,8 +1183,8 @@ function noteOutsideWait(deps: NetworkRequestDeps, receipt: RequestRow, error: H
   if ((prior?.kind !== "outside-unavailable" || prior.message !== message) && !writeLocal(deps, receipt, now,
     () => deps.queueRepo.update({ qitemId: receipt.local_qitem_id, actorSession: OPENRIG_SENDER, transitionNote: message }))) return;
   const wait: NetworkWait = { kind: "outside-unavailable", hubQitemId: null, localQitemId: null, blockerState: null, message, observedAt: now().toISOString() };
-  deps.db.prepare("UPDATE network_requests SET remote_wait = ? WHERE local_qitem_id = ? AND settled_at IS NULL AND hub_created_at IS NULL")
-    .run(JSON.stringify(wait), receipt.local_qitem_id);
+  deps.db.prepare("UPDATE network_requests SET remote_wait = ? WHERE local_qitem_id = ? AND binding_id = ? AND settled_at IS NULL AND hub_created_at IS NULL")
+    .run(JSON.stringify(wait), receipt.local_qitem_id, receipt.binding_id);
   receipt.remote_wait = JSON.stringify(wait);
 }
 

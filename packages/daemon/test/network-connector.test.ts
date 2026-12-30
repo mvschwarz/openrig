@@ -5012,6 +5012,45 @@ describe("network connector", () => {
       // Said once on its item, the ended binding's words.
       expect(after.notes.filter((note) => note === row.last_error)).toHaveLength(1);
       expect(after.state).not.toMatch(/done|failed/);
+      // The immediate reply says the same, never a next pass that won't come. Red before: "The connector checks hub item ... on its
+      // next pass".
+      expect(sent.state).toBe("unknown");
+      expect(sent.message.startsWith(row.last_error!)).toBe(true);
+      expect(sent.message).not.toMatch(/next pass/);
+    });
+
+    // Controlled: A's create waits on the hub; A is disconnected and B, a new binding for the same seat and connection, takes the
+    // request over and records its own wait on its pass; then A's late answer arrives. Red before: A's answer read A as ended and
+    // cleared B's wait, writing A's ended-binding words onto B's live request.
+    it("controlled: a late 'can't reach' for a binding replaced while the hub answered leaves the replacement's own wait alone", async () => {
+      const a = bind();
+      const contact = `outside:lnk${"e7".repeat(13)}`;
+      hub.seats.set(contact, "con_outside-contact");
+      const paused = "This network is catching up. Nothing new was sent.";
+      const sendId = networkHubRequestId(a, "req-out-replaced");
+      hub.refuseCreate = (input) => input.qitemId === sendId ? new HubError("unavailable", paused, "outside_unavailable") : null;
+      let b: ReturnType<typeof bind> | null = null;
+      hub.duringCreate = async (id) => {
+        if (id !== sendId || b) return;
+        bindings.disconnect(a.id);
+        noteEndedBindingRequests(deps, bindings.get(a.id)!);
+        b = bind();
+        await pass(b.id);
+      };
+      const sent = await send(a.id, "req-out-replaced", "Draft the launch post", contact);
+      hub.duringCreate = null;
+      hub.refuseCreate = null;
+      expect(b).not.toBeNull();
+      const row = db.prepare("SELECT binding_id, remote_wait, last_error, settled_at FROM network_requests WHERE local_qitem_id = 'req-out-replaced'").get() as
+        { binding_id: string; remote_wait: string | null; last_error: string | null; settled_at: string | null };
+      expect(row.binding_id).toBe(b!.id);
+      expect(row.settled_at).toBeNull();
+      // B's own wait stands: B tries it again.
+      expect(JSON.parse(row.remote_wait ?? "null")).toMatchObject({ kind: "outside-unavailable", message: waitsFor(contact, paused) });
+      expect(row.last_error ?? "").not.toContain("has ended");
+      const after = await reads("req-out-replaced", sent.continuationQitemId!);
+      expect(after.show).toMatchObject({ kind: "outside-unavailable" });
+      expect(after.notes.at(-1)).toBe(waitsFor(contact, paused));
     });
 
     // A request to the seat's own person, askPerson (a Studio's Approve asks this way): no peer and no team lookup; its
