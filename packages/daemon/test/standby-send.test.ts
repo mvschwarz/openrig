@@ -365,6 +365,16 @@ describe("a send to a standby seat wakes it and keeps the message", () => {
     expect(outbox.getById("d-4")?.deliveryState).toBe("retained");
   });
 
+  it("a retry of a message only held for another reason isn't told it won't be sent", async () => {
+    // An ordinary held message (a hold mode, say): retained with neither tag, typed later.
+    outbox.retain({ outboxId: "d-5", senderSession: SENDER, destinationSession: SEAT, body: "waiting" },
+      { nodeId: "worker", session: SEAT, occupant: null, pane: PANE });
+    const response = await send("waiting", { deliveryId: "d-5" });
+    const body = await response.json();
+    expect(body.reason).not.toBe("delivery_already_attempted");
+    expect(JSON.stringify(body)).not.toContain("won't be");
+  });
+
   it("a later kept message waits while an earlier one is being sent by another pass", async () => {
     await send("A, first");
     await send("B, second");
