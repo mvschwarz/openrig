@@ -7,11 +7,10 @@ export const TWORDS = Object.freeze({
   talkTo: (/** @type {string} */ name) => `Talk to ${name}`,
   talkAny: "Talk to an agent",
   pickTitle: "Which agent do you want to talk to?",
-  change: "Change",
+  change: "Change agent",
   conversation: "Conversation", terminal: "Terminal",
-  sees: (/** @type {string} */ name) => `${name} sees which page you're on.`,
-  // The drawer's seeing line: what the agent can see the person is on, most specific first.
-  on: (/** @type {string} */ what) => `You're on \u201c${what}\u201d`,
+  // The drawer's quiet line: what the agent is told the person is on with each message, most specific first.
+  on: (/** @type {string} */ what) => `Each message tells it you're on ${what}.`,
 });
 
 const LAST = "openrig.talkAgent";

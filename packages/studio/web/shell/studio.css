@@ -1189,3 +1189,12 @@ openrig-shell[narrow] .st-talk{display:none}
 .ap-chatjob{margin:0;padding:4px 12px 0;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
 .ap-chatsees{margin:4px 12px 8px;padding:4px 8px;border-radius:6px;background:var(--or-panel);color:var(--or-signal,var(--or-text));font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
 .ap-chatjob:empty,.ap-chatsees:empty{display:none}
+/* The drawer's top, one left edge: the row (Conversation / Terminal, Change agent), the job, the quiet page line; the title never pushes
+   the close button onto a second line; the top bar's chat icon has no box */
+.st-talk,.st-talk.or-btn{box-shadow:none!important;background:none!important}
+#viewer .ap-chatbar{padding:0 0 8px;box-shadow:none}
+#viewer .ap-chatjob,#viewer .ap-chatsees{margin:0;padding:0;background:none;color:var(--or-muted)}
+#viewer .ap-chatsees{padding-bottom:8px;box-shadow:inset 0 -1px 0 var(--or-line)}
+#viewer[data-peek^="app-agent:"] .or-drawer-head.vh3{padding-inline:0}
+#viewer[data-peek^="app-agent:"] .or-drawer-head > .row{flex:none;flex-wrap:nowrap}
+#viewer[data-peek^="app-agent:"] .or-drawer-head > .vhk{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

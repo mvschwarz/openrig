@@ -4290,7 +4290,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const origin = typeof req.headers.origin === "string" && /^https?:\/\/[^\s/]+$/.test(req.headers.origin) ? req.headers.origin : "";
           // The page's name is text Studio doesn't control (a heading, an app's crumb), so it's quoted.
           const pageLine = pg ? `Sent from Studio while your person had "${oneLine(pg.name, 120).replace(/"/g, "'") || "a page"}" open: ${origin}${pg.path}.\n\n` : "";
-          const line = (ab ? `About ${ab.ref ? String(ab.ref).slice(0, 20) + " " : ""}(${ab.item})${ab.title ? ": " + String(ab.title).slice(0, 160) : ""}\n\n`
+          const line = (ab ? `About ${ab.ref ? String(ab.ref).slice(0, 20) + " " : ""}(${ab.item})${ab.title ? ": " + oneLine(ab.title, 160) : ""}\n\n`
             : slice ? `About proposed ${kind} (${slice})${oneLine(b.about.title, 160) ? ": " + oneLine(b.about.title, 160) : ""}\n\n` : "") + pageLine;
           if ((line + text).length > 4000) return json(res, 400, { ok: false, why: `This message is too long. The limit is 4,000 characters${ab ? ", including an attached item" : slice ? ", including the proposal's folder" : ""}. Shorten it and try again.` });
           const [code, s] = await call(viewer, a.key, { method: "POST", body: { text: line + text, request_id: randomUUID().replace(/-/g, ""), conversation: a.conversation ?? null }, ...named(a) });   // null, never dropped by JSON: a first send names no conversation

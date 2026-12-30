@@ -442,8 +442,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // agent is told which page this is (each message carries it, below).
       const doc = el.ownerDocument, bar = doc.createElement("div"), box = doc.createElement("div"), note = doc.createElement("p");
       bar.className = "ap-chatbar"; box.className = "ap-chat"; box.dataset.appChat = agent.id; note.className = "ap-chatnote";
-      // Under the name: its job (Core's own summary of the agent, when it has one), and what it can see the person is on, kept current as
-      // the person moves (the page, or the app's own line about what's selected).
+      // Under the row: its job (Core's own summary of the agent, when it has one), then one quiet line saying each message tells it which
+      // page the person is on, kept current as the person moves (the page, or the app's own line about what's selected).
       const job = doc.createElement("p"), sees = doc.createElement("p");
       job.className = "ap-chatjob"; sees.className = "ap-chatsees";
       job.textContent = typeof agent.about?.whatFor === "string" ? agent.about.whatFor : "";
@@ -453,9 +453,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const term = !!agent.capabilities?.terminal;
       const show = async (/** @type {"conv" | "term"} */ tab) => {
         talkTab = tab;
-        render(html`<span class="ap-chatwho">${name} · <button class="ap-agent-btn" type="button" data-talk-change @click=${() => ctx.peek?.({ kind: "app-agent", ref: "-" })}>${TWORDS.change}</button></span>${
-          term ? html`<div class="or-tabs segmented" role="group" aria-label=${name}><button type="button" data-talk-tab="conv" aria-pressed=${String(tab === "conv")} @click=${() => tab !== "conv" && show("conv")}>${TWORDS.conversation}</button><button type="button" data-talk-tab="term" aria-pressed=${String(tab === "term")} @click=${() => tab !== "term" && show("term")}>${TWORDS.terminal}</button></div>` : nothing}`, bar);
-        note.textContent = tab === "conv" ? TWORDS.sees(name) : "";
+        // One row: Conversation / Terminal (the agent's name is the drawer's title), and Change agent.
+        render(html`${
+          term ? html`<div class="or-tabs segmented" role="group" aria-label=${name}><button type="button" data-talk-tab="conv" aria-pressed=${String(tab === "conv")} @click=${() => tab !== "conv" && show("conv")}>${TWORDS.conversation}</button><button type="button" data-talk-tab="term" aria-pressed=${String(tab === "term")} @click=${() => tab !== "term" && show("term")}>${TWORDS.terminal}</button></div>` : html`<span></span>`}<button class="ap-agent-btn" type="button" data-talk-change aria-label=${`${TWORDS.change} (${name} now)`} @click=${() => ctx.peek?.({ kind: "app-agent", ref: "-" })}>${TWORDS.change}</button>`, bar);
+        note.textContent = "";
         box.replaceChildren();
         if (tab === "term") { await agents.terminal(box, agent, ctx, signal); return; }
         // Each message carries the page the person has open (pageNow): the host adds one line for the agent (host.mjs, agent send).
