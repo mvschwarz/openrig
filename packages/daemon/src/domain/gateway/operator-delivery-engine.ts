@@ -251,13 +251,14 @@ export function makeOperatorDeliveryEngine(deps: {
       if (!human) {
         return { decision: reg.entities.length ? "undeliverable:no-default-person" : "undeliverable:no-registered-human", resolved: false, dispatched: false };
       }
-      const { cfg } = readConfig(deps.home);
+      const { cfg, problem } = readConfig(deps.home);
       // A local carrier remains visible; no new gateway decision belongs to a channel that cannot post.
       // Already-accepted decisions returned above retain gateway custody, even if readiness later changes.
       try {
         const readiness = await (deps.readiness?.(human) ?? resolveHumanDeliveryReadiness({
           human,
           config: cfg,
+          configProblem: problem,
           gatewayState: deps.gatewayState?.() ?? "unavailable",
           botToken: resolveSecret("SLACK_BOT_TOKEN", { envFile: cfg.secretsEnvFile ?? undefined }),
           home: deps.home,
