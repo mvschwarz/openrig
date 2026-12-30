@@ -119,8 +119,12 @@ test("the UI's config keeps the previews slot list Core writes from the environm
 
 test("a door can name its sign-in cookies (kept from every preview); anything but a short list of cookie names refuses to start", async (t) => {
   const dir = tmp("preview-door-cookies-"); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // Each door is the same fixed module; the names it returns are data in a JSON file beside it, never written into its code.
   const door = (cookies) => { const f = path.join(dir, `d${crypto.randomBytes(4).toString("hex")}.mjs`);
-    fs.writeFileSync(f, `export default () => ({ admission: { http() {}, upgrade() {} }, ${cookies === undefined ? "" : `cookies: ${JSON.stringify(cookies)}`} });`); fs.chmodSync(f, 0o644); return f; };
+    if (cookies !== undefined) fs.writeFileSync(`${f}.json`, JSON.stringify(cookies));
+    fs.writeFileSync(f, `import fs from "node:fs";
+const at = new URL(import.meta.url).pathname + ".json";
+export default () => ({ admission: { http() {}, upgrade() {} }, ...(fs.existsSync(at) ? { cookies: JSON.parse(fs.readFileSync(at, "utf8")) } : {}) });`); fs.chmodSync(f, 0o644); return f; };
   const check = (f) => f;
   assert.deepEqual((await loadDoor(door(["s", "__Host-sid"]), {}, { check })).cookies, ["s", "__Host-sid"]);
   assert.deepEqual((await loadDoor(door(undefined), {}, { check })).cookies, []);
