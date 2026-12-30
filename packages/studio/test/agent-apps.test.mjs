@@ -194,6 +194,14 @@ test("agent hooks: a socket that can't be made leaves the door alone in place, w
 
 // ---- the UI host ---------------------------------------------------------------------------------------------------------------
 async function freePort() { const s = net.createServer(); await new Promise((r) => s.listen(0, "127.0.0.1", r)); const p = s.address().port; await new Promise((r) => s.close(r)); return p; }
+/** A loopback port held until free(): two held at once are two ports, and no other listen(0) draws one meanwhile. A port freed at once
+ *  could come back from the next freePort(), or from a server started before it was bound. */
+async function heldPort(t) {
+  const s = net.createServer(); await new Promise((r) => s.listen(0, "127.0.0.1", r));
+  let open = true; const free = () => (open ? (open = false, new Promise((r) => s.close(r))) : Promise.resolve());
+  t.after(free);
+  return { port: s.address().port, free };
+}
 /** Core, invented: one rig with one live agent. */
 async function fakeDaemon(t) {
   const s = http.createServer((req, res) => {
@@ -224,15 +232,15 @@ async function hostWorld(t, { agentSocket = true, tcpDoor = false, funnel = unde
   // tcpDoor: the runtime's TCP listener behind a door, which turns away a request with no person's credentials (as the door module does).
   const tcpRuntime = tcpDoor ? http.createServer((req, res) => { tcpSeen.push({ url: req.url, method: req.method }); req.resume(); res.writeHead(302, { location: "/.openrig/signin" }); res.end(); }) : recorder(tcpSeen); await new Promise((r) => tcpRuntime.listen(0, "127.0.0.1", r)); t.after(() => { tcpRuntime.closeAllConnections?.(); tcpRuntime.close(); });
   if (agentSocket) { const s = recorder(sockSeen); await new Promise((r) => s.listen(agentSock, r)); t.after(() => { s.closeAllConnections?.(); s.close(); }); }
-  const [port, agentPort] = [await freePort(), await freePort()];
+  const ingress = await heldPort(t), agent = await heldPort(t), port = ingress.port, agentPort = agent.port;
   const cfg = { port, origins: [], daemon: await fakeDaemon(t), bearer: "", workspace: "W", owner: { name: "Owner" }, writes: false, appsRoot: null, roots: {},
     door: doorFile(), localSocket: localSock, agentPort, daemonKey: DAEMON_KEY, sdkRuntime: `http://127.0.0.1:${tcpRuntime.address().port}`,
     ...(agentSocket ? { agentAppsSocket: agentSock } : {}), ...(funnel ? { funnel } : {}), apps: [{ id: "notes", frame: "/surfaces/notes.html" }] };
   const h = await createHost(cfg); t.after(() => h.close());
   const serve = (mark, listen) => { const s = http.createServer((req, res) => { mark(req); return h(req, res); }); s.on("upgrade", (req, socket, head) => { mark(req); return h.upgrade(req, socket, head); }); return new Promise((r) => { listen(s, r); t.after(() => { s.closeAllConnections?.(); s.close(); }); }); };
-  await serve((req) => { req.openrigLocal = true; }, (s, r) => s.listen(port, "127.0.0.1", r));
+  await ingress.free(); await serve((req) => { req.openrigLocal = true; }, (s, r) => s.listen(port, "127.0.0.1", r));
   await serve((req) => { req.openrigLocal = true; req.openrigLocalSocket = true; }, (s, r) => s.listen(localSock, r));
-  await serve((req) => { req.openrigAgentListener = true; }, (s, r) => s.listen(agentPort, "127.0.0.1", r));
+  await agent.free(); await serve((req) => { req.openrigAgentListener = true; }, (s, r) => s.listen(agentPort, "127.0.0.1", r));
   return { cfg, localSock, agentSock, tcpSeen, sockSeen, host: { host: `127.0.0.1:${port}` } };
 }
 
