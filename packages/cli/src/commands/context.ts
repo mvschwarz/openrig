@@ -716,7 +716,7 @@ Examples:
             throw new Error(res.data?.message ?? res.data?.error ?? `Daemon returned HTTP ${res.status} for resolve-address`);
           }
           if (opts.json) console.log(JSON.stringify(res.data, null, 2));
-          else console.log(res.data.text);
+          else process.stdout.write(res.data.text ?? "");
           return;
         }
         let entry: ContextPackEntryWire;
@@ -753,7 +753,7 @@ Examples:
           console.error(`Warning: ${bundle.missingFiles.length} file(s) referenced by manifest are missing on disk.`);
           for (const m of bundle.missingFiles) console.error(`  - ${m.path} (role: ${m.role})`);
         }
-        console.log(bundle.bundleText);
+        process.stdout.write(bundle.bundleText);
       } catch (err) {
         console.error((err as Error).message);
         process.exitCode = 1;
