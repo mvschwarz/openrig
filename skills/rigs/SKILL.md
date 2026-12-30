@@ -87,7 +87,8 @@ has the cases.
    that for <agent> from now on, so it doesn't ask again in a new conversation?" On their yes, keep it for that seat with
    `rig seat set-permissions <seat> --rules <file> --reason='<why>'`, scoped exactly as they said it (from the seat's next launch or
    resume). `--rules` replaces the seat's saved rules, so put its current allow, ask and deny entries in `<file>`
-   with the new one (its spec's `claude_permissions`, or the rules last recorded with this command).
+   with the new one: `rig export <its rig> -o <a new file>` writes them as that seat's `claude_permissions`
+   (none there means none are saved), and its authored spec can be out of date.
    Their "commit it" covers adding that change's files and committing them: decide the `git add` and the
    `git commit` prompts for that change under it, not other files or a push.
    *Commit author:* whenever they give one (to a seat's question, to the operator, or one you asked for), and
