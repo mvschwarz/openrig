@@ -1476,7 +1476,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const lineOf = (/** @type {any[]} */ items) => {
       const { notes } = viewState(d.viewKey);
       const justDecided = [...notes.entries()].filter(([id, n]) => (n.outcome === "recorded" || n.outcome === "already") && n.layer === r.layer && !items.some((i) => keyOf(i) === id));
-      const lastDone = justDecided.filter(([, n]) => typeof n.at === "number").sort((a, b) => b[1].at - a[1].at)[0]?.[1] ?? null;
+      const lastDoneE = justDecided.filter(([, n]) => typeof n.at === "number").sort((a, b) => b[1].at - a[1].at)[0] ?? null, lastDone = lastDoneE?.[1] ?? null;
       const mine = (/** @type {string} */ k) => (notes.get(k)?.layer === r.layer ? notes.get(k) : null);
       const lastSaved = mine("saved:last"), lastDeclined = mine("declined:last"), lastUpdate = mine("update:last");
       const newest = [lastDone ? ["done", lastDone.at] : null, lastSaved ? ["saved", lastSaved.at] : null, lastDeclined ? ["declined", lastDeclined.at] : null, lastUpdate ? ["update", lastUpdate.at] : null]
@@ -1486,7 +1486,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         : newest === "declined" && lastDeclined ? html`<p class="nd-done" role="status" data-declined-line><span class="chip">${NWORDS.declined}</span> <b>${lastDeclined.title || "(no summary)"}</b>. ${lastDeclined.words}</p>`
         : newest === "update" && lastUpdate ? html`<p class="nd-done" role="status" data-update-line>${(lastUpdate.hidden ? NWORDS.hidden : NWORDS.acknowledged)(lastUpdate.title || "(no summary)")}</p>`
         : newest === "done" && lastDone ? answeredLine(lastDone, ctx) : nothing;
-      return { justDecided, line };
+      return { justDecided, line, doneId: newest === "done" && lastDoneE ? lastDoneE[0] : null };
     };
     // This page enters itself again (the next card opens, or the list is read again after a move): the line goes with it (carried).
     const reenter = (/** @type {string} */ url) => { carried = { layer: r.layer, line: lineOf(lists().items).line }; ctx.go(url, { replace: true }); };
@@ -1506,7 +1506,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         r.layer === "decided" && d.answeredForBounded && "Some older answers you gave for others aren’t shown here.",
         r.layer === "decided" && d.conversationUnread && NWORDS.conversationUnread, r.layer === "current" && teamsElsewhere(d, paired) && (machinesMissed(d, paired).length ? NWORDS.teamsOn(machinesMissed(d, paired)) : NWORDS.teamsElsewhere), r.layer === "decided" && d.conversationBounded && NWORDS.conversationBounded, d.referencesKnown === false && "Some references aren't available right now.", ...(d.notices ?? [])].filter(Boolean);
       // An item just answered here has left the list (lists()); the newest one's line is drawn above it.
-      const { justDecided, line: doneLine } = lineOf(items);
+      const { justDecided, line: doneLine, doneId } = lineOf(items);
       const q = String(r.q ?? "").trim();
       if (q && !lists().shown.length && otherView.q !== q) void lookElsewhere(q);
       // Its card has left the list, so only Check is there: its line says to press Check (NOT_SAVED_GONE), not Decide.
@@ -1514,6 +1514,12 @@ export default /** @satisfies {import("../../types").Place} */ ({
         .map(([id, n]) => /** @type {[string, any]} */ ([id, n.why === NOT_SAVED ? { ...n, why: NOT_SAVED_GONE } : n]));
       const notSent = [...notes.entries()].filter(([id, n]) => n.answerNotSent === true && n.layer === r.layer && inStream(n) && !items.some((i) => keyOf(i) === id));
       const elsewhere = [...notes.entries()].filter(([id, n]) => n.outcome === "elsewhere" && n.layer === r.layer && inStream(n) && !items.some((i) => keyOf(i) === id));
+      // Words kept apart for a card that has left the list on a read (answered or closed in another session) and that no receipt here draws:
+      // still shown under its title, with Copy and Dismiss, until dismissed or sent again and landed.
+      const receiptIds = new Set([...notSent, ...elsewhere].map(([id]) => id).concat(doneId ? [doneId] : []));
+      const keptGone = [...notes.entries()].filter(([id, v]) => id.startsWith("off:") && Array.isArray(v) && v.length)
+        .map(([id, v]) => /** @type {[string, any[], any]} */ ([id.slice(4), v, notes.get(`offOf:${id.slice(4)}`)]))
+        .filter(([k, , m]) => m && m.layer === r.layer && inStream(m) && !items.some((i) => keyOf(i) === k) && !receiptIds.has(k));
       // Never under a find notice (refMiss, e.g. a Press link's card not in the list yet): one line says where it stands.
       const lost = r.open && !refMiss && !justDecided.length && notes.get("saved:last")?.key !== r.open && notes.get("declined:last")?.key !== r.open && notes.get("update:last")?.key !== r.open && !unconfirmed.some(([id]) => id === r.open) && !notSent.some(([id]) => id === r.open) && !elsewhere.some(([id]) => id === r.open) && !d.items.some((i) => keyOf(i) === r.open) ? (viewsUnread || incompleteRead(d)
         // Any read that may be missing it (another machine unread, a partial or bounded list, items that couldn't be read, or a stale list
@@ -1544,6 +1550,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         held.size ? html`<div class="nd-heldbar"><button class="nd-held" type="button" data-showheld>${trusted(icon("move-up", { size: 13 }))}${NWORDS.held(held.size)}</button></div>` : nothing}<div class="feed${opened && shown.includes(opened) ? " focus" : ""}">${
         keyed(unconfirmed, ([id]) => id, ([id, n]) => html`<article class="ask-card"><div class="hd"><div><b>${n.title ?? "(no summary)"}</b><p class="warn" role="status">${n.why} <button class="or-link" type="button" data-check=${id}>Check</button></p></div></div></article>`)}${
         keyed(elsewhere, ([id]) => id, ([, n]) => elsewhereCard(n))}${
+        keyed(keptGone, ([k]) => `kept:${k}`, ([k, off, m]) => html`<article class="ask-card" data-kept-gone=${k}><div class="hd"><div><b>${m.title ?? "(no summary)"}</b>${wordsOffHtml(off, k)}</div></div></article>`)}${
         keyed(notSent, ([id]) => id, ([, n]) => html`<article class="ask-card" data-not-sent><div class="hd"><div><b>${n.title ?? "(no summary)"}</b>${n.outcome === "ended" ? endedLine(n, ctx) : html`<p class="warn" role="status">${n.why}</p>`}${n.typed ? html`<blockquote class="nd-unsent">${n.typed}</blockquote><button class="or-link" type="button" data-copy=${n.typed}>${NWORDS.copyAnswer}</button>` : nothing}${wordsOffHtml(n.wordsOff)}</div></div></article>`)}${
         trusted(windowLine(d.window))}${   // the shared words; a [data-window] click keeps the window in the URL
         page.length ? (r.layer === "current" ? waitingGroups(page, { streams: [...(d.workstreams ?? []), ...(d.unregistered ?? []).map((/** @type {any} */ u) => ({ id: u.id, name: u.id }))], chosen: r.stream }) : [[null, page]]).map(([head, xs]) => html`${head ? html`<h3 class="nd-grouph" data-needs-group>${head} · ${xs.length}</h3>` : nothing}${
@@ -1911,6 +1918,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // They're kept in this browser too (writeKept), so a reload keeps them, until the person dismisses them.
       const keepOff = (/** @type {Array<{ text: string, sure: boolean, edited?: boolean }>} */ off) => {
         if (off.length) notes.set(`off:${keyOf(i)}`, off); else notes.delete(`off:${keyOf(i)}`);
+        // Whose they are: if the card leaves the list on a later read (answered in another session, say), they're still drawn, as a receipt.
+        if (off.length) notes.set(`offOf:${keyOf(i)}`, { id: i.id, machine: i.machine, title: i.title, layer: r.layer, workstream: i.workstream, alsoIn: i.alsoIn }); else notes.delete(`offOf:${keyOf(i)}`);
         writeKept(i, off); };
       { const k = keyOf(i), n = notes.get(k);
         const off = [...(notes.get(`off:${k}`) ?? [])].filter((w) => !(wordsLanded && w.text === sentWithPick));
@@ -2125,8 +2134,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       }
       // Undo on a held answer (an open card's A): nothing is sent, and the card is as it was, its head focused.
       // Kept words the person is done with: they go from the card and this browser.
-      if (ds.keptDismiss) { const it = find(ds.keptDismiss), off = (/** @type {any[]} */ (notes.get(`off:${ds.keptDismiss}`) ?? [])).filter((w) => w.text !== ds.keptText);
-        if (off.length) notes.set(`off:${ds.keptDismiss}`, off); else notes.delete(`off:${ds.keptDismiss}`); if (it) writeKept(it, off); draw(); return; }
+      if (ds.keptDismiss) { const it = find(ds.keptDismiss) ?? notes.get(`offOf:${ds.keptDismiss}`), off = (/** @type {any[]} */ (notes.get(`off:${ds.keptDismiss}`) ?? [])).filter((w) => w.text !== ds.keptText);
+        if (off.length) notes.set(`off:${ds.keptDismiss}`, off); else { notes.delete(`off:${ds.keptDismiss}`); notes.delete(`offOf:${ds.keptDismiss}`); } if (it) writeKept(it, off); draw(); return; }
       if (ds.undo) { if (unhold(ds.undo)) { pressing.delete(ds.undo); pressWith.delete(ds.undo); draw(); /** @type {HTMLElement | null | undefined} */ (el.querySelector?.(`[data-open="${CSS.escape(ds.undo)}"]`))?.focus?.(); } return; }
       // A closed card's option: one click answers, as a one-time answer. When the card holds the person's words, the option opens the
       // card instead (the words show, and go with a press there): never an answer that leaves them behind.

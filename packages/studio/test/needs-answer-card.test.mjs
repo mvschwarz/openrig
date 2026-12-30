@@ -471,7 +471,7 @@ test("the receipt names each pick by its own question's option, when two questio
 
 // A pick with words on a card with more questions open: the reply is partial (the item stays open). What Core holds for the words'
 // question says whether the words landed (a current server keeps "Label: words"), and the box is cleared only for words that went.
-async function partialWithWords(viewKey, reply, { typedMeanwhile = null, thenAnswer = null, title = null, proposal = null, rename = null, reloadAs = null } = {}) {
+async function partialWithWords(viewKey, reply, { typedMeanwhile = null, thenAnswer = null, title = null, proposal = null, rename = null, reloadAs = null, leaves = false } = {}) {
   const it = itemOf(viewKey, { ...(title ? { title } : {}), ask: { intent: "decision", questions: [q1, q2], answers: {}, ...(proposal ? { proposal } : {}) } });
   const box = { value: "Only after the review.", focus() {} };
   const e = fakeEl({ innerHTML: "", listeners: {}, contains: () => true, querySelectorAll: () => [], addEventListener(t, fn) { this.listeners[t] = fn; },
@@ -493,8 +493,17 @@ async function partialWithWords(viewKey, reply, { typedMeanwhile = null, thenAns
   for (let n = 0; n < 20; n++) await new Promise((r) => setImmediate(r));
   if (typedMeanwhile !== null) { box.value = typedMeanwhile; e.listeners.input({ target: { closest: (s) => (s === "textarea[data-own]" ? Object.assign(box, { dataset: { own: it.id } }) : null) } }); }
   land(reply(it)); await sent;
+  // leaves: the next read no longer lists the card (answered or closed in another session).
+  if (leaves) listed = [];
   await needs.main(e, route, ctx, signal);
   const between = e.innerHTML;
+  let goneDismissed = "", goneKeptAfter = null;
+  if (leaves) {
+    // Dismiss, with the rendered button's own values, after the card has left the list: the words go from the page and from this browser.
+    const btn = /<button[^>]*data-kept-dismiss="([^"]*)" data-kept-text="([^"]*)"/.exec(between);
+    if (btn) await e.listeners.click({ target: { closest: () => ({ disabled: false, textContent: "", setAttribute() {}, dataset: { keptDismiss: btn[1].replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&"), keptText: btn[2].replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&") } }) } });
+    await needs.main(e, route, ctx, signal); goneDismissed = e.innerHTML; goneKeptAfter = needsPage.readKept?.(it) ?? null;
+  }
   // A reload: a new page (its own view state) over the same browser's storage, the item as Core holds it now.
   let reloaded = "", dismissed = "", keptAfter = null;
   if (reloadAs) { const r2 = el(), now = reply(it).item, c2 = { ...ctxOf(reloadAs, [now], null), api: async () => ({ ...body(reloadAs, [now]), wordsWithPicks: true }) };
@@ -519,7 +528,7 @@ async function partialWithWords(viewKey, reply, { typedMeanwhile = null, thenAns
   }
   const draft = readDraft(it);
   if (was === undefined) delete globalThis.localStorage; else globalThis.localStorage = was;
-  return { html: e.innerHTML, between, reloaded, dismissed, keptAfter, posts, it, box: draft?.text ?? "" };
+  return { html: e.innerHTML, between, reloaded, dismissed, keptAfter, goneDismissed, goneKeptAfter, posts, it, box: draft?.text ?? "" };
 }
 const WORDS2 = "Only after the review.";
 
@@ -589,6 +598,19 @@ test("words typed while an answer that closes the ask is on its way go on its re
   // Words that went with the answer aren't repeated as unsent.
   const same = await partialWithWords("ask-closing-same", closes);
   assert.ok(!same.html.includes(ANSWER_WORDS.wordsEdited), "nothing typed meanwhile: no note");
+});
+
+test("words that didn't go stay shown, with Copy and Dismiss, when a later read no longer lists their card (answered in another session)", async () => {
+  const dropped = (it) => ({ ok: true, outcome: "recorded", item: { ...it, ask: { ...it.ask, answers: { q1: "yes" } } } });
+  const r = await partialWithWords("ask-partial-gone", dropped, { leaves: true });
+  assert.ok(!/data-own=/.test(r.between), "the card itself has left the list");
+  assert.match(r.between, /data-kept-gone="ask-partial-gone"/, "its words are drawn on their own");
+  assert.match(r.between, /<b>Plan ask-partial-gone<\/b>/, "under the card's title");
+  assert.ok(r.between.includes(ANSWER_WORDS.wordsDropped), "saying they didn't go");
+  assert.match(r.between, /data-copy="Only after the review\.">/, "with Copy");
+  assert.match(r.between, /data-kept-dismiss="ask-partial-gone"/, "and Dismiss");
+  assert.ok(!/data-kept-gone=/.test(r.goneDismissed) && !/data-copy="Only after the review\.">/.test(r.goneDismissed), "Dismiss takes them off the page");
+  assert.deepEqual(r.goneKeptAfter, [], "and out of this browser");
 });
 
 const droppedQ1 = (it) => ({ ok: true, outcome: "recorded", item: { ...it, ask: { ...it.ask, answers: { q1: "yes" } } } });
