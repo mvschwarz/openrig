@@ -15,6 +15,8 @@ sends that participant runs on your seat, under your accounts, and the result go
   machine's id, its location. For example, the seat `dev-lead@acme` on the machine `host-1a2b3c4d` is
   `dev-lead@acme@host-1a2b3c4d`. It's the same address `rig send` uses for that seat from another machine, so there's
   no second name to choose. `@<network id>` is added only to leave a network, and crossing networks isn't supported yet.
+  The form from before 0.8.2, `@n-<network id or handle>`, is retired: an address that still uses it is refused, and the
+  words say it's the old form and name `@<network id>`, the form to use.
 - **The name rule:** a seat's name on a network has exactly one dash, between its pod and its member, and each of those
   is lowercase letters and digits only. Its rig is letters, digits, dashes and underscores. A seat that breaks the rule
   can't join; `connect` says which part breaks it. Renaming that part in its rig spec and launching the rig again makes
@@ -26,8 +28,10 @@ sends that participant runs on your seat, under your accounts, and the result go
   show it as waiting for the hub's ids, and it takes and sends no work. Through the account, the account's answer gives
   them. With `--hub`, the connector learns them from the hub's first team read.
 - **Held seats:** a seat connected before 0.8.2 whose name breaks the rule is held. Its binding, connection, work and
-  history are kept, it takes no network work, and `rig network status` shows why. Renaming it in its rig spec, then
-  `rig down` and `rig up`, makes a new seat on a new node, with no binding. Carry the held binding to it:
+  history are kept, it takes no network work, and `rig network status` shows why. The same holds for a seat whose name
+  stops keeping the rule later, for example one attached again under another session name; a request is checked when
+  it's recorded and again right before it goes to the hub, so one that's already recorded waits. Renaming it in its rig
+  spec, then `rig down` and `rig up`, makes a new seat on a new node, with no binding. Carry the held binding to it:
 
   ```bash
   rig network connect <new seat> --binding <held binding id>
@@ -231,6 +235,25 @@ rig network unenroll <network>
   binding with the same remedy.
 - To join that network again, enroll with a new code from its page.
 
+### Invite a person to the network
+
+```bash
+rig network invite "<their name>" [--agent <kind>] [--network <network>] [--id <invitation-id>]
+```
+
+`invite` asks the account for an invitation to this computer's network, from the person who enrolled it, and prints a link.
+- OpenRig never mails it: give the person the link yourself. Opening it accepts nothing. They sign in, see what joining
+  means, and choose Join, which makes them a member of the network.
+- `--agent` names the agent they'll bring: `claude`, `chatgpt`, `gemini`, `grok`, `mistral`, `claude-code` or `codex`.
+  After joining, they go straight to connecting it.
+- The link works once and lasts 7 days. Cancel or resend it on the network's People page.
+- `--id` is your own id for the invitation. The same id gives the same link again. Left out, `invite` makes a new one
+  and prints it, also when the request fails, in a command that asks for the same invitation again. An id whose
+  invitation was used, cancelled or has expired says so, and gives no link.
+- The account refuses an invitation when the person who enrolled this computer is no longer in the network, or when
+  the network already has 25 invitations waiting. It says which.
+- With several enrollments, `--network` chooses one, as for `connect`.
+
 ## Connect with a hub URL and a token
 
 ```bash
@@ -239,6 +262,17 @@ rig network connect <seat> --hub <url> --as <pod-seat@rig@location> --token-file
 
 - `--as` is the address the hub assigned the participant, and the token file holds its bearer. It must be the seat's
   own name at this machine's id; any other address is refused, with the one it should be.
+- `connect` checks the URL as the binding does first: plain http without `--allow-http` is refused before anything is
+  sent, so the token never goes to it. Then it contacts the hub once and saves the binding, whatever that contact found.
+  When the contact didn't go as a hub's does, `connect` says the binding is saved but not connected, and gives the exact
+  problem:
+  - the hub couldn't be reached right then, answered with a server error, or asked to wait (408 or 429). The connector
+    keeps trying.
+  - the answer wasn't a hub's first answer: a redirect, a 4xx other than 408 or 429, an answer without MCP (a web page,
+    say), an MCP error (which `connect` quotes), or no `rig_team`. Check the URL with whoever runs the network.
+  - the hub refused the token. Ask for a new one.
+  To correct a wrong URL or token, run `rig network disconnect <seat>` and connect again. `rig network status` shows
+  whether the binding connects.
 - The binding waits for the hub's ids (see Addresses and connections) until the connector's first pass reads them.
 - The binding follows the seat's node, so a relaunched seat keeps it. A rename in the rig spec makes a new node, so a
   new seat with no binding.
@@ -265,9 +299,11 @@ how to ask the network for help, and the network owner's guidance for sharing ou
 hub offers it. A hub that doesn't offer that guidance is said in the notice. Each request the connector brings the seat
 then names the notice, and `rig whoami` names it too, so the seat can read it again.
 
-- **A retry, a restart or the owner's Reconnect gives nothing again;** a later binding, another connection or another
-  network gets its own notice. So does the seat a binding is carried to (`rig network connect <new seat> --binding <id>`):
-  it's a new seat at a new address, which hasn't been given them. The old seat's notice stays where it was.
+- **A retry, a restart, a rename or the owner's Reconnect gives nothing again;** a later binding, another connection or
+  another network gets its own notice.
+- **A binding carried to another seat** (`rig network connect <seat> --binding <id>`) gives that seat its own notice on
+  its next pass, then closes the one it gave the seat it left, with a note naming the new one. That old notice was
+  addressed to the old seat's name, so a later seat that takes the name doesn't find it beside its own.
 - **When a binding ends, its open notice is closed** as canceled, with a note that its connection ended: on
   `rig network disconnect`, when the hub refuses a hub-URL binding's key, or when the account can't keep the seat. A
   later binding for the seat gets its own notice, on the same connection too. A binding waiting for its owner's
@@ -510,7 +546,10 @@ agent that takes the address later never receives it:
   being reached still stops it.
 - **The local item's text shows the hub URL with its query and fragment hidden,** as `rig network status` does, since either
   can carry a credential.
-- **What `request` returns:** the local item, the hub item, its continuation id when recorded, and a state.
+- **What `request` returns:** the local item, the hub item, its continuation id when recorded, and a state. `--json` adds
+  `localState`, the local item's state as recorded now (`done`, `failed` or `canceled` once the request has closed), and,
+  when the continuation was handed on (a carry hands a released one to the seat the binding moved to),
+  `continuationSuccessorQitemId`, the task to resume from now. The printed words say the same.
   - `sent`: the hub confirmed the item.
   - `unknown`: the create timed out or its answer was lost. The connector looks for the hub item by its id on its next
     pass, and creates it there under the same id if it's missing.
@@ -533,7 +572,9 @@ never creates it again from its old peer name:
 - **Can't be read:** its outcome is unknown, and it's checked again by the same id.
 - **Not found, and never confirmed:** no confirmation was recorded and the hub has no item under the saved id. That
   doesn't prove nobody received it, but its recipient can't be confirmed, so it's held and never sent again from here.
-  Its words say what works:
+  This is also what happens to a request made on 0.8.1 after its hub was updated, which never reached the hub: after the
+  upgrade it isn't replayed. The words go, whole, on the request item and on its waiting task (the continuation), which
+  stays blocked on the request until the person acts. Its words say what works:
   - **Send the work as a new, separate request,** with a new id, to a current full address:
     `rig network request <binding> <pod-seat@rig@location> --id <new-request-id> --body-file <file>`. Retries of that
     request keep its new id. The held request's own id doesn't send it: with another address it's refused
@@ -595,7 +636,10 @@ close before dispatch can mean nothing was sent. A missing result is unknown, no
 Disconnected, revoked or unreadable hub requests remain open and unknown.
 
 The task belongs to the bound local seat recorded when the request was made, even if a different caller selected
-that binding. Ordinary handover at the same address keeps it; a later rename or pod move does not readdress it.
+that binding. Ordinary handover at the same address keeps it; a later rename or pod move does not readdress it. Carrying
+the binding to the seat a rename made takes the task there. A task still blocked while its request is unsettled moves
+in place and keeps its id, so a retry still names it as `continuationQitemId`. Any other is handed on to a new task at
+that seat, and a retry names that new task as `continuationSuccessorQitemId`.
 Existing stop, standby, input and capacity rules still govern delivery. An external MCP conversation is not
 promised a wake.
 

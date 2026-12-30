@@ -14,6 +14,7 @@ import { existsSync, renameSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { displayLine, displayText } from "../text-cut.js";
 import { resolveRigRepresentativeNodeId } from "../queue-owner.js";
+import { cleanHubText, withoutToken } from "./hub-client.js";
 import { NetworkBindingError, readPrivateToken, seatGone, writePrivateToken, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
 import { hubDeadline } from "./hub-deadline.js";
 
@@ -326,6 +327,19 @@ export interface MessageSide {
 }
 /** One direct message between two of the network's agents, as the account answers it. */
 export interface AgentMessage { id: string; at: string; from: MessageSide; to: MessageSide; text: { text: string; truncated: boolean }; thread?: string }
+/** An invitation made from this computer (`rig network invite`): the link to give the person, or what happened to an earlier
+ *  invitation with the same id (state other than invited, no link, and the account's words). */
+export interface NetworkInvitation {
+  enrollment: string; network: EnrolledNetwork | null; state: "invited" | "joined" | "removed" | "changed" | "expired";
+  link: string | null; member: string | null; expiresAt: string | null; agent: string; already: boolean; message: string | null;
+}
+/** The agent kinds an invitation may name, as the account takes them. */
+export const INVITE_AGENTS: readonly string[] = Object.freeze(["claude", "chatgpt", "gemini", "grok", "mistral", "claude-code", "codex"]);
+/** Characters a terminal acts on: C0 controls and DEL, C1 controls, and the direction marks and isolates (ALM, LRM, RLM, LRE-RLO, LRI-PDI). */
+const TERMINAL_ACTS = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
+/** An invitation's expiry as the account sends it: an ISO 8601 time. */
+const INVITE_EXPIRY = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})$/;
+const INVITE_OP_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 /** A read of one agent's direct messages: the enrollment it went through, and the messages, or why there are none to show. */
 export interface NetworkMessages {
   enrollment: string; network: EnrolledNetwork | null;
@@ -987,6 +1001,61 @@ export class NetworkInstallationStore {
     return none("unavailable");
   }
 
+  /** An invitation to the enrollment's network for the person who enrolled this computer (POST /api/connector/invite), with
+   *  this installation's key: a link only, which OpenRig never mails. The invited person opens it, signs in and chooses Join
+   *  themselves; the link accepts nothing on its own. `name` is the person's name as the network will show it; `opId` the caller's
+   *  own id for this invitation, which returns the same one when it's sent again; `agent` optionally the kind of agent they'll
+   *  bring (their join then lands on connecting it). `ref` names the enrollment as unenroll's does; with one enrollment it may be
+   *  left out. The account's refusal comes back in its own words. */
+  async invite(ref: unknown, input: { name?: unknown; opId?: unknown; agent?: unknown }): Promise<NetworkInvitation> {
+    const name = typeof input.name === "string" ? input.name.replace(/[\u0000-\u001f\u007f]/g, "").trim() : "";
+    if (!name || name.length > 80) throw new NetworkBindingError("invalid_name", "Give the person's name, up to 80 characters.");
+    const opId = typeof input.opId === "string" ? input.opId : "";
+    if (!INVITE_OP_ID.test(opId)) throw new NetworkBindingError("invalid_op_id", "The invitation's id is 1-128 letters, digits or . _ : -.");
+    const agent = input.agent === undefined || input.agent === null || input.agent === "" ? "" : String(input.agent);
+    if (agent && !INVITE_AGENTS.includes(agent)) throw new NetworkBindingError("invalid_agent", `Name their agent as one of: ${INVITE_AGENTS.join(", ")}.`);
+    const all = this.list();
+    if (all.length === 0) throw new NetworkBindingError("not_enrolled", "This OpenRig isn't enrolled in a network yet: run rig network enroll first.", 404);
+    const how = "--network <network>";
+    const installation = typeof ref === "string" && ref.trim() ? this.select(ref, all, how)
+      : all.length === 1 ? all[0]! : this.selectionNeeded(all, how, `This OpenRig is enrolled in ${all.length} networks.`);
+    const key = readPrivateToken(networkInstallationKeyFile(this.home, installation.id),
+      (file) => `The installation key for ${installation.id} isn't at ${file}.`);
+    const answer = await this.call(installation.site, "POST", "/api/connector/invite", key,
+      { instance: this.instance(), name, op_id: opId, ...(agent ? { agent } : {}) }, this.deadline());
+    const body = (answer.body ?? {}) as Record<string, unknown>;
+    // The account's words reach a terminal through the hub's own cleaning (cleanHubText): words too long to check for the key are
+    // withheld whole before any matching runs (the account's answer is bounded only by the account); then any echo of the key this call
+    // sent and the site's hidden URL parts come out, terminal sequences and control characters go, and the key is checked again; only
+    // then the cut, so a cut can never keep part of the key.
+    const said = typeof body.message === "string" ? displayText(cleanHubText(body.message, key, installation.site), 300) : "";
+    // The link, the agent and the expiry reach a terminal as they are. A link with a character a terminal acts on (a control, a C1 control
+    // or a direction mark, which can move, clear, rewrite or reorder what the person sees) isn't shown at all, as stripping one would hand
+    // back a different link; every other printable character stays, so an internationalised link works as before. The agent is kept only
+    // as an agent kind, the expiry only as a plain time.
+    if (answer.status === 200 && body.state === "invited" && typeof body.link === "string" && TERMINAL_ACTS.test(body.link)) {
+      throw new NetworkBindingError("unavailable", "The account answered with an invitation link holding characters a terminal would act on, so it isn't shown. Ask for the same one again with the same invitation id; if it comes back the same way, cancel it on the network's People page and invite from there.", 503);
+    }
+    if (answer.status === 200 && body.state === "invited" && typeof body.link === "string" && openableInviteLink(body.link)) {
+      return { enrollment: installation.id, network: installation.network, state: "invited", link: body.link,
+        member: typeof body.member === "string" ? body.member : null,
+        expiresAt: typeof body.expiresAt === "string" && INVITE_EXPIRY.test(body.expiresAt) ? body.expiresAt : null,
+        agent: typeof body.agent === "string" && INVITE_AGENTS.includes(body.agent) ? body.agent : agent, already: body.already === true, message: null };
+    }
+    // The same op_id was used before, and that invitation has moved on: said, with no link.
+    if (answer.status === 200 && typeof body.state === "string" && ["joined", "removed", "changed", "expired"].includes(body.state)) {
+      return { enrollment: installation.id, network: installation.network, state: body.state as NetworkInvitation["state"], link: null,
+        member: typeof body.member === "string" ? body.member : null, expiresAt: null, agent, already: true,
+        message: said || "That invitation id was used before. Use a new one to invite again." };
+    }
+    const code = errorCode(answer.body);
+    if (answer.status === 404 && !code) throw new NetworkBindingError("not_offered", "This network's account doesn't offer invitations from a computer yet. Invite from the network's People page instead.", 404);
+    if (answer.status === 401 || answer.status === 403) throw new NetworkBindingError(code ?? "refused", said || "The account refused this computer's key. Enroll again with a new code.", 409);
+    if (answer.status === 409) throw new NetworkBindingError(code ?? "refused", said || "The account refused the invitation.", 409);
+    if (answer.status === 400) throw new NetworkBindingError(code ?? "invalid", said || "The account couldn't read that invitation.", 400);
+    throw new NetworkBindingError("unavailable", said || "The account can't answer right now. Try again in a minute.", 503);
+  }
+
   /** The person's choice about sharing this machine's fleet inventory with one network: "on", "off", or "auto" for no
    *  choice, which shares it only on a network they own. `ref` names the enrollment as unenroll's does. */
   setInventorySharing(ref: unknown, sharing: unknown): NetworkInstallation {
@@ -1474,7 +1543,8 @@ export class NetworkInstallationStore {
       if (typeof cause === "string" && /redirect/i.test(cause)) {
         throw new NetworkBindingError("account_redirected", `The account at ${site} answered with a redirect, which isn't followed with the installation key. Use the site's own URL.`, 502);
       }
-      throw new NetworkBindingError("account_unavailable", `The account at ${site} couldn't be reached: ${(error as Error).message.slice(0, 200)}.`, 503);
+      // The error's words can echo what was sent: the key comes out before the cut, so the cut can't keep part of it.
+      throw new NetworkBindingError("account_unavailable", `The account at ${site} couldn't be reached: ${withoutToken(String((error as Error).message), key ?? "").slice(0, 200)}.`, 503);
     }
     let body: unknown = null;
     try { body = await res.json(); } catch (error) {
@@ -1580,4 +1650,17 @@ function validSite(raw: unknown, allowHttp: boolean): string {
     throw new NetworkBindingError("http_not_allowed", `${url.origin} is plain http, so the installation key and every participant's token would cross the network unencrypted, where they can be read. Use the site's https URL, or enroll again with --allow-http to accept that.`);
   }
   return url.origin + "/";
+}
+
+/** An invitation link the person can open: the account's join page (an http(s) URL whose path ends in /join, with its #t= token), that a
+ *  URL parser accepts as written, so a malformed one (a bad port, a broken host) is refused rather than printed. The link is returned as
+ *  the account gave it, so an internationalised host or path works as before. */
+export function openableInviteLink(link: string): boolean {
+  if (!/^https?:\/\/[^\s]+\/join#t=\S+$/.test(link)) return false;
+  try {
+    const url = new URL(link);
+    return (url.protocol === "https:" || url.protocol === "http:") && !!url.hostname && /\/join$/.test(url.pathname) && /^#t=./.test(url.hash);
+  } catch {
+    return false;
+  }
 }

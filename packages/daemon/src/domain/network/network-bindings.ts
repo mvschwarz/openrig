@@ -326,6 +326,19 @@ export class NetworkBindingStore {
     return { session, nodeId };
   }
 
+  /** A binding made with a hub URL and token, checked as create checks it, before anything is sent anywhere: the first contact
+   *  (routes/network.ts) runs only after this, so a URL the binding would refuse (plain http without allowHttp, say) never receives
+   *  the token. Returns the URL and token as create would store them. */
+  checkDirect(input: { session: unknown; hubUrl: unknown; hubSeat: unknown; token: unknown; allowHttp?: unknown; provider?: unknown; removal?: unknown }): { hubUrl: string; token: string } {
+    this.freeSeat(input.session);
+    const hubUrl = validHubUrl(input.hubUrl, input.allowHttp === true);
+    validHubSeat(input.hubSeat);
+    const token = validToken(input.token);
+    const provider = validProvider(input.provider);
+    if (validRemoval(input.removal) && !provider) throw new NetworkBindingError("invalid_removal", "A removal capability needs its provider metadata.");
+    return { hubUrl, token };
+  }
+
   /** `connection` and `network` are the hub's ids for the participant: the account answers them with the bearer. A binding
    *  made with a hub URL and token learns them from the hub's first `rig_team` answer (its `you`, read by the connector),
    *  and takes no work until then. One active binding per hub and connection. */
