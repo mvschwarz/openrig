@@ -482,6 +482,36 @@ describe("after QA: changed circumstances and a second person", () => {
     expect(JSON.stringify(posts[1])).toContain(String(record.body));
   });
 
+  it("a config file repaired in the middle of a release pass leaves an ask below the default threshold for the next pass", async () => {
+    const file = join(home, "slack-connector.json");
+    saveConfig({ ...DEFAULT_CONFIG, enabled: true, channel: "C-OWNER", secretsEnvFile: join(home, "slack.env"), minimumLevelThatPosts: "RECORD" }, home);
+    quietOn();
+    const row = await ask({ humanIntent: "update" });
+    db.prepare("UPDATE queue_transitions SET owner_notification_level = 'RECORD' WHERE qitem_id = ? AND owner_notification_level IS NOT NULL").run(row.qitemId);
+    const w = wire();
+    w.dispatcher.dispatch(OUTBOUND_OP, "person@external", toPayload(await alertFor(row)));
+    await settle();
+    const [job] = releaseJobs();
+    quiet.end("person", { endedBy: "t", now: new Date() });
+    const saved = readFileSync(file, "utf8");
+    writeFileSync(file, saved.replace(",", ""));
+    // The pass lists the alerts first, then reads the held rows: the repair lands in between.
+    const listTransitions = repo.listTransitions.bind(repo);
+    const repair = vi.spyOn(repo, "listTransitions").mockImplementation(((...args: Parameters<typeof listTransitions>) => {
+      writeFileSync(file, saved);
+      return listTransitions(...args);
+    }) as typeof repo.listTransitions);
+    const release = () => runQuietRelease({ queueRepo: repo, jobsRepo: new WatchdogJobsRepository(db), home, jobId: job!.jobId,
+      registry: { loadHumanRegistry: registry as never }, dispatch: (op, ref, payload, opts) => w.dispatcher.dispatch(op, ref, payload, opts as never) });
+    expect(await release()).toMatchObject({ state: "pending", released: 0, dispositions: 0, undecided: expect.stringContaining("is malformed: ") });
+    expect(repair).toHaveBeenCalled();
+    repair.mockRestore();
+
+    expect(await release()).toEqual({ state: "pending", released: 1, dispositions: 0 });
+    await settle();
+    expect(posts).toHaveLength(1);
+  });
+
   it("full flow: the real release fails to post, quiet comes back under a newer window, and the restart's replay posts nothing", async () => {
     quietOn();
     const row = await ask();

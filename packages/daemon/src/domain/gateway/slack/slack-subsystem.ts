@@ -1238,7 +1238,7 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
         entityId: (p.destinationSession ?? "").split("@")[0] ?? "",
         qitemId: p.qitemId,
         notificationKey: key,
-        ...(alertsForVerdict ? { alerts: alertsForVerdict } : {}),
+        ...(alertsForVerdict ? { alerts: alertsForVerdict, configProblem } : {}),
       });
       // A definite verdict is positive evidence: this is no longer the person's current ask, so it doesn't post. One whose
       // earlier attempt Slack couldn't rule out may already be posted: it's never recorded as not posted, and it stays in
