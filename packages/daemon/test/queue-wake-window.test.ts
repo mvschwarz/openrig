@@ -330,9 +330,9 @@ describe("a seat's queue wake window", () => {
     for (const id of [a, b]) expect(restarted.getById(id)!.lastNudgeResult).toBe("verified");
   });
 
-  // A queue wake never sent follows its seat to the current occupant. The two
-  // rows still go in their own sends, each to the seat's current occupant.
-  it("a seat relaunched or handed over while a window is open: each row's wake reaches the current occupant, in its own send", async () => {
+  // A queue wake never sent follows its seat to the current occupant: at its claim it takes that occupant's binding, so
+  // the earlier occupant's row joins the window's one send to the current occupant, and each row's wake goes once.
+  it("a seat relaunched or handed over while a window is open: each row's wake reaches the current occupant, together in the window's one send", async () => {
     windowSeconds(3);
     const nodeId = (db.prepare("SELECT id FROM nodes WHERE logical_id = 'writer'").get() as { id: string }).id;
     live = { nodeId, session: SEAT, occupant: "occupant-1", pane: "%1" };
@@ -342,16 +342,16 @@ describe("a seat's queue wake window", () => {
     const b = await row("b");
     expect(sends).toEqual([]);
     await advance(3000);
-    // The new occupant's row is woken on its own and lands; the earlier occupant's row, never sent, now reaches it too.
-    expect(repo.getById(b)!.lastNudgeResult).toBe("verified");
-    expect(wakeOf(b).state).toBe("delivered");
-    expect(sends.find((s) => s.outboxIds.includes(`wake-intent-${b}`))!.outboxIds).toEqual([`wake-intent-${b}`]);
-    expect(repo.getById(a)!.lastNudgeResult).toBe("verified");
-    expect(wakeOf(a).state).toBe("delivered");
-    expect(sends.find((s) => s.outboxIds.includes(`wake-intent-${a}`))!.outboxIds).toEqual([`wake-intent-${a}`]);
+    // Both rows land in one send to the current occupant; the earlier occupant's row, never sent, follows the seat.
+    expect(sends).toHaveLength(1);
+    expect([...sends[0]!.outboxIds].sort()).toEqual([`wake-intent-${a}`, `wake-intent-${b}`].sort());
+    for (const id of [a, b]) {
+      expect(repo.getById(id)!.lastNudgeResult).toBe("verified");
+      expect(wakeOf(id).state).toBe("delivered");
+    }
   });
 
-  it("a returned result correlated with an earlier row for the seat's old occupant: each wake goes in its own send, and both reach the current occupant", async () => {
+  it("a returned result correlated with an earlier row for the seat's old occupant: both wakes reach the current occupant in one send", async () => {
     windowSeconds(3);
     const nodeId = (db.prepare("SELECT id FROM nodes WHERE logical_id = 'writer'").get() as { id: string }).id;
     live = { nodeId, session: SEAT, occupant: "occupant-1", pane: "%1" };
@@ -363,11 +363,11 @@ describe("a seat's queue wake window", () => {
       db.prepare("UPDATE outbox_entries SET tags = ? WHERE outbox_id = ?").run(JSON.stringify(["queue:return:common"]), `wake-intent-${id}`);
     }
     await advance(3000);
-    expect(sends.map((s) => s.outboxIds)).toEqual([[`wake-intent-${a}`], [`wake-intent-${b}`]]);
+    // Never sent, the earlier occupant's wake takes the current occupant at its claim, so the result and its resume go as one.
+    expect(sends).toHaveLength(1);
+    expect([...sends[0]!.outboxIds].sort()).toEqual([`wake-intent-${a}`, `wake-intent-${b}`].sort());
     expect(repo.getById(b)!.lastNudgeResult).toBe("verified");
-    expect(wakeOf(b).state).toBe("delivered");
-    // Never sent, the earlier occupant's wake follows the seat.
-    expect(wakeOf(a).state).toBe("delivered");
+    for (const id of [a, b]) expect(wakeOf(id).state).toBe("delivered");
   });
 
   it("a recovery pass while a window is open leaves its rows to the window's one wake", async () => {

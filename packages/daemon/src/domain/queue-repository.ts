@@ -2884,6 +2884,25 @@ export class QueueRepository {
       if (!claim(candidate)) return [];
       const first = candidate; // Keep each member's pre-claim uncertainty.
       const intents = [first];
+      // The recipient this send goes to: the first member's binding after its claim (a never-sent wake takes the seat's
+      // current occupant there). The transport refuses a whole send if any member's binding differs, so each other member
+      // joins only when its own binding after its claim is the same. Otherwise its claim is undone (a savepoint) and it goes
+      // in its own send, as it was: a never-sent wake still goes once, and an attempted one keeps its own recipient.
+      const bindingOf = (id: string) => JSON.stringify(this.outbox!.getById(id)?.guardBinding ?? null);
+      const recipient = bindingOf(first.outboxId);
+      const mismatch = Symbol("binding differs");
+      const join = (entry: OutboxEntry): boolean => {
+        try {
+          this.db.transaction(() => {
+            if (!claim(entry)) throw mismatch;
+            if (bindingOf(entry.outboxId) !== recipient) { attempted.delete(entry.outboxId); throw mismatch; }
+          })();
+          return true;
+        } catch (error) {
+          if (error === mismatch) return false;
+          throw error;
+        }
+      };
       const correlation = first.tags?.find(tag => tag.startsWith("queue:return:"));
       // Group by outcome at the seat's current level: each member is admitted with its own source and urgency, and only
       // members with the first one's outcome (typed or held) go together. With no level (off, draft-aware), everything is
@@ -2899,10 +2918,9 @@ export class QueueRepository {
         const peers = this.db.prepare(WAKE_INTENT_GROUP_PEERS_SQL).all(first.destinationSession, correlation) as Array<{ outbox_id: string }>;
         for (const peer of peers) {
           const entry = this.outbox!.getById(peer.outbox_id)!;
-          // Only a wake for the same recipient, as with a window's members below.
-          if (JSON.stringify(entry.guardBinding ?? null) !== JSON.stringify(first.guardBinding ?? null)) continue;
+          // Only a wake for the same recipient, as with a window's members below: decided after its claim (join).
           if (outcome(entry) !== firstOutcome) continue;
-          if (actionable(entry) && claim(entry)) intents.push(entry);
+          if (actionable(entry) && join(entry)) intents.push(entry);
         }
       }
       // A wake window's other members join on the same terms: current, unclaimed, for the same recipient binding, and with
@@ -2913,10 +2931,10 @@ export class QueueRepository {
         if (!entry || entry.destinationSession !== first.destinationSession
           || !["pending", "failed", "indeterminate"].includes(entry.deliveryState)) continue;
         // Only a wake for the same recipient: the transport refuses a whole send if any member's recorded binding isn't
-        // the live one, so a member for another occupant goes in its own send, with its own outcome.
-        if (JSON.stringify(entry.guardBinding ?? null) !== JSON.stringify(first.guardBinding ?? null)) continue;
+        // the live one, so a member for another occupant goes in its own send, with its own outcome (join decides it
+        // after the member's claim, when a never-sent wake has taken the current occupant).
         if (!actionable(entry) || outcome(entry) !== firstOutcome) continue;
-        if (claim(entry)) intents.push(entry);
+        if (join(entry)) intents.push(entry);
       }
       return intents;
     })();
@@ -3479,8 +3497,11 @@ export class QueueRepository {
     // one seat's read at each reading, not the machine's.
     if (this.outbox && this.transport && this.db.prepare(seatPendingWakeCheckSql(addresses.length))
       .get(...addresses, WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX)) {
+      // Restore custody is checked again at each claim, as for a failed wake above: an earlier wake's send waits for the
+      // seat's lease, and a compaction's restore can begin meanwhile. Only that evidence holds a wake; it goes after.
       await this.drainPendingWakeIntents({ destinations: addresses,
-        eligible: (entry) => entry.deliveryState === "pending" && addresses.includes(entry.destinationSession) });
+        eligible: (entry) => entry.deliveryState === "pending" && addresses.includes(entry.destinationSession)
+          && ![sessionName, ...addresses].some(address => this.hasPendingPostCompactStage?.(address)) });
     }
   }
 
