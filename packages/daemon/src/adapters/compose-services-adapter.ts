@@ -169,14 +169,14 @@ export class ComposeServicesAdapter {
     }
   }
 
-  /** Get service statuses via docker compose ps --format json. */
+  /** Include containers that exited before the first status check. */
   async status(opts: {
     composeFile: string;
     projectName: string;
     profiles?: string[];
   }): Promise<ComposeStatusResult> {
     const args = this.baseArgs(opts.composeFile, opts.projectName, opts.profiles);
-    const cmd = `docker compose ${args} ps --format json 2>&1`;
+    const cmd = `docker compose ${args} ps --format json --all 2>&1`;
     try {
       const output = await this.exec(cmd);
       const parseInput = this.extractComposePsPayload(output);
@@ -392,7 +392,7 @@ export class ComposeServicesAdapter {
       name: String(obj["Service"] ?? obj["Name"] ?? ""),
       state: String(obj["State"] ?? ""),
       status: String(obj["Status"] ?? ""),
-      health: typeof obj["Health"] === "string" ? obj["Health"] : null,
+      health: typeof obj["Health"] === "string" && obj["Health"] ? obj["Health"] : null,
     };
   }
 }

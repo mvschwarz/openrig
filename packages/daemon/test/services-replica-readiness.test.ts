@@ -3,6 +3,20 @@ import { ComposeServicesAdapter } from "../src/adapters/compose-services-adapter
 import { evaluateWaitTargets } from "../src/domain/services-readiness.js";
 
 describe("Compose replica readiness", () => {
+  it("includes exited containers in status without treating old exits as live replicas", async () => {
+    const stopped = { Service: "db", State: "exited", Health: "", Status: "Exited (1)" };
+    const adapter = new ComposeServicesAdapter(async (cmd) => JSON.stringify(cmd.includes("--all") ? [stopped] : []));
+    const { services } = await adapter.status({ composeFile: "/owned/compose.yaml", projectName: "owned" });
+    expect(services).toEqual([{ name: "db", state: "exited", health: null, status: "Exited (1)" }]);
+
+    const targets = [{ service: "db", condition: "healthy" as const }];
+    const [failed] = await evaluateWaitTargets(targets, adapter, services);
+    expect(failed).toMatchObject({ status: "unhealthy", detail: "Service 'db' health: exited" });
+    const running = { name: "db", state: "running", health: "healthy", status: "Up" };
+    const [ready] = await evaluateWaitTargets(targets, adapter, [...services, running]);
+    expect(ready!.status).toBe("healthy");
+  });
+
   it.each([
     [["healthy", "healthy"], "healthy"],
     [["healthy", "unhealthy"], "unhealthy"],
