@@ -10,9 +10,10 @@ import { fileURLToPath } from "node:url";
 const skillRoot = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const restoreScript = path.join(skillRoot, "scripts", "restore-from-jsonl.mjs");
 // P6(C) injectable output-root: restore-from-jsonl.mjs decides where the packet goes (the seat's OPENRIG_COMPACTION_OUT_ROOT,
-// then the daemon's explicit OPENRIG_COMPACTION_PACKET_ROOT, then beside its restore maps in its launch project, then the OpenRig
-// home's folder), so this hook passes no --out. The hermetic env-var OPENRIG_COMPACTION_OUT_ROOT makes it per-run
-// isolated, so concurrent writers with the same injected clock + sessionId don't collide on the same
+// then the daemon's nondefault OPENRIG_COMPACTION_PACKET_ROOT, then beside its restore maps in its launch project, then the OpenRig
+// home's folder), so this hook passes no --out. A daemon handoff equal to the home default is ignored even if explicit,
+// for older-launch compatibility. The hermetic env-var OPENRIG_COMPACTION_OUT_ROOT makes it per-run isolated,
+// so concurrent writers with the same injected clock + sessionId don't collide on the same
 // `${sessionId}-${stamp}` dir. Mirrors the injectable-clock seam (OPENRIG_TEST_CLOCK_NOW).
 // The packet is built by a detached copy of this hook (--finish), so a large transcript can take as long as it needs. The
 // hook waits for it for 25 s by default, inside its own 30 s timeout (hooks/claude.json): a packet ready by then is

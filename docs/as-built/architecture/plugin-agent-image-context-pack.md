@@ -336,17 +336,19 @@ the project's ignored `.openrig/compaction/` area. A per-seat
 `compaction/post-compact-extra/<session>.md` is preferred over the global extra file, and an
 extra file that declares a different seat is refused before copying. The marker's packet
 path and its hold/release identity stay unchanged, including older pending packets.
+For private transcript/instruction contents, possible size and Docker/sync/archive exclusions,
+see [private Claude compaction files](../../reference/agent-startup-guide.md#private-claude-compaction-files).
 Configured relative extra paths resolve against the launch project before the seat check,
 reading copy and exact-file read grant are selected.
 Unchanged marker/extra snapshots are named by their content and reused on restore-request
 retries. A changed source gets a new immutable snapshot; an existing file is reused only
 when its complete contents match. Two seats keep their own filename prefixes.
 
-New packets default to `.openrig/compaction/packets/` in the launch project. An explicit
-`OPENRIG_COMPACTION_OUT_ROOT` or `--out` is preserved, without mirroring conversation text
-into the project. The seat's own output root wins over a daemon root, which launches pass
-separately in `OPENRIG_COMPACTION_PACKET_ROOT`. A value there equal to the home default is
-ignored for compatibility with older launches. Packet claims, release and opt-in limits follow each job's recorded
+New packets default to `.openrig/compaction/packets/` in the launch project. `--out` and the seat's
+own `OPENRIG_COMPACTION_OUT_ROOT` select a final root, without mirroring conversation text into
+the project. A daemon root is passed separately in `OPENRIG_COMPACTION_PACKET_ROOT` and used
+after the seat's value, except when it equals the home default: that value is ignored as a
+legacy default even if explicitly configured in the daemon. Packet claims, release and opt-in limits follow each job's recorded
 output directory, so they cover project-local packets too. Full shortened Claude restore
 and refocus hook text is also saved in `.openrig/compaction/`, with an exclusive filename
 and owner-only mode. Codex's saved hook text is unchanged.

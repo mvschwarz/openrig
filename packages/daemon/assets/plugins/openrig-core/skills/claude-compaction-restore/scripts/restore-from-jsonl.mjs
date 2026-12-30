@@ -32,7 +32,7 @@ function stripBinary(text) {
 // Where packets go without --out (the PreCompact hook gives none, so this is the one place it's decided). The folder is
 // created owner-only by writeOutputs:
 // 1. OPENRIG_COMPACTION_OUT_ROOT, the seat's explicit root;
-// 2. OPENRIG_COMPACTION_PACKET_ROOT, the daemon's explicit root (older home-default handoffs are ignored);
+// 2. OPENRIG_COMPACTION_PACKET_ROOT, the daemon's root, except a home-default value, even if explicitly configured;
 // 3. the launch project's ignored .openrig/compaction/packets, readable with Claude's working-directory read block;
 // 4. the OpenRig home's packet folder when the project is unavailable. Older pending packets keep their recorded paths.
 function defaultOutRoot(env = process.env) {
@@ -52,6 +52,7 @@ function homeOutRoot(env = process.env) {
 function daemonOutRoot(env = process.env) {
   const root = env.OPENRIG_COMPACTION_PACKET_ROOT;
   // Before project-local storage, every granted launch carried the home default here, including still-running seats.
+  // An explicit daemon value equal to that default is indistinguishable and is ignored too.
   return root && path.isAbsolute(root) && path.resolve(root) !== path.resolve(homeOutRoot(env)) ? root : null;
 }
 

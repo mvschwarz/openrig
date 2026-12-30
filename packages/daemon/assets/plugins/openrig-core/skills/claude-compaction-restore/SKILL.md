@@ -123,6 +123,10 @@ You are about to lose every connection you have built. Spend this turn making th
    folder instead: `<topology root>/rigs/<rig>/seats/<seat>/RESTORE-MAP-<UTC yyyymmdd-hhmm>.md`, where `<seat>` is the part
    of your session name before `@` (not your logical id), derived from `rig whoami --json` and `rig config get topology.root`. **Run `date -u` for the timestamp and every
    time you write in the map. Do not estimate times**: an estimated time can land before events it describes.
+   Packets, copied instructions and saved hook text also live under the project compaction folder and can
+   contain private text or credentials and grow large. Git ignore does not exclude them from builds,
+   sync or archives. Read the storage and exclusion guidance with
+   `rig context get reference/agent-startup-guide.md#private-claude-compaction-files`.
 3. **Open the map with a summary** of 10 to 20 lines: who you are, what you hold, what mattered in this
    window, what is next and who authorizes it, and any hold in force. **Publish that summary as your seat
    recap** too: save it, plus a line naming the map's path, to a file and run
