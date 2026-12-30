@@ -155,14 +155,21 @@ export class InstallEngine {
     const missingBackups = applyEntries.filter((entry) => entry.backupPath && !this.fs.exists(entry.backupPath));
     // Two entries can write the same file: only the last one says what the install left there.
     const lastEntries = [...new Map(applyEntries.map((entry) => [entry.targetPath, entry])).values()];
-    const editedFiles = lastEntries.filter((entry) => entry.afterHash && this.fs.exists(entry.targetPath)
+    const findEdited = () => lastEntries.filter((entry) => entry.afterHash && this.fs.exists(entry.targetPath)
       && hashContent(this.fs.readFile(entry.targetPath)) !== entry.afterHash).map((entry) => entry.targetPath);
-    const changed = editedFiles.length > 0 && !opts.discardEdits ? `changed since install: ${editedFiles.join(", ")}` : null;
+    const changed = (files: string[]) => `changed since install: ${files.join(", ")}`;
     if (missingBackups.length > 0) {
+      let edited: string[] = [];
+      try {
+        if (!opts.discardEdits) edited = findEdited();
+      } catch { /* a target that can't be read doesn't hide the missing backup */ }
       const missing = missingBackups.map((entry) => `${entry.targetPath} (${entry.backupPath})`).join(", ");
-      throw new RollbackConflictError(`Cannot roll back: missing backup: ${missing}. The original can't be restored without it, even when edits are discarded.${changed ? ` Also ${changed}` : ""}`);
+      throw new RollbackConflictError(`Cannot roll back: missing backup: ${missing}. The original can't be restored without it, even when edits are discarded.${edited.length ? ` Also ${changed(edited)}` : ""}`);
     }
-    if (changed) throw new RollbackConflictError(`Cannot roll back: ${changed}`, editedFiles);
+    const editedFiles = findEdited();
+    if (editedFiles.length > 0 && !opts.discardEdits) {
+      throw new RollbackConflictError(`Cannot roll back: ${changed(editedFiles)}`, editedFiles);
+    }
     const { restored, deleted } = this.rollbackEntries(installId, applyEntries);
     this.installRepo.updateInstallStatus(installId, "rolled_back");
     return { installId, restored, deleted, discardedEdits: editedFiles.filter((file) => restored.includes(file) || deleted.includes(file)) };

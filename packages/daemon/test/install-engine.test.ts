@@ -354,11 +354,16 @@ describe("InstallEngine", () => {
       throw new Error("the rollback went on");
     };
     expect(conflict().message).toContain(missing);
-    expect(conflict().message).toMatch(new RegExp(`Also changed since install: ${paths[2]}$`));
+    expect(conflict().message.endsWith(`Also changed since install: ${paths[2]}`)).toBe(true);
     expect(conflict().editedFiles).toEqual([]);
     expect(conflict({ discardEdits: true }).message).toContain(missing);
     expect(conflict({ discardEdits: true }).message).not.toContain(paths[2]);
     expect(fs.readFileSync(paths[2]!, "utf-8")).toContain("My notes");
+
+    // A target that can't be read as a file doesn't hide the missing backups.
+    fs.unlinkSync(paths[0]!);
+    fs.mkdirSync(paths[0]!);
+    expect(conflict().message).toContain(missing);
   });
 
   it.each(["Original", null])("rolls back an install that wrote one file twice (before: %s)", (original) => {
