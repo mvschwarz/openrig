@@ -121,6 +121,32 @@ describe.skipIf(!nativeAvailable)("an explicit tmux server survives an inherited
     expect(native(personal, ["has-session", "-t", `=${seat}`])).toBe("");
   });
 
+  // TMUX-RESTART: home A's daemon was first started inside a tmux session (here `personal`), then restarted from a plain
+  // shell, so neither its environment nor the restart's names that server. Its capture, input and stop must still reach it.
+  it("a home first started inside a tmux session and restarted from a plain shell still reads, types into and stops its own seat", async () => {
+    const homeA = path.join(root, "a");
+    const seat = "advisor-lead@kernel";
+    native(personal, ["new-session", "-d", "-s", seat, "-e", `OPENRIG_HOME=${homeA}`, "sh -c 'echo seat-of-home-a; exec cat'"]);
+    await selectTmuxServer({ home: homeA, mode: "inherit", registeredSessions: [], env: { TMUX: `${personal},1,0`, TMUX_TMPDIR: root } });
+    // The plain shell: no TMUX, and the default server under its TMUX_TMPDIR has no seat.
+    vi.stubEnv("TMUX", undefined);
+    vi.stubEnv("TMUX_PANE", undefined);
+    vi.stubEnv("TMUX_TMPDIR", root);
+    const restarted = await selectTmuxServer({ home: homeA, mode: "inherit", registeredSessions: [seat], env: { TMUX_TMPDIR: root } });
+    expect(restarted).toMatchObject({ mode: "inherit", socketPath: personal, executionArgs: ["-S", personal], migrationPending: true,
+      blockingSessions: [seat] });
+
+    const adapter = new TmuxAdapter(execCommand, undefined, execArgvCommand, restarted.executionArgs);
+    expect(await adapter.captureSessionContent(seat)).toContain("seat-of-home-a");
+    expect(await adapter.sendKeys(seat, ["typed-after-plain-restart", "Enter"])).toMatchObject({ ok: true });
+    const screen = () => native(personal, ["capture-pane", "-p", "-t", `=${seat}:`]);
+    for (let i = 0; i < 50 && !screen().includes("typed-after-plain-restart"); i++) await new Promise(resolve => setTimeout(resolve, 100));
+    expect(screen()).toContain("typed-after-plain-restart");
+    expect(await adapter.killSession(seat)).toMatchObject({ ok: true });
+    expect(() => native(personal, ["has-session", "-t", `=${seat}`])).toThrow();
+    expect(native(personal, ["list-sessions", "-F", "#{session_name}"])).toBe("personal");
+  });
+
   it("can leave an empty persistent server after its last registered seat stops", async () => {
     const home = path.join(root, "persistent");
     const options = { home, registeredSessions: ["owned"], env: { TMUX: `${personal},1,0`, TMUX_TMPDIR: root } };

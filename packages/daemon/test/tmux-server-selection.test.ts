@@ -85,6 +85,27 @@ describe("durable tmux server selection", () => {
     expect(observer).toHaveBeenCalledTimes(2);
   });
 
+  // The other way round (TMUX-RESTART): a daemon first started inside a tmux session, as an agent that installs OpenRig does,
+  // then restarted from a plain shell. Without TMUX it would inherit the default server, where none of its seats are.
+  it("keeps the tmux server it was first started inside when it restarts from a plain shell", async () => {
+    await selectTmuxServer(options());
+    const observer = vi.fn(async () => ({ state: "available" as const, sessions: [{ name: "advisor-lead@kernel", home }] }));
+    const plain = { TMUX_TMPDIR: root };
+    const restarted = await selectTmuxServer({ ...options(), registeredSessions: ["advisor-lead@kernel"], inspect: observer, env: plain });
+    const defaultServer = path.join(root, "tmux-1000", "default");
+    expect(restarted).toMatchObject({ requestedMode: "inherit", mode: "inherit", socketPath: oldSocket,
+      executionArgs: ["-S", oldSocket], serverArgs: ["-S", oldSocket], migrationPending: true, blockingSessions: ["advisor-lead@kernel"] });
+    expect(observer).toHaveBeenCalledWith(oldSocket);
+    expect(restarted.note).toContain(oldSocket);
+    expect(restarted.note).toContain(defaultServer);
+    expect(JSON.parse(fs.readFileSync(path.join(home, "tmux-server.json"), "utf8")))
+      .toMatchObject({ mode: "inherit", pinned: false, socketPath: oldSocket });
+    // Once its seats are stopped, a plain-shell restart moves it to the default server, as before.
+    expect(await selectTmuxServer({ ...options(), registeredSessions: ["advisor-lead@kernel"], env: plain,
+      inspect: async () => ({ state: "available" as const, sessions: [] }) }))
+      .toMatchObject({ mode: "inherit", socketPath: defaultServer, executionArgs: [], migrationPending: false });
+  });
+
   it("then still defers a switch to isolation while those seats run on the kept server", async () => {
     await selectTmuxServer(options());
     const otherHome = path.join(root, "other-home");
