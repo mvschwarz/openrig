@@ -57,6 +57,15 @@ export const seatName = (/** @type {unknown} */ who) => kernelNameOf(String(who 
 const AGENT_LINE = new Map();
 /** The agent a pick from Talk to chose: its conversation opens beside the app once the app is drawn with it. */
 const TALK_AFTER = new Map();
+/** An archive that took the app's agent away redraws the app; its line ("Moved to Archived…") is said on that draw. */
+const ARCH_LINE = new Map();
+/** The open app drawn again from Core's record (after a pick, or an archive that took its agent away). With the drawer open, going to the
+ *  address without it only closes the drawer (the shell leaves the page as it is), so the same address is asked for again: that is a
+ *  page asking to be drawn again. @param {(to: string, o: { replace: boolean }) => void} go @param {string} to @param {string} now */
+export function drawAgain(go, to, now) {
+  if (new URL(now).searchParams.has("peek")) go(to, { replace: true });
+  go(to, { replace: true });
+}
 
 // Apps draws through the template layer: the sidebar keeps one render root, so drawing it again (Archived opened, a search, the
 // list refreshed after Archive) updates only what changed; rows are keyed, so the control you pressed stays the same element.
@@ -609,6 +618,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     } else { frame = /** @type {HTMLIFrameElement | null} */ (el.querySelector("iframe")); isNew = true; }
     el.querySelector("[data-app-reload]")?.addEventListener("click", () => { const f = frame; if (f) { f.style.colorScheme = "normal"; f.src = frameAt(a.frame); } });
     el.querySelector("[data-app-talk-menu]")?.addEventListener("click", (e) => /** @type {HTMLElement} */ (e.target)?.closest?.("details")?.removeAttribute("open"));
+    const redrawApp = () => drawAgain(ctx.go, ctx.href({ app: route.app }), location.href);
     if (agentable) {
       // The pick step opens in place under the header. A pick redraws the app from Core's record (header, Talk to, the phone menu) and
       // says what moved once, on that draw; from Talk to, the redraw opens the picked agent's conversation beside the app.
@@ -617,7 +627,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const opened = (/** @type {boolean} */ talk) => openPick(slot, a, ctx, signal, { talk, computer: "", done: (seat, line) => {
         if (line) AGENT_LINE.set(a.id, line);
         if (talk && seat) TALK_AFTER.set(a.id, seat);
-        ctx.go(ctx.href({ app: route.app }), { replace: true });
+        redrawApp();
       } });
       const after = TALK_AFTER.get(a.id); TALK_AFTER.delete(a.id);
       if (after && a.by === after) ctx.peek?.({ kind: "app-agent", ref: after });
@@ -715,7 +725,9 @@ export default /** @satisfies {import("../../types").Place} */ ({
       btn.title = a.archived ? "Show it with your apps again" : "Hide it in Archived; nothing about the app changes";
       msg.textContent = unknown ? ARCHIVE_UNKNOWN : why; recheck.hidden = !unknown;
     };
-    draw(archive?.state === "unknown");
+    const archLine = ARCH_LINE.get(a.id) ?? ""; ARCH_LINE.delete(a.id);
+    draw(archive?.state === "unknown", archLine);
+    if (archLine) btn.focus();
     recheck.onclick = async () => {
       const r = await list(ctx, signal); if (signal.aborted) return;
       const fresh = r.apps?.find((x) => x.id === a.id);
@@ -728,8 +740,12 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const r = await ctx.api(`/api/studio/apps/${encodeURIComponent(a.id)}/${a.archived ? "restore" : "archive"}`, { method: "POST", body: {} });
       if (signal.aborted) return;
       if (r.ok === false) { draw(true, r.why); msg.textContent = r.why || ARCHIVE_UNKNOWN; return; }
-      a.archived = r.archived; draw(false, a.archived ? "Moved to Archived. The app is still open." : "Restored to your apps.");
+      a.archived = r.archived;
+      const said = a.archived ? "Moved to Archived. The app is still open." : "Restored to your apps.";
       ctx.refreshSidebar();
+      // Archiving takes the app's agent away (no agent, no skill): the header and Talk to are drawn again from the record, with this line.
+      if (a.archived && a.by) { ARCH_LINE.set(a.id, said); redrawApp(); return; }
+      draw(false, said);
     };
     const btn2 = /** @type {HTMLButtonElement | null} */ (el.querySelector("#archbtn2"));
     if (btn2) btn2.onclick = () => { if (!btn.disabled) btn.click(); };   // the menu's Archive is the row's Archive

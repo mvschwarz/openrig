@@ -104,3 +104,8 @@ test("a name ending in s takes only an apostrophe in the step's lines; any other
   assert.equal(PWORDS.nextStart('cx', 'Sketch'), "cx gets Sketch's skill when it next starts.");
   assert.equal(PWORDS.clash('cx', 'Orders', 'filing'), "cx didn't get Orders' filing skill: it already has one called filing.");
 });
+
+test("while the skill moves, the step says so", () => {
+  assert.equal(PWORDS.giving('Advisor', 'Sketch'), "Giving Advisor Sketch's skill…");
+  assert.equal(PWORDS.removing('Northside deliveries'), "Removing Northside deliveries' skill…");
+});

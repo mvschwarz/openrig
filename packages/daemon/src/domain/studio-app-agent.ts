@@ -24,7 +24,7 @@ export interface AppAgentDeps {
   occupantOf: (nodeId: string) => string | null;
   sender?: SeatSkillSender;
   /** A running Claude Code seat reads its plugin's skills at launch; `/reload-plugins` makes it read them now (measured on Claude Code
-   *  2.1.356). Typed now or not at all, never over a person's draft: the answer is whether it was taken. */
+   *  2.1.356). Typed now or not at all, and only into an input box read as empty: the answer is whether it was taken. */
   reloadClaudePlugins?: (session: string) => Promise<boolean>;
   actorSession?: string;
   now?: () => Date;
@@ -55,8 +55,10 @@ export function appAgentDepsOf(d: {
     occupantOf: (nodeId) => d.sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid ?? null,
     ...(transport ? { sender: { send: (session: string, text: string, opts: Record<string, unknown>) => transport.send(session, text, { ...opts, reason: "app skills" }) } as unknown as SeatSkillSender } : {}),
     ...(transport ? { reloadClaudePlugins: async (session: string) => {
-      const r = await transport.send(session, "/reload-plugins", { deliverNowOrNotAtAll: true, reason: "app skills" }) as { ok?: boolean };
-      return r?.ok === true;
+      // Typed only into an input box read as empty (preserveInput): a person's unsent words, or anything else there, are left as they
+      // are and the reload waits for the agent's next start. Typed onto them, it went out with them as one message and never ran.
+      const r = await transport.send(session, "/reload-plugins", { deliverNowOrNotAtAll: true, preserveInput: true, reason: "app skills" }) as { ok?: boolean; outcome?: string };
+      return r?.ok === true && (r.outcome === "delivered" || r.outcome === "rendered-unconfirmed");
     } } : {}),
   };
 }
@@ -70,7 +72,9 @@ async function refresh(deps: AppAgentDeps, seat: SeatRef, disk: SeatSkillApplyRe
   });
   const occupant = deps.occupantOf(seat.nodeId);
   const d = applied.delivery;
-  const live = seat.runtime === "codex" ? (d.state === "sent" && d.record.outcome === "delivered") || d.state === "already-delivered"
+  // A Codex seat has the list when it was typed and submitted: confirmed, or landed with its echo unconfirmed (the transport's
+  // rendered-unconfirmed: text and Enter both went in). Held for a draft, refused or failed, it hasn't.
+  const live = seat.runtime === "codex" ? (d.state === "sent" && (d.transportOutcome === "delivered" || d.transportOutcome === "rendered-unconfirmed")) || d.state === "already-delivered"
     : seat.runtime === "claude-code" && disk.ok && !!occupant && !!deps.reloadClaudePlugins
       ? await deps.reloadClaudePlugins(seat.sessionName).catch(() => false) : false;
   return { seat: seat.sessionName, runtime: seat.runtime, disk: disk.ok ? applied.disk : disk, delivery: applied.delivery, live };

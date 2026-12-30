@@ -185,3 +185,16 @@ test("the pick step opened from a closed phone menu gives the keyboard back to t
   assert.match(src, /opener\.offsetParent !== null && !opener\.closest\("details:not\(\[open\]\)"\) \? opener/);
   assert.match(src, /opener\?\.closest\?\.\("details"\)\?\.querySelector\("summary"\)/, "the menu's own button otherwise");
 });
+
+test("a pick or an archive draws the app again from Core's record, with the drawer open too (not only closing the drawer)", () => {
+  const went = [], go = (u, o) => went.push([u, o.replace]);
+  A.drawAgain(go, "/apps/board", "https://studio.example/apps/board?peek=app-agent:keeper@team");
+  assert.deepEqual(went, [["/apps/board", true], ["/apps/board", true]], "the drawer closes, then the same address draws the page");
+  went.length = 0;
+  A.drawAgain(go, "/apps/board", "https://studio.example/apps/board");
+  assert.deepEqual(went, [["/apps/board", true]], "no drawer: the same address once");
+  const src = fs.readFileSync(new URL("../web/places/apps/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /if \(talk && seat\) TALK_AFTER\.set\(a\.id, seat\);\n\s+redrawApp\(\);/, "the pick's done redraws");
+  assert.match(src, /if \(a\.archived && a\.by\) \{ ARCH_LINE\.set\(a\.id, said\); redrawApp\(\); return; \}/, "an archive that took the agent away redraws");
+});
+
