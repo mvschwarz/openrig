@@ -155,7 +155,7 @@ test("stopped, restarted on another port, removed: honest pages, the same previe
   prev["shed/main"].live = null;
   const stopped = await fetch(`${e.o.origin}/`, { headers: { cookie: e.cookie } });
   assert.equal(stopped.status, 503);
-  assert.match((await stopped.text()).replace(/&#39;/g, "'"), new RegExp(PREVIEW_WORDS.stopped("shed · main").replace(/[.]/g, "\\.")));
+  assert.ok((await stopped.text()).replace(/&#39;/g, "'").includes(PREVIEW_WORDS.stopped("shed · main")), "the stopped page's own words");
   const a2 = await devServer(t, "main-again");
   prev["shed/main"].live = a2.port;
   assert.equal(await (await fetch(`${e.o.origin}/x`, { headers: { cookie: e.cookie } })).text(), "main-again /x", "a restart on a new port is the same preview");
@@ -617,7 +617,7 @@ test("a sign-in already past its exp, or with an exp that isn't a number, gets n
     const r = await fetch(gw.openUrl("shed/main", "/", { exp }).to, { redirect: "manual" });
     assert.equal(r.status, 403, String(exp));
     assert.equal(r.headers.get("set-cookie"), null, `${exp}: no cookie`);
-    assert.match((await r.text()).replace(/&#39;/g, "'"), new RegExp(PREVIEW_WORDS.enter.replace(/[.']/g, (c) => `\\${c}`)));
+    assert.ok((await r.text()).replace(/&#39;/g, "'").includes(PREVIEW_WORDS.enter), "the enter page's own words");
   }
   assert.equal(a.seen.length, 0, "nothing reached the app");
 });
