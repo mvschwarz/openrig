@@ -358,3 +358,30 @@ test("a context repair card keeps its options and Decide: no one-press row, no M
   assert.match(e.innerHTML, /data-decide="qitem-repair-card"/, "Decide answers it");
   assert.match(e.innerHTML, /Accept and apply it/, "with its options");
 });
+
+test("a card of one step is ticked as a step, never pressed: no one-press row and no More ways to answer", async (t) => {
+  fake(t);
+  const step = { id: "s1", question: "Rotate the backup key", options: [{ id: "done", label: "Done", recommended: true }, { id: "later", label: "Not yet" }] };
+  const it = { ...decision("qitem-one-step"), ask: { intent: "decision", questions: [step], answers: {} } };
+  const e = await studio("v-one-step", [it]).open({ open: it.id });
+  assert.ok(!/data-press=/.test(e.innerHTML), "no one-press row");
+  assert.ok(!/data-more-fold=/.test(e.innerHTML), "no More ways to answer");
+  assert.match(e.innerHTML, /data-step="qitem-one-step" data-q="s1"/, "its step's own Done");
+});
+
+test("Already done on a one-press card: offered beside the presses, it locks them while it's held, and it sends no decision", async (t) => {
+  fake(t);
+  const it = { ...decision("qitem-press-already"), ask: { ...decision("qitem-press-already").ask, proposal: { title: "Ship on weekdays", kind: "standing" } } };
+  const s = studio("v-press-already", [it]);
+  const e = await s.open({ open: it.id });
+  assert.match(e.innerHTML, /data-press="qitem-press-already"/, "a one-press card");
+  assert.match(e.innerHTML, /data-already="qitem-press-already"/, "with Already done");
+  await click(e, { already: it.id }); await settle();
+  assert.match(e.innerHTML, /data-answering="qitem-press-already"/, "held with Undo");
+  const presses = e.innerHTML.match(/<button[^>]*data-press="qitem-press-already"[^>]*>/g) ?? [];
+  assert.ok(presses.length === 2 && presses.every((b) => / disabled/.test(b)), `the presses are locked while it's held: ${presses.join(" ")}`);
+  t.mock.timers.tick(5000); await settle();
+  assert.equal(s.posts.length, 1);
+  assert.equal(s.posts[0].already, true);
+  assert.equal(s.posts[0].decision, undefined, `no decision goes with it: ${JSON.stringify(s.posts[0].decision)}`);
+});
