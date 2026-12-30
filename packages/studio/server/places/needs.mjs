@@ -1,6 +1,7 @@
 // Needs you: the place server (/api/places/needs/*).
 // Core decides what waits on the person (needs-me: /api/attention) and records every answer (mission-control). Studio keeps only the
 // person's Later / Withdrawn and the interim references. Every action re-checks the person here and reports what was observed.
+import { DOOR_SOMEONE } from "./lib/door-someone.mjs";
 import crypto from "node:crypto";
 import { requestContext, normalize, storeFor, agentsOf, personAddress } from "./lib/context.mjs";
 import { allocate, reserve, REF, classify, recordedViaSlack, systemRow, itemKey, idForRef, OPEN, addressIdentity, OPENRIG_SENDER } from "./lib/items.mjs";
@@ -697,10 +698,17 @@ export const actingAs = (/** @type {any} */ viewer, /** @type {any} */ c) => !vi
 /** Who actually acted, for the record, when the write goes as someone else: an admitted person's verified email, or on the local route
  *  this computer's unattributed person (Core's human@host). @param {any} viewer */
 export const actedByOf = (viewer) => (!viewer || !("actorEntityId" in viewer) || viewer.actorEntityId || viewer.actorSession ? null
-  : typeof viewer.admittedEmail === "string" ? viewer.admittedEmail : viewer.actorLocal ? UNATTRIBUTED : null);
-/** The address a write on `it` goes as: the actor, else the item's own person, else the viewed person, else Core's person at the terminal.
+  : typeof viewer.admittedEmail === "string" ? viewer.admittedEmail : viewer.actorLocal ? UNATTRIBUTED : viewer.actorLocal === false ? DOOR_SOMEONE : null);
+/** Who acted, by name, for the records that keep a name (a workstream's createdBy, editedBy and retiredBy; a recovery card's dismissal):
+ *  who acted beside the write (actedBy), else the verified actor's own person, by name (else the email they signed in with), else, on
+ *  the local route only, the viewed person. Behind a door the view never names who acted. @param {any} viewer @param {any} c */
+export const actorName = (viewer, c) => c.actedBy
+  ?? (viewer?.actorEntityId ? viewer.people?.find((/** @type {any} */ h) => h?.id === viewer.actorEntityId)?.name ?? viewer.admittedEmail ?? viewer.actorEntityId : null)
+  ?? (c.door ? null : c.person?.name ?? null);
+/** The address a write on `it` goes as: the actor, else the item's own person, else the viewed person (never behind a door, where the
+ *  view doesn't decide who acts), else Core's person at the terminal.
  *  @param {any} c @param {any} [it] @returns {string} */
-export const writerFor = (c, it) => c.actor ?? (typeof it?.for?.address === "string" ? it.for.address : null) ?? personAddress(c.person) ?? UNATTRIBUTED;
+export const writerFor = (c, it) => c.actor ?? (typeof it?.for?.address === "string" ? it.for.address : null) ?? (c.door ? null : personAddress(c.person)) ?? UNATTRIBUTED;
 
 /** Whose receipts a write keeps: the viewed person's, else the actor's own person, else the address that acted. @param {any} c @returns {string} */
 const pidOf = (c) => c.person?.entityId ?? (typeof c.actor === "string" && PERSON_ADDR.test(c.actor) ? c.actor.slice(0, -"@external".length) : c.actedBy ?? UNATTRIBUTED);
@@ -1102,7 +1110,7 @@ export async function handle(req, res, args) {
   // The view and the actor are split. Anyone admitted acts on any item, the pick or none: a write lands on the item's own row and is
   // recorded as the VERIFIED person (actorEntityId), or, for someone with no person of their own here, as the item's own person with who
   // acted beside it (writerFor, actedBy): "answered for <its person> by <who>". Never refused for want of a person or a pick.
-  c.actor = actingAs(viewer, c); c.actedBy = actedByOf(viewer);
+  c.actor = actingAs(viewer, c); c.actedBy = actedByOf(viewer); c.door = viewer?.actorLocal === false;
   // A person the host named as the actor: a verified person, or on the local route the configured customer seat (the host sets
   // actorSession there). Their own answer, never the viewed person's.
   c.verified = !!(viewer && (viewer.actorEntityId || viewer.actorSession));
@@ -1129,7 +1137,7 @@ export async function handle(req, res, args) {
   if (sub === "recovery-dismiss") {
     if (c.canWrite === false) return json(res, 403, { ok: false, why: "This Studio is read-only, so nothing was dismissed." });
     if (typeof body.id !== "string" || !body.id.startsWith("recovery:") || typeof args?.dismissRecovery !== "function") return json(res, 400, { ok: false, why: "That isn't a card Studio can dismiss." });
-    const r = args.dismissRecovery(body.id, c.actedBy ?? c.person?.name ?? null);
+    const r = args.dismissRecovery(body.id, actorName(viewer, c));
     return json(res, r.ok ? 200 : 409, r);
   }
   if (sub === "layer") {
@@ -1151,7 +1159,7 @@ export async function handle(req, res, args) {
     const cov = coversOf(body); if (cov.why) return json(res, 400, { ok: false, why: cov.why });
     const fl = fieldsOf(body); if (fl.why) return json(res, 400, { ok: false, why: fl.why });
     const by = typeof body.by === "string" && WS_SEAT.test(body.by) ? body.by : null;
-    const stamp = { editedAt: new Date().toISOString(), editedBy: c.actedBy ?? c.person?.name ?? null, ...(by ? { askedBy: by } : {}) };
+    const stamp = { editedAt: new Date().toISOString(), editedBy: actorName(viewer, c), ...(by ? { askedBy: by } : {}) };
     let status = 409;
     if (sub === "workstreams/retire") {
       // Retired: it leaves the registry; its code is never used again, so its Needs you numbers stay its own. Rows tagged with it keep the tag.
@@ -1395,8 +1403,42 @@ async function landedReceipt(c, { id, it, row, convo, machine, judging, notNotif
   return { sentTo: to === OPENRIG_SENDER ? null : to, ...(repair ? { repair } : {}),
     ...(judging ? { toConversation: true, ...(notNotified ? { notNotified: true } : {}) } : {}), ...(passedTo ? { passedOn: true } : {}) };
 }
+/** "Already done": the words Core records for a card whose work got done another way, and the asker reads as the answer. */
+export const ALREADY_DONE_WORDS = "Already done.";
+/** Whether the only change since the page drew the card is steps marked done: every answer it drew (body.seen) is still Core's, at least
+ *  one step is done that wasn't, and nothing else is new. Only then is a step's tick taken at Core's current revision. A relay that
+ *  answered or corrected a question moves Core's revision without a new step's done (Studio may not even see it), so the tick then keeps
+ *  the exact-revision check and a stale card is refused (CodeRabbit A on #5538). No seen (an older page): never.
+ *  @param {any} seen @param {any} it */
+const sameAnswer = (/** @type {any} */ a, /** @type {any} */ b) => a === b || (a !== null && b !== null && typeof a === "object" && typeof b === "object" && canonical(a) === canonical(b));
+/** JSON with every object's keys in order, so two copies of one answer compare equal however their keys were written. @param {any} v @returns {string} */
+const canonical = (v) => Array.isArray(v) ? `[${v.map(canonical).join(",")}]`
+  : v && typeof v === "object" ? `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonical(v[k])}`).join(",")}}` : JSON.stringify(v) ?? "null";
+const sinceSeen = (seen, it) => {
+  if (!seen || typeof seen !== "object" || Array.isArray(seen)) return false;
+  const now = it?.ask?.answers ?? {}, qs = it?.ask?.questions ?? [];
+  // By content: a typed answer is an object, and the page's copy of it is never the same object as Core's (CodeRabbit on #5538).
+  for (const [q, o] of Object.entries(seen)) if (!sameAnswer(now[q], o)) return false;
+  let grew = false;
+  for (const [q, o] of Object.entries(now)) {
+    if (Object.hasOwn(seen, q)) continue;
+    if (!(o === "done" && isStepQuestion(qs.find((/** @type {any} */ x) => x.id === q)))) return false;
+    grew = true;
+  }
+  return grew;
+};
+/** An ask whose every question holds an answer but which is still open: Core saved the set and its return didn't finish. @param {any} it */
+const completeOpen = (it) => !!it?.open && (it.ask?.questions ?? []).length > 0 && (it.ask?.questions ?? []).every((/** @type {any} */ q) => (it.ask?.answers ?? {})[q.id] != null);
+/** A step: a question its asker files with an option of id "done", ticked on its own in Needs you. */
+const isStepQuestion = (/** @type {any} */ q) => Array.isArray(q?.options) && q.options.some((/** @type {any} */ o) => o?.id === "done");
+/** An ask of steps only isn't a decision, so its answers write no Decisions record. @param {any} it */
+const stepsOnly = (it) => { const qs = it?.ask?.questions ?? []; return qs.length > 0 && qs.every(isStepQuestion); };
 async function answer(c, body, { daemon, json, res }) {
-  const { id, revision, choices, text, operationId } = body;
+  const { id, revision, operationId } = body;
+  // Already done answers the whole ask with these words, whatever else the page sent: never a pick, never other words. It isn't a
+  // decision, so it writes no Decisions record.
+  const alreadyDone = body.already === true;
+  const choices = alreadyDone ? undefined : body.choices, text = alreadyDone ? ALREADY_DONE_WORDS : body.text;
   if (!(typeof id === "string" && ID.test(id))) return json(res, 400, { ok: false, why: "Which item?" });
   if (!(typeof operationId === "string" && OP.test(operationId))) return json(res, 400, { ok: false, why: "An answer needs its operation id." });
   if (typeof daemon.post !== "function") return json(res, 503, { ok: false, outcome: "refused", why: "Answering isn't set up on this machine." });
@@ -1486,7 +1528,20 @@ async function answer(c, body, { daemon, json, res }) {
   if (!it.revision) return json(res, 409, { ok: false, outcome: "refused", why: `This item can't be answered here. Ask ${it.from?.name ?? "who sent it"} about it instead.` });
   // The page drew another machine's ask from the aggregate (Studio's own revision over what the person read); read there directly now,
   // the same fields give the same revision, so it still says whether they saw it as it is, and Core's own goes with the answer.
-  if (!sawCurrent(revision, it, now, machine)) return json(res, 409, { ok: false, outcome: "changed", why: "This changed since you opened it, so your answer wasn't sent. Read it again, then answer.", item: it });
+  // A step's own Done answers only that step, so it's taken at Core's current revision while the ask reads as the person saw it (its
+  // shape: title, words, questions; CodeRabbit A1 on #5538): two steps ticked one after the other, both sent at the revision the page
+  // read, both land. A tick whose shape isn't the ask's now, or that sends none (the Conversation card), keeps the revision check: it's
+  // refused when Core's revision moved (the body, questions, answers or evidence changed), and taken when only the title or detail did.
+  // A step Core already holds as done (an earlier tick whose answer was lost, found by the page's check: A4) is that
+  // tick landed, never "changed". Any other answer at a stale revision is refused.
+  const picked = choices && typeof choices === "object" && !Array.isArray(choices) ? Object.entries(choices) : [];
+  const stepPick = !(typeof text === "string" && text.trim()) && picked.length === 1 && picked[0][1] === "done"
+    ? (it.ask?.questions ?? []).find((/** @type {any} */ q) => q.id === picked[0][0] && isStepQuestion(q)) ?? null : null;
+  // A step's tick on the ask the person saw: it's retried at Core's revision when another tick lands first (below).
+  const stepShaped = !!stepPick && typeof body.shape === "string" && body.shape === it.shape;
+  const stepQ = stepShaped && sinceSeen(body.seen, it) ? stepPick : null;
+  const stepTick = !!stepQ && ((it.ask?.answers ?? {})[stepQ.id] == null || (it.ask?.answers ?? {})[stepQ.id] === "done");
+  if (!stepTick && !sawCurrent(revision, it, now, machine)) return json(res, 409, { ok: false, outcome: "changed", why: "This changed since you opened it, so your answer wasn't sent. Read it again, then answer.", item: it });
   // Core's actor for a conversation question (the view person) answers it, unless the request carries a verified person of its own
   // (a verified person answers as themselves). Anyone else answers as the card's person, recorded with who they are.
   const actor = convo && mine.answerAs && !c.verified ? mine.answerAs : writerFor(c, mine);
@@ -1500,7 +1555,12 @@ async function answer(c, body, { daemon, json, res }) {
       if (answered[qid] !== undefined) continue;
       calls.push({ questionId: qid, optionId: oid, op: `${operationId}-${qid}` });
     }
-    if (!calls.length) return json(res, 200, { ok: true, outcome: "already", item: it, sentTo: it.from?.address ?? null });
+    // A step's tick Core already holds, on an ask whose every question holds an answer but which is still open: Core saved the set and its
+    // return didn't finish. Core's own resume (an answer with no choice) sends exactly those answers, so that's what goes (CodeRabbit D
+    // on #5538), never a success on the stored choice alone.
+    // On the shape match, not on what's new since the page drew it: a tick whose seen is already Core's whole set resumes it too.
+    if (!calls.length && stepShaped && answered[stepPick.id] === "done" && completeOpen(it)) calls.push({ op: `${operationId}-resume`, resume: true });
+    else if (!calls.length) return json(res, 200, { ok: true, outcome: "already", item: it, sentTo: it.from?.address ?? null });
   } else if (typeof text === "string" && text.trim() && text.length <= 4000) {
     // The person's own words answer the whole ask. Since Core 0.7.28 typed words on an ask with several questions answer only the first
     // and keep it open unless closeAsk says otherwise; an older Core closes it with them anyway and ignores the field.
@@ -1513,14 +1573,28 @@ async function answer(c, body, { daemon, json, res }) {
   const before = askerAddr ? await askerRows(daemon, machine, askerAddr, id, { heldOnly: true }) : null;
   const heldIds = (before?.held ?? []).map((x) => x.qitemId);
 
-  let rev = it.revision, last = null;
-  for (const call of calls) {
-    const { op, ...rest } = call;
+  let rev = it.revision, last = null, tries = 0;
+  for (let k = 0; k < calls.length; k++) {
+    const call = calls[k];
+    const { op, resume: _resume, ...rest } = call;
     // Studio's own revision for another machine's row was checked just above against a fresh read; Core can't check it, so it isn't sent.
     const r = relayed(await daemon.post("/api/mission-control/action", { verb: "answer", qitemId: id, actorSession: actor, ...(studioRevision(rev) ? {} : { expectedRevision: rev }), auditNotes: { operationId: op, ...(c.actedBy ? { actedBy: c.actedBy } : {}) }, ...rest, ...(machine ? { hostId: machine } : {}) }), machine, machine ? machinesPlace.names(daemon).get(machine) ?? null : null);
     if (r.status === 0 || r.status >= 500 || r.status === undefined) {
       // A timeout after sending: it may have been recorded. Never "Decided".
       return json(res, 200, { ok: false, outcome: "unknown", why: "Your answer isn't confirmed. Check the item before answering again." });
+    }
+    if (r.status === 409 && stepShaped && call.questionId && tries < 3) {
+      const again = await current(c, daemon, id, machine);
+      const ai = again.item, a = ai?.ask?.answers?.[call.questionId];
+      if (ai?.open && ai.shape === it.shape && sinceSeen(body.seen, ai) && (a == null || a === "done")) {
+        tries++;
+        if (a === "done") {
+          // Another tick stored it. If that completed the set and its return didn't finish, Core's resume closes it (CodeRabbit on #5538).
+          if (completeOpen(ai) && !calls.some((x) => x.resume)) { calls.push({ op: `${operationId}-resume`, resume: true }); rev = ai.revision; continue; }
+          last = { answer: { outcome: "recorded" } }; continue;
+        }
+        rev = ai.revision; k--; continue;   // the same tick again, at the revision Core holds now
+      }
     }
     if (r.status === 409) {
       const again = await current(c, daemon, id, machine);
@@ -1565,8 +1639,34 @@ async function answer(c, body, { daemon, json, res }) {
   const card = looked ? await openedAttention(c, daemon, id).catch(() => undefined) : null;
   const judging = last?.answer?.judging === true || (looked && judgedWords(card));
   const notNotified = judging && (last?.answer?.notNotified === true || card?.answered?.notNotified === true);
-  // A context repair's answer is no Decision (recordFromAnswer says why), Accept or Not now: nothing is saved, and nothing is said about saving.
-  const saved = outcome === "recorded" && afterItem?.open === false && !machine && !judging && !it?.contextRepair ? await decide(c, daemon, it, body, actor) : null;
+  // A context repair's answer is no Decision (recordFromAnswer says why), Accept or Not now; nor is Already done, or an ask of steps only:
+  // nothing is saved for them, and nothing is said about saving.
+  // A mixed card (a real question beside steps) saves its Decision when the person's Decide completes its real questions, with the settings
+  // and the person of that Decide, whether or not steps are still open; a step's tick, closing the card or not, saves nothing (CodeRabbit's
+  // thread at :1647 and A3 on #5538: a later tick by someone else saved a default one-time record under their name). The record holds the
+  // real questions' answers only, never a step's Done.
+  // The record holds what Core holds: the answers read before this one, then the choices actually sent, then the set Core holds after
+  // it (its post-write read, the same set the completeness check below reads and the page gets back). So another person's answer that
+  // completed or corrected a real question meanwhile is in the record, and a pick on a question Core had answered isn't sent, so it never
+  // becomes the record's answer. Nothing the post-write read leaves out is lost (CodeRabbit on #5538).
+  const sentChoices = Object.fromEntries(calls.filter((x) => typeof x.questionId === "string").map((x) => [x.questionId, x.optionId]));
+  const heldAfter = { ...(it.ask?.answers ?? {}), ...sentChoices,
+    ...(afterItem?.ask?.answers && typeof afterItem.ask.answers === "object" ? afterItem.ask.answers : {}) };
+  const realQs = (it.ask?.questions ?? []).filter((/** @type {any} */ q) => !isStepQuestion(q));
+  const mixed = realQs.length > 0 && realQs.length < (it.ask?.questions?.length ?? 0);
+  const decidedNow = mixed ? !stepTick && afterItem && realQs.every((/** @type {any} */ q) => (afterItem.ask?.answers ?? {})[q.id] != null || afterItem.open === false)
+    && (calls.some((x) => realQs.some((/** @type {any} */ q) => q.id === x.questionId)) || calls.some((x) => typeof x.decision === "string"))
+    : afterItem?.open === false;
+  const saved = (outcome === "recorded" || (mixed && outcome === "partial")) && decidedNow && !machine && !judging && !alreadyDone && !stepsOnly(it) && !it?.contextRepair
+    ? await decide(c, daemon, { ...it, ask: { ...it.ask, ...(mixed ? { questions: realQs } : {}), answers: heldAfter } }, { ...body, choices: {} }, actor) : null;
+  // Where Core put the answer that closed the ask: back to the asker as a new row (delivered), or kept on the ask itself because this
+  // OpenRig doesn't know the asker's rig. A receipt says "told" only when delivered (A2). Kept is Core's own word for it ("Your answer is
+  // kept on …"), never its own id alone: a runner's permission request and a host pairing ask are answered in the ask too, read there by
+  // their runner or poll, and those keep their sent-to line (createHumanAnswer; CodeRabbit A2 on #5538).
+  const keptSaid = typeof last?.answer?.message === "string" && /\bis kept on\b/.test(last.answer.message)
+    && !(Array.isArray(now.row?.tags) && now.row.tags.includes("runner-permission"));
+  const closedBy = afterItem?.open === false && typeof last?.createdQitemId === "string"
+    ? (last.createdQitemId !== id ? "delivered" : keptSaid ? "kept" : null) : null;
   // On another machine: what happened next there (the agent has the answer; the work it was holding up), for the card to show and link.
   const next = machine && askerAddr && (outcome === "recorded" || outcome === "already") ? await continuation(daemon, machine, askerAddr, id, heldIds) : null;
   // And Studio's own note of it, so Decided finds this answer again after a reload (home's Decided reads home's Core only). The answer
@@ -1575,15 +1675,24 @@ async function answer(c, body, { daemon, json, res }) {
     from: askerAddr, words: sentWords ?? (setWords || null), held: heldIds, by: sentAs ?? actor }).catch(() => null);
   // Where the answer actually went, and Your replies' note of it, by the same rule a retry that finds it landed uses (landedReceipt).
   const receipt = await landedReceipt(c, { id, it, row: after.row, convo, machine, judging, notNotified, reply: outcome === "recorded" ? replyWords : null, operationId, daemon });
-  return json(res, 200, { ok: true, outcome, item: afterItem, ...receipt,
+  return json(res, 200, { ok: true, outcome, item: afterItem, ...receipt, ...(closedBy ? { [closedBy]: true } : {}),
     ...(saved?.ok ? { decision: { id: saved.id, title: saved.decision.title } } : saved ? { decisionWhy: saved.why } : {}),
     ...(next ? { next: { ...next, machineName: machinesPlace.names(daemon).get(machine) ?? null } } : {}) });
+}
+/** Who a Decisions record says decided: the verified actor by id and name; anyone with no person of their own here, by the email they
+ *  signed in with. Behind a door, someone with no person here decides as themselves only: the write goes as the card's person (writerFor),
+ *  but the record never takes that person's id or name, so Decisions never names them or marks it "you" for them.
+ *  @param {any} c @param {unknown} actor @returns {{ actorId: string | null, name: string }} */
+export function decidedBy(c, actor) {
+  if (c.door && !c.verified) return { actorId: null, name: c.actedBy ?? DOOR_SOMEONE };
+  const actorId = typeof actor === "string" && actor.endsWith("@external") ? actor.slice(0, -9) : (c.door ? null : c.person?.entityId) ?? actor;
+  const name = c.actedBy && !c.verified ? c.actedBy : c.who?.people?.find((/** @type {any} */ h) => h.id === actorId)?.name || (actorId === c.person?.entityId ? c.person.name : null) || actorId;
+  return { actorId: /** @type {any} */ (actorId), name: String(name) };
 }
 async function decide(c, daemon, it, body, actor) {
   const { recordFromAnswer } = await import("./lib/decision-from-answer.mjs");
   // Who decided: the verified actor by name; anyone with no person of their own here, by the email they signed in with.
-  const actorId = typeof actor === "string" && actor.endsWith("@external") ? actor.slice(0, -9) : c.person?.entityId ?? actor;
-  const name = c.actedBy && !c.verified ? c.actedBy : c.who?.people?.find((h) => h.id === actorId)?.name || (actorId === c.person?.entityId ? c.person.name : null) || actorId;
+  const { actorId, name } = decidedBy(c, actor);
   return recordFromAnswer(daemon, { it, choices: body.choices, text: body.text, edit: body.decision, person: { entityId: actorId }, name, actor })
     .catch(() => ({ ok: false, why: "This decision couldn't be saved to Decisions." }));
 }

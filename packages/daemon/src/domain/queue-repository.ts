@@ -7148,6 +7148,62 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     }
   }
 
+  /** Mission control's drop of a request: the asker (the row's source) hears it was canceled, and why, as a conversation's close
+   *  goes back to the seat that asked (returnConversationClose): a row to the asker made in the drop's own transaction, its wake
+   *  from OpenRig staged there and delivered after the commit. None when the asker is the one dropping or is OpenRig itself. A
+   *  notice that can't be written is said on the dropped row, and the drop stands. Call inside the drop's transaction, with its
+   *  notify envelope active. */
+  returnDropToAsker(input: { dropped: QueueItem; actorSession: string; reason: string; identityProvenance?: string | null }):
+    { noticeId: string; wake: "staged" | "held" } | { noticeId: string; wake: "not-staged"; why: string } | { skipped: string } | { failed: string } {
+    const { dropped, actorSession, reason } = input;
+    const asker = dropped.sourceSession;
+    if (asker === actorSession) return { skipped: "the asker dropped it" };
+    if (isOpenRigSender(asker)) return { skipped: "OpenRig asked for it" };
+    const noticeId = `qitem-dropped-${createHash("sha256").update(dropped.qitemId).digest("hex").slice(0, 20)}`;
+    if (this.getById(noticeId)) return { skipped: "already told" };
+    const what = dropped.summary ?? dropped.qitemId;
+    try {
+      if (!this.canRecordDestination(asker)) throw new QueueRepositoryError("unknown_destination", `${asker} isn't an address this queue can record`);
+      // A savepoint: a create that fails part-way leaves nothing behind, so a miss is only ever the note below.
+      // A note names its work (a person's notice must, convention C3); to a person it's an update, not a new decision.
+      const created = this.db.transaction(() => this.createInTransactionalContext({
+        qitemId: noticeId, sourceSession: actorSession, destinationSession: asker, inboundReplyTo: dropped.qitemId,
+        evidenceRef: `rig queue show ${dropped.qitemId}`, ...(this.isPersonAddress(asker) ? { humanIntent: "update" as const } : {}),
+        body: `${what} was canceled by ${actorSession}: ${reason}\n\n---\nIn reply to: ${dropped.qitemId}\nDropped in mission control; nothing more comes of it.`,
+        summary: `Canceled: ${what}`,
+        tags: (dropped.tags ?? []).filter((tag) => /^(project|mission|slice):/.test(tag)),
+      }))();
+      this.eventBus.registerPersistedWithinActiveEnvelope(created.persistedEvent);
+      // OpenRig wrote this row, so its wake comes from OpenRig, as for a conversation's returned close. What's known here is only
+      // the wake's staging: staged for delivery after the commit, held by the asker's guard (as any wake to them is), or not staged
+      // (said on both rows). Staging isn't delivery, so none of these says the asker was told.
+      let why: string | null = null;
+      let held = false;
+      if (!this.outbox) why = "no wake path is attached";
+      else {
+        try {
+          this.db.transaction(() => this.stageWakeIntent(noticeId, OPENRIG_SENDER, asker, sideEffectProvenance(input.identityProvenance ?? null), undefined, "openrig"))();
+          held = this.outbox.getById(`${WAKE_INTENT_PREFIX}${noticeId}`)?.deliveryState === "retained";
+          // A held wake goes the same way: delivery types nothing for it and records its held receipt on the notice row
+          // (`retained:typing_guard`), which tells it apart from a stuck row.
+          this.deliverWakeIntentAfterCommit(`${WAKE_INTENT_PREFIX}${noticeId}`);
+        } catch (err) {
+          why = err instanceof Error ? err.message : String(err);
+          this.recordNudgeAttempt(noticeId, `${WAKE_NOT_RETAINED}${why}`);
+        }
+      }
+      if (why === null) return { noticeId, wake: held ? "held" : "staged" };
+      this.transitionLog.append({ qitemId: dropped.qitemId, state: "done", actorSession: "daemon@system",
+        transitionNote: `OpenRig wrote ${asker} a notice that this was canceled (${noticeId}) but couldn't wake them for it (${why}); the drop stands.` });
+      return { noticeId, wake: "not-staged", why };
+    } catch (error) {
+      const why = error instanceof Error ? error.message : String(error);
+      this.transitionLog.append({ qitemId: dropped.qitemId, state: "done", actorSession: "daemon@system",
+        transitionNote: `OpenRig couldn't tell ${asker} it was canceled (${why}); the drop stands.` });
+      return { failed: why };
+    }
+  }
+
   /** The person's answer to a team's question in their own conversation, given outside it (Studio's Needs you). It's the
    *  conversation's own close (done, no follow-on, their exact words as the resolution) made as the person, so the question
    *  settles once, whichever place answers first: the seat that asked gets their words back under the question's fixed
@@ -7612,7 +7668,11 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     if (isBlockerLive(currentState)) return null;
     const transitions = this.transitionLog.listForQitem(qitemId);
     let closing = null;
-    for (let i = transitions.length - 1; i >= 0 && transitions[i]!.state === currentState; i--) closing = transitions[i]!;
+    let i = transitions.length - 1;
+    for (; i >= 0 && transitions[i]!.state === currentState; i--) closing = transitions[i]!;
+    // A history containing only late notes does not establish who closed the work. A closure record or an observed
+    // boundary from another state does; do not credit the first surviving note's writer when that boundary is missing.
+    if (closing && closing.closureReason === null && i < 0) return null;
     return closing;
   }
 
@@ -11295,16 +11355,18 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
       || !row.closure_target || (row.closure_reason !== "handed_off_to"
         && !(row.closure_reason === "superseded" && row.closure_target.startsWith("qitem-")))) return undefined;
     const target = row.closure_target;
+    const foreignTarget = /^qitem-[^@]+@[^@]+$/.test(target);
+    let checkIncomplete = false;
     try {
       if (row.closure_reason === "superseded"
         ? this.db.prepare("SELECT 1 FROM queue_items WHERE qitem_id = ?").get(target)
         : hasLinkedSuccessor(this.db, row.qitem_id, target)) return undefined;
     } catch {
-      // Optional reporting must not fail a close that has already committed,
-      // or describe an unavailable lookup as proof of a missing local row.
-      return undefined;
+      // Optional reporting must not fail a close that has already committed, or describe an
+      // unavailable lookup as proof of a missing local row. A supersession says the check didn't finish.
+      if (row.closure_reason !== "superseded") return undefined;
+      checkIncomplete = true;
     }
-    const foreignTarget = /^qitem-[^@]+@[^@]+$/.test(target);
     // #3269: a successor the target answered with under its own id is recorded as custody-verified on the source.
     let verified = false;
     try {
@@ -11322,8 +11384,10 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
       reason: "no-live-local-successor",
       message: row.closure_reason === "superseded"
         ? `Successor custody for '${target}' is unverified on this daemon: ${foreignTarget
-          ? "the recorded successor is on another host; read it there"
-          : "no local row with this ID was found; reconcile the recorded successor by ID"}. This row records supersession, not proof of transfer or pickup.`
+          ? "the recorded successor is on another host and was not checked here; read it there"
+          : checkIncomplete
+            ? "the local lookup for this ID could not be completed, so its presence is unknown; check it again by ID"
+            : "this host has no row with this ID. An ID without @host is read as this host's: check it for a typo, or, for a successor on another host, record it as <id>@<host>"}. This row records supersession, not proof of transfer or pickup.`
         : foreignTarget
         ? `Successor custody for '${target}' is unverified on this daemon: the successor is named on that host, and this daemon cannot read its custody. This closure records a handoff claim, not proof of transfer or pickup. Use 'rig queue handoff' or 'handoff-and-complete' with '--to <seat@rig>'; add '--host <registered-host>' for another host instead of manually closing to the successor ID; a local handoff is atomic, across hosts the successor is created first and the source closed after, and an uncertain result is reconciled by its exact id, since re-running the same handoff is idempotent.`
         : `Successor custody for '${target}' is unverified on this daemon: no local row with this source's lineage was found. A successor may exist on another host. This closure records a handoff claim, not proof of transfer or pickup; reconcile the successor by ID. Use 'rig queue handoff' or 'handoff-and-complete' with '--to <seat@rig>'; add '--host <registered-host>' for another host instead of manually closing to the successor ID; a local handoff is atomic, across hosts the successor is created first and the source closed after, and an uncertain result is reconciled by its exact id, since re-running the same handoff is idempotent.`,

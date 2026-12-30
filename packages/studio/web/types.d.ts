@@ -123,6 +123,8 @@ export interface Item {
   };
   delegatedDecision: { applicationId: unknown; by: Who; at: string | null; reason: string | null; choices: { question: string; chosen: string; options: { id: string; label: string }[] }[] } | null;
   revision: string | null;
+  /** The ask as the person reads it apart from its answers (items.mjs askShape): a step's tick sends the one it drew. */
+  shape?: string;
   urgency: string | null;
   createdAt: string | null;
   updatedAt: string | null;
