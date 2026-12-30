@@ -2176,7 +2176,7 @@ export class ClaudeCompactionEnforcer {
       if (this.isCombinedCompletionWait(input.sessionName)) {
         const holder = this.records.get(input.sessionName);
         const requestedAt = holder?.record.stagePendingSince;
-        const ready = await this.sessionTransport.waitForRestoreReadiness(input.sessionName, sendOpts);
+        const ready = await this.sessionTransport.waitForRestoreReadiness(input.sessionName, { ...sendOpts, readinessFromPaneOnly: true });
         if (!isCurrent()) return { triggered: false, reason: "preparation_stopped" };
         if (input.isObservationCurrent && !input.isObservationCurrent()) return { triggered: false, reason: "stale_observation" };
         if (!ready.ok) {

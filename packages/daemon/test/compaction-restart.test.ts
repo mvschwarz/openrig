@@ -11,6 +11,7 @@ import {SessionTransport} from '../src/domain/session-transport.js';
 import {SeatDeliveryGuard} from '../src/domain/seat-delivery-guard.js';
 import {compactionRoutes} from '../src/routes/compaction.js';
 import {DEFAULT_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION, type ClaudeCompactionPolicy} from '../src/domain/user-settings/settings-store.js';
+import type {AgentActivity} from '../src/domain/types.js';
 
 const seat='writer@demo', high={sessionName:seat,runtime:'claude-code',usedPercentage:90};
 const homes:string[]=[];
@@ -241,6 +242,28 @@ it('a native busy completion wait does not invent a 30-minute owner alert',async
  await staleTick(e);await new Promise(resolve=>setImmediate(resolve));
  expect(warning).not.toHaveBeenCalled();
  expect(e.hasPendingPostCompactStage(seat)).toBe(true);expect(f.writes).toHaveLength(sent);
+});
+
+it.each([undefined,'with_restore'] as const)('a prior Stop hook cannot end combined restoration over a visibly running pane; default behavior stays unchanged (%s)',async mode=>{
+ const f=fixture();if(mode)f.policy.postRestoreAuditMode=mode;
+ const e=f.daemon(undefined,{postCompactSendWaitMs:20});
+ await e.maybeAutoCompact(high);completeMap(e);await e.maybeAutoCompact(high);await staleTick(e);await staleTick(e);
+ f.advance(1000);const before=f.writes.length;
+ const hook:AgentActivity={state:'idle',reason:'hook_stop',evidenceSource:'runtime_hook',sampledAt:new Date(f.now()).toISOString(),
+  eventAt:new Date(f.now()-10_000).toISOString(),evidence:null,stale:false,rawEvent:'Stop',hookAgentId:null};
+ const pane=['✶ Churning… (12s · ↓ 44 tokens)','────────────────────────────────────────────','❯ ',
+  '────────────────────────────────────────────','  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt'].join('\n');
+ Object.assign(f.tmux,{hasSession:async()=>true,capturePaneContent:async()=>pane,readWindow:async()=>null,getPaneCommand:async()=>'claude',getPanePid:async()=>null,listPanes:async()=>[],hasSessionEnv:async()=>false});
+ (f.transport as any).agentActivityStore={getLatestForNode:()=>hook};
+ // Unlike the routine fixture, this test uses the production classifier and pane parser.
+ delete (f.transport as any).classifySendReadiness;
+ const result=await e.maybeAutoCompact({...high,usedPercentage:12,sampledAt:new Date(f.now()-500).toISOString()});
+ if(mode==='with_restore'){
+  expect(result).toEqual({triggered:false,reason:'waiting_for_idle'});expect(e.hasPendingPostCompactStage(seat)).toBe(true);
+  expect(f.writes).toHaveLength(before);expect(e.getOwedRestore(seat)?.lastDelivery?.activity?.state).toBe('running');
+ }else{
+  expect(result.triggered).toBe(true);expect(e.hasPendingPostCompactStage(seat)).toBe(false);expect(audits(f)).toHaveLength(1);
+ }
 });
 
 it.each([false,true])('native unknown completion follows two failed polls then Poll 3 without input or a usage receipt (skip-map=%s)',async skipMap=>{

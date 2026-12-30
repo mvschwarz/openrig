@@ -34,6 +34,12 @@ it.each(["disabled", "conversation_identity_unknown", "target_needs_input", "ses
     await reportRestoreDeliveryFailure(db,queue,failure);
     const row = queue.getById("qitem-compaction-restore-waiting")!;
     expect(row.summary).toContain("with context at 92% (threshold 80%)");
+    if(reason==='conversation_identity_unknown'){
+      expect(row.summary).toContain("confirm the conversation before manual restore");
+      expect(row.body).toContain("Do not reuse that map or packet without this match");
+    }
+    expect(row.summary).toContain("restore completion pending for");
+    expect(row.summary).not.toContain("compliance_prompt");
     await reportRestoreDeliveryFailure(db,queue,failure);
     expect(row.destinationSession).toBe("owner@completion-notice"); expect(send).toHaveBeenCalledTimes(1);
     expect(row.summary).toContain("restore delivered, completion waiting for readiness");

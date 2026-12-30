@@ -1000,7 +1000,8 @@ remains in the restore request. Journal writes stay best-effort: a failed write 
 restore. If no record can be saved, recovery after a daemon restart has the existing journal limitation.
 
 After delivery, combined completion uses the audit's normal presence/runtime checks and idle wait,
-including its draft policy and bounded unknown-activity allowance. After two failed unknown polls,
+including its draft policy and bounded unknown-activity allowance. An earlier idle hook cannot
+authorize combined completion; it reads pane readiness. After two failed unknown polls,
 the next poll may end the hold with unverified activity; it logs that caveat and records no usage
 receipt. Known work and real prompts still wait. Completion types nothing. Queue wakes and
 parked-owner reminders remain held until this check finishes; notes remain uptake evidence only.
