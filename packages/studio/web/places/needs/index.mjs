@@ -1707,7 +1707,9 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // the page then checks once on its own (recheckMs later) by sending the same answer again (same operation id and revision: Core takes it at most once,
     // and an answer that already landed comes back closed), and says plainly whether it was saved. The choice is kept throughout.
     const answer = async (i, body, { quick = false, again = false, wordsKept = "", done = false, already = false, step = false } = {}) => {
-      unhold(keyOf(i));   // an answer sent another way (Decide) replaces a held one; the hold's own send has already let go
+      // An answer sent another way (Decide) replaces a held one; the hold's own send has already let go. A step's tick never does: it answers
+      // one question under its own hold, so Already done held on the same card still goes (0.8.8: a step's send dropped it, unsaid).
+      if (!step) unhold(keyOf(i));
       // One operation id per intended answer at this revision: re-opening a changed item makes a new one.
       const key = `op:${keyOf(i)}:${i.revision}:${JSON.stringify(body)}`;
       const op = ctx.store.get(key) ?? opId(); ctx.store.set(key, op);
@@ -1752,6 +1754,12 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (!closed && step && res.ok) for (const [q, o] of Object.entries(body.choices ?? {})) {
         if (o === "done") ticked.add(`${keyOf(i)}\n${q}`);
         else if (res.item?.ask?.answers?.[q] === o) stepAnswered.set(`${keyOf(i)}\n${q}`, o);
+      }
+      // The card as Core holds it after a step's tick (its revision and answers): the server took the tick only while nothing but steps
+      // changed, so an answer held on the card meanwhile (Already done) goes at that revision, never refused as changed (0.8.8).
+      if (!closed && step && res.ok && res.item && typeof res.item.revision === "string") {
+        const cur = d.items.find((x) => keyOf(x) === keyOf(i));
+        if (cur) { cur.revision = res.item.revision; if (res.item.ask?.answers && cur.ask) cur.ask = { ...cur.ask, answers: { ...res.item.ask.answers } }; }
       }
       notes.set(keyOf(i), was ? { outcome: "elsewhere", title: i.title, layer: r.layer, workstream: i.workstream, words: typeof was.words === "string" ? was.words : "",
           place: was.place, at: typeof was.at === "string" ? was.at : null, asker: agentName(i.asker ?? i.from, pageNamed),
@@ -1937,7 +1945,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (ds.already) {
         const it = find(ds.already); if (!it) return;
         const k = keyOf(it);
-        if (holdAnswer(k, () => act(() => answer(it, { already: true, text: NWORDS.alreadyWords }, { quick: true, already: true })))) { draw(); /** @type {HTMLElement | null | undefined} */ (el.querySelector?.(`[data-undo="${CSS.escape(k)}"]`))?.focus?.(); }
+        // Sent at the card as it is then: a step ticked meanwhile moved its revision, and Already done answers the card that's there.
+        if (holdAnswer(k, () => act(() => answer(find(ds.already) ?? it, { already: true, text: NWORDS.alreadyWords }, { quick: true, already: true })))) { draw(); /** @type {HTMLElement | null | undefined} */ (el.querySelector?.(`[data-undo="${CSS.escape(k)}"]`))?.focus?.(); }
         return;
       }
       if (ds.step && ds.q) {

@@ -229,3 +229,21 @@ test("an ask whose agent has left: the last step's tick closes it, and its recei
   assert.equal(s.posts.length, 1);
   assert.match(e.innerHTML, /isn't here now, so it wasn't told\./); assert.doesNotMatch(e.innerHTML, /Sent to /);
 });
+
+test("a step's send never cancels Already done held on the same card: both go, the step first, then Already done (0.8.8, #5538's follow-up)", async (t) => {
+  fake(t);
+  const id = "qitem-steps-already", s = studio("v-st-al", [card(id)]);
+  const e = await s.open({ open: id });
+  await click(e, { step: id, q: "copy" }); await settle();          // the step holds 5 s
+  t.mock.timers.tick(2000); await settle();
+  await click(e, { already: id }); await settle();                  // Already done inside that window: its own 5 s hold
+  assert.match(e.innerHTML, /data-step-held="copy"/);
+  t.mock.timers.tick(3000); await settle();                          // the step sends
+  assert.equal(s.posts.length, 1); assert.deepEqual(s.posts[0].choices, { copy: "done" });
+  t.mock.timers.tick(2000); await settle();                          // Already done's own 5 s: it still sends
+  assert.equal(s.posts.length, 2, "Already done wasn't dropped by the step's send");
+  assert.equal(s.posts[1].already, true); assert.equal(s.posts[1].text, NWORDS.alreadyWords);
+  assert.equal(s.posts[1].revision, "dr-2", "sent at the revision the step's answer came back with, so Core takes it");
+  t.mock.timers.tick(30_000); await settle();
+  assert.equal(s.posts.length, 2);
+});
