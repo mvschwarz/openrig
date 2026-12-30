@@ -1192,6 +1192,8 @@ export interface QueueListOptions {
   state?: QueueState | QueueState[];
   /** PL-007 — filter qitems by target_repo. Exact match. */
   targetRepo?: string;
+  /** Only items of this tier (for example human-gate), applied before the result bound. Exact match. */
+  tier?: string;
   limit?: number;
   asSession?: string;
   compact?: boolean;
@@ -1755,6 +1757,10 @@ export interface QueueDestinationAdvisory {
   message: string;
 }
 
+/** Who asks for a destination advisory. `fromAnotherHost`: a send that came from another machine (`rig send --host`, or a
+ *  relay), whose caller already chose this machine, so the advisory doesn't tell it to pass --host. */
+export interface QueueDestinationAdvisoryContext { fromAnotherHost?: boolean }
+
 export { buildQueueTransfer } from "./queue-transfer-export.js";
 
 /** Live: a created request's project, mission and slice, from its place tags, so the board places it without a read per event. A
@@ -1799,7 +1805,7 @@ export class QueueRepository {
   readonly remoteBlockerHostBackoff = new Map<string, { failures: number; dueAt: number }>();
   readonly transitionLog: QueueTransitionLog;
   private readonly eventBus: EventBus;
-  readonly destinationAdvisory: (sessionRef: string) => QueueDestinationAdvisory | null;
+  readonly destinationAdvisory: (sessionRef: string, context?: QueueDestinationAdvisoryContext) => QueueDestinationAdvisory | null;
   private readonly validateRig: (sessionRef: string) => boolean;
   private readonly canRecordDestination: (sessionRef: string) => boolean;
   private readonly hasLateAnswers: boolean;
@@ -1895,7 +1901,7 @@ export class QueueRepository {
       validateRig?: (sessionRef: string) => boolean;
       /** Write admission may keep a destination that receiver selection cannot yet use. Defaults to validateRig. */
       canRecordDestination?: (sessionRef: string) => boolean;
-      destinationAdvisory?: (sessionRef: string) => QueueDestinationAdvisory | null;
+      destinationAdvisory?: (sessionRef: string, context?: QueueDestinationAdvisoryContext) => QueueDestinationAdvisory | null;
       /**
        * R1 fix (PL-004 Phase A revision): durable+waking-by-default transport
        * for create / handoff / handoff-and-complete. When provided, the
@@ -8808,6 +8814,10 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     if (opts?.targetRepo && this.hasTargetRepoColumn) {
       conditions.push("target_repo = ?");
       params.push(opts.targetRepo);
+    }
+    if (opts?.tier) {
+      conditions.push("tier = ?");
+      params.push(opts.tier);
     }
     if (opts?.parties) {
       const addresses = this.partyAddresses(opts.parties);

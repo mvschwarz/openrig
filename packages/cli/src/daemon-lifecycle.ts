@@ -326,7 +326,7 @@ export function statusGuardMessage(status: DaemonStatus): DaemonNotRunningError 
 /** B8-1b — THE precheck chokepoint: returns true when the command should make its real request
  *  ({@link daemonMayAnswer}); otherwise prints the epistemic-matched 3-part (+ the wrong-home sibling
  *  hint when present), sets exit 1, returns false. Replaces the ~55 hand-rolled verbatim guards. */
-export function daemonStatusGuard(status: DaemonStatus, opts?: { json?: boolean }): boolean {
+export function daemonStatusGuard(status: DaemonStatus, opts?: { json?: boolean; retry?: string }): boolean {
   if (daemonMayAnswer(status)) return true;
   printStatusGuard(status, opts);
   process.exitCode = 1;
@@ -344,8 +344,12 @@ export function statusGuardCode(status: DaemonStatus): "daemon_not_running" | "d
 
 /** The guard's words for a daemon that can't answer, without failing the command: for one that goes on anyway, as
  *  `rig mcp serve` over stdio does when an app starts it before the daemon. */
-export function printStatusGuard(status: DaemonStatus, opts?: { json?: boolean }): void {
-  const err = statusGuardMessage(status);
+export function printStatusGuard(status: DaemonStatus, opts?: { json?: boolean; retry?: string }): void {
+  const base = statusGuardMessage(status);
+  // retry: the command a person runs again once the daemon is up ("rig ui open"): the plain next step for a stopped daemon, rather
+  // than the general one (a person who just set up by hand has nothing for rig up to start yet).
+  const err = opts?.retry && (status.state === "stopped" || status.state === "stale")
+    ? { ...base, action: `Start it with 'rig daemon start', then run '${opts.retry}' again.` } : base;
   if (opts?.json) {
     // The transport errors' shape (#4101), with `message` as in every other CLI error: a script branches on `code`.
     console.log(JSON.stringify({ ok: false, error: { code: statusGuardCode(status), outcome: "not_delivered", message: err.fact, ...err } }));
@@ -1114,15 +1118,34 @@ async function managerRunning(deps: LifecycleDeps, pid: number): Promise<{ manag
   return main === pid ? { manager: lookup.manager } : undefined;
 }
 
+/** What the manager's own start does beside a daemon started by hand on `port`: with a fixed port it finds that port held and ends
+ *  without restarting it; with daemon.port 0 it picks a free port of its own (startManagedDaemon's anyPort), so it doesn't. */
+function besideByHand(subject: string, anyPort: boolean, port: number): string {
+  return anyPort ? `${subject} picks its own free port (daemon.port is 0), so it doesn't find this daemon's port held.`
+    : `${subject} finds port ${port} held and ends without restarting it.`;
+}
+
 /** Why a start ran the daemon by hand although this home has a registration, in words. */
-function byHandBecause(lookup: Exclude<DaemonManagerLookup, { state: "none" } | { state: "on" }>): string {
+function byHandBecause(lookup: Exclude<DaemonManagerLookup, { state: "none" } | { state: "on" }>, anyPort: boolean, port: number): string {
   if (lookup.state === "mismatch") {
     return `This home's ${lookup.manager.describe} doesn't match this install (${lookup.differences.join("; ")}), so this start ran the daemon by hand, as before: it won't come back after a crash. To update it to this install: rig daemon startup on`;
   }
   if (lookup.state === "off") {
     return `This home's ${lookup.manager.describe} is there but ${lookup.reason}, so this start ran the daemon by hand, as before. To turn it on: rig daemon startup on`;
   }
-  return `Whether an OS manager starts this home's daemon couldn't be read (${lookup.reason}), so this start ran it by hand, as before. If one does, its own start ends on the held port without restarting it.`;
+  return `Whether an OS manager starts this home's daemon couldn't be read (${lookup.reason}), so this start ran it by hand, as before. If one does, ${besideByHand("its own start", anyPort, port)}`;
+}
+
+/** The OS manager couldn't say whether it runs the daemon before this start asked it for anything: startDaemon then runs the
+ *  daemon by hand, through the ordinary start, instead of stopping there. Only this first read: once the manager was asked to
+ *  start it, that start is followed through (ManagedStartError), never repeated by hand. */
+class ManagerUnreadBeforeStart extends Error {
+  constructor(readonly manager: DaemonManager, readonly reason: string) { super(reason); }
+}
+
+/** Why a start ran the daemon by hand although the manager has this home's daemon: the manager couldn't be read. */
+function managerUnreadWords({ manager, reason }: ManagerUnreadBeforeStart, anyPort: boolean, port: number): string {
+  return `${manager.describe} couldn't be asked whether it runs the daemon (${reason}), so this start ran the daemon by hand. Startup through it is still set up, not turned off; this daemon doesn't run under it, so it won't come back after a crash. If ${manager.describe} starts one too, ${besideByHand("that start", anyPort, port)} rig daemon status shows what it says once it answers.`;
 }
 
 export async function startDaemon(opts: StartOptions, deps: LifecycleDeps): Promise<StartedDaemon> {
@@ -1143,9 +1166,18 @@ export async function startDaemon(opts: StartOptions, deps: LifecycleDeps): Prom
   }
   let preserve = false;
   try {
-    if (lookup?.state === "on") return await startManagedDaemon(opts, deps, lookup.manager);
+    if (lookup?.state === "on") {
+      try { return await startManagedDaemon(opts, deps, lookup.manager); }
+      catch (error) {
+        if (!(error instanceof ManagerUnreadBeforeStart)) throw error;
+        // Nothing was asked of the manager: the ordinary start, with the same options, reservation and checks.
+        const started = await startOwnedDaemon(opts, deps, lock);
+        console.error(managerUnreadWords(error, opts.port === 0, started.port));
+        return started;
+      }
+    }
     const started = await startOwnedDaemon(opts, deps, lock);
-    if (lookup && lookup.state !== "none") console.error(byHandBecause(lookup));
+    if (lookup && lookup.state !== "none") console.error(byHandBecause(lookup, opts.port === 0, started.port));
     return started;
   } catch (error) {
     preserve = error instanceof StartupChildPendingError;
@@ -1220,9 +1252,8 @@ async function startManagedDaemon(opts: StartOptions, deps: LifecycleDeps, manag
   }
   const logOffset = deps.fileSize?.(LOG_FILE) ?? Buffer.byteLength(deps.readFile(LOG_FILE) ?? "");
   const before = await manager.mainPid();
-  if (before !== null && typeof before === "object") {
-    throw new ManagedStartError("manager", `${manager.describe} couldn't be asked whether it runs the daemon (${before.unknown}); nothing was started.`);
-  }
+  // Nothing has been asked of the manager yet: startDaemon starts the daemon by hand instead (ManagerUnreadBeforeStart).
+  if (before !== null && typeof before === "object") throw new ManagerUnreadBeforeStart(manager, before.unknown);
   if (before === null) {
     try { await manager.start(); }
     catch (error) { throw new ManagedStartError("manager", error instanceof Error ? error.message : String(error)); }
