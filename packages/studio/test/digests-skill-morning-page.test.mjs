@@ -393,6 +393,14 @@ test("a failed rig read says why in one line, and echoes no environment or later
   assert.throws(() => rigRunWith(three)(["whoami", "--json"], env), (e) => e.message === `rig whoami --json printed output that wasn't JSON: ${JSON.stringify("a" + "€".repeat(26))}`);
 });
 
+// A bare carriage return ends a line too: a terminal draws what follows it over the start, so the cause keeps only the first.
+test("a failed rig read's cause stops at a bare carriage return, as at a newline", { skip }, (t) => {
+  const dir = tmp(t), bin = path.join(dir, "fake-rig-cr");
+  fs.writeFileSync(bin, `#!/bin/sh\nprintf '\\rdaemon not reachable\\rSECRET_LINE\\r\\n' >&2; exit 2\n`, { mode: 0o700 });
+  assert.throws(() => rigRunWith(bin)(["ps", "--nodes", "--json"]), (e) => e.message === "rig ps --nodes --json exited 2: daemon not reachable");
+  assert.equal(causeOf(new Error("down\rsecond")), "down");
+});
+
 test("unpostedWork: a team whose seats can't be read is named with why", { skip }, async (t) => {
   const dir = tmp(t), until = Date.parse("2026-12-08T06:30:00Z");
   const failing = (args) => { if (args[0] === "ps") throw new RigReadError(args, "exited 1: timed out"); return fakeRun({ nodes: NODES, jobs: [postJob("shop")] })(args); };

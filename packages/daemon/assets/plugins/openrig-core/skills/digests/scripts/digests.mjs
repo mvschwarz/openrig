@@ -35,7 +35,7 @@ const SKILL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 export class RigReadError extends Error {
   constructor(/** @type {string[]} */ args, /** @type {string} */ why) { super(`rig ${args.join(" ")} ${why}`); this.name = "RigReadError"; }
 }
-const oneLine = (/** @type {unknown} */ t) => String(t ?? "").split(/\r?\n/).map((l) => l.trim()).find(Boolean)?.slice(0, 160) ?? "";
+const oneLine = (/** @type {unknown} */ t) => String(t ?? "").split(/\r\n|\r|\n/).map((l) => l.trim()).find(Boolean)?.slice(0, 160) ?? "";
 /** Runs `bin` with args and parses its JSON, or throws a RigReadError that says why. */
 export const rigRunWith = (/** @type {string} */ bin) => (/** @type {string[]} */ args, env = process.env) => {
   let out;
