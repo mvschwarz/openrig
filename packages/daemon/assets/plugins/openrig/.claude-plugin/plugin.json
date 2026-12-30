@@ -15,9 +15,10 @@
   "mcpServers": {
     "openrig": {
       "command": "node",
-      "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/run-rig.cjs", "mcp", "serve", "--front-door", "--tool-profile", "lean"],
+      "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/run-rig.cjs", "mcp", "serve", "--front-door"],
       "env": {
-        "OPENRIG_SESSION_NAME": "${user_config.seat}"
+        "OPENRIG_SESSION_NAME": "${user_config.seat}",
+        "OPENRIG_MCP_TOOL_PROFILE": "lean"
       }
     }
   },

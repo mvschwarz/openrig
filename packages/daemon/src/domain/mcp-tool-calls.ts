@@ -111,8 +111,11 @@ export class McpToolCallStore {
   list(sinceHour?: string): { counts: McpToolCallCount[]; truncated: boolean } {
     // Counts still waiting are written first when the database is free; a read never waits for that either.
     this.flush();
+    // Never older than the retention, whether or not a write has pruned yet: the later of the asked hour and the cutoff.
+    const cutoff = toolCallHour(new Date(this.now().getTime() - MCP_TOOL_CALL_RETENTION_DAYS * 86_400_000));
+    const from = sinceHour !== undefined && sinceHour > cutoff ? sinceHour : cutoff;
     const rows = this.db.prepare(`SELECT hour, tool, profile, code, calls FROM mcp_tool_calls WHERE hour >= ?
-      ORDER BY hour DESC, tool, profile, code LIMIT ?`).all(sinceHour ?? "", MCP_TOOL_CALL_READ_LIMIT + 1) as McpToolCallCount[];
+      ORDER BY hour DESC, tool, profile, code LIMIT ?`).all(from, MCP_TOOL_CALL_READ_LIMIT + 1) as McpToolCallCount[];
     return { counts: rows.slice(0, MCP_TOOL_CALL_READ_LIMIT), truncated: rows.length > MCP_TOOL_CALL_READ_LIMIT };
   }
 }

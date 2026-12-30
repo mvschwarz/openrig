@@ -115,4 +115,14 @@ describe("MCP tool call counts", () => {
     store.record({ tool: "rig_send", profile: "http", code: "" });
     expect(store.list().counts).toEqual([{ hour: "2026-12-28T11", tool: "rig_send", profile: "http", code: "", calls: 1 }]);
   });
+
+  // A read never returns a count older than the retention, even before a write has pruned it.
+  it("a read never returns counts past the 90-day retention, with nothing waiting to write", () => {
+    const store = new McpToolCallStore(db, () => now);
+    db.prepare("INSERT INTO mcp_tool_calls VALUES ('2026-09-01T00', 'rig_old', 'full', '', 7)").run();
+    db.prepare("INSERT INTO mcp_tool_calls VALUES ('2026-12-01T00', 'rig_kept', 'full', '', 2)").run();
+    expect(store.list().counts.map((row) => row.tool)).toEqual(["rig_kept"]);
+    expect(store.list("2026-08-01T00").counts.map((row) => row.tool)).toEqual(["rig_kept"]);
+    expect(store.list("2026-12-02T00").counts).toEqual([]);
+  });
 });

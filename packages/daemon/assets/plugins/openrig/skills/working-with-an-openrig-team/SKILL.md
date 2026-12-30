@@ -191,15 +191,15 @@ task, without anyone asking you to check.
    (`docs/reference/hosted-members.md` in the OpenRig package).
 3. Connect the app to that address, then start a new session so the MCP server starts with it:
    - **Claude Code:** set it as the plugin's OpenRig seat in the plugin's settings.
-   - **Codex:** run `codex mcp add openrig --env OPENRIG_SESSION_NAME=<address> -- rig mcp serve --front-door --tool-profile lean`. Codex
+   - **Codex:** run `codex mcp add openrig --env OPENRIG_SESSION_NAME=<address> --env OPENRIG_MCP_TOOL_PROFILE=lean -- rig mcp serve --front-door`. Codex
      does not forward every shell environment variable to MCP servers by default, so if the team's OpenRig home isn't the
      default, add `--env OPENRIG_HOME=<that home>` too.
-   - **Another app:** add an MCP server that runs `rig mcp serve --front-door --tool-profile lean` with `OPENRIG_SESSION_NAME` set to the
-     address, and turn the plugin's `openrig` server off, so the app runs one. In VS Code, give yours another name, such
+   - **Another app:** add an MCP server that runs `rig mcp serve --front-door` with `OPENRIG_SESSION_NAME` set to the
+     address and `OPENRIG_MCP_TOOL_PROFILE=lean`, and turn the plugin's `openrig` server off, so the app runs one. In VS Code, give yours another name, such
      as `openrig-seat`; in Cursor, disable **openrig · Plugin**. Starting the app from a shell with the variable set lasts
      only for that launch.
-   - **Every tool:** `--tool-profile lean` lists the tools this skill uses. For launching and stopping rigs, snapshots,
-     or a seat's own wait and handoff, use `--tool-profile full` instead.
+   - **Every tool:** `OPENRIG_MCP_TOOL_PROFILE=lean` lists the tools this skill uses (an OpenRig from before it lists every
+     tool). For launching and stopping rigs, snapshots, or a seat's own wait and handoff, set it to `full` instead.
 
 ## What this doesn't do
 

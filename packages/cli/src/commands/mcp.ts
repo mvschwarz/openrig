@@ -139,7 +139,9 @@ stays the endpoint; a proxy in front forwards the metadata path unchanged.`)
         return;
       }
 
-      let toolProfile = opts.toolProfile;
+      // OPENRIG_MCP_TOOL_PROFILE chooses it when --tool-profile isn't given: a plugin's manifest sets the variable, not the flag,
+      // so an older CLI that doesn't know the flag still starts (with every tool) instead of exiting.
+      let toolProfile = opts.toolProfile ?? (process.env.OPENRIG_MCP_TOOL_PROFILE?.trim() || undefined);
       if (toolProfile !== undefined && !(MCP_TOOL_PROFILES as readonly string[]).includes(toolProfile)) {
         console.error(`--tool-profile takes ${MCP_TOOL_PROFILES.join(" or ")}`);
         process.exitCode = 1;
@@ -219,13 +221,14 @@ stays the endpoint; a proxy in front forwards the metadata path unchanged.`)
 
   cmd
     .command("calls")
-    .description("How often each MCP tool was called on this machine, per hour, by profile and outcome (counts only)")
+    .description("How often each MCP tool was called, per hour, by profile and outcome (counts only), as the daemon rig mcp serve reports to keeps them")
     .option("--since <hour>", "From this hour on, YYYY-MM-DDTHH in UTC (default: every kept hour, up to 90 days)")
     .option("--json", "Print the daemon's answer as JSON")
     .addHelpText("after", `
-rig mcp serve counts each tool call here: its tool, the profile it was listed under (full or lean on stdio, http over
---http), and how it ended (ok, or its refusal code, error or exception). No arguments, bodies, callers or ids are kept,
-and nothing is sent anywhere. Counts are evidence for decisions about the tool set, not a reason to remove a rare tool.`)
+rig mcp serve reports each tool call to the daemon it talks to (this machine's, or the one OPENRIG_URL names), which keeps
+the count: its tool, the profile it was listed under (full or lean on stdio, http over --http), and how it ended (ok, or
+its refusal code, error or exception). No arguments, bodies, callers or ids are kept, and nothing goes anywhere else.
+Counts are evidence for decisions about the tool set, not a reason to remove a rare tool.`)
     .action(async (opts: { since?: string; json?: boolean }) => {
       const deps = getDepsF();
       const daemon = await getDaemonStatus(deps.lifecycleDeps);

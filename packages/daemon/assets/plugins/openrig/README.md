@@ -9,7 +9,7 @@ on an OpenRig team load `openrig-core` instead.
 ## What it ships
 
 - **The MCP server entry, in two forms:**
-  - **In the Claude Code manifest:** `rig mcp serve --front-door --tool-profile lean`, started by the plugin's `scripts/run-rig.cjs` with the
+  - **In the Claude Code manifest:** `rig mcp serve --front-door` with `OPENRIG_MCP_TOOL_PROFILE=lean`, started by the plugin's `scripts/run-rig.cjs` with the
     same `rig` its hooks run (see "Which `rig`" below), acting as the seat you set in the plugin's settings.
     Claude Code substitutes that seat into the server's environment. An app that passes the seat on unfilled
     (`${user_config.seat}`) or empty gets a server with no seat (see "No seat" below); it never acts as a seat named
@@ -23,12 +23,12 @@ on an OpenRig team load `openrig-core` instead.
   - Codex gets the server from one command (below).
 - **`--front-door`** tells your agent the team's questions to its seat are yours to answer: it shows them to you and
   records only what you say, instead of working them itself as a team member would.
-- **`--tool-profile lean`** lists the 11 tools this plugin's skill uses: hand the team work (`rig_queue_create`), follow
+- **`OPENRIG_MCP_TOOL_PROFILE=lean`** (the variable, so an OpenRig from before it still starts, listing every tool) lists the 11 tools this plugin's skill uses: hand the team work (`rig_queue_create`), follow
   it and read its answer (`rig_queue_show`, `rig_queue_list`, `rig_artifact_read`), answer the team's questions
   (`rig_queue_claim`, `rig_queue_update`), see the team and this connection (`rig_team`, `rig_whoami`), answer a seat's
   permission ask (`rig_seat_decide_permission`), and message a seat or a rig's chat (`rig_send`, `rig_chatroom_send`).
   It lists less; it doesn't change what a call may do. For every tool (launching and stopping rigs, snapshots, a seat's
-  own wait and handoff), run your own server with `--tool-profile full` and turn the plugin's `openrig` server off.
+  own wait and handoff), run your own server with `OPENRIG_MCP_TOOL_PROFILE=full` (or `--tool-profile full`) and turn the plugin's `openrig` server off.
 - **One skill,** `working-with-an-openrig-team`: the loop around the tools. It covers handing work to the team's lead,
   following it along its handoffs, answering the team's questions with your own words, reading the result and coming
   back to it later.
@@ -138,7 +138,7 @@ Install the plugin for its skill and hooks, then connect the MCP server with you
 ```sh
 codex plugin marketplace add "$(npm root -g)/@openrig/cli/daemon/assets/plugins/openrig-codex"
 codex plugin add openrig@openrig-app
-codex mcp add openrig --env OPENRIG_SESSION_NAME=<address> -- rig mcp serve --front-door --tool-profile lean
+codex mcp add openrig --env OPENRIG_SESSION_NAME=<address> --env OPENRIG_MCP_TOOL_PROFILE=lean -- rig mcp serve --front-door
 ```
 
 The hooks don't cover handovers through this MCP server yet. For the team's questions to come into the chat by
@@ -177,7 +177,7 @@ it's idle, and the hooks say so once in the chat; Codex 0.171.0 starts the turn 
 
 In VS Code and Cursor, install the plugin from this folder with the app's own install-from-folder step. In VS Code
 that's **Chat: Install Plugin from Source**; in Cursor, copy the folder to `~/.cursor/plugins/local/openrig` and reload.
-The app starts one `openrig` server, `rig mcp serve --front-door --tool-profile lean`, from the root `mcp.json`, and should load the skill.
+The app starts one `openrig` server, `rig mcp serve --front-door` with `OPENRIG_MCP_TOOL_PROFILE=lean`, from the root `mcp.json`, and should load the skill.
 
 - **No seat:** these apps can't set a seat for a plugin's server, so it starts with none. An app started from a shell
   where `OPENRIG_SESSION_NAME` (or the older `RIGGED_SESSION_NAME`) is set passes it on, but only for that launch: on
@@ -194,7 +194,7 @@ The app starts one `openrig` server, `rig mcp serve --front-door --tool-profile 
     any other item. Listing the questions sent to you (`rig_queue_list` with `owned` or `mine`) needs the seat too.
     Set one to get the team's questions and replies.
   - Environment export needs an HTTP work grant, which a plugin's local server never has.
-- **To give the app a seat,** add your own MCP server that runs `rig mcp serve --front-door --tool-profile lean` with
+- **To give the app a seat,** add your own MCP server that runs `rig mcp serve --front-door` with `OPENRIG_MCP_TOOL_PROFILE=lean` and
   `OPENRIG_SESSION_NAME=<address>` in its environment, and turn the plugin's `openrig` server off, so the app runs one
   OpenRig server. The plugin's skill stays installed. Verified on VS Code 1.145, Cursor 3.27 and Copilot CLI 1.0.107,
   where the team's questions then reach you and your answers are recorded, across a reopen:
@@ -207,7 +207,7 @@ The app starts one `openrig` server, `rig mcp serve --front-door --tool-profile 
     sessions:
 
     ```bash
-    copilot mcp add openrig-seat --env OPENRIG_SESSION_NAME=<address> -- rig mcp serve --front-door --tool-profile lean
+    copilot mcp add openrig-seat --env OPENRIG_SESSION_NAME=<address> --env OPENRIG_MCP_TOOL_PROFILE=lean -- rig mcp serve --front-door
     copilot mcp disable openrig
     ```
 

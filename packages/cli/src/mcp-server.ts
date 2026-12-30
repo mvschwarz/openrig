@@ -1028,8 +1028,9 @@ export function toolCallCode(result: unknown): string {
   return typeof code === "string" && /^[a-z0-9_.-]{1,64}$/.test(code) ? code : "error";
 }
 
-/** Reports each call to this machine's daemon, which keeps hourly counts (GET /api/mcp/tool-calls). Fire and forget: a
- *  report that fails is dropped and never slows or fails the call. Nothing leaves this machine. */
+/** Reports each call to the daemon this server talks to (this machine's, or the one OPENRIG_URL names), which keeps hourly
+ *  counts (GET /api/mcp/tool-calls). Fire and forget: a report that fails is dropped and never slows or fails the call.
+ *  Nothing goes anywhere else. */
 export function toolCallReporter(client: DaemonClient): (call: McpToolCall) => void {
   return (call) => { void client.post("/api/mcp/tool-calls", call).catch(() => {}); };
 }

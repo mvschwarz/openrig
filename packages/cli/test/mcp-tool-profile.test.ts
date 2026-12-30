@@ -118,11 +118,34 @@ describe("rig mcp serve --tool-profile", () => {
     expect(serveStdio).not.toHaveBeenCalled();
   });
 
-  it("the openrig plugin's manifests choose lean deliberately, beside --front-door", () => {
+  // The manifests choose lean through the environment, not the flag: a CLI from before --tool-profile ignores the variable
+  // and still starts (with every tool), where an unknown flag would stop it.
+  it("the openrig plugin's manifests choose lean through OPENRIG_MCP_TOOL_PROFILE, beside --front-door, with no flag an older CLI refuses", () => {
     const root = new URL("../../daemon/assets/plugins/openrig/", import.meta.url);
-    const shared = JSON.parse(readFileSync(new URL("mcp.json", root), "utf8")).mcpServers.openrig.args;
-    expect(shared).toEqual(["mcp", "serve", "--front-door", "--tool-profile", "lean"]);
-    const claude = JSON.parse(readFileSync(new URL(".claude-plugin/plugin.json", root), "utf8")).mcpServers.openrig.args;
-    expect(claude.slice(1)).toEqual(["mcp", "serve", "--front-door", "--tool-profile", "lean"]);
+    const shared = JSON.parse(readFileSync(new URL("mcp.json", root), "utf8")).mcpServers.openrig;
+    expect(shared.args).toEqual(["mcp", "serve", "--front-door"]);
+    expect(shared.env).toMatchObject({ OPENRIG_MCP_TOOL_PROFILE: "lean" });
+    const claude = JSON.parse(readFileSync(new URL(".claude-plugin/plugin.json", root), "utf8")).mcpServers.openrig;
+    expect(claude.args.slice(1)).toEqual(["mcp", "serve", "--front-door"]);
+    expect(claude.env).toMatchObject({ OPENRIG_MCP_TOOL_PROFILE: "lean" });
+  });
+
+  it("OPENRIG_MCP_TOOL_PROFILE chooses the profile when --tool-profile isn't given; the flag wins", async () => {
+    const listed = async (argv: string[]) => {
+      vi.mocked(serveStdio).mockClear();
+      await mcpCommand(deps()).parseAsync(argv, { from: "user" });
+      const server = (vi.mocked(serveStdio).mock.calls[0]![0] as () => ReturnType<typeof createMcpServer>)();
+      const [a, b] = InMemoryTransport.createLinkedPair();
+      const client = new Client({ name: "cli", version: "1.0.0" });
+      await server.connect(b); await client.connect(a);
+      const names = (await client.listTools()).tools.map((tool) => tool.name).sort();
+      await client.close(); await server.close();
+      return names;
+    };
+    vi.stubEnv("OPENRIG_MCP_TOOL_PROFILE", "lean");
+    try {
+      expect(await listed(["serve", "--front-door"])).toEqual(LEAN);
+      expect((await listed(["serve", "--front-door", "--tool-profile", "full"])).length).toBeGreaterThan(LEAN.length);
+    } finally { vi.unstubAllEnvs(); }
   });
 });
