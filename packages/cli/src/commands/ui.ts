@@ -183,7 +183,7 @@ export function uiCommand(depsOverride?: UiDeps): Command {
 
       // Default: derive UI URL from daemon status (daemon serves the UI)
       const status = await getDaemonStatus(deps.lifecycleDeps);
-      if (!daemonStatusGuard(status)) return;
+      if (!daemonStatusGuard(status, { retry: "rig ui open" })) return;
 
       const url = getDaemonUrl(status);
       if (await daemonRefusesUi(url, url, deps)) return;
