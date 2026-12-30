@@ -12,6 +12,7 @@ import { Duplex, type Readable, type Writable } from "node:stream";
 export const SSH_REMOTE_DAEMON_URL = "http://127.0.0.1:7433";
 const SSH_CONNECT_TIMEOUT_SECONDS = 5;
 const STDERR_LIMIT = 500;
+const NULL_BODY_STATUSES = new Set([204, 205, 304]);
 
 export interface SshChild {
   stdin: Writable;
@@ -72,7 +73,12 @@ export function sshDaemonFetch(host: { target: string; user?: string }, spawn: S
         const headers = new Headers();
         for (const [name, value] of Object.entries(res.headers)) if (typeof value === "string") headers.set(name, value);
         const status = res.statusCode ?? 502;
-        resolve(new Response(status === 204 || status === 304 ? null : Buffer.concat(chunks), { status, headers }));
+        // This runs after the executor returned, so a status `Response` refuses must reject here or it throws uncaught.
+        try {
+          resolve(new Response(NULL_BODY_STATUSES.has(status) ? null : Buffer.concat(chunks), { status, headers }));
+        } catch (error) {
+          reject(error);
+        }
       });
     });
     req.on("error", fail);

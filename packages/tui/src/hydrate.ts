@@ -824,7 +824,7 @@ export async function hydrateSnapshot(
     // An ssh entry is never probed, so it arrives unknown; rigs just read from that machine show it answered.
     reachable: (aggStatus.has(id)
       ? aggStatus.get(id) === "ok" ? true : aggStatus.get(id) === "unreachable" ? false : null
-      : registered.find((h) => h.id === id)?.reachable ?? null) ?? (id === drilledRemote && remoteRigs?.length ? true : null),
+      : registered.find((h) => h.id === id)?.reachable ?? null) ?? (id === drilledRemote && remoteRigs ? true : null),
     rigs: id === drilledRemote
       ? (remoteRigs ?? []).map((rig) => ({ id: rig.id, name: rig.name, lifecycleState: rig.lifecycleState, hasLiveAgents: rig.hasLiveAgents ?? null, pods: [], remoteHost: id, ...(rig.name === remoteSeatRig ? remoteInventory : {}) })).sort(byRigName)
       : [],

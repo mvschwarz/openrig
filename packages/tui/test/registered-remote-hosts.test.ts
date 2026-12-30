@@ -27,7 +27,7 @@ const REMOTE_NODES = [
     contextUsage: { availability: "unknown", usedPercentage: null, contextWindowSize: null, totalInputTokens: null, totalOutputTokens: null } },
 ];
 
-interface Fake { calls: string[]; ownName?: unknown; hosts?: unknown[]; hostsStatus?: number; remoteStatus?: number; aggregateHosts?: unknown[];
+interface Fake { calls: string[]; ownName?: unknown; hosts?: unknown[]; hostsStatus?: number; remoteStatus?: number; aggregateHosts?: unknown[]; laptopEmpty?: boolean;
   /** ui.topology_remote_seats as the daemon's config browser resolves it; absent = no entry. */
   remoteSeatToggle?: boolean; remoteNodesStatus?: number; localNodesStatus?: number }
 
@@ -42,7 +42,7 @@ function daemon(fake: Fake): DaemonClient {
       const host = u.searchParams.get("host");
       if (!host) return Response.json(LOCAL_RIGS);
       if (fake.remoteStatus) return Response.json({ error: "remote_read_failed" }, { status: fake.remoteStatus });
-      return Response.json(host === "vps" || host === "laptop" ? REMOTE_RIGS : []);
+      return Response.json(host === "vps" || host === "laptop" && !fake.laptopEmpty ? REMOTE_RIGS : []);
     }
     if (u.pathname === "/api/health") {
       return Response.json({ schema: "openrig.health-list/v0alpha1", evaluatedAt: "2026-10-25T19:00:00.000Z", total: 0, limit: 200, truncated: false, records: [] });
@@ -365,6 +365,7 @@ describe("a registered remote host in the topology tree (#2049)", () => {
     async (aggregateStatus) => {
       const fake: Fake = {
         calls: [],
+        remoteStatus: 502, // no read of ssh-unknown succeeds, so nothing shows it answered
         hosts: [
           { id: "ssh-unknown", transport: "ssh", selected: false, status: "unknown" },
           { id: "ssh-down", transport: "ssh", selected: false, status: "unreachable" },
@@ -435,6 +436,10 @@ describe("an ssh-registered host, which the host list never probes", () => {
   it("is unknown until opened, then reachable once its rigs are read from it", async () => {
     expect(laptop((await page(fake())).snap)?.reachable).toBeNull();
     expect(laptop((await page(fake(), "host laptop")).snap)?.reachable).toBe(true);
+  });
+
+  it("is reachable when it answers that it has no rigs", async () => {
+    expect(laptop((await page(fake({ laptopEmpty: true }), "host laptop")).snap)?.reachable).toBe(true);
   });
 
   it("stays unknown when that read fails", async () => {

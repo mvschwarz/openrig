@@ -17,10 +17,10 @@ const REGISTRY: HostRegistry = {
 let server: Server | null = null;
 afterEach(() => { server?.close(); server = null; });
 
-async function remoteDaemon(seen: IncomingMessage[]): Promise<number> {
+async function remoteDaemon(seen: IncomingMessage[], status?: number): Promise<number> {
   server = createServer((req, res) => {
     seen.push(req);
-    res.writeHead(req.url?.startsWith("/api/rigs/r1/") ? 404 : 200, { "content-type": "application/json" });
+    res.writeHead(status ?? (req.url?.startsWith("/api/rigs/r1/") ? 404 : 200), { "content-type": "application/json" });
     res.end(JSON.stringify([{ name: "build", note: "é" }]));
   });
   await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
@@ -76,6 +76,23 @@ describe("hostReadThrough — ssh-registered host", () => {
     const ssh = fakeSsh(await remoteDaemon([]));
     const res = await makeApp(ssh.spawn).request("/api/rigs/r1/nodes?host=laptop");
     expect(res.status).toBe(404);
+  });
+
+  // These statuses carry no body; `Response` refuses even an empty one.
+  it.each([204, 205, 304])("passes a %d through without a body", async (status) => {
+    const ssh = fakeSsh(await remoteDaemon([], status));
+    const res = await makeApp(ssh.spawn).request("/api/rigs/summary?host=laptop");
+    expect(res.status).toBe(status);
+    expect(await res.text()).toBe("");
+    expect(ssh.kills()).toBe(1);
+  });
+
+  it("an answer that can't be passed on is a failed read, not a throw outside the request", async () => {
+    const ssh = fakeSsh(await remoteDaemon([], 999));
+    const res = await makeApp(ssh.spawn).request("/api/rigs/summary?host=laptop");
+    expect(res.status).toBe(502);
+    expect(await res.json()).toMatchObject({ error: "remote_read_failed", failureClass: "unreachable" });
+    expect(ssh.kills()).toBe(1);
   });
 
   it("an ssh failure is a structured unreachable read that names ssh's own reason", async () => {
