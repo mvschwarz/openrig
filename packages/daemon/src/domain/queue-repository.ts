@@ -8515,48 +8515,25 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
   }
 
   /** Read-only short-id lookup: matches a 6+ hex prefix of the id's final `-`-separated segment (case-insensitive),
-   *  including closed rows. Returns a bounded slice of candidates plus the full match count. */
-  findByShortId(
+     *  including closed rows and dashless ids. On a WAL file database outside a transaction, scans in bounded rowid
+     *  windows yielding between them (`readRowsCooperatively`); never caps the scan, so `totalMatches` and the newest
+     *  `limit` matches stay complete. */   
+  async findByShortId(
     prefix: string,
     limit = 10,
-  ): {
+  ): Promise<{
     matches: Array<{ qitemId: string; state: QueueState; destinationSession: string; tsCreated: string; summary: string | null }>;
     totalMatches: number;
     hasMore: boolean;
-  } {
+  }> {
     const normalized = prefix.toLowerCase();
     if (!/^[0-9a-f]{6,}$/.test(normalized)) {
       return { matches: [], totalMatches: 0, hasMore: false };
     }
-    const stmt = this.db.prepare(
-      `SELECT qitem_id, state, destination_session, ts_created, ${this.hasSummaryColumn ? "summary" : "NULL AS summary"}
-       FROM queue_items
-       WHERE LOWER(qitem_id) LIKE ? OR LOWER(qitem_id) LIKE ?
-       ORDER BY ts_created DESC, qitem_id DESC`,
-    );
-    const matches: Array<{ qitemId: string; state: QueueState; destinationSession: string; tsCreated: string; summary: string | null }> = [];
-    let totalMatches = 0;
-    for (const row of stmt.iterate(`%-${normalized}%`, `${normalized}%`) as Iterable<{
-      qitem_id: string;
-      state: QueueState;
-      destination_session: string;
-      ts_created: string;
-      summary: string | null;
-    }>) {
-      const lastDash = row.qitem_id.lastIndexOf("-");
-      const tail = lastDash >= 0 ? row.qitem_id.slice(lastDash + 1) : row.qitem_id;
-      if (!tail.toLowerCase().startsWith(normalized)) continue;
-      totalMatches += 1;
-      if (matches.length < limit) {
-        matches.push({
-          qitemId: row.qitem_id,
-          state: row.state,
-          destinationSession: row.destination_session,
-          tsCreated: row.ts_created,
-          summary: row.summary,
-        });
-      }
-    }
+    type ShortIdRow = { qitem_id: string; state: QueueState; destination_session: string; ts_created: string; summary: string | null; }; type ShortIdMatch = { qitemId: string; state: QueueState; destinationSession: string; tsCreated: string; summary: string | null; }; const compareMatches = (a: ShortIdMatch, b: ShortIdMatch): number => a.tsCreated > b.tsCreated ? -1 : a.tsCreated < b.tsCreated ? 1 : a.qitemId > b.qitemId ? -1 : a.qitemId < b.qitemId ? 1 : 0;
+    const matches: ShortIdMatch[] = []; let totalMatches = 0;
+    const acceptRow = (row: ShortIdRow): void => { const lastDash = row.qitem_id.lastIndexOf("-"); const tail = lastDash >= 0 ? row.qitem_id.slice(lastDash + 1) : row.qitem_id; if (!tail.toLowerCase().startsWith(normalized)) return; totalMatches += 1; if (limit <= 0) return; const candidate: ShortIdMatch = { qitemId: row.qitem_id, state: row.state, destinationSession: row.destination_session, tsCreated: row.ts_created, summary: row.summary }; if (matches.length >= limit && compareMatches(candidate, matches[matches.length - 1]!) >= 0) return; let insertAt = matches.length; while (insertAt > 0 && compareMatches(candidate, matches[insertAt - 1]!) < 0) { insertAt -= 1; } matches.splice(insertAt, 0, candidate); if (matches.length > limit) matches.pop(); };
+    const summaryExpr = this.hasSummaryColumn ? "summary" : "NULL AS summary"; const whereSql = "(LOWER(qitem_id) LIKE ? OR LOWER(qitem_id) LIKE ?)"; const binds = [`%-${normalized}%`, `${normalized}%`]; const file = cooperativeReadFile(this.db); if (file) { await readRowsCooperatively<ShortIdRow>(file, "queue_items", `SELECT qitem_id, state, destination_session, ts_created, ${summaryExpr} FROM queue_items WHERE queue_items.rowid > ? AND queue_items.rowid <= ? AND ${whereSql}`, binds, undefined, undefined, { onWindow: (rows) => { for (const row of rows) acceptRow(row); } }); } else { const stmt = this.db.prepare(`SELECT qitem_id, state, destination_session, ts_created, ${summaryExpr} FROM queue_items WHERE ${whereSql} ORDER BY ts_created DESC, qitem_id DESC`); for (const row of stmt.iterate(...binds) as Iterable<ShortIdRow>) { acceptRow(row); } }
     return {
       matches,
       totalMatches,
