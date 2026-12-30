@@ -24,6 +24,8 @@ import { remoteUpLeaf } from "../domain/topology/remote-up-leaf.js";
 import { loadHostRegistry } from "../domain/hosts/hosts-registry-reader.js";
 import type { HttpHostEntry } from "../domain/hosts/hosts-registry-reader.js";
 import { tmuxAttachCommand } from "../adapters/tmux-server.js";
+import { bundleInstallChecks, writeInstallAudit } from "./bundles.js";
+import { routingFailureWarnings } from "../domain/bundle-content-routing.js";
 
 export const upRoutes = new Hono();
 
@@ -285,7 +287,7 @@ upRoutes.post("/", async (c) => {
     // environment, same topology). Bare names pass through untouched.
     const manifestDir = nodePath.dirname(resolvedSourceRef);
     const resolveEntrySource = (source: string): string =>
-      source.includes("/") || /\.(ya?ml|rigbundle|rigtopology)$/i.test(source)
+      /[\\/]/.test(source) || /\.(ya?ml|rigbundle|rigtopology)$/i.test(source)
         ? nodePath.resolve(manifestDir, source)
         : source;
 
@@ -352,10 +354,27 @@ upRoutes.post("/", async (c) => {
 
   // Concurrency lock
   if (!bootstrapOrchestrator.tryAcquire(sourceRef)) {
-    return c.json({ error: "Already in progress for this source", code: "conflict" }, 409);
+    return c.json({ error: `Already in progress for this source: another rig up of ${sourceRef} is still running on this daemon, so this one started nothing. Wait for it to finish (rig ps shows its rig), then retry only if you still need to.`, code: "conflict" }, 409);
   }
 
   try {
+    // A .rigbundle takes the install route's checks here too, so `rig up <file>`, `rig up --host` and MCP
+    // rig_up check it as `rig bundle install` does: manifest safety, compatibility and a running rig of that name.
+    const cliVersion = typeof body["cliVersion"] === "string" ? body["cliVersion"] : undefined;
+    let bundleMeta: { bundleManifest: Record<string, unknown>; rigName: string | undefined; warnings?: string[] } | undefined;
+    if (sourceKind === "rig_bundle") {
+      const checked = await bundleInstallChecks(resolvedSourceRef, {
+        skipVersionCheck: body["skipVersionCheck"] === true, onVersionShortfall: "warn", force: body["force"] === true, cliVersion, rigRepo: getDeps(c).rigRepo, rigName,
+      });
+      if (!checked.ok) return c.json(checked.body, checked.status);
+      bundleMeta = checked.installMeta;
+    }
+    const audit = (outcome: "success" | "failed" | "partial", rigId?: string, routingFailures?: Array<{ kind: string; error: string }>) => {
+      if (bundleMeta) writeInstallAudit({ bundlePath: resolvedSourceRef, outcome, targetRigId: rigId, targetRigName: rigName ?? bundleMeta.rigName,
+        cliVersion, bundleManifest: bundleMeta.bundleManifest, routingFailures });
+    };
+    const withBundleWarnings = (warnings: string[] | undefined) => [...(bundleMeta?.warnings ?? []).filter((w) => !warnings?.includes(w)), ...(warnings ?? [])];
+
     if (plan) {
       // Plan mode — no run lifecycle
       const result = await bootstrapOrchestrator.bootstrap({
@@ -369,16 +388,19 @@ upRoutes.post("/", async (c) => {
 
       if (result.status === "planned") {
         eventBus.emit({ type: "bootstrap.planned", runId: result.runId, sourceRef, stages: result.stages.length });
-        return c.json(result, 200);
+        return c.json(bundleMeta?.warnings ? { ...result, warnings: withBundleWarnings(result.warnings) } : result, 200);
       }
       // Plan failed
       eventBus.emit({ type: "bootstrap.failed", runId: result.runId, sourceRef, error: result.errors[0] ?? "plan failed" });
       const failure = bootstrapFailureResponse(result, "plan");
-      return c.json(failure.body, failure.status);
+      // A spec that fails still says the bundle's version fell short of its minimum, or wasn't checked.
+      return c.json(bundleMeta?.warnings ? { ...failure.body, warnings: withBundleWarnings(failure.body.warnings) } : failure.body, failure.status);
     }
 
     // Apply mode — full lifecycle
     const run = bootstrapRepo.createRun(sourceKind, resolvedSourceRef);
+    // Set once the launch's own outcome is recorded, so a later failure while answering never records a second, failed one.
+    let launchAudited = false;
     bootstrapRepo.updateRunStatus(run.id, "running");
     eventBus.emit({ type: "bootstrap.started", runId: run.id, sourceRef });
 
@@ -395,6 +417,22 @@ upRoutes.post("/", async (c) => {
         targetRoot,
         runId: run.id,
       });
+
+      // A pod-aware (v2) bundle routed its contents before launch; a legacy v1 bundle routes them once it has
+      // installed, as POST /api/bundles/install does. Routing never fails the launch.
+      if (bundleMeta && (result.status === "completed" || result.status === "partial")) {
+        const routing = result.bundleRouting
+          ?? (result.status === "completed" ? await bootstrapOrchestrator.routeBundleContents(resolvedSourceRef, rigName) : undefined);
+        const warnings = withBundleWarnings(result.warnings);
+        if (!result.bundleRouting) warnings.push(...(routing?.warnings ?? []).filter((w) => !warnings.includes(w)), ...routingFailureWarnings(routing));
+        // The routing at the top level as the install route answers it, so a client prints one routing summary for both.
+        Object.assign(result, routing ?? {}, { warnings });
+        audit(result.status === "completed" ? "success" : "partial", result.rigId, routing?.routingFailures);
+        launchAudited = true;
+      } else if (bundleMeta) {
+        audit("failed", undefined, result.bundleRouting?.routingFailures);
+        launchAudited = true;
+      }
 
       if (result.status === "completed") {
         eventBus.emit({ type: "bootstrap.completed", runId: result.runId, rigId: result.rigId!, sourceRef });
@@ -440,10 +478,11 @@ upRoutes.post("/", async (c) => {
       }
       eventBus.emit({ type: "bootstrap.failed", runId: result.runId, sourceRef, error: result.errors[0] ?? "failed" });
       const failure = bootstrapFailureResponse(result, "apply");
-      return c.json(failure.body, failure.status);
+      return c.json(bundleMeta?.warnings ? { ...failure.body, warnings: withBundleWarnings(failure.body.warnings) } : failure.body, failure.status);
     } catch (err) {
       bootstrapRepo.updateRunStatus(run.id, "failed");
       eventBus.emit({ type: "bootstrap.failed", runId: run.id, sourceRef, error: (err as Error).message });
+      if (!launchAudited) audit("failed");
       return c.json({ runId: run.id, status: "failed", error: (err as Error).message }, 500);
     }
   } finally {

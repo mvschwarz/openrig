@@ -151,6 +151,32 @@ describe("the daemon run as the entry (#4101)", () => {
     expect(existsSync(join(scaffold!.openrigHome, "daemon.json"))).toBe(false);
   }, 120_000);
 
+  // launchd has no way to leave one exit status unrestarted: KeepAlive's SuccessfulExit false restarts every exit but 0. So
+  // the agent `rig daemon startup --print` writes names launchd as its supervisor, and its daemon ends a failed bind with 0.
+  it("under launchd (the agent's supervisor marker), a held port exits 0 with the same listen-failure line, before it opens its database", async () => {
+    const port = await findFreePort();
+    const holder = createServer();
+    servers.push(holder);
+    await new Promise<void>((done) => holder.listen({ host: "127.0.0.1", port }, () => done()));
+    const entry = runEntry(port, { OPENRIG_DAEMON_SUPERVISOR: "launchd" });
+    const { code } = await entry.exited;
+    expect(code, entry.output()).toBe(0);
+    expect(entry.output()).toMatch(new RegExp(`^OPENRIG_LISTEN_FAILED EADDRINUSE 127\\.0\\.0\\.1:${port} Address already in use`, "m"));
+    expect(entry.output()).toContain("launchd");
+    expect(existsSync(dbPathOf()), "the database was opened before the port check").toBe(false);
+    expect(existsSync(join(scaffold!.openrigHome, "daemon.json"))).toBe(false);
+  }, 120_000);
+
+  it("names only launchd: another supervisor value keeps exit 69 on a held port", async () => {
+    const port = await findFreePort();
+    const holder = createServer();
+    servers.push(holder);
+    await new Promise<void>((done) => holder.listen({ host: "127.0.0.1", port }, () => done()));
+    const entry = runEntry(port, { OPENRIG_DAEMON_SUPERVISOR: "systemd" });
+    const { code } = await entry.exited;
+    expect(code, entry.output()).toBe(69);
+  }, 120_000);
+
   it("on a guest activity port another process holds, it exits 69 the same way, before it opens its database", async () => {
     // The holder takes an OS-assigned port and keeps it, so the daemon port found after it can't be the same one (#4629).
     const holder = createServer();
