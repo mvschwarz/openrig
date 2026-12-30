@@ -874,6 +874,19 @@ it("shows the binding or seat as optional in each verb's usage", () => {
   expect(usage("request")).toBe("Usage: network request [options] [binding-or-seat] [peer]");
 });
 
+// The cap is 2 * 1024 * 1024 bytes (network-files.ts NETWORK_FILE_MAX_BYTES), 2 MiB, as the answer's own words say it.
+// Red before: the option and the help said 2 MB.
+it("says a request's file may be up to 2 MiB, in --file and in the help's own words", () => {
+  const request = networkCommand().commands.find((c) => c.name() === "request")!;
+  let output = "";
+  request.configureOutput({ writeOut: (text) => { output += text; } });
+  request.outputHelp();
+  const help = output.replace(/\s+/g, " ");
+  expect(request.options.find((o) => o.long === "--file")!.description).toContain("a picture, PDF, text file or sound up to 2 MiB,");
+  expect(help).toContain("or a sound (WAV, MP3 or M4A), up to 2 MiB, inside one of this OpenRig's shared roots");
+  expect(help).not.toContain("2 MB");
+});
+
  it("sends requesterOf instead of a peer name, through the own seat or explicit binding", async () => {
   const out = vi.spyOn(console, "log").mockImplementation(() => {});
   hubRequests();

@@ -647,7 +647,8 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   }
   const askPerson = input.askPerson === true;
   if (askPerson && (text(input.peer) || input.requesterOf !== undefined || (input.peerConnection !== undefined && input.peerConnection !== null))) {
-    throw new NetworkBindingError("invalid_request_route", "Choose one of a peer, --requester-of or --ask-person: a request to your person names no agent, and the hub finds who your person is.");
+    // askPerson comes only in the request route's body (no command has a flag for it), so this names that body's own fields.
+    throw new NetworkBindingError("invalid_request_route", "A request to your person (askPerson) names no agent, so it takes no peer, peerConnection or requesterOf: the hub finds who your person is. To ask an agent, leave out askPerson.");
   }
   // Questions with buttons are for a person to choose from: the hub shows them on the person's Needs you card. An agent
   // reads a request's body, so they're taken only with a request to your person.
