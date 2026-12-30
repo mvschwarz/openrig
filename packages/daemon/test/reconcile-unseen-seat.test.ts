@@ -277,3 +277,39 @@ describe("startup reconcile: another OpenRig home's session under this seat's na
     expect(status()).toBe("running");
   });
 });
+
+const { startupServerMismatchNote } = reconcilerModule as typeof reconcilerModule & {
+  startupServerMismatchNote: (found: { unseen: Array<{ sessionName: string }>; otherHome: Array<{ sessionName: string; home: string }> },
+    socket?: string) => string | undefined };
+
+// What `rig status` says under its Kernel line when this start's reconcile found this home's seats aren't on the daemon's
+// tmux server: a kernel the daemon can't see still read "ready", with nothing to say its capture, transcripts and input
+// reached another home's sessions of the same names.
+describe("rig status: this home's seats that aren't on the daemon's tmux server", () => {
+  it("names the seats and the other home, and says what capture, input and transcripts reach", () => {
+    expect(typeof startupServerMismatchNote).toBe("function");
+    expect(startupServerMismatchNote({
+      unseen: [{ sessionName: "infra-alpha@pair" }],
+      otherHome: [{ sessionName: "infra-alpha@pair", home: "/homes/b" }],
+    }, "/tmp/tmux-1000/openrig-b")).toBe("At this daemon's start, this home's seat infra-alpha@pair wasn't on its tmux server "
+      + "(/tmp/tmux-1000/openrig-b), though its process still ran: it's probably on another tmux server, which this daemon doesn't "
+      + "reach. Restart the daemon from inside that tmux server, or with TMUX set to it. The session infra-alpha@pair on this "
+      + "daemon's tmux server was started by another OpenRig home (/homes/b): rig capture and input by that name reach the other "
+      + "home's seat, not this home's, and this home's transcripts leave it out.");
+  });
+
+  it("lists a few seats by name and counts the rest", () => {
+    const names = ["a@k", "b@k", "c@k", "d@k", "e@k"];
+    expect(startupServerMismatchNote({ unseen: names.map((sessionName) => ({ sessionName })), otherHome: [] }))
+      .toBe("At this daemon's start, 5 of this home's seats (a@k, b@k, c@k and 2 more) weren't on its tmux server, though their "
+        + "processes still ran: they're probably on another tmux server, which this daemon doesn't reach. Restart the daemon "
+        + "from inside that tmux server, or with TMUX set to it.");
+    expect(startupServerMismatchNote({ unseen: [], otherHome: [{ sessionName: "a@k", home: "/h/1" }, { sessionName: "b@k", home: "/h/2" }] }))
+      .toBe("The sessions a@k, b@k on this daemon's tmux server were started by another OpenRig home (/h/1, /h/2): rig capture "
+        + "and input by those names reach the other home's seats, not this home's, and this home's transcripts leave them out.");
+  });
+
+  it("says nothing when every seat was where the daemon looked", () => {
+    expect(startupServerMismatchNote({ unseen: [], otherHome: [] })).toBeUndefined();
+  });
+});
