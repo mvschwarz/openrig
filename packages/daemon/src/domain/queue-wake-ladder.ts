@@ -1285,10 +1285,10 @@ export function classifyPromptAfterRefusal(
   refusedAt: string,
 ): "blocked" | "clear" | "unknown" {
   if (!state || state.activity === "unknown") return "unknown";
-  // A dialog only the seat's own report shows (a Claude settings panel: no screen reader recognises it, and closing it fires no
-  // hook, so the report can outlive it) isn't a prompt this read can hold: the retried wake reaches the send gate, which reads
-  // the input box and holds the send, typing nothing, only while no box shows. Every other positive count holds as before.
-  if (state.needsInput.count > 0) return state.needsInputEvidence?.rung === "self-report" ? "clear" : "blocked";
+  // The seat's own report alone (Claude's `waiting`: a dialog, or a permission prompt) doesn't hold a wake as blocked: it can
+  // outlive a closed settings panel, since closing one fires no hook. It isn't a clear either, so the caller reads the stored
+  // hook next, which still holds a prompt that waits on a person, and says unknown when nothing shows one.
+  if (state.needsInput.count > 0) return state.needsInputEvidence?.rung === "self-report" ? "unknown" : "blocked";
   const evidence = state.needsInputEvidence;
   if (!evidence) return "unknown";
   return Date.parse(evidence.observedAt) > Date.parse(refusedAt) ? "clear" : "unknown";

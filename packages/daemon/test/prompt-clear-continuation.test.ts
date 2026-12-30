@@ -37,7 +37,7 @@ describe("original wake continuation after prompt clearing", () => {
   });
   afterEach(() => { db.close(); vi.useRealTimers(); vi.unstubAllEnvs(); });
 
-  async function fixture(kind: Kind, withRefusal = true) {
+  async function fixture(kind: Kind, withRefusal = true, initial?: Parameters<typeof classifyPromptAfterRefusal>[0]) {
     let original;
     if (kind.startsWith("pending")) {
       const source = await repo.create({ sourceSession: "sender@fixture", destinationSession: "relay@fixture", body: "same work", nudge: false });
@@ -72,6 +72,7 @@ describe("original wake continuation after prompt clearing", () => {
     });
     const job = { jobId: "fixture-job", policy: PARKED_OWNER_POLICY_NAME, target: { session: makeRigAnchor("fixture") }, context: {} } as PolicyJob;
     observe("blocked", 1);
+    if (initial) observed = initial;
     if (withRefusal) {
       if (kind.startsWith("claimed")) {
         const first = await policy.evaluate(job);
@@ -124,7 +125,7 @@ describe("original wake continuation after prompt clearing", () => {
       expect(queueRecoveryOwnsWake(db, repo.getById(id))).toBe(true);
     }
     const alert = repo.list({ limit: 1000 }).find(row => row.tags?.includes("wake-prompt-refusal"));
-    if (withRefusal) expect(alert).toBeDefined();
+    if (withRefusal && !initial) expect(alert).toBeDefined();
     const setObserved = (state: Parameters<typeof classifyPromptAfterRefusal>[0]) => { observed = state; };
     return { id, alert, tick, evaluate, observe, setObserved, wakes };
   }
@@ -181,17 +182,15 @@ describe("original wake continuation after prompt clearing", () => {
     expect(readWakeLadderBackstop(db, f.id)?.mechanism).toBe(variant === "still-open" ? "queue-recovery:delegated" : "queue-recovery:resolved");
   });
 
-  // The seat's own report of a Claude dialog, older than the refusal and never rewritten after the panel closes, raises no
-  // escalation: the wake retries, and the send gate's input-box read decides whether the dialog still holds it.
-  it("a dialog only the seat's own report shows retries the wake and retires the alert, rather than escalating", async () => {
-    const f = await fixture("pending-failed");
-    f.setObserved({ activity: "idle-at-prompt", needsInput: { count: 1, reason: "selection_prompt" },
+  // The seat's own report of a Claude dialog (older than the refusal, and never rewritten after a settings panel closes), with no
+  // stored hook waiting on a person: the refused wake isn't held as blocked, so no alert is raised; nothing is recorded as cleared,
+  // since nothing showed it clear.
+  it("a dialog only the seat's own report shows raises no alert and records no clear", async () => {
+    const f = await fixture("pending-failed", true, { activity: "idle-at-prompt", needsInput: { count: 1, reason: "dialog owns input" },
       needsInputEvidence: { rung: "self-report", observedAt: at(1).toISOString() }, changedAt: at(1).toISOString(),
       rungs: [{ rung: "self-report", sourceId: "fixture", trust: "authoritative", lastEvidenceAt: at(1).toISOString() }] });
-    for (const second of [20, 60]) await f.tick(second);
-    expect(repo.getById(f.alert!.qitemId)?.state).toBe("done");
-    expect(repo.listTransitions(f.id).some(t => t.transitionNote?.includes("interactive prompt cleared"))).toBe(true);
-    expect(f.wakes).toEqual([{ via: "ladder", qitemId: f.id, second: 60 }]);
+    expect(f.alert).toBeUndefined();
+    expect(repo.listTransitions(f.id).some(t => t.transitionNote?.includes("interactive prompt cleared"))).toBe(false);
   });
 
   it("keeps the original retry count and last-attempt cadence after clear", async () => {
