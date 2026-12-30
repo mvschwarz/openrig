@@ -24,7 +24,7 @@ import { isNetworkAddress, NetworkBindingError, readNetworkCredential, type Netw
 import { connectMcpHub, HubError, HUB_HELD, teamYou, type HubCloseResult, type HubConnect, type HubHoldKind, type HubItem, type HubSession } from "./hub-client.js";
 import { filesWait, networkFileLines, networkInboundRoot, readNetworkSendFile, receiveNetworkFiles, NETWORK_FILE_KINDS_WORDS } from "./network-files.js";
 import type { AllowlistRoot } from "../files/path-safety.js";
-import { carriedRequesterWaitNote, carriedRequesterWaitVersion, networkRequestContinuation, noteEndedBindingRequests, reconcileNetworkRequests } from "./network-requests.js";
+import { askingPerson, carriedRequesterWaitNote, carriedRequesterWaitVersion, networkRequestContinuation, noteEndedBindingRequests, reconcileNetworkRequests } from "./network-requests.js";
 import { resolveSessionNodeId } from "../queue-owner.js";
 import { awaitingReconnectWords, networkLocalOf, type NetworkInstallationStore } from "./network-installations.js";
 import { hubDeadline } from "./hub-deadline.js";
@@ -676,13 +676,21 @@ async function answerFinding(deps: NetworkConnectorDeps, binding: NetworkBinding
 /** The item a local item ends at, following local handoffs: a successor names the item it came from. Null when a
  *  handed-off item has no one successor here (handed to another host, or the record is gone): its outcome is unknown. */
 function finalItem(repo: QueueRepository, start: QueueItem): QueueItem | null {
+  const last = handoffChain(repo, start).at(-1)!;
+  return last.state === "handed-off" ? null : last;
+}
+
+/** The items from `start` down its local handoffs, as far as one successor each goes (at most FINAL_ITEM_HOPS): `start` first. */
+function handoffChain(repo: QueueRepository, start: QueueItem): QueueItem[] {
+  const chain = [start];
   let current = start;
   for (let hop = 0; hop < FINAL_ITEM_HOPS && current.state === "handed-off"; hop++) {
     const next = repo.list({ handedOffFrom: current.qitemId, limit: 2 });
-    if (next.length !== 1) return null;
+    if (next.length !== 1) break;
     current = next[0]!;
+    chain.push(current);
   }
-  return current.state === "handed-off" ? null : current;
+  return chain;
 }
 
 /** The active bindings whose unsent result an item's close just made ready: the item's own receipt, or the receipt of the
@@ -959,6 +967,9 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
               // A hold it had (on its person, or held here) gives way to the question's own wait.
               await hub.block(receipt.hub_qitem_id, question.hub_qitem_id);
               heldOnHub.delete(`${binding.id}\0${receipt.hub_qitem_id}`);
+            } else if (shown.state === "blocked" && shown.blockedOn === question.hub_qitem_id) {
+              // Already waiting on its question (a block that landed and lost its reply): any hold remembered from before is gone.
+              heldOnHub.delete(`${binding.id}\0${receipt.hub_qitem_id}`);
             }
           } catch (error) {
             if (!(error instanceof HubError) || error.kind === "revoked" || !live()) throw error;
@@ -979,8 +990,14 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
         // Its own person: this machine's own person seat only (human@host), never any person it can name: the hub's "person" names the
         // holder's own person, so a wait on someone else is "held", with no name at all.
         const on = end.state === "blocked" && end.blockedOn ? deps.queueRepo.getById(end.blockedOn) : null;
+        // Its own request to its person through the network (askPerson): recorded here as addressed to OpenRig itself, with the
+        // receipt's person route (network-requests' askingPerson), and asked by this seat.
+        const asked = on && !FINAL.has(on.state) && on.sourceSession === end.destinationSession
+          ? deps.db.prepare("SELECT peer, peer_connection, requester_hub_qitem_id FROM network_requests WHERE local_qitem_id = ? AND requester_local_qitem_id IS NULL")
+            .get(on.qitemId) as { peer: string; peer_connection: string | null; requester_hub_qitem_id: string | null } | undefined
+          : undefined;
         const onPerson = end.state === "blocked" && !!end.blockedOn && (OWN_PERSON.test(end.blockedOn)
-          || (!!on && !FINAL.has(on.state) && OWN_PERSON.test(on.destinationSession)));
+          || (!!on && !FINAL.has(on.state) && OWN_PERSON.test(on.destinationSession)) || (!!asked && askingPerson(asked)));
         // Its own delegated work: a wait on an open row this seat made for someone else (a lead waiting on its build, then its review).
         // That's the request being worked on, so the hub keeps it in progress and gets nothing early; it isn't a hold.
         const onOwnWork = !onPerson && !!on && !FINAL.has(on.state) && on.sourceSession === end.destinationSession && on.destinationSession !== end.destinationSession;
@@ -992,7 +1009,11 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
         // What the hub shows now, read after a hold: a hub may answer success yet keep another wait (its question's), so only what it
         // shows is recorded, and a hold still needed is sent again once that wait has ended.
         const confirm = async (kind: HubHoldKind) => {
-          const shown = await hub.show(receipt.hub_qitem_id).catch(() => null);
+          // An unread answer is best effort (the hold is sent again next pass); a revoked one is the binding's end, as anywhere else.
+          const shown = await hub.show(receipt.hub_qitem_id).catch((error: unknown) => {
+            if (error instanceof HubError && error.kind === "revoked") throw error;
+            return null;
+          });
           if (shown && shown.state === "blocked" && shown.blockedOn === kind) heldOnHub.set(key, kind);
           else heldOnHub.delete(key);
         };
@@ -1004,18 +1025,25 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
               if (!(error instanceof HubError) || !HELD_UNKNOWN.has(error.code ?? "")) throw error;
               // It may still show this item held on its person (an earlier wait): take that back up first, so it never reads as a
               // wait on the person it no longer waits on; then the old note, once.
-              if (had === "person") await hub.resume(receipt.hub_qitem_id, HELD_WORDS.resume);
+              // Not remembered (a restart, and this hub lists no blocked items): read it, and release only a hold it shows on the
+              // person. A read that fails records nothing, so it's tried again next pass.
+              const onItsPerson = had === "person" || (!had && await hub.show(receipt.hub_qitem_id)
+                .then((shown) => shown.state === "blocked" && shown.blockedOn === "person"));
+              if (onItsPerson) await hub.resume(receipt.hub_qitem_id, HELD_WORDS.resume);
               await hub.note(receipt.hub_qitem_id, HELD_WORDS.held);
               heldOnHub.set(key, HUB_HELD);
             }
           }
           // The wait ended here, whatever the item is now (back at work, or put back to pending when its blocker closed): released.
-          else if (!want && had && !waitingHere) { await hub.resume(receipt.hub_qitem_id, HELD_WORDS.resume); heldOnHub.delete(key); }
+          // Never while it waits on its own question to its requester: that's the hub item's wait now, whatever was remembered.
+          else if (!want && had && !waitingHere && !asksRequester) { await hub.resume(receipt.hub_qitem_id, HELD_WORDS.resume); heldOnHub.delete(key); }
           // Not known here (a restart, a hold past the listing's first page, a hub that lists none, a reply lost after the hold was
           // applied): no entry never proves no hold. A request that waited here and doesn't now is read on the hub once, and released if
           // the hub still holds it; a failed read is tried again next pass.
-          else if (!want && !had && !waitingHere && !freeOnHub.has(key)
-            && deps.queueRepo.listTransitions(end.qitemId).some((t) => t.state === "blocked")) {
+          // Its waits are read along the handoff chain (the receipt's own item down to this one): a wait that ended before a handoff
+          // still made a hold.
+          else if (!want && !had && !waitingHere && !asksRequester && !freeOnHub.has(key)
+            && handoffChain(deps.queueRepo, local).some((item) => deps.queueRepo.listTransitions(item.qitemId).some((t) => t.state === "blocked"))) {
             const shown = await hub.show(receipt.hub_qitem_id);
             if (shown.state === "blocked" && (shown.blockedOn === "person" || shown.blockedOn === HUB_HELD)) await hub.resume(receipt.hub_qitem_id, HELD_WORDS.resume);
             freeOnHub.add(key);

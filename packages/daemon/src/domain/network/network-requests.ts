@@ -291,7 +291,7 @@ export const ASK_PERSON_PEER = "your person";
 // By its peer text, and only with no pinned connection and no requester relation, which a question to the person never has:
 // a request pinned to a connection stays that connection's, whatever text its caller gave its peer. An erased one (its
 // questions and tags cleared) still asks the person, so it's never sent, not read as a legacy one.
-const askingPerson = (receipt: Pick<RequestRow, "peer" | "peer_connection" | "requester_hub_qitem_id">): boolean =>
+export const askingPerson = (receipt: Pick<RequestRow, "peer" | "peer_connection" | "requester_hub_qitem_id">): boolean =>
   receipt.peer === ASK_PERSON_PEER && !receipt.peer_connection && !receipt.requester_hub_qitem_id;
 /** A tag a request to your person carries to the hub: lowercase words, a colon, then a value (`piece:garden-post`,
  *  `writing-revision:<sha256>`). OpenRig's own network-* and openrig:* tags never go. */
