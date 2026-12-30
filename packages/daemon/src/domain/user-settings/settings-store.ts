@@ -824,7 +824,7 @@ const DEFAULT_CLAUDE_COMPACTION_COMPACT_INSTRUCTION = "";
 const DEFAULT_CLAUDE_COMPACTION_RESTORE_INSTRUCTION =
   "Read the claude-compaction-restore skill and follow its \"If You Just Compacted\" protocol.";
 
-const DEFAULT_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION =
+export const DEFAULT_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION =
   "Read the claude-compaction-restore skill and follow its \"Required Read-Depth Audit\" protocol.";
 
 const DEFAULT_CLAUDE_COMPACTION_EXTRA_INSTRUCTION_RELATIVE_PATH = path.join(

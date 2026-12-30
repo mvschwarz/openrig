@@ -313,7 +313,7 @@ function PolicyFormBody({ data, setSetting }: PolicyFormBodyProps) {
           />
           <span className="text-xs text-on-surface-variant">
             Separate mode adds OpenRig's FULL/PARTIAL/NOT_READ table. With the restore request,
-            this instruction accompanies the short note instead; any requirements you write here still apply.
+            the factory text is omitted; any different instruction you write here still applies.
           </span>
         </div>
 

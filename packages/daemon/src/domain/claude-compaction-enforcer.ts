@@ -5,7 +5,7 @@ import type { TerminalActor, TerminalPolicyStore } from "./terminal-policy.js";
 import { TerminalPolicyRefusal } from "./terminal-policy.js";
 import { DeliveryGuardError } from "./seat-delivery-guard.js";
 import { CAPTURE_READABLE_BUDGET_MS, SEND_READINESS_FRESHNESS_MS, type SessionTransport, type SendResult } from "./session-transport.js";
-import type { ClaudeCompactionPolicy, PostRestoreAuditMode, SettingsStore } from "./user-settings/settings-store.js";
+import { DEFAULT_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION, type ClaudeCompactionPolicy, type PostRestoreAuditMode, type SettingsStore } from "./user-settings/settings-store.js";
 import type { ConversationActivity } from "./live-conversation-signal.js";
 import { compactionPacketRoot, postCompactExtraSetting } from "./managed-restore-read-access.js";
 import { claimRestorePacket, type RestorePacketClaim } from "./compaction-packet-retention.js";
@@ -528,11 +528,17 @@ export function buildPostCompactRestorePrompt(input: {
   // The refocus delivered with this request opens with the seat's project install and current workflow packet (refocus.cjs).
   pieces.push("That delivery opens with a short summary of your selected project's install and your current workflow packet, or says plainly that there is none or that it is ambiguous: take your goal and owed next step from it, and expand it with the commands it names. If it did not arrive, name that gap too.");
   if (input.auditWithRestore) {
-    pieces.push("Complete the restore audit in this turn; OpenRig will not send a separate audit request. Read the required sources in full, keep verified live holds, and report missing sources as gaps.");
+    pieces.push("Restore in this turn, reading the required sources in full and keeping verified live holds. OpenRig will not send a separate audit request. Use the short reconnect note requested here instead of the skill's read-depth table, unless a custom operator instruction below asks for one.");
     const instruction = input.auditWithRestore.instruction.trim();
-    if (instruction) pieces.push(`Operator post-restore audit instruction: ${instruction}`);
+    // The Studio form can save the factory text unchanged. Its value, not its config source, distinguishes it
+    // from custom text; otherwise merely saving the form brings the table back in combined mode.
+    if (instruction && instruction !== DEFAULT_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION) {
+      pieces.push(`Operator post-restore audit instruction: ${instruction}`);
+    }
     if (input.auditWithRestore.mapFolder) {
       pieces.push(`Write a short restore-uptake note named RESTORED-<UTC yyyymmdd-hhmm>.md in ${input.auditWithRestore.mapFolder}, beside this attempt's RESTORE-MAP.md. State what you restored, any gaps or live holds, and your next action. Only a new note in this attempt's folder counts; an older note or a reply here does not. Release any held packet after completing the restore and this note.`);
+    } else {
+      pieces.push("With no completed restore map, briefly report what you restored, any gaps or live holds, and your next action in your reply. There is no map-based uptake check.");
     }
   }
   return pieces.join("\n");
@@ -2098,8 +2104,7 @@ export class ClaudeCompactionEnforcer {
     if (pendingStage === "restore_prompt") {
       const holder = this.records.get(input.sessionName);
       const withRestore = holder?.record.postRestoreAuditMode === "with_restore";
-      // A retry/restart must retain the selected mode before a combined request can reach the seat.
-      if (withRestore && holder.dirty) return { triggered: false, reason: "send_failed" };
+      // Journal writes remain best-effort, as in separate mode: a later failed write must not withhold recovery.
       const mapPath = holder ? restoreMapOf(holder.record) : undefined;
       // OPR.0.4.1.09: resolve the extra FOR THIS SEAT (per-seat preferred; the legacy
       // global is refused if it declares a different seat) - never inject wrong-seat state.

@@ -993,9 +993,11 @@ in-flight attempt. The environment override is `OPENRIG_POLICIES_CLAUDE_COMPACTI
 Reset the key, or set it to `separate`, to restore the default for new attempts.
 
 In `with_restore`, the first restore request asks for a short `RESTORED-…md` note beside that attempt's
-restore map. It includes `post_restore_audit_instruction` unchanged, including any custom requirements;
-only the separate audit turn and OpenRig's automatic read-depth table are omitted. A custom instruction
-can still require its own table. The held packet's release command remains in the restore request.
+restore map. It replaces the skill's read-depth table with that note and omits the factory
+`post_restore_audit_instruction`, even if that default text was saved unchanged in config. Non-default
+custom instructions still apply and can require their own table. The held packet's release command
+remains in the restore request. Journal writes stay best-effort: a failed write does not withhold the
+restore. If no record can be saved, recovery after a daemon restart has the existing journal limitation.
 
 Delivery does not prove uptake. OpenRig keeps its existing check for a note newer than the map in
 this attempt's folder, including after a restart, and reports unknown uptake if none appears. An older

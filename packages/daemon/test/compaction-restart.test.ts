@@ -10,7 +10,7 @@ import {ClaudeCompactionEnforcer, AUTO_PREP_WAIT_MS_DEFAULT, POST_COMPACT_RESTOR
 import {SessionTransport} from '../src/domain/session-transport.js';
 import {SeatDeliveryGuard} from '../src/domain/seat-delivery-guard.js';
 import {compactionRoutes} from '../src/routes/compaction.js';
-import type {ClaudeCompactionPolicy} from '../src/domain/user-settings/settings-store.js';
+import {DEFAULT_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION, type ClaudeCompactionPolicy} from '../src/domain/user-settings/settings-store.js';
 
 const seat='writer@demo', high={sessionName:seat,runtime:'claude-code',usedPercentage:90};
 const homes:string[]=[];
@@ -135,15 +135,49 @@ it('a combined attempt reports completion as a combined restore delivery, before
  expect(audits(f)).toHaveLength(0);
 });
 
-it('a combined request waits for its journal write instead of losing its selected mode on restart',async()=>{
+it.each([DEFAULT_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION,` ${DEFAULT_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION} `])('combined mode replaces the factory audit with a short note, including a saved default: %s',async instruction=>{
+ const f=fixture();f.policy.postRestoreAuditMode='with_restore';f.policy.postRestoreAuditInstruction=instruction;
+ const e=await compactedBy(f);for(let i=0;i<3;i++)await staleTick(e);
+ const request=restores(f)[0]!;
+ expect(request).not.toContain(DEFAULT_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION);
+ expect(request).not.toContain('Complete the restore audit in this turn');
+ expect(request).toContain("instead of the skill's read-depth table");expect(request).toContain('Write a short restore-uptake note');
+ expect(audits(f)).toHaveLength(0);
+});
+
+it('combined mode still carries a custom instruction that explicitly asks for a table',async()=>{
+ const f=fixture();f.policy.postRestoreAuditMode='with_restore';
+ f.policy.postRestoreAuditInstruction='Make a FULL/PARTIAL/NOT_READ table for this regulated restore.';
+ const e=await compactedBy(f);for(let i=0;i<3;i++)await staleTick(e);
+ expect(restores(f)[0]).toContain(`Operator post-restore audit instruction: ${f.policy.postRestoreAuditInstruction}`);
+ expect(audits(f)).toHaveLength(0);
+});
+
+it('a combined request still restores when a later journal write fails, then saves completion on retry',async()=>{
  const f=fixture();f.policy.postRestoreAuditMode='with_restore';const e=await compactedBy(f),record=recordFile(e);
- // Block the boundary's next journal rename with a real directory at its destination.
- f.hooks.onWrite=text=>{if(text===buildPostCompactTurnBoundaryPrompt()){rmSync(record);mkdirSync(record);}};
+ const temporary=`${record}.${process.pid}.tmp`;
+ // Fail later writes without touching the earlier record that already holds this attempt's mode.
+ f.hooks.onWrite=text=>{if(text===buildPostCompactTurnBoundaryPrompt())mkdirSync(temporary);};
  await staleTick(e);f.hooks.onWrite=undefined;
- expect(e.hasUnsavedRecord(seat)).toBe(true);await staleTick(e);expect(restores(f)).toHaveLength(0);
- rmSync(record,{recursive:true});e.reconcilePreparations();expect(e.hasUnsavedRecord(seat)).toBe(false);
+ expect(e.hasUnsavedRecord(seat)).toBe(true);
+ expect(JSON.parse(readFileSync(record,'utf8'))).toMatchObject({postRestoreAuditMode:'with_restore',phase:'turn_boundary'});
+ await staleTick(e);expect(restores(f)).toHaveLength(1);expect(audits(f)).toHaveLength(0);
+ rmSync(temporary,{recursive:true});e.reconcilePreparations();expect(e.hasUnsavedRecord(seat)).toBe(false);
+ expect(JSON.parse(readFileSync(record,'utf8'))).toMatchObject({phase:'done',doneAt:expect.any(Number)});
  const restarted=f.daemon();for(let i=0;i<3;i++)await staleTick(restarted);
  expect(restores(f)).toHaveLength(1);expect(audits(f)).toHaveLength(0);
+});
+
+it.each(['separate','with_restore'] satisfies NonNullable<ClaudeCompactionPolicy['postRestoreAuditMode']>[])('an unsaved completed record does not hold the next compaction (%s)',async mode=>{
+ const f=fixture();f.policy.postRestoreAuditMode=mode;const e=await compactedBy(f),record=recordFile(e),temporary=`${record}.${process.pid}.tmp`;
+ const firstAttempt=e.getPreparationState(seat)!.attemptId;
+ f.hooks.onWrite=text=>{if(mode==='with_restore'?text.includes('restoring this Claude session'):text.startsWith('Now audit your compaction restore'))mkdirSync(temporary);};
+ for(let i=0;i<3;i++)await staleTick(e);f.hooks.onWrite=undefined;
+ expect(e.hasUnsavedRecord(seat)).toBe(true);expect(e.getOwedRestore(seat)).toBeNull();
+ f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT+1);
+ await e.maybeAutoCompact({...high,usedPercentage:20});await e.maybeAutoCompact(high);
+ expect(prepPrompts(f)).toHaveLength(2);expect(e.getPreparationState(seat)?.attemptId).not.toBe(firstAttempt);
+ completeMap(e);await e.maybeAutoCompact(high);expect(compacts(f)).toHaveLength(2);
 });
 
 it('a failed combined completion write is retried with doneAt, preserving uptake tracking after restart',async()=>{
@@ -206,12 +240,14 @@ it.each([false,true])('separate and older attempts keep the separate audit after
  expect(audits(f)).toHaveLength(1);expect(audits(f)[0]).toContain('FULL, PARTIAL, or NOT_READ');
 });
 
-it('an operator skip-map attempt includes its audit and finishes without inventing a map uptake check',async()=>{
+it.each([false,true])('an operator skip-map attempt restores without a map or journal gate (configured root=%s)',async configuredRoot=>{
  const f=fixture();f.policy.postRestoreAuditMode='with_restore';f.policy.enabled=false;
+ if(configuredRoot)f.policy.preparationRoot=join(f.home,'no-attempt-directory');
  const unknown=vi.fn(async()=>{}),e=f.daemon(undefined,{onRestoreUptakeUnknown:unknown});
  expect(await e.triggerManualCompact({...high,cwd:null},{operatorInitiated:true,skipMap:true})).toMatchObject({triggered:true});
  for(let i=0;i<3;i++)await staleTick(e);
  expect(restores(f)).toHaveLength(1);expect(audits(f)).toHaveLength(0);
+ expect(restores(f)[0]).toContain('There is no map-based uptake check.');
  expect(e.getManualCompactionState(seat)?.stage).toBe('audit-sent');
  f.advance(31*60_000);await e.drainPendingPreparedCompact({sessionName:seat,runtime:'claude-code'});
  await new Promise(resolve=>setImmediate(resolve));expect(unknown).not.toHaveBeenCalled();
