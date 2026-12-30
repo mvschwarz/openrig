@@ -18,7 +18,6 @@ export const isAppRevision = (revision: unknown) => typeof revision === "string"
 
 const APP_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const SKILL_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
-const MAX_SKILLS = 16;
 
 const readJson = (file: string): Record<string, unknown> | null => {
   try {
@@ -60,10 +59,9 @@ export function appSkillsOf(workspace: string, appId: string): AppSkills | null 
   if (!folder) return null;
   const manifest = readJson(path.join(folder, "app.json")) ?? {};
   const version = typeof manifest["version"] === "string" ? manifest["version"] : "";
-  const all = Array.isArray(manifest["skills"]) ? manifest["skills"] : [], declared = all.slice(0, MAX_SKILLS);
+  // Every skill the app declares is read: no count refuses one (each is still checked below).
+  const declared = Array.isArray(manifest["skills"]) ? manifest["skills"] : [];
   const entries: CatalogSkill[] = [], refused: AppSkills["refused"] = [];
-  // Past the 16 an app may ship: each one said, never dropped unseen.
-  for (const raw of all.slice(MAX_SKILLS)) refused.push({ path: String(raw), why: `past the ${MAX_SKILLS} skills an app may ship` });
   let real: string;
   try { real = fs.realpathSync(folder); } catch { return { appId, folder, version, entries, refused }; }
   for (const raw of declared) {
