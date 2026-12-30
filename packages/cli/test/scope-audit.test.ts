@@ -782,9 +782,11 @@ describe("a single `## Requirements` R list", () => {
       const findings = sectionFindings(body);
       expect(findings.map((f) => f.kind)).toEqual(LISTS);
       expect(findings.map((f) => f.message)).toEqual([
-        "No `## Mini-requirements` section — the scope plan has no concise requirements tier.",
-        "No `## Proof contract` section — proof has no promised-deliverables source to pair against.",
+        "No `## Requirements` R list (or older `## Mini-requirements`): the plan has no numbered promises for Studio's Work to count.",
+        "No `## Requirements` R items with `Observable:` (or older `## Proof contract`): proof has nothing to pair against.",
       ]);
+      // The remedy names the current shape.
+      expect(findings[0]!.remediation).toContain("- R1. <the promise>. Observable: <the check>.");
     }
   });
 

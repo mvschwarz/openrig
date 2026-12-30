@@ -18,7 +18,7 @@ import { WorkingLivenessGate, isWorkingLivenessBeat, workingLivenessSeconds, typ
 import type { EventBus } from "../domain/event-bus.js";
 import type { StreamStore } from "../domain/stream-store.js";
 import { verifyStartupProof } from "../domain/startup-proof.js";
-import { ActivityGrantStore, grantGeneration, type ActivityGrant } from "../domain/activity-grants.js";
+import { ActivityGrantStore, grantGeneration, type ActivityGrant, type ActivityGrantScope } from "../domain/activity-grants.js";
 import { RunnerPermissions, parseRunnerPermissionRequest, stagedSuccessorGeneration, type RunnerPermissionSeat } from "../domain/runner-permissions.js";
 import { RUNNER_PERMISSION_POLICY_ENV } from "../domain/runner-permission-policy.js";
 import { daemonStopping } from "../daemon-shutdown.js";
@@ -363,6 +363,14 @@ function grantStandingRefusal(c: Context, store: AgentActivityStore, grant: Acti
   return null;
 }
 
+/** Tries the bearer token first, falling through to the header token only when the bearer token names
+ *  no grant at all (matching the prior `??` precedence): a scope-refused bearer token is not retried
+ *  against the header. */
+function authenticateBearerOrHeader(grants: ActivityGrantStore, bearerToken: string | null, headerToken: string | null,
+  accept: readonly ActivityGrantScope[]): ReturnType<ActivityGrantStore["authenticate"]> {
+  return grants.authenticate(bearerToken, accept) ?? grants.authenticate(headerToken, accept);
+}
+
 /** The shared front of the Pi usage routes: configuration, the local hook token, a JSON object body, and the
  *  managed Pi seat it names. Returns the response to send on any failure. */
 async function piUsageRequest(c: Context, what: string, needs: (db: SessionRegistry["db"]) => boolean):
@@ -377,7 +385,11 @@ async function piUsageRequest(c: Context, what: string, needs: (db: SessionRegis
   const bearerToken = authHeader?.startsWith("Bearer ") ? authHeader.slice("Bearer ".length).trim() : null;
   const headerToken = c.req.header("x-openrig-activity-token") ?? null;
   const grantStore = new ActivityGrantStore(sessionRegistry.db);
-  const grant = grantStore.authenticate(bearerToken) ?? grantStore.authenticate(headerToken);
+  const result = authenticateBearerOrHeader(grantStore, bearerToken, headerToken, ["runner"]);
+  if (result && "scopeRefused" in result) {
+    return { error: c.json({ ok: false, code: "grant_scope_insufficient", error: `${what} require a runner credential.` }, 403) };
+  }
+  const grant = result && "grant" in result ? result.grant : null;
   if (!constantTimeEqual(bearerToken ?? "", expectedToken) && !constantTimeEqual(headerToken ?? "", expectedToken) && !grant?.runId) {
     return { error: c.json({ ok: false, code: "activity_hook_unauthorized", error: `${what} require the configured local hook token.` }, 401) };
   }
@@ -465,23 +477,33 @@ activityRoutes.post("/pi-usage-charges", async (c) => {
 /** Who is posting, before anything the request claims is read. The install-wide token speaks for every seat (`grant`
  *  null); a seat activity grant speaks only for its own seat and launch generation, which bindToGrant checks once the
  *  body has arrived. Without `expectedToken` (the guest router), only a grant is accepted. */
-export function activityPrincipal(c: Context, store: AgentActivityStore, expectedToken: string | undefined, permissionRoute = false): { grant: ActivityGrant | null } | { refused: Response } {
+export function activityPrincipal(c: Context, store: AgentActivityStore, expectedToken: string | undefined,
+  opts: { permissionRoute?: boolean; acceptContextReport?: boolean } = {}): { grant: ActivityGrant | null } | { refused: Response } {
   const authHeader = c.req.header("authorization");
   const bearerToken = authHeader?.startsWith("Bearer ") ? authHeader.slice("Bearer ".length).trim() : null;
   const headerToken = c.req.header("x-openrig-activity-token") ?? null;
   if (expectedToken && (constantTimeEqual(bearerToken ?? "", expectedToken) || constantTimeEqual(headerToken ?? "", expectedToken))) return { grant: null };
   const grants = new ActivityGrantStore(store.db);
-  const grant = grants.authenticate(bearerToken) ?? grants.authenticate(headerToken);
-  if (!grant) {
+  const accept: ActivityGrantScope[] = opts.acceptContextReport ? ["runner", "context_report"] : ["runner"];
+  const result = authenticateBearerOrHeader(grants, bearerToken, headerToken, accept);
+  if (!result) {
     return { refused: c.json({
       ok: false,
       code: "activity_hook_unauthorized",
       error: "Agent activity hook ingestion requires the configured local hook token.",
     }, 401) };
   }
-  // The permission routes ask a revoked grant's generation first (grantStandingRefusal): a new launch's grant revokes
-  // the last one, so a replaced occupant's grant must read stale, not revoked.
-  if (grant.revokedAt && !permissionRoute) {
+  if ("scopeRefused" in result) {
+    // The permission routes ask a revoked grant's generation first (grantStandingRefusal): a new launch's
+    // grant revokes the last one, so a replaced occupant's grant must read stale, not revoked. A scope
+    // refusal must not move ahead of that ordering on a non-permission route.
+    if (result.scopeRefused.revokedAt && !opts.permissionRoute) {
+      return { refused: c.json({ ok: false, code: "activity_grant_revoked", error: "This activity grant was revoked; nothing was recorded." }, 401) };
+    }
+    return { refused: c.json({ ok: false, code: "grant_scope_insufficient", error: "This credential can only file context observations." }, 403) };
+  }
+  const grant = result.grant;
+  if (grant.revokedAt && !opts.permissionRoute) {
     return { refused: c.json({ ok: false, code: "activity_grant_revoked", error: "This activity grant was revoked; nothing was recorded." }, 401) };
   }
   return { grant };
@@ -501,7 +523,7 @@ async function postHook(c: Context, installTokenAccepted: boolean): Promise<Resp
     }, 503);
   }
 
-  const principal = activityPrincipal(c, store, expectedToken);
+  const principal = activityPrincipal(c, store, expectedToken, { acceptContextReport: true });
   if ("refused" in principal) return principal.refused;
   const grant = principal.grant;
 
@@ -523,6 +545,17 @@ async function postHook(c: Context, installTokenAccepted: boolean): Promise<Resp
     const bound = bindToGrant(c, store, grant, body);
     if ("refused" in bound) return bound.refused;
     body = bound.body;
+  }
+
+  if (grant?.scope === "context_report") {
+    const allowed = new Set(["runId", "sequence", "occurredAt", "observations", "runtime", "nodeId", "generation", "sessionName"]);
+    const observations = body.observations;
+    if (Object.keys(body).some(key => !allowed.has(key))
+      || !observations || typeof observations !== "object" || Array.isArray(observations)
+      || Object.keys(observations).some(key => key !== "context")) {
+      return c.json({ ok: false, code: "grant_scope_insufficient",
+        error: "This credential can only file a context observation." }, 403);
+    }
   }
 
   if (Object.hasOwn(body, "observations")) {
@@ -1276,7 +1309,7 @@ function permissionContext(c: Context, installTokenAccepted: boolean): Permissio
   if (!store || !queueRepo || !eventBus || (installTokenAccepted && !expectedToken)) {
     return { refused: c.json({ ok: false, code: "permission_requests_unconfigured", error: "This daemon doesn't take runner permission requests." }, 503) };
   }
-  const principal = activityPrincipal(c, store, expectedToken, true);
+  const principal = activityPrincipal(c, store, expectedToken, { permissionRoute: true });
   if ("refused" in principal) return principal;
   const registry = (c.get("sessionRegistry" as never) as SessionRegistry | undefined) ?? new SessionRegistry(store.db);
   const rigRepo = (c.get("rigRepo" as never) as RigRepository | undefined) ?? new RigRepository(store.db);

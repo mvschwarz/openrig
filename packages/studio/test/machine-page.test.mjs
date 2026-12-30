@@ -47,7 +47,8 @@ test("shell: on a machine page only Agents and Accounts; '/' and any other place
   // no mode and no Account there, and no Ask your lead anywhere.
   // The machine's name is the setup copy; a machine page still says "<name> machine".
   assert.match(src, /const hereName = \(\) => \(S\.info\.machinePage\?\.studio \? MACHINE\.name\(workspaceName\(\) \|\| "This"\)/);
-  assert.match(src, /const workspaceName = \(\) => S\.info\.workspace \|\| "";/);
+  // A workspace named by its folder reads by the folder's name in words, never the server path.
+  assert.match(src, /const workspaceName = \(\) => \{ const w = String\(S\.info\.workspace \|\| ""\); if \(!w\.startsWith\("\/"\)\) return w;/);
   const places = src.slice(src.indexOf("function placesNodes("), src.indexOf("\n}\n", src.indexOf("function placesNodes(")));
   assert.match(places, /href="\$\{esc\(S\.info\.machinePage\.studio\)\}"/); assert.match(places, /MACHINE\.back/);
   const head = src.slice(src.indexOf("function headerNodes("), src.indexOf("\n}\n", src.indexOf("function headerNodes(")));

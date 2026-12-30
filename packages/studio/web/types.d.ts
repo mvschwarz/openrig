@@ -28,6 +28,8 @@ export interface PlaceCtx {
   readonly person?: string | null;
   readonly lead: string | null;
   readonly workspace: string;
+  /** The workspace as configured: the key for what this browser keeps per workspace. Never shown. */
+  readonly workspaceKey?: string;
   /** What this Studio has set up (network): a place skips a read the Studio can't answer. */
   has?(capability: string): boolean;
   store: PlaceStore;
@@ -123,6 +125,8 @@ export interface Item {
   };
   delegatedDecision: { applicationId: unknown; by: Who; at: string | null; reason: string | null; choices: { question: string; chosen: string; options: { id: string; label: string }[] }[] } | null;
   revision: string | null;
+  /** The ask as the person reads it apart from its answers (items.mjs askShape): a step's tick sends the one it drew. */
+  shape?: string;
   urgency: string | null;
   createdAt: string | null;
   updatedAt: string | null;
