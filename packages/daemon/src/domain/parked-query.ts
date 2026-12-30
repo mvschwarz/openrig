@@ -122,16 +122,23 @@ export interface SeatParkedDiagnosis {
   confidence: { activity: "high" | "none"; obligations: "complete" | "truncation-possible" | "unavailable" };
 }
 
-/** A seat positively observed idle with nothing to do, by the same diagnosis the parked-owner consumer reads: its activity
- *  is known (unknown or stale is never idle), it's idle at its prompt with no input pending, no background work and no usage
- *  limit, its obligations were read completely, and it has no held row (that's waiting) and no open row other than
- *  information (`informational`, such as a notice OpenRig sent it). A working seat, with or without a row, isn't idle. */
-export function idleWithNoWork(diagnosis: SeatParkedDiagnosis, informational: (qitemId: string) => boolean = () => false): boolean {
-  const { activity, obligations } = diagnosis;
+/** What "idle" means wherever a seat's idleness is acted on, by the same diagnosis the parked-owner consumer reads: its
+ *  activity is known (unknown or stale is never idle), it's idle at its prompt with no input pending, no background work and
+ *  no usage limit, and its obligations were read completely. What it holds then (nothing, or only waits) is each caller's
+ *  own condition. A working seat is never idle. */
+export function idleAtPromptWithNothingPending(diagnosis: SeatParkedDiagnosis): boolean {
+  const { activity } = diagnosis;
   return diagnosis.parked !== "indeterminate" && activity.confidence === "oracle" && activity.value === "idle-at-prompt"
     && activity.needsInput.count === 0 && !activity.backgroundWork && !activity.usageLimit
     && !/usage.?limit/i.test(activity.needsInput.reason ?? "")
-    && obligations.complete && obligations.held.length === 0 && obligations.items.every((row) => informational(row.qitemId));
+    && diagnosis.obligations.complete;
+}
+
+/** A seat idle at its prompt with nothing pending (idleAtPromptWithNothingPending) and no work: no held row (that's
+ *  waiting) and no open row other than information (`informational`, such as a notice OpenRig sent it). */
+export function idleWithNoWork(diagnosis: SeatParkedDiagnosis, informational: (qitemId: string) => boolean = () => false): boolean {
+  return idleAtPromptWithNothingPending(diagnosis)
+    && diagnosis.obligations.held.length === 0 && diagnosis.obligations.items.every((row) => informational(row.qitemId));
 }
 
 export interface RigParkedDiagnosis {

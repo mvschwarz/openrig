@@ -14,7 +14,7 @@ import { addRigEdge } from "../src/domain/rig-edge-ops.js";
 import { resolveEscalationOwner } from "../src/domain/escalation-owner.js";
 import { isEscalationTargetRef } from "../src/domain/escalation-target-ref.js";
 import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
-import { idleWithNoWork, type SeatParkedDiagnosis } from "../src/domain/parked-query.js";
+import { idleAtPromptWithNothingPending, idleWithNoWork, type SeatParkedDiagnosis } from "../src/domain/parked-query.js";
 import { rosterReadyNoticeId } from "../src/domain/roster-ready-notice.js";
 import { PARKED_UNCLAIMED_TAG } from "../src/domain/parked-owner-escalation.js";
 import {
@@ -264,6 +264,19 @@ describe("idle lead notice: records, lead and delivery on a real database", () =
 });
 
 describe("the shared idle rule", () => {
+  // The shared first checks every idle reader uses; what the seat holds is each reader's own condition.
+  it("idle at its prompt with nothing pending: known, idle, no input, no background work, no usage limit, read completely", () => {
+    expect(idleAtPromptWithNothingPending(diagnosis())).toBe(true);
+    // Held or open rows are the caller's condition, not this one's.
+    expect(idleAtPromptWithNothingPending(diagnosis({ held: ["q-held"] }))).toBe(true);
+    expect(idleAtPromptWithNothingPending(diagnosis({ parked: true, items: ["q-open"] }))).toBe(true);
+    for (const d of [diagnosis({ parked: "indeterminate", activity: { value: "unknown", confidence: "unknown" } }), diagnosis({ activity: { value: "running" } }),
+      diagnosis({ activity: { needsInput: { count: 1, reason: "permission" } } }), diagnosis({ activity: { usageLimit: true } }),
+      diagnosis({ activity: { backgroundWork: { rung: "shell", observedAt: at(0) } } }), diagnosis({ complete: false })]) {
+      expect(idleAtPromptWithNothingPending(d)).toBe(false);
+    }
+  });
+
   it("is the diagnosis read for 'idle at its prompt with nothing to do'", () => {
     expect(idleWithNoWork(diagnosis())).toBe(true);
     expect(idleWithNoWork(diagnosis({ activity: { needsInput: { count: 0, reason: "usage limit reached" } } }))).toBe(false);
