@@ -76,8 +76,11 @@ export type RemoveNodeResult =
       sessionKeptFor?: string;
       fallbackDestination?: string;
       reroutedQitemIds: string[];
-      /** #4713: what stayed in the removed seat's skill storage (edited or unrecorded files), or why it was kept. */
+      /** #4713: the files that stayed in the removed seat's skill storage (edited or unrecorded): paths only, as
+       *  `rig down`'s keptSkills. */
       keptSkills?: string[];
+      /** Why the seat's skill storage was kept whole, or why its cleanup failed: sentences, never paths to act on. */
+      skillWarnings?: string[];
     }
   | {
       ok: false;
@@ -99,6 +102,7 @@ type ShrinkNodeOutcome = {
   sessionsKilled: number;
   sessionKeptFor?: string;
   keptSkills?: string[];
+  skillWarnings?: string[];
   code?: Exclude<RemoveNodeResult, { ok: true }>["code"];
   retained?: true;
   sessionStopped?: boolean;
@@ -683,7 +687,7 @@ export class RigLifecycleService {
       };
     }
 
-    const keptSkills = this.cleanupRemovedSeatSkills(rigId, node.logical_id, skillSeat, consumerStopped);
+    const { kept: keptSkills, warnings: skillWarnings } = this.cleanupRemovedSeatSkills(rigId, node.logical_id, skillSeat, consumerStopped);
 
     return {
       ok: true,
@@ -692,6 +696,7 @@ export class RigLifecycleService {
       logicalId: node.logical_id,
       sessionsKilled,
       ...(keptSkills.length > 0 ? { keptSkills } : {}),
+      ...(skillWarnings.length > 0 ? { skillWarnings } : {}),
       ...(sessionOwner ? { sessionKeptFor: `${sessionOwner.logical_id}@${sessionOwner.rig_name}` } : {}),
       ...(fallbackDestination !== undefined ? { fallbackDestination } : {}),
       reroutedQitemIds: activeQitemIds,
@@ -824,6 +829,7 @@ export class RigLifecycleService {
         sessionsKilled: removed.sessionsKilled,
         ...(removed.sessionKeptFor ? { sessionKeptFor: removed.sessionKeptFor } : {}),
         ...(removed.keptSkills ? { keptSkills: removed.keptSkills } : {}),
+        ...(removed.skillWarnings ? { skillWarnings: removed.skillWarnings } : {}),
       });
     }
 
@@ -866,23 +872,27 @@ export class RigLifecycleService {
   /**
    * #4713: a seat removed from a rig that stays up takes its skill storage with it, under the rule `rig down --delete`
    * uses: only once its consumer is confirmed stopped, and only OpenRig's unchanged files and, when nothing is kept,
-   * its records. The node is gone, so no restore of this rig rebuilds the seat from them. Returns what was kept.
+   * its records. The node is gone, so no restore of this rig rebuilds the seat from them. Returns the files kept (paths
+   * only, as teardown's keptSkills) and, apart, why the storage was kept whole or its cleanup failed (as teardown's
+   * errors), so a client can treat every kept entry as a path.
    */
   private cleanupRemovedSeatSkills(
     rigId: string,
     logicalId: string,
     seat: { runtime: string | null; held: number } | undefined,
     consumerStopped: boolean,
-  ): string[] {
-    if (!seat || (seat.runtime !== "claude-code" && seat.runtime !== "codex")) return [];
+  ): { kept: string[]; warnings: string[] } {
+    if (!seat || (seat.runtime !== "claude-code" && seat.runtime !== "codex")) return { kept: [], warnings: [] };
     const paths = seatSkillPaths({ rigId, logicalId, runtime: seat.runtime });
-    if (!fs.existsSync(paths.root)) return [];
-    if (!consumerStopped || seat.held === 1) return [`Seat skills for ${logicalId} kept: its consumer isn't confirmed stopped (${paths.root})`];
+    if (!fs.existsSync(paths.root)) return { kept: [], warnings: [] };
+    if (!consumerStopped || seat.held === 1) {
+      return { kept: [], warnings: [`Seat skills for ${logicalId} kept: its consumer isn't confirmed stopped (${paths.root})`] };
+    }
     try {
       const cleaned = cleanSeatSkills(paths, { dropRecords: true });
-      return [...cleaned.kept, ...cleaned.refused];
+      return { kept: [...cleaned.kept, ...cleaned.refused], warnings: [] };
     } catch (err) {
-      return [`Seat skill cleanup for ${logicalId}: ${(err as Error).message}`];
+      return { kept: [], warnings: [`Seat skill cleanup for ${logicalId}: ${(err as Error).message}`] };
     }
   }
 

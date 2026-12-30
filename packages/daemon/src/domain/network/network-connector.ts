@@ -3,6 +3,7 @@
 //
 // Honest stages, kept apart on the hub item:
 // - a hub claim is the connector taking custody of the item, not the agent picking it up;
+// - a take whose wake was refused is given back: the hub reads it waiting, never in progress, until the seat takes it here;
 // - "picked up" is reported only once the local item is claimed;
 // - the result is the local item's own closing outcome.
 //
@@ -14,18 +15,19 @@
 // run again.
 import type Database from "better-sqlite3";
 import { runNetworkProviderRemovalPass } from "./network-provider-removal.js";
+import { readWakeOutcome } from "../connection-contract.js";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { QueueRepositoryError, type KeptWake, type QueueItem, type QueueRepository } from "../queue-repository.js";
 import type { PersistedEvent } from "../types.js";
 import { isNetworkAddress, NetworkBindingError, readNetworkCredential, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
 import { connectMcpHub, HubError, teamYou, type HubCloseResult, type HubConnect, type HubItem, type HubSession } from "./hub-client.js";
-import { defaultReadLocalImage } from "../gateway/slack/slack-delivery.js";
-import { imageTypeOf } from "../files/image-type.js";
+import { filesWait, networkFileLines, networkInboundRoot, readNetworkSendFile, receiveNetworkFiles, NETWORK_FILE_KINDS_WORDS } from "./network-files.js";
 import type { AllowlistRoot } from "../files/path-safety.js";
 import { carriedRequesterWaitNote, carriedRequesterWaitVersion, networkRequestContinuation, noteEndedBindingRequests, reconcileNetworkRequests } from "./network-requests.js";
 import { resolveSessionNodeId } from "../queue-owner.js";
 import { awaitingReconnectWords, networkLocalOf, type NetworkInstallationStore } from "./network-installations.js";
+import { hubDeadline } from "./hub-deadline.js";
 import { giveNetworkInstructions } from "./network-instructions.js";
 
 /** OpenRig's own sender: the connector creates the local item for the hub's requester, who is named first in it. */
@@ -36,6 +38,8 @@ const MAX_PAGES = 8;
  *  finish, each needing its result, so reporting keeps pace with intake at twice that. Those with something to send go
  *  first, the least recently looked at first within each kind, so a long backlog still gives every item a turn. */
 const REPORT_LIMIT = 2 * PAGE * MAX_PAGES;
+/** The most items the hub's list gives in one read (rig_queue_list caps its limit at 500). */
+const HUB_LIST_MAX = 500;
 /** How long one binding's pass may take before its connection is closed, so one slow hub can't hold the others. */
 const PASS_TIMEOUT_MS = 60_000;
 /** Reporting starts no new receipt past this share of the pass's deadline. On a slow hub the pass then ends on its own,
@@ -59,10 +63,6 @@ const INBOUND_CHECK_TIMEOUT_MS = 8_000;
 const INBOUND_CHECK_LIMIT = 5;
 /** How many signalled hub ids a binding's looks remember, newest kept: ten looks' worth. */
 const INBOUND_SEEN_LIMIT = 50;
-/** The file an answer may carry to a hub: the hub's own cap, and the kinds it keeps (images, which it types again by their
- *  first bytes). */
-const ANSWER_FILE_MAX_BYTES = 2 * 1024 * 1024;
-const ANSWER_FILE_EXT = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp"]);
 
 /** The local item for a new hub item, by what it is: the seat's node, the participant's connection and the hub item. A
  *  retry, a restart, a new binding for the same seat and connection, a rename, a location fix or a new front URL lands on
@@ -103,6 +103,8 @@ export interface NetworkConnectorDeps {
   now?: () => Date;
   log?: (line: string) => void;
   passTimeoutMs?: number;
+  /** How often a hub deadline reads the wall clock (hub-deadline.ts). Default 1 s; tests make it short. */
+  deadlineCheckMs?: number;
   reportLimit?: number;
   /** How long one read of the network's sharing guidance may take (network-instructions.ts GUIDANCE_READ_TIMEOUT_MS). */
   guidanceTimeoutMs?: number;
@@ -117,6 +119,8 @@ export interface NetworkPassResult {
   bindingId: string;
   taken: number;
   pickupsSent: number;
+  /** Takes given back because their seat couldn't be woken (wakeRefused): the hub reads them waiting again. */
+  released?: number;
   resultsSent: number;
   unknown: number;
   /** The hub's stuck-sweep findings about items this binding holds, answered from the local item, never taken as work. */
@@ -149,12 +153,8 @@ export async function checkNetworkInbound(deps: NetworkConnectorDeps, binding: N
   let token: string;
   try { token = readNetworkCredential(deps.home, binding.id, binding.credentialRevision); } catch { return { error: "credential" }; }
   const timeoutMs = opts.timeoutMs ?? INBOUND_CHECK_TIMEOUT_MS;
-  const startedAt = performance.now();
-  const deadline = new AbortController();
-  const timer = setTimeout(() => deadline.abort(), timeoutMs);
-  timer.unref?.();
-  const onStop = () => deadline.abort();
-  opts.signal?.addEventListener("abort", onStop, { once: true });
+  // Counted on the wall clock too, so a machine suspended under the look ends it when it resumes (hub-deadline.ts).
+  const deadline = hubDeadline(timeoutMs, { signal: opts.signal, wallNow: () => (deps.now ?? (() => new Date()))().getTime(), checkMs: deps.deadlineCheckMs });
   let hub: HubSession | null = null;
   try {
     hub = await (deps.connect ?? connectMcpHub)(binding.hubUrl, token, deadline.signal);
@@ -162,14 +162,13 @@ export async function checkNetworkInbound(deps: NetworkConnectorDeps, binding: N
     if (opts.signal?.aborted || !current()) return { error: "ended" };
     // The deadline closes the connection under a call still waiting; an answer that came back anyway is too late to use.
     // The elapsed time decides too: a busy process can finish reading the answer before the deadline's timer has run.
-    if (deadline.signal.aborted || performance.now() - startedAt >= timeoutMs) return { error: "unavailable" };
+    if (deadline.expired()) return { error: "unavailable" };
     return { pending: binding.connectionId ? items.filter((item) => item.destinationConnection === binding.connectionId).map((item) => item.qitemId) : [] };
   } catch (error) {
     if (opts.signal?.aborted || !current()) return { error: "ended" };
     return { error: error instanceof HubError ? error.kind : "unavailable" };
   } finally {
-    clearTimeout(timer);
-    opts.signal?.removeEventListener("abort", onStop);
+    deadline.end();
     await hub?.end().catch(() => {});
   }
 }
@@ -277,12 +276,12 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
   }
 
   const timeoutMs = deps.passTimeoutMs ?? PASS_TIMEOUT_MS;
-  const deadline = new AbortController();
-  const timer = setTimeout(() => deadline.abort(), timeoutMs);
-  timer.unref?.();
-  const onStop = () => deadline.abort();
-  if (opts.signal?.aborted) deadline.abort();
-  opts.signal?.addEventListener("abort", onStop, { once: true });
+  // Counted on the wall clock too: a machine suspended in the middle of a hub call ends the pass when it resumes, rather
+  // than after the deadline's full time awake, which a machine woken for 30 s at a time never has (hub-deadline.ts).
+  // The setup above counts toward the pass's shares, as it always has.
+  const setupMs = performance.now() - started;
+  const deadline = hubDeadline(timeoutMs, { signal: opts.signal, wallNow: () => now().getTime(), checkMs: deps.deadlineCheckMs });
+  const used = () => setupMs + deadline.elapsedMs();
   // Checked before every take, and again just before a local item is made: an ended binding, the pass's deadline or
   // the connector's stop starts no local work, even when a hub answer arrives late. Nor does a binding carried to another
   // seat meanwhile (carryHeldBinding): this pass's destination is the seat it left, so nothing more is made or reported
@@ -290,11 +289,17 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
   const seat = binding.nodeId;
   const live = () => {
     const now = deps.bindings.get(binding.id);
-    return !deadline.signal.aborted && currentRevision() && now?.state === "active" && now.nodeId === seat;
+    return !deadline.expired() && currentRevision() && now?.state === "active" && now.nodeId === seat;
   };
   // New work is claimed only before intake's share of the deadline; an item already claimed still becomes local work.
-  const intakeUntil = started + timeoutMs * INTAKE_SHARE;
-  const taking = () => live() && performance.now() < intakeUntil;
+  const taking = () => live() && used() < timeoutMs * INTAKE_SHARE;
+  // A pass its deadline ended, by its timer or by the wall clock before its timer has noticed: said once, the same way either way.
+  const endedByDeadline = (): NetworkPassResult => {
+    deps.bindings.recordError(binding.id, opts.signal?.aborted
+      ? "The connector stopped during this pass and closed its connection to the hub."
+      : `This pass took longer than ${timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)} s` : `${timeoutMs} ms`}, so its connection to the hub was closed. The next pass tries again.`);
+    return { ...result, error: "unavailable" };
+  };
 
   let hub: HubSession | null = null;
   try {
@@ -371,31 +376,47 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
           else if (await ensureLocal(deps, binding, hub, held, destination, now, live, instructions, takesFiles)) result.taken++;
         }
       }
-      // New work, a page at a time: a claim moves an item out of pending, so each page is new items.
-      for (let page = 0; page < MAX_PAGES && taking(); page++) {
-        const pending = await hub.listOwned("pending", PAGE);
+      // New work, a page at a time: a claim moves an item out of pending, so each page is new items. An item left waiting there keeps
+      // its place in the hub's list (newest first, no cursor), so a read reaches past it: past every take this binding gave back (its
+      // receipts say how many, so that depth carries from pass to pass), and past what this pass leaves (not this binding's, a claim
+      // another took). The hub lists at most HUB_LIST_MAX at once. Takes per pass stay bounded (PAGE * MAX_PAGES); reads end when a
+      // read brings nothing new.
+      const givenBack = (deps.db.prepare("SELECT COUNT(*) AS n FROM network_receipts WHERE binding_id = ? AND settled_at IS NULL AND outcome = ?")
+        .get(binding.id, GIVEN_BACK) as { n: number }).n;
+      const passed = new Set<string>();
+      let claims = 0;
+      while (taking() && claims < PAGE * MAX_PAGES) {
+        const limit = Math.min(HUB_LIST_MAX, PAGE + givenBack + passed.size);
+        const pending = await hub.listOwned("pending", limit);
+        let fresh = 0;
         for (const item of pending) {
-          if (!taking()) break;
-          if (!own(item)) continue;
+          if (!taking() || claims >= PAGE * MAX_PAGES) break;
+          if (passed.has(item.qitemId)) continue;
+          fresh++;
+          // Given back because its seat couldn't be woken (reportBack): it stays waiting on the hub until the seat takes it here.
+          if (!own(item) || wakeRefused(deps.queueRepo.getById(heldLocalId(deps.db, binding, item.qitemId)))) { passed.add(item.qitemId); continue; }
           try {
             await hub.claim(item.qitemId);
           } catch (error) {
             // Another claimant, or the item closed meanwhile: it isn't this binding's to take.
-            if (error instanceof HubError && error.kind === "refused") continue;
+            if (error instanceof HubError && error.kind === "refused") { passed.add(item.qitemId); continue; }
             throw error;
           }
+          claims++;
           if (await answerFinding(deps, binding, hub, item, live)) result.findingsAnswered++;
           else if (await ensureLocal(deps, binding, hub, item, destination, now, live, instructions, takesFiles)) result.taken++;
         }
-        if (pending.length < PAGE) break;
+        if (pending.length < limit || !fresh) break;
       }
     }
     // Report back what happened locally, for the items this binding holds. A revoked binding never gets here.
-    if (live()) await reportBack(deps, binding, hub, now, result, live, started + timeoutMs * REPORT_SHARE);
+    if (live()) await reportBack(deps, binding, hub, now, result, live, () => used() >= timeoutMs * REPORT_SHARE);
     // Then the requests this seat sent through the hub: a create whose answer was lost, and each answer that arrived.
     // `live()` includes the credential revision, so a replaced credential stops this between requests.
     const unread = live() ? await reconcileNetworkRequests(deps, binding, hub, now, live) : null;
     if (!currentRevision()) return { ...result, error: "credential_changed" };
+    // An answer that came back after the deadline passed (the wall clock moved on before the timer noticed) is no contact.
+    if (deadline.expired()) return endedByDeadline();
     deps.bindings.recordContact(binding.id, now());
     if (instructionsProblem) deps.bindings.recordError(binding.id, instructionsProblem);
     // The hub stopped answering while requests were read: the work done stands, and the pass reads unavailable, so the
@@ -424,12 +445,7 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
   } catch (error) {
     // A late failure belongs to the credential used by this pass, never its replacement.
     if (!currentRevision()) return { ...result, error: "credential_changed" };
-    if (deadline.signal.aborted) {
-      deps.bindings.recordError(binding.id, opts.signal?.aborted
-        ? "The connector stopped during this pass and closed its connection to the hub."
-        : `This pass took longer than ${timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)} s` : `${timeoutMs} ms`}, so its connection to the hub was closed. The next pass tries again.`);
-      return { ...result, error: "unavailable" };
-    }
+    if (deadline.expired()) return endedByDeadline();
     // Only the hub session's own failures are the hub's (it reports them as HubError); anything else happened here.
     if (!(error instanceof HubError)) {
       deps.bindings.recordError(binding.id, `A local error stopped this pass: ${error instanceof Error ? error.message : String(error)}`);
@@ -461,11 +477,36 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
     }
     return { ...result, error: error.kind, ...(settingUp ? { settingUp } : {}) };
   } finally {
-    clearTimeout(timer);
-    opts.signal?.removeEventListener("abort", onStop);
+    deadline.end();
     await hub?.end();
   }
 }
+
+/** A local item this connector took whose seat couldn't be woken for it: still waiting here, nobody has it, and its last
+ *  wake was refused or failed (a seat whose agent had exited: "The bound foreground is an idle shell with no receiving
+ *  child. No text was sent.", while the hub read the take as work in progress). A wake not yet confirmed isn't refused. */
+export const wakeRefused = (local: QueueItem | null | undefined): boolean => !!local && local.state === "pending" && !local.claimedAt
+  // Core's one reading of a wake's result (readWakeOutcome): not delivered, a refusal or an address nothing holds. A hosted member
+  // whose work waits to be read (awaiting-pickup) reads it itself, so that one isn't refused.
+  && readWakeOutcome(local.lastNudgeResult)?.fact === "not-delivered" && !String(local.lastNudgeResult).startsWith("awaiting-pickup:");
+/** A receipt whose take was given back (wakeRefused): the hub item waits there, so nothing is reported for it until the
+ *  hub shows it this connector's again. Cleared then; a receipt that settles never keeps it. */
+const GIVEN_BACK = "given_back";
+/** Whose the hub item is, by the hub's own word only: "ours" and "elsewhere" each need it. Ours: an active item held by this
+ *  connection. Elsewhere: a closed item, or an active one held by another connection. An active item whose holder the hub
+ *  doesn't name, a holder this binding can't compare, or a state it doesn't know is "unknown": nothing is released, cleared or
+ *  cancelled on it, and the next pass reads it again. */
+export const custodyOf = (shown: Pick<HubItem, "state" | "claimedByConnection">, ours: string | null): "ours" | "elsewhere" | "waiting" | "unknown" => {
+  if (HUB_CLOSED.has(shown.state)) return "elsewhere";
+  if (shown.state === "pending") return "waiting";
+  if (shown.state !== "in-progress" && shown.state !== "blocked") return "unknown";
+  if (!shown.claimedByConnection || !ours) return "unknown";
+  return shown.claimedByConnection === ours ? "ours" : "elsewhere";
+};
+/** What the hub's requester reads when a take is given back: the true stage, not why the seat couldn't be woken. */
+export const NOT_WOKEN_NOTE = "Queued for the connected local seat, but its agent couldn't be woken for it, so it hasn't started. It waits here until the agent takes it.";
+/** What the local item reads when someone else on the network took or closed the request it was waiting with. */
+export const TAKEN_ELSEWHERE_NOTE = "This request was taken or closed on the network while this seat couldn't be woken for it, so it isn't this seat's to do. Nothing more is needed here.";
 
 /** The receipt for a local item, if it was taken already, perhaps through an earlier binding for this seat, hub and
  *  participant (heldLocalId): this binding reports it from now on, with what was already sent and its outcome, unknown
@@ -481,7 +522,21 @@ async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, 
   now: () => Date, live: () => boolean, instructions: string | null, takesFiles = false): Promise<boolean> {
   const localId = heldLocalId(deps.db, binding, item.qitemId);
   if (takeReceipt(deps.db, binding, localId)) return false;
-  const full = item.body == null ? await hub.show(item.qitemId) : item;
+  // A list row names how many files it has, not which: one with any is read whole, so its files are listed.
+  const shown = item.body == null || (item.attachments === undefined && (item.fileCount ?? 0) > 0) ? await hub.show(item.qitemId) : item;
+  const full = item.body == null ? shown : { ...item, attachments: shown.attachments };
+  if (!live()) return false;
+  // The request's files, saved here for the seat to open (network-files.ts), on a hub that hands them out one by one.
+  let fileLines: string[] = [];
+  if (full.attachments?.length) {
+    const received = await receiveNetworkFiles(hub, deps.home, { bindingId: binding.id, hubQitemId: full.qitemId }, full.attachments);
+    // A file the hub didn't answer for: this item waits for a later pass (filesWait), and the rest of this pass goes on.
+    if (filesWait(`${binding.id}\0${full.qitemId}`, received, now().getTime())) {
+      deps.log?.(`network ${binding.id}: a file of hub item ${full.qitemId} couldn't be read now; the item comes on a later pass`);
+      return false;
+    }
+    fileLines = networkFileLines(received, "Files with this request (saved on this machine: open them from these paths):");
+  }
   if (!live()) return false;
   let outcome: string | null = null;
   try {
@@ -497,6 +552,7 @@ async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, 
         `The requester knows this work as ${item.qitemId}: use that id when you mention it to them or anywhere outside this OpenRig, not ${localId}.`,
         "",
         full.body ?? "",
+        ...(fileLines.length ? ["", ...fileLines] : []),
         "",
         "---",
         // What leaves this install is what reportBack sends: the queued and pickup notes, then the result (closingWords),
@@ -507,8 +563,10 @@ async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, 
         // The seat's standing instructions for this network, which OpenRig gave it (network-instructions.ts), by their id.
         instructions ? `Put in your answer only what this network's standing instructions allow: rig queue show ${instructions} reads them.`
           : "Put in your answer only what this seat's sharing instructions allow.",
-        `Answer by closing this item with your result: rig queue update ${localId} --state done --closure-reason no-follow-on --resolution "<your answer>".`,
-        ...(takesFiles ? [`To send an image with your answer (PNG, JPEG, GIF or WebP, up to 2 MiB), add --evidence-ref <its absolute path> to that close. The file must be inside one of this OpenRig's shared roots (rig config get files.allowlist); copy it into one first if it isn't. OpenRig sends only a file the close itself names: evidence you set earlier (on a wait for your person, say) doesn't go unless you name it again on the close. It notes on this item whether the file went; when it doesn't, the requester reads why, with the file's name only.`] : []),
+        // A seat kept across an upgrade can still run a rig from before --resolution-file, and these words stay on the item, so
+        // they name the single-quoted form for that rig, as Studio's Ask does (machineask.mjs ANSWER_ON_ROW).
+        `Answer by closing this item with your result: write it to a file (not through a shell), then run rig queue update ${localId} --state done --closure-reason no-follow-on --resolution-file <that file>. The file is read as written, so nothing in your answer is run or changed. If that rig has no --resolution-file, put the answer in single quotes after --resolution instead, writing each ' in it as '\\''.`,
+        ...(takesFiles ? [`To send a file with your answer (${NETWORK_FILE_KINDS_WORDS}, up to 2 MiB), add --evidence-ref <its absolute path> to that close. The file must be inside one of this OpenRig's shared roots (rig config get files.allowlist); copy it into one first if it isn't. OpenRig sends only a file the close itself names: evidence you set earlier (on a wait for your person, say) doesn't go unless you name it again on the close. It notes on this item whether the file went; when it doesn't, the requester reads why, with the file's name only.`] : []),
         `This request comes from inside your network: your own team asked for it. Do it as you would a request from your own person, within ${instructions ? "those standing instructions" : "this seat's sharing instructions"}.`,
         `If you need a decision or an OK before you act (a commit, a change outside what was asked, anything you'd ask your person about), ask the requester: rig network request --requester-of ${localId} --id <question-id> --body-file <question-file>. Its person answers there; on a supporting hub this keeps this same work blocked on the question receipt. Never ask only in your own pane or a private note: nobody on the network sees those. An unsupported hub writes no question or wait; keep the work open and report that limit. Never substitute your own answer for the person's decision.`,
         "OpenRig returns the resolution to the hub item.",
@@ -642,45 +700,23 @@ type AnswerFile = { name: string; data: string; sha256: string } | { name: strin
 /** The file the close itself selected (--evidence-ref on the closing update, kept as closeEvidenceRef), never the item's
  *  evidenceRef: evidence an earlier update left (a wait on the seat's person, say) goes only if the close names it again,
  *  and a later evidence update never substitutes another. It's read inside the daemon's shared roots by the same contained
- *  reader Slack uses for an item's evidence (one open, no link followed out of a root, the size checked before the read). A
- *  writer whose evidence roots were recorded (a scoped grant) attaches only from those. Its bytes are typed as
- *  rig_artifact_read types them (imageTypeOf), so a file named .png that isn't an image is kept back here, with its reason,
- *  rather than sent for the hub to refuse. Null when the close named none, including a row closed before the close's own
- *  selection was kept. Nothing else is read. */
-function answerFile(deps: NetworkConnectorDeps, end: QueueItem, where: string): AnswerFile | null {
+ *  reader Slack uses for an item's evidence (network-files.ts readNetworkSendFile: one open, no link followed out of a root,
+ *  the size checked before the read), and may be any kind the hub keeps. A writer whose evidence roots were recorded (a scoped
+ *  grant) attaches only from those. A picture's bytes are typed here, so a file named .png that isn't an image is kept back,
+ *  with its reason, rather than sent for the hub to refuse. Null when the close named none, including a row closed before the
+ *  close's own selection was kept. Nothing else is read. */
+function answerFile(deps: NetworkConnectorDeps, end: QueueItem, where: string, bindingId: string): AnswerFile | null {
   // The reference as the close stored it, as Slack's read of an item's evidence takes it: trimmed, "chart.png " would name another
   // file. Only an empty one names none.
   const ref = end.closeEvidenceRef;
   if (!ref?.trim()) return null;
-  const name = path.basename(ref) || ref;
-  if (!path.isAbsolute(ref)) return { name, skipped: "it isn't an absolute path to a file on this machine", reader: null };
-  // The requester's line is one line, so the name is said on one: a file's name can hold a line break.
-  const said = oneLine(name);
-  if (!ANSWER_FILE_EXT.has(path.extname(ref).toLowerCase())) {
-    return { name, skipped: "only a PNG, JPEG, GIF or WebP image can go with an answer", reader: didntGo(said, "only PNG, JPEG, GIF and WebP images can travel with an answer") };
-  }
-  const unreadable = didntGo(said, `it couldn't be read on ${where}`);
   const shared = deps.filesAllowlist?.() ?? [];
   const written = end.closeEvidenceRefRoots;
-  const read = defaultReadLocalImage(ref, { roots: Array.isArray(written) ? shared.filter((root) => written.includes(root.name)) : shared }, ANSWER_FILE_MAX_BYTES);
-  if (!read) return { name, skipped: "it isn't a file that can go with an answer", reader: unreadable };
-  if ("skipped" in read) {
-    const outside = read.skipped.startsWith("outside the shared roots");
-    // The reader's size skip reads "<n> bytes is over the <cap>-byte attachment cap" (slack-delivery.ts); the requester
-    // hears the size in MB, rounded up so it never reads as within the cap.
-    const size = /^(\d+) bytes is over /.exec(read.skipped)?.[1];
-    return { name, skipped: outside ? "it isn't inside one of this OpenRig's shared roots (rig config get files.allowlist lists them)"
-      : read.skipped === "missing or unreadable" ? "it's missing or can't be read" : read.skipped,
-      reader: outside ? didntGo(said, `it isn't in a folder shared on ${where}`)
-        : size ? didntGo(said, `it's ${(Math.ceil(Number(size) / 104857.6) / 10).toFixed(1)} MB, and a file can travel with an answer up to 2 MB`)
-        : unreadable };
-  }
-  const bytes = Buffer.from(read.bytes);
-  if (!imageTypeOf(bytes)) {
-    return { name, skipped: "its contents aren't a PNG, JPEG, GIF or WebP image (an image is told by its first bytes, not its name)",
-      reader: didntGo(said, "it's named like an image, but it isn't a PNG, JPEG, GIF or WebP image") };
-  }
-  return { name: read.filename, data: bytes.toString("base64"), sha256: createHash("sha256").update(bytes).digest("hex") };
+  // A writer with no root grant may also send on a file the network brought here (networkInboundRoot), as it is.
+  const read = readNetworkSendFile(ref, Array.isArray(written) ? shared.filter((root) => written.includes(root.name)) : [...shared, networkInboundRoot(deps.home, bindingId)], where,
+    "an answer", Array.isArray(written) ? written : null);
+  // The requester's line is one line, so the name is said on one: a file's name can hold a line break.
+  return "skipped" in read ? { name: read.name, skipped: read.skipped, reader: read.reason ? didntGo(oneLine(read.name), read.reason) : null } : read;
 }
 
 /** What the seat hears about the file its close named, from the hub's own readback: kept (matched by sha256), or why
@@ -747,9 +783,9 @@ export function networkClosedElsewhere(db: Database.Database, bindingId: string)
     .map((row) => ({ hubItem: row.hub_qitem_id, localItem: row.local_qitem_id, note: row.last_error }));
 }
 
-/** `until`: on the `performance.now()` clock, the time after which no new receipt is started. */
+/** `pastShare`: whether the pass is past reporting's share of its deadline, after which no new receipt is started. */
 async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, hub: HubSession, now: () => Date, result: NetworkPassResult,
-  live: () => boolean, until: number): Promise<void> {
+  live: () => boolean, pastShare: () => boolean): Promise<void> {
   // What closes a hub item comes first (a local item that ended, handed on, or whose record is gone), then a pickup to
   // send, then a queued note. An item still open here with every note sent has nothing to report and only takes its turn.
   // An item handed on along a chain that's still open here isn't closing yet, so it takes its turn with the open ones
@@ -778,12 +814,15 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
   const mark = (column: "queued_sent_at" | "pickup_sent_at" | "settled_at", receipt: Receipt, outcome?: string, lastError: string | null = null) =>
     deps.db.prepare(`UPDATE network_receipts SET ${column} = ?, outcome = COALESCE(?, outcome), last_error = ? WHERE local_qitem_id = ?`)
       .run(now().toISOString(), outcome ?? null, lastError, receipt.local_qitem_id);
+  // Given back (wakeRefused): the hub reads it waiting, and the queued stage counts as said.
+  const giveBack = (receipt: Receipt) => deps.db.prepare("UPDATE network_receipts SET outcome = ?, queued_sent_at = COALESCE(queued_sent_at, ?), last_error = NULL WHERE local_qitem_id = ?")
+    .run(GIVEN_BACK, now().toISOString(), receipt.local_qitem_id);
   for (const receipt of open) {
     // Past the reporting share of the deadline: the rest keep their place for the next pass.
-    if (performance.now() >= until) break;
+    if (pastShare()) break;
     deps.db.prepare("UPDATE network_receipts SET checked_at = ? WHERE local_qitem_id = ?").run(now().toISOString(), receipt.local_qitem_id);
     try {
-      const local = deps.queueRepo.getById(receipt.local_qitem_id);
+      let local = deps.queueRepo.getById(receipt.local_qitem_id);
       const unknown = async (why: string) => {
         await hub.note(receipt.hub_qitem_id, why);
         mark("settled_at", receipt, "unknown");
@@ -794,6 +833,49 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
         // host's receipt keeps it.
         await unknown("This item's local record is gone, so whether it ran is unknown. It won't be run again.");
         continue;
+      }
+      // A take whose wake was refused (wakeRefused): never left reading as in progress. Still this connector's, it's given back
+      // with the true stage, and its receipt says so (GIVEN_BACK). Once given back, nothing goes out for it until the hub shows
+      // it this connector's again, even if the seat takes it here first: if someone else on the network took or closed it
+      // meanwhile, it stands down here at this pass. That's reconciliation, not a lock: a seat that took it here may have started
+      // before this pass reads the hub. Only the hub's positive word counts (custodyOf); anything else waits for the next pass.
+      const givenBack = receipt.outcome === GIVEN_BACK;
+      if (givenBack || wakeRefused(local)) {
+        const shown = await hub.show(receipt.hub_qitem_id);
+        // The seat may have taken it here while the hub answered: what's done next rests on the item as it is now.
+        const current = deps.queueRepo.getById(local.qitemId) ?? local;
+        const custody = custodyOf(shown, binding.connectionId ?? null);
+        if (custody === "unknown") {
+          // Neither ours nor another's by the hub's word: left as it is, said in the log, and read again next pass.
+          deps.log?.(`network ${binding.id}: hub item ${receipt.hub_qitem_id} reads ${shown.state || "no state"} with ${shown.claimedByConnection ? "a holder this binding can't compare" : "no holder named"}; it's left for the next pass`);
+          continue;
+        }
+        if (custody === "elsewhere") {
+          // A local item that already ended keeps its outcome; one still open stands down.
+          if (!FINAL.has(current.state) && current.state !== "handed-off") {
+            deps.queueRepo.update({ qitemId: current.qitemId, actorSession: LOCAL_SOURCE, state: "done", closureReason: "canceled", transitionNote: TAKEN_ELSEWHERE_NOTE });
+          }
+          // Status lists it with the hub items closed elsewhere (networkClosedElsewhere), saying how.
+          mark("settled_at", receipt, "closed_on_hub", `The hub item was ${HUB_CLOSED.has(shown.state) ? "closed" : "taken by someone else"} on the network (${shown.state}) while this seat couldn't be woken for it. ${current.qitemId} was closed here.`);
+          deps.log?.(`network ${binding.id}: hub item ${receipt.hub_qitem_id} was taken or closed elsewhere while its seat couldn't be woken; ${current.qitemId} stands down`);
+          continue;
+        }
+        if (wakeRefused(current)) {
+          if (custody === "ours") {
+            await hub.release(receipt.hub_qitem_id, NOT_WOKEN_NOTE);
+            result.released = (result.released ?? 0) + 1;
+            giveBack(receipt);
+          } else if (shown.state === "pending" && !givenBack) giveBack(receipt);
+          continue;
+        }
+        // Taken here (or woken) since it was given back: reported as usual once the hub item is this connector's again
+        // (the take loop claims it back from pending), with its queued stage said afresh.
+        if (custody !== "ours") continue;
+        if (givenBack) {
+          deps.db.prepare("UPDATE network_receipts SET outcome = NULL, queued_sent_at = NULL WHERE local_qitem_id = ?").run(receipt.local_qitem_id);
+          receipt.queued_sent_at = null;
+        }
+        local = current;
       }
       const end = local.state === "handed-off" ? finalItem(deps.queueRepo, local) : local;
       // A stage note goes out only while it's still true: an item already picked up here gets no "Not picked up yet",
@@ -863,7 +945,7 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
       // The close this pass reads, taken before its file is: a reopen and a new close, even with the same words and path, is a
       // later close, whose file may have changed. A note added after the close isn't one.
       const closedBy = deps.queueRepo.closingTransition(end.qitemId, end.state)?.transitionId ?? null;
-      const file = answerFile(deps, end, machine);
+      const file = answerFile(deps, end, machine, binding.id);
       // Whether the hub keeps files: null when its tool list couldn't be read. Capability discovery can fail while show
       // and update still work, so the answer then goes without the file; it never stops this or any other result.
       let takesFiles: boolean | null = false;
