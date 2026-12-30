@@ -3042,7 +3042,12 @@ export class SeatLifecycleService {
       saved: { model: node.model ?? null, effort: savedEffort.effective ?? null,
         posture: (() => {
           try {
-            const flag = claudePostureFlag(process.env, applied.launchPosture, applied.permissionMode, applied.claudeNativeDefault);
+            // Match the policy base used by the next managed launch without changing this restart's binding.
+            const posture = applied.launchPosture
+              ?? this.rigRepo.getNodePolicyProvenance(node.id)?.launchPosture
+              ?? this.rigRepo.getRigPolicyProvenance(seat.rigId)?.launchPosture
+              ?? "floor";
+            const flag = claudePostureFlag(process.env, posture, applied.permissionMode, applied.claudeNativeDefault);
             return flag === "--dangerously-skip-permissions" ? "bypassPermissions" : flag === "" ? CLAUDE_DEFAULT_MODE : flag.replace(/^--permission-mode /, "");
           } catch { return applied.permissionMode ?? null; }
         })() },

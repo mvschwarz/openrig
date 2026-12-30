@@ -489,7 +489,7 @@ function world(options: WorldOptions = {}) {
   const sessionRows = () => (db.prepare("SELECT id FROM sessions WHERE node_id = ?").all(node.id) as Array<{ id: string }>).map((row) => row.id);
   const stored = () => (db.prepare("SELECT resume_token FROM sessions WHERE id = ?").get(session.id) as { resume_token: string | null }).resume_token;
   const launchRecord = () => sessionRegistry.claudeLaunch(session.id);
-  return { db, eventBus, service, node, session, sessionRegistry, calls, builds, launchGenerations, events, sessionRows, stored, top, resumeRow, runningAtDispatch, launchRecord, launcherInputs,
+  return { db, eventBus, service, rig, node, session, sessionRegistry, calls, builds, launchGenerations, events, sessionRows, stored, top, resumeRow, runningAtDispatch, launchRecord, launcherInputs,
     setAuth: (label: string) => { authLabel = label; }, setAuthFile: (file: string) => { authFile = file; },
     setRows: (next: NativeProcessRow[]) => { rows = next; }, get rows() { return rows; },
     failPanePid: () => { panePidFails = true; }, versionAsks, siblingReads };
@@ -660,6 +660,33 @@ describe("rig seat restart --keep-conversation, Claude: the plan", () => {
     expect(plan.savedNotApplied).toEqual(["The saved permission selection (acceptEdits) isn't applied; restart uses the launch-time arguments: permission flags apply again; with none, Claude's own resume decides the mode. The saved mode applies on the next managed launch, including a restore that resumes this conversation. A fresh launch starts a new conversation; preview it without changes: rig seat launch <seat> --fresh --plan."]);
     const same = await world({ runningOptions: ["--model", "opus", "--permission-mode", "acceptEdits"] }).service.restartInPlace({ seatRef: SEAT, plan: true });
     expect(same).toMatchObject({ savedNotApplied: [] });
+  });
+
+  it.each([
+    { rig: "full_bypass", member: null, mode: "bypassPermissions" },
+    { rig: "floor", member: "full_bypass", mode: "bypassPermissions" },
+    { rig: "full_bypass", member: "floor", mode: "acceptEdits" },
+    { rig: "full_bypass", member: "auto", mode: "auto" },
+  ] as const)("uses policy posture for the next-launch comparison: $rig rig, $member member", async ({ rig, member, mode }) => {
+    const flag = mode === "bypassPermissions" ? ["--dangerously-skip-permissions"] : ["--permission-mode", mode];
+    const w = world({ runningOptions: ["--model", "opus", ...flag] });
+    const repo = new RigRepository(w.db);
+    const refs = { full_bypass: "builtin:yolo", floor: "builtin:locked", auto: "builtin:auto" };
+    repo.setRigPermissionPolicy(w.rig.id, refs[rig]);
+    repo.setRigPolicyProvenance(w.rig.id, { origin: "builtin", resolvedTarget: null, declaringDir: null, launchPosture: rig });
+    if (member) {
+      repo.setNodePermissionPolicy(w.node.id, refs[member]);
+      repo.setNodePolicyProvenance(w.node.id, { origin: "builtin", resolvedTarget: null, declaringDir: null, launchPosture: member });
+    }
+    const permissions = new NativePermissionStore(w.db);
+    expect(permissions.read(w.node.id)).toBeNull();
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect(plan).toMatchObject({ ok: true, savedNotApplied: [], launch: { permissionMode: expect.stringContaining(mode) } });
+    expect(effects(w.calls)).toEqual([]);
+    // An actual seat choice still takes precedence over the policy at the next managed launch.
+    permissions.write(w.node.id, { runtime: "claude-code", mode: "plan" }, "test", "explicit seat choice");
+    const explicit = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+    expect(explicit.savedNotApplied).toContainEqual(expect.stringContaining("saved permission selection (plan)"));
   });
 
   it("names what it couldn't read", async () => {
