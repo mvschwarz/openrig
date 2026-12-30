@@ -462,7 +462,11 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // Each message carries the page the person has open (pageNow): the host adds one line for the agent (host.mjs, agent send).
         const base = `/api/studio/agents/${encodeURIComponent(agent.id)}`;
         await agents.conversation(box, agent, {}, ctx, signal, { canSend: v.canSend,
-          api: { send: (/** @type {any} */ body) => ctx.api(`${base}/send`, { method: "POST", body: { ...body, page: pageNow(doc, globalThis.location) } }) } });
+          api: { send: async (/** @type {any} */ body) => {
+            const r = await ctx.api(`${base}/send`, { method: "POST", body: { ...body, page: pageNow(doc, globalThis.location) } });
+            note.textContent = r?.page === "left out" ? TWORDS.leftOut : "";   // the person's whole text went; only the page line didn't
+            return r;
+          } } });
       };
       await show(term && talkTab === "term" ? "term" : "conv");   // its first read; a failure is the drawer's to say
       return signal.aborted ? null : head;

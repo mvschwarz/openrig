@@ -57,6 +57,29 @@ test("the line stays one line of plain text: Unicode line breaks folded, directi
   }
 });
 
+test("the page line never costs the person their allowance: a full message still goes whole, the page line trimmed or left out and said so", async (t) => {
+  const w = await world(t);
+  const full = "x".repeat(4000);
+  const r = await w.send({ text: full, page: { name: "Work › Spring launch", path: "/work/m/spring-launch" } });
+  assert.equal(r.status, 200, "a message that fit before still fits");
+  assert.equal(w.writes.at(-1).text, full, "their whole text, and no page line");
+  assert.equal((await r.json()).page, "left out");
+  const near = "y".repeat(3900);
+  const long = { name: "N".repeat(110), path: "/work/m/spring-launch" };
+  const r2 = await w.send({ text: near, page: long });
+  assert.equal(r2.status, 200);
+  const sent = w.writes.at(-1).text;
+  assert.ok(sent.endsWith(near) && sent.length <= 4000, "the whole text, inside the allowance");
+  assert.match(sent, /^Sent from Studio while your person had "N+…" open: http:\/\/127\.0\.0\.1:\d+\/work\/m\/spring-launch\.\n\n/, "the name trimmed, the address whole");
+  assert.equal((await r2.json()).page, "trimmed");
+  const r3 = await w.send({ text: "hi", page: { name: "Work", path: "/work" } });
+  assert.equal((await r3.json()).page, "sent");
+  assert.equal((await w.send({ text: "z".repeat(4001) })).status, 400, "past the allowance is refused as before");
+  assert.equal(TWORDS.leftOut, "That message was too long to add which page you're on, so it went without it.");
+  const src = fs.readFileSync(new URL("../web/places/apps/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /note\.textContent = r\?\.page === "left out" \? TWORDS\.leftOut : ""/, "the drawer says so");
+});
+
 test("the page's name is the place, then its own heading; its address drops the drawer", () => {
   const doc = { querySelector: (q) => (q.includes("[slot=tools]") ? { textContent: " Work " } : q.includes("h1") ? { textContent: "Spring launch" } : null) };
   assert.deepEqual(pageNow(/** @type {any} */ (doc), new URL("https://studio.example/work/m/spring?peek=app-agent:lead@qa&x=1")),

@@ -11,6 +11,8 @@ export const TWORDS = Object.freeze({
   conversation: "Conversation", terminal: "Terminal",
   // The drawer's quiet line: what the agent is told the person is on with each message, most specific first.
   on: (/** @type {string} */ what) => `Each message tells it you're on ${what}.`,
+  // When a message is too long for the page line too, the message goes whole and the line is left out: said, once, under it.
+  leftOut: "That message was too long to add which page you're on, so it went without it.",
 });
 
 const LAST = "openrig.talkAgent";

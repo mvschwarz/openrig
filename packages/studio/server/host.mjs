@@ -4288,13 +4288,25 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           // Studio (a path on this origin, never another site's). One line, as data. Only from this Studio's own page (its Origin).
           const pg = b.page && typeof b.page === "object" && typeof b.page.path === "string" && /^\/(?!\/)[^\s\u0085\u2028\u2029\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]{0,299}$/.test(b.page.path) ? b.page : null;
           const origin = typeof req.headers.origin === "string" && /^https?:\/\/[^\s/]+$/.test(req.headers.origin) ? req.headers.origin : "";
-          // The page's name is text Studio doesn't control (a heading, an app's crumb), so it's quoted.
-          const pageLine = pg ? `Sent from Studio while your person had "${oneLine(pg.name, 120).replace(/"/g, "'") || "a page"}" open: ${origin}${pg.path}.\n\n` : "";
-          const line = (ab ? `About ${ab.ref ? String(ab.ref).slice(0, 20) + " " : ""}(${ab.item})${ab.title ? ": " + oneLine(ab.title, 160) : ""}\n\n`
-            : slice ? `About proposed ${kind} (${slice})${oneLine(b.about.title, 160) ? ": " + oneLine(b.about.title, 160) : ""}\n\n` : "") + pageLine;
-          if ((line + text).length > 4000) return json(res, 400, { ok: false, why: `This message is too long. The limit is 4,000 characters${ab ? ", including an attached item" : slice ? ", including the proposal's folder" : ""}. Shorten it and try again.` });
+          const about = ab ? `About ${ab.ref ? String(ab.ref).slice(0, 20) + " " : ""}(${ab.item})${ab.title ? ": " + oneLine(ab.title, 160) : ""}\n\n`
+            : slice ? `About proposed ${kind} (${slice})${oneLine(b.about.title, 160) ? ": " + oneLine(b.about.title, 160) : ""}\n\n` : "";
+          if ((about + text).length > 4000) return json(res, 400, { ok: false, why: `This message is too long. The limit is 4,000 characters${ab ? ", including an attached item" : slice ? ", including the proposal's folder" : ""}. Shorten it and try again.` });
+          // The page line goes only in the room the person's message leaves: it never costs them any of their allowance. The page's name
+          // (text Studio doesn't control: a heading, an app's crumb) is quoted; when the whole line doesn't fit, the name is cut ("…"), and
+          // when even that doesn't fit, the line is left out. The answer says which (page: sent | trimmed | left out).
+          const room = 4000 - (about + text).length, said = (/** @type {string} */ n) => `Sent from Studio while your person had "${n}" open: ${origin}${pg.path}.\n\n`;
+          let pageLine = "", page = pg ? "left out" : undefined;
+          if (pg) {
+            const name = oneLine(pg.name, 120).replace(/"/g, "'") || "a page";
+            if (said(name).length <= room) { pageLine = said(name); page = "sent"; }
+            else {
+              const keep = room - said("…").length;
+              if (keep >= 1) { pageLine = said(name.slice(0, keep) + "…"); page = "trimmed"; }
+            }
+          }
+          const line = about + pageLine;
           const [code, s] = await call(viewer, a.key, { method: "POST", body: { text: line + text, request_id: randomUUID().replace(/-/g, ""), conversation: a.conversation ?? null }, ...named(a) });   // null, never dropped by JSON: a first send names no conversation
-          if (code === 200) return json(res, 200, { delivered: s.delivery === "delivered" || s.delivery === "verified", outcome: s.delivery });
+          if (code === 200) return json(res, 200, { delivered: s.delivery === "delivered" || s.delivery === "verified", outcome: s.delivery, ...(page ? { page } : {}) });
           if (code === 503 && s?.result === "unknown") return json(res, 200, { delivered: false, unknown: true, why: s.reason });
           await fresher(code);   // nothing was sent; the next Send uses the refreshed binding
           // Core refuses a send while the seat is at its own prompt (needs-input, e.g. a selection_prompt). The page says
