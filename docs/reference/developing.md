@@ -37,7 +37,7 @@ suite. Both sets are readable in the root `package.json` scripts.
 
 | Lane | Command | Meaning |
 |---|---|---|
-| macOS daemon suite on main | CI only: `.github/workflows/macos-daemon-main.yml` | the full daemon suite on macOS after merges to `main`, in batches. It runs after a change merges, so it can't block one; a failing run means `main` is affected, and maintainers fix or revert the change. A pull request runs the daemon suite on Ubuntu. |
+| macOS daemon suite on main | CI only: `.github/workflows/macos-daemon-main.yml` | the full daemon suite on macOS after merges to `main`, in batches. It runs after a change merges, so it can't block one; a failing run means the commit it tested, named in its job summary, is affected: maintainers check that commit, its ancestry and whether a later commit already fixed it before attributing the failure to current `main`, then fix the change or revert it with a reason. A pull request runs the daemon suite on Ubuntu. |
 | Portability report | `node scripts/portability-report.mjs` | lists added lines with machine-specific values; findings don't fail it by default, and `--strict` exits 1 when it finds any. The workflow (`.github/workflows/portability-report.yml`) runs it without `--strict`. |
 
 ## The norm (web-UI freeze at 0.5.0)
