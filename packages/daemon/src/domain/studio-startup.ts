@@ -101,8 +101,11 @@ const randomStudioPort = () => STUDIO_PORT_RANGE.low + Math.floor(Math.random() 
 // child is on a private socket now, not port + 1), and the SDK's pair is chosen away from it.
 // An environment file's agent port (`avoid`), which the UI listens on beside its own, is kept out of the ports and children chosen here: a
 // pick near it is passed over, and a saved UI port whose children would reach it moves once, as a taken one does.
+// `slots`: the environment file's preview slot ports, Studio's own listeners too: no pair takes one, and a saved port whose pair would is
+// moved like a taken one. (Its fixed port is never a preview port: readStudioEnvironment refuses that.)
 export async function helperPorts(preferred?: number, open: (port: number) => Promise<HeldPort> = holdLoopback,
-  pick: () => number = randomStudioPort, fixed?: number, avoid?: number): Promise<{ ui: number; sdk: number; moved?: number }> {
+  pick: () => number = randomStudioPort, fixed?: number, avoid?: number, slots: readonly number[] = []): Promise<{ ui: number; sdk: number; moved?: number }> {
+  const clearOfSlots = (port: number): boolean => !slots.includes(port) && !slots.includes(port + 1);
   const held: HeldPort[] = [];
   const listen = async (port: number): Promise<number> => { const at = await open(port); held.push(at); return at.port; };
   const free = async (port: number): Promise<boolean> => {
@@ -114,6 +117,7 @@ export async function helperPorts(preferred?: number, open: (port: number) => Pr
       const first = pick();
       if (away !== undefined && Math.abs(first - away) < CHILD_SPAN) continue;
       if (avoid !== undefined && Math.abs(first - avoid) < CHILD_SPAN) continue;
+      if (!clearOfSlots(first)) continue;
       if (await free(first) && await free(first + 1)) return first;
     }
     throw new Error("Could not allocate Studio's ports");
@@ -124,7 +128,7 @@ export async function helperPorts(preferred?: number, open: (port: number) => Pr
       return { ui: fixed, sdk: await pair(fixed) };
     }
     if (preferred !== undefined) {
-      const clear = avoid === undefined || avoid < preferred || avoid >= preferred + CHILD_SPAN;
+      const clear = (avoid === undefined || avoid < preferred || avoid >= preferred + CHILD_SPAN) && clearOfSlots(preferred);
       if (clear && await free(preferred) && await free(preferred + 1)) return { ui: preferred, sdk: await pair(preferred) };
       const ui = await pair();
       return { ui, sdk: await pair(ui), moved: preferred };
@@ -293,7 +297,7 @@ export async function startManagedStudio(options: ManagedStudioOptions): Promise
   // Keep the browser origin through daemon restarts while its pair is free; a taken pair moves the UI once (helperPorts), and
   // the person is told the new address.
   const door = options.environmentFile;
-  const ports = await helperPorts(preferred, undefined, undefined, door?.port, door?.agentPort);
+  const ports = await helperPorts(preferred, undefined, undefined, door?.port, door?.agentPort, (door?.previews ?? []).map((slot) => slot.port));
   // The agent port beside a declared UI port may still be one of the UI's default preview slots: said here, before anything starts.
   const agentClash = door ? agentPortRefusal(door, { ui: ports.ui, sdk: ports.sdk,
     previews: (door.previews ?? previewSlotPorts(ports.ui).map((port) => ({ port }))).map((s) => s.port) }) : undefined;

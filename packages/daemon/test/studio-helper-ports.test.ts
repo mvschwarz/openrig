@@ -67,6 +67,17 @@ describe("Studio's helper ports", () => {
     expect(m.held.size).toBe(0);
   });
 
+  // The environment file's preview slots are Studio's own listeners: a pair that took one (or a saved port whose + 1 is one) would leave
+  // that slot unable to bind.
+  it("never chooses a pair that takes a preview slot's port, and moves a saved UI port whose pair would", async () => {
+    const m = machine(new Set());
+    const ports = await helperPorts(undefined, m.open, picks(25000, 25200, 26000, 26500), undefined, undefined, [25001, 26000]);
+    expect(ports).toEqual({ ui: 25200, sdk: 26500 });
+    expect(m.asked).not.toContain(25001); expect(m.asked).not.toContain(26000);
+    const kept = await helperPorts(40825, machine(new Set()).open, picks(25000, 26000), undefined, undefined, [40826]);
+    expect(kept).toEqual({ ui: 25000, sdk: 26000, moved: 40825 });
+  });
+
   it("keeps the SDK's pair clear of the UI's, whose children take the ports after it", async () => {
     const m = machine(new Set());
     const ports = await helperPorts(undefined, m.open, picks(25000, 25010, 26000));
