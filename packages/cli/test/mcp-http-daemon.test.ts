@@ -872,7 +872,7 @@ describe("rig mcp serve --http on the daemon's routes", () => {
 
   async function runToken(args: string[]): Promise<string> {
     const cmd = mcpCommand();
-    cmd.commands.find(command => command.name() === "token")?.commands
+    cmd.commands.find(command => command.name() === "token")?.exitOverride().commands
       .find(command => command.name() === args[0])?.exitOverride();
     const out: string[] = [];
     const log = vi.spyOn(console, "log").mockImplementation((...line: unknown[]) => { out.push(line.join(" ")); });
@@ -894,6 +894,60 @@ describe("rig mcp serve --http on the daemon's routes", () => {
     expect(listed).not.toContain(JSON.parse(stored).principals[0].tokenSha256);
     expect(await runToken(["revoke", "dana"])).toContain("Revoked dana");
     expect(JSON.parse(fs.readFileSync(tokenFile, "utf8")).principals).toEqual([]);
+  });
+
+  it("changes a live grant's scope without replacing its token", async () => {
+    for (const member of ["voice", "lead"]) seat("team", member);
+    const added = await runToken(["add", "voice", "--seat", "lead@team", "--root", "proof"]);
+    const token = added.split("\n")[1]!;
+    const before = JSON.parse(fs.readFileSync(tokenFile, "utf8")).principals[0];
+    const { url } = await listen();
+    const caller = await connect(url, token);
+    const changed = await runToken(["set", "voice", "--seat", "voice@team",
+      "--allow", "queue:create,show", "--peer", "lead@team"]);
+    expect(JSON.parse(fs.readFileSync(tokenFile, "utf8")).principals[0]).toEqual({
+      ...before, seat: "voice@team", objects: { queue: ["create", "show"] }, peerSeats: ["lead@team"],
+    });
+    expect(changed).toMatch(/Before: .*"seat":"lead@team"/);
+    expect(changed).toMatch(/After: .*"seat":"voice@team"/);
+    expect(changed).not.toContain(before.tokenSha256);
+    expect((await caller.client.listTools()).tools.map(tool => tool.name).sort()).toEqual(["rig_queue_create", "rig_queue_show"]);
+    expect((await caller("rig_queue_create", { destination: "lead@team", body: "allowed" })).isError).toBe(false);
+    const listed = await runToken(["list"]);
+    expect(listed).toContain("queue:create,show");
+    expect(listed).toContain("lead@team");
+  });
+
+  it("starts a grant with exact peers and replaces peers without changing its actions", async () => {
+    await runToken(["add", "voice", "--seat", "voice@team", "--allow", "queue:show", "--peer", "lead@team"]);
+    const before = JSON.parse(fs.readFileSync(tokenFile, "utf8")).principals[0];
+    expect(before.peerSeats).toEqual(["lead@team"]);
+    await runToken(["set", "voice", "--peer", "builder@team", "qa@team"]);
+    expect(JSON.parse(fs.readFileSync(tokenFile, "utf8")).principals[0]).toEqual({
+      ...before, peerSeats: ["builder@team", "qa@team"],
+    });
+  });
+
+  it.each([
+    ["set", "voice", "--peer", "missing-address"],
+    ["set", "voice", "--peer", "lead@team"],
+    ["set", "voice", "--seat", " "],
+    ["set", "voice", "--allow", "queue:unknown"],
+    ["set", "missing", "--seat", "voice@team"],
+    ["set", "voice"],
+    ["add", "new", "--seat", "new@team", "--allow", "queue:show", "--peer", "bad"],
+  ])("rejects invalid scope edits without changing the file (%s %s %s %s)", async (...args) => {
+    await grant("voice");
+    const before = fs.readFileSync(tokenFile);
+    const priorExit = process.exitCode;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(await runToken(args)).toBe("");
+      expect(process.exitCode).toBe(1);
+      expect(fs.readFileSync(tokenFile)).toEqual(before);
+    } finally {
+      process.exitCode = priorExit;
+    }
   });
 
   it.each([false, true])("uses only the allowed tools from token add with front-door mode %s", async frontDoor => {

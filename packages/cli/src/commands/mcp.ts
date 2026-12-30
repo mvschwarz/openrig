@@ -4,7 +4,8 @@ import { conversationKey } from "@openrig/daemon/conversation-key";
 import { DaemonClient } from "../client.js";
 import { daemonMayAnswer, daemonStatusGuard, getDaemonStatus, getDaemonUrl, printStatusGuard, resolveConfiguredDaemonTarget } from "../daemon-lifecycle.js";
 import { createMcpServer, dropUnfilledSeat, toolForGrantOperation, unfilledSeatText, type UnfilledSeat } from "../mcp-server.js";
-import { addGrant, McpHttpConfigError, mcpTokenFilePath, readGrantServiceHeader, readGrants, revokeGrant, rotateGrant, startMcpHttpServer } from "../mcp-http.js";
+import { addGrant, McpHttpConfigError, mcpTokenFilePath, readGrantServiceHeader, readGrants, revokeGrant, rotateGrant, setGrantScope, startMcpHttpServer } from "../mcp-http.js";
+import { seatAddress } from "../mcp-caller-resolver.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
@@ -26,6 +27,24 @@ function parseGrantAllow(values: string[]): Record<string, string[]> {
     objects.set(object, allowed);
   }
   return Object.fromEntries([...objects].map(([object, actions]) => [object, [...actions]]));
+}
+
+function withGrantLimits(command: Command): Command {
+  return command
+    .option("--allow <object:actions>", "Offer only these object actions, for example queue:list,show (repeatable)",
+      (value: string, previous: string[] = []) => [...previous, value])
+    .option("--peer <seats...>", "Exact member@rig destinations for a grant scoped with --allow");
+}
+
+function grantLimits(opts: { allow?: string[]; peer?: string[] }) {
+  const peerSeats = opts.peer?.flatMap(value => value.split(","));
+  if (peerSeats?.some(value => !seatAddress.safeParse(value).success)) {
+    throw new Error("--peer needs member@rig addresses.");
+  }
+  return {
+    ...(opts.allow && { objects: parseGrantAllow(opts.allow) }),
+    ...(peerSeats && { peerSeats: [...new Set(peerSeats)] }),
+  };
 }
 
 /**
@@ -197,29 +216,41 @@ stays the endpoint; a proxy in front forwards the metadata path unchanged.`)
     });
 
   const token = cmd.command("token").description("Grants for rig mcp serve --http: who may connect, as which seat, reaching what");
-  token
-    .command("add <name>")
+  withGrantLimits(token.command("add <name>"))
     .description("Add a grant and print its token once; only the token's hash is stored")
     .requiredOption("--seat <session>", "The seat this caller acts as (its rows' source)")
     .option("--rig <name...>", "Rigs whose seats and work this caller may reach")
     .option("--root <name...>", "Shared file roots (OPENRIG_FILES_ALLOWLIST names) whose artifacts it may read")
     .option("--workspace", "Also read the work tree and context (rig_slices, rig_mission, rig_context_*)")
     .option("--owner", "An owner grant: every tool and object, like the local owner")
-    .option("--allow <object:actions>", "Offer only these object actions, for example queue:list,show (repeatable)",
-      (value: string, previous: string[] = []) => [...previous, value])
     .option("--person <entity_id>", "The registered person (rig gateway human list) this connection may answer for with rig_question_list and rig_question_answer, and request late answers for. Use only what the person explicitly says or requests. Never inferred from the seat or --owner")
     .option("--seats <sessions...>", "Further seats this connection may act as, one conversation at a time: each conversation chooses its seat with rig_join. Without it, every call acts as --seat")
-    .action(async (name: string, opts: { seat: string; rig?: string[]; root?: string[]; workspace?: boolean; owner?: boolean; person?: string; allow?: string[]; seats?: string[] }) => {
+    .action(async (name: string, opts: { seat: string; rig?: string[]; root?: string[]; workspace?: boolean; owner?: boolean; person?: string; allow?: string[]; peer?: string[]; seats?: string[] }) => {
       const file = mcpTokenFilePath();
       try {
-        const objects = opts.allow ? parseGrantAllow(opts.allow) : undefined;
+        const limits = grantLimits(opts);
+        if (limits.peerSeats && !limits.objects) throw new Error("--peer needs an --allow scope.");
         const issued = await addGrant(file, { name, seat: opts.seat, rigs: opts.rig ?? [], roots: opts.root ?? [], workspace: opts.workspace === true, owner: opts.owner === true,
-          ...(objects !== undefined ? { objects } : {}),
+          ...limits,
           ...(opts.seats !== undefined ? { seats: opts.seats.flatMap((s) => s.split(",")) } : {}),
           ...(opts.person !== undefined ? { person: opts.person } : {}) });
         console.log(`Token for ${name}, shown once (only its hash is kept in ${file}):`);
         console.log(issued);
         console.log(`The client sends it as: Authorization: Bearer <token>. Revoke it with: rig mcp token revoke ${name}`);
+      } catch (err) {
+        console.error((err as Error).message);
+        process.exitCode = 1;
+      }
+    });
+  withGrantLimits(token.command("set <name>"))
+    .description("Replace the specified scope fields for an existing token, taking effect on its next request")
+    .option("--seat <session>", "The seat this caller acts as")
+    .action(async (name: string, opts: { seat?: string; allow?: string[]; peer?: string[] }) => {
+      try {
+        const { before, after } = await setGrantScope(mcpTokenFilePath(), name, {
+          ...(opts.seat !== undefined && { seat: opts.seat }), ...grantLimits(opts),
+        });
+        console.log(`Before: ${JSON.stringify(before)}\nAfter: ${JSON.stringify(after)}`);
       } catch (err) {
         console.error((err as Error).message);
         process.exitCode = 1;
@@ -238,7 +269,11 @@ stays the endpoint; a proxy in front forwards the metadata path unchanged.`)
       if (grants === null) { console.log(`No grants: rig mcp serve --http serves loopback only, unauthenticated (${file} doesn't exist).`); return; }
       if (shown.length === 0) console.log(`No grants left in ${file}: every HTTP request is refused until one is added.`);
       for (const grant of shown) {
-        console.log(`${grant.name}: seat ${grant.seat}${grant.owner ? ", owner" : ""}; rigs ${grant.rigs.join(", ") || "(none)"}; roots ${grant.roots.join(", ") || "(none)"}${grant.workspace ? "; workspace" : ""}${grant.person ? `; answers for ${grant.person}@external` : ""}`);
+        const actions = grant.objects && Object.entries(grant.objects).map(([object, allowed]) =>
+          `${object}:${Array.isArray(allowed) ? allowed.join(",") : "(invalid)"}`).join(" ");
+        const limits = grant.objects !== undefined ? `; allow ${actions || "(none)"}` : "";
+        const peers = grant.peerSeats !== undefined ? `; peers ${Array.isArray(grant.peerSeats) ? grant.peerSeats.join(", ") || "(none)" : "(invalid)"}` : "";
+        console.log(`${grant.name}: seat ${grant.seat}${grant.owner ? ", owner" : ""}; rigs ${grant.rigs.join(", ") || "(none)"}; roots ${grant.roots.join(", ") || "(none)"}${grant.workspace ? "; workspace" : ""}${grant.person ? `; answers for ${grant.person}@external` : ""}${limits}${peers}`);
       }
     });
   token

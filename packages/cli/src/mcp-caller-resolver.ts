@@ -14,7 +14,7 @@ export type CallerResolution =
       message?: string };
 
 const text = z.string().max(200).refine(value => value.trim() !== "");
-const seat = z.string().regex(/^[^\s@]+@[^\s@]+$/);
+export const seatAddress = z.string().regex(/^[^\s@]+@[^\s@]+$/);
 const version = z.union([z.number().finite(), z.string().max(64).refine(value => value.trim() !== "")]);
 const operations = z.array(z.string());
 const objects = z.record(z.string(), operations);
@@ -22,7 +22,7 @@ const delay = z.number().finite().nonnegative();
 const access = z.object({
   principal: text, owner: z.boolean(), rigs: z.array(z.string()), roots: z.array(z.string()), workspace: z.boolean(),
   person: z.string().optional(), readOnly: z.boolean().optional(), newWorkRetryAfterMs: delay.optional(),
-  external: z.object({ objects, peerSeats: z.array(seat).optional(), person: z.string().optional(),
+  external: z.object({ objects, peerSeats: z.array(seatAddress).optional(), person: z.string().optional(),
     grant: z.object({ id: text, version: version.optional() }).optional(),
     throttle: z.object({ retryAfterSeconds: delay }).optional(),
   }).optional(),
@@ -31,7 +31,7 @@ const principal = z.object({ source: text, id: text, grant: text.optional(), ver
   label: text.optional(),
 }).strict().refine(value => Buffer.byteLength(JSON.stringify(value).replace(/[\u0080-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`), "utf8") <= 512);
 const resolution = z.discriminatedUnion("ok", [
-  z.object({ ok: z.literal(true), principal, seat, access, readOnly: z.boolean().optional(), newWorkRetryAfterMs: delay.optional() }),
+  z.object({ ok: z.literal(true), principal, seat: seatAddress, access, readOnly: z.boolean().optional(), newWorkRetryAfterMs: delay.optional() }),
   z.object({ ok: z.literal(false), refusal: z.enum(["unknown", "revoked", "expired", "wrong_instance", "malformed", "unavailable"]), message: z.string().optional() }),
 ]);
 const personId = /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/;
@@ -69,7 +69,7 @@ export function localCallerProfile(value: {
     }));
   }
   if (value.peerSeats !== undefined) {
-    const parsed = z.array(seat).safeParse(value.peerSeats);
+    const parsed = z.array(seatAddress).safeParse(value.peerSeats);
     profile.peerSeats = parsed.success ? parsed.data : [];
     if (!parsed.success) warn("peerSeats", "Set an array of member@rig addresses; no peers are allowed until repaired.");
     if (profile.objects === undefined) {

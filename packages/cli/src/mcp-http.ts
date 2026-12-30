@@ -162,6 +162,26 @@ export function addGrant(file: string, grant: Omit<McpGrant, "tokenSha256" | "cr
   });
 }
 
+/** Change only the named scope fields while holding the same lock as issuance and rotation. */
+export function setGrantScope(file: string, name: string, changes: Pick<Partial<McpGrant>, "seat" | "objects" | "peerSeats">) {
+  return withGrantsLock(file, () => {
+    const grants = readStoredGrants(file);
+    const existing = grants?.find(grant => grant.name === name);
+    if (!grants || !existing) throw new Error(`No grant named ${name}.`);
+    if (!Object.keys(changes).length) throw new Error("Give --seat, --allow or --peer to change the grant.");
+    const updated = { ...existing, ...changes };
+    if (changes.seat !== undefined) {
+      updated.seat = changes.seat.trim();
+      if (!updated.seat) throw new Error("--seat needs a non-blank session.");
+    }
+    if (changes.peerSeats && updated.objects === undefined) throw new Error("--peer needs an --allow scope.");
+    const { tokenSha256: _oldHash, ...before } = existing;
+    const { tokenSha256: _newHash, ...after } = updated;
+    writeGrants(file, grants.map(grant => grant === existing ? updated : grant));
+    return { before, after };
+  });
+}
+
 /** Removes a grant; its next request is refused. The file stays, so auth stays configured. */
 export function revokeGrant(file: string, name: string): Promise<boolean> {
   return withGrantsLock(file, () => {
