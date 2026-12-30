@@ -1215,7 +1215,9 @@ not have to tear one down to change it, and you rarely have to start from nothin
   a Claude folder's status line, activity hooks and context collector. It keeps and lists an
   edited skills-line block, edited team skill files, and settings or a collector that don't match
   what OpenRig wrote or that another seat shares by a link. Any other guidance block someone
-  edited is kept and listed too.
+  edited since OpenRig recorded writing it is kept and listed too. A block with no such record,
+  such as one last written before OpenRig 0.7.9, is removed even if edited, so copy any edit
+  there you want to keep before running `rig down`.
   Since 0.7.28 managed Claude launches put OpenRig's activity hooks and context collection in each
   launch's own settings, not the project's `.claude/settings.local.json`, and a later launch removes
   the entries earlier launches wrote there once no running session may still read that file. The

@@ -948,7 +948,7 @@ export function queueRoutes(opts: {
     const parts = destination.split("@");
     if (parts.length < 3) return null;
     if (parts.length > 4 || parts.some((part) => part === "")) {
-      return { error: "invalid_host_qualified_destination", message: `destination '${destination}' isn't an agent's address: an address is pod-seat@rig@location, with @<network id> added only to leave a network. Nothing was written.` };
+      return { error: "invalid_host_qualified_destination", message: `destination '${destination}' isn't an agent's address: an address is pod-seat@rig@location, with @<network id> added only to name your own network. Nothing was written.` };
     }
     if (body.hostId !== undefined && body.hostId !== parts[2]) {
       return { error: "host_qualifier_conflict", message: `host '${String(body.hostId)}' conflicts with the destination '${destination}', whose location is '${parts[2]}': name one. Nothing was written.` };

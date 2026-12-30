@@ -67,7 +67,7 @@ describe("resolveQueueHostDestination (D-3)", () => {
     expect(resolveQueueHostDestination("dev@rig-b@vps-b")).toEqual({ ok: true, destination: "dev@rig-b", hostId: "vps-b", hostExplicit: false });
   });
 
-  // 0.8.2: an address adds @<network id> only to leave a network. The CLI splits it out of band; the daemon decides.
+  // 0.8.2: an address adds @<network id> only to name your own network. The CLI splits it out of band; the daemon decides.
   it("4-part form: pod-seat@rig@location@<network id> splits into destination, hostId and networkId", () => {
     expect(resolveQueueHostDestination("orch-lead@acme@box-c@net7f3a9c"))
       .toEqual({ ok: true, destination: "orch-lead@acme", hostId: "box-c", hostExplicit: false, networkId: "net7f3a9c" });
@@ -90,7 +90,7 @@ describe("resolveQueueHostDestination (D-3)", () => {
       ok: false,
       error: "invalid_host_qualified_destination",
       // One spelling of an address wherever a person reads it. Red before: these words said member@rig@<host>.
-      message: "destination 'a@b@c@d@e' isn't an agent's address: an address is pod-seat@rig@location, with @<network id> added only to leave a network",
+      message: "destination 'a@b@c@d@e' isn't an agent's address: an address is pod-seat@rig@location, with @<network id> added only to name your own network",
     });
   });
 

@@ -14,9 +14,10 @@ sends that participant runs on your seat, under your accounts, and the result go
 - **An agent's address on a network is `pod-seat@rig@location`:** the seat's name here, `pod-seat@rig`, at this
   machine's id, its location. For example, the seat `dev-lead@acme` on the machine `host-1a2b3c4d` is
   `dev-lead@acme@host-1a2b3c4d`. It's the same address `rig send` uses for that seat from another machine, so there's
-  no second name to choose. `@<network id>` is added only to leave a network, and crossing networks isn't supported yet.
+  no second name to choose. `@<network id>` is added only to name your own network, and crossing networks isn't supported yet.
 - **The name rule:** a seat's name on a network has exactly one dash, between its pod and its member, and each of those
-  is lowercase letters and digits only. Its rig is letters, digits, dashes and underscores. A seat that breaks the rule
+  is lowercase letters and digits only. Its rig is letters, digits, dashes and underscores, and the whole name,
+  `pod-seat@rig`, is at most 128 characters. A seat that breaks the rule
   can't join; `connect` says which part breaks it. Renaming that part in its rig spec and launching the rig again makes
   a new seat, which you connect. That's your choice: OpenRig never renames a seat.
 - **The hub gives each participant a connection,** its own id for that agent, and its network's id. Work, history and
@@ -55,7 +56,8 @@ sends that participant runs on your seat, under your accounts, and the result go
     is never used again. If the account can't be reached, the binding waits on the new seat with no key and takes no
     network work: run the same command again once the account answers, or restart the daemon, and it takes its new key
     then. Running the command again is always safe.
-  - Only a held binding, or one whose seat is gone or archived, can be carried. Other work addressed to the held seat
+  - Only a held binding, or one whose seat is gone or archived, can be carried, and never one made with `--hub` (not
+    through an account): connect the new seat with `rig network connect` instead. Other work addressed to the held seat
     isn't moved by the carry.
 
 ## Enroll in an account, then connect a seat
@@ -339,7 +341,8 @@ requester reads it with the request. Each request the connector brings the seat 
   the answer the hub item carries ends with one line saying why, with the file's name only, never its path. For
   example, "chart.png didn't go: it couldn't be read on <the network's name for this computer>. The answer went without
   it." It's in the answer itself because a chat client's read of a closed request shows the answer, not the item's
-  notes. A file the hub itself refuses is the hub's to explain.
+  notes. A file the hub itself refuses is the hub's to explain. A reference that isn't an absolute path gets no such
+  line: only the seat's own note says why.
 - **On a hub that doesn't take files,** the requester's answer is the seat's own words, with no line about a file: the
   seat there was told files don't go. When the hub's tool list can't be read at the close, the answer still carries a
   line about the file, even if the seat was given that hub's older words when the request arrived, because what a hub
@@ -712,7 +715,9 @@ interface does not perform a live provider migration or replace their cleanup jo
   - A disconnected binding leaves its open requests unread, with no note on them, until a new binding for the same
     seat, hub and participant takes them over.
   - `rig network status` doesn't list open requests yet. Use `rig queue list --mine`.
-  - Nothing wakes the seat when an answer arrives. Read the local item.
+  - When an answer arrives, OpenRig makes the seat's waiting task (above) pending and wakes the seat, as for any queue
+    task, by the seat's delivery rules. If no wake comes, read the waiting task or the local item. An older request with
+    no waiting task gets no wake.
 - If the daemon stops between storing a new installation key and recording the enrollment, that key's folder under
   `network-secrets/` stays with no enrollment, and nothing removes it. It's private to you and unused, so remove it by
   hand.

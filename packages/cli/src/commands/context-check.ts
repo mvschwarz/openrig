@@ -79,7 +79,8 @@ export function formatCheck(check: CheckWire, opts: { all?: boolean } = {}): str
       if (f.repair) {
         out.push(`        repair ${f.repair.id}: ${f.repair.summary}`);
         for (const l of f.repair.diff.trimEnd().split("\n")) out.push(`          ${l}`);
-        out.push(`        apply it: rig context repair apply ${f.repair.id}`);
+        out.push(`        apply it from your own terminal: rig context repair apply ${f.repair.id}`,
+          `        or put it to a person: rig context repair propose ${f.repair.id} --to <person>`);
       } else if (f.decide) out.push(`        decide: ${f.decide}`);
     }
     for (const c of seat.routing.cases) out.push(`  ${c.pass ? "pass" : "fail"}  routing: "${c.task}" -> ${c.expect}${c.pass ? "" : ` (${c.why})`}`);
@@ -131,7 +132,8 @@ export function addContextCheckCommands(cmd: Command, getClient: () => Promise<D
     .description("Find gaps in what seats were told (paths, context refs and skills that don't resolve; routing evals from ROUTING.yaml), with repairs")
     .addHelpText("after", `
 Exit codes: 0 no gaps, 1 gaps found, 2 couldn't check.
-A repair is kept on the daemon's machine; apply one with: rig context repair apply <id>
+A repair is kept on the daemon's machine. Apply one yourself, from your own terminal: rig context repair apply <id>.
+An agent puts it to a person instead: rig context repair propose <id> --to <person>, or --propose <person> here.
 Routing evals: put sample tasks in the seat's topology folder as ROUTING.yaml:
   tasks:
     - task: Review this pull request for bugs
@@ -168,7 +170,7 @@ Routing evals: put sample tasks in the seat's topology folder as ROUTING.yaml:
       }
     });
 
-  const repair = cmd.command("repair").description("Show or apply a repair rig context check found");
+  const repair = cmd.command("repair").description("Show, propose, apply or undo a repair rig context check found");
   repair.command("show")
     .argument("<id>", "The repair's id, as rig context check printed it")
     .option("--json", "JSON output")

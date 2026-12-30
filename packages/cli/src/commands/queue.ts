@@ -1708,7 +1708,7 @@ function extractRigName(sessionName: string): string | undefined {
  *   3. `pod-seat@rig@location` → the location is stripped into `hostId`; the
  *      remainder is the destination session.
  *   4. `pod-seat@rig@location@<network id>` (0.8.2: the network part is added
- *      only to leave a network) → the location rides `hostId` and the network
+ *      only to name your own network) → the location rides `hostId` and the network
  *      id rides `networkId`, both out of band beside the 2-part destination.
  *   5. more parts than that → refused here: it isn't an address.
  *
@@ -1746,7 +1746,7 @@ export function resolveQueueHostDestination(
     return {
       ok: false,
       error: "invalid_host_qualified_destination",
-      message: `destination '${destination}' isn't an agent's address: an address is pod-seat@rig@location, with @<network id> added only to leave a network`,
+      message: `destination '${destination}' isn't an agent's address: an address is pod-seat@rig@location, with @<network id> added only to name your own network`,
     };
   }
   const head = parts.slice(0, 2).join("@");

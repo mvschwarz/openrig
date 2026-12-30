@@ -40,7 +40,7 @@ Studio comes with OpenRig and is on by default. It needs no separate install or 
 ![An agent's page in Studio, showing its terminal](assets/ui/screenshots/studio-agent.png)
 *An agent's page, with its terminal.*
 
-**Files, Writing and Terminal** are the apps Studio comes with. Files opens your teams' folders. When work is done, the team's lead gives you the result as a link that opens in Studio; from the viewer, choose Open in Files to see it in Files. Writing is for documents you write and keep in Studio, with their version history. Terminal's Shell tab is a shell on your computer (it needs `ttyd`).
+**Files, Writing and Terminal** are the apps a new Studio turns on. Files opens your teams' folders. When work is done, the team's lead gives you the result as a link that opens in Studio; from the viewer, choose Open in Files to see it in Files. Writing is for documents you write and keep in Studio, with their version history. Terminal's Shell tab is a shell on your computer (it needs `ttyd`).
 
 ![Studio's Files app, showing a file from the team's folder](assets/ui/screenshots/studio-files.png)
 *Files, showing a file from the team's folder.*

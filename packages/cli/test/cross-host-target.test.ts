@@ -130,7 +130,7 @@ describe("cross-host target resolution — alias -> id -> transport", () => {
   });
 });
 
-// 0.8.2: an agent's address is pod-seat@rig@location, and @<network id> is added only to leave a network. These are the
+// 0.8.2: an agent's address is pod-seat@rig@location, and @<network id> is added only to name your own network. These are the
 // steps for send, capture and transcript. The terminal verbs never reach the network: a location this machine doesn't know
 // is refused when it's on one, and points at rig queue create; a network view that can't be read refuses nothing.
 describe("cross-host target resolution — the 0.8.2 address steps", () => {
@@ -421,7 +421,7 @@ describe("cross-host target resolution — the 0.8.2 address steps", () => {
     for (const target of ["a@b@c@d@e", "orch-lead@acme@@net7f3a9c", "orch-lead@acme@laptop@"]) {
       const r = await resolve(target, activeOnNet());
       expect(r.ok).toBe(false);
-      if (!r.ok) expect(r.error).toContain("isn't an agent's address: an address is pod-seat@rig@location, with @<network id> added only to leave a network");
+      if (!r.ok) expect(r.error).toContain("isn't an agent's address: an address is pod-seat@rig@location, with @<network id> added only to name your own network");
     }
   });
 

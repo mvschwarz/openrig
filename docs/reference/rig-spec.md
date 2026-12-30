@@ -1403,8 +1403,11 @@ both copies. Delete each `<!-- BEGIN OpenRig MANAGED BLOCK: … -->` …
 file. If `CLAUDE.md` has no other uncommitted edits you need to keep, you can
 instead run `git restore CLAUDE.md`; that command discards every unstaged change
 to the file, not only OpenRig's blocks. Running `rig down` on a rig that still uses
-the default is not a substitute: it strips every OpenRig block from that
-directory's `CLAUDE.md`, including blocks written by other rigs.
+the default is not a substitute. It leaves that directory's `CLAUDE.md` alone while
+a seat of another rig that isn't archived, running or stopped, still uses the file.
+Otherwise it removes every OpenRig block in the file, other rigs' blocks included,
+except one someone edited since OpenRig recorded writing it, which it keeps and
+lists.
 
 ### Recurring watchdog jobs (`watchdogs`)
 

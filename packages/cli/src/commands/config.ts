@@ -167,8 +167,8 @@ Keys:
                            permission prompts still reach a person,
                            choice prompts follow this setting; unavailable human delivery stays a visible row;
                            an unreadable registry does not suppress eligibility; delivery still needs a ready route)
-  retention.*            enabled, transitions_days, watchdog_days, usage_samples_days,
-                         watchdog_keep_per_job, batch_size
+  retention.*            enabled (read only when the daemon starts: restart it after changing this), transitions_days,
+                         watchdog_days, usage_samples_days, watchdog_keep_per_job, batch_size
   retention.recaps_keep  keep this many superseded recaps per seat after each successful recap-write.
                          0 keeps all (default). The current RECAP.md is separate. Removed recaps can't be recovered.
   retention.events_days  delete the history-only event types (views, snapshots, watchdog firings, queue events) older

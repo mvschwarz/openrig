@@ -185,9 +185,12 @@ an old unit; a failed captured-unit stop names it for manual cleanup. Already un
 With --delete the rig record is removed too, so it can't be brought back that way.
 Once no live seat uses a working folder, rig down also takes back what OpenRig added there: its
 guidance blocks, and in a Claude seat's folder the status line, activity hooks and context collector.
+A stopped seat of another rig still counts as using the folder, unless that rig is archived.
 It keeps and lists an edited skills-line block, edited team skill files, and settings or a collector
 that don't match what OpenRig wrote or that another seat shares by a link. Any other guidance block
-someone edited is kept and listed too. rig up <rig> --existing puts the guidance back.
+someone edited since OpenRig recorded writing it is kept and listed too. A block with no such record,
+such as one last written before OpenRig 0.7.9, is removed even if edited, so copy any edit there you
+want to keep first. rig up <rig> --existing puts the guidance back.
 Before stopping, rig down also shows (on stderr, never in --json) what still depends on the rig's seats: open rows
 routed or addressed to them, the receiving agent, rows handed on in the last hour, and escalations that go to them
 or have no single owner, each with a possible action. It only reports, and only a complete report is shown: when the

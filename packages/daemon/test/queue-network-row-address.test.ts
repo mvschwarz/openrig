@@ -791,7 +791,7 @@ describe("the queue write route and the network address", () => {
       // Red before: left whole, and recorded here as a row to that string.
       expect(res.status).toBe(400);
       expect(await res.json()).toEqual({ error: "invalid_host_qualified_destination",
-        message: `destination '${destination}' isn't an agent's address: an address is pod-seat@rig@location, with @<network id> added only to leave a network. Nothing was written.` });
+        message: `destination '${destination}' isn't an agent's address: an address is pod-seat@rig@location, with @<network id> added only to name your own network. Nothing was written.` });
       expect(items()).toBe(0);
       expect(forwarded).toEqual([]);
     });

@@ -198,6 +198,9 @@ describe("postinstall ABI check", () => {
     expect(result.message).toContain("reinstall @openrig/cli");
     expect(result.message).toContain("invalid ELF header");
     expect(result.message).not.toContain("loaded but");
+    // An old glibc (GLIBC_) and an old C++ library (GLIBCXX_) are told apart: each is fixed in a different system package.
+    expect(result.message).toContain("names a GLIBC_ version");
+    expect(result.message).toContain("If it names GLIBCXX_");
   });
 
   it("keeps the could-not-open message for a missing module that isn't the binary", () => {

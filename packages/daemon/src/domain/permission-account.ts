@@ -170,7 +170,7 @@ export function planPermissionAccount(db: Database.Database, nodeId: string, sea
   }
   // codex-approvals.ts: who answers this seat's approval requests, and the approval Codex 0.149.0 retired.
   if (runtime === "codex" && (envelope ? envelope.approval === "on-request" : nativeArgument === "-s workspace-write")) {
-    openRigAdds.notes.push("Approval requests come to you: the launch passes -c approvals_reviewer=\"user\", unless a Codex config file for the seat names a reviewer. Without it, Codex 0.180.0 can hand them to automatic review, where a model decides.");
+    openRigAdds.notes.push("The launch passes -c approvals_reviewer=\"user\", Codex's setting for sending approval requests to you, unless a Codex config file for the seat names a reviewer; OpenRig's tests prove the flag, not that Codex follows it. Without it, Codex 0.180.0 can hand them to automatic review, where a model decides.");
   }
   if (runtime === "codex" && envelope?.approval === "untrusted") {
     openRigAdds.notes.push("Codex 0.149.0 and later no longer accept untrusted approval, so a launch on those versions stops before Codex starts and says to choose on-request or never.");
