@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Command } from "commander";
 import { Hono } from "hono";
 import Database from "better-sqlite3";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NetworkBindingStore } from "../../daemon/src/domain/network/network-bindings.js";
@@ -851,6 +851,22 @@ it("sends a request through the calling seat when only the peer is named, and th
   expect(process.exitCode).toBeUndefined();
 });
 
+it("--file sends the file's absolute path for the daemon to read in its shared roots; without it, no file is sent", async () => {
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  hubRequests();
+  const ask = join(home, "ask.md");
+  writeFileSync(ask, "Read the plan.");
+  vi.stubEnv("OPENRIG_SESSION_NAME", "dev-impl@lab");
+  const cwd = process.cwd();
+  process.chdir(home);
+  try {
+    await cli().parseAsync(["node", "rig", "network", "request", "lead@team", "--id", "req-f1", "--body-file", ask, "--file", "plan.pdf", "--json"]);
+  } finally { process.chdir(cwd); }
+  expect(JSON.parse(String(out.mock.calls.at(-1)?.[0]))).toMatchObject({ requestId: "req-f1", file: join(realpathSync(home), "plan.pdf") });
+  await cli().parseAsync(["node", "rig", "network", "request", "lead@team", "--id", "req-f2", "--body-file", ask, "--json"]);
+  expect(JSON.parse(String(out.mock.calls.at(-1)?.[0]))).not.toHaveProperty("file");
+});
+
 it("shows the binding or seat as optional in each verb's usage", () => {
   const network = networkCommand();
   const usage = (name: string) => network.commands.find((c) => c.name() === name)!.helpInformation().split("\n")[0];
@@ -1013,4 +1029,53 @@ it("connect --binding carries a held seat's binding to the named seat through th
     "The network lists it as dev-researcher@lab@host-a, on the same connection: its work goes on from dev-researcher@lab.",
   ]);
   expect(printed(out, err)).not.toContain("bear-renamed");
+});
+
+// #5015: a connection refusal written for the person is printed in the daemon's own words, without the code after them. --json keeps
+// the code, the exit code is unchanged, and every other refusal keeps its code after the words.
+it("shows a seat that's already connected in its own words, without the code, and keeps the code in JSON and on other refusals", async () => {
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  const refused = async (args: string[], json: boolean) => {
+    process.exitCode = undefined;
+    await cli({ "/tok": "tok-abc" }).parseAsync(["node", "rig", "network", "connect", ...args, ...(json ? ["--json"] : [])]);
+    expect(process.exitCode).toBe(1);
+    return String(err.mock.calls.at(-1)?.[0]);
+  };
+  await cli().parseAsync(["node", "rig", "network", "enroll", CODE, ...SITE]);
+  await cli().parseAsync(["node", "rig", "network", "connect", SEAT]);
+  expect(process.exitCode).toBeUndefined();
+  // Through the account, and with a hub URL and token.
+  for (const args of [[SEAT], [SEAT, "--hub", "https://hub.example/mcp", "--as", OWN, "--token-file", "/tok"]]) {
+    expect(await refused(args, false)).toMatch(/^dev-impl@lab is already connected \(netb-[0-9a-f]{20}\)\. Disconnect it first\.$/);
+    expect(JSON.parse(await refused(args, true))).toEqual({ error: "seat_already_connected",
+      message: expect.stringMatching(/^dev-impl@lab is already connected \(netb-[0-9a-f]{20}\)\. Disconnect it first\.$/) });
+  }
+  // Other refusals keep their code after the words.
+  expect(await refused(["nobody@lab"], false)).toBe("No local seat is named 'nobody@lab'. (seat_not_found)");
+});
+
+it("shows a participant that's already connected here in its own words, without the code, and keeps the code in JSON", async () => {
+  // An account that answers every seat with the same connection: the second seat's binding would be the first one's participant.
+  app = routesWith(null, async (url, init) => {
+    const reply = await accountFetch(url, init);
+    if (new URL(url).pathname !== "/api/connector/identities") return reply;
+    const answer = await reply.json() as { participants: Array<Record<string, unknown>> };
+    return { status: 200, json: async () => ({ ...answer, participants: answer.participants.map((p) => ({ ...p, connection: "con_shared" })) }) };
+  });
+  devSeat("qa", "s2");
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "enroll", CODE, ...SITE]);
+  await cli().parseAsync(["node", "rig", "network", "connect", SEAT]);
+  expect(process.exitCode).toBeUndefined();
+  const words = /^dev-qa@lab@host-a at https:\/\/account\.example\/mcp is already connected here as dev-impl@lab@host-a \(netb-[0-9a-f]{20}\), the same participant: the hub gave both the connection con_shared\. Disconnect netb-[0-9a-f]{20} first\.$/;
+  for (const json of [false, true]) {
+    process.exitCode = undefined;
+    await cli().parseAsync(["node", "rig", "network", "connect", "dev-qa@lab", ...(json ? ["--json"] : [])]);
+    expect(process.exitCode).toBe(1);
+    const output = String(err.mock.calls.at(-1)?.[0]);
+    if (json) expect(JSON.parse(output)).toEqual({ error: "participant_already_connected", message: expect.stringMatching(words) });
+    else expect(output).toMatch(words);
+  }
 });

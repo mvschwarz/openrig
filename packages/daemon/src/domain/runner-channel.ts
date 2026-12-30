@@ -11,7 +11,7 @@ export function runnerChannelKind(binding: RunGrantBinding | null): "managed-pi"
 }
 
 export class RunnerChannelError extends Error {
-  constructor(readonly code: string, message: string, readonly status: 400 | 401 | 409 | 503 = 409, readonly retryable = false) { super(message); }
+  constructor(readonly code: string, message: string, readonly status: 400 | 401 | 403 | 409 | 503 = 409, readonly retryable = false) { super(message); }
 }
 interface Capabilities { input: boolean; wake: boolean; cancel: boolean }
 
@@ -31,7 +31,9 @@ export class RunnerChannel {
   }
 
   authenticate(token: string | undefined): ActivityGrant & { runId: string } {
-    const grant = this.grants.authenticate(token);
+    const result = this.grants.authenticate(token, ["runner"]);
+    if (result && "scopeRefused" in result) throw new RunnerChannelError("grant_scope_insufficient", "This credential cannot use the runner channel.", 403);
+    const grant = result?.grant;
     if (!grant?.runId) throw new RunnerChannelError("runner_grant_required", "A bound runner grant is required.", 401);
     const standing = this.standing(grant.grantId);
     if (standing !== "current") throw new RunnerChannelError(`runner_grant_${standing}`, `Runner grant is ${standing}.`, standing === "revoked" ? 401 : 409);
@@ -40,7 +42,7 @@ export class RunnerChannel {
 
   capable(nodeId: string, kind: "input" | "wake" | "cancel"): boolean {
     const grant = this.grants.activeForNode(nodeId);
-    return !!grant?.runId && this.standing(grant.grantId) === "current" && (this.connections.get(grant.grantId) ?? 0) > 0 && this.live.get(grant.grantId)?.[kind] === true
+    return grant?.scope === "runner" && !!grant?.runId && this.standing(grant.grantId) === "current" && (this.connections.get(grant.grantId) ?? 0) > 0 && this.live.get(grant.grantId)?.[kind] === true
       && !this.outbox.hasRunnerReconciliation(nodeId, grant.runId);
   }
 

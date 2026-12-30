@@ -24,14 +24,21 @@ const CODEX_LAYOUT = /^\d{4}\/\d{2}\/\d{2}\/rollout-[^/]+\.jsonl$/;
 
 // ---- The person's and Claude's words in a session record (the Operator's intake rules, kept the same) ----
 const OPENRIG_SEAT = /OpenRig session identity:|OpenRig-generated identity context|^# Seat rebuild handover/m;
+const MACHINE_TAG = /^<(command-name|command-message|local-command-stdout|local-command-caveat|system-reminder|pasted_content|task-notification)\b/;
+/** A message's text blocks from the first that doesn't start with a machine tag: the Claude desktop app puts a <system-reminder> block
+ *  ahead of the person's words. null when every block starts with one. @param {any[]} blocks */
+const afterTagged = (blocks) => {
+  const from = blocks.findIndex((x) => !MACHINE_TAG.test(String(x.text ?? "").trim()));
+  return from < 0 ? null : blocks.slice(from).map((x) => x.text).join("\n");
+};
 /** The person's own text in a user record: not a tool result, meta, a command or OpenRig's delivery. @param {any} rec */
 export function humanText(rec) {
   if (rec?.type !== "user" || rec.isSidechain === true || rec.isMeta === true) return null;
   const c = rec.message?.content;
-  const text = typeof c === "string" ? c : Array.isArray(c) && c.every((x) => x?.type === "text") ? c.map((x) => x.text).join("\n") : null;
+  const text = typeof c === "string" ? c : Array.isArray(c) && c.every((x) => x?.type === "text") ? afterTagged(c) : null;
   if (!text || !text.trim()) return null;
   const t = text.trim();
-  if (/^<(command-name|command-message|local-command-stdout|local-command-caveat|system-reminder|pasted_content|task-notification)\b/.test(t)) return null;
+  if (MACHINE_TAG.test(t)) return null;
   if (/^From: \S+\nTo: /.test(t) || /^\[OpenRig /.test(t) || OPENRIG_SEAT.test(t)) return null;
   return t;
 }
@@ -258,7 +265,7 @@ export const NWORDS = Object.freeze({
 });
 /** Who the correction goes as, and who actually sent it (needs.mjs's rule): the verified person; else anyone signed in writes as the viewed
  *  person or Core's person at the terminal (human@host), with their verified email carried in the row ("Sent by"). @param {any} v */
-export const senderOf = (v) => { const c = { person: personOf(v), actor: actingAs(v, { person: personOf(v) }), actedBy: actedByOf(v) }; return { actor: writerFor(c), actedBy: c.actedBy }; };
+export const senderOf = (v) => { const c = { person: personOf(v), actor: actingAs(v, { person: personOf(v) }), actedBy: actedByOf(v), door: v?.actorLocal === false }; return { actor: writerFor(c), actedBy: c.actedBy }; };
 /** Whether the request comes from someone signed in (the host's sign-in already ran; this names who it found). @param {any} v */
 export const signedIn = (v) => !!v && !!(v.actorEntityId || v.actorSession || (typeof v.admittedEmail === "string" && v.admittedEmail) || v.actorLocal === true
   || (typeof v.entityId === "string" && v.entityId));

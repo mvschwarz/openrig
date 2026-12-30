@@ -17,7 +17,7 @@ test('only OpenRig maintenance shapes fold; a network request, an agent, a hando
 test('the conversation folds runs of those notices only',()=>{
   // A run of notices is one keyed entry, drawn closed; test/browser/conversation-live.html draws it (closed, grows in place, stays open).
   // The fold's rules live in fold.mjs (the Agents board's card line reads them too); the place draws its entries.
-  assert.ok(FOLD.includes('let j = i; while (j + 1 < messages.length && isOpenRigNotice(messages[j + 1]) && !isOpenRigGuidance(messages[j + 1])) j++;'), "a run of OpenRig's notices, up to its guidance (its own line)");
+  assert.ok(FOLD.includes('let j = i; while (j + 1 < messages.length && isOpenRigNotice(messages[j + 1]) && !isOpenRigGuidance(messages[j + 1]) && !isMarkedInstructions(messages[j + 1])) j++;'), "a run of OpenRig's notices, up to its guidance (its own line)");
   assert.ok(FOLD.includes('entries.push({ key: `notices:${keys[i]}`, run, ...(replies.length ? { replies } : {}) }); i = j + replies.length;'));
   assert.ok(WEB.includes('<div class="msg other" data-sys-notes=${run.length}><details class="orig"><summary>${run.length} ${run.length === 1 ? "notice" : "notices"} from OpenRig'));
 });
