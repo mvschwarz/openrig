@@ -24,6 +24,15 @@ function tmuxClientEnvironment(): NodeJS.ProcessEnv {
 
 const tmuxExecOptions = () => ({ windowsHide: true, maxBuffer: TMUX_MAX_BUFFER, timeout: tmuxExecTimeoutMs(), killSignal: "SIGKILL" as const });
 
+/**
+ * Options for the shell executor that serves non-tmux callers (Compose lifecycle, checkpoints).
+ * They keep the raised output bound, because Compose logs and checkpoint output legitimately
+ * exceed exec's 1 MiB default, but they deliberately carry no deadline: a detached
+ * `docker compose up` may pull images and wait for containers well past the tmux client's
+ * 30-second budget, and killing it there would report a slow start as a failure.
+ */
+const shellExecOptions = () => ({ windowsHide: true, maxBuffer: TMUX_MAX_BUFFER });
+
 /** Where the tmux command starts in a client's argv, past the binary and its server flags. */
 function commandIndex(argv: readonly string[]): number {
   let command = 1;
@@ -159,9 +168,37 @@ function withExecOutput(err: unknown): unknown {
  * Wraps child_process.exec (shell command string) and returns stdout.
  */
 export const execCommand: ExecFn = async (cmd, options): Promise<string> => {
+  const isTmux = /^tmux(?:\s|$)/.test(cmd);
   try {
-    const { stdout, stderr } = await execAsync(tmuxStartShell(cmd), { env: /^tmux(?:\s|$)/.test(cmd) ? tmuxClientEnvironment() : process.env,
-      ...(!/^tmux(?:\s|$)/.test(cmd) && options ? { timeout: options.timeoutMs, killSignal: "SIGKILL" as const } : {}) });
+    const { stdout, stderr } = await execAsync(tmuxStartShell(cmd), {
+      ...(isTmux ? tmuxExecOptions() : shellExecOptions()),
+      ...(!isTmux && options ? { timeout: options.timeoutMs, killSignal: "SIGKILL" as const } : {}),
+      env: isTmux ? tmuxClientEnvironment() : process.env,
+    });
+    reportTmuxServerLimit(stderr);
+    return stdout;
+  } catch (err) {
+    reportTmuxServerLimit((err as { stderr?: unknown }).stderr);
+    throw withExecOutput(err);
+  }
+};
+
+/**
+ * Shell executor for callers whose command strings are not tmux clients (Compose lifecycle,
+ * checkpoints). Unlike execCommand it never applies the tmux deadline, so a checkpoint command
+ * that happens to start with `tmux` still runs past the tmux client's 30-second budget. The
+ * tmux credential filter stays tied to the command prefix, not to the deadline, so such a
+ * command still sees the filtered environment it had before. A caller's own deadline
+ * (options.timeoutMs) still applies to a command that isn't a tmux client.
+ */
+export const execShellCommand: ExecFn = async (cmd, options): Promise<string> => {
+  const isTmux = /^tmux(?:\s|$)/.test(cmd);
+  try {
+    const { stdout, stderr } = await execAsync(isTmux ? tmuxStartShell(cmd) : cmd, {
+      ...shellExecOptions(),
+      ...(!isTmux && options ? { timeout: options.timeoutMs, killSignal: "SIGKILL" as const } : {}),
+      env: isTmux ? tmuxClientEnvironment() : process.env,
+    });
     reportTmuxServerLimit(stderr);
     return stdout;
   } catch (err) {

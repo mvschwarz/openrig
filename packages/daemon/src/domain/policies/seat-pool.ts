@@ -243,6 +243,52 @@ export function seatPoolDispatchWindow(
   return window;
 }
 
+/** How many of the job's evaluations past a row's window the pool may keep the row with no capacity to move it (at least
+ *  one `cooldown_s`, so a pool in cooldown can still add before the row goes back). */
+export const SEAT_POOL_OWNED_EVALUATIONS = 5;
+
+/** A reminder typed and sent to a seat's occupant: when (ms), and the rows it named. */
+export interface SeatReminder { at: number; obligations: readonly string[] }
+
+/**
+ * The pending rows to the model the pool owns whatever its capacity now, so the model seat, which can't take them, is
+ * not reminded of them: the rows its tag selects (every row to the model with no `dispatch_tag`), while the pool is not
+ * draining and has a live agent within `max` (phase `live`, its session running, not above `max`). Such a pool waits for
+ * an agent to free up or for room to add one, and moves the row then. Past its window (`dispatch_after_s` plus
+ * `evaluationSeconds`, the job's next scheduled evaluation) a row is the model's again in two cases: an agent has been
+ * free for a whole evaluation, so the pool could have moved rows and did not (its guard vetoed one, say), which gives back
+ * every row past its window; or the row has waited `SEAT_POOL_OWNED_EVALUATIONS` more evaluations, or one `cooldown_s` if
+ * that is longer, so no row stays the pool's for good behind an agent that never frees up. `reminded` is the last reminder
+ * the model seat's occupant got: a row it named isn't owned again in the same wait, whatever the agents do next, so the
+ * reminder's escalation of it isn't held back. A row whose waiting time can't be read never moves and is not
+ * owned. A row the model claimed is no longer pending and is not here. Under `drain`, or with no live agent within
+ * `max`, none is owned. Pure, as the plan.
+ */
+export function seatPoolOwnedRows(
+  spec: Pick<SeatPoolPlanSpec, "drain" | "dispatchTag" | "max" | "dispatchAfterSeconds" | "cooldownSeconds">,
+  state: Pick<SeatPoolPlanState, "modelSession" | "agents" | "pending">,
+  evaluationSeconds: number,
+  nowMs: number,
+  reminded: SeatReminder | null = null,
+): Set<string> {
+  const owned = new Set<string>();
+  if (spec.drain) return owned;
+  const aboveMax = seatPoolAboveMax(spec, state.agents);
+  if (!state.agents.some((agent) => isLive(agent) && !aboveMax.has(agent.slotNumber))) return owned;
+  const freeAWholeEvaluation = state.agents
+    .some((agent) => canReceive(spec, aboveMax, agent) && elapsed(agent.idleSince, evaluationSeconds, nowMs));
+  for (const row of poolRows(spec, state)) {
+    const waitingSinceMs = Date.parse(row.waitingSince);
+    if (row.destination !== state.modelSession || !Number.isFinite(waitingSinceMs)) continue;
+    const windowEndMs = waitingSinceMs + (spec.dispatchAfterSeconds + evaluationSeconds) * 1000;
+    const ownedUntilMs = windowEndMs + Math.max(SEAT_POOL_OWNED_EVALUATIONS * evaluationSeconds, spec.cooldownSeconds) * 1000;
+    if (nowMs >= ownedUntilMs || (freeAWholeEvaluation && nowMs >= windowEndMs)) continue;
+    if (reminded !== null && waitingSinceMs <= reminded.at && reminded.obligations.includes(row.qitemId)) continue;
+    owned.add(row.qitemId);
+  }
+  return owned;
+}
+
 /** The plan for one cycle. Pure: the same spec, state and clock always give the same plan. */
 export function planSeatPool(spec: SeatPoolPlanSpec, state: SeatPoolPlanState, nowMs: number): SeatPoolPlan {
   const { agents } = state;
