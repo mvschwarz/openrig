@@ -2324,6 +2324,10 @@ reaching them is ordinary work rather than an escalation.
   instead of reporting it unsaved. Behind an optional sign-in door (reached with `--headers-file`), an
   expired pass now says so in `rig start`, `rig daemon status`, `rig stream watch` and `rig chatroom
   watch`.
+- **Joining your machines over Tailscale** — `rig context get reference/tailscale-fleets.md` takes one
+  machine at a time: what to check first, joining a server with a tagged key, making OpenRig reachable on
+  the tailnet, checking it from another machine, linking it, and the way back. It says which steps have
+  been run on real machines and which haven't yet.
 - **`rig network`** — connects local seats to a network: through an enrollment in an account's network
   (`rig network enroll`, then `rig network connect <seat>`), or to a hub you already have (`--hub`). The daemon starts the connector, sweeps leftover credential folders and
   schedules local rounds even with no binding, so it isn't inert, and its migrations apply on upgrade.
