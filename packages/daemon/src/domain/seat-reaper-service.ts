@@ -18,12 +18,12 @@ import type { SeatReapedEvent } from "./seat-reaper-events.js";
  * otherwise hold the lease for minutes and delay that seat's queued work. */
 const WORKSPACE_RECHECK_DEADLINE_MS = 20_000;
 
-function settleWithin<T>(promise: Promise<T>, deadlineMs: number, fallback: T): Promise<T> {
+function settleWithin<T>(promise: Promise<T>, deadlineMs: number, fallback: () => T): Promise<T> {
   return new Promise<T>(resolve => {
-    const timer = setTimeout(() => resolve(fallback), deadlineMs);
+    const timer = setTimeout(() => resolve(fallback()), deadlineMs);
     timer.unref?.();
     promise.then(value => { clearTimeout(timer); resolve(value); },
-      () => { clearTimeout(timer); resolve(fallback); });
+      () => { clearTimeout(timer); resolve(fallback()); });
   });
 }
 
@@ -104,26 +104,48 @@ export class SeatReaperService {
           for (const seat of seats) this.store.reset(seat.nodeId);
           continue;
         }
-        let workspace: WorkspaceProbe;
+        const probe = this.deps.workspaceProbe ?? probeReapWorkspace;
+        let sharedPaths: readonly string[], shared: WorkspaceProbe;
         try {
-          const paths = reapWorkspacePaths(rig.workspace_json, seats.flatMap(s => s.cwd ? [s.cwd] : []));
-          workspace = await (this.deps.workspaceProbe ?? probeReapWorkspace)(paths);
+          sharedPaths = reapWorkspacePaths(rig.workspace_json, []);
+          shared = sharedPaths.length ? await probe(sharedPaths) : "clean";
         } catch (error) {
           if (!(error instanceof Error)) throw error;
-          workspace = "defer-probe-failed";
+          sharedPaths = []; shared = "defer-probe-failed";
         }
-        if (workspace !== "clean") {
-          for (const seat of seats) { this.store.reset(seat.nodeId); this.emitDecisionOnce(seat.nodeId, workspace, { rigId: rig.id }); }
-          this.failed ||= workspace === "defer-probe-failed"; continue;
+        if (shared !== "clean") {
+          for (const seat of seats) { this.store.reset(seat.nodeId); this.emitDecisionOnce(seat.nodeId, shared, { rigId: rig.id }); }
+          this.failed ||= shared === "defer-probe-failed"; continue;
         }
         for (const seat of seats) {
           if (this.ended || this.shuttingDown) break;
+          // A seat's cwd protects that seat only. The rig's declared paths above protect every seat.
+          const ownPaths = seat.cwd && !sharedPaths.includes(seat.cwd) ? [seat.cwd] : [];
+          let own: WorkspaceProbe = "clean";
+          try { if (ownPaths.length || !sharedPaths.length) own = await probe(ownPaths); }
+          catch (error) { if (!(error instanceof Error)) throw error; own = "defer-probe-failed"; }
+          if (own !== "clean") {
+            this.store.reset(seat.nodeId); this.emitDecisionOnce(seat.nodeId, own, { rigId: rig.id });
+            continue;
+          }
           await this.consider(seat, settings, async () => {
-            const currentRig = z.object({ workspace_json: z.string().nullable() }).parse(
-              this.deps.db.prepare("SELECT workspace_json FROM rigs WHERE id=? AND archived_at IS NULL").get(rig.id));
-            const probe = (this.deps.workspaceProbe ?? probeReapWorkspace)(reapWorkspacePaths(currentRig.workspace_json,
-              getNodeInventory(this.deps.db, rig.id).flatMap(s => s.cwd ? [s.cwd] : [])));
-            return settleWithin(probe, this.deps.workspaceRecheckDeadlineMs ?? WORKSPACE_RECHECK_DEADLINE_MS, "defer-probe-failed" as WorkspaceProbe);
+            let sharedPending = true;
+            const check = async (): Promise<{ verdict: WorkspaceProbe; shared: boolean }> => {
+              const currentRig = z.object({ workspace_json: z.string().nullable() }).parse(
+                this.deps.db.prepare("SELECT workspace_json FROM rigs WHERE id=? AND archived_at IS NULL").get(rig.id));
+              const currentSeat = getNodeInventory(this.deps.db, rig.id).find(s => s.nodeId === seat.nodeId);
+              if (!currentSeat) return { verdict: "defer-probe-failed", shared: false };
+              const currentShared = reapWorkspacePaths(currentRig.workspace_json, []);
+              if (currentShared.length) {
+                const verdict = await probe(currentShared);
+                if (verdict !== "clean") return { verdict, shared: true };
+              }
+              sharedPending = false;
+              const currentOwn = currentSeat.cwd && !currentShared.includes(currentSeat.cwd) ? [currentSeat.cwd] : [];
+              return { verdict: currentOwn.length || !currentShared.length ? await probe(currentOwn) : "clean", shared: false };
+            };
+            return settleWithin(check(), this.deps.workspaceRecheckDeadlineMs ?? WORKSPACE_RECHECK_DEADLINE_MS,
+              () => ({ verdict: "defer-probe-failed" as WorkspaceProbe, shared: sharedPending }));
           });
         }
         if (this.ended || this.shuttingDown) break;
@@ -151,7 +173,8 @@ export class SeatReaperService {
     this.emit({ phase: "decision", nodeId, decision, ...extra });
   }
 
-  private async consider(seat: NodeInventoryEntry, settings: SeatReaperSettings, workspaceCheck: () => Promise<WorkspaceProbe>): Promise<void> {
+  private async consider(seat: NodeInventoryEntry, settings: SeatReaperSettings,
+    workspaceCheck: () => Promise<{ verdict: WorkspaceProbe; shared: boolean }>): Promise<void> {
     const guard = this.deps.guard;
     if (!guard || !seat.canonicalSessionName) {
       this.store.reset(seat.nodeId);
@@ -201,10 +224,11 @@ export class SeatReaperService {
           this.emitDecisionOnce(seat.nodeId, "defer-probe-failed", common); return;
         }
         const workspace = await workspaceCheck();
-        if (workspace !== "clean") {
-          for (const member of getNodeInventory(this.deps.db, seat.rigId)) this.store.reset(member.nodeId);
-          this.failed ||= workspace === "defer-probe-failed";
-          this.emitDecisionOnce(seat.nodeId, workspace, common); return;
+        if (workspace.verdict !== "clean") {
+          if (workspace.shared) for (const member of getNodeInventory(this.deps.db, seat.rigId)) this.store.reset(member.nodeId);
+          else this.store.reset(seat.nodeId);
+          this.failed ||= workspace.shared && workspace.verdict === "defer-probe-failed";
+          this.emitDecisionOnce(seat.nodeId, workspace.verdict, common); return;
         }
         const finalSettings = (this.deps.settings ?? readSeatReaperSettings)();
         if (!finalSettings.enabled || finalSettings.observe || !finalSettings.optInRigs.includes(seat.rigName)
