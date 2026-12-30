@@ -234,6 +234,28 @@ window.harness.run = async () => {
     check("a caller that doesn't know: unticked and Send on while it reads", !!req() && !req().checked && sendBtn()?.disabled === false, `${req()?.checked} ${sendBtn()?.disabled}`);
     H.holdAll = null; release(); await opening; await h.wait(60);
     check("only a read saying it can't take a message makes the box request-only", req()?.checked && req()?.disabled && sendBtn()?.disabled === false, `${req()?.checked} ${sendBtn()?.disabled}`); }
+  // A send before the first read (CodeRabbit J228S on #5767): its bubble shows Sending… under the loading line with the box cleared, and the
+  // first read still applies when it lands (here: the agent takes only requests), with no poll needed.
+  { let release = () => {}, answer = () => {}; H.canSend = false; h.leave(); _forgetConversations(); await h.wait(30); H.holdAll = new Promise((r) => { release = r; });
+    const opening = h.open({ request, canSend: undefined }); await h.wait(60);
+    H.sendHold = new Promise((r) => { answer = r; }); h.ta().value = "early words 5767"; h.ta().dispatchEvent(new Event("input")); sendBtn()?.click(); await h.wait(60);
+    const bubble = [...h.cv().querySelectorAll("[data-pending]")].find((n) => n.textContent.includes("early words 5767"));
+    check("sent before the first read: its bubble shows Sending…, and the box is cleared", !!bubble && bubble.textContent.includes("Sending…") && h.ta().value === "", `${bubble?.textContent} | ${h.ta().value}`);
+    const readsB = H.reads; H.holdAll = null; release(); await h.wait(80);
+    check("the first read still applies: request-only, with no further read", req()?.checked && req()?.disabled && H.reads === readsB, `${req()?.checked} ${req()?.disabled} reads +${H.reads - readsB}`);
+    answer(); await opening; await h.wait(60); H.messages = H.messages.filter((m) => m.text !== "early words 5767"); }
+  // A message refused before the read said request-only: its button sends exactly those words as one request, never natively again, and
+  // never over what was typed since.
+  { let release = () => {}; H.canSend = false; h.leave(); _forgetConversations(); await h.wait(30); H.holdAll = new Promise((r) => { release = r; });
+    const opening = h.open({ request, canSend: undefined }); await h.wait(60);
+    H.sendFail = true; h.ta().value = "refused early 5767"; h.ta().dispatchEvent(new Event("input")); sendBtn()?.click(); await h.wait(60); H.sendFail = false;
+    H.holdAll = null; release(); await opening; await h.wait(80);
+    const btn = h.cv().querySelector("[data-pending-failed] [data-resend]");
+    check("refused, then request-only: the bubble offers Send as a request, not Retry", btn?.textContent === "Send as a request", btn?.textContent);
+    h.ta().value = "newer draft"; h.ta().dispatchEvent(new Event("input"));
+    const sentB = H.sent.length, reqB = H.requests.length; btn?.click(); await h.wait(80);
+    check("it goes as exactly one request, no message, and the newer draft stays", H.requests.length === reqB + 1 && H.requests.at(-1) === "refused early 5767" && H.sent.length === sentB && h.ta().value === "newer draft"
+      && ![...h.cv().querySelectorAll("[data-pending]")].some((n) => n.textContent.includes("refused early 5767")), `${H.requests.slice(reqB)} ${H.sent.length - sentB} ${h.ta().value}`); }
   { H.canSend = true; H.fail = true; h.leave(); _forgetConversations(); await h.open({ request, canSend: undefined }); await h.wait(60);
     const sentB = H.sent.length, reqB = H.requests.length; h.ta().value = "still goes"; h.ta().dispatchEvent(new Event("input"));
     check("a read that fails: Send stays on", sendBtn()?.disabled === false && !h.ta().disabled, `${sendBtn()?.disabled} ${h.ta().disabled}`);
