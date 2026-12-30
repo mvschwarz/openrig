@@ -3,7 +3,7 @@
 // which status already reads; a daemon that reports none is unknown, never guessed.
 import { BUILD_INFO } from "./build-info.js";
 import { CLI_SEMVER, formatCliVersion } from "./version.js";
-import type { DaemonBuild } from "./daemon-lifecycle.js";
+import { SEMVER, type DaemonBuild } from "./daemon-lifecycle.js";
 import type { StartupRegistration } from "./daemon-startup.js";
 import { DAEMON_RESTART_HINT } from "./daemon-restart-hint.js";
 
@@ -34,11 +34,10 @@ export function runningVersion(daemon: DaemonBuild | undefined, installed: Insta
 }
 
 /** Semver precedence: above 0 when `a` is the newer, 0 when they're equal (build metadata aside), null when either isn't
- *  `x.y.z` with an optional pre-release. */
+ *  a semantic version. */
 export function compareSemver(a: string, b: string): number | null {
-  const parse = (v: string) => /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(v);
-  const x = parse(a);
-  const y = parse(b);
+  const x = SEMVER.exec(a);
+  const y = SEMVER.exec(b);
   if (!x || !y) return null;
   for (let i = 1; i <= 3; i++) if (Number(x[i]) !== Number(y[i])) return Number(x[i]) - Number(y[i]);
   const [xPre, yPre] = [x[4], y[4]];
@@ -57,14 +56,15 @@ export function compareSemver(a: string, b: string): number | null {
 }
 
 export interface FinishContext {
-  /** This machine runs the daemon read (its state file, or a local OPENRIG_URL), so a restart from here replaces it. */
+  /** This machine runs the daemon read (its state file, or a local OPENRIG_URL that restart doesn't refuse as another
+   *  daemon than this home's record), so a restart from here replaces it. */
   local: boolean;
   /** This home's login registration (rig daemon startup), when it was read. */
   registration?: Pick<StartupRegistration, "manager" | "registered" | "matches">;
 }
 
 /** The lines `rig daemon status` prints under a running daemon. Only a local daemon older than the installed version gets
- *  "finish the upgrade": a restart could replace a newer one with the older, and one elsewhere isn't this install's to restart. */
+ *  restart advice: a restart could replace a newer one with the older, and one elsewhere isn't this install's to restart. */
 export function runningVersionLines(daemon: DaemonBuild | undefined, context: FinishContext, installed: InstalledBuild = INSTALLED): string[] {
   const version = runningVersion(daemon, installed);
   if (version.daemon === null) return [`  Version: unknown (the daemon didn't report it); the installed version is ${version.installed}`];
@@ -73,21 +73,24 @@ export function runningVersionLines(daemon: DaemonBuild | undefined, context: Fi
   // `rig daemon restart` goes through the OS manager when it runs the daemon, and the manager starts what its registration
   // records. So a restart starts the installed version only when nothing is registered or the registration matches this install.
   const { registration } = context;
+  const startsInstalled = registration !== undefined && (!registration.registered || registration.matches?.verdict === "yes");
   if (order !== null && order < 0) {
-    const startsInstalled = registration !== undefined && (!registration.registered || registration.matches?.verdict === "yes");
     return [`  Version: the daemon runs ${version.daemon}, newer than the installed version, ${version.installed}${startsInstalled ? ": a restart would start the older one" : ""}.`];
   }
   if (order === null || order === 0) return [`  Version: the daemon runs ${version.daemon}; the installed version is ${version.installed}`];
+  const behind = `  Version: the daemon runs ${version.daemon}, but the installed version is ${version.installed}: the daemon hasn't been restarted since the upgrade.`;
+  if (startsInstalled) return [behind, `  Finish the upgrade with: ${DAEMON_RESTART_HINT}; the seats keep running.`];
   // A registration that doesn't match this install would restart what it records, so `rig daemon startup on` updates it to
   // this install and restarts the daemon through it.
   const kind = registration?.manager === "launchd" ? "launchd agent" : "systemd user unit";
-  const finish = registration?.manager && registration.matches?.verdict === "no"
-    ? `\`rig daemon startup on\`, which updates the ${kind} to this install and restarts the daemon through it`
-    : DAEMON_RESTART_HINT;
-  return [
-    `  Version: the daemon runs ${version.daemon}, but the installed version is ${version.installed}: the daemon hasn't been restarted since the upgrade.`,
-    `  Finish the upgrade with: ${finish}; the seats keep running.`,
-  ];
+  if (registration?.manager && registration.matches?.verdict === "no") {
+    return [behind, `  Finish the upgrade with: \`rig daemon startup on\`, which updates the ${kind} to this install and restarts the daemon through it; the seats keep running.`];
+  }
+  // Whether the registration matches this install, or the registration itself, couldn't be read: a restart may start the
+  // older one again, so the line names the restart without promising it finishes the upgrade, and what to run if it doesn't.
+  const named = registration?.manager ? `this home's ${kind}` : "this home's login registration";
+  return [behind, `  Restart it with: ${DAEMON_RESTART_HINT}; the seats keep running. Whether ${named} starts this install couldn't be read: `
+    + `if the daemon still runs ${version.daemon} after the restart, run \`rig daemon startup on\`, which updates it to this install and restarts the daemon through it.`];
 }
 
 /** The line `rig daemon status` prints when the daemon isn't running. */

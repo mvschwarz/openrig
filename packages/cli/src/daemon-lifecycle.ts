@@ -176,6 +176,10 @@ export interface DaemonBuild {
   dirty?: boolean;
 }
 
+/** A semantic version as semver.org's grammar defines it: `x.y.z`, an optional pre-release and build metadata. Groups 1 to
+ *  3 are the numbers and 4 the pre-release. */
+export const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
 export interface DaemonStatus {
   backgroundWork?: Array<{ nodeId: string; rigId: string; sessionName: string; state: "unknown"; reason: string; observedAt: string; processes: Array<{ pid: number; startedAt: string; command: string }> }>;
   /** The selected OPENRIG_URL names a non-loopback endpoint. */
@@ -2000,6 +2004,13 @@ function addressedElsewhere(state: DaemonState | null): { explicitUrl: string; s
   return stateUrl && explicitUrl && new URL(explicitUrl).origin !== new URL(stateUrl).origin ? { explicitUrl, stateUrl } : undefined;
 }
 
+/** Whether `rig daemon restart` (and stop) would refuse here because OPENRIG_URL names another daemon than this home's
+ *  record, as their own check above decides it. An address that can't be compared counts as another. */
+export function addressesAnotherDaemon(deps: LifecycleDeps): boolean {
+  if (readOpenRigUrl() === undefined) return false;
+  try { return addressedElsewhere(readState(deps)) !== undefined; } catch { return true; }
+}
+
 export async function stopDaemon(deps: LifecycleDeps, report: StopReport = {}): Promise<"stopped" | "no-target"> {
   let state = readState(deps);
   const configured = resolveConfiguredDaemonTarget();
@@ -2546,7 +2557,7 @@ async function readHealthEvidence(
 /** The /healthz build stamp, kept only when its semver and commit look like the daemon writes them (they're printed). */
 function readDaemonBuild(body: unknown): DaemonBuild | undefined {
   const { semver, commit, dirty } = (body ?? {}) as { semver?: unknown; commit?: unknown; dirty?: unknown };
-  if (typeof semver !== "string" || !/^\d[0-9A-Za-z.+-]{0,63}$/.test(semver)) return undefined;
+  if (typeof semver !== "string" || semver.length > 64 || !SEMVER.test(semver)) return undefined;
   return { semver, ...(typeof commit === "string" && /^[0-9a-f]{4,64}$/i.test(commit) ? { commit } : {}),
     ...(typeof dirty === "boolean" ? { dirty } : {}) };
 }

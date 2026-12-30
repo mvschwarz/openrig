@@ -176,7 +176,7 @@ Root: `rig`; declared option: `-V, --version`.
 
 `rig status --json` prints one object: `daemon`, `kernel`, `workspaceRoot`, `rigs`, `cmux` and `version`.
 `version.installed` is the installed OpenRig as `rig --version` prints it, `version.daemon` the running daemon's in the
-same form, from the build stamp its `/healthz` reports (`null` when it reported none or wasn't read), and `version.same`
+same form, from the build stamp its `/healthz` reports (`null` when it reported none, or none that is a semantic version, or wasn't read), and `version.same`
 whether they're the same build (`null` when that can't be told). `daemon.reachable` has three values. `true`: the daemon answered its health probe (it may still
 report `healthy: false`, and may carry a `reason` and `eventLoop` evidence). `false`: positively down
 (`state` is `stopped` or `stale`). `null`: not confirmed (`state` is `unverified`, or `running`
@@ -192,10 +192,15 @@ and `terminal` is `configured`, `operator`, `absent` or `unknown` (see
 the same as one line. `rig daemon status` also prints the addresses the daemon listens on and its bind plan, and warns
 when a listener outside loopback and the tailnet has no operator or terminal bearer check, or when one is on a public
 address (with the fix); `rig doctor`'s `daemon_exposure` check gives the same public-address warning. Its `Version:`
-line names the running daemon's version beside the installed one. When the daemon on this machine is older, it says the
-daemon hasn't been restarted since the upgrade and how to finish it: `rig daemon restart`, or `rig daemon startup on` when
-this home's login registration doesn't match this install. A newer daemon is named as newer, with no restart advice, and
-a daemon that reports no version reads `unknown`; a stopped one shows the installed version only. `rig daemon status`
+line names the running daemon's version beside the installed one. When the daemon is older and a restart from here would
+replace it (it runs on this machine, and `OPENRIG_URL` doesn't name another daemon than this home's, which
+`rig daemon restart` refuses), it says the daemon hasn't been restarted since the upgrade and how to finish it:
+`rig daemon restart` when nothing is registered to start the daemon at login or the registration matches this install,
+`rig daemon startup on` when it doesn't match, and when that couldn't be read, `rig daemon restart` and then
+`rig daemon startup on` if the daemon still runs the older version. A newer daemon is named as newer, with no restart
+advice; it adds that a restart would start the older one only when nothing is registered or the registration matches this
+install. A daemon that reports no version, or one that isn't a semantic version, reads `unknown`; a stopped one shows the
+installed version only. `rig daemon status`
 ends with `Starts at login: yes/no/unknown`, which names the launchd agent or systemd user unit for this home and says
 whether it matches this install and this shell's environment. `rig daemon startup on` registers this home's daemon with the
 OS manager (a systemd user unit or a launchd agent, plus a private environment file) and hands it the running daemon;

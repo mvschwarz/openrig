@@ -39,6 +39,7 @@ import {
   statusBearerChecks,
   buildDaemonEnv,
   getDaemonPath,
+  addressesAnotherDaemon,
 } from "../daemon-lifecycle.js";
 import type { StartupInstall, StartupRegistration } from "../daemon-startup.js";
 import { installedVersionLine, runningVersionLines } from "../daemon-running-version.js";
@@ -641,7 +642,9 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
           // This machine's interfaces count only when the daemon read runs here (its state file, or a local OPENRIG_URL).
           const interfaces = interfacesWhenLocal(status.host ?? "127.0.0.1", networkInterfaces());
           const read = registration && !("unread" in registration) ? registration : undefined;
-          for (const line of runningVersionLines(status.version, { local: interfaces !== undefined, registration: read })) console.log(line);
+          // rig daemon restart refuses an OPENRIG_URL that names another daemon than this home's record: that one gets no restart advice.
+          const local = interfaces !== undefined && !addressesAnotherDaemon(deps);
+          for (const line of runningVersionLines(status.version, { local, registration: read })) console.log(line);
           for (const line of daemonListenerLines(status.listeners)) console.log(`  ${line}`);
           console.log(`  Bearer checks it started with: ${bearerChecksPhrase(statusBearerChecks(status))}`);
           const warning = daemonListenerBearerWarning(status.listeners, status.bearerChecks);

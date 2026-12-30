@@ -3,7 +3,7 @@
 // differ it says how to finish the upgrade; a daemon that reports no version reads unknown, never a guess.
 import { describe, it, expect, vi } from "vitest";
 import type { ChildProcess } from "node:child_process";
-import { STATE_FILE, getDaemonStatus, type DaemonState, type LifecycleDeps } from "../src/daemon-lifecycle.js";
+import { STATE_FILE, getDaemonStatus, restartDaemon, type DaemonState, type LifecycleDeps } from "../src/daemon-lifecycle.js";
 import type { StartupRegistration } from "../src/daemon-startup.js";
 import { daemonCommand } from "../src/commands/daemon.js";
 import { CLI_VERSION } from "../src/version.js";
@@ -61,6 +61,10 @@ const registration = (verdict: "yes" | "no"): StartupRegistration => ({
   manager: "systemd", registered: true, name: "openrig-daemon-abc.service", startsAtLogin: "yes",
   matches: { verdict, differences: verdict === "no" ? ["daemon entry: it runs /old/daemon/dist/index.js; this install's is /new/daemon/dist/index.js"] : [] },
 });
+/** Nothing registered to start this home's daemon at login. */
+const none: StartupRegistration = { manager: "systemd", registered: false, name: "openrig-daemon-abc.service", startsAtLogin: "no" };
+/** A registration whose match with this install couldn't be read. */
+const unknownMatch: StartupRegistration = { ...registration("yes"), matches: { verdict: "unknown", differences: [], reason: "its file couldn't be read" } };
 
 describe("rig daemon status — the running daemon's version beside the installed one", () => {
   it("the installed version is what rig --version prints, stamped here", () => {
@@ -78,9 +82,26 @@ describe("rig daemon status — the running daemon's version beside the installe
   });
 
   it("an older daemon: it hasn't been restarted since the upgrade, and rig daemon restart finishes it", async () => {
-    const lines = await statusLines(deps(answers(stamped(OLDER))));
+    const lines = await statusLines(deps(answers(stamped(OLDER)), { startupRegistration: async () => none }));
     expect(lines[1]).toBe(`  Version: the daemon runs ${OLDER} (0f0e0d0c), but the installed version is ${CLI_VERSION}: the daemon hasn't been restarted since the upgrade.`);
     expect(lines[2]).toBe("  Finish the upgrade with: `rig daemon restart`; the seats keep running.");
+  });
+
+  // A restart through the OS manager starts what its unit or agent records. When whether that's this install couldn't be
+  // read, the line names the restart without promising it finishes the upgrade, and what to run if it doesn't.
+  it("an older daemon where a restart may not start the installed one: the restart, and what to run if the older one comes back", async () => {
+    const then = `if the daemon still runs ${OLDER} (0f0e0d0c) after the restart, run \`rig daemon startup on\`, which updates it to this install and restarts the daemon through it.`;
+    const reads: Array<[LifecycleDeps["startupRegistration"], string]> = [
+      [async () => unknownMatch, "this home's systemd user unit"],
+      [async () => { throw new Error("config unreadable"); }, "this home's login registration"],
+      [undefined, "this home's login registration"],
+    ];
+    for (const [startupRegistration, named] of reads) {
+      const lines = await statusLines(deps(answers(stamped(OLDER)), { startupRegistration }));
+      expect(lines[1]).toBe(`  Version: the daemon runs ${OLDER} (0f0e0d0c), but the installed version is ${CLI_VERSION}: the daemon hasn't been restarted since the upgrade.`);
+      expect(lines[2]).toBe(`  Restart it with: \`rig daemon restart\`; the seats keep running. Whether ${named} starts this install couldn't be read: ${then}`);
+      expect(lines.join("\n")).not.toContain("Finish the upgrade");
+    }
   });
 
   it("a daemon the OS manager runs from this install: rig daemon restart, which goes through it", async () => {
@@ -98,7 +119,6 @@ describe("rig daemon status — the running daemon's version beside the installe
   });
 
   it("a newer daemon than the installed one: says so, and that a restart would start the older one, with no finish line", async () => {
-    const none: StartupRegistration = { manager: "systemd", registered: false, name: "openrig-daemon-abc.service", startsAtLogin: "no" };
     for (const read of [none, registration("yes")]) {
       const lines = await statusLines(deps(answers(stamped(NEWER)), { startupRegistration: async () => read }));
       expect(lines[1]).toBe(`  Version: the daemon runs ${NEWER} (0f0e0d0c), newer than the installed version, ${CLI_VERSION}: a restart would start the older one.`);
@@ -110,7 +130,6 @@ describe("rig daemon status — the running daemon's version beside the installe
   // records: with a registration for another install, or one whose match or whole read is unknown, what a restart starts isn't
   // known, so the line stops at the two versions.
   it("a newer daemon where a restart may not start the installed one: the two versions, no claim about the restart", async () => {
-    const unknownMatch: StartupRegistration = { ...registration("yes"), matches: { verdict: "unknown", differences: [], reason: "its file couldn't be read" } };
     const reads: Array<LifecycleDeps["startupRegistration"]> = [async () => registration("no"), async () => unknownMatch,
       async () => { throw new Error("config unreadable"); }, undefined];
     for (const startupRegistration of reads) {
@@ -137,6 +156,25 @@ describe("rig daemon status — the running daemon's version beside the installe
     } finally { vi.unstubAllEnvs(); }
   });
 
+  // rig daemon restart refuses an OPENRIG_URL that addresses another daemon than this home's record, so a daemon on this
+  // machine at that address gets no restart advice either; one at the record's own address still does.
+  it("an older daemon at an OPENRIG_URL on this machine that isn't this home's record: both versions, no restart advice", async () => {
+    vi.stubEnv("OPENRIG_URL", "http://127.0.0.1:7555");
+    try {
+      const d = deps(answers(stamped(OLDER)), { startupRegistration: async () => none });
+      const lines = await statusLines(d);
+      expect(d.fetch).toHaveBeenCalledWith("http://127.0.0.1:7555/healthz");
+      expect(lines).toContain(`  Version: the daemon runs ${OLDER} (0f0e0d0c); the installed version is ${CLI_VERSION}`);
+      expect(lines.join("\n")).not.toMatch(/Finish the upgrade|Restart it with|hasn't been restarted/);
+      await expect(restartDaemon({} as Parameters<typeof restartDaemon>[0], d)).rejects.toThrow(/^Not restarted: addressed http:\/\/127\.0\.0\.1:7555\/healthz/);
+    } finally { vi.unstubAllEnvs(); }
+    vi.stubEnv("OPENRIG_URL", "http://127.0.0.1:7433");
+    try {
+      const lines = await statusLines(deps(answers(stamped(OLDER)), { startupRegistration: async () => none }));
+      expect(lines).toContain("  Finish the upgrade with: `rig daemon restart`; the seats keep running.");
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it("an older daemon that reports no version: unknown, never a guess, from the same one read", async () => {
     const d = deps(answers({}));
     const lines = await statusLines(d);
@@ -149,6 +187,14 @@ describe("rig daemon status — the running daemon's version beside the installe
     for (const semver of ["\u001b[31m0.8.8", "unknown", "", 88]) {
       const lines = await statusLines(deps(answers({ semver, commit: "0f0e0d0c" })));
       expect(lines[1]).toBe(`  Version: unknown (the daemon didn't report it); the installed version is ${CLI_VERSION}`);
+    }
+  });
+
+  it("a version that isn't semver reads unknown, with no advice", async () => {
+    for (const semver of ["8", "0.0.1-..", "0.0.1-rc..1", "0.0.1+", "0.0.1-rc_1", `0.0.1-${"a".repeat(60)}`]) {
+      const lines = await statusLines(deps(answers({ semver, commit: "0f0e0d0c" }), { startupRegistration: async () => none }));
+      expect(lines[1]).toBe(`  Version: unknown (the daemon didn't report it); the installed version is ${CLI_VERSION}`);
+      expect(lines.join("\n")).not.toContain("Finish the upgrade");
     }
   });
 
@@ -210,5 +256,9 @@ describe("runningVersion and compareSemver", () => {
     expect(compareSemver("0.8.8", "0.8.8")).toBe(0);
     expect(compareSemver("0.8.8+build.1", "0.8.8")).toBe(0);
     expect(compareSemver("0.8", "0.8.8")).toBeNull();
+    // An empty pre-release or build identifier isn't semver.
+    expect(compareSemver("0.8.8-..", "0.8.8")).toBeNull();
+    expect(compareSemver("0.8.8-rc..1", "0.8.8-rc.1")).toBeNull();
+    expect(compareSemver("0.8.8+", "0.8.8")).toBeNull();
   });
 });
