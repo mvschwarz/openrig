@@ -31,6 +31,7 @@ import { PiCommunityRuntimeAdapter } from "./pi-community-runtime-adapter.js";
 export interface CommunityHarnessAdapterDeps {
   environmentStartup?: EnvironmentStartup;
   runnerGrants?: RunnerGrantIssuer;
+  revokeUnoptedContextGrants?: (nodeId: string, reason: string) => void;
   tmux: Pick<TmuxAdapter, "hasSession" | "getPaneCommand" | "sendShellCommand"> & Partial<Pick<TmuxAdapter, "capturePaneContent" | "listPanes">>;
   seatLaunchEnvironment?: Pick<SeatLaunchEnvironment, "command" | "resolveLaunchWrapper">;
   presetsDir?: () => string;
@@ -188,10 +189,16 @@ export class CommunityHarnessRuntimeAdapter implements RuntimeAdapter {
 
   private async launchPreset(binding: NodeBinding, session: string, preset: CommunityHarnessPreset, resumeRef: string | undefined, beforeInput?: () => void,
     onSent?: () => void, launcherPrefix = "", beforeNativeDispatch?: () => boolean): Promise<HarnessLaunchResult> {
-    if (preset.namesConversation) return this.launchNamed(binding, session, preset.command, resumeRef, beforeInput, onSent, launcherPrefix, beforeNativeDispatch);
+    if (preset.namesConversation) {
+      const named = await this.launchNamed(binding, session, preset.command, resumeRef, beforeInput, onSent, launcherPrefix, beforeNativeDispatch);
+      // A refused dispatch doesn't retire the previous run's credential (mirrors the non-named path below).
+      if (named.ok && !preset.runner && !preset.contextReports && !binding.runtimeSwitchFrom) this.deps.revokeUnoptedContextGrants?.(binding.nodeId, "preset_opt_out");
+      return named;
+    }
     let attempt: LaunchAttempt | undefined;
     let authority: RunnerGrantLaunch | undefined;
     let launchSucceeded = false;
+    let identityUnconfirmed = false;
     // The record is optional: a folder that can't be made leaves the identity unavailable, and the harness still launches.
     let storageNote: string | undefined;
     if (preset.launchResult) {
@@ -210,8 +217,9 @@ export class CommunityHarnessRuntimeAdapter implements RuntimeAdapter {
     const runId = attempt?.attempt ?? randomUUID();
     let authorityUnavailable = false;
     let dispatchedWithoutAuthority = false;
-    if (preset.runner) {
-      try { authority = await this.deps.runnerGrants?.(binding, this.runtime, runId, 1); }
+    if (preset.runner || preset.contextReports) {
+      try { authority = await this.deps.runnerGrants?.(binding, this.runtime, runId, preset.contextReports ? 0 : 1,
+        preset.contextReports ? "context_report" : "runner"); }
       catch { authorityUnavailable = true; }
     }
     try {
@@ -219,7 +227,7 @@ export class CommunityHarnessRuntimeAdapter implements RuntimeAdapter {
       try {
         // A handover's successor reuses the pane, whose tmux environment still names the predecessor's generation: the
         // successor takes its own reserved one (a runner's grant names it), so its own hook posts count for it.
-        const generation = authority?.generation ?? binding.launchGeneration;
+        const generation = authority?.scope === "context_report" ? binding.launchGeneration : authority?.generation ?? binding.launchGeneration;
         command = this.deps.seatLaunchEnvironment
           ? await this.deps.seatLaunchEnvironment.command(session, preset.command, { runtime: this.runtime, cwd: binding.cwd, nodeId: binding.nodeId, launcherPrefix, ...(generation ? { generation } : {}),
             ...(binding.launchWrapper?.length ? { failClosed: true, ...(!preset.runner ? { launchWrapper: binding.launchWrapper } : {}) } : {}) })
@@ -247,6 +255,8 @@ export class CommunityHarnessRuntimeAdapter implements RuntimeAdapter {
       }
       if (!sent.ok) return { ok: false, error: `Couldn't start community harness "${this.runtime}": ${sent.message}` };
       onSent?.();
+      // A refused dispatch doesn't retire the previous run's credential.
+      if (!preset.runner && !preset.contextReports && !binding.runtimeSwitchFrom) this.deps.revokeUnoptedContextGrants?.(binding.nodeId, "preset_opt_out");
       // A runner reports its conversation in this record; without one, its seat needs a person rather than reading ready.
       if (!attempt && storageNote && preset.runner) return { ok: false, recovery: "attention_required", error: storageNote };
       if (!attempt) { launchSucceeded = true; return storageNote ? { ok: true, warnings: [storageNote] } : { ok: true }; }
@@ -268,17 +278,26 @@ export class CommunityHarnessRuntimeAdapter implements RuntimeAdapter {
       }
       if (read.ok) { launchSucceeded = true; return { ok: true, resumeToken: read.nativeRef, resumeType: `community:${this.runtime}`, resumeProvenance: "launcher",
         ...(authority ? { activityGrantId: authority.grantId } : {}),
-        ...(authorityUnavailable ? { warnings: [dispatchedWithoutAuthority
-          ? "Native command dispatched; run-bound reporting could not be confirmed. Cleanup of its grant was attempted; nothing was replayed."
-          : "Run-bound reporting unavailable; using existing unbound install-token reporting."] } : {}) }; }
+        ...(authorityUnavailable ? { warnings: [preset.contextReports
+          ? (dispatchedWithoutAuthority ? "Native command dispatched; context reporting could not be confirmed. Cleanup of its grant was attempted; nothing was replayed." : "Context reporting unavailable for this launch.")
+          : (dispatchedWithoutAuthority
+            ? "Native command dispatched; run-bound reporting could not be confirmed. Cleanup of its grant was attempted; nothing was replayed."
+            : "Run-bound reporting unavailable; using existing unbound install-token reporting.")] } : {}) }; }
       const unavailable = `community harness "${this.runtime}": its launch identity is unavailable: ${read.reason}`;
       if (preset.runner) return { ok: false, recovery: "attention_required", error: unavailable };
       // A launcher that names its conversation only later (at its first prompt) writes after the wait, or is still writing
       // when it ends: the seat keeps this attempt's file, and the refresh before a snapshot reads it then (#4551).
-      return { ok: true, warnings: [unavailable], launchResultFile: attempt.file };
+      identityUnconfirmed = true;
+      // The kept credential stays alive for the late identity, but its ID still has to reach the caller: every context grant
+      // must be revocable by its own launch's cleanup, and an ID nobody holds is a grant nobody can revoke.
+      return { ok: true, warnings: [unavailable], launchResultFile: attempt.file,
+        ...(authority ? { activityGrantId: authority.grantId } : {}) };
 
     } finally {
-      try { await authority?.finish(launchSucceeded); } catch { /* optional reporting cannot change a native launch outcome */ }
+      try {
+        if (identityUnconfirmed) await authority?.finish(launchSucceeded, { identityUnconfirmed: true });
+        else await authority?.finish(launchSucceeded);
+      } catch { /* optional reporting cannot change a native launch outcome */ }
     }
   }
 

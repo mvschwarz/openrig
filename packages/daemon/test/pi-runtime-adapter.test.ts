@@ -1362,3 +1362,20 @@ describe("optional run authority preserves existing native dispatch", () => {
     expect(sendShellCommand).not.toHaveBeenCalled();
   });
 });
+
+// The startup check runs before each file Pi types into its runner: a file it holds gets neither its text nor its Enter.
+describe("Pi startup files typed into the runner", () => {
+  it("awaits the startup check before each send_text file, and types nothing for a file it holds", async () => {
+    const tmux = mockTmux();
+    const file = (name: string) => ({ path: name, absolutePath: `/spec/${name}`, ownerRoot: "/spec",
+      deliveryHint: "send_text" as const, required: true, appliesOn: ["fresh_start" as const] });
+    const beforeTyping = vi.fn<() => Promise<void>>().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("held: the agent exited"));
+    const result = await adapterWith(memFs({ "/spec/first.md": "first", "/spec/second.md": "second" }), tmux as never)
+      .deliverStartup([file("first.md"), file("second.md")], { tmuxSession: SESSION, cwd: "/work" } as never, undefined, beforeTyping);
+    expect(beforeTyping).toHaveBeenCalledTimes(2);
+    expect(tmux.sendText).toHaveBeenCalledTimes(1);
+    expect(tmux.sendText).toHaveBeenCalledWith(SESSION, "first");
+    expect(tmux.sendKeys).toHaveBeenCalledTimes(1);
+    expect(result.failed).toEqual([{ path: "second.md", error: "held: the agent exited" }]);
+  });
+});

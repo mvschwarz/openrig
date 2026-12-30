@@ -58,6 +58,7 @@ import {
   rollbackMovedSlice,
   nextSliceNN,
   tryClaimSliceNN,
+  isSliceNNTaken,
   NOTES_FILE_PRECEDENCE,
   pad2,
   readFrontmatter,
@@ -98,6 +99,7 @@ import {
   planMissionMembershipSetActive,
   type MissionCompositionEdit,
 } from "../lib/scope/mission-composition.js";
+import { isPlaceholderOnlyBlock } from "../lib/scope/scaffold-placeholder.js";
 
 // ---------------------------------------------------------------------
 // Shared helpers
@@ -513,29 +515,42 @@ function buildSliceCreateCommand(): Command {
           ["--depends-on", dependsOn],
           ["--execution-depends-on", executionDependsOn ?? []],
         ];
-        // Validate before reserving any number; re-check self-dependency if a
-        // competing creator claimed the initial candidate.
+        // Validate before reserving any number, and again whenever the number changes. A
+        // create keeps a number only if it claims it and then, holding the claim, finds no
+        // slice folder or recorded ID with it. Otherwise it counts again. A claim stays.
         let sliceFolder: string;
         let sliceAbs: string;
+        const countAgain = () => {
+          nn = nextSliceNN(mission.absPath);
+          id = sliceIdFromMission(missionId, nn);
+        };
         for (;;) {
           validateSliceDependencies(id, missionId, dependencyLists, "Slice not created.");
           sliceFolder = `${pad2(nn)}-${slug}`;
           sliceAbs = path.join(mission.absPath, "slices", sliceFolder);
-          if (fs.existsSync(sliceAbs)) {
-            throw new ScopeCliError({
-              fact: `Slice folder ${sliceAbs} already exists.`,
-              consequence: "Refusing to overwrite.",
-              action: "Pick a different slug, or rm -rf the existing folder first.",
-            });
+          try {
+            if (fs.existsSync(sliceAbs)) {
+              throw new ScopeCliError({
+                fact: `Slice folder ${sliceAbs} already exists.`,
+                consequence: "Refusing to overwrite.",
+                action: "Pick a different slug, or rm -rf the existing folder first.",
+              });
+            }
+            // Validate an explicit manifest before reserving an ordinal. The
+            // post-scaffold write re-plans from the latest manifest and disk.
+            planMissionMembershipAdd(
+              mission.absPath, `slices/${pad2(nn)}-${slug}/slice.yaml`,
+            );
+          } catch (error) {
+            // Another create can take the number after the count. Its folder or manifest
+            // entry is then in the way, which is no reason to refuse this one.
+            if (nextSliceNN(mission.absPath) === nn) throw error;
+            countAgain();
+            continue;
           }
-          // Validate an explicit manifest before reserving an ordinal. The
-          // post-scaffold write re-plans from the latest manifest and disk.
-          planMissionMembershipAdd(
-            mission.absPath, `slices/${pad2(nn)}-${slug}/slice.yaml`,
-          );
-          if (tryClaimSliceNN(mission.absPath, nn, `slices/${sliceFolder}/slice.yaml`)) break;
-          nn++;
-          id = sliceIdFromMission(missionId, nn);
+          if (tryClaimSliceNN(mission.absPath, nn, `slices/${sliceFolder}/slice.yaml`)
+            && !isSliceNNTaken(mission.absPath, nn)) break;
+          countAgain();
         }
         const createdDate = todayDateISO();
         const body = renderSliceTemplate(kind, {
@@ -548,7 +563,7 @@ function buildSliceCreateCommand(): Command {
           intent,
           depends_on: dependsOn,
         });
-        const proofBody = renderSliceProofTemplate({ id, title });
+        const proofBody = renderSliceProofTemplate({ id, title, slice: sliceFolder, mission: mission.name });
         const readmePath = path.join(sliceAbs, "SPEC.md");
         const proofPath = path.join(sliceAbs, "PROOF.md");
         let scaffoldCompleted = false;
@@ -1808,6 +1823,7 @@ function buildAuditCommand(): Command {
         const missionShadow = shadowedNodeFileFinding(missionDir, "mission");
         if (missionShadow) missionResult.findings.push(missionShadow);
         missionResult.findings.push(...capabilityDeltaExpiryFindings(missionDir));
+        missionResult.findings.push(...sharedSliceIdFindings(missionDir));
 
         const slicesDir = path.join(missionDir, "slices");
         const dogfoodEvidenceRoot = defaultDogfoodEvidenceRoot(missionsRoot);
@@ -2636,13 +2652,14 @@ function ensureCurrentSpec(dir: string, nodePath: string | null, fallbackName: s
 function ensureConventionFrontmatter(specPath: string, fallbackName: string): void {
   const content = fs.readFileSync(specPath, "utf8");
   const { frontmatter, body } = splitFrontmatter(content);
-  const h2Intent = /^## Intent\s*\n+([\s\S]*?)(?=\n## |$)/m.exec(body)?.[1]?.trim();
+  const h2Intent = /^## Intent[ \t]*\r?\n([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(body)?.[1]?.trim();
   const h1 = /^#\s+(.+)$/m.exec(body)?.[1]?.trim();
   const updates: Record<string, unknown> = {};
   if (!(typeof frontmatter.intent === "string" && frontmatter.intent.trim().length > 0)) {
     preserveMalformedFrontmatterValue(frontmatter, updates, "intent");
-    updates.intent = h2Intent && !/^\[.*\]$/.test(h2Intent)
-      ? h2Intent
+    // One line: the slice indexer reads every frontmatter line, indented ones too, as its own field.
+    updates.intent = h2Intent && !isPlaceholderOnlyBlock(h2Intent)
+      ? h2Intent.replace(/\s+/g, " ")
       : h1 ?? titleFromSlug(fallbackName.replace(/^\d+-/, ""));
   }
   if (!Array.isArray(frontmatter.depends_on)) {
@@ -2675,6 +2692,8 @@ function ensureSliceProofSurface(dir: string, rawId: unknown, fallbackName: stri
   fs.writeFileSync(proofPath, renderSliceProofTemplate({
     id: typeof rawId === "string" ? rawId : fallbackName,
     title: titleFromSlug(fallbackName.replace(/^\d+-/, "")),
+    slice: path.basename(dir),
+    mission: path.basename(path.dirname(path.dirname(dir))),
   }), "utf8");
 }
 
@@ -2882,6 +2901,30 @@ function sharedSliceNameFinding(missionsRoot: string, missionName: string, slice
     message: `Mission ${others.join(", ")} also ${others.length === 1 ? "has" : "have"} a slice named "${sliceName}". The slice list (GET /api/slices) and the routes that find a slice by name keep one slice per name, so all but one of these slices are hidden there.`,
     remediation: "Rename one of the slice folders so each slice name is unique across missions. Advisory only — nothing is blocked.",
   };
+}
+
+/**
+ * Advisory-only: slice folders of this mission (slices/ and closed/) that declare the same ID.
+ * Twin of the daemon's finding of the same name.
+ */
+function sharedSliceIdFindings(missionDir: string): Array<{
+  kind: "slice_id_shared"; severity: "low"; path: string; message: string; remediation: string;
+}> {
+  const refsById = new Map<string, string[]>();
+  for (const { id, absPath, name } of listSlices({ name: path.basename(missionDir), absPath: missionDir }, "all")) {
+    if (id === null) continue;
+    refsById.set(id, [...(refsById.get(id) ?? []), `${path.basename(path.dirname(absPath))}/${name}`]);
+  }
+  return [...refsById]
+    .filter(([, refs]) => refs.length > 1)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([id, refs]) => ({
+      kind: "slice_id_shared",
+      severity: "low",
+      path: missionDir,
+      message: `Slices ${refs.sort().join(", ")} share the ID "${id}".`,
+      remediation: "Give each slice its own ID by editing its frontmatter. Advisory only — nothing is changed or blocked.",
+    }));
 }
 
 /** Show the inherited workspace route because Commander lists a parent option only in the parent's help. */

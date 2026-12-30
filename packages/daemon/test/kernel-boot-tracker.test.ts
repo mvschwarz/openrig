@@ -240,6 +240,39 @@ describe("KernelBootTracker — bootstrap result transitions", () => {
     expect(status.detail).toBe("network blip");
     tracker.stop();
   });
+
+  // The line logged when the boot is fired always reads booting; the boot's own outcome is what the daemon log needs.
+  it("logs a failed boot with its reason, whether the bootstrap returned errors or threw", async () => {
+    // Each outcome is made when its boot starts, so a rejection is never left unobserved before the tracker takes it.
+    for (const [outcome, reason] of [
+      [() => Promise.resolve({ runId: "t", status: "failed", stages: [], errors: ["advisor.lead: duplicate session", "queue.worker: duplicate session"], warnings: [] }),
+        "advisor.lead: duplicate session; queue.worker: duplicate session"],
+      [() => Promise.reject(new Error("network blip")), "network blip"],
+    ] as const) {
+      const log = vi.fn();
+      const tracker = new KernelBootTracker({
+        eventBus: makeEventBus().bus, sessionRegistry: makeSessionRegistry({}), rigRepo: makeRigRepo([]), degradedTimeoutMs: 0, log,
+      });
+      tracker.startBooting("rig.yaml", outcome() as never);
+      await flush();
+      expect(log.mock.calls).toEqual([["error", `kernel-boot: tracker-state=bootstrap_failed: ${reason}`]]);
+      tracker.stop();
+    }
+  });
+
+  it("logs nothing for a boot that completes, and a log that throws never changes the state", async () => {
+    const quiet = vi.fn();
+    const ok = new KernelBootTracker({ eventBus: makeEventBus().bus, sessionRegistry: makeSessionRegistry({}), rigRepo: makeRigRepo([]),
+      degradedTimeoutMs: 0, log: quiet });
+    ok.startBooting("rig.yaml", Promise.resolve({ runId: "t", status: "ok", stages: [], errors: [], warnings: [] } as never));
+    await flush();
+    expect(quiet).not.toHaveBeenCalled();
+    const failing = new KernelBootTracker({ eventBus: makeEventBus().bus, sessionRegistry: makeSessionRegistry({}), rigRepo: makeRigRepo([]),
+      degradedTimeoutMs: 0, log: () => { throw new Error("log closed"); } });
+    failing.startBooting("rig.yaml", Promise.reject(new Error("network blip")));
+    await flush();
+    expect(failing.getStatus()).toMatchObject({ kernelState: "bootstrap_failed", detail: "network blip" });
+  });
 });
 
 describe("KernelBootTracker — degraded timer telemetry", () => {
@@ -264,6 +297,18 @@ describe("KernelBootTracker — degraded timer telemetry", () => {
     // Subsequent reads should not re-emit even if checkDegraded ran again
     await new Promise((r) => setTimeout(r, 30));
     expect(emitted.filter((e) => e.type === "kernel.agent.degraded")).toHaveLength(1);
+    tracker.stop();
+  });
+
+  it("logs, once, a boot that has no ready seat when the timer fires", async () => {
+    const log = vi.fn();
+    const tracker = new KernelBootTracker({
+      eventBus: makeEventBus().bus, sessionRegistry: makeSessionRegistry({}), rigRepo: makeRigRepo([]), degradedTimeoutMs: 10, log,
+    });
+    tracker.startBooting("rig.yaml", new Promise<never>(() => {}) as never);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(log.mock.calls).toEqual([["warn",
+      "kernel-boot: tracker-state=degraded: no kernel seat was ready 10 ms after the boot began. rig ps --nodes --rig kernel shows each seat."]]);
     tracker.stop();
   });
 

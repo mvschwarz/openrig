@@ -57,6 +57,9 @@ import {
 } from "./workflow-keepalive-arming.js";
 import { requiredLifecycleSteps } from "./lifecycle-obligations.js";
 import { shellQuote } from "../adapters/shell-quote.js";
+import * as path from "node:path";
+import { lstatSync, realpathSync } from "node:fs";
+import { readProofSubject, resolveProofScope, type ProofSubjectRead } from "./proof/judgments.js";
 
 const WORKFLOW_CONTEXT_SHORTCUT =
   "Context: this workflow packet is a shortcut, not the whole story; inspect additional project, mission, and receipt evidence before choosing an authored exit.";
@@ -192,6 +195,8 @@ export interface ProjectStepInput {
 }
 
 export interface ProjectStepResult {
+  /** Current advisory coverage of the closing step's opted-in subject; never persisted as a decision. */
+  proofSubject?: ProofSubjectRead;
   instance: WorkflowInstance;
   closurePriorPacketId: string;
   closureReason: WorkflowExitKind;
@@ -394,7 +399,7 @@ export class WorkflowProjector {
       }
     }
 
-    validateAcceptance(currentStep, input, instance);
+    const proofSubject = validateAcceptance(currentStep, input, instance, specRow.sourcePath);
 
     // A frontier packet an ordinary queue handoff already closed: the queue refuses closing it again, and its history
     // stays as recorded. The exit and next hop are still recorded on the workflow; only this row isn't written.
@@ -417,7 +422,7 @@ export class WorkflowProjector {
           { instanceId: instance.instanceId, currentPacketId: input.currentPacketId },
         );
       }
-      return this.projectDependencyGraph({
+      const result = await this.projectDependencyGraph({
         input,
         instance,
         spec,
@@ -427,6 +432,7 @@ export class WorkflowProjector {
         unansweredHumanGate,
         alreadyClosed,
       });
+      return { ...result, ...(proofSubject ? { proofSubject } : {}) };
     }
 
     // Determine next step (one-hop default; multi-hop is graduation).
@@ -480,6 +486,7 @@ export class WorkflowProjector {
           nextStepId: null,
           emittedEventTypes: [],
           absorbedReplay: true,
+          ...(proofSubject ? { proofSubject } : {}),
         };
       }
     }
@@ -1047,6 +1054,7 @@ export class WorkflowProjector {
       nextOwnerSession,
       nextStepId,
       emittedEventTypes: persistedEvents.map((e) => e.type),
+      ...(proofSubject ? { proofSubject } : {}),
       ...withAdvisories([
         unansweredHumanGate,
         alreadyClosed ? alreadyClosedNotice(input.currentPacketId, alreadyClosed, input.exit) : undefined,
@@ -1065,6 +1073,9 @@ export class WorkflowProjector {
     const recorded = readAlreadyClosedRecord(entry?.closureEvidence);
     if (!entry || !recorded || !sameIntent(recorded, input)) return null;
     const nextQitemId = recorded.next_qitem_ids[0] ?? null;
+    const specRow = this.specCache.getForInstance(instance);
+    const step = specRow?.spec.steps.find(candidate => candidate.id === entry.stepId);
+    const proofSubject = step && specRow ? readWorkflowProofSubject(step, instance, specRow.sourcePath) : undefined;
     return {
       instance,
       closurePriorPacketId: input.currentPacketId,
@@ -1078,6 +1089,7 @@ export class WorkflowProjector {
       nextStepIds: recorded.next_step_ids,
       emittedEventTypes: [],
       absorbedReplay: true,
+      ...(proofSubject ? { proofSubject } : {}),
       advisories: [alreadyClosedNotice(input.currentPacketId, recorded.state, input.exit)],
     };
   }
@@ -1406,6 +1418,8 @@ export class WorkflowProjector {
     this.eventBus.withNotifyEnvelope((register) => {
       const addEvent = (event: PersistedEvent): void => { emitted.push(event); register(event); };
       const ownerPlans = this.planSuccessors(instance, spec, nextSteps, input.nextOwnerSession);
+      // A waiting exit parks the packet in place only when it routes nowhere; a mapped waiting moves on to its target.
+      const parkedInPlace = effectiveExit === "waiting" && ownerPlans.length === 0;
 
       if (!alreadyClosed) {
         const closureOwner = ownerPlans.length === 1 ? ownerPlans[0]!.owner : null;
@@ -1452,7 +1466,7 @@ export class WorkflowProjector {
         addEvent(updated.persistedEvent);
       }
 
-      if (effectiveExit !== "waiting") {
+      if (!parkedInPlace) {
         this.instanceStore.removeFrontierBinding(instance.instanceId, input.currentPacketId);
         if (this.watchdogJobsRepo) {
           disarmWorkflowKeepalive(
@@ -1502,7 +1516,7 @@ export class WorkflowProjector {
       }
 
       const remainingFrontier = instance.currentFrontier.filter((packetId) => packetId !== input.currentPacketId);
-      const nextFrontier = effectiveExit === "waiting"
+      const nextFrontier = parkedInPlace
         ? [...remainingFrontier, input.currentPacketId]
         : [...remainingFrontier, ...createdPackets.map((packet) => packet.qitemId)];
       const unresolvedCount = this.instanceStore.listFailureOccurrences(instance.instanceId, "unresolved").length;
@@ -2186,8 +2200,10 @@ function validateAcceptance(
   step: WorkflowStepSpec,
   input: ProjectStepInput,
   instance: WorkflowInstance,
-): void {
-  if (!step.acceptance || input.exit === "waiting") return;
+  sourcePath: string,
+): ProofSubjectRead | undefined {
+  if (!step.acceptance) return;
+  if (input.exit === "waiting") return readWorkflowProofSubject(step, instance, sourcePath);
   const raw = input.closureEvidence?.acceptance;
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new WorkflowProjectorError(
@@ -2214,4 +2230,43 @@ function validateAcceptance(
       { instanceId: instance.instanceId, stepId: step.id, mismatches },
     );
   }
+  return readWorkflowProofSubject(step, instance, sourcePath);
+}
+
+/** The instance's slice binding wins. Only unbound steps use the authored scope; failure is advisory unknown. */
+export function readWorkflowProofSubject(step: WorkflowStepSpec, instance: WorkflowInstance, sourcePath: string): ProofSubjectRead | undefined {
+  const subject = step.acceptance?.proof_subject;
+  if (!subject) return undefined;
+  let ref = typeof subject.ref === "string" ? subject.ref : "";
+  let scope: string | null = null;
+  const unknown = (reason: string): ProofSubjectRead => ({ ref, scope, state: "unknown", reason, judgment: null });
+  try {
+    if (!ref.trim()) return unknown("No resolvable subject file ref is recorded");
+    ref = path.resolve(path.dirname(sourcePath), ref);
+    const slices = instance.scope?.stepSlices;
+    if (slices && Object.hasOwn(slices, step.id)) {
+      const sources: unknown = instance.lifecycleBinding?.sources;
+      const members = Array.isArray(sources) ? sources.filter((s: unknown): s is { kind: "slice"; path: string } =>
+        s !== null && typeof s === "object" && "kind" in s && s.kind === "slice" && "path" in s && typeof s.path === "string" && path.isAbsolute(s.path)) : [];
+      const manifests = [...new Set(members.map(s => path.dirname(s.path)).filter(dir => path.basename(dir) === slices[step.id]))]
+        .map(dir => path.join(dir, "slice.yaml"));
+      if (manifests.length !== 1) return unknown("The mapped slice has no unique recorded member path");
+      const manifest = manifests[0]!;
+      scope = path.dirname(manifest);
+      const mission = Array.isArray(sources) ? sources.find((s: unknown): s is { kind: "mission"; path: string } =>
+        s !== null && typeof s === "object" && "kind" in s && s.kind === "mission" && "path" in s && typeof s.path === "string" && path.isAbsolute(s.path)) : undefined;
+      if (!mission) return unknown("The mapped slice has no recorded mission source");
+      const missionDir = path.dirname(mission.path), relative = path.relative(missionDir, scope);
+      if (path.isAbsolute(relative) || relative === ".." || relative.startsWith(".." + path.sep))
+        return unknown("The mapped slice is outside its recorded mission");
+      // Reuse the proof resolver's real-path containment check before reading the bound slice's ledger.
+      if (resolveProofScope(missionDir, scope) !== scope)
+        return unknown("The mapped slice no longer has its recorded path");
+      const currentManifest = path.join(scope, "slice.yaml");
+      if (lstatSync(currentManifest).isSymbolicLink() || realpathSync(currentManifest) !== manifest)
+        return unknown("The mapped slice manifest no longer has its recorded path");
+    } else if (subject.scope) scope = path.resolve(path.dirname(sourcePath), subject.scope);
+    else return unknown("No slice binding or explicit proof subject scope is recorded");
+    return readProofSubject(scope, ref);
+  } catch { return unknown("Subject ref or selected slice judgments cannot be read"); }
 }
