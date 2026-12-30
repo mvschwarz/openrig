@@ -214,6 +214,25 @@ rig network unenroll <network>
   binding with the same remedy.
 - To join that network again, enroll with a new code from its page.
 
+### Invite a person to the network
+
+```bash
+rig network invite "<their name>" [--agent <kind>] [--network <network>] [--id <invitation-id>]
+```
+
+`invite` asks the account for an invitation to this computer's network, from the person who enrolled it, and prints a link.
+- OpenRig never mails it: give the person the link yourself. Opening it accepts nothing. They sign in, see what joining
+  means, and choose Join, which makes them a member of the network.
+- `--agent` names the agent they'll bring: `claude`, `chatgpt`, `gemini`, `grok`, `mistral`, `claude-code` or `codex`.
+  After joining, they go straight to connecting it.
+- The link works once and lasts 7 days. Cancel or resend it on the network's People page.
+- `--id` is your own id for the invitation. The same id gives the same link again. Left out, `invite` makes a new one
+  and prints it, also when the request fails, in a command that asks for the same invitation again. An id whose
+  invitation was used, cancelled or has expired says so, and gives no link.
+- The account refuses an invitation when the person who enrolled this computer is no longer in the network, or when
+  the network already has 25 invitations waiting. It says which.
+- With several enrollments, `--network` chooses one, as for `connect`.
+
 ## Connect with a hub URL and a token
 
 ```bash
@@ -222,6 +241,17 @@ rig network connect <seat> --hub <url> --as <pod-seat@rig@location> --token-file
 
 - `--as` is the address the hub assigned the participant, and the token file holds its bearer. It must be the seat's
   own name at this machine's id; any other address is refused, with the one it should be.
+- `connect` checks the URL as the binding does first: plain http without `--allow-http` is refused before anything is
+  sent, so the token never goes to it. Then it contacts the hub once and saves the binding, whatever that contact found.
+  When the contact didn't go as a hub's does, `connect` says the binding is saved but not connected, and gives the exact
+  problem:
+  - the hub couldn't be reached right then, answered with a server error, or asked to wait (408 or 429). The connector
+    keeps trying.
+  - the answer wasn't a hub's first answer: a redirect, a 4xx other than 408 or 429, an answer without MCP (a web page,
+    say), an MCP error (which `connect` quotes), or no `rig_team`. Check the URL with whoever runs the network.
+  - the hub refused the token. Ask for a new one.
+  To correct a wrong URL or token, run `rig network disconnect <seat>` and connect again. `rig network status` shows
+  whether the binding connects.
 - The binding waits for the hub's ids (see Addresses and connections) until the connector's first pass reads them.
 - The binding follows the seat's node, so a relaunched seat keeps it. A rename in the rig spec makes a new node, so a
   new seat with no binding.
