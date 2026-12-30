@@ -62,7 +62,8 @@ describe("S03 policy permissions compatibility", () => {
     let help = "";
     command.configureOutput({ writeOut: text => { help += text; }, getOutHelpWidth: () => 10_000 });
     command.outputHelp();
-    expect(help).toContain("doesn't load a server with one of these names");
+    expect(help).toContain("OpenRig passes these names to Claude Code as deniedMcpServers");
+    expect(help).not.toContain("doesn't load");
     expect(help).toContain('--denied-mcp-servers takes server names, each quoted if it has spaces, such as "claude.ai Slack". --clear-denied-mcp-servers stops OpenRig passing a list. In-place restart --keep-conversation keeps the list the running process was launched with.');
     for (const gone of ["1 to 100", "case-sensitively", "unknown name", "denies in your user", "never connects", "claude.ai Gmail"]) expect(help).not.toContain(gone);
   });

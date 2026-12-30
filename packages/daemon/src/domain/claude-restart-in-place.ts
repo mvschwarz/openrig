@@ -410,7 +410,9 @@ export class ClaudeInPlaceRestart {
     const built = await this.deps.claude.buildRestartCommand({ ...binding, cwd: observed.relaunchCwd }, { resumeToken: launch.resumeToken, executable: launch.executable,
       args: observed.relaunchArgs, liveArgs: observed.liveArgs, configDir: observed.configDir,
       ...(Object.keys(observed.mcpEnv).length ? { mcpEnv: observed.mcpEnv } : {}), ...(observed.launchShell ? { launchShell: observed.launchShell } : {}),
-      appliedDeniedMcpServers: new AppliedLaunchObservationStore(this.deps.db).readCurrent(target.seat.nodeId)?.claudeDeniedMcpServers });
+      // An unknown generation has no record of its own: the newest one is the previous occupant's.
+      appliedDeniedMcpServers: this.deps.sessionRegistry.isOccupantGenerationUnknown(target.seat.nodeId) ? undefined
+        : new AppliedLaunchObservationStore(this.deps.db).readCurrent(target.seat.nodeId)?.claudeDeniedMcpServers });
     if (!built.ok) {
       return { ...report, outcome: "not_started", message: `Nothing was stopped: the restart command couldn't be built: ${built.error}` };
     }

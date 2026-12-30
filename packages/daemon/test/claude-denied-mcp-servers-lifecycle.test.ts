@@ -125,7 +125,8 @@ describe("saved denied MCP server names", () => {
       { status: { permissions: { account: { controls: string[] } } } }).status.permissions.account.controls.filter(line => line.includes("denied-mcp-servers"));
     const set = expect.stringContaining("rig seat set-permissions dev-claude@deny-test --denied-mcp-servers <names...>");
     expect(controls()).toEqual([set]);
-    expect(controls()[0]).toContain("this seat doesn't load a server with one of these names");
+    expect(controls()[0]).toContain("OpenRig passes these names to Claude Code as deniedMcpServers");
+    expect(controls()[0]).not.toContain("doesn't load");
     await f.update(names);
     expect(controls()).toEqual([set, expect.stringContaining("rig seat set-permissions dev-claude@deny-test --clear-denied-mcp-servers")]);
   });
@@ -496,6 +497,35 @@ describe("saved denied MCP server names", () => {
       expect(given(f)).toEqual(launched);
       expect(f.stored()).toBe(JSON.stringify(changed));
       expect(retryWarnings(await response.json() as never)).toEqual(warnings);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it.each(["attention", "failed readiness"])("a retry that ends in %s still says the saved list can't be read", async failure => {
+    try {
+      const f = await failedFirstStart(names);
+      f.db.prepare("UPDATE nodes SET claude_denied_mcp_servers_json='broken' WHERE logical_id = 'dev.impl'").run();
+      // As the real adapter does: an unreadable saved list is one of the launch's own warnings.
+      f.launchHarness.mockImplementationOnce(async binding => {
+        const warnings = [(binding as { claudeDeniedMcpServers: { unreadable: string } }).claudeDeniedMcpServers.unreadable];
+        if (failure === "attention") return { ok: false, recovery: "attention_required", error: "harness needs a person", warnings } as never;
+        if (failure === "failed launch") return { ok: false, error: "no binary", warnings } as never;
+        return { ok: true as const, warnings };
+      });
+      if (failure === "failed readiness") f.adapter.checkReady = async () => { throw new Error("pane gone"); };
+      const body = await (await f.retry(names)).json() as { ok: boolean; message?: string };
+      expect(body.ok).toBe(false);
+      expect(body.message).toContain({ attention: "harness needs a person", "failed readiness": "Readiness check error: pane gone" }[failure]);
+      expect(body.message).toContain("the saved claude_denied_mcp_servers can't be read");
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("says nothing about the saved list when the launch itself fails", async () => {
+    try {
+      const f = await failedFirstStart(names);
+      f.db.prepare("UPDATE nodes SET claude_denied_mcp_servers_json='broken' WHERE logical_id = 'dev.impl'").run();
+      f.launchHarness.mockResolvedValueOnce({ ok: false, error: "no binary" } as never);
+      const body = await (await f.retry(names)).json() as { message?: string };
+      expect(body.message).toBe("Harness launch failed: no binary");
     } finally { vi.unstubAllEnvs(); }
   });
 

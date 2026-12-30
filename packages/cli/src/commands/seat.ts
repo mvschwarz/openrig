@@ -1422,7 +1422,7 @@ identity remains unverified; a version number alone cannot clear it.
     .option("--rules <file>", "JSON allow/ask/deny lists for this Claude seat; replaces its recorded rules without changing its mode")
     .option("--auto-mode <file>", "JSON Claude autoMode block for this seat; replaces its recorded block without changing its mode")
     .option("--clear-auto-mode", "Clear this Claude seat's recorded autoMode block")
-    .option("--denied-mcp-servers <names...>", "This Claude seat doesn't load a server with one of these names; replaces its recorded list without changing its mode")
+    .option("--denied-mcp-servers <names...>", "OpenRig passes these names to Claude Code as deniedMcpServers for this Claude seat; replaces its recorded list without changing its mode")
     .option("--clear-denied-mcp-servers", "Clear this Claude seat's recorded denied MCP server list")
     .option("--codex-permissions <file>", "JSON sandbox/approval envelope, or filesystem policy, for this Codex seat; replaces its recorded mode")
     .option("--codex-profile <name>", "Codex config profile for this seat, or inherit to clear it; approval stays with the envelope or session")

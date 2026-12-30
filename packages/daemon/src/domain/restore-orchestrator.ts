@@ -2326,7 +2326,8 @@ export class RestoreOrchestrator {
         ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}) });
       if (!current || current.process.pid !== native.process.pid || current.process.startedAt !== native.process.startedAt) return undefined;
       // Read before the old Claude is stopped: its occupant's record says which deny list OpenRig sent it.
-      const applied = nodeId ? this.appliedLaunchStore.readCurrent(nodeId)?.claudeDeniedMcpServers : undefined;
+      // An unknown generation has no record of its own: the newest one is the previous occupant's.
+      const applied = nodeId && !this.sessionRegistry.isOccupantGenerationUnknown(nodeId) ? this.appliedLaunchStore.readCurrent(nodeId)?.claudeDeniedMcpServers : undefined;
       return { executable: selected, launch: applied === undefined ? launch : { ...launch, appliedDeniedMcpServers: applied },
         ...(launcher ? { launcher } : {}) };
     } catch { return undefined; }

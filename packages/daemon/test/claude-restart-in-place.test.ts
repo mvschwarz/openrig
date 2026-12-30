@@ -532,6 +532,23 @@ describe("rig seat restart --keep-conversation, Claude: the plan", () => {
     expect(w.builds).toEqual([expect.objectContaining({ appliedDeniedMcpServers: ["claude-in-chrome", "serena"] })]);
   });
 
+  it("gives the builder no record while the current occupant's generation is unknown", async () => {
+    const w = world();
+    const previous = w.sessionRegistry.currentOccupantTenure(w.node.id)!.generationUuid;
+    new AppliedLaunchObservationStore(w.db).recordGeneration(previous,
+      { ...observeClaudePermission("--permission-mode auto"), claudeDeniedMcpServers: ["github"] });
+    // The current occupant registers, and writing its tenure fails.
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(w.sessionRegistry, "mintOccupantTenure").mockImplementationOnce(() => { throw new Error("ledger write failed"); });
+    const current = w.sessionRegistry.registerSession(w.node.id, SEAT);
+    w.sessionRegistry.updateStatus(current.id, "running");
+    w.sessionRegistry.updateResumeToken(current.id, "claude_id", TOKEN, "scrape");
+    expect(w.sessionRegistry.isOccupantGenerationUnknown(w.node.id)).toBe(true);
+    const result = await planThenRun(w);
+    expect(result, JSON.stringify(result)).toMatchObject({ outcome: "restarted" });
+    expect(w.builds[0]!.appliedDeniedMcpServers).toBeUndefined();
+  });
+
   it("creates no observation when the restart launches without a prior record", async () => {
     const decision = { decision: "kept_custom", layer: "local", collectorAdded: false } as const;
     const w = world({ statusLineDecision: decision });

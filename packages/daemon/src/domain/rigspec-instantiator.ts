@@ -1592,7 +1592,9 @@ export class PodRigInstantiator {
     if (result.status !== "launched") {
       // The CLI prints only the message of a refusal, so a harness that did launch is reported there.
       const message = result.error ?? "First-start retry did not reach readiness.";
-      return { ok: false, code: result.code ?? result.status, message: deniedNotice ? `${message} ${deniedNotice}` : message,
+      // An unreadable list is a launch warning, which a refusal doesn't carry, so the message says it.
+      const said = deniedNotice ?? (launched && !Array.isArray(launched) ? launched.unreadable : undefined);
+      return { ok: false, code: result.code ?? result.status, message: said ? `${message} ${said}` : message,
         ...(result.retryable !== undefined ? { retryable: result.retryable } : {}),
         ...(result.processLimits ? { processLimits: result.processLimits } : {}) };
     }
