@@ -27,7 +27,7 @@ import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamable
 import { connectMcpHub, HubError, hubAttachments, hubFailure, parseHubToolResult, readHubPolicy, type HubAttachment, type HubCloseResult, type HubConnect, type HubItem, type HubSession } from "../src/domain/network/hub-client.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { networkRoutes } from "../src/routes/network.js";
-import { checkNetworkInbound, NetworkConnectorService, networkBindingsReadyAfter, networkClosedElsewhere, networkLocalItemId, runNetworkBindingPass, NOT_WOKEN_NOTE, type NetworkConnectorDeps } from "../src/domain/network/network-connector.js";
+import { checkNetworkInbound, closedOnHubWords, NetworkConnectorService, networkBindingsReadyAfter, networkClosedElsewhere, networkLocalItemId, runNetworkBindingPass, NOT_WOKEN_NOTE, type NetworkConnectorDeps } from "../src/domain/network/network-connector.js";
 import { listNetworkPeers, networkHubRequestId, networkRequestBlocker, noteEndedBindingRequests, originateNetworkRequest } from "../src/domain/network/network-requests.js";
 import { currentNetworkInstructions, GUIDANCE_RECHECK_MS, NETWORK_INSTRUCTIONS_TAG, networkInstructionsState } from "../src/domain/network/network-instructions.js";
 import { runQueueRetentionSweep } from "../src/domain/queue-retention.js";
@@ -2598,6 +2598,219 @@ describe("network connector", () => {
     await pass(b.id);
     expect(hub.items.get("hub-late")!.notes).toEqual([closeNote]);
     expect(hub.closes).toBe(1);
+  });
+
+  describe("work whose hub item closed on the hub first (its sender canceled it, or the network closed it) ends here too", () => {
+    const HUB_CLOSE = "Closed: its sender withdrew it.";
+    const closeOnHub = (id: string) => Object.assign(hub.items.get(id)!, { state: "done", closureReason: "canceled", resolution: HUB_CLOSE });
+
+    it("pending here: closed as canceled with the hub's words, its receipt settled as closed on the hub, and nothing written to the hub", async () => {
+      const b = bind();
+      hub.add("hub-gone");
+      await pass(b.id);
+      const local = runs("hub-gone")[0]!;
+      closeOnHub("hub-gone");
+      const before = hub.closes;
+      const r = await pass(b.id);
+      expect(r).toMatchObject({ closedOnHub: 1 });
+      expect(repo.getById(local.qitemId)).toMatchObject({ state: "done", closureReason: "canceled", resolution: closedOnHubWords(HUB_CLOSE) });
+      expect(closedOnHubWords(HUB_CLOSE)).toBe(`Closed on the network before it was answered (${HUB_CLOSE}). Nothing sent for it now reaches the requester.`);
+      expect(networkClosedElsewhere(db, b.id)).toEqual([{ hubItem: "hub-gone", localItem: local.qitemId, note: closedOnHubWords(HUB_CLOSE) }]);
+      expect(hub.closes).toBe(before);
+      await pass(b.id);
+      expect(hub.closes).toBe(before);
+    });
+
+    it("claimed and being worked here: the same, so the seat's answer doesn't go into nothing", async () => {
+      const b = bind();
+      hub.add("hub-gone-claimed");
+      await pass(b.id);
+      const local = runs("hub-gone-claimed")[0]!;
+      repo.claim({ qitemId: local.qitemId, destinationSession: "dev-impl@lab" });
+      await pass(b.id);
+      closeOnHub("hub-gone-claimed");
+      await pass(b.id);
+      expect(repo.getById(local.qitemId)).toMatchObject({ state: "done", closureReason: "canceled" });
+    });
+
+    it("the seat answering while the hub item is read keeps its answer, and the pass goes on", async () => {
+      const b = bind();
+      hub.add("hub-gone-answered");
+      await pass(b.id);
+      const local = runs("hub-gone-answered")[0]!;
+      repo.claim({ qitemId: local.qitemId, destinationSession: "dev-impl@lab" });
+      await pass(b.id);
+      closeOnHub("hub-gone-answered");
+      let once = true;
+      hub.duringShow = (id: string) => {
+        if (!once || id !== "hub-gone-answered") return;
+        once = false;
+        repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "the seat's answer" });
+      };
+      const r = await pass(b.id);
+      expect(r.error).toBeUndefined();
+      expect(repo.getById(local.qitemId)).toMatchObject({ state: "done", closureReason: "no-follow-on", resolution: "the seat's answer" });
+      hub.duringShow = null;
+    });
+
+    it("at most 20 hub reads a pass: the rest end on the next pass", async () => {
+      const b = bind();
+      for (let i = 0; i < 21; i++) hub.add(`hub-many-${i}`);
+      await pass(b.id);
+      for (let i = 0; i < 21; i++) closeOnHub(`hub-many-${i}`);
+      expect(await pass(b.id)).toMatchObject({ closedOnHub: 20 });
+      expect(await pass(b.id)).toMatchObject({ closedOnHub: 1 });
+    });
+
+    it("the 20 reads take turns: a later candidate is read on the next pass even while the first 20 stay open on the hub", async () => {
+      const b = bind();
+      for (let i = 0; i < 21; i++) hub.add(`hub-turn-${i}`);
+      await pass(b.id);
+      // Open on the hub but no longer listed as held here (blocked, with no requester questions): each is a candidate every pass.
+      for (let i = 0; i < 21; i++) hub.items.get(`hub-turn-${i}`)!.state = "blocked";
+      const shows: string[] = [];
+      hub.duringShow = (id: string) => { shows.push(id); };
+      expect(await pass(b.id)).toMatchObject({ closedOnHub: 0 });
+      expect(shows).toHaveLength(20);
+      // The one candidate the capped pass didn't read is closed on the hub now: the next pass starts after the last one read, so it's read.
+      const left = [...Array(21).keys()].map((i) => `hub-turn-${i}`).find((id) => !shows.includes(id))!;
+      closeOnHub(left);
+      shows.length = 0;
+      expect(await pass(b.id)).toMatchObject({ closedOnHub: 1 });
+      expect(shows[0]).toBe(left);
+      expect(repo.getById(runs(left)[0]!.qitemId)).toMatchObject({ state: "done", closureReason: "canceled" });
+      hub.duringShow = null;
+    });
+
+    it("a local item changed while its hub item was read, even back to the same state, is left alone (a close and a reopen)", async () => {
+      const b = bind();
+      hub.add("hub-gone-touched");
+      await pass(b.id);
+      const local = runs("hub-gone-touched")[0]!;
+      closeOnHub("hub-gone-touched");
+      let once = true;
+      hub.duringShow = (id: string) => {
+        if (!once || id !== "hub-gone-touched") return;
+        once = false;
+        // A change that leaves the state as it was read: a state check alone would cancel it.
+        repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", transitionNote: "the seat touched it" });
+      };
+      expect(await pass(b.id)).toMatchObject({ closedOnHub: 0 });
+      expect(repo.getById(local.qitemId)!.state).toBe("pending");
+      hub.duringShow = null;
+      // The next pass reads it as it is now, and ends it.
+      expect(await pass(b.id)).toMatchObject({ closedOnHub: 1 });
+    });
+
+    it("work this pass just took isn't read again by the closed-work check in the same pass", async () => {
+      const b = bind();
+      hub.add("hub-just-taken");
+      const shows: string[] = [];
+      hub.duringShow = (id: string) => { shows.push(id); };
+      await pass(b.id);
+      expect(runs("hub-just-taken")).toHaveLength(1);
+      // One read, the take's own: without the held set, the closed-work check read it a second time.
+      expect(shows.filter((id) => id === "hub-just-taken")).toHaveLength(1);
+      hub.duringShow = null;
+    });
+
+    it("an item ended before a later read throws stays counted in the pass's result", async () => {
+      const b = bind();
+      hub.add("hub-end-a");
+      hub.add("hub-end-b");
+      await pass(b.id);
+      closeOnHub("hub-end-a");
+      closeOnHub("hub-end-b");
+      let shown = 0;
+      hub.duringShow = (id: string) => {
+        if (!id.startsWith("hub-end-")) return;
+        if (++shown === 2) {
+          bindings.rotateCredential(b.id, { expectedRevision: bindings.get(b.id)!.credentialRevision ?? 0, token: "tok-3" });
+          throw new HubError("unavailable", "The hub couldn't be reached: reset");
+        }
+      };
+      const r = await pass(b.id);
+      expect(r).toMatchObject({ error: "credential_changed", closedOnHub: 1 });
+      hub.duringShow = null;
+    });
+
+    it("a credential changed during the hub read: the local work and its receipt stay for a pass on the current one", async () => {
+      const b = bind();
+      hub.add("hub-gone-rotated");
+      await pass(b.id);
+      const local = runs("hub-gone-rotated")[0]!;
+      closeOnHub("hub-gone-rotated");
+      hub.duringShow = (id: string) => {
+        if (id === "hub-gone-rotated") bindings.rotateCredential(b.id, { expectedRevision: bindings.get(b.id)!.credentialRevision ?? 0, token: "tok-2" });
+      };
+      const r = await pass(b.id);
+      expect(r).toMatchObject({ error: "credential_changed" });
+      expect(r.closedOnHub ?? 0).toBe(0);
+      expect(repo.getById(local.qitemId)!.state).toBe("pending");
+      expect(networkClosedElsewhere(db, b.id)).toEqual([]);
+      hub.duringShow = null;
+      expect(await pass(b.id)).toMatchObject({ closedOnHub: 1 });
+      expect(repo.getById(local.qitemId)).toMatchObject({ state: "done", closureReason: "canceled" });
+    });
+
+    it("slow closure reads never take intake's share: new work is taken in the same pass, and the reads stop at their own share", async () => {
+      const b = bind();
+      for (let i = 0; i < 20; i++) hub.add(`hub-slow-${i}`);
+      await pass(b.id);
+      for (let i = 0; i < 20; i++) hub.items.get(`hub-slow-${i}`)!.state = "blocked";
+      hub.add("hub-new-work");
+      hub.duringShow = () => new Promise((resolve) => setTimeout(resolve, 40));
+      const r = await runNetworkBindingPass({ ...deps, passTimeoutMs: 1000 }, bindings.get(b.id)!);
+      expect(r.error).toBeUndefined();
+      expect(runs("hub-new-work")).toHaveLength(1);
+      hub.duringShow = null;
+    });
+
+    it("a hub read that fails after the closure share is skipped, as before: the pass still reports what finished here", async () => {
+      const b = bind();
+      for (let i = 0; i < 20; i++) hub.add(`hub-late-${i}`);
+      hub.add("hub-finished");
+      await pass(b.id);
+      const finished = runs("hub-finished")[0]!;
+      repo.claim({ qitemId: finished.qitemId, destinationSession: "dev-impl@lab" });
+      await repo.update({ qitemId: finished.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Finished here." });
+      for (let i = 0; i < 20; i++) hub.items.get(`hub-late-${i}`)!.state = "blocked";
+      // Each closure read takes 100 ms on the pass's own clock (its wall clock, deps.now, which it counts too: no real waiting, so the
+      // timing holds on a busy machine). The first read to end past the closure share (65% of the 1 s pass) fails as a transient hub error.
+      let t = Date.now();
+      const clock = () => new Date(t), started = t;
+      let failed = false;
+      hub.duringShow = async (id: string) => {
+        if (!id.startsWith("hub-late-")) return;
+        t += 100;
+        if (!failed && t - started > 650) { failed = true; throw new HubError("unavailable", "The hub couldn't be reached: socket hang up"); }
+      };
+      const r = await runNetworkBindingPass({ ...deps, now: clock, passTimeoutMs: 1000 }, bindings.get(b.id)!);
+      hub.duringShow = null;
+      expect(failed).toBe(true);
+      expect(r.error).toBeUndefined();
+      expect(hub.items.get("hub-finished")).toMatchObject({ state: "done", resolution: "Finished here." });
+    });
+
+    it("an item still held on the hub is never read for it, and a failed read changes nothing", async () => {
+      const b = bind();
+      hub.add("hub-held-still");
+      await pass(b.id);
+      const local = runs("hub-held-still")[0]!;
+      const shows: string[] = [];
+      hub.duringShow = (id: string) => { shows.push(id); };
+      await pass(b.id);
+      expect(shows).not.toContain("hub-held-still");
+      expect(repo.getById(local.qitemId)!.state).toBe("pending");
+      // The hub item is no longer listed as held, but its read fails: the local work stays as it is.
+      hub.items.get("hub-held-still")!.state = "done";
+      hub.duringShow = () => { throw new HubError("unavailable", "The hub couldn't be reached: socket hang up"); };
+      await pass(b.id);
+      expect(repo.getById(local.qitemId)!.state).toBe("pending");
+      hub.duringShow = null;
+      await pass(b.id);
+      expect(repo.getById(local.qitemId)!.state).toBe("done");
+    });
   });
 
   it("an item picked up here before its queued note went out gets the pickup note, never \"Not picked up yet\"", async () => {
