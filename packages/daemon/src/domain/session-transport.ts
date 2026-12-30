@@ -215,6 +215,9 @@ const PERMISSION_PROMPT_PATTERNS = [
 const CLAUDE_PERMISSION_FOOTER = /^(?:Esc to cancel · Tab to amend|Tab to amend · (?:[^·]+ · )*Esc to cancel)$/;
 // The divider OpenRig draws under a seat's pane, with the seat's name.
 const NAMED_SEAT_DIVIDER = /^─{3,} \S+ ─$/;
+/** Claude Code 2.1.358's key-hint row under its held-message choices ("ctrl+x a to always deliver › · esc to cancel"): a row
+ *  whose last item is exactly "esc to cancel". */
+const CLAUDE_HELD_MESSAGE_HINT = /^(?:\S.* · )?esc to cancel$/;
 
 // OPR.0.4.1.10 — how many trailing non-blank lines to scan for an interactive-prompt SIGNATURE (the
 // numbered selector / permission question). Wider than the generic activity window (8) because a real
@@ -371,7 +374,8 @@ function findCurrentPiDialog(paneContent: string): string | null {
 function currentClaudeHeldMessage(lines: string[]): boolean {
   let end = lines.length - 1;
   if (NAMED_SEAT_DIVIDER.test(lines[end] ?? "")) end--;
-  if (CLAUDE_MODE_FOOTER.test(lines[end] ?? "")) end--;
+  // Below the choices: the mode bar, or (on 2.1.358, where the question replaces the input area) its key-hint row.
+  if (CLAUDE_MODE_FOOTER.test(lines[end] ?? "") || CLAUDE_HELD_MESSAGE_HINT.test(lines[end] ?? "")) end--;
   const deny = lines[end - 1] ?? "";
   const deliver = lines[end] ?? "";
   return /^(?:❯ )?Deny(?: — drop it and tell the sender it was declined)?$/.test(deny)

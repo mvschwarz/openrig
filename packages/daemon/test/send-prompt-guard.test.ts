@@ -6,6 +6,7 @@
 // fallback (Codex's sole prompt guard — exact render from qa-codex-approval-render-research-20260627).
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import type Database from "better-sqlite3";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -724,6 +725,25 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
     expect(classifyPaneActivity(idle, { runtime: "claude-code" }).state).toBe("agent_idle");
     expect(classifyPaneActivity(heldMessage.replace("❯ ", "  "), { runtime: "claude-code" }).state).not.toBe("attention");
     expect(classifyPaneActivity(heldMessage, { runtime: "codex" }).state).not.toBe("attention");
+  });
+
+  // A real held-message question from Claude Code 2.1.358 at 80 columns (socket path and pid replaced): the question replaces
+  // the input area, and a key-hint row ending "esc to cancel" sits under the choices. A send to it is refused, with nothing typed.
+  const realHeld = readFileSync(join(import.meta.dirname, "fixtures/held-message/claude-2.1.358-80col.txt"), "utf8");
+  it("refuses a send at a real held message question drawn by Claude Code 2.1.358, with its key-hint row", async () => {
+    expect(classifyPaneActivity(realHeld, { runtime: "claude-code" })).toMatchObject({ state: "attention", reason: "permission_prompt" });
+    const { sendText, sendKeys } = spies();
+    const transport = makeTransport(mockTmux({ capturePaneContent: async () => realHeld, sendText, sendKeys }));
+    expect(await transport.send("dev-impl@my-rig", "Status update")).toMatchObject({ ok: false, reason: "target_needs_input" });
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
+  it("allows only that hint row under the choices: a row that only mentions cancelling isn't it", () => {
+    const deliverFocused = realHeld.replace(" ❯ Deny", "   Deny").replace("   Deliver this message to Claude", " ❯ Deliver this message to Claude");
+    expect(classifyPaneActivity(deliverFocused, { runtime: "claude-code" })).toMatchObject({ state: "attention", reason: "permission_prompt" });
+    const other = realHeld.replace("ctrl+x a to always deliver › · esc to cancel", "press esc to cancel the build");
+    expect(classifyPaneActivity(other, { runtime: "claude-code" }).reason).not.toBe("permission_prompt");
   });
 
   // K-3 (footgun separation): --force does NOT bypass the prompt guard.
