@@ -533,9 +533,10 @@ describe("rig daemon startup off, on Linux", () => {
     world.err.length = 0;
     expect(await turnStartupOff(world.ctx)).toBe(false);
     expect(world.err).toHaveLength(1);
+    const unit = world.unit.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     expect(world.err[0]).toMatch(new RegExp(`^Nothing changed: whether a systemd user unit starts this home's daemon couldn't be read \\(.+\\)\\. `
-      + `Startup wasn't turned off: the systemd user unit ${world.unit.replace(/[.]/g, "\\.")} and any daemon running now are as they were\\. `
-      + `rig daemon status shows the same read; systemctl --user show ${world.unit.replace(/[.]/g, "\\.")} shows what the manager has for it\\. `
+      + `Startup wasn't turned off: the systemd user unit ${unit} and any daemon running now are as they were\\. `
+      + `rig daemon status shows the same read; systemctl --user show ${unit} shows what the manager has for it\\. `
       + `Once that answers, run rig daemon startup off again\\.$`));
     expect(world.out).toEqual([]);
     expect(world.files.has(world.unitPath)).toBe(true);
