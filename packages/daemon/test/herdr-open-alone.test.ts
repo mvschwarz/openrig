@@ -93,6 +93,8 @@ describe("an agent's own Open in Herdr", () => {
     const h = fakeHerdr();
     const res = await service(h.transport).openView({ provider: "herdr", view: `rig:${RIG}`, focusSeat: "check-a2@team", alone: true });
     expect(res).toMatchObject({ ok: true, opened: ["check-a2@team"], pages: 1 });
+    // Opened now, not found: no focusedSeat, which Studio reads as "was already open".
+    expect(res.focusedSeat).toBeUndefined();
     const applies = h.requests.filter((r) => r.method === "layout.apply");
     expect(applies).toHaveLength(1);
     expect(leafLabels(applies[0]!.params["root"])).toEqual(["check.a2"]);
@@ -110,6 +112,16 @@ describe("an agent's own Open in Herdr", () => {
     expect(res).toMatchObject({ ok: false, code: "seat_not_found" });
     expect(methods(h.requests)).not.toContain("workspace.create");
   });
+});
+
+it("its own space is named by the rig's name, not its id", async () => {
+  const h = fakeHerdr();
+  const named = service(h.transport);
+  (named as any).deps.listRigSeats = (r: string) => (r === "01RIGID" || r === RIG ? rows : null);
+  (named as any).resolveRigIdentity = async () => ({ id: "01RIGID", name: RIG });
+  const res = await named.openView({ provider: "herdr", view: "rig:01RIGID", focusSeat: "check-a2@team", alone: true });
+  expect(res).toMatchObject({ ok: true, opened: ["check-a2@team"] });
+  expect(h.workspaces.map((w) => w.label)).toEqual([`seat:${RIG}/check.a2`]);
 });
 
 describe("a rig's Open in Herdr", () => {

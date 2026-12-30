@@ -541,7 +541,11 @@ export class TerminalService {
       const rigId = composedView.id.slice("rig:".length);
       const logicalId = ((await this.deps.listRigSeats(rigId)) ?? []).find((row) => row.canonicalSessionName === seat)?.logicalId;
       if (!logicalId) return errorResult(providerName, "seat_not_found", `${seat} isn't an agent in this rig, so nothing was opened.`);
-      return this.openView({ ...req, alone: false, expectedPlan: undefined, view: `seat:${rigId}/${logicalId}` });
+      // The space is named by the rig's name, as a person knows it (Herdr's sidebar shows the start of the label); the id only without one.
+      const opened = await this.openView({ ...req, alone: false, expectedPlan: undefined, view: `seat:${composedView.rigName ?? rigId}/${logicalId}` });
+      // Opened just now, so not "already open": landing on its pane after the open isn't the focus a caller reads as found.
+      if (opened.ok) delete opened.focusedSeat;
+      return opened;
     }
     await this.viewerMappings(provider, composedView);
     const planId = this.planId(providerName, composedView, session);

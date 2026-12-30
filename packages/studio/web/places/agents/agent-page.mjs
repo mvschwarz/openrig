@@ -329,12 +329,13 @@ export function herdrWhere(ctx) {
   const p = (async () => {
     const h = await ctx.api("/api/studio/terminal/herdr").catch(() => null);
     if (!h || h.ok === false) { herdrKept.delete(ctx); return { at: null, app: false, show: false }; }
-    // show: "Open in Herdr" appears only when the real Herdr is installed AND running on this machine, its Studio app is here,
-    // and the real Herdr opens from this browser (the owner's own computer, or /team/), every button alike. It never goes to Studio's app.
+    // show: "Open in Herdr" appears only when the real Herdr is installed AND running on this machine and the real Herdr opens from
+    // this browser (the owner's own computer, or /team/), every button alike. It never goes to Studio's app; a Studio Herdr app isn't
+    // needed (current Studio Apps ship none: the Terminal app took its place), so app is reported but never decides.
     const app = h.app === true, running = h.running === true;
     const at = h.herdr === "desktop" ? "desktop"
       : h.herdr === "forwarded" && (await ctx.api("/api/studio/place").catch(() => null))?.team === "/team/" ? "forwarded" : null;
-    return { at, app, show: app && running && at !== null };
+    return { at, app, show: running && at !== null };
   })();
   herdrKept.set(ctx, { at: Date.now(), p });
   return p;

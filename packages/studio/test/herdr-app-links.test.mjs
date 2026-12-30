@@ -12,13 +12,14 @@ test("an app framed by this Studio's own path gets the page's #…; an app on it
   assert.equal(frameAt("https://app.example.com/", "#rig=team"), "https://app.example.com/", "never to another origin");
 });
 
-test("where Herdr opens: show only when the real Herdr runs here, its app is here, and it opens from this browser; a failed read isn't kept", async () => {
+test("where Herdr opens: show only when the real Herdr runs here and it opens from this browser (no Studio Herdr app needed); a failed read isn't kept", async () => {
   const ctx = (h, place = null) => ({ api: async (p) => (p === "/api/studio/terminal/herdr" ? h : place) });
   assert.deepEqual(await herdrWhere(ctx({ herdr: "desktop", app: true, installed: true, running: true })), { at: "desktop", app: true, show: true });
   assert.deepEqual(await herdrWhere(ctx({ herdr: "forwarded", app: true, installed: true, running: true }, { team: "/team/" })), { at: "forwarded", app: true, show: true });
   // Either alone shows nothing; installed but not running counts as not there; and it never goes to Studio's app.
   assert.deepEqual(await herdrWhere(ctx({ herdr: null, app: true, installed: true, running: false })), { at: null, app: true, show: false });
-  assert.deepEqual(await herdrWhere(ctx({ herdr: "desktop", app: false, installed: true, running: true })), { at: "desktop", app: false, show: false });
+  assert.deepEqual(await herdrWhere(ctx({ herdr: "desktop", app: false, installed: true, running: true })), { at: "desktop", app: false, show: true }, "no Studio Herdr app (current Apps ship none): still shown");
+  assert.deepEqual(await herdrWhere(ctx({ herdr: "desktop", installed: true, running: true })), { at: "desktop", app: false, show: true }, "the app not listed at all");
   assert.deepEqual(await herdrWhere(ctx({ herdr: null, app: true, installed: true, running: true })), { at: null, app: true, show: false }, "a phone or another browser: not here");
   assert.deepEqual(await herdrWhere(ctx({ herdr: "forwarded", app: true, running: true }, { team: null })), { at: null, app: true, show: false }, "a local Studio that only looks forwarded");
   // Running is what decides: installed but stopped (or a silent Herdr, installed unknown) shows nothing, here or through /team/.
