@@ -362,6 +362,30 @@ describe("archive-only bundle behaviour", () => {
     expect(view.state === "generated" && view.writes.some(w => w.path.includes("extensions/hooks"))).toBe(false);
   });
 
+  it.each(["claude-code", "codex"].flatMap(runtime => [runtime, "*"].map(declared => ({ runtime, declared }))))(
+    "lists launch-only MCP commands without invented writes: $runtime / $declared", ({ runtime, declared }) => {
+      const files = fixture(runtime);
+      files.set("agents/worker/agent.yaml", files.get("agents/worker/agent.yaml")!
+        .replace("runtime: claude-code, type: hooks", `runtime: '${declared}', type: mcp_servers`));
+      files.set("agents/worker/hooks.json", JSON.stringify({ mcpServers: { docs: { type: "stdio", command: "fixture-docs-mcp", args: ["--read-only"] } } }));
+      const view = inspect(files);
+      if (view.state !== "generated") throw new Error(view.reason);
+      expect(view.alsoRuns).toContainEqual(expect.objectContaining({ seat: "build.worker", kind: "runtimeResources",
+        pathOrRef: "agents/worker/hooks.json", resolution: "archive" }));
+      expect(view.alsoRuns).toContainEqual(expect.objectContaining({ seat: "build.worker", kind: "hook_command", pathOrRef: "fixture-docs-mcp",
+        sourceRefs: [{ path: "agents/worker/hooks.json", field: "mcpServers.docs.command" }] }));
+      expect(view.writes.filter(write => write.kind === "runtimeResources")).toEqual([]);
+    });
+
+  it.each(["claude-code", "codex"])("keeps wildcard filtering strict for other runtime resources: %s", runtime => {
+    const files = fixture(runtime);
+    files.set("agents/worker/agent.yaml", files.get("agents/worker/agent.yaml")!.replace("runtime: claude-code, type: hooks", "runtime: '*', type: hooks"));
+    const view = inspect(files);
+    if (view.state !== "generated") throw new Error(view.reason);
+    expect(view.alsoRuns.some(file => file.pathOrRef === "agents/worker/hooks.json" || file.pathOrRef === "node hooks/done.mjs")).toBe(false);
+    expect(view.writes.filter(write => write.kind === "runtimeResources")).toEqual([]);
+  });
+
   it("names config.toml as where declared Codex tool hooks go (#5208)", () => {
     const files = fixture("codex");
     files.set("agents/worker/agent.yaml", files.get("agents/worker/agent.yaml")!.replace("runtime: claude-code, type: hooks", "runtime: codex, type: codex_tool_hooks"));
