@@ -14,6 +14,9 @@
 // seats), so they're never read from here.
 import crypto from "node:crypto";
 import { CAVEAT_STATES, STUDIO_CAVEAT, NETWORK_ADDRESS, onNetworkAddress, memberConnection, ADDRESS_ONLY, unlistedName, hubKeyOf } from "./server.mjs";
+import { KERNEL_TEAM, kernelNameOf } from "../../web/places/agents/kernel-team.mjs";   // the kernel's members by their names (Advisor, Operator)
+import { kernelNetName } from "../../web/places/agents/names.mjs";   // a kernel member's name, the same on both network modules
+import { GROUPS } from "../../web/kit/topology.mjs";   // the five groups a network agent can sit in (the kit's groupOf)
 
 // An agent's address on a network: <pod-seat>@<rig>@<location>, three parts, compared byte-exact (a computer seat's is its Core session
 // name and its machine's id, e.g. advisor-lead@kernel@host-1a2b3c4d; a chat's is the hub's, e.g. ada@chats@claude). The same address with
@@ -65,6 +68,7 @@ const fallbackName = (session) => {
   const rest = String(session).split("@")[0].replace(/^cus-[a-z0-9]+-/i, "");
   return rest && !/cus-|cus_|@/i.test(rest) ? rest : "Unnamed agent";
 };
+// A kernel's member on the network: kernelNetName (names.mjs), one rule for this module and the hub module (server.mjs).
 /** The network a binding is on: Core's networkId for it (the hub's answer), or null until the hub has said it. */
 const networkOf = (b) => (typeof b?.networkId === "string" && NETWORK_ID.test(b.networkId) ? b.networkId : null);
 /** Is this roster session on network `id`. The roster is the bound network's own (rig_team through Core's binding), so a three-part address
@@ -154,6 +158,9 @@ export default function createCoreNetwork(cfg, deps = {}) {
   // while the Studio shows the team's): a binding id ("netb-…") is exactly that binding; any other value is a network id (the binding's
   // networkId), and the usual rules then choose among that network's bindings. Nothing matching is said, never another network shown.
   const pinned = typeof cfg?.networkBinding === "string" && cfg.networkBinding.trim() ? cfg.networkBinding.trim() : null;
+  /** Not on the network yet, as a new machine is for its first minutes: its team hasn't joined (no binding), or joined and is still waiting
+   *  for the network's ids for its agent. A send then isn't refused by anyone; it goes once the join finishes (needs-notify.mjs's mirror). */
+  const notYet = (/** @type {any} */ b) => !b?.binding && (b?.none === true || b?.waiting === true);
   async function binding() {
     const r = await get("/api/network/bindings");
     const list = r?.status === 200 ? (Array.isArray(r.body) ? r.body : r.body?.bindings) : null;
@@ -191,8 +198,10 @@ export default function createCoreNetwork(cfg, deps = {}) {
     if (pick) return { binding: pick, network: { id: networkOf(pick), ...(hubHost ? { hub: hubHost } : {}) } };
     if (active.length > 1) return { why: WHY.several };
     const held = (kept.find((b) => lead && b.localSession === lead)) ?? (kept.length === 1 ? kept[0] : null);
-    if (held) return { why: heldWords(held), held: true };
-    if (kept.length > 1) return { why: kept.some((b) => keptOf(b).held) ? WHY.held : WHY.waiting, held: true };
+    // waiting: joined, but not yet given the network's ids for its agent (whatever words its last pass left), as a new machine is for its
+    // first minutes (notYet).
+    if (held) return { why: heldWords(held), held: true, ...(keptOf(held)?.held === false ? { waiting: true } : {}) };
+    if (kept.length > 1) return { why: kept.some((b) => keptOf(b).held) ? WHY.held : WHY.waiting, held: true, ...(kept.every((b) => keptOf(b)?.held === false) ? { waiting: true } : {}) };
     // An ended binding (revoked or disconnected): the supported unavailable state, naming its network so the page stays on it.
     const ended = usable.find((b) => lead && b.localSession === lead) ?? (usable.length === 1 ? usable[0] : null);
     return ended ? { why: WHY.notActive, ended: { state: text(ended.state, 20), network: { id: networkOf(ended) }, at: iso(ended.updatedAt) } } : { why: WHY.none, none: true };
@@ -243,15 +252,17 @@ export default function createCoreNetwork(cfg, deps = {}) {
     // Core's bindings couldn't be read: after a good read it's the network that can't be reached (the last view kept, as of then); with none
     // yet, nothing claims a network (the same "not set up" a Core without a binding gives).
     if (b.unread) return roster ? { why: WHY.unreachable, network: roster.network, asOf: roster.at } : { why: WHY.none, none: true };
-    if (b.why) return { why: b.why, ...(b.ended ? { ended: b.ended } : {}), ...(b.none ? { none: true } : {}), asOf: roster?.at ?? null };
+    if (b.why) return { why: b.why, ...(b.ended ? { ended: b.ended } : {}), ...(b.none ? { none: true } : {}), ...(b.waiting ? { waiting: true } : {}), asOf: roster?.at ?? null };
     const r = await get(`/api/network/bindings/${encodeURIComponent(b.binding.id)}/peers`);
     const team = r?.status === 200 ? r.body?.team : null;
     if (!team || typeof team !== "object") return { why: r?.status === 200 ? WHY.answer : WHY.unreachable, network: b.network, asOf: roster?.at ?? null };
-    const seats = new Map(), listed = new Map(), connections = new Map(), byConnection = new Map();
+    const seats = new Map(), listed = new Map(), connections = new Map(), byConnection = new Map(), own = ownSeats(), conns = ownConnections();
     for (const s of membersOf(team)) {
       const session = typeof s.session === "string" && onNetwork(s.session, b.network.id) ? s.session : null;
       if (!session) continue;
-      const name = text(s.label, 200) || fallbackName(session);
+      // This workspace's own by its address or its binding's connection (ownSeat, as the list uses), so one listed under a new address
+      // keeps its plain kernel name, never another computer's "<Name> · <place>".
+      const name = kernelNetName(s, text(s.label, 200), session === b.binding.hubSeat || ownSeat(own, conns, session, s.connection)) || text(s.label, 200) || fallbackName(session);
       listed.set(session, name);
       // The member's join-issued connection, from the hub's team read (0.8.2): the key its id, work and messages are kept under,
       // which a rename or a reused address never moves. Opaque: kept exactly as the hub gave it, never parsed.
@@ -338,7 +349,8 @@ export default function createCoreNetwork(cfg, deps = {}) {
   function agentListOf(t) {
     const own = ownSeats(), conns = ownConnections(), ownNames = {}, ownConnectionNames = {}, agents = [];
     for (const s of membersOf(t.team)) if (ownSeat(own, conns, s.session, s.connection) || s.session === t.hubSeat) {
-      ownNames[s.session] = text(s.label, 200) || fallbackName(s.session);
+      // A kernel member by its kernel name alone, as the server module names its own (memberName): About reads the same on both.
+      ownNames[s.session] = kernelNetName(s, text(s.label, 200), true) || text(s.label, 200) || fallbackName(s.session);
       // The same name by its binding's connection, for a seat listed under an address its binding doesn't hold (About finds it by either).
       const c = memberConnection(s.connection); if (c && conns.has(c)) ownConnectionNames[c] = ownNames[s.session];
     }
@@ -350,10 +362,12 @@ export default function createCoreNetwork(cfg, deps = {}) {
       if (PERSON_SEAT.test(session)) continue;
       if (agents.length >= AGENTS_MAX) { for (const a of agents) delete a._seat; return { network: t.network, sentAs: t.listed.get(t.hubSeat) ?? fallbackName(t.hubSeat), sentAsAddress: t.hubSeat, agents, ownNames, ownConnectionNames, bounded: true }; }
       const checked = s.presence?.checkIn?.lastCheckInAt;
-      agents.push({ id: memberId(session, memberConnection(s.connection)), address: session, ...placeOfMember(s), name: yoursName(s) || fallbackName(session), app: appOf(s), owner: ownerOfWhose(s.whose),
+      agents.push({ id: memberId(session, memberConnection(s.connection)), address: session, ...placeOfMember(s), name: kernelNetName(s, yoursName(s)) || yoursName(s) || fallbackName(session), app: appOf(s), owner: ownerOfWhose(s.whose),
         checkedInAt: iso(checked), connection: connectionOf(s), label: text(s.label, 200) || null,
         capabilities: Array.isArray(s.capabilities) ? s.capabilities.filter((c) => typeof c === "string").slice(0, 8).map((c) => text(c, 300)).filter(Boolean) : [],
         useWhen: text(s.useWhen, 300) || null, caveat: text(s.caveat, 300) || null, lastCallAt: iso(s.presence?.lastCallAt),
+        // Its group, when the hub names one of the kit's five: a coding project's session sits with the coding agents (groupOf).
+        ...(GROUPS.includes(s.group) ? { group: s.group } : {}),
         ...(s.connected !== false && iso(s.connectedAt) ? { connectedAt: iso(s.connectedAt) } : {}),
         ...(s.connected === false ? { disconnectedAt: iso(s.disconnectedAt), ...(text(s.unavailable, 300) ? { unavailable: text(s.unavailable, 300) } : {}) } : {}),
         _seat: session });
@@ -503,7 +517,7 @@ export default function createCoreNetwork(cfg, deps = {}) {
         // and the tab kept (text() turns control characters to spaces, and the hub then read every whole line as a name).
         : /^count=/.test(raw) ? raw.split("\n").slice(0, 11).map((l, i) => (i ? l.split("\t").slice(0, 2).map((x, k) => text(x, k ? 120 : 60)).filter(Boolean).join("\t") : text(l, 66))).filter(Boolean).join("\n") : text(summary, 120);
       if (!line) return { ok: false, why: "Say who is waiting first." };
-      const b = await binding(); if (!b.binding) return { ok: false, why: b.why ?? WHY.none, ...(b.none ? { none: true } : {}) };
+      const b = await binding(); if (!b.binding) return { ok: false, why: b.why ?? WHY.none, ...(b.none ? { none: true } : {}), ...(notYet(b) ? { notYet: true } : {}) };
       const path = `/api/network/bindings/${encodeURIComponent(b.binding.id)}/requests`;
       // to: a named person (the hub's person:<x>, matched on the team's person seat by its shown name); none is person:owner, as before.
       const named = text(to, 120);
@@ -518,6 +532,36 @@ export default function createCoreNetwork(cfg, deps = {}) {
       if (r?.status === 409 && r.body?.error === "binding_not_active") return { ok: false, why: WHY.notActive };
       if (r?.status >= 400 && r?.status < 500) return { ok: false, refused: true, why: `Core refused it (${r.status} ${text(r.body?.error, 60)}).` };
       return { unknown: true, id: requestId };   // Core wrote the row first and delivers it under this id; or no answer: the next pass asks again
+    },
+    /** The network's person seat of this machine's owner: the one person seat (PERSON_SEAT) the hub reads as the bound seat's own person
+     *  (whose role "yours", or a person seat whose whose is the owner's). None, or more than one, is null: never guessed. persons: how many
+     *  person seats the network lists (anyone of them can answer in the network's Needs you). */
+    async ownerPersonSeat() {
+      // A fresh read, never a kept or overdue roster: who's on the network decides whether an answer can be credited.
+      const t = await team(true);
+      // Not on the network yet (no binding, or joined and still waiting for its ids): notYet, as askPerson says it.
+      if (t.why || !t.team) return { seat: null, why: t.why ?? WHY.none, ...(t.none || t.waiting ? { notYet: true } : {}) };
+      const persons = membersOf(t.team).filter((m) => PERSON_SEAT.test(m.session));
+      const own = persons.filter((m) => m?.whose?.role === "yours");
+      const mine = own.length ? own : persons.filter((m) => m?.whose?.id === "owner");
+      return mine.length === 1 ? { seat: mine[0].session, persons: persons.length } : { seat: null, persons: persons.length, why: mine.length ? "More than one person seat reads as the owner's." : "The network lists no person seat for this machine's owner." };
+    },
+    /** This machine's bound seat (the binding's local session): who a relayed answer is recorded by. null when there's no binding. */
+    async boundSeat() { const b = await binding(); return b.binding && typeof b.binding.localSession === "string" ? b.binding.localSession : null; },
+    /** One request to a person's own network seat (a person-<16>@… address from the team read): it waits in their Needs you on the network
+     *  (web and phone), and its answer comes back on Core's own row (the same requestId). The same requestId again is Core's "already sent". */
+    async askPerson({ requestId, seat, summary, body } = {}) {
+      if (!QITEM.test(String(requestId ?? ""))) return { ok: false, why: "That request id isn't one Core takes." };
+      if (!PERSON_SEAT.test(String(seat ?? ""))) return { ok: false, why: "That isn't a person's network seat." };
+      const words = String(body ?? "").trim().slice(0, 3800), line = text(summary, 120);
+      if (!words || !line) return { ok: false, why: "Say what's being asked first." };
+      const b = await binding(); if (!b.binding) return { ok: false, why: b.why ?? WHY.none, ...(b.none ? { none: true } : {}), ...(notYet(b) ? { notYet: true } : {}) };
+      const r = await post(`/api/network/bindings/${encodeURIComponent(b.binding.id)}/requests`, { peer: seat, requestId, body: words, summary: line });
+      if (r?.status === 201 && r.body?.state === "sent") return { ok: true, id: requestId };
+      if (r?.status === 201 && r.body?.state === "refused") return { ok: false, refused: true, why: text(r.body?.message, 200) || "The network didn't accept it." };
+      if (r?.status === 409 && r.body?.error === "binding_not_active") return { ok: false, why: WHY.notActive };
+      if (r?.status >= 400 && r?.status < 500) return { ok: false, refused: true, why: `Core refused it (${r.status} ${text(r.body?.error, 60)}).` };
+      return { unknown: true, id: requestId };
     },
     // The one send: to the agent an opaque id names (its page's composer).
     async send(agentId, { text: body, about } = {}) {

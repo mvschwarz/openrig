@@ -4,6 +4,7 @@ import { isLaunchWrapperRuntime, sameLaunchWrapper } from "./launch-wrapper.js";
 import { effectiveProcessLimits } from "./process-limits.js";
 import { memberPoolBlock, storedPoolAdvisories } from "./seat-pool-spec.js";
 import nodePath from "node:path";
+import { realpathSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { effortPrecedence, readSeatEffort } from "./seat-effort.js";
 import type Database from "better-sqlite3";
@@ -28,6 +29,12 @@ import { markRigBuilding, unmarkRigBuilding } from "./rigs-being-built.js";
 
 // Only these edge kinds constrain launch order
 const LAUNCH_DEPENDENCY_KINDS = new Set(["delegates_to", "spawned_by"]);
+
+/** Compare installed templates by physical location, keeping absolute spelling for paths not yet present. */
+function rigSpecRoot(path: string): string {
+  try { return realpathSync.native(path); }
+  catch { return nodePath.resolve(path); }
+}
 
 /** Two process-limit values are the same request: none, `{}` and undefined all mean no limit. */
 function sameProcessLimits(a: { tasksMax?: number; memoryMax?: number } | null | undefined,
@@ -791,7 +798,7 @@ export class PodRigInstantiator {
         // The rig's culture and startup layers, for seats added later (both rig-create sites; an expansion keeps them).
         if (!opts?.targetRigId) this.persistRigStartupLayers(materializedRigId, rigSpec, rigRoot);
         // #80: the rig's seat grouping, read at each seat launch (both pod-aware rig-create sites; an expansion keeps it).
-        if (!opts?.targetRigId && rigSpec.seatSlice) this.deps.rigRepo.setRigSeatSlice(materializedRigId, rigSpec.seatSlice);
+        if (!opts?.targetRigId) this.persistRigSeatSlice(materializedRigId, rigSpec, rigRoot);
         // #4398: both pod-aware rig-create sites; an expansion keeps the rig's own list.
         if (!opts?.targetRigId) this.persistRigWatchdogs(materializedRigId, rigSpec);
 
@@ -1733,7 +1740,7 @@ export class PodRigInstantiator {
         }
         const rig = this.deps.rigRepo.createRig(rigSpec.name, opts?.installRoot);
         // Grouping must persist with creation, so a missing migration leaves no partial rig.
-        if (rigSpec.seatSlice) this.deps.rigRepo.setRigSeatSlice(rig.id, rigSpec.seatSlice);
+        this.persistRigSeatSlice(rig.id, rigSpec, rigRoot);
         const retired = this.persistRigWatchdogs(rig.id, rigSpec);
         opts?.recordCreated?.(rig.id);
         return { rig, retired };
@@ -2718,6 +2725,15 @@ export class PodRigInstantiator {
     return this.deps.declaredWatchdogs?.retireUndeclared(rigId, rigSpec.name, rigSpec.watchdogs ?? []) ?? [];
   }
 
+  /** Record a grouping default only at creation from the installed kernel templates. Restores and expansions keep
+   *  their rig's stored choice; a copied/exported spec does not acquire built-in provenance from its name. */
+  private persistRigSeatSlice(rigId: string, rigSpec: PodRigSpec, rigRoot: string): void {
+    if (rigSpec.seatSlice) this.deps.rigRepo.setRigSeatSlice(rigId, rigSpec.seatSlice);
+    else if (rigSpecRoot(rigRoot) === rigSpecRoot(nodePath.resolve(import.meta.dirname, "../../specs/rigs/launch/kernel"))) {
+      this.deps.rigRepo.setBuiltinKernelSeatSlice(rigId);
+    }
+  }
+
   /** Store the rig's authored startup layers, with the absolute root their paths resolve against. */
   private persistRigStartupLayers(rigId: string, rigSpec: PodRigSpec, rigRoot: string): void {
     const podStartupFiles: Record<string, StartupFile[]> = Object.create(null);
@@ -3123,6 +3139,7 @@ export class PodRigInstantiator {
     (launchResult.warnings ??= []).push(
       ...[...(configResult.config.skillWarnings ?? []), ...keptSkillWarnings, ...earlyRejections].map(warning => `${canonicalSessionName}: ${warning}`),
       ...projectionConflictWarnings(planResult.plan),
+      ...(planResult.plan.runtimeWarnings ?? []),
     );
 
     // Codex project() writes plan entries before startup-file delivery. Protect
@@ -3170,13 +3187,17 @@ export class PodRigInstantiator {
       }]
       : [...protectedFiltered, ...bootstrapLine];
 
+    // An agent image starts through the same native fork (see the session_source dispatch below).
+    const startsAsClaudeFork = input.member.runtime === "claude-code"
+      && (input.member.sessionSource?.mode === "fork" || input.member.sessionSource?.mode === "agent_image");
     const binding: NodeBinding = {
       id: launchResult.binding.id,
       nodeId: input.nodeId,
       tmuxSession: launchResult.binding.tmuxSession,
       tmuxWindow: null,
-      // Only the run-grant launch owners need this anchor; unrelated builtins keep their existing session target.
-      tmuxPane: input.member.runtime === "pi" || input.member.runtime === "omp" || input.member.runtime === "omp-tui" || isCommunityHarnessRuntime(input.member.runtime) ? launchResult.binding.tmuxPane : null,
+      // The run-grant launch owners need this anchor, and so does a Claude fork: its parent's history can scroll Claude's
+      // header off the screen, and then only the process in this pane proves it's ready. Others keep their session target.
+      tmuxPane: startsAsClaudeFork || input.member.runtime === "pi" || input.member.runtime === "omp" || input.member.runtime === "omp-tui" || isCommunityHarnessRuntime(input.member.runtime) ? launchResult.binding.tmuxPane : null,
       cmuxWorkspace: null,
       cmuxSurface: null,
       updatedAt: "",

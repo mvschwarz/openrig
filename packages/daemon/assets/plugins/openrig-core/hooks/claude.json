@@ -27,7 +27,7 @@
           {
             "type": "command",
             "command": "exec \"${OPENRIG_NODE:-node}\" \"${CLAUDE_PLUGIN_ROOT}/hooks/scripts/activity-relay.cjs\" --from-plugin",
-            "timeout": 5
+            "timeout": 15
           }
         ]
       },
@@ -36,7 +36,7 @@
           {
             "type": "command",
             "command": "exec \"${OPENRIG_NODE:-node}\" \"${CLAUDE_PLUGIN_ROOT}/hooks/scripts/compaction-restore-bridge.cjs\"",
-            "timeout": 5
+            "timeout": 15
           }
         ]
       },

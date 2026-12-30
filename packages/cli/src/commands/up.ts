@@ -18,6 +18,10 @@ import type { StatusDeps } from "./status.js";
 import type { RemoteOpResult } from "../remote-host-ops.js";
 import { formatThreePart, type ThreePartRejection } from "./workflow-errors.js";
 
+/** The snapshot kinds OpenRig takes itself (snapshot-repository.ts: the pre-down and periodic captures, and EVENT_SNAPSHOT_KINDS). */
+const AUTOMATIC_SNAPSHOT_KINDS: ReadonlySet<string> = new Set(["auto-pre-down", "auto-periodic", "fresh-launch", "handover", "runtime-switch",
+  "provider-switch", "auto-rehydrate", "pre_restore"]);
+
 const LONG_RUNNING_UP_TIMEOUT_MS = 120_000;
 // Larger delays overflow Node's timer and become a one-millisecond timeout.
 const MAX_UP_TIMEOUT_MS = 2_147_483_647;
@@ -73,7 +77,7 @@ export function sourceLooksLikeTopology(source: string): boolean {
   if (/\.rigtopology$/i.test(source)) return true;
   // Name-form sources (no slash, no known extension) keep rig-name
   // semantics — never sniffed (same precedence as the daemon router).
-  if (!source.includes("/") && !source.match(/\.(ya?ml)$/i)) return false;
+  if (!/[\\/]/.test(source) && !source.match(/\.(ya?ml)$/i)) return false;
   try {
     const p = nodePath.resolve(source);
     if (!existsSync(p)) return false;
@@ -159,10 +163,11 @@ wait expires, check rig ps before deciding what to do next.
     .option("--preset <name>", "For a GitHub bundle link, choose a declared configuration")
     .option("--seat <member=runtime>", "For a GitHub bundle link, choose a declared seat runtime; repeatable", (v: string, all: string[]) => [...all, v], [] as string[])
     .option("--existing", "Treat <source> as an existing rig name; bypass library-spec name resolution")
+    .option("--skip-version-check", "For a .rigbundle: override its install-time compatibility check, as rig bundle install --skip-version-check does (not for routine use)")
     .option("--fresh <seats...>", "Deliberately fresh-prime the named seats (logical ids) instead of resuming their original sessions (operation B; reported as fresh-primed)")
     .option("--json", "JSON output for agents")
     .option("--host <id>", "Run on a remote host declared in ~/.openrig/hosts.yaml")
-    .action(async (source: string, opts: { nonInterruptive?: boolean; plan?: boolean; yes?: boolean; timeout?: string; cwd?: string; env?: string[]; name?: string; target?: string; existing?: boolean; fresh?: string[]; json?: boolean; host?: string; preset?: string; seat?: string[] }) => {
+    .action(async (source: string, opts: { nonInterruptive?: boolean; plan?: boolean; yes?: boolean; timeout?: string; cwd?: string; env?: string[]; name?: string; target?: string; existing?: boolean; fresh?: string[]; json?: boolean; host?: string; preset?: string; seat?: string[]; skipVersionCheck?: boolean }) => {
       const timeoutSeconds = Number(opts.timeout ?? LONG_RUNNING_UP_TIMEOUT_MS / 1000);
       const timeoutMs = timeoutSeconds * 1000;
       if (!Number.isSafeInteger(timeoutSeconds) || timeoutSeconds <= 0 || timeoutMs > MAX_UP_TIMEOUT_MS) {
@@ -234,6 +239,7 @@ wait expires, check rig ps before deciding what to do next.
               cwdOverride: opts.cwd ? nodePath.resolve(opts.cwd) : undefined,
               envOverride: envOverrideBody,
               cliVersion: getCliVersion(),
+              ...(opts.skipVersionCheck ? { skipVersionCheck: true } : {}),
             }, { timeoutMs });
           } catch {
             throw new Error(`Bundle install outcome is unknown. Archive retained at ${imported.bundlePath}; check rig ps and rig bundle history before retrying.`);
@@ -270,13 +276,13 @@ wait expires, check rig ps before deciding what to do next.
           return;
         }
         // The remote daemon restores a bare rig name from its own spec, so there is no launch for --env.
-        if (envOverrideBody && !source.includes("/") && !/\.(ya?ml|rigbundle|rigtopology)$/i.test(source)) {
+        if (envOverrideBody && !/[\\/]/.test(source) && !/\.(ya?ml|rigbundle|rigtopology)$/i.test(source)) {
           console.error("--env applies to a new launch from a rig spec or bundle. A restore keeps each seat's saved env:. "
             + `On host ${JSON.stringify(opts.host)}, run rig seat set-env <seat> KEY=VALUE --reason <text> against that host's daemon.`);
           process.exitCode = 1;
           return;
         }
-        if (rigName !== undefined && !source.includes("/") && !/\.(ya?ml|rigbundle|rigtopology)$/i.test(source)) {
+        if (rigName !== undefined && !/[\\/]/.test(source) && !/\.(ya?ml|rigbundle|rigtopology)$/i.test(source)) {
           console.error(HOST_RENAME_REFUSAL);
           process.exitCode = 1;
           return;
@@ -292,6 +298,9 @@ wait expires, check rig ps before deciding what to do next.
           targetRoot: opts.target,
           existing: opts.existing,
           freshLogicalIds: opts.fresh,
+          // A .rigbundle is checked against its minimum CLI version on the daemon, as rig bundle install is.
+          cliVersion: getCliVersion(),
+          ...(opts.skipVersionCheck ? { skipVersionCheck: true } : {}),
         };
         const behaviour = /\.rigbundle$/i.test(source) && !opts.existing
           ? await showBundleBehaviourBeforeAction(async () => {
@@ -377,7 +386,7 @@ wait expires, check rig ps before deciding what to do next.
       // bare `factory.rigtopology` reaches the daemon's topology routing
       // instead of library/existing-rig name resolution. Extensionless
       // no-slash sources keep rig_name precedence byte-for-byte.
-      const isRigName = !source.includes("/") && !source.match(/\.(ya?ml|rigbundle|rigtopology)$/i);
+      const isRigName = !/[\\/]/.test(source) && !source.match(/\.(ya?ml|rigbundle|rigtopology)$/i);
       let sourceRef = isRigName ? source : nodePath.resolve(source);
 
       // If it looks like a name, check for library spec match
@@ -605,6 +614,8 @@ wait expires, check rig ps before deciding what to do next.
           targetRoot,
           // OPR.0.3.4.2 — operation B opt-in seats (deliberate fresh-prime).
           freshLogicalIds: opts.fresh,
+          cliVersion: getCliVersion(),
+          ...(opts.skipVersionCheck ? { skipVersionCheck: true } : {}),
         }, { timeoutMs }); // #1654: a plan runs an apply's preflight, Codex profile probes included
       } catch (err) {
         if (err instanceof DaemonConnectionError && !opts.plan) {
@@ -672,7 +683,10 @@ wait expires, check rig ps before deciding what to do next.
         } else if (code === "invalid_topology_manifest") {
           const errors = (res.data["errors"] as string[]) ?? [];
           console.error(`Topology manifest invalid:\n${errors.map((e) => `  ${e}`).join("\n")}\nFix: the manifest key set is CLOSED — rigs[]{source, host?} plus optional concurrency.`);
-        } else if (code === "rig_name_running" || code === "generation_unconfirmed" || code === "compose_project_conflict") {
+        } else if (code === "rig_name_running" || code === "generation_unconfirmed" || code === "compose_project_conflict"
+          || (isRigBundle && Array.isArray(res.data["resolutions"]))) {
+          // A .rigbundle refused by the install checks (compatibility, a running rig of that name, an unsafe manifest)
+          // names what failed and the fix, as rig bundle install prints it.
           // S5b final-fix F1 (OPR.0.5.4.11): the guard's teaching refusal is
           // self-describing (running rig identity, what was checked,
           // nothing-created, alternatives) — render it verbatim, never the
@@ -745,7 +759,13 @@ wait expires, check rig ps before deciding what to do next.
         // printed BEFORE the "Rig restored" line so it's visible in the typical
         // top-of-output scan.
         if (snapshotKind && snapshotKind !== "auto-pre-down") {
-          console.log(`Restoring from manual snapshot (kind=${snapshotKind}); no auto-pre-down snapshot available.`);
+          // A snapshot OpenRig took itself (a fresh launch, a handover, ...) is named automatic: only a `rig snapshot` is manual.
+          // Another kind (the snapshot API takes any name) is given by that name, with no claim about who took it.
+          console.log(snapshotKind === "manual"
+            ? `Restoring from manual snapshot (kind=${snapshotKind}); no auto-pre-down snapshot available.`
+            : AUTOMATIC_SNAPSHOT_KINDS.has(snapshotKind)
+              ? `Restoring from the automatic ${snapshotKind.replace(/^auto-/, "")} snapshot (kind=${snapshotKind}); no auto-pre-down snapshot available.`
+              : `Restoring from the snapshot of kind ${snapshotKind} (kind=${snapshotKind}); no auto-pre-down snapshot available.`);
         }
         console.log(`Rig "${rigName ?? rigId}" restored (ID: ${rigId})`);
         if (rigResult) console.log(`Result: ${rigResult}`);
@@ -854,6 +874,7 @@ wait expires, check rig ps before deciding what to do next.
           if (n.status === "failed" && n.error) console.error(`  ${n.logicalId}: failed: ${n.error}`);
         }
         for (const line of startupAttentionSummary(res.data)) console.log(line);
+        for (const line of bundleRoutingSummary(res.data)) console.log(line);
 
         // Surface warnings (e.g. transcript attach failures)
         const warnings = (res.data["warnings"] as string[]) ?? [];

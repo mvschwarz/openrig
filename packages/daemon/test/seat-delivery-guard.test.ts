@@ -242,6 +242,18 @@ describe("real adapter/transport guard boundaries with no external effects", () 
     finish.release();await work;await new Promise(r=>setTimeout(r,0));
     expect(f.guard.preference("a").effective).toBe(true);expect(f.commands).toHaveLength(1);expect(f.commands[0]).toContain("%3");f.db.close();
   });
+  it.each([true, false])("a lifecycle pane renamed under its lease keeps a fresh standing only its launch noted (noted: %s)", async noted => {
+    // psmux addresses a pane by its session's name, so the runtime switch's rename gives the same pane a new address.
+    const f=queueFixture();f.guard.attachInputInspection(async()=>null,async()=>true);
+    await f.guard.set("a",{mode:"draft-aware"},"operator","protect input");
+    await f.guard.lifecycle(["a"],async()=>{
+      if(noted)f.guard.noteFreshLifecyclePane("a","staging:%1");
+      f.db.prepare("UPDATE bindings SET tmux_pane='seat:%1' WHERE node_id='a'").run();f.guard.rebindLifecycle("a");
+      f.guard.moveFreshLifecyclePane("a","staging:%1","seat:%1");
+      expect(f.guard.needsInputCheck("a")).toBe(!noted);
+    });
+    f.db.close();
+  });
   it("private probe exemption requires fresh allocation, never an existing managed or recycled pane", async () => {
     const f=transportFixture();await f.guard.set("a",true,"person","draft");
     expect(await f.tmux.createProbeSession("a")).toMatchObject({ok:false,code:"guard_target_managed"});

@@ -27,6 +27,8 @@ import { claudeVersion } from "./hook-bridge.js";
 import { readNativeProcessLaunch } from "./native-process-arguments.js";
 import { isCustomLauncherScript, isVersionFile, launcherTarget, resolveClaudeLauncher, samePath, versionOfRunningFile, type ClaudeLaunchRecord } from "./claude-launch-record.js";
 import { composeClaudeRestartArguments, isHookBridgeHook, type OwnedSettingOutcome, type OwnedSettingSelection } from "./claude-restart-compose.js";
+import { claudeMcpConfiguration, claudeRoleMcpLaunchError, legacyClaudeMcpOptOutWarning, reconcileClaudeRoleMcp, type RoleMcpLaunch } from "./role-mcp.js";
+import { claudeMcpLaunchEnv } from "./claude-mcp.js";
 import {
   defaultInPlaceRestartIo, descendants, executableBase, isStagedLaunchScript, latestRestartStartedSeq, type LastRestart, observeAfterStop, RESTART_FINISHED, RESTART_STARTED, restartHistory, whileRestartInFlight,
   type InPlaceRestartTmux, type ProcessFacts,
@@ -49,7 +51,9 @@ import {
 /** The Claude launch surface this restart reuses (ClaudeCodeAdapter). */
 export interface InPlaceClaudeLauncher {
   restartSelections(nodeId: string, executable: string, opts?: { preview?: boolean }): Promise<OwnedSettingSelection>;
+  restartRoleMcp(binding: NodeBinding): RoleMcpLaunch;
   buildRestartCommand(binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[];
+    mcpEnv?: Readonly<Record<string, string>>;
     liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[]; statusLineDecision?: StatusLineDecision | null; appliedLaunch?: import("./permission-drift.js").AppliedLaunchObservation } | { ok: false; error: string }>;
   sendRestartCommand(binding: NodeBinding, built: { command: string; posix: boolean }, launch: { resumeToken: string; executable: string }): Promise<HarnessLaunchResult>;
   verifyRestartInPane(binding: NodeBinding, launch: { resumeToken: string; executable: string }): Promise<HarnessLaunchResult>;
@@ -241,6 +245,7 @@ interface Observed {
   relaunchArgs: string[];
   /** The running Claude's own arguments, as captured: the settings files they name stay while it may still run. */
   liveArgs: readonly string[];
+  mcpEnv: Readonly<Record<string, string>>;
   configDir: string | null | undefined;
   executable: string;
   priorRemainOnExit: string | null;
@@ -398,7 +403,8 @@ export class ClaudeInPlaceRestart {
     // The relaunch runs in the folder the running Claude runs in (Claude keeps conversations per folder): a managed
     // launch's recorded folder only when it is that folder (checked in observe).
     const built = await this.deps.claude.buildRestartCommand({ ...binding, cwd: observed.relaunchCwd }, { resumeToken: launch.resumeToken, executable: launch.executable,
-      args: observed.relaunchArgs, liveArgs: observed.liveArgs, configDir: observed.configDir, ...(observed.launchShell ? { launchShell: observed.launchShell } : {}) });
+      args: observed.relaunchArgs, liveArgs: observed.liveArgs, configDir: observed.configDir,
+      ...(Object.keys(observed.mcpEnv).length ? { mcpEnv: observed.mcpEnv } : {}), ...(observed.launchShell ? { launchShell: observed.launchShell } : {}) });
     if (!built.ok) {
       return { ...report, outcome: "not_started", message: `Nothing was stopped: the restart command couldn't be built: ${built.error}` };
     }
@@ -715,6 +721,14 @@ export class ClaudeInPlaceRestart {
 
     const selection = await this.deps.claude.restartSelections(seat.nodeId, launcher.target, { preview: seenStartedSeq === null });
     const composed = composeClaudeRestartArguments(captured.args, selection, { session: sessionName });
+    const roleMcp = this.deps.claude.restartRoleMcp(binding);
+    const mcpError = !binding.claudeMcp && claudeRoleMcpLaunchError(roleMcp.args);
+    if (mcpError) return { ok: false, code: "relaunch_unavailable", message: `${mcpError} Nothing was stopped.` };
+    warnings.push(...roleMcp.warnings);
+    const legacyMcpWarning = legacyClaudeMcpOptOutWarning(captured.args, binding.claudeMcp, captured.openrigMcpOptOut);
+    if (legacyMcpWarning) warnings.push(legacyMcpWarning);
+    const relaunchArgs = reconcileClaudeRoleMcp(composed.args, roleMcp.args, binding.claudeMcp, captured.openrigMcpOptOut);
+    const mcpEnv = claudeMcpLaunchEnv(binding.claudeMcp, captured.openrigMcpOptOut);
     // The target file's identity, taken before its version is read: the relaunch's record credits that version only when
     // the file it launches still has it.
     const targetStamp = this.io.statFile(launcher.target);
@@ -763,9 +777,13 @@ export class ClaudeInPlaceRestart {
     for (const setting of composed.settings) {
       if (setting.result === "set" || setting.result === "cleared") reasons.push(`${setting.name}: ${setting.detail}`);
     }
+    if (claudeMcpConfiguration(captured.args) !== claudeMcpConfiguration(relaunchArgs)
+      || (binding.claudeMcp === "none") !== (captured.openrigMcpOptOut === true)) {
+      reasons.push("MCP: the current role servers or OpenRig opt-out differ from the running launch");
+    }
     const applies = reasons.length > 0 || unknown.length > 0;
 
-    const options = composed.args.filter((arg) => arg.startsWith("-")).map((arg) => arg.split("=", 1)[0]!);
+    const options = relaunchArgs.filter((arg) => arg.startsWith("-")).map((arg) => arg.split("=", 1)[0]!);
     const valueOf = (flag: string) => {
       const at = composed.args.lastIndexOf(flag);
       const inline = [...composed.args].reverse().find((arg) => arg.startsWith(`${flag}=`));
@@ -787,7 +805,7 @@ export class ClaudeInPlaceRestart {
     const configDir = captured.configDir ?? null;
     const fingerprint = digest({
       pid: process.pid, startedAt: process.startedAt ?? null, pane, paneShape, conversation: token,
-      launcher: launcher.launcher, target: launcher.target, targetStamp, args: composed.args,
+      launcher: launcher.launcher, target: launcher.target, targetStamp, args: relaunchArgs, mcpEnv,
       configDir, cwd, wrapper: binding.launchWrapper ?? null, settings: composed.settings.map((s) => [s.name, s.result, s.composed]),
       // What the run applies besides the arguments: the seat's token reference, the permission selection that picks the
       // managed or classic launch, and the shell a wrapped relaunch runs in.
@@ -835,7 +853,8 @@ export class ClaudeInPlaceRestart {
       notVerified: NOT_VERIFIED,
       warnings,
     };
-    return { report, top, chain: [...below, ...chain], panePid, relaunchCwd, relaunchArgs: composed.args, liveArgs: captured.args, configDir: captured.configDir, executable: launcher.target, priorRemainOnExit, terminal,
+    return { report, top, chain: [...below, ...chain], panePid, relaunchCwd, relaunchArgs, liveArgs: captured.args,
+      mcpEnv, configDir: captured.configDir, executable: launcher.target, priorRemainOnExit, terminal,
       ...(launchShell ? { launchShell } : {}),
       launchRecord: { launcher: launcher.launcher,
         // The seat's start path (this Claude's record, else the seat's latest) keeps its own account of where it came from.
