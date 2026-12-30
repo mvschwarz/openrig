@@ -442,6 +442,19 @@ export class NetworkBindingStore {
     return this.get(id)!;
   }
 
+  /** A binding waiting for a new key that the account lists by a name: that's the name its account page shows now (after a
+   *  carry, the new seat's), kept so its words name the entry the owner can find. Nothing else about it changes. */
+  listedAs(id: string, participantName: string): void {
+    this.db.prepare("UPDATE network_bindings SET participant_name = ? WHERE id = ? AND state <> 'active' AND awaiting_reconnect_at IS NOT NULL")
+      .run(participantName, id);
+  }
+
+  /** A carried binding still waiting for a new key: its words are replaced, once the account has answered, so they name the
+   *  entry the account page lists now. Only a binding that's still waiting is changed. */
+  rewordWaiting(id: string, words: string): void {
+    this.db.prepare("UPDATE network_bindings SET state_reason = ? WHERE id = ? AND state <> 'active' AND awaiting_reconnect_at IS NOT NULL").run(words, id);
+  }
+
   /** The person ends this binding here. No new work comes in through it; local rows, results and other bindings stay. The
    *  credential is removed, and the hub still lists the participant until it's removed there too. */
   disconnect(ref: string, reason?: string): NetworkBinding {

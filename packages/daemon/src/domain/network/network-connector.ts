@@ -1100,12 +1100,20 @@ export async function carryHeldBinding(deps: NetworkConnectorDeps & { installati
   const { moved } = carryOwedWork(deps, { binding, to, session, note, from, oldNames });
   // A seat the network held had its key revoked there: after the move the binding waits for its new key, never using that one.
   // One waiting for a new key (its owner disconnected it, or the network refused its key) still shows on the account page by
-  // the name the account last listed: its words name that page name, and the seat it's on now for the connect.
+  // the name the account lists: its words name that page name, and the seat it's on now for the connect.
+  const waitingWords = (page: string) => `Carried to ${session} while it waited for a new key, so it takes no network work yet. The account page shows it as ${page}. If its owner disconnected it there, they reconnect ${page} on the account page; then run rig network connect ${session}, and it takes its new key.`;
   const page = binding.participantName ?? from ?? binding.localSession;
   bindings.carry(binding.id, binding.nodeId, session, was.ok ? undefined
     : `Carried to ${session}. Its held key isn't used again, so it takes no network work until the account gives it a new key for ${named.local}: run rig network connect ${session} --binding ${binding.id} again, or restart this daemon.`,
-    `Carried to ${session} while it waited for a new key, so it takes no network work yet. The account page shows it as ${page}. If its owner disconnected it there, they reconnect ${page} on the account page; then run rig network connect ${session}, and it takes its new key.`);
-  return { ...(await listCarried(deps, binding.id, named.local)), from, moved };
+    waitingWords(page));
+  const listed = await listCarried(deps, binding.id, named.local);
+  // The account's answer decides the page name: once it lists the binding under the new seat, the words name that entry, not the
+  // one from before the list. With no answer under the new seat, they keep the name the account last listed.
+  if (was.ok && listed.binding.participantName === named.local && named.local !== page) {
+    bindings.rewordWaiting(binding.id, waitingWords(named.local));
+    return { ...listed, binding: bindings.get(binding.id)!, from, moved };
+  }
+  return { ...listed, from, moved };
 }
 
 /** A carry's moves (carryHeldBinding): the binding's open work at the seat it's carried from goes to `session`, each item

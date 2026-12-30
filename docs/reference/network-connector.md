@@ -68,8 +68,9 @@ sends that participant runs on your seat, under your accounts, and the result go
   renaming it. A carry while the old seat is still current is refused (`binding_not_held`).
   - Between taking the old seat away and the carry, `rig network status` says the seat was removed or archived and names
     both commands. Nobody works the binding's network requests then: new ones wait, and the carry brings them to the new
-    seat. A `rig down` and `rig up` with nothing renamed needs no carry: the seat launched again holds the same name, and
-    its requests reach it.
+    seat. A `rig down` and `rig up` with nothing renamed keeps incoming work: the seat launched again holds the same name, and
+    requests sent to it reach it. Its binding stays with the seat that was archived, though, so the new seat's own
+    outbound requests find no binding until you carry it: `rig network connect <seat> --binding <id>`.
   - Carry right after the rename. A `rig network connect` with the old name, through the account or with `--hub`, is
     refused (`seat_not_current`): that seat is removed or in an archived rig, and connecting it would make a participant
     nobody serves. Only a confirmed

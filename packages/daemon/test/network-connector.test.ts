@@ -6560,6 +6560,8 @@ describe("network connector", () => {
         readonly revoked = new Set<string>();
         /** Names the account refuses outright when a list sends them. */
         readonly refuses = new Set<string>();
+        /** Connections whose owner holds them disconnected on the account page: listed by name, with no key. */
+        readonly ownerHolds = new Set<string>();
         /** Runs while a list waits on the account, before it answers; the list waits for what it returns. */
         duringList: (() => Promise<void>) | null = null;
         down = false;
@@ -6594,6 +6596,7 @@ describe("network connector", () => {
               return { local: entry.local, hubSeat: `${entry.local}@${body.host}`, connection, state: "connected", bearer };
             }
             const listed = { local: entry.local, hubSeat: `${entry.local}@${body.host}`, connection: entry.connection, state: "connected" };
+            if (this.ownerHolds.has(entry.connection)) return { ...listed, state: "disconnected" };
             // rekey: a fresh key for a connection Core holds without its current key; never for one held there.
             if (entry.rekey && !this.held.has(entry.connection)) {
               const old = this.keys.get(entry.connection);
@@ -6812,6 +6815,63 @@ describe("network connector", () => {
         expect(carried.body).toMatchObject({ id: other.id, localSession: renamed.session, state: "disconnected",
           stateReason: `Carried to ${renamed.session} while it waited for a new key, so it takes no network work yet. The account page shows it as dev-alex@crew. If its owner disconnected it there, they reconnect dev-alex@crew on the account page; then run rig network connect ${renamed.session}, and it takes its new key.` });
         expect(carried.body.carried.listed).toBe(false);
+      });
+
+      // Red before: the words took the page name from before the carry's list, so with the account listing it under the new seat
+      // they still sent the owner to reconnect the old name, an entry the account no longer lists.
+      it("a waiting binding carried while the account answers is named in its words by the entry the account lists after the carry", async () => {
+        await heldSeat();
+        const other = bindings.list().find((b) => b.localSession === "dev-alex@crew")!;
+        bindings.awaitReconnect(other.id, "The account has dev-alex@crew disconnected: its owner holds it there.");
+        account.ownerHolds.add(other.connectionId!);
+        const rigs = new RigRepository(db);
+        rigs.archiveRig(rigs.listRigs().find((r) => r.name === "crew")!.id);
+        const renamed = seatIn(rigs.createRig("crew").id, "ash", "crew");
+        const carried = await carry(renamed.session, other.id);
+        expect(carried.status).toBe(200);
+        // The account answered under the new seat, its owner still holding it: the words name that entry, not the old one.
+        expect(bindings.get(other.id)).toMatchObject({ localSession: renamed.session, state: "disconnected", participantName: renamed.session,
+          stateReason: `Carried to ${renamed.session} while it waited for a new key, so it takes no network work yet. The account page shows it as ${renamed.session}. If its owner disconnected it there, they reconnect ${renamed.session} on the account page; then run rig network connect ${renamed.session}, and it takes its new key.` });
+        expect(carried.body).toMatchObject({ stateReason: expect.stringContaining(`The account page shows it as ${renamed.session}.`) });
+        expect(account.lists.at(-1)).toContainEqual(expect.objectContaining({ local: renamed.session, connection: other.connectionId }));
+      });
+
+      // Controlled: the seat's rig is archived while the account answers its connect. Red before: seatGone ran only before the
+      // turn, so the binding was saved active for a seat nobody serves.
+      it("controlled: a seat archived while the account answers its connect is refused seat_not_current, nothing is saved, and the account is asked to drop it", async () => {
+        await heldSeat();
+        const rigs = new RigRepository(db);
+        const fresh = rigs.createRig("fresh");
+        const seat = seatIn(fresh.id, "kim", "fresh");
+        account.duringList = async () => {
+          account.duringList = null;
+          rigs.archiveRig(fresh.id);
+        };
+        await expect(store.connect(bindings, { session: seat.session })).rejects.toMatchObject({ code: "seat_not_current", message: goneSeatWords(seat.session, "archived") });
+        expect(bindings.list().filter((b) => b.localSession === seat.session)).toEqual([]);
+        expect(account.lists.at(-2)).toContainEqual(expect.objectContaining({ local: seat.session }));
+        expect(account.lists.at(-1)!.some((p) => p.local === seat.session)).toBe(false);
+      });
+
+      // Controlled: a second connect waits for the enrollment's turn while the first's list is with the account, and its rig is
+      // archived meanwhile. Red before: it wasn't checked again in its turn, so its seat was sent to the account and bound.
+      it("controlled: a connect whose seat is archived while it waits for its turn is refused seat_not_current there, and its seat is never sent", async () => {
+        await heldSeat();
+        const rigs = new RigRepository(db);
+        const first = seatIn(rigs.createRig("one").id, "lee", "one");
+        const second = rigs.createRig("two");
+        const waiting = seatIn(second.id, "kai", "two");
+        let late: Promise<unknown> | null = null;
+        account.duringList = async () => {
+          account.duringList = null;
+          late = store.connect(bindings, { session: waiting.session }).catch((error: unknown) => error);
+          for (let tick = 0; tick < 20; tick++) await new Promise((resolve) => setImmediate(resolve));
+          rigs.archiveRig(second.id);
+        };
+        await store.connect(bindings, { session: first.session });
+        expect(await late).toMatchObject({ code: "seat_not_current", message: goneSeatWords(waiting.session, "archived") });
+        expect(account.lists.some((list) => list.some((p) => p.local === waiting.session))).toBe(false);
+        expect(bindings.list().filter((b) => b.localSession === waiting.session)).toEqual([]);
       });
 
       // Red before: status read such a binding as active under the old seat, with nothing saying its requests went unworked.

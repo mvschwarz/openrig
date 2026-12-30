@@ -793,7 +793,10 @@ export class NetworkInstallationStore {
         const current = this.get(installation.id);
         // Unenrolled while this waited: nothing is sent with its key, and the connect is answered as one made after it.
         if (current.endedAt) return null;
-        const { nodeId } = bindings.freeSeat(input.session);
+        const { nodeId, session } = bindings.freeSeat(input.session);
+        // The same seat_not_current rule as before the turn: a seat removed or archived while this waited is sent nowhere.
+        const goneInTurn = seatGone(this.db, nodeId);
+        if (goneInTurn) throw new NetworkBindingError("seat_not_current", goneSeatWords(session, goneInTurn), 409);
         const local = this.joinable(nodeId);
         const location = this.location();
         const already = this.listParticipants(bindings, current).find((p) => p.local === local);
@@ -827,6 +830,9 @@ export class NetworkInstallationStore {
         try {
           const problem = listedProblem(listed, local, location);
           if (problem) throw new NetworkBindingError("account_unexpected", problem, 502);
+          // Removed or archived while the account answered: no binding is saved, and the cleanup below asks the account to drop it.
+          const goneBeforeSave = seatGone(this.db, nodeId);
+          if (goneBeforeSave) throw new NetworkBindingError("seat_not_current", goneSeatWords(session, goneBeforeSave), 409);
           return bindings.create({ session: input.session, hubUrl: answer.mcp, hubSeat: listed.hubSeat, connection: listed.connection, network: answer.network.id,
             token: listed.bearer, allowHttp: current.allowHttp, installation: { id: current.id, name: local, account: current.installationId } });
         } catch (error) {
@@ -1456,7 +1462,9 @@ export class NetworkInstallationStore {
           continue;
         }
         if (binding.state !== "active") {
-          // Still waiting: its owner hasn't reconnected it yet, or the account answered no key for it.
+          // Still waiting: its owner hasn't reconnected it yet, or the account answered no key for it. The account lists it by
+          // this name now (a carried binding: its new seat's), so that's the name its page shows.
+          if (binding.awaitingReconnectAt) bindings.listedAs(binding.id, local);
           this.note(bindings, binding, entry.state === "disconnected"
             ? awaitingReconnectWords(local, `The account has ${local} disconnected: its owner holds it there.`)
             : noKeyWords(local));
