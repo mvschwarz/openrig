@@ -6,7 +6,7 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { DraftAwareDelivery } from "../src/domain/draft-aware-delivery.js";
 import { SeatDeliveryGuard } from "../src/domain/seat-delivery-guard.js";
 import { attachDraftHeldReoffer } from "../src/domain/draft-held-reoffer.js";
-import { HELD_QUOTA_COUNT, OutboxHandler, WAKE_INTENT_PREFIX } from "../src/domain/outbox-handler.js";
+import { DRAFT_HELD_ELIGIBLE_TAG, HELD_QUOTA_COUNT, OutboxHandler, PASTE_REFUSED_TAG, WAKE_INTENT_PREFIX } from "../src/domain/outbox-handler.js";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
 import { nativeSessionsForNode } from "../src/domain/native-session-history.js";
 import { readStandbyStop } from "../src/domain/seat-standby.js";
@@ -337,7 +337,7 @@ describe("a send to a standby seat wakes it and keeps the message", () => {
       const id = (opts.committedOutboxIds as string[])[0]!;
       if (text.includes("\t")) {
         // The guard's permanent refusal (paste_controls): its settlement withdraws the message from automatic delivery.
-        outbox.withdrawDraftHeld(id);
+        outbox.withdrawDraftHeld(id, { pasteRefused: true });
         return { ok: false, sessionName: session, sent: false, inputPhase: "not_reached", reason: "paste_controls" };
       }
       typed.push({ session, text, opts });
@@ -353,8 +353,8 @@ describe("a send to a standby seat wakes it and keeps the message", () => {
 
   it("a retry of a message refused for good says it wasn't sent and won't be, not that it's kept", async () => {
     await send("has\ta tab", { deliveryId: "d-4" });
-    // The guard refused its paste for good: held, its kept tag withdrawn, the refusal recorded.
-    outbox.withdrawDraftHeld("d-4");
+    // The guard refused its paste for good: held, its kept tag withdrawn, marked refused, the refusal recorded.
+    outbox.withdrawDraftHeld("d-4", { pasteRefused: true });
     db.prepare("UPDATE outbox_entries SET guard_delivery = ? WHERE outbox_id = 'd-4'").run(JSON.stringify({ result: { reason: "paste_controls" } }));
     const response = await send("has\ta tab", { deliveryId: "d-4" });
     expect(response.status).toBe(409);
@@ -373,6 +373,17 @@ describe("a send to a standby seat wakes it and keeps the message", () => {
     const body = await response.json();
     expect(body.reason).not.toBe("delivery_already_attempted");
     expect(JSON.stringify(body)).not.toContain("won't be");
+  });
+
+  it("only the guard's own-paste refusal marks a message refused: another withdrawal (a scrubbed queue notice) doesn't", () => {
+    outbox.retain({ outboxId: "scrubbed", senderSession: "openrig@system", destinationSession: SEAT, body: "", tags: [DRAFT_HELD_ELIGIBLE_TAG] },
+      { nodeId: "worker", session: SEAT, occupant: null, pane: PANE });
+    outbox.withdrawDraftHeld("scrubbed");
+    expect(outbox.getById("scrubbed")?.tags ?? []).not.toContain(PASTE_REFUSED_TAG);
+    outbox.retain({ outboxId: "refused", senderSession: SENDER, destinationSession: SEAT, body: "a\tb", tags: [DRAFT_HELD_ELIGIBLE_TAG] },
+      { nodeId: "worker", session: SEAT, occupant: null, pane: PANE });
+    outbox.withdrawDraftHeld("refused", { pasteRefused: true });
+    expect(outbox.getById("refused")?.tags).toContain(PASTE_REFUSED_TAG);
   });
 
   it("a later kept message waits while an earlier one is being sent by another pass", async () => {
