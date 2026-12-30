@@ -95,9 +95,10 @@ describe("workflow project typed acceptance — real CLI to HTTP boundary", () =
 
   async function runProject(instanceId: string, packetId: string, acceptance: { candidate: string; verdict: string; evidence: string }) {
     const output: string[] = [];
+    const stdout: string[] = [];
     const log = console.log;
     const error = console.error;
-    console.log = (...args: unknown[]) => { output.push(args.join(" ")); };
+    console.log = (...args: unknown[]) => { const line = args.join(" "); stdout.push(line); output.push(line); };
     console.error = (...args: unknown[]) => { output.push(args.join(" ")); };
     process.exitCode = undefined;
     try {
@@ -114,7 +115,7 @@ describe("workflow project typed acceptance — real CLI to HTTP boundary", () =
         "--acceptance-evidence-ref", acceptance.evidence,
         "--json",
       ]);
-      return { output: output.join("\n"), exitCode: process.exitCode };
+      return { output: output.join("\n"), stdout: stdout.join("\n"), exitCode: process.exitCode };
     } finally {
       console.log = log;
       console.error = error;
@@ -158,5 +159,15 @@ describe("workflow project typed acceptance — real CLI to HTTP boundary", () =
     const accepted = await runProject(created.instance.instanceId, packetId, { candidate: "abc123", verdict: "CLEAR", evidence: "proof/review.md" });
     expect(accepted.exitCode).toBeUndefined();
     expect(runtime.inspect(created.instance.instanceId).instance.status).toBe("completed");
+  });
+
+  it("prints unknown proof coverage from the existing project response and still completes", async () => {
+    const specPath = join(dir, "workflow.yaml");
+    writeFileSync(specPath, ACCEPTANCE_SPEC.replace("        candidate: abc123", "        proof_subject: {ref: missing.html, scope: missing-slice}\n        candidate: abc123"));
+    const created = await runtime.instantiate({ specPath, rootObjective: "accept", createdBySession: "orch@rig" });
+    const next = await runtime.project({ instanceId: created.instance.instanceId, currentPacketId: created.entryQitemId, exit: "handoff", actorSession: "producer@rig" });
+    const result = await runProject(created.instance.instanceId, next.nextQitemId!, { candidate: "abc123", verdict: "CLEAR", evidence: "proof/review.md" });
+    expect(result.exitCode).toBeUndefined();
+    expect(JSON.parse(result.stdout)).toMatchObject({ instance: { status: "completed" }, proofSubject: { state: "unknown", judgment: null } });
   });
 });

@@ -51,6 +51,7 @@ function fakeHub() {
       return { ...item };
     },
     note: async () => {},
+    release: async () => {},
     close: async () => {},
     block: async () => {},
     team: async () => ({ seats: [{ session: PEER, connection: PEER_CONNECTION }], you: { address: `${SENDER}@${SELF}`, connection: "con_alex", network: NETWORK } }),

@@ -24,6 +24,7 @@ export const SETTINGS_WORDS = Object.freeze({
   machine: "That machine isn't connected to your Studio.",
   noWrites: "Changing settings is turned off on this Studio.",
   notHere: "That setting can't be changed here.",
+  operatorOnly: "Who can open this Studio is set on its computer (rig config set studio.environment_file), never from Studio.",
   bad: "That isn't a setting and a value.",
   unconfirmed: "OpenRig didn't confirm the change. The setting is shown as OpenRig reads it now.",
 });
@@ -51,7 +52,10 @@ export function entryOf(e) {
 }
 /** Whether this page may change a setting: Core accepts a write for its key, Core shows its value, and no environment variable sets it.
  *  @param {any} e */
-export const editable = (e) => !!e && e.writeRoute === true && e.visibility === "shown" && e.source !== "env" && e.source !== "unavailable";
+/** Settings that choose who can open this Studio (its door): set only on the computer itself (rig config set), never from Studio, so an
+ *  admitted viewer can't change or reset the admission the next start enforces. */
+export const OPERATOR_ONLY = new Set(["studio.environment_file"]);
+export const editable = (e) => !!e && e.writeRoute === true && e.visibility === "shown" && e.source !== "env" && e.source !== "unavailable" && !OPERATOR_ONLY.has(e.key);
 /** The rules a new value must meet, as Core gives them. @param {any} e */
 function editOf(e) {
   const type = ["boolean", "integer", "string", "enum"].includes(e.type) ? e.type : "string";
@@ -115,6 +119,7 @@ async function change(set, daemon, cfg, readBody) {
   const value = set ? (typeof b?.value === "string" && b.value.length <= 4000 ? b.value : null) : "";
   if (!key || value === null) return [400, { ok: false, why: SETTINGS_WORDS.bad }];
   const before = await entryNow(daemon, key);
+  if (OPERATOR_ONLY.has(key)) return [403, { ok: false, why: SETTINGS_WORDS.operatorOnly }];
   if (!before || !editable(before.raw)) return [403, { ok: false, why: SETTINGS_WORDS.notHere }];
   const path = `/api/config/${key}`;
   const r = await (set ? daemon.post(path, { value }) : daemon.del(path)).catch(() => ({ status: 0, body: null }));

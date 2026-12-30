@@ -1,7 +1,13 @@
-import { beforeEach, afterEach, describe, it, expect, vi } from "vitest";
+import { afterAll, beforeEach, afterEach, describe, it, expect, vi } from "vitest";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
 import { startupRevision } from "../src/routes/startup.js";
-import { defaultProbeRuntimes } from "../src/domain/kernel-boot.js";
+import { bootKernelIfNeeded, defaultProbeRuntimes, kernelBootRetry, type KernelBootDeps } from "../src/domain/kernel-boot.js";
+import { KernelBootTracker } from "../src/domain/kernel-boot-tracker.js";
+import { RigRepository } from "../src/domain/rig-repository.js";
+import { SessionRegistry } from "../src/domain/session-registry.js";
+import type { EventBus } from "../src/domain/event-bus.js";
+import type { BootstrapOrchestrator } from "../src/domain/bootstrap-orchestrator.js";
+import { fileURLToPath } from "node:url";
 import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
 import { RestoreOrchestrator } from "../src/domain/restore-orchestrator.js";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
@@ -65,6 +71,119 @@ describe("startup consent and effect boundary", () => {
       if (saved === undefined) delete process.env["OPENRIG_WORKSPACE_ROOT"]; else process.env["OPENRIG_WORKSPACE_ROOT"] = saved;
       rmSync(workspace, { recursive: true, force: true });
     }
+  });
+  /** The daemon's boot stopped at auth_blocked (nobody signed in at start), on the tracker and retry the app is given. Its
+   *  bootstrap, once a sign-in lets the boot run again, is held until `settle`: it creates no rig while it runs. */
+  async function authBlockedDaemon() {
+    let signedIn = false;
+    let settle: ((result: { errors: string[] }) => void) | undefined;
+    const bootstrap = { bootstrap: vi.fn(() => new Promise((resolve) => { settle = resolve; })) } as unknown as BootstrapOrchestrator;
+    const rigRepo = new RigRepository(db), sessionRegistry = new SessionRegistry(db);
+    const eventBus = { emit: () => undefined } as unknown as EventBus;
+    const tracker = new KernelBootTracker({ eventBus, sessionRegistry, rigRepo, degradedTimeoutMs: 0 });
+    const workspace = mkdtempSync(join(tmpdir(), "startup-kernel-boot-"));
+    bootDirs.push(workspace);
+    const deps: KernelBootDeps & { tracker: KernelBootTracker } = { tracker, rigRepo, sessionRegistry, eventBus, bootstrapOrchestrator: bootstrap,
+      specsDir: fileURLToPath(new URL("../specs", import.meta.url)), cwdOverride: workspace, log: () => {}, degradedTimeoutMs: 0,
+      probeRuntimes: async () => signedIn ? { claudeCode: "unavailable", codex: "ok" } : { claudeCode: "unavailable", codex: "unavailable" } };
+    await bootKernelIfNeeded(deps);
+    expect(tracker.getStatus().kernelState).toBe("auth_blocked");
+    return { tracker, deps, bootstrap: (bootstrap as unknown as { bootstrap: ReturnType<typeof vi.fn> }).bootstrap,
+      signIn: () => { signedIn = true; }, settle: (result: { errors: string[] }) => settle!(result) };
+  }
+  const bootDirs: string[] = [];
+  afterAll(() => { for (const dir of bootDirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+  const prepareKernel = () => setup.app.request("/api/startup/kernel", { method: "POST",
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify({ runtime: "codex" }) });
+  const withDaemon = (appDeps: Record<string, unknown>) => {
+    setup = createTestApp(db, { podInstantiatorFsOps: { exists: existsSync, readFile: (path) => readFileSync(path, "utf8") }, appDeps });
+  };
+  it("while the boot run again after a sign-in is still creating its kernel, the TUI's kernel setup waits and prepares no second one", async () => {
+    const daemon = await authBlockedDaemon();
+    withDaemon({ kernelBootTracker: daemon.tracker, retryKernelBoot: kernelBootRetry(daemon.deps) });
+    daemon.signIn();
+    // The boot answers at once with booting; its bootstrap goes on after the request (and its lock) ended.
+    expect(await (await setup.app.request("/api/kernel/boot", { method: "POST" })).json()).toMatchObject({ started: true, kernel_state: "booting" });
+    expect(daemon.bootstrap).toHaveBeenCalledOnce();
+    const during = await prepareKernel();
+    expect(during.status).toBe(409);
+    expect(await during.json()).toMatchObject({ ok: false, code: "operation_in_progress" });
+    expect(setup.rigRepo.findRigsByName("kernel")).toEqual([]);
+    // Once that bootstrap returns (here without a kernel), the setup goes ahead and prepares the one kernel.
+    daemon.settle({ errors: ["fixture: the bootstrap created no rig"] });
+    await vi.waitFor(() => expect(daemon.tracker.getStatus().kernelState).toBe("bootstrap_failed"));
+    const after = await prepareKernel();
+    expect(await after.json()).toMatchObject({ ok: true, rigId: expect.any(String) });
+    expect(setup.rigRepo.findRigsByName("kernel")).toHaveLength(1);
+  });
+  it("while the daemon start's own kernel bootstrap is running, the TUI's kernel setup waits", async () => {
+    const tracker = new KernelBootTracker({ eventBus: { emit: () => undefined } as unknown as EventBus, sessionRegistry: new SessionRegistry(db),
+      rigRepo: new RigRepository(db), degradedTimeoutMs: 0 });
+    tracker.startBooting("rig-codex-only.yaml", new Promise(() => {}));
+    withDaemon({ kernelBootTracker: tracker });
+    const response = await prepareKernel();
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: "operation_in_progress" });
+    expect(setup.rigRepo.findRigsByName("kernel")).toEqual([]);
+  });
+  it("after preparing a kernel, the kernel status follows its seats as they start", async () => {
+    const { tracker, deps } = await authBlockedDaemon();
+    withDaemon({ kernelBootTracker: tracker, retryKernelBoot: kernelBootRetry(deps) });
+    const body = await (await prepareKernel()).json();
+    expect(tracker.getStatus().kernelState).toBe("skipped");
+    const node = setup.rigRepo.getRig(body.rigId)!.nodes.find((entry) => entry.logicalId === "operator.agent")!;
+    const session = setup.sessionRegistry.registerSession(node.id, "operator-agent@kernel");
+    setup.sessionRegistry.updateStatus(session.id, "running");
+    setup.sessionRegistry.updateStartupStatus(session.id, "ready");
+    // One of its four seats is up: the status follows it, instead of staying skipped until the daemon restarts.
+    expect((await (await setup.app.request("/api/kernel/status")).json()).kernel_state).toBe("partial_ready");
+  });
+  it("a Claude kernel prepared on a sign-in check that couldn't decide is followed with that note", async () => {
+    const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
+    vi.mocked(defaultProbeRuntimes).mockResolvedValue({ codex: "unavailable", claudeCode: "unconfirmed", claudeCodeNote: note });
+    const { tracker, deps } = await authBlockedDaemon();
+    withDaemon({ kernelBootTracker: tracker, retryKernelBoot: kernelBootRetry(deps) });
+    const prepared = await setup.app.request("/api/startup/kernel", { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ runtime: "claude-code" }) });
+    expect(await prepared.json()).toMatchObject({ ok: true, rigId: expect.any(String) });
+    // Red before: the status followed the new kernel with nothing to say its Claude sign-in wasn't confirmed, so it could read
+    // ready once its seats did.
+    expect(await (await setup.app.request("/api/kernel/status")).json()).toMatchObject({ kernel_state: "skipped", sign_in_unconfirmed: note });
+  });
+  it("a Codex kernel the TUI prepares carries no Claude sign-in note", async () => {
+    vi.mocked(defaultProbeRuntimes).mockResolvedValue({ codex: "ok", claudeCode: "unconfirmed", claudeCodeNote: "Claude's sign-in wasn't confirmed." });
+    const { tracker, deps } = await authBlockedDaemon();
+    withDaemon({ kernelBootTracker: tracker, retryKernelBoot: kernelBootRetry(deps) });
+    expect(await (await prepareKernel()).json()).toMatchObject({ ok: true });
+    expect(await (await setup.app.request("/api/kernel/status")).json()).not.toHaveProperty("sign_in_unconfirmed");
+  });
+  it("after preparing a kernel, the daemon's kernel status no longer reads auth_blocked", async () => {
+    const { tracker, deps, bootstrap } = await authBlockedDaemon();
+    setup = createTestApp(db, { podInstantiatorFsOps: { exists: existsSync, readFile: (path) => readFileSync(path, "utf8") },
+      appDeps: { kernelBootTracker: tracker, retryKernelBoot: kernelBootRetry(deps) } });
+    const response = await setup.app.request("/api/startup/kernel", { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ runtime: "codex" }) });
+    expect(await response.json()).toMatchObject({ ok: true, rigId: expect.any(String) });
+    // The boot ran again and found the prepared kernel: it isn't booted a second time, and nothing reads auth_blocked.
+    expect(tracker.getStatus()).toMatchObject({ kernelState: "skipped", detail: "kernel rig already managed" });
+    expect((await (await setup.app.request("/api/kernel/status")).json()).kernel_state).toBe("skipped");
+    expect(bootstrap).not.toHaveBeenCalled();
+  });
+  it("the kernel boot again and the TUI's kernel setup share one lock", async () => {
+    const { tracker } = await authBlockedDaemon();
+    let finish!: () => void;
+    const retry = vi.fn(() => new Promise<{ started: boolean }>((resolve) => { finish = () => resolve({ started: true }); }));
+    setup = createTestApp(db, { podInstantiatorFsOps: { exists: existsSync, readFile: (path) => readFileSync(path, "utf8") },
+      appDeps: { kernelBootTracker: tracker, retryKernelBoot: retry } });
+    const boot = setup.app.request("/api/kernel/boot", { method: "POST" });
+    await vi.waitFor(() => expect(retry).toHaveBeenCalledOnce());
+    const setupWhileBooting = await setup.app.request("/api/startup/kernel", { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ runtime: "codex" }) });
+    expect(setupWhileBooting.status).toBe(409);
+    expect(await setupWhileBooting.json()).toMatchObject({ code: "operation_in_progress" });
+    expect(setup.rigRepo.findRigsByName("kernel")).toEqual([]);
+    finish();
+    expect((await boot).status).toBe(200);
   });
   it("rejects a changed occupant or model before invoking fresh launch", async () => {
     const { rig, node } = seat(); const revision = startupRevision(db, node);

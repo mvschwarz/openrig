@@ -507,7 +507,7 @@ describe("native resume probe", () => {
 
   it("builds a Codex no-profile resume with the explicit -s workspace-write floor flag and operational launch arg", () => {
     expect(buildNativeResumeCommand("codex", "019d-token")).toBe(
-      "codex -s workspace-write '-c' 'check_for_update_on_startup=false' resume '019d-token'"
+      "codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' resume '019d-token'"
     );
   });
 
@@ -1480,6 +1480,15 @@ describe("native resume probe", () => {
         code: "codex_auth_refusal",
         detail: "Codex could not refresh the stored access token; an operator must sign in again before the session can resume.",
       };
+
+      it("keeps a sign-in refusal current above a ruled Codex box", () => {
+        const rule = "─".repeat(80);
+        const box = [rule, "› Ask Codex to do anything", rule, "  GPT-6.3-Astra default · C:\\work"];
+        expect(probe("codex", [oldRefusal, "", ...box])).toEqual(authRefusal);
+        expect(probe("codex", [oldRefusal, rule, "› My draft", "  › a quote", ...box.slice(2)])).toEqual(authRefusal);
+        expect(probe("codex", [oldRefusal, "• Recovered", ...box]).code).not.toBe("codex_auth_refusal");
+        expect(probe("codex", [oldRefusal, rule, ...composer]).code).not.toBe("codex_auth_refusal");
+      });
 
       it("old refusals followed by later turns and a healthy composer read as the working conversation", () => {
         expect(probe("codex", [header, oldRefusal, "› Please continue the task", "• Continued; the tests pass.", "", ...composer]))

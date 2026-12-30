@@ -7,12 +7,16 @@ export interface HumanQuestionOption {
   id: string;
   label: string;
   recommended?: boolean;
+  /** The asking agent marks this choice as one that can't be undone (signing, paying, sending). Unset: not marked. */
+  irreversible?: boolean;
 }
 
 export interface HumanQuestion {
   id: string;
   question: string;
   options: HumanQuestionOption[];
+  /** The asking agent marks the whole question as one whose answer can't be undone. Unset: not marked, never "reversible". */
+  irreversible?: boolean;
 }
 
 /** A whole thread reply, not a button choice or a human-selected question. */
@@ -62,6 +66,7 @@ export function parseHumanQuestions(value: unknown): HumanQuestionsParse {
     questionIds.add(q.id);
     if (typeof q.question !== "string" || !q.question.trim()) return fail(`${where}: question text is required.`);
     if (q.question.length > MAX_QUESTION_TEXT) return fail(`${where}: question text is over ${MAX_QUESTION_TEXT} characters.`);
+    if (q.irreversible != null && typeof q.irreversible !== "boolean") return fail(`${where}: irreversible must be true or false.`);
     if (!Array.isArray(q.options) || q.options.length < MIN_OPTIONS || q.options.length > MAX_OPTIONS) {
       return fail(`${where}: give ${MIN_OPTIONS} to ${MAX_OPTIONS} options.`);
     }
@@ -77,11 +82,12 @@ export function parseHumanQuestions(value: unknown): HumanQuestionsParse {
       if (typeof o.label !== "string" || !o.label.trim()) return fail(`${optionWhere}: label is required.`);
       if (o.label.length > MAX_OPTION_LABEL) return fail(`${optionWhere}: label is over Slack's ${MAX_OPTION_LABEL}-character button limit.`);
       if (o.recommended != null && typeof o.recommended !== "boolean") return fail(`${optionWhere}: recommended must be true or false.`);
+      if (o.irreversible != null && typeof o.irreversible !== "boolean") return fail(`${optionWhere}: irreversible must be true or false.`);
       if (o.recommended) recommended++;
-      options.push(o.recommended ? { id: o.id, label: o.label, recommended: true } : { id: o.id, label: o.label });
+      options.push({ id: o.id, label: o.label, ...(o.recommended ? { recommended: true } : {}), ...(o.irreversible ? { irreversible: true } : {}) });
     }
     if (recommended > 1) return fail(`${where}: mark at most one option as recommended.`);
-    questions.push({ id: q.id, question: q.question, options });
+    questions.push({ id: q.id, question: q.question, ...(q.irreversible ? { irreversible: true } : {}), options });
   }
   return { ok: true, questions };
 }
