@@ -36,7 +36,11 @@ interface ForkResponse {
   processLimitsNote?: string;
 }
 
-export function forkCommand(depsOverride?: StatusDeps): Command {
+/** A fork snapshots the source seat and then launches its successor, so it waits as long as a seat launch does (seat.ts's 120 s).
+ *  A fork often takes longer than the client's 5 s default, which cut it off and reported a failure while the new seat came up. */
+export const FORK_TIMEOUT_MS = 120_000;
+
+export function forkCommand(depsOverride?: StatusDeps, timing: { forkTimeoutMs?: number } = {}): Command {
   const cmd = new Command("fork")
     .description("Fork a live seat's context into a new seat (composes the shipped agent-image fork path)")
     .argument("<source-session>", "Source session canonical name (e.g., dev-impl@openrig-delivery)")
@@ -91,7 +95,7 @@ Examples:
         if (opts.imageVersion) body["imageVersion"] = opts.imageVersion;
         if (opts.rigRoot) body["rigRoot"] = opts.rigRoot;
 
-        const res = await client.post<ForkResponse>("/api/agent-images/fork", body);
+        const res = await client.post<ForkResponse>("/api/agent-images/fork", body, { timeoutMs: timing.forkTimeoutMs ?? FORK_TIMEOUT_MS });
         const data = res.data;
 
         if (opts.json) {
@@ -132,7 +136,10 @@ Examples:
 
         if (node && node.status !== "launched") process.exitCode = 1;
       } catch (err) {
-        if (!renderCaughtTransportError(err, opts.json ?? false)) console.error((err as Error).message);
+        // A fork the client stopped waiting for may still finish (the client never resends a POST that may have arrived): the
+        // shared words say the outcome is unknown, and this names where the result shows.
+        const check = `the fork may still finish after this command stops waiting; look for the new seat ${opts.pod}.${opts.member} in rig ${opts.rig} with rig ps --nodes -A before you run rig fork again.`;
+        if (!renderCaughtTransportError(err, opts.json ?? false, check)) console.error((err as Error).message);
         process.exitCode = 1;
       }
     });
