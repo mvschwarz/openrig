@@ -164,6 +164,7 @@ export interface RiggedConfig {
       messageInline: string;
       messageFilePath: string;
       postRestoreAuditInstruction: string;
+      postRestoreAuditMode: string;
       liveConversationMaxDelayMinutes: number;
     };
     idleGateQitem: {
@@ -394,6 +395,7 @@ const DEFAULTS = {
       messageInline: DEFAULT_CLAUDE_COMPACTION_RESTORE_INSTRUCTION,
       messageFilePath: DEFAULT_CLAUDE_COMPACTION_EXTRA_INSTRUCTION_FILE_PATH,
       postRestoreAuditInstruction: DEFAULT_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION,
+      postRestoreAuditMode: "separate",
       liveConversationMaxDelayMinutes: 0,
     },
     idleGateQitem: {
@@ -600,6 +602,7 @@ export const VALID_KEYS = [
   "policies.claude_compaction.message_inline",
   "policies.claude_compaction.message_file_path",
   "policies.claude_compaction.post_restore_audit_instruction",
+  "policies.claude_compaction.post_restore_audit_mode",
   "policies.claude_compaction.live_conversation_max_delay_minutes",
   "policies.idle_gate_qitem.scan_interval_seconds",
   "policies.idle_gate_qitem.active_wake_interval_seconds",
@@ -774,6 +777,7 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "policies.claude_compaction.message_inline": { primary: "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_INLINE" },
   "policies.claude_compaction.message_file_path": { primary: "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_FILE_PATH" },
   "policies.claude_compaction.post_restore_audit_instruction": { primary: "OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION" },
+  "policies.claude_compaction.post_restore_audit_mode": { primary: "OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_MODE" },
   "policies.claude_compaction.live_conversation_max_delay_minutes": { primary: "OPENRIG_POLICIES_CLAUDE_COMPACTION_LIVE_CONVERSATION_MAX_DELAY_MINUTES" },
   "policies.idle_gate_qitem.scan_interval_seconds": { primary: "OPENRIG_POLICIES_IDLE_GATE_QITEM_SCAN_INTERVAL_SECONDS" },
   "policies.idle_gate_qitem.active_wake_interval_seconds": { primary: "OPENRIG_POLICIES_IDLE_GATE_QITEM_ACTIVE_WAKE_INTERVAL_SECONDS" },
@@ -913,6 +917,7 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "policies.claude_compaction.message_inline": ["policies", "claudeCompaction", "messageInline"],
   "policies.claude_compaction.message_file_path": ["policies", "claudeCompaction", "messageFilePath"],
   "policies.claude_compaction.post_restore_audit_instruction": ["policies", "claudeCompaction", "postRestoreAuditInstruction"],
+  "policies.claude_compaction.post_restore_audit_mode": ["policies", "claudeCompaction", "postRestoreAuditMode"],
   "policies.claude_compaction.live_conversation_max_delay_minutes": ["policies", "claudeCompaction", "liveConversationMaxDelayMinutes"],
   "policies.idle_gate_qitem.scan_interval_seconds": ["policies", "idleGateQitem", "scanIntervalSeconds"],
   "policies.idle_gate_qitem.active_wake_interval_seconds": ["policies", "idleGateQitem", "activeWakeIntervalSeconds"],
@@ -1368,6 +1373,11 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
       throw new Error(`Invalid value for policies.idle_gate_qitem.auto_register: must be "off" or "all", got "${raw}"`);
     }
   },
+  "policies.claude_compaction.post_restore_audit_mode": (raw, value) => {
+    if (value !== "separate" && value !== "with_restore") {
+      throw new Error(`Invalid value for policies.claude_compaction.post_restore_audit_mode: must be "separate" or "with_restore", got "${raw}"`);
+    }
+  },
   // Policy threshold: integer in [1, 100]. Documented contract from
   // slice 27 README §"What the operator gets" — operator can lower to
   // e.g. 50 = compact earlier; range is 1-100 inclusive. A value of 0
@@ -1753,6 +1763,7 @@ export class ConfigStore {
           messageInline: v("policies.claude_compaction.message_inline") as string,
           messageFilePath: v("policies.claude_compaction.message_file_path") as string,
           postRestoreAuditInstruction: v("policies.claude_compaction.post_restore_audit_instruction") as string,
+          postRestoreAuditMode: v("policies.claude_compaction.post_restore_audit_mode") === "with_restore" ? "with_restore" : "separate",
           liveConversationMaxDelayMinutes: v("policies.claude_compaction.live_conversation_max_delay_minutes") as number,
         },
         seatScale: {

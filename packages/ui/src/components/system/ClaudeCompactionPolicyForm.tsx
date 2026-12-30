@@ -26,6 +26,7 @@ type FormState = {
   messageInline: string;
   messageFilePath: string;
   postRestoreAuditInstruction: string;
+  postRestoreAuditMode: "separate" | "with_restore";
 };
 
 const KEY_ENABLED = "policies.claude_compaction.enabled" as const;
@@ -35,6 +36,7 @@ const KEY_COMPACT_INSTRUCTION = "policies.claude_compaction.compact_instruction"
 const KEY_INLINE = "policies.claude_compaction.message_inline" as const;
 const KEY_FILE_PATH = "policies.claude_compaction.message_file_path" as const;
 const KEY_POST_RESTORE_AUDIT = "policies.claude_compaction.post_restore_audit_instruction" as const;
+const KEY_POST_RESTORE_AUDIT_MODE = "policies.claude_compaction.post_restore_audit_mode" as const;
 
 function coerceBoolean(value: unknown, fallback: boolean): boolean {
   if (typeof value === "boolean") return value;
@@ -103,6 +105,7 @@ function PolicyFormBody({ data, setSetting }: PolicyFormBodyProps) {
     messageInline: coerceString(data[KEY_INLINE]?.value),
     messageFilePath: coerceString(data[KEY_FILE_PATH]?.value),
     postRestoreAuditInstruction: coerceString(data[KEY_POST_RESTORE_AUDIT]?.value),
+    postRestoreAuditMode: data[KEY_POST_RESTORE_AUDIT_MODE]?.value === "with_restore" ? "with_restore" : "separate",
   }));
   const [thresholdError, setThresholdError] = useState<string | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -128,6 +131,7 @@ function PolicyFormBody({ data, setSetting }: PolicyFormBodyProps) {
       { key: KEY_INLINE, value: form.messageInline },
       { key: KEY_FILE_PATH, value: form.messageFilePath },
       { key: KEY_POST_RESTORE_AUDIT, value: form.postRestoreAuditInstruction },
+      { key: KEY_POST_RESTORE_AUDIT_MODE, value: form.postRestoreAuditMode },
     ];
     try {
       for (const update of updates) {
@@ -276,6 +280,25 @@ function PolicyFormBody({ data, setSetting }: PolicyFormBodyProps) {
         </div>
 
         <div className="flex flex-col gap-1">
+          <label htmlFor="claude-compaction-post-restore-audit-mode" className="text-sm font-medium text-on-surface">
+            Restore audit delivery
+          </label>
+          <select
+            id="claude-compaction-post-restore-audit-mode"
+            data-testid="claude-compaction-post-restore-audit-mode"
+            value={form.postRestoreAuditMode}
+            onChange={(e) => setForm((s) => ({ ...s, postRestoreAuditMode: e.target.value === "with_restore" ? "with_restore" : "separate" }))}
+            className="border border-outline-variant px-2 py-1 text-sm"
+          >
+            <option value="separate">Separate audit turn (default)</option>
+            <option value="with_restore">With the restore request</option>
+          </select>
+          <span className="text-xs text-on-surface-variant">
+            Applies to new attempts. With the restore request, ask for a short RESTORED note without a second turn.
+          </span>
+        </div>
+
+        <div className="flex flex-col gap-1">
           <label htmlFor="claude-compaction-post-restore-audit" className="text-sm font-medium text-on-surface">
             Post-restore audit message
           </label>
@@ -289,8 +312,8 @@ function PolicyFormBody({ data, setSetting }: PolicyFormBodyProps) {
             className="border border-outline-variant px-2 py-1 font-mono text-sm"
           />
           <span className="text-xs text-on-surface-variant">
-            OpenRig wraps this with the required FULL/PARTIAL/NOT_READ table
-            and no-token-conservation language.
+            Separate mode adds OpenRig's FULL/PARTIAL/NOT_READ table. With the restore request,
+            this instruction accompanies the short note instead; any requirements you write here still apply.
           </span>
         </div>
 

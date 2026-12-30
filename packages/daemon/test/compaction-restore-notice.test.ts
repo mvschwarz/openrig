@@ -136,7 +136,7 @@ it.each(["target_activity_unknown", "input_box_not_empty"])("a person's notice n
   } finally { selected.mockRestore(); db.close(); }
 });
 
-it("a restore whose uptake is unknown tells the seat's owner once, with its map, and never calls it failed", async () => {
+it.each(["separate", "with_restore"] satisfies NonNullable<RestoreDeliveryFailure["postRestoreAuditMode"]>[])("a restore whose uptake is unknown tells the seat's owner once without calling it failed (%s)", async postRestoreAuditMode => {
   const db = createAllMigrationsTestDb();
   try {
     const rigs = new RigRepository(db), sessions = new SessionRegistry(db);
@@ -151,14 +151,14 @@ it("a restore whose uptake is unknown tells the seat's owner once, with its map,
     rigs.addEdge(rig.id, owner.id, seat.id, "delegates_to");
     const send = vi.fn(async () => ({ ok: true, verified: true }));
     const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }), transport: { send } });
-    const unknown = { sessionName: seatName, attemptId: "attempt-up", mapPath: "/maps/attempt-up/RESTORE-MAP.md", doneAt: "2026-11-21T03:00:00.000Z", waitedMinutes: 30 };
+    const unknown = { sessionName: seatName, attemptId: "attempt-up", mapPath: "/maps/attempt-up/RESTORE-MAP.md", doneAt: "2026-11-21T03:00:00.000Z", waitedMinutes: 30, postRestoreAuditMode };
     await reportRestoreUptakeUnknown(db, queue, unknown);
     await reportRestoreUptakeUnknown(db, queue, unknown);
     const row = queue.getById("qitem-compaction-uptake-attempt-up")!;
     expect(row.destinationSession).toBe(ownerName);
-    expect(row.summary).toBe(`Managed restore for ${seatName}: uptake unknown (no restore note 30 minutes after the audit was sent)`);
-    expect(row.body).toContain("the last at 2026-11-21T03:00:00.000Z");
-    expect(row.body).toContain("whether the seat took up the restore is unknown");
+    expect(row.summary).toBe(`Managed restore for ${seatName}: uptake unknown (no restore note 30 minutes after the ${postRestoreAuditMode === "with_restore" ? "restore request" : "audit"} was sent)`);
+    expect(row.body).toContain("at 2026-11-21T03:00:00.000Z");
+    expect(row.body.toLowerCase()).toContain("whether the seat took up the restore is unknown");
     expect(row.body).toContain("OpenRig resends nothing.");
     expect(row.body).toContain("send it a restore request naming this map: /maps/attempt-up/RESTORE-MAP.md.");
     expect(row.body).not.toMatch(/undeliverable|restore failed/);
@@ -769,7 +769,12 @@ it("updates a persisted registered-person alias without adding agent-only prepar
 });
 
 // Completion is distinct from an intermediate delivery: only the final owed stage retires the notice.
-it.each(["delivered", "delivered_over_unreadable_pane"])("closes only the completed attempt's open notice without another wake: %s", async (reason) => {
+it.each([
+  {reason:"delivered",postRestoreAuditMode:"separate",stage:"compliance_prompt"},
+  {reason:"delivered_over_unreadable_pane",postRestoreAuditMode:"separate",stage:"compliance_prompt"},
+  {reason:"delivered",postRestoreAuditMode:"with_restore",stage:"restore_prompt"},
+  {reason:"delivered_over_unreadable_pane",postRestoreAuditMode:"with_restore",stage:"restore_prompt"},
+] satisfies {reason:string;postRestoreAuditMode:NonNullable<RestoreDeliveryFailure["postRestoreAuditMode"]>;stage:RestoreDeliveryFailure["lastDelivery"]["stage"]}[])("closes only the completed attempt's open notice without another wake: $postRestoreAuditMode/$reason", async ({reason,postRestoreAuditMode,stage}) => {
   const db = createAllMigrationsTestDb();
   try {
     const send = vi.fn(async () => ({ ok: true, verified: true }));
@@ -777,12 +782,12 @@ it.each(["delivered", "delivered_over_unreadable_pane"])("closes only the comple
     const failure: RestoreDeliveryFailure = { sessionName: "writer@demo", attemptId: "completed", mapPath: "/maps/restore.md",
       lastDelivery: { stage: "compliance_prompt", at: "2026-01-01T00:00:00Z", ok: false, reason: "target_activity_unknown", failures: 2 } };
     for (const id of ["completed", "other"]) await queue.create({ qitemId: `qitem-compaction-restore-${id}`, sourceSession: "writer@demo", destinationSession: "owner@demo", body: "Restore still owed", nudge: false });
-    const landed = { ...failure, lastDelivery: { ...failure.lastDelivery, ok: true, reason, failures: 0, at: "2026-01-01T00:01:00Z",
+    const landed = { ...failure, postRestoreAuditMode, lastDelivery: { ...failure.lastDelivery, stage, ok: true, reason, failures: 0, at: "2026-01-01T00:01:00Z",
       ...(reason === "delivered_over_unreadable_pane" ? { activity: { state: "unknown" as const, reason: "no_activity_signal" } } : {}) } };
     await reportRestoreDeliveryFailure(db, queue, landed, { completed: true });
     const row = queue.getById("qitem-compaction-restore-completed")!;
     expect(row).toMatchObject({ state: "done", closureReason: "no-follow-on" });
-    expect(row.summary).toContain("compliance_prompt delivered at 2026-01-01T00:01:00Z");
+    expect(row.summary).toContain(`${stage} delivered at 2026-01-01T00:01:00Z`);
     const closed = queue.listTransitions(row.qitemId).at(-1)!;
     expect(closed.actorSession).toBe("system:compaction");
     expect(closed.transitionNote).toContain("not proof the seat read it");

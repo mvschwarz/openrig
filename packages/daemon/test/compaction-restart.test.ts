@@ -1,7 +1,7 @@
 // A daemon restart in the middle of a managed compaction: the restarted daemon (a second enforcer over the same instance
 // home and seat) picks the attempt up from the record beside its map, as the context monitor reaches it.
 import {afterEach, expect, it, vi} from 'vitest';
-import {mkdirSync, writeFileSync, readFileSync, renameSync, rmSync, mkdtempSync} from 'node:fs';
+import {mkdirSync, writeFileSync, readFileSync, renameSync, rmSync, mkdtempSync, statSync, utimesSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join, dirname} from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -10,6 +10,7 @@ import {ClaudeCompactionEnforcer, AUTO_PREP_WAIT_MS_DEFAULT, POST_COMPACT_RESTOR
 import {SessionTransport} from '../src/domain/session-transport.js';
 import {SeatDeliveryGuard} from '../src/domain/seat-delivery-guard.js';
 import {compactionRoutes} from '../src/routes/compaction.js';
+import type {ClaudeCompactionPolicy} from '../src/domain/user-settings/settings-store.js';
 
 const seat='writer@demo', high={sessionName:seat,runtime:'claude-code',usedPercentage:90};
 const homes:string[]=[];
@@ -25,7 +26,7 @@ function fixture(){
  // onWrite sees each text as it is written; busy holds the seat non-idle; failCompact loses a /compact's result; box is
  // what the seat's input box reads.
  const hooks:{onWrite?:(text:string)=>void;busy?:boolean;failCompact?:boolean;box?:string}={};
- const policy={preparationRoot:'',enabled:true,thresholdPercent:80,preCompactInstruction:'Write a restore map.',compactInstruction:'',messageInline:'',messageFilePath:'',postRestoreAuditInstruction:''};
+ const policy:ClaudeCompactionPolicy={preparationRoot:'',enabled:true,thresholdPercent:80,preCompactInstruction:'Write a restore map.',compactInstruction:'',messageInline:'',messageFilePath:'',postRestoreAuditInstruction:''};
  const tmux={probeSession:vi.fn(async()=>({state:'present'})),sendKeys:vi.fn(async(_:string,keys:string[])=>{if(keys.includes('Enter'))body='';return{ok:true};}),sendText:vi.fn(async(_:string,text:string)=>{
   writes.push(text);body+=text;hooks.onWrite?.(text);
   return hooks.failCompact&&text.startsWith('/compact')?{ok:false,code:'tmux_error',message:'the result was lost'}:{ok:true};
@@ -98,6 +99,122 @@ it('a restart between the turn boundary and the restore request resumes at the r
  const f=fixture();const first=await compactedBy(f);await staleTick(first);expect(boundaries(f)).toHaveLength(1);
  const restarted=f.daemon();await staleTick(restarted);
  expect(boundaries(f)).toHaveLength(1);expect(restores(f)).toHaveLength(1);
+});
+
+it.each([0,1,2])('with_restore survives a restart after stage %s without a second audit, even when policy changes',async steps=>{
+ const f=fixture();f.policy.postRestoreAuditMode='with_restore';f.policy.postRestoreAuditInstruction='Check the live hold and name gaps.';
+ const first=await compactedBy(f);
+ const record=recordFile(first),mapPath=first.getPreparationState(seat)!.mapPath;
+ for(let i=0;i<steps;i++)await staleTick(first);
+ f.policy.postRestoreAuditMode='separate';
+ const restarted=f.daemon();for(let i=0;i<4;i++)await staleTick(restarted);
+ expect(restores(f)).toHaveLength(1);expect(audits(f)).toHaveLength(0);expect(compacts(f)).toHaveLength(1);
+ expect(restores(f)[0]).toContain('OpenRig will not send a separate audit request');
+ expect(restores(f)[0]).toContain('Operator post-restore audit instruction: Check the live hold and name gaps.');
+ expect(restores(f)[0]).toContain(dirname(mapPath));
+ expect(restores(f)[0]).not.toContain('Report the final read-depth table');
+ expect(JSON.parse(readFileSync(record,'utf8'))).toMatchObject({phase:'done',postRestoreAuditMode:'with_restore',doneAt:expect.any(Number)});
+ expect(restarted.getOwedRestore(seat)).toBeNull();
+});
+
+it('a combined restore refused before writing retries with its saved mode after a restart',async()=>{
+ const f=fixture();f.policy.postRestoreAuditMode='with_restore';const first=await compactedBy(f);await staleTick(first);
+ f.hooks.busy=true;await staleTick(first);expect(restores(f)).toHaveLength(0);
+ f.policy.postRestoreAuditMode='separate';f.hooks.busy=false;
+ const restarted=f.daemon();for(let i=0;i<3;i++)await staleTick(restarted);
+ expect(restores(f)).toHaveLength(1);expect(restores(f)[0]).toContain('RESTORED-');expect(audits(f)).toHaveLength(0);
+});
+
+it('a combined attempt reports completion as a combined restore delivery, before any uptake proof',async()=>{
+ const f=fixture();f.policy.postRestoreAuditMode='with_restore';const completed=vi.fn(async()=>{});
+ const e=f.daemon(undefined,{onRestoreDeliveryComplete:completed});
+ await e.maybeAutoCompact(high);completeMap(e);await e.maybeAutoCompact(high);
+ for(let i=0;i<2;i++)await staleTick(e);
+ expect(completed).toHaveBeenCalledTimes(1);
+ expect(completed).toHaveBeenCalledWith(expect.objectContaining({postRestoreAuditMode:'with_restore',lastDelivery:expect.objectContaining({stage:'restore_prompt',ok:true})}));
+ expect(audits(f)).toHaveLength(0);
+});
+
+it('a combined request waits for its journal write instead of losing its selected mode on restart',async()=>{
+ const f=fixture();f.policy.postRestoreAuditMode='with_restore';const e=await compactedBy(f),record=recordFile(e);
+ // Block the boundary's next journal rename with a real directory at its destination.
+ f.hooks.onWrite=text=>{if(text===buildPostCompactTurnBoundaryPrompt()){rmSync(record);mkdirSync(record);}};
+ await staleTick(e);f.hooks.onWrite=undefined;
+ expect(e.hasUnsavedRecord(seat)).toBe(true);await staleTick(e);expect(restores(f)).toHaveLength(0);
+ rmSync(record,{recursive:true});e.reconcilePreparations();expect(e.hasUnsavedRecord(seat)).toBe(false);
+ const restarted=f.daemon();for(let i=0;i<3;i++)await staleTick(restarted);
+ expect(restores(f)).toHaveLength(1);expect(audits(f)).toHaveLength(0);
+});
+
+it('a failed combined completion write is retried with doneAt, preserving uptake tracking after restart',async()=>{
+ const f=fixture();f.policy.postRestoreAuditMode='with_restore';const e=await compactedBy(f),record=recordFile(e);await staleTick(e);
+ f.hooks.onWrite=text=>{if(text.includes('restoring this Claude session')){rmSync(record);mkdirSync(record);}};
+ await staleTick(e);f.hooks.onWrite=undefined;
+ expect(e.hasUnsavedRecord(seat)).toBe(true);expect(e.getOwedRestore(seat)).toBeNull();
+ rmSync(record,{recursive:true});e.reconcilePreparations();
+ expect(e.hasUnsavedRecord(seat)).toBe(false);
+ expect(JSON.parse(readFileSync(record,'utf8'))).toMatchObject({phase:'done',doneAt:expect.any(Number),postRestoreAuditMode:'with_restore'});
+ const unknown=vi.fn(async()=>{}),restarted=f.daemon(undefined,{onRestoreUptakeUnknown:unknown});await staleTick(restarted);
+ f.advance(31*60_000);await restarted.drainPendingPreparedCompact({sessionName:seat,runtime:'claude-code'});
+ await new Promise(resolve=>setImmediate(resolve));expect(unknown).toHaveBeenCalledTimes(1);
+ expect(restores(f)).toHaveLength(1);expect(audits(f)).toHaveLength(0);
+});
+
+it('a crash at the combined restore write keeps completion tracking and never changes to a separate audit',async()=>{
+ const f=fixture();f.policy.postRestoreAuditMode='with_restore';const first=await compactedBy(f);await staleTick(first);
+ const record=recordFile(first);let atWrite='';
+ f.hooks.onWrite=text=>{if(text.includes('restoring this Claude session'))atWrite=readFileSync(record,'utf8');};
+ await staleTick(first);expect(atWrite).not.toBe('');
+ // Reproduce the existing send/record crash window: delivery may repeat, but its mode cannot change.
+ writeFileSync(record,atWrite);f.policy.postRestoreAuditMode='separate';f.hooks.onWrite=undefined;
+ const unknown=vi.fn(async()=>{}),restarted=f.daemon(undefined,{onRestoreUptakeUnknown:unknown});
+ for(let i=0;i<3;i++)await staleTick(restarted);
+ expect(restores(f)).toHaveLength(2);expect(audits(f)).toHaveLength(0);
+ f.advance(31*60_000);await restarted.drainPendingPreparedCompact({sessionName:seat,runtime:'claude-code'});
+ await new Promise(resolve=>setImmediate(resolve));
+ expect(unknown).toHaveBeenCalledWith(expect.objectContaining({postRestoreAuditMode:'with_restore',attemptId:JSON.parse(atWrite).attemptId}));
+});
+
+it('with_restore after restart still needs a new note beside this attempt map; delivery and other notes do not count',async()=>{
+ const f=fixture();f.policy.postRestoreAuditMode='with_restore';const first=await compactedBy(f);
+ const mapPath=first.getPreparationState(seat)!.mapPath,folder=dirname(mapPath),note=join(folder,'RESTORED-old.md');
+ writeFileSync(note,'old note');const before=new Date(statSync(mapPath).mtimeMs-1000);utimesSync(note,before,before);
+ writeFileSync(join(dirname(folder),'RESTORED-other-attempt.md'),'wrong folder');
+ for(let i=0;i<3;i++)await staleTick(first);
+ const unknown=vi.fn(async()=>{}),settled=vi.fn(async()=>{});
+ const restarted=f.daemon(undefined,{onRestoreUptakeUnknown:unknown,onRestoreUptakeSettled:settled});
+ await staleTick(restarted);f.advance(31*60_000);
+ const poll=()=>restarted.drainPendingPreparedCompact({sessionName:seat,runtime:'claude-code'});
+ await poll();await new Promise(resolve=>setImmediate(resolve));
+ expect(unknown).toHaveBeenCalledTimes(1);expect(settled).not.toHaveBeenCalled();expect(audits(f)).toHaveLength(0);
+ const current=join(folder,'RESTORED-this-attempt.md');writeFileSync(current,'restored; next action');
+ const after=new Date(statSync(mapPath).mtimeMs+1000);utimesSync(current,after,after);
+ await poll();await new Promise(resolve=>setImmediate(resolve));
+ expect(settled).toHaveBeenCalledWith(expect.objectContaining({mapPath,notePath:current}));
+ const again=f.daemon(undefined,{onRestoreUptakeUnknown:unknown,onRestoreUptakeSettled:settled});
+ await staleTick(again);await again.drainPendingPreparedCompact({sessionName:seat,runtime:'claude-code'});
+ await new Promise(resolve=>setImmediate(resolve));expect(settled).toHaveBeenCalledTimes(1);
+});
+
+it.each([false,true])('separate and older attempts keep the separate audit after the setting changes (legacy=%s)',async legacy=>{
+ const f=fixture();const first=await compactedBy(f);await staleTick(first);
+ const record=recordFile(first);
+ if(legacy){const saved=JSON.parse(readFileSync(record,'utf8'));delete saved.postRestoreAuditMode;writeFileSync(record,JSON.stringify(saved));}
+ f.policy.postRestoreAuditMode='with_restore';const restarted=f.daemon();
+ for(let i=0;i<3;i++)await staleTick(restarted);
+ expect(restores(f)).toHaveLength(1);expect(restores(f)[0]).not.toContain('OpenRig will not send a separate audit request');
+ expect(audits(f)).toHaveLength(1);expect(audits(f)[0]).toContain('FULL, PARTIAL, or NOT_READ');
+});
+
+it('an operator skip-map attempt includes its audit and finishes without inventing a map uptake check',async()=>{
+ const f=fixture();f.policy.postRestoreAuditMode='with_restore';f.policy.enabled=false;
+ const unknown=vi.fn(async()=>{}),e=f.daemon(undefined,{onRestoreUptakeUnknown:unknown});
+ expect(await e.triggerManualCompact({...high,cwd:null},{operatorInitiated:true,skipMap:true})).toMatchObject({triggered:true});
+ for(let i=0;i<3;i++)await staleTick(e);
+ expect(restores(f)).toHaveLength(1);expect(audits(f)).toHaveLength(0);
+ expect(e.getManualCompactionState(seat)?.stage).toBe('audit-sent');
+ f.advance(31*60_000);await e.drainPendingPreparedCompact({sessionName:seat,runtime:'claude-code'});
+ await new Promise(resolve=>setImmediate(resolve));expect(unknown).not.toHaveBeenCalled();
 });
 
 it('a restart during an open preparation waits on it: no second preparation prompt, and the first map compacts once',async()=>{

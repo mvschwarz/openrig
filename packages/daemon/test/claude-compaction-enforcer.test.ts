@@ -2325,10 +2325,10 @@ describe("ClaudeCompactionEnforcer", () => {
 
       const claimFiles = () => readdirSync(join(claimHome, "compaction", "packet-jobs")).filter((n) => n.includes(".claim."));
       async function driveToRestore(busy: () => boolean, transcriptPath: string | undefined = "/tmp/claude.jsonl",
-        extra?: { messageFilePath: string; restoreUserHome: SessionTransport["restoreUserHome"] }) {
+        extra?: { messageFilePath: string; restoreUserHome: SessionTransport["restoreUserHome"] }, postRestoreAuditMode: ClaudeCompactionPolicy["postRestoreAuditMode"] = "separate") {
         const send = vi.fn(async (_s: string, _t: string, opts?: { waitForIdleMs?: number }) =>
           (opts?.waitForIdleMs !== undefined && busy() ? { ok: false, reason: "wait_for_idle_timeout" } : { ok: true }));
-        const enforcer = new ClaudeCompactionEnforcer(makeSettingsStore({ ...POLICY_ENABLED_AT_80, messageFilePath: extra?.messageFilePath ?? "" }),
+        const enforcer = new ClaudeCompactionEnforcer(makeSettingsStore({ ...POLICY_ENABLED_AT_80, postRestoreAuditMode, messageFilePath: extra?.messageFilePath ?? "" }),
           { send, restoreUserHome: extra?.restoreUserHome } as unknown as SessionTransport,
           { openrigHome: claimHome, now: () => 1_700_000_000_000 });
         await enforcer.triggerManualCompact({ sessionName: SEAT, runtime: "claude-code", usedPercentage: 20, ...(transcriptPath ? { transcriptPath } : {}) });
@@ -2370,9 +2370,9 @@ describe("ClaudeCompactionEnforcer", () => {
         expect(restoreTexts(send)).toHaveLength(0);
       });
 
-      it("claims the packet the marker names before the request goes out; a retried stage reuses that claim and the request carries its release line", async () => {
+      it.each(["separate", "with_restore"] satisfies NonNullable<ClaudeCompactionPolicy["postRestoreAuditMode"]>[])("claims the packet before a retried restore and carries its release line (%s)", async postRestoreAuditMode => {
         let busy = false;
-        const { send, tick } = await driveToRestore(() => busy);
+        const { send, tick } = await driveToRestore(() => busy, undefined, undefined, postRestoreAuditMode);
         busy = true;
         await tick(); // busy: the restore send is attempted and does not deliver
         expect(claimFiles()).toHaveLength(1);
@@ -2385,6 +2385,7 @@ describe("ClaudeCompactionEnforcer", () => {
         // The request names the packet it holds by path, job and session, not "whatever the marker names now".
         expect(delivered).toContain(`The packet held for you is ${packetDir} (job job-1, session ${SEAT}). Use that packet even if the marker now names another.`);
         expect(delivered).toContain(`rig compaction-packets release --session '${SEAT}' --job 'job-1' --claim '${claim.claimId}'`);
+        if (postRestoreAuditMode === "with_restore") expect(delivered).toContain("Release any held packet after completing the restore and this note.");
       });
 
       it("with no marker the request names the session's newest packet itself, held, instead of sending the agent looking through the folder", async () => {

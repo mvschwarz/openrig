@@ -35,6 +35,7 @@ function clearEnv(): () => void {
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_INLINE",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_FILE_PATH",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION",
+    "OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_MODE",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_LIVE_CONVERSATION_MAX_DELAY_MINUTES",
   ];
   const saved: Record<string, string | undefined> = {};
@@ -165,7 +166,8 @@ describe("config routes (User Settings v0)", () => {
     // + 1 files.studio_socket (the local Studio Files service's socket; default empty, none).
     // + 1 press.enabled (the Press's scheduled reminders; default true).
     // + 1 retention.send_log_text_days (a completed send-log message's text; default 90, 0 = keep).
-    expect(Object.keys(body.settings).length).toBe(130); // + press.enabled + studio.environment_file + skills.core_leave_out + retention.recaps_keep + main's #4839 delay + files.studio_socket + retention.send_log_text_days + terminal.macos_app
+    expect(Object.keys(body.settings).length).toBe(131); // + post_restore_audit_mode
+    expect(body.settings["policies.claude_compaction.post_restore_audit_mode"]).toMatchObject({ value: "separate", source: "default", defaultValue: "separate" });
     expect(body.settings["retention.recaps_keep"]).toMatchObject({ value: 0, source: "default", defaultValue: 0 });
     expect(body.settings["queue.stuck_sweep_max_rows_per_pass"]).toMatchObject({ value: 200, source: "default", defaultValue: 200 });
     expect(body.settings["daemon.queue_wait_max_seconds"]).toMatchObject({ value: 50, source: "default", defaultValue: 50 });

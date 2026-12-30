@@ -62,6 +62,7 @@ function clearEnv(): () => void {
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_INLINE",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_FILE_PATH",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION",
+    "OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_MODE",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_LIVE_CONVERSATION_MAX_DELAY_MINUTES",
     "OPENRIG_POLICIES_IDLE_GATE_QITEM_SCAN_INTERVAL_SECONDS",
     "OPENRIG_POLICIES_IDLE_GATE_QITEM_ACTIVE_WAKE_INTERVAL_SECONDS",
@@ -231,6 +232,7 @@ describe("SettingsStore (User Settings v0)", () => {
       "policies.claude_compaction.message_inline",
       "policies.claude_compaction.message_file_path",
       "policies.claude_compaction.post_restore_audit_instruction",
+      "policies.claude_compaction.post_restore_audit_mode",
       "policies.claude_compaction.live_conversation_max_delay_minutes",
       // OPR.0.5.1 51-06 W2c — tunable daemon auto-registration cadence.
       "policies.idle_gate_qitem.scan_interval_seconds",
@@ -943,6 +945,25 @@ describe("SettingsStore (User Settings v0)", () => {
     expect(policy.messageFilePath).toMatch(/^\//);
     expect(policy.messageFilePath.endsWith(DEFAULT_EXTRA_INSTRUCTION_FILE_SUFFIX)).toBe(true);
     expect(policy.postRestoreAuditInstruction).toContain(DEFAULT_AUDIT_INSTRUCTION_FRAGMENT);
+    expect(policy.postRestoreAuditMode).toBe("separate");
+  });
+
+  it("validates the audit mode across writes, file edits and environment overrides", () => {
+    const key = "policies.claude_compaction.post_restore_audit_mode";
+    const store = new SettingsStore(configPath);
+    store.set(key, "with_restore");
+    expect(store.resolveClaudeCompactionPolicy().postRestoreAuditMode).toBe("with_restore");
+    expect(JSON.parse(readFileSync(configPath, "utf8")).policies.claudeCompaction.postRestoreAuditMode).toBe("with_restore");
+    for (const value of ["", "auto", "WITH_RESTORE", "with_restore ", "true"]) {
+      expect(() => store.set(key, value)).toThrow(/must be/);
+    }
+    vi.stubEnv("OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_MODE", "separate");
+    expect(store.resolveClaudeCompactionPolicy().postRestoreAuditMode).toBe("separate");
+    vi.stubEnv("OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_MODE", "invalid");
+    expect(store.resolveClaudeCompactionPolicy().postRestoreAuditMode).toBe("with_restore");
+    vi.unstubAllEnvs();
+    writeFileSync(configPath, JSON.stringify({ policies: { claudeCompaction: { postRestoreAuditMode: ["with_restore"] } } }));
+    expect(store.resolveClaudeCompactionPolicy().postRestoreAuditMode).toBe("separate");
   });
 
   it("HG-10: resolveClaudeCompactionPolicy picks up direct config.json edits without daemon restart (single resolve call rereads file)", () => {

@@ -5,7 +5,7 @@ import type { TerminalActor, TerminalPolicyStore } from "./terminal-policy.js";
 import { TerminalPolicyRefusal } from "./terminal-policy.js";
 import { DeliveryGuardError } from "./seat-delivery-guard.js";
 import { CAPTURE_READABLE_BUDGET_MS, SEND_READINESS_FRESHNESS_MS, type SessionTransport, type SendResult } from "./session-transport.js";
-import type { ClaudeCompactionPolicy, SettingsStore } from "./user-settings/settings-store.js";
+import type { ClaudeCompactionPolicy, PostRestoreAuditMode, SettingsStore } from "./user-settings/settings-store.js";
 import type { ConversationActivity } from "./live-conversation-signal.js";
 import { compactionPacketRoot, postCompactExtraSetting } from "./managed-restore-read-access.js";
 import { claimRestorePacket, type RestorePacketClaim } from "./compaction-packet-retention.js";
@@ -168,7 +168,7 @@ export type ManualCompactionStage =
   | "preparing"
   | "compact-sent"
   | "restore-sent"
-  | "audit-sent"
+  | "audit-sent" // Includes an audit delivered with the restore request.
   | "cancelled"
   | "skipped-or-failed";
 
@@ -435,6 +435,8 @@ export function buildPostCompactRestorePrompt(input: {
   ignoredWrongSeatExtra?: boolean;
   /** The packet this request holds for the agent (#4249), or why it could not be held. Absent: nothing was claimed. */
   packetClaim?: RestorePacketClaim | null;
+  /** Present only when this attempt includes its audit in the restore request. */
+  auditWithRestore?: { instruction: string; mapFolder: string | null };
 }): string {
   const markerPath = path.join(
     input.openrigHome,
@@ -525,6 +527,14 @@ export function buildPostCompactRestorePrompt(input: {
   pieces.push(`During this restore, read ${path.join(input.openrigHome, "plugins", "openrig-core", "skills", "refocusing", "SKILL.md")} and consume the current topology and work traces delivered with this restore request, if present; do not rerun Python just to duplicate a delivered trace. Missing trace delivery is a named gap. Read required notes and full sources with the native file-read tool; a pointer, compact summary or truncated extract is not a full source read. Name any missing source, the current user outcome, and your next action from the files you actually read, not from the compact summary.`);
   // The refocus delivered with this request opens with the seat's project install and current workflow packet (refocus.cjs).
   pieces.push("That delivery opens with a short summary of your selected project's install and your current workflow packet, or says plainly that there is none or that it is ambiguous: take your goal and owed next step from it, and expand it with the commands it names. If it did not arrive, name that gap too.");
+  if (input.auditWithRestore) {
+    pieces.push("Complete the restore audit in this turn; OpenRig will not send a separate audit request. Read the required sources in full, keep verified live holds, and report missing sources as gaps.");
+    const instruction = input.auditWithRestore.instruction.trim();
+    if (instruction) pieces.push(`Operator post-restore audit instruction: ${instruction}`);
+    if (input.auditWithRestore.mapFolder) {
+      pieces.push(`Write a short restore-uptake note named RESTORED-<UTC yyyymmdd-hhmm>.md in ${input.auditWithRestore.mapFolder}, beside this attempt's RESTORE-MAP.md. State what you restored, any gaps or live holds, and your next action. Only a new note in this attempt's folder counts; an older note or a reply here does not. Release any held packet after completing the restore and this note.`);
+    }
+  }
   return pieces.join("\n");
 }
 
@@ -598,6 +608,8 @@ export interface RestoreUptakeUnknown {
   mapPath: string;
   doneAt: string;
   waitedMinutes: number;
+  /** Absent on legacy/separate attempts, preserving their notice text. */
+  postRestoreAuditMode?: PostRestoreAuditMode;
 }
 
 /** A RESTORED note appeared beside the attempt's map after its uptake was reported unknown: the open uptake notice
@@ -654,6 +666,8 @@ export interface RestoreDeliveryFailure {
   sessionName: string;
   attemptId: string;
   mapPath: string;
+  /** Only a combined audit makes restore_prompt the final delivery. Absent means separate. */
+  postRestoreAuditMode?: PostRestoreAuditMode;
   /** The seat's restore-pending marker, which names the restore packet. */
   markerPath?: string;
   lastDelivery: RestoreDeliveryAttempt;
@@ -989,7 +1003,7 @@ interface CompactionRecord {
   mode: "automatic" | "manual";
   /** `preparing`: waiting for the map. A post-compact stage: /compact was submitted and that stage is owed next.
    *  `compact_uncertain`: the attempt stopped after a /compact whose outcome is unknown, so its restore is owed if it ran.
-   *  `done`: the post-restore audit was sent. `ended`: the attempt stopped or was cancelled. */
+   *  `done`: the separate or combined restore audit was sent. `ended`: the attempt stopped or was cancelled. */
   phase: "preparing" | PendingPostCompactStage | "compact_uncertain" | "done" | "ended";
   startedAt?: number;
   /** This attempt's place in the order of the seat's admissions and operator cancels, written once when its record starts
@@ -1030,8 +1044,10 @@ interface CompactionRecord {
   conversationIdentityUnresolved?: true;
   /** When the attempt stopped (`updatedAt` is rewritten later). */
   endedAt?: number;
-  /** When the post-restore audit was sent and the attempt reached `done`, so a restart keeps the restore's uptake check. */
+  /** When the separate or combined audit was sent and the attempt reached `done`, so a restart keeps its uptake check. */
   doneAt?: number;
+  /** Fixed when the attempt starts; absent on older records means separate, even if policy changed. */
+  postRestoreAuditMode?: PostRestoreAuditMode;
   /** The compaction was cancelled after `done`, so a restart doesn't resume its uptake check. */
   uptakeCancelledAt?: number;
   /** A settle attempt for this attempt's uptake notice has already run (whether or not it found something to
@@ -1208,6 +1224,7 @@ function readCompactionRecord(file: string): CompactionRecord | null {
       && (r.deadlineAt === null || Number.isFinite(r.deadlineAt)) && Number.isInteger(r.sends) && r.sends >= 0 && r.sends <= PREP_SEND_ATTEMPTS_MAX
       && text(r.mapPath) && text(r.marker) && text(r.compactInstruction) && textOrNull(r.preparationRoot) && Number.isFinite(r.updatedAt)
       && (r.operatorInitiated === undefined || typeof r.operatorInitiated === "boolean") && (r.compactSending === undefined || r.compactSending === true)
+      && (r.postRestoreAuditMode === undefined || r.postRestoreAuditMode === "separate" || r.postRestoreAuditMode === "with_restore")
       && (r.uncertainCompact === undefined || r.uncertainCompact === true) && (r.compactSubmitted === undefined || r.compactSubmitted === true)
       && (r.prepared === undefined || r.prepared === true) && (r.preparedAt === undefined || Number.isFinite(r.preparedAt))
       && (r.preparedReason === undefined || text(r.preparedReason)) && (r.belowSince === undefined || Number.isFinite(r.belowSince))
@@ -1288,7 +1305,7 @@ export class ClaudeCompactionEnforcer {
   private readonly stranded = new Map<string, CompactionRecord>();
   /** Attempts that reached `done`, until the seat's RESTORED note appears beside the map or the wait passes. `since` is the
    *  map's own time: only a note written after it counts. */
-  private readonly restoreUptake = new Map<string, { attemptId: string; mapPath: string; since: number; doneAt: number; notifying?: true; settling?: true }>();
+  private readonly restoreUptake = new Map<string, { attemptId: string; mapPath: string; since: number; doneAt: number; postRestoreAuditMode?: PostRestoreAuditMode; notifying?: true; settling?: true }>();
   private readonly restoreUptakeWaitMs: number;
   private readonly onRestoreUptakeUnknown?: (unknown: RestoreUptakeUnknown) => Promise<void>;
   private readonly onRestoreUptakeSettled?: (settled: RestoreUptakeSettled) => Promise<void>;
@@ -1824,7 +1841,8 @@ export class ClaudeCompactionEnforcer {
         // Bookkeeping is best-effort: a storage failure cannot turn delivered input into a failed drain.
         try {
           await this.onRestoreDeliveryComplete?.({ sessionName: input.sessionName, attemptId: record.record.attemptId,
-            mapPath: record.record.mapPath, lastDelivery: lastDelivery ?? { stage: "compliance_prompt", ok: true,
+            ...(record.record.postRestoreAuditMode === "with_restore" ? { postRestoreAuditMode: record.record.postRestoreAuditMode } : {}),
+            mapPath: record.record.mapPath, lastDelivery: lastDelivery ?? { stage: record.record.postRestoreAuditMode === "with_restore" ? "restore_prompt" : "compliance_prompt", ok: true,
               at: new Date(record.record.updatedAt).toISOString(), reason: "delivered", failures: 0 } });
         } catch (error) {
           console.warn("[compaction] restore completion notice failed", { sessionName: input.sessionName,
@@ -2078,6 +2096,11 @@ export class ClaudeCompactionEnforcer {
       return { triggered: true };
     }
     if (pendingStage === "restore_prompt") {
+      const holder = this.records.get(input.sessionName);
+      const withRestore = holder?.record.postRestoreAuditMode === "with_restore";
+      // A retry/restart must retain the selected mode before a combined request can reach the seat.
+      if (withRestore && holder.dirty) return { triggered: false, reason: "send_failed" };
+      const mapPath = holder ? restoreMapOf(holder.record) : undefined;
       // OPR.0.4.1.09: resolve the extra FOR THIS SEAT (per-seat preferred; the legacy
       // global is refused if it declares a different seat) - never inject wrong-seat state.
       const userHome = /^~[\\/]/.test(policy.messageFilePath?.trim() ?? "") ? await this.sessionTransport.restoreUserHome?.(input.sessionName) : undefined;
@@ -2105,6 +2128,8 @@ export class ClaudeCompactionEnforcer {
           postCompactInstructionFilePath: extra.filePath,
           ignoredWrongSeatExtra: extra.ignoredWrongSeat,
           packetClaim,
+          ...(withRestore ? { auditWithRestore: { instruction: policy.postRestoreAuditInstruction,
+            mapFolder: mapPath ? path.dirname(mapPath) : null } } : {}),
         }),
         sendOpts,
       );
@@ -2116,13 +2141,15 @@ export class ClaudeCompactionEnforcer {
         return { triggered: false, reason: "send_failed" };
       }
       this.reportIdentityFreeDelivery(input, "restore_prompt");
+      this.advanceManualStage(input.sessionName, "compact-sent", "restore-sent");
+      if (withRestore) {
+        return this.finishPostCompactRestore(input, policy, restore, "restore_prompt", isCurrent);
+      }
       const compliancePendingSince = this.now();
       this.pendingPostCompactRestore.set(input.sessionName, "compliance_prompt");
       this.pendingStageSince.set(input.sessionName, compliancePendingSince);
       this.persistStage(input.sessionName, "compliance_prompt", undefined, this.overUnreadableDelivery("restore_prompt", restore), compliancePendingSince);
       this.restoreCarry.delete(input.sessionName);
-      // OPR.0.4.3.14 — surface manual-trigger progress (no-op for auto seats).
-      this.advanceManualStage(input.sessionName, "compact-sent", "restore-sent");
       return { triggered: true };
     }
     if (pendingStage === "compliance_prompt") {
@@ -2143,46 +2170,54 @@ export class ClaudeCompactionEnforcer {
         return { triggered: false, reason: "send_failed" };
       }
       this.reportIdentityFreeDelivery(input, "compliance_prompt");
-      // The width receipt records post-restore usage. Without a current sample there is none to
-      // record, and a stale pre-compact figure would misreport the restore.
-      if (input.usedPercentage != null) {
-        await this.onPostRestoreComplete?.({
-          sessionName: input.sessionName,
-          occupantGeneration:
-            this.pendingStageGeneration.get(input.sessionName) ??
-            this.resolveOccupantGeneration?.(input.sessionName) ??
-            null,
-          postRestoreUsedPercentage: input.usedPercentage,
-          saturationBoundPercentage: policy.thresholdPercent,
-        });
-      }
-      if (!isCurrent()) return { triggered: false, reason: "preparation_stopped" };
-      this.pendingPostCompactRestore.delete(input.sessionName);
-      this.pendingStageSince.delete(input.sessionName);
-      this.persistStage(input.sessionName, "done", undefined, this.overUnreadableDelivery("compliance_prompt", compliance));
-      const doneAt = this.now();
-      this.persistStageFields(input.sessionName, { doneAt });
-      this.watchRestoreUptake(input.sessionName, this.records.get(input.sessionName)?.record);
-      this.records.delete(input.sessionName);
-      this.afterUncertainCompact.delete(input.sessionName);
-      this.restoreCarry.delete(input.sessionName);
-      // The attempt is finished, including one stopped after a lost /compact result whose restore this was.
-      const finished = this.pendingPreCompactPrep.get(input.sessionName);
-      if (finished?.status === "compact-sent" || finished?.compact === "uncertain") this.pendingPreCompactPrep.delete(input.sessionName);
-      this.pendingStageGeneration.delete(input.sessionName); // GHOST-STAGE (b): stage completed → drop its gen
-      this.postCompactRestoreCooldownUntil.set(
-        input.sessionName,
-        doneAt + this.postCompactRestoreCooldownMs,
-      );
-      // A high sample may now finish the audit, but must not re-arm automatic compaction.
-      if (input.usedPercentage == null || input.usedPercentage < policy.thresholdPercent) {
-        this.triggeredAboveThreshold.delete(input.sessionName);
-      }
-      // OPR.0.4.3.14 — terminal manual-trigger stage (no-op for auto seats).
-      this.advanceManualStage(input.sessionName, "restore-sent", "audit-sent");
-      return { triggered: true };
+      return this.finishPostCompactRestore(input, policy, compliance, "compliance_prompt", isCurrent);
     }
     return null;
+  }
+
+  /** Delivery completion is not uptake: both modes keep the same attempt-bound note watch. */
+  private async finishPostCompactRestore(input: EnforcerInput, policy: ClaudeCompactionPolicy, delivery: SendResult,
+    stage: "restore_prompt" | "compliance_prompt", isCurrent: () => boolean): Promise<EnforcerOutcome> {
+    // The width receipt records post-restore usage. Without a current sample there is none to
+    // record, and a stale pre-compact figure would misreport the restore.
+    if (input.usedPercentage != null) {
+      await this.onPostRestoreComplete?.({
+        sessionName: input.sessionName,
+        occupantGeneration:
+          this.pendingStageGeneration.get(input.sessionName) ??
+          this.resolveOccupantGeneration?.(input.sessionName) ??
+          null,
+        postRestoreUsedPercentage: input.usedPercentage,
+        saturationBoundPercentage: policy.thresholdPercent,
+      });
+    }
+    if (!isCurrent()) return { triggered: false, reason: "preparation_stopped" };
+    this.pendingPostCompactRestore.delete(input.sessionName);
+    this.pendingStageSince.delete(input.sessionName);
+    const doneAt = this.now();
+    // One journal write: a restart cannot see done without the uptake check's start time.
+    this.persistStageFields(input.sessionName, { phase: "done", doneAt, stagePendingSince: undefined, restoreOwedSince: undefined,
+      lastDelivery: this.overUnreadableDelivery(stage, delivery) });
+    this.watchRestoreUptake(input.sessionName, this.records.get(input.sessionName)?.record);
+    // Keep an unsaved completion available to the existing journal retry, rather than dropping its uptake clock.
+    if (!this.records.get(input.sessionName)?.dirty) this.records.delete(input.sessionName);
+    this.afterUncertainCompact.delete(input.sessionName);
+    this.restoreCarry.delete(input.sessionName);
+    // The attempt is finished, including one stopped after a lost /compact result whose restore this was.
+    const finished = this.pendingPreCompactPrep.get(input.sessionName);
+    if (finished?.status === "compact-sent" || finished?.compact === "uncertain") this.pendingPreCompactPrep.delete(input.sessionName);
+    this.pendingStageGeneration.delete(input.sessionName); // GHOST-STAGE (b): stage completed → drop its gen
+    this.postCompactRestoreCooldownUntil.set(
+      input.sessionName,
+      doneAt + this.postCompactRestoreCooldownMs,
+    );
+    // A high sample may now finish the audit, but must not re-arm automatic compaction.
+    if (input.usedPercentage == null || input.usedPercentage < policy.thresholdPercent) {
+      this.triggeredAboveThreshold.delete(input.sessionName);
+    }
+    // OPR.0.4.3.14 — terminal manual-trigger stage (no-op for auto seats).
+    this.advanceManualStage(input.sessionName, "restore-sent", "audit-sent");
+    return { triggered: true };
   }
 
   /** Retire a different conversation's owed restore before resolving its hold. Custody-only: no input. */
@@ -2683,7 +2718,7 @@ export class ClaudeCompactionEnforcer {
     // A map cannot satisfy an unknown occupant. Keep the failed attempt visible and
     // disarmed; explicit skip-map still bypasses only the artifact prerequisite.
     if (occupantGeneration === null && !skipMap) this.stopPreparation(input.sessionName, "occupant_generation_unavailable");
-    if (skipMap && preparationRoot) { this.startRecord(input.sessionName, attempt); return attempt; }
+    if (skipMap && preparationRoot) { this.startRecord(input.sessionName, attempt, policy.postRestoreAuditMode); return attempt; }
     if (attempt.status !== "stopped" && (preparationRoot || (input.cwd && path.isAbsolute(input.cwd)))) {
       // An explicit root can be outside a workspace denied by Claude file permissions.
       // The daemon cannot prove those permissions; the operator grants access to this root.
@@ -2729,7 +2764,7 @@ export class ClaudeCompactionEnforcer {
       try { fs.mkdirSync(path.dirname(fallbackMapPath), { recursive: true }); }
       catch { /* Retain the existing path and deadline if the directory cannot be prepared. */ }
     }
-    if (attempt.status !== "stopped") this.startRecord(input.sessionName, attempt);
+    if (attempt.status !== "stopped") this.startRecord(input.sessionName, attempt, policy.postRestoreAuditMode);
     return attempt;
   }
 
@@ -3247,7 +3282,8 @@ export class ClaudeCompactionEnforcer {
     if (!mapPath) return;
     let since = record.mapReadyAt ?? 0;
     try { since = fs.statSync(mapPath).mtimeMs; } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; }
-    this.restoreUptake.set(session, { attemptId: record.attemptId, mapPath, since, doneAt: record.doneAt });
+    this.restoreUptake.set(session, { attemptId: record.attemptId, mapPath, since, doneAt: record.doneAt,
+      ...(record.postRestoreAuditMode === "with_restore" ? { postRestoreAuditMode: record.postRestoreAuditMode } : {}) });
   }
 
   /** A settle attempt is written on the completed record, so a restart doesn't re-arm the watch - written the same
@@ -3319,7 +3355,8 @@ export class ClaudeCompactionEnforcer {
     // the open notice. A failed notice retries on the next poll, and the notice's own id keeps it to one.
     watch.notifying = true;
     const unknown: RestoreUptakeUnknown = { sessionName: session, attemptId: watch.attemptId, mapPath: watch.mapPath,
-      doneAt: new Date(watch.doneAt).toISOString(), waitedMinutes: Math.round(this.restoreUptakeWaitMs / 60_000) };
+      doneAt: new Date(watch.doneAt).toISOString(), waitedMinutes: Math.round(this.restoreUptakeWaitMs / 60_000),
+      ...(watch.postRestoreAuditMode ? { postRestoreAuditMode: watch.postRestoreAuditMode } : {}) };
     void Promise.resolve().then(() => {
       // A cancel or a new attempt that ran before this turn replaced the check, so its notice is no longer owed.
       if (this.restoreUptake.get(session) !== watch) return;
@@ -3544,13 +3581,14 @@ export class ClaudeCompactionEnforcer {
   }
 
   /** Start the record for a new attempt, beside its map. */
-  private startRecord(sessionName: string, attempt: PreparationAttempt): void {
+  private startRecord(sessionName: string, attempt: PreparationAttempt, postRestoreAuditMode: PostRestoreAuditMode = "separate"): void {
     const previous = this.records.get(sessionName)?.record;
     const preparationFailures = attempt.mode === "automatic" && previous?.occupantGeneration === attempt.occupantGeneration
       ? previous?.preparationFailures : undefined;
     this.records.set(sessionName, { file: path.join(path.dirname(attempt.mapPath), COMPACTION_RECORD_FILE), record: {
       daemon: this.daemonInstance, attemptId: attempt.attemptId, session: sessionName, occupantGeneration: attempt.occupantGeneration, mode: attempt.mode,
       phase: "preparing", startedAt: attempt.startedAt, admittedOrder: this.nextEventOrder(), delivery: attempt.delivery, deadlineAt: attempt.deadlineAt, sends: attempt.sends, preparationFailures,
+      postRestoreAuditMode,
       mapPath: attempt.mapPath, marker: attempt.marker, compactInstruction: attempt.compactInstruction,
       preparationRoot: attempt.preparationRoot, ...(attempt.sessionId ? { sessionId: attempt.sessionId } : {}),
       ...(attempt.afterEnded !== undefined ? { afterEnded: attempt.afterEnded, afterEndedSessionId: attempt.afterEndedSessionId ?? null } : {}),

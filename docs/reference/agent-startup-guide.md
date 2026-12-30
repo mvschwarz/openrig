@@ -978,6 +978,31 @@ long paths and instructions, settings changed during preparation, directory fail
 late maps after cancellation or expiry. They use synthetic delivery and filesystem fixtures;
 they do not prove a live Claude session's permission choices or compaction behavior.
 
+### Claude restore audit delivery
+
+`policies.claude_compaction.post_restore_audit_mode` defaults to `separate`: the restore request is
+followed by the existing read-depth audit turn. To include the audit in the restore request instead:
+
+```sh
+rig config set policies.claude_compaction.post_restore_audit_mode with_restore
+```
+
+This instance-wide policy applies to new manual and automatic Claude compaction attempts. Each attempt
+retains its chosen mode through retries and daemon restarts; changing the setting does not change an
+in-flight attempt. The environment override is `OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_MODE`.
+Reset the key, or set it to `separate`, to restore the default for new attempts.
+
+In `with_restore`, the first restore request asks for a short `RESTORED-…md` note beside that attempt's
+restore map. It includes `post_restore_audit_instruction` unchanged, including any custom requirements;
+only the separate audit turn and OpenRig's automatic read-depth table are omitted. A custom instruction
+can still require its own table. The held packet's release command remains in the restore request.
+
+Delivery does not prove uptake. OpenRig keeps its existing check for a note newer than the map in
+this attempt's folder, including after a restart, and reports unknown uptake if none appears. An older
+note never selects a mode or suppresses a request. As before, `--skip-map` without a completed map
+has no map-based uptake check. These paths are covered with synthetic transport and filesystem tests;
+they do not establish how a live Claude session follows the instruction.
+
 ### Codex compaction and sizing
 
 OpenRig's managed compaction is for Claude Code seats only, by design. That covers `rig compact`, the
