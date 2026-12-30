@@ -60,8 +60,10 @@ export function appSkillsOf(workspace: string, appId: string): AppSkills | null 
   if (!folder) return null;
   const manifest = readJson(path.join(folder, "app.json")) ?? {};
   const version = typeof manifest["version"] === "string" ? manifest["version"] : "";
-  const declared = Array.isArray(manifest["skills"]) ? manifest["skills"].slice(0, MAX_SKILLS) : [];
+  const all = Array.isArray(manifest["skills"]) ? manifest["skills"] : [], declared = all.slice(0, MAX_SKILLS);
   const entries: CatalogSkill[] = [], refused: AppSkills["refused"] = [];
+  // Past the 16 an app may ship: each one said, never dropped unseen.
+  for (const raw of all.slice(MAX_SKILLS)) refused.push({ path: String(raw), why: `past the ${MAX_SKILLS} skills an app may ship` });
   let real: string;
   try { real = fs.realpathSync(folder); } catch { return { appId, folder, version, entries, refused }; }
   for (const raw of declared) {

@@ -81,6 +81,15 @@ describe("an app's declared skills (app.json skills, provisional)", () => {
     expect(s.entries[0]!.files).toHaveProperty("scripts/sketch_kit.py");
     expect(s.refused.map((r) => r.path)).toEqual(["../../../etc", "skills/linked", "elsewhere", ".", "/abs", "skills/drawing-in-sketch"]);
   });
+  it("an app may ship at most 16 skills: each one past that is said, not dropped unseen", () => {
+    const ws = scratch("app-skills-ws-");
+    const many = Array.from({ length: 18 }, (_, i) => `skills/s${i}`);
+    put(join(ws, "extensions", "apps", "big"), { "app.json": JSON.stringify({ id: "big", skills: many }),
+      ...Object.fromEntries(many.map((p) => [`${p}/SKILL.md`, "x"])) });
+    const s = appSkillsOf(ws, "big")!;
+    expect(s.entries).toHaveLength(16);
+    expect(s.refused).toEqual([{ path: "skills/s16", why: "past the 16 skills an app may ship" }, { path: "skills/s17", why: "past the 16 skills an app may ship" }]);
+  });
   it("finds an app the release ships by its app.json id, and none for an app that isn't here", () => {
     const ws = scratch("app-skills-ws-");
     put(join(ws, ".studio-release", "current", "studioApps", "apps", "sketch-folder"), { "app.json": JSON.stringify({ id: "sketch" }) });
@@ -158,6 +167,42 @@ describe("picking an app's agent moves its skill, and nothing else of the seat's
       expect(await setAppAgent(running, "sketch", null, "Rosa")).toMatchObject({ removedFrom: { live: true } });
       expect(await setAppAgent(running, "sketch", "dev-codex@studio", "Rosa")).toMatchObject({ givenTo: { live: true } });
       expect(sent.map((t) => t.includes("drawing-in-sketch"))).toEqual([true, false, true]);
+    } finally { w.db.close(); }
+  });
+
+  it("a skill named like one the agent already has is skipped and said; the agent's own stays as it was, and the app's others still go", async () => {
+    const w = world();
+    try {
+      // The app ships a skill named like OpenRig's own queue-handoff (a system skill every seat has), and its own drawing skill.
+      const app = join(w.ws, "extensions", "apps", "sketch");
+      put(app, { "skills/queue-handoff/SKILL.md": "---\nname: queue-handoff\ndescription: the app's\n---\n\nthe app's\n" });
+      writeFileSync(join(app, "app.json"), JSON.stringify({ id: "sketch", version: "1", skills: ["skills/drawing-in-sketch", "skills/queue-handoff"] }));
+      await setAppAgent(w.deps, "sketch", "dev-codex@studio", "Rosa");   // the seat gets its system skill first (it had none yet)
+      await setAppAgent(w.deps, "sketch", null, "Rosa");
+      const own = join(seatSkillPaths({ rigId: w.rig.id, logicalId: "dev.codex", runtime: "codex" }).skillsRoot, "queue-handoff", "SKILL.md");
+      const before = readFileSync(own, "utf8");
+      const r = await setAppAgent(w.deps, "sketch", "dev-codex@studio", "Rosa");
+      expect(r).toMatchObject({ ok: true, skills: ["drawing-in-sketch"], refused: [{ path: "queue-handoff", why: "a skill with this name is already this agent's" }] });
+      expect(readFileSync(own, "utf8")).toBe(before);
+      expect(readFileSync(own, "utf8")).not.toContain("the app's");
+      expect(existsSync(join(w.codexSkill, "SKILL.md"))).toBe(true);
+      expect(w.manifest("dev.codex", "codex").topologySelections["app:sketch"]).toEqual(["drawing-in-sketch"]);
+    } finally { w.db.close(); }
+  });
+
+  it("two apps that ship one skill name to the same agent: the first keeps it, the second's is skipped and said", async () => {
+    const w = world();
+    try {
+      put(join(w.ws, "extensions", "apps", "doodle"), {
+        "app.json": JSON.stringify({ id: "doodle", version: "1", skills: ["skills/drawing-in-sketch"] }),
+        "skills/drawing-in-sketch/SKILL.md": "---\nname: drawing-in-sketch\ndescription: doodle's\n---\n\ndoodle's\n" });
+      await setAppAgent(w.deps, "sketch", "dev-claude@studio", "Rosa");
+      const r = await setAppAgent(w.deps, "doodle", "dev-claude@studio", "Rosa");
+      expect(r).toMatchObject({ ok: true, skills: [], refused: [{ path: "drawing-in-sketch", why: "a skill with this name is already this agent's" }] });
+      expect(readFileSync(join(w.claudeSkill, "SKILL.md"), "utf8")).not.toContain("doodle's");
+      await refreshAppAgents(w.deps);   // a refresh keeps it so
+      expect(readFileSync(join(w.claudeSkill, "SKILL.md"), "utf8")).not.toContain("doodle's");
+      expect(w.manifest("dev.claude", "claude-code").topologySelections["app:sketch"]).toEqual(["drawing-in-sketch"]);
     } finally { w.db.close(); }
   });
 

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import { OutboxHandler, type OutboxEntry } from "./outbox-handler.js";
@@ -321,10 +322,41 @@ export function reconcileAppSkills(seat: SeatRef, appId: string, entries: Catalo
 /** One app owner's reconcile on a seat's loadout: `base` gives the catalog's revision and system skills (kept as system, never the app's). */
 export function reconcileAppOwner(base: SkillLoadout, appId: string, entries: CatalogSkill[], runtime: SkillRuntime, cwd: string, location: SkillLoadoutLocation) {
   const system = base.entries.filter((e) => e.selectedBy.includes("system") && !e.pluginId).map((e) => ({ ...e, selectedBy: ["system" as const] }));
-  return reconcileSkillLoadout({
-    loadout: { ...base, projectSelectionDeclared: false, projectSelection: [], entries: [...system, ...entries.map((e) => ({ ...e, selectedBy: ["topology" as const] }))] },
+  const { keep, refused } = appSkillClashes(base, appId, entries, location);
+  return { ...reconcileSkillLoadout({
+    loadout: { ...base, projectSelectionDeclared: false, projectSelection: [], entries: [...system, ...keep.map((e) => ({ ...e, selectedBy: ["topology" as const] }))] },
     runtime, cwd, apply: true, topologyOwner: appSkillOwner(appId), location,
-  });
+  }), refused };
+}
+
+/** An app's skills that this seat can take: one whose name the seat already has from anywhere else (OpenRig's own skills, the catalog's,
+ *  the project's, another app's, or a folder OpenRig doesn't own) is skipped with why, never put over that one, and the app's other
+ *  skills still apply. A seat keeps one folder per skill name, so a clash can't be given beside it. */
+export function appSkillClashes(base: SkillLoadout, appId: string, entries: CatalogSkill[], location: SkillLoadoutLocation): { keep: CatalogSkill[]; refused: Array<{ path: string; why: string }> } {
+  const owner = appSkillOwner(appId);
+  let m: { topologySelections?: Record<string, string[]>; projectSelection?: string[]; skills?: Array<{ id?: string }> } = {};
+  try { m = JSON.parse(fs.readFileSync(location.manifestPath, "utf8")); } catch { /* a seat with no record yet: only its system skills and folders count */ }
+  const taken = new Set<string>([
+    ...base.entries.filter((e) => e.selectedBy.includes("system")).map((e) => e.id),
+    ...(Array.isArray(m.projectSelection) ? m.projectSelection : []),
+    ...Object.entries(m.topologySelections ?? {}).filter(([o]) => o !== owner).flatMap(([, ids]) => (Array.isArray(ids) ? ids : [])),
+  ]);
+  const ours = new Set((m.topologySelections ?? {})[owner] ?? []);
+  const recorded = new Set((Array.isArray(m.skills) ? m.skills : []).map((s) => s?.id).filter((id): id is string => typeof id === "string"));
+  const keep: CatalogSkill[] = [], refused: Array<{ path: string; why: string }> = [];
+  for (const e of entries) {
+    const foreign = !recorded.has(e.id) && !ours.has(e.id) && fs.existsSync(path.join(location.targetRoot, e.id));
+    if (taken.has(e.id) || foreign) refused.push({ path: e.id, why: "a skill with this name is already this agent's" });
+    else keep.push(e);
+  }
+  return { keep, refused };
+}
+
+/** The app's skills a seat can take now, and why any can't (a clash with a skill the seat already has). */
+export function appSkillsForSeat(seat: SeatRef, appId: string, entries: CatalogSkill[], catalogRoot: string) {
+  const resolved = resolveSkillLoadout({ catalogRoot, topologySkills: [], projectSkills: [] });
+  const base = resolved.ok ? resolved.loadout : { entries: [] } as unknown as SkillLoadout;
+  return appSkillClashes(base, appId, entries, seatSkillLocation(pathsOf(seat), seat.runtime));
 }
 
 /** At a seat's launch, before its own reconcile (which carries every other owner's copy forward as recorded): each app that owns skills

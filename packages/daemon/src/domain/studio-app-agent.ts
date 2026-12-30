@@ -2,7 +2,7 @@
 // seats' managed loadouts (seat-skill-apply.ts reconcileAppSkills, then applySeatSkills for the router, a Codex seat's catalog and its send).
 // The old seat loses them, the new one gets them; no pick, no skill. Every other skill a seat has is untouched.
 import type Database from "better-sqlite3";
-import { applySeatSkills, reconcileAppSkills, resolveSeat, type SeatRef, type SeatSkillApplyResult, type SeatSkillSender } from "./seat-skill-apply.js";
+import { applySeatSkills, appSkillsForSeat, reconcileAppSkills, resolveSeat, type SeatRef, type SeatSkillApplyResult, type SeatSkillSender } from "./seat-skill-apply.js";
 import { AppAgentStore, type AppAgent, type AppSkills } from "./studio-app-skills.js";
 import { getDefaultOpenRigPath } from "../openrig-compat.js";
 
@@ -94,8 +94,10 @@ export async function setAppAgent(deps: AppAgentDeps, appId: string, session: st
     const old = seatOf(deps.db, before.rigId, before.logicalId);
     if (old) removedFrom = await refresh(deps, old, reconcileAppSkills(old, appId, [], deps.catalogRoot));
   }
+  // A skill whose name the agent already has is skipped and said (appSkillsForSeat); the app's others still go.
+  const fit = seat ? appSkillsForSeat(seat, appId, skills.entries, deps.catalogRoot) : { keep: skills.entries, refused: [] };
   if (seat) givenTo = await refresh(deps, seat, reconcileAppSkills(seat, appId, skills.entries, deps.catalogRoot));
-  return { ok: true, agent: store.get(appId), before, removedFrom, givenTo, skills: skills.entries.map((e) => e.id), refused: skills.refused };
+  return { ok: true, agent: store.get(appId), before, removedFrom, givenTo, skills: fit.keep.map((e) => e.id), refused: [...skills.refused, ...fit.refused] };
 }
 
 /** Re-project every recorded app's skills from the app as it is now (an update, a moved release, a removed app), on its agent's seat:

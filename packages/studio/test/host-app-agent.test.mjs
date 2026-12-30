@@ -38,10 +38,18 @@ test('a pick goes to Core as exactly { seat, by } with the owner\'s token, and w
   const w = await world(t, c.url);
   const r = await w.post('/api/studio/apps/sketch/agent', { seat: 'cx@studio' });
   assert.equal(r.status, 200);
-  assert.deepEqual(await r.json(), { ok: true, seat: 'cx@studio', removedFrom: 'old@studio', givenTo: 'cx@studio', givenRuntime: 'codex', givenLive: false, skills: ['drawing-in-sketch'] });
+  assert.deepEqual(await r.json(), { ok: true, seat: 'cx@studio', removedFrom: 'old@studio', givenTo: 'cx@studio', givenRuntime: 'codex', givenLive: false, skills: ['drawing-in-sketch'], notGiven: [] });
   const sent = c.seen.find((x) => x.path === '/api/studio/app-agents/sketch');
   assert.equal(sent.method, 'POST'); assert.equal(sent.authorization, 'Bearer synthetic-owner');
   assert.deepEqual(Object.keys(sent.body), ['seat', 'by']); assert.equal(sent.body.seat, 'cx@studio'); assert.equal(typeof sent.body.by, 'string');
+});
+
+test('a skill the agent couldn\'t take comes back as notGiven, with why, for the pick\'s line', async (t) => {
+  const c = await core(t, { '/api/studio/app-agents/sketch': { status: 200, body: { ...moved, refused: [{ path: 'skills/queue-handoff', why: "a skill with this name is already this agent's" },
+    { path: 'skills/s16', why: 'past the 16 skills an app may ship' }, { path: '../x', why: "not a path inside the app's folder" }] } } });
+  const w = await world(t, c.url);
+  const r = await (await w.post('/api/studio/apps/sketch/agent', { seat: 'cx@studio' })).json();
+  assert.deepEqual(r.notGiven, [{ skill: 'queue-handoff', kind: 'clash' }, { skill: 's16', kind: 'cap' }], "the app's own path mistakes aren't the person's");
 });
 
 test('no agent is { seat: null }; Core\'s refusal comes back in its words', async (t) => {

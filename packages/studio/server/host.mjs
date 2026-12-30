@@ -3778,7 +3778,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         if (!(registeredApps(cfg) ?? cfg.apps).some((x) => x.id === agm[1])) return json(res, 404, { ok: false, why: "That app isn't registered on this machine." });
         const r = await daemonPost(`/api/studio/app-agents/${agm[1]}`, { seat: b.seat, by: String((await personId(req)) ?? "").slice(0, 200) }, 30000);
         if (r.status === 200 && r.body?.ok) return json(res, 200, { ok: true, seat: b.seat, removedFrom: r.body.removedFrom?.seat ?? null, givenTo: r.body.givenTo?.seat ?? null,
-          givenRuntime: r.body.givenTo?.runtime ?? null, givenLive: r.body.givenTo?.live === true, skills: Array.isArray(r.body.skills) ? r.body.skills : [] });
+          givenRuntime: r.body.givenTo?.runtime ?? null, givenLive: r.body.givenTo?.live === true, skills: Array.isArray(r.body.skills) ? r.body.skills : [],
+          // Skills the agent didn't get that the person should hear about, for the pick's line: one it already has a skill named like
+          // (clash), and those past the most one app can give (cap). Other refusals (a path that isn't a skill folder) are the app's to fix.
+          notGiven: Array.isArray(r.body.refused) ? r.body.refused.filter((x) => typeof x?.path === "string" && typeof x?.why === "string")
+            .map((x) => ({ skill: x.path.split("/").pop().slice(0, 64), kind: /already this agent's/.test(x.why) ? "clash" : /^past the \d+ skills/.test(x.why) ? "cap" : "" }))
+            .filter((x) => x.kind).slice(0, 32) : [] });
         return json(res, r.status >= 400 ? r.status : 502, { ok: false, why: typeof r.body?.message === "string" && r.body.message ? r.body.message : "The app's agent couldn't be changed just now." });
       }
       if (p === "/api/studio/apps" && req.method === "GET") {
