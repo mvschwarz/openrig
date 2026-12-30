@@ -9,8 +9,6 @@ participants.
 The connector opens no port: your daemon makes every connection outward, and the hub never connects to your machine. Work the hub
 sends that participant runs on your seat, under your accounts, and the result goes back to the hub item.
 
-**The network connector is experimental and unsupported.** Use it only if you choose to, at your own risk.
-
 ## Addresses and connections
 
 - **An agent's address on a network is `pod-seat@rig@location`:** the seat's name here, `pod-seat@rig`, at this
@@ -322,15 +320,19 @@ then names the notice, and `rig whoami` names it too, so the seat can read it ag
    for the seat. If the hub refuses the close and it cannot be confirmed, the finding is taken as ordinary work.
    A finding about anything else is also taken like any other item.
 
-To answer, close the local item with your result:
+To answer, write your result to a file (not through a shell), then close the local item with it:
 
 ```bash
-rig queue update <local item> --state done --closure-reason no-follow-on --resolution "<your answer>"
+rig queue update <local item> --state done --closure-reason no-follow-on --resolution-file <that file>
 ```
+
+The file is read as written, so quotes, backticks or `$( )` in an answer stay text. `--resolution-file -` reads the
+answer from stdin. A seat whose `rig` predates `--resolution-file` puts the answer in single quotes after `--resolution`
+instead, writing each `'` in it as `'\''`.
 
 ### A file with an answer
 
-On a hub whose `rig_queue_update` declares `attachments`, the seat can send one image back with its answer, and the
+On a hub whose `rig_queue_update` declares `attachments`, the seat can send one file back with its answer, and the
 requester reads it with the request. Each request the connector brings the seat says how.
 - **Name the file on the close:** add `--evidence-ref <absolute path>` to the close above. The connector reads that one
   file and sends it in the close's `attachments`. Nothing else on this machine is sent, and the model never carries the
@@ -341,20 +343,22 @@ requester reads it with the request. Each request the connector brings the seat 
   evidence update doesn't change what the close chose, and a retry sends the same file. An item closed before this
   version sends none.
 - **Which files can go:**
-  - one PNG, JPEG, GIF or WebP image, up to 2 MiB;
-  - inside one of this OpenRig's shared roots (`rig config get files.allowlist`; the workspace root by default). A writer
-    whose evidence roots were recorded (a scoped grant) attaches only from those.
+  - one file, up to 2 MiB: a picture (PNG, JPEG, GIF or WebP), a PDF, a text file (CSV, TSV, TXT, MD or JSON) or a
+    sound (WAV, MP3 or M4A), told by its name's extension;
+  - inside one of this OpenRig's shared roots (`rig config get files.allowlist`; the workspace root by default), or a
+    file the network brought this seat, sent on from where it was saved. A writer whose evidence roots were recorded (a
+    scoped grant) attaches only from those.
   - It's read the way Slack reads an item's evidence: one open, no link followed out of a root, and the size checked
     before the read. Copy a file into a shared root first if it lives elsewhere.
-- **The answer goes whatever becomes of the file.** A file that can't go (outside the shared roots, not an image, too
-  large, missing, or refused by the hub), a hub that doesn't take files, or a hub whose tool list can't be read never
-  holds the answer back, or any other answer. The connector checks the file's type by its first bytes before sending
-  it, as `rig_artifact_read` does, so a text file named `.png` is kept back with its reason. The hub checks the type
+- **The answer goes whatever becomes of the file.** A file that can't go (outside the shared roots, not a kind listed
+  above, too large, missing, or refused by the hub), a hub that doesn't take files, or a hub whose tool list can't be read never
+  holds the answer back, or any other answer. A file named as a picture has its type checked by its first bytes
+  before it's sent, as `rig_artifact_read` does, so a text file named `.png` is kept back with its reason. The hub checks the type
   again and keeps its own limits.
 - **The seat hears what happened:** once the result is settled, the connector notes on the local item either "<name>
   went with the answer (<type>, <size> bytes, <id>)", matched by sha256 against the hub's own copy, or why it didn't
-  go, in the hub's words when the hub refused it. On a hub that doesn't take files, only an image that could have gone
-  (readable, an image by its bytes, inside the shared roots and under the cap) gets that note.
+  go, in the hub's words when the hub refused it. On a hub that doesn't take files, only a file that could have gone
+  (readable, a kind listed above, inside the shared roots and under the cap) gets that note.
 - **The requester hears why a file didn't come:** on a hub that takes files, when the file the close names won't go,
   the answer the hub item carries ends with one line saying why, with the file's name only, never its path. For
   example, "chart.png didn't go: it couldn't be read on <the network's name for this computer>. The answer went without
@@ -365,7 +369,7 @@ requester reads it with the request. Each request the connector brings the seat 
   line about the file, even if the seat was given that hub's older words when the request arrived, because what a hub
   offered then isn't kept per item.
 - A retry after a lost answer is read back from the hub, so a file isn't sent twice. If the file is gone or changed by
-  then (unreadable, no longer an image, or other bytes), the seat's note says what the hub lists under its name and that
+  then (unreadable, no longer a picture its name says it is, or other bytes), the seat's note says what the hub lists under its name and that
   this OpenRig couldn't check that it's the file it sent, whether or not the hub's tool list can be read on the retry.
 - A close that changes while a pass waits on the hub (reopened and closed again, even with the same words and file path)
   isn't sent. The next pass sends the close as it stands, with its own file. A note added after the close isn't a change.
@@ -392,6 +396,29 @@ the writer meant; an absolute path has no such choice. A file whose bytes aren't
   too.
 - The derived id makes the queue item unique, not the work's outside effects. Anything your agent did outside OpenRig
   before a crash is neither undone nor deduplicated.
+- **These background lists hold a daemon stop only briefly.** Each time the daemon starts, it sends each enrollment's
+  list to the account again, and the account's answer brings each binding's address, connection and network up to
+  date. A pass sends the list first for a seat whose name has changed since its enrollment's last list. When the
+  daemon's shutdown reaches its network connector step:
+  - A list still waiting behind another change to the same list has sent nothing yet, so it ends at once.
+  - A list already waiting for the account gets a few seconds to finish: 3 seconds, shared by all such lists, or less
+    when the daemon's shutdown has less than 5 seconds of its time left. An answer that arrives within that time is
+    stored before the step ends.
+  - Then a list still waiting is closed, and nothing the account answers after that is stored. The daemon's log names
+    each enrollment that was cut short, for example
+    `[network] network connector: an enrollment's identities couldn't be sent again at start: <enrollment> (<network>): This daemon is stopping, so this list was cut short: nothing the account answered was stored here, and the daemon's next start sends the list again.`
+    For a seat whose name changed, the same words follow its binding's line. The next start sends the list again.
+  - An answer that the account sent but this daemon never stored is lost. Most of what it carried comes again with the
+    next list. A new key doesn't: the account gives one only after its owner's Reconnect, for a carried held seat, or
+    for a seat revived under its earlier name, and only once. If such an answer is lost, the binding is left without a
+    usable key. One that still holds its earlier key may look connected, and `rig network status` may not show the loss,
+    until the account refuses that key. It stays so until its owner presses Disconnect and then Reconnect for it on the
+    account page and you run `rig network connect <seat>` or restart the daemon. The same happens when any answer is lost
+    to a network drop or a crash.
+  - The cutoff is that connector step, not the moment the stop begins: an answer that arrives during the shutdown steps
+    before it is still stored.
+  - Only these two lists are cut short. A `connect`, `disconnect` or carry that's waiting on the account isn't, and the
+    daemon's other shutdown steps and its overall shutdown limit are unchanged.
 
 ## Send a request from a bound seat
 
@@ -400,8 +427,13 @@ the hub as the seat's participant, so the agent never holds the participant's to
 
 ```bash
 rig network peers [binding-or-seat] [--json]
-rig network request <peer> --id <request-id> --body-file <path> [--summary "<text>"] [--json]
+rig network request <peer> --id <request-id> --body-file <path> [--summary "<text>"] [--file <absolute path>] [--json]
 ```
+
+`--file` sends one file with the request: the same kinds and 2 MiB cap as a file with an answer (above), inside one of
+this OpenRig's shared roots. A file that can't go stops the request, and nothing is sent. Files that arrive with a
+request, or come back with an answer, are saved on this machine and listed on the queue item by their paths, under
+"Files with this request" or "Files with the answer"; a file that didn't come is listed with why.
 
 The binding defaults to your own seat. A peer is its address on your network, `pod-seat@rig@location`, or a short form
 of it; use the full address when a short form matches more than one peer. To select a binding explicitly, put

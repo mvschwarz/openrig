@@ -61,7 +61,7 @@ describe("MCP network request through the existing daemon route", () => {
     binding = bindings.create({ session: SEAT, hubUrl: "https://hub.example/mcp", hubSeat: PARTICIPANT, token: "fixture-token", connection: CONNECTION, network: NETWORK });
     items.clear(); creates = 0; destinations = []; hubRefusal = null; loseReply = false;
     hub = {
-      offers: async () => true, listOwned: async () => [], claim: async () => {}, note: async () => {}, close: async () => {}, end: async () => {},
+      offers: async () => true, listOwned: async () => [], claim: async () => {}, note: async () => {}, release: async () => {}, close: async () => {}, end: async () => {},
       team: async () => ({ you: { address: PARTICIPANT, connection: CONNECTION, network: NETWORK }, seats: [{ session: PEER, connection: PEER_CONNECTION }] }),
       show: async (id) => { const item = items.get(id); if (!item) throw new HubError("refused", "No such item", "qitem_not_found"); return item; },
       create: async (input) => {

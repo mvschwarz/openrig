@@ -3,7 +3,7 @@
 // kept, the place's cards (honest: only what the host holds), markup in any value drawn as text, the open app with its breadcrumb, sign-in
 // guidance and Archive, and leaving (abort) stopping the draw and the frame bridge. It also carries the Node
 // tests that asserted the Apps place's HTML strings before (apps-icon, apps-own-path, apps-signin-return).
-import apps, { appMark } from "/web/places/apps/index.mjs";
+import apps, { appMark, TURN_ON } from "/web/places/apps/index.mjs";
 import { render } from "/web/shell/tpl.mjs";
 import { installSearchKey } from "/web/kit/search-key.mjs";
 
@@ -12,14 +12,17 @@ const $ = (id) => document.getElementById(id);
 const clean = (el) => el.innerHTML.replace(/<!--[\s\S]*?-->/g, "");   // the template layer's markers aren't part of the markup
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const fresh = (id) => { const old = $(id), el = document.createElement("div"); el.id = id; old.replaceWith(el); return el; };
-const H = { reads: 0, gate: null, posts: [], went: [], refreshed: 0 };
+const H = { reads: 0, gate: null, posts: [], bodies: [], went: [], refreshed: 0, shipped: { apps: [] }, shippedReads: 0, turnOn: null, turnGate: null };
 // ctx: list is what /api/studio/apps answers (a function of the read count, or a value); kept is the place's session store.
+// H.shipped is what /api/studio/apps/shipped answers (the apps this Studio ships, on or off), H.turnOn what Turn on's POST answers.
 const ctxOf = (list, kept = {}, lead = null) => ({
   lead, href: (r) => (r.agent ? `/agents/${r.agent}` : `/apps/${r.app ?? ""}`),
   go: (u, o) => H.went.push([u, o?.replace === true]), refreshSidebar: () => { H.refreshed++; },
   store: { get: (k, d = null) => (k in kept ? kept[k] : d), set: (k, v) => { kept[k] = v; } },
   api: async (p, o = {}) => {
+    if (o.method === "POST" && p === "/api/studio/apps/turn-on") { H.posts.push(p); H.bodies.push(o.body); if (H.turnGate) await H.turnGate; return H.turnOn; }
     if (o.method === "POST") { H.posts.push(p); return { ok: true, archived: /\/archive$/.test(p) }; }
+    if (p === "/api/studio/apps/shipped") { H.shippedReads++; return H.shipped; }
     H.reads++; if (H.gate) await H.gate;
     return typeof list === "function" ? list(H.reads) : list;
   },
@@ -208,6 +211,147 @@ window.harness.run = async () => {
   await apps.main(main, { app: "tool" }, ctxOf({ apps: [{ id: "tool", name: "Tool", frame: "/surfaces/tool.html", archived: false }], archive: { state: "available" } }), bc.signal);
   const had = window.__collabShellPanel instanceof Promise; bc.abort();
   check("leaving: the frame's shell bridge is removed", had && !("__collabShellPanel" in window));
+
+  // 11. Apps this Studio ships that are off: listed under the cards, each with Turn on (never Turn off); on, the app opens.
+  const reg = { apps: [{ id: "files", name: "Files", folder: "studio", archived: false }], archive: { state: "available" } };
+  const SHIP = { apps: [{ id: "files", name: "Files", on: true }, { id: "observatory", name: "Observatory", on: false }, { id: "notes", name: "Notes", on: false }] };
+  const offRows = () => [...main.querySelectorAll("[data-app-off]")].map((r) => `${r.dataset.appOff}:${r.querySelector(".ap-offname")?.textContent}:${r.querySelector("button[data-turn-on]")?.textContent}`).join();
+  H.shipped = SHIP; main = fresh("main"); await apps.main(main, { app: "" }, ctxOf(reg), sig());
+  check("off apps: each shipped app that's off, by name, with Turn on; an app that's on isn't listed", offRows() === "observatory:Observatory:Turn on,notes:Notes:Turn on"
+    && main.querySelector(".ap-card[data-app=\"files\"]") && /Ready to turn on/.test(main.querySelector("[data-apps-off]")?.textContent ?? ""), offRows());
+  check("off apps: there's no Turn off anywhere", !/Turn off/i.test(main.textContent));
+  H.shipped = { ok: false, status: 409, why: "This Studio has no installed release, so it ships no apps to turn on." }; main = fresh("main"); await apps.main(main, { app: "" }, ctxOf(reg), sig());
+  check("off apps: nothing shipped to read, no section and no error on the page", !main.querySelector("[data-apps-off]") && main.querySelectorAll(".ap-card").length === 1);
+  H.shipped = SHIP; main = fresh("main"); await apps.main(main, { app: "" }, ctxOf({ apps: [], archive: { state: "available" } }), sig());
+  check("off apps: an empty Studio still offers them, under what Apps is for", !!main.querySelector("[data-apps-empty]") && /observatory/.test(offRows()), offRows());
+  H.shipped = { apps: [{ id: "x", name: XSS, on: false }] }; main = fresh("main"); await apps.main(main, { app: "" }, ctxOf(reg), sig());
+  check("off apps: markup in a name is text", !main.querySelector("img") && main.querySelector("[data-app-off] .ap-offname")?.textContent === XSS);
+
+  // Turn on: posts { id }; active opens the app and refreshes the rail.
+  H.shipped = SHIP; H.posts = []; H.bodies = []; H.went = []; H.refreshed = 0;
+  H.turnOn = { id: "observatory", name: "Observatory", state: "active" };
+  main = fresh("main"); await apps.main(main, { app: "" }, ctxOf(reg), sig());
+  const turn = (id) => main.querySelector(`[data-app-off="${id}"] button[data-turn-on]`), rowMsg = (id) => main.querySelector(`[data-app-off="${id}"] .ap-msg`)?.textContent ?? "";
+  turn("observatory").click(); await wait(30);
+  check("Turn on: posts the app's id; on, it opens and the rail is refreshed", H.posts.join() === "/api/studio/apps/turn-on" && JSON.stringify(H.bodies) === JSON.stringify([{ id: "observatory" }])
+    && JSON.stringify(H.went) === JSON.stringify([["/apps/observatory", false]]) && H.refreshed === 1, `${H.posts} ${JSON.stringify(H.bodies)} ${JSON.stringify(H.went)} ${H.refreshed}`);
+  // While it's turning on: the button says so and keeps focus (aria-disabled, not disabled, so focus doesn't drop to the page); a second press sends nothing.
+  let release; H.turnGate = new Promise((r) => { release = r; }); H.posts = []; H.went = [];
+  main = fresh("main"); await apps.main(main, { app: "" }, ctxOf(reg), sig());
+  const busy = turn("observatory"); busy.focus(); busy.click(); await wait(20); busy.click(); await wait(20);
+  check("Turn on: while busy it says Turning on…, keeps focus, and a second press sends nothing", busy.textContent === "Turning on…" && busy.getAttribute("aria-disabled") === "true" && document.activeElement === busy && H.posts.length === 1,
+    `${busy.textContent} ${busy.getAttribute("aria-disabled")} ${document.activeElement?.outerHTML?.slice(0, 60)} ${H.posts.length}`);
+  H.turnGate = null; release(); await wait(30);
+  // Refused: Studio's words; the button is back, with focus.
+  H.turnOn = { ok: false, status: 404, why: "This Studio doesn't ship an app called observatory." }; H.went = [];
+  main = fresh("main"); await apps.main(main, { app: "" }, ctxOf(reg), sig());
+  const refusedBtn = turn("observatory"); refusedBtn.focus(); refusedBtn.click(); await wait(30);
+  check("Turn on refused: its words beside the app, Turn on again, focus kept, nothing opened", rowMsg("observatory") === "This Studio doesn't ship an app called observatory." && refusedBtn.textContent === "Turn on"
+    && refusedBtn.getAttribute("aria-disabled") !== "true" && document.activeElement === refusedBtn && H.went.length === 0, `${rowMsg("observatory")} ${refusedBtn.textContent}`);
+  // Turned on but didn't start: why; not opened.
+  H.turnOn = { id: "observatory", name: "Observatory", state: "failed", error: "observatory: surface entry missing (index.html)" }; H.went = [];
+  main = fresh("main"); await apps.main(main, { app: "" }, ctxOf(reg), sig());
+  turn("observatory").click(); await wait(30);
+  check("Turn on, but it didn't start: says why, opens nothing", rowMsg("observatory") === "Observatory was turned on but didn't start: observatory: surface entry missing (index.html)" && H.went.length === 0, rowMsg("observatory"));
+  // On, not reported yet: says it opens in a moment; the rail is refreshed.
+  H.turnOn = { id: "observatory", name: "Observatory", state: "pending" }; H.went = []; H.refreshed = 0;
+  main = fresh("main"); await apps.main(main, { app: "" }, ctxOf(reg), sig());
+  turn("observatory").click(); await wait(30);
+  check("Turn on, not reported yet: it's on and shows up here in a moment", rowMsg("observatory") === "Observatory is on. It shows up here in a moment." && H.went.length === 0 && H.refreshed === 1, rowMsg("observatory"));
+
+  // Restarting (the Studio's way): it says Studio restarts, waits through failed reads, and opens the app once Apps lists it.
+  TURN_ON.pollMs = 5; TURN_ON.limitMs = 400;
+  H.turnOn = { id: "observatory", name: "Observatory", state: "restarting" }; H.went = []; H.refreshed = 0;
+  const readsAt = H.reads, withObs = { ...reg, apps: [...reg.apps, { id: "observatory", name: "Observatory", folder: "studio", archived: false }] };
+  const comingBack = (n) => (n <= readsAt + 1 ? reg : n <= readsAt + 3 ? { ok: false, status: 0, why: "This machine isn't answering." } : withObs);
+  main = fresh("main"); await apps.main(main, { app: "" }, ctxOf(comingBack), sig());
+  turn("observatory").click(); await wait(15);
+  check("Turn on, restarting: it says Studio restarts for a moment, and waits", rowMsg("observatory") === "Turning on Observatory. Studio restarts for a moment, then it opens here." && H.went.length === 0
+    && turn("observatory")?.getAttribute("aria-disabled") === "true", rowMsg("observatory"));
+  await wait(120);
+  check("…through the restart's failed reads, it opens once Apps lists it, and the rail is refreshed", JSON.stringify(H.went) === JSON.stringify([["/apps/observatory", false]]) && H.refreshed === 1, `${JSON.stringify(H.went)} ${H.refreshed}`);
+  H.went = []; TURN_ON.limitMs = 50; main = fresh("main"); await apps.main(main, { app: "" }, ctxOf(reg), sig());
+  H.shipped = { apps: SHIP.apps.map((x) => (x.id === "observatory" ? { ...x, on: true } : x)) };   // Core's list says it's on by now
+  turn("observatory").click(); await wait(1500);
+  check("…and if it isn't listed in time but Core says it's on, it says so, opening nothing", rowMsg("observatory") === "Observatory is on, but Studio hasn't listed it yet. Check Apps again in a moment." && H.went.length === 0, rowMsg("observatory"));
+  // The background turn-on failed after its answer (nothing written): Core's list still reads it off, so it says it isn't on and Turn on is back.
+  H.shipped = SHIP; H.went = []; main = fresh("main"); await apps.main(main, { app: "" }, ctxOf(reg), sig());
+  turn("observatory").click(); await wait(1500);
+  check("…and if it isn't listed and Core's list says it's off, it says it isn't on, with Turn on back", rowMsg("observatory") === "Studio's list shows Observatory off right now. If the turn-on is still under way, check Apps in a moment."
+    && turn("observatory")?.textContent === "Turn on" && turn("observatory")?.getAttribute("aria-disabled") !== "true" && H.went.length === 0, `${rowMsg("observatory")} ${turn("observatory")?.textContent}`);
+  // A failed restart can leave the Studio itself down. A failed or incomplete final read cannot establish that the app is off.
+  for (const unreadable of [{ ok: false, status: 503, why: "Studio isn't answering." }, { apps: [] }, { apps: [{ id: "observatory" }] }]) {
+    H.shipped = SHIP; H.went = []; main = fresh("main"); await apps.main(main, { app: "" }, ctxOf(reg), sig());
+    H.shipped = unreadable;
+    turn("observatory").click(); await wait(1500);
+    check("…an unreadable or incomplete final list leaves its state unknown, never off", rowMsg("observatory") === "Studio couldn't read whether Observatory is on just now. If the turn-on is still under way, check Apps in a moment."
+      && turn("observatory")?.getAttribute("aria-disabled") !== "true" && H.went.length === 0, `${JSON.stringify(unreadable)} ${rowMsg("observatory")}`);
+  }
+  H.shipped = SHIP;
+  // An unknown outcome (Core's answer lost on the host's side), a gateway's lost answer (502, unreached) and a success whose body the browser
+  // couldn't read (api's bare { ok: true }, no state; CodeRabbit on #5681) are waited out the same way.
+  for (const lost of [{ id: "observatory", name: "Observatory", state: "unknown" }, { ok: false, status: 502, unreached: true }, { ok: true }]) {
+    TURN_ON.limitMs = 400; H.turnOn = lost; H.went = [];
+    const at = H.reads; const back = (n) => (n <= at + 1 ? reg : withObs);
+    main = fresh("main"); await apps.main(main, { app: "" }, ctxOf(back), sig());
+    turn("observatory").click(); await wait(200);
+    check("Turn on with its answer lost on the way: it waits, then opens the app once Apps lists it", JSON.stringify(H.went) === JSON.stringify([["/apps/observatory", false]]), `${JSON.stringify(lost)} ${JSON.stringify(H.went)} ${rowMsg("observatory")}`);
+  }
+  // A read that stalls doesn't hold the wait: the wait is wall-clock, and it ends unconfirmed with Turn on back.
+  { TURN_ON.limitMs = 60; TURN_ON.finalMs = 60; H.turnOn = { id: "observatory", name: "Observatory", state: "restarting" }; H.went = [];
+    const never = new Promise(() => {});
+    const ctx = ctxOf(reg); const api = ctx.api; let started = false;   // reads stall only once Turn on is pressed
+    ctx.api = (p, o) => { if (o?.method === "POST") started = true; return started && (p === "/api/studio/apps" || p === "/api/studio/apps/shipped") ? never : api(p, o); };
+    main = fresh("main"); await apps.main(main, { app: "" }, ctx, sig());
+    const unread = "Studio couldn't read whether Observatory is on just now. If the turn-on is still under way, check Apps in a moment.";
+    // Polled, not a fixed wait: the wait and the final read are chained timers, and a loaded event loop can run past any fixed sleep
+    // (CodeRabbit on #5681, as for the case below).
+    turn("observatory").click();
+    for (const end = Date.now() + 5000; Date.now() < end && !(rowMsg("observatory") === unread && turn("observatory")?.getAttribute("aria-disabled") !== "true");) await wait(20);
+    check("…a read that stalls: the wait still ends, unconfirmed, with Turn on back", rowMsg("observatory") === unread
+      && turn("observatory")?.getAttribute("aria-disabled") !== "true" && H.went.length === 0, `${rowMsg("observatory")} ${turn("observatory")?.getAttribute("aria-disabled")}`);
+    TURN_ON.finalMs = 10_000; }
+  // No answer at all (the restart took this machine's answer with it): it waits the same way and opens the app once it's listed.
+  TURN_ON.limitMs = 400; H.turnOn = { ok: false, status: 0, why: "This machine isn't answering." }; H.went = [];
+  const readsAt2 = H.reads; const back2 = (n) => (n <= readsAt2 + 1 ? reg : n <= readsAt2 + 2 ? { ok: false, status: 0 } : withObs);
+  main = fresh("main"); await apps.main(main, { app: "" }, ctxOf(back2), sig());
+  turn("observatory").click(); await wait(200);
+  check("Turn on with its answer lost to the restart: it waits, then opens the app once Apps lists it", JSON.stringify(H.went) === JSON.stringify([["/apps/observatory", false]]), `${JSON.stringify(H.went)} ${rowMsg("observatory")}`);
+  TURN_ON.pollMs = 2000; TURN_ON.limitMs = 120_000;
+
+  // A link to an app that's off here (/apps/observatory): says it's off, with Turn on.
+  H.turnOn = { id: "observatory", name: "Observatory", state: "active" }; H.went = [];
+  main = fresh("main"); await apps.main(main, { app: "observatory" }, ctxOf(reg), sig());
+  check("a link to an app that's off: says so, with Turn on", /Observatory is off on this computer\./.test(main.textContent) && turn("observatory")?.textContent === "Turn on", main.textContent.slice(0, 200));
+  turn("observatory").click();
+  check("…the old off statement is gone as soon as turning on begins", !/Observatory is off on this computer\./.test(main.textContent), main.textContent.slice(0, 200));
+  await wait(30);
+  check("…and Turn on there opens it", JSON.stringify(H.went) === JSON.stringify([["/apps/observatory", true]]), JSON.stringify(H.went));
+
+  // CodeRabbit round 2 on #5681. A deep link to an off app keeps its place: turned on, it opens at the link's #… (an app reads it).
+  { const was = location.pathname + location.search + location.hash; history.replaceState(null, "", `${location.pathname}${location.search}#rig=pm&seat=build`);
+    H.turnOn = { id: "observatory", name: "Observatory", state: "active" }; H.went = [];
+    main = fresh("main"); await apps.main(main, { app: "observatory" }, ctxOf(reg), sig());
+    turn("observatory").click(); await wait(30);
+    check("a deep link to an off app: turned on, it opens at the link's own #…", JSON.stringify(H.went) === JSON.stringify([["/apps/observatory#rig=pm&seat=build", true]]), JSON.stringify(H.went));
+    history.replaceState(null, "", was); }
+  // The ask itself is bounded: a Turn on whose POST never answers doesn't stay on "Turning on…"; it waits as for a lost answer, then says
+  // what Core's list shows (here: still off, so Turn on comes back).
+  { const keep = { ...TURN_ON }; Object.assign(TURN_ON, { answerMs: 40, limitMs: 60, finalMs: 60, pollMs: 20 });
+    H.shipped = SHIP; H.turnGate = new Promise(() => {}); H.went = [];
+    main = fresh("main"); await apps.main(main, { app: "" }, ctxOf(reg), sig());
+    const shippedAt = H.shippedReads;   // the off list's own read is before the click
+    const offNow = "Studio's list shows Observatory off right now. If the turn-on is still under way, check Apps in a moment.";
+    // Polled, not a fixed wait: the POST's timeout starts a second wait, and a paused event loop can run past both (CodeRabbit on #5681).
+    turn("observatory").click();
+    for (const end = Date.now() + 5000; Date.now() < end && !(rowMsg("observatory") === offNow && H.shippedReads > shippedAt);) await wait(20);
+    // Only the timer's "unknown" leads to the wait and the final read of Core's list; any other answer (a generic failure) skips both.
+    check("a Turn on whose ask never answers: it isn't left on Turning on…, it reads Core's list at the end, and says it shows the app off, with Turn on back",
+      turn("observatory")?.textContent === "Turn on" && turn("observatory")?.getAttribute("aria-disabled") !== "true" && H.went.length === 0
+        && H.shippedReads > shippedAt && rowMsg("observatory") === offNow,
+      `${turn("observatory")?.textContent} ${turn("observatory")?.getAttribute("aria-disabled")} reads ${H.shippedReads - shippedAt} ${rowMsg("observatory")}`);
+    H.turnGate = null; Object.assign(TURN_ON, keep); }
+  H.shipped = { apps: [] }; H.turnOn = null;
   fresh("main"); fresh("side");
   return out;
 };

@@ -16,6 +16,7 @@ import { findQueueRecovery, isUntouchedGeneratedTitle, recoveryTag, withRecovery
 import { nativeAskHoldsPrompt } from "./runner-permissions.js";
 import { HANDED_ON_ROUTE_MINUTES, HANDED_ON_STATE_SQL, handedOnRoutedRow, isHandedOnRow, PROMPT_ROUTED_WORK_PREFIX, RELAY_CLAIMED_PREFIX, RELAY_FOR_PREFIX, RELAY_KEY_PREFIX, RETURN_ROUTE_NOTE_PREFIX, isEpisodeRelay,
   promptKindFromReason, resolveEscalationReturnRoute, routeOnThisHost, type PromptKind } from "./return-route.js";
+import { retireRelayTask } from "./relay-retirement.js";
 import { isTypedGateBlocker } from "@openrig/work-rules/queue-blocker";
 import { lastMeaningfulTransition, type WaitingView } from "./queue-waiting.js";
 import { HELD_SENDER_NOTICE_PREFIX, WITHHELD_INPUT_NOTICE_START } from "./outbox-handler.js";
@@ -516,18 +517,39 @@ export const RECOVERY_INDEX_MIN_ROWS = 4;
  * owns. From RECOVERY_INDEX_MIN_ROWS rows up, the pass shares one recovery index. getRow reads a row; the custody
  * check reads only the row's own fields, so it can skip the waiting view. */
 export function queueRecoveryOwnedAmong(db: Database.Database, qitemIds: string[], getRow: (qitemId: string) => QueueItem | null): Set<string> {
-  const owned = () => new Set(qitemIds.filter((qitemId) => queueRecoveryOwnsWake(db, getRow(qitemId))));
-  return qitemIds.length < RECOVERY_INDEX_MIN_ROWS ? owned() : withRecoveryIndex(db, owned);
+  return new Set(queueRecoveryOwnersAmong(db, qitemIds, getRow).keys());
+}
+
+/** Which part of the existing ladder owns a row's next wake: an open (or just-closed) recovery row, or the ladder's own
+ *  retry and confirmation of a failed or unconfirmed wake, with no recovery row. */
+export type QueueWakeOwner = "recovery" | "ladder";
+
+/** queueRecoveryOwnedAmong with the owner of each owned row, read in the same pass and recovery index. */
+export function queueRecoveryOwnersAmong(db: Database.Database, qitemIds: string[], getRow: (qitemId: string) => QueueItem | null): Map<string, QueueWakeOwner> {
+  const owners = () => {
+    const found = new Map<string, QueueWakeOwner>();
+    for (const qitemId of qitemIds) {
+      const owner = queueRecoveryOwnerOf(db, getRow(qitemId));
+      if (owner) found.set(qitemId, owner);
+    }
+    return found;
+  };
+  return qitemIds.length < RECOVERY_INDEX_MIN_ROWS ? owners() : withRecoveryIndex(db, owners);
 }
 
 /** Another consumer may diagnose the same parked seat, but the existing
  * delivery ladder/disposition already owns these obligations' next wake.
  * Diagnosis remains visible; only duplicate delivery is suppressed. */
 export function queueRecoveryOwnsWake(db: Database.Database, row: QueueItem | null): boolean {
-  if (!row || !["pending", "in-progress", "blocked"].includes(row.state)) return false;
+  return queueRecoveryOwnerOf(db, row) !== null;
+}
+
+/** queueRecoveryOwnsWake, saying which owner: the recovery row, or the ladder itself. */
+export function queueRecoveryOwnerOf(db: Database.Database, row: QueueItem | null): QueueWakeOwner | null {
+  if (!row || !["pending", "in-progress", "blocked"].includes(row.state)) return null;
   const recovery = findWakeRecovery(db, row.qitemId);
   if (recovery) {
-    if (["pending", "in-progress", "blocked"].includes(recovery.state)) return true;
+    if (["pending", "in-progress", "blocked"].includes(recovery.state)) return "recovery";
     // The ladder keeps a lead's closed disposition. Only the consumer's duplicate-wake
     // suppression expires, so an idle owner can receive its ordinary reminder again.
     const closed = db.prepare(`SELECT ts FROM queue_transitions WHERE qitem_id = ?
@@ -535,16 +557,16 @@ export function queueRecoveryOwnsWake(db: Database.Database, row: QueueItem | nu
       ORDER BY transition_id DESC LIMIT 1`).get(recovery.qitemId) as { ts: string } | undefined;
     const ageMs = Date.now() - Date.parse(closed?.ts ?? "");
     // Missing, invalid or future closure times cannot justify suppressing a wake.
-    return ageMs >= 0 && ageMs < resolveStuckSweepIntervalSeconds() * 1000;
+    return ageMs >= 0 && ageMs < resolveStuckSweepIntervalSeconds() * 1000 ? "recovery" : null;
   }
   const mode = unclaimedWakeMode(row);
-  if (!mode) return false;
+  if (!mode) return null;
   if (row.state === "pending" && !row.claimedAt && row.handedOffFrom) {
-    return mode === "failed" || !hasPickupEvidence(db, row);
+    return mode === "failed" || !hasPickupEvidence(db, row) ? "ladder" : null;
   }
   return row.state === "in-progress" && mode === "failed" && Boolean(db.prepare(
     "SELECT 1 FROM queue_transitions WHERE qitem_id = ? AND transition_note LIKE 'parked-owner wake delivery failed:%' LIMIT 1",
-  ).get(row.qitemId));
+  ).get(row.qitemId)) ? "ladder" : null;
 }
 
 /** F2 — derived suspension: the destination's post-swap grace (nodes.handover_at within
@@ -990,7 +1012,9 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
     };
 
     for (const { qitem_id } of [...batonRows, ...parkedOwnerFailureRows]) {
-      const row = deps.queueRepo.getById(qitem_id);
+      // The ladder reads the row's own fields, never its waiting view, and that view costs a per-destination attempt
+      // read for each row: with thousands of rows owed to one seat, a tick spent most of its time building views it threw away.
+      const row = deps.queueRepo.getById(qitem_id, { waiting: false });
       if (!row || deliveryHeld(deps.queueRepo, row) || recoversEscalationNotice(deps, row)) continue;
       // #48: a created row is here only for its held escalation, so anything else, and correspondence or a decision for a
       // person (as in the stuck sweep), keeps its own path before any park or wake.
@@ -2352,11 +2376,7 @@ async function supersedeRelays(deps: WakeLadderDeps, alertId: string, why: strin
       // The current prompt's own relay stays: a repeat after an interrupted tick reuses it.
       if (keepOccurrence && key.endsWith(`|${keepOccurrence}`)) continue;
       const note = `${RETURN_ROUTE_NOTE_PREFIX}superseded: ${why}, so don't send an answer for that prompt. A new prompt gets a new task.`;
-      if (deps.queueRepo.listTransitions(qitem_id).some(t => t.transitionNote === note)) continue;
-      if (relay.state === "pending") {
-        await deps.queueRepo.update({ qitemId: qitem_id, actorSession: relay.sourceSession, state: "done", closureReason: "canceled",
-          closureTarget: "prompt-cleared", transitionNote: note });
-      } else appendDisposition(deps.queueRepo, relay, note);
+      retireRelayTask(deps.queueRepo, relay, note, { closureReason: "canceled", closureTarget: "prompt-cleared" }, LADDER_ACTOR);
     } catch (err) {
       (deps.log ?? console.error)(`[wake-ladder] relay ${qitem_id} not superseded: ${err instanceof Error ? err.message : String(err)}`);
     }

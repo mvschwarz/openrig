@@ -8,6 +8,10 @@
 // nothing here touches the host's systemd, cgroups or tmux. tmux-seat-slice.integration.test.ts runs a real user manager.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { RigSpecCodec } from "../src/domain/rigspec-codec.js";
+import { RigSpecSchema } from "../src/domain/rigspec-schema.js";
 
 type Answer = string | Error;
 const RT = "/run/user/1000";
@@ -20,9 +24,18 @@ const SEAT_CG = "0::/user.slice/user@1000.service/openrigseats.slice/openrigseat
 const SYNTHETIC = /^\/tmp\/synthetic-seat-env-\d+$/;
 const MANAGER = "/user.slice/user@1000.service";
 
+/** Only grouping is under test; Windows uses a native boundary instead of tmux's POSIX launch builder. */
+class LaunchAdapter extends TmuxAdapter {
+  protected override async nativeScopedLaunch(shell: string, command: string): Promise<string[]> {
+    return [shell, "-c", command];
+  }
+}
+
 function makeAdapter(opts: {
   /** The rig each node's seats group under (rig spec `seat_slice: rig`); a node absent here is in a rig that doesn't. */
   sliceRigs?: Record<string, string>; sliceRigThrows?: boolean;
+  builtinSliceRigs?: Record<string, string>;
+  systemd?: boolean; linger?: Answer;
   limits?: Record<string, { tasksMax?: number; memoryMax?: number }>;
   /** What a probe beneath a rig slice prints or throws (default: its own cgroup path beneath that slice). */
   groupedProbe?: Answer;
@@ -30,11 +43,16 @@ function makeAdapter(opts: {
   /** tmux's session and global environment listings. */
   sessionEnv?: string; globalEnv?: string } = {}) {
   const shellCalls: string[] = [];
+  const lingerCalls: Array<{ command: string; options?: { timeoutMs: number } }> = [];
   const argvCalls: string[][] = [];
   const writes: string[] = [];
   const answer = (value: Answer) => { if (value instanceof Error) throw value; return value; };
-  const exec = async (command: string) => {
+  const exec = async (command: string, options?: { timeoutMs: number }) => {
     shellCalls.push(command);
+    if (command.startsWith("loginctl show-user ")) {
+      lingerCalls.push({ command, options });
+      return answer(opts.linger ?? "no\n");
+    }
     if (command.includes("openrig-seat-probe-")) {
       const slice = /--slice '?([^' ]+)'?/.exec(command)?.[1] ?? "";
       const unit = /--unit '?(openrig-seat-probe-[0-9a-f]+)'?/.exec(command)?.[1] ?? "";
@@ -62,8 +80,8 @@ function makeAdapter(opts: {
   let n = 0;
   const files = { writeFile: async (_p: string, content: string) => { writes.push(content); }, unlink: async () => {},
     tmpName: () => `/tmp/synthetic-seat-env-${++n}`, bufferName: () => "unused" };
-  const adapter = new TmuxAdapter(exec, files, argvExec);
-  adapter.resolveExecutable = (name) => `/usr/bin/${name}`;
+  const adapter = new LaunchAdapter(exec, files, argvExec);
+  adapter.resolveExecutable = (name) => opts.systemd === false && ["systemd-run", "systemctl"].includes(name) ? null : `/usr/bin/${name}`;
   adapter.dirExists = () => false;
   adapter.scopeStartSleep = async () => {};
   adapter.procRead = async (path: string) => {
@@ -83,6 +101,7 @@ function makeAdapter(opts: {
       return rigs[nodeId];
     };
   }
+  if (opts.builtinSliceRigs) adapter.builtinKernelSeatSliceRig = (nodeId) => opts.builtinSliceRigs?.[nodeId];
   const plan = async (env: Record<string, string>, command = "/bin/sh") => {
     const warnings: string[] = [];
     const argv = await (adapter as unknown as { scopedLaunchCommand(e: Record<string, string>, c: string, w: string[]): Promise<string[] | null> })
@@ -93,7 +112,7 @@ function makeAdapter(opts: {
   // Each launch's pane command (new-session or respawn-pane, direct or through a sourced file) that enters a seat scope.
   const seatScopes = () => [...argvCalls.map(a => a.join(" ")), ...writes]
     .filter(c => (c.includes("new-session") || c.includes("respawn-pane")) && c.includes("systemd-run"));
-  return { adapter, plan, shellCalls, argvCalls, writes, tmuxCalls, seatScopes };
+  return { adapter, plan, shellCalls, lingerCalls, argvCalls, writes, tmuxCalls, seatScopes, setLinger: (value: Answer) => { opts.linger = value; } };
 }
 
 /** The `--slice` a launch's systemd-run names, or null when it has no seat scope. */
@@ -101,16 +120,146 @@ const sliceOf = (text: string) => /--slice'? '?([^'\s]+)/.exec(text)?.[1] ?? nul
 const normalize = (argv: string[] | null) => argv?.map(x => x.replace(/synthetic-seat-env-\d+/, "F")) ?? null;
 
 let platform: PropertyDescriptor | undefined;
+let getuid: PropertyDescriptor | undefined;
 beforeEach(() => {
   platform = Object.getOwnPropertyDescriptor(process, "platform");
   Object.defineProperty(process, "platform", { value: "linux" });
+  getuid = Object.getOwnPropertyDescriptor(process, "getuid");
+  Object.defineProperty(process, "getuid", { value: () => 1000, configurable: true });
   vi.stubEnv("XDG_RUNTIME_DIR", RT);
+  vi.stubEnv("MANAGERPID", undefined);
   vi.spyOn(console, "warn").mockImplementation(() => {});
 });
 afterEach(() => {
   if (platform) Object.defineProperty(process, "platform", platform);
+  if (getuid) Object.defineProperty(process, "getuid", getuid);
+  else Reflect.deleteProperty(process, "getuid");
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
+});
+
+for (const variant of ["rig.yaml", "rig-claude-only.yaml", "rig-codex-only.yaml"]) {
+  describe(`shipped kernel grouping (${variant})`, () => {
+    const raw = RigSpecCodec.parse(readFileSync(join(__dirname, "../specs/rigs/launch/kernel", variant), "utf8"));
+    const isRecord = (value: unknown): value is Record<string, unknown> =>
+      value !== null && typeof value === "object" && !Array.isArray(value);
+    if (!isRecord(raw)) throw new Error(`Kernel variant ${variant} must be a YAML mapping`);
+    const validation = RigSpecSchema.validate(raw);
+    if (!validation.valid) throw new Error(validation.errors.join("\n"));
+    const spec = RigSpecSchema.normalize(raw);
+    const members = spec.pods.flatMap(pod => pod.members.map(member => ({ ...member, logicalId: `${pod.id}.${member.id}` })));
+
+    it("keeps all four members, including the human terminal", () => {
+      expect(spec.seatSlice).toBeUndefined();
+      expect(members.map(member => member.logicalId).sort()).toEqual(["advisor.lead", "operator.agent", "operator.human", "queue.worker"]);
+      expect(members.find(member => member.logicalId === "operator.human")?.runtime).toBe("terminal");
+    });
+
+    for (const logicalId of ["advisor.lead", "operator.agent", "operator.human", "queue.worker"]) {
+      it(`${logicalId} launches in the kernel slice without resource-limit defaults`, async () => {
+        const member = members.find(entry => entry.logicalId === logicalId);
+        expect(member).toBeDefined();
+        expect(member).not.toHaveProperty("processLimits");
+        vi.stubEnv("MANAGERPID", "1234");
+        const h = makeAdapter({ builtinSliceRigs: { [logicalId]: spec.name } });
+        const name = `${logicalId}@${spec.name}`;
+        const result = await h.adapter.createSession(name, "/work/kernel", { OPENRIG_NODE_ID: logicalId, OPENRIG_SESSION_NAME: name });
+        expect(result).toMatchObject({ ok: true });
+        if (!result.ok) throw new Error(result.message);
+        expect(result.warnings ?? []).toEqual([]);
+        const scopes = h.seatScopes();
+        expect(scopes).toHaveLength(1);
+        expect(sliceOf(scopes[0]!)).toBe("openrigseats-kernel.slice");
+        expect([...h.shellCalls, ...scopes].join("\n")).not.toMatch(/TasksMax|MemoryMax|MemorySwapMax|CPUWeight|CPUQuota|set-property/);
+      });
+
+      it(`${logicalId} silently launches plainly when default grouping is unsupported`, async () => {
+        vi.stubEnv("MANAGERPID", "1234");
+        const h = makeAdapter({ builtinSliceRigs: { [logicalId]: spec.name },
+          groupedProbe: fail("Failed to start transient scope unit: Access denied") });
+        const name = `${logicalId}@${spec.name}`;
+        const result = await h.adapter.createSession(name, "/work/kernel", { OPENRIG_NODE_ID: logicalId, OPENRIG_SESSION_NAME: name });
+        expect(result).toMatchObject({ ok: true });
+        if (!result.ok) throw new Error(result.message);
+        expect(result.warnings ?? []).toEqual([]);
+        expect(h.seatScopes()).toEqual([]);
+        expect(h.tmuxCalls("new-session")).toHaveLength(1);
+      });
+    }
+  });
+}
+
+describe("the built-in default follows user-manager lifetime; an explicit setting keeps its behavior", () => {
+  for (const os of ["linux", "darwin", "win32"]) {
+    for (const systemd of [true, false]) {
+      for (const service of [true, false]) {
+        for (const linger of [true, false]) {
+          for (const builtin of [true, false]) {
+            it(`${os}, systemd=${systemd}, service=${service}, linger=${linger}, builtin=${builtin}`, async () => {
+              Object.defineProperty(process, "platform", { value: os });
+              vi.stubEnv("XDG_RUNTIME_DIR", systemd ? RT : undefined);
+              vi.stubEnv("MANAGERPID", service ? "1234" : undefined);
+              const h = makeAdapter({ systemd, linger: linger ? "yes\n" : "no\n",
+                ...(builtin ? { builtinSliceRigs: { "node-a": "alpha" } } : { sliceRigs: { "node-a": "alpha" } }) });
+              const result = await h.plan(A);
+              const grouped = os === "linux" && systemd && (!builtin || service || linger);
+              expect(sliceOf(result.text)).toBe(grouped ? "openrigseats-alpha.slice" : null);
+              expect(result.warnings.length).toBe(!builtin && !grouped ? 1 : 0);
+              if (builtin && !grouped) expect(h.shellCalls.some(c => c.includes("systemd-run"))).toBe(false);
+              if (os !== "linux" || !systemd || service || !builtin) {
+                expect(h.shellCalls.some(c => c.startsWith("loginctl show-user "))).toBe(false);
+              } else {
+                expect(h.shellCalls).toContain(`loginctl show-user ${process.getuid!()} --property=Linger --value`);
+              }
+              expect(console.warn).toHaveBeenCalledTimes(!builtin && !grouped ? 1 : 0);
+            });
+          }
+        }
+      }
+    }
+  }
+
+  it.each(["", "unknown", fail("loginctl unavailable")])("silently declines an unproven linger answer: %s", async (linger) => {
+    const h = makeAdapter({ builtinSliceRigs: { "node-a": "alpha" }, linger });
+    expect((await h.plan(A)).text).not.toContain("systemd-run");
+    expect(console.warn).not.toHaveBeenCalled();
+  });
+
+  it("bounds the linger question at five seconds and silently launches plainly after a timeout", async () => {
+    const timeout = Object.assign(new Error("loginctl timed out"), { code: "ETIMEDOUT" });
+    const h = makeAdapter({ builtinSliceRigs: { "node-a": "alpha" }, linger: timeout });
+    const result = await h.plan(A);
+    expect(h.lingerCalls).toEqual([{ command: "loginctl show-user 1000 --property=Linger --value", options: { timeoutMs: 5000 } }]);
+    expect(result.text).not.toContain("systemd-run");
+    expect(result.warnings).toEqual([]);
+    expect(console.warn).not.toHaveBeenCalled();
+  });
+
+  it("rechecks linger on the next launch without moving an already running seat", async () => {
+    const h = makeAdapter({ builtinSliceRigs: { "node-a": "alpha" }, linger: "yes\n" });
+    expect(sliceOf((await h.plan(A)).text)).toBe("openrigseats-alpha.slice");
+    h.setLinger("no\n");
+    expect((await h.plan(A)).text).not.toContain("systemd-run");
+    expect(h.shellCalls.filter(c => c.startsWith("loginctl show-user "))).toHaveLength(2);
+    expect(console.warn).not.toHaveBeenCalled();
+  });
+
+  it("an explicit setting wins even when a built-in default is present and linger is off", async () => {
+    const h = makeAdapter({ sliceRigs: { "node-a": "alpha" }, builtinSliceRigs: { "node-a": "alpha" } });
+    expect(sliceOf((await h.plan(A)).text)).toBe("openrigseats-alpha.slice");
+    expect(h.shellCalls.some(c => c.startsWith("loginctl show-user "))).toBe(false);
+  });
+
+  it("a failed default probe preserves an explicit process limit on the ungrouped scope", async () => {
+    vi.stubEnv("MANAGERPID", "1234");
+    const h = makeAdapter({ builtinSliceRigs: { "node-a": "alpha" }, limits: { "node-a": { tasksMax: 64 } },
+      groupedProbe: fail("Access denied") });
+    const result = await h.plan(A);
+    expect(sliceOf(result.text)).toBe("openrigseats.slice");
+    expect(result.text).toContain("TasksMax=64");
+    expect(result.warnings).toEqual([]);
+    expect(console.warn).not.toHaveBeenCalled();
+  });
 });
 
 describe("a rig with seat_slice: rig puts every seat it launches beneath its own slice", () => {
@@ -292,13 +441,16 @@ describe("a grouped scope that fails after its check passed starts again on toda
     expect(scopes.every(c => c.includes("TasksMax=256"))).toBe(true);
   });
 
-  it("a seat without a limit starts again plainly", async () => {
-    const h = makeAdapter({ sliceRigs: { "node-a": "alpha" } });
+  it.each([true, false])("a seat without a limit starts again plainly (builtin=%s)", async (builtin) => {
+    const h = makeAdapter(builtin ? { builtinSliceRigs: { "node-a": "alpha" }, linger: "yes\n" } : { sliceRigs: { "node-a": "alpha" } });
     failFirstStart(h);
     const result = await h.adapter.createSession("impl-a@alpha", "/work", A);
-    expect(result).toMatchObject({ ok: true, warnings: [expect.stringContaining("grouping not applied")] });
+    expect(result).toMatchObject({ ok: true });
+    if (!result.ok) throw new Error(result.message);
+    expect(result.warnings ?? []).toEqual(builtin ? [] : [expect.stringContaining("grouping not applied")]);
     expect(h.seatScopes().map(sliceOf)).toEqual(["openrigseats-alpha.slice"]);
     expect(h.tmuxCalls("respawn-pane")).toHaveLength(1);
+    expect(h.lingerCalls).toHaveLength(builtin ? 1 : 0);
   });
 
   it("removes the session a grouped fresh launch kept when its ungrouped limited retry is refused", async () => {
@@ -311,21 +463,33 @@ describe("a grouped scope that fails after its check passed starts again on toda
     expect(h.tmuxCalls("kill-session").join("\n")).toContain("kill-session -t '$3'");
   });
 
-  it("a grouped start that can't be confirmed goes on with a warning and runs nothing again", async () => {
-    const h = makeAdapter({ sliceRigs: { "node-a": "alpha" } });
+  it.each([true, false])("an unconfirmed grouped start runs nothing again (builtin=%s)", async (builtin) => {
+    vi.stubEnv("MANAGERPID", "1234");
+    const h = makeAdapter(builtin ? { builtinSliceRigs: { "node-a": "alpha" } } : { sliceRigs: { "node-a": "alpha" } });
     vi.spyOn(h.adapter, "isPaneDead").mockResolvedValue(false);
     h.adapter.procRead = async (p: string) => {
       if (SYNTHETIC.test(p)) return "pending\n";
       throw new Error(`ENOENT: ${p}`);
     };
     const result = await h.adapter.createSession("impl-a@alpha", "/work", A);
-    expect(result).toMatchObject({ ok: true, warnings: [expect.stringContaining("beneath the rig's slice is unknown")] });
+    expect(result).toMatchObject({ ok: true });
+    if (!result.ok) throw new Error(result.message);
+    expect(result.warnings ?? []).toEqual(builtin ? [] : [expect.stringContaining("beneath the rig's slice is unknown")]);
     expect(h.tmuxCalls("new-session")).toHaveLength(1);
     expect(h.tmuxCalls("kill-session")).toEqual([]);
   });
 });
 
 describe("a restart in place's bare respawn joins the rig's slice too", () => {
+  it("a built-in kernel's bare respawn rechecks linger and silently falls back", async () => {
+    const h = makeAdapter({ builtinSliceRigs: { "node-a": "alpha" }, linger: "yes\n" });
+    expect(await h.adapter.respawnPane("%1", "codex resume x", { cwd: "/work", groupSeatOf: "node-a" })).toEqual({ ok: true });
+    expect(sliceOf(h.tmuxCalls("respawn-pane")[0]!)).toBe("openrigseats-alpha.slice");
+    h.setLinger("no\n");
+    expect(await h.adapter.respawnPane("%1", "codex resume x", { cwd: "/work", groupSeatOf: "node-a" })).toEqual({ ok: true });
+    expect(h.tmuxCalls("respawn-pane")[1]).not.toContain("systemd-run");
+    expect(console.warn).not.toHaveBeenCalled();
+  });
   it("a seat without a limit is respawned beneath its rig's slice; outside a grouping rig, as before", async () => {
     const h = makeAdapter({ sliceRigs: { "node-a": "alpha" } });
     expect(await h.adapter.respawnPane("%1", "codex resume x", { cwd: "/work", groupSeatOf: "node-a" })).toEqual({ ok: true });
