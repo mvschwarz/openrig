@@ -51,6 +51,7 @@ function fakeHub() {
       return { ...item };
     },
     note: async () => {},
+    release: async () => {},
     close: async () => {},
     block: async () => {},
     team: async () => ({ seats: [{ session: PEER, connection: PEER_CONNECTION }], you: { address: `${SENDER}@${SELF}`, connection: "con_alex", network: NETWORK } }),
@@ -683,6 +684,18 @@ describe("the queue write route and the network address", () => {
       expect(res.status).toBe(409);
       expect(await res.json()).toEqual({ error: "crossing_networks",
         message: `${PEER}@${OTHER_NETWORK} names the network ${OTHER_NETWORK}, but ${SENDER} is on ${NETWORK}: crossing networks isn't supported yet. Nothing was sent.` });
+      expect(hub.creates).toEqual([]);
+      expect(items()).toBe(0);
+    });
+
+    // Red before: the retired @n- form of the sender's own network was refused as another network ("names the network
+    // n-net7f3a9c, but … is on net7f3a9c"). Still refused, no alias; the words say it's the old form.
+    it("in the retired @n- form is refused as the old form, pointing to @<network id>", async () => {
+      connect(SENDER);
+      const res = await create({ hostId: ELSEWHERE, networkId: `n-${NETWORK}` });
+      expect(res.status).toBe(409);
+      expect(await res.json()).toEqual({ error: "crossing_networks",
+        message: `'${PEER}@n-${NETWORK}' names its network the old way (@n-…), which OpenRig no longer reads: an address names a network by its id alone, @<network id>. ${SENDER} is on ${NETWORK}: use ${PEER}@${NETWORK}, or ${PEER} alone. Nothing was sent.` });
       expect(hub.creates).toEqual([]);
       expect(items()).toBe(0);
     });

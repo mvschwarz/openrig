@@ -123,6 +123,45 @@ const SESSION_WINDOW_SQL = `
       ORDER BY json_extract(payload, '$.activity.eventAt') DESC,
         COALESCE(json_extract(payload, '$.activity.sourceSequence'), 0) DESC, seq DESC`;
 
+/** The latest supplied component in the current authenticated run, read by both the activity store and the
+ *  context-usage watchdog. A bad newest sample never selects an older one. */
+export function readRunnerObservation(db: Database.Database, now: Date, nodeId: string, component: keyof RunnerObservations,
+  policy: { freshnessMs: number; runtime?: string }): RunnerObservationRead {
+  const unknown = (reason: RunnerObservationRead["reason"]): RunnerObservationRead => ({ report: null, reason });
+  try {
+    const grants = new ActivityGrantStore(db), active = grants.activeForNode(nodeId);
+    if (!active?.runId) return unknown("no_data");
+    if (policy.runtime !== undefined && active.binding?.runtime !== policy.runtime) return unknown("binding_changed");
+    const standing = grants.standing(active.grantId);
+    if (standing === "unverified") return unknown("binding_unverified");
+    if (standing !== "current") return unknown("binding_changed");
+    const latest = (key: keyof RunnerObservations): RunnerObservation | null => {
+      const row = db.prepare(`SELECT payload FROM events WHERE node_id=? AND type='agent.runner_observation'
+        AND json_extract(payload,'$.runId')=? AND json_extract(payload,'$.family')='observation'
+        AND json_type(payload,?) IS NOT NULL ORDER BY json_extract(payload,'$.sequence') DESC, seq DESC LIMIT 1`)
+        .get(nodeId, active.runId, `$.observations.${key}`) as { payload: string } | undefined;
+      return row ? JSON.parse(row.payload) as RunnerObservation : null;
+    };
+    const report = latest(component);
+    if (!report) return unknown("no_data");
+    const source = grants.get(report.grantId);
+    if (!source || source.nodeId !== nodeId || source.runId !== active.runId || report.generation !== active.generation
+      || (["runtime", "runner", "pane", "panePid"] as const).some(key => source.binding?.[key] !== active.binding?.[key])) return unknown("binding_changed");
+    const tenure = db.prepare("SELECT boot_at FROM occupant_tenures WHERE node_id=? AND generation_uuid=?")
+      .get(nodeId, source.generation) as { boot_at: string } | undefined;
+    const sample = Date.parse(report.occurredAt), received = Date.parse(report.receivedAt), nowMs = now.getTime();
+    const boot = tenure ? parseSqliteUtcMs(tenure.boot_at) : NaN;
+    if (!Number.isFinite(sample) || !Number.isFinite(boot) || sample < boot || sample < Date.parse(source.issuedAt)
+      || sample > received || sample > nowMs) return unknown("sample_time_invalid");
+    if (nowMs - sample >= policy.freshnessMs) return unknown("stale");
+    const session = db.prepare("SELECT resume_token FROM sessions WHERE node_id=? ORDER BY id DESC LIMIT 1")
+      .get(nodeId) as { resume_token: string | null } | undefined;
+    const nativeRefs = [report.observations.session?.nativeRef, latest("session")?.observations.session?.nativeRef];
+    if (session?.resume_token && nativeRefs.some(ref => ref && session.resume_token !== ref)) return unknown("session_mismatch");
+    return { report, reason: null };
+  } catch { return unknown("binding_unverified"); }
+}
+
 export class AgentActivityStore {
   private readonly permissionStops: PermissionStopObservations;
   private readonly elicitations: PermissionStopObservations;
@@ -388,39 +427,7 @@ export class AgentActivityStore {
   /** Latest supplied component in the current authenticated run. A bad newest sample never selects an older one.
    * The reader supplies its existing freshness policy; rotation/adoption can retain facts, a new run cannot. */
   getRunnerObservation(nodeId: string, component: keyof RunnerObservations, policy: { freshnessMs: number; runtime?: string }): RunnerObservationRead {
-    const unknown = (reason: RunnerObservationRead["reason"]): RunnerObservationRead => ({ report: null, reason });
-    try {
-      const grants = new ActivityGrantStore(this.db), active = grants.activeForNode(nodeId);
-      if (!active?.runId) return unknown("no_data");
-      if (policy.runtime !== undefined && active.binding?.runtime !== policy.runtime) return unknown("binding_changed");
-      const standing = grants.standing(active.grantId);
-      if (standing === "unverified") return unknown("binding_unverified");
-      if (standing !== "current") return unknown("binding_changed");
-      const latest = (key: keyof RunnerObservations): RunnerObservation | null => {
-        const row = this.db.prepare(`SELECT payload FROM events WHERE node_id=? AND type='agent.runner_observation'
-          AND json_extract(payload,'$.runId')=? AND json_extract(payload,'$.family')='observation'
-          AND json_type(payload,?) IS NOT NULL ORDER BY json_extract(payload,'$.sequence') DESC, seq DESC LIMIT 1`)
-          .get(nodeId, active.runId, `$.observations.${key}`) as { payload: string } | undefined;
-        return row ? JSON.parse(row.payload) as RunnerObservation : null;
-      };
-      const report = latest(component);
-      if (!report) return unknown("no_data");
-      const source = grants.get(report.grantId);
-      if (!source || source.nodeId !== nodeId || source.runId !== active.runId || report.generation !== active.generation
-        || (["runtime", "runner", "pane", "panePid"] as const).some(key => source.binding?.[key] !== active.binding?.[key])) return unknown("binding_changed");
-      const tenure = this.db.prepare("SELECT boot_at FROM occupant_tenures WHERE node_id=? AND generation_uuid=?")
-        .get(nodeId, source.generation) as { boot_at: string } | undefined;
-      const sample = Date.parse(report.occurredAt), received = Date.parse(report.receivedAt), now = this.now().getTime();
-      const boot = tenure ? parseSqliteUtcMs(tenure.boot_at) : NaN;
-      if (!Number.isFinite(sample) || !Number.isFinite(boot) || sample < boot || sample < Date.parse(source.issuedAt)
-        || sample > received || sample > now) return unknown("sample_time_invalid");
-      if (now - sample >= policy.freshnessMs) return unknown("stale");
-      const session = this.db.prepare("SELECT resume_token FROM sessions WHERE node_id=? ORDER BY id DESC LIMIT 1")
-        .get(nodeId) as { resume_token: string | null } | undefined;
-      const nativeRefs = [report.observations.session?.nativeRef, latest("session")?.observations.session?.nativeRef];
-      if (session?.resume_token && nativeRefs.some(ref => ref && session.resume_token !== ref)) return unknown("session_mismatch");
-      return { report, reason: null };
-    } catch { return unknown("binding_unverified"); }
+    return readRunnerObservation(this.db, this.now(), nodeId, component, policy);
   }
 
   /** #3389: the seat's own report of a compaction: the earliest SessionStart hook with source `compact` recorded for it
