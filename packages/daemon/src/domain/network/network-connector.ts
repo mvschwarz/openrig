@@ -48,6 +48,8 @@ const REPORT_SHARE = 0.75;
 /** Taking new work stops at this share of the deadline, so a long intake never uses up reporting's window: what finished
  *  here keeps reaching the hub while new work keeps arriving. */
 const INTAKE_SHARE = 0.5;
+/** Up to this share of a pass, after intake, checks work whose hub item closed first (closedOnHub); the report keeps the rest. */
+const CLOSED_SHARE = 0.65;
 /** How many local handoffs a hub item's local chain is followed through, for its result and its turn to report. */
 const FINAL_ITEM_HOPS = 20;
 /** A network answers a new connection `grant_authority_unavailable` on purpose until it has set the participant up. A
@@ -198,6 +200,8 @@ interface Receipt {
 
 /** How many items closedOnHub reads in one pass, at most. */
 const CLOSED_ON_HUB_READS = 20;
+/** Per binding, the hub item closedOnHub read last, so the next pass starts after it (kept for this daemon's run). */
+const closedOnHubCursor = new Map<string, string>();
 /** The words a local item closed because its hub item closed first carries: the hub's own closing words, then what it means. */
 export const closedOnHubWords = (hubWords: string): string =>
   `Closed on the network before it was answered${hubWords ? ` (${hubWords})` : ""}. Nothing sent for it now reaches the requester.`;
@@ -214,18 +218,25 @@ async function closedOnHub(deps: NetworkConnectorDeps, binding: NetworkBinding, 
       WHERE r.binding_id = ? AND r.settled_at IS NULL AND r.outcome IS NULL AND q.state IN ('pending', 'in-progress', 'blocked', 'handed-off')
       ORDER BY COALESCE(r.checked_at, ''), r.created_at`).all(binding.id) as Array<{ hub_qitem_id: string; local_qitem_id: string }>;
   let ended = 0, reads = 0;
-  for (const row of rows) {
+  // Each pass starts after the item the last one read, so a later candidate always gets its turn however many earlier ones keep
+  // reading open (or failing): the cap never starves the rest.
+  const after = closedOnHubCursor.get(binding.id);
+  const from = after ? rows.findIndex((row) => row.hub_qitem_id === after) + 1 : 0;
+  for (const row of [...rows.slice(from), ...rows.slice(0, from)]) {
     if (heldNow.has(row.hub_qitem_id)) continue;
     if (reads >= CLOSED_ON_HUB_READS || !live()) break;
     const local = deps.queueRepo.getById(row.local_qitem_id);
     const end = local ? (local.state === "handed-off" ? finalItem(deps.queueRepo, local) : local) : null;
     if (!end || FINAL.has(end.state)) continue;
     reads++;
+    closedOnHubCursor.set(binding.id, row.hub_qitem_id);
     let shown: HubItem;
     try { shown = await hub.show(row.hub_qitem_id); } catch (error) {
       if (!(error instanceof HubError) || error.kind === "revoked" || !live()) throw error;
       continue;
     }
+    // The credential may have changed during the read: what it says is left for a pass on the current one.
+    if (!live()) break;
     if (!HUB_CLOSED.has(shown.state)) continue;
     const hubWords = String(shown.resolution ?? "").split("\n")[0]!.trim().slice(0, 300);
     const words = closedOnHubWords(hubWords);
@@ -429,6 +440,8 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
         deps.log?.(`network ${binding.id}: ${instructionsProblem}`);
       }
     }
+    // The hub items this participant still holds, as read below (closedOnHub reads only when that read was whole).
+    let heldNowAll = new Set<string>(), heldReadAll = false;
     if (destination && inbound && connection) {
       // What this participant already holds (claimed before a restart, or through an earlier binding) comes first.
       const heldStates = requesterQuestions ? ["in-progress", "blocked"] as const : ["in-progress"] as const;
@@ -436,6 +449,7 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
       // local work is open but which no longer reads as held was closed on the hub meanwhile (closedOnHub, below).
       const heldNow = new Set<string>();
       let heldRead = true;
+      heldNowAll = heldNow;
       for (const state of heldStates) {
         if (!taking()) { heldRead = false; break; }
         const listed = await hub.listOwned(state, PAGE * MAX_PAGES);
@@ -448,7 +462,7 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
           else if (await ensureLocal(deps, binding, hub, held, destination, now, live, instructions, takesFiles)) result.taken++;
         }
       }
-      if (heldRead && live()) result.closedOnHub = await closedOnHub(deps, binding, hub, heldNow, live);
+      heldReadAll = heldRead;
       // New work, a page at a time: a claim moves an item out of pending, so each page is new items. An item left waiting there keeps
       // its place in the hub's list (newest first, no cursor), so a read reaches past it: past every take this binding gave back (its
       // receipts say how many, so that depth carries from pass to pass), and past what this pass leaves (not this binding's, a claim
@@ -482,6 +496,9 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
         if (pending.length < limit || !fresh) break;
       }
     }
+    // Then work taken here that its hub item closed first (closedOnHub): after new work, so intake always has its share, and in its own
+    // slice of the pass, so the report below keeps its time.
+    if (heldReadAll && live()) result.closedOnHub = await closedOnHub(deps, binding, hub, heldNowAll, () => live() && used() < timeoutMs * CLOSED_SHARE);
     // Report back what happened locally, for the items this binding holds. A revoked binding never gets here.
     if (live()) await reportBack(deps, binding, hub, now, result, live, () => used() >= timeoutMs * REPORT_SHARE);
     // Then the requests this seat sent through the hub: a create whose answer was lost, and each answer that arrived.
