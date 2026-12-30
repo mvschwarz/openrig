@@ -4281,12 +4281,15 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           // this Studio's roots.
           const kind = !ab && ["slice", "release"].includes(b.about?.kind) ? b.about.kind : null;
           const slice = kind ? absOfRoot(b.about.folder?.root, b.about.folder?.path) : null;
-          const oneLine = (t, n) => String(t ?? "").replace(/[\r\n]+/g, " ").trim().slice(0, n);
+          // One line of plain text, always: every kind of line break (CR, LF, NEL, U+2028/9) is a space, and the invisible marks that
+          // change direction or hide text (zero-width, bidi embeddings and isolates, BOM) are dropped.
+          const oneLine = (t, n) => String(t ?? "").replace(/[\r\n\u0085\u2028\u2029]+/g, " ").replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, "").replace(/ {2,}/g, " ").trim().slice(0, n);
           // The agent sidebar (web/shell/talk.mjs): the page the person had open, as data from Studio: its name and its address on this
           // Studio (a path on this origin, never another site's). One line, as data. Only from this Studio's own page (its Origin).
-          const pg = b.page && typeof b.page === "object" && typeof b.page.path === "string" && /^\/(?!\/)[^\s]{0,299}$/.test(b.page.path) ? b.page : null;
+          const pg = b.page && typeof b.page === "object" && typeof b.page.path === "string" && /^\/(?!\/)[^\s\u0085\u2028\u2029\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]{0,299}$/.test(b.page.path) ? b.page : null;
           const origin = typeof req.headers.origin === "string" && /^https?:\/\/[^\s/]+$/.test(req.headers.origin) ? req.headers.origin : "";
-          const pageLine = pg ? `Sent from Studio while your person had ${oneLine(pg.name, 120) || "a page"} open: ${origin}${pg.path}.\n\n` : "";
+          // The page's name is text Studio doesn't control (a heading, an app's crumb), so it's quoted.
+          const pageLine = pg ? `Sent from Studio while your person had "${oneLine(pg.name, 120).replace(/"/g, "'") || "a page"}" open: ${origin}${pg.path}.\n\n` : "";
           const line = (ab ? `About ${ab.ref ? String(ab.ref).slice(0, 20) + " " : ""}(${ab.item})${ab.title ? ": " + String(ab.title).slice(0, 160) : ""}\n\n`
             : slice ? `About proposed ${kind} (${slice})${oneLine(b.about.title, 160) ? ": " + oneLine(b.about.title, 160) : ""}\n\n` : "") + pageLine;
           if ((line + text).length > 4000) return json(res, 400, { ok: false, why: `This message is too long. The limit is 4,000 characters${ab ? ", including an attached item" : slice ? ", including the proposal's folder" : ""}. Shorten it and try again.` });
