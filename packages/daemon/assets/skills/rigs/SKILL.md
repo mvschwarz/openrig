@@ -88,7 +88,10 @@ has the cases.
    `rig seat set-permissions <seat> --rules <file> --reason='<why>'`, scoped exactly as they said it (from the seat's next launch or
    resume). `--rules` replaces the seat's saved rules, so put its current allow, ask and deny entries in `<file>`
    with the new one: `rig export <its rig> -o <a new file>` writes them as that seat's `claude_permissions`
-   (none there means none are saved), and its authored spec can be out of date.
+   (a seat listed without it has none saved), and its authored spec can be out of date. A seat pool's agent isn't
+   in the export: it took its model's `claude_permissions` there when the pool added it, and
+   `rig seat status <seat> --json` shows its saved denies exactly, as `permissions.account.openRigAdds.claudeDeny`
+   (the allow and ask lists beside it can also hold OpenRig's own entries).
    Their "commit it" covers adding that change's files and committing them: decide the `git add` and the
    `git commit` prompts for that change under it, not other files or a push.
    *Commit author:* whenever they give one (to a seat's question, to the operator, or one you asked for), and
