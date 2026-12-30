@@ -1943,6 +1943,8 @@ export interface ExpansionPodFragment {
   id: string;
   label: string;
   summary?: string;
+  /** The pod's on_demand, its members' default, as authored (the RigSpec validator checks it). */
+  onDemand?: unknown;
   members: Array<{
     /** Canonical RigSpec member fields pass through unchanged; the schema validates them. */
     [field: string]: unknown;

@@ -3322,6 +3322,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       db, eventBus, activity: seatActivityService, guard: tmuxAdapter.deliveryGuard,
       postCompactStagePending: (sessionName) => deps.compactionEnforcer?.hasPendingPostCompactStage(sessionName) ?? false,
       // On demand: the seat's saved launch recipe says so (member, else pod), as it says cold_start.
+      // Work that arrived while a stop was under way is woken again once it's done, which resumes the seat.
+      rewakeAfterStop: (sessionName) => queueRepoInstance.rewakeAfterStandbyStop(sessionName),
       onDemand: (nodeId) => readSeatOnDemand(db, nodeId,
         (db.prepare("SELECT logical_id FROM nodes WHERE id = ?").get(nodeId) as { logical_id: string } | undefined)?.logical_id),
       lifecycle: new SeatLifecycleService({ db, eventBus, rigRepo, sessionRegistry, tmuxAdapter }),

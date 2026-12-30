@@ -3308,6 +3308,25 @@ export class QueueRepository {
     this.recordNudgeAttempt(qitemId, outcome.nudgeResult, outcome.usageLimit);
   }
 
+  /** After the daemon put a seat to sleep (a standby stop): work that arrived while the stop was under way had its wake
+   *  typed, if at all, into the pane being stopped, so nothing would wake the seat for it. Each pending row for the seat is
+   *  woken again now, through the ordinary nudge, which resumes the seat from its standby stop. The row carries the work
+   *  exactly once; the wake is at-least-once. Returns the rows nudged. */
+  async rewakeAfterStandbyStop(sessionName: string): Promise<string[]> {
+    const addresses = this.resolveSessionAddresses(sessionName);
+    if (!addresses.length) return [];
+    const rows = this.db.prepare(`SELECT qitem_id AS id, destination_session AS destination FROM queue_items WHERE state = 'pending'
+      AND destination_session IN (${addresses.map(() => "?").join(",")}) ORDER BY ts_created, qitem_id`)
+      .all(...addresses) as Array<{ id: string; destination: string }>;
+    const nudged: string[] = [];
+    for (const row of rows) {
+      if (this.informationOnly(row.id)) continue;
+      await this.maybeNudge(row.id, row.destination, true, OPENRIG_SENDER, undefined, "openrig");
+      nudged.push(row.id);
+    }
+    return nudged;
+  }
+
   /** An information-only row (OpenRig's roster-ready notice) is never typed into its seat, by any wake path: it waits for the
    *  seat's next natural turn, as it was created to. Both wake paths check it here, so no retry, recovery or drain can. */
   private informationOnly(qitemId: string): boolean {

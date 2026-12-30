@@ -139,6 +139,8 @@ export class RigExpansionService {
           id: pod.id,
           label: pod.label,
           ...(pod.summary ? { summary: pod.summary } : {}),
+          // A new pod's on_demand reaches its seats' launch recipes, as `rig up` saves it.
+          ...(pod.onDemand !== undefined ? { on_demand: pod.onDemand } : {}),
           members: pod.members.map((member) => {
             // Carry every canonical field, including invalid values, to the one
             // RigSpec validator. Only the existing API aliases need translation;

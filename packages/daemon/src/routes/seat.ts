@@ -229,7 +229,9 @@ seatRoutes.get("/status/:seatRef", async (c) => {
   const rigRepo = c.get("rigRepo" as never) as RigRepository;
   const service = new SeatStatusService({ rigRepo, activityStore: c.get("agentActivityStore" as never) as import("../domain/agent-activity-store.js").AgentActivityStore | undefined,
     seatActivity: c.get("seatActivityService" as never) as import("../domain/seat-activity-service.js").SeatActivityService | undefined,
-    compactionEnforcer: c.get("compactionEnforcer" as never) as ClaudeCompactionEnforcer | undefined });
+    compactionEnforcer: c.get("compactionEnforcer" as never) as ClaudeCompactionEnforcer | undefined,
+    // Why an awake on_demand seat isn't sleeping now: the reaper's latest decision, when the reaper runs here.
+    reaperDecision: (nodeId) => (c.get("seatReaper" as never) as import("../domain/seat-reaper-service.js").SeatReaperService | undefined)?.decisionFor(nodeId) ?? null });
   // A seat at this machine's own location is this machine's, as send, capture and transcript read it. Another machine's relay
   // asks here which seat a name reaches (typing-off.ts seatOn), so its typing_off choice follows the seat in that form too.
   const seatRef = localSeatAddress(c.req.param("seatRef")!, rigRepo.db);

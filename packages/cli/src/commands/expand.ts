@@ -75,7 +75,8 @@ export function expandCommand(depsOverride?: StatusDeps): Command {
       }
 
       const resolvedRigId = resolution.kind === "resolved" ? resolution.id : rigId;
-      const res = await client.post<ExpandResult>(`/api/rigs/${encodeURIComponent(resolvedRigId)}/expand`, body);
+      // Expanding launches the new seats, which can take well past the client's 5 s default (as `rig add` allows).
+      const res = await client.post<ExpandResult>(`/api/rigs/${encodeURIComponent(resolvedRigId)}/expand`, body, { timeoutMs: 120_000 });
 
       const data = res.data;
 

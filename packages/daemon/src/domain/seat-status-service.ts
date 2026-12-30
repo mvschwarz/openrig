@@ -71,6 +71,9 @@ export interface SeatStatus {
   /** With `reaper_stopped`: the reaper's recorded end (reap-cap, failed-passes, stop_uncertain), which stops all sleeping
    *  until it's cleared (seat-scaling.md). */
   reaper_end?: string;
+  /** With `on`, for an awake on_demand seat: the reaper's latest reason for leaving it awake (input-not-empty,
+   *  quiet-window, pending-work, ineligible, defer-probe-failed, post-compact-stage-owed), when it has one. */
+  reaper_decision?: string;
   /** The seat's state as `rig ps --nodes` shows it (node-inventory's lifecycleState): `attention_required`, never
    *  `running`, while startup needs attention or the pane's process identity down-ranks it. */
   lifecycle_state: NodeInventoryEntry["lifecycleState"];
@@ -137,9 +140,13 @@ export class SeatStatusService {
   private seatActivity?: SeatActivityService;
   /** The reaper's settings, read for an on_demand seat's line (a test seam; production reads the config). */
   private readReaperSettings: () => SeatReaperSettings;
+  /** The seat reaper's latest decision for a seat (SeatReaperService.decisionFor), when the reaper runs here. */
+  private reaperDecision?: (nodeId: string) => { decision: string; at: number } | null;
 
   constructor(deps: { rigRepo: RigRepository; env?: NodeJS.ProcessEnv; compactionEnforcer?: SeatStatusService["compactionEnforcer"];
-    activityStore?: SeatStatusService["activityStore"]; seatActivity?: SeatActivityService; readReaperSettings?: () => SeatReaperSettings }) {
+    activityStore?: SeatStatusService["activityStore"]; seatActivity?: SeatActivityService; readReaperSettings?: () => SeatReaperSettings;
+    reaperDecision?: (nodeId: string) => { decision: string; at: number } | null }) {
+    this.reaperDecision = deps.reaperDecision;
     this.readReaperSettings = deps.readReaperSettings ?? (() => readSeatReaperSettings());
     this.activityStore = deps.activityStore;
     this.seatActivity = deps.seatActivity;
@@ -153,13 +160,16 @@ export class SeatStatusService {
   }
 
   /** An on_demand seat's line: whether it sleeps here now, from the settings and the reaper's recorded end. */
-  private onDemandLine(rigName: string | null | undefined): Pick<SeatStatus, "on_demand" | "on_demand_sleep" | "reaper_end"> {
+  private onDemandLine(rigName: string | null | undefined, awakeNodeId: string | null): Pick<SeatStatus, "on_demand" | "on_demand_sleep" | "reaper_end" | "reaper_decision"> {
     let end: string | null = null;
     try {
       end = (this.rigRepo.db.prepare("SELECT terminal_reason FROM seat_reaper_control WHERE singleton = 1").get() as { terminal_reason: string | null } | undefined)?.terminal_reason ?? null;
     } catch { end = null; }
     const sleep = onDemandSleep(rigName, this.readReaperSettings);
-    return { on_demand: true, ...(sleep === "on" && end ? { on_demand_sleep: "reaper_stopped" as const, reaper_end: end } : { on_demand_sleep: sleep }) };
+    if (sleep === "on" && end) return { on_demand: true, on_demand_sleep: "reaper_stopped", reaper_end: end };
+    let decision: string | null = null;
+    try { decision = sleep === "on" && awakeNodeId ? this.reaperDecision?.(awakeNodeId)?.decision ?? null : null; } catch { decision = null; }
+    return { on_demand: true, on_demand_sleep: sleep, ...(decision ? { reaper_decision: decision } : {}) };
   }
 
   getStatus(seatRef: string): SeatStatusResult {
@@ -275,7 +285,7 @@ export class SeatStatusService {
       session_status: entry.sessionStatus,
       ...(entry.externalAttachment ? { external_attachment: entry.externalAttachment } : {}),
       ...(entry.standbyStopped ? { standby_stopped: true as const } : {}),
-      ...(entry.onDemand ? this.onDemandLine(entry.rigName) : {}),
+      ...(entry.onDemand ? this.onDemandLine(entry.rigName, entry.standbyStopped ? null : entry.nodeId) : {}),
       lifecycle_state: entry.lifecycleState,
       ...(entry.agentLiveness ? { agent_liveness: entry.agentLiveness } : {}),
       ...(entry.conversationUnverified ? { conversation_unverified: entry.conversationUnverified } : {}),

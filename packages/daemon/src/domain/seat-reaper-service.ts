@@ -47,6 +47,9 @@ export interface SeatReaperDeps {
    *  opt_in_rigs, and its stop is recorded `work_done`. Everything else (enabled, observe, protected rigs, the cap, the
    *  workspace check, the capture and the checked stop) is the reaper's as it is. */
   readonly onDemand?: (nodeId: string) => boolean;
+  /** After a completed stop, once the seat's lease is released: wake again any work that arrived while the stop was under
+   *  way (QueueRepository.rewakeAfterStandbyStop), since its wake can only have reached the pane being stopped. */
+  readonly rewakeAfterStop?: (sessionName: string) => Promise<unknown>;
 }
 
 export class SeatReaperService {
@@ -162,7 +165,12 @@ export class SeatReaperService {
    * (~72k rows/day on a 50-seat fleet). Emit a seat's decision when it CHANGES, and at
    * most once an hour while it stays the same — the receipt events are unaffected. */
   private readonly lastDecision = new Map<string, { decision: string; at: number }>();
+  /** Each seat's latest decision this pass (not deduplicated), for `rig seat status`: why a seat isn't sleeping now. */
+  private readonly currentDecision = new Map<string, { decision: string; at: number }>();
+  /** Why the reaper last left this seat awake, or null when it hasn't (or the seat slept since). */
+  decisionFor(nodeId: string): { decision: string; at: number } | null { return this.currentDecision.get(nodeId) ?? null; }
   private emitDecisionOnce(nodeId: string, decision: string, extra: Record<string, unknown> = {}): void {
+    this.currentDecision.set(nodeId, { decision, at: this.now() });
     const previous = this.lastDecision.get(nodeId);
     const now = this.now();
     if (previous && previous.decision === decision && now - previous.at < 3_600_000) return;
@@ -185,6 +193,7 @@ export class SeatReaperService {
       : Math.floor((this.now() - since) / 60_000) >= s.idleThresholdMinutes;
     const optedIn = (s: SeatReaperSettings) => onDemand || s.optInRigs.includes(seat.rigName);
     const reason = onDemand ? "work_done" as const : "idle_reap" as const;
+    const stopped: { session: string | null } = { session: null };
     try {
       await guard.lifecycle([seat.nodeId], async () => {
         const current = getNodeInventory(this.deps.db, seat.rigId).find(s => s.nodeId === seat.nodeId);
@@ -198,7 +207,7 @@ export class SeatReaperService {
           return;
         }
         const since = this.store.observe({ nodeId: seat.nodeId, sessionId: proof.session.id, generation: proof.generation, activitySeq: proof.activitySeq }, this.now());
-        if (since === null || !quietLongEnough(since, settings)) return;
+        if (since === null || !quietLongEnough(since, settings)) { this.currentDecision.set(seat.nodeId, { decision: "quiet-window", at: this.now() }); return; }
         // #3836 review: a seat owing a post-compact restore stage reads idle at the prompt
         // with an empty inbox; reaping it would stop the seat before its restore runs. The
         // idle clock keeps running (observe above) — the stage makes the seat not reapable-YET,
@@ -224,8 +233,10 @@ export class SeatReaperService {
         }
         // A draft keeps an on_demand seat awake: read the input box before paying for the capture (and again just before
         // the stop, below).
+        // The quiet clock isn't reset for a draft: the box is read again each pass (a cheap read), so the seat sleeps once
+        // it's empty, and the reason shown stays the draft rather than a fresh quiet window.
         if (onDemand && await guard.inputPositivelyEmpty?.(current.canonicalSessionName) !== true) {
-          this.store.reset(seat.nodeId); this.emitDecisionOnce(seat.nodeId, "input-not-empty", common); return;
+          this.emitDecisionOnce(seat.nodeId, "input-not-empty", common); return;
         }
         const captured = await this.deps.capture(current);
         if (captured.outcome !== "captured" || captured.token !== proof.session.resume_token) {
@@ -269,6 +280,7 @@ export class SeatReaperService {
         const budgetConsumed = result.ok || !!result.partialEffect;
         const attentionRequired = !result.ok && (result.code === "stop_uncertain" || !!result.partialEffect);
         this.store.reset(seat.nodeId);
+        if (result.ok) { this.currentDecision.delete(seat.nodeId); stopped.session = current.canonicalSessionName; }
         if (attentionRequired) this.store.attention(seat.nodeId);
         this.emit({ ...common, phase: "effect", result, budgetConsumed, attentionRequired,
           stopPhase: result.ok ? "completed" : result.stopPhase ?? "none" }, reason);
@@ -276,6 +288,10 @@ export class SeatReaperService {
         if (attentionRequired) { this.terminate("stop_uncertain"); return; }
         if (this.store.recentEffects(this.now()) >= liveSettings.maxReapsPer24h) this.terminate("reap-cap");
       });
+      // Outside the seat's lease, now released: work that arrived while it stopped is woken again, which resumes it.
+      if (stopped.session && this.deps.rewakeAfterStop) {
+        await this.deps.rewakeAfterStop(stopped.session).catch(error => console.warn("[seat-reaper] wake after stop failed", error instanceof Error ? error.name : typeof error));
+      }
     } catch (error) {
       this.store.reset(seat.nodeId); this.failed = true;
       if (attempted) { this.store.attention(seat.nodeId); this.terminate("stop_uncertain"); }

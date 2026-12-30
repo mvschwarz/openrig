@@ -109,6 +109,7 @@ interface SeatStatusResponse {
   on_demand?: true;
   on_demand_sleep?: "on" | "seat_scale_off" | "observe_only" | "rig_protected" | "reaper_stopped" | "unknown";
   reaper_end?: string;
+  reaper_decision?: string;
   /** The seat's state as `rig ps --nodes` shows it; absent from an older daemon. */
   lifecycle_state?: string;
   /** Beside the lifecycle: the identity check saw a shell in the pane's foreground and didn't verify the seat's agent. */
@@ -404,6 +405,17 @@ function printHuman(status: SeatStatusResponse): void {
       reaper_stopped: `but it doesn't sleep: the seat reaper has stopped (${status.reaper_end ?? "its recorded end"}) until that's cleared; see seat-scaling.md`,
       unknown: "but whether it sleeps here couldn't be read",
     }[status.on_demand_sleep ?? "unknown"]}`);
+    // Awake, where it does sleep: why it isn't asleep now, as the reaper last decided.
+    const notYet: Record<string, string> = {
+      "input-not-empty": "its input box has text in it, or couldn't be read",
+      "quiet-window": "it's waiting out its quiet window after its last turn",
+      "pending-work": "it has work to do",
+      "ineligible": "it isn't idle at its prompt (working, or waiting on a question)",
+      "defer-probe-failed": "its activity or conversation couldn't be read",
+      "post-compact-stage-owed": "it owes a post-compaction restore step",
+    };
+    if (status.on_demand && status.on_demand_sleep === "on" && status.reaper_decision)
+      console.log(`  Not asleep now: ${notYet[status.reaper_decision] ?? status.reaper_decision}.`);
   }
   // Beside the lifecycle, as rig ps shows it: a shell where the seat's agent should be, not proof the agent stopped.
   const agent = status.agent_liveness;
