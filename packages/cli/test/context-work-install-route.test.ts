@@ -4,11 +4,12 @@ import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { contextCommand } from "../src/commands/context.js";
-import type { DaemonClient } from "../src/client.js";
+import { DaemonClient } from "../src/client.js";
 import { STATE_FILE, type DaemonState, type LifecycleDeps } from "../src/daemon-lifecycle.js";
 import type { StatusDeps } from "../src/commands/status.js";
 import { ContextPackLibraryService } from "../../daemon/src/domain/context-packs/context-pack-library-service.js";
 import { contextPacksRoutes } from "../../daemon/src/routes/context-packs.js";
+import { jsonBodyErrorHandler } from "../../daemon/src/middleware/json-body-error.js";
 
 const homes: string[] = [];
 const WORLD = "# World context\nKeep this even when situated work cannot compose.";
@@ -19,7 +20,7 @@ afterEach(() => {
   for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true });
 });
 
-function fixture({ inside = false, complete = false, runtime = "codex", missionFolder = "missions", movedSlicesRoot = false, projectId = "selected", manifestId = JSON.stringify(projectId), reservedAtom = false, responseFault = "" } = {}) {
+function fixture({ inside = false, complete = false, runtime = "codex", missionFolder = "missions", movedSlicesRoot = false, projectId = "selected", manifestId = JSON.stringify(projectId), reservedAtom = false, responseFault = "", realClient = false } = {}) {
   const home = mkdtempSync(join(tmpdir(), "work-install-real-route-")); homes.push(home);
   const workspace = join(home, "workspace"), project = inside ? workspace : join(home, "project");
   const mission = join(project, missionFolder, "release"), slice = join(mission, "slices", "01-work");
@@ -64,11 +65,28 @@ skills: []
   const library = new ContextPackLibraryService({ roots: [{ path: libraryRoot, sourceType: "user_file" }] });
   library.scan();
   const app = new Hono();
+  app.onError(jsonBodyErrorHandler);
+  app.use("/api/context-packs/library/by-ref/profile", async (c, next) => {
+    if (responseFault === "work-text500" && c.req.query("project") !== undefined) throw new Error("fixture profile failure");
+    if (responseFault === "all-text200") return c.text("fixture unreadable success", 200);
+    await next();
+  });
   app.use("*", async (c, next) => { c.set("contextPackLibrary" as never, library); await next(); });
   app.route("/api/context-packs", contextPacksRoutes());
   const requests: Array<{ path: string; status: number; data: Record<string, unknown> }> = [];
   const profileCalls: string[] = [];
-  const client = {
+  const wireReplies: Array<{ status: number; body: string }> = [];
+  const client = realClient ? new DaemonClient("http://127.0.0.1:7433", {
+    ownerProbe: async () => ({ state: "unknown", reason: "in-process fixture" }),
+    fetchImpl: (async (input, init) => {
+      const url = new URL(String(input)), path = `${url.pathname}${url.search}`;
+      const profileCall = path.startsWith("/api/context-packs/library/by-ref/profile?");
+      if (profileCall) profileCalls.push(path);
+      const response = await app.request(path, init);
+      if (profileCall) wireReplies.push({ status: response.status, body: await response.clone().text() });
+      return response;
+    }) as typeof fetch,
+  }) : {
     baseUrl: "http://127.0.0.1:7433",
     get: async (path: string) => {
       const profileCall = path.startsWith("/api/context-packs/library/by-ref/profile?");
@@ -101,7 +119,7 @@ skills: []
     } finally { process.exitCode = savedExit; out.mockRestore(); err.mockRestore(); }
   };
   return {
-    requests, profileCalls, home, workspace, project, mission, slice, run,
+    requests, profileCalls, wireReplies, home, workspace, project, mission, slice, run,
     work: (explicit = false) => run(["work-install", "--mission", "release", "--slice", "01-work", "--deliver", "--json", ...(explicit ? ["--project", projectId] : [])]),
   };
 }
@@ -109,6 +127,29 @@ skills: []
 const worldOf = (run: Run) => (JSON.parse(run.logs.join("")) as { worldContent: World[] }).worldContent[0]!;
 
 describe("work-install through the real profile route", () => {
+  it("delivers the legacy world after the real client's plain-text HTTP 500", async () => {
+    const f = fixture({ complete: true, responseFault: "work-text500", realClient: true }), result = await f.work();
+    expect(result.exitCode, result.logs.join("\n")).toBeUndefined();
+    expect(worldOf(result).error).toBeUndefined();
+    expect(worldOf(result).pieces.map(piece => piece.text)).toEqual([WORLD]);
+    const enriched = new URL(f.profileCalls[0]!, "http://fixture.invalid").searchParams.has("project");
+    expect(f.profileCalls).toHaveLength(enriched ? 3 : 2);
+    if (enriched) {
+      expect(f.wireReplies[0]).toEqual({ status: 500, body: "Internal Server Error" });
+      expect(worldOf(result).note).toContain("HTTP 500");
+      expect(new URL(f.profileCalls[1]!, "http://fixture.invalid").searchParams.has("project")).toBe(false);
+    }
+  });
+
+  it("reports the real client's unreadable HTTP 200 without replay", async () => {
+    const f = fixture({ complete: true, responseFault: "all-text200", realClient: true }), result = await f.work();
+    expect(result.exitCode).toBe(1);
+    expect(worldOf(result).error).toContain("unreadable response (HTTP 200)");
+    expect(worldOf(result).pieces).toEqual([]);
+    expect(f.profileCalls).toHaveLength(1);
+    expect(f.wireReplies).toEqual([{ status: 200, body: "fixture unreadable success" }]);
+  });
+
   it.each([
     { inside: false, explicit: false }, { inside: false, explicit: true },
     { inside: true, explicit: false }, { inside: true, explicit: true },

@@ -1,4 +1,4 @@
-import type { DaemonClient } from "../client.js";
+import { DaemonResponseError, type DaemonClient } from "../client.js";
 import type { SystemWorldContextSelection } from "@openrig/daemon/system-world";
 
 /** One composed piece of a world pack, as the daemon's profile route returns it. */
@@ -81,7 +81,13 @@ export async function composeWorlds(input: {
     };
     let note: string | undefined;
     try {
-      let res = await compose(declared, work);
+      let res;
+      try {
+        res = await compose(declared, work);
+      } catch (err) {
+        if (!(declared && work?.project !== undefined && err instanceof DaemonResponseError && err.status >= 400)) throw err;
+        res = { status: err.status, data: { message: err.message } };
+      }
       let usedProfile = declared;
       if (declared && work?.project !== undefined && res.status !== 200) {
         const why = res.data?.message ?? res.data?.error ?? `HTTP ${res.status}`;
