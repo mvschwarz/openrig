@@ -971,6 +971,10 @@ describe("prompt-blocked outstanding work reaches the configured route", () => {
     // A declared rung that never reported needs-input is not a clear either.
     expect(classifyPromptAfterRefusal({ ...idle, changedAt: after, needsInputEvidence: null }, refusedAt)).toBe("unknown");
     expect(classifyPromptAfterRefusal({ ...idle, needsInput: { count: 1, reason: "permission prompt" } }, refusedAt)).toBe("blocked");
+    // A dialog only the seat's own report shows (a Claude settings panel: no screen reader knows it, closing it fires no hook) isn't
+    // held as blocked: the retried wake reaches the send gate, which reads the input box and holds the send only while no box shows.
+    expect(classifyPromptAfterRefusal({ ...idle, needsInput: { count: 1, reason: "selection_prompt" },
+      needsInputEvidence: { rung: "self-report" as const, observedAt: before } }, refusedAt)).toBe("clear");
     expect(classifyPromptAfterRefusal({ ...idle, activity: "unknown", changedAt: after, needsInputEvidence: clearAt(after) }, refusedAt)).toBe("unknown");
     expect(classifyPromptAfterRefusal(null, refusedAt)).toBe("unknown");
     expect(classifyPromptAfterRefusal({ ...idle, activity: "working", needsInputEvidence: clearAt(after) }, refusedAt)).toBe("clear");

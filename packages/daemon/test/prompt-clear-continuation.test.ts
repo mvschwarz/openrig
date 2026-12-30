@@ -181,6 +181,19 @@ describe("original wake continuation after prompt clearing", () => {
     expect(readWakeLadderBackstop(db, f.id)?.mechanism).toBe(variant === "still-open" ? "queue-recovery:delegated" : "queue-recovery:resolved");
   });
 
+  // The seat's own report of a Claude dialog, older than the refusal and never rewritten after the panel closes, raises no
+  // escalation: the wake retries, and the send gate's input-box read decides whether the dialog still holds it.
+  it("a dialog only the seat's own report shows retries the wake and retires the alert, rather than escalating", async () => {
+    const f = await fixture("pending-failed");
+    f.setObserved({ activity: "idle-at-prompt", needsInput: { count: 1, reason: "selection_prompt" },
+      needsInputEvidence: { rung: "self-report", observedAt: at(1).toISOString() }, changedAt: at(1).toISOString(),
+      rungs: [{ rung: "self-report", sourceId: "fixture", trust: "authoritative", lastEvidenceAt: at(1).toISOString() }] });
+    for (const second of [20, 60]) await f.tick(second);
+    expect(repo.getById(f.alert!.qitemId)?.state).toBe("done");
+    expect(repo.listTransitions(f.id).some(t => t.transitionNote?.includes("interactive prompt cleared"))).toBe(true);
+    expect(f.wakes).toEqual([{ via: "ladder", qitemId: f.id, second: 60 }]);
+  });
+
   it("keeps the original retry count and last-attempt cadence after clear", async () => {
     const f = await fixture("pending-failed");
     vi.setSystemTime(at(15));
