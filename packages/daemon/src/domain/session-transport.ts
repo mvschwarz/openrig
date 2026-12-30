@@ -5042,7 +5042,15 @@ export class SessionTransport {
     // #14 whatever the reads above showed: OpenRig's own recorded text can sit in a box that neither the readiness check
     // nor the input-box reader classified (a startup's staged input, read unknown). #14's own reader decides; anything else
     // in the box is left alone.
-    if (!ownLeftoverSubmitted && !ownLeftoverStillStaged && !guardOwnLeftover && !promptOverride && !opts?.preserveInput) await submitOwnLeftover();
+    if (!ownLeftoverSubmitted && !ownLeftoverStillStaged && !guardOwnLeftover && !promptOverride && !opts?.preserveInput && await submitOwnLeftover()
+      && boxRuntime) {
+      // The reads above describe the box before this submission. It's read again, as the recovery above does, so what this
+      // message leaves behind if its own paste or Enter fails is judged by the box as it is now (not assumed empty).
+      boxReadAt = this.now().getTime();
+      const after = await this.captureInputBox(readTarget, boxRuntime, { remainingMs: INPUT_BOX_READ_DEADLINE_MS }, readTarget !== sessionName);
+      boxReadClear = after.status === "empty" || (after.status === "likely-suggestion" && after.confidence === "high");
+      boxReadNotClear = !boxReadClear;
+    }
 
     // A known owned message that survived its bounded submission attempts must not absorb this message, even when
     // ordinary draft delivery allows joining a person's draft. Its attribution remains for a later retry.

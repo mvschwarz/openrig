@@ -211,14 +211,40 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     let failed = false;
     s.at.capture = (lines) => { if (lines === 200 && !failed) { failed = true; throw new Error("the pane couldn't be read"); } };
     await send(s, SHORT, undefined, () => true);
+    // A send the failed read ended before its paste may be tried again once; then both arrive, each on its own.
     if (!s.submitted.includes(SHORT)) await send(s, SHORT, undefined, () => true);
     expect(failed).toBe(true);
-    expect(s.submitted).toContain(STARTUP);
-    expect(s.submitted.some((t) => t.includes(STARTUP) && t.includes(SHORT)), "never joined to the new message").toBe(false);
+    expect(s.submitted).toEqual([STARTUP, SHORT]);
   });
 
   // A verified send compares the pane before and after its paste. OpenRig's own earlier text, submitted by the recovery
   // first, is in the pane after the baseline the send first read, so the baseline is read again before the paste.
+  // After the late recovery submits OpenRig's own earlier text, the box is read again: a message whose Enter then fails is
+  // recorded as OpenRig's leftover from that reading, so the next send submits it on its own rather than treating it as a draft.
+  it("after the late recovery submits OpenRig's earlier text, a message whose Enter fails is still recorded as OpenRig's", async () => {
+    const s = seat();
+    const STARTUP = "OpenRig startup text for this seat.";
+    const nodeId = (db.prepare("SELECT node_id FROM sessions WHERE session_name = ?").get(SEAT) as { node_id: string }).node_id;
+    s.state.composer = STARTUP;
+    s.transport.noteStartupInput(nodeId, STARTUP, Date.now() - 1_000, true);
+    // The box reads unknown before the recovery (a frame the reader can't classify), then normally.
+    const real = s.transport as never as { captureInputBox: (...a: unknown[]) => Promise<{ status: string; confidence: string }> };
+    const original = real.captureInputBox.bind(real);
+    let firstRead = true;
+    vi.spyOn(real, "captureInputBox").mockImplementation(async (...args: unknown[]) => {
+      if (firstRead) { firstRead = false; return { status: "unknown", confidence: "unknown", cursor: null, input: null, suggestion: null, evidence: [], hint: "" } as never; }
+      return original(...args);
+    });
+    // The recovery's Enter lands; this message's Enter then fails (tmux doesn't answer it).
+    s.at.enter = () => { s.state.failedEnters = 1; s.at.enter = undefined; };
+    const first = await send(s, SHORT, undefined, () => true);
+    expect(first.ok).toBe(false);
+    expect(s.submitted).toEqual([STARTUP]);
+    // The next send finds SHORT recorded as OpenRig's and submits it on its own, then its own message.
+    await send(s, "Reply with the single word EPSILON.", undefined, () => true);
+    expect(s.submitted).toEqual([STARTUP, SHORT, "Reply with the single word EPSILON."]);
+  });
+
   it("a verified send reads its baseline again after submitting OpenRig's own earlier text, before its paste", async () => {
     const s = seat({ lost: 3 });
     await send(s, SHORT, undefined, () => true);
