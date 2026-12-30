@@ -7,10 +7,14 @@
 // only those to the real session; the queue under it, and everything these tests prove about it, is Core's own.
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import fs from "node:fs";
+import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import type { AddressInfo } from "node:net";
 import { serve, type ServerType } from "@hono/node-server";
+import { Hono } from "hono";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type Database from "better-sqlite3";
 import { createTestApp } from "../../daemon/test/helpers/test-app.js";
 import { createDb } from "../../daemon/src/db/connection.js";
@@ -26,6 +30,8 @@ import { connectMcpHub, type HubConnect, type HubItem } from "../../daemon/src/d
 import { runStuckSweep } from "../../daemon/src/domain/queue-stuck-sweep.js";
 import { addGrant, revokeGrant, startMcpHttpServer } from "../src/mcp-http.js";
 import { NETWORK_INSTRUCTIONS_TAG } from "../../daemon/src/domain/network/network-instructions.js";
+import { networkRoutes } from "../../daemon/src/routes/network.js";
+import { hostedMembersAt, hostedWakeFor, isHostedMemberAt } from "../../daemon/src/domain/rosters.js";
 
 /** The seat's local work: every item but the standing instructions OpenRig gives a connected seat (network-instructions.ts). */
 const workOf = (repo: Pick<QueueRepository, "list">, limit: number) => repo.list({ limit }).filter((i) => !(i.tags ?? []).includes(NETWORK_INSTRUCTIONS_TAG));
@@ -65,6 +71,29 @@ const networkHub: HubConnect = async (url, token, signal) => {
     team: async () => ({ you: { address: ADDRESS, connection: CONNECTION, network: NETWORK },
       seats: Object.entries(CONNECTIONS).map(([session, connection]) => ({ session, connection })) }),
   };
+};
+
+/** The questions to a requester networkHubAs made on Core's hub, by their id: the item each is about. */
+const questionsAbout = new Map<string, string>();
+/** networkHub for a participant at `address`, with what a network hub that takes requester questions adds: rig_queue_create
+ *  offers requesterOf, a create with requesterOf goes to that item's sender (its requester), and the question reads back
+ *  with the item it's about. On Core's own queue the question is an ordinary item between the two seats. */
+const networkHubAs = (address: string): HubConnect => async (url, token, signal) => {
+  const hub = await networkHub(url, token, signal);
+  return { ...hub,
+    team: async () => ({ ...(await hub.team()), you: { address, connection: CONNECTION, network: NETWORK } }),
+    offers: async (tool, property) => (tool === "rig_queue_create" && property === "requesterOf") || hub.offers(tool, property),
+    show: async (qitemId) => {
+      const item = await hub.show(qitemId);
+      return questionsAbout.has(qitemId) ? { ...item, requesterOf: questionsAbout.get(qitemId)! } : item;
+    },
+    create: async (input) => {
+      if (input.requesterOf === undefined) return hub.create(input);
+      const about = await hub.show(input.requesterOf);
+      const created = await hub.create({ qitemId: input.qitemId, destination: about.sourceConnection!, body: input.body, summary: input.summary });
+      questionsAbout.set(input.qitemId, input.requesterOf);
+      return { ...created, requesterOf: input.requesterOf };
+    } };
 };
 
 const queue = (db: Database.Database) => {
@@ -333,4 +362,128 @@ it("Core's own hub, which sends none of 0.8.2's ids: a binding made with its URL
   expect(bindings.get(listed.id)!.lastError).toBe("The hub sent work without connection ids (1 item), so it wasn't taken: this version of OpenRig takes only work the hub addresses to this participant's connection. A hub for this version of OpenRig sends them.");
   expect(workOf(localRepo, 50)).toHaveLength(0);
   expect(hubRepo.getById(task.qitemId)!.state).toBe("pending");
+});
+
+// The whole journey for a hosted member (a roster member with no node and no terminal, such as an outside agent), over the
+// wire. Core's MCP is the hub, as above. The local Core has the member's binding, made by its operator with --hub; the member
+// itself acts only through its own token-file grant on the local Core's MCP server, with the MCP tools it offers: it lists,
+// claims, asks its requester, reads the answer and closes. Its roster wake rings a webhook receiver. No real outside agent is
+// driven here.
+it("a hosted member takes network work, asks its requester and gives its answer through its own MCP grant only, and is rung for each", async () => {
+  const SELF = "host-1a2b3c4d", MEMBER = "planner@my-rig", MEMBER_ADDRESS = `${MEMBER}@${SELF}`;
+  const hubToken = await addGrant(tokenFile, { name: "alex", seat: "alex@team", rigs: ["team"], roots: [], workspace: false, owner: false });
+  const task = await hubRepo.create({ sourceSession: "lead@team", destinationSession: "alex@team", summary: "Plan the offsite",
+    body: "Plan the offsite for twelve people. Ask me before booking anything outdoors.", nudge: false } as never);
+
+  // The member's trigger: a receiver that records each ring.
+  const rings: Array<Record<string, unknown>> = [];
+  const receiver = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk: Buffer) => { raw += chunk.toString("utf8"); });
+    req.on("end", () => { rings.push(JSON.parse(raw) as Record<string, unknown>); res.writeHead(202); res.end(); });
+  });
+  await new Promise<void>((resolve) => receiver.listen(0, "127.0.0.1", resolve));
+  closers.push(() => new Promise<void>((resolve) => { receiver.closeAllConnections(); receiver.close(() => resolve()); }));
+  const secrets = path.join(localHome, "planner-wake.env");
+  fs.writeFileSync(secrets, `PLANNER_WAKE_URL=http://127.0.0.1:${(receiver.address() as AddressInfo).port}/hook\n`, { mode: 0o600 });
+  const rosters = path.join(localHome, "rosters");
+  fs.mkdirSync(rosters);
+  fs.writeFileSync(path.join(rosters, "team.json"), JSON.stringify({ version: 1, id: "my-rig", purpose: "Fixture team", curator: { seat: "lead@my-rig", host: SELF },
+    updated_at: "2026-12-01T00:00:00.000Z", members: [{ seat: MEMBER, host: SELF, capabilities: ["planning"], engagement: ["delegate"], use_when: "planning", why: "fixture",
+      hosted: true, wake: { webhook: { url_ref: "PLANNER_WAKE_URL", secrets_env_file: secrets } } }] }));
+
+  // The local Core: its queue reads the roster, its daemon routes reach the hub through networkHubAs, and its MCP server serves
+  // the member's grant.
+  // With a terminal transport, as the daemon always has one (the queue sends no wake without it); a member is never typed into.
+  const typed: string[] = [];
+  const localRepo = new QueueRepository(localDb, new EventBus(localDb), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true as const, entities: [] }),
+    transport: { send: async (session: string) => { typed.push(session); return { ok: true, verified: true }; } },
+    isHostedMember: (seat) => isHostedMemberAt(seat, rosters, SELF), hostedWake: (seat) => hostedWakeFor(seat, rosters, SELF), hostedMembers: () => hostedMembersAt(rosters, SELF) });
+  localRepo.attachOutbox(new OutboxHandler(localDb));
+  const hub = networkHubAs(MEMBER_ADDRESS);
+  const local = createTestApp(localDb, { appDeps: { queueRepo: localRepo } });
+  const localApp = new Hono();
+  localApp.use("*", async (c, next) => { c.set("rigRepo" as never, local.rigRepo as never); c.set("queueRepo" as never, localRepo as never); await next(); });
+  localApp.route("/api/network", networkRoutes({ home: localHome, selfHostId: () => SELF, hubConnect: hub }));
+  localApp.route("/", local.app);
+  const localDaemon = await new Promise<ServerType>((resolve) => { const s = serve({ fetch: localApp.fetch, port: 0, hostname: "127.0.0.1" }, () => resolve(s)); });
+  closers.push(() => new Promise<void>((resolve) => localDaemon.close(() => resolve())));
+  const localUrl = `http://127.0.0.1:${(localDaemon.address() as AddressInfo).port}`;
+  const localTokens = path.join(localHome, "mcp-http-tokens.json");
+  const memberToken = await addGrant(localTokens, { name: "planner", seat: MEMBER, rigs: ["my-rig"], roots: [], workspace: false, owner: false });
+  const served = await startMcpHttpServer({ daemonUrl: localUrl, host: "127.0.0.1", port: 0, tokenFile: localTokens });
+  closers.push(() => served.close());
+
+  // Its operator connects it with --hub, as its seat at this machine's id (the hub served it as alex@team).
+  const connected = await fetch(`${localUrl}/api/network/bindings`, { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session: MEMBER, hubUrl, hubSeat: MEMBER_ADDRESS, token: hubToken, allowHttp: true }) });
+  // Red before: 404 seat_not_found, since the member has no node or session.
+  expect(connected.status).toBe(201);
+  const binding = await connected.json() as { id: string; member: string };
+  expect(binding.member).toBe(MEMBER);
+  const bindings = new NetworkBindingStore(localDb, localHome, undefined, undefined, localRepo);
+  const deps: NetworkConnectorDeps = { db: localDb, queueRepo: localRepo, bindings, home: localHome, connect: hub };
+  const pass = () => runNetworkBindingPass(deps, bindings.get(binding.id)!);
+  const hubNotes = () => hubRepo.listTransitions(task.qitemId).map((t) => t.transitionNote).filter(Boolean);
+
+  // The member's own MCP client, under its own grant: everything it does below goes through these tools.
+  const client = new Client({ name: "planner", version: "1" });
+  await client.connect(new StreamableHTTPClientTransport(new URL(served.url), { requestInit: { headers: { Authorization: `Bearer ${memberToken}` } } }));
+  closers.push(() => client.close());
+  const tool = async (name: string, args: Record<string, unknown>) => {
+    const result = await client.callTool({ name, arguments: args });
+    return { error: result.isError === true, data: (result.structuredContent ?? {}) as Record<string, any>, text: (result.content as Array<{ text: string }>).map((c) => c.text).join("\n") };
+  };
+
+  // The hub's item becomes one row for the member, and its trigger is rung with a pointer to it.
+  const first = await pass();
+  expect(first.error).toBeUndefined();
+  expect(first).toMatchObject({ taken: 1, receives: true });
+  const [work] = workOf(localRepo, 50);
+  expect(work).toMatchObject({ sourceSession: "daemon@kernel", destinationSession: MEMBER, state: "pending" });
+  await vi.waitFor(() => expect(rings.filter((r) => r.qitem_id === work!.qitemId)).toHaveLength(1));
+  expect(rings.find((r) => r.qitem_id === work!.qitemId)).toMatchObject({ event: "work-waiting", destination: MEMBER, from: "daemon@kernel" });
+  expect(JSON.stringify(rings)).not.toContain("twelve people");
+  expect(hubNotes().at(-1)).toBe("Queued for the connected agent. Not picked up yet.");
+
+  // The member lists its inbox and claims the work; the hub hears the pickup at the member's own claim time.
+  const inbox = await tool("rig_queue_list", { owned: true });
+  expect(inbox.error, inbox.text).toBe(false);
+  expect(inbox.text).toContain(work!.qitemId);
+  expect((await tool("rig_queue_claim", { qitemId: work!.qitemId })).error).toBe(false);
+  const claimedAt = localRepo.getById(work!.qitemId)!.claimedAt!;
+  expect(await pass()).toMatchObject({ pickupsSent: 1 });
+  expect(hubNotes().at(-1)).toBe(`Picked up by the connected agent at ${claimedAt}.`);
+
+  // It asks its requester with requesterOf, as the work's own words say: the hub's item waits on the question.
+  const asked = await tool("rig_network_request", { requesterOf: work!.qitemId, requestId: "q-outdoors", body: "Is a garden venue all right if the forecast is dry?" });
+  expect(asked.error, asked.text).toBe(false);
+  expect(asked.data).toMatchObject({ localQitemId: "q-outdoors", state: "sent", sourceSession: MEMBER });
+  expect(asked.data.continuationQitemId).toBeUndefined();
+  const question = asked.data.hubQitemId as string;
+  expect(hubRepo.getById(question)).toMatchObject({ sourceSession: "alex@team", destinationSession: "lead@team", state: "pending" });
+  expect(localRepo.getById(work!.qitemId)).toMatchObject({ state: "blocked", blockedOn: "q-outdoors" });
+  await pass();
+  expect(hubRepo.getById(task.qitemId)).toMatchObject({ state: "blocked", blockedOn: question });
+
+  // The requester answers on the hub. The next pass brings the answer back, and the work returns to the member, rung again.
+  await hubRepo.update({ qitemId: question, actorSession: "lead@team", state: "done", closureReason: "no-follow-on", resolution: "Yes, if it's dry." } as never);
+  await pass();
+  expect(localRepo.getById("q-outdoors")).toMatchObject({ state: "done", resolution: "Yes, if it's dry." });
+  expect(localRepo.getById(work!.qitemId)!.state).toBe("pending");
+  await vi.waitFor(() => expect(rings.filter((r) => r.qitem_id === work!.qitemId)).toHaveLength(2));
+  const answer = await tool("rig_queue_show", { qitemId: "q-outdoors" });
+  expect(answer.error, answer.text).toBe(false);
+  expect(answer.data.item).toMatchObject({ state: "done", resolution: "Yes, if it's dry." });
+
+  // It claims the same work again and closes it with its answer, which the requester gets as the hub item's result.
+  expect((await tool("rig_queue_claim", { qitemId: work!.qitemId })).error).toBe(false);
+  const closed = await tool("rig_queue_update", { qitemId: work!.qitemId, state: "done", closureReason: "no-follow-on", resolution: "Booked the garden at the old mill, with the hall as a fallback." });
+  expect(closed.error, closed.text).toBe(false);
+  expect(await pass()).toMatchObject({ resultsSent: 1 });
+  expect(hubRepo.getById(task.qitemId)).toMatchObject({ state: "done", closureReason: "no-follow-on", resolution: "Booked the garden at the old mill, with the hall as a fallback." });
+  expect(localRepo.listTransitions(work!.qitemId).find((t) => t.state === "done")?.actorSession).toBe(MEMBER);
+  expect(workOf(localRepo, 50).filter((i) => (i.tags ?? []).includes(`network-hub-item:${task.qitemId}`))).toHaveLength(1);
+  expect(bindings.get(binding.id)!.lastError).toBeNull();
+  expect(typed).toEqual([]);
 });

@@ -5,12 +5,15 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import Database from "better-sqlite3";
 import { Hono } from "hono";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RigRepository } from "../src/domain/rig-repository.js";
-import { NetworkBindingError, NetworkBindingStore, networkCredentialFile, readNetworkCredential } from "../src/domain/network/network-bindings.js";
+import { bindingAddress, bindingSeat, memberKey, NetworkBindingError, NetworkBindingStore, networkCredentialFile, readNetworkCredential } from "../src/domain/network/network-bindings.js";
 import { networkRoutes } from "../src/routes/network.js";
+import { EventBus } from "../src/domain/event-bus.js";
+import { QueueRepository } from "../src/domain/queue-repository.js";
+import { isHostedMemberAt } from "../src/domain/rosters.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("network bindings", () => {
@@ -506,6 +509,123 @@ describe("network bindings", () => {
       expect(res.status).toBe(409);
       expect(await res.json()).toMatchObject({ error: "binding_ambiguous", message: expect.stringContaining(`${HUB_SEAT} is the address of more than one active binding here`) });
       expect([store.get(first.id)?.state, store.get(second.id)?.state]).toEqual(["active", "active"]);
+    });
+  });
+
+  // A hosted member: a roster member with no node and no terminal, such as an outside agent reaching the team over MCP. Its
+  // binding's local end is its roster seat on this machine, stored as the key member:<seat>. The rosters here are real files
+  // read by the queue's own roster reader, by seat and this machine's id.
+  describe("a hosted member as a binding's local end", () => {
+    const SELF = "host-1a2b3c4d";
+    const MEMBER = "planner@my-rig";
+    const ADDRESS = `${MEMBER}@${SELF}`;
+    let rosters: string;
+    let members: NetworkBindingStore;
+    /** The roster file on this machine, listing these hosted members (seat and the machine each is on). */
+    const roster = (listed: Array<{ seat: string; host?: string }>) => writeFileSync(join(rosters, "team.json"), JSON.stringify({
+      version: 1, id: "my-rig", purpose: "Fixture team", curator: { seat: "lead@my-rig", host: SELF }, updated_at: "2026-12-01T00:00:00.000Z",
+      members: listed.map(({ seat, host }) => ({ seat, host: host ?? SELF, capabilities: ["planning"], engagement: ["delegate"], use_when: "planning",
+        why: "fixture", hosted: true })) }));
+    const hosted = { isHostedMember: (seat: string) => isHostedMemberAt(seat, rosters, SELF) };
+    beforeEach(() => {
+      rosters = join(home, "rosters");
+      mkdirSync(rosters);
+      roster([{ seat: MEMBER }, { seat: "helper@my-rig", host: "host-5e6f7a8b" }]);
+      members = new NetworkBindingStore(db, home, undefined, undefined, hosted);
+    });
+    const bindMember = (session = MEMBER, over: Record<string, unknown> = {}) =>
+      members.create({ session, hubUrl: "https://hub.example/mcp", hubSeat: `${session}@${SELF}`, token: "tok-m", ...over });
+
+    it("binds a member a roster here lists by its seat, and finds, lists and disconnects it the way a seat's is", () => {
+      const binding = bindMember();
+      // Red before: seat_not_found, since a member has no node or session.
+      expect(binding).toMatchObject({ nodeId: memberKey(MEMBER), member: MEMBER, localSession: MEMBER, hubSeat: ADDRESS, state: "active" });
+      expect(readNetworkCredential(home, binding.id)).toBe("tok-m");
+      expect(members.ofSeat(MEMBER)?.id).toBe(binding.id);
+      expect(members.find(MEMBER)?.id).toBe(binding.id);
+      expect(members.find(ADDRESS)?.id).toBe(binding.id);
+      // Where its work goes is its seat while a roster lists it; who the binding is for doesn't depend on the roster.
+      expect(bindingAddress(db, binding, hosted)).toBe(MEMBER);
+      expect(bindingSeat(db, binding.nodeId)).toBe(MEMBER);
+      // One active binding per member, as per seat.
+      expect(() => bindMember()).toThrow(expect.objectContaining({ code: "seat_already_connected", status: 409 }));
+      // A store that can't tell who's a hosted member still finds the binding by its seat, so it can still be disconnected.
+      expect(new NetworkBindingStore(db, home).ofSeat(MEMBER)?.id).toBe(binding.id);
+      // The roster stops listing it: no new work goes to it, and it can still be disconnected by its seat.
+      roster([]);
+      expect(bindingAddress(db, binding, hosted)).toBeNull();
+      expect(bindingSeat(db, binding.nodeId)).toBe(MEMBER);
+      expect(members.disconnect(MEMBER)).toMatchObject({ id: binding.id, state: "disconnected" });
+      expect(existsSync(networkCredentialFile(home, binding.id))).toBe(false);
+      // Not listed any more, it can't be connected again.
+      expect(() => bindMember()).toThrow(expect.objectContaining({ code: "seat_not_found" }));
+    });
+
+    it("refuses, in words and storing nothing, another machine's member, a seat no roster lists, an unreadable roster, and a member when the store can't tell", () => {
+      const refusal = (seat: string) => `No local seat is named '${seat}', and the rosters on this machine don't list it as a hosted member here, or can't be read.`;
+      for (const seat of ["helper@my-rig", "nobody@my-rig"]) {
+        expect(() => bindMember(seat)).toThrow(expect.objectContaining({ code: "seat_not_found", status: 404, message: refusal(seat) }));
+      }
+      writeFileSync(join(rosters, "team.json"), "{not json");
+      expect(() => bindMember()).toThrow(expect.objectContaining({ code: "seat_not_found", message: refusal(MEMBER) }));
+      roster([{ seat: MEMBER }]);
+      // Without the queue's check (a store made without it), only a node can be bound, as before, in the words before.
+      expect(() => new NetworkBindingStore(db, home).create({ session: MEMBER, hubUrl: "https://hub.example/mcp", hubSeat: ADDRESS, token: "tok-m" }))
+        .toThrow(expect.objectContaining({ code: "seat_not_found", message: `No local seat is named '${MEMBER}'.` }));
+      expect(members.list()).toHaveLength(0);
+      expect(existsSync(join(home, "network-secrets"))).toBe(false);
+    });
+
+    it("a seat with a node of the same name comes first, as the queue's own destination reading does", () => {
+      const node = seat(MEMBER);
+      expect(bindMember()).toMatchObject({ nodeId: node.id, member: null });
+    });
+
+    it("a member's binding isn't carried to another seat, and no binding is carried to a member: each is refused in words", () => {
+      const mine = bindMember();
+      podSeat("dev", "impl");
+      expect(() => members.carry(mine.id, mine.nodeId, "dev-impl@lab")).toThrow(expect.objectContaining({ code: "member_not_carried", status: 409,
+        message: `${mine.id} is the hosted member ${MEMBER}'s binding, and a hosted member's binding isn't carried to another seat: it stays with the seat its roster names. `
+          + `To connect dev-impl@lab instead, run rig network disconnect ${mine.id}, then rig network connect dev-impl@lab. Its open network work stays with ${MEMBER} until it's handled.` }));
+      expect(members.get(mine.id)).toMatchObject({ nodeId: memberKey(MEMBER), state: "active" });
+      members.disconnect(mine.id);
+      const theirs = members.create({ session: "dev-impl@lab", hubUrl: "https://hub.example/mcp", hubSeat: HUB_SEAT, token: "tok-s" });
+      expect(() => members.carry(theirs.id, theirs.nodeId, MEMBER)).toThrow(expect.objectContaining({ code: "member_not_carried",
+        message: `${MEMBER} is a hosted member, and a binding isn't carried to one: a hosted member connects as its roster seat with its own binding. Run rig network connect ${MEMBER} to connect it; ${theirs.id} stays where it is.` }));
+      expect(members.get(theirs.id)).toMatchObject({ localSession: "dev-impl@lab", member: null });
+    });
+
+    // The --hub connect (D3) goes through the route as a seat's does: the address must be the member's seat at this machine's
+    // id. A member has no pod, so its name needs no pod dash (D2); the rest of the rule still applies.
+    it("connects through the route with --hub as its seat at this machine's id, with or without a dash; another address or a name the rule refuses stores nothing", async () => {
+      const queueRepo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, isHostedMember: (s) => hosted.isHostedMember(s) });
+      const router = new Hono();
+      router.use("*", async (c, next) => { c.set("rigRepo" as never, rigs as never); c.set("queueRepo" as never, queueRepo as never); await next(); });
+      router.route("/api/network", networkRoutes({ home, selfHostId: () => SELF }));
+      const connect = async (session: string, hubSeat: string) => {
+        const res = await router.request("/api/network/bindings", { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ session, hubUrl: "https://hub.example/mcp", hubSeat, token: "tok-m" }) });
+        return { status: res.status, body: await res.json() as Record<string, unknown> };
+      };
+      roster([{ seat: MEMBER }, { seat: "trip-planner@my-rig" }, { seat: "Planner@my-rig" }, { seat: "a-b-c@my-rig" }]);
+      expect(await connect(MEMBER, `${MEMBER}@host-5e6f7a8b`)).toEqual({ status: 400, body: { error: "address_not_this_seat",
+        message: `'${MEMBER}@host-5e6f7a8b' isn't this seat's address on the network: a seat joins as its own name at this machine's id, ${ADDRESS}. Connect with --as ${ADDRESS}, the address the hub must have assigned it.` } });
+      const rule = "A hosted member's name on a network is its roster seat, name@rig: its name is lowercase letters and digits (a-z, 0-9) with at most one dash, and its rig is letters, digits, dashes and underscores, at most 128 characters in all.";
+      for (const bad of ["Planner@my-rig", "a-b-c@my-rig"]) {
+        expect(await connect(bad, `${bad}@${SELF}`)).toEqual({ status: 400, body: { error: "address_not_this_seat",
+          message: `${bad} can't join the network: ${rule} Its seat is the one its roster names; a member under a seat that keeps the rule is connected with rig network connect <seat>.` } });
+      }
+      expect(members.list()).toHaveLength(0);
+      for (const session of [MEMBER, "trip-planner@my-rig"]) {
+        const made = await connect(session, `${session}@${SELF}`);
+        expect(made).toMatchObject({ status: 201, body: { member: session, nodeId: memberKey(session), localSession: session, hubSeat: `${session}@${SELF}`, state: "active" } });
+      }
+      // Listed with nothing held, and disconnected by its seat.
+      const listed = await (await router.request("/api/network/bindings")).json() as { bindings: Array<{ localSession: string; held: string | null }> };
+      expect(listed.bindings.map((b) => [b.localSession, b.held]).sort()).toEqual([[MEMBER, null], ["trip-planner@my-rig", null]]);
+      const ended = await router.request(`/api/network/bindings/${encodeURIComponent(MEMBER)}/disconnect`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      expect(ended.status).toBe(200);
+      expect(await ended.json()).toMatchObject({ localSession: MEMBER, state: "disconnected" });
     });
   });
 });

@@ -1,7 +1,8 @@
 // A selected local seat joined to one participant of a remote hub: the account's network rig, which this daemon reaches
 // as an MCP client with that participant's own credential (an external grant). The binding names the local seat by its
-// durable node id, so a renamed or relaunched seat keeps it. The participant is known by the connection the hub issued
-// it, which never changes; its address (`pod-seat@rig@location`) is what the hub answers and can move with a rename.
+// durable node id, so a renamed or relaunched seat keeps it, or a hosted member (a roster member with no node or terminal)
+// by its roster seat on this machine (memberKey). The participant is known by the connection the hub issued it, which
+// never changes; its address (`pod-seat@rig@location`) is what the hub answers and can move with a rename.
 // The credential is a private file under the OpenRig home; this table only says where the binding stands.
 import type Database from "better-sqlite3";
 import { randomBytes } from "node:crypto";
@@ -34,7 +35,10 @@ export interface NetworkProviderRemoval {
 
 export interface NetworkBinding {
   id: string;
+  /** The binding's local key: the seat's node id, or `member:<seat>` for a hosted member (memberKey). */
   nodeId: string;
+  /** The hosted member this binding is for, by its roster seat, or null for a seat with a node. */
+  member: string | null;
   /** The seat's address when it was bound, for display; the node id is what the binding follows. */
   localSession: string;
   hubUrl: string;
@@ -84,6 +88,70 @@ export class NetworkBindingError extends Error {
   }
 }
 
+/** A hosted member's binding keeps its local end in the key column (`node_id`) as `member:<seat>`, its roster seat on this
+ *  machine: a namespaced key, as the queue's `external:` blocker refs are, not a node. Node ids are ULIDs, which have no
+ *  colon, so it never equals one, and it joins no row in `nodes` or `sessions`: a lookup that reads it as a node finds
+ *  nothing, so the member gets no work there, never another seat's. Its derived ids, receipts, takeovers and one active
+ *  binding per key follow from the key as a node's do. */
+const MEMBER_KEY = "member:";
+export const memberKey = (seat: string): string => `${MEMBER_KEY}${seat}`;
+/** The hosted member a binding's key names, by its seat, or null for a node. */
+export function bindingMember(key: string): string | null {
+  return key.startsWith(MEMBER_KEY) && key.length > MEMBER_KEY.length ? key.slice(MEMBER_KEY.length) : null;
+}
+
+/** Whether a roster on this machine lists a seat as a hosted member here (QueueRepository.isHostedMember). An unreadable
+ *  roster reads false. */
+export interface HostedMembers { isHostedMember(seat: string): boolean }
+
+/** The address a binding's local end has now: its node's latest session, as the queue's other node lookups read it, or a
+ *  hosted member's seat. Null for a node with no session. It says who the binding's work is addressed to; where new work
+ *  goes is bindingAddress. */
+export function bindingSeat(db: Database.Database, key: string): string | null {
+  const member = bindingMember(key);
+  if (member !== null) return member;
+  const row = db.prepare("SELECT session_name FROM sessions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT 1")
+    .get(key) as { session_name: string } | undefined;
+  return row?.session_name ?? null;
+}
+
+/** Where a binding's new work goes now: its node's current session, or a hosted member's seat while a roster on this
+ *  machine still lists it as hosted and no local seat has its name. Null when there's nobody to give it to (a node with no
+ *  session; a member no roster lists now or whose rosters can't be read; or a member whose name a local seat has taken
+ *  since it was connected): no work is taken, and the caller says why. */
+export function bindingAddress(db: Database.Database, binding: Pick<NetworkBinding, "nodeId">, members: HostedMembers): string | null {
+  const member = bindingMember(binding.nodeId);
+  if (member === null) return bindingSeat(db, binding.nodeId);
+  if (localSeatHasName(db, member)) return null;
+  try { return members.isHostedMember(member) ? member : null; } catch { return null; }
+}
+
+/** Whether a local seat (a node) has this name now. freeSeat binds that seat first, and the queue gives work addressed to
+ *  the name to that seat first, so a hosted member's new network work is never addressed to a name a seat has. */
+export const localSeatHasName = (db: Database.Database, seat: string): boolean => resolveSessionNodeId(db, seat) !== null;
+
+/** Why a hosted member's binding takes no new work: no roster here lists it now, or they can't be read. */
+export const memberNotListed = (seat: string): string =>
+  `${seat} isn't listed as a hosted member on this machine now (no roster here lists it, or the rosters can't be read)`;
+
+/** Why a hosted member's binding takes no new work while a local seat has its name (work addressed to that name would
+ *  reach the seat, another agent, under the member's network identity), what that means here (`effect`), and what to do. */
+export const memberNameTaken = (seat: string, bindingId: string, effect: string): string =>
+  `${seat} is now also a local seat's name, so ${bindingId}, this hosted member's binding, takes no new network work (it would reach that seat)`
+  + `${effect}. Run rig network disconnect ${bindingId}, then connect either the local seat or the member under another seat in its roster.`;
+
+/** A carry never involves a hosted member: its binding stays with the seat its roster names, so a member's rename is a
+ *  disconnect and a new connect. `member` is the binding's own member (`side` "binding", carried to `other`) or the seat it
+ *  was to be carried to (`side` "target"). */
+export function memberNotCarried(bindingId: string, member: string, side: "binding" | "target", other: string): NetworkBindingError {
+  return new NetworkBindingError("member_not_carried", side === "binding"
+    ? `${bindingId} is the hosted member ${member}'s binding, and a hosted member's binding isn't carried to another seat: it stays with the seat `
+      + `its roster names. To connect ${other} instead, run rig network disconnect ${bindingId}, then rig network connect ${other}. Its open network work `
+      + `stays with ${member} until it's handled.`
+    : `${member} is a hosted member, and a binding isn't carried to one: a hosted member connects as its roster seat with its own binding. `
+      + `Run rig network connect ${member} to connect it; ${bindingId} stays where it is.`, 409);
+}
+
 interface Row {
   id: string; node_id: string; local_session: string; hub_url: string; hub_seat: string; connection_id: string | null; network_id: string | null;
   allow_http: number; state: NetworkBindingState; awaiting_reconnect_at?: string | null;
@@ -93,7 +161,7 @@ interface Row {
 }
 
 const project = (row: Row): NetworkBinding => ({
-  id: row.id, nodeId: row.node_id, localSession: row.local_session, hubUrl: row.hub_url, hubSeat: row.hub_seat,
+  id: row.id, nodeId: row.node_id, member: bindingMember(row.node_id), localSession: row.local_session, hubUrl: row.hub_url, hubSeat: row.hub_seat,
   connectionId: row.connection_id ?? null, networkId: row.network_id ?? null,
   allowHttp: row.allow_http === 1, unencrypted: row.hub_url.startsWith("http:"), state: row.state, stateReason: row.state_reason,
   awaitingReconnectAt: row.state === "active" ? null : row.awaiting_reconnect_at ?? null, createdAt: row.created_at, updatedAt: row.updated_at,
@@ -251,6 +319,8 @@ export class NetworkBindingStore {
     private readonly home: string,
     private readonly now: () => Date = () => new Date(),
     private readonly newId: () => string = () => `netb-${randomBytes(10).toString("hex")}`,
+    /** Whether a seat with no node is a hosted member here, so it can be bound (freeSeat). Absent: only a node can be. */
+    private readonly members?: HostedMembers,
   ) {}
 
   list(): NetworkBinding[] {
@@ -272,10 +342,12 @@ export class NetworkBindingStore {
     return row ? this.project(row) : null;
   }
 
-  /** The active binding of the local seat a session names, by its node: the seat's own, never one found by an address. */
+  /** The active binding of the local seat a session names, by its node, or of the hosted member with that seat when no node
+   *  has it: the seat's own, never one found by an address. A member's binding is found by its key whether or not a roster
+   *  lists it now, so it can still be disconnected. */
   ofSeat(session: string): NetworkBinding | null {
-    const nodeId = resolveSessionNodeId(this.db, session);
-    const row = nodeId ? this.db.prepare("SELECT * FROM network_bindings WHERE node_id = ? AND state = 'active'").get(nodeId) as Row | undefined : undefined;
+    const key = resolveSessionNodeId(this.db, session) ?? (session ? memberKey(session) : null);
+    const row = key ? this.db.prepare("SELECT * FROM network_bindings WHERE node_id = ? AND state = 'active'").get(key) as Row | undefined : undefined;
     return row ? this.project(row) : null;
   }
 
@@ -291,29 +363,72 @@ export class NetworkBindingStore {
     if (rows.length > 1) {
       throw new NetworkBindingError("binding_ambiguous", `${ref} is the address of more than one active binding here (${rows.map((r) => r.id).join(", ")}), so it names neither. Use the binding's id.`, 409);
     }
-    return rows[0] ? this.project(rows[0]) : null;
+    if (rows[0]) return this.project(rows[0]);
+    // A hosted member's binding answers to its seat only while no local seat has that name (ofSeat): the name is the seat's
+    // now, so the binding is never handed to whoever names it, and the words say where it is.
+    const shadowed = ref ? this.db.prepare("SELECT id FROM network_bindings WHERE node_id = ? AND state = 'active'").get(memberKey(ref)) as { id: string } | undefined : undefined;
+    if (shadowed) {
+      throw new NetworkBindingError("member_name_taken", `${ref} is now also a local seat's name, and that seat has no network binding here. The hosted member `
+        + `${ref}'s binding is ${shadowed.id}, which takes no new network work while a local seat has its name: name it by that id. rig network status says what to do.`, 409);
+    }
+    return null;
   }
 
   /** Bind a local seat to a hub participant with that participant's token. The credential is written first, exclusively
    *  and private, then the row. If either step fails, the credential this call created is removed, so a refused bind
    *  leaves none behind; a file that was already at that path is never touched. */
-  /** The seat to bind, by its node: it must exist and have no active binding. Checked before anything is sent anywhere. */
+  /** The seat to bind, by its node, or a hosted member a roster on this machine lists, by its key: it must exist and have no
+   *  active binding. A node with the name comes first, as the queue's destination classification reads it. Checked before
+   *  anything is sent anywhere. */
   freeSeat(rawSession: unknown): { session: string; nodeId: string } {
     const session = typeof rawSession === "string" ? rawSession.trim() : "";
     if (!session) throw new NetworkBindingError("invalid_seat", "Name the local seat to connect.");
-    const nodeId = resolveSessionNodeId(this.db, session);
-    if (!nodeId) throw new NetworkBindingError("seat_not_found", `No local seat is named '${session}'.`, 404);
+    const nodeId = resolveSessionNodeId(this.db, session) ?? (this.isHostedMember(session) ? memberKey(session) : null);
+    if (!nodeId) {
+      throw new NetworkBindingError("seat_not_found", this.members
+        ? `No local seat is named '${session}', and the rosters on this machine don't list it as a hosted member here, or can't be read.`
+        : `No local seat is named '${session}'.`, 404);
+    }
     const bound = this.db.prepare("SELECT id FROM network_bindings WHERE node_id = ? AND state = 'active'").get(nodeId) as { id: string } | undefined;
     if (bound) throw new NetworkBindingError("seat_already_connected", `${session} is already connected (${bound.id}). Disconnect it first.`, 409);
+    // A local seat under a hosted member's name while that member's binding is active: the member's own requests would go
+    // out through the seat's binding, as the seat. Only while that binding is known to be active; a read that fails proceeds.
+    if (nodeId !== memberKey(session)) {
+      // By the name given, and by the seat's current name (bindingSeat): an older session name still finds the node.
+      let current: string | null = null;
+      try { current = bindingSeat(this.db, nodeId); } catch { current = null; }
+      for (const name of new Set([session, ...(current ? [current] : [])])) {
+        let member: { id: string } | undefined;
+        try {
+          member = this.db.prepare("SELECT id FROM network_bindings WHERE node_id = ? AND state = 'active' /* a hosted member's binding under a seat's name */")
+            .get(memberKey(name)) as { id: string } | undefined;
+        } catch { member = undefined; }
+        if (member) {
+          throw new NetworkBindingError("member_binding_active", `${name} is also a hosted member's name here, and that member's network binding ${member.id} `
+            + `is active. Disconnect it first (rig network disconnect ${member.id}), then connect ${name}.`, 409);
+        }
+      }
+    }
     return { session, nodeId };
+  }
+
+  private isHostedMember(seat: string): boolean {
+    try { return this.members?.isHostedMember(seat) ?? false; } catch { return false; }
   }
 
   /** `connection` and `network` are the hub's ids for the participant: the account answers them with the bearer. A binding
    *  made with a hub URL and token learns them from the hub's first `rig_team` answer (its `you`, read by the connector),
-   *  and takes no work until then. One active binding per hub and connection. */
+   *  and takes no work until then. One active binding per hub and connection. `nodeId`: the seat or hosted member a connect
+   *  checked before it waited on the account. If the name now gives another (a local seat took a member's name meanwhile,
+   *  say), nothing is bound: the participant was listed for the one checked. */
   create(input: { session: unknown; hubUrl: unknown; hubSeat: unknown; token: unknown; allowHttp?: unknown; connection?: unknown; network?: unknown;
-    installation?: { id: string; name: string; account: string }; provider?: unknown; removal?: unknown }): NetworkBinding {
+    installation?: { id: string; name: string; account: string }; provider?: unknown; removal?: unknown; nodeId?: string }): NetworkBinding {
     const { session, nodeId } = this.freeSeat(input.session);
+    if (input.nodeId !== undefined && nodeId !== input.nodeId) {
+      throw new NetworkBindingError("seat_changed", `${session} now names ${bindingMember(nodeId) === null ? "a local seat" : "a hosted member"}, not the `
+        + `${bindingMember(input.nodeId) === null ? "seat" : "hosted member"} this connect checked before the account listed it, so no binding was made. `
+        + `Run rig network connect ${session} again to connect the one it names now.`, 409);
+    }
     const allowHttp = input.allowHttp === true;
     const hubUrl = validHubUrl(input.hubUrl, allowHttp);
     const hubSeat = validHubSeat(input.hubSeat);
@@ -390,7 +505,10 @@ export class NetworkBindingStore {
    *  awaitReconnect leaves one, still listed with its account, and its key is removed, so it's never sent again. Refused,
    *  changing nothing, when the seat has an active binding, or the binding left `from` or ended meanwhile. */
   carry(id: string, from: string, toSession: unknown, heldKey?: string): NetworkBinding {
+    const fromMember = bindingMember(from);
+    if (fromMember !== null) throw memberNotCarried(id, fromMember, "binding", typeof toSession === "string" ? toSession.trim() : "the new seat");
     const { session, nodeId } = this.freeSeat(toSession);
+    if (bindingMember(nodeId) !== null) throw memberNotCarried(id, session, "target", session);
     this.db.transaction(() => {
       const at = this.now().toISOString();
       const moved = this.db.prepare(`UPDATE network_bindings SET node_id = ?, local_session = ?, last_error = NULL, updated_at = ? WHERE id = ? AND node_id = ?

@@ -151,6 +151,44 @@ entry. The entry holds secret names, never values:
     can still ring it again). The member sees the work when it next checks its rows.
 - **What the trigger should do:** start a run that lists the member's rows (`rig_queue_list` with `owned`) and claims its work.
 
+## Reach it from a network
+
+A hosted member can take work from an OpenRig network the way a connected seat does. Connect it by its seat, through the
+enrolled account or with a hub URL (see [Network connector](network-connector.md#addresses-and-connections)):
+
+```sh
+rig network connect grok@research
+rig network connect grok@research --hub <url> --token-file <file> --as grok@research@<host id>
+```
+
+- **Its address on the network** is its seat at this machine's id. A member has no pod, so its name needs no pod dash.
+- **Work from the network** arrives as an ordinary queue item addressed to the member, from OpenRig, and rings its trigger
+  like any other. The item names the MCP calls:
+  - `rig_queue_claim` picks it up: the requester hears it was picked up only once the member claims it;
+  - `rig_queue_update`, done with the answer in `resolution`, closes it: the requester gets that answer;
+  - `rig_network_request` with `requesterOf` set to the item's id asks the requester. The item waits on the question, and
+    the answer returns it to the member pending, rung again, to claim and finish. No separate waiting item is made.
+- **The network's standing instructions** arrive as a queue item too, with the MCP calls to read them.
+- **It can send work to the network** with `rig_network_request` and a `peer`.
+- **Both network calls need its grant to offer `rig_network_request`.** A rig grant (`rig mcp token add <name> --seat
+  <seat> --rig <rig>`, as in step 3) does. A grant limited with `--allow`, or a grant service's `objects`, doesn't, because no
+  object action names it. Such a member can't take the item's step for asking the requester (with `queue:claim,update` it
+  can still claim and close work that needs no decision): give it a rig grant if its network work may need a decision.
+- **On a hub that keeps files,** a file its close names in `evidenceRef` goes with the answer, as a seat's does (see
+  [A file with an answer](network-connector.md#a-file-with-an-answer)). The file must already be inside a shared root on
+  this machine that the member's grant may attach from, so its item gives no step for sending one.
+- **When no roster lists it any more, or the rosters can't be read,** it takes no new network work: its network items stay
+  waiting on the hub, and `rig network status` says why. Work it already has here stays.
+- **When a local seat takes its name after it's connected,** it takes no new network work, which would reach that seat:
+  its network items stay waiting on the hub, and `rig network status` says why and what to do. Work it took, and answers
+  to requests it made, before then are addressed to that name, so the queue gives them to the seat too. By that name,
+  while the seat has no network binding of its own, `rig network disconnect` and a request find the seat, not the
+  member's binding, and say so: name the binding by its id. Connecting the seat under that name is refused while the
+  member's binding is active (`member_binding_active`): disconnect the member's binding first, as `rig network status`
+  says. If whether that binding is active can't be read, the connect goes ahead.
+- **A rename is a disconnect and a new connect:** a member's binding isn't carried to another seat.
+- **Not yet:** a member doesn't join a network room, and `rig_whoami` doesn't show it its binding.
+
 ## What the record says, and doesn't
 
 These facts stay separate on the row:
@@ -368,7 +406,7 @@ Use `--allow` with `rig mcp token add` to limit a grant to specific object actio
 rig mcp token add voice --seat voice@team --rig team --allow queue:create,show,list --allow team:list
 ```
 
-The server offers only the tools that those actions authorize, including in `--front-door` mode. The same scope limits tool calls. This scoped profile takes precedence over `--owner` and `--workspace`. Run `rig mcp token list --json` to inspect the stored action map.
+The server offers only the tools that those actions authorize, including in `--front-door` mode. No action offers `rig_network_request`, so a hosted member on such a grant can't ask a network requester or send network work: give it a rig grant for that. The same scope limits tool calls. This scoped profile takes precedence over `--owner` and `--workspace`. Run `rig mcp token list --json` to inspect the stored action map.
 
 A token-file entry can optionally carry `objects`, `peerSeats`, `readOnly` and `newWorkRetryAfterSeconds`.
 `objects` selects the scoped work profile above; `peerSeats` requires `objects`. An entry without these fields
