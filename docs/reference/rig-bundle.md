@@ -507,20 +507,23 @@ registered root, while restore retains the saved resolved cwd.
 rig up <bundle-path-or-github-link> [--target <root>] [--cwd <dir>] [--plan] [--yes] [--preset <name>] [--seat <pod.member=runtime>]... [--non-interruptive | --no-non-interruptive] [--host <id>] [--json]
 ```
 
-`rig up` auto-detects `.rigbundle` files and GitHub folder links and prints the behaviour view before it acts. The two
-take different routes:
-- **A GitHub link** builds the archive and installs it through the `rig bundle install` path, with its compatibility
-  and rig-name checks and the install audit.
-- **A local `.rigbundle` path** goes through the bundle bootstrap path directly. It skips the compatibility check,
-  isn't recorded in the install audit (so `rig bundle history` doesn't list it), and doesn't print the routing summary.
-  For a pod-aware archive, a running team with the same name is still refused before target files are written, and a
-  stopped one is replaced as described under "Install a bundle". A legacy (schema 1) archive runs its approved install
-  steps before its rig-name check, which then refuses a running team and fails preflight for a stopped one; it also
-  gets no post-install routing this way. To get the checks and the audit for a local archive, use `rig bundle install`
-  or `rig bootstrap`.
+`rig up` auto-detects `.rigbundle` files and GitHub folder links and prints the behaviour view before it acts. Every
+door that launches an archive runs the same install checks before it writes or launches anything: a local path, a GitHub
+link, `rig up --host`, the MCP tool `rig_up`, `rig bundle install` and `rig bootstrap`. They are the manifest's safety
+check, the compatibility check (the bundle's minimum daemon and CLI versions) and the refusal of a running team with the
+rig's name. Each launch is recorded in the install audit (`rig bundle history`), and `rig up` prints the routing summary.
+A bundle whose minimum version is newer than yours is handled by the route a command takes:
+- `rig bundle install`, `rig bootstrap <archive>` and `rig up <GitHub link>` go through the install route, which stops.
+  `--skip-version-check` overrides the stop.
+- `rig up <local archive>`, `rig up --host`, the MCP tool `rig_up`, and the HTTP routes `POST /api/up` and
+  `POST /api/bootstrap/apply` warn and launch. The warning names both versions. `rig up --skip-version-check` (and
+  `rig_up`'s `skipVersionCheck`) skips the check.
 
-`rig bootstrap <bundle-path>` also accepts archives and uses the ordinary bundle
-install path, including compatibility checks and the install audit. Use `--plan`
+To override the name check (`--force`), use `rig bundle install`.
+A stopped team with the same name is replaced as described under "Install a bundle".
+
+`rig bootstrap <bundle-path>` also accepts archives and uses the same bundle
+install path. Use `--plan`
 to preview, or `--target <root>` to choose the persistent install directory. Its
 default target is the caller's current directory; `--cwd` only changes the agents'
 working directory. YAML files and library spec names keep the spec bootstrap path.
@@ -541,8 +544,9 @@ rig bundle history [--rig <name>] [--since <iso>] [--json]
 
 Lists the install audit records in `bundle-audit.jsonl` in the OpenRig home (default `~/.openrig`): when, the outcome,
 the rig and the bundle path.
-`--rig` filters by target rig name and `--since` by install time. Installs through `rig bundle install`,
-`rig bootstrap <archive>` and `rig up <link>` are recorded; `rig up <local archive>` isn't.
+`--rig` filters by target rig name and `--since` by install time. Every door that installs or launches an archive is
+recorded: `rig bundle install`, `rig bootstrap <archive>`, `rig up` with a link or a local archive, the MCP tool `rig_up`,
+and `POST /api/bootstrap/apply`. A `rig up --host` launch is recorded in the history of the machine it launched on.
 
 ---
 

@@ -383,7 +383,10 @@ export type RigEvent =
   | { type: "node.startup_pending"; rigId: string; nodeId: string; startupProof?: StartupProofSelection }
   | { type: "node.startup_first_input_passed"; rigId: string; nodeId: string; sessionId: string; path: string; submission: "unconfirmed" }
   | { type: "node.startup_model_passed"; rigId: string; nodeId: string; sessionId: string; model: string; resume: boolean }
-  | { type: "node.startup_ready"; rigId: string; nodeId: string; previousStatus?: "failed" | "attention_required"; submission?: { status: "unverified" | "staged"; reasons: string[]; warning?: string; diagnostics?: StartupSubmissionDiagnostic[] } }
+  | { type: "node.startup_ready"; rigId: string; nodeId: string; previousStatus?: "failed" | "attention_required";
+    /** Whether this startup typed anything into the seat (its first input, a contract file, a proof instruction, a held-message
+     *  notice) or passed it at launch. False only when it positively typed nothing (an exact resume); absent when not known. */
+    inputSent?: boolean; submission?: { status: "unverified" | "staged"; reasons: string[]; warning?: string; diagnostics?: StartupSubmissionDiagnostic[] } }
   | { type: "node.startup_failed"; rigId: string; nodeId: string; error: string; sessionId?: string; freshContextPending?: boolean; guidanceLaunchInstructions?: boolean; forkContextPending?: { parentToken: string; isRestore: boolean }; submissionDiagnostics?: StartupSubmissionDiagnostic[]; stage?: StartupFailureStage; hasPendingWork?: boolean; notContinuable?: string; requestedResumeToken?: string | null; requestedResumeType?: string | null; probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence;
       /** A readiness failure's last readiness code; `returned_to_shell` means the harness left the pane as a proven idle shell. */
       readinessCode?: string;
@@ -2013,6 +2016,7 @@ export type ContextUnknownReason =
   | "session_mismatch"
   | "stale_generation"
   | "ownership_unknown"
+  | "credential_unavailable"
   | "no_data";
 
 /** Display-only configured budget. This is not an observed native compaction trigger. */
@@ -2044,6 +2048,8 @@ export interface ContextUsage {
   // threshold's reader treats runner_reported rows as non-samples, and `rig ps`
   // renders the two labels differently.
   source: "claude_statusline_json" | "codex_token_count_jsonl" | "pi_usage_entries" | "runner_reported" | "omp_extension_json" | null;
+  /** Set when a non-runner harness filed the reading through a context-report credential. */
+  reporter?: "harness";
   /** Claude: of the model's full context window, on every Claude Code version; null when a 2.1.336+ sample lacks the
    *  token fields to derive it. */
   usedPercentage: number | null;
