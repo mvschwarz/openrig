@@ -41,6 +41,36 @@ function fixture(hooks: { file?: () => Promise<void>; exec?: (command: string) =
 }
 function signal() { let release!: () => void; const ready = new Promise<void>(r => { release = r; }); return { ready, release }; }
 
+describe("a send that waits while the daemon puts its seat to sleep", () => {
+  it("types nothing into the stopped pane, and says the seat is asleep", async () => {
+    const f = fixture();
+    try {
+      f.db.exec("UPDATE bindings SET attachment_type='tmux'");
+      const gate = signal();
+      // The reaper's stop holds the seat's lifecycle lease, and records the standby stop before it lets go.
+      const stop = f.guard.lifecycle(["a"], async () => {
+        await gate.ready;
+        f.db.exec("UPDATE sessions SET status='exited', intentionally_stopped=1 WHERE id='sa'");
+        f.eventBus.emit({ type: "session.stopped", rigId: "r", nodeId: "a", sessionId: "sa", sessionName: "worker@fixture",
+          operator: "daemon:seat-reaper", reason: "work_done", standbyPane: "$1|4242|1700000000|%1" } as never);
+      });
+      const sent = f.transport.send("worker@fixture", "are you there?", { force: true });
+      gate.release();
+      await stop;
+      expect(await sent).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "seat_asleep" });
+      expect(f.commands.some(c => c.includes("paste-buffer") || c.includes("send-keys"))).toBe(false);
+    } finally { f.db.close(); }
+  });
+
+  it("guard: a send to the same seat awake is typed as before", async () => {
+    const f = fixture();
+    try {
+      expect((await f.transport.send("worker@fixture", "hello", { force: true })).ok).toBe(true);
+      expect(f.commands.some(c => c.includes("paste-buffer"))).toBe(true);
+    } finally { f.db.close(); }
+  });
+});
+
 describe("missing-pane repair through real guard/adapter/transport", () => {
   it("keeps a matching-binding send working without adopting it", async () => {
     const f = fixture();

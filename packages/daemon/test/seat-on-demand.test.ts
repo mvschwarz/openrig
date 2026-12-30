@@ -197,6 +197,68 @@ describe("an on_demand seat sleeps once its work is done", () => {
     expect(f.stops).toHaveLength(1);
   });
 
+  it("a seat whose typing protection refuses the reaper's lease stays awake, and that isn't a failed pass", async () => {
+    const f = onDemandFixture(); f.result(stopped);
+    let at = 0;
+    const service = new SeatReaperService({ ...f.deps, now: () => at, onDemand: () => true,
+      guard: { lifecycle: async () => { throw Object.assign(new Error("Automatic input is paused for this seat."), { code: "typing_guard_enabled" }); },
+        inputPositivelyEmpty: async () => true } });
+    for (let i = 0; i < 8; i++) { at += 60_000; await service.tick(); }
+    expect(f.stops).toEqual([]);
+    expect(f.events().some(e => e.phase === "terminal")).toBe(false);
+    expect(service.decisionFor("a")).toMatchObject({ decision: "guard-holds" });
+  });
+
+  it("a prompt submitted while the box is read is caught by the last activity check, which runs after it", async () => {
+    const f = onDemandFixture(); f.result(stopped);
+    let at = 0, reads = 0;
+    const service = new SeatReaperService({ ...f.deps, now: () => at, onDemand: () => true,
+      // The second read is the one just before the stop: the person presses Enter while it runs, so the box reads
+      // empty, and the turn has started.
+      guard: { ...f.deps.guard, inputPositivelyEmpty: async () => { if (++reads === 2) f.state.seq += 1; return true; } } });
+    for (let i = 0; i < 4 && reads < 2; i++) { at += 60_000; await service.tick(); }
+    expect(reads).toBe(2);
+    expect(f.stops).toEqual([]);
+  });
+
+  it.each(["typing_guard_enabled", "draft_aware_lifecycle"])("a %s refusal of the reaper's lease, pass after pass, leaves the reaper running", async code => {
+    const f = onDemandFixture(); f.result(stopped);
+    let at = 0;
+    const service = new SeatReaperService({ ...f.deps, now: () => at, onDemand: () => true,
+      guard: { lifecycle: async () => { throw Object.assign(new Error("refused"), { code }); }, inputPositivelyEmpty: async () => true } });
+    for (let i = 0; i < 6; i++) { at += 60_000; await service.tick(); }
+    expect(f.events().some(e => e.phase === "terminal")).toBe(false);
+    expect(f.db.prepare("SELECT terminal_reason FROM seat_reaper_control WHERE singleton = 1").get()).toEqual({ terminal_reason: null });
+  });
+
+  it("the stop's own recheck refuses when the seat's activity moves during the stop, and that isn't a failed pass", async () => {
+    const f = onDemandFixture();
+    let at = 0, tries = 0;
+    const service = new SeatReaperService({ ...f.deps, guard: { ...f.deps.guard, inputPositivelyEmpty: async () => true }, now: () => at,
+      onDemand: () => true,
+      lifecycle: { ...f.deps.lifecycle, stopSeat: async (input: { recheck?: () => unknown }) => {
+        tries++;
+        f.state.seq += 1;   // a turn starts as the stop begins
+        const refusal = input.recheck?.();
+        return (refusal ?? { ok: true, stopPhase: "completed" }) as never;
+      } } as never });
+    for (let i = 0; i < 4; i++) { at += 60_000; await service.tick(); }
+    expect(tries).toBeGreaterThan(0);
+    expect(f.events().some(e => e.decision === "activity-moved")).toBe(true);
+    expect(f.events().some(e => e.phase === "terminal")).toBe(false);
+  });
+
+  it("an on_demand stop's receipt says what was checked, and its decisions name work_done", async () => {
+    const f = onDemandFixture(); f.result(stopped);
+    for (let i = 0; i < 4; i++) await f.tick();
+    const effect = f.events().find(e => e.phase === "effect")!;
+    expect(effect.eligibility).toMatchObject({ workspace: "not_checked", optedIn: false });
+    expect(effect).not.toHaveProperty("thresholdMinutes");
+    f.input.empty = false;
+    for (let i = 0; i < 4; i++) await f.tick();
+    expect(f.events().filter(e => e.phase === "decision" && e.onDemand === true).every(e => e.reason === "work_done")).toBe(true);
+  });
+
   it("the reaper's latest reason for leaving a seat awake is readable (a draft in its box)", async () => {
     const f = onDemandFixture(); f.result(stopped);
     f.input.empty = false;

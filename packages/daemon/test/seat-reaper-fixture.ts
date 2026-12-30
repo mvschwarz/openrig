@@ -44,7 +44,8 @@ export function fixture() {
     workspaceProbe: async () => workspace,
     capture: async (): Promise<ResumeTokenDeriveResult> => ({ outcome: "captured", resumeType: "pi_session_file", token: sessionFile }),
     lifecycle: { stopPrecondition: () => ({ contract: "seat-stop.v1" as const, expected: { nodeId: "a", sessionId: "s" } }),
-      stopSeat: async (input: unknown) => { stops.push(input); return result; } } };
+      // The stop's own recheck (a function) isn't part of what a test compares; the real checked stop runs it.
+      stopSeat: async (input: unknown) => { const { recheck: _recheck, ...rest } = input as Record<string, unknown>; stops.push(rest); return result; } } };
   const service = new SeatReaperService(deps);
   const tick = async (minutes = 1) => { at += minutes * 60_000; await service.tick(); };
   const mature = async () => { await tick(); for (let i = 0; i < 60; i++) await tick(); };
