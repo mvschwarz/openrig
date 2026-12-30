@@ -3016,6 +3016,14 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
         expect((result as { message: string }).message).not.toContain("unsent");
       });
 
+      // A relative CLAUDE_CONFIG_DIR is the seat's folder's, as the launch resolves it: the record is read there.
+      it("reads Claude's record under a CLAUDE_CONFIG_DIR relative to the seat's folder", async () => {
+        vi.stubEnv("CLAUDE_CONFIG_DIR", path.relative("/work", claudeHome));
+        composer = () => { claudeTakes(); return drawn(); };
+        const result = await service().setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "limit", confirmTimeoutMs: 10_000 });
+        expect((result as { message: string }).message).toContain("Claude's record shows it took the handover; it didn't confirm.");
+      });
+
       it("a truthful timeout after Claude took it: says so, without a second key", async () => {
         composer = () => { claudeTakes(); return drawn(); };
         const result = await service().setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "limit", confirmTimeoutMs: 10_000 });

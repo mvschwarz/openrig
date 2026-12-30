@@ -615,9 +615,12 @@ export class SeatRuntimeSwitchService {
       ].join("\n"),
     ].filter(Boolean).join("\n\n");
     // The Claude home the successor runs with, as its launch sets it below: the chosen account's, else the seat's own, else the daemon's.
-    const successorClaudeHome = target === "claude-code" ? (ctx.input.accountHome
+    // A relative one is resolved against the seat's folder, as the launch resolves it (claude-managed-launch.ts configPaths).
+    const successorClaudeHomeSetting = target === "claude-code" ? (ctx.input.accountHome
       ?? rigRepo.getEffectiveSeatEnv(node.id, changesPiRuntime || ctx.input.accountHome === undefined)[RUNTIME_HOME_VAR["claude-code"]]
       ?? (process.env[RUNTIME_HOME_VAR["claude-code"]] || nodePath.join(os.homedir(), ".claude"))) : undefined;
+    const successorClaudeHome = successorClaudeHomeSetting === undefined ? undefined
+      : nodePath.resolve(node.cwd ?? process.cwd(), successorClaudeHomeSetting);
     const launcher = new SuccessorSessionLauncher(tmux, this.deps.discoveryRepo, {
       sessionEnv: this.deps.sessionEnv, runtimeSessionEnv: this.deps.runtimeSessionEnv, runtimeAdapters: this.deps.runtimeAdapters,
       tmuxOptionDefaults: this.deps.tmuxOptionDefaults, readinessTimeoutMs: this.deps.readinessTimeoutMs, sleep: this.deps.sleep,
