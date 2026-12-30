@@ -7,7 +7,7 @@ import type { SeatDeliveryGuard } from "./seat-delivery-guard.js";
 import type { ResumeTokenDeriveResult } from "./resume-token-capture.js";
 import type { NodeInventoryEntry } from "./types.js";
 import { getNodeInventory } from "./node-inventory.js";
-import { reapEligibility, type ReaperActivity } from "./seat-reaper-eligibility.js";
+import { inputBoxMustReadEmpty, reapEligibility, type ReaperActivity } from "./seat-reaper-eligibility.js";
 import { readSeatReaperSettings, type SeatReaperSettings } from "./seat-reaper-settings.js";
 import { SeatReaperStore } from "./seat-reaper-store.js";
 import { reapWorkspacePaths, probeReapWorkspace, type WorkspaceProbe } from "./seat-reaper-workspace.js";
@@ -31,7 +31,7 @@ export interface SeatReaperDeps {
   readonly db: Database.Database;
   readonly eventBus: EventBus;
   readonly lifecycle: Pick<SeatLifecycleService, "stopPrecondition" | "stopSeat">;
-  readonly guard?: Pick<SeatDeliveryGuard, "lifecycle">;
+  readonly guard?: Pick<SeatDeliveryGuard, "lifecycle"> & Partial<Pick<SeatDeliveryGuard, "inputPositivelyEmpty">>;
   readonly activity: { getSeatStateBySession(name: string): ReaperActivity | null };
   readonly capture: (seat: NodeInventoryEntry) => Promise<ResumeTokenDeriveResult>;
   readonly settings?: () => SeatReaperSettings;
@@ -195,6 +195,13 @@ export class SeatReaperService {
         if ("code" in precondition || precondition.expected.nodeId !== seat.nodeId || precondition.expected.sessionId !== proof.session.id) {
           this.store.reset(seat.nodeId); this.failed = true; return;
         }
+        // A person may be writing to the seat: on a runtime whose input box the guard can read (Claude, Codex), the box
+        // must read positively empty, whatever its typing protection, before the stop ends its agent and the draft with
+        // it. Text, or a box that can't be read, keeps it up (unknown isn't empty); it's read again on the next pass. Read
+        // before the capture, so a draft costs none. Other runtimes have no input-box condition yet (inputBoxMustReadEmpty).
+        if (inputBoxMustReadEmpty(current.runtime) && await guard.inputPositivelyEmpty?.(current.canonicalSessionName) !== true) {
+          this.emitDecisionOnce(seat.nodeId, "input-not-empty", common); return;
+        }
         const captured = await this.deps.capture(current);
         if (captured.outcome !== "captured" || captured.token !== proof.session.resume_token) {
           this.store.reset(seat.nodeId); this.failed = true;
@@ -225,6 +232,10 @@ export class SeatReaperService {
         this.emit({ ...common, phase: "capture", sessionId: proof.session.id, resumeToken: captured.token, resumeType: captured.resumeType });
         const finalProof = reapEligibility(this.deps.db, current, this.deps.activity.getSeatStateBySession(current.canonicalSessionName));
         if (!finalProof.eligible || finalProof.activitySeq !== proof.activitySeq) { this.store.reset(seat.nodeId); return; }
+        // Read again just before the stop: a draft started during the capture keeps it up too.
+        if (inputBoxMustReadEmpty(current.runtime) && await guard.inputPositivelyEmpty?.(current.canonicalSessionName) !== true) {
+          this.emitDecisionOnce(seat.nodeId, "input-not-empty", common); return;
+        }
         attempted = true;
         const result = await this.deps.lifecycle.stopSeat({ seatRef: current.canonicalSessionName, expected: precondition.expected,
           reason: "idle_reap", operator: "daemon:seat-reaper" });
