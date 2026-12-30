@@ -127,7 +127,7 @@ export const appMark = (a, size = 14) => a?.icon && Object.hasOwn(ICONS, a.icon)
 // An app's group: its app.json category. "studio" is the Apps manifests' generic built-in marker (about 35 of them; nothing else reads it),
 // shown as "Machine": a machine is never "a Studio".
 export const folderOf = (a) => (a.folder === "product" ? "Your product" : a.folder === "studio" ? "Machine" : a.folder || "Tools");
-/** An app framed by this Studio's own path gets the page's #… too, so a link such as /apps/herdr#rig=team opens the app on that rig.
+/** An app framed by this Studio's own path gets the page's #… too, so a link such as /apps/terminal#agents&rig=team opens the app on that rig.
  *  An app on its own origin gets only its own address. @param {string} frame */
 export const frameAt = (frame, hash = typeof location === "object" ? location.hash : "") =>
   String(frame ?? "").startsWith("/") && /^#./.test(String(hash ?? "")) ? `${String(frame).split("#")[0]}${hash}` : frame;
@@ -295,7 +295,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const off = (await offApps(ctx, signal, apps)).find((x) => x.id === route.app); if (signal.aborted) return;
       fresh(el, html`<div class="v2-page ap-page">${head}<p class="v2-sub" data-app-off-intro>${off ? AWORDS.offHere(off.name) : why || AWORDS.gone}</p>${off ? html`<div class="ap-offsec" data-apps-off></div>` : nothing}</div>`);
       const slot = off ? el.querySelector("[data-apps-off]") : null;
-      // Turned on, it opens at the link's own place: the page's #… (an app's deep link, /apps/herdr#rig=pm&seat=build) goes with it.
+      // Turned on, it opens at the link's own place: the page's #… (an app's deep link, /apps/terminal#agents&rig=pm&seat=build) goes with it.
       if (off && slot) offSection(/** @type {HTMLElement} */ (slot), [off], ctx, signal, { heading: false, open: (id) => ctx.go(ctx.href({ app: id }) + (typeof location === "object" ? location.hash : ""), { replace: true }) });
       return;
     }

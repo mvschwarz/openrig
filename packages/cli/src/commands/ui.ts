@@ -273,7 +273,7 @@ export function uiCommand(depsOverride?: UiDeps): Command {
       }
     });
 
-  // Turn on an app the Studio already ships (Observatory and Herdr ship off): the daemon restarts the Studio with it on (an app that
+  // Turn on an app the Studio already ships (Observatory, for one, ships off): the daemon restarts the Studio with it on (an app that
   // brings a provider only starts with the Studio), and the answer is the Studio's report on it, as install-app's is.
   cmd.command("enable-app <id>")
     .description("Turn on an app this Studio already ships (see rig ui apps); Studio restarts for a moment")
