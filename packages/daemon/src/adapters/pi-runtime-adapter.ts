@@ -245,7 +245,8 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
     return { projected, skipped, failed, ...(warnings.length ? { warnings } : {}) };
   }
 
-  async deliverStartup(files: ResolvedStartupFile[], binding: NodeBinding): Promise<StartupDeliveryResult> {
+  async deliverStartup(files: ResolvedStartupFile[], binding: NodeBinding, _sendInteractiveText?: (text: string) => Promise<void>,
+    beforeTyping?: () => Promise<void>): Promise<StartupDeliveryResult> {
     const warnings: string[] = [];
     let delivered = 0;
     const failed: Array<{ path: string; error: string }> = [];
@@ -277,6 +278,7 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
           case "send_text": {
             if (binding.tmuxSession) {
               // The runner reads pane stdin and forwards as RPC prompt (FR-3).
+              await beforeTyping?.();
               const textResult = await this.tmux.sendText(binding.tmuxSession, content);
               if (!textResult.ok) throw new Error(textResult.message);
               await this.sleep(200);

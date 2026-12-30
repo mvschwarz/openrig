@@ -7,11 +7,12 @@
 // versions or update times, so none are drawn.
 import { html, render, nothing, repeat, mount, trusted } from "../../shell/tpl.mjs";
 import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's): two with one short name read apart
+import { kernelNameOf } from "../agents/kernel-team.mjs";   // the kernel's members by their names (the one mapping)
 import { markdown } from "../../shell/markdown.mjs";
 import { ICONS } from "../../kit/icons.mjs";
 
 /** Apps with none yet (not a failed read): what lands here and the one way to get one, asking the team's lead. @param {any} ctx */
-export const emptyTpl = (ctx) => { const lead = typeof ctx?.lead === "string" && ctx.lead ? ctx.lead : "", name = lead.split("@")[0];
+export const emptyTpl = (ctx) => { const lead = typeof ctx?.lead === "string" && ctx.lead ? ctx.lead : "", k = kernelNameOf(lead), name = k ? `your ${k}` : lead.split("@")[0];
   return html`<div class="ap-empty" data-apps-empty><span class="ap-empty-ic" aria-hidden="true"><or-icon name="apps" size="22"></or-icon></span><h2 class="ap-empty-t">${AWORDS.emptyTitle}</h2><p class="v2-sub">${AWORDS.emptyLede}</p>${
     lead ? html`<a class="or-btn small" href=${ctx.href({ agent: lead })} data-apps-ask>${AWORDS.askTitle(name)}</a>` : nothing}</div>`; };
 export const AWORDS = Object.freeze({
@@ -30,6 +31,18 @@ export const AWORDS = Object.freeze({
   // About this app: its README, how to get the most out of it (only where the app ships one).
   about: "About", aboutKind: "About", aboutNone: "This app has no About page here.", aboutTooLarge: "This app’s About page is too large to show here.",
   aboutUnread: "Its About page couldn’t be read just now.",
+  // Apps this Studio ships that are off (Core's rig ui enable-app). Turn on only: the SDK can't take an app back out yet.
+  offTitle: "Ready to turn on", offLede: "These come with this Studio and are off. Turn one on and it opens here.",
+  turnOn: "Turn on", turningOn: "Turning on…", offHere: (/** @type {string} */ name) => `${name} is off on this computer.`,
+  restarting: (/** @type {string} */ name) => `Turning on ${name}. Studio restarts for a moment, then it opens here.`,
+  notListed: (/** @type {string} */ name) => `${name} is on, but Studio hasn't listed it yet. Check Apps again in a moment.`,
+  // What the page last read, never a verdict: Core's queued turn-on has no deadline (it waits behind a Studio repair or start), so it can
+  // still finish after this wait ends (CodeRabbit on #5681).
+  notTurnedOn: (/** @type {string} */ name) => `Studio's list shows ${name} off right now. If the turn-on is still under way, check Apps in a moment.`,
+  turnUnchecked: (/** @type {string} */ name) => `Studio couldn't read whether ${name} is on just now. If the turn-on is still under way, check Apps in a moment.`,
+  turnedPending: (/** @type {string} */ name) => `${name} is on. It shows up here in a moment.`,
+  turnedFailed: (/** @type {string} */ name, /** @type {string} */ why) => `${name} was turned on but didn't start: ${why}`,
+  turnUnknown: "It couldn’t be turned on just now.",
 });
 const short = (/** @type {unknown} */ who) => String(who ?? "").split("@")[0];
 
@@ -46,6 +59,66 @@ async function list(ctx, signal) {
   if (r.ok !== false) return r;
   if (r.status) console.warn(`studio-ui: apps read failed (${r.status})`);
   return { ...r, apps: [], why: LOAD_FAILED, failed: true };
+}
+/** The apps this Studio ships that are off and not already listed: [{ id, name }]. Any failed read is none (the place stays as it was). */
+async function offApps(ctx, signal, apps) {
+  const r = await Promise.resolve(ctx.api("/api/studio/apps/shipped", { signal })).catch(() => null);
+  if (!r || r.ok === false || !Array.isArray(r.apps)) return [];
+  const listed = new Set((apps ?? []).map((a) => a.id));
+  return r.apps.filter((a) => a && typeof a.id === "string" && a.on !== true && !listed.has(a.id)).map((a) => ({ id: a.id, name: typeof a.name === "string" && a.name ? a.name : a.id }));
+}
+/** How long Turn on waits for Studio to come back from its restart with the app listed: a read every pollMs, for up to limitMs. */
+export const TURN_ON = { pollMs: 2000, limitMs: 120_000, finalMs: 10_000, answerMs: 30_000 };
+/** p's answer, or null if it hasn't come within ms (a stalled read never holds the wait). */
+const within = (/** @type {any} */ p, /** @type {number} */ ms) => Promise.race([Promise.resolve(p).catch(() => null), new Promise((resolve) => setTimeout(() => resolve(null), Math.max(0, ms)))]);
+/** Off apps, each with Turn on, drawn into `slot` and redrawn as each one turns on. On, an app opens here (`open`); not yet reported,
+ *  the rail is refreshed and it says so; failed or refused, it says why beside the app. While one turns on its button is aria-disabled
+ *  (not disabled, so the focus a person put there stays). */
+function offSection(slot, off, ctx, signal, { heading = true, open = (/** @type {string} */ id) => ctx.go(ctx.href({ app: id })) } = {}) {
+  /** @type {Map<string, { busy?: boolean, msg?: string, done?: boolean }>} */ const st = new Map();
+  const turn = async (/** @type {{ id: string, name: string }} */ a) => {
+    const s = st.get(a.id) ?? {}; if (s.busy || s.done) return;
+    // A direct link's initial "is off" read is no longer current once a turn-on begins. Its result is reported beside the button.
+    slot.parentElement?.querySelector("[data-app-off-intro]")?.remove();
+    st.set(a.id, { busy: true }); draw();
+    // The ask itself is bounded too (CodeRabbit round 2 on #5681): no answer in TURN_ON.answerMs means the turn-on may be under way, so it
+    // waits for Apps to list the app, as for an answer lost on the way, rather than staying on "Turning on…".
+    const r = await Promise.race([Promise.resolve(ctx.api("/api/studio/apps/turn-on", { method: "POST", body: { id: a.id } })).catch(() => null),
+      new Promise((resolve) => setTimeout(() => resolve({ state: "unknown" }), TURN_ON.answerMs))]);
+    if (signal.aborted) return;
+    const name = typeof r?.name === "string" && r.name ? r.name : a.name;
+    if (r?.state === "active") { st.set(a.id, { done: true }); ctx.refreshSidebar?.(); open(a.id); return; }
+    // Restarting, or an answer lost on the way (this machine stopped answering, a gateway in front of it lost it, or Core's answer to this
+    // Studio was lost): the turn-on may be under way, so wait for Apps to list it.
+    // So is a success with no state the page knows: the host answered, but the browser couldn't read its body (api gives a bare { ok: true }),
+    // so whether Core turned it on isn't known (CodeRabbit on #5681).
+    const unreadOk = !!r && r.ok !== false && !["active", "restarting", "unknown", "failed", "pending"].includes(r.state);
+    if (r?.state === "restarting" || r?.state === "unknown" || unreadOk || (r?.ok === false && (r?.status === 0 || r?.unreached === true))) {
+      // Core restarts the Studio with the app on (an app that brings a provider only starts with the Studio). Reads fail while it's down;
+      // once Apps lists the app, it opens.
+      st.set(a.id, { busy: true, msg: AWORDS.restarting(name) }); draw();
+      // One wall-clock deadline for the whole wait, reads included: a read that stalls is given up when time runs out.
+      const deadline = Date.now() + TURN_ON.limitMs;
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, Math.min(TURN_ON.pollMs, Math.max(0, deadline - Date.now())))); if (signal.aborted) return;
+        const now = await within(ctx.api("/api/studio/apps"), deadline - Date.now()); if (signal.aborted) return;
+        if (Array.isArray(now?.apps) && now.apps.some((/** @type {any} */ x) => x?.id === a.id)) { st.set(a.id, { done: true }); ctx.refreshSidebar?.(); open(a.id); return; }
+      }
+      // The wait ended without Apps listing it. Say it's on only if Core's list says so: a turn-on that failed after its answer wrote nothing,
+      // so then Turn on comes back.
+      const shipped = await within(ctx.api("/api/studio/apps/shipped"), TURN_ON.finalMs); if (signal.aborted) return;
+      const on = shipped?.ok !== false && Array.isArray(shipped?.apps) ? shipped.apps.find((/** @type {any} */ x) => x?.id === a.id)?.on : undefined;
+      st.set(a.id, on === true ? { done: true, msg: AWORDS.notListed(name) } : { msg: on === false ? AWORDS.notTurnedOn(name) : AWORDS.turnUnchecked(name) }); ctx.refreshSidebar?.(); draw(); return;
+    }
+    if (r?.state === "failed") st.set(a.id, { done: true, msg: AWORDS.turnedFailed(name, typeof r.error === "string" && r.error ? r.error : "the Studio gave no reason") });
+    else if (r?.state === "pending") { st.set(a.id, { done: true, msg: AWORDS.turnedPending(name) }); ctx.refreshSidebar?.(); }
+    else st.set(a.id, { msg: typeof r?.why === "string" && r.why ? r.why : AWORDS.turnUnknown });
+    draw();
+  };
+  const row = (/** @type {{ id: string, name: string }} */ a) => { const s = st.get(a.id) ?? {};
+    return html`<li class="ap-offrow" data-app-off=${a.id}><span class="ap-offname">${a.name}</span>${s.done ? nothing : html`<button class="or-btn small" type="button" data-turn-on=${a.id} aria-disabled=${s.busy ? "true" : nothing} @click=${() => turn(a)}>${s.busy ? AWORDS.turningOn : AWORDS.turnOn}</button>`}<span class="ap-msg" role="status">${s.msg ?? ""}</span></li>`; };
+  const draw = () => { if (!signal.aborted) show(slot, html`${heading ? html`<div class="v2-sec"><h2 class="v2-sech"><b>${AWORDS.offTitle}</b></h2></div><p class="v2-sub">${AWORDS.offLede}</p>` : nothing}<ul class="ap-offlist">${repeat(off, (a) => a.id, row)}</ul>`); };
+  draw();
 }
 // An app's mark: its app.json "icon" (a kit registry name) as <or-icon>; otherwise its older Unicode "glyph"; otherwise nothing. An icon name
 // the registry doesn't know falls back to the glyph, so nothing is ever blank by mistake. The card draws it larger (size).
@@ -174,7 +247,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const archived = apps.filter((a) => a.archived);
     // Who builds a new app, in the person's words: a kernel seat by its KERNEL-WORDS name ("your Operator", not
     // "ask operator-agent"), else the lead's short name.
-    const lead = ctx.lead ? (/@kernel$/.test(ctx.lead) ? `your ${(([p]) => p[0].toUpperCase() + p.slice(1))(short(ctx.lead).split("-"))}` : short(ctx.lead)) : "";
+    const lead = ctx.lead ? ((k) => (k ? `your ${k}` : short(ctx.lead)))(kernelNameOf(ctx.lead)) : "";
     // The board's "/" shows in the field (its .or-key hint); the shell's one installSearchKey (kit 1.13.0) moves focus there.
     const draw = () => {
       if (signal.aborted) return;
@@ -206,11 +279,26 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const { apps, why, archive, failed } = await list(ctx, signal); if (signal.aborted) return;
     if (failed) { fresh(el, html`<div class="v2-page ap-page">${head}<p class="v2-sub">${LOAD_FAILED}</p><button class="or-btn small ap-again" type="button" data-apps-again="1">Check again</button></div>`); /** @type {HTMLButtonElement} */ (el.querySelector("[data-apps-again]")).onclick = () => ctx.go(location.pathname + location.search, { replace: true }); return; }
     // The place: every live app as a card.
-    if (!route.app) { fresh(el, apps.length ? placeTpl({ apps, href: (key) => ctx.href({ app: key }), aboutHref: (a) => ctx.href({ app: "", peek: { kind: "app-about", ref: a.id } }) }) : html`<div class="v2-page ap-page">${head}${emptyTpl(ctx)}</div>`); return; }
+    if (!route.app) {
+      fresh(el, apps.length ? placeTpl({ apps, href: (key) => ctx.href({ app: key }), aboutHref: (a) => ctx.href({ app: "", peek: { kind: "app-about", ref: a.id } }) }) : html`<div class="v2-page ap-page">${head}${emptyTpl(ctx)}</div>`);
+      // Then the apps this Studio ships that are off, under the cards (drawn once read, so the cards never wait on it).
+      const off = await offApps(ctx, signal, apps); if (signal.aborted || !off.length) return;
+      const slot = document.createElement("section"); slot.className = "v2-section ap-offsec"; slot.dataset.appsOff = "";
+      el.querySelector(".ap-page")?.append(slot); offSection(slot, off, ctx, signal);
+      return;
+    }
     const returning = mark === route.app;
     const a = appFor(apps, route.app, { returning });
     if (a && keyOf(a, apps) !== route.app) { ctx.go(ctx.href({ app: keyOf(a, apps) }), { replace: true }); return; }   // its own address
-    if (!a) { fresh(el, html`<div class="v2-page ap-page">${head}<p class="v2-sub">${why || AWORDS.gone}</p></div>`); return; }
+    if (!a) {
+      // A link to an app this Studio ships but has off (an agent's "open Observatory"): say so, with Turn on, which opens it here.
+      const off = (await offApps(ctx, signal, apps)).find((x) => x.id === route.app); if (signal.aborted) return;
+      fresh(el, html`<div class="v2-page ap-page">${head}<p class="v2-sub" data-app-off-intro>${off ? AWORDS.offHere(off.name) : why || AWORDS.gone}</p>${off ? html`<div class="ap-offsec" data-apps-off></div>` : nothing}</div>`);
+      const slot = off ? el.querySelector("[data-apps-off]") : null;
+      // Turned on, it opens at the link's own place: the page's #… (an app's deep link, /apps/herdr#rig=pm&seat=build) goes with it.
+      if (off && slot) offSection(/** @type {HTMLElement} */ (slot), [off], ctx, signal, { heading: false, open: (id) => ctx.go(ctx.href({ app: id }) + (typeof location === "object" ? location.hash : ""), { replace: true }) });
+      return;
+    }
     // A project app on its own origin can't finish its sign-in inside the frame (a blank frame used to show until
     // 'Sign in to …' was clicked). As the SDK shell does (shell.html projectAuth), the first open in this tab makes the round trip
     // at top level by itself, once per app per tab, and comes back here signed in. No sessionStorage: no automatic trip. Only where navigation

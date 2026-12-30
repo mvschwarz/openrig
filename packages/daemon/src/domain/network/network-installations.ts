@@ -15,6 +15,7 @@ import { dirname, join } from "node:path";
 import { displayLine, displayText } from "../text-cut.js";
 import { resolveRigRepresentativeNodeId } from "../queue-owner.js";
 import { bindingMember, bindingSeat, NetworkBindingError, readPrivateToken, writePrivateToken, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
+import { hubDeadline } from "./hub-deadline.js";
 
 /** The account's network an enrollment belongs to: its id (the key), its handle (the network's address) and its label
  *  (the person's renamable name for it). Null until an answer from the account names it. */
@@ -1359,6 +1360,18 @@ export class NetworkInstallationStore {
     extraHeaders: Record<string, string> = {}): Promise<{ status: number; body: unknown; retryAfterSeconds: number | null }> {
     const left = until - Date.now();
     if (left <= 0) throw new NotSent("account_unavailable", `The account at ${site} wasn't reached in time: this command's time with the account ran out.`, 503);
+    // Counted on the wall clock too, so a machine suspended under the call ends it on resume (hub-deadline.ts). It bounds the
+    // answer's body as well, so it ends once that is read.
+    const deadline = hubDeadline(left);
+    try {
+      return await this.callWithin(site, method, path, key, payload, extraHeaders, deadline.signal);
+    } finally {
+      deadline.end();
+    }
+  }
+
+  private async callWithin(site: string, method: string, path: string, key: string | null, payload: unknown,
+    extraHeaders: Record<string, string>, signal: AbortSignal): Promise<{ status: number; body: unknown; retryAfterSeconds: number | null }> {
     let res;
     try {
       // The key goes only to the site the person enrolled at: a redirect isn't followed with it, and a stalled call ends.
@@ -1367,7 +1380,7 @@ export class NetworkInstallationStore {
         headers: { "Content-Type": "application/json", ...extraHeaders, ...(key ? { Authorization: `Bearer ${key}` } : {}) },
         ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
         redirect: "error",
-        signal: AbortSignal.timeout(left),
+        signal,
       });
     } catch (error) {
       const cause = (error as { cause?: { message?: unknown } }).cause?.message;
@@ -1377,7 +1390,11 @@ export class NetworkInstallationStore {
       throw new NetworkBindingError("account_unavailable", `The account at ${site} couldn't be reached: ${(error as Error).message.slice(0, 200)}.`, 503);
     }
     let body: unknown = null;
-    try { body = await res.json(); } catch { /* no JSON body */ }
+    try { body = await res.json(); } catch (error) {
+      // Cut off by the deadline mid-answer: the account may have acted, so it's unreachable (its outcome unknown), not an
+      // answer without a body. A body that just isn't JSON is read as none, as before.
+      if (signal.aborted) throw new NetworkBindingError("account_unavailable", `The account at ${site} stopped answering before its answer was read: ${(error as Error).message.slice(0, 200)}.`, 503);
+    }
     // Whole seconds only; an HTTP date or anything else reads as no hint.
     const retryAfter = res.headers?.get("retry-after")?.trim() ?? "";
     return { status: res.status, body, retryAfterSeconds: /^\d{1,6}$/.test(retryAfter) ? Number(retryAfter) : null };

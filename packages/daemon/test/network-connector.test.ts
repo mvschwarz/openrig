@@ -5,9 +5,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { readdirSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { PodRepository } from "../src/domain/pod-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -18,7 +18,7 @@ import { makeQueuePorts } from "../src/domain/gateway/slack/queue-access.js";
 import { makeHumanReplyResolver } from "../src/domain/gateway/slack/slack-subsystem.js";
 import { MissionControlWriteContract } from "../src/domain/mission-control/mission-control-write-contract.js";
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
-import { eraseQueue } from "../src/domain/queue-erasure.js";
+import { eraseQueue, clearOrphanedRequestChoices } from "../src/domain/queue-erasure.js";
 import { HELD_QUOTA_COUNT, OutboxHandler } from "../src/domain/outbox-handler.js";
 import { memberKey, NetworkBindingStore, networkCredentialFile, readNetworkCredential } from "../src/domain/network/network-bindings.js";
 import { NetworkInstallationStore, type AccountFetch } from "../src/domain/network/network-installations.js";
@@ -27,7 +27,7 @@ import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamable
 import { connectMcpHub, HubError, hubAttachments, hubFailure, parseHubToolResult, readHubPolicy, type HubAttachment, type HubCloseResult, type HubConnect, type HubItem, type HubSession } from "../src/domain/network/hub-client.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { networkRoutes } from "../src/routes/network.js";
-import { carryHeldBinding, checkNetworkInbound, NetworkConnectorService, networkBindingsReadyAfter, networkClosedElsewhere, networkLocalItemId, runNetworkBindingPass, type NetworkConnectorDeps } from "../src/domain/network/network-connector.js";
+import { carryHeldBinding, checkNetworkInbound, NetworkConnectorService, networkBindingsReadyAfter, networkClosedElsewhere, networkLocalItemId, runNetworkBindingPass, NOT_WOKEN_NOTE, type NetworkConnectorDeps } from "../src/domain/network/network-connector.js";
 import { listNetworkPeers, networkHubRequestId, networkRequestBlocker, noteEndedBindingRequests, originateNetworkRequest } from "../src/domain/network/network-requests.js";
 import { currentNetworkInstructions, GUIDANCE_RECHECK_MS, NETWORK_INSTRUCTIONS_TAG, networkInstructionsKey, networkInstructionsState } from "../src/domain/network/network-instructions.js";
 import { hostedMembersAt, hostedWakeFor, isHostedMemberAt } from "../src/domain/rosters.js";
@@ -57,6 +57,10 @@ class FakeHub {
   down = false;
   settingUp = false;
   requesterQuestions = false;
+  /** The hub takes questions with choices (rig_queue_create's humanQuestions). */
+  askPersonOffered = false;
+  /** Each person question's create input, as it was sent. */
+  readonly personAsks: Array<{ qitemId: string; humanQuestions?: unknown; tags?: unknown }> = [];
   readonly beforeBlocks = new Map<string, string>();
   /** The next claim or close of these ids takes effect, then its answer is lost. */
   readonly loseClaimAnswer = new Set<string>();
@@ -69,6 +73,8 @@ class FakeHub {
   duringShow: ((id: string) => void | Promise<void>) | null = null;
   /** Runs while a claim is waiting on the hub, before it takes effect; the claim waits for what it returns. */
   duringClaim: ((id: string) => void | Promise<void>) | null = null;
+  /** Runs on each capability question, before it's answered: a test changes the world between a check and the create. */
+  duringOffers: (() => void) | null = null;
   /** Runs right after a create stores a new item, before it answers. */
   afterCreate: ((id: string) => void) | null = null;
   /** A create the hub refuses before writing anything (a requester question while one is open, say). */
@@ -108,12 +114,30 @@ class FakeHub {
   /** A hub whose rig_queue_update declares attachments: it keeps one file with an answer, as the network hub does (images
    *  by their first bytes, up to 2 MiB, the same bytes on the same item as one file), after the close itself lands. */
   takesFiles = false;
+  /** A hub whose rig_queue_create lists attachments (one file with a request), as the network hub does since files across providers. */
+  createTakesFiles = true;
   /** The files kept with each item, as rig_queue_show lists them, with their bytes. */
   readonly files = new Map<string, Array<HubAttachment & { data: Buffer }>>();
   /** What each close sent as files, by item. */
   readonly closeFiles = new Map<string, Array<{ name: string; data: string }> | undefined>();
   /** A file this hub refuses whatever it is, with this code and these words. */
   refuseFile: { code: string; message: string } | null = null;
+  /** A hub that hands out an item's files one by one (rig_queue_show offers fileId), as the network hub does since slice 04. */
+  handsOutFiles = false;
+  /** Each file read whole, by item and file id; and files whose bytes come back other than listed. */
+  readonly fileReads: Array<[string, string]> = [];
+  readonly damagedFiles = new Set<string>();
+  /** The next read of these files finds the hub unavailable; later reads answer. */
+  readonly unavailableFileOnce = new Set<string>();
+  /** What each create sent as files, by item. */
+  readonly createFiles = new Map<string, Array<{ name: string; data: string }>>();
+  /** Put a file on an item, as its asker or its answer sent it. */
+  attach(id: string, name: string, data: Buffer | string, mimeType = "text/plain", side?: "request" | "answer"): HubAttachment {
+    const bytes = Buffer.from(data), sha256 = createHash("sha256").update(bytes).digest("hex");
+    const record = { id: `att-${sha256.slice(0, 16)}`, name, mimeType, size: bytes.length, sha256, ...(side ? { side } : {}) };
+    this.files.set(id, [...(this.files.get(id) ?? []), { ...record, data: bytes }]);
+    return record;
+  }
 
   private keepFiles(id: string, sent: Array<{ name: string; data: string }>): HubCloseResult {
     const result: HubCloseResult = { attachments: [], attachmentsRefused: [] };
@@ -164,7 +188,16 @@ class FakeHub {
     };
     const session: HubSession = {
       listOwned: async (state, limit) => [...this.items.values()].filter((i) => this.listed(i) && i.state === state).slice(0, limit)
-        .map(({ notes: _notes, ...item }) => ({ ...item, body: null })),
+        .map(({ notes: _notes, ...item }) => ({ ...item, body: null, ...(this.files.get(item.qitemId)?.length ? { fileCount: this.files.get(item.qitemId)!.length } : {}) })),
+      file: async (id, fileId) => {
+        get(id);
+        this.fileReads.push([id, fileId]);
+        const f = this.files.get(id)?.find((x) => x.id === fileId);
+        if (!f) throw new HubError("refused", `${fileId} isn't a file of this request.`, "file_not_found");
+        if (this.unavailableFileOnce.delete(fileId)) throw new HubError("unavailable", "The hub couldn't be reached: socket hang up");
+        const data = this.damagedFiles.has(fileId) ? Buffer.concat([f.data, Buffer.from("!")]) : f.data;
+        return { id: f.id, name: f.name, mimeType: f.mimeType, size: data.length, sha256: f.sha256, data: data.toString("base64") };
+      },
       claim: async (id) => {
         await this.duringClaim?.(id);
         const item = get(id);
@@ -185,6 +218,12 @@ class FakeHub {
       note: async (id, note) => {
         if (this.failNote.delete(id)) throw new HubError("unavailable", "The hub couldn't be reached: socket hang up");
         get(id).notes.push(note);
+      },
+      release: async (id, note) => {
+        const item = get(id);
+        // As the hub's own update does: no check on who holds it; the state moves, and the claim's fields stay as they were.
+        item.state = "pending";
+        item.notes.push(note);
       },
       block: async (id, blockedOn) => {
         const item = get(id);
@@ -221,6 +260,21 @@ class FakeHub {
       // (by connection) returns the stored item (with a warning when the body differs), other parties are refused, and an
       // unknown agent is refused.
       create: async (input) => {
+        // A request to the participant's own person (askPerson): no destination; the hub routes it to that person's seat.
+        if (input.askPerson) {
+          this.creates++;
+          this.createDestinations.push(undefined);
+          this.personAsks.push({ qitemId: input.qitemId, humanQuestions: input.humanQuestions, tags: input.tags });
+          const refused = this.refuseCreate?.(input);
+          if (refused) throw refused;
+          const held = this.items.get(input.qitemId);
+          if (held) { const { notes: _n, ...stored } = held; return { ...stored }; }
+          this.items.set(input.qitemId, { qitemId: input.qitemId, sourceSession: this.self.address, sourceConnection: this.self.connection, state: "pending",
+            body: input.body, summary: input.summary ?? null, resolution: null, closureReason: null, notes: [], requesterOf: null,
+            destinationSession: "owner-person", destinationConnection: "con_owner-person", claimedByConnection: null });
+          const { notes: _c, ...created } = this.items.get(input.qitemId)!;
+          return { ...created };
+        }
         const requester = input.requesterOf ? get(input.requesterOf) : null;
         const destination = requester ? requester.sourceSession : input.destination!;
         this.noteIssued();
@@ -249,11 +303,17 @@ class FakeHub {
         this.afterCreate?.(input.qitemId);
         if (this.loseCreateAnswer.delete(input.qitemId)) throw new HubError("unavailable", "The hub couldn't be reached: socket hang up");
         const { notes: _createdNotes, ...created } = this.items.get(input.qitemId)!;
-        return { ...created };
+        if (!input.attachments?.length) return { ...created };
+        // A create keeps its file and says so as the hub's file outcome does: the kept one by its id (no sha256).
+        this.createFiles.set(input.qitemId, input.attachments);
+        const kept = input.attachments.map((f) => this.attach(input.qitemId, f.name, Buffer.from(f.data, "base64"), "application/pdf", "request"));
+        return { ...created, attachments: kept.map((k) => ({ ...k, sha256: "" })), attachmentsRefused: [] };
       },
-      offers: async (_tool, property) => {
+      offers: async (tool, property) => {
+        this.duringOffers?.();
         if (this.failToolList) throw new HubError("unavailable", "The hub couldn't be reached: tools/list failed");
-        return property === undefined || (property === "requesterOf" && this.requesterQuestions) || (property === "attachments" && this.takesFiles);
+        return property === undefined || (property === "requesterOf" && this.requesterQuestions) || (property === "attachments" && (tool === "rig_queue_create" ? this.createTakesFiles : this.takesFiles))
+          || (property === "fileId" && this.handsOutFiles) || (property === "humanQuestions" && this.askPersonOffered);
       },
       ...(this.guidance !== undefined || this.guidanceFails || this.guidanceHangs ? { policy: async () => {
         this.policyCalls++;
@@ -359,6 +419,130 @@ describe("network connector", () => {
     expect(work.next[0]).not.toHaveProperty("openrigNotice");
   });
 
+  // A seat whose agent had exited (its Claude Code stopped at a first-run prompt): the connector took its person's request and the
+  // hub read it as work in progress at once, while the seat's wake was refused ("The bound foreground is an idle shell with no
+  // receiving child. No text was sent."). A take whose wake was refused is given back.
+  const refusingRepo = () => {
+    // A seat with its pane, so the wake reaches the transport and the transport refuses.
+    const node = db.prepare("SELECT node_id FROM sessions WHERE session_name = 'dev-impl@lab'").get() as { node_id: string };
+    db.prepare("INSERT INTO bindings (id, node_id, tmux_session, tmux_pane) VALUES ('b-impl', ?, 'dev-impl@lab', '%1')").run(node.node_id);
+    const refuse = { send: async () => ({ ok: false, sent: false, inputPhase: "not_reached" as const,
+      error: "Refused: The bound foreground is an idle shell with no receiving child. No text was sent." }) };
+    repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: humanEntities }),
+      resolveOccupantGeneration: (session) => occupants.get(session) ?? null, transport: refuse });
+    deps = { ...deps, queueRepo: repo };
+  };
+  it("a take whose wake is refused is given back: the hub reads it waiting, once, until the seat takes it here", async () => {
+    refusingRepo();
+    const b = bind();
+    hub.add("hub-dead");
+    await pass(b.id);
+    const [local] = runs("hub-dead");
+    expect(local!.lastNudgeResult).toBe("failed:Refused: The bound foreground is an idle shell with no receiving child. No text was sent.");
+    const item = hub.items.get("hub-dead")!;
+    expect(item.state, "never read as work in progress while nobody has it").toBe("pending");
+    expect(item.notes).toEqual([NOT_WOKEN_NOTE]);
+    // The next pass doesn't take it again or say it twice.
+    await pass(b.id);
+    expect([item.state, item.notes.filter((n) => n === NOT_WOKEN_NOTE).length]).toEqual(["pending", 1]);
+    expect(runs("hub-dead")).toHaveLength(1);
+    // The seat is back and takes it here: the connector claims it again, and the requester reads it picked up.
+    repo.claim({ qitemId: local!.qitemId, destinationSession: "dev-impl@lab" });
+    await pass(b.id);
+    expect(item.state).toBe("in-progress");
+    expect(item.notes.some((n) => n.startsWith("Picked up by the local seat at "))).toBe(true);
+  });
+  it("a take given back that someone else on the network takes or closes meanwhile stands down here, so the seat never does it too", async () => {
+    refusingRepo();
+    const b = bind();
+    hub.add("hub-dead2");
+    await pass(b.id);
+    Object.assign(hub.items.get("hub-dead2")!, { state: "in-progress", claimedByConnection: "con_someone_else" });
+    await pass(b.id);
+    const [local] = runs("hub-dead2");
+    expect([local!.state, local!.closureReason]).toEqual(["done", "canceled"]);
+    expect(networkClosedElsewhere(db, b.id).map((r) => r.hubItem)).toEqual(["hub-dead2"]);
+    expect(hub.items.get("hub-dead2")!.claimedByConnection, "the other holder keeps it").toBe("con_someone_else");
+  });
+  it("a take given back is acted on only by the hub's positive word: no holder named is left, a state it doesn't know is left", async () => {
+    refusingRepo();
+    const b = bind();
+    hub.add("hub-dead3");
+    await pass(b.id);
+    const item = hub.items.get("hub-dead3")!;
+    // Claimed again with no holder named: neither proof that someone else has it, nor that this connector does.
+    Object.assign(item, { state: "in-progress", claimedByConnection: null });
+    await pass(b.id);
+    const [local] = runs("hub-dead3");
+    expect([local!.state, item.state], "not cancelled, and not given back").toEqual(["pending", "in-progress"]);
+    expect(item.notes.filter((n) => n === NOT_WOKEN_NOTE)).toHaveLength(1);
+    // The seat takes it here meanwhile: still unknown, so no pickup is said and the receipt stays given back.
+    repo.claim({ qitemId: local!.qitemId, destinationSession: "dev-impl@lab" });
+    await pass(b.id);
+    expect(item.notes.some((n) => n.startsWith("Picked up by the local seat at ")), "never reported as ours on no evidence").toBe(false);
+    expect((db.prepare("SELECT outcome FROM network_receipts WHERE local_qitem_id = ?").get(local!.qitemId) as { outcome: string }).outcome).toBe("given_back");
+    expect(runs("hub-dead3")[0]!.state).toBe("in-progress");
+    // A state this connector doesn't know: nothing is done on it, and the receipt stays open.
+    Object.assign(item, { state: "reviewing" });
+    await pass(b.id);
+    expect([runs("hub-dead3")[0]!.state, item.state], "the seat's claim stands; the hub item is left").toEqual(["in-progress", "reviewing"]);
+    expect(networkClosedElsewhere(db, b.id)).toEqual([]);
+  });
+  it("takes given back never hide the work behind them: a later request is still taken while 25 wait first in the list", async () => {
+    refusingRepo();
+    const b = bind();
+    for (let i = 0; i < 25; i++) hub.add(`hub-wait-${i}`);
+    await pass(b.id);
+    expect([...hub.items.values()].filter((i) => i.state === "pending")).toHaveLength(25);
+    hub.add("hub-later");
+    await pass(b.id);
+    expect(runs("hub-later"), "reached past the 25 given back").toHaveLength(1);
+    // The 25 aren't taken again.
+    for (let i = 0; i < 25; i++) expect(runs(`hub-wait-${i}`)).toHaveLength(1);
+  });
+  it("201 requests, 200 given back: the next pass still reaches the 201st (the depth comes from this binding's receipts)", async () => {
+    refusingRepo();
+    const b = bind();
+    for (let i = 0; i < 201; i++) hub.add(`hub-many-${i}`);
+    await pass(b.id);
+    const given = [...hub.items.values()].filter((i) => i.notes.includes(NOT_WOKEN_NOTE)).length;
+    expect(given, "the first pass takes its bound, and gives each back").toBe(200);
+    expect(runs("hub-many-200")).toHaveLength(0);
+    await pass(b.id);
+    expect(runs("hub-many-200"), "reached behind the 200").toHaveLength(1);
+    for (let i = 0; i < 200; i++) expect(runs(`hub-many-${i}`)).toHaveLength(1);
+  }, 60_000);
+  it("a take given back that someone else claims, then the seat takes here, stands down: no pickup is said for it", async () => {
+    refusingRepo();
+    const b = bind();
+    hub.add("hub-dead4");
+    await pass(b.id);
+    const item = hub.items.get("hub-dead4")!;
+    Object.assign(item, { state: "in-progress", claimedByConnection: "con_someone_else" });
+    const [local] = runs("hub-dead4");
+    repo.claim({ qitemId: local!.qitemId, destinationSession: "dev-impl@lab" });
+    await pass(b.id);
+    expect([runs("hub-dead4")[0]!.state, runs("hub-dead4")[0]!.closureReason]).toEqual(["done", "canceled"]);
+    expect(item.notes.some((n) => n.startsWith("Picked up by the local seat at ")), "no pickup on another's item").toBe(false);
+    expect(item.claimedByConnection).toBe("con_someone_else");
+  });
+  it("a refused-wake take the seat claims while the hub answers isn't given back: its pickup is reported", async () => {
+    refusingRepo();
+    const b = bind();
+    hub.add("hub-dead5");
+    // The take, then the seat's own claim lands during reportBack's read of the hub item.
+    hub.duringShow = (id) => {
+      const [local] = runs(id);
+      if (local && !local.claimedAt) repo.claim({ qitemId: local.qitemId, destinationSession: "dev-impl@lab" });
+    };
+    await pass(b.id);
+    hub.duringShow = null;
+    const item = hub.items.get("hub-dead5")!;
+    expect(item.state).toBe("in-progress");
+    expect(item.notes).not.toContain(NOT_WOKEN_NOTE);
+    expect(item.notes.some((n) => n.startsWith("Picked up by the local seat at "))).toBe(true);
+  });
+
   it("takes a hub item into the bound seat once, says where it came from first, then carries pickup and the result back in order", async () => {
     const b = bind();
     hub.add("hub-1");
@@ -381,7 +565,7 @@ describe("network connector", () => {
     expect(after).toEqual([
       "The requester gets back only this item's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. The connector does not copy other notes, unrelated items or files to the hub.",
       `Put in your answer only what this network's standing instructions allow: rig queue show ${instructions} reads them.`,
-      `Answer by closing this item with your result: rig queue update ${local!.qitemId} --state done --closure-reason no-follow-on --resolution "<your answer>".`,
+      `Answer by closing this item with your result: write it to a file (not through a shell), then run rig queue update ${local!.qitemId} --state done --closure-reason no-follow-on --resolution-file <that file>. The file is read as written, so nothing in your answer is run or changed. If that rig has no --resolution-file, put the answer in single quotes after --resolution instead, writing each ' in it as '\\''.`,
       "This request comes from inside your network: your own team asked for it. Do it as you would a request from your own person, within those standing instructions.",
       `If you need a decision or an OK before you act (a commit, a change outside what was asked, anything you'd ask your person about), ask the requester: rig network request --requester-of ${local!.qitemId} --id <question-id> --body-file <question-file>. Its person answers there; on a supporting hub this keeps this same work blocked on the question receipt. Never ask only in your own pane or a private note: nobody on the network sees those. An unsupported hub writes no question or wait; keep the work open and report that limit. Never substitute your own answer for the person's decision.`,
       "OpenRig returns the resolution to the hub item.",
@@ -447,7 +631,7 @@ describe("network connector", () => {
       const [local] = runs("hub-f1");
       const after = local!.body!.split("\n---\n")[1]!.split("\n");
       expect(after[0]).toBe("The requester gets back only this item's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known), your answer (the resolution you close it with, or without one, your own note on the close) and the one file your close names, if it names one (if it can't go, the requester reads its name and why). The connector does not copy other notes, unrelated items or other files to the hub.");
-      expect(after[3]).toBe("To send an image with your answer (PNG, JPEG, GIF or WebP, up to 2 MiB), add --evidence-ref <its absolute path> to that close. The file must be inside one of this OpenRig's shared roots (rig config get files.allowlist); copy it into one first if it isn't. OpenRig sends only a file the close itself names: evidence you set earlier (on a wait for your person, say) doesn't go unless you name it again on the close. It notes on this item whether the file went; when it doesn't, the requester reads why, with the file's name only.");
+      expect(after[3]).toBe("To send a file with your answer (a picture (PNG, JPEG, GIF or WebP), a PDF, a text file (CSV, TSV, TXT, MD or JSON) or a sound (WAV, MP3 or M4A), up to 2 MiB), add --evidence-ref <its absolute path> to that close. The file must be inside one of this OpenRig's shared roots (rig config get files.allowlist); copy it into one first if it isn't. OpenRig sends only a file the close itself names: evidence you set earlier (on a wait for your person, say) doesn't go unless you name it again on the close. It notes on this item whether the file went; when it doesn't, the requester reads why, with the file's name only.");
       // Another image beside it, which the close doesn't name, never goes.
       png(root, "other.png");
       const chart = png(root, "chart.png", 300);
@@ -480,8 +664,9 @@ describe("network connector", () => {
           "secret.png didn't go: it isn't in a folder shared on host-1a2b3c4d. The answer went without it."],
         ["hub-g2", (png(outside, "private.png"), join(root, "dir", "out", "private.png")), "The answer went without private.png: it isn't inside one of this OpenRig's shared roots (rig config get files.allowlist lists them).",
           "private.png didn't go: it isn't in a folder shared on host-1a2b3c4d. The answer went without it."],
-        ["hub-g3", (writeFileSync(join(root, "PROOF.md"), "# proof"), join(root, "PROOF.md")), "The answer went without PROOF.md: only a PNG, JPEG, GIF or WebP image can go with an answer.",
-          "PROOF.md didn't go: only PNG, JPEG, GIF and WebP images can travel with an answer. The answer went without it."],
+        // A kind the network doesn't keep (a Word document); a Markdown file, a PDF or a CSV now goes.
+        ["hub-g3", (writeFileSync(join(root, "PROOF.docx"), "# proof"), join(root, "PROOF.docx")), "The answer went without PROOF.docx: only a picture (PNG, JPEG, GIF or WebP), a PDF, a text file (CSV, TSV, TXT, MD or JSON) or a sound (WAV, MP3 or M4A) can go with an answer.",
+          "PROOF.docx didn't go: only a picture (PNG, JPEG, GIF or WebP), a PDF, a text file (CSV, TSV, TXT, MD or JSON) or a sound (WAV, MP3 or M4A) can travel with an answer. The answer went without it."],
         ["hub-g4", png(root, "big.png", 2 * 1024 * 1024 + 1), `The answer went without big.png: ${2 * 1024 * 1024 + 1} bytes is over the ${2 * 1024 * 1024}-byte attachment cap.`,
           "big.png didn't go: it's 2.1 MB, and a file can travel with an answer up to 2 MB. The answer went without it."],
         ["hub-g5", join(root, "missing.png"), "The answer went without missing.png: it's missing or can't be read.",
@@ -653,17 +838,18 @@ describe("network connector", () => {
         await pass(b.id);
         expect(hub.items.get("hub-s1")).toMatchObject({ state: "done" });
         expect(hub.closeFiles.get("hub-s1")).toBeUndefined();
-        expect(lastNote(local)!.transitionNote).toBe("The answer went without chart.png: it isn't inside one of this OpenRig's shared roots (rig config get files.allowlist lists them).");
+        // It is in a shared root, just not one the writer's grant names: said so, not as outside every root.
+        expect(lastNote(local)!.transitionNote).toBe("The answer went without chart.png: it isn't inside a shared root this caller's grant may read (workspace).");
         expect(hub.items.get("hub-s1")!.resolution).toBe("The chart is attached.\n\nchart.png didn't go: it isn't in a folder shared on host-1a2b3c4d. The answer went without it.");
       } finally {
         rmSync(other, { recursive: true, force: true });
       }
     });
 
-    it("on a hub that doesn't take files, evidence that couldn't go anyway (a document, a link) gets no note, here or on the hub", async () => {
+    it("on a hub that doesn't take files, evidence that couldn't go anyway (a kind the network doesn't keep, a link) gets no note, here or on the hub", async () => {
       const b = bind();
-      writeFileSync(join(root, "PROOF.md"), "# proof");
-      const doc = await answer(b.id, "hub-n1", join(root, "PROOF.md"));
+      writeFileSync(join(root, "PROOF.docx"), "# proof");
+      const doc = await answer(b.id, "hub-n1", join(root, "PROOF.docx"));
       const link = await answer(b.id, "hub-n2", "https://example.com/report");
       await pass(b.id);
       for (const id of [doc, link]) {
@@ -796,7 +982,7 @@ describe("network connector", () => {
       await pass(b.id);
       // Red before: the trimmed path named chart.png, which went.
       expect(hub.closeFiles.get("hub-p1")).toBeUndefined();
-      expect(lastNote(local)!.transitionNote).toBe("The answer went without chart.png : only a PNG, JPEG, GIF or WebP image can go with an answer.");
+      expect(lastNote(local)!.transitionNote).toBe("The answer went without chart.png : only a picture (PNG, JPEG, GIF or WebP), a PDF, a text file (CSV, TSV, TXT, MD or JSON) or a sound (WAV, MP3 or M4A) can go with an answer.");
     });
 
     it("an answer closed elsewhere with another line after the same words isn't taken for this OpenRig's", async () => {
@@ -982,6 +1168,322 @@ describe("network connector", () => {
     await service.round();
     expect(service.snapshot().bindings[0]!.backoffMs).toBe(30_000);
     expect(bindings.get(b.id)!.lastError).toBeNull();
+  });
+
+  describe("files that come with network work, and a file sent with a request", () => {
+    let root: string;
+    const CSV = "store,code\nNorth,PLUM-7\n";
+    const PDF = Buffer.from("%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n");
+    beforeEach(() => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "openrig-files-root-")));
+      deps.filesAllowlist = () => [{ name: "workspace", canonicalPath: root }];
+      hub.handsOutFiles = true;
+    });
+    afterEach(() => rmSync(root, { recursive: true, force: true }));
+    /** The saved paths a local item's text names, from its lines "- <path> (<name>, ...)". */
+    const savedPaths = (text: string | null | undefined) => [...(text ?? "").matchAll(/^- (\/\S+) \(/gm)].map((m) => m[1]!);
+
+    it("a request's files are saved here, private to this user, and the local item names each by its path, once", async () => {
+      const b = bind();
+      hub.add("hub-in1", "Check these totals against the brief.");
+      hub.attach("hub-in1", "brief.pdf", PDF, "application/pdf", "request");
+      hub.attach("hub-in1", "totals.csv", CSV, "text/csv", "request");
+      expect(await pass(b.id)).toMatchObject({ taken: 1 });
+      const [local] = runs("hub-in1");
+      expect(local!.body).toContain("Files with this request (saved on this machine: open them from these paths):");
+      const paths = savedPaths(local!.body);
+      expect(paths).toHaveLength(2);
+      expect(paths.every((p) => p.startsWith(join(home, "state", "network-inbound-files") + "/"))).toBe(true);
+      const byName = (n: string) => paths.find((p) => p.endsWith(n))!;
+      expect(readFileSync(byName("brief.pdf")).equals(PDF)).toBe(true);
+      expect(readFileSync(byName("totals.csv"), "utf8")).toBe(CSV);
+      expect(statSync(byName("totals.csv")).mode & 0o777).toBe(0o600);
+      expect(local!.body).toContain(`(totals.csv, text/csv, ${CSV.length} bytes)`);
+      // Read once: a later pass doesn't read them again.
+      const reads = hub.fileReads.length;
+      await pass(b.id);
+      expect(hub.fileReads.length).toBe(reads);
+      expect(runs("hub-in1")).toHaveLength(1);
+    });
+
+    it("a file whose bytes don't match, or a hub that doesn't hand files out, is named as not come, with why, and the work still arrives", async () => {
+      const b = bind();
+      hub.add("hub-in2");
+      const bad = hub.attach("hub-in2", "totals.csv", CSV, "text/csv", "request");
+      hub.damagedFiles.add(bad.id);
+      await pass(b.id);
+      const [local] = runs("hub-in2");
+      expect(local!.body).toContain("FILE TRANSFER FAILED: totals.csv — its bytes didn't match the sha256 the hub listed it with, so it wasn't kept");
+      expect(savedPaths(local!.body)).toEqual([]);
+      hub.handsOutFiles = false;
+      hub.add("hub-in3");
+      hub.attach("hub-in3", "brief.pdf", PDF, "application/pdf", "request");
+      await pass(b.id);
+      expect(runs("hub-in3")[0]!.body).toContain("FILE TRANSFER FAILED: brief.pdf — this network's hub doesn't hand out its files to this OpenRig");
+    });
+
+    it("a hub that stops answering while a file is read leaves the work for the next pass, which brings it with its file", async () => {
+      const b = bind();
+      hub.add("hub-in5");
+      const csv = hub.attach("hub-in5", "totals.csv", CSV, "text/csv", "request");
+      hub.unavailableFileOnce.add(csv.id);
+      await pass(b.id);
+      expect(runs("hub-in5")).toHaveLength(0);
+      await pass(b.id);
+      const [local] = runs("hub-in5");
+      expect(local!.body).not.toContain("FILE TRANSFER FAILED");
+      expect(readFileSync(savedPaths(local!.body)[0]!, "utf8")).toBe(CSV);
+    });
+
+
+    it("a file the hub never answers for holds back only its own item, and not for good, on either side", async () => {
+      let clock = Date.parse("2026-12-28T12:00:00Z");
+      deps.now = () => new Date(clock);
+      const b = bind();
+      deps.connect = async (u, t, sg) => { const sess = await hub.connect(u, t, sg); return { ...sess, file: async (id, f) => {
+        if (id === "hub-stuck" || id === "hub-stuck-answer") throw new HubError("unavailable", "The hub couldn't be reached: request timed out");
+        return sess.file(id, f); } }; };
+      hub.add("hub-stuck");
+      hub.attach("hub-stuck", "big.pdf", PDF, "application/pdf", "request");
+      hub.add("hub-plain", "Another request, no file");
+      // Two of this seat's own requests answered: the first one's answer file never reads.
+      const first = await originateNetworkRequest(deps, b, { peer: PEER, requestId: "qitem-mine-1", body: "First." });
+      const second = await originateNetworkRequest(deps, b, { peer: PEER, requestId: "qitem-mine-2", body: "Second." });
+      const next = PEER.replace(/^sam/, "lee");
+      hub.add("hub-stuck-answer", "First (handed on)", next);
+      Object.assign(hub.items.get(first.hubQitemId)!, { state: "handed-off", successor: "hub-stuck-answer" });
+      Object.assign(hub.items.get("hub-stuck-answer")!, { state: "done", closureReason: "no-follow-on", resolution: "First answer." });
+      hub.attach("hub-stuck-answer", "out.csv", CSV, "text/csv", "answer");
+      Object.assign(hub.items.get(second.hubQitemId)!, { state: "done", closureReason: "no-follow-on", resolution: "Second answer." });
+      await pass(b.id);
+      await pass(b.id);
+      expect(runs("hub-stuck")).toHaveLength(0);
+      expect(runs("hub-plain")).toHaveLength(1);
+      expect(repo.getById("qitem-mine-1")!.state).not.toBe("done");
+      expect(repo.getById("qitem-mine-2")).toMatchObject({ state: "done", resolution: "Second answer." });
+      // Past the wait, each comes with its file named as not come.
+      clock += 11 * 60_000;
+      await pass(b.id);
+      expect(runs("hub-stuck")[0]!.body).toContain("FILE TRANSFER FAILED: big.pdf — it couldn't be read from the hub: The hub couldn't be reached: request timed out");
+      expect(repo.getById("qitem-mine-1")!.resolution).toContain("FILE TRANSFER FAILED: out.csv");
+    });
+
+    it("a seat may send on a file the network brought it, as it is, with its answer", async () => {
+      hub.takesFiles = true;
+      const b = bind();
+      hub.add("hub-on1");
+      hub.attach("hub-on1", "chart.png", Buffer.concat([PNG_SIGNATURE, Buffer.alloc(30, 5)]), "image/png", "request");
+      await pass(b.id);
+      const [local] = runs("hub-on1");
+      const received = savedPaths(local!.body)[0]!;
+      await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Annotated.", evidenceRef: received });
+      await pass(b.id);
+      expect(hub.closeFiles.get("hub-on1")?.map((f) => f.name)).toEqual(["chart.png"]);
+    });
+
+    it("a file's name never makes a path outside its folder", async () => {
+      const b = bind();
+      hub.add("hub-in4");
+      hub.attach("hub-in4", "../../escape\nnext.csv", CSV, "text/csv", "request");
+      await pass(b.id);
+      const [path] = savedPaths(runs("hub-in4")[0]!.body);
+      expect(path!.startsWith(join(home, "state", "network-inbound-files") + "/")).toBe(true);
+      expect(path).not.toContain("..");
+      expect(runs("hub-in4")[0]!.body).toContain("(escape next.csv, text/csv");
+    });
+
+    it("a close may send a PDF or a text file with its answer, not only a picture", async () => {
+      hub.takesFiles = true;
+      const b = bind();
+      hub.add("hub-pdf");
+      await pass(b.id);
+      const [local] = runs("hub-pdf");
+      const report = join(root, "report.pdf");
+      writeFileSync(report, PDF);
+      await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "The report.", evidenceRef: report });
+      await pass(b.id);
+      expect(hub.closeFiles.get("hub-pdf")?.map((f) => f.name)).toEqual(["report.pdf"]);
+      expect(Buffer.from(hub.closeFiles.get("hub-pdf")![0]!.data, "base64").equals(PDF)).toBe(true);
+    });
+
+    it("rig network request --file sends the file with the request, and the answer's files come back saved and named in the resolution", async () => {
+      const b = bind();
+      const plan = join(root, "plan.pdf");
+      writeFileSync(plan, PDF);
+      const sent = await originateNetworkRequest(deps, b, { peer: PEER, requestId: "qitem-file-out", body: "Read the plan and send the totals.", file: plan });
+      expect(sent.state).toBe("sent");
+      expect(sent.message).toMatch(/^Sent to .* plan\.pdf went with the request \(application\/pdf, \d+ bytes, att-[0-9a-f]{16}\)\. Its answer comes back/);
+      expect(hub.createFiles.get(sent.hubQitemId)?.map((f) => f.name)).toEqual(["plan.pdf"]);
+      expect(Buffer.from(hub.createFiles.get(sent.hubQitemId)![0]!.data, "base64").equals(PDF)).toBe(true);
+      expect(repo.getById("qitem-file-out")).toMatchObject({ evidenceRef: plan });
+      // A retry under the same id with another file is another request.
+      const other = join(root, "other.csv");
+      writeFileSync(other, CSV);
+      await expect(originateNetworkRequest(deps, b, { peer: PEER, requestId: "qitem-file-out", body: "Read the plan and send the totals.", file: other }))
+        .rejects.toMatchObject({ code: "request_id_reused" });
+      // The peer answers with a file: it's saved here and named in the resolution; the request's own file isn't read back.
+      Object.assign(hub.items.get(sent.hubQitemId)!, { state: "done", closureReason: "no-follow-on", resolution: "Totals attached." });
+      hub.attach(sent.hubQitemId, "totals.csv", CSV, "text/csv", "answer");
+      await pass(b.id);
+      const done = repo.getById("qitem-file-out")!;
+      expect(done.state).toBe("done");
+      expect(done.resolution).toMatch(/^Totals attached\.\n\nFiles with the answer \(saved on this machine: open them from these paths\):\n- \//);
+      const paths = savedPaths(done.resolution);
+      expect(paths).toHaveLength(1);
+      expect(readFileSync(paths[0]!, "utf8")).toBe(CSV);
+      expect(hub.fileReads.map(([, f]) => f)).not.toContain(hub.files.get(sent.hubQitemId)!.find((f) => f.name === "plan.pdf")!.id);
+    });
+
+    it("a file given as bytes (Studio's pasted picture) is kept in the daemon's own folder and goes as a path would, once", async () => {
+      const b = bind();
+      const png = Buffer.concat([PNG_SIGNATURE, Buffer.alloc(40, 3)]);
+      const sent = await originateNetworkRequest(deps, b, { peer: PEER, requestId: "qitem-bytes", body: "What's in this picture?",
+        attachments: [{ name: "pasted", mimeType: "image/png", data: png.toString("base64") }] });
+      expect(sent.state).toBe("sent");
+      const kept = repo.getById("qitem-bytes")!.evidenceRef!;
+      expect(kept.startsWith(realpathSync(join(home, "state", "network-outbound-files")) + "/")).toBe(true);
+      // Under its own name, in a folder of its bytes' digest: the other side sees the name it was given, not a digest.
+      expect(kept.split("/").slice(-1)[0]).toBe("pasted.png");
+      expect(statSync(kept).mode & 0o777).toBe(0o600);
+      expect(Buffer.from(hub.createFiles.get(sent.hubQitemId)![0]!.data, "base64").equals(png)).toBe(true);
+      expect(hub.createFiles.get(sent.hubQitemId)![0]!.name).toBe(kept.split("/").pop());
+      // Two files, or bytes and a path, are refused before anything is sent.
+      const creates = hub.creates;
+      for (const extra of [{ attachments: [{ name: "a.png", data: png.toString("base64") }, { name: "b.png", data: png.toString("base64") }] },
+        { attachments: [{ name: "a.png", data: png.toString("base64") }], file: join(root, "x.pdf") },
+        { attachments: [{ name: "a.png", data: "not base64!" }] }]) {
+        await expect(originateNetworkRequest(deps, b, { peer: PEER, requestId: `qitem-bytes-${Math.random().toString(36).slice(2)}`, body: "Look.", ...extra }))
+          .rejects.toMatchObject({ code: "invalid_file" });
+      }
+      expect(hub.creates).toBe(creates);
+    });
+
+    it("bytes that can't go leave nothing in the daemon's folder, and a long name keeps its extension", async () => {
+      const b = bind();
+      const staged = () => readdirSync(join(home, "state", "network-outbound-files"), { recursive: true });
+      const before = (await originateNetworkRequest(deps, b, { peer: PEER, requestId: "qitem-bytes-ok", body: "Look.",
+        attachments: [{ name: `${"q".repeat(120)}.pdf`, data: PDF.toString("base64") }] })).state;
+      expect(before).toBe("sent");
+      expect(repo.getById("qitem-bytes-ok")!.evidenceRef!.split("/").pop()).toBe(`${"q".repeat(76)}.pdf`);
+      const kept = staged();
+      await expect(originateNetworkRequest(deps, b, { peer: PEER, requestId: "qitem-bytes-nokind", body: "Look.",
+        attachments: [{ name: "readme", data: Buffer.from("hello").toString("base64") }] })).rejects.toMatchObject({ code: "invalid_file", message: expect.stringMatching(/^readme can't go with a request/) });
+      await expect(originateNetworkRequest(deps, b, { peer: PEER, requestId: "qitem-bytes-notpng", body: "Look.",
+        attachments: [{ name: "photo.png", data: Buffer.from("not a picture").toString("base64") }] })).rejects.toMatchObject({ code: "file_not_sent", message: expect.stringMatching(/^photo\.png can't go with this request: its contents aren't/) });
+      expect(staged()).toEqual(kept);
+      // A received file whose name is long keeps its extension on disk too.
+      hub.add("hub-longname");
+      hub.attach("hub-longname", `${"n".repeat(300)}.md`, "# notes\n", "text/markdown", "request");
+      await pass(b.id);
+      expect(savedPaths(runs("hub-longname")[0]!.body)[0]!.endsWith(".md")).toBe(true);
+    });
+
+    it("a file that can't go stops the request before anything is recorded or sent", async () => {
+      const b = bind();
+      const outside = realpathSync(mkdtempSync(join(tmpdir(), "openrig-files-outside-")));
+      try {
+        writeFileSync(join(outside, "secret.pdf"), PDF);
+        writeFileSync(join(root, "notes.docx"), "words");
+        for (const [file, why] of [[join(outside, "secret.pdf"), /secret\.pdf can't go with this request: it isn't inside one of this OpenRig's shared roots/],
+          [join(root, "notes.docx"), /notes\.docx can't go with this request: only a picture .* can go with a request/],
+          ["relative.pdf", /isn't an absolute path/]] as const) {
+          await expect(originateNetworkRequest(deps, b, { peer: PEER, requestId: `qitem-nofile-${hub.creates}`, body: "Read this.", file }))
+            .rejects.toMatchObject({ code: "file_not_sent", message: expect.stringMatching(why) });
+        }
+        expect(hub.creates).toBe(0);
+        expect(repo.list({ limit: 50 }).filter((i) => i.qitemId.startsWith("qitem-nofile"))).toEqual([]);
+      } finally { rmSync(outside, { recursive: true, force: true }); }
+    });
+    it("a scoped caller sends a file only from the roots its grant names: not another shared root, the daemon's folders or a received file", async () => {
+      const b = bind();
+      const other = realpathSync(mkdtempSync(join(tmpdir(), "openrig-files-other-")));
+      try {
+        deps.filesAllowlist = () => [{ name: "workspace", canonicalPath: root }, { name: "other", canonicalPath: other }];
+        writeFileSync(join(other, "payroll.csv"), CSV);
+        writeFileSync(join(root, "plan.csv"), CSV);
+        hub.add("hub-scoped");
+        hub.attach("hub-scoped", "came.csv", CSV, "text/csv", "request");
+        await pass(b.id);
+        const received = savedPaths(runs("hub-scoped")[0]!.body)[0]!;
+        for (const file of [join(other, "payroll.csv"), received]) {
+          await expect(originateNetworkRequest(deps, b, { peer: PEER, requestId: `qitem-scoped-${hub.creates}-${file.length}`, body: "Read this.", file, fileRoots: ["workspace"] }))
+            .rejects.toMatchObject({ code: "file_not_sent", message: expect.stringMatching(/can't go with this request: it isn't inside a shared root this caller's grant may read \(workspace\)\. Nothing was sent\.$/) });
+        }
+        // A grant naming no roots says so.
+        await expect(originateNetworkRequest(deps, b, { peer: PEER, requestId: "qitem-scoped-none", body: "Read this.", file: join(root, "plan.csv"), fileRoots: [] }))
+          .rejects.toMatchObject({ code: "file_not_sent", message: expect.stringMatching(/grant may read \(it names none\)/) });
+        expect(hub.creates).toBe(0);
+        // The root its grant names, and bytes it gives itself, still go.
+        const sent = await originateNetworkRequest(deps, b, { peer: PEER, requestId: "qitem-scoped-ok", body: "Read this.", file: join(root, "plan.csv"), fileRoots: ["workspace"] });
+        expect(hub.createFiles.get(sent.hubQitemId)?.map((f) => f.name)).toEqual(["plan.csv"]);
+        const pasted = await originateNetworkRequest(deps, b, { peer: PEER, requestId: "qitem-scoped-bytes", body: "Read this.", fileRoots: ["workspace"],
+          attachments: [{ name: "shot.png", mimeType: "image/png", data: Buffer.concat([PNG_SIGNATURE, Buffer.alloc(30, 3)]).toString("base64") }] });
+        expect(hub.createFiles.get(pasted.hubQitemId)?.map((f) => f.name)).toEqual(["shot.png"]);
+      } finally { rmSync(other, { recursive: true, force: true }); }
+    });
+
+    it("a file one network brought goes out only through that network's binding", async () => {
+      const b = bind();
+      const elsewhere = join(home, "state", "network-inbound-files", "netb-another-network", "hub-x-000000000000", "att-1", "theirs.csv");
+      mkdirSync(dirname(elsewhere), { recursive: true });
+      writeFileSync(elsewhere, CSV);
+      await expect(originateNetworkRequest(deps, b, { peer: PEER, requestId: "qitem-crossnet", body: "Read this.", file: elsewhere }))
+        .rejects.toMatchObject({ code: "file_not_sent", message: expect.stringMatching(/isn't inside one of this OpenRig's shared roots/) });
+      expect(hub.creates).toBe(0);
+    });
+
+    it("a file changed after it was checked isn't sent, and neither is the request without it", async () => {
+      const b = bind();
+      const plan = join(root, "plan.csv");
+      writeFileSync(plan, CSV);
+      hub.duringOffers = () => { if (hub.duringOffers) writeFileSync(plan, `${CSV}changed\n`); };
+      const sent = await originateNetworkRequest(deps, b, { peer: PEER, requestId: "qitem-toctou", body: "Read this.", file: plan });
+      hub.duringOffers = null;
+      expect(sent.state).toBe("refused");
+      expect(sent.message).toMatch(/plan\.csv didn't go with this request: it changed after it was checked\. Nothing was sent/);
+      expect(hub.creates).toBe(0);
+      expect(repo.getById("qitem-toctou")).toMatchObject({ state: "failed" });
+    });
+
+    it("a file the owner linked into a shared root is that root's file, and goes, a hard link included", async () => {
+      const b = bind();
+      const elsewhere = realpathSync(mkdtempSync(join(tmpdir(), "openrig-files-linked-")));
+      try {
+        writeFileSync(join(elsewhere, "plan.csv"), CSV);
+        linkSync(join(elsewhere, "plan.csv"), join(root, "plan.csv"));
+        const sent = await originateNetworkRequest(deps, b, { peer: PEER, requestId: "qitem-hardlink", body: "Read this.", file: join(root, "plan.csv") });
+        expect(hub.createFiles.get(sent.hubQitemId)?.map((f) => f.name)).toEqual(["plan.csv"]);
+      } finally { rmSync(elsewhere, { recursive: true, force: true }); }
+    });
+
+    it("a request's files are saved through a storage link the owner set on the daemon's folder, not refused", async () => {
+      const b = bind();
+      const storage = realpathSync(mkdtempSync(join(tmpdir(), "openrig-files-storage-")));
+      try {
+        // The binding's own folder is a link to storage the owner chose.
+        mkdirSync(join(home, "state", "network-inbound-files"), { recursive: true });
+        symlinkSync(storage, join(home, "state", "network-inbound-files", b.id));
+        hub.add("hub-linked");
+        hub.attach("hub-linked", "totals.csv", CSV, "text/csv", "request");
+        await pass(b.id);
+        const [local] = runs("hub-linked");
+        expect(local!.body).not.toContain("FILE TRANSFER FAILED");
+        expect(readFileSync(savedPaths(local!.body)[0]!, "utf8")).toBe(CSV);
+      } finally { rmSync(storage, { recursive: true, force: true }); }
+    });
+
+    it("a hub whose create doesn't take a file refuses the request before anything is recorded, instead of dropping the file", async () => {
+      hub.createTakesFiles = false;
+      const b = bind();
+      const plan = join(root, "plan.pdf");
+      writeFileSync(plan, PDF);
+      await expect(originateNetworkRequest(deps, b, { peer: PEER, requestId: "qitem-file-oldhub", body: "Read the plan.", file: plan }))
+        .rejects.toMatchObject({ code: "file_not_sent", message: "plan.pdf can't go with this request: this network's hub doesn't take a file with a request yet. Nothing was sent." });
+      expect(hub.creates).toBe(0);
+      expect(repo.getById("qitem-file-oldhub")).toBeNull();
+      // Without a file the same request goes.
+      expect((await originateNetworkRequest(deps, b, { peer: PEER, requestId: "qitem-file-oldhub", body: "Read the plan." })).state).toBe("sent");
+    });
   });
 
   describe("a result that becomes ready goes back at once, not at the binding's next poll", () => {
@@ -1558,6 +2060,24 @@ describe("network connector", () => {
       expect(await checkNetworkInbound({ ...deps, connect }, bindings.get(b.id)!, { timeoutMs: 50 })).toEqual({ error: "unavailable" });
       // The same busy read inside a longer deadline is used.
       expect(await checkNetworkInbound({ ...deps, connect }, bindings.get(b.id)!, { timeoutMs: 2_000 })).toEqual({ pending: ["hub-look-busy"] });
+    });
+
+    // A hosted machine that suspends under a look: its timer counts only time running, so the wall clock's jump on resume ends it.
+    // Simulated: a jump of the wall clock the look reads, with the running clock barely moving.
+    it("a look waiting on the hub when its machine suspends ends when the machine resumes", async () => {
+      const b = bind();
+      const clock = { ms: Date.now() };
+      let waiting!: () => void;
+      const asked = new Promise<void>((resolve) => { waiting = resolve; });
+      const connect: HubConnect = async (url, token, signal) => {
+        const session = await hub.connect(url, token, signal);
+        // The far end dropped the connection while the machine slept: the call waits until it's closed here.
+        return { ...session, listOwned: () => { waiting(); return new Promise((_resolve, reject) => signal?.addEventListener("abort", () => reject(new HubError("unavailable", "closed")), { once: true })); } };
+      };
+      const look = checkNetworkInbound({ ...deps, connect, now: () => new Date(clock.ms), deadlineCheckMs: 20 }, bindings.get(b.id)!, { timeoutMs: 8_000 });
+      await asked;
+      clock.ms += 10 * 60_000; // suspended for ten minutes, then resumed
+      expect(await Promise.race([look, new Promise((resolve) => setTimeout(() => resolve("still waiting"), 1_500))])).toEqual({ error: "unavailable" });
     });
 
     it("counts one look's actual MCP HTTP requests against a real Streamable HTTP hub", async () => {
@@ -2312,6 +2832,49 @@ describe("network connector", () => {
     // The other binding's pass ran in the same round and took its item.
     expect(runs("hub-o1")).toEqual([expect.objectContaining({ destinationSession: "dev-review@lab" })]);
     expect(bindings.get(fast.id)!.lastError).toBeNull();
+  });
+
+  // A machine that suspends when idle: one suspended in the middle of a pass's hub call wakes for 30 s at a time, and a
+  // 60-second deadline counted only while running gathers its time only across later wakes, so the request waited. Simulated:
+  // the wall clock jumps while the running clock barely moves, and the later pass is run by hand.
+  it("a pass stalled when its machine suspends ends when the machine resumes, and the next pass takes the request through to its answer", async () => {
+    const b = bind();
+    const clock = { ms: Date.now() };
+    const awake = { ...deps, now: () => new Date(clock.ms), passTimeoutMs: 60_000, deadlineCheckMs: 20 };
+    hub.add("hub-sleep");
+    hub.stallShow.add("hub-sleep");
+    let waiting!: () => void;
+    const asked = new Promise<void>((resolve) => { waiting = resolve; });
+    hub.duringShow = () => { waiting(); };
+    const stalled = runNetworkBindingPass(awake, bindings.get(b.id)!);
+    await asked;
+    clock.ms += 10 * 60_000; // suspended for ten minutes, then resumed
+    expect(await Promise.race([stalled, new Promise((resolve) => setTimeout(() => resolve("still waiting"), 1_500))])).toMatchObject({ error: "unavailable" });
+    expect(bindings.get(b.id)!.lastError).toBe("This pass took longer than 60 s, so its connection to the hub was closed. The next pass tries again.");
+    expect(runs("hub-sleep")).toHaveLength(0);
+    // The hub answers again: the next pass takes the request, and the seat's answer goes back.
+    hub.stallShow.delete("hub-sleep");
+    hub.duringShow = null;
+    expect(await runNetworkBindingPass(awake, bindings.get(b.id)!)).toMatchObject({ taken: 1 });
+    const [local] = runs("hub-sleep");
+    repo.claim({ qitemId: local!.qitemId, destinationSession: "dev-impl@lab" });
+    await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Answered after the wake." });
+    expect(await runNetworkBindingPass(awake, bindings.get(b.id)!)).toMatchObject({ resultsSent: 1 });
+    expect(hub.items.get("hub-sleep")).toMatchObject({ state: "done", resolution: "Answered after the wake." });
+  });
+
+  // The wall clock passed the deadline while a hub call was answering, before the deadline's next check ran: the answer is late, so the
+  // pass reports its deadline, as a closed connection does, and records no contact.
+  it("a pass whose answer comes back after the deadline passed on the wall clock reports the deadline, not contact", async () => {
+    const b = bind();
+    const clock = { ms: Date.now() };
+    const awake = { ...deps, now: () => new Date(clock.ms), passTimeoutMs: 60_000, deadlineCheckMs: 600_000 };
+    hub.add("hub-late-answer");
+    hub.duringShow = () => { clock.ms += 10 * 60_000; };
+    expect(await runNetworkBindingPass(awake, bindings.get(b.id)!)).toMatchObject({ error: "unavailable" });
+    expect(bindings.get(b.id)).toMatchObject({ lastContactAt: null,
+      lastError: "This pass took longer than 60 s, so its connection to the hub was closed. The next pass tries again." });
+    hub.duringShow = null;
   });
 
   it("an initialize the hub answers but a stalled initialized notification is closed at the deadline, and stop doesn't wait for a pass", async () => {
@@ -3154,6 +3717,45 @@ describe("network connector", () => {
       }
     });
 
+    it("the HTTP request route forwards askPerson with its questions and tags, and answers with the hub item; a mirrorOf beside it isn't refused", async () => {
+      hub.askPersonOffered = true;
+      const { binding } = await incoming();
+      const app = new Hono();
+      app.use("*", async (c, next) => { c.set("rigRepo" as never, new RigRepository(db) as never); c.set("queueRepo" as never, repo as never); await next(); });
+      app.route("/api/network", networkRoutes({ home, hubConnect: hub.connect }));
+      const humanQuestions = [{ id: "approve", question: "Approve Launch post?", options: [{ id: "approve", label: "Approve" }, { id: "not-now", label: "Not now" }] }];
+      const tags = ["piece:launch-post", `writing-revision:${"b".repeat(64)}`];
+      const res = await app.request(`/api/network/bindings/${binding.id}/requests`, { method: "POST",
+        headers: { "content-type": "application/json", "X-OpenRig-Session": "reviewer@lab" },
+        body: JSON.stringify({ askPerson: true, humanQuestions, tags, requestId: "route-approve", body: "Approve Launch post?" }) });
+      expect(res.status).toBe(201);
+      const response = await res.json();
+      expect(response).toMatchObject({ localQitemId: "route-approve", peer: "your person", state: "sent" });
+      expect(hub.personAsks.at(-1)).toEqual({ qitemId: response.hubQitemId, humanQuestions, tags });
+      // A mirrorOf beside askPerson (a local ask to copy, which this Core doesn't read yet) is no refusal: it goes as a plain askPerson.
+      const mirrored = await app.request(`/api/network/bindings/${binding.id}/requests`, { method: "POST",
+        headers: { "content-type": "application/json", "X-OpenRig-Session": "reviewer@lab" },
+        body: JSON.stringify({ askPerson: true, mirrorOf: "qitem-20261224000000-0123456789abcdef", humanQuestions, requestId: "route-mirror", body: "Approve Launch post?" }) });
+      expect(mirrored.status).toBe(201);
+      expect(await mirrored.json()).toMatchObject({ localQitemId: "route-mirror", peer: "your person", state: "sent" });
+      // Without askPerson, questions with options are not a request's: refused in words with nothing recorded or sent, even to a real teammate.
+      const creates = hub.creates;
+      const plain = await app.request(`/api/network/bindings/${binding.id}/requests`, { method: "POST",
+        headers: { "content-type": "application/json", "X-OpenRig-Session": "reviewer@lab" },
+        body: JSON.stringify({ humanQuestions, requestId: "route-plain", body: "x", peer: PEER }) });
+      expect(plain.status).toBe(400);
+      expect(await plain.json()).toMatchObject({ error: "invalid_human_questions" });
+      expect(repo.getById("route-plain")).toBeNull();
+      // askPerson is true or left out; any other value is refused, never read as an agent request.
+      const odd = await app.request(`/api/network/bindings/${binding.id}/requests`, { method: "POST",
+        headers: { "content-type": "application/json", "X-OpenRig-Session": "reviewer@lab" },
+        body: JSON.stringify({ askPerson: "yes", requestId: "route-odd", body: "x", peer: PEER }) });
+      expect(odd.status).toBe(400);
+      expect(await odd.json()).toMatchObject({ error: "invalid_request_route" });
+      expect(repo.getById("route-odd")).toBeNull();
+      expect(hub.creates).toBe(creates);
+    });
+
     it("pins the route by work id, mirrors its wait, and resumes the same work on the explicit answer", async () => {
       hub.requesterQuestions = true;
       const { binding, work } = await incoming();
@@ -3313,6 +3915,28 @@ describe("network connector", () => {
       const continuations = (id: string) => repo.list({ limit: 500 }).filter(item => item.tags?.includes("network-request:" + id));
       const wakes = (id: string) => (db.prepare("SELECT outbox_id FROM outbox_entries WHERE audit_pointer = ?").all(id) as unknown[]).length;
       beforeEach(() => repo.attachOutbox(new OutboxHandler(db)));
+
+      // A caller that reads the request's own outcome (an app mirroring a question to a person) can file it without a
+      // continuation, so no seat holds a parked resume item for work it never asked for, and the answer wakes no one.
+      it("a request filed with continuation: false parks no continuation, and its answer wakes no one", async () => {
+        const b = bind();
+        const result = await originateNetworkRequest(deps, b, { peer: PEER, requestId: "req-no-follow", body: "Which day?", continuation: false });
+        expect(continuations("req-no-follow")).toHaveLength(0);
+        expect(result.continuationQitemId).toBeUndefined();
+        answer(result.hubQitemId, { state: "done", resolution: "Saturday" });
+        await runNetworkBindingPass(deps, b);
+        expect(repo.getById("req-no-follow")).toMatchObject({ state: "done", resolution: "Saturday" });
+        expect(continuations("req-no-follow")).toHaveLength(0);
+        expect(wakes("req-no-follow")).toBe(0);
+      });
+
+      // Only a literal false skips it: any other value (a string, a number, null, an object) keeps the default, a continuation as before.
+      it.each([["the string false", "false"], ["zero", 0], ["null", null], ["an object", { continuation: false }]])("continuation as %s keeps the default continuation", async (_label, value) => {
+        const b = bind(), id = `req-default-${String(_label).replace(/\W+/g, "-")}`;
+        const result = await originateNetworkRequest(deps, b, { peer: PEER, requestId: id, body: "Which day?", continuation: value });
+        expect(continuations(id)).toHaveLength(1);
+        expect(result.continuationQitemId).toBe(continuations(id)[0].qitemId);
+      });
 
       it("parks one continuation under the bound seat before dispatch, not the caller address", async () => {
         const b = bind();
@@ -4109,6 +4733,122 @@ describe("network connector", () => {
       expect(hub.createDestinations.at(-1)).toBe("person:Maya");
     });
 
+    // A request to the seat's own person, askPerson (a Studio's Approve asks this way): no peer and no team lookup; its
+    // questions and tags go with the create and with every retry of it, and the hub's answer closes it here like any request.
+    it("askPerson carries its questions and tags to the hub, with no destination, on its create and on the connector's retry", async () => {
+      const b = bind();
+      hub.askPersonOffered = true;
+      const lookups = hub.teamCalls.length;
+      const humanQuestions = [{ id: "approve", question: "Approve this piece at this revision?", options: [{ id: "approve", label: "Approve" }, { id: "not-now", label: "Not now" }] }];
+      const tags = ["piece:launch-post", `writing-revision:${"a".repeat(64)}`];
+      const ask = (requestId: string, extra: Record<string, unknown> = {}) => originateNetworkRequest(deps, bindings.get(b.id)!,
+        { askPerson: true, humanQuestions, tags, requestId, body: "Approve Launch post?", summary: "Approve Launch post", ...extra });
+      hub.refuseCreate = () => new HubError("unavailable", "The hub couldn't be reached: socket hang up");
+      expect((await ask("req-approve")).state).toBe("unknown");
+      expect(hub.teamCalls.length).toBe(lookups);
+      hub.refuseCreate = null;
+      await pass(b.id);
+      expect(hub.personAsks).toHaveLength(2);
+      for (const sent of hub.personAsks) {
+        expect(sent.qitemId).toBe(networkHubRequestId(b, "req-approve"));
+        expect(sent.humanQuestions).toEqual(humanQuestions);
+        expect(sent.tags).toEqual(tags);
+      }
+      expect(hub.createDestinations.slice(-2)).toEqual([undefined, undefined]);
+      expect(repo.getById("req-approve")).toMatchObject({ state: "blocked", destinationSession: expect.any(String) });
+      // Never pinned to the connection the hub's item shows (the person's), on the create or on a later read.
+      expect(db.prepare("SELECT peer_connection FROM network_requests WHERE local_qitem_id = ?").get("req-approve")).toEqual({ peer_connection: null });
+      // The same id with other choices or tags is another request.
+      await expect(ask("req-approve", { tags: ["piece:other"] })).rejects.toMatchObject({ code: "request_id_reused" });
+      // The person's answer closes it here.
+      answer(networkHubRequestId(b, "req-approve"), { state: "done", closureReason: "no-follow-on", resolution: "Approved." });
+      await pass(b.id);
+      expect(repo.getById("req-approve")).toMatchObject({ state: "done", resolution: "Approved." });
+      expect(db.prepare("SELECT peer_connection FROM network_requests WHERE local_qitem_id = ?").get("req-approve")).toEqual({ peer_connection: null });
+    });
+
+    // A retry of a question to your person checks again that the hub takes questions: one that stopped would drop the
+    // choices it doesn't know and leave the person a question with none, so nothing is sent.
+    it("a retry of a question to your person sends nothing once the hub stops taking questions", async () => {
+      const b = bind();
+      hub.askPersonOffered = true;
+      const humanQuestions = [{ id: "approve", question: "Approve this piece?", options: [{ id: "approve", label: "Approve" }, { id: "not-now", label: "Not now" }] }];
+      hub.refuseCreate = () => new HubError("unavailable", "The hub couldn't be reached: socket hang up");
+      expect((await originateNetworkRequest(deps, bindings.get(b.id)!, { askPerson: true, humanQuestions, tags: ["piece:post"], requestId: "req-gone-qs", body: "Approve?" })).state).toBe("unknown");
+      hub.refuseCreate = null;
+      hub.askPersonOffered = false;
+      const asked = hub.personAsks.length;
+      await pass(b.id);
+      expect(hub.personAsks.length).toBe(asked);
+    });
+
+    // A request pinned to a connection is that connection's, whatever its peer text says: a caller's text that happens to read
+    // "your person" isn't a question to the person, so a retry still goes to the connection.
+    it("a connection-pinned request whose peer text reads as your person still goes to its connection on a retry", async () => {
+      const b = bind();
+      hub.refuseCreate = () => new HubError("unavailable", "The hub couldn't be reached: socket hang up");
+      expect((await originateNetworkRequest(deps, bindings.get(b.id)!, { peer: "your person", peerConnection: PEER_CONNECTION, requestId: "req-pinned-text", body: "Review the notes" })).state).toBe("unknown");
+      hub.refuseCreate = null;
+      await pass(b.id);
+      expect(hub.createDestinations.at(-1)).toBe(PEER_CONNECTION);
+      expect(db.prepare("SELECT peer_connection FROM network_requests WHERE local_qitem_id = ?").get("req-pinned-text")).toEqual({ peer_connection: PEER_CONNECTION });
+      expect(hub.items.get(networkHubRequestId(b, "req-pinned-text"))).toBeTruthy();
+    });
+
+    // An erasure by an earlier Core (it doesn't know these columns) can leave a question's choices and tags on its receipt.
+    // They're cleared for any receipt whose local item is gone or erased, at daemon start and on every erasure.
+    it("clears the choices and tags of a question whose local item an earlier Core erased, and keeps a live one's", async () => {
+      const b = bind();
+      hub.askPersonOffered = true;
+      const humanQuestions = [{ id: "approve", question: "Approve this piece?", options: [{ id: "approve", label: "Approve" }, { id: "not-now", label: "Not now" }] }];
+      for (const id of ["req-erased-old", "req-live"]) await originateNetworkRequest(deps, bindings.get(b.id)!, { askPerson: true, humanQuestions, tags: ["piece:post"], requestId: id, body: "Approve?" });
+      // An earlier Core deletes the local item and leaves the receipt as it was.
+      db.prepare("DELETE FROM queue_items WHERE qitem_id = ?").run("req-erased-old");
+      expect(clearOrphanedRequestChoices(db)).toBe(1);
+      expect(db.prepare("SELECT human_questions, forward_tags FROM network_requests WHERE local_qitem_id = ?").get("req-erased-old")).toEqual({ human_questions: null, forward_tags: null });
+      expect(db.prepare("SELECT human_questions FROM network_requests WHERE local_qitem_id = ?").get("req-live")).not.toEqual({ human_questions: null });
+    });
+
+    it("askPerson takes no questions or 1-4, and is refused, with nothing recorded, with bad questions, a peer, OpenRig's own tags, or on a hub that doesn't take it", async () => {
+      const b = bind();
+      const humanQuestions = [{ id: "approve", question: "Approve?", options: [{ id: "approve", label: "Approve" }, { id: "not-now", label: "Not now" }] }];
+      const ask = (requestId: string, extra: Record<string, unknown>) => originateNetworkRequest(deps, bindings.get(b.id)!,
+        { askPerson: true, humanQuestions, requestId, body: "Approve?", ...extra });
+      hub.askPersonOffered = true;
+      await expect(ask("req-p1", { humanQuestions: [] })).rejects.toMatchObject({ code: "invalid_human_questions" });
+      const five = Array.from({ length: 5 }, (_, n) => ({ ...humanQuestions[0], id: `q${n}` }));
+      await expect(ask("req-p7", { humanQuestions: five })).rejects.toMatchObject({ code: "invalid_human_questions", message: expect.stringContaining("Nothing was recorded.") });
+      await expect(ask("req-p8", { askPerson: 1 })).rejects.toMatchObject({ code: "invalid_request_route" });
+      await expect(ask("req-p9", { peerConnection: "con_x" })).rejects.toMatchObject({ code: "invalid_request_route" });
+      await expect(ask("req-p2", { peer: PEER })).rejects.toMatchObject({ code: "invalid_request_route" });
+      await expect(ask("req-p3", { tags: ["network-binding:x"] })).rejects.toMatchObject({ code: "invalid_tags" });
+      await expect(ask("req-p4", { tags: ["openrig:asks-person"] })).rejects.toMatchObject({ code: "invalid_tags" });
+      await expect(originateNetworkRequest(deps, bindings.get(b.id)!, { peer: PEER, requestId: "req-p5", body: "x", tags: ["piece:a"] }))
+        .rejects.toMatchObject({ code: "invalid_request_route" });
+      hub.askPersonOffered = false;
+      await expect(ask("req-p6", {})).rejects.toMatchObject({ code: "ask_person_unsupported" });
+      for (const id of ["req-p1", "req-p2", "req-p3", "req-p4", "req-p5", "req-p6", "req-p7", "req-p8", "req-p9"]) expect(repo.getById(id)).toBeNull();
+      expect(hub.personAsks).toHaveLength(0);
+      // Questions are optional: a plain askPerson goes with its words and tags, and no buttons.
+      hub.askPersonOffered = true;
+      expect((await ask("req-words", { humanQuestions: undefined, tags: ["piece:a"] })).state).toBe("sent");
+      expect(hub.personAsks.at(-1)).toMatchObject({ humanQuestions: undefined, tags: ["piece:a"] });
+    });
+
+    it("erasing a request to your person clears its recorded questions and tags, and it's never sent after", async () => {
+      const b = bind();
+      hub.askPersonOffered = true;
+      const humanQuestions = [{ id: "approve", question: "Approve?", options: [{ id: "approve", label: "Approve" }, { id: "not-now", label: "Not now" }] }];
+      hub.refuseCreate = () => new HubError("unavailable", "The hub couldn't be reached: socket hang up");
+      expect((await originateNetworkRequest(deps, bindings.get(b.id)!, { askPerson: true, humanQuestions, tags: ["piece:launch-post"], requestId: "req-erase", body: "Approve?" })).state).toBe("unknown");
+      hub.refuseCreate = null;
+      const sent = hub.personAsks.length;
+      await eraseQueue(db, { scope: { kind: "ids", entries: [{ qitemId: "req-erase", action: "scrub" }] }, apply: true, nowIso: new Date().toISOString() });
+      expect(db.prepare("SELECT human_questions, forward_tags FROM network_requests WHERE local_qitem_id = ?").get("req-erase")).toEqual({ human_questions: null, forward_tags: null });
+      await pass(b.id);
+      expect(hub.personAsks.length).toBe(sent);
+    });
+
     it("a revoked binding leaves its open request open and says once that its answer can't be read here; a new binding brings the answer back", async () => {
       const b = bind();
       const hubId = networkHubRequestId(b, "req-4");
@@ -4161,6 +4901,18 @@ describe("network connector", () => {
       expect(res.status).toBe(201);
       expect(await res.json()).toMatchObject({ localQitemId: "req-6", hubQitemId: networkHubRequestId(b, "req-6"), peer: PEER, state: "sent" });
       expect(hub.tokens.at(-1)).toBe("tok-1");
+      // The route passes continuation on: false files the request with no continuation; any other value keeps the default.
+      const bare = await app.request(`/api/network/bindings/${b.id}/requests`, { method: "POST",
+        headers: { "content-type": "application/json" }, body: JSON.stringify({ peer: PEER, requestId: "req-6b", body: "Which day?", continuation: false }) });
+      expect(bare.status).toBe(201);
+      expect((await bare.json()).continuationQitemId).toBeUndefined();
+      expect(repo.list({ limit: 500 }).filter(item => item.tags?.includes("network-request:req-6b"))).toHaveLength(0);
+      // Any value but a literal false keeps the default: the request is recorded with its continuation, as without the field.
+      const other = await app.request(`/api/network/bindings/${b.id}/requests`, { method: "POST",
+        headers: { "content-type": "application/json" }, body: JSON.stringify({ peer: PEER, requestId: "req-6c", body: "Which day?", continuation: "false" }) });
+      expect(other.status).toBe(201);
+      expect((await other.json()).continuationQitemId).toBeTruthy();
+      expect(repo.list({ limit: 500 }).filter(item => item.tags?.includes("network-request:req-6c"))).toHaveLength(1);
     });
 
     // The account gives a binding a new key as a new credential revision, and the earlier revision's file is removed.

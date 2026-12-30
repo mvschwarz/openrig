@@ -66,7 +66,7 @@ describe("MCP network request through the existing daemon route", () => {
     items.clear(); creates = 0; destinations = []; hubRefusal = null; loseReply = false; requesterQuestions = true; duringTeamRead = null;
     hub = {
       offers: async (_tool, property) => property !== "requesterOf" || requesterQuestions,
-      listOwned: async () => [], claim: async () => {}, note: async () => {}, close: async () => {}, end: async () => {},
+      listOwned: async () => [], claim: async () => {}, note: async () => {}, release: async () => {}, close: async () => {}, end: async () => {},
       team: async () => { const during = duringTeamRead; duringTeamRead = null; await during?.(); return { you: { address: PARTICIPANT, connection: CONNECTION, network: NETWORK }, seats: [{ session: PEER, connection: PEER_CONNECTION }] }; },
       show: async (id) => { const item = items.get(id); if (!item) throw new HubError("refused", "No such item", "qitem_not_found"); return item; },
       create: async (input) => {

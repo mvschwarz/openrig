@@ -259,6 +259,66 @@ describe("rig proof add (fs-level, temp workspace)", () => {
     expect(errs.join("\n")).toContain("item one");
   });
 
+  it("a SPEC in Studio's shape: --evidences names its R by number, an unknown R warns, and a drop naming none is advised", async () => {
+    fs.writeFileSync(
+      path.join(sliceDir, "SPEC.md"),
+      "---\nid: OPR.X.19\n---\n# s\n## Intent\nx\n## Requirements\n- [R1. a scaffold placeholder, not a promise]\n- R1. Book a class. Observable: it shows under My bookings.\n- R2. Cancel it. Observable: the place frees.\n- R3) Rebook it. Observable: the new time shows.\n- R4 - Pay. Observable: a receipt.\n## Out of scope\n- none\n",
+    );
+    await run(baseArgs(["--evidences", "r1,R7"]));
+    expect(process.exitCode).toBeUndefined();
+    const out = errs.join("\n");
+    // R3) and R4 - count as Studio's Work counts them.
+    expect(out).toContain("evidences ref 'R7' matches no R in SPEC.md's ## Requirements (known: R1, R2, R3, R4)");
+    expect(out).not.toContain("'r1'");
+    expect(out).not.toContain("treated as no declared contract");
+    errs.length = 0;
+    await run(baseArgs(["--name", "qa-two.md"]));
+    expect(errs.join("\n")).toContain("this drop names no R from SPEC.md's ## Requirements");
+  });
+
+  it("an R is read as Studio's Work reads it: never from a comment or a fenced block, a qualified heading counts, R01 is R1", async () => {
+    // In a walk, an R left inside the scaffold's comment was accepted by --evidences while Work said it tracks no promise.
+    fs.writeFileSync(
+      path.join(sliceDir, "SPEC.md"),
+      "---\nid: OPR.X.20\n---\n# s\n## Key requirements\n<!-- For example:\n- R1. A draft left in the comment. Observable: none.\n-->\n```\n- R2. Inside a fence. Observable: none.\n```\n- **R03.** Book a class. Observable: it shows.\n        - R4. Indented past a bullet. Observable: none.\n## Requirements\n- R5. A second requirements section Work doesn't read.\n",
+    );
+    await run(baseArgs(["--evidences", "R1,R2,R3,R4,R5"]));
+    const out = errs.join("\n");
+    for (const r of ["R1", "R2", "R4", "R5"]) expect(out).toContain(`evidences ref '${r}' matches no R in SPEC.md's ## Requirements (known: R3)`);
+    expect(out).not.toContain("evidences ref 'R3'");
+  });
+
+  it("an R named by its exact text: the whole bullet, or the promise as Work shows it (wrapped lines joined)", async () => {
+    fs.writeFileSync(
+      path.join(sliceDir, "SPEC.md"),
+      "---\nid: OPR.X.21\n---\n# s\n## Requirements\n- R1. Book a class. Observable: it shows under My bookings.\n- **R2.** Cancel a booking\n  and free the place. Observable: the place frees.\n",
+    );
+    await run(baseArgs(["--evidences", "Book a class."]));
+    expect(errs.join("\n")).not.toContain("matches no R");
+    expect(errs.join("\n")).not.toContain("this drop names no R");
+    errs.length = 0;
+    await run(baseArgs(["--name", "qa-two.md", "--evidences", "R1. Book a class. Observable: it shows under My bookings."]));
+    expect(errs.join("\n")).not.toContain("matches no R");
+    errs.length = 0;
+    await run(baseArgs(["--name", "qa-three.md", "--evidences", "Cancel a booking and free the place."]));
+    expect(errs.join("\n")).not.toContain("matches no R");
+  });
+
+  it("a blank proof contract heading in IMPLEMENTATION-PRD.md authors nothing: the R list stands, and an unknown R still warns", async () => {
+    fs.writeFileSync(path.join(sliceDir, "SPEC.md"), "---\nid: OPR.X.22\n---\n# s\n## Requirements\n- R1. Book a class. Observable: it shows.\n");
+    fs.writeFileSync(path.join(sliceDir, "IMPLEMENTATION-PRD.md"), "# Plan\n\n## Proof contract\n\n## Approach\n\nA form.\n");
+    await run(baseArgs(["--evidences", "R1,R7"]));
+    const out = errs.join("\n");
+    expect(out).toContain("evidences ref 'R7' matches no R in SPEC.md's ## Requirements (known: R1)");
+    expect(out).not.toContain("evidences ref 'R1'");
+  });
+
+  it("a comment inside a wrapped bold R label is removed as Work removes it, so the R still counts", async () => {
+    fs.writeFileSync(path.join(sliceDir, "SPEC.md"), "---\nid: OPR.X.23\n---\n# s\n## Requirements\n- **R1. Book <!-- a note\nover two lines -->a class.** Observable: booking visible.\n- R2. Cancel. Observable: cancellation visible.\n");
+    await run(baseArgs(["--evidences", "R1,R2"]));
+    expect(errs.join("\n")).not.toContain("matches no R");
+  });
+
   it("zero noise: NO contract declared => no contract advisory", async () => {
     await run(baseArgs());
     expect(errs.join("\n")).not.toContain("ADVISORY (D2");
@@ -319,9 +379,11 @@ describe("rig proof add (fs-level, temp workspace)", () => {
     expect(echo.contractItemsDeclared).toBe(0);
   });
 
-  it("source: a present-but-empty ## Proof contract => contractSource 'prd', zero items (authored-empty, distinct from null)", async () => {
+  // A blank heading authors no contract: it reads as no section at all (source null), so the next source or a slice's R list stands,
+  // as the daemon's judge and review read it.
+  it("source: a present-but-empty ## Proof contract => contractSource null, zero items (a blank heading authors nothing)", async () => {
     const echo = await jsonEcho("# PRD\n## Proof contract\n\n## Next\n- [ ] later\n", "", "qa-empty.md");
-    expect(echo.contractSource).toBe("prd");
+    expect(echo.contractSource).toBeNull();
     expect(echo.contractItemsDeclared).toBe(0);
   });
 });
