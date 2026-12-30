@@ -258,3 +258,14 @@ test('own sign-in: on the local route with no person to record, a write is this 
   const r=await as({owner:true,entityId:'maya',viewEntityId:'maya',actorEntityId:null,actorSession:'owner@box',actorLocal:true},{viewKey:'maya',id:FYI,text:'From the machine',operationId:'op-0123456789cc'});
   assert.equal(r.code,200,JSON.stringify(r.body));assert.equal(posts.at(-1).actorSession,'owner@box');
 });
+
+test('behind a door, someone admitted with no person and no email: an answer and a reply name them, never as the card\'s own person alone',async()=>{
+  const {d,posts}=fake(),cfg=cfgOf(),who={owner:true,entityId:'maya',viewEntityId:'maya',actorEntityId:null,actorSession:null,actorLocal:false};
+  const post=async(path,body)=>{const r={};await needs({method:'POST',url:`http://x/api/places/needs/${path}`,body},{},{path,viewer:who,daemon:d,cfg,json:(_r,c,b)=>{r.code=c;r.body=b;return true;},readBody:async()=>JSON.stringify(body)});return r;};
+  let r=await post('answer',{viewKey:'maya',id:DEC,revision:'r1',text:'Approved',operationId:'op-0123456789f7'});
+  assert.equal(r.code,200,JSON.stringify(r.body));
+  assert.equal(posts.filter((x)=>x.verb==='answer').at(-1).auditNotes.actedBy,'Someone signed in to this Studio','an answer names who acted');
+  r=await post('reply',{viewKey:'maya',id:FYI,text:'Looks right',operationId:'op-0123456789f8'});
+  assert.equal(r.code,200,JSON.stringify(r.body));
+  assert.equal(posts.at(-1).auditNotes.actedBy,'Someone signed in to this Studio','a reply names who acted');
+});

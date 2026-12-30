@@ -27,7 +27,7 @@ import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamable
 import { connectMcpHub, HubError, hubAttachments, hubFailure, parseHubToolResult, readHubPolicy, type HubAttachment, type HubCloseResult, type HubConnect, type HubItem, type HubSession } from "../src/domain/network/hub-client.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { networkRoutes } from "../src/routes/network.js";
-import { checkNetworkInbound, NetworkConnectorService, networkBindingsReadyAfter, networkClosedElsewhere, networkLocalItemId, runNetworkBindingPass, type NetworkConnectorDeps } from "../src/domain/network/network-connector.js";
+import { checkNetworkInbound, NetworkConnectorService, networkBindingsReadyAfter, networkClosedElsewhere, networkLocalItemId, runNetworkBindingPass, NOT_WOKEN_NOTE, type NetworkConnectorDeps } from "../src/domain/network/network-connector.js";
 import { listNetworkPeers, listNetworkReports, REPORTS_READ, networkHubRequestId, networkRequestBlocker, noteEndedBindingRequests, originateNetworkRequest } from "../src/domain/network/network-requests.js";
 import { currentNetworkInstructions, GUIDANCE_RECHECK_MS, NETWORK_INSTRUCTIONS_TAG, networkInstructionsState } from "../src/domain/network/network-instructions.js";
 import { runQueueRetentionSweep } from "../src/domain/queue-retention.js";
@@ -223,6 +223,12 @@ class FakeHub {
         if (this.failNote.delete(id)) throw new HubError("unavailable", "The hub couldn't be reached: socket hang up");
         get(id).notes.push(note);
       },
+      release: async (id, note) => {
+        const item = get(id);
+        // As the hub's own update does: no check on who holds it; the state moves, and the claim's fields stay as they were.
+        item.state = "pending";
+        item.notes.push(note);
+      },
       block: async (id, blockedOn) => {
         const item = get(id);
         if (item.state !== "blocked") this.beforeBlocks.set(id, item.state);
@@ -417,6 +423,130 @@ describe("network connector", () => {
     const work = deriveWorkCandidates([local!], join(home, "missions"), { getRow: () => null, continuationOf: () => null });
     expect(work.next).toHaveLength(1);
     expect(work.next[0]).not.toHaveProperty("openrigNotice");
+  });
+
+  // A seat whose agent had exited (its Claude Code stopped at a first-run prompt): the connector took its person's request and the
+  // hub read it as work in progress at once, while the seat's wake was refused ("The bound foreground is an idle shell with no
+  // receiving child. No text was sent."). A take whose wake was refused is given back.
+  const refusingRepo = () => {
+    // A seat with its pane, so the wake reaches the transport and the transport refuses.
+    const node = db.prepare("SELECT node_id FROM sessions WHERE session_name = 'dev-impl@lab'").get() as { node_id: string };
+    db.prepare("INSERT INTO bindings (id, node_id, tmux_session, tmux_pane) VALUES ('b-impl', ?, 'dev-impl@lab', '%1')").run(node.node_id);
+    const refuse = { send: async () => ({ ok: false, sent: false, inputPhase: "not_reached" as const,
+      error: "Refused: The bound foreground is an idle shell with no receiving child. No text was sent." }) };
+    repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: humanEntities }),
+      resolveOccupantGeneration: (session) => occupants.get(session) ?? null, transport: refuse });
+    deps = { ...deps, queueRepo: repo };
+  };
+  it("a take whose wake is refused is given back: the hub reads it waiting, once, until the seat takes it here", async () => {
+    refusingRepo();
+    const b = bind();
+    hub.add("hub-dead");
+    await pass(b.id);
+    const [local] = runs("hub-dead");
+    expect(local!.lastNudgeResult).toBe("failed:Refused: The bound foreground is an idle shell with no receiving child. No text was sent.");
+    const item = hub.items.get("hub-dead")!;
+    expect(item.state, "never read as work in progress while nobody has it").toBe("pending");
+    expect(item.notes).toEqual([NOT_WOKEN_NOTE]);
+    // The next pass doesn't take it again or say it twice.
+    await pass(b.id);
+    expect([item.state, item.notes.filter((n) => n === NOT_WOKEN_NOTE).length]).toEqual(["pending", 1]);
+    expect(runs("hub-dead")).toHaveLength(1);
+    // The seat is back and takes it here: the connector claims it again, and the requester reads it picked up.
+    repo.claim({ qitemId: local!.qitemId, destinationSession: "dev-impl@lab" });
+    await pass(b.id);
+    expect(item.state).toBe("in-progress");
+    expect(item.notes.some((n) => n.startsWith("Picked up by the local seat at "))).toBe(true);
+  });
+  it("a take given back that someone else on the network takes or closes meanwhile stands down here, so the seat never does it too", async () => {
+    refusingRepo();
+    const b = bind();
+    hub.add("hub-dead2");
+    await pass(b.id);
+    Object.assign(hub.items.get("hub-dead2")!, { state: "in-progress", claimedByConnection: "con_someone_else" });
+    await pass(b.id);
+    const [local] = runs("hub-dead2");
+    expect([local!.state, local!.closureReason]).toEqual(["done", "canceled"]);
+    expect(networkClosedElsewhere(db, b.id).map((r) => r.hubItem)).toEqual(["hub-dead2"]);
+    expect(hub.items.get("hub-dead2")!.claimedByConnection, "the other holder keeps it").toBe("con_someone_else");
+  });
+  it("a take given back is acted on only by the hub's positive word: no holder named is left, a state it doesn't know is left", async () => {
+    refusingRepo();
+    const b = bind();
+    hub.add("hub-dead3");
+    await pass(b.id);
+    const item = hub.items.get("hub-dead3")!;
+    // Claimed again with no holder named: neither proof that someone else has it, nor that this connector does.
+    Object.assign(item, { state: "in-progress", claimedByConnection: null });
+    await pass(b.id);
+    const [local] = runs("hub-dead3");
+    expect([local!.state, item.state], "not cancelled, and not given back").toEqual(["pending", "in-progress"]);
+    expect(item.notes.filter((n) => n === NOT_WOKEN_NOTE)).toHaveLength(1);
+    // The seat takes it here meanwhile: still unknown, so no pickup is said and the receipt stays given back.
+    repo.claim({ qitemId: local!.qitemId, destinationSession: "dev-impl@lab" });
+    await pass(b.id);
+    expect(item.notes.some((n) => n.startsWith("Picked up by the local seat at ")), "never reported as ours on no evidence").toBe(false);
+    expect((db.prepare("SELECT outcome FROM network_receipts WHERE local_qitem_id = ?").get(local!.qitemId) as { outcome: string }).outcome).toBe("given_back");
+    expect(runs("hub-dead3")[0]!.state).toBe("in-progress");
+    // A state this connector doesn't know: nothing is done on it, and the receipt stays open.
+    Object.assign(item, { state: "reviewing" });
+    await pass(b.id);
+    expect([runs("hub-dead3")[0]!.state, item.state], "the seat's claim stands; the hub item is left").toEqual(["in-progress", "reviewing"]);
+    expect(networkClosedElsewhere(db, b.id)).toEqual([]);
+  });
+  it("takes given back never hide the work behind them: a later request is still taken while 25 wait first in the list", async () => {
+    refusingRepo();
+    const b = bind();
+    for (let i = 0; i < 25; i++) hub.add(`hub-wait-${i}`);
+    await pass(b.id);
+    expect([...hub.items.values()].filter((i) => i.state === "pending")).toHaveLength(25);
+    hub.add("hub-later");
+    await pass(b.id);
+    expect(runs("hub-later"), "reached past the 25 given back").toHaveLength(1);
+    // The 25 aren't taken again.
+    for (let i = 0; i < 25; i++) expect(runs(`hub-wait-${i}`)).toHaveLength(1);
+  });
+  it("201 requests, 200 given back: the next pass still reaches the 201st (the depth comes from this binding's receipts)", async () => {
+    refusingRepo();
+    const b = bind();
+    for (let i = 0; i < 201; i++) hub.add(`hub-many-${i}`);
+    await pass(b.id);
+    const given = [...hub.items.values()].filter((i) => i.notes.includes(NOT_WOKEN_NOTE)).length;
+    expect(given, "the first pass takes its bound, and gives each back").toBe(200);
+    expect(runs("hub-many-200")).toHaveLength(0);
+    await pass(b.id);
+    expect(runs("hub-many-200"), "reached behind the 200").toHaveLength(1);
+    for (let i = 0; i < 200; i++) expect(runs(`hub-many-${i}`)).toHaveLength(1);
+  }, 60_000);
+  it("a take given back that someone else claims, then the seat takes here, stands down: no pickup is said for it", async () => {
+    refusingRepo();
+    const b = bind();
+    hub.add("hub-dead4");
+    await pass(b.id);
+    const item = hub.items.get("hub-dead4")!;
+    Object.assign(item, { state: "in-progress", claimedByConnection: "con_someone_else" });
+    const [local] = runs("hub-dead4");
+    repo.claim({ qitemId: local!.qitemId, destinationSession: "dev-impl@lab" });
+    await pass(b.id);
+    expect([runs("hub-dead4")[0]!.state, runs("hub-dead4")[0]!.closureReason]).toEqual(["done", "canceled"]);
+    expect(item.notes.some((n) => n.startsWith("Picked up by the local seat at ")), "no pickup on another's item").toBe(false);
+    expect(item.claimedByConnection).toBe("con_someone_else");
+  });
+  it("a refused-wake take the seat claims while the hub answers isn't given back: its pickup is reported", async () => {
+    refusingRepo();
+    const b = bind();
+    hub.add("hub-dead5");
+    // The take, then the seat's own claim lands during reportBack's read of the hub item.
+    hub.duringShow = (id) => {
+      const [local] = runs(id);
+      if (local && !local.claimedAt) repo.claim({ qitemId: local.qitemId, destinationSession: "dev-impl@lab" });
+    };
+    await pass(b.id);
+    hub.duringShow = null;
+    const item = hub.items.get("hub-dead5")!;
+    expect(item.state).toBe("in-progress");
+    expect(item.notes).not.toContain(NOT_WOKEN_NOTE);
+    expect(item.notes.some((n) => n.startsWith("Picked up by the local seat at "))).toBe(true);
   });
 
   it("takes a hub item into the bound seat once, says where it came from first, then carries pickup and the result back in order", async () => {
@@ -1938,6 +2068,24 @@ describe("network connector", () => {
       expect(await checkNetworkInbound({ ...deps, connect }, bindings.get(b.id)!, { timeoutMs: 2_000 })).toEqual({ pending: ["hub-look-busy"] });
     });
 
+    // A hosted machine that suspends under a look: its timer counts only time running, so the wall clock's jump on resume ends it.
+    // Simulated: a jump of the wall clock the look reads, with the running clock barely moving.
+    it("a look waiting on the hub when its machine suspends ends when the machine resumes", async () => {
+      const b = bind();
+      const clock = { ms: Date.now() };
+      let waiting!: () => void;
+      const asked = new Promise<void>((resolve) => { waiting = resolve; });
+      const connect: HubConnect = async (url, token, signal) => {
+        const session = await hub.connect(url, token, signal);
+        // The far end dropped the connection while the machine slept: the call waits until it's closed here.
+        return { ...session, listOwned: () => { waiting(); return new Promise((_resolve, reject) => signal?.addEventListener("abort", () => reject(new HubError("unavailable", "closed")), { once: true })); } };
+      };
+      const look = checkNetworkInbound({ ...deps, connect, now: () => new Date(clock.ms), deadlineCheckMs: 20 }, bindings.get(b.id)!, { timeoutMs: 8_000 });
+      await asked;
+      clock.ms += 10 * 60_000; // suspended for ten minutes, then resumed
+      expect(await Promise.race([look, new Promise((resolve) => setTimeout(() => resolve("still waiting"), 1_500))])).toEqual({ error: "unavailable" });
+    });
+
     it("counts one look's actual MCP HTTP requests against a real Streamable HTTP hub", async () => {
       const { createServer } = await import("node:http");
       const { Server } = await import("@modelcontextprotocol/sdk/server/index.js");
@@ -2690,6 +2838,49 @@ describe("network connector", () => {
     // The other binding's pass ran in the same round and took its item.
     expect(runs("hub-o1")).toEqual([expect.objectContaining({ destinationSession: "dev-review@lab" })]);
     expect(bindings.get(fast.id)!.lastError).toBeNull();
+  });
+
+  // A machine that suspends when idle: one suspended in the middle of a pass's hub call wakes for 30 s at a time, and a
+  // 60-second deadline counted only while running gathers its time only across later wakes, so the request waited. Simulated:
+  // the wall clock jumps while the running clock barely moves, and the later pass is run by hand.
+  it("a pass stalled when its machine suspends ends when the machine resumes, and the next pass takes the request through to its answer", async () => {
+    const b = bind();
+    const clock = { ms: Date.now() };
+    const awake = { ...deps, now: () => new Date(clock.ms), passTimeoutMs: 60_000, deadlineCheckMs: 20 };
+    hub.add("hub-sleep");
+    hub.stallShow.add("hub-sleep");
+    let waiting!: () => void;
+    const asked = new Promise<void>((resolve) => { waiting = resolve; });
+    hub.duringShow = () => { waiting(); };
+    const stalled = runNetworkBindingPass(awake, bindings.get(b.id)!);
+    await asked;
+    clock.ms += 10 * 60_000; // suspended for ten minutes, then resumed
+    expect(await Promise.race([stalled, new Promise((resolve) => setTimeout(() => resolve("still waiting"), 1_500))])).toMatchObject({ error: "unavailable" });
+    expect(bindings.get(b.id)!.lastError).toBe("This pass took longer than 60 s, so its connection to the hub was closed. The next pass tries again.");
+    expect(runs("hub-sleep")).toHaveLength(0);
+    // The hub answers again: the next pass takes the request, and the seat's answer goes back.
+    hub.stallShow.delete("hub-sleep");
+    hub.duringShow = null;
+    expect(await runNetworkBindingPass(awake, bindings.get(b.id)!)).toMatchObject({ taken: 1 });
+    const [local] = runs("hub-sleep");
+    repo.claim({ qitemId: local!.qitemId, destinationSession: "dev-impl@lab" });
+    await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Answered after the wake." });
+    expect(await runNetworkBindingPass(awake, bindings.get(b.id)!)).toMatchObject({ resultsSent: 1 });
+    expect(hub.items.get("hub-sleep")).toMatchObject({ state: "done", resolution: "Answered after the wake." });
+  });
+
+  // The wall clock passed the deadline while a hub call was answering, before the deadline's next check ran: the answer is late, so the
+  // pass reports its deadline, as a closed connection does, and records no contact.
+  it("a pass whose answer comes back after the deadline passed on the wall clock reports the deadline, not contact", async () => {
+    const b = bind();
+    const clock = { ms: Date.now() };
+    const awake = { ...deps, now: () => new Date(clock.ms), passTimeoutMs: 60_000, deadlineCheckMs: 600_000 };
+    hub.add("hub-late-answer");
+    hub.duringShow = () => { clock.ms += 10 * 60_000; };
+    expect(await runNetworkBindingPass(awake, bindings.get(b.id)!)).toMatchObject({ error: "unavailable" });
+    expect(bindings.get(b.id)).toMatchObject({ lastContactAt: null,
+      lastError: "This pass took longer than 60 s, so its connection to the hub was closed. The next pass tries again." });
+    hub.duringShow = null;
   });
 
   it("an initialize the hub answers but a stalled initialized notification is closed at the deadline, and stop doesn't wait for a pass", async () => {

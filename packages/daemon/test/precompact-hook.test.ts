@@ -46,7 +46,7 @@ const BRIDGE_SCRIPT = resolve(
 const APPEND_MARKER = "Operator-configured post-compaction restore instruction";
 
 function runHook(openrigHome: string, withTranscript = true, extraEnv: NodeJS.ProcessEnv = {}, hook = HOOK_SCRIPT, transcriptSize = 0,
-  eventIdentity: { session_id?: string } = {}): { stdout: string; stderr: string; status: number | null } {
+  eventIdentity: { session_id?: string; agent_id?: string } = {}): { stdout: string; stderr: string; status: number | null } {
   const fixtureRoot = dirname(openrigHome);
   const transcript = join(fixtureRoot, "transcript.jsonl");
   if (withTranscript) writeFileSync(transcript, `${JSON.stringify({
@@ -164,6 +164,21 @@ describe("precompact-hook.mjs (slice 27 custom message append)", () => {
     expect(JSON.parse(stdout).systemMessage).toContain("Pre-compaction restore seed packet prepared");
     const marker = JSON.parse(readFileSync(join(openrigHome, "compaction/restore-pending/test-seat@kernel.json"), "utf8"));
     expect(existsSync(join(marker.outputDir, "restore-instructions.md"))).toBe(true);
+  });
+
+  it("a sub-agent's compaction (input has agent_id) writes no packet and leaves the seat's marker as it was", () => {
+    expect(runHook(openrigHome).status).toBe(0);
+    const pending = join(openrigHome, "compaction", "restore-pending");
+    const marker = readFileSync(pendingMarker(openrigHome), "utf8");
+    const files = readdirSync(pending);
+    const packets = readdirSync(join(tmpDir, "packets"));
+
+    const { stdout, status } = runHook(openrigHome, true, {}, HOOK_SCRIPT, 0, { agent_id: "agent-1" });
+    expect(status).toBe(0);
+    expect(stdout).toBe("");
+    expect(readdirSync(join(tmpDir, "packets"))).toEqual(packets);
+    expect(readdirSync(pending)).toEqual(files);
+    expect(readFileSync(pendingMarker(openrigHome), "utf8")).toBe(marker);
   });
 
   // A seat's packet location, from its launch: no explicit root, the launch project as a seat has it.
