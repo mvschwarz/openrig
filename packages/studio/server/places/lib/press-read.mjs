@@ -786,9 +786,10 @@ export function frameHtml(html, host = "", at = "/", back = "") {
 }
 /** Whether a page brings any styling of its own (a <style> element or a style attribute). */
 export const styled = (/** @type {string} */ s) => {
-  // Only real markup counts: a comment, a script's JSON header or a title that mentions "<style>" or " style=" is text, not styling.
-  const bare = String(s ?? "").replace(/<!--[\s\S]*?-->/g, "").replace(/<(script|textarea|title)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "");
-  return /<style\b/i.test(bare) || /<[a-z][^>]*?[\s"'/]style\s*=/i.test(bare);
+  // Read tag by tag as the frame reads the page (pageTags): a comment, a script's JSON header or a title that mentions "<style>" or
+  // " style=" is text, not an element, so it isn't styling.
+  for (const t of pageTags(String(s ?? ""))) if (!t.close && (t.name === "style" || t.attrs.some((a) => a.name === "style"))) return true;
+  return false;
 };
 /**
  * A page that brings no styling at all (an agent's journal written as plain HTML) gets a quiet reading style, the starter front page's

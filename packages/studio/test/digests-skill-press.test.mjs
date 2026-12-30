@@ -406,7 +406,7 @@ test("the owner's time zone: --tz, then Studio's owner.timeZone, then the enviro
 // With no owner.timeZone in Studio's config, Studio keeps the zone a person's browser reported in its owner record; the skill reads the
 // same record in the same order, so its day folders and reminders follow the day Home shows.
 test("the owner's zone a browser recorded in Studio: read after the config's own, from the record Studio itself writes", async (t) => {
-  const { configOf, recordedZoneOf, OWNER_RECORD } = await import("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs");
+  const { configOf, recordedZoneOf, OWNER_RECORD, foldersOf, hostCwd } = await import("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs");
   const { FILES, createStore } = await import("../server/places/lib/store.mjs");
   const { recordOwnerZone, zoneOf: studioZone } = await import("../server/places/lib/owner-zone.mjs");
   assert.equal(OWNER_RECORD, FILES.owner, "one name for the record: Studio's");
@@ -424,6 +424,18 @@ test("the owner's zone a browser recorded in Studio: read after the config's own
   assert.equal(studioZone({ dataDir, owner: {} }), configOf(cfgFile({ dataDir })).timeZone, "Studio and the skill agree");
   assert.equal(zoneOf({ tz: "Europe/Paris" }, configOf(cfgFile({ dataDir })), {}), "Europe/Paris", "--tz still comes first");
   assert.equal(zoneOf({}, configOf(cfgFile({ dataDir })), { OPENRIG_OWNER_TZ: "Asia/Tokyo" }), "America/Los_Angeles", "the recorded zone before the environment's");
+  // A relative folder is the host's: resolved against the host's working folder (host.mjs resolves it so), never this script's own folder,
+  // which could read another Studio's owner record (CodeRabbit on #5166). The host's folder unknown: unknown, so no recorded zone.
+  const rel = path.relative(home, dataDir);
+  assert.equal(configOf(cfgFile({ dataDir: rel }), os.homedir(), home).timeZone, "America/Los_Angeles", "against the host's folder");
+  assert.equal(configOf(cfgFile({ studioDir: "studio" }), os.homedir(), home).timeZone, "America/Los_Angeles", "a relative Studio folder too");
+  assert.equal(configOf(cfgFile({ dataDir: rel }), os.homedir(), path.join(home, "other")).timeZone, null, "another host's folder: its own record");
+  assert.equal(configOf(cfgFile({ dataDir: rel })).timeZone, null, "the host's folder unknown: never this script's folder");
+  assert.equal(foldersOf(null, cfgFile({ dataDir: rel }), {}, os.homedir(), home).data, dataDir, "the data folder the same way");
+  assert.equal(foldersOf(null, cfgFile({ dataDir: rel })).data, null);
+  assert.equal(foldersOf(null, cfgFile({ dataDir })).data, dataDir, "an absolute one needs no host folder");
+  assert.equal(hostCwd({ pid: "7" }, (pid) => (pid === "7" ? home : null)), home, "the running host's folder, by its pid");
+  assert.equal(hostCwd({ dir: "/a", config: "/a/c.json" }), null, "named by flags or the environment, with no host found: unknown");
   for (const bad of ["{not json", JSON.stringify({ timeZone: "Mars/Olympus" }), JSON.stringify({ schema: "something.else", timeZone: "Europe/Paris" })]) {
     fs.writeFileSync(path.join(dataDir, OWNER_RECORD), bad);
     assert.equal(configOf(cfgFile({ dataDir })).timeZone, null, bad);

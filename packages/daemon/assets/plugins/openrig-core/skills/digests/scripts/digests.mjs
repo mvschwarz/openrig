@@ -84,7 +84,8 @@ export function findStudio({ flags = {}, env = process.env, uid = process.getuid
     const rel = !m[2].startsWith("/") || !m[3].startsWith("/"), base = rel ? cwd(m[1]) : "/";
     if (!base) continue;   // relative paths and no way to read where it runs: not this one
     const d = path.resolve(base, m[2] || "."), c = path.resolve(base, m[3]);
-    if (!found.some((f) => f.dir === d && f.config === c)) found.push({ dir: d, config: c });
+    // pid: the host's, so its working folder can be read when its config names a relative folder (hostCwd).
+    if (!found.some((f) => f.dir === d && f.config === c)) found.push({ dir: d, config: c, pid: m[1] });
   }
   // Several Studios and none named: the one OpenRig itself runs (its config is in OpenRig's own Studio folder, the one Core names to its
   // seats) is this machine's Studio; another (a test copy, an older UI) is chosen only by name.
@@ -96,7 +97,7 @@ export function findStudio({ flags = {}, env = process.env, uid = process.getuid
   const pick = found.find((f) => (!dir || f.dir === dir) && (!config || f.config === config)) ?? (found.length === 1 ? found[0] : null);
   // No Studio running and none named: it's most often restarting after an update. That's said as "try again
   // shortly", never as a setup gap to ask the person about.
-  return { dir: dir ?? pick?.dir ?? null, config: config ?? pick?.config ?? null, ...(!dir && !config && !seen && out ? { notRunning: true } : {}) };
+  return { dir: dir ?? pick?.dir ?? null, config: config ?? pick?.config ?? null, ...(pick ? { pid: pick.pid } : {}), ...(!dir && !config && !seen && out ? { notRunning: true } : {}) };
 }
 
 /** The config of the Studio OpenRig itself runs: <OpenRig's Studio folder>/.runtime/core/studio-ui.json, as Core gives its seats
@@ -126,8 +127,21 @@ export function zoneOf(flags, cfg, env = process.env) {
 /** Today's date in a time zone (the day folder a piece written now belongs in). */
 export const dayIn = (timeZone, now = new Date()) => new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).format(now);
 
-/** Studio's data folder from its config, as Studio's host reads it: dataDir, else <studioDir>/data/studio-ui, else null. */
-const dataDirOf = (c, abs) => (c.dataDir ? abs(c.dataDir) : c.studioDir ? path.join(abs(c.studioDir), "data", "studio-ui") : null);
+/** The running host's working folder, which it resolves its config's relative folders (dataDir, studioDir, roots) against; null when
+ *  findStudio found no running host for this Studio (flags or the environment named it) or the folder can't be read. */
+export const hostCwd = (/** @type {any} */ where, cwd = cwdOf) => (where?.pid ? cwd(where.pid) || null : null);
+
+/** Studio's data folder from its config, as Studio's host reads it: dataDir, else <studioDir>/data/studio-ui, else null. A relative one is
+ *  the host's (resolved against the host's working folder, cwd); with that folder unknown it's unknown too (null), never this script's
+ *  own folder, which would read another Studio's owner record (CodeRabbit on #5166). */
+const dataDirOf = (c, home, cwd = null) => {
+  const own = (/** @type {string} */ p) => { const x = tildeOf(home)(p); return path.isAbsolute(x) ? path.resolve(x) : cwd ? path.resolve(cwd, x) : null; };
+  return c.dataDir ? own(c.dataDir) : c.studioDir ? ((d) => (d ? path.join(d, "data", "studio-ui") : null))(own(c.studioDir)) : null;
+};
+/** "~" is home, as the host reads a path. */
+const tildeOf = (/** @type {string} */ home) => (/** @type {any} */ p) => (String(p).startsWith("~") ? path.join(home, String(p).slice(1)) : String(p));
+/** The host's path rule for its other folders: "~" is home, a relative path is resolved against the host's working folder when known. */
+const absOf = (/** @type {string} */ home, /** @type {string | null} */ cwd) => (/** @type {any} */ p) => path.resolve(cwd ?? process.cwd(), tildeOf(home)(p));
 
 /** The owner record in Studio's data folder (Studio's store.mjs FILES.owner): the owner's zone as a person's browser reported it, which
  *  Studio keeps when its config names none (server/places/lib/owner-zone.mjs). Studio writes it; this script only reads it. */
@@ -143,13 +157,13 @@ export function recordedZoneOf(dataDir) {
 }
 
 /** Studio's config as Studio reads its folders: { home, roots } with roots made absolute. */
-export function configOf(configFile, home = os.homedir()) {
+export function configOf(configFile, home = os.homedir(), cwd = null) {
   let c = {};
   if (configFile) { try { c = JSON.parse(fs.readFileSync(configFile, "utf8")); } catch { c = {}; } }
-  const abs = (p) => path.resolve(String(p).startsWith("~") ? path.join(home, String(p).slice(1)) : String(p));
+  const abs = absOf(home, cwd);
   // owner.timeZone (an IANA name): the owner's day, which Studio's Today and day folders follow too; else the zone a browser recorded
   // in Studio's data folder (Studio's own order); neither: machine time.
-  const tz = (typeof c.owner?.timeZone === "string" && validZone(c.owner.timeZone) ? c.owner.timeZone : null) ?? recordedZoneOf(dataDirOf(c, abs));
+  const tz = (typeof c.owner?.timeZone === "string" && validZone(c.owner.timeZone) ? c.owner.timeZone : null) ?? recordedZoneOf(dataDirOf(c, home, cwd));
   // localSocket: the Studio's own local socket when its config names one; else its port (press-pieces.mjs reach).
   return { home: c.home, port: Number(c.port) || null, timeZone: tz, roots: Object.fromEntries(Object.entries(c.roots ?? {}).map(([k, p]) => [k, abs(p)])),
     ...(typeof c.localSocket === "string" && c.localSocket ? { localSocket: abs(c.localSocket) } : {}),
@@ -158,14 +172,14 @@ export function configOf(configFile, home = os.homedir()) {
 }
 
 /** The editions folder and Studio's data folder, the way Studio reads them from its config. */
-export function foldersOf(studio, configFile, flags = {}, home = os.homedir()) {
+export function foldersOf(studio, configFile, flags = {}, home = os.homedir(), cwd = null) {
   let c = {};
   if (configFile) { try { c = JSON.parse(fs.readFileSync(configFile, "utf8")); } catch { c = {}; } }
-  const abs = (p) => path.resolve(String(p).startsWith("~") ? path.join(home, String(p).slice(1)) : String(p));
+  const abs = absOf(home, cwd);
   const roots = Object.fromEntries(Object.entries(c.roots ?? {}).map(([k, p]) => [k, abs(p)]));
   const picked = studio?.editionsDir ? studio.editionsDir({ home: c.home, roots }) : { why: "Studio's folder rule isn't available here." };
   const editions = flags.folder ? path.resolve(flags.folder) : picked.dir ?? null;
-  const data = dataDirOf(c, abs);
+  const data = dataDirOf(c, home, cwd);
   return { editions, data, why: editions ? null : picked.why ?? "No editions folder: pass --folder or --config." };
 }
 
@@ -988,9 +1002,11 @@ async function main(argv) {
   const [verb, what, arg] = rest;
   const where = findStudio({ flags });
   const studio = await loadStudio(where.dir), rule = await loadRule(where.dir);
-  const folders = foldersOf(studio, where.config, flags);
+  // The running host's working folder: its config's relative folders are resolved against it, as the host resolves them.
+  const at = hostCwd(where);
+  const folders = foldersOf(studio, where.config, flags, os.homedir(), at);
   // One read of Studio's config for the whole run: a zone recorded while this runs can't give the draft one day and its content another.
-  const cfg0 = configOf(where.config);
+  const cfg0 = configOf(where.config, os.homedir(), at);
   const date = flags.date || dayIn(zoneOf(flags, cfg0), new Date(nowOf()));
   // --out <file>: a draft goes to that file and one line says where, so the writer runs ONE plain command, absolute paths, no `cd` and no
   // shell redirect. Claude Code stops for "cd with output redirection" every time, so a team without auto mode would stall its nightly

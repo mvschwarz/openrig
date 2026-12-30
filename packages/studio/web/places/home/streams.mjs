@@ -145,6 +145,10 @@ export function bodyOf(form, s, codes = []) {
 }
 
 /** Home's main area under /home/workstreams. @param {any} el @param {any} root @param {StreamsRoute} route @param {any} ctx @param {AbortSignal} signal @param {() => Promise<Map<string, any>>} roster */
+/** What a Press search found, newest first (at most its limit): its results, never the spine's groups, which fold an older month with no
+ *  pieces (CodeRabbit on #5166: nine journals there read "No journal yet"). null when the search failed. @param {any} f */
+export const foundPieces = (f) => (f && f.ok !== false ? (f.results ?? []).flatMap((/** @type {any} */ g) => g.results ?? []) : null);
+
 export async function streamsMain(el, root, route, ctx, signal, roster) {
   const got = await Promise.resolve(ctx.api("/api/places/needs/workstreams")).catch(() => null); if (signal.aborted) return;
   // Unread (this Studio's records, or the copy that came with another machine's Press) says so, never "No workstreams yet".
@@ -184,12 +188,11 @@ export async function streamsMain(el, root, route, ctx, signal, roster) {
     let journals = /** @type {any[] | null} */ ([]), posts = /** @type {any[] | null} */ ([]);
     draw = () => { if (!signal.aborted) render(oneTpl(s, { journals, posts, agents, ctx, kept }), root); };
     draw();
-    const flat = (/** @type {any} */ f) => (f && f.ok !== false ? (f.groups ?? []).flatMap((/** @type {any} */ g) => g.days.flatMap((/** @type {any} */ d) => d.pieces ?? [])) : null);
-    const [j, p] = await Promise.all(["journal", "post"].map((kind) => Promise.resolve(ctx.api(`/api/places/home/press/find${qs({ ws: s.id, kind, limit: 30, open: "lastweek" })}`)).catch(() => null)));
+    const [j, p] = await Promise.all(["journal", "post"].map((kind) => Promise.resolve(ctx.api(`/api/places/home/press/find${qs({ ws: s.id, kind, limit: 30 })}`)).catch(() => null)));
     if (signal.aborted) return;
     // The header counts every journal the search found (its total, "+" when the search was partial), not only the ones loaded here.
-    journals = flat(j); if (journals) Object.assign(journals, { total: j?.total, partial: j?.counts?.partial === true || j?.unknown?.partial === true });
-    posts = flat(p); draw();
+    journals = foundPieces(j); if (journals) Object.assign(journals, { total: j?.total, partial: j?.counts?.partial === true || j?.unknown?.partial === true });
+    posts = foundPieces(p); draw();
   } else {
     const latest = new Map();
     draw = () => { if (!signal.aborted) render(listTpl(streams, latest, { agents, lead: typeof ctx.lead === "string" ? ctx.lead : "", ctx, kept }), root); };
@@ -198,9 +201,10 @@ export async function streamsMain(el, root, route, ctx, signal, roster) {
       if (a) setConversationDraft(ctx, a.getAttribute("data-ws-ask") ?? "", SWORDS.askWords);
     };
     draw();
-    const f = await Promise.resolve(ctx.api(`/api/places/home/press/find${qs({ kind: "journal", limit: 200, open: "lastweek" })}`)).catch(() => null);
+    const f = await Promise.resolve(ctx.api(`/api/places/home/press/find${qs({ kind: "journal", limit: 200 })}`)).catch(() => null);
     if (signal.aborted) return;
-    for (const g of f?.groups ?? []) for (const d of g.days ?? []) for (const x of d.pieces ?? []) if (x.slug && !latest.has(x.slug)) latest.set(x.slug, x);
+    // Newest first: a workstream's first one is its newest journal.
+    for (const x of foundPieces(f) ?? []) if (x.slug && !latest.has(x.slug)) latest.set(x.slug, x);
     draw();
   }
   agents = await roster().catch(() => new Map()); if (signal.aborted) return;
