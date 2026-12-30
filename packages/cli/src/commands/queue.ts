@@ -2511,8 +2511,8 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
         if (actor.withdraw) {
           const row = await local.get<{ state?: string; closureReason?: string | null }>(`/api/queue/${encodeURIComponent(qitemId)}`).catch(() => null);
           const read = row?.status === 200 ? row.data : undefined;
-          if (read?.state === "done") {
-            console.error(`${qitemId} is already closed (done${read.closureReason ? `, ${read.closureReason}` : ""}): nothing to withdraw. Nothing was sent.`);
+          if (typeof read?.state === "string" && CLOSING_STATES.includes(read.state)) {
+            console.error(`${qitemId} is already closed (${read.state}${read.closureReason ? `, ${read.closureReason}` : ""}): nothing to withdraw. Nothing was sent.`);
             process.exitCode = 1;
             return;
           }

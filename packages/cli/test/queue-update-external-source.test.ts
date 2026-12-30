@@ -292,6 +292,21 @@ describe("#2866 rig queue update --source <name>@external (note only, external a
     expect(repo.getByIdOrThrow(id)).toEqual(before);
   });
 
+  // Any closing state, not only done: a seat's "couldn't do it" (failed), or a row already canceled, is left as it is too.
+  it.each([
+    ["failed", { state: "failed" }],
+    ["canceled", { state: "canceled" }],
+  ] as const)("leaves a row closed as %s as it is, and says how it closed", async (_label, close) => {
+    repo.update({ qitemId: id, actorSession: "dev-x@rig", ...close } as never);
+    const before = repo.getByIdOrThrow(id);
+    const beforeTxns = transitions(id).length;
+    const { out, exit } = await runCli(["update", id, "--source", "t3-bridge@external", "--state", "done", "--closure-reason", "canceled"]);
+    expect(exit).toBe(1);
+    expect(out).toContain(`${id} is already closed (${before.state}${before.closureReason ? `, ${before.closureReason}` : ""}): nothing to withdraw. Nothing was sent.`);
+    expect(transitions(id).length).toBe(beforeTxns);
+    expect(repo.getByIdOrThrow(id)).toEqual(before);
+  });
+
   it("refuses --source without --note; nothing is sent", async () => {
     const { out, exit } = await runCli(["update", id, "--source", "routine-nightly@external"]);
     expect(exit).toBe(1);
