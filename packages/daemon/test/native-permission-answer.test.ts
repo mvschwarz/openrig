@@ -552,6 +552,8 @@ describe("the person's own conversation, through the return route of the work th
     // A standing answer lives only in the conversation it was given in, so the person is offered to keep it for the seat
     // (read-only and scratch-run choices didn't survive a new conversation).
     expect(ask.body).toContain(`The first time you decide under their words, ask them: "Do you want me to keep that for <agent> from now on, so it doesn't ask again in a new conversation?" On their yes, keep it for ${SEAT} with \`rig seat set-permissions ${SEAT} --rules <file> --reason='<why>'\`, scoped exactly as they said it`);
+    // --rules replaces the seat's whole saved rule set, so the file has to carry the entries it already has.
+    expect(ask.body).toContain("`--rules` replaces the seat's saved rules, so put its current allow, ask and deny entries in `<file>` with the new one");
     expect(ask.body).toContain("Never decide without their answer or a standing instruction of theirs that covers this action.");
     expect(ask.body).toContain("which applies at the seat's next managed launch or resume, not to this prompt, and needs their explicit choice; never restart a seat for it");
     expect(ask.body).toContain("or pausing or stopping the work (do that, rather than muting the prompts)");
