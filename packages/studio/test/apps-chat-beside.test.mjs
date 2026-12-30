@@ -179,3 +179,9 @@ test("an agent's name in Talk to is the one the person knows: a kernel member by
   assert.equal(seatName("advisor-lead@kernel"), "Advisor");
   assert.equal(seatName("dev-build@starter"), "dev-build");
 });
+
+test("the pick step opened from a closed phone menu gives the keyboard back to that menu's button, not to its hidden item", () => {
+  const src = fs.readFileSync(new URL("../web/places/apps/agent-pick.mjs", import.meta.url), "utf8");
+  assert.match(src, /opener\.offsetParent !== null && !opener\.closest\("details:not\(\[open\]\)"\) \? opener/);
+  assert.match(src, /opener\?\.closest\?\.\("details"\)\?\.querySelector\("summary"\)/, "the menu's own button otherwise");
+});
