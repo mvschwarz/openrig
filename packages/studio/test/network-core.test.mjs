@@ -1150,6 +1150,13 @@ test("a pin with no binding of its own: another binding still waiting for its id
   assert.notEqual(r.notSetUp, true, JSON.stringify(r));
   assert.doesNotMatch(JSON.stringify(r), /credentials\.json|could not read/, "that binding's own error never shows for the pin");
   assert.match(r.why, /isn't confirmed yet whether it's this network/);
+  // It's still a machine not on the network yet: both public reads say notYet (a send waits for the join), never "not set up".
+  const n = createCoreNetwork({ networkBinding: NET }, fakeCore({ bindings: [waiting] }).deps);
+  const seat = await n.ownerPersonSeat();
+  assert.equal(seat.seat, null); assert.equal(seat.notYet, true, JSON.stringify(seat)); assert.notEqual(seat.none, true);
+  const asked = await n.askPerson({ requestId: "qitem-20261230080000-0123456789abcdef", seat: "person-0123456789abcdef@kernel@host-aaaa0000", summary: "Is this the right file?", body: "The home page draft." });
+  assert.equal(asked.ok, false); assert.equal(asked.notYet, true, JSON.stringify(asked)); assert.notEqual(asked.none, true);
+  assert.doesNotMatch(JSON.stringify([seat, asked]), /credentials\.json|could not read/, "and still none of that binding's own diagnostics");
 });
 
 // A computer's Studio: its lead is the kernel's Operator, bound to the network. Another computer's kernel agents (the Advisor, the Operator, a

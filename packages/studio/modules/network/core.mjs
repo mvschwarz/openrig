@@ -176,7 +176,8 @@ export default function createCoreNetwork(cfg, deps = {}) {
     if (pinned && !usable.length) return { why: WHY.pinnedMissing, none: true };
     // Standing in for a pin with none of its own: the waiting state, said as unverified, with none of that binding's own diagnostics (its
     // held reason or last error, which can name a local file) until it's confirmed as the pinned network's.
-    if (pinned && !own.length) return { why: WHY.unverified, held: true, unverified: true };
+    // Still not on the network yet, as any binding waiting for its ids is (notYet): a send waits for the join, never the no-seat path.
+    if (pinned && !own.length) return { why: WHY.unverified, held: true, unverified: true, waiting: true };
     // An active binding that isn't a network to show is shown as it is, and never reads as no network:
     // - held: Core marks it (`held`: its seat's name breaks the network's naming rule), in Core's words;
     // - waiting: it hasn't learned the hub's ids for its agent yet (its connection and network), whatever its seat looks like (a seat
