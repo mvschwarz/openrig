@@ -68,7 +68,9 @@ test("the band lists what finished, so its count can be checked, and says how ma
   assert.doesNotMatch(html, /qitem-/);
   const { FINISHED_LISTED } = await import("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/press-pieces.mjs");
   const many = Array.from({ length: FINISHED_LISTED + 3 }, (_, i) => row(`m${i}`, "builder@bakery", 1 + i / 100, { summary: `Thing ${i}` }));
-  const big = figuresHtml(figuresOf(many, { from, until }), 0);
+  const fig = figuresOf(many, { from, until });
+  assert.equal(fig.list.length, FINISHED_LISTED, "the draft carries the page's 30, not every line"); assert.equal(fig.finished, FINISHED_LISTED + 3);
+  const big = figuresHtml(fig, 0);
   assert.equal((big.match(/<li>Thing /g) || []).length, FINISHED_LISTED); assert.match(big, /<li class="more">and 3 more<\/li>/);
   assert.doesNotMatch(figuresHtml(figuresOf([], { from, until }), 0), /data-finished/, "nothing finished: no list");
 });

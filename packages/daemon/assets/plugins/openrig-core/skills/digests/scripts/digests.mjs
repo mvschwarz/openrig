@@ -70,6 +70,14 @@ function cwdOf(pid) {
  * shared machine another user's Studio is never picked. Relative paths are resolved against that process's working folder. When this
  * user runs more than one Studio, it doesn't guess: it says so, and --studio/--config (or the env) choose.
  */
+/** A Studio UI host in `ps -o pid=,args=`: its pid, its folder (before server/host.mjs) and its --config. */
+const STUDIO_HOST_LINE = /^\s*(\d+)\s+(?:\S*\/)?node\S*\s+(?:.*\s)?(\S*?)server\/host\.mjs(?:\s.*?)?\s--config\s+(\S+)/;
+/** How many Studio hosts this user runs (findStudio's own pattern; counted even when flags or the environment name the Studio). Exactly one
+ *  means a live default socket in this user's home is that Studio's. Unknown (no process list): 0, so nothing is assumed. */
+export function studioHostsRunning({ uid = process.getuid?.(), ps = () => execFileSync("ps", ["-U", String(uid), "-o", "pid=,args="], { encoding: "utf8" }) } = {}) {
+  let out = ""; try { out = uid === undefined ? "" : ps(); } catch { return 0; }
+  return out.split("\n").filter((l) => STUDIO_HOST_LINE.test(l)).length;
+}
 export function findStudio({ flags = {}, env = process.env, uid = process.getuid?.(), cwdOf: cwd = cwdOf, exists = fs.existsSync,
   ps = () => execFileSync("ps", ["-U", String(uid), "-o", "pid=,args="], { encoding: "utf8" }) } = {}) {
   // A setting from the environment that names a folder or file that's gone is stale, not a choice: a seat started before an update keeps
@@ -87,7 +95,7 @@ export function findStudio({ flags = {}, env = process.env, uid = process.getuid
   const found = [];
   let seen = 0;   // Studio hosts running at all, including one whose folder can't be read
   for (const line of out.split("\n")) {
-    const m = /^\s*(\d+)\s+(?:\S*\/)?node\S*\s+(?:.*\s)?(\S*?)server\/host\.mjs(?:\s.*?)?\s--config\s+(\S+)/.exec(line);
+    const m = STUDIO_HOST_LINE.exec(line);
     if (!m) continue;
     seen++;
     const rel = !m[2].startsWith("/") || !m[3].startsWith("/"), base = rel ? cwd(m[1]) : "/";
@@ -949,7 +957,7 @@ export function workstreamBody(id, flags, by = null) {
 }
 export async function workstreamVerb(what, id, { flags, cfg, say, post = studioPost, get = studioGet, me = () => rigRun(["whoami", "--json"])?.identity?.sessionName ?? null }) {
   if (!cfg?.port) { console.error("digests: Studio's port isn't known (pass --config <studio-ui.json>)."); process.exit(1); }
-  const at = { port: cfg.port, ...(cfg.localSocket ? { socket: cfg.localSocket } : {}) };
+  const at = { port: cfg.port, ...(cfg.localSocket ? { socket: cfg.localSocket } : {}), alone: studioHostsRunning() === 1 };
   // Studio's list: { streams, retiredCodes } (retired codes are never reused, so a code made from a name skips them too).
   const read = async () => { try { return (await get("/api/places/needs/workstreams", at)) ?? {}; } catch (e) { console.error(`digests: Studio couldn't be reached (${String(e.message).slice(0, 80)}).`); process.exit(75); } };
   if (what === "list") {
@@ -1008,7 +1016,7 @@ async function main(argv) {
     const records = dailyRecordsOf(folders.data);
     // Open Needs you items from the running Studio; an unreadable Studio is a note, never a stop.
     const openNeeds = async () => { if (!press || !cfg.port) return { needs: [], why: "Studio's port isn't known, so what's waiting on people wasn't read." };
-      try { return await readNeeds(press, { port: cfg.port, ...(cfg.localSocket ? { socket: cfg.localSocket } : {}) }); } catch (e) { return { needs: [], why: `What's waiting on people couldn't be read from Studio (${String(e.message).slice(0, 80)}).` }; } };
+      try { return await readNeeds(press, { port: cfg.port, ...(cfg.localSocket ? { socket: cfg.localSocket } : {}), alone: studioHostsRunning() === 1 }); } catch (e) { return { needs: [], why: `What's waiting on people couldn't be read from Studio (${String(e.message).slice(0, 80)}).` }; } };
     const me = () => rigRun(["whoami", "--json"])?.identity?.sessionName ?? null;
     const say1 = (got) => { if (got.invalid) { console.error(`digests: not written:\n- ${got.invalid.join("\n- ")}`); process.exit(1); } say(`Written: ${got.file} (checked with Studio's Press rules). Its link: ${got.link}`);
       if (got.cards?.unchecked) say("This Studio can't read story marks yet, so they weren't checked; the page shows as written.");

@@ -43,7 +43,7 @@ export function figuresOf(rows, { from, until, place = null, partial = false, sk
   const linksIn = (/** @type {RegExp} */ re) => [...new Set(done.flatMap((r) => [r.evidenceRef, r.resolution, r.closingTransition?.transitionNote].filter((x) => typeof x === "string").flatMap((x) => x.match(re) ?? [])))];
   // What finished, so the count can be checked (a bare "4 things finished" can't be): each one's own words and who finished it, oldest first.
   const list = done.slice().sort((a, b) => Date.parse(a.tsUpdated) - Date.parse(b.tsUpdated))
-    .map((r) => ({ what: finishedWords(r.summary), who: String(r.destinationSession).split("@")[0], at: r.tsUpdated }));
+    .slice(0, FINISHED_LISTED).map((r) => ({ what: finishedWords(r.summary), who: String(r.destinationSession).split("@")[0], at: r.tsUpdated }));   // the page's 30; the rest are counted
   return { finished: done.length, agents: agents.size, rigs: rigs.size, workstreams: place ? streams.size : null, pullRequests: linksIn(PR_LINK), releases: linksIn(RELEASE_LINK), list, ...(partial ? { partial: true } : {}) };
 }
 /** A finished row's words for the band's list: its summary's first line, without row ids, at most 140 characters. */
@@ -66,7 +66,7 @@ export function figuresHtml(f, waiting = 0, hours = 24) {
   // What was counted, said on the page: this computer's own work records, the band's 24 hours (the line above names them).
   // The things finished, by name, under the figures (closed by default, so the band stays short): the count can be checked.
   const h = (/** @type {string} */ x) => x.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-  const shown = (f.list ?? []).slice(0, FINISHED_LISTED), more = (f.list ?? []).length - shown.length;
+  const shown = (f.list ?? []).slice(0, FINISHED_LISTED), more = Math.max(0, (Number(f.finished) || 0) - shown.length);
   const list = shown.length ? `\n    <details class="finished" data-finished><summary>What finished</summary><ul>${shown.map((x) => `<li>${h(x.what)} <span class="who">${h(x.who)}</span></li>`).join("")}${
     more > 0 ? `<li class="more">and ${more.toLocaleString("en-US")} more</li>` : ""}</ul></details>` : "";
   return `<ul class="figures" data-figures>\n      ${items.join("\n      ")}\n    </ul>\n    <p class="figures-from" data-figures-from>${FIGURES_FROM(hours)}</p>${list}`;
@@ -660,7 +660,7 @@ export function draftFrontPage(pressDir, { date, author, timeZone, open = [], ne
  * The running Studio's open Needs you items: GET /api/places/needs/items?layer=current on the UI's local socket when it has
  * one (~/.studio-ui/local.sock), else 127.0.0.1:<port>. Resolves the parsed JSON or rejects.
  */
-export function studioGet(pathname, { port, socket = null, timeoutMs = 8000 } = {}) {
+export function studioGet(pathname, { port, socket = null, timeoutMs = 8000, alone = false } = {}) {
   const once = (opts) => new Promise((resolve, reject) => {
     const req = http.request({ ...opts, path: pathname, method: "GET", headers: { Host: `127.0.0.1:${port}`, Accept: "application/json" }, timeout: timeoutMs }, (res) => {
       let b = ""; res.setEncoding("utf8"); res.on("data", (c) => { b += c; if (b.length > 8 << 20) req.destroy(new Error("too large")); });
@@ -668,7 +668,7 @@ export function studioGet(pathname, { port, socket = null, timeoutMs = 8000 } = 
     });
     req.on("timeout", () => req.destroy(new Error("Studio didn't answer in time"))); req.on("error", reject); req.end();
   });
-  return reach(once, { port, socket }, { retryAny: true });
+  return reach(once, { port, socket, alone }, { retryAny: true });
 }
 
 /** The default local socket path (a Studio with a sign-in listens there when its config names none), else
@@ -678,17 +678,19 @@ const DEFAULT_SOCKET = () => DEFAULT_SOCKETS().find((p) => fs.existsSync(p)) ?? 
 /**
  * Which way to reach THIS Studio: the local socket its config names, else its own port. Only when there's no port, or the port can't be
  * reached at all, the default socket: on a machine running several Studios that path is whichever Studio took it last, so reading it first
- * answered with another Studio's Needs you (empty while the person's own questions waited).
+ * answered with another Studio's Needs you (empty while the person's own questions waited). After the port refuses (401/403, a port behind
+ * a sign-in door) the default socket is read only when this user runs exactly one Studio (`alone`): then a live socket in this user's home
+ * can only be that Studio's. Otherwise the refusal stands, and the page says it couldn't read.
  */
-function reach(once, { port, socket }, { retryAny = false } = {}) {
+function reach(once, { port, socket, alone = false }, { retryAny = false } = {}) {
   // A write is sent again only when the socket couldn't be reached: one that timed out or reset may already have been made.
   const again = (/** @type {any} */ e) => (retryAny || e?.code === "ENOENT" || e?.code === "ECONNREFUSED" ? once({ host: "127.0.0.1", port }) : Promise.reject(e));
   if (socket) return fs.existsSync(socket) ? once({ socketPath: socket }).catch(again) : once({ host: "127.0.0.1", port });
   const fallback = (/** @type {unknown} */ e) => (fs.existsSync(DEFAULT_SOCKET()) ? once({ socketPath: DEFAULT_SOCKET() }) : Promise.reject(e));
   if (!port) return fallback(new Error("Studio's port isn't known"));
   // A port behind a sign-in door refuses a request with no person's sign-in, yet it's this machine's Studio all the same: read through its
-  // trusted local socket instead, so the front page doesn't say it "couldn't read" Needs you.
-  return once({ host: "127.0.0.1", port }).catch((e) => (e?.code === "ECONNREFUSED" || e?.code === "ENOTFOUND" || e?.status === 401 || e?.status === 403 ? fallback(e) : Promise.reject(e)));
+  // trusted local socket instead, so the front page doesn't say it "couldn't read" Needs you, when that socket can only be this Studio's.
+  return once({ host: "127.0.0.1", port }).catch((e) => (e?.code === "ECONNREFUSED" || e?.code === "ENOTFOUND" || ((e?.status === 401 || e?.status === 403) && alone) ? fallback(e) : Promise.reject(e)));
 }
 
 /**
@@ -749,8 +751,8 @@ const NEEDS_PATH = "/api/places/needs/items?layer=current";
  * open item whoever it's routed to. Routing says whose attention an item needs; it never limits who sees it. So it's one read, never a
  * per-person loop. Returns { needs } or { needs: [], why } when Studio can't say; never "nothing waits" for a read that didn't happen.
  */
-export async function readNeeds(press, { port, socket, get = studioGet } = {}) {
-  return needsResult(await get(NEEDS_PATH, { port, ...(socket ? { socket } : {}) }), press);
+export async function readNeeds(press, { port, socket, alone = false, get = studioGet } = {}) {
+  return needsResult(await get(NEEDS_PATH, { port, ...(socket ? { socket } : {}), alone }), press);
 }
 
 /** A post draft's lines for what the team's seats are waiting on from a person: one per open ask, its Needs you card as the line's link
