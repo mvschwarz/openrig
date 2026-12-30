@@ -227,6 +227,9 @@ export interface ProjectStepResult {
  *  next hop were recorded on the workflow, and the queue row wasn't written. project() never stores a caller's value
  *  for this key, so only the projector writes it. */
 const QUEUE_ROW_ALREADY_CLOSED = "queue_row_already_closed";
+/** The projector's own trail record of a dependency-graph completion's result note (null without one), kept so a join
+ *  released later gets it. The projector writes it on every done or handoff, so a caller's evidence never supplies it. */
+const COMPLETION_RESULT_NOTE = "completion_result_note";
 type QueueRowAlreadyClosed = {
   state: string; exit: WorkflowExitKind; actor: string; result_note: string | null; blocked_on: string | null;
   next_owner: string | null; evidence: Record<string, unknown> | null; next_qitem_ids: string[]; next_step_ids: string[];
@@ -1362,10 +1365,11 @@ export class WorkflowProjector {
     const completed = completedStepIds(spec, trail, completesPrerequisite ? currentStep.id : undefined);
 
     const liveBindings = this.instanceStore.listFrontierBindings(instance.instanceId);
-    const liveStepIds = new Set(liveBindings.map((binding) => binding.stepId));
     const unresolved = this.instanceStore.listFailureOccurrences(instance.instanceId, "unresolved");
     const unresolvedStepIds = new Set(unresolved.map((occurrence) => occurrence.stepId));
     let nextSteps: WorkflowStepSpec[] = [];
+    // Stale prerequisites started again for a successor; they go to their own owners, not the caller's override.
+    const rerunStepIds = new Set<string>();
     if (mappedTarget) {
       const target = spec.steps.find((step) => step.id === mappedTarget);
       if (!target) {
@@ -1376,8 +1380,11 @@ export class WorkflowProjector {
         .some((binding) => binding.stepId === target.id && binding.packetId !== input.currentPacketId);
       nextSteps = targetLive ? [] : [target];
     } else if (completesPrerequisite) {
+      // The packet being closed doesn't hold its step: a closing step whose completion doesn't count is walked through.
+      const heldStepIds = new Set(liveBindings
+        .filter((binding) => binding.packetId !== input.currentPacketId).map((binding) => binding.stepId));
       const open = (step: WorkflowStepSpec) =>
-        !completed.has(step.id) && !liveStepIds.has(step.id) && !unresolvedStepIds.has(step.id);
+        !completed.has(step.id) && !heldStepIds.has(step.id) && !unresolvedStepIds.has(step.id);
       const successors = spec.steps.filter((candidate) => (candidate.depends_on ?? []).includes(currentStep.id) && open(candidate));
       const ready = (step: WorkflowStepSpec) => (step.depends_on ?? []).every((dependency) => completed.has(dependency));
       // A successor held up by a prerequisite that completed before an earlier step ran again gets that work run again,
@@ -1397,7 +1404,9 @@ export class WorkflowProjector {
       };
       successors.filter((candidate) => !ready(candidate))
         .forEach((candidate) => (candidate.depends_on ?? []).forEach(findStale));
-      nextSteps = spec.steps.filter((step) => (successors.includes(step) && ready(step)) || rerun.has(step.id));
+      const direct = successors.filter(ready);
+      nextSteps = spec.steps.filter((step) => direct.includes(step) || rerun.has(step.id));
+      nextSteps.filter((step) => !direct.includes(step)).forEach((step) => rerunStepIds.add(step.id));
     }
 
     // A dependency graph advances each branch from its own durable binding,
@@ -1427,6 +1436,7 @@ export class WorkflowProjector {
       : input.closureEvidence;
     if (maxHopsTripped) nextSteps = [];
     const isFailureOccurrence = effectiveExit === "failed" && (!mappedTarget || maxHopsTripped);
+    const completedNow = effectiveExit === "done" || effectiveExit === "handoff";
 
     const evaluatedAt = this.now().toISOString();
     const emitted: PersistedEvent[] = [];
@@ -1434,7 +1444,12 @@ export class WorkflowProjector {
     const createdPackets: ProjectedSuccessor[] = [];
     this.eventBus.withNotifyEnvelope((register) => {
       const addEvent = (event: PersistedEvent): void => { emitted.push(event); register(event); };
-      const ownerPlans = this.planSuccessors(instance, spec, nextSteps, input.nextOwnerSession);
+      // The caller's owner applies only to this step's own successors; a re-run keeps its step's configured owner.
+      const plans = [
+        ...this.planSuccessors(instance, spec, nextSteps.filter((step) => !rerunStepIds.has(step.id)), input.nextOwnerSession),
+        ...this.planSuccessors(instance, spec, nextSteps.filter((step) => rerunStepIds.has(step.id))),
+      ];
+      const ownerPlans = nextSteps.map((step) => plans.find((plan) => plan.step === step)!);
       // A waiting exit parks the packet in place only when it routes nowhere; a mapped waiting moves on to its target.
       const parkedInPlace = effectiveExit === "waiting" && ownerPlans.length === 0;
 
@@ -1495,6 +1510,18 @@ export class WorkflowProjector {
         }
       }
 
+      // For a join that dependency readiness released, each prerequisite and the packet and note of its latest
+      // completion, this closure's included. A mapped route or a re-run starts a step without that readiness, so its
+      // prerequisites' latest completions may be stale: they get no list.
+      const prerequisiteResults = (step: WorkflowStepSpec) => mappedTarget || rerunStepIds.has(step.id)
+        || (step.depends_on ?? []).length < 2 ? undefined
+        : step.depends_on!.filter((stepId) => completed.has(stepId)).map((stepId) => {
+          if (stepId === currentStep.id) return { stepId, packetId: input.currentPacketId, note: effectiveResultNote };
+          const latest = trail.filter((entry) => entry.stepId === stepId
+            && (entry.closureReason === "done" || entry.closureReason === "handoff")).at(-1);
+          const note = latest?.closureEvidence?.[COMPLETION_RESULT_NOTE];
+          return { stepId, packetId: latest?.priorQitemId ?? null, note: typeof note === "string" ? note : undefined };
+        });
       createdPackets.push(...this.createSuccessors({
         instance, spec, plans: ownerPlans, actorSession: input.actorSession,
         identityProvenance: input.identityProvenance ?? null, writerRuntime: input.writerRuntime, chainOfRecord: [input.currentPacketId], addEvent,
@@ -1506,6 +1533,7 @@ export class WorkflowProjector {
           nextStep: plan.step,
           actorSession: input.actorSession,
           resultNote: effectiveResultNote,
+          prerequisiteResults: completedNow ? prerequisiteResults(plan.step) : undefined,
           gate: plan.gate,
           packetId: plan.packetId,
           ownerSession: plan.owner,
@@ -1565,6 +1593,9 @@ export class WorkflowProjector {
         closureEvidence: {
           ...(effectiveClosureEvidence ?? {}),
           next_qitem_ids: createdPackets.map((packet) => packet.qitemId),
+          // A completion keeps its own result note, apart from the caller's evidence, so a join that a later
+          // prerequisite releases still gets it. Written on every completion, so evidence can't supply it.
+          ...(completedNow ? { [COMPLETION_RESULT_NOTE]: effectiveResultNote ?? null } : {}),
           ...(alreadyClosed ? { [QUEUE_ROW_ALREADY_CLOSED]: alreadyClosedRecord(input, alreadyClosed,
             createdPackets.map((packet) => packet.qitemId), createdPackets.map((packet) => packet.step.id),
             createdPackets.map((packet) => packet.owner)) } : {}),
@@ -2210,6 +2241,8 @@ function workflowHandoffBody(input: {
   nextStep: WorkflowStepSpec;
   actorSession: string;
   resultNote: string | undefined;
+  /** For a join: each prerequisite's latest completed packet and its note. */
+  prerequisiteResults?: Array<{ stepId: string; packetId: string | null; note: string | undefined }>;
   gate?: GateCompileResult | null;
   packetId: string;
   ownerSession: string;
@@ -2238,6 +2271,10 @@ function workflowHandoffBody(input: {
   }
   if (input.resultNote) {
     lines.push("", `Prior step note: ${input.resultNote}`);
+  }
+  if (input.prerequisiteResults) {
+    lines.push("", "Prerequisite results:", ...input.prerequisiteResults.map((result) =>
+      `- ${result.stepId}: packet ${result.packetId ?? "not recorded"}${result.note ? `, note: ${result.note}` : ""}`));
   }
   return withWorkflowContinuation({
     body: lines.join("\n"),

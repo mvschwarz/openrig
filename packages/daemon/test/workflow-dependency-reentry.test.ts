@@ -138,6 +138,44 @@ const D_ALSO_NEEDS_F_ROUND = ["a.handoff", "b.handoff", "f.handoff", "c.handoff"
 // The same, and x's done or handoff exit also goes to f; x stays live from the first round.
 const dAlsoNeedsFAndX = (exit: "done" | "handoff"): GraphStep[] => [...D_ALSO_NEEDS_F.slice(0, 3),
   { id: "x", dependsOn: ["a"], on: { [exit]: "f" } }, ...D_ALSO_NEEDS_F.slice(3)];
+// D_ALSO_NEEDS_F where f has its own owner, pinned to codex, and c has the ready successors listed.
+const fWithItsOwner = (cSuccessors: string[]) => `workflow:
+  id: f-with-its-owner-${cSuccessors.length}
+  version: 1
+  entry: {role: owner}
+  loop_guards: {max_hops: 20}
+  roles:
+    owner: {preferred_targets: [owner@rig]}
+    f_owner: {preferred_targets: [f-owner@rig]}
+  steps:
+    - id: a
+      actor_role: owner
+      depends_on: []
+      allowed_exits: [handoff, done]
+      next_hop: {on: {done: c}}
+    - id: b
+      actor_role: owner
+      depends_on: [a]
+      allowed_exits: [handoff, done]
+    - id: f
+      actor_role: f_owner
+      harness: codex
+      depends_on: [a]
+      allowed_exits: [handoff, done]
+    - id: c
+      actor_role: owner
+      depends_on: [b]
+      allowed_exits: [handoff, done]
+${cSuccessors.map((id) => `    - id: ${id}
+      actor_role: owner
+      depends_on: [c]
+      allowed_exits: [handoff, done]
+`).join("")}    - id: d
+      actor_role: owner
+      depends_on: [c, f]
+      allowed_exits: [handoff, done, failed]
+      next_hop: {on: {failed: a}}
+`;
 
 describe("dependency graph re-entry through a routed exit", () => {
   let db: ReturnType<typeof createDb>;
@@ -506,6 +544,120 @@ describe("dependency graph re-entry through a routed exit", () => {
     expect((await project(run.id, live.get("d")!, "done")).instance.status).toBe("completed");
     expect(packetsOf(run.id, "f")).toHaveLength(2);
     expect(packetsOf(run.id, "d")).toHaveLength(2);
+  });
+
+  it("delivers the fresh f result to d when c's handoff releases the join after f finished", async () => {
+    const run = await start(graph("d-also-needs-f-and-x-f-first", dAlsoNeedsFAndX("done"), 20));
+    const { live } = await drive(run, D_ALSO_NEEDS_F_ROUND);
+    const cPacket = live.get("c")!;
+    const { results, live: after } = await drive(run, ["x.done"], live);
+    expect(results[0]!.nextStepIds).toEqual(["f"]);
+    const freshF = after.get("f")!;
+    // f finishes while c's re-run is live, so d waits; c's handoff then releases d.
+    const { results: [fDone, cDone] } = await drive(run, ["f.handoff", "c.handoff"], after);
+    expect(fDone!.nextStepIds).toEqual([]);
+    expect(fDone!.instance.status).toBe("active");
+    expect(cDone!.nextStepIds).toEqual(["d"]);
+    const dAgain = queue.getById(after.get("d")!)!;
+    expect(dAgain.body).toContain(`f: packet ${freshF}, note: f result 1`);
+    expect(dAgain.body).toContain(`c: packet ${cPacket}, note: c result 2`);
+    expect(dAgain.body).not.toContain("f result 3");
+    expect((await project(run.id, after.get("d")!, "done")).instance.status).toBe("completed");
+    expect(packetsOf(run.id, "d")).toHaveLength(2);
+  });
+
+  it("sends no old c or f result to d when x's done routes straight to d", async () => {
+    const run = await start(graph("x-done-to-d", [...D_ALSO_NEEDS_F.slice(0, 3), { id: "x", dependsOn: ["a"], on: { done: "d" } },
+      ...D_ALSO_NEEDS_F.slice(3)], 20));
+    const { results, live } = await drive(run, [...D_ALSO_NEEDS_F_ROUND, "x.done"]);
+    // c is live and f is stale; the explicit route starts d anyway, with x's own packet and note.
+    const xRoute = results.at(-1)!;
+    expect(xRoute.nextStepIds).toEqual(["d"]);
+    const d = queue.getById(live.get("d")!)!;
+    expect(d.chainOfRecord).toEqual([xRoute.closurePriorPacketId]);
+    expect(d.body).toContain("Prior step note: x result 7");
+    expect(d.body).not.toContain("Prerequisite results");
+    expect(d.body).not.toContain("c result 4");
+    expect(d.body).not.toContain("f result 3");
+  });
+
+  it("keeps a caller's result_note evidence apart from the result a join receives", async () => {
+    const run = await start(graph("caller-result-note", dAlsoNeedsFAndX("done"), 20));
+    const { live } = await drive(run, [...D_ALSO_NEEDS_F_ROUND, "x.done"]);
+    const freshF = live.get("f")!;
+    // f closes with no result note of its own, but with caller evidence under the key result_note.
+    await runtime.project({ instanceId: run.id, currentPacketId: freshF, actorSession: "owner@rig", exit: "handoff",
+      closureEvidence: { result_note: "caller audit text" } });
+    live.delete("f");
+    const { result: cDone } = await drive(run, ["c.handoff"], live);
+    expect(cDone.nextStepIds).toEqual(["d"]);
+    const d = queue.getById(live.get("d")!)!;
+    expect(d.body).toContain(`f: packet ${freshF}`);
+    expect(d.body).not.toContain("caller audit text");
+    expect(runtime.trailLog.listForInstanceInAppendOrder(run.id).find((entry) => entry.priorQitemId === freshF)
+      ?.closureEvidence).toMatchObject({ result_note: "caller audit text" });
+  });
+
+  it("re-runs b, then c, then d when c's own completion no longer counts, and completes only at d's done", async () => {
+    const run = await start(graph("closing-step-stale", [{ id: "s", dependsOn: [], on: { done: "a" } },
+      { id: "a", dependsOn: ["s"], on: { done: "c" } }, { id: "b", dependsOn: ["s"] }, { id: "c", dependsOn: ["b"] },
+      { id: "d", dependsOn: ["c"], on: { failed: "s" } }], 30));
+    const { result, live } = await drive(run, ["s.handoff", "a.handoff", "b.handoff", "c.handoff", "d.failed", "s.done",
+      "a.done", "c.handoff"]);
+    // s ran again after b, so b is stale and c's new completion doesn't count: b runs again, not completion.
+    expect(result.instance.status).toBe("active");
+    expect(result.nextStepIds).toEqual(["b"]);
+    const { results } = await drive(run, ["b.handoff", "c.handoff"], live);
+    expect(results.map((step) => step.nextStepIds)).toEqual([["c"], ["d"]]);
+    expect(results.map((step) => step.instance.status)).toEqual(["active", "active"]);
+    expect((await project(run.id, live.get("d")!, "done")).instance.status).toBe("completed");
+    expect(packetsOf(run.id, "b")).toHaveLength(2);
+    expect(packetsOf(run.id, "c")).toHaveLength(3);
+    expect(packetsOf(run.id, "d")).toHaveLength(2);
+  });
+
+  describe("owners for the re-run of a stale prerequisite", () => {
+    beforeEach(() => {
+      for (const [name, harness] of [["owner", "claude-code"], ["f-owner", "codex"], ["reviewer", "claude-code"]]) {
+        db.prepare("INSERT INTO nodes(id,rig_id,logical_id,runtime) VALUES(?, 'rig', ?, ?)").run(name, name, harness);
+        db.prepare("INSERT INTO sessions(id,node_id,session_name,status) VALUES(?, ?, ?, 'running')")
+          .run(`session-${name}`, name, `${name}@rig`);
+      }
+    });
+    // The first round with each of c's other successors closed, so they are ready again at c's second handoff.
+    const roundWith = (cSuccessors: string[]) => [...D_ALSO_NEEDS_F_ROUND.slice(0, 4),
+      ...cSuccessors.map((id) => `${id}.handoff`), ...D_ALSO_NEEDS_F_ROUND.slice(4)];
+    const cHandoffWithOwner = async (cSuccessors: string[]) => {
+      const run = await start(fWithItsOwner(cSuccessors));
+      const { live } = await drive(run, roundWith(cSuccessors));
+      const result = await runtime.project({ instanceId: run.id, currentPacketId: live.get("c")!,
+        actorSession: "owner@rig", exit: "handoff", nextOwnerSession: "reviewer@rig" });
+      const ownerOf = (stepId: string) => queue.getById(packetFor(result, stepId))?.destinationSession;
+      return { run, result, ownerOf };
+    };
+
+    it("gives --next-owner to c's ready successor and the re-run of f to f's own owner", async () => {
+      const { result, ownerOf } = await cHandoffWithOwner(["e"]);
+      expect(result.nextStepIds).toEqual(["f", "e"]);
+      expect(ownerOf("e")).toBe("reviewer@rig");
+      expect(ownerOf("f")).toBe("f-owner@rig");
+    });
+
+    it("gives the re-run of f to f's own owner when f is the only packet c's handoff starts", async () => {
+      const { result, ownerOf } = await cHandoffWithOwner([]);
+      expect(result.nextStepIds).toEqual(["f"]);
+      expect(ownerOf("f")).toBe("f-owner@rig");
+    });
+
+    it("still refuses --next-owner between two ready successors of c, naming only them", async () => {
+      const run = await start(fWithItsOwner(["e1", "e2"]));
+      const { live } = await drive(run, roundWith(["e1", "e2"]));
+      const countBefore = db.prepare("SELECT COUNT(*) AS count FROM queue_items").get();
+      await expect(runtime.project({ instanceId: run.id, currentPacketId: live.get("c")!, actorSession: "owner@rig",
+        exit: "handoff", nextOwnerSession: "reviewer@rig" }))
+        .rejects.toMatchObject({ code: "next_owner_ambiguous", details: { stepIds: ["e1", "e2"] } });
+      expect(db.prepare("SELECT COUNT(*) AS count FROM queue_items").get()).toEqual(countBefore);
+    });
   });
 
   it("still starts a step again when its own done exit routes back to it", async () => {
