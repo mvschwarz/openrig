@@ -2662,6 +2662,58 @@ describe("network connector", () => {
       expect(await pass(b.id)).toMatchObject({ closedOnHub: 1 });
     });
 
+    it("the 20 reads take turns: a later candidate is read on the next pass even while the first 20 stay open on the hub", async () => {
+      const b = bind();
+      for (let i = 0; i < 21; i++) hub.add(`hub-turn-${i}`);
+      await pass(b.id);
+      // Open on the hub but no longer listed as held here (blocked, with no requester questions): each is a candidate every pass.
+      for (let i = 0; i < 21; i++) hub.items.get(`hub-turn-${i}`)!.state = "blocked";
+      const shows: string[] = [];
+      hub.duringShow = (id: string) => { shows.push(id); };
+      expect(await pass(b.id)).toMatchObject({ closedOnHub: 0 });
+      expect(shows).toHaveLength(20);
+      // The one candidate the capped pass didn't read is closed on the hub now: the next pass starts after the last one read, so it's read.
+      const left = [...Array(21).keys()].map((i) => `hub-turn-${i}`).find((id) => !shows.includes(id))!;
+      closeOnHub(left);
+      shows.length = 0;
+      expect(await pass(b.id)).toMatchObject({ closedOnHub: 1 });
+      expect(shows[0]).toBe(left);
+      expect(repo.getById(runs(left)[0]!.qitemId)).toMatchObject({ state: "done", closureReason: "canceled" });
+      hub.duringShow = null;
+    });
+
+    it("a credential changed during the hub read: the local work and its receipt stay for a pass on the current one", async () => {
+      const b = bind();
+      hub.add("hub-gone-rotated");
+      await pass(b.id);
+      const local = runs("hub-gone-rotated")[0]!;
+      closeOnHub("hub-gone-rotated");
+      hub.duringShow = (id: string) => {
+        if (id === "hub-gone-rotated") bindings.rotateCredential(b.id, { expectedRevision: bindings.get(b.id)!.credentialRevision ?? 0, token: "tok-2" });
+      };
+      const r = await pass(b.id);
+      expect(r).toMatchObject({ error: "credential_changed" });
+      expect(r.closedOnHub ?? 0).toBe(0);
+      expect(repo.getById(local.qitemId)!.state).toBe("pending");
+      expect(networkClosedElsewhere(db, b.id)).toEqual([]);
+      hub.duringShow = null;
+      expect(await pass(b.id)).toMatchObject({ closedOnHub: 1 });
+      expect(repo.getById(local.qitemId)).toMatchObject({ state: "done", closureReason: "canceled" });
+    });
+
+    it("slow closure reads never take intake's share: new work is taken in the same pass, and the reads stop at their own share", async () => {
+      const b = bind();
+      for (let i = 0; i < 20; i++) hub.add(`hub-slow-${i}`);
+      await pass(b.id);
+      for (let i = 0; i < 20; i++) hub.items.get(`hub-slow-${i}`)!.state = "blocked";
+      hub.add("hub-new-work");
+      hub.duringShow = () => new Promise((resolve) => setTimeout(resolve, 40));
+      const r = await runNetworkBindingPass({ ...deps, passTimeoutMs: 1000 }, bindings.get(b.id)!);
+      expect(r.error).toBeUndefined();
+      expect(runs("hub-new-work")).toHaveLength(1);
+      hub.duringShow = null;
+    });
+
     it("an item still held on the hub is never read for it, and a failed read changes nothing", async () => {
       const b = bind();
       hub.add("hub-held-still");
