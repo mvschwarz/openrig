@@ -179,7 +179,12 @@ export class StandbySends {
       // A kept message is never folded into the sender's other held messages, so none of them counts as room for it:
       // the seat's quota is checked against what's actually held. A retry of an ID already held is the same message.
       if (!existing) this.outbox.assertRetentionCapacity(seat.nodeId, input.text);
-      this.outbox.retain({ outboxId, senderSession: input.sender ?? "unknown", destinationSession: sessionName, body: input.text,
+      // A retry of a message still kept, with the same sender, seat and words, is that message: its answer again. Its
+      // binding may have moved with the seat's wake, so it isn't retained again (that would read as a conflict).
+      const sameKept = existing?.deliveryState === "retained" && existing.tags?.includes(STANDBY_WAKE_HELD_TAG)
+        && existing.senderSession === (input.sender ?? "unknown") && existing.destinationSession === sessionName
+        && existing.body === input.text && existing.guardBinding?.nodeId === seat.nodeId;
+      if (!sameKept) this.outbox.retain({ outboxId, senderSession: input.sender ?? "unknown", destinationSession: sessionName, body: input.text,
         tags: [STANDBY_WAKE_HELD_TAG], ...(input.urgent ? { urgency: "urgent" as const } : {}),
         ...(input.identityProvenance ? { identityProvenance: input.identityProvenance } : {}),
         ...(input.identityPrincipal ? { identityPrincipal: input.identityPrincipal } : {}) },

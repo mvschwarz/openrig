@@ -823,12 +823,13 @@ export class OutboxHandler {
     return rows.some(({ outbox_id }) => !ids.includes(outbox_id) && JSON.stringify(this.getById(outbox_id)?.guardBinding) === exact);
   }
 
-  /** A held message that can't be typed as it is (its own paste was refused) is no longer owed to a clearing draft: it
-   *  keeps its custody and result, and later work stops waiting behind it. */
+  /** A held message that can't be typed as it is (its own paste was refused) is no longer owed to a clearing draft, nor
+   *  to its seat's wake: it keeps its custody and result (rig seat held-messages shows why it wasn't typed), and later work
+   *  stops waiting behind it. */
   withdrawDraftHeld(outboxId: string): void {
-    this.db.prepare(`UPDATE outbox_entries SET tags=(SELECT json_group_array(value) FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value != ?)
-      WHERE outbox_id=? AND EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value = ?)`)
-      .run(DRAFT_HELD_ELIGIBLE_TAG, outboxId, DRAFT_HELD_ELIGIBLE_TAG);
+    this.db.prepare(`UPDATE outbox_entries SET tags=(SELECT json_group_array(value) FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value NOT IN (?, ?))
+      WHERE outbox_id=? AND EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value IN (?, ?))`)
+      .run(DRAFT_HELD_ELIGIBLE_TAG, STANDBY_WAKE_HELD_TAG, outboxId, DRAFT_HELD_ELIGIBLE_TAG, STANDBY_WAKE_HELD_TAG);
   }
 
   /** The seats with draft-held messages, each with its newest one's dispatch time: what the periodic offer reads once per

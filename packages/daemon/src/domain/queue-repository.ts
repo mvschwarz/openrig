@@ -3596,7 +3596,9 @@ export class QueueRepository {
     if (nodeId && readStandbyStop(this.db, nodeId)) return "asleep";
     const paused = () => !standby && this.draftHeldPaused(sessionName, addresses);
     if (paused()) return "paused";
-    const key = `${mode}:${addresses[0]!}`;
+    // One pass per seat, whatever its mode: a message can be both draft-held and kept for a wake, and kept messages go
+    // in order across passes as well as within one.
+    const key = addresses[0]!;
     if (this.draftHeldPasses.has(key)) return "skipped";
     this.draftHeldPasses.add(key);
     // Entries this pass has already taken or left (another occupant's custody), so a re-read never takes one twice.
@@ -3632,6 +3634,8 @@ export class QueueRepository {
           // A queue notification owed to the seat from before this message goes first: the pass ends here, and the
           // seat's next activity reading (that notification's own turn) offers it again.
           if (this.queueWakeOwedBefore(addresses, entry.tsDispatched)) return "behind_queue";
+          // An earlier kept message still being sent (claimed, its outcome not settled) goes first, too.
+          if (this.keptInFlightBefore(nodeId!, entry)) return "held";
           // The woken seat is the same seat in a new pane: the message follows it, never another seat.
           const live = this.transport.deliveryTarget?.(entry.destinationSession) ?? null;
           if (live && live.nodeId === nodeId && JSON.stringify(live) !== JSON.stringify(entry.guardBinding)) this.outbox.rebindHeld(outbox_id, live);
@@ -3671,8 +3675,12 @@ export class QueueRepository {
           // A kept message the transport positively didn't write (refused before input: the seat not running yet, say)
           // goes back to kept, so a later pass types it; one attempted or uncertain is never typed again.
           // (retainUnwritten moves only a claimed or failed entry, never a delivered or uncertain one.)
+          // One whose paste the guard refuses for good (its tag withdrawn) stays held and readable, and the rest go on.
           if (standby && result.sent === false && (result.inputPhase === "not_reached" || result.inputPhase === undefined)
-            && this.outbox.retainUnwritten(outbox_id)) return "held";
+            && this.outbox.retainUnwritten(outbox_id)) {
+            if (!this.outbox.getById(outbox_id)?.tags?.includes(STANDBY_WAKE_HELD_TAG)) continue;
+            return "held";
+          }
           if (this.outbox.getById(outbox_id)?.deliveryState === "sending") {
             // An early guard refusal can precede the transport's receipt handling. Settle this claim by the existing
             // outcome rules, without a destination: a plain message must never tell cold start to start its seat.
@@ -3716,6 +3724,15 @@ export class QueueRepository {
     const row = this.db.prepare(`SELECT node_id FROM sessions WHERE session_name IN (${addresses.map(() => "?").join(",")})
       ORDER BY created_at DESC, id DESC LIMIT 1`).get(...addresses) as { node_id: string | null } | undefined;
     return row?.node_id ?? null;
+  }
+
+  /** A kept message for this seat, earlier than `entry`, that a send has claimed and not settled yet. */
+  private keptInFlightBefore(nodeId: string, entry: OutboxEntry): boolean {
+    return this.db.prepare(`SELECT 1 FROM outbox_entries WHERE delivery_state = 'sending' AND outbox_id != ?
+      AND json_extract(guard_binding, '$.nodeId') = ?
+      AND EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value = ?)
+      AND (ts_dispatched, rowid) < (SELECT ts_dispatched, rowid FROM outbox_entries WHERE outbox_id = ?) LIMIT 1`)
+      .get(entry.outboxId, nodeId, STANDBY_WAKE_HELD_TAG, entry.outboxId) !== undefined;
   }
 
   /** A queue notification still owed to these addresses (pending or being sent) from before `before`. */
