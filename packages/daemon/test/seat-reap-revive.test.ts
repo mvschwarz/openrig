@@ -7,6 +7,7 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { SeatReaperService } from "../src/domain/seat-reaper-service.js";
 import { classifyColdStartStop } from "../src/domain/seat-cold-start.js";
+import { readStandbyStop } from "../src/domain/seat-standby.js";
 
 // #2829 slices 1+2 — the seam that makes the pair an architecture: the reaper stops a
 // seat through the REAL checked-stop path (only OS terminal effects replaced), and cold
@@ -107,6 +108,25 @@ it("a reaper stop is recorded generation-exactly and classifies as revivable", a
   // And cold start reads it as reclaimable, not as an operator decision.
   expect(classifyColdStartStop(f.db, "a")).toMatchObject({ kind: "daemon_reclaim",
     operator: "daemon:seat-reaper", reason: "idle_reap" });
+});
+
+it("an on_demand seat's sleep goes through the same real checked stop, as a standby stop with reason work_done", async () => {
+  // Given a real reaper over the real checked-stop path, an on_demand seat in a rig not opted in to idle reaping, and an
+  // input box the guard reads as empty.
+  const f = fixture();
+  f.settings.optInRigs = [];
+  const { guard, lifecycle, paneExited } = wiring(f);
+  guard.attachInputInspection(async () => null, async () => true);
+  let at = 0;
+  const service = new SeatReaperService({ ...f.deps, guard, lifecycle, now: () => at, onDemand: () => true });
+  // When its quiet window passes (minutes, not the hour-long idle threshold).
+  for (let i = 0; i < 4; i++) { at += 60_000; await service.tick(); }
+  // Then the real stop ran its standby branch: the runner ended, the pane identity was kept, and the stop says work_done.
+  expect(paneExited()).toBe(true);
+  expect(f.bus.replayAll(0)).toContainEqual(expect.objectContaining({
+    type: "session.stopped", sessionId: "s", operator: "daemon:seat-reaper", reason: "work_done", standbyPane: expect.stringMatching(/\|%1$/) }));
+  expect(readStandbyStop(f.db, "a")).toMatchObject({ sessionId: "s", pane: "%1" });
+  expect(classifyColdStartStop(f.db, "a")).toMatchObject({ kind: "daemon_reclaim", reason: "work_done" });
 });
 
 it.each(["unknown", "survives", "regrouped", "exit unknown"] as const)("does not record standby when runner observation is %s", async state => {

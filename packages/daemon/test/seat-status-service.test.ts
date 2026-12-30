@@ -99,6 +99,15 @@ describe("SeatStatusService", () => {
     new EventBus(db).emit({ type: "session.stopped", rigId: rig.id, nodeId: node.id, sessionId: session.id,
       sessionName: session.sessionName, operator: "daemon:seat-reaper", reason: "work_done", standbyPane: "$1|42|100|%1" } as never);
     expect(service.getStatus(session.sessionName)).toMatchObject({ ok: true, status: { session_status: "exited", standby_stopped: true, on_demand: true } });
+    // The flag alone doesn't make it sleep: the line says whether it does here, and why not.
+    const base = { enabled: true, observe: false, idleThresholdMinutes: 240, maxReapsPer24h: 12, onDemandQuietSeconds: 120, protectedRigs: [], optInRigs: [] };
+    const read = (settings: typeof base | null) => new SeatStatusService({ rigRepo, readReaperSettings: () => { if (!settings) throw new Error("unreadable"); return settings; } })
+      .getStatus(session.sessionName);
+    expect(read(base)).toMatchObject({ status: { on_demand_sleep: "on" } });
+    expect(read({ ...base, enabled: false })).toMatchObject({ status: { on_demand_sleep: "seat_scale_off" } });
+    expect(read({ ...base, observe: true })).toMatchObject({ status: { on_demand_sleep: "observe_only" } });
+    expect(read({ ...base, protectedRigs: ["on-demand-status"] })).toMatchObject({ status: { on_demand_sleep: "rig_protected" } });
+    expect(read(null)).toMatchObject({ status: { on_demand_sleep: "unknown" } });
   });
 
   it("reads only the selected node input route and observes route changes", () => {

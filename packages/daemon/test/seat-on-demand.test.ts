@@ -11,14 +11,17 @@ import type { RigSpec } from "../src/domain/types.js";
 // On-demand seats, PR 1: an on_demand seat sleeps once its work is done (the reaper's own standby stop, `work_done`),
 // and new work wakes it into the same conversation through the existing standby wake.
 
-function onDemandFixture(opts: { onDemand?: boolean; optedIn?: boolean } = {}) {
+function onDemandFixture(opts: { onDemand?: boolean; optedIn?: boolean; inputReader?: boolean } = {}) {
   const f = fixture();
   if (opts.optedIn !== true) f.settings.optInRigs = [];
   // The service reads its clock when it's built, so the clock this fixture moves is the one it's given.
   let at = 0;
-  const service = new SeatReaperService({ ...f.deps, now: () => at, onDemand: () => opts.onDemand ?? true });
+  // The seat's input box, as the delivery guard reads it: empty unless a test says otherwise. Without a reader, unknown.
+  const input = { empty: true };
+  const guard = opts.inputReader === false ? f.deps.guard : { ...f.deps.guard, inputPositivelyEmpty: async () => input.empty };
+  const service = new SeatReaperService({ ...f.deps, guard, now: () => at, onDemand: () => opts.onDemand ?? true });
   const tick = async (seconds = 60) => { at += seconds * 1000; await service.tick(); };
-  return { ...f, service, tick };
+  return { ...f, service, tick, input };
 }
 const row = (f: ReturnType<typeof fixture>, state: string, id = "q") => f.db.prepare(`INSERT INTO queue_items(qitem_id,ts_created,ts_updated,source_session,destination_session,state,body)
   VALUES (?, '0', '0', 'lead@test', 'worker@test', ?, 'b')`).run(id, state);
@@ -39,7 +42,7 @@ describe("an on_demand seat sleeps once its work is done", () => {
     expect(f.stops).toEqual([]);
   });
 
-  it("a row blocked on a dependency doesn't keep it awake: the answer wakes it", async () => {
+  it("a row blocked on a dependency doesn't keep it awake", async () => {
     const f = onDemandFixture(); f.result(stopped);
     row(f, "blocked");
     for (let i = 0; i < 4; i++) await f.tick();
@@ -78,6 +81,34 @@ describe("an on_demand seat sleeps once its work is done", () => {
     for (let i = 0; i < 4; i++) await f.tick();
     expect(f.stops).toEqual([]);
     expect(f.events().some(e => e.decision === "would-reap-observe" && e.onDemand === true)).toBe(true);
+  });
+
+  it("sleeping after work doesn't count toward idle reaping's daily cap: 13 sleeps in a day leave the reaper running", async () => {
+    const f = onDemandFixture(); f.result(stopped);
+    for (let sleep = 1; sleep <= 13; sleep++) {
+      for (let i = 0; i < 4 && f.stops.length < sleep; i++) await f.tick();
+      f.state.seq += 1;   // woken, a turn ran, and it's idle again: a new quiet window
+    }
+    expect(f.stops).toHaveLength(13);
+    expect(f.events().some(e => e.phase === "terminal")).toBe(false);
+    expect(f.db.prepare("SELECT terminal_reason FROM seat_reaper_control WHERE singleton = 1").get()).toEqual({ terminal_reason: null });
+  });
+
+  it("a draft in its input box keeps it awake; it sleeps once the box is empty", async () => {
+    const f = onDemandFixture(); f.result(stopped);
+    f.input.empty = false;
+    for (let i = 0; i < 4; i++) await f.tick();
+    expect(f.stops).toEqual([]);
+    expect(f.events().some(e => e.decision === "input-not-empty")).toBe(true);
+    f.input.empty = true;
+    for (let i = 0; i < 4; i++) await f.tick();
+    expect(f.stops).toHaveLength(1);
+  });
+
+  it("an input box that can't be read keeps it awake: unknown isn't empty", async () => {
+    const f = onDemandFixture({ inputReader: false }); f.result(stopped);
+    for (let i = 0; i < 6; i++) await f.tick();
+    expect(f.stops).toEqual([]);
   });
 
   it("a protected rig's on_demand seat stays awake", async () => {
