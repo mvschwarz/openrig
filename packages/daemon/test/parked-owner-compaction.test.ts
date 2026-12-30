@@ -51,6 +51,7 @@ async function fixture(mode: "separate" | "with_restore" = "separate") {
       return { ok: true };
     },
     waitUntilIdle: async () => ({ ok: !restoring, activity: {state: restoring ? "running" : "idle", reason: "fixture", evidenceSource: "fixture"} }),
+    waitForRestoreReadiness: async () => ({ ok: !restoring, reason: restoring ? "wait_for_idle_timeout" : undefined, activity: {state: restoring ? "running" : "idle", reason: "fixture", evidenceSource: "fixture"} }),
   } as unknown as SessionTransport;
   const e = new ClaudeCompactionEnforcer({ resolveClaudeCompactionPolicy: () => ({
     enabled: true, thresholdPercent: 80, preCompactInstruction: "Write a restore map.",

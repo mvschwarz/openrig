@@ -81,6 +81,7 @@ it("the real combined restore keeps a refused queue wake held through its busy t
     const transport = {
       send: async (_session: string, text: string) => { writes.push(text); if (text.includes("restoring this Claude session")) restoring = true; return {ok:true}; },
       waitUntilIdle: async () => ({ok:!restoring,activity:{state:restoring?"running":"idle",reason:"fixture",evidenceSource:"fixture"}}),
+      waitForRestoreReadiness: async () => ({ok:!restoring,reason:restoring?"wait_for_idle_timeout":undefined,activity:{state:restoring?"running":"idle",reason:"fixture",evidenceSource:"fixture"}}),
     } as unknown as SessionTransport;
     const e = new ClaudeCompactionEnforcer(settings, transport, {openrigHome:home,resolveOccupantGeneration:()=>"generation-one"}); active = e;
     const input = {sessionName:destination,runtime:"claude-code",usedPercentage:90};

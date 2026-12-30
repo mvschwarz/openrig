@@ -19,7 +19,7 @@ import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 beforeEach(() => { vi.spyOn(queueOwner, "readReceivingAgentSetting").mockReturnValue({ session: null }); });
 afterEach(() => { vi.restoreAllMocks(); });
 
-it.each(["restore_completion_busy", "restore_completion_unknown"])("a completion-wait notice tells the owner that restore was delivered and no more input is sent: %s", async reason => {
+it.each(["disabled", "conversation_identity_unknown", "target_needs_input", "session_missing"])("a completion-wait notice tells the owner that restore was delivered and no more input is sent: %s", async reason => {
   const db = createAllMigrationsTestDb();
   try {
     const rigs = new RigRepository(db), sessions = new SessionRegistry(db), rig = rigs.createRig("completion-notice");
@@ -36,7 +36,8 @@ it.each(["restore_completion_busy", "restore_completion_unknown"])("a completion
     expect(row.summary).toContain("with context at 92% (threshold 80%)");
     await reportRestoreDeliveryFailure(db,queue,failure);
     expect(row.destinationSession).toBe("owner@completion-notice"); expect(send).toHaveBeenCalledTimes(1);
-    expect(row.summary).toContain("restore delivered, completion waiting for verified idle");
+    expect(row.summary).toContain("restore delivered, completion waiting for readiness");
+    expect(row.summary).not.toContain("compliance_prompt undeliverable");
     expect(row.body).toContain("No separate audit or repeated restore request is sent");
     expect(row.body).not.toContain("after repeated delivery failures");
   } finally {db.close();}
@@ -180,7 +181,7 @@ it.each(["separate", "with_restore"] satisfies NonNullable<RestoreDeliveryFailur
     const row = queue.getById("qitem-compaction-uptake-attempt-up")!;
     expect(row.destinationSession).toBe(ownerName);
     expect(row.summary).toBe(postRestoreAuditMode === "with_restore"
-      ? `Managed restore for ${seatName}: uptake unknown (no restore note 30 minutes after the seat read idle)`
+      ? `Managed restore for ${seatName}: uptake unknown (no restore note 30 minutes after OpenRig ended its restore sequence)`
       : `Managed restore for ${seatName}: uptake unknown (no restore note 30 minutes after the audit was sent)`);
     expect(row.body).toContain("at 2026-11-21T03:00:00.000Z");
     expect(row.body.toLowerCase()).toContain("whether the seat took up the restore is unknown");
@@ -795,11 +796,12 @@ it("updates a persisted registered-person alias without adding agent-only prepar
 
 // Completion is distinct from an intermediate delivery: only the final owed stage retires the notice.
 it.each([
-  {reason:"delivered",postRestoreAuditMode:"separate",stage:"compliance_prompt"},
-  {reason:"delivered_over_unreadable_pane",postRestoreAuditMode:"separate",stage:"compliance_prompt"},
-  {reason:"delivered",postRestoreAuditMode:"with_restore",stage:"restore_prompt"},
-  {reason:"delivered_over_unreadable_pane",postRestoreAuditMode:"with_restore",stage:"restore_prompt"},
-] satisfies {reason:string;postRestoreAuditMode:NonNullable<RestoreDeliveryFailure["postRestoreAuditMode"]>;stage:RestoreDeliveryFailure["lastDelivery"]["stage"]}[])("closes only the completed attempt's open notice without another wake: $postRestoreAuditMode/$reason", async ({reason,postRestoreAuditMode,stage}) => {
+  {reason:"delivered",postRestoreAuditMode:"separate",stage:"compliance_prompt",unknownAllowed:false},
+  {reason:"delivered_over_unreadable_pane",postRestoreAuditMode:"separate",stage:"compliance_prompt",unknownAllowed:false},
+  {reason:"delivered",postRestoreAuditMode:"with_restore",stage:"restore_prompt",unknownAllowed:false},
+  {reason:"delivered_over_unreadable_pane",postRestoreAuditMode:"with_restore",stage:"restore_prompt",unknownAllowed:false},
+  {reason:"delivered",postRestoreAuditMode:"with_restore",stage:"restore_prompt",unknownAllowed:true},
+] satisfies {reason:string;postRestoreAuditMode:NonNullable<RestoreDeliveryFailure["postRestoreAuditMode"]>;stage:RestoreDeliveryFailure["lastDelivery"]["stage"];unknownAllowed:boolean}[])("closes only the completed attempt's open notice without another wake: $postRestoreAuditMode/$reason/$unknownAllowed", async ({reason,postRestoreAuditMode,stage,unknownAllowed}) => {
   const db = createAllMigrationsTestDb();
   try {
     const send = vi.fn(async () => ({ ok: true, verified: true }));
@@ -807,12 +809,13 @@ it.each([
     const failure: RestoreDeliveryFailure = { sessionName: "writer@demo", attemptId: "completed", mapPath: "/maps/restore.md",
       lastDelivery: { stage: "compliance_prompt", at: "2026-01-01T00:00:00Z", ok: false, reason: "target_activity_unknown", failures: 2 } };
     for (const id of ["completed", "other"]) await queue.create({ qitemId: `qitem-compaction-restore-${id}`, sourceSession: "writer@demo", destinationSession: "owner@demo", body: "Restore still owed", nudge: false });
-    const landed = { ...failure, postRestoreAuditMode, lastDelivery: { ...failure.lastDelivery, stage, ok: true, reason, failures: 0, at: "2026-01-01T00:01:00Z",
+    const landed = { ...failure, postRestoreAuditMode, lastDelivery: { ...failure.lastDelivery, stage, ok: true, reason, failures: 0, at: "2026-01-01T00:01:00Z", ...(unknownAllowed ? {unknownAllowed:true as const} : {}),
       ...(reason === "delivered_over_unreadable_pane" ? { activity: { state: "unknown" as const, reason: "no_activity_signal" } } : {}) } };
     await reportRestoreDeliveryFailure(db, queue, landed, { completed: true });
     const row = queue.getById("qitem-compaction-restore-completed")!;
     expect(row).toMatchObject({ state: "done", closureReason: "no-follow-on" });
-    expect(row.summary).toContain(`${stage} delivered at 2026-01-01T00:01:00Z`);
+    expect(row.summary).toContain(`${postRestoreAuditMode==='with_restore'?'restore request':stage} delivered at 2026-01-01T00:01:00Z`);
+    if(postRestoreAuditMode==='with_restore')expect(row.summary).toContain(unknownAllowed?'unverified activity after bounded unknown polls':'completion readiness accepted');
     const closed = queue.listTransitions(row.qitemId).at(-1)!;
     expect(closed.actorSession).toBe("system:compaction");
     expect(closed.transitionNote).toContain("not proof the seat read it");

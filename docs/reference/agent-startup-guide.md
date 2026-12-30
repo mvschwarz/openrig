@@ -999,15 +999,18 @@ custom instructions still apply and can require their own table. The held packet
 remains in the restore request. Journal writes stay best-effort: a failed write does not withhold the
 restore. If no record can be saved, recovery after a daemon restart has the existing journal limitation.
 
-After delivery, the combined attempt stays pending until the seat is observed idle. Queue wakes and
-parked-owner reminders wait through that restore turn; completion sends no additional input. Usage
-is recorded only from an available sample newer than the restore request. An unreadable activity
-observation warns the owner after two failed polls; a still-busy turn warns after the existing
-restore-uptake monitoring window. These warnings do not replay input or release the pending hold.
-The existing warning for a fresh context sample over the threshold still applies during this wait.
-The saved completion wait uses the existing audit phase so an older daemon can still recover it
-using its separate-audit behavior. Completed records are dropped as in separate mode, including
-after failed writes; no additional completion retry list is kept.
+After delivery, combined completion uses the audit's normal presence/runtime checks and idle wait,
+including its draft policy and bounded unknown-activity allowance. After two failed unknown polls,
+the next poll may end the hold with unverified activity; it logs that caveat and records no usage
+receipt. Known work and real prompts still wait. Completion types nothing. Queue wakes and
+parked-owner reminders remain held until this check finishes; notes remain uptake evidence only.
+Usage otherwise requires an available sample newer than the restore request. As with the normal
+audit, an early idle reading can finish before the model starts; this is no proof of reading.
+Disabling automatic compaction or an unresolved conversation identity holds completion until the
+policy/identity permits it or the attempt is cancelled. Existing context-threshold notices apply.
+The saved wait uses the existing audit phase, so rollback to an older daemon can send its legacy
+audit. Completed records are dropped as in separate mode, including after failed writes; no extra
+completion retry list is kept.
 
 Delivery does not prove uptake. OpenRig keeps its existing check for a note newer than the map in
 this attempt's folder, including after a restart, and reports unknown uptake if none appears. An older

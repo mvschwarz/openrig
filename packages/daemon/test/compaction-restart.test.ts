@@ -25,7 +25,7 @@ function fixture(){
  const writes:string[]=[];
  // onWrite sees each text as it is written; busy holds the seat non-idle; failCompact loses a /compact's result; box is
  // what the seat's input box reads.
- const hooks:{onWrite?:(text:string)=>void;busy?:boolean;unreadable?:boolean;failCompact?:boolean;box?:string}={};
+ const hooks:{onWrite?:(text:string)=>void;busy?:boolean;unreadable?:boolean;needsInput?:boolean;draft?:boolean;runtimeState?:'idle_shell'|'conflict';failCompact?:boolean;box?:string}={};
  const policy:ClaudeCompactionPolicy={preparationRoot:'',enabled:true,thresholdPercent:80,preCompactInstruction:'Write a restore map.',compactInstruction:'',messageInline:'',messageFilePath:'',postRestoreAuditInstruction:''};
  const tmux={probeSession:vi.fn(async()=>({state:'present'})),sendKeys:vi.fn(async(_:string,keys:string[])=>{if(keys.includes('Enter'))body='';return{ok:true};}),sendText:vi.fn(async(_:string,text:string)=>{
   writes.push(text);body+=text;hooks.onWrite?.(text);
@@ -35,14 +35,14 @@ function fixture(){
  Object.assign(tmux,{deliveryGuard:guard});
  const transport=new SessionTransport({db,rigRepo:{} as any,sessionRegistry:{} as any,tmuxAdapter:tmux as any,sleep:async(ms)=>{clock+=ms;},now:()=>new Date(clock),monotonicNow:()=>clock,waitForIdlePollMs:5});
  (transport as any).getSessionMeta=()=>({runtime:'claude-code',attachmentType:'tmux',nodeId:'node-one',pane:'%1',occupant:generation,resumeToken:'native-one'});
- (transport as any).claudeDeliveryObservation=async()=>({state:'unknown',detail:'injected process observation'});
- (transport as any).classifySendReadiness=async()=>({state:hooks.unreadable?'unknown':hooks.busy?'running':'idle',reason:'fixture',evidenceSource:'fixture'});
+ (transport as any).claudeDeliveryObservation=async()=>({state:hooks.runtimeState??'unknown',detail:'injected process observation'});
+ (transport as any).classifySendReadiness=async()=>({state:hooks.unreadable?'unknown':hooks.needsInput||hooks.draft?'needs_input':hooks.busy?'running':'idle',reason:hooks.draft?'prompt_draft':'fixture',evidenceSource:hooks.draft?'pane_heuristic':'fixture'});
  (transport as any).diagnoseProducerLink=async()=>'fixture';
  (transport as any).capture=async()=>({ok:true,sessionName:seat,content:body,inputBox:{status:hooks.box??(body?'typed':'empty')}});
  const settings={resolveClaudeCompactionPolicy:()=>policy};
  // A daemon process: a new one shares the instance home, the seat and the clock, and nothing held in memory.
  const daemon=(instance=randomUUID(),options:NonNullable<ConstructorParameters<typeof ClaudeCompactionEnforcer>[2]>={})=>new ClaudeCompactionEnforcer(settings as any,transport,{openrigHome:home,daemonInstance:instance,now:()=>clock,sleep:async(ms)=>{clock+=ms;},resolveOccupantGeneration:()=>generation,...options});
- return{daemon,writes,policy,hooks,transport,home,body:()=>body,clearInput:()=>{body="";},retainInput:(text:string)=>{body=text;},now:()=>clock,advance:(ms:number)=>{clock+=ms;},generation:(g:string)=>{generation=g;}};
+ return{daemon,writes,policy,hooks,transport,tmux,home,body:()=>body,clearInput:()=>{body="";},retainInput:(text:string)=>{body=text;},now:()=>clock,advance:(ms:number)=>{clock+=ms;},generation:(g:string)=>{generation=g;}};
 }
 type F=ReturnType<typeof fixture>;
 const compacts=(f:F)=>f.writes.filter(t=>t.startsWith('/compact'));
@@ -232,16 +232,92 @@ it('a throwing combined receipt never resends a known-delivered restore or keeps
  expect(e.hasPendingPostCompactStage(seat)).toBe(false);expect(warn).toHaveBeenCalledWith('[compaction] post-restore usage receipt failed',expect.objectContaining({sessionName:seat}));
 });
 
-it.each(['busy','unreadable'])('a completion wait reports %s activity to its owner without sending more input',async activity=>{
+it('a native busy completion wait does not invent a 30-minute owner alert',async()=>{
  const f=fixture();f.policy.postRestoreAuditMode='with_restore';const warning=vi.fn(async()=>{});
  const e=f.daemon(undefined,{onRestoreDeliveryFailure:warning,restoreUptakeWaitMs:60_000});
  await e.maybeAutoCompact(high);completeMap(e);await e.maybeAutoCompact(high);await staleTick(e);await staleTick(e);
- const sent=f.writes.length;f.hooks.busy=activity==='busy';f.hooks.unreadable=activity==='unreadable';
- await staleTick(e);expect(warning).not.toHaveBeenCalled();
- if(activity==='busy')f.advance(60_000);
+ const sent=f.writes.length;f.hooks.busy=true;
+ await staleTick(e);expect(warning).not.toHaveBeenCalled();f.advance(60_000);
  await staleTick(e);await new Promise(resolve=>setImmediate(resolve));
- expect(warning).toHaveBeenCalledWith(expect.objectContaining({postRestoreAuditMode:'with_restore',lastDelivery:expect.objectContaining({reason:`restore_completion_${activity==='busy'?'busy':'unknown'}`})}));
+ expect(warning).not.toHaveBeenCalled();
  expect(e.hasPendingPostCompactStage(seat)).toBe(true);expect(f.writes).toHaveLength(sent);
+});
+
+it.each([false,true])('native unknown completion follows two failed polls then Poll 3 without input or a usage receipt (skip-map=%s)',async skipMap=>{
+ const f=fixture();f.policy.postRestoreAuditMode='with_restore';const receipt=vi.fn(async()=>{});
+ const warn=vi.spyOn(console,'warn').mockImplementation(()=>{}),e=f.daemon(undefined,{onPostRestoreComplete:receipt});
+ if(skipMap)await e.triggerManualCompact(high,{operatorInitiated:true,skipMap:true});
+ else{await e.maybeAutoCompact(high);completeMap(e);await e.maybeAutoCompact(high);}
+ await staleTick(e);await staleTick(e);const sent=f.writes.length;f.hooks.unreadable=true;
+ for(let i=1;i<=2;i++){await staleTick(e);expect(e.hasPendingPostCompactStage(seat)).toBe(true);}
+ f.advance(1000);await e.maybeAutoCompact({...high,usedPercentage:25,sampledAt:new Date(f.now()).toISOString()});
+ expect(e.hasPendingPostCompactStage(seat)).toBe(false);expect(f.writes).toHaveLength(sent);expect(audits(f)).toHaveLength(0);
+ expect(receipt).not.toHaveBeenCalled();expect(warn).toHaveBeenCalledWith('[compaction] restore completion readiness remained unknown; no extra input sent',expect.objectContaining({sessionName:seat}));
+});
+
+it('a real input prompt keeps the native hold and names target_needs_input',async()=>{
+ const f=fixture();f.policy.postRestoreAuditMode='with_restore';const warning=vi.fn(async()=>{}),e=f.daemon(undefined,{onRestoreDeliveryFailure:warning});
+ await e.maybeAutoCompact(high);completeMap(e);await e.maybeAutoCompact(high);await staleTick(e);await staleTick(e);
+ f.hooks.needsInput=true;const sent=f.writes.length;
+ await staleTick(e);await staleTick(e);await new Promise(resolve=>setImmediate(resolve));
+ expect(e.hasPendingPostCompactStage(seat)).toBe(true);expect(f.writes).toHaveLength(sent);
+ expect(warning).toHaveBeenCalledWith(expect.objectContaining({postRestoreAuditMode:'with_restore',lastDelivery:expect.objectContaining({reason:'target_needs_input'})}));
+});
+
+it.each([true,false])('read-only readiness follows the native draft policy (deliver=%s)',async deliver=>{
+ const f=fixture();f.hooks.draft=true;(f.transport as any).deliverOverDraft=()=>deliver;
+ const result=await f.transport.waitForRestoreReadiness(seat,{waitForIdleMs:50,allowDraftWhileIdle:true});
+ expect(result.ok).toBe(deliver);if(!deliver)expect(result.reason).toBe('target_needs_input');
+ expect(f.writes).toHaveLength(0);expect(f.tmux.sendKeys).not.toHaveBeenCalled();
+});
+
+it.each(['absent','transport_unavailable'])('read-only readiness never accepts an unknown allowance for a missing transport: %s',async state=>{
+ const f=fixture();f.hooks.unreadable=true;f.tmux.probeSession.mockResolvedValue({state});
+ const result=await f.transport.waitForRestoreReadiness(seat,{waitForIdleMs:50,allowUnknownWhileIdle:true});
+ expect(result).toMatchObject({ok:false,reason:state==='absent'?'session_missing':'tmux_unavailable'});
+ expect(f.writes).toHaveLength(0);expect(f.tmux.sendKeys).not.toHaveBeenCalled();
+});
+
+it.each(['idle_shell','conflict'] as const)('read-only readiness preserves the Claude runtime refusal: %s',async state=>{
+ const f=fixture();f.hooks.runtimeState=state;
+ const result=await f.transport.waitForRestoreReadiness(seat,{waitForIdleMs:50,allowUnknownWhileIdle:true});
+ expect(result).toMatchObject({ok:false,reason:state==='idle_shell'?'target_runtime_not_running':'target_runtime_conflict'});
+ expect(f.writes).toHaveLength(0);expect(f.tmux.sendKeys).not.toHaveBeenCalled();
+});
+
+it('read-only readiness refuses an external target before probing it',async()=>{
+ const f=fixture(),meta=(f.transport as any).getSessionMeta();
+ vi.spyOn(f.transport as any,'getSessionMeta').mockReturnValue({...meta,attachmentType:'external_cli'});
+ expect(await f.transport.waitForRestoreReadiness(seat,{waitForIdleMs:50,allowUnknownWhileIdle:true})).toMatchObject({ok:false,reason:'transport_unavailable'});
+ expect(f.tmux.probeSession).not.toHaveBeenCalled();expect(f.writes).toHaveLength(0);
+});
+
+it('read-only readiness refuses a binding that changes during runtime observation',async()=>{
+ const f=fixture();(f.transport as any).claudeDeliveryObservation=async()=>{f.generation('generation-two');return{state:'unknown',detail:'fixture'};};
+ expect(await f.transport.waitForRestoreReadiness(seat,{waitForIdleMs:50})).toMatchObject({ok:false,reason:'target_runtime_conflict'});
+ expect(f.writes).toHaveLength(0);expect(f.tmux.sendKeys).not.toHaveBeenCalled();
+});
+
+it.each(['disabled','conversation_identity_unknown'])('combined completion retains the native %s hold with mode-aware failure metadata',async reason=>{
+ const f=fixture();f.policy.postRestoreAuditMode='with_restore';const warning=vi.fn(async()=>{}),e=f.daemon(undefined,{onRestoreDeliveryFailure:warning});
+ await e.maybeAutoCompact(high);completeMap(e);await e.maybeAutoCompact(high);await staleTick(e);await staleTick(e);
+ const sent=f.writes.length;if(reason==='disabled')f.policy.enabled=false;
+ for(let i=0;i<2;i++)expect(await e.drainPendingPostCompactStage({sessionName:seat,runtime:'claude-code',...(reason==='conversation_identity_unknown'?{identityConflict:true}:{})})).toMatchObject({triggered:false,reason});
+ await new Promise(resolve=>setImmediate(resolve));
+ expect(e.hasPendingPostCompactStage(seat)).toBe(true);expect(f.writes).toHaveLength(sent);
+ expect(warning).toHaveBeenCalledWith(expect.objectContaining({postRestoreAuditMode:'with_restore',lastDelivery:expect.objectContaining({reason})}));
+});
+
+it('a restore delivered over an unreadable pane keeps that caveat through a busy poll and restart',async()=>{
+ const f=fixture();f.policy.postRestoreAuditMode='with_restore';const first=await compactedBy(f);await staleTick(first);
+ f.hooks.unreadable=true;for(let i=0;i<3;i++)await staleTick(first);
+ expect(restores(f)).toHaveLength(1);const record=recordFile(first);
+ expect(JSON.parse(readFileSync(record,'utf8')).restoreDeliveryCaveat).toBe('delivered_over_unreadable_pane');
+ f.hooks.unreadable=false;f.hooks.busy=true;await staleTick(first);
+ const completed=vi.fn(async()=>{}),restarted=f.daemon(undefined,{onRestoreDeliveryComplete:completed});
+ await staleTick(restarted);f.hooks.busy=false;await staleTick(restarted);
+ expect(completed).toHaveBeenCalledWith(expect.objectContaining({lastDelivery:expect.objectContaining({stage:'restore_prompt',reason:'delivered_over_unreadable_pane'})}));
+ expect(restores(f)).toHaveLength(1);expect(audits(f)).toHaveLength(0);
 });
 
 it('a crash at the combined restore write keeps completion tracking and never changes to a separate audit',async()=>{

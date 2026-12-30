@@ -4144,15 +4144,8 @@ export class SessionTransport {
     // External CLI seats never wait: main refuses them before anything else,
     // and a probe or wait would only delay that refusal (or mistake it for
     // an absent session).
-    if (seatInboundTransport(resolveSeatKind(meta.attachmentType)) === "none") {
-      return { ok: false, failure: {
-        ok: false,
-        sessionName,
-        reason: "transport_unavailable",
-        error: `Session '${sessionName}' is attached as an external CLI node. Inbound tmux transport is unavailable for this target.`,
-        sent: false, inputPhase: "not_reached",
-      } };
-    }
+    const inbound = this.idleInboundRefusal(sessionName, meta.attachmentType);
+    if (inbound) return { ok: false, failure: inbound };
     const runtime = meta.runtime;
     if (runtime && runtime !== "terminal" && runtime !== "claude-code") {
       const unverified = await this.unverifiedShellForeground(sessionName, runtime, meta.pane, meta.resumeToken, meta.rotation);
@@ -4185,38 +4178,8 @@ export class SessionTransport {
         sent: false,
       } };
     }
-    try {
-      const target = this.absenceProbeTarget(sessionName);
-      const observedAt = this.now().toISOString();
-      const probe = await this.tmuxAdapter.probeSession(sessionName);
-      if (probe.state === "absent") {
-        this.recordSessionMissingVerdict(target, observedAt);
-        return { ok: false, failure: {
-          ok: false,
-          sessionName,
-          reason: "session_missing",
-          error: `Session '${sessionName}' not found: tmux reports no session with this name. No text was sent. Check available sessions with: rig ps --nodes`,
-          sent: false, inputPhase: "not_reached",
-        } };
-      }
-      if (probe.state === "transport_unavailable") {
-        return { ok: false, failure: {
-          ok: false,
-          sessionName,
-          reason: "tmux_unavailable",
-          error: `The tmux server could not be reached (${probe.cause}). Whether session '${sessionName}' exists was not determined. No text was sent.`,
-          sent: false, inputPhase: "not_reached",
-        } };
-      }
-    } catch (err) {
-      return { ok: false, failure: {
-        ok: false,
-        sessionName,
-        reason: "tmux_unavailable",
-        error: `The tmux session probe failed unexpectedly (${err instanceof Error ? err.message : String(err)}). Whether session '${sessionName}' exists was not determined. No text was sent.`,
-        sent: false, inputPhase: "not_reached",
-      } };
-    }
+    const presence = await this.probeIdleSession(sessionName);
+    if (presence) return { ok: false, failure: presence };
     const deadlineAt = this.monotonicNow() + timeoutMs;
     const preWait = await this.waitForIdle({
       sessionName,
@@ -4280,17 +4243,9 @@ export class SessionTransport {
     const changedRecipient = (sent = false): SendResult => ({ ok: false, sessionName, sent, ...(opts?.deliverNowOrNotAtAll ? { inputPhase: sent ? "written" as const : "not_reached" as const } : {}), reason: "target_runtime_conflict",
       error: sent ? "Recipient binding changed after paste; Enter was not sent." : "Recipient binding changed; no text was sent." });
     const checkClaudeTarget = async (): Promise<SendResult | null> => {
-      if (runtime !== "claude-code") return null;
-      if (bindingChanged()) return changedRecipient();
-      const observation = await this.claudeDeliveryObservation(sessionName, sessionMeta.pane, sessionMeta.resumeToken, sessionMeta.rotation);
-      if (bindingChanged()) return changedRecipient();
-      if (observation.state === "idle_shell" || observation.state === "conflict") {
-        return { ok: false, sessionName, sent: false, inputPhase: "not_reached", reason: observation.state === "idle_shell" ? "target_runtime_not_running" : "target_runtime_conflict",
-          error: `Refused: ${observation.detail}. No text was sent.${observation.detail === STALE_BOUND_PANE
-            ? ` If the seat was resumed by hand in its session, run: rig reconcile-session ${sessionName}` : ""}` };
-      }
-      if (observation.state === "unknown") runtimeAdvisory = `runtime: ${observation.detail}; delivery proceeds without verified native identity.`;
-      return null;
+      const checked = await this.checkClaudeIdleTarget(sessionName, sessionMeta, changedRecipient);
+      if (checked.advisory) runtimeAdvisory = checked.advisory;
+      return checked.refusal ?? null;
     };
     // #331: with mouse on, scrolling a seat pane puts it in tmux copy mode. A paste still reaches
     // the input there, but copy mode swallows the Enter, so the send would report ok while the
@@ -5686,6 +5641,90 @@ export class SessionTransport {
     const unrecordedVersion = otherClientVersions(frame ?? "", "claude-code").map((version) => version.replace(/[.+-]+$/, ""))
       .filter((version) => !RECORDED_CLIENT_VERSIONS["claude-code"].test(version)).at(-1);
     return { empty: false, detail: `the input box doesn't read empty (${reading})`, ...(unrecordedVersion ? { unrecordedVersion } : {}) };
+  }
+
+  private idleInboundRefusal(sessionName: string, attachmentType: string | null): SendResult | null {
+    if (seatInboundTransport(resolveSeatKind(attachmentType)) !== "none") return null;
+    return { ok: false, sessionName, reason: "transport_unavailable",
+      error: `Session '${sessionName}' is attached as an external CLI node. Inbound tmux transport is unavailable for this target.`,
+      sent: false, inputPhase: "not_reached" };
+  }
+
+  /** The same presence check used before a managed send's idle wait. It never changes pane/input state. */
+  private async probeIdleSession(sessionName: string): Promise<SendResult | null> {
+    try {
+      const target = this.absenceProbeTarget(sessionName);
+      const observedAt = this.now().toISOString();
+      const probe = await this.tmuxAdapter.probeSession(sessionName);
+      if (probe.state === "absent") {
+        this.recordSessionMissingVerdict(target, observedAt);
+        return {
+          ok: false,
+          sessionName,
+          reason: "session_missing",
+          error: `Session '${sessionName}' not found: tmux reports no session with this name. No text was sent. Check available sessions with: rig ps --nodes`,
+          sent: false, inputPhase: "not_reached",
+        };
+      }
+      if (probe.state === "transport_unavailable") {
+        return {
+          ok: false,
+          sessionName,
+          reason: "tmux_unavailable",
+          error: `The tmux server could not be reached (${probe.cause}). Whether session '${sessionName}' exists was not determined. No text was sent.`,
+          sent: false, inputPhase: "not_reached",
+        };
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        sessionName,
+        reason: "tmux_unavailable",
+        error: `The tmux session probe failed unexpectedly (${err instanceof Error ? err.message : String(err)}). Whether session '${sessionName}' exists was not determined. No text was sent.`,
+        sent: false, inputPhase: "not_reached",
+      };
+    }
+    return null;
+  }
+
+  private async checkClaudeIdleTarget(sessionName: string, meta: ReturnType<SessionTransport["getSessionMeta"]>,
+    changed: () => SendResult): Promise<{ refusal?: SendResult; advisory?: string }> {
+    if (meta.runtime !== "claude-code") return {};
+    const bindingChanged = () => JSON.stringify(this.getSessionMeta(sessionName)) !== JSON.stringify(meta);
+    if (bindingChanged()) return { refusal: changed() };
+    const observation = await this.claudeDeliveryObservation(sessionName, meta.pane, meta.resumeToken, meta.rotation);
+    if (bindingChanged()) return { refusal: changed() };
+    if (observation.state === "idle_shell" || observation.state === "conflict") {
+      return { refusal: { ok: false, sessionName, sent: false, inputPhase: "not_reached",
+        reason: observation.state === "idle_shell" ? "target_runtime_not_running" : "target_runtime_conflict",
+        error: `Refused: ${observation.detail}. No text was sent.${observation.detail === STALE_BOUND_PANE
+          ? ` If the seat was resumed by hand in its session, run: rig reconcile-session ${sessionName}` : ""}` } };
+    }
+    return observation.state === "unknown"
+      ? { advisory: `runtime: ${observation.detail}; delivery proceeds without verified native identity.` } : {};
+  }
+
+  /** Read-only managed restore completion: native presence/runtime checks and the audit's idle wait.
+   *  No composer mutation, input lease, paste, Enter, or delivery evidence. ok means readiness, not uptake. */
+  async waitForRestoreReadiness(sessionName: string,
+    opts: Pick<SendOpts, "allowDraftWhileIdle" | "allowUnknownWhileIdle" | "readinessFromPaneOnly"> & { waitForIdleMs: number }): Promise<SendResult> {
+    sessionName = physicalSessionName(this.db, sessionName);
+    const meta = this.getSessionMeta(sessionName);
+    const inbound = this.idleInboundRefusal(sessionName, meta.attachmentType);
+    if (inbound) return inbound;
+    if (!Number.isFinite(opts.waitForIdleMs) || opts.waitForIdleMs <= 0) return { ok: false, sessionName,
+      reason: "invalid_wait_for_idle", error: "waitForIdleMs must be a positive number. No text was sent.", sent: false, inputPhase: "not_reached" };
+    const presence = await this.probeIdleSession(sessionName);
+    if (presence) return presence;
+    const ready = await this.waitForIdle({ sessionName, runtime: meta.runtime, attachmentType: meta.attachmentType,
+      timeoutMs: opts.waitForIdleMs, binding: { sessionName, nodeId: meta.nodeId, occupant: meta.occupant, pane: meta.pane },
+      readinessFromPaneOnly: opts.readinessFromPaneOnly === true, allowDraft: opts.allowDraftWhileIdle === true,
+      allowUnknown: opts.allowUnknownWhileIdle === true });
+    if (!ready.ok) return { ...ready, sessionName, sent: false, inputPhase: "not_reached" };
+    const checked = await this.checkClaudeIdleTarget(sessionName, meta, () => ({ ok: false, sessionName, sent: false,
+      inputPhase: "not_reached", reason: "target_runtime_conflict", error: "Recipient binding changed; no text was sent." }));
+    if (checked.refusal) return { ...checked.refusal, activity: ready.activity, waitedMs: ready.waitedMs, attempts: ready.attempts };
+    return { ...ready, sessionName, sent: false, inputPhase: "not_reached", ...(checked.advisory ? { warning: checked.advisory } : {}) };
   }
 
   /** Wait on the existing classifier without occupying the input/lifecycle lease. With `singleObservation`, one
