@@ -2092,7 +2092,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // Held undoMs with Undo before it sends (holdAnswer), the same answer; a navigation in the meantime doesn't drop it.
         // Triage moves on to the next card when it sends, if the person is still on its Undo (not when they've moved elsewhere meanwhile).
         if (rec && r.open === keyOf(i)) { e.preventDefault(); const k = keyOf(i), body = { choices: { [rec.q]: o } };
-          const send = () => { if (globalThis.document?.activeElement?.matches?.(`[data-undo="${CSS.escape(k)}"]`)) triageFocus.set(d.viewKey, at); return act(() => answer(i, body, { quick: false })); };
+          const send = () => { if (globalThis.document?.activeElement?.matches?.(`[data-undo="${CSS.escape(k)}"]`)) triageFocus.set(d.viewKey, at); return act(() => answer(find(k) ?? i, body, { quick: false })); };   // the card as it is then (a step ticked meanwhile moved its revision)
           if (holdAnswer(k, send)) { draw(); /** @type {HTMLElement | null | undefined} */ (el.querySelector?.(`[data-undo="${CSS.escape(k)}"]`))?.focus?.(); } }
         else if (rec) { e.preventDefault(); refocus = keyOf(i); ctx.go(ctx.href({ needs: { ...r, open: keyOf(i) } }), { replace: true }); }
       }

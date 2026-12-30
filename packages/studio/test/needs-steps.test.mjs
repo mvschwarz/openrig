@@ -247,3 +247,52 @@ test("a step's send never cancels Already done held on the same card: both go, t
   t.mock.timers.tick(30_000); await settle();
   assert.equal(s.posts.length, 2);
 });
+
+// 0.8.8: both intended actions go, in both orders, for Already done and for A on a card that also has a real question;
+// nothing is hidden or disabled while either is held.
+// A answers a card of one question with its recommended option: here a card of ONE step whose Done is recommended.
+const oneStep = { id: "ship", question: "Ship the backup", options: [{ id: "done", label: "Done", recommended: true }, { id: "not-yet", label: "Not yet" }] };
+const mixed = (id) => card(id, { ask: { intent: "decision", questions: [oneStep], answers: {} } });
+const headOf = (/** @type {string} */ id) => { const h = { getAttribute: (/** @type {string} */ k) => (k === "data-open" ? id : null), closest: (/** @type {string} */ s) => (s === ".hd[data-open]" ? h : null) }; return h; };
+const pressA = (e, id) => e.listeners.keydown({ key: "a", target: headOf(id), preventDefault() {} });
+
+test("Already done, then a step inside its 5 s: both go, Already done first; the step's Done stays offered while Already done is held", async (t) => {
+  fake(t);
+  const id = "qitem-already-then-step", s = studio("v-al-st", [card(id)]);
+  const e = await s.open({ open: id });
+  await click(e, { already: id }); await settle();
+  assert.doesNotMatch(e.innerHTML, /data-step="[^"]*"[^>]*disabled/, "no step's Done is disabled while Already done is held");
+  t.mock.timers.tick(2000); await settle();
+  await click(e, { step: id, q: "copy" }); await settle();
+  t.mock.timers.tick(3000); await settle();
+  assert.equal(s.posts.length, 1); assert.equal(s.posts[0].already, true);
+  t.mock.timers.tick(2000); await settle();
+  assert.equal(s.posts.length, 2, "the step's tick wasn't dropped either"); assert.deepEqual(s.posts[1].choices, { copy: "done" });
+});
+
+test("A, then a step inside its 5 s: both go, A's answer first, then the step", async (t) => {
+  fake(t);
+  const id = "qitem-a-then-step", s = studio("v-a-st", [mixed(id)]);
+  const e = await s.open({ open: id });
+  pressA(e, id); await settle();
+  t.mock.timers.tick(2000); await settle();
+  await click(e, { step: id, q: "ship" }); await settle();
+  t.mock.timers.tick(3000); await settle();
+  assert.equal(s.posts.length, 1); assert.deepEqual(s.posts[0].choices, { ship: "done" }); assert.equal(s.posts[0].revision, "dr-1");
+  t.mock.timers.tick(2000); await settle();
+  assert.equal(s.posts.length, 2, "the step's tick wasn't dropped"); assert.deepEqual(s.posts[1].choices, { ship: "done" });
+});
+
+test("a step, then A inside its 5 s: the step's send never cancels A, and A goes at the card's current revision", async (t) => {
+  fake(t);
+  const id = "qitem-step-then-a", s = studio("v-st-a", [mixed(id)]);
+  const e = await s.open({ open: id });
+  await click(e, { step: id, q: "ship" }); await settle();
+  t.mock.timers.tick(2000); await settle();
+  pressA(e, id); await settle();
+  t.mock.timers.tick(3000); await settle();
+  assert.equal(s.posts.length, 1); assert.deepEqual(s.posts[0].choices, { ship: "done" });
+  t.mock.timers.tick(2000); await settle();
+  assert.equal(s.posts.length, 2, "A wasn't dropped by the step's send"); assert.deepEqual(s.posts[1].choices, { ship: "done" });
+  assert.equal(s.posts[1].revision, "dr-2", "A goes at the revision the step's answer came back with");
+});
