@@ -6,11 +6,13 @@ import os from "node:os";
 import { createHash, randomBytes } from "node:crypto";
 import { localStudioIdentity, registerInstallingPerson, teamFolderRoots } from "./domain/studio-local-identity.js";
 import { ghConfigDir, vercelGlobalDir } from "./domain/studio-signin-folders.js";
-import { environmentFileRefusal, keepStudioNotice, packagedStudio, startManagedStudio, studioReadyEntry, studioUiCapabilities, StudioSignInNotIncluded, StudioWorkspaceNotReady, writeStudioUiConfig } from "./domain/studio-startup.js";
+import { keepStudioNotice, packagedStudio, startManagedStudio, studioReadyEntry, studioUiCapabilities, StudioStaysOff, StudioWorkspaceNotReady, writeStudioUiConfig } from "./domain/studio-startup.js";
+import { readStudioEnvironment } from "./domain/studio-environment.js";
 import { studioFilesRoots, studioOwner, studioOwnerTimeZone, studioUiConfigChange } from "./domain/studio-local-composition.js";
 import { NO_SERVED_ORIGINS, serveWatch, tailscaleCli, type ServedOrigins } from "./domain/studio-origins.js";
 import { StudioCleanupPending, type StudioRuntime } from "./domain/studio-runtime.js";
-import { installStudioApp } from "./domain/studio-install-app.js";
+import { installStudioApp, runtimeReport } from "./domain/studio-install-app.js";
+import { checkTurnOn, readStudioConfig, reportWhileStudioRuns, shippedStudioApp, shippedStudioApps, turnOnInStudioConfig } from "./domain/studio-enable-app.js";
 import { formatDaemonHostForUrl } from "./domain/daemon-url.js";
 import { getDaemonVersion } from "./domain/daemon-version.js";
 import { launchExecutable } from "./domain/seat-launch-environment.js";
@@ -548,6 +550,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   // A rollback stays news until Studio is ready: a retry after it finds nothing to roll back and would drop it.
   const withStudioNotice = keepStudioNotice();
   let studioRepairing = false;
+  /** When the current Studio start began: a turn-on's report on an app counts only if the runtime wrote it since (runtimeReport since). */
+  let studioStartedAt = 0;
   let studioRepair = Promise.resolve();
   const retryStudio = () => {
     if (studioAbort.signal.aborted || studioRepairing || studioRetry || !studioEndpoint) return;
@@ -559,7 +563,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
     }, studioRestartDelay);
     studioRestartDelay = Math.min(30_000, studioRestartDelay * 2);
   };
-  let studioLaunched: { mode: "local"; apps: { version: string | null } } = { mode: "local", apps: { version: null } };
+  let studioLaunched: { mode: "local" | "door"; apps: { version: string | null } } = { mode: "local", apps: { version: null } };
   // The last sign-in refusal logged, so a Studio that stays off for that reason logs it once, not on every retry.
   let studioRefusalLogged: string | undefined;
   let studioPayload: Awaited<ReturnType<typeof packagedStudio>> = null;
@@ -571,6 +575,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   const startStudio = (boundHost: string, daemonPort: number) => {
     const payload = studioPayload;
     if (!payload || studioAbort.signal.aborted || studioStarting) return;
+    studioStartedAt = Date.now();
     studioEndpoint = { host: boundHost, port: daemonPort };
     deps.studioEntry = withStudioNotice({ state: "starting" });
     studioStarting = Promise.resolve().then(async () => {
@@ -602,10 +607,11 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       const mediaRoot = path.join(studioDir, "data", "media");
       await fs.promises.mkdir(mediaRoot, { recursive: true });
       const signInBox = `core-${createHash("sha256").update(OPENRIG_HOME).digest("hex").slice(0, 20)}`;
-      // This release has no sign-in door. A configured studio.environment_file (read at every Studio start) asks for one in front of
-      // this Studio, so Studio stays off rather than run without it; unsetting it starts the local owner's Studio on the next retry.
-      const doorRefusal = environmentFileRefusal(String(new SettingsStore().resolveOne("studio.environment_file").value ?? ""));
-      if (doorRefusal) throw doorRefusal;
+      // A configured studio.environment_file (read and checked at every Studio start) puts its door in front of this Studio. One that
+      // can't be read or fails a check keeps Studio off with the reason (StudioStaysOff); fixing or unsetting it starts Studio on the
+      // next retry. Unset: the local owner's Studio, exactly as before.
+      const environmentPath = String(new SettingsStore().resolveOne("studio.environment_file").value ?? "").trim();
+      const environmentFile = environmentPath ? await readStudioEnvironment(environmentPath) : undefined;
       const connectHost = boundHost === "0.0.0.0" ? "127.0.0.1" : boundHost === "::" ? "::1" : boundHost;
       return startManagedStudio({
         // A serve config that can't be read starts Studio on loopback and is reported; the check below adds Serve once it reads.
@@ -617,6 +623,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         // Vendored at startup, before this; Studio's host registers the Press duties with this copy's digests skill.
         corePluginDir: vendoredCorePluginDir(),
         // Studio's header names the machine: the configured host.name, else the host's short name.
+        // Read at every Studio start; studio-ui.json is generated, so this is where the Press is turned off for good.
+        pressEnabled: new SettingsStore().resolveOne("press.enabled").value !== false,
         workspaceName: (getSelfHostIdSource() === "named" && getSelfHostId()) || os.hostname().split(".")[0] || os.hostname(),
         ownerName: os.userInfo().username, ...identity,
         // The person's day for Studio and the Press: a configured ui.timezone, as owner.timeZone (the identity refresh keeps it current).
@@ -646,6 +654,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
           tmuxSocket: `openrig-signin-${signInBox}`,
           ...(process.env.TMUX_TMPDIR ? { tmuxTmpDir: process.env.TMUX_TMPDIR } : {}),
         },
+        ...(environmentFile ? { environmentFile } : {}),
         signal: studioAbort.signal,
         onError: error => {
           deps.studioEntry = withStudioNotice({ state: "failed" });
@@ -658,7 +667,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       studioServed = runtime.served ?? NO_SERVED_ORIGINS;
       studioReadyAt = Date.now();
       // The mode and the Apps version this start launched.
-      studioLaunched = { mode: "local", apps: { version: runtime.apps?.version ?? null } };
+      studioLaunched = { mode: runtime.door ? "door" : "local", apps: { version: runtime.apps?.version ?? null } };
       studioRefusalLogged = undefined;
       const entry = withStudioNotice(studioReadyEntry(runtime.uiUrl, studioLaunched), runtime);
       if (!studioAbort.signal.aborted) deps.studioEntry = entry;
@@ -677,12 +686,13 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       // The person sees what Core already changed, the workspace's real reason and its fix, not only "see the daemon log".
       deps.studioEntry = withStudioNotice(error instanceof StudioWorkspaceNotReady
         ? { state: "failed", reason: error.reason, ...(error.command ? { command: error.command } : {}) }
-        // Sign-in the person set up and this release lacks: Studio stays off, with what to change.
-        : error instanceof StudioSignInNotIncluded ? { state: "failed", reason: error.message, ...(error.command ? { command: error.command } : {}) }
+        // Admission the person set up that can't be honoured (a bad environment file, its port taken, SDK server hooks): Studio stays
+        // off, with what to change.
+        : error instanceof StudioStaysOff ? { state: "failed", reason: error.message, ...(error.command ? { command: error.command } : {}) }
         : { state: "failed" }, error);
       if (!studioAbort.signal.aborted) {
         // A sign-in refusal is retried (so fixing the setting starts Studio) but logged once until its reason changes.
-        const refusal = error instanceof StudioSignInNotIncluded ? error.message : undefined;
+        const refusal = error instanceof StudioStaysOff ? error.message : undefined;
         if (!refusal || refusal !== studioRefusalLogged) console.error("[studio]", refusal ?? error);
         studioRefusalLogged = refusal;
         retryStudio();
@@ -783,6 +793,58 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       });
       studioRepair = operation.then(() => {}, () => {});
       return operation;
+    };
+    // Turn on an app the Studio ships (studio-enable-app.ts): checked at once (a refusal changes nothing), then, behind any repair as a
+    // disable is, the Studio is stopped, studio.json gets it in apps and profileKeep, and the Studio starts again, as disableStudioExtension
+    // above restarts it. An app that brings a provider can only be activated by a Studio start. The answer is the runtime's report on it.
+    const studioWorkspace = () => process.env.OPENRIG_STUDIO_DIR || path.join(OPENRIG_HOME, "studio");
+    deps.shippedStudioApps = () => shippedStudioApps(studioWorkspace());
+    deps.enableStudioApp = async (id, opts) => {
+      const workspace = studioWorkspace(), app = shippedStudioApp(workspace, id);
+      // Only a report the current Studio wrote counts (since its start began, by default): a repeat ask never takes a previous
+      // runtime's "active". A failed Studio can't write one: Core's known failure wins, before the runtime is asked and after (a helper
+      // that exits while it's polled), in curated words (the raw error is in the log).
+      const report = (waitMs: number, since = studioStartedAt) => reportWhileStudioRuns(() => deps.studioEntry,
+        () => runtimeReport({ workspace, id, waitMs, pollMs: 250, sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)), since }));
+      if (app.on) return { app, done: report(0).then((r) => ({ id, name: app.name, ...r, already: true as const })) };
+      // Refused before anything is queued or stopped, so a page's ask is never answered "restarting" first: an app whose page isn't in
+      // the release, a studio.json a turn-on can't change, and a restart this platform can't confirm.
+      checkTurnOn(workspace, id, app.name);
+      // A background ask (the Studio host's) restarts a moment after it's answered, so that answer reaches the page before the host stops.
+      const done = studioRepair.then(() => opts?.startAfterMs ? new Promise((resolve) => setTimeout(resolve, opts.startAfterMs)) : undefined).then(async () => {
+        studioAbort.signal.throwIfAborted();
+        // Checked again in the queue, before the Studio is stopped: an ask that came twice (the CLI and a page) finds it on and restarts
+        // nothing, and a studio.json that can't be changed is refused in plain words with no restart.
+        if (shippedStudioApp(workspace, id).on) return { id, name: app.name, ...(await report(0)), already: true as const };
+        readStudioConfig(workspace);
+        if (!studioEndpoint) throw new Error("Studio has no bound Core endpoint yet.");
+        studioRepairing = true;
+        if (studioRetry) { clearTimeout(studioRetry); studioRetry = undefined; }
+        try {
+          await studioStarting;
+          await studioRefresh;
+          studioAbort.signal.throwIfAborted();
+          await studioPendingCleanup?.();
+          studioPendingCleanup = undefined;
+          deps.studioEntry = withStudioNotice({ state: "starting" });
+          await studioRuntime?.close();
+          studioRuntime = undefined;
+          turnOnInStudioConfig(workspace, id);
+          const restartedAt = Date.now();   // only the restarted runtime's own report counts (runtimeReport since)
+          startStudio(studioEndpoint.host, studioEndpoint.port);
+          await studioStarting;
+          const url = deps.studioEntry?.url;
+          return { id, name: app.name, ...(await report(8_000, restartedAt)), ...(typeof url === "string" ? { url } : {}) };
+        } catch (error) {
+          deps.studioEntry = withStudioNotice({ state: "failed" });
+          throw error;
+        } finally {
+          studioRepairing = false;
+          if (!deps.studioEntry?.url) retryStudio();
+        }
+      });
+      studioRepair = done.then(() => {}, () => {});
+      return { app, done };
     };
     studioUnsubscribe = deps.eventBus.subscribe(event => {
       if (/^(rig\.|node\.|binding\.)/.test(event.type)) refreshStudioIdentity();
