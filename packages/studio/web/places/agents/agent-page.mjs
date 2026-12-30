@@ -357,8 +357,9 @@ export const openInSaid = (r, name, where, HW) => !r?.ok ? (r?.kind === "herdr_d
 /** The body an agent's Herdr open sends: its rig and its seat (the page's agent id is its seat's session name). null without a rig. @param {any} a */
 export const herdrOpenBody = (a) => { const rig = a?.about?.rigName || a?.rig || ""; return rig && a?.id ? { rig, seat: String(a.id) } : null; };
 
-/** The header's Pop out and "Open in" actions, into el. The Herdr failure words come from index.mjs. @param {HTMLElement | null} el */
-export async function headActions(el, /** @type {any} */ a, /** @type {any} */ ctx, /** @type {AbortSignal} */ signal, /** @type {{ down: (w: string) => string, failed: (why: unknown) => string }} */ HW) {
+/** The header's Pop out and "Open in" actions, into el. The Herdr failure words come from index.mjs. `here`: the page is on its Terminal
+ *  tab, so the menu's Terminal is the current place. @param {HTMLElement | null} el */
+export async function headActions(el, /** @type {any} */ a, /** @type {any} */ ctx, /** @type {AbortSignal} */ signal, /** @type {{ down: (w: string) => string, failed: (why: unknown) => string }} */ HW, here = false) {
   if (!el) return;
   const pop = a?.capabilities?.terminal ? html`<a class="or-btn small" data-pop-out href=${ctx.href({ agent: a.id, tab: "term" })} target="_blank" rel="noopener">${PWORDS.popOut}</a>` : nothing;
   render(pop, el);
@@ -370,7 +371,7 @@ export async function headActions(el, /** @type {any} */ a, /** @type {any} */ c
   // computer: Core's open adds a space and focuses a pane, which a link through /team/ can't. Never Studio's app.
   if (!show || at !== "desktop") return;
   let busy = false, said = "";
-  const draw = () => render(html`${pop}${openInTpl(a, ctx, { where, busy, said, go })}`, el);
+  const draw = () => render(html`${pop}${openInTpl(a, ctx, { where, here, busy, said, go })}`, el);
   async function go() {
     busy = true; said = ""; draw();
     const r = await ctx.api("/api/studio/terminal/open-all", { method: "POST", body }).catch(() => null);

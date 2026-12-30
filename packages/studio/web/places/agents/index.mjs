@@ -477,7 +477,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     });
     // Opened while it's stopped: when Core says it runs again, the page draws afresh, no reload needed.
     followReturn(a, ctx, signal, () => ctx.go(location.pathname + location.search, { replace: true }), { busy: busyRecovery });
-    headActions(el.querySelector("#aact"), a, ctx, signal, HERDR_WORDS);
+    headActions(el.querySelector("#aact"), a, ctx, signal, HERDR_WORDS, tab === "term");
     if (stopped) aboutWrites(el.querySelector("[data-restart-here]"), a, ctx, signal, { canSend, restartOnly: true, saidEl: el.querySelector("[data-restart-said]"), open: route.restart === "1", onAgent: () => chip() });
     else if (tab !== "about") restartNote(el.querySelector("[data-restart-result]"), a, signal);   // back from a restart: "Restarting…", then what happened (About says it under its own buttons)
     if (el.querySelector("#pin")) el.querySelector("#pin").onclick = () => { const p = pinsOf(ctx); const i = p.indexOf(a.id); if (i >= 0) { if (a.id !== ctx.lead) p.splice(i, 1); } else p.push(a.id); kept(ctx).set("pins", p); ctx.go(location.pathname + location.search, { replace: true }); };

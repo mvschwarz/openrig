@@ -167,7 +167,7 @@ window.harness.run = async () => {
   const menu = () => main().querySelector("[data-open-in]");
   await open({ herdr: "desktop" }); await until(herdrButton, 2000);
   check("on this computer: one Open in menu on the page, Terminal and Herdr on the machine, each with its hint (no new tab)", !!herdrButton() && !main().querySelector('a[href="/team/"]')
-    && !!menu()?.querySelector("summary")?.textContent.startsWith("Open in") && !!menu()?.querySelector("[data-open-terminal]") && main().querySelectorAll("[data-open-in]").length === 1
+    && !!menu()?.querySelector("summary")?.textContent.startsWith("Open in") && menu()?.querySelector("[data-open-terminal]")?.getAttribute("aria-current") === "page" && main().querySelectorAll("[data-open-in]").length === 1
     && herdrButton().textContent.startsWith("Herdr on harness") && herdrButton().textContent.includes("in its own space"), menu()?.textContent);
   H.posts = []; H.openAll = { ok: true, opened: 1, absent: 0 };
   const said1 = await clickAndRead();
