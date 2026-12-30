@@ -6,7 +6,7 @@ import { seatSkillPathsForNode } from "./domain/seat-skill-storage.js";
 import { beginStartupPhase, recordStartupPhase } from "./domain/startup-phase-timing.js";
 import { RunnerChannel } from "./domain/runner-channel.js";
 import { ActivityGrantStore } from "./domain/activity-grants.js";
-import { runnerGrantIssuer } from "./domain/runner-grant-launch.js";
+import { judgeContextGrantDelivery, runnerGrantIssuer } from "./domain/runner-grant-launch.js";
 import { piAccountStateRoot } from "./domain/pi-account-state.js";
 import { SeatColdStarter } from "./domain/seat-cold-start.js";
 import { EnvironmentStartup } from "./domain/environment-startup.js";
@@ -29,7 +29,7 @@ import { SeatDeliveryGuard, resolveAddressedLastRecordedGeneration, resolveAddre
 import { CLAUDE_PLUGIN_DIRS_ENV, includesPluginDir, seatCodexCorePluginDir, vendoredCorePluginDir } from "./domain/claude-core-plugin-env.js";
 import { CLAUDE_ACTIVITY_HOOKS_RESOURCE_TYPE, claudeActivityRelayPath, deriveRelayEvents } from "./domain/claude-activity-hooks.js";
 import { withClaudeLaunchTelemetry, type ClaudeLaunchTelemetry } from "./adapters/claude-launch-telemetry.js";
-import { makePermissionPromptReader, queueRecoveryOwnedAmong, queueRecoveryOwnsWake, resolveWakeRetryCap, resolveWakeRetryIntervalSeconds } from "./domain/queue-wake-ladder.js";
+import { makePermissionPromptReader, queueRecoveryOwnersAmong, queueRecoveryOwnsWake, resolveWakeRetryCap, resolveWakeRetryIntervalSeconds } from "./domain/queue-wake-ladder.js";
 import { HealthPolicyStore } from "./domain/health-policy.js";
 import { HealthCheckpointSource } from "./domain/health-checkpoints.js";
 import { PassiveCeremonySource } from "./domain/health-passive-ceremony.js";
@@ -46,6 +46,7 @@ import { migrate } from "./db/migrate.js";
 // P8: apply the CANONICAL migration list — the single source of truth (db/all-migrations.ts),
 // never an inline copy that can drift out of sync with the daemon's schema.
 import { ALL_MIGRATIONS } from "./db/all-migrations.js";
+import { clearOrphanedRequestChoices } from "./domain/queue-erasure.js";
 import { RigRepository } from "./domain/rig-repository.js";
 import { SessionRegistry } from "./domain/session-registry.js";
 import { deriveCanonicalSessionName, isHumanSeatSessionRef, parseSessionName } from "./domain/session-name.js";
@@ -421,6 +422,13 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const db = createDb(dbPath);
   const endMigrations = beginStartupPhase("migrations");
   migrate(db, ALL_MIGRATIONS);
+  // A question's choices and tags an earlier Core's erasure left on its network receipt (a rollback, then this Core again).
+  try {
+    const cleared = clearOrphanedRequestChoices(db);
+    if (cleared > 0) console.log(`[network] cleared the questions and tags of ${cleared} erased network request(s)`);
+  } catch (error) {
+    console.warn(`[network] couldn't clear erased network requests' questions: ${(error as Error).message}`);
+  }
   const migrationsTiming = endMigrations();
   // #3895: from here on a worker thread takes the WAL checkpoints, so their fsyncs don't stop the event loop.
   const walCheckpointer = await startWalCheckpointer(db);
@@ -970,6 +978,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   tmuxAdapter.seatProcessLimits = (nodeId) => rigRepo.getNodeProcessLimits(nodeId);
   // #80: the rig whose slice a seat's new scopes go beneath (rig spec `seat_slice: rig`), read at each launch.
   tmuxAdapter.seatSliceRig = (nodeId) => rigRepo.getNodeSeatSliceRig(nodeId);
+  tmuxAdapter.builtinKernelSeatSliceRig = (nodeId) => rigRepo.getNodeBuiltinKernelSeatSliceRig(nodeId);
   const tmuxOptionDefaults = new TmuxOptionDefaultsApplier({
     tmuxAdapter,
     platform: opts?.tmuxOptionPlatform,
@@ -1692,7 +1701,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     seatPoolArm: (nodeId) => lateSeatPoolArm.fn?.(nodeId) ?? null,
     sessionRegistry, eventBus, nodeLauncher, startupOrchestrator,
     fsOps: { readFile: (p: string) => fs.readFileSync(p, "utf-8"), exists: (p: string) => fs.existsSync(p) },
-    adapters: withCommunityHarnesses({ "claude-code": claudeAdapter, "codex": codexAdapter, "pi": piAdapter, "omp": ompAdapter, "omp-tui": ompTuiAdapter, "stub": stubAdapter, "terminal": new (await import("./adapters/terminal-adapter.js")).TerminalAdapter() }, { tmux: tmuxAdapter, seatLaunchEnvironment, environmentStartup, piAdapter, runnerGrants }),
+    adapters: withCommunityHarnesses({ "claude-code": claudeAdapter, "codex": codexAdapter, "pi": piAdapter, "omp": ompAdapter, "omp-tui": ompTuiAdapter, "stub": stubAdapter, "terminal": new (await import("./adapters/terminal-adapter.js")).TerminalAdapter() }, { tmux: tmuxAdapter, seatLaunchEnvironment, environmentStartup, piAdapter, runnerGrants,
+      revokeUnoptedContextGrants: (nodeId, reason) => new ActivityGrantStore(db).revokeContextScopeForNode(nodeId, reason) }),
     tmuxAdapter,
     agentImageLibrary,
     continuityPolicyMaterializer,
@@ -1792,7 +1802,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     "omp-tui": ompTuiAdapter,
     "stub": stubAdapter,
     "terminal": new (await import("./adapters/terminal-adapter.js")).TerminalAdapter(),
-  }, { tmux: tmuxAdapter, seatLaunchEnvironment, environmentStartup, piAdapter, runnerGrants });
+  }, { tmux: tmuxAdapter, seatLaunchEnvironment, environmentStartup, piAdapter, runnerGrants,
+    // Same revocation as the fresh-launch adapters above: a relaunch (cold-start, kernel restore,
+    // keep-alive) must drop a kept context credential just as surely when its preset no longer opts in.
+    revokeUnoptedContextGrants: (nodeId, reason) => new ActivityGrantStore(db).revokeContextScopeForNode(nodeId, reason) });
   // #2829 slice 1 — the cold-start launcher, now that the runtime adapters exist:
   // a resume needs its adapter to verify continuity and relaunch the harness (the
   // door fails closed to awaiting-decision without one), as the HTTP launch routes do.
@@ -3075,6 +3088,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         sessionTransport,
         outbox: outboxHandlerInstance,
         wakeStandby: (destination, owed) => seatColdStarter.wakeStandby(destination, owed),
+        wakeReceiverFor: (destination) => queueRepoInstance.wakeReceiverFor(destination),
         readUsageLimitState,
         isTerminalSeat: (sessionName) => isBoundTerminalSeat(db, sessionName),
         hasPendingPostCompactStage: (sessionName) => deps.compactionEnforcer?.hasPendingPostCompactStage(sessionName) ?? false,
@@ -3084,6 +3098,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         isQueueOnlySeat: isQueueOnlyGuardSeat,
         ...watchdogQueueWriters(queueRepoInstance),
         resolveParkedRows: ({ jobId, targetSession }) => queueRepoInstance.parkedRowsOwnedBy(jobId, targetSession),
+        isParkWakeJob: (jobId) => queueRepoInstance.isParkWakeJob(jobId),
         notificationCurrent: jobId => !queueRepoInstance.watchdogReminderSuperseded(jobId),
         resolveSharedParkReminder: jobId => queueRepoInstance.resolveSharedParkReminder(jobId),
       }),
@@ -3183,8 +3198,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
             // one synchronous pass: from a few rows up they share one recovery index, and the custody read takes each
             // row without its waiting view (it reads only the row's own state, claim, handoff and wake fields). Per row,
             // outside the index, the pass held the loop 5-6 s for a seat with 233 open rows. Preferred over the per-row read.
-            recoveryOwnedAmong: (qitemIds) =>
-              queueRecoveryOwnedAmong(db, qitemIds, (qitemId) => queueRepoInstance.getById(qitemId, { waiting: false })),
+            // With each owned row's owner, so the skip names it without another read.
+            recoveryOwnersAmong: (qitemIds) =>
+              queueRecoveryOwnersAmong(db, qitemIds, (qitemId) => queueRepoInstance.getById(qitemId, { waiting: false })),
             // #4502: a row an armed seat pool is about to move is the pool's while inside its dispatch window, or while the
             // pool has a live agent within max and owns the row by its tag, for a bounded time past the window and not again
             // once the last reminder named it (seatPoolOwnedRows). An unarmed pool's job moves nothing, so it has neither.
@@ -3454,6 +3470,13 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       // none gets one, also an unarchived name whose job was never registered (a rig created without the hook, or an
       // ensure that only warned). A name with an active or stopped job is left untouched: the hook does not even call
       // the ensure, so a seat transition writes nothing.
+      // A late identity binds a kept context credential. The delivery has to be judged first: the launch shell's
+      // acknowledgement is the only positive evidence that the credential reached the runner, and one that never
+      // arrived cannot be bound to a seat that cannot report.
+      sessionRegistry.judgeContextGrantDelivery = (nodeId, session) =>
+        // Resolves either way: a judgment that fails is unreadable, same as an unresolvable session or an
+        // unreachable tmux - "unknown", not a silent void that would let reconciliation treat it as settled.
+        judgeContextGrantDelivery(db, tmuxAdapter, nodeId, session).then((result) => result, () => "unknown" as const);
       sessionRegistry.onSessionRunning = (nodeId) => {
         const rig = db.prepare("SELECT r.name AS name FROM nodes n JOIN rigs r ON r.id = n.rig_id WHERE n.id = ?")
           .get(nodeId) as { name: string } | undefined;

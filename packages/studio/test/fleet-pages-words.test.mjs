@@ -183,9 +183,9 @@ test("Files with no folders here and paired machines: this machine's name and wh
   for (const roots of [{ roots: [] }, { ok: false, why: "No folders are shared on this machine.", none: true }]) {
     const el = fakeEl({});
     await filesPlace.main(el, { root: "", path: "" }, filesCtx(roots, MACHINES), signal);
-    assert.match(el.innerHTML, /<p class="v2-sub">harbor-box shares no folders\. Your other machines' shared folders are listed under Locations\.<\/p>/, el.innerHTML);
+    assert.match(el.innerHTML, /<p class="v2-sub">harbor-box shares no folders\. Your other machines' shared folders are listed under Machines\.<\/p>/, el.innerHTML);
   }
-  assert.equal(FWORDS.noFoldersFleet("harbor-box"), "harbor-box shares no folders. Your other machines' shared folders are listed under Locations.");
+  assert.equal(FWORDS.noFoldersFleet("harbor-box"), "harbor-box shares no folders. Your other machines' shared folders are listed under Machines.");
 });
 
 test("Files on a paired machine: its folders through home's Core, read only; its own line when it shares none or can't be read; text only", async () => {
