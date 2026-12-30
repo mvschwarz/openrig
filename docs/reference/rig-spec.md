@@ -390,7 +390,7 @@ sent or carried. Set it again with `--auto-mode`, or clear it with `--clear-auto
 A Claude member can name MCP servers. OpenRig passes these names to Claude Code as
 `deniedMcpServers`, in the seat's `--settings`, so the list applies to this seat only. A server that
 comes from a role is denied only under its full name, `openrig_<hash>_<server>`, which the launch
-prints. Every other server still loads as usual:
+prints. The list stops no other server:
 
 ```yaml
 claude_denied_mcp_servers: ["claude.ai Slack", "github"]
