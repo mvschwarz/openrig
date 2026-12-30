@@ -85,7 +85,9 @@ default socket under `TMUX_TMPDIR` (otherwise `/tmp`) when outside tmux. Native
 commands retain tmux's existing environment-based selection. Printed attachments
 and terminal metadata name a non-default server so a new terminal can reach it.
 A later start whose launching shell names a different server keeps the previous one
-while this home's seats still run there (see "Existing teams and deferred migration").
+while this home's seats still run there (see "Existing teams and deferred migration"):
+a restart from inside another home's tmux session, or a restart from a plain shell of
+a daemon first started inside a tmux session, keeps reaching this home's seats.
 The default mode does not require a server record or an additional instance
 identity check to start the daemon or use existing attachment paths.
 
@@ -136,7 +138,9 @@ Stop the listed sessions deliberately, then restart the daemon again to apply th
 new selection. Merely editing the setting or waiting for the last seat to stop
 does not switch a running daemon. The same rule applies when returning to
 `inherit` from isolation, and to an inherited start whose launching environment names
-a different server, such as a restart from inside another home's tmux session: while
+a different server: a restart from inside another home's tmux session, or a restart
+from a plain shell (no `TMUX`, so the default server) of a daemon first started inside
+a tmux session, as an agent that installs OpenRig does. While
 this home's seats are listed on the server it last used, the daemon keeps that server,
 so their capture, saved transcripts and input stay with them, and it says so in the
 daemon log and under `rig status`'s `Kernel:` line. For an inherited start only this

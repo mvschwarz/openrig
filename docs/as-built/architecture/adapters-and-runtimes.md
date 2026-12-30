@@ -492,8 +492,9 @@ Before reconciliation, `startup.ts` calls `selectTmuxServer` in
 `isolated` selects a socket derived from the canonical OpenRig home. The effective
 choice is persisted in `tmux-server.json`. A registered live seat, or an
 uninspectable old server, defers a requested change until a later restart. An
-inherited start whose launching `TMUX` names a different server (a restart inside
-another home's tmux session) is deferred the same way, but only while this home's
+inherited start whose launching environment names a different server (a restart inside
+another home's tmux session, or a plain-shell restart of a daemon first started inside
+tmux) is deferred the same way, but only while this home's
 seats are listed on the old server, and its record stays unpinned. Startup gives the
 selection's note, and the startup reconcile's unseen seats and other homes'
 namesakes (`startupServerMismatchNote`), to the kernel status `rig status` prints;
