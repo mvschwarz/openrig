@@ -35,7 +35,7 @@ test("only a machine whose seat is its network's default Advisor stands its fron
   const settle = src.indexOf("try { if (author) settleFrontPage(");
   assert.ok(guard >= 0 && postDraft >= 0 && carries >= 0 && settle >= 0, "each piece is there");
   assert.ok(guard < postDraft, "decided before any draft is made");
-  assert.ok(carries < settle, "the network's draft keeps no local front-page time");
+  assert.ok(settle < carries, "the network's Advisor keeps its daily front-page time too");
   const skill = fs.readFileSync(new URL("../../daemon/assets/plugins/openrig-core/skills/digests/SKILL.md", import.meta.url), "utf8");
   assert.match(skill, /\*\*`standDown`:\*\* this machine's Advisor is its network's default Advisor/);
   assert.match(skill, /the draft still carries this machine's `page`, `figures`, `needs` and\s+`sinceLastPost`/);

@@ -727,11 +727,11 @@ test("a brief draft leaves out canceled work: neither counted nor taking a slot,
 
 // A machine whose Advisor is its network's default Advisor writes no front page here, yet the network's check doesn't carry this
 // machine's band: so the stand-down answer carries the draft, for the Advisor to write the network's page from.
-test("a network's default Advisor gets the stand-down with this machine's draft, and no local front-page time is kept", { skip }, async (t) => {
+test("a network's default Advisor gets the stand-down with this machine's draft, and its front-page reminder stays daily", { skip }, async (t) => {
   const dir = tmp(t), pressDir = path.join(dir, "press"), D = "2026-12-08", Z = (s) => Date.parse(`${s}Z`);
   const rows = { "builder@demo": [row("row-2330", Z("2026-12-07T23:30:00"))] };
   const fx = { network: true, whoami: { identity: { podNamespace: "office", sessionName: "top-lead@demo" } }, nodes: NODES, rows,
-    jobs: [postJob("shop"), { jobId: "f", policy: "periodic-reminder", state: "active", targetSession: "top-lead@demo", specYaml: "node /s/digests.mjs draft front-page --tz UTC" }] };
+    jobs: [postJob("shop"), { jobId: "f", policy: "periodic-reminder", state: "active", targetSession: "top-lead@demo", intervalSeconds: 600, lastFireAt: "2026-12-08T07:00:00.000Z", specYaml: "node /s/digests.mjs draft front-page --tz UTC" }] };
   const rig = rigOnDisk(dir, fx), cfg = path.join(dir, "studio.json"), out = path.join(dir, "front.json");
   fs.writeFileSync(cfg, JSON.stringify({ port: await needsServer(t), roots: { work: dir }, dataDir: path.join(dir, "data") }));
   await run$(process.execPath, [script, "draft", "front-page", "--studio", STUDIO_DIR, "--config", cfg, "--press-folder", pressDir, "--date", D, "--tz", "UTC", "--out", out], { env: rig.env });
@@ -740,6 +740,9 @@ test("a network's default Advisor gets the stand-down with this machine's draft,
   assert.equal(fp.band.to, "2026-12-08T07:00:00.000Z", "the band, as a local draft has it");
   assert.ok(typeof fp.page === "string" && fp.page.includes("data-band"), "the starter page");
   assert.ok(Array.isArray(fp.sinceLastPost), "the work since each team's last post");
-  assert.ok(!rig.calls().some((c) => c.startsWith("watchdog update")), "no local front-page time kept");
+  // Its reminder stays daily: each morning it brings this draft (a new reminder's first interval only reaches the first 07:00).
+  const kept = rig.calls().find((c) => c.startsWith("watchdog update f "));
+  const secs = Number(kept?.match(/--interval-seconds (\d+)/)?.[1]);
+  assert.equal(secs, 24 * 3600, `the reminder kept to the next 07:00, a day on: ${kept}`);
   assert.equal(fs.existsSync(path.join(pressDir, D, "front-page.html")), false, "nothing written here");
 });

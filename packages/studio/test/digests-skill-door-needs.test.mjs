@@ -43,4 +43,9 @@ test("this user's Studio hosts are counted from the process list, even when flag
   assert.equal(studioHostsRunning({ uid: 1, ps: () => one + "  103 node /srv/ui2/server/host.mjs --port 9 --config /srv/ui2/c.json\n" }), 2);
   assert.equal(studioHostsRunning({ uid: 1, ps: () => { throw new Error("no ps"); } }), 0);
   assert.equal(studioHostsRunning({ uid: 1, ps: () => "" }), 0);
+  // A host started with no --config (npm start) reads studio-ui.json: it's a Studio all the same.
+  const plain = "  104 node server/host.mjs\n";
+  assert.equal(studioHostsRunning({ uid: 1, ps: () => plain }), 1, "a lone default-config host");
+  assert.equal(studioHostsRunning({ uid: 1, ps: () => one + plain }), 2, "one explicit-config host and one default-config host");
+  assert.equal(studioHostsRunning({ uid: 1, ps: () => "  105 node /srv/app/server/host.mjsx\n  106 vim server/host.mjs\n" }), 0, "not a host");
 });

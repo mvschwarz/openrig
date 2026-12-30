@@ -72,11 +72,14 @@ function cwdOf(pid) {
  */
 /** A Studio UI host in `ps -o pid=,args=`: its pid, its folder (before server/host.mjs) and its --config. */
 const STUDIO_HOST_LINE = /^\s*(\d+)\s+(?:\S*\/)?node\S*\s+(?:.*\s)?(\S*?)server\/host\.mjs(?:\s.*?)?\s--config\s+(\S+)/;
-/** How many Studio hosts this user runs (findStudio's own pattern; counted even when flags or the environment name the Studio). Exactly one
+/** Any Studio host process, whatever its flags: one started with no --config (npm start's `node server/host.mjs`) reads studio-ui.json. */
+const STUDIO_HOST_ANY = /^\s*\d+\s+(?:\S*\/)?node\S*\s+(?:.*\s)?\S*?server\/host\.mjs(?:\s|$)/;
+/** How many Studio hosts this user runs, every one whatever its flags (findStudio's pattern reads only those naming a config, for their
+ *  paths; this counts them all, and is counted even when flags or the environment name the Studio). Exactly one
  *  means a live default socket in this user's home is that Studio's. Unknown (no process list): 0, so nothing is assumed. */
 export function studioHostsRunning({ uid = process.getuid?.(), ps = () => execFileSync("ps", ["-U", String(uid), "-o", "pid=,args="], { encoding: "utf8" }) } = {}) {
   let out = ""; try { out = uid === undefined ? "" : ps(); } catch { return 0; }
-  return out.split("\n").filter((l) => STUDIO_HOST_LINE.test(l)).length;
+  return out.split("\n").filter((l) => STUDIO_HOST_ANY.test(l)).length;
 }
 export function findStudio({ flags = {}, env = process.env, uid = process.getuid?.(), cwdOf: cwd = cwdOf, exists = fs.existsSync,
   ps = () => execFileSync("ps", ["-U", String(uid), "-o", "pid=,args="], { encoding: "utf8" }) } = {}) {
@@ -1161,10 +1164,11 @@ async function main(argv) {
       return figuresOf(rows, { from, until: to, place: registryOf(folders.data, rule).place, partial: rows.length >= BATCH_LIMIT, skip: systemRow });
     } catch { return null; } })();
     const fp = draftFrontPage(pf.dir, { date: day.date, author, timeZone: tz, open: waiting.needs, needsUnread: waiting.why ?? null, sinceLastPost: unposted.sinceLastPost, teamsUnread: [...unposted.couldnt, ...(figures && unposted.sharedUnread ? ["the work in other rigs on this machine"] : [])], until: day.until, figures, now: nowMs, early: day.early }, press);
-    // The network's page: this machine's draft, for the Advisor, and no local front-page time kept.
-    if (standDown) return say({ ...fp, standDown: true, why: standDown, ...(waiting.why ? { notes: [waiting.why] } : {}) });
-    // After a firing, keep the next local front-page time (07:00), including clock changes. Never a stop.
+    // After a firing, keep the next local front-page time (07:00), including clock changes. Never a stop. A network's Advisor keeps it
+    // too: each morning it brings this machine's draft for the network's page.
     try { if (author) settleFrontPage({ run: rigRun, update: (id, interval) => rigRun(["watchdog", "update", String(id), "--interval-seconds", String(interval), "--json"]), lead: author, tz }); } catch { /* next time */ }
+    // The network's page: this machine's draft, for the Advisor; nothing is written here.
+    if (standDown) return say({ ...fp, standDown: true, why: standDown, ...(waiting.why ? { notes: [waiting.why] } : {}) });
     return say(waiting.why ? { ...fp, notes: [waiting.why] } : fp);
   }
   if (verb === "draft" && what === "team") {
