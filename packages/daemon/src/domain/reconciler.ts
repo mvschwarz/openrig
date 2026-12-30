@@ -457,11 +457,16 @@ export async function recordedProcessEnded(
   const evidence = store.getProcessEvidence(session.nodeId);
   if (!evidence || evidence.sessionName !== session.sessionName) return false;
   const observedAt = Date.parse(evidence.observedAt) / 1000;
-  const createdAt = typeof session.createdAt === "string" && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(session.createdAt)
-    ? Date.parse(session.createdAt.replace(" ", "T") + "Z") / 1000 : Number.NaN;
+  // The session row's start is SQLite's `datetime('now')`, whole seconds: evidence observed in that same second may come from
+  // before the session registered (its predecessor's), so only evidence from after that whole second counts. A start with
+  // milliseconds is compared as it is.
+  const wholeSecond = typeof session.createdAt === "string" && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(session.createdAt);
+  const startedBy = wholeSecond ? Date.parse(session.createdAt!.replace(" ", "T") + "Z") / 1000 + 1
+    : typeof session.createdAt === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z$/.test(session.createdAt)
+      ? Date.parse(session.createdAt) / 1000 : Number.NaN;
   const pids = [evidence.panePid, evidence.pid]
     .filter((pid): pid is number => typeof pid === "number" && pid > 0);
-  if (!pids.length || Number.isNaN(observedAt) || Number.isNaN(createdAt) || observedAt < createdAt) return false;
+  if (!pids.length || Number.isNaN(observedAt) || Number.isNaN(startedBy) || observedAt < startedBy) return false;
   const table = await census(pids);
   if (!table) return false;
   const after = store.getProcessEvidence(session.nodeId);

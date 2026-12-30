@@ -2325,6 +2325,10 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
       const seat = seedSeat();
       const server = modelServerLifetime(opts?.down ?? "missing");
       const seen = opts?.observedAt ?? new Date();
+      // The session began before the sweep observed it (a minute earlier, outside the second it was observed in), unless a
+      // case sets its own observation time against the session's start.
+      if (!opts?.observedAt) db.prepare("UPDATE sessions SET created_at = ? WHERE id = ?")
+        .run(new Date(seen.getTime() - 60_000).toISOString().slice(0, 19).replace("T", " "), seat.session!.id);
       if (!opts?.noEvidence) new SeatIdentityStore(db).upsert({
         nodeId: seat.node.id, verdict: "verified", evidenceSource: null, reason: null,
         evidence: { registeredPane: "%old", observedPid: 6161, observedPanePid: 6160, observedCommand: "claude", matchedLayer: 1 },

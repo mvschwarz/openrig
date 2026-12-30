@@ -213,6 +213,8 @@ describe("SeatColdStarter: a seat whose session still reads running", () => {
     ["no process was recorded for its session", { recorded: false }],
     ["its record is from before this session began (a restart under the same name)", { created: new Date(OBSERVED.getTime() + 30_000) }],
     ["its recorded process is hidden from this daemon", { readProcessCensus: async () => ({ rows: [], permissionHiddenPids: [4241, 4242] }) }],
+    // The session row's start has whole seconds: a record from that same second may be its predecessor's, so it proves nothing.
+    ["its record is from the same whole second its session began in", { created: new Date(OBSERVED.getTime() + 400) }],
   ] as const)("is held, not started, when %s", async (_name, opts) => {
     serveFakeProc(GONE);
     const { f, starter } = running(opts);
