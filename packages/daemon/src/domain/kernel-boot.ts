@@ -79,6 +79,43 @@ export interface KernelBootDeps {
   /** The sessions this start's reconcile marked detached. Only a kernel it found down is restored; one already detached
    *  before this start stays down. */
   detachedAtStart?: ReadonlySet<string>;
+  /** Why this home's seats run on a tmux server of its own when the home chose it itself (TmuxServerSelection.automatic),
+   *  shown with the kernel's status. */
+  tmuxServerNote?: string;
+  /** The daemon's one tracker, which the boot reports on. A new one when absent; the retry passes the daemon's. */
+  tracker?: KernelBootTracker;
+}
+
+/** Why the kernel's automatic boot is skipped by the daemon's environment, or null when it isn't: the operator's opt-out,
+ *  or a test run (unless the caller injected its own runtime probe, as kernel-boot's own tests do). */
+export function kernelBootSkipReason(probeInjected: boolean, env: NodeJS.ProcessEnv = process.env): "OPENRIG_NO_KERNEL=1" | "VITEST=true" | null {
+  if (env["OPENRIG_NO_KERNEL"] === "1") return "OPENRIG_NO_KERNEL=1";
+  return env["VITEST"] === "true" && !probeInjected ? "VITEST=true" : null;
+}
+
+/** Runs the daemon's boot again, only while its tracker reads auth_blocked with no bootstrap running.
+ *  `started` says whether this call ran it; the tracker's status says where it got to. `signInUnconfirmed`: the TUI's kernel
+ *  setup prepared a Claude kernel on a sign-in check that couldn't decide, so a status that follows that kernel says so, as
+ *  one does for a boot that starts Claude that way. */
+export type KernelBootRetry = (opts?: { signInUnconfirmed?: string | null }) => Promise<{ started: boolean }>;
+
+/** The retry for one daemon: `bootKernelIfNeeded` again with the deps the daemon booted with and its tracker, so the probe
+ *  re-reads provider.selected and a kernel made since is found, as at daemon start. Any state other than auth_blocked
+ *  (spec_missing included) is left as it is. Its callers hold the routes' "kernel" lock (routes/operation-lock.ts), and a
+ *  bootstrap it starts keeps the tracker's bootstrapRunning() until it returns: those two are the one coordination point. */
+export function kernelBootRetry(deps: KernelBootDeps & { tracker: KernelBootTracker }): KernelBootRetry {
+  return async (opts = {}) => {
+    if (!deps.tracker.waitingOnSignIn()) return { started: false };
+    (deps.log ?? defaultLog)("info", "kernel-boot: the boot was blocked on sign-in; running it again");
+    await bootKernelIfNeeded(deps);
+    // A kernel the retry finds was made after this daemon started (no kernel existed then, or the boot wouldn't have
+    // stopped at auth_blocked), most often by the TUI's kernel setup, before any of its seats ran: the status follows its
+    // seats as they start, as it does for a kernel the daemon start found.
+    if (!deps.tracker.followsManagedKernel() && deps.tracker.getStatus().kernelState === "skipped" && kernelAlreadyManaged(deps.rigRepo)) {
+      deps.tracker.observeManagedKernel("kernel rig already managed", undefined, opts.signInUnconfirmed ?? null);
+    }
+    return { started: true };
+  };
 }
 
 /** Entry point. Idempotent: safe to call on every daemon startup.
@@ -89,11 +126,13 @@ export interface KernelBootDeps {
  *  /api/kernel/status route. */
 export async function bootKernelIfNeeded(deps: KernelBootDeps): Promise<KernelBootTracker> {
   const log = deps.log ?? defaultLog;
-  const tracker = new KernelBootTracker({
+  const tracker = deps.tracker ?? new KernelBootTracker({
     eventBus: deps.eventBus,
     sessionRegistry: deps.sessionRegistry,
     rigRepo: deps.rigRepo,
     degradedTimeoutMs: deps.degradedTimeoutMs,
+    log,
+    tmuxServerNote: deps.tmuxServerNote,
   });
 
   const kernels = deps.rigRepo.findUnarchivedRigsByName("kernel");
@@ -109,9 +148,8 @@ export async function bootKernelIfNeeded(deps: KernelBootDeps): Promise<KernelBo
   // The auto-skip is suppressed when deps.probeRuntimes is injected:
   // kernel-boot's own unit tests inject a fast deterministic probe
   // and explicitly want to exercise the full logic.
-  const probeInjected = typeof deps.probeRuntimes === "function";
-  if (process.env["OPENRIG_NO_KERNEL"] === "1" || (process.env["VITEST"] === "true" && !probeInjected)) {
-    const reason = process.env["OPENRIG_NO_KERNEL"] === "1" ? "OPENRIG_NO_KERNEL=1" : "VITEST=true";
+  const reason = kernelBootSkipReason(typeof deps.probeRuntimes === "function");
+  if (reason) {
     log("info", `kernel-boot: ${reason} — skipping kernel auto-boot`);
     tracker.setSkipped(reason, recordedVariant);
     return tracker;
@@ -127,7 +165,8 @@ export async function bootKernelIfNeeded(deps: KernelBootDeps): Promise<KernelBo
       // Startup reconcile found none of its seats running and marked them detached: a reboot or
       // crash took it down, not `rig down` (which marks them exited). Bring it back as it was.
       log("info", "kernel-boot: kernel rig was lost (all seats detached); restoring it");
-      tracker.startBooting(recordedVariant, deps.restoreLostKernel(managed.rigId), managed.seats, { existingRestore: true });
+      const signInUnconfirmed = await restoredClaudeSignIn(deps, managed.rigId, log);
+      tracker.startBooting(recordedVariant, deps.restoreLostKernel(managed.rigId), managed.seats, { existingRestore: true, signInUnconfirmed });
       return tracker;
     }
     if ((managed.kind === "unknown" || managed.kind === "stale" || managed.kind === "live") && kernels.length === 1
@@ -138,7 +177,9 @@ export async function bootKernelIfNeeded(deps: KernelBootDeps): Promise<KernelBo
       if (interrupted.kind === "ready" && managed.kind !== "live") {
         const seats = deps.rigRepo.getRig(rigId)?.nodes.map(node => node.logicalId) ?? [];
         log("info", `kernel-boot: continuing interrupted automatic restore ${interrupted.attempt.attemptId}`);
-        tracker.startBooting(recordedVariant, deps.restoreLostKernel(rigId, interrupted.attempt), seats, { existingRestore: true });
+        const signInUnconfirmed = await restoredClaudeSignIn(deps, rigId, log);
+        tracker.startBooting(recordedVariant, deps.restoreLostKernel(rigId, interrupted.attempt), seats,
+          { existingRestore: true, signInUnconfirmed });
         return tracker;
       }
       if (interrupted.kind !== "none") {
@@ -193,7 +234,7 @@ export async function bootKernelIfNeeded(deps: KernelBootDeps): Promise<KernelBo
   // 4. Cold boot via the in-process bootstrap pipeline — FIRED, not awaited.
   log("info", `kernel-boot: booting kernel rig from ${variant}`);
   // A check that couldn't decide doesn't keep Claude out: its seats start and show their own sign-in state.
-  const signInUnconfirmed = probe.claudeCode === "unconfirmed" ? (probed.claudeCodeNote ?? "Claude's sign-in wasn't confirmed.") : null;
+  const signInUnconfirmed = signInNote(probe, probed);
   if (signInUnconfirmed) log("warn", `kernel-boot: ${signInUnconfirmed}`);
   const bootstrapPromise = deps.bootstrapOrchestrator.bootstrap({
     mode: "apply",
@@ -204,6 +245,24 @@ export async function bootKernelIfNeeded(deps: KernelBootDeps): Promise<KernelBo
   });
   tracker.startBooting(variant, bootstrapPromise, expectedKernelSeats(specPath), { signInUnconfirmed });
   return tracker;
+}
+
+/** Why the kernel's Claude sign-in wasn't confirmed, from the check (`probed`) and the providers chosen at setup (`probe`); null when
+ *  it was confirmed or Claude isn't used. */
+function signInNote(probe: RuntimeProbeResult, probed: RuntimeProbeResult): string | null {
+  return probe.claudeCode === "unconfirmed" ? (probed.claudeCodeNote ?? "Claude's sign-in wasn't confirmed.") : null;
+}
+
+/** #5275: a restored kernel's Claude sign-in, checked as the first boot checks it. Its seats resume in new terminals, so one that
+ *  can't sign in there is offered the first boot's recovery. Only a kernel with a Claude seat is checked. The restore goes ahead
+ *  whatever the answer, and a check that fails leaves the sign-in unconfirmed. */
+async function restoredClaudeSignIn(deps: KernelBootDeps, rigId: string, log: typeof defaultLog): Promise<string | null> {
+  if (!deps.rigRepo.getRig(rigId)?.nodes.some((node) => node.runtime === "claude-code")) return null;
+  const probed = await (deps.probeRuntimes ?? defaultProbeRuntimes)()
+    .catch((): RuntimeProbeResult => ({ claudeCode: "unconfirmed", codex: "unconfirmed" }));
+  const note = signInNote(chosenRuntimes(probed, (deps.selectedProviders ?? readSelectedProviders)()), probed);
+  if (note) log("warn", `kernel-boot: ${note}`);
+  return note;
 }
 
 /** The seats the selected kernel spec declares, as `pod.member` logical IDs, so a boot failure is treated as
@@ -486,13 +545,13 @@ export function authBlockMessage(selected = ""): string {
     return [
       `Error: Kernel rig cannot boot — no provider chosen at setup (${selected}) is authenticated.`,
       `Reason: provider.selected is ${selected} (saved by rig setup --providers or rig config set, or OPENRIG_PROVIDER_SELECTED in the daemon's environment), and the kernel uses only chosen providers.`,
-      `Fix: Run ${login}, or change the choice with rig setup --providers or rig config set provider.selected (a daemon environment value overrides both). Then run \`rig daemon start\` (or \`rig setup\`) again.`,
+      `Fix: Run ${login}, or change the choice with rig setup --providers or rig config set provider.selected (a daemon environment value overrides both). Then run \`rig daemon start\`. If OpenRig is already running, that starts the team without stopping it.`,
     ].join("\n");
   }
   return [
     "Error: Kernel rig cannot boot — no AI runtime is authenticated.",
     "Reason: Kernel rig requires at least one of Claude Code or Codex authenticated. Both are unavailable.",
-    "Fix: Run `claude auth login` to authenticate Claude Code, OR `codex login` to authenticate Codex. Then run `rig daemon start` (or `rig setup`) again.",
+    "Fix: Run `claude auth login` to sign in to Claude Code, or `codex login` to sign in to Codex. Then run `rig daemon start`. If OpenRig is already running, that starts the team without stopping it.",
   ].join("\n");
 }
 
