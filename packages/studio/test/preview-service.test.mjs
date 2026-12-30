@@ -74,6 +74,15 @@ test("discovery is shared: many requests within its interval cost one look", asy
   assert.equal(looks, 1);
 });
 
+test("a first look with no roots doesn't end discovery: roots added later (without a restart) are looked at, and their previews listed", async (t) => {
+  const w = world(t), cfg = { port: 9440, frontDoor: "desk", roots: {}, dataDir: w.data };
+  const svc = previewService(cfg, { listeners: w.listeners, git: w.git, everyMs: 0 });
+  assert.deepEqual(await svc.refresh(), [], "no roots yet: nothing to list");
+  cfg.roots = { work: w.root };   // Core adds a team folder while Studio runs
+  const later = await svc.refresh();
+  assert.deepEqual(later.map((p) => p.branch).sort(), ["feature/quote", "main"], "the new root's previews, on the next look");
+});
+
 test("mounted: a desk Studio serves the list, and its page admits exactly the four slot origins in frame-src", async (t) => {
   const w = world(t);
   const cfg = { port: 9440, frontDoor: "desk", daemon: "http://daemon.invalid", bearer: "", workspace: "W", lead: null, customer: null, owner: { name: "Owner" }, writes: false, appsRoot: null, roots: { work: w.root }, origins: [], dataDir: null };

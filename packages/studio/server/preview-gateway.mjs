@@ -30,6 +30,13 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "
 export const cookieTag = (id, key) => `orp${crypto.createHmac("sha256", key).update(`cookie-tag\0${String(id)}`).digest("hex").slice(0, 12)}_`;
 const TAGGED = /^orp[0-9a-f]{12}_/;
 /**
+ * Sign-in cookies an app never gets, sets or claims: those of the sign-in proxies a door is usually built on (Cloudflare Access,
+ * oauth2-proxy), and every name the door itself declares (door.md, `cookies`). On a host name the door and a slot share, the browser
+ * sends the door's cookie to the slot too, and recording which names an app set can't tell whose cookie it is: an app that set a
+ * plain "s" would otherwise be sent the door's "s".
+ */
+const SIGN_IN_COOKIES = /^(?:CF_Authorization|CF_AppSession|_oauth2_proxy(?:_[A-Za-z0-9]+)*)$/;
+/**
  * A Set-Cookie line as it goes to the browser for preview id: an HttpOnly cookie's name tagged (after any __Host-/__Secure- prefix); any
  * other line as it is. Returns the lines to send:
  * - ALWAYS tagged, even a name that already looks tagged, so one preview's app can't plant a cookie under another preview's tag: A's
@@ -103,16 +110,22 @@ export function previewKey(dataDir) {
  * The gateway. reg: previews.mjs's registry (get(id) -> { id, project, branch, worktree, port, gone }); live(id): the preview's current port
  * or null (a fresh look, so a restart on a new port is followed). studioOrigin: where "Open Studio" goes.
  */
-export function previewGateway({ slots = [], key, reg, live, studioOrigin = "", studioOrigins = [], dataDir = null, now = () => Date.now() } = {}) {
+export function previewGateway({ slots = [], key, reg, live, studioOrigin = "", studioOrigins = [], dataDir = null, now = () => Date.now(), reserved = [] } = {}) {
   slots = slots.map((s) => ({ ...s, origins: s.origins?.length ? s.origins : [s.origin] }));
   // Studio's own addresses: a top-level first entry may return only to one of them (and only to its /apps/preview/ page).
   const studios = new Set([studioOrigin, ...studioOrigins].filter(Boolean));
   const studioFor = (from) => [...studios].find((o) => { try { return new URL(o).host === String(from ?? "").toLowerCase(); } catch { return false; } }) ?? studioOrigin;
+  const doorNames = new Set((Array.isArray(reserved) ? reserved : []).filter((n) => typeof n === "string" && n));
+  // A name as the door or a proxy wrote it, or with a __Host-/__Secure- prefix it may carry.
+  const isReserved = (name) => { const core = String(name).replace(/^__(?:Host|Secure)-/, ""); return doorNames.has(name) || doorNames.has(core) || SIGN_IN_COOKIES.test(core); };
   const sign = (s) => crypto.createHmac("sha256", key).update(s).digest("base64url");
   const same = (a, b) => { const x = Buffer.from(String(a)), y = Buffer.from(String(b)); return x.length === y.length && crypto.timingSafeEqual(x, y); };
   // Sticky slot assignments: slot index -> { id, at }; the least recently opened gives way when all are taken.
   const file = dataDir ? path.join(dataDir, "preview-slots.json") : null;
-  let held = (() => { try { const j = JSON.parse(fs.readFileSync(file, "utf8")); return Array.isArray(j) ? j : []; } catch { return []; } })();
+  // Only the slots this config has, each a { id, at } or nothing: a file saved with more slots (the config has fewer now) kept a preview
+  // on a slot past the end, so it answered no_slot at every open, a restart included.
+  const read = (() => { try { const j = JSON.parse(fs.readFileSync(file, "utf8")); return Array.isArray(j) ? j : []; } catch { return []; } })();
+  let held = slots.map((_, n) => { const h = read[n]; return h && typeof h.id === "string" && Number.isFinite(h.at) ? h : null; });
   const save = () => { if (!file) return; try { fs.mkdirSync(dataDir, { recursive: true }); fs.writeFileSync(file, JSON.stringify(held), { mode: 0o600 }); } catch { /* best effort */ } };
   const tagOf = (id) => cookieTag(id, key);
   // The names apps set HttpOnly (names only, never values), kept with the slots: such a name only ever reaches a browser tagged, so a PLAIN
@@ -128,20 +141,24 @@ export function previewGateway({ slots = [], key, reg, live, studioOrigin = "", 
   const guard = (line) => {
     const i = line.indexOf("="), name = i > 0 ? line.slice(0, i).trim() : "";
     const into = /;\s*httponly\s*(?:;|$)/i.test(line) ? guarded : owned;
-    if (!name || into.has(name) || into.size >= 256) return;
+    if (!name || isReserved(name) || into.has(name) || into.size >= 256) return;
     into.add(name);
     if (namesFile) try { fs.mkdirSync(dataDir, { recursive: true }); fs.writeFileSync(namesFile, JSON.stringify({ httpOnly: [...guarded], plain: [...owned] }), { mode: 0o600 }); } catch { /* best effort */ }
   };
 
+  // Slots whose listener couldn't bind its port (another program holds it): never given out, and a preview held by one moves.
+  const down = new Set();
+  const up = (n) => !down.has(n);
   function assign(id) {
-    let i = held.findIndex((h) => h?.id === id);
-    if (i < 0) i = slots.findIndex((_, n) => !held[n]?.id);
-    if (i < 0) i = held.reduce((m, h, n) => (h.at < held[m].at ? n : m), 0);
-    if (i < 0 || i >= slots.length) return null;
+    let i = held.findIndex((h, n) => h?.id === id && up(n));
+    if (i < 0) i = slots.findIndex((_, n) => up(n) && !held[n]?.id);
+    if (i < 0) i = slots.reduce((m, _, n) => (!up(n) ? m : m < 0 || held[n].at < held[m].at ? n : m), -1);   // the least recently opened
+    if (i < 0) return null;   // no slot is listening
+    held = held.map((h, n) => (h?.id === id && n !== i ? null : h));   // off a slot that went down
     held[i] = { id, at: now() }; save();
     return { index: i, ...slots[i] };
   }
-  const slotOf = (id) => { const i = held.findIndex((h) => h?.id === id); return i >= 0 && i < slots.length ? { index: i, ...slots[i] } : null; };
+  const slotOf = (id) => { const i = held.findIndex((h, n) => h?.id === id && up(n)); return i >= 0 ? { index: i, ...slots[i] } : null; };
 
   /** A ticket for opening preview id in its slot: short-lived, bound to the slot and the id. until (ms since the epoch, or null): when the
    *  sign-in that asked for it ends; the ticket ends by then, and carries it (u) so the slot's cookie ends then too. */
@@ -177,6 +194,7 @@ export function previewGateway({ slots = [], key, reg, live, studioOrigin = "", 
     for (const p of String(req.headers.cookie ?? "").split(/;\s*/)) {
       if (!p || NOT_THE_APPS.test(p)) continue;
       const i = p.indexOf("="), name = i > 0 ? p.slice(0, i) : p, value = i > 0 ? p.slice(i) : "";
+      if (isReserved(name)) continue;   // a sign-in's cookie, whoever set a cookie of that name
       const pre = /^__(?:Host|Secure)-/.exec(name)?.[0] ?? "", core = name.slice(pre.length);
       const t = TAGGED.exec(core)?.[0];
       if (!t) { if (!guarded.has(name) && owned.has(name)) plain.push([name, value]); continue; }   // only a plain name an app set; a plain copy of an HttpOnly name: a page's script, never
@@ -219,6 +237,14 @@ export function previewGateway({ slots = [], key, reg, live, studioOrigin = "", 
       const slot = at_(req);
       if (!slot) { res.writeHead(421, { "content-type": "text/plain" }); return res.end("This preview isn't reached at that address."); }
       const url = new URL(req.url, slot.origin);
+      // No service worker on a slot. A slot's origin passes from preview to preview, and a worker one preview registered there would
+      // still control the origin for the next (its pages, its requests, even the entry below), with that preview's cookie. A browser
+      // fetches a worker's script with "Service-Worker: script"; refused, no worker is installed, and an update check of one installed
+      // before is answered by clearing the origin's storage, which unregisters it.
+      if (String(req.headers["service-worker"] ?? "").toLowerCase() === "script") {
+        res.writeHead(404, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "clear-site-data": '"storage"' });
+        return res.end("Previews don't run service workers.");
+      }
       if (url.pathname === "/_openrig/preview-enter" && req.method === "GET") {
         const t = readSigned(url.searchParams.get("t"), "t");
         // The slot's cookie lasts 12 hours, or until the sign-in that opened it ends (the ticket's u), whichever comes first. A ticket
@@ -231,7 +257,10 @@ export function previewGateway({ slots = [], key, reg, live, studioOrigin = "", 
         // own page for this preview; only to studioOrigin, never anywhere else. Otherwise to a path on this slot.
         const back = (() => { try { const b = new URL(url.searchParams.get("back") ?? ""); return studios.has(b.origin) && b.pathname.startsWith("/apps/preview/") ? b.href : null; } catch { return null; } })();
         const to = back ?? (/^\/(?![\/\\])[^\s\\]*$/.test(url.searchParams.get("to") ?? "") ? url.searchParams.get("to") : "/");
-        res.writeHead(303, { location: to, "cache-control": "no-store",
+        // A browser whose slot cookie isn't this preview's (another preview had the slot, or none is left) starts the origin clean: the
+        // last preview's storage, caches and any worker it left are cleared (never cookies: the host's are shared across ports).
+        const before = readSigned(cookieOf(req, slot), "c"), fresh = before?.id === t.id ? {} : { "clear-site-data": '"cache", "storage"' };
+        res.writeHead(303, { location: to, "cache-control": "no-store", ...fresh,
           "set-cookie": `${cookieName(slot)}=${body}.${sign(`c.${body}`)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${age}${secure ? "; Secure" : ""}` });
         return res.end();
       }
@@ -239,10 +268,14 @@ export function previewGateway({ slots = [], key, reg, live, studioOrigin = "", 
       if (a.why === "enter") return page(res, 403, "Preview", PREVIEW_WORDS.enter);
       if (a.why === "unknown") return page(res, 404, "Preview", PREVIEW_WORDS.unknown);
       if (a.p.gone) return page(res, 410, labelOf(a.p), PREVIEW_WORDS.removed(labelOf(a.p)));
+      // The browser going away (a closed tab, an event stream left) ends the request to the dev server, before or after its answer starts.
+      let up = null, left = false;
+      res.on("close", () => { left = true; if (!res.writableFinished) up?.destroy(); });
       const { port, host: at } = target(await live(a.id));
+      if (left) return;
       if (!port) return page(res, 503, labelOf(a.p), PREVIEW_WORDS.stopped(labelOf(a.p)), { reload: true });
       const headers = forwardHeaders(req, slot, port, { id: a.id });
-      const up = http.request({ host: at, port, method: req.method, path: req.url, headers }, (r) => {
+      up = http.request({ host: at, port, method: req.method, path: req.url, headers }, (r) => {
         res.writeHead(r.statusCode ?? 502, backHeaders(r.headers, slot, port, a.id));
         // A preview server that resets mid-answer makes its response emit 'error'; with no listener that exits the host. It ends this answer.
         r.on("error", () => res.destroy());
@@ -253,12 +286,15 @@ export function previewGateway({ slots = [], key, reg, live, studioOrigin = "", 
       req.pipe(up);
     };
     fn.upgrade = async (req, socket, head) => {
+      // First, before any refusal or wait: a socket that resets with no 'error' listener throws, and that would stop Studio.
+      socket.on("error", () => socket.destroy());
       const fail = (code, msg) => { try { socket.end(`HTTP/1.1 ${code} ${msg}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n`); } catch { /* closed */ } };
       const slot = at_(req);
       if (!slot) return fail(421, "Misdirected Request");
       const a = admit(req, slot);
       if (a.why || a.p.gone) return fail(403, "Forbidden");
       const { port, host: at } = target(await live(a.id));
+      if (socket.destroyed) return;   // gone while the preview was looked up
       if (!port) return fail(503, "Service Unavailable");
       const up = net.connect(port, at, () => {
         const h = forwardHeaders(req, slot, port, { upgrade: true, id: a.id });
@@ -310,7 +346,16 @@ export function previewGateway({ slots = [], key, reg, live, studioOrigin = "", 
       const lk = k.toLowerCase();
       if (HOP.has(lk) || lk === "clear-site-data") continue;   // it would wipe Studio's own desk cookies
       if (lk === "location" && typeof v === "string") { out[lk] = v.replace(new RegExp(`^https?://(localhost|127\\.0\\.0\\.1|\\[::1\\]):${port}`), slot.origin); continue; }
-      if (lk === "set-cookie") { out[lk] = (Array.isArray(v) ? v : [v]).flatMap((c) => { const line = String(c).replace(/;\s*domain\s*=[^;]*/gi, ""); guard(line); return tagCookie(line, id ? tagOf(id) : ""); }); continue; }
+      if (lk === "set-cookie") {
+        out[lk] = (Array.isArray(v) ? v : [v]).flatMap((c) => {
+          const line = String(c).replace(/;\s*domain\s*=[^;]*/gi, ""), at = line.indexOf("="), name = at > 0 ? line.slice(0, at).trim() : "";
+          guard(line);
+          const lines = tagCookie(line, id ? tagOf(id) : "");
+          // A sign-in's name: only ever as the app's own tagged cookie, never plain (that would overwrite, plant or clear the door's).
+          return isReserved(name) ? lines.filter((l) => l !== line) : lines;
+        });
+        continue;
+      }
       out[lk] = v;
     }
     return out;
@@ -327,8 +372,14 @@ export function previewGateway({ slots = [], key, reg, live, studioOrigin = "", 
         if (why) { res.writeHead(403, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" }); return res.end(why); }
         return h(req, res);
       });
-      srv.on("upgrade", (req, socket, head) => (refused(req) ? socket.end("HTTP/1.1 403 Forbidden\r\nconnection: close\r\ncontent-length: 0\r\n\r\n") : h.upgrade(req, socket, head)));
-      srv.on("error", (e) => console.error(`studio-ui: preview slot ${s0.origins.join(" ")} can't listen on ${s0.port}: ${e.code ?? e.message}`));
+      srv.on("upgrade", (req, socket, head) => {
+        if (!refused(req)) return h.upgrade(req, socket, head);
+        socket.on("error", () => socket.destroy());
+        socket.end("HTTP/1.1 403 Forbidden\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+      });
+      // A slot that can't bind is taken out of assignment (assign), and back in once it listens.
+      srv.on("listening", () => down.delete(index));
+      srv.on("error", (e) => { down.add(index); console.error(`studio-ui: preview slot ${s0.origins.join(" ")} can't listen on ${s0.port}: ${e.code ?? e.message}`); });
       srv.listen(s0.port, "127.0.0.1");
       return srv;
     });

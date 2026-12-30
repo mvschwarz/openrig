@@ -23,7 +23,7 @@ const portOf = (u) => { try { const x = new URL(u); return Number(x.port || (x.p
  * cfg: the host's config (roots, port, frontDoor, previews, dataDir, daemon, sdkRuntime, agentPort). deps: injectable for tests.
  * Returns { route(req, url) -> { status, body } | null, origins(), listen(), close(), refresh() }.
  */
-export function previewService(cfg, { listeners = () => machineListeners(), git, everyMs = 3000, now = () => Date.now(), key } = {}) {
+export function previewService(cfg, { listeners = () => machineListeners(), git, everyMs = 3000, now = () => Date.now(), key, reserved = [] } = {}) {
   const slots = slotsOf({ previews: cfg.previews }, { port: cfg.port, frontDoor: cfg.frontDoor });
   // Read at each look, not once: Core changes Studio's roots without a restart (a team folder added), and its previews follow.
   const rootsNow = () => Object.values(cfg.roots ?? {}).filter(Boolean);
@@ -34,22 +34,26 @@ export function previewService(cfg, { listeners = () => machineListeners(), git,
 
   async function refresh({ force = false } = {}) {
     if (!force && now() - at < everyMs) return list;
-    pending ??= (async () => {
+    if (pending) return pending;
+    // Cleared once this look has settled, never from inside it: a look with no roots finishes without awaiting anything, so a
+    // `finally` there ran before `pending` was even set, and the settled look stood in for every later one (no discovery until a restart).
+    const look = (async () => {
       try {
         const roots = rootsNow();
         const found = roots.length ? await discover({ roots, never, listeners: await listeners(), ...(git ? { git } : {}) }) : [];
         list = reg.refresh(found); at = now();
       } catch { /* keep the last good list */ }
-      finally { pending = null; }
       return list;
     })();
-    return pending;
+    pending = look;
+    look.finally(() => { if (pending === look) pending = null; });
+    return look;
   }
   const live = async (id) => { const p = (await refresh()).find((x) => x.id === id && x.state === "running"); return p ? { port: p.port, host: p.host ?? "127.0.0.1" } : null; };
   // Made on first use, so a host built for a test (or a Studio nobody previews on) writes no key and no slot file.
   let gw0 = null;
   const studioOrigins = [...(cfg.origins ?? []), `http://127.0.0.1:${cfg.port}`, `http://localhost:${cfg.port}`];
-  const gw = () => (gw0 ??= previewGateway({ slots, key: key ?? previewKey(cfg.dataDir), reg, live, studioOrigin: studioOrigins[0], studioOrigins, dataDir: cfg.dataDir, now }));
+  const gw = () => (gw0 ??= previewGateway({ slots, key: key ?? previewKey(cfg.dataDir), reg, live, studioOrigin: studioOrigins[0], studioOrigins, dataDir: cfg.dataDir, now, reserved }));
   // From another device: can this person's own way into Studio reach the previews? If not, and they came in on a
   // Tailscale name, the commands that share each slot on their tailnet (the person or their lead runs them; nothing does it by itself).
   const hereFor = (from) => {

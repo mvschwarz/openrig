@@ -113,11 +113,13 @@ test("not exposed: an HTTP proxy on 1.72+ (the marker guards it), a funnel to an
 test("the preview slots take the same rule: the marker refused, and while exposed nothing at all, reads included; not exposed, the app answers", async (t) => {
   const app = http.createServer((req, res) => { res.writeHead(200, { "content-type": "text/plain" }); res.end(`app ${req.method}`); });
   await new Promise((r) => app.listen(0, "127.0.0.1", r)); t.after(() => app.close());
-  const port = await free();
-  const gw = previewGateway({ slots: [{ port, origins: [`http://127.0.0.1:${port}`] }], key: Buffer.alloc(32, 1), reg: { get: () => null }, live: () => [] });
   // The host's own guard (createHost's previewGuard), exposed and not.
   const exposedHost = await studio(t, { funnel: (p) => ({ tailscaleVersion: "1.76.1", ports: [{ origin: "https://box.ts.net", target: `127.0.0.1:${p}`, handler: "tcp" }] }) });
   const quietHost = await studio(t, {});
+  // The slot's port only now, with nothing else to start before it listens: a port freed before the two Studios started could be the
+  // one either of them drew, and the slot then never listened (Studio answered in its place).
+  const port = await free();
+  const gw = previewGateway({ slots: [{ port, origins: [`http://127.0.0.1:${port}`] }], key: Buffer.alloc(32, 1), reg: { get: () => null }, live: () => [] });
   let exposedNow = true;
   const guard = (req) => (exposedNow ? exposedHost.h : quietHost.h).previewGuard(req);
   const servers = gw.listen(guard); t.after(() => servers.forEach((s) => s.close()));
