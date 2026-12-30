@@ -777,3 +777,37 @@ describe("cross-host queue create addressed to the receiving daemon's own host i
     expect(rowCount(db)).toBe(0);
   });
 });
+
+// OpenRig's own tags (linked-home) never go to another daemon: an older receiver would store them as given. A create that names one is
+// forwarded (or staged for a pull receiver) without it, and the response says it wasn't stored, as a local create's does.
+describe("a cross-host create that names OpenRig's own tag", () => {
+  let db: Database.Database;
+  let bus: EventBus;
+  beforeEach(() => { db = createAllMigrationsTestDb(); bus = new EventBus(db); });
+  afterEach(() => db.close());
+
+  it("is forwarded without it, keeps its other tags, and the response says so", async () => {
+    const capture: { body?: Record<string, unknown> } = {};
+    const app = makeApp({ db, bus, fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+      capture.body = forwardedRequest(init);
+      return jsonResponse({ ...capture.body, qitemId: String(capture.body.qitemId), state: "pending" });
+    }) as unknown as typeof fetch });
+    const res = await post(app, { ...BASE, hostId: "vps-b", tags: ["linked-home", "project:x"] });
+    expect(res.status).toBe(201);
+    expect(capture.body?.["tags"]).not.toContain("linked-home");
+    expect(capture.body?.["tags"]).toContain("project:x");
+    const out = await res.json() as { advisories?: Array<{ code: string }> };
+    expect(out.advisories?.map((a) => a.code)).toContain("reserved_tag_not_stored");
+  });
+
+  it("staged for a host that receives by pull: the staged copy has no reserved tag, and the response says it wasn't stored", async () => {
+    const app = makeApp({ db, bus, registry: { hosts: [], pullReceivers: [{ id: "home", hostId: "host-home", queue_delivery: "pull" }] } as HostRegistry });
+    const res = await post(app, { ...BASE, hostId: "host-home", tags: ["linked-home", "project:x"] });
+    expect(res.status).toBeLessThan(300);
+    const out = await res.json() as { advisories?: Array<{ code: string }> };
+    expect(out.advisories?.map((a) => a.code)).toContain("reserved_tag_not_stored");
+    const staged = db.prepare("SELECT payload FROM queue_pull_staged LIMIT 1").get() as { payload: string };
+    expect(JSON.parse(staged.payload).create.tags).not.toContain("linked-home");
+    expect(JSON.parse(staged.payload).create.tags).toContain("project:x");
+  });
+});

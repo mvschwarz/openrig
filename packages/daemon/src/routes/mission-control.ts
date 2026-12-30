@@ -4,6 +4,7 @@ import type Database from "better-sqlite3";
 import type { EventBus } from "../domain/event-bus.js";
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
 import { LOCAL_HOST_ID, getSelfHostId } from "../domain/hosts/fanout-contract.js";
+import { HOME_LINK_HEADER, cameOverHomeLink } from "../domain/hosts/home-link-mark.js";
 import { loadHostRegistry, resolveHost } from "../domain/hosts/hosts-registry-reader.js";
 import { remoteJsonRequest } from "../domain/hosts/remote-daemon-http.js";
 
@@ -31,7 +32,7 @@ import {
   type MissionControlAuditBrowse,
 } from "../domain/mission-control/audit-browse.js";
 import type { MissionControlNotificationDispatcher } from "../domain/mission-control/notification-dispatcher.js";
-import { resolveActorWithDeferral, resolveRecordedProvenance } from "./require-sender-identity.js";
+import { RELAY_HEADER, resolveActorWithDeferral, resolveRecordedProvenance } from "./require-sender-identity.js";
 import { queueWriterRuntime } from "./queue-writer-runtime.js";
 
 /**
@@ -447,6 +448,11 @@ export function missionControlRoutes(opts?: MissionControlRoutesOpts): Hono {
         ...(typeof body.expectedRevision === "string" ? { expectedRevision: body.expectedRevision } : {}),
         notify: body.notify,
         auditNotes: body.auditNotes,
+        // The daemon that forwarded this request, as its relay stamp names it: a linked computer admits a person its home vouches
+        // for (auditNotes route "linked-home") only when this is the home it linked to (the write contract's admitHomePerson).
+        relayedFrom: c.req.header(RELAY_HEADER)?.trim() || null,
+        // Whether it came over this machine's own link to its home (the dialer's per-boot mark): a home person is admitted only with it.
+        viaHomeLink: cameOverHomeLink(c.req.header(HOME_LINK_HEADER)),
         // The person at the terminal (the TUI sends no seat header): the actor is the primary user, whoever was asked.
         // A seat's own transport identity is never replaced by it.
         ...(body.authority === "primary-user" && identity.provenance === "claimed:v1" ? { authority: "primary-user" as const } : {}),

@@ -17,7 +17,7 @@ import type {
   QueuePriority,
   QueueState,
 } from "../domain/queue-repository.js";
-import { QueueRepositoryError, newQitemId, deriveCrossHostSuccessorId, CROSS_HOST_SUCCESSOR_ID, stampSelfHostSuffix, classifyNudgeFailure, isTypedGateBlocker, isTerminalState, DEFAULT_RECENT_TRANSITIONS_LIMIT } from "../domain/queue-repository.js";
+import { QueueRepositoryError, reservedTagsIn, withoutReservedTags, newQitemId, deriveCrossHostSuccessorId, CROSS_HOST_SUCCESSOR_ID, stampSelfHostSuffix, classifyNudgeFailure, isTypedGateBlocker, isTerminalState, DEFAULT_RECENT_TRANSITIONS_LIMIT } from "../domain/queue-repository.js";
 import type { QueueItem, QueueCreateInput, KeptHandoffRecord } from "../domain/queue-repository.js";
 import { decideBlocker } from "@openrig/work-rules/queue-decisions";
 import { workItemOf } from "../domain/work-rules-item.js";
@@ -618,6 +618,12 @@ export function queueRoutes(opts: {
           message: `${why}: ${item.qitemId} keeps ${stored ? `its ${name} "${stored}"` : `no ${name}`}. The rest of the update was applied.`,
         }];
       });
+  }
+  /** OpenRig's own tags a request named, which the repository didn't store (withoutReservedTags): one advisory, the rest applied. */
+  function reservedTagAdvisory(tags: unknown) {
+    const named = reservedTagsIn(tags);
+    return named.length ? { code: "reserved_tag_not_stored", tags: named,
+      message: `${named.map((t) => `\`${t}\``).join(" and ")} ${named.length > 1 ? "are" : "is"} OpenRig's own and wasn't stored.` } : null;
   }
   function getInbox(c: { get: (key: string) => unknown }): InboxHandler {
     return c.get("inboxHandler" as never) as InboxHandler;
@@ -1313,7 +1319,8 @@ export function queueRoutes(opts: {
     // the source row and the successor say so; the route is never sent as a bare address the other host would read as its own.
     const carriedRoute = source.returnRoute ? hostQualifiedRoute(source.returnRoute) : null;
     const routeNotCarried = source.returnRoute && !carriedRoute ? routeNotCarriedMessage(source.returnRoute) : null;
-    const effectiveTags = withRouteNotCarriedTag(body.tags ?? source.tags ?? undefined, routeNotCarried);
+    // OpenRig's own tags never go to another daemon: an older receiver would store them as given.
+    const effectiveTags = withRouteNotCarriedTag(withoutReservedTags(body.tags ?? source.tags ?? undefined), routeNotCarried);
     const forwardBody: Record<string, unknown> = {
       qitemId: successorId,
       // 51-09 incr 4a — stamp-at-FORWARD: this forwarding daemon IS the origin,
@@ -1507,7 +1514,8 @@ export function queueRoutes(opts: {
       tagSource: hasAcceptedTags && acceptedTagsMatchRequest ? (body.tags == null ? "inherited" : "explicit") : "unknown",
       delivery,
     }) : null;
-    const advisories = [...(scopeAdvisory ? [scopeAdvisory] : []),
+    const reserved = reservedTagAdvisory(body.tags);
+    const advisories = [...(scopeAdvisory ? [scopeAdvisory] : []), ...(reserved ? [reserved] : []),
       ...(routeNotCarried ? [{ code: RETURN_ROUTE_NOT_CARRIED, message: routeNotCarried }] : []),
       ...(duplicateAdvisory ? [duplicateAdvisory] : []),
       ...(absorbedDelivery ? [absorbedDelivery] : []),
@@ -1639,6 +1647,7 @@ export function queueRoutes(opts: {
     // #3269: the create body exactly as it arrived, before anything here adjusts it: a push records its digest, the same
     // digest a pull of the sender's staged copy carries, so a pull from the same sender matches only an identical item.
     const receivedBody = JSON.stringify(body);
+    const requestedReserved = body.tags;   // what the caller asked for, for the advisory if any of it is OpenRig's own
 
     body.tags = keptConversationKeys(c, body.tags);
     { const split = splitWholeAddress(body, "destinationSession"); if (split) return c.json(split, 400); }
@@ -1813,7 +1822,8 @@ export function queueRoutes(opts: {
         // so it stamps its OWN self-id (overriding the bare spread) before the
         // remote create() runs — else the remote would forge member@rig@RECEIVER.
         sourceSession: c.req.header(ORIGIN_UNKNOWN_HEADER) === "true" ? sourceSession : stampSelfHostSuffix(sourceSession),
-        tags: crossHostProvenanceTags(withRouteNotCarriedTag(body.tags, routeNotCarried)),
+        // OpenRig's own tags never go to another daemon (an older receiver stores them as given); the response says so.
+        tags: crossHostProvenanceTags(withRouteNotCarriedTag(withoutReservedTags(body.tags), routeNotCarried)),
       };
       // #3269: a host that receives by pull is never called. The same body a push would send is staged here until that
       // host pulls and accepts it; the response says it is waiting, never that it was delivered.
@@ -1855,7 +1865,7 @@ export function queueRoutes(opts: {
           // The scope check is skipped as for any cross-host write, but this row is staged here, not forwarded.
           const advisories = [...(skippedScope && skippedScope.status === "skipped" ? [{ code: "scope_check_skipped",
             message: `queue create scope check skipped for cross-host write (${skippedScope.tags.join(", ")}); row was staged here for pull, not forwarded.` }] : []),
-            ...(routeNotCarried ? [{ code: RETURN_ROUTE_NOT_CARRIED, message: routeNotCarried }] : [])];
+            ...(routeNotCarried ? [{ code: RETURN_ROUTE_NOT_CARRIED, message: routeNotCarried }] : []), ...[reservedTagAdvisory(requestedReserved)].filter((a): a is NonNullable<typeof a> => a !== null)];
           return c.json({
             ...stagedPullView(staged.item),
             ...(staged.bodyNotSaved ? { createWarning: { code: "qitem_body_not_saved", message: `qitem ${mintedId} is already staged with a different body. The supplied body was not saved; the existing stage is returned unchanged.` } } : {}),
@@ -1874,6 +1884,7 @@ export function queueRoutes(opts: {
       // A same-id retry returns the row the receiver already stored: say the route wasn't carried only when it has none.
       const returnedRoute = isObjectRecord(payload) && typeof payload.returnRoute === "string";
       const added = [...(skippedScope ? [toCreateScopeAdvisory(skippedScope)] : []),
+        ...[reservedTagAdvisory(requestedReserved)].filter((a): a is NonNullable<typeof a> => a !== null),
         ...(routeNotCarried && !returnedRoute ? [{ code: RETURN_ROUTE_NOT_CARRIED, message: routeNotCarried }] : [])];
       if (!parkRequested) {
         if (!isObjectRecord(payload)) return c.json(payload, fwd.status as 200);
@@ -2068,7 +2079,9 @@ export function queueRoutes(opts: {
             ...(possibleMatchOf.length > 0 ? [{ code: "possible_match", message: possibleMatchMessage(createId!, possibleMatchOf, createSender!) }] : []),
             { code: "qitem_id_reassigned", message: reassignedMessage(createId!, existing.qitemId, false) },
             ...(decision.matchUnchecked ? [{ code: "receipt_match_unchecked", message: receiptMatchUncheckedMessage(createId!, existing.qitemId) }] : []),
-            ...(decision.originUnchecked ? [{ code: "push_origin_unchecked", message: originUncheckedMessage(createId!) }] : [])] }, 201);
+            ...(decision.originUnchecked ? [{ code: "push_origin_unchecked", message: originUncheckedMessage(createId!) }] : []),
+            // The pulled copy was made without OpenRig's own tags, so say so here as a create would.
+            ...[reservedTagAdvisory(requestedReserved)].filter((a): a is NonNullable<typeof a> => a !== null)] }, 201);
         }
         finalId = decision?.kind === "retry-at" ? decision.localQitemId : decision?.kind === "reassign" ? newLocalQitemId() : createId;
         // An issued route from the create's id follows the item to its own id, so two senders' items don't share one.
@@ -2189,7 +2202,7 @@ export function queueRoutes(opts: {
       }
       const scopeAdvisory = !(body.tags ?? []).includes(CROSS_HOST_TAG) ? createScopeAdvisory(c, responseItem.tags) : null;
       const possibleMatchOf = possibleMatchesBeside(responseItem.qitemId).filter((id) => !possibleDuplicateOf.includes(id));
-      const advisories = [destinationAdvisory(c, responseItem.destinationSession), reachabilityAdvisory(c, responseItem),
+      const advisories = [reservedTagAdvisory(requestedReserved), destinationAdvisory(c, responseItem.destinationSession), reachabilityAdvisory(c, responseItem),
         sharedChannelAskAdvisory(responseItem.destinationSession, body.humanIntent), scopeAdvisory,
         parkRequested ? parkWithoutWakeAdvisory(responseItem, remoteBlocker) : null,
         parkRequested ? remoteBlockerUnknownAdvisory(getRepo(c), responseItem, remoteBlocker) : null,
@@ -2938,7 +2951,8 @@ export function queueRoutes(opts: {
     try {
       // A conversation's key, from a caller it isn't kept from, adds nothing (and refuses nothing).
       const { item, added } = getRepo(c).addTags({ qitemId, actorSession, tags: keptConversationKeys(c, add as string[]), ...resolveQueueWriterIdentity(c, identity) });
-      return c.json({ ...item, added });
+      const reserved = reservedTagAdvisory(add);
+      return c.json({ ...item, added, ...(reserved ? { advisories: [reserved] } : {}) });
     } catch (err) {
       return errorResponse(c, err);
     }
@@ -3089,7 +3103,7 @@ export function queueRoutes(opts: {
           tagSource: body.tags == null ? "inherited" : "explicit",
         })
         : null;
-      const advisories = [destination, scope, ...(keptBefore ? earlierHandoffAdvisories(qitemId, keptBefore.records, keptBefore.state) : [])].filter(Boolean);
+      const advisories = [reservedTagAdvisory(body.tags), destination, scope, ...(keptBefore ? earlierHandoffAdvisories(qitemId, keptBefore.records, keptBefore.state) : [])].filter(Boolean);
       return c.json({ ...result, ...(advisories.length > 0 ? { advisories } : {}),
         ...(scopeCheckRequested ? { [HANDOFF_SCOPE_CHECK_ACKNOWLEDGED]: true } : {}) }, 201);
     } catch (err) {
@@ -3205,7 +3219,7 @@ export function queueRoutes(opts: {
           tagSource: body.tags == null ? "inherited" : "explicit",
         })
         : null;
-      const advisories = [destination, scope, ...(keptBefore ? earlierHandoffAdvisories(qitemId, keptBefore.records, keptBefore.state) : [])].filter(Boolean);
+      const advisories = [reservedTagAdvisory(body.tags), destination, scope, ...(keptBefore ? earlierHandoffAdvisories(qitemId, keptBefore.records, keptBefore.state) : [])].filter(Boolean);
       return c.json({ ...result, ...(advisories.length > 0 ? { advisories } : {}),
         ...(scopeCheckRequested ? { [HANDOFF_SCOPE_CHECK_ACKNOWLEDGED]: true } : {}) }, 201);
     } catch (err) {
