@@ -1634,6 +1634,9 @@ describe("StartupOrchestrator", () => {
 
   it("an exact resume that types nothing says so on its ready event (inputSent: false), for the hook bridge", async () => {
     const seed = seedSession();
+    // This resume's notice was already typed (a retry of the same resume), so nothing is typed now.
+    db.prepare(`INSERT INTO events (rig_id, node_id, type, payload) VALUES ('r', ?, 'node.startup_resume_notice', ?)`)
+      .run(seed.nodeId, JSON.stringify({ nodeId: seed.nodeId, sessionId: "an-earlier-attempt", resumedAfter: "none" }));
     const result = await createOrchestrator().startNode(makeInput(seed, { adapter: mockAdapter(), isRestore: true, resumeToken: "requested-native", resumeType: "claude_id" }));
     expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
     expect(tmux.sendText).not.toHaveBeenCalled();
@@ -2687,23 +2690,28 @@ describe("StartupOrchestrator", () => {
     const sendText = vi.fn(async () => ({ ok: true as const }));
     const tmuxOverride = mockTmux({ sendText });
     const orch = createOrchestrator({ tmux: tmuxOverride });
+    const send = vi.spyOn(SessionTransport.prototype, "send").mockResolvedValue({ ok: true, sent: true } as never);
 
-    const result = await orch.startNode(makeInput(seed, {
-      startupActions: [
-        makeIdentityAction(),
-        makeAction({ value: "/rename impl" }),
-      ],
-      isRestore: true,
-      resumeToken: "claude-session-123",
-    }));
+    try {
+      const result = await orch.startNode(makeInput(seed, {
+        startupActions: [
+          makeIdentityAction(),
+          makeAction({ value: "/rename impl" }),
+        ],
+        isRestore: true,
+        resumeToken: "claude-session-123",
+      }));
 
-    expect(result).toEqual({
-      ok: true,
-      startupStatus: "ready",
-      continuityOutcome: "resumed",
-    });
-    expect(sendText).toHaveBeenCalledTimes(1);
-    expect(sendText).toHaveBeenCalledWith("r01-impl", "/rename impl");
+      expect(result).toEqual({
+        ok: true,
+        startupStatus: "ready",
+        continuityOutcome: "resumed",
+      });
+      expect(sendText).toHaveBeenCalledTimes(1);
+      expect(sendText).toHaveBeenCalledWith("r01-impl", "/rename impl");
+      // Its resume notice goes as an OpenRig notice, not as replayed startup.
+      expect(send.mock.calls.map(([, text]) => text.startsWith("Your existing conversation has resumed."))).toEqual([true]);
+    } finally { send.mockRestore(); }
   });
 
   // OPR.0.4.7.17 restore-order-correction (qitem-e99624f7). On a real automatic
@@ -2772,6 +2780,159 @@ describe("StartupOrchestrator", () => {
     // And the preload must not be re-sent as a duplicate separate turn.
     const preloadDeliveries = inputs.filter((t) => t.includes("BEFORE you do anything else")).length;
     expect(preloadDeliveries).toBe(1);
+  });
+
+  // A resumed conversation is told first that it resumed, and when it stopped as far as OpenRig recorded it (resume-notice.ts).
+  describe("a resumed conversation's notice", () => {
+    const NOTICE = "Your existing conversation has resumed.";
+    const event = (nodeId: string, type: string, payload: Record<string, unknown>, sqlTime: string) =>
+      Number(db.prepare(`INSERT INTO events (rig_id, node_id, type, payload, created_at) VALUES ('r', ?, ?, ?, datetime('now', ?))`)
+        .run(nodeId, type, JSON.stringify({ nodeId, ...payload }), sqlTime).lastInsertRowid);
+    const notices = (nodeId: string) => (db.prepare(`SELECT payload FROM events WHERE node_id = ? AND type = 'node.startup_resume_notice'`)
+      .all(nodeId) as Array<{ payload: string }>).map((row) => JSON.parse(row.payload) as { resumedAfter: string; sessionId: string });
+    const lastReady = (nodeId: string) => JSON.parse((db.prepare(`SELECT payload FROM events WHERE node_id = ? AND type = 'node.startup_ready'
+      ORDER BY seq DESC LIMIT 1`).get(nodeId) as { payload: string }).payload) as { inputSent?: boolean };
+    const transportSend = () => vi.spyOn(SessionTransport.prototype, "send").mockResolvedValue({ ok: true, sent: true } as never);
+    const exactResume = (seed: ReturnType<typeof seedSession>) => makeInput(seed, { isRestore: true, resumeToken: "native-1" });
+
+    it("goes as the only input of an exact resume, through the same send as the held-message notice", async () => {
+      const seed = seedSession();
+      const run = event(seed.nodeId, "node.startup_ready", {}, "-20 days");
+      event(seed.nodeId, "session.stopped", { reason: "rig down" }, "-16 days");
+      const sendText = vi.fn(async () => ({ ok: true as const }));
+      const send = transportSend();
+      try {
+        const result = await createOrchestrator({ tmux: mockTmux({ sendText }) }).startNode(exactResume(seed));
+        expect(result).toMatchObject({ ok: true, startupStatus: "ready", continuityOutcome: "resumed" });
+        expect(sendText).not.toHaveBeenCalled();
+        expect(send).toHaveBeenCalledTimes(1);
+        const [session, text, opts] = send.mock.calls[0]!;
+        expect([session, opts]).toEqual(["r01-impl", { openrigNotice: true }]);
+        expect(text.startsWith(NOTICE)).toBe(true);
+        expect(text).toMatch(/OpenRig recorded this seat stopping at .*, 1[56] days before this resume\./);
+        expect(notices(seed.nodeId)).toEqual([expect.objectContaining({ sessionId: seed.sessionId, resumedAfter: String(run) })]);
+        // It begins a turn, so the ready event says input was sent (the hook bridge then waits for that turn).
+        expect(lastReady(seed.nodeId).inputSent).toBe(true);
+      } finally { send.mockRestore(); }
+    });
+
+    it("leads the held-message line in that one input", async () => {
+      const seed = seedSession();
+      db.exec(outboxEntriesSchema.sql); db.exec(seatDeliveryGuardSchema.sql);
+      new OutboxHandler(db).retain({ outboxId: "held-1", senderSession: "planner@test-rig", destinationSession: "r01-impl", body: "Real work" },
+        { nodeId: seed.nodeId, session: "r01-impl", occupant: null, pane: null });
+      const send = transportSend();
+      try {
+        const result = await createOrchestrator().startNode(exactResume(seed));
+        const held = "1 held message was kept for this seat and not delivered: read it with rig seat held-messages r01-impl.";
+        expect(result.warnings).toContain(held);
+        expect(send).toHaveBeenCalledTimes(1);
+        const text = send.mock.calls[0]![1];
+        expect(text.startsWith(NOTICE)).toBe(true);
+        expect(text.endsWith(`\n\n${held}`)).toBe(true);
+      } finally { send.mockRestore(); }
+    });
+
+    it("leads the restore's leading input, ahead of the preload and the role file, when the start types one", async () => {
+      const seed = seedSession();
+      const ROLE = "# Role: QA";
+      const PRELOAD = "BEFORE you do anything else, load your skills.";
+      const inputs: string[] = [];
+      const sendText = vi.fn(async (_session: string, text: string) => { inputs.push(text); return { ok: true as const }; });
+      const send = transportSend();
+      try {
+        const result = await createOrchestrator({ tmux: mockTmux({ sendText }), readFile: (path) => path === "/tmp/role.md" ? ROLE : "" })
+          .startNode(makeInput(seed, {
+            resolvedStartupFiles: [{ path: "guidance/role.md", absolutePath: "/tmp/role.md", ownerRoot: "/tmp", deliveryHint: "send_text",
+              required: true, appliesOn: ["fresh_start", "restore"] }],
+            startupActions: [makeAction({ type: "send_text", value: PRELOAD, phase: "after_ready", appliesOn: ["fresh_start", "restore"], idempotent: true })],
+            isRestore: true, resumeToken: "native-1",
+          }));
+
+        expect(result.ok).toBe(true);
+        expect(inputs).toHaveLength(1);
+        const [first] = inputs;
+        expect(first!.indexOf(NOTICE)).toBe(0);
+        expect(first!.indexOf(NOTICE)).toBeLessThan(first!.indexOf(PRELOAD));
+        expect(first!.indexOf(PRELOAD)).toBeLessThan(first!.indexOf(ROLE));
+        // No record of an earlier start: the time is unknown, never a guessed span.
+        expect(first).toContain("how long it was stopped is unknown");
+        // Told once: the leading input carried it, so the end of startup sends no second notice.
+        expect(send.mock.calls.filter(([, text]) => text.includes(NOTICE))).toEqual([]);
+        expect(notices(seed.nodeId)).toHaveLength(1);
+      } finally { send.mockRestore(); }
+    });
+
+    it("leads the first file the start types when no preload carries it, and isn't typed alone ahead of it", async () => {
+      const seed = seedSession();
+      const ROLE = "# Role: QA";
+      const inputs: string[] = [];
+      const sendText = vi.fn(async (_session: string, text: string) => { inputs.push(text); return { ok: true as const }; });
+      const send = transportSend();
+      try {
+        // As a restore's own start is wired: no reader for startup files, so the adapter types the file.
+        const result = await createOrchestrator({ tmux: mockTmux({ sendText }) }).startNode(makeInput(seed, {
+          adapter: mockAdapter({ deliverStartup: vi.fn(async (files, _binding, sendInteractiveText) => {
+            for (const file of files) if (file.deliveryHint === "send_text") await sendInteractiveText?.(ROLE);
+            return { delivered: files.length, failed: [] };
+          }) }),
+          resolvedStartupFiles: [{ path: "guidance/role.md", absolutePath: "/tmp/role.md", ownerRoot: "/tmp", deliveryHint: "send_text",
+            required: true, appliesOn: ["fresh_start", "restore"] }],
+          isRestore: true, resumeToken: "native-1",
+        }));
+
+        expect(result.ok).toBe(true);
+        expect(inputs).toHaveLength(1);
+        expect(inputs[0]!.startsWith(NOTICE)).toBe(true);
+        expect(inputs[0]!.endsWith(`\n\n${ROLE}`)).toBe(true);
+        expect(send.mock.calls.filter(([, text]) => text.includes(NOTICE))).toEqual([]);
+        expect(notices(seed.nodeId)).toHaveLength(1);
+      } finally { send.mockRestore(); }
+    });
+
+    it("isn't sent again for a retry of the same resume, and is for a later resume after the seat ran", async () => {
+      const seed = seedSession();
+      const run = event(seed.nodeId, "node.startup_ready", {}, "-2 days");
+      event(seed.nodeId, "node.startup_resume_notice", { sessionId: "an-earlier-attempt", resumedAfter: String(run) }, "-1 hours");
+      const send = transportSend();
+      try {
+        expect(await createOrchestrator().startNode(exactResume(seed))).toMatchObject({ ok: true });
+        expect(send).not.toHaveBeenCalled();
+        // That start reached ready; the seat then stops and resumes again: a new resume, told again.
+        event(seed.nodeId, "session.stopped", { reason: "rig down" }, "+0 seconds");
+        expect(await createOrchestrator().startNode(exactResume(seed))).toMatchObject({ ok: true });
+        expect(send).toHaveBeenCalledTimes(1);
+        expect(send.mock.calls[0]![1]).toMatch(/^Your existing conversation has resumed\. OpenRig recorded this seat stopping at .*, \d+ seconds? before this resume\./);
+        expect(notices(seed.nodeId)).toHaveLength(2);
+      } finally { send.mockRestore(); }
+    });
+
+    it.each([
+      ["a fresh start", { isRestore: true }],
+      ["a fork", { forkSource: { kind: "native_id" as const, value: "parent-1" } }],
+      ["a start that skips the harness launch", { isRestore: true, resumeToken: "native-1", skipHarnessLaunch: true }],
+    ] as const)("isn't given on %s", async (_name, overrides) => {
+      const seed = seedSession();
+      const sendText = vi.fn(async () => ({ ok: true as const }));
+      const send = transportSend();
+      try {
+        await createOrchestrator({ tmux: mockTmux({ sendText }) }).startNode(makeInput(seed, overrides as Partial<StartupInput>));
+        const typed = [...sendText.mock.calls, ...send.mock.calls].map((call) => (call as unknown as [string, string])[1]);
+        expect(typed.filter((text) => text.includes(NOTICE))).toEqual([]);
+        expect(notices(seed.nodeId)).toEqual([]);
+      } finally { send.mockRestore(); }
+    });
+
+    it("leaves the resume ready when its notice can't be typed, and says so", async () => {
+      const seed = seedSession();
+      const send = vi.spyOn(SessionTransport.prototype, "send").mockResolvedValue({ ok: false, error: "the pane refused input" } as never);
+      try {
+        const result = await createOrchestrator().startNode(exactResume(seed));
+        expect(result).toMatchObject({ ok: true, startupStatus: "ready", continuityOutcome: "resumed" });
+        expect(result.warnings).toEqual(expect.arrayContaining(["Resume notice not delivered: the pane refused input."]));
+        expect(notices(seed.nodeId)).toEqual([]);
+      } finally { send.mockRestore(); }
+    });
   });
 
   it("sends the identity prompt first when restore falls back to a fresh launch", async () => {

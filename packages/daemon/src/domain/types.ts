@@ -382,6 +382,9 @@ export type RigEvent =
   | { type: "pod.created"; rigId: string; podId: string; namespace: string; label: string }
   | { type: "pod.deleted"; rigId: string; podId: string }
   | { type: "node.startup_pending"; rigId: string; nodeId: string; startupProof?: StartupProofSelection }
+  /** A resumed start typed its resume notice (resume-notice.ts); `resumedAfter` names the run it resumed after, so a retry
+   *  of the same resume isn't told again. */
+  | { type: "node.startup_resume_notice"; rigId: string; nodeId: string; sessionId: string; resumedAfter: string }
   | { type: "node.startup_first_input_passed"; rigId: string; nodeId: string; sessionId: string; path: string; submission: "unconfirmed" }
   | { type: "node.startup_model_passed"; rigId: string; nodeId: string; sessionId: string; model: string; resume: boolean }
   | { type: "node.startup_ready"; rigId: string; nodeId: string; previousStatus?: "failed" | "attention_required";

@@ -51,6 +51,7 @@ import { claudeContextGuidanceFile, keptGuidanceSeatLine, seatGuidanceFile } fro
 import { claudeConversationNeverSaved, seatNativeRecord, type SessionRecap } from "./native-session-history.js";
 import { claudeForkForResume, forkReopenResult, forkUnavailableMessage, recordForkReopen } from "./claude-fork-reopen.js";
 import { buildFreshRecapPacket, recapFromRecord } from "./predecessor-recap-resolver.js";
+import { resumeNotice } from "./resume-notice.js";
 
 // Why a startup prompt's submission could not be confirmed, as told to the operator when the
 // proof line is held back.
@@ -1275,6 +1276,17 @@ export class StartupOrchestrator {
     // deliverInitialSessionPrompt identity+role.md bundle. Sequencing (not
     // timing) guarantees the preload precedes the role-triggered work turn; the
     // bundled actions are marked consumed so step 9 does not re-send them.
+    //
+    // A resumed conversation is told first that it has resumed, and when it stopped as far as OpenRig recorded it, so it
+    // checks what changed before acting on an older plan (resume-notice.ts). When this start types a leading input (a
+    // preload, or the first work-triggering file), the notice leads it, and is never typed alone ahead of it: a preload with
+    // nothing else to carry leaves it to the first typed file (step 7). An exact resume types nothing else, so its notice
+    // goes with the held-message notice below, as one input. A retry of the same resume isn't told again. A fresh start (a
+    // resume's fallback included), a fork, a rebuilt seat and a forked seat's reopen (which starts no native turn, as for
+    // the held-message notice) get none, and so does a start with no terminal.
+    const notice = continuityOutcome === "resumed" && !fork && !input.skipHarnessLaunch && !guestInputPassed && input.binding.tmuxSession
+      ? resumeNotice(this.db, input.nodeId, new Date()) : null;
+    let noticeLed = false;
     if (continuityOutcome !== "fresh") {
       const preloadActions = input.startupActions.filter(
         (a) =>
@@ -1284,14 +1296,20 @@ export class StartupOrchestrator {
           a.appliesOn.includes(context) &&
           !(input.isRestore && !a.idempotent),
       );
-      if (preloadActions.length > 0) {
-        const preload = await this.deliverRestorePreloadPrompt(deliveryInput, preloadActions, postLaunchFiles);
+      const leads = !!notice && (preloadActions.length > 0 || postLaunchFiles.some((file) => file.deliveryHint === "send_text"));
+      if (preloadActions.length > 0 || leads) {
+        const preload = await this.deliverRestorePreloadPrompt(deliveryInput, preloadActions, postLaunchFiles, leads ? notice!.text : undefined);
         if (!preload.ok) {
           errors.push(preload.error);
           return this.fail(deliveryInput, "failed", errors, undefined, false, undefined, false, "restore_preload", true);
         }
         postLaunchFiles = preload.remainingFiles;
         for (const a of preloadActions) consumedActions.add(a);
+        if (preload.led) {
+          noticeLed = true;
+          this.eventBus.emit({ type: "node.startup_resume_notice", rigId: input.rigId, nodeId: input.nodeId,
+            sessionId: input.sessionId, resumedAfter: notice!.resumedAfter });
+        }
       }
     }
 
@@ -1301,8 +1319,15 @@ export class StartupOrchestrator {
         // Keep reads/provisioning and required/optional errors in the adapter. Claude's submission checks and
         // OMP's native input acknowledgement share the same boundary as startup actions.
         const checkedSend = input.adapter.runtime === "claude-code" || input.adapter.runtime === "omp-tui" ? async (content: string) => {
-          const failure = await this.sendInteractiveText(deliveryInput, content, "post_launch_file");
+          // A resume's notice that no preload carried leads the first file this start types.
+          const lead = notice && !noticeLed ? notice.text : null;
+          const failure = await this.sendInteractiveText(deliveryInput, lead ? `${lead}\n\n${content}` : content, "post_launch_file");
           if (failure) throw new Error(failure.error);
+          if (lead) {
+            noticeLed = true;
+            this.eventBus.emit({ type: "node.startup_resume_notice", rigId: input.rigId, nodeId: input.nodeId,
+              sessionId: input.sessionId, resumedAfter: notice!.resumedAfter });
+          }
         } : undefined;
         // An adapter that types its own files (Codex, Pi) runs the same check before each one, so an agent that exits
         // between two files gets neither the later file nor any after it. Its file writes still happen.
@@ -1432,18 +1457,27 @@ export class StartupOrchestrator {
     // Finish awaited startup effects before observing the runtime this result certifies (#3578).
     // Held messages are never replayed, so a seat that starts with some is told once, as the launch is (#2431).
     const heldNotice = input.binding.tmuxSession ? heldMessagesNotice(this.db, input.nodeId, input.sessionName ?? input.binding.tmuxSession) : null;
+    if (heldNotice) warnings.push(heldNotice);
+    // An exact resume's notice, which no leading input carried, goes first in the same input as the held-message line.
+    const resumeLine = notice && !noticeLed ? notice.text : null;
+    const typedNotice = [resumeLine, heldNotice].filter((line): line is string => !!line).join("\n\n");
     let noticeTyped = false;
-    if (heldNotice) {
-      warnings.push(heldNotice);
-      // For a fork reopen, report in the result without starting a native turn.
-      if (!fork) {
-        noticeTyped = true;
-        if (input.adapter.runtime === "omp-tui") {
-          const failure = await this.sendInteractiveText(deliveryInput, heldNotice, "after_ready");
-          if (failure) warnings.push(`Held-message notice submission unconfirmed: ${failure.error}`);
-        } else {
-          await this.sessionTransport.send(input.binding.tmuxSession!, heldNotice, { openrigNotice: true }).catch(() => undefined);
-        }
+    // For a fork reopen, report in the result without starting a native turn.
+    if (typedNotice && !fork) {
+      noticeTyped = true;
+      let typed: boolean;
+      if (input.adapter.runtime === "omp-tui") {
+        const failure = await this.sendInteractiveText(deliveryInput, typedNotice, "after_ready");
+        typed = !failure;
+        if (failure) warnings.push(`${resumeLine ? "Resume notice" : "Held-message notice"} submission unconfirmed: ${failure.error}`);
+      } else {
+        const sent = await this.sessionTransport.send(input.binding.tmuxSession!, typedNotice, { openrigNotice: true }).catch(() => undefined);
+        typed = sent?.ok === true;
+        if (resumeLine && !typed) warnings.push(`Resume notice not delivered${sent?.error ? `: ${sent.error}` : ""}.`);
+      }
+      if (resumeLine && typed) {
+        this.eventBus.emit({ type: "node.startup_resume_notice", rigId: input.rigId, nodeId: input.nodeId,
+          sessionId: input.sessionId, resumedAfter: notice!.resumedAfter });
       }
     }
 
@@ -1835,13 +1869,15 @@ export class StartupOrchestrator {
     input: StartupDeliveryInput,
     preloadActions: StartupAction[],
     postLaunchFiles: ResolvedStartupFile[],
-  ): Promise<{ ok: true; remainingFiles: ResolvedStartupFile[] } | { ok: false; error: string }> {
+    /** A resumed conversation's notice, which leads the input (resume-notice.ts). */
+    lead?: string,
+  ): Promise<{ ok: true; remainingFiles: ResolvedStartupFile[]; led: boolean } | { ok: false; error: string }> {
     const { binding } = input;
     if (!binding.tmuxSession) {
       return { ok: false, error: "No tmux session for the restore preload prompt" };
     }
 
-    const parts = preloadActions.map((a) => a.value);
+    const parts = [...(lead ? [lead] : []), ...preloadActions.map((a) => a.value)];
     let remainingFiles = postLaunchFiles;
 
     const firstSendTextIndex = postLaunchFiles.findIndex((file) => file.deliveryHint === "send_text");
@@ -1859,12 +1895,15 @@ export class StartupOrchestrator {
       }
     }
 
+    // The notice alone isn't a turn of its own: with no preload and no file read here, the first typed file carries it.
+    if (preloadActions.length === 0 && remainingFiles === postLaunchFiles) return { ok: true, remainingFiles, led: false };
+
     const sendError = await this.sendInteractiveText(input, parts.join("\n\n"), "restore_preload");
     if (sendError) {
       return { ok: false, error: `Restore preload prompt failed: ${sendError.error}` };
     }
 
-    return { ok: true, remainingFiles };
+    return { ok: true, remainingFiles, led: !!lead };
   }
 
   /**
