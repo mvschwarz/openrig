@@ -767,8 +767,8 @@ export function locationTpl(/** @type {any} */ model, l, /** @type {any} */ ctx,
 }
 
 // ---- Herdr's "Open in Herdr", for this machine's location and a rig on it --------------------------------------------------
-// The same one answer as the agent page (herdrWhere): only when the real Herdr runs here AND its app is here AND it opens from this
-// browser. Never Studio's app.
+// The same one answer as the agent page (herdrWhere): only when the real Herdr runs on this machine and opens from this browser.
+// Studio's Herdr app isn't needed, and this never opens it.
 async function herdrAt(/** @type {any} */ ctx, /** @type {AbortSignal} */ signal) {
   const w = await herdrWhere(ctx); if (signal.aborted || !w.show) return null;
   return w.at;

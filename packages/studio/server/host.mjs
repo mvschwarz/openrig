@@ -3711,10 +3711,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       // read): 'desktop' (Herdr on this computer, the viewer on the owner's own computer), 'forwarded' (Herdr's /team/ through this host),
       // or null. One status read for every viewer: whether Herdr runs decides every button.
       if (p === "/api/studio/terminal/herdr" && req.method === "GET") {
-        // The one answer every "Open in Herdr" reads (show it only when Herdr is installed on this machine AND its Studio app is
-        // here). installed: Core says Herdr is on this machine, running or not, wherever the browser is; app: this Studio lists the Herdr
-        // app; herdr: where the real Herdr opens for this viewer ('desktop' on the owner's own computer while it runs, 'forwarded' through
-        // /team/, else null, when the app is the way in).
+        // The one answer every "Open in Herdr" reads (shown when Herdr is installed on this machine; Studio's Herdr app isn't needed).
+        // installed: Core says Herdr is on this machine, running or not, wherever the browser is; app: this Studio lists the Herdr app (a
+        // fact only, no button waits on it); herdr: where the real Herdr opens for this viewer ('desktop' on the owner's own computer while
+        // it runs, 'forwarded' through /team/, else null).
         const st = await herdrStatus();
         const desktop = ownComputer(req) && st?.running === true;
         return json(res, 200, { herdr: desktop ? "desktop" : herdrForwarded(cfg) ? "forwarded" : null, installed: st ? st.installed : null, running: st?.running === true,
