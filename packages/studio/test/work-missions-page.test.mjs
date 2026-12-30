@@ -226,4 +226,6 @@ test("on a phone a mission's slices are blocks and a slice's files are one width
   assert.match(css, /@container \(max-width:480px\)\{\s*\.wk-slices,\.wk-slices tbody\{display:block\}/); assert.match(css, /@media \(max-width:560px\)\{\.wk-fcard\{flex:1 1 100%\}\}/);
   const h = toHtml(plan.driftHtml({ notInSlice: [{ id: "q1", title: null, assignee: "dev@w" }, { id: "q2", title: "Fix the menu" }] }, ctx));
   assert.match(h, /<a class="or-link"[^>]*>Untitled<\/a>/); assert.match(h, />Fix the menu<\/a>/);
+  const row = toHtml(plan.sliceTable({ mission, slices: [{ key: "a", title: "Slice a", rows: [], scope: { paired: 0, total: 1 }, openWork: [], run: { open: 1, next: { id: "q3", title: null } } }] }, ctx));
+  assert.match(row, /<a class="wk-snextl"[^>]*>Untitled<\/a>/, "the slice table's Next link has words to tap too");
 });
