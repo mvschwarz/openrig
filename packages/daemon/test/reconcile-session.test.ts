@@ -683,6 +683,27 @@ describe("a seat OpenRig launched keeps that launch's ownership through reconcil
   // The node's newest row by insertion (one test moves a row's created_at ahead).
   const current = (nodeId: string) => db.prepare("SELECT * FROM sessions WHERE node_id = ? ORDER BY rowid DESC LIMIT 1").get(nodeId) as Record<string, unknown>;
 
+  // Proven only in the pane the binding names: when the seat's pane can't be read as its only pane, the binding keeps its stored
+  // pane, which the active pane needn't be, so the launch isn't kept on that process.
+  it("keeps no launch ownership when the binding's pane can't be read", async () => {
+    const { node } = launched();
+    spy.adapter.listPanes = vi.fn(async () => [{ id: "%1" }, { id: "%2" }]) as never;
+    const result = await service.reconcileSession({ sessionName });
+    expect(result.ok && result.result.launchOwnership).toMatchObject({ kept: false });
+    expect((result.ok ? result.result.launchOwnership as { why: string } : { why: "" }).why).toContain("so the launch's process can't be proven in the pane its binding keeps");
+    expect(current(node.id)).toMatchObject({ origin: "claimed" });
+  });
+
+  // A Claude a person started in the seat's pane, which a hook adopted for the launch fence (#3766), is the seat's process,
+  // but not one OpenRig launched: it doesn't keep the launch's ownership. The same record without that mark does.
+  it.each([[true, false], [false, true]] as const)("a resume-launch process marked adopted=%s: launch kept=%s", async (adopted, kept) => {
+    const { session } = launched();
+    db.prepare("UPDATE sessions SET claude_launch = NULL, resume_launch_process = ? WHERE id = ?")
+      .run(JSON.stringify({ pid: 901, startedAt: started, ...(adopted ? { adopted: true } : {}) }), session.id);
+    const result = await service.reconcileSession({ sessionName });
+    expect(result.ok && result.result.launchOwnership).toMatchObject({ kept });
+  });
+
   it.each(["claude-code", "codex"] as const)("a %s seat whose live process is the one OpenRig launched stays launched, with its launch records and resume token", async (runtime) => {
     const { node, session, token } = launched(runtime);
     const before = setup.sessionRegistry.currentOccupantTenure(node.id)!;

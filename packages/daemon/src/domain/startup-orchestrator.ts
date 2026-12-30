@@ -1105,6 +1105,9 @@ export class StartupOrchestrator {
             if (input.adapter.runtime === "claude-code" && normalizedResumeToken) {
               await this.recordClaudeResumeLaunch(input.sessionId, input.binding.tmuxPane ?? input.binding.tmuxSession, normalizedResumeToken, launchResult.launchedProcess);
             }
+            // A Codex launch stopped here (a sign-in prompt, say) keeps its process too: recorded as on the ready path, when
+            // it reads twice alike; a runner that exited records nothing.
+            await this.recordCodexLaunchProcess(input.adapter.runtime, input.sessionId, input.binding.tmuxPane ?? input.binding.tmuxSession ?? null);
             errors.push(`Harness launch requires attention: ${launchResult.error}`);
             // isRestore selects context, not native continuity: pod-aware exact
             // resume also uses false. Only an actual fresh launch may re-prime; an

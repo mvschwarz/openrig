@@ -656,9 +656,15 @@ export class ClaimService {
     let launchOwnership: LaunchOwnership | undefined;
     let launchProof: { launchedSessionId: string; process: { pid: number; startedAt: string } } | null = null;
     if (this.db.prepare("SELECT 1 FROM sessions WHERE node_id = ? AND origin = 'launched' LIMIT 1").get(nodeRow.id)) {
-      const proof = await this.provenLaunch(nodeRow.id, nodeRow.runtime, paneObservation.ok ? paneObservation.pane : sessionName);
-      if ("missing" in proof) launchOwnership = { kept: false, why: proof.missing };
-      else launchProof = proof;
+      // Proven only in the pane the binding will name. Without that pane's own observation the binding keeps its stored pane,
+      // which the session's active pane needn't be, so the launch isn't kept on another pane's process.
+      if (!paneObservation.ok) {
+        launchOwnership = { kept: false, why: `the seat's pane couldn't be read (${paneObservation.detail}), so the launch's process can't be proven in the pane its binding keeps` };
+      } else {
+        const proof = await this.provenLaunch(nodeRow.id, nodeRow.runtime, paneObservation.pane);
+        if ("missing" in proof) launchOwnership = { kept: false, why: proof.missing };
+        else launchProof = proof;
+      }
     }
 
     // 4. The DB portion of bind, reconcile-shaped: supersede stale session

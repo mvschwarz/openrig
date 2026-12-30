@@ -60,6 +60,11 @@ function launchedProcess(json: string | null | undefined): (ClaudeLaunchedProces
   } catch { return null; }
 }
 
+/** Whether a recorded process is one a hook adopted rather than one OpenRig launched. */
+function adoptedProcessRecord(json: string | null): boolean {
+  try { return (JSON.parse(json ?? "null") as { adopted?: unknown } | null)?.adopted === true; } catch { return false; }
+}
+
 /** The rotation a Claude identity proof may accept besides the stored token (#1077): the token
  *  OpenRig launched this row's process on, when the first hook after that launch, sent by that
  *  process, said Claude continued it as the stored token, or a later hook from that same process
@@ -1116,8 +1121,10 @@ export class SessionRegistry {
     if (fence?.state !== "required" || fence.process?.pid !== relaunch.retired.pid || fence.process.startedAt !== relaunch.retired.startedAt) return false;
     const latest = this.db.prepare("SELECT id FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1").get(nodeId) as { id: string } | undefined;
     if (!latest) return false;
+    // Marked adopted: it's the seat's process for the fence, but OpenRig didn't start it, so it never proves a launch's
+    // ownership (recordedLaunchProcesses leaves it out).
     this.db.prepare("UPDATE sessions SET resume_launch_token = NULL, resume_launch_process = ? WHERE id = ?")
-      .run(JSON.stringify({ pid: relaunch.process.pid, startedAt: relaunch.process.startedAt }), latest.id);
+      .run(JSON.stringify({ pid: relaunch.process.pid, startedAt: relaunch.process.startedAt, adopted: true }), latest.id);
     return true;
   }
 
@@ -1155,8 +1162,10 @@ export class SessionRegistry {
     const found: Array<{ pid: number; startedAt: string }> = [];
     const claude = parseClaudeLaunchRecord(typeof row.claude_launch === "string" ? row.claude_launch : null);
     if (claude) found.push({ pid: claude.pid, startedAt: claude.startedAt });
-    const resumed = launchedProcess(typeof row.resume_launch_process === "string" ? row.resume_launch_process : null);
-    if (resumed) found.push({ pid: resumed.pid, startedAt: resumed.startedAt });
+    // A process a hook adopted (a Claude started in the pane without OpenRig, adoptRelaunchedClaude) isn't one OpenRig launched.
+    const resumedRecord = typeof row.resume_launch_process === "string" ? row.resume_launch_process : null;
+    const resumed = launchedProcess(resumedRecord);
+    if (resumed && !adoptedProcessRecord(resumedRecord)) found.push({ pid: resumed.pid, startedAt: resumed.startedAt });
     const anchor = codexResumeAnchor(row as Parameters<typeof codexResumeAnchor>[0]);
     if (anchor) found.push(anchor);
     // After the conversation's first `/clear` the anchor becomes this rotation, recorded only for that same launched process.

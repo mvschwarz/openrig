@@ -1525,6 +1525,8 @@ export class SeatHandoverService {
       ...(attempt.contextDelivery === "unconfirmed"
         ? { restorePacket: { status: "unconfirmed" as const, reason: "the failed handover sent the context packet but couldn't confirm it landed" } } : {}),
       departingProcess: attempt.departingProcess,
+      // The process the proof above read: the commit records it without a fourth read of the pane.
+      ...(proof.process ? { launchProcess: proof.process } : {}),
       // #3044 review S2: the conversation the proven process holds now (a /clear rotates it; its SessionStart was held
       // back), else the one its launch named.
       launchToken: held
@@ -1562,7 +1564,7 @@ export class SeatHandoverService {
    *  generated for it, the same process in two samples, in the only pane of the seat session's current window, with an
    *  unchanged PID (as `rig seat clear-attention` proves a resumed occupant). The expected id comes from the attempt,
    *  never from the process. Reads only. */
-  private async proveAttemptSuccessor(attempt: SeatHandoverAttempt, cwd: string | null): Promise<{ ok: true; currentToken?: string; launchForkParent?: string; currentUnread?: true; onLaunchConversation?: true } | { ok: false; message: string; unprovable?: true }> {
+  private async proveAttemptSuccessor(attempt: SeatHandoverAttempt, cwd: string | null): Promise<{ ok: true; process?: { pid: number; startedAt: string }; currentToken?: string; launchForkParent?: string; currentUnread?: true; onLaunchConversation?: true } | { ok: false; message: string; unprovable?: true }> {
     const first = await this.proveAttemptSuccessorOnce(attempt, cwd);
     if (first.ok || !first.unprovable) return first;
     // #3044 delta review SD1: a #! wrapper in its start window (only the wrapper with the token, before its exec or its
@@ -1579,7 +1581,7 @@ export class SeatHandoverService {
 
   /** One sample of proveAttemptSuccessor; a not-provable answer carries the foreground it saw (pid and command of each
    *  process of the pane's foreground group), so two samples can be compared. */
-  private async proveAttemptSuccessorOnce(attempt: SeatHandoverAttempt, cwd: string | null): Promise<{ ok: true; currentToken?: string; launchForkParent?: string; currentUnread?: true; onLaunchConversation?: true } | { ok: false; message: string; unprovable?: undefined } | { ok: false; message: string; unprovable: true; foreground: string }> {
+  private async proveAttemptSuccessorOnce(attempt: SeatHandoverAttempt, cwd: string | null): Promise<{ ok: true; process?: { pid: number; startedAt: string }; currentToken?: string; launchForkParent?: string; currentUnread?: true; onLaunchConversation?: true } | { ok: false; message: string; unprovable?: undefined } | { ok: false; message: string; unprovable: true; foreground: string }> {
     const token = attempt.resumeToken?.trim();
     if (!token) return { ok: false, message: "The failed handover did not capture its successor's session id, so the pane's process can't be proven to be that successor." };
     // The launch's own rule: the successor is the only pane of the session's current window (tmux list-panes without -s),
@@ -1644,10 +1646,13 @@ export class SeatHandoverService {
       // way: only the session file is unread (#3246 review).
       const launched = claudeCommandForkParent(native.process);
       const launchParent = launched ? { launchForkParent: launched } : {};
-      if (!current) return { ok: true, currentUnread: true, ...launchParent };
+      // The process this proof read three times alike: the commit records it as the launch's, without reading the pane again.
+      const proven = Number.isInteger(native.process.pid) && native.process.startedAt
+        ? { process: { pid: native.process.pid, startedAt: native.process.startedAt } } : {};
+      if (!current) return { ok: true, currentUnread: true, ...launchParent, ...proven };
       // #3218 item 1: a successor still on its launch's conversation is classified too (a fork parent may have run
       // /resume on it since).
-      if (current === token) return { ok: true, onLaunchConversation: true, ...launchParent };
+      if (current === token) return { ok: true, onLaunchConversation: true, ...launchParent, ...proven };
       const again = await observeClaudePaneProcess(proofInput);
       if (!again || !mergeNativeProcessEvidence(nativeProcessEvidence(native), nativeProcessEvidence(again))) {
         return { ok: false, message: `Pane "${attempt.pane}" of ${attempt.canonicalSession} changed while its successor's current conversation was being read.` };
@@ -1655,7 +1660,7 @@ export class SeatHandoverService {
       // #3044 2nd review (B2): the conversation a fork launch forked from, as the proven process's own argv names it
       // (`--resume <parent> --fork-session`): the same value the launch used, whatever the seat's rows say now.
       const forked = claudeCommandForkParent(native.process);
-      return { ok: true, currentToken: current, ...(forked ? { launchForkParent: forked } : {}) };
+      return { ok: true, currentToken: current, ...(forked ? { launchForkParent: forked } : {}), ...proven };
     } catch (err) {
       return { ok: false, message: `Could not inspect pane "${attempt.pane}": ${err instanceof Error ? err.message : String(err)}` };
     }
@@ -1868,6 +1873,9 @@ export class SeatHandoverService {
    */
   private async finalizeWithDiscovered(input: {
     seatRef: string;
+    /** The successor's agent process its caller already proved (a recovery proves it before committing): recorded as the
+     *  launch's without reading the pane again. Absent: the commit reads it itself; null: none is recorded. */
+    launchProcess?: { pid: number; startedAt: string } | null;
     status: SeatStatus;
     node: NodeRow;
     latestSession: SessionRow;
@@ -2012,7 +2020,7 @@ export class SeatHandoverService {
     // The successor's agent process, which this handover launched: read before the panes are exchanged (an exchange moves the
     // process, keeping its pid and start time) and recorded on the launched row, so a later no-launch reconcile can prove the
     // seat's live process is still this launch's. A successor OpenRig didn't launch (discovered) records none.
-    const launchProcess = input.reportedSource.mode !== "discovered"
+    const launchProcess = input.launchProcess !== undefined ? input.launchProcess : input.reportedSource.mode !== "discovered"
       ? await observeLaunchedAgentProcess({ runtime: input.node.runtime ?? null, target: discovered.tmuxPane || discovered.tmuxSession,
         tmux: this.tmuxAdapter, listProcesses: this.listProcesses })
       : null;

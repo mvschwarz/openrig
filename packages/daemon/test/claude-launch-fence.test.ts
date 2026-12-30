@@ -405,7 +405,8 @@ describe("the identity recorder on a seat restarted in place (#3766)", () => {
     expect(await f.identity(520, T3, { source: "startup" })).toMatchObject({ status: 200, body: { tokenPersisted: true } });
     expect(f.sessions.launchFence(f.node.id)).toMatchObject({ state: "required", process: { pid: 500, startedAt: HAND_START } });
     expect(f.row()).toMatchObject({ resume_token: T3, resume_launch_token: null, resume_rotated_from: null });
-    expect(JSON.parse(f.row().resume_launch_process!)).toEqual({ pid: 500, startedAt: HAND_START });
+    // Marked adopted: the seat's process for the fence, but not one OpenRig launched (it never proves a launch's ownership).
+    expect(JSON.parse(f.row().resume_launch_process!)).toEqual({ pid: 500, startedAt: HAND_START, adopted: true });
     // Its waiter arms; the replacement's orphaned waiter and the old Claude's orphan are still refused.
     expect(await f.waiter("arm", 510)).toMatchObject({ status: 200, body: { ok: true } });
     for (const pid of [310, 230]) expect(await f.waiter("arm", pid), String(pid)).toMatchObject({ status: 409, body: { code: "hook_bridge_retired_process", stop: true } });

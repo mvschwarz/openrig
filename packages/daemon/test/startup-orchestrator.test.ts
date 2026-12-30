@@ -1448,6 +1448,17 @@ describe("StartupOrchestrator", () => {
     expect(vi.mocked(tmux.sendText).mock.calls[0]?.[1]).not.toContain("readiness for an assignment");
   });
 
+  // A Codex launch the harness stopped for attention (a sign-in prompt, say) keeps its process, so it's recorded as on the
+  // ready path: a later no-launch reconcile can prove the seat's live process is still this launch's.
+  it("records a Codex launch's process when the harness stops it for attention", async () => {
+    const seed = seedSession(); const orch = createOrchestrator();
+    const adapter = mockAdapter({ runtime: "codex", launchHarness: vi.fn(async () => ({ ok: false, recovery: "attention_required", error: "Codex needs sign-in" })) });
+    const result = await orch.startNode(makeInput(seed, { adapter }));
+    expect(result.startupStatus).toBe("attention_required");
+    const row = db.prepare("SELECT launch_process FROM sessions WHERE id = ?").get(seed.sessionId) as { launch_process: string | null };
+    expect(JSON.parse(row.launch_process!)).toEqual({ pid: 4242, startedAt: "Sat Jan  1 12:00:00 2000" });
+  });
+
   it("persists the authored context before a native gate and exposes only the matching continuation", async () => {
     const seed = seedSession(); const orch = createOrchestrator();
     const action = makeAction({ type: "send_text", value: "configured role and durable queue instructions" });
