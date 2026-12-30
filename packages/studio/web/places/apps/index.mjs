@@ -380,7 +380,7 @@ export async function chatOf(ref, ctx, signal) {
     tpl: html`<p class="v2-sub" role="status" data-app-chat-none>${AWORDS.chatNoConv(a.name ?? a.id)} <a class="or-link" href=${ctx.href({ agent: a.id })}>${AWORDS.chatOpenPage}</a></p>` };
   const can = r.agents.filter((/** @type {any} */ x) => x?.capabilities?.conversation);
   return { head: pickHead, tpl: can.length
-    ? html`<div class="ap-chatpick" data-app-chat-pick><p class="v2-sub">${AWORDS.chatPickLine}</p>${repeat(can, (/** @type {any} */ x) => x.id, (/** @type {any} */ x) => html`<button class="or-btn small" type="button" data-app-chat-agent=${x.id} @click=${() => ctx.peek?.({ kind: "app-agent", ref: x.id })}>${x.name ?? x.id}</button>`)}</div>`
+    ? html`<div class="ap-chatpick" data-app-chat-pick><p class="v2-sub" tabindex="-1" data-app-chat-pick-line>${AWORDS.chatPickLine}</p>${repeat(can, (/** @type {any} */ x) => x.id, (/** @type {any} */ x) => html`<button class="or-btn small" type="button" data-app-chat-agent=${x.id} @click=${() => ctx.peek?.({ kind: "app-agent", ref: x.id })}>${x.name ?? x.id}</button>`)}</div>`
     : html`<p class="v2-sub" role="status" data-app-chat-none>${AWORDS.chatNone}</p>` };
 }
 
@@ -442,7 +442,14 @@ export default /** @satisfies {import("../../types").Place} */ ({
     if (target?.kind === "app-agent") {
       const [v, back] = await Promise.all([chatOf(String(target?.ref ?? ""), ctx, signal), appNameHere(ctx, signal)]); if (!v || signal.aborted) return null;
       const head = back ? { ...v.head, back } : v.head;
-      if (!v.agent) { render(v.tpl, el); return head; }
+      // The keyboard goes with the drawer: into the pick step's question, or, beside a conversation, to the drawer's first control when
+      // nothing has it (opened from the top bar, focus was left on the page). After the drawer has opened, so its own focus rule ran first.
+      const keyboardIn = (/** @type {HTMLElement | null} */ to) => setTimeout(() => {
+        const d = el.ownerDocument, now = d?.activeElement;
+        if (signal.aborted || !d || !to?.isConnected) return;
+        if (to.matches("[data-app-chat-pick-line]") ? !el.contains(now) : (!now || now === d.body)) to.focus();
+      }, 0);
+      if (!v.agent) { render(v.tpl, el); keyboardIn(el.querySelector?.("[data-app-chat-pick-line]") ?? null); return head; }
       const agents = await import("../agents/index.mjs"); if (signal.aborted) return null;
       const agent = v.agent, name = String(agent.name ?? agent.id);
       rememberAgent(ctx.workspaceKey ?? "", { id: agent.id, name });   // the top bar's "Talk to <agent>" from now on
@@ -476,6 +483,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
             return r;
           } } });
       };
+      keyboardIn(/** @type {HTMLElement | null} */ (el.closest?.("or-drawer")?.querySelector("button, [href], textarea") ?? null));
       await show(term && talkTab === "term" ? "term" : "conv");   // its first read; a failure is the drawer's to say
       return signal.aborted ? null : head;
     }
@@ -665,6 +673,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const reply = (m) => frame.contentWindow?.postMessage(m, location.origin);
       const drawHead = (/** @type {NonNullable<ReturnType<typeof headerState>>} */ h) => {
         titleEl.textContent = h.title ?? a.name; crumbEl.textContent = h.crumb !== undefined ? h.crumb : (a.sub ?? "");
+        // Marked as the app's own line about what's selected only when the app set it: the agent's page line (talk.mjs) uses no other.
+        crumbEl.toggleAttribute?.("data-app-said", h.crumb !== undefined && h.crumb !== "");
         render(html`${repeat(h.actions, (x) => x.id, (x) => html`<button class="or-btn small" type="button" data-header-action=${x.id} title=${x.title ?? nothing} ?disabled=${x.disabled === true} aria-pressed=${x.on ? "true" : nothing} @click=${() => reply({ t: "header-action", id: x.id })}>${x.label}</button>`)}`, actionsEl);
       };
       // This page starts with no app actions (the last app's are gone with its page), then what this app declared before, if it did.

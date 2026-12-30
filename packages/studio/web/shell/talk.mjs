@@ -34,8 +34,9 @@ export function pageNow(doc, loc) {
   const clean = (/** @type {unknown} */ t) => String(t ?? "").replace(/\s+/g, " ").trim().slice(0, 80);
   const place = clean(doc.querySelector('openrig-shell > [slot=tools][aria-current="page"] .t')?.textContent);
   const head = clean(doc.querySelector("#apptitle, .vmain h1, main h1")?.textContent);
-  // An open app's own line about what's in front of the person (the contract's header crumb), when it gives one.
-  const crumb = clean(doc.querySelector("#apptitle") ? doc.querySelector("#appcrumb")?.textContent : "");
+  // An open app's own line about what's in front of the person (the contract's header crumb), only once the app set one: until then
+  // the header shows the app's description there, which says nothing about this page.
+  const crumb = clean(doc.querySelector("#apptitle") ? doc.querySelector("#appcrumb[data-app-said]")?.textContent : "");
   const name = [place, head, crumb].filter((x, i, all) => x && all.indexOf(x) === i).join(" › ");
   const u = new URL(loc.href); u.searchParams.delete("peek");
   return { name, path: (u.pathname + u.search).slice(0, 300), seeing: crumb || head || place };
