@@ -20,6 +20,7 @@ import { formatSeatActivity, type SeatActivityFields } from "./lib/seat-activity
 import { CLI_VERSION } from "./version.js";
 import { ConfigStore } from "./config-store.js";
 import { readRosters, rosterTeamName, teamPhrase, type RosterMember } from "./commands/roster.js";
+import { getCliVersion } from "./commands/bundle.js";
 import { mcpPresenceFilePath, readPresence } from "./mcp-presence.js";
 import { codeResultOf, planItemArtifact, type FileRead, type SharedRoot } from "./queue-artifact.js";
 import { noteAdvisoriesForHost } from "./queue-receipt.js";
@@ -1727,14 +1728,17 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         ).optional().describe("Environment variables for a new launch from one rig spec or bundle, not saved with the rig (as rig up --env NAME=value). A .rigtopology or a restore by name doesn't use them."),
         rigName: z.string().min(1).optional().describe("A new launch's rig name instead of the spec's (as rig up --name)"),
         fresh: z.array(z.string()).optional().describe("When restoring an existing rig: the seats (logical ids, e.g. dev.impl) to start fresh instead of resuming (as rig up --fresh)"),
+        skipVersionCheck: z.boolean().optional().describe("For a .rigbundle: override its install-time compatibility check (as rig up --skip-version-check); not for routine use"),
       }),
       annotations: DESTRUCTIVE,
     },
-    async ({ sourceRef, plan, autoApprove, targetRoot, cwd, env, rigName, fresh }) => {
+    async ({ sourceRef, plan, autoApprove, targetRoot, cwd, env, rigName, fresh, skipVersionCheck }) => {
       try {
         const res = await client.post(
           "/api/up",
-          { sourceRef, plan: plan ?? false, autoApprove: autoApprove ?? false, targetRoot, cwdOverride: cwd, envOverride: env, rigName, freshLogicalIds: fresh },
+          // cliVersion: a .rigbundle is checked on the daemon as rig bundle install checks it, minimum CLI version included.
+          { sourceRef, plan: plan ?? false, autoApprove: autoApprove ?? false, targetRoot, cwdOverride: cwd, envOverride: env, rigName, freshLogicalIds: fresh, cliVersion: getCliVersion(),
+            ...(skipVersionCheck ? { skipVersionCheck: true } : {}) },
           plan ? undefined : { timeoutMs: LONG_RUNNING_UP_TIMEOUT_MS },
         );
         return mapResult(res);
@@ -2280,9 +2284,11 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const data = (res.data ?? {}) as Record<string, unknown>;
         if (options.conversationKey && conversation && typeof data.returnRoute === "string"
           && (data.returnRouteBasis === "issued" || data.returnRouteBasis === "issued-actor")) issuedToThisServer.add(data.returnRoute);
+        // A waiting task handed on (a carry to a renamed seat) goes on as its successor, which is the one to use now.
+        const waitingTask = typeof data.continuationSuccessorQitemId === "string" ? data.continuationSuccessorQitemId : data.continuationQitemId;
         const followUp = "Read the actual disposition, result and closing note with rig_queue_show and qitemId equal to localQitemId. OpenRig owns that request. "
-          + (typeof data.continuationQitemId === "string"
-            ? `The bound local seat's waiting task is ${data.continuationQitemId}; use that task, without creating another. Its ordinary wake can mean an answer, failure or local cancellation. Read its current state before waiting; a consumed or canceled task is not reopened. `
+          + (typeof waitingTask === "string"
+            ? `The bound local seat's waiting task is ${waitingTask}; use that task, without creating another. Its ordinary wake can mean an answer, failure or local cancellation. Read its current state before waiting; a consumed or canceled task is not reopened. `
             : "No automatic waiting task is recorded. To wait manually, create and claim a separate task addressed to you, then rig_queue_update it with state blocked and blockedOn equal to localQitemId. Check the request once after blocking; if closed, read the outcome and close your wait. If missing, close your wait and report the outcome as unknown. ")
           + "Existing delivery rules apply; an external MCP client must check again, with no promised wake.";
         return mapResult({ ...res, data: { ...data, followUp } }, (value) => value.state === "refused",
