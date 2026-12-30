@@ -1092,12 +1092,14 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   if (outcome.kind === "unknown") {
     // A credential refused while reading back a taken id: the hub may already hold this request, even on a first try.
     if (outcome.error.kind === "revoked") return keptOpen(outcome.error);
-    deps.db.prepare("UPDATE network_requests SET last_error = ? WHERE local_qitem_id = ?").run(legacyWords(receipt, outcome.error).slice(0, 500), requestId);
+    noteError(deps, receipt, legacyWords(receipt, outcome.error));
     if (outcome.error.code === "outside_unavailable") noteOutsideWait(deps, receipt, outcome.error, now);
     if (isLegacy(receipt)) return reply(receipt, "unknown", legacyWords(receipt, outcome.error));
-    // The binding ended while the hub answered (a disconnect or revoke during the create): no pass of its checks this request
-    // again, so the reply says what an ended binding's requests say, and what picks it up, never a next pass that won't come.
-    const after = deps.bindings.get(binding.id);
+    // The reply follows the request as it is now: the binding that holds it, which a replacement for the same seat and connection
+    // may have become while the hub answered. One that's active checks it on its next pass. One that ended (a disconnect or revoke
+    // during the create), with no replacement, never does: the reply says what an ended binding's requests say, and what picks it up.
+    const holder = deps.db.prepare("SELECT binding_id FROM network_requests WHERE local_qitem_id = ?").get(requestId) as { binding_id: string } | undefined;
+    const after = deps.bindings.get(holder?.binding_id ?? binding.id);
     if (!after || after.state !== "active") return reply(receipt, "unknown", bindingEnded(receipt, after ?? binding));
     return reply(receipt, "unknown", `${requestId} is recorded, and whether the hub has it yet is unknown (${outcome.error.message}). The connector checks hub item ${hubId} on its next pass and creates it there under the same id if it's missing. Retry only with the same --id.`);
   }
@@ -1130,8 +1132,10 @@ function settle(deps: NetworkRequestDeps, receipt: RequestRow, outcome: string, 
     .run(now().toISOString(), outcome, lastError, receipt.local_qitem_id);
 }
 
+/** A request's last error, said by the binding that holds it: an attempt whose binding no longer holds the request (a replacement
+ *  for the same seat and connection took it over meanwhile) never overwrites what its current binding recorded. */
 function noteError(deps: NetworkRequestDeps, receipt: RequestRow, message: string): void {
-  deps.db.prepare("UPDATE network_requests SET last_error = ? WHERE local_qitem_id = ?").run(message.slice(0, 500), receipt.local_qitem_id);
+  deps.db.prepare("UPDATE network_requests SET last_error = ? WHERE local_qitem_id = ? AND binding_id = ?").run(message.slice(0, 500), receipt.local_qitem_id, receipt.binding_id);
 }
 
 /** An outside contact the hub can't reach just now (outside_unavailable: paused, not active yet, or catching up; nothing was

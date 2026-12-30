@@ -5026,31 +5026,44 @@ describe("network connector", () => {
       const a = bind();
       const contact = `outside:lnk${"e7".repeat(13)}`;
       hub.seats.set(contact, "con_outside-contact");
-      const paused = "This network is catching up. Nothing new was sent.";
+      // Distinct words for each attempt, so A's late answer would show if it overwrote B's.
+      const pausedA = "This network is catching up (A). Nothing new was sent.";
+      const pausedB = "This network is catching up (B). Nothing new was sent.";
       const sendId = networkHubRequestId(a, "req-out-replaced");
-      hub.refuseCreate = (input) => input.qitemId === sendId ? new HubError("unavailable", paused, "outside_unavailable") : null;
+      let answering: "A" | "B" = "A";
+      hub.refuseCreate = (input) => input.qitemId === sendId ? new HubError("unavailable", answering === "A" ? pausedA : pausedB, "outside_unavailable") : null;
       let b: ReturnType<typeof bind> | null = null;
+      let bError: string | null = null;
+      const row = () => db.prepare("SELECT binding_id, remote_wait, last_error, settled_at FROM network_requests WHERE local_qitem_id = 'req-out-replaced'").get() as
+        { binding_id: string; remote_wait: string | null; last_error: string | null; settled_at: string | null };
       hub.duringCreate = async (id) => {
         if (id !== sendId || b) return;
         bindings.disconnect(a.id);
         noteEndedBindingRequests(deps, bindings.get(a.id)!);
         b = bind();
+        answering = "B";
         await pass(b.id);
+        bError = row().last_error;
+        answering = "A";
       };
       const sent = await send(a.id, "req-out-replaced", "Draft the launch post", contact);
       hub.duringCreate = null;
       hub.refuseCreate = null;
       expect(b).not.toBeNull();
-      const row = db.prepare("SELECT binding_id, remote_wait, last_error, settled_at FROM network_requests WHERE local_qitem_id = 'req-out-replaced'").get() as
-        { binding_id: string; remote_wait: string | null; last_error: string | null; settled_at: string | null };
-      expect(row.binding_id).toBe(b!.id);
-      expect(row.settled_at).toBeNull();
-      // B's own wait stands: B tries it again.
-      expect(JSON.parse(row.remote_wait ?? "null")).toMatchObject({ kind: "outside-unavailable", message: waitsFor(contact, paused) });
-      expect(row.last_error ?? "").not.toContain("has ended");
+      const now = row();
+      expect(now.binding_id).toBe(b!.id);
+      expect(now.settled_at).toBeNull();
+      // B's own wait and its own words stand. Red before: A's late answer wrote A's error over B's.
+      expect(JSON.parse(now.remote_wait ?? "null")).toMatchObject({ kind: "outside-unavailable", message: waitsFor(contact, pausedB) });
+      expect(bError).toContain("(B)");
+      expect(now.last_error).toBe(bError);
       const after = await reads("req-out-replaced", sent.continuationQitemId!);
       expect(after.show).toMatchObject({ kind: "outside-unavailable" });
-      expect(after.notes.at(-1)).toBe(waitsFor(contact, paused));
+      expect(after.notes.at(-1)).toBe(waitsFor(contact, pausedB));
+      // The immediate reply follows the request's holder, B, which is active and checks it on its next pass. Red before: it said
+      // A's binding had ended and its answer can't be read here.
+      expect(sent.message).toMatch(/on its next pass/);
+      expect(sent.message).not.toMatch(/has ended|can't be read here/);
     });
 
     // A request to the seat's own person, askPerson (a Studio's Approve asks this way): no peer and no team lookup; its
