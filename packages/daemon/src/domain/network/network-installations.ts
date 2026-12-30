@@ -15,6 +15,7 @@ import { dirname, join } from "node:path";
 import { displayLine, displayText } from "../text-cut.js";
 import { resolveRigRepresentativeNodeId } from "../queue-owner.js";
 import { NetworkBindingError, readPrivateToken, writePrivateToken, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
+import { hubDeadline } from "./hub-deadline.js";
 
 /** The account's network an enrollment belongs to: its id (the key), its handle (the network's address) and its label
  *  (the person's renamable name for it). Null until an answer from the account names it. */
@@ -71,8 +72,11 @@ export function networkName(installation: Pick<NetworkInstallation, "network">):
 export function answeredNetwork(body: unknown): EnrolledNetwork | null {
   const answer = (body ?? {}) as { network?: { id?: unknown; handle?: unknown; label?: unknown } | null };
   const text = (value: unknown) => (typeof value === "string" && value.trim() ? value.trim() : null);
+  // A label and handle are account text that becomes part of OpenRig's own lines (enroll, status, connect, disconnect and the
+  // refusals that name a network): kept as one plain line from the moment they're read, so they can't split or restyle one.
+  const plain = (value: unknown) => (typeof value === "string" && displayLine(value) ? displayLine(value) : null);
   const id = text(answer.network?.id);
-  return id ? { id, handle: text(answer.network?.handle), label: text(answer.network?.label) } : null;
+  return id ? { id, handle: plain(answer.network?.handle), label: plain(answer.network?.label) } : null;
 }
 
 /** The name a computer seat joins a network as (`local`): its pod and member, each lowercase letters and digits only, with
@@ -502,7 +506,7 @@ export class NetworkInstallationStore {
       // The account didn't say which network: the code's network is one this OpenRig already has, which may be any here.
       return new NetworkBindingError("already_enrolled", `The account says this OpenRig is already connected to this code's network.${atSite.length ? ` Enrolled here at ${site}: ${choices(atSite)}. To swap one of them for a new enrollment, run rig network enroll <code> --site ${site} --replace --network <network>.` :" No enrollment here holds it: if you removed it on this machine, remove it on the account page too, then enroll with a new code."}`, 409);
     }
-    const which = `the network ${network.label ?? network.id}${network.handle ? ` (${network.handle})` : ""}`;
+    const which = `the network ${networkName({ network })}`;
     return new NetworkBindingError("already_enrolled", `The account says this OpenRig is already connected to ${which}, but no enrollment here holds it. If you removed it on this machine, remove it on the account page too, then enroll with a new code.${atSite.length ? ` Enrolled here at ${site}: ${choices(atSite)}.` : ""}`, 409);
   }
 
@@ -1352,6 +1356,18 @@ export class NetworkInstallationStore {
     extraHeaders: Record<string, string> = {}): Promise<{ status: number; body: unknown; retryAfterSeconds: number | null }> {
     const left = until - Date.now();
     if (left <= 0) throw new NotSent("account_unavailable", `The account at ${site} wasn't reached in time: this command's time with the account ran out.`, 503);
+    // Counted on the wall clock too, so a machine suspended under the call ends it on resume (hub-deadline.ts). It bounds the
+    // answer's body as well, so it ends once that is read.
+    const deadline = hubDeadline(left);
+    try {
+      return await this.callWithin(site, method, path, key, payload, extraHeaders, deadline.signal);
+    } finally {
+      deadline.end();
+    }
+  }
+
+  private async callWithin(site: string, method: string, path: string, key: string | null, payload: unknown,
+    extraHeaders: Record<string, string>, signal: AbortSignal): Promise<{ status: number; body: unknown; retryAfterSeconds: number | null }> {
     let res;
     try {
       // The key goes only to the site the person enrolled at: a redirect isn't followed with it, and a stalled call ends.
@@ -1360,7 +1376,7 @@ export class NetworkInstallationStore {
         headers: { "Content-Type": "application/json", ...extraHeaders, ...(key ? { Authorization: `Bearer ${key}` } : {}) },
         ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
         redirect: "error",
-        signal: AbortSignal.timeout(left),
+        signal,
       });
     } catch (error) {
       const cause = (error as { cause?: { message?: unknown } }).cause?.message;
@@ -1370,7 +1386,11 @@ export class NetworkInstallationStore {
       throw new NetworkBindingError("account_unavailable", `The account at ${site} couldn't be reached: ${(error as Error).message.slice(0, 200)}.`, 503);
     }
     let body: unknown = null;
-    try { body = await res.json(); } catch { /* no JSON body */ }
+    try { body = await res.json(); } catch (error) {
+      // Cut off by the deadline mid-answer: the account may have acted, so it's unreachable (its outcome unknown), not an
+      // answer without a body. A body that just isn't JSON is read as none, as before.
+      if (signal.aborted) throw new NetworkBindingError("account_unavailable", `The account at ${site} stopped answering before its answer was read: ${(error as Error).message.slice(0, 200)}.`, 503);
+    }
     // Whole seconds only; an HTTP date or anything else reads as no hint.
     const retryAfter = res.headers?.get("retry-after")?.trim() ?? "";
     return { status: res.status, body, retryAfterSeconds: /^\d{1,6}$/.test(retryAfter) ? Number(retryAfter) : null };

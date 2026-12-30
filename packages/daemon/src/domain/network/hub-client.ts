@@ -6,6 +6,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
+import type { HumanQuestion } from "@openrig/work-rules/human-questions";
 
 export interface HubItem {
   qitemId: string;
@@ -117,6 +118,9 @@ export interface HubSession {
    *  item, an erased or damaged one) throws as a refusal. */
   file(qitemId: string, fileId: string): Promise<HubFile>;
   note(qitemId: string, note: string): Promise<void>;
+  /** Give a claimed item back: the hub reads it waiting again (pending), with `note` as the reason. The holder's own update
+   *  (rig_queue_update state pending), so the requester never reads a take that didn't happen as work in progress. */
+  release(qitemId: string, note: string): Promise<void>;
   /** Close the way the queue closes an item: done with a closure reason (no-follow-on, canceled or denied), or failed.
    *  `note` is the close's own transition note, when it has one. `attachments` goes only to a hub whose rig_queue_update
    *  declares it; the answer says what became of each file. */
@@ -127,8 +131,12 @@ export interface HubSession {
   team(rigId?: string): Promise<HubTeam>;
   /** Create an item for a peer under an id the caller chose. The hub answers a retry of one that landed with the stored
    *  item, and `createWarning` when the retry's body wasn't saved. */
-  create(input: { qitemId: string; body: string; summary?: string | null; attachments?: HubAttachmentInput[] } &
-    ({ destination: string; requesterOf?: never } | { requesterOf: string; destination?: never })): Promise<HubItem & { createWarning?: string } & Partial<HubCloseResult>>;
+  create(input: { qitemId: string; body: string; summary?: string | null; attachments?: HubAttachmentInput[];
+    /** A question to this participant's own person (askPerson): its 1-4 questions with options, and the tags the caller gave it. */
+    humanQuestions?: readonly HumanQuestion[]; tags?: readonly string[] } &
+    ({ destination: string; requesterOf?: never; askPerson?: never } | { requesterOf: string; destination?: never; askPerson?: never }
+      /** A standalone question to this participant's own person: no destination, and the hub routes it to that person. */
+      | { askPerson: true; destination?: never; requesterOf?: never })): Promise<HubItem & { createWarning?: string } & Partial<HubCloseResult>>;
   /** Reflect one explicit requester-question dependency; the hub owns its eventual release. */
   block(qitemId: string, blockedOn: string): Promise<void>;
   /** Hold the item for this seat's own person (the hub's blockedOn "person"), with a reason its asker reads, so the asker reads
@@ -319,6 +327,7 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
       return { id: f.id, name: String(f.name ?? ""), mimeType: String(f.mimeType ?? ""), size: Number(f.size) || 0, sha256: f.sha256, data: f.data };
     },
     note: async (qitemId, note) => { await call("rig_queue_update", { qitemId, note }); },
+    release: async (qitemId, note) => { await call("rig_queue_update", { qitemId, state: "pending", note }); },
     block: async (qitemId, blockedOn) => { await call("rig_queue_update", { qitemId, state: "blocked", blockedOn }); },
     hold: async (qitemId, note, blockedOn = "person") => { await call("rig_queue_update", { qitemId, state: "blocked", blockedOn, ...(note ? { note } : {}) }); },
     resume: async (qitemId, note) => { await call("rig_queue_update", { qitemId, state: "in-progress", note }); },
@@ -336,8 +345,10 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
     },
     create: async (input) => {
       const created = await call("rig_queue_create", { qitemId: input.qitemId,
-        ...(input.requesterOf !== undefined ? { requesterOf: input.requesterOf } : { destination: input.destination }), body: input.body,
-        ...(input.summary ? { summary: input.summary } : {}), ...(input.attachments?.length ? { attachments: input.attachments } : {}) }) as Record<string, unknown>;
+        ...(input.askPerson ? {} : input.requesterOf !== undefined ? { requesterOf: input.requesterOf } : { destination: input.destination }),
+        body: input.body, ...(input.summary ? { summary: input.summary } : {}), ...(input.attachments?.length ? { attachments: input.attachments } : {}),
+        ...(input.askPerson && input.humanQuestions?.length ? { humanQuestions: input.humanQuestions } : {}),
+        ...(input.askPerson && input.tags?.length ? { tags: input.tags } : {}) }) as Record<string, unknown>;
       const warning = (created?.createWarning ?? null) as { code?: unknown } | null;
       if (!input.attachments?.length) return { ...item(created), ...(typeof warning?.code === "string" ? { createWarning: warning.code } : {}) };
       // A create says what became of its file as the hub's file outcome does: each kept one by its id,

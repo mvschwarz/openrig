@@ -512,7 +512,7 @@ async function sentMain(el, ctx, signal, fresh = false) {
   }
   const rows = s.sent;
   const row = (q) => {
-    const name = netName({ name: q.agentName }) || q.agentName || "a network agent";
+    const name = netName({ name: q.agentName, address: q.agentAddress }) || q.agentName || "a network agent";
     const title = q.summary ? (q.summaryTruncated === true ? clipAtWord(q.summary) : q.summary) : `Message to ${name}${q.at && when(q.at) !== "not stated" ? " · " + when(q.at) : ""}`;
     const href = q.agentId ? ctx.href({ agent: "net:" + q.agentId, tab: "conv", ref: q.id }) : "";
     const link = href ? html`<a href="${href}"><b style="font-weight:500">${title}</b></a>` : html`<b style="font-weight:500">${title}</b>`;
@@ -638,7 +638,7 @@ export const placeKey = (f, up = 0) => {
 };
 // The rows the person opened or closed, kept per workspace in THIS browser (localStorage, as Agents keeps its tree), else the tab's store,
 // and this page's memory so a redraw keeps a choice when storage is off. Every read and write may throw; the tree draws without them.
-const treeOpenKey = (/** @type {any} */ ctx) => `studio:${ctx?.workspace || "-"}:work:tree.open`;
+const treeOpenKey = (/** @type {any} */ ctx) => `studio:${(ctx?.workspaceKey ?? ctx?.workspace) || "-"}:work:tree.open`;
 const openMem = new Map();
 const asMap = (/** @type {unknown} */ o) => (o && typeof o === "object" && !Array.isArray(o) ? /** @type {Record<string, boolean>} */ (o) : null);
 /** @param {any} ctx @returns {Record<string, boolean>} */
