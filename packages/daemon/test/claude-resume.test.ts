@@ -482,6 +482,18 @@ describe("ClaudeResumeAdapter", () => {
       });
     });
 
+    it("ends the wait at the first poll on a bypass-mode composer whose header scrolled out", async () => {
+      const capturePaneContent = vi.fn(async () => "Restored conversation\n❯\n  ⏵⏵ bypass permissions on (shift+tab to cycle)");
+      const adapter = new ClaudeResumeAdapter(mockTmux({ getPaneCommand: async () => "claude", capturePaneContent }),
+        { pollMs: 1, maxWaitMs: 10, sleep: async () => {} });
+
+      const result = await adapter.resume("worker", "claude_id", "retained-history", "/repo");
+
+      expect(result).toMatchObject({ ok: true });
+      expect(result).not.toHaveProperty("warnings");
+      expect(capturePaneContent).toHaveBeenCalledTimes(1);
+    });
+
     it.each([
       [null, null],
       ["2.1.283", "Restored conversation\n❯\n  ⏵⏵ bypass permissions on (shift+tab to cycle)"],

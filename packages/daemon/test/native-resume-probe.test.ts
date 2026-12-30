@@ -596,6 +596,16 @@ describe("native resume probe", () => {
     expect(probe.foregroundOnly).toBeUndefined();
   });
 
+  it("reads a bypass-mode composer whose header scrolled out as Claude's drawn screen, not the process alone", () => {
+    const paneContent = `● Done.\n${"─".repeat(60)}\n❯ \n${"─".repeat(60)}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)`;
+    const probe = assessNativeResumeProbe({ runtime: "claude-code", paneCommand: "claude", paneContent });
+    expect(probe).toMatchObject({ status: "resumed", code: "active_runtime" });
+    expect(probe.foregroundOnly).toBeUndefined();
+    // Screen text alone still proves nothing when Claude isn't the pane's command.
+    expect(assessNativeResumeProbe({ runtime: "claude-code", paneCommand: "zsh", paneContent }))
+      .toMatchObject({ status: "failed", code: "returned_to_shell" });
+  });
+
   it("reads the trust dialog's heading, drawn before its options, as the trust gate, not the foreground process", () => {
     const heading = "user@host:~$ ( . '/home/user/tmp/openrig-tmux-send-launch.txt' )\n\n" + "─".repeat(80)
       + "\n Accessing workspace:\n\n /home/user";
