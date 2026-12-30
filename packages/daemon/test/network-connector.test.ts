@@ -4761,6 +4761,44 @@ describe("network connector", () => {
       expect([later.show, later.list, later.seat]).toEqual([undefined, undefined, undefined]);
     });
 
+    it("a request closed here while the hub was answering 'can't reach' never says it waits, and settles as closed (CodeRabbit)", async () => {
+      const b = bind();
+      const contact = `outside:lnk${"c5".repeat(13)}`;
+      hub.seats.set(contact, "con_outside-contact");
+      const paused = "This network is catching up. Nothing new was sent.";
+      const receipt = (id: string) => db.prepare("SELECT settled_at, outcome, remote_wait FROM network_requests WHERE local_qitem_id = ?").get(id) as { settled_at: string | null; outcome: string | null; remote_wait: string | null };
+      // The seat's own send: canceled while its create is on its way, then the hub's answer is that it can't reach the contact.
+      const sendId = networkHubRequestId(b, "req-out-cancel-send");
+      hub.refuseCreate = (input) => input.qitemId === sendId ? new HubError("unavailable", paused, "outside_unavailable") : null;
+      hub.duringCreate = async (id) => { if (id === sendId) repo.update({ qitemId: "req-out-cancel-send", actorSession: b.localSession, state: "done", closureReason: "canceled" }); };
+      const sent = await send(b.id, "req-out-cancel-send", "Draft the launch post", contact);
+      hub.duringCreate = null;
+      const afterSend = await reads("req-out-cancel-send", sent.continuationQitemId!);
+      // Red before: the closed request's history said it waits and is tried again, and its reads showed that wait.
+      expect(afterSend.notes).toEqual([]);
+      expect([afterSend.show, afterSend.list]).toEqual([undefined, undefined]);
+      expect(receipt("req-out-cancel-send")).toMatchObject({ outcome: "local_closed", remote_wait: null });
+      expect(receipt("req-out-cancel-send").settled_at).not.toBeNull();
+      // The connector's pass: the same, for a request it was retrying.
+      const passId = networkHubRequestId(b, "req-out-cancel-pass");
+      hub.refuseCreate = (input) => input.qitemId === passId ? new HubError("unavailable", "The hub couldn't be reached: socket hang up") : null;
+      const first = await send(b.id, "req-out-cancel-pass", "Draft the launch post", contact);
+      expect(first.state).toBe("unknown");
+      hub.refuseCreate = (input) => input.qitemId === passId ? new HubError("unavailable", paused, "outside_unavailable") : null;
+      hub.duringCreate = async (id) => { if (id === passId) repo.update({ qitemId: "req-out-cancel-pass", actorSession: b.localSession, state: "done", closureReason: "canceled" }); };
+      await pass(b.id);
+      hub.duringCreate = null;
+      hub.refuseCreate = null;
+      const afterPass = await reads("req-out-cancel-pass", first.continuationQitemId!);
+      expect(afterPass.notes).toEqual([]);
+      expect([afterPass.show, afterPass.list]).toEqual([undefined, undefined]);
+      expect(receipt("req-out-cancel-pass")).toMatchObject({ outcome: "local_closed", remote_wait: null });
+      // Neither is tried again.
+      const creates = hub.creates;
+      await pass(b.id);
+      expect(hub.creates).toBe(creates);
+    });
+
     // A request to the seat's own person, askPerson (a Studio's Approve asks this way): no peer and no team lookup; its
     // questions and tags go with the create and with every retry of it, and the hub's answer closes it here like any request.
     it("askPerson carries its questions and tags to the hub, with no destination, on its create and on the connector's retry", async () => {

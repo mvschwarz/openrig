@@ -445,6 +445,19 @@ function namesParty(fields: Record<string, unknown>): boolean {
 
 /** An outside contact's wait as an external caller reads it: the fact, without the contact or the hub's words. */
 const OUTSIDE_UNAVAILABLE_WAIT = "The hub can't reach this request's outside contact just now, so nothing was sent. It's tried again under the same id.";
+const OUTSIDE_WAIT_OVER = "The wait for this request's outside contact is over: the hub has the request now, and its answer comes back here.";
+/** An outside contact's address (`outside:lnk…`), wherever a note names one. */
+const OUTSIDE_ADDRESS = /outside:[A-Za-z0-9._-]+/g;
+/** A transition note as an external caller reads it. The daemon's own notes on a wait for an outside contact (noteOutsideWait and
+ *  endOutsideWait, network-requests.ts) name the contact and can carry the hub's words, so each reads as its fact; the local history
+ *  keeps them whole. Any other note keeps its words, with no outside contact's address. */
+function externalNote(note: string, fields: Record<string, unknown>, names: (seat: string) => boolean): string {
+  if (fields.actorSession === "daemon@kernel") {
+    if (note.startsWith("The hub can't reach the outside contact ")) return OUTSIDE_UNAVAILABLE_WAIT;
+    if (/^The wait for \S+ is over: /.test(note)) return OUTSIDE_WAIT_OVER;
+  }
+  return maskNote(note, fields.qitemId, names).replace(OUTSIDE_ADDRESS, "(an outside contact)");
+}
 
 /** What a hidden closure target's note says instead: the fact, without the party. */
 const OUT_OF_SCOPE_NOTE: Readonly<Record<string, string>> = {
@@ -471,7 +484,7 @@ function projectForExternal<T>(row: T, view: ExternalView): T {
   if (!row || typeof row !== "object" || Array.isArray(row)) return row;
   const { shows, names } = view;
   const fields = { ...(row as Record<string, unknown>) };
-  if (typeof fields.transitionNote === "string") fields.transitionNote = maskNote(fields.transitionNote, fields.qitemId, names);
+  if (typeof fields.transitionNote === "string") fields.transitionNote = externalNote(fields.transitionNote, fields, names);
   // The daemon clips previews before this projection. Keep only counts and timestamps here.
   if ("notesSinceClaim" in fields) {
     const notes = structured(fields.notesSinceClaim);

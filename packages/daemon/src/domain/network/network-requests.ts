@@ -1091,13 +1091,25 @@ function noteError(deps: NetworkRequestDeps, receipt: RequestRow, message: strin
  *  says it once when it starts and once when it ends. It holds only while the hub doesn't have the request: each decision
  *  reads the request as it is now, never a copy from before an await, so an attempt answered after another one landed
  *  never says it waits. */
-const outsideWait = (receipt: Pick<RequestRow, "peer">, error: HubError): string =>
+export const outsideWait = (receipt: { peer: string }, error: { message: string }): string =>
   `The hub can't reach the outside contact ${receipt.peer} just now, so nothing was sent. This request waits and is tried again under the same id (${error.message}).`;
+/** The wait's end, in the request's history. Both notes name the contact and can carry the hub's words: an external caller's read
+ *  (packages/cli/src/mcp-server.ts) shows each in fixed words instead. */
+export const outsideWaitOver = (receipt: { peer: string; hub_qitem_id: string }): string =>
+  `The wait for ${receipt.peer} is over: this request is on the hub as hub item ${receipt.hub_qitem_id}, and its answer comes back here.`;
 const storedWait = (value: string | null | undefined): NetworkWait | null => {
   try { return JSON.parse(value ?? "null") as NetworkWait | null; } catch { return null; }
 };
 function noteOutsideWait(deps: NetworkRequestDeps, receipt: RequestRow, error: HubError, now: () => Date): void {
   if (!Object.hasOwn(receipt, "remote_wait")) return; // Older minimal databases have no requester-question schema.
+  // Closed here while the hub was answering (a cancel during the create's await): it won't be tried again, so it doesn't wait. It
+  // settles as reconciliation settles one closed here, and its history says nothing about waiting. Read now, after the await.
+  const local = deps.queueRepo.getById(receipt.local_qitem_id);
+  if (!local || LOCAL_CLOSED.has(local.state)) {
+    const open = deps.db.prepare("SELECT 1 FROM network_requests WHERE local_qitem_id = ? AND settled_at IS NULL AND hub_created_at IS NULL").get(receipt.local_qitem_id);
+    if (open) settle(deps, receipt, local ? "local_closed" : "unknown", now, local ? null : "The local item is gone, so the answer has nowhere to land.");
+    return;
+  }
   const message = outsideWait(receipt, error);
   // Settled, or on the hub already (another attempt got there first): it doesn't wait.
   const current = deps.db.prepare("SELECT remote_wait FROM network_requests WHERE local_qitem_id = ? AND settled_at IS NULL AND hub_created_at IS NULL")
@@ -1120,7 +1132,7 @@ function endOutsideWait(deps: NetworkRequestDeps, receipt: RequestRow, now: () =
   const current = deps.db.prepare("SELECT remote_wait FROM network_requests WHERE local_qitem_id = ?").get(receipt.local_qitem_id) as { remote_wait: string | null } | undefined;
   if (storedWait(current?.remote_wait)?.kind !== "outside-unavailable") return;
   if (!writeLocal(deps, receipt, now, () => deps.queueRepo.update({ qitemId: receipt.local_qitem_id, actorSession: OPENRIG_SENDER,
-    transitionNote: `The wait for ${receipt.peer} is over: this request is on the hub as hub item ${receipt.hub_qitem_id}, and its answer comes back here.` }))) return;
+    transitionNote: outsideWaitOver(receipt) }))) return;
   deps.db.prepare("UPDATE network_requests SET remote_wait = NULL WHERE local_qitem_id = ?").run(receipt.local_qitem_id);
   receipt.remote_wait = null;
 }
