@@ -83,7 +83,7 @@ import { blankShellArgv } from "./login-shell.js";
 import { findLiveHerdrWorkspace, fixedSizeWorkspaceNote, type LiveWorkspaceReaders, type LiveWorkspaceSearch } from "./herdr-live-workspace.js";
 import { shellQuote } from "../../adapters/shell-quote.js";
 import { sameIdSet } from "./rig-viewer-records.js";
-import { buildTileGrid, planTileLabels, type TileGrid, type TileNodes } from "./tile-layout.js";
+import { buildTileGrid, KERNEL_ROLE_LABELS, KERNEL_SPACE_LABEL, planTileLabels, type TileGrid, type TileNodes } from "./tile-layout.js";
 
 /** Sentinel host for herdr-surface degrades (a pane herdr itself failed to render). */
 const HERDR_SURFACE_HOST = "herdr";
@@ -665,15 +665,23 @@ export class HerdrAdapter implements TerminalProvider {
     try { if (!(await this.transport.probe()).alive) return { focused: false }; } catch { return { focused: false }; }
     let list: unknown;
     try { list = (await this.transport.request("workspace.list", {}))["workspaces"]; } catch { return { focused: false }; }
-    const copy = new RegExp(`^${rigName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(\\d+\\)$`);
-    const ours = (label: string) => label === rigName || copy.test(label) || label.startsWith(`seat:${rigId}/`) || label.startsWith(`seat:${rigName}/`);
+    const copyOf = (name: string) => new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(\\d+\\)$`);
+    const copy = copyOf(rigName), kernelCopy = copyOf(KERNEL_SPACE_LABEL);
+    // The kernel's default space (`rig terminal open saved:kernel`) shows its seats too, under their role names.
+    const kernelSpace = (label: string) => rigName === "kernel" && (label === KERNEL_SPACE_LABEL || kernelCopy.test(label));
+    const ours = (label: string) => label === rigName || copy.test(label) || label.startsWith(`seat:${rigId}/`) || label.startsWith(`seat:${rigName}/`) || kernelSpace(label);
     const spaces = (Array.isArray(list) ? list : []).filter((w): w is Record<string, unknown> => !!w && typeof w === "object"
       && typeof (w as Record<string, unknown>)["workspace_id"] === "string" && typeof (w as Record<string, unknown>)["label"] === "string"
       && ours((w as Record<string, unknown>)["label"] as string));
     // Its rig's space first (where its teammates are), then the agent's own.
     spaces.sort((x, y) => Number(String(x["label"]).startsWith("seat:")) - Number(String(y["label"]).startsWith("seat:")));
+    // In the agent's own space only it can be there, so its teammates' names can't make its pane ambiguous.
+    const alone: ComposedView = { ...view, pages: view.pages.map((page) => page.filter((p) => p.seat === seat)).filter((page) => page.length > 0) };
+    const byRole: ComposedView = { ...view, pages: view.pages.map((page) => page.map((p) => ({ ...p, label: KERNEL_ROLE_LABELS[p.label] ?? p.label }))) };
     for (const w of spaces) {
-      if (await focusSeatPane(this.transport, w["workspace_id"] as string, view, seat, [])) return { focused: true };
+      const label = w["label"] as string;
+      const seen = label.startsWith("seat:") ? alone : kernelSpace(label) ? byRole : view;
+      if (await focusSeatPane(this.transport, w["workspace_id"] as string, seen, seat, [])) return { focused: true };
     }
     return { focused: false };
   }

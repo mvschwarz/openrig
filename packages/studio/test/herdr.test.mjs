@@ -176,19 +176,27 @@ test("one rig: { rig } opens view rig:<id> through Core's open with the terminal
   assert.ok(!off.seen.some((x) => x.url === "/api/terminal/open"));
 });
 
-test("an agent's button: { rig, seat } asks Core for that agent alone (its pane focused where it's open, else it alone), and says whether it focused; a seat that isn't a session name is left out", async (t) => {
+test("an agent's button: { rig, seat } asks Core for that agent alone (its pane focused where it's open, else it alone), and says whether it focused; a seat that isn't a session name is refused, never widened to the rig", async (t) => {
   const w = await desk(t, { strict: true });
   const r = await w.open({}, JSON.stringify({ rig: "research", seat: "a@research" }));
   assert.deepEqual(r.body, { ok: true, opened: 3, absent: 1, focused: true });
   const opens = () => w.seen.filter((x) => x.url === "/api/terminal/open").map((x) => JSON.parse(x.body));
   assert.deepEqual(opens()[0], { provider: "herdr", view: "rig:rig-02", reuseLive: true, focusSeat: "a@research", alone: true });
   assert.deepEqual((await w.open({}, JSON.stringify({ rig: "research", seat: "b@team" }))).body, { ok: true, opened: 3, absent: 1, focused: false });
-  // Not a seat's session name (<name>@<rig>, the same check as every agent route): left out.
-  const bad = await w.open({}, JSON.stringify({ rig: "research", seat: "a b;rm" }));
-  assert.deepEqual(bad.body, { ok: true, opened: 3, absent: 1 }, "the rig still opens");
-  assert.deepEqual(opens()[2], { provider: "herdr", view: "rig:rig-02", reuseLive: true });
-  await w.open({}, JSON.stringify({ rig: "research", seat: "a" }));
-  assert.deepEqual(opens()[3], { provider: "herdr", view: "rig:rig-02", reuseLive: true }, "a bare name isn't a session name");
+  // Not a seat's session name (<name>@<rig>, the same check as every agent route): refused, and nothing opens.
+  for (const seat of ["a b;rm", "a", ""]) {
+    const bad = await w.open({}, JSON.stringify({ rig: "research", seat }));
+    assert.equal(bad.status, 400, JSON.stringify(seat));
+    assert.equal(bad.body.ok, false);
+  }
+  assert.equal(opens().length, 2, "a refused seat opens nothing, not the whole rig");
+  // Core's longest seat name (a 40-character pod, a dash, a 40-character member) is still one agent.
+  const longest = `${"p".repeat(40)}-${"m".repeat(40)}@research`;
+  await w.open({}, JSON.stringify({ rig: "research", seat: longest }));
+  assert.deepEqual(opens()[2], { provider: "herdr", view: "rig:rig-02", reuseLive: true, focusSeat: longest, alone: true });
+  // No seat: the whole rig (Everything's group action).
+  await w.open({}, JSON.stringify({ rig: "research" }));
+  assert.deepEqual(opens()[3], { provider: "herdr", view: "rig:rig-02", reuseLive: true });
 });
 
 test("open-all: Core's failure is passed on as its reason; a partial open counts the absent", async (t) => {

@@ -3093,7 +3093,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // - the agent listener (loopback), with a session cookie set by a single-use link that only the local socket mints.
   // An agent reaches only the apps' own paths (SDK_PATH, forwarded with the agent claim) and, over the local socket, the link mint. The
   // ingress listener never reads the agent header or the agent cookie.
-  const AGENT_SEAT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}@[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+  // Core's longest seat name: a 40-character pod, a dash and a 40-character member (81) before the @.
+  const AGENT_SEAT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}@[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
   const AGENT_LINK_MS = 60_000, AGENT_SESSION_MS = 30 * 60_000, AGENT_COOKIE = "studio_agent";
   const liveSeats = new Map(), agentLinks = new Map(), agentSessions = new Map();
   const sweep = (m) => { const t = now(); for (const [k, v] of m) if (v.until <= t) m.delete(k); };
@@ -3736,8 +3737,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const ps = await daemon("/api/ps");
           const rig = (Array.isArray(ps.body) ? ps.body : []).find((e) => e && (e.rigName ?? e.name) === one && typeof e.rigId === "string" && e.rigId);
           if (!rig) return json(res, ps.status === 200 ? 404 : 503, { ok: false, why: ps.status === 200 ? "That isn't a rig on this machine." : "This machine's rigs couldn't be read just now." });
-          // A seat is a session name; anything else is left out, and the rig still opens.
-          const focusSeat = seat !== null && AGENT_SEAT.test(seat) ? seat : null;
+          // A seat is a session name. One that isn't is refused, never widened to the whole rig; no seat opens the rig.
+          if (seat !== null && !AGENT_SEAT.test(seat)) return json(res, 400, { ok: false, why: "That isn't an agent on this machine." });
+          const focusSeat = seat;
           const v = await daemonPost("/api/terminal/open", { provider: "herdr", view: `rig:${rig.rigId}`, reuseLive: true, ...(focusSeat ? { focusSeat, alone: true } : {}) }, 30000);
           if (v.status !== 200 || v.body?.ok !== true) return json(res, 200, { ok: false, why: String(v.body?.error ?? v.body?.code ?? "Core didn't answer").replace(/[\x00-\x1f]/g, " ").slice(0, 200) });
           return json(res, 200, { ok: true, opened: Array.isArray(v.body.opened) ? v.body.opened.length : 0, absent: Array.isArray(v.body.absent) ? v.body.absent.length : 0,

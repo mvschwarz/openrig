@@ -5,7 +5,7 @@ import place, { frameFor } from "/web/places/agents/index.mjs";
 import { FONT_MIN, FONT_READABLE } from "/web/places/agents/term-fit.mjs";
 
 const ID = "builder@team";
-const H = { geometry: { cols: 132, rows: 40 }, size: null, herdr: null, team: null, stream: [], sent: [], openAll: { ok: true, opened: 2, absent: 0 }, posts: [] };
+const H = { geometry: { cols: 132, rows: 40 }, size: null, herdr: null, team: null, stream: [], sent: [], openAll: { ok: true, opened: 2, absent: 0 }, posts: [], bodies: [] };
 const store = new Map();
 // A fresh ctx per scenario: herdrWhere (agent-page.mjs) keeps its Herdr read per ctx for a minute, and each opening must see
 // the scenario's own answer, not the opening before it.
@@ -17,7 +17,7 @@ const makeCtx = () => {
     go: (to) => ctx.went.push(to), refreshSidebar: async () => {}, live: () => {},
     store: { get: (k, d) => (store.has(k) ? store.get(k) : d), set: (k, v) => store.set(k, v) },
     api: async (path, o = {}) => {
-      if (path === "/api/studio/terminal/open-all" && o.method === "POST") { H.posts.push(path); return H.openAll; }
+      if (path === "/api/studio/terminal/open-all" && o.method === "POST") { H.posts.push(path); H.bodies.push(o.body); return H.openAll; }
       if (path === "/api/studio/terminal/herdr") return { herdr: H.herdr, ...(H.herdr ? { installed: true, running: true, app: true } : {}) };   // the real Herdr installed and running, its app here   // the button's data source, its own endpoint
       if (path === "/api/studio/agents") return { ok: true, canSend: true, agents: [{ id: ID, name: "builder", rig: "team", app: "claude-code", state: "running", pod: "dev",
         capabilities: { conversation: true, terminal: true, work: true } }] };
@@ -169,9 +169,10 @@ window.harness.run = async () => {
   check("on this computer: one Open in menu on the page, Terminal and Herdr on the machine, each with its hint (no new tab)", !!herdrButton() && !main().querySelector('a[href="/team/"]')
     && !!menu()?.querySelector("summary")?.textContent.startsWith("Open in") && menu()?.querySelector("[data-open-terminal]")?.getAttribute("aria-current") === "page" && main().querySelectorAll("[data-open-in]").length === 1
     && herdrButton().textContent.startsWith("Herdr on harness") && herdrButton().textContent.includes("in its own space"), menu()?.textContent);
-  H.posts = []; H.openAll = { ok: true, opened: 1, absent: 0 };
+  H.posts = []; H.bodies = []; H.openAll = { ok: true, opened: 1, absent: 0 };
   const said1 = await clickAndRead();
   check("it opens this agent alone and says where", /^Opened .+ in Herdr on harness, in its own space\.$/.test(said1) && H.posts.length === 1, said1);
+  check("it asks for this agent in its rig, not the whole rig", JSON.stringify(H.bodies[0]) === JSON.stringify({ rig: "team", seat: ID }), JSON.stringify(H.bodies));
   await open({ herdr: "desktop" }); await until(herdrButton, 2000); H.openAll = { ok: true, opened: 1, absent: 0, focused: true };
   const said2 = await clickAndRead();
   check("already open in Herdr: its pane is in front, and said", /^.+ was already open in Herdr on harness\. It's in front now\.$/.test(said2), said2);

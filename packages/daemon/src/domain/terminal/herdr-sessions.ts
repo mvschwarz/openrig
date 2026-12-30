@@ -33,7 +33,8 @@ export function createHerdrProviders(env: NodeJS.ProcessEnv = process.env, input
     liveWorkspace: { herdr: createHerdrViewerRun(endpoint, env), exec: (file, args) => execArgvCommand([file, ...args]) },
     newLaunchToken: () => `l${++launch}-${randomUUID().slice(0, 8)}`,
     // Tiles' attach scripts for Herdr's restart command, beside Rex's (run/rex-tiles).
-    tileScriptDir: path.join(getOpenRigHome(), "run", "herdr-tiles"),
+    // Absolute, so the saved restart command finds the same file from whatever folder Herdr restores the pane in.
+    tileScriptDir: path.resolve(getOpenRigHome(), "run", "herdr-tiles"),
   }); };
   const sessions = new Map<string, HerdrAdapter>();
   return {

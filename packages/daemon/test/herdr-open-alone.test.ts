@@ -135,3 +135,59 @@ describe("a rig's Open in Herdr", () => {
     expect(h.workspaces.map((w) => w.label)).toEqual([RIG]);
   });
 });
+
+describe("an agent's own Open in Herdr: the edges", () => {
+  it("a preview's plan that no longer matches is refused before anything is focused or opened", async () => {
+    const h = fakeHerdr([{ label: RIG, panes: rows.map((r) => r.logicalId) }]);
+    const res = await service(h.transport).openView({ provider: "herdr", view: `rig:${RIG}`, focusSeat: "build-a3@team", alone: true, expectedPlan: "stale" });
+    expect(res).toMatchObject({ ok: false, code: "preview_changed" });
+    expect(h.requests).toEqual([]);
+  });
+
+  it("two rigs with one name: the rig asked for by id is the one opened", async () => {
+    const h = fakeHerdr();
+    const svc = service(h.transport);
+    // An earlier, empty rig shares the name; name lookup would find it first.
+    (svc as any).deps.listRigs = async () => [{ id: "01EMPTY", name: RIG }, { id: "01NEW", name: RIG }];
+    (svc as any).deps.listRigSeats = (r: string) => (r === "01NEW" ? rows : r === "01EMPTY" ? [] : null);
+    const res = await svc.openView({ provider: "herdr", view: "rig:01NEW", focusSeat: "check-a2@team", alone: true });
+    expect(res).toMatchObject({ ok: true, opened: ["check-a2@team"] });
+    expect(h.workspaces.map((w) => w.label)).toEqual([`seat:${RIG}/check.a2`]);
+  });
+
+  it("its own space, beside a teammate whose name starts with its own: still found there", async () => {
+    const pair = [
+      { canonicalSessionName: "dev-impl@team", attachmentType: "tmux" as const, tmuxSession: "dev-impl@team", rigName: RIG, logicalId: "dev.impl" },
+      { canonicalSessionName: "dev-impl2@team", attachmentType: "tmux" as const, tmuxSession: "dev-impl2@team", rigName: RIG, logicalId: "dev.impl2" },
+    ];
+    const h = fakeHerdr([{ label: `seat:${RIG}/dev.impl`, panes: ["dev.impl"] }]);
+    const svc = service(h.transport);
+    (svc as any).deps.listRigSeats = (r: string) => (r === RIG ? pair : null);
+    const res = await svc.openView({ provider: "herdr", view: `rig:${RIG}`, focusSeat: "dev-impl@team", alone: true });
+    expect(res).toMatchObject({ ok: true, focusedSeat: "dev-impl@team" });
+    expect(methods(h.requests)).not.toContain("workspace.create");
+  });
+
+  it("the kernel's default space (its role names): the Advisor is found there", async () => {
+    const kernel = [["operator.agent", "operator-agent@kernel"], ["operator.human", "operator-human@kernel"], ["advisor.lead", "advisor-lead@kernel"]]
+      .map(([logicalId, s]) => ({ canonicalSessionName: s!, attachmentType: "tmux" as const, tmuxSession: s!, rigName: "kernel", logicalId: logicalId! }));
+    const h = fakeHerdr([{ label: "openrig kernel", panes: ["operator", "dashboard", "advisor"] }]);
+    const svc = service(h.transport);
+    (svc as any).deps.listRigSeats = (r: string) => (r === "kernel" ? kernel : null);
+    (svc as any).deps.listRigNames = () => ["kernel"];
+    const res = await svc.openView({ provider: "herdr", view: "rig:kernel", focusSeat: "advisor-lead@kernel", alone: true });
+    expect(res).toMatchObject({ ok: true, focusedSeat: "advisor-lead@kernel" });
+    const focus = h.requests.filter((r) => r.method === "pane.focus");
+    expect(h.panes.find((p) => p.pane_id === focus[0]!.params["pane_id"])).toMatchObject({ label: "advisor" });
+    expect(methods(h.requests)).not.toContain("workspace.create");
+  });
+
+  it("an open that reuses a space already showing it keeps the focus it found", async () => {
+    const h = fakeHerdr();
+    const svc = service(h.transport);
+    const herdr = (svc as any).deps.resolveProvider("herdr") as HerdrAdapter;
+    herdr.openViewTracked = async () => ({ result: { provider: "herdr", ok: true, opened: ["check-a2@team"], absent: [], degraded: [], pages: 1, reusedWorkspace: true, focusedSeat: "check-a2@team" } });
+    const res = await svc.openView({ provider: "herdr", view: `rig:${RIG}`, focusSeat: "check-a2@team", alone: true });
+    expect(res).toMatchObject({ ok: true, focusedSeat: "check-a2@team" });
+  });
+});

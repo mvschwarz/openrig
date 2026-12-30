@@ -389,8 +389,8 @@ async function readTmuxInventory(runTmux: (args: string[]) => Promise<string>): 
   return byId;
 }
 
-/** The default kernel view's space name in a terminal multiplexer such as Herdr. */
-export const KERNEL_SPACE_LABEL = "openrig kernel";
+import { KERNEL_SPACE_LABEL, KERNEL_ROLE_LABELS } from "./tile-layout.js";
+export { KERNEL_SPACE_LABEL } from "./tile-layout.js";
 
 type ResolvedView = { id: string; rigName?: string; rigViewer?: boolean; members: ViewMemberInput[]; kernelLayout?: string; columns?: number; panesPerPage?: number; task?: TaskMembership } | { code: string; error: string };
 type ComposedTerminalView = ComposedView & { kernelLayout?: string };
@@ -534,6 +534,10 @@ export class TerminalService {
     if ("code" in composed) return errorResult(providerName, composed.code, composed.error);
     const { composed: composedView, rigViewer } = composed;
     if (req.alone && req.focusSeat && composedView.id.startsWith("rig:") && provider instanceof HerdrAdapter) {
+      // A preview's plan is the rig's: checked here as on every open, before anything is focused or opened.
+      if (req.expectedPlan !== undefined && req.expectedPlan !== this.planId(providerName, composedView, session)) {
+        return errorResult(providerName, "preview_changed", "View membership, layout or provider session changed. Refresh the preview before Open; nothing was launched.");
+      }
       const seat = req.focusSeat;
       if ((await provider.focusSeatAnywhere(composedView, seat)).focused) {
         return { provider: providerName, ok: true, opened: [seat], absent: [], degraded: [], pages: 0, focusedSeat: seat, notes: [`${seat} was already open in Herdr, so its pane is focused.`] };
@@ -541,10 +545,11 @@ export class TerminalService {
       const rigId = composedView.id.slice("rig:".length);
       const logicalId = ((await this.deps.listRigSeats(rigId)) ?? []).find((row) => row.canonicalSessionName === seat)?.logicalId;
       if (!logicalId) return errorResult(providerName, "seat_not_found", `${seat} isn't an agent in this rig, so nothing was opened.`);
-      // The space is named by the rig's name, as a person knows it (Herdr's sidebar shows the start of the label); the id only without one.
-      const opened = await this.openView({ ...req, alone: false, expectedPlan: undefined, view: `seat:${composedView.rigName ?? rigId}/${logicalId}` });
-      // Opened just now, so not "already open": landing on its pane after the open isn't the focus a caller reads as found.
-      if (opened.ok) delete opened.focusedSeat;
+      // By the rig's id, the one rig asked for (names can repeat); its space still reads with the rig's name (planTileLabels).
+      const opened = await this.openView({ ...req, alone: false, expectedPlan: undefined, view: `seat:${rigId}/${logicalId}` });
+      // Opened just now, so not "already open": landing on its pane after a new open isn't the focus a caller reads as found.
+      // A reused space was already showing it, so a focus there stands.
+      if (opened.ok && !opened.reusedWorkspace) delete opened.focusedSeat;
       return opened;
     }
     await this.viewerMappings(provider, composedView);
@@ -1229,11 +1234,13 @@ export class TerminalService {
       }
       const rigArg = rest.slice(0, slash);
       const logicalId = rest.slice(slash + 1);
-      const rows = ((await this.deps.listRigSeats(rigArg)) ?? []).filter((row) => row.logicalId === logicalId);
+      // The rig by its id first (names can repeat), then a name; its name labels the agent's own space.
+      const identity = await this.resolveRigIdentity(rigArg);
+      const rows = ((await this.deps.listRigSeats(identity?.id ?? rigArg)) ?? []).filter((row) => row.logicalId === logicalId);
       if (rows.length === 0) {
         return { code: "view_not_found", error: `unknown seat '${logicalId}' in rig '${rigArg}'` };
       }
-      return { id: view, members: deriveViewMembers(rows, { readOnly: false }) };
+      return { id: view, ...(identity ? { rigName: identity.name } : {}), members: deriveViewMembers(rows, { readOnly: false }) };
     }
 
     // 3. a rig — either the bare name (the common case: `rig terminal open acme`)
@@ -1277,7 +1284,7 @@ export class TerminalService {
     const kernelLayout = runtimesKnown ? (singleRuntime ? "single-runtime" : "dual-runtime") : "runtime layout unverified; TUI, advisor and operator";
     // One full-width conversation per page; the operator is the first populated page when ready.
     // Panes and tabs are named for what the person sees there, not by logical id.
-    const roles: Array<[string, string]> = [["operator.agent", "operator"], ["operator.human", "dashboard"], ["advisor.lead", "advisor"]];
+    const roles = Object.entries(KERNEL_ROLE_LABELS);
     const members = roles.map(([logicalId, label]) => {
       const row = rows.find(row => row.logicalId === logicalId);
       const bound = row && deriveViewMembers([row])[0];
