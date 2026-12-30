@@ -18,14 +18,14 @@ import { homedir } from "node:os";
 import { randomUUID, createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { stripVTControlCharacters as stripVT } from "node:util";
 import { pathToFileURL, fileURLToPath } from "node:url";
-import { resolveFileReference } from "./file-reference.mjs";
+import { resolveFileReference, referenceKind } from "./file-reference.mjs";
 import { HOST_ID as MACHINE_ID, machineRootOf } from "./places/machinefiles.mjs";   // a paired machine's id and shared-folder id: one rule
 import { splitRosterName, listedName } from "../web/places/agents/names.mjs";
 import { shownAddress } from "../web/places/agents/address.mjs";
 import { isNotSignedInBanner } from "../web/places/agents/signin-banner.mjs";
 import { displaySummary } from "./places/lib/items.mjs";
 import { inlinePage, INLINE_FILE_MAX, INLINE_PAGE_MAX } from "./places/lib/inline-page.mjs";
-import { workBookkeeping } from "./places/lib/housekeeping.mjs";
+import { workBookkeeping, conversationNotice } from "./places/lib/housekeeping.mjs";
 import { studioReach, serveReach, REACH_PATH } from "./studio-reach.mjs";
 import { pressDuties, coreRoster } from "./press-duties.mjs";
 import { startNotify, promptsOf, loadMirrored } from "./places/needs-notify.mjs";
@@ -39,6 +39,7 @@ import { GROUPS } from "../web/kit/topology.mjs";   // the five groups a network
 import { seatKnowledge, seatFile, filesRefOf } from "./places/lib/seatknow.mjs";
 import { seatCwdOf, storeFor } from "./places/lib/context.mjs";
 import { publishStreams } from "./places/lib/press-streams.mjs";   // at start: the workstreams' copy in this Studio's own Press, for a Studio showing it from another machine
+import { mergeBoard } from "../web/places/apps/annotations-host.mjs";
 import machinesPlace, { startupOf, agentOf, contextPendingOf, usageLimitOf } from "./places/machines.mjs";
 import { ANSWER_HERE } from "./places/machinetalk.mjs";   // the line this Studio adds to a Talk send to another machine (deliveredBlocks)
 import { conditionsOf, createConditionHistory, machineRead } from "./places/recovery.mjs";
@@ -645,6 +646,10 @@ export function appReadme(cfg, id, { readFile = (f) => fs.readFileSync(f), stat 
   }
   return { ok: false, code: "none" };
 }
+/** The shell contract's two frame rules an app may declare (shell-protocol.md, "Surface lifecycle"): unmountOnBlur (its frame goes when
+ *  another app is shown, and starts again on return) and popout (it opens in a new tab, never in a frame). Read from its manifest row,
+ *  at the top or under "surface"; only a true is passed on. */
+export const frameRules = (m) => Object.fromEntries(["unmountOnBlur", "popout"].filter((k) => m?.[k] === true || m?.surface?.[k] === true).map((k) => [k, true]));
 export function registeredApps(cfg, readFile = (f) => fs.readFileSync(f, "utf8")) {
   if (!cfg.studioDir) return null;
   const j = (f) => { try { return JSON.parse(readFile(f)); } catch { return null; } };
@@ -713,7 +718,7 @@ export function registeredApps(cfg, readFile = (f) => fs.readFileSync(f, "utf8")
     // The team made it: installed under <studioDir>/extensions/apps (where a lead's install-app puts its apps) or one of the team's mounted
     // extensions, and not a shipped built-in the profile keeps. Shipped surfaces carry no field.
     const made = (fromExtension || team.has(id)) && !(shipped.has(id) && kept.has(id) && !fromExtension);
-    out.push({ id: String(id), name: String(m?.name ?? id), sub: String(m?.summary ?? ""), folder: String(m?.category ?? ""), ...(cfg.sdkRuntime && surface ? { frame: surface } : {}), ...(m ? {} : { sub: "Its description couldn't be read" }), ...appMark(m), ...(made ? { made: true } : {}), ...(readmeNameOf(m) ? { readme: true } : {}) });
+    out.push({ id: String(id), name: String(m?.name ?? id), sub: String(m?.summary ?? ""), folder: String(m?.category ?? ""), ...(cfg.sdkRuntime && surface ? { frame: surface } : {}), ...(m ? {} : { sub: "Its description couldn't be read" }), ...appMark(m), ...(made ? { made: true } : {}), ...(readmeNameOf(m) ? { readme: true } : {}), ...frameRules(m) });
   }
   return out;
 }
@@ -1331,13 +1336,19 @@ export function deliveredBlocks(text, { person = null } = {}) {
     // The whole body must be Core's nudge (never a relayed one: a network hub's prefix is someone else's words), and its original stays.
     const nudge = openrig && !q ? nudgeLine(body) : null;
     if (nudge) { out.push({ sender: "OpenRig", handoff: false, summary: nudge, event: true, original: m[0].replace(/^\n/, "") }); continue; }
-    out.push({ sender: openrig ? "OpenRig" : seat[1], ...(openrig ? {} : { address: m[1].trim() }), handoff: !!q, summary: summary.slice(0, 200), original: m[0].replace(/^\n/, "") });
+    // A hand-off keeps its row's id, so the host can tell OpenRig's notices to the agent from work by the row itself (markNotices).
+    // envelopeFrom: the envelope's exact From, for markNotices (only Core's own daemon@kernel wake can mark a notice).
+    // Only a body that is exactly Core's nudge (queue-nudge-text.ts: one line, nothing after the Summary) can be a notice's wake.
+    const exact = !!q && !body.slice(q[0].length).trim();
+    out.push({ sender: openrig ? "OpenRig" : seat[1], ...(openrig ? {} : { address: m[1].trim() }), handoff: !!q, ...(q ? { qitemId: q[1], ...(exact ? { envelopeFrom: m[1].trim() } : {}) } : {}), summary: summary.slice(0, 200), original: m[0].replace(/^\n/, "") });
   }
   if (!found) return null;
   textPart(t.slice(at));
   return out;
 }
 
+/** markNotices' bounds: rows read per conversation read, each read's time, and ids remembered. */
+const NOTICE_READS = 20, NOTICE_READ_MS = 2000, NOTICE_CACHE = 2000, NOTICE_UNMARKED_MS = 60_000;
 /** Live's viewer read: at most this long, so the open requests never wait on a slow people read. */
 const LIVE_VIEWER_MS = 2_000;
 /** p, or fallback once ms pass (p goes on; a rejection is the fallback). */
@@ -2294,7 +2305,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // Core's own code (its read and its host read-through keep it: session_not_for_node, record_gone, record_unreadable, ...), so the
     // page can tell a definite refusal from one worth a Try again. Only a short known-shaped word, never free text.
     : code !== 200 ? { ok: false, why: c?.reason ?? "This agent's earlier session couldn't be read.", ...(typeof c?.error === "string" && /^[a-z_]{1,40}$/.test(c.error) ? { error: c.error } : {}) }
-    : { ok: true, windowed: c.windowed === true, messages: chatMessages(c.messages) });
+    : { ok: true, windowed: c.windowed === true, messages: markKnown(chatMessages(c.messages)) });
   const pairedSeat = async (id, seat) => {
     const mp = await placeFor("machines");
     return typeof mp?.terminalSeat === "function" ? mp.terminalSeat(daemon, id, seat) : { ok: false, status: 404 };
@@ -2668,7 +2679,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       if (!(r?.status === 200 && Array.isArray(r.body))) throw new Error("queue unreadable");   // unknown, never "nothing open"
       // A roster receipt records the team, and a network's standing instructions are the seat's to read: neither is work left
       // for a stopped agent. Use Work's exact Core markers.
-      const row = r.body.find((x) => typeof x?.qitemId === "string" && !["team-notice", "network-instructions"].includes(workBookkeeping(x) ?? ""));
+      const row = r.body.find((x) => typeof x?.qitemId === "string" && !["team-notice", "network-instructions", "kit-notice"].includes(workBookkeeping(x) ?? ""));
       if (row) return { id: row.qitemId, title: displaySummary(row) || "an item in Work" };
     }
     return null;
@@ -2774,6 +2785,81 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // box-chat marks a person's own Studio send with by: "<address>" (Apps, own-sends). Labels are per request, never stored with a shared
   // read: "You" when it's THIS viewer's send address, else the person's name from Core's people, else unmarked ("To <agent>" on the page).
   const sentBy = (addr, labels) => !addr || !labels ? {} : labels.mine && addr === labels.mine ? { by: "you" } : (labels.nameOf?.(addr) ? { byName: labels.nameOf(addr) } : {});
+  /** OpenRig's notices TO the agent among a conversation's hand-offs (its standing instructions, a guidance change, the organize-work kit's
+   *  tells, the roster notice): known by the ROW the hand-off names, by Core's own marks (from daemon@kernel, its openrig-notice tag or id;
+   *  lib/housekeeping.mjs conversationNotice), never by wording or by the "OpenRig" label alone (a network member's request arrives from
+   *  daemon@kernel too). And only when the wake is the row's own: its envelope is exactly From daemon@kernel and its Summary is the row's
+   *  summary as Core's nudge bounds it, so a seat that writes a look-alike wake naming a real notice's id never gets its words folded as
+   *  OpenRig's. This is attribution inside the team's own room, not authentication: a row's sender is what its creator set (the
+   *  organize-work kit creates its notices as daemon@kernel), so any local caller could make one. Each gets notice: "instructions" | "notice",
+   *  and the page folds it out of the person's words (fold.mjs). A row that can't be read stays as it was. Rows are read once per id (their
+   *  tags and summary never change), a few at a time, within a budget. */
+  const noticeRows = new Map();
+  let noticeReadSeq = 0;
+  /** Core's nudge Summary for a row's summary, exactly as queue-nudge-text.ts boundSummary writes it: control, format and separator
+   *  characters become spaces, whitespace is flattened, and a summary over 120 code points is cut to 119 with "…". The pane's Summary
+   *  must equal it, so a shortened prefix of a summary Core would send whole never matches. @param {string} shown @param {unknown} summary */
+  const NUDGE_SUMMARY_MAX = 120;
+  const boundSummary = (/** @type {unknown} */ summary) => {
+    const flat = String(summary ?? "").replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim();
+    const chars = Array.from(flat);
+    return chars.length <= NUDGE_SUMMARY_MAX ? flat : `${chars.slice(0, NUDGE_SUMMARY_MAX - 1).join("").trimEnd()}\u2026`;
+  };
+  const sameSummary = (shown, summary) => { const t = String(shown ?? "").trim(); return !!t && t === boundSummary(summary); };
+  const markKnown = (messages) => messages.map((m) => {
+    const { envelopeFrom, ...rest } = m ?? {};
+    const row = typeof m?.qitemId === "string" ? noticeRows.get(m.qitemId) : null;
+    return row?.kind && m.from === "other" && m.sender === "OpenRig" && m.handoff && envelopeFrom === "daemon@kernel" && sameSummary(m.text, row.summary) ? { ...rest, notice: row.kind } : rest;
+  });
+  /** Reads the rows of the notices among these messages that aren't known yet, into noticeRows. */
+  const fillNotices = async (messages) => {
+    // A notice's row stays known; an unmarked one is read again after a minute (Core lets a row's tags be added later), and a read that
+    // started before the kept one never replaces it.
+    const fresh = (/** @type {string} */ id) => { const k = noticeRows.get(id); return !!k && (!!k.kind || now() - k.at < NOTICE_UNMARKED_MS); };
+    const ids = [...new Set(messages.filter((m) => m?.from === "other" && m.sender === "OpenRig" && m.handoff && m.envelopeFrom === "daemon@kernel" && typeof m.qitemId === "string" && !fresh(m.qitemId)).map((m) => m.qitemId))].slice(-NOTICE_READS);
+    await Promise.all(ids.map(async (id) => {
+      const at = now(), seq = ++noticeReadSeq, r = await daemon(`/api/queue/${encodeURIComponent(id)}`, NOTICE_READ_MS);
+      // Ordered by when each read started, by a sequence (two reads in one millisecond still have an order): a read that started before
+      // the kept one never replaces it.
+      const keep = (/** @type {any} */ v) => { const k = noticeRows.get(id); if (!k || k.seq < seq) { noticeRows.delete(id); noticeRows.set(id, { ...v, at, seq }); } };
+      if (r.status === 200 && r.body) keep({ kind: conversationNotice(r.body), summary: r.body.summary ?? "" });
+      else if (r.status === 404) keep({ kind: null, summary: "" });
+    }));
+    while (noticeRows.size > NOTICE_CACHE) noticeRows.delete(noticeRows.keys().next().value);
+  };
+  const markNotices = async (messages) => { await fillNotices(messages); return markKnown(messages); };
+  /** The card's latest read marks its notices as the conversation does: their rows are read within what's left of the batch's budget, and
+   *  any read that outlives it finishes for the next one. */
+  const markWithin = async (/** @type {any[]} */ messages, /** @type {number} */ deadline) => {
+    const fill = fillNotices(messages).catch(() => {});
+    try { await within(fill, left(deadline)); } catch { /* over budget: marked as far as known; the read finishes in the background */ }
+    return markKnown(messages);
+  };
+  // A card served while a notice's row was still being read (markWithin's budget ran out): its messages, kept by agent and cursor, so the
+  // next poll at the same cursor gets them again, marked, once the row is known. Without this, an unchanged cursor answered "no change"
+  // and the notice stayed unmarked on the card until the conversation moved. The marked copy goes with its own cursor (markedCursor), so
+  // each view, tab or poll that still holds the old cursor gets it, and only a view that received it stops asking: nothing is consumed by
+  // a response that never arrived. Kept by binding incarnation (lateKey + incOf), so a binding that reappears at the same seat, generation
+  // and length never gets a retired binding's messages.
+  const lateMarks = new Map();   // `${lateKey}\0${incarnation}\0${cursor}` -> { list }
+  const markedCursor = (/** @type {string} */ cursor) => `${cursor}.m`;
+  const rowPending = (/** @type {any} */ m) => m?.from === "other" && m.sender === "OpenRig" && m.handoff && m.envelopeFrom === "daemon@kernel" && typeof m.qitemId === "string" && !noticeRows.has(m.qitemId);
+  const servedMarked = async (/** @type {string} */ scope, /** @type {any} */ cursor, /** @type {any[]} */ list, /** @type {number} */ deadline) => {
+    const marked = await markWithin(list, deadline);
+    if (cursor && list.some(rowPending)) {
+      lateMarks.set(`${scope}\0${cursor}`, { list });
+      while (lateMarks.size > NOTICE_CACHE) lateMarks.delete(lateMarks.keys().next().value);
+    }
+    return marked;
+  };
+  /** The marked copy for an unchanged cursor, once its rows are known, or null. It's never consumed: the view's own cursor says it has it. */
+  const lateMarked = (/** @type {string} */ scope, /** @type {any} */ cursor) => {
+    const e = lateMarks.get(`${scope}\0${cursor}`);
+    if (!e) return null;
+    // A row whose lookup failed (not just slow) is looked up again from here, behind the answer: unchanged-cursor polls still converge.
+    if (e.list.some(rowPending)) { fillNotices(e.list).catch(() => {}); return null; }
+    return markKnown(e.list);
+  };
   const chatMessages = (list, labels = null) => (Array.isArray(list) ? list : []).filter((x) => x?.native?.kind !== "context")
     // Unwrap a paste wrapper, then sort harness and OpenRig plumbing from the person's words (plumbingOf).
     .flatMap((x) => {
@@ -2799,7 +2885,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // into a seat's startup).
     if (_by && !blocks) return [{ ...plain, sent: true, ...sentBy(_by, labels) }];
     return blocks ? blocks.map((b) => (b.person ? { from: "me", text: b.summary, at: m.at } : b.event ? { from: "other", sender: b.sender, handoff: false, text: b.summary, event: true, original: b.original, at: m.at }
-      : { from: "other", ...personSender(b, labels), handoff: b.handoff, original: b.original, at: m.at })) : [plain];
+      : { from: "other", ...personSender(b, labels), handoff: b.handoff, ...(b.qitemId ? { qitemId: b.qitemId, envelopeFrom: b.envelopeFrom } : {}), original: b.original, at: m.at })) : [plain];
   });
   // A person's answer handed to the lead would read "Handoff from <customer id> ·
   // <customer id>@external answered: …". A person (an @external address) is named the way answeredTitle names them: "You" for this
@@ -2869,6 +2955,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       for (const k of [...incarnation.keys()]) if (!bindings.has(k)) incarnation.delete(k);
       for (const k of bindings) if (!incarnation.has(k)) incarnation.set(k, authGen);
       authBindings = bindings;
+      // A late-marked copy belongs to its binding's incarnation: one the roster no longer lists is dropped.
+      for (const k of [...lateMarks.keys()]) if (!bindings.has(k.split("\0")[0])) lateMarks.delete(k);
     }
     for (const [key, entry] of lateReads) {
       if (!bindings.has(key)) {
@@ -2915,14 +3003,19 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // ~1.6 s, tiles that had their messages flashed 'slow' on every other batch).
     const slow = () => ({ ...base, chat: { cursor: had ?? null, changed: false, messages: null, unavailable: "unreadable", transient: true, why: "This agent's chat is slow to read right now." } });
     const cursor = await recordCursor(a.id, deadline);
-    if (cursor && had && cursor === had) return { ...base, chat: { cursor, changed: false, messages: null, unavailable: null } };
     const key = lateKey(a.id, raw), kept = lateReads.get(key);
+    // Unchanged: the plain cursor may still owe the late-marked copy (sent with markedCursor); the marked cursor owes nothing more.
+    if (cursor && had && (had === cursor || had === markedCursor(cursor))) {
+      const again = had === cursor ? lateMarked(`${key}\0${incOf(key)}`, cursor) : null;
+      return { ...base, chat: again ? { cursor: markedCursor(cursor), changed: true, messages: again, unavailable: null } : { cursor: had, changed: false, messages: null, unavailable: null } };
+    }
     // A finished read this caller hasn't had: answer from it now, with the cursor it was read at, so a newer record is read next. It's shared
     // by every lagging view until it's 60 s old or a newer read completes, even while that newer read is pending:
     // never single-consumer. A removed binding's reads are never served (pruneLate marks or deletes them).
     const done = kept && !kept.invalidated ? (!kept.expired && usable(kept.result) ? kept : kept.prev) : null;
-    if (done && done.inc === incOf(key) && done.cursor && done.cursor !== had && now() - done.at < LATE_KEEP_MS)
-      return { ...base, chat: { cursor: done.cursor, changed: true, messages: chatMessages(done.result.c.messages, labels).slice(-LATEST_KEEP), unavailable: null } };
+    // A view holding that read's marked cursor (markedCursor) already has it, too.
+    if (done && done.inc === incOf(key) && done.cursor && done.cursor !== had && markedCursor(done.cursor) !== had && now() - done.at < LATE_KEEP_MS)
+      return { ...base, chat: { cursor: done.cursor, changed: true, messages: await servedMarked(`${key}\0${done.inc}`, done.cursor, chatMessages(done.result.c.messages, labels).slice(-LATEST_KEEP), deadline), unavailable: null } };
     if (kept?.expired && kept.pending) return slow();   // The expired SDK call still owns the binding; a fresh prior snapshot above stays shared.
     // A generation-record read can take over a second, so the
     // meta cursor read above used up the whole batch budget, and the tile returned 'slow' without ever starting its bound read; every batch
@@ -2935,7 +3028,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       const r = await within(entry.flight, left(deadline));
       const { c } = r;
       if (entry.invalidated || entry.inc !== incOf(key) || !usable(r)) return { ...base, chat: { cursor: had ?? null, changed: false, messages: null, unavailable: "unreadable", why: String(c?.why || c?.reason || "This agent's chat couldn't be read completely.").slice(0, 300) } };
-      return { ...base, chat: { cursor: entry.cursor ?? null, changed: true, messages: chatMessages(c.messages, labels).slice(-LATEST_KEEP), unavailable: null } };
+      return { ...base, chat: { cursor: entry.cursor ?? null, changed: true, messages: await servedMarked(`${key}\0${entry.inc}`, entry.cursor, chatMessages(c.messages, labels).slice(-LATEST_KEEP), deadline), unavailable: null } };
     } catch { return slow(); }
   };
   const latestRead = async (viewer, ids, cursors, labels = null) => {
@@ -3067,14 +3160,71 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   /** An agent's request to one of this machine's apps (the app contract's drive, focus and annotations), carried by this machine's OpenRig
    *  (rig studio drive|focus|annotate, behind the daemon's bearer): the daemon's key, a live seat, a registered app, never a browser. The
    *  contract's own body goes to the apps runtime, with the seat as `by`, so what the agent did is recorded as that agent's. */
+  /** One agent write per board at a time: each reads the board, merges, and writes the whole board back, so two at once would lose
+   *  one's marks (the runtime keeps the last write). Keyed by the board's scope; a turn runs once the one before it has settled. */
+  const boardTurns = new Map();
+  const inBoardTurn = (/** @type {string} */ key, /** @type {() => Promise<any>} */ fn) => {
+    const run = (boardTurns.get(key) ?? Promise.resolve()).then(fn, fn), tail = run.then(() => {}, () => {});
+    boardTurns.set(key, tail); tail.then(() => { if (boardTurns.get(key) === tail) boardTurns.delete(key); });
+    return run;
+  };
+  /** The marks the runtime holds for one board (its scope), or null when it couldn't say. A page's save reads it with that page's own
+   *  forwarded headers (its door credentials, as sdkProxy forwards them), so an apps runtime behind a door admits the read. */
+  const readBoard = async (/** @type {string} */ scope, /** @type {Record<string, string>} */ headers = {}) => {
+    const read = new URL(AGENT_VERB_PATH.annotations, cfg.sdkRuntime);
+    if (scope) read.searchParams.set("scope", scope);
+    try { const g = await fetch(read, { headers, redirect: "manual", signal: AbortSignal.timeout(15000) }); const text = g.ok ? await readCapped(g.body, AGENT_BOARD_MAX) : null; const j = text ? JSON.parse(text) : null; return Array.isArray(j?.records) ? j.records : null; } catch { return null; }
+  };
+  /** A page's save of a board (Apps' annotation layer): what that page last read (base) and its list now. It's applied in the board's
+   *  turn, the same one agent writes take, to the board as it is then (mergeBoard), so a mark an agent or another page made since that
+   *  page's read stays. A save with no base goes to the runtime as it came. */
+  const pageBoardSave = async (/** @type {any} */ req, /** @type {any} */ res, /** @type {URL} */ url) => {
+    // A save is written even if its page has gone while it waited (its tab closed): it carries only that page's own change, applied by
+    // mark id to the board as it is in its turn, so it can't bring back or erase anyone else's mark, and dropping it would lose the
+    // person's last mark. (An agent's write is dropped in that case only because its caller was already told nothing was written.)
+    const viewer = viewerOf(req, cfg);
+    // The save carries what the page last read (base) and its list now, each up to a board's size: room for both, so a board up to 4 MB
+    // saves from a page as it does from an agent.
+    const raw = await readBody(req, 2 * AGENT_BOARD_MAX).catch(() => null);
+    if (raw === null) return json(res, 413, { ok: false, why: "That request is too large." });
+    let b = null; try { b = raw ? JSON.parse(raw) : null; } catch { b = null; }
+    if (!b || typeof b !== "object" || !Array.isArray(b.base) || !Array.isArray(b.records)) return sdkProxy(req, res, cfg, url, viewer, undefined, raw);
+    const bad = requestGuard(req, cfg, { write: true });
+    if (bad) return json(res, 403, { ok: false, why: bad });
+    if (!viewer?.admitted) return json(res, 403, { ok: false, why: "Sign in to this machine first." });
+    const scope = typeof b.scope === "string" ? b.scope : "";
+    // Both of the merge's requests carry the page's own forwarded headers (its door credentials too, behind a door), as any page request
+    // does through sdkProxy: an apps runtime behind a cookie door admits them as that person.
+    const fwd = forwardHeaders(req, cfg.door ? SDK_DOOR_FORWARD : SDK_FORWARD);
+    return inBoardTurn(scope, async () => {
+      const held = await readBoard(scope, fwd);
+      if (!held) return json(res, 502, { ok: false, why: "The apps runtime couldn't say which marks it holds, so nothing was saved." });
+      const { base: _base, ...rest } = b;
+      // The page's own Origin goes on with it, so the apps runtime still makes its own check of who may write, as for any page request.
+      let r; try {
+        r = await fetch(new URL(AGENT_VERB_PATH.annotations, cfg.sdkRuntime), { method: "POST", headers: { ...fwd, "content-type": "application/json", ...(typeof req.headers.origin === "string" ? { origin: req.headers.origin } : {}) },
+          body: JSON.stringify({ ...rest, scope, records: mergeBoard(held, b.base, b.records) }), redirect: "manual", signal: AbortSignal.timeout(15000) });
+      } catch { return json(res, 502, { ok: false, why: "The apps runtime isn't answering." }); }
+      // The runtime answers a board write with the whole board, so its answer is carried up to the size of a board a merge reads.
+      let text; try { text = await readCapped(r.body, AGENT_BOARD_MAX); } catch { return json(res, 502, { ok: false, why: "The apps runtime didn't finish its answer." }); }
+      // Over 4 MB: the write was made (the runtime accepted it); only its answer, the whole board, is too long to carry back.
+      if (text === null) return json(res, 502, { ok: false, why: r.ok ? "The apps runtime saved the board, but its answer was too long to read." : "The apps runtime's answer was too long to read." });
+      res.writeHead(r.status, { "content-type": r.headers.get("content-type") ?? "application/json", "cache-control": "no-store", ...SEC }); res.end(text);
+    });
+  };
   const agentWrite = async (req, res, url) => {
+    // The caller waits at most 15 s (the daemon's forward): a write still waiting its board's turn when the caller has gone, or past this
+    // Studio's own budget (12 s, inside those 15), is never written. A write whose turn starts inside the budget runs to its end: its read
+    // and forward can outlast the daemon's 15 s, and the caller then hears that Studio didn't answer while the write may have been made.
+    const t0 = Date.now(); let left = false;
+    res.on("close", () => { if (!res.writableEnded) left = true; });
     const key = req.headers["x-openrig-daemon-key"];
     if (!sameSecret(key, cfg.daemonKey)) return json(res, 403, { ok: false, why: "Only this machine's OpenRig can carry an agent's request to its apps." });
     const bad = requestGuard(req, cfg);
     if (bad) return json(res, 403, { ok: false, why: bad });
     if (req.headers.origin !== undefined) return json(res, 403, { ok: false, why: "Use this machine's own page." });
     const m = AGENT_WRITE.exec(url.pathname);
-    if (!m || !(req.method === "POST" || (req.method === "GET" && m[2] !== "annotations"))) return json(res, 404, { ok: false, why: "An agent drives, focuses or annotates this machine's apps only." });
+    if (!m || !(req.method === "POST" || req.method === "GET")) return json(res, 404, { ok: false, why: "An agent drives, focuses or annotates this machine's apps only." });
     const seat = req.headers["x-openrig-session"];
     if (typeof seat !== "string" || !(await seatIsLive(seat))) return json(res, 403, { ok: false, why: "That isn't a live agent on this machine." });
     const [, app, verb] = m;
@@ -3087,23 +3237,128 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       const e = (registeredApps(cfg) ?? cfg.apps ?? []).find((a) => a?.id === app);
       return typeof e?.surface === "string" ? e.surface : /^\/surfaces\/([A-Za-z0-9._-]+)\.html$/.exec(e?.frame ?? "")?.[1] ?? app;
     })();
-    let body;
+    let body, merge = null, turn = "";
+    /** Marks this write gave ids to, by their place in it: said in the answer. */
+    const assigned = /** @type {Array<{ record: number, id: string }>} */ ([]);
     if (req.method === "POST") {
-      let b = null; try { b = JSON.parse(await readBody(req, 256 * 1024) || "{}"); } catch { b = null; }
-      if (!b || typeof b !== "object" || Array.isArray(b)) return json(res, 400, { ok: false, why: "Send the app contract's request as a JSON object." });
-      // The app's own surface for drive unless the request names one; whoever sent it, this seat did it.
-      body = JSON.stringify({ ...b, ...(verb === "drive" && typeof b.surface !== "string" ? { surface } : {}), by: seat });
+      // Refused as the runtime refuses, with the contract's { ok: false, error }: an empty body too (an op of nothing but a surface).
+      const raw = await readBody(req, 256 * 1024);
+      let b = null; try { b = raw ? JSON.parse(raw) : null; } catch { b = null; }
+      if (!b || typeof b !== "object" || Array.isArray(b)) return json(res, 400, { ok: false, error: `${verb} write is not a JSON object — send the app contract's request as one` });
+      // A seat writes only its own marks. The runtime replaces a scope's whole board, so the board is read first and the agent's list is
+      // applied to the marks that are this seat's (stored with `by` = this seat); every other stored mark (a person's, another agent's, an
+      // older agent mark with no `by`) stays exactly as stored, where it was. In the agent's list: a mark new to the board is added as
+      // this seat's (source agent, `by` this seat: every write on this path comes from this checked, live seat, and a caller's own `by`
+      // is ignored), so the seat can change or remove it later; one of this seat's own marks is replaced and keeps `by`; one of this
+      // seat's marks the list leaves out is removed; and a mark naming an id the board holds for someone else is ignored (the stored one
+      // stays). So no later write moves a mark onto the agent that happened to carry it, and an agent's write never erases anyone else's.
+      if (verb === "annotations" && Array.isArray(b.records)) {
+        // Each mark is one JSON object with its own id, or the write is refused whole (a stored null stops the layer drawing the board).
+        const ids = new Set();
+        for (const [i, r] of b.records.entries()) {
+          if (!r || typeof r !== "object" || Array.isArray(r)) return json(res, 400, { ok: false, error: `annotations write record ${i + 1} is not an object — each mark is one JSON object` });
+          // A mark with no id is given one here, so this seat can change or remove it later (its list is matched by id); the answer says
+          // which id each such record got (assigned, by its place in the write). A caller's own id is kept as it came.
+          if (typeof r.id !== "string" || !r.id) { const id = `mark-${randomUUID().replace(/-/g, "").slice(0, 12)}`; b.records[i] = { ...r, id }; assigned.push({ record: i + 1, id }); }
+          const id = b.records[i].id;
+          if (ids.has(id)) return json(res, 400, { ok: false, error: `annotations write names mark "${id}" twice — each mark has its own id` });
+          ids.add(id);
+        }
+        // The board is its scope alone, as the runtime stores it: every writer to one board (any app's route, and the page) shares its turn.
+        turn = typeof b.scope === "string" ? b.scope : "";
+        merge = async () => {
+          const held = await readBoard(turn);
+          if (!held) return { fail: [502, "The apps runtime couldn't say which marks it holds."] };
+          const idOf = (/** @type {any} */ x) => (x && typeof x === "object" && typeof x.id === "string" ? x.id : null);
+          const mine = (/** @type {any} */ x) => Boolean(x && typeof x === "object" && x.by === seat);
+          const byId = new Map(held.filter((x) => idOf(x) !== null).map((/** @type {any} */ x) => [x.id, x]));
+          /** This seat's held marks as the write gives them, by id; then the marks new to the board, in the write's order. */
+          const replaced = new Map(), added = [];
+          for (const r of b.records) {
+            const { by: _sent, ...rest } = r, k = idOf(r), had = k !== null ? byId.get(k) : undefined;
+            if (had) { if (mine(had)) replaced.set(k, { ...rest, by: seat }); continue; }
+            added.push({ ...rest, source: "agent", by: seat });
+          }
+          return { body: JSON.stringify({ ...b, records: [
+            // This seat's own marks are its list now: one it held with no id (written before ids were required) goes with the rest.
+            ...held.flatMap((/** @type {any} */ x) => { const k = idOf(x); return !mine(x) ? [x] : k !== null && replaced.has(k) ? [replaced.get(k)] : []; }),
+            ...added,
+          ], by: seat }) };
+        };
+      }
+      // The app's own surface for drive unless the request names one; whoever sent it, this seat did it. A focus write that leaves surface
+      // out (a selection, a view or a note alone) is this app's too, so the agent's own read and --since find it; an explicit null stays no
+      // app's, and a write naming no focus field gets the runtime's refusal as it is.
+      const focusOwn = verb === "focus" && b.surface === undefined && ["selection", "view", "note"].some((k) => b[k] !== undefined);
+      // The runtime keeps the fields a write doesn't name, so a write that makes the record this app's must not inherit another app's
+      // selection, view or note: read the record first, and unless it's already this app's, clear (null) the ones this write leaves out.
+      // An unreadable record is treated as not this app's: the write says what this app shows, and nothing is carried over from unknown.
+      let cleared = {};
+      if (focusOwn) {
+        const held = await fetch(new URL(AGENT_VERB_PATH.focus, cfg.sdkRuntime), { signal: AbortSignal.timeout(5000) })
+          .then((r) => (r.ok ? r.json() : null)).catch(() => null);
+        const record = held && typeof held === "object" ? held.focus : undefined;
+        const another = record && typeof record === "object" && record.surface !== surface;
+        if (!held || another)
+          cleared = Object.fromEntries(["selection", "view", "note"].filter((k) => b[k] === undefined).map((k) => [k, null]));
+      }
+      body = JSON.stringify({ ...b, ...((verb === "drive" && typeof b.surface !== "string") || focusOwn ? { surface } : {}), ...cleared, by: seat });
     } else {
       for (const [k, v] of url.searchParams) target.searchParams.set(k, v);
       if (verb === "drive" && !target.searchParams.has("surface")) target.searchParams.set("surface", surface);
+      // A board read: every mark on it, a person's and another agent's too (inside the room nothing is hidden, and an agent answering a
+      // person's comment has to read it). With no scope it's the app's own board, keyed by its catalog id as the page's layer keys a board
+      // with no context (annotations-host.mjs scopeKey), never the runtime's empty answer for no scope.
+      if (verb === "annotations" && !target.searchParams.get("scope")) target.searchParams.set("scope", app);
     }
-    let r; try {
-      r = await fetch(target, { method: req.method, headers: body ? { "content-type": "application/json" } : {}, body, redirect: "manual", signal: AbortSignal.timeout(15000) });
-    } catch { return json(res, 502, { ok: false, why: "The apps runtime isn't answering." }); }
-    let text; try { text = await readCapped(r.body, AGENT_ANSWER_MAX); } catch { return json(res, 502, { ok: false, why: "The apps runtime didn't finish its answer." }); }
-    if (text === null) return json(res, 502, { ok: false, why: "The apps runtime's answer was too long to carry back (over 1 MB)." });
-    res.writeHead(r.status, { "content-type": r.headers.get("content-type") ?? "application/json", "cache-control": "no-store", ...SEC });
-    return res.end(text);
+    /** The request to the runtime and its whole answer, or the 502 to give. */
+    const forward = async (/** @type {string | undefined} */ sent) => {
+      let r; try {
+        r = await fetch(target, { method: req.method, headers: sent ? { "content-type": "application/json" } : {}, body: sent, redirect: "manual", signal: AbortSignal.timeout(15000) });
+      } catch { return { fail: [502, "The apps runtime isn't answering."] }; }
+      // A board, read or answering a write, is carried up to the size of a board a merge reads (4 MB); any other answer up to 1 MB.
+      const max = merge || verb === "annotations" ? AGENT_BOARD_MAX : AGENT_ANSWER_MAX;
+      let text; try { text = await readCapped(r.body, max); } catch { return { fail: [502, "The apps runtime didn't finish its answer."] }; }
+      if (text === null) return { fail: [502, `The apps runtime's answer was too long to carry back (over ${max === AGENT_ANSWER_MAX ? "1" : "4"} MB).`] };
+      return { status: r.status, type: r.headers.get("content-type") ?? "application/json", text };
+    };
+    // A marks write reads, merges and writes back in its board's turn; anything else goes straight through.
+    const budget = cfg.agentWriteBudgetMs ?? AGENT_WRITE_BUDGET_MS;
+    const stale = () => (left ? { fail: [499, "The request was given up before its turn, so nothing was written."] }
+      : Date.now() - t0 > budget ? { fail: [504, "This write waited too long behind others on its board, so nothing was written. Send it again."] } : null);
+    // Waiting for the board's turn has its own deadline (the budget), so the caller hears the refusal while the daemon still waits, even
+    // if the write ahead runs long; the turn, when it comes, then writes nothing. Once the turn starts, the deadline is off: a write under
+    // way is never reported as one that wasn't made.
+    const queued = () => new Promise((done) => {
+      let settled = false;
+      const finish = (/** @type {any} */ v) => { if (!settled) { settled = true; clearTimeout(timer); done(v); } };
+      const timer = setTimeout(() => finish({ fail: [504, "This write waited too long behind others on its board, so nothing was written. Send it again."] }), Math.max(0, budget - (Date.now() - t0)));
+      inBoardTurn(turn, async () => {
+        if (settled) return;
+        clearTimeout(timer);
+        const s0 = stale(); if (s0) return finish(s0);
+        const m = await merge(); if (m.fail) return finish(m);
+        finish(stale() ?? await forward(m.body));
+      }).catch(() => finish({ fail: [502, "The apps runtime isn't answering."] }));
+    });
+    const out = merge ? await queued() : await forward(body);
+    if (out.fail) return json(res, out.fail[0], { ok: false, why: out.fail[1] });
+    // A write that gave marks their ids says which, in the runtime's own answer (one added field; the answer is otherwise as it came).
+    if (assigned.length && out.status >= 200 && out.status < 300) {
+      let j = null; try { j = JSON.parse(out.text); } catch { j = null; }
+      if (j && typeof j === "object" && !Array.isArray(j)) out.text = JSON.stringify({ ...j, assigned });
+    }
+    // The runtime keeps one focus record, whichever app wrote it last: a read for this app answers with it only when it's this app's
+    // surface's, never another app's view or selection as this one's.
+    if (verb === "focus" && req.method === "GET" && out.status === 200) {
+      let j = null; try { j = JSON.parse(out.text); } catch { j = null; }
+      // A record that names no app (surface null or missing, as a partial focus write can leave it) is no app's, this one's included.
+      const owner = j?.focus && typeof j.focus === "object" ? j.focus.surface : undefined;
+      if (j?.focus && typeof j.focus === "object" && owner !== surface) return json(res, 200, { ok: true, focus: null,
+        why: typeof owner === "string" && owner ? `${app} hasn't said what it's showing yet; the focus this machine holds is another app's.` : `${app} hasn't said what it's showing yet.` });
+    }
+    res.writeHead(out.status, { "content-type": out.type, "cache-control": "no-store", ...SEC });
+    return res.end(out.text);
   };
   /** The agent listener: the single-use link sets a session cookie for this listener only; every other request needs that cookie. */
   const agentListener = async (req, res) => {
@@ -3180,6 +3435,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       if (p.startsWith("/surfaces/") && !(registeredApps(cfg) ?? cfg.apps ?? []).some((a) => a?.frame === p)) return json(res, 404, { ok: false, why: "That page isn't one of this machine's apps." });
       // Herdr in the browser (the SDK's /team/): only where this host can also carry its socket (herdrForwarded).
       if (p.startsWith("/team/") && !herdrForwarded(cfg)) return json(res, 404, { ok: false, why: "Side-by-side terminals aren't available on this machine yet." });
+      if (p === "/api/annotations" && req.method === "POST") return pageBoardSave(req, res, url);
       return sdkProxy(req, res, cfg, url, viewerOf(req, cfg));
     }
     if (!p.startsWith("/api/")) {
@@ -3548,7 +3804,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             // The team made it (registeredApps): Home's Today lists only these.
             ...(x.made === true ? { made: true } : {}),
             // It ships an About page (its README): the card's About link and the open app's About button.
-            ...(x.readme === true ? { readme: true } : {}) };
+            ...(x.readme === true ? { readme: true } : {}),
+            // Its frame rules (frameRules): the Apps place drops its frame when another app is shown, or opens it in a new tab.
+            ...(x.unmountOnBlur === true ? { unmountOnBlur: true } : {}), ...(x.popout === true ? { popout: true } : {}) };
         }),
           archive: arch.ok ? { state: "available" } : { state: "unknown", why: arch.why },
           ...(appsList.length ? {} : { why: "No apps are registered on this machine yet." }) });
@@ -3993,7 +4251,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const key = await viewerKey(req), va = typeof c?.viewer?.address === "string" ? c.viewer.address : "";
           const trusted = !!va && !!c.viewer.human?.address && c.viewer.human.address === va;
           if (key) { if (trusted) sendsAs.set(key, va); else sendsAs.delete(key); }
-          return json(res, 200, { canSend: cfg.writes, ...(cfg.writes ? {} : { why: "Sending to agents isn't turned on for this machine." }), messages: chatMessages(c.messages, await labelsFor(key)) });
+          return json(res, 200, { canSend: cfg.writes, ...(cfg.writes ? {} : { why: "Sending to agents isn't turned on for this machine." }), messages: await markNotices(chatMessages(c.messages, await labelsFor(key))) });
         }
         // Conversation continuity (Core's reads through box-chat): the boundary facts for this agent's Conversation, and
         // one earlier session's messages, read on request and kept apart from the current thread (the page's send matching never sees them).
@@ -4178,11 +4436,12 @@ export function attachHost(server, handler) {
 // Plus the few root-level files the shipped app pages load by absolute path (/signal.js came back as Studio's own page,
 // a module MIME error). An exact list, never a pattern: Studio's own routes stay Studio's. /team/ (Herdr) and /terminal/ (the Terminal
 // app's ttyd) are the SDK's terminal pages; their sockets go through teamUpgrade and shellUpgrade.
-export const SDK_ROOT_FILES = Object.freeze(["/signal.js", "/file-viewer.js", "/surfaces.json", "/canvas-license.json"]);
+// /annotations.js and /annotations.css are the SDK's annotation layer, which Apps mounts over the open app (web/places/apps/annotations-host.mjs).
+export const SDK_ROOT_FILES = Object.freeze(["/signal.js", "/file-viewer.js", "/annotations.js", "/annotations.css", "/surfaces.json", "/canvas-license.json"]);
 // /api/studio/place is the SDK's (it holds the verified role, the label, the account link and the desktop): Apps pages framed here ask for
 // it (Files, Desktop, Connections, Home), so it goes to the SDK like the rest of its API. Every other /api/studio/* is ours, and so are
 // /api/places/* and Live's /api/live/* (answered below the SDK check, so they must never match it).
-export const SDK_PATH = /^\/(team\/|terminal\/|surfaces\/[A-Za-z0-9._-]+\.html|vendor\/|[a-z0-9-]+-assets\/|api\/(?:studio\/place$|(?!(?:studio|places|live)\/))|(?:signal|file-viewer)\.js$|(?:surfaces|canvas-license)\.json$)/;
+export const SDK_PATH = /^\/(team\/|terminal\/|surfaces\/[A-Za-z0-9._-]+\.html|vendor\/|[a-z0-9-]+-assets\/|api\/(?:studio\/place$|(?!(?:studio|places|live)\/))|(?:signal|file-viewer|annotations)\.js$|annotations\.css$|(?:surfaces|canvas-license)\.json$)/;
 // Request headers a forward may carry: plain request metadata only. x-openrig-conversation is a conversation key, not an identity.
 export const SDK_FORWARD = ["accept", "accept-language", "content-type", "range", "if-none-match", "if-modified-since", "origin", "x-openrig-conversation"];
 // Behind a door the SDK loads the same door and asks it again (contract/server-hooks.md), so the credentials a door reads go on too: the
@@ -4212,6 +4471,8 @@ export function passHeaders(r, keys) {
 
 /** An agent's app request (agentWrite): /api/studio/agent-write/<app>/<drive|focus|annotations>, and where each goes in the apps runtime. */
 export const AGENT_WRITE = /^\/api\/studio\/agent-write\/([a-z0-9][a-z0-9-]{0,63})\/(drive|focus|annotations)$/;
+/** How long an agent's write may wait for its board's turn and read before it's written: inside the daemon's 15 s forward. */
+export const AGENT_WRITE_BUDGET_MS = 12_000;
 export const AGENT_VERB_PATH = Object.freeze({ drive: "/api/drive", focus: "/api/focus", annotations: "/api/annotations" });
 /** The same secret, compared in constant time; an empty one is never a match. */
 export function sameSecret(given, want) {
@@ -4220,7 +4481,7 @@ export function sameSecret(given, want) {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-async function sdkProxy(req, res, cfg, url, viewer, guard = (r, o) => requestGuard(r, cfg, o)) {
+async function sdkProxy(req, res, cfg, url, viewer, guard = (r, o) => requestGuard(r, cfg, o), /** @type {string | undefined} */ preread = undefined) {
   const bad = guard(req, { write: req.method !== "GET" && req.method !== "HEAD" });
   if (bad) return json(res, 403, { ok: false, why: bad });
   const agent = typeof viewer?.agent === "string" ? viewer.agent : null;
@@ -4235,11 +4496,18 @@ async function sdkProxy(req, res, cfg, url, viewer, guard = (r, o) => requestGua
   // Built from an allowlist: nothing identity-shaped from the client passes, and no cookie at all. Our loopback owner is never an SDK
   // sign-in.
   const headers = forwardHeaders(req, cfg.door ? SDK_DOOR_FORWARD : SDK_FORWARD);
-  const body = req.method === "GET" || req.method === "HEAD" ? undefined : await readBody(req, 4 * 1024 * 1024).catch(() => null);
+  const body = req.method === "GET" || req.method === "HEAD" ? undefined : preread !== undefined ? preread : await readBody(req, 4 * 1024 * 1024).catch(() => null);
   if (body === null) return json(res, 413, { ok: false, why: "That request is too large." });
+  // The time limit is for the runtime's answer, not its body: an app's live stream (/api/events) runs as long as the page keeps it, and
+  // pipeBody cancels it when the page goes. (A limit on the whole fetch cut every app's stream at 30 s, and the app fell to polling.)
+  // So a runtime that stalls after its headers on an ordinary answer holds this request open until the page leaves; that's the cost
+  // of carrying streams, and the page's own request timeout still applies.
+  const answer = new AbortController(), late = setTimeout(() => answer.abort(), cfg.sdkAnswerMs ?? 30000);
+  // The page going ends the runtime's request, while its answer is still being read (a stalled body too, which no time limit covers here).
+  res.once("close", () => { if (!res.writableEnded) answer.abort(); });
   let r; try {
-    r = await fetch(target, { method: req.method, headers, body, redirect: "manual", signal: AbortSignal.timeout(30000) });
-  } catch { return json(res, 502, { ok: false, why: "The apps runtime isn't answering." }); }
+    r = await fetch(target, { method: req.method, headers, body, redirect: "manual", signal: answer.signal });
+  } catch { return json(res, 502, { ok: false, why: "The apps runtime isn't answering." }); } finally { clearTimeout(late); }
   // An app page keeps its own policy (the SDK's); ours isn't imposed on it. It may only be framed by this Studio.
   const out = { "x-content-type-options": "nosniff", "referrer-policy": "same-origin", "content-security-policy": "frame-ancestors 'self'" };
   Object.assign(out, passHeaders(r, ["content-type", "content-length", "content-range", "accept-ranges", "etag", "last-modified", "cache-control", "content-security-policy", "location"]));
@@ -4533,8 +4801,11 @@ export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = 
     if (v === "roots") return json(res, 200, { roots: Object.keys(cfg.roots).filter((id) => fs.existsSync(cfg.roots[id])).map((id) => ({ id, name: id })), writes: cfg.writes === true });
     if (v === "resolve") {
       if (req.method !== "GET") return json(res, 405, { ok: false });
-      const file = resolveFileReference(cfg.roots, url.searchParams.get("target"), { root, path: rel, entry: url.searchParams.get("entry") === "1" });
-      return file ? json(res, 200, { file }) : json(res, 404, { ok: false });
+      const entry = url.searchParams.get("entry") === "1";
+      const file = resolveFileReference(cfg.roots, url.searchParams.get("target"), { root, path: rel, entry });
+      // Asked as an entry (a name the page took for a folder), the answer says what it found, so a file with no extension opens as a file.
+      const kind = file && entry ? referenceKind(cfg.roots, file) : null;
+      return file ? json(res, 200, { file: kind ? { ...file, kind } : file }) : json(res, 404, { ok: false });
     }
     // Search one of this machine's own folders by file name. studio-host bounds it (60 hits, about 2 s of walking, saying when it stopped
     // early) and this bridge bounds the wait. Paths come back relative to the folder; another machine's folders aren't searched here.
@@ -4731,6 +5002,8 @@ async function sendBytes(res, r, rel, { foreign = false } = {}) {
 }
 
 const AGENT_ANSWER_MAX = 1024 * 1024;
+/** The stored board an agent's write reads first: the size Studio takes for a write. */
+const AGENT_BOARD_MAX = 4 * 1024 * 1024;
 
 /** A fetched body as text, read up to `max` bytes. Past that the read stops, the fetch is cancelled and the answer is null; a body that
  *  stops partway throws. @param {ReadableStream<Uint8Array> | null} body @param {number} max @returns {Promise<string | null>} */
