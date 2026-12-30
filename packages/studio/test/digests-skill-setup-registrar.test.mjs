@@ -104,7 +104,8 @@ test("setup --workstream without --config registers the effective Studio's journ
   const dir = path.dirname(f.config);
   execFileSync(process.execPath, [script, "setup", "--studio", dir, "--spec-dir", path.join(dir, "specs"), "--folder", path.join(dir, "editions"),
     "--register", "--workstream", "payments", "--lead", lead], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, OPENRIG_STUDIO_UI_CONFIG: f.config, OPENRIG_SESSION_NAME: lead, OPENRIG_NODE_ID: "lead-node", RIGGED_NODE_ID: "lead-node",
+    // The fixture's Studio in both settings, so a developer's own OPENRIG_STUDIO_UI_DIR can't name another one.
+    env: { ...process.env, OPENRIG_STUDIO_UI_CONFIG: f.config, OPENRIG_STUDIO_UI_DIR: dir, OPENRIG_SESSION_NAME: lead, OPENRIG_NODE_ID: "lead-node", RIGGED_NODE_ID: "lead-node",
       OPENRIG_OCCUPANT_GENERATION: "lead-generation", RIG_BIN: path.join(dir, "rig.mjs"), TEST_JOBS: path.join(dir, "jobs.json") } });
   const mine = f.jobs().filter(j => j.jobId !== "other-studio" && /draft journal payments/.test(j.specYaml));
   assert.equal(mine.length, 1, "the effective Studio gets its own reminder");
