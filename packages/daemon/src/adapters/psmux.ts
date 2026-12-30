@@ -500,8 +500,10 @@ export class PsmuxAdapter extends TmuxAdapter {
     const windowsCodex = otherAgent ? null : await observeCodexConsoleReader({ target, tmux: this });
     // No Codex found isn't a shell found: the lookup also comes back empty when a process can't be read or Codex was
     // started by a bare name. A pane showing Codex then gets main's Codex mode, chosen by its name, with nothing to
-    // watch, and the result says so. Any other pane takes main's path.
-    const unconfirmedCodex = !windowsCodex && !otherAgent && ["codex", "codex-code-mode-host"].includes(windowsCommand);
+    // watch, and the result says so. So does a seat launched as Codex whose pane shows `node`, as Codex's npm wrapper does.
+    // Any other pane takes main's path.
+    const unconfirmedCodex = !windowsCodex && !otherAgent && (["codex", "codex-code-mode-host"].includes(windowsCommand)
+      || (runtime === "codex" && windowsCommand === "node"));
     if (!windowsCodex && !unconfirmedCodex && (!windowsCommand || ["pwsh", "powershell"].includes(windowsCommand))) return null;
     const codexMode = !!windowsCodex || unconfirmedCodex;
     const pid = await this.getPanePid(target);

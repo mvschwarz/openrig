@@ -59,6 +59,21 @@ describe("psmux native delivery to Codex: the script watches Codex, not the pane
     expect(result).toEqual({ ok: true, warnings: [expect.stringMatching(/existing Windows path.*couldn't confirm which process read/)] });
   });
 
+  // Codex started through its npm wrapper shows `node` as the pane's command. A seat launched as Codex gets the same Codex
+  // mode and warning when its process can't be found; with any other runtime a `node` pane keeps main's bracketed paste.
+  // Red when the `node` case is dropped, or widened past a Codex seat.
+  it.each([["codex", "codex"], ["unset", "bracketed"], ["terminal", "bracketed"], ["claude-code", "bracketed"]] as const)(
+    "types to a node pane of a seat whose runtime is %s in %s mode when Codex's process can't be found", async (runtime, mode) => {
+      mocks.observe.mockResolvedValue(null);
+      const psmux = adapter("node.exe");
+      vi.spyOn(psmux, "getSessionEnv").mockResolvedValue(runtime === "unset" ? undefined : runtime);
+      const result = await deliver(psmux);
+      expect(after(scriptArgs(), "-Mode")).toBe(mode);
+      expect(scriptArgs()).not.toContain("-WatchPid");
+      expect(result).toEqual(mode === "codex"
+        ? { ok: true, warnings: [expect.stringMatching(/existing Windows path.*couldn't confirm which process read/)] } : { ok: true });
+    });
+
   // Red when the warning stops at the native step instead of reaching sendText's caller, or the lookup is repeated.
   it("returns the delivered text with the unconfirmed reader, looking for Codex once", async () => {
     mocks.observe.mockResolvedValue(null);
@@ -78,10 +93,10 @@ describe("psmux native delivery to Codex: the script watches Codex, not the pane
     expect(wrote).toHaveBeenCalled();
   });
 
-  // When no Codex is found and the pane doesn't show Codex, every pane takes main's path, whatever the seat: a Codex
-  // seat's own launch in a POSIX shell is a bracketed paste, and after Codex exits a person types to the shell. Red when
-  // one of these panes is refused.
-  it.each([["bash.exe", "bracketed"], ["node.exe", "bracketed"], ["cmd.exe", "bracketed"], ["pwsh.exe", null],
+  // When no Codex is found and the pane shows neither Codex nor `node` (above), every pane takes main's path, whatever the
+  // seat: a Codex seat's own launch in a POSIX shell is a bracketed paste, and after Codex exits a person types to the
+  // shell. Red when one of these panes is refused.
+  it.each([["bash.exe", "bracketed"], ["cmd.exe", "bracketed"], ["pwsh.exe", null],
     ["powershell.exe", null], ["", null]] as const)("with no Codex found, a Codex seat's '%s' pane takes main's path", async (command, mode) => {
     const psmux = adapter(command);
     const env = vi.spyOn(psmux, "getSessionEnv").mockResolvedValue("codex");
