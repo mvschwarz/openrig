@@ -107,6 +107,9 @@ export interface HubSession {
    *  item, an erased or damaged one) throws as a refusal. */
   file(qitemId: string, fileId: string): Promise<HubFile>;
   note(qitemId: string, note: string): Promise<void>;
+  /** Give a claimed item back: the hub reads it waiting again (pending), with `note` as the reason. The holder's own update
+   *  (rig_queue_update state pending), so the requester never reads a take that didn't happen as work in progress. */
+  release(qitemId: string, note: string): Promise<void>;
   /** Close the way the queue closes an item: done with a closure reason (no-follow-on, canceled or denied), or failed.
    *  `note` is the close's own transition note, when it has one. `attachments` goes only to a hub whose rig_queue_update
    *  declares it; the answer says what became of each file. */
@@ -290,6 +293,7 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
       return { id: f.id, name: String(f.name ?? ""), mimeType: String(f.mimeType ?? ""), size: Number(f.size) || 0, sha256: f.sha256, data: f.data };
     },
     note: async (qitemId, note) => { await call("rig_queue_update", { qitemId, note }); },
+    release: async (qitemId, note) => { await call("rig_queue_update", { qitemId, state: "pending", note }); },
     block: async (qitemId, blockedOn) => { await call("rig_queue_update", { qitemId, state: "blocked", blockedOn }); },
     close: async (qitemId, input) => {
       const closed = await call("rig_queue_update", { qitemId, state: input.state, ...(input.closureReason ? { closureReason: input.closureReason } : {}), resolution: input.resolution,
