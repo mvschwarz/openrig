@@ -34,6 +34,9 @@ export const DRAFT_HELD_ELIGIBLE_TAG = "delivery:draft-eligible";
 /** A message kept for a standby seat's wake (standby-send.ts): typed once the seat runs, so it keeps its own outcome and is never
  *  coalesced with the sender's other held messages. */
 export const STANDBY_WAKE_HELD_TAG = "standby-wake-held";
+/** A held message whose own paste the guard refused for good (withdrawDraftHeld): it won't be typed as it is. Only this
+ *  marks it; a message held for any other reason (a hold mode, restore custody, a drain) is typed later. */
+export const PASTE_REFUSED_TAG = "delivery:paste-refused";
 /** A plain message held, with the input clear, because an earlier one from the same sender is still held for a draft at
  *  this seat: it's typed after that one, in order (DraftAwareDelivery). */
 export const DRAFT_HELD_BEHIND_EARLIER = "draft_held_behind_earlier";
@@ -830,6 +833,9 @@ export class OutboxHandler {
     this.db.prepare(`UPDATE outbox_entries SET tags=(SELECT json_group_array(value) FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value NOT IN (?, ?))
       WHERE outbox_id=? AND EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value IN (?, ?))`)
       .run(DRAFT_HELD_ELIGIBLE_TAG, STANDBY_WAKE_HELD_TAG, outboxId, DRAFT_HELD_ELIGIBLE_TAG, STANDBY_WAKE_HELD_TAG);
+    // Said explicitly, so a retry can tell it from a message that's only waiting.
+    this.db.prepare(`UPDATE outbox_entries SET tags=json_insert(COALESCE(tags,'[]'),'$[#]',?) WHERE outbox_id=?
+      AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value=?)`).run(PASTE_REFUSED_TAG, outboxId, PASTE_REFUSED_TAG);
   }
 
   /** The seats with draft-held messages, each with its newest one's dispatch time: what the periodic offer reads once per

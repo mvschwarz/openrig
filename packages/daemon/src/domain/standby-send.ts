@@ -11,7 +11,7 @@
 // person is told about. Nothing here reads asleep from an unknown state or a person's stop.
 import type Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
-import { OutboxHandler, OutboxHandlerError, STANDBY_WAKE_HELD_TAG, type OutboxEntry } from "./outbox-handler.js";
+import { OutboxHandler, OutboxHandlerError, PASTE_REFUSED_TAG, STANDBY_WAKE_HELD_TAG, type OutboxEntry } from "./outbox-handler.js";
 import { readStandbyStop, type StandbyStop } from "./seat-standby.js";
 import { physicalSessionName } from "./session-registry.js";
 import type { SendResult } from "./session-transport.js";
@@ -177,7 +177,7 @@ export class StandbySends {
     }
     // A retry of a message the guard refused for good (held, its kept tag withdrawn): it was attempted, wasn't typed and
     // won't be, so the answer says so rather than "kept".
-    if (existing?.deliveryState === "retained" && !existing.tags?.includes(STANDBY_WAKE_HELD_TAG)) {
+    if (existing?.deliveryState === "retained" && existing.tags?.includes(PASTE_REFUSED_TAG)) {
       const why = (this.deps.db.prepare("SELECT json_extract(guard_delivery, '$.result.reason') AS reason FROM outbox_entries WHERE outbox_id = ?")
         .get(outboxId) as { reason: string | null } | undefined)?.reason;
       return { ok: false, sessionName, sent: false, inputPhase: "not_reached", reason: "delivery_already_attempted", outboxIds: [outboxId],
