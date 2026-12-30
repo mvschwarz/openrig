@@ -2405,7 +2405,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
     .description("Append a note and/or mutate qitem state. A note without --state never changes row state. state=done REQUIRES --closure-reason (one of: handed_off_to, denied, canceled, no-follow-on, escalation, superseded). To cancel a row: --state done --closure-reason canceled. To wait for another qitem, use rig queue block <id> --on <child>. Closure ≠ acceptance: handed_off_to records delivery to the next stage; acceptance is the next stage's verdict on its own qitem, not this closure.")
     .option("--actor <session>", "(deprecated, ignored) the actor is derived from the seat env (X-OpenRig-Session); P21 I3 made the update route derive it from the transport header")
     .option("--state <state>", "New state: pending | in-progress | done | blocked | failed | denied | canceled | handed-off")
-    .option("--expect-state <state>", "Apply the update only if the row is still in this state (the one you last read), checked in the same transaction as the write; otherwise nothing is written or triggered (no note, event or wake) and the command fails with qitem_state_changed and the current state. An older daemon that doesn't know --expect-state ignores it and applies the update unchecked, so the check holds only against a daemon that has it. A closer that read pending: --expect-state pending --state done --closure-reason no-follow-on")
+    .option("--expect-state <state>", "Apply the update only if the row is still in this state (the one you last read), checked in the same transaction as the write; otherwise nothing is written or triggered (no note, event or wake) and the command fails with qitem_state_changed and the current state. An older daemon that doesn't know --expect-state ignores it and applies the update unchecked, so the check holds only against a daemon that has it. A closer that read pending: --expect-state pending --state done --closure-reason no-follow-on. A withdraw by --source <name>@external expects the state it reads just before; this value is used only when that read fails.")
     .option("--reopen", "Explicitly acknowledge a deliberate terminal-to-active repair; requires --state and --note (or --note-file)")
     .option("--closure-reason <reason>", "Required for state=done. --state canceled takes no reason, except 'superseded' (with --closure-target = the successor), which records a supersession, distinct from an abandoned cancel")
     .option("--closure-target <target>", "Required for state=done with handed_off_to or escalation, and for state=canceled with superseded (the successor qitem); state=done with superseded does not require it. blocked_on park records use state=blocked with --blocked-on")
@@ -2516,12 +2516,13 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
             process.exitCode = 1;
             return;
           }
-          if (opts.expectState === undefined && typeof read?.state === "string") withdrawFrom = read.state;
+          // The state it read is the expectation; a caller's --expect-state stands in only when that read failed.
+          if (typeof read?.state === "string") withdrawFrom = read.state;
         }
         const { withdraw: _withdraw, ...actorBody } = actor;
         const requested = {
           state: opts.state,
-          ...(opts.expectState !== undefined ? { expectState: opts.expectState } : withdrawFrom !== undefined ? { expectState: withdrawFrom } : {}),
+          ...(withdrawFrom !== undefined ? { expectState: withdrawFrom } : opts.expectState !== undefined ? { expectState: opts.expectState } : {}),
           reopen: opts.reopen,
           closureReason: opts.closureReason,
           closureTarget: opts.closureTarget,

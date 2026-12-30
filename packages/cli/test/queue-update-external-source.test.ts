@@ -307,6 +307,17 @@ describe("#2866 rig queue update --source <name>@external (note only, external a
     expect(repo.getByIdOrThrow(id)).toEqual(before);
   });
 
+  // The state it read is what a withdraw expects: a caller's --expect-state stands in only when that read fails, so an
+  // expectation of a closing state can't let it relabel a row that closes meanwhile.
+  it("withdraws a pending row from pending when --expect-state names another state; the state read wins", async () => {
+    expect(repo.getByIdOrThrow(id).state).toBe("pending");
+    const { out, exit } = await runCli(["update", id, "--source", "t3-bridge@external", "--state", "done", "--closure-reason", "canceled",
+      "--expect-state", "failed"]);
+    expect(exit, out).toBeFalsy();
+    expect(repo.getByIdOrThrow(id)).toMatchObject({ state: "done", closureReason: "canceled" });
+    expect(transitions(id).at(-1)).toMatchObject({ actor_session: "t3-bridge@external" });
+  });
+
   it("refuses --source without --note; nothing is sent", async () => {
     const { out, exit } = await runCli(["update", id, "--source", "routine-nightly@external"]);
     expect(exit).toBe(1);
