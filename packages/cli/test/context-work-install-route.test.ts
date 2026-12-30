@@ -126,7 +126,85 @@ skills: []
 
 const worldOf = (run: Run) => (JSON.parse(run.logs.join("")) as { worldContent: World[] }).worldContent[0]!;
 
+function bindRigElsewhere(f: ReturnType<typeof fixture>, projectId: string, matchingWork: boolean) {
+  const other = join(f.home, "other-project"), mission = join(other, "missions", "release");
+  const slice = join(mission, "slices", "01-work");
+  mkdirSync(other, { recursive: true });
+  writeFileSync(join(other, "project.yaml"), "id: other\n");
+  writeFileSync(join(other, "SPEC.md"), "# Other project");
+  if (matchingWork) {
+    mkdirSync(slice, { recursive: true });
+    writeFileSync(join(mission, "SPEC.md"), "# Other mission");
+    writeFileSync(join(slice, "SPEC.md"), "# Other slice");
+    writeFileSync(join(mission, "mission.yaml"), "composition: {}\n");
+    writeFileSync(join(mission, "PROGRESS.md"), "# Other mission progress");
+    writeFileSync(join(slice, "PROGRESS.md"), "# Other slice progress");
+  }
+  writeFileSync(join(f.workspace, "workspace.yaml"), `projects:\n  - { id: ${JSON.stringify(projectId)}, root: ${f.project} }\n  - { id: other, root: ${other}, rigs: [walk] }\n`);
+  return other;
+}
+
 describe("work-install through the real profile route", () => {
+  describe.each([
+    { path: "legacy retry", projectId: "2048", manifestId: "2048", explicit: true },
+    { path: "initial workspace request", projectId: "My Project", manifestId: '"My Project"', explicit: false },
+  ])("selected workspace against another rig-bound project: $path", ({ projectId, manifestId, explicit }) => {
+    it.each([false, true])("delivers the selected workspace even when the rig project has matching work=%s", async matchingWork => {
+      const f = fixture({ inside: true, complete: true, projectId, manifestId, realClient: true });
+      bindRigElsewhere(f, projectId, matchingWork);
+      // Explicit CLI IDs are bounded. The supported legacy seat env still supplies
+      // world seat context while project planning selects this workspace by cwd.
+      if (!explicit) {
+        vi.stubEnv("OPENRIG_SESSION_NAME", undefined);
+        vi.stubEnv("RIGGED_SESSION_NAME", "driver@walk");
+      }
+      const result = explicit ? await f.work(true) : await f.run([
+        "work-install", "--cwd", f.project, "--mission", "release", "--slice", "01-work", "--deliver", "--json",
+      ]);
+      expect(result.exitCode, result.logs.join("\n")).toBeUndefined();
+      expect(JSON.parse(result.logs.join(""))).toMatchObject({ position: { projectId, projectRoot: f.project } });
+      expect(worldOf(result).error).toBeUndefined();
+      expect(worldOf(result).pieces.map(piece => piece.text)).toEqual(expect.arrayContaining([
+        WORLD, "# Selected project", "# Selected mission", "# Selected slice",
+      ]));
+      expect(worldOf(result).pieces.some(piece => piece.text.startsWith("# Other"))).toBe(false);
+      const reply = f.wireReplies.at(-1)!;
+      expect(reply.status).toBe(200);
+      expect(JSON.parse(reply.body)).toMatchObject({ pieces: expect.arrayContaining([
+        expect.objectContaining({ atomId: "profile-project-spec", provenance: expect.objectContaining({ realPath: join(f.project, "SPEC.md") }) }),
+        expect.objectContaining({ atomId: "profile-mission-spec", provenance: expect.objectContaining({ realPath: join(f.mission, "SPEC.md") }) }),
+        expect.objectContaining({ atomId: "profile-slice-spec", provenance: expect.objectContaining({ realPath: join(f.slice, "SPEC.md") }) }),
+      ]) });
+      for (const call of f.profileCalls) {
+        const params = new URL(call, "http://fixture.invalid").searchParams;
+        expect(params.get("rig")).toBe("walk"); expect(params.get("seat")).toBe("driver");
+      }
+    });
+  });
+
+  it("direct profile still infers the rig's project and warns when that project cannot be used", async () => {
+    const f = fixture({ inside: true, complete: true, realClient: true });
+    const other = bindRigElsewhere(f, "selected", true);
+    const args = ["profile", "packs/world", "--situation", "fresh", "--runtime", "codex", "--profile", "work",
+      "--rig", "walk", "--seat", "driver", "--mission", "release", "--slice", "01-work", "--json"];
+    const inferred = await f.run(args);
+    expect(inferred.exitCode, inferred.errors.join("\n")).toBeUndefined();
+    expect(JSON.parse(inferred.logs.join(""))).toMatchObject({ pieces: expect.arrayContaining([
+      expect.objectContaining({ text: "# Other project" }), expect.objectContaining({ text: "# Other mission" }),
+      expect.objectContaining({ text: "# Other slice" }),
+    ]) });
+    rmSync(other, { recursive: true });
+    const fallback = await f.run(args);
+    expect(fallback.exitCode, fallback.errors.join("\n")).toBeUndefined();
+    expect(JSON.parse(fallback.logs.join(""))).toMatchObject({
+      pieces: expect.arrayContaining([
+        expect.objectContaining({ text: "# Selected project" }), expect.objectContaining({ text: "# Selected mission" }),
+        expect.objectContaining({ text: "# Selected slice" }),
+      ]),
+      warnings: expect.arrayContaining([expect.stringMatching(/Implicit project 'other'.*project_root_missing.*workspace\.slices_root/)]),
+    });
+  });
+
   it("delivers the legacy world after the real client's plain-text HTTP 500", async () => {
     const f = fixture({ complete: true, responseFault: "work-text500", realClient: true }), result = await f.work();
     expect(result.exitCode, result.logs.join("\n")).toBeUndefined();
