@@ -886,9 +886,14 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
       if (hub.hold && hub.resume && !FINAL.has(end.state)) {
         // Its own person: this machine's own person seat only (human@host), never any person it can name: the hub's "person" names the
         // holder's own person, so a wait on someone else is "held", with no name at all.
+        const on = end.state === "blocked" && end.blockedOn ? deps.queueRepo.getById(end.blockedOn) : null;
         const onPerson = end.state === "blocked" && !!end.blockedOn && (OWN_PERSON.test(end.blockedOn)
-          || ((on) => !!on && !FINAL.has(on.state) && OWN_PERSON.test(on.destinationSession))(deps.queueRepo.getById(end.blockedOn)));
-        const want: HubHoldKind | null = onPerson ? "person" : end.state === "blocked" && !asksRequester ? HUB_HELD : null;
+          || (!!on && !FINAL.has(on.state) && OWN_PERSON.test(on.destinationSession)));
+        // Its own delegated work: a wait on an open row this seat made for someone else (a lead waiting on its build, then its review).
+        // That's the request being worked on, so the hub keeps it in progress and gets nothing early; it isn't a hold.
+        const onOwnWork = !onPerson && !!on && !FINAL.has(on.state) && on.sourceSession === end.destinationSession && on.destinationSession !== end.destinationSession;
+        const waitingHere = end.state === "blocked" && !onOwnWork;
+        const want: HubHoldKind | null = onPerson ? "person" : waitingHere && !asksRequester ? HUB_HELD : null;
         const key = `${binding.id}\0${receipt.hub_qitem_id}`, had = heldOnHub.get(key);
         // A new wait here makes any earlier "free on the hub" stale at once, before a hold that may reach the hub and then lose its reply.
         if (want) freeOnHub.delete(key);
@@ -913,11 +918,11 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
             }
           }
           // The wait ended here, whatever the item is now (back at work, or put back to pending when its blocker closed): released.
-          else if (!want && had && end.state !== "blocked") { await hub.resume(receipt.hub_qitem_id, HELD_WORDS.resume); heldOnHub.delete(key); }
+          else if (!want && had && !waitingHere) { await hub.resume(receipt.hub_qitem_id, HELD_WORDS.resume); heldOnHub.delete(key); }
           // Not known here (a restart, a hold past the listing's first page, a hub that lists none, a reply lost after the hold was
           // applied): no entry never proves no hold. A request that waited here and doesn't now is read on the hub once, and released if
           // the hub still holds it; a failed read is tried again next pass.
-          else if (!want && !had && end.state !== "blocked" && !freeOnHub.has(key)
+          else if (!want && !had && !waitingHere && !freeOnHub.has(key)
             && deps.queueRepo.listTransitions(end.qitemId).some((t) => t.state === "blocked")) {
             const shown = await hub.show(receipt.hub_qitem_id);
             if (shown.state === "blocked" && (shown.blockedOn === "person" || shown.blockedOn === HUB_HELD)) await hub.resume(receipt.hub_qitem_id, HELD_WORDS.resume);

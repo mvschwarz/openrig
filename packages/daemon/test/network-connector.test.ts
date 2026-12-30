@@ -768,6 +768,26 @@ describe("network connector", () => {
       expect(hub.items.get("hub-r2")).toMatchObject({ state: "in-progress", blockedOn: null });
     });
 
+    it("a wait on its own delegated work (an open row this seat made) isn't a hold: the hub item stays in progress, and a hold made before is taken back", async () => {
+      const b = bind();
+      hub.add("hub-lead-1");
+      await pass(b.id);
+      const [local] = runs("hub-lead-1");
+      await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "in-progress" });
+      const build = await repo.create({ sourceSession: "dev-impl@lab", destinationSession: "builder@lab", summary: "Build the fix", body: "Fix the bug." });
+      await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: build.qitemId });
+      await pass(b.id);
+      expect(hub.items.get("hub-lead-1")!.state).not.toBe("blocked");
+      expect(hub.items.get("hub-lead-1")!.blockedOn ?? null).toBeNull();
+      // A wait outside the work is a hold (a row it made for itself is a private wait too); back on its own work, the hold is taken back up.
+      await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: "external:ci" });
+      await pass(b.id);
+      expect(hub.items.get("hub-lead-1")!.blockedOn).toBe("held");
+      await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: build.qitemId });
+      await pass(b.id);
+      expect(hub.items.get("hub-lead-1")).toMatchObject({ state: "in-progress", blockedOn: null });
+    });
+
     it("a blocker that closes puts the local item back to pending, and that releases the hold too", async () => {
       const b = bind();
       hub.add("hub-f2");
