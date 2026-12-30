@@ -316,6 +316,21 @@ export async function verifyChannelMembership(
   };
 }
 
+/** A person's one-to-one DM with the app (`conversations.open` with one user, needs `im:write`): the DM's channel id, which
+ *  every post, reconcile scan and thread in it uses. Opening an open DM returns the same id and posts nothing. A failure is
+ *  Slack's own error, or the transport's, never a guessed channel. */
+export async function openDirectMessage(
+  token: string,
+  userId: string,
+  fetchImpl: FetchImpl = defaultFetch,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<{ ok: true; channel: string } | { ok: false; error: string }> {
+  const r = await callWebApi("conversations.open", token, { users: userId }, fetchImpl, timeoutMs);
+  const id = (r.json.channel as { id?: unknown } | undefined)?.id;
+  if (r.ok && typeof id === "string" && id.trim()) return { ok: true, channel: id.trim() };
+  return { ok: false, error: r.ok ? "conversations.open named no channel" : (r.error ?? "conversations.open failed") };
+}
+
 /** One page of a directory read: only the projected fields, never Slack's whole object; on failure, Slack's own result. */
 export type DirectoryPage<T> = { ok: true; items: T[]; nextCursor: string | null } | { ok: false; result: WebApiResult };
 export interface DirectoryChannel { id: string; name: string; isMember: boolean }

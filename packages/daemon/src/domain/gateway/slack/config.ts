@@ -63,7 +63,16 @@ export interface SlackConnectorConfig {
   reactions?: SlackReactionsMode;
   /** Link and media previews on human-row posts; absent defaults to off. */
   unfurl?: "on" | "off";
+  /**
+   * Where a registered person's new asks and notices post. Absent or "off" = the configured channel, as before. "on" = the
+   * person's one-to-one DM with the app, opened with `conversations.open`; a conversation already in a channel stays there.
+   * Either way a post for a conversation in a person's DM goes to that DM. Not in DEFAULT_CONFIG, like `channelMap`.
+   */
+  directMessages?: SlackDirectMessagesMode;
 }
+
+export const SLACK_DIRECT_MESSAGES_MODES = ["on", "off"] as const;
+export type SlackDirectMessagesMode = typeof SLACK_DIRECT_MESSAGES_MODES[number];
 
 export const SLACK_REACTIONS_MODES = ["route", "off"] as const;
 export type SlackReactionsMode = typeof SLACK_REACTIONS_MODES[number];
@@ -124,6 +133,9 @@ function validateConfig(cfg: SlackConnectorConfig, opts: { reading?: boolean } =
   if (!opts.reading && cfg.unfurl !== undefined && cfg.unfurl !== "on" && cfg.unfurl !== "off") {
     throw new Error(`unfurl must be on or off (got ${String(cfg.unfurl)})`);
   }
+  if (!opts.reading && cfg.directMessages !== undefined && !SLACK_DIRECT_MESSAGES_MODES.includes(cfg.directMessages)) {
+    throw new Error(`directMessages must be on or off (got ${String(cfg.directMessages)})`);
+  }
 }
 
 export function configPathFor(home?: string): string {
@@ -182,10 +194,21 @@ export function staticReadiness(cfg: SlackConnectorConfig, hasBotToken: boolean,
       detail: cfg.inboundDestination === INHERIT_INBOUND_DESTINATION ? `${INHERIT_INBOUND_DESTINATION} (the host's default receiving agent)` : cfg.inboundDestination },
     { ok: cfg.enabled, label: "enabled", detail: cfg.enabled ? "yes" : "no (run `rig slack enable`)" },
     { ok: true, label: "human-row previews", detail: cfg.unfurl === "on" ? "on" : "off" },
+    directMessagesReadiness(cfg),
     ...channelMapReadiness(cfg),
     ...botInboxReadiness(cfg),
     ...forwardReadiness(cfg),
   ];
+}
+
+/** Where a person's asks go, and what DMs need. Informational either way: off is a working setup, not missing setup. */
+function directMessagesReadiness(cfg: SlackConnectorConfig): ReadinessItem {
+  return cfg.directMessages === "on"
+    ? { ok: true, label: "direct-messages", detail: "on: each registered person's new asks and notices go to their DM with the app (a conversation already in a channel stays there); "
+      + "needs im:history and im:write, the message.im event and App Home's Messages tab (`rig slack manifest --direct-messages`); "
+      + "`rig slack verify` checks the grants and opens each person's DM" }
+    : { ok: true, label: "direct-messages", detail: "off: asks post to the channel; a reply to a DM a person sent the app still goes back "
+      + "to that DM (`rig slack setup --direct-messages on` sends asks to DMs)" };
 }
 
 /** One row only when a bot inbox is set: what it delivers, or why it is off. */

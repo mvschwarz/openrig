@@ -30,6 +30,8 @@ import type {
   FEATURE_SCOPES as FeatureScopes,
   BASELINE_REQUIRED_SCOPES as BaselineScopes,
   PRIVATE_CHANNEL_SCOPES as PrivateChannelScopes,
+  DIRECT_MESSAGE_SCOPES as DirectMessageScopes,
+  checkDirectMessages as CheckDirectMessagesFn,
   SlackConnectorConfig,
   FetchImpl,
 } from "@openrig/daemon/gateway-slack";
@@ -94,6 +96,9 @@ interface SlackSurface {
   FEATURE_SCOPES: typeof FeatureScopes;
   BASELINE_REQUIRED_SCOPES: typeof BaselineScopes;
   PRIVATE_CHANNEL_SCOPES: typeof PrivateChannelScopes;
+  /** #871: optional, so a surface without direct messages still loads; verify then says it can't check them. */
+  DIRECT_MESSAGE_SCOPES?: typeof DirectMessageScopes;
+  checkDirectMessages?: typeof CheckDirectMessagesFn;
 }
 
 export interface SlackDeps {
@@ -177,6 +182,31 @@ export function describeOpenAsks(asks: OpenAsk[]): string[] {
   return lines;
 }
 
+/** #871: `rig slack verify` with direct messages on. Ready needs the DM grants Slack reports and every registered person's
+ *  DM to open (the place their asks will post). What a bot token can't see is said, not assumed. */
+async function checkDirectMessageReadiness(surface: SlackSurface, token: string, granted: string[] | null, home: string | undefined,
+  fetchImpl: FetchImpl | undefined): Promise<{ ready: boolean; check: unknown; lines: string[] }> {
+  const lines = ["direct messages: on (each registered person's new asks and notices post to their DM with the app)"];
+  if (!surface.checkDirectMessages) {
+    lines.push("✗ this OpenRig can't check direct-message readiness");
+    return { ready: false, check: { setting: "on", checked: false }, lines };
+  }
+  const check = await surface.checkDirectMessages({ token, granted, home, fetchImpl });
+  const manifestStep = "create or update the app from `rig slack manifest --direct-messages` and reinstall it";
+  if (check.missingScopes === null) lines.push("… DM grants unknown: Slack didn't return the granted scopes");
+  else if (check.missingScopes.length) lines.push(`✗ MISSING DM grants: ${check.missingScopes.join(", ")} (${manifestStep})`);
+  else lines.push("✓ DM grants: im:history, im:write");
+  if (check.registryError) lines.push(`✗ registered people unreadable, so no DM was checked: ${check.registryError}`);
+  else if (check.peopleSkipped) lines.push(`… no person's DM was opened: ${check.peopleSkipped}`);
+  else if (check.people.length === 0) lines.push("… no registered person has a Slack id yet, so no DM was checked (`rig gateway human add`)");
+  for (const person of check.people) {
+    lines.push(person.ok ? `✓ DM with ${person.person} opens (${person.channel})` : `✗ DM with ${person.person} doesn't open: ${person.error}`);
+  }
+  lines.push(`… not checkable from here: ${check.notCheckable.join("; ")}. A DM from a registered person reaching the inbound destination confirms them.`);
+  const ready = check.missingScopes !== null && check.missingScopes.length === 0 && !check.registryError && check.people.every((p) => p.ok);
+  return { ready, check: { setting: "on", ...check }, lines };
+}
+
 function resolveSecrets(surface: SlackSurface, cfg: SlackConnectorConfig): { bot: string | null; app: string | null } {
   const envFile = cfg.secretsEnvFile ?? undefined;
   return {
@@ -205,6 +235,7 @@ export function slackCommand(deps: SlackDeps = {}): Command {
     .option("--required-scopes <csv>", "comma-separated bot scopes to require at verify time")
     .option("--reactions <mode>", "what a person's emoji reaction on an OpenRig post does: route (default) makes a row for the seat that asked; off ignores reactions, so an acknowledging emoji costs no agent turn")
     .option("--unfurl <mode>", "link and media previews on human-row posts: off (default) or on; takes effect when the connector rewires")
+    .option("--direct-messages <mode>", "where a registered person's new asks and notices post: off (default) keeps the channel; on sends them to the person's DM with the app, which needs an app made with `rig slack manifest --direct-messages` (a conversation already in a channel stays there). A reply to a DM a person sent the app goes back to that DM either way; takes effect when the connector rewires")
     .option("--reason <reason>", "Reason recorded with the configuration change", "configure human delivery")
     .option("--actor <actor>", "Named operator when outside a managed seat")
     .action(async (opts) => {
@@ -221,6 +252,7 @@ export function slackCommand(deps: SlackDeps = {}): Command {
         requiredScopes: opts.requiredScopes ? String(opts.requiredScopes).split(",").map((s: string) => s.trim()).filter(Boolean) : cur.requiredScopes,
         ...(opts.reactions !== undefined ? { reactions: opts.reactions } : {}),
         ...(opts.unfurl !== undefined ? { unfurl: opts.unfurl } : {}),
+        ...(opts.directMessages !== undefined ? { directMessages: opts.directMessages } : {}),
       };
       const { runChannelOperation, channelStateDigest } = await import("@openrig/daemon/gateway-slack");
       const result = await runChannelOperation({
@@ -231,6 +263,9 @@ export function slackCommand(deps: SlackDeps = {}): Command {
       }, deps.home);
       log(`wrote ${result.value}; receipt ${result.receipt.id} (${result.receipt.effect})`);
       log(`Next: if you have no Slack app yet, start with ${MANIFEST_FIRST_STEP}. Then put SLACK_BOT_TOKEN / SLACK_APP_TOKEN in ${next.secretsEnvFile ?? "<--secrets-env-file> (0600)"}, then \`rig slack verify\`, then \`rig slack enable\`.`);
+      if (next.directMessages === "on" && cur.directMessages !== "on") {
+        log(`Direct messages: the app needs the DM grants, the message.im event and App Home's Messages tab: create or update it from \`rig slack manifest --direct-messages\` and reinstall it, then \`rig slack verify\` checks each person's DM. A running connector picks this up when it rewires (\`rig daemon stop\`, then \`rig daemon start\`).`);
+      }
     });
 
   // ---- status (local configuration + bounded daemon snapshot; no Slack calls) ----
@@ -338,6 +373,7 @@ export function slackCommand(deps: SlackDeps = {}): Command {
     .command("manifest")
     .description("Print the Slack app manifest for creating your own OpenRig Slack app (offline)")
     .option("--private-channel", "also request private-channel scopes and the message.groups event")
+    .option("--direct-messages", "also request one-to-one DMs with the app: im:history and im:write, the message.im event, and App Home's Messages tab open for people to write in")
     .option("--url", "print Slack's create-app link with the manifest prefilled (URL-encoded)")
     .option("--json", "JSON output: the manifest plus its bot scopes and bot events")
     .addHelpText("after", [
@@ -345,9 +381,11 @@ export function slackCommand(deps: SlackDeps = {}): Command {
       "Creates nothing: open the --url link yourself in a browser signed in to your Slack workspace.",
       "If Slack shows an empty manifest or parsing error with --url, paste the plain YAML output of",
       "`rig slack manifest` into the YAML tab in Slack's \"Create an app from an app manifest\" dialog.",
-      "If you chose --private-channel, keep it when printing the YAML.",
+      "If you chose --private-channel or --direct-messages, keep them when printing the YAML.",
       "The app is private to that workspace (Socket Mode; OpenRig hosts nothing and publishes nothing).",
       "--private-channel is opt-in; without it the manifest remains public-channel-only.",
+      "--direct-messages is opt-in too: with it, people can DM the app and get the answer in that DM.",
+      "`rig slack setup --direct-messages on` also sends each person's asks to their DM.",
       "--json lists every requested scope and why. `rig slack verify` checks only the baseline scopes,",
       "so a READY there does not prove attachments or mentions have their grants.",
       "Steps after creating the app: docs/reference/slack-app-setup.md",
@@ -355,8 +393,9 @@ export function slackCommand(deps: SlackDeps = {}): Command {
     ].join("\n"))
     .action(async (opts) => {
       const surface = await loadSurface();
-      const bundle = opts.privateChannel
-        ? surface.buildSlackAppManifest(undefined, { privateChannel: true })
+      const options = { ...(opts.privateChannel ? { privateChannel: true } : {}), ...(opts.directMessages ? { directMessages: true } : {}) };
+      const bundle = Object.keys(options).length > 0
+        ? surface.buildSlackAppManifest(undefined, options)
         : surface.buildSlackAppManifest();
       if (opts.json) {
         const reasons: Record<string, string> = {};
@@ -364,6 +403,11 @@ export function slackCommand(deps: SlackDeps = {}): Command {
         for (const f of surface.FEATURE_SCOPES) reasons[f.scope] = `feature, not checked by verify: ${f.usedBy}`;
         for (const scope of surface.PRIVATE_CHANNEL_SCOPES) {
           reasons[scope] = "optional private-channel access; request with `rig slack manifest --private-channel`";
+        }
+        for (const scope of surface.DIRECT_MESSAGE_SCOPES ?? []) {
+          reasons[scope] = scope === "im:write"
+            ? "optional direct messages: opens a person's DM with the app so their asks post there; request with `rig slack manifest --direct-messages`"
+            : "optional direct messages: receives a person's DM to the app (message.im) and reads it back to confirm a post; request with `rig slack manifest --direct-messages`";
         }
         log(JSON.stringify({
           manifest: bundle.manifest, url: bundle.url, scopes: bundle.scopes, events: bundle.events,
@@ -400,13 +444,19 @@ export function slackCommand(deps: SlackDeps = {}): Command {
         });
       }
       const member = channels.find((c) => c.isDefault)?.member ?? null;
-      const ready = scope.ok && member !== null && channels.every((c) => c.member.isMember);
       // Failed scope requests or an absent/empty grant header cannot prove
       // which optional features are available. Baseline readiness is unchanged.
-      const missingFeatures = scope.error || scope.granted.length === 0 ? null
+      const grantsKnown = !scope.error && scope.granted.length > 0;
+      const missingFeatures = !grantsKnown ? null
         : surface.FEATURE_SCOPES.filter((feature) => !scope.granted.includes(feature.scope));
+      // #871: with direct messages on, a registered person's asks post in their DM, so ready also means the DM grants are
+      // granted and each person's DM opens. Off, nothing more is asked of Slack.
+      const directMessages = cfg.directMessages === "on"
+        ? await checkDirectMessageReadiness(surface, s.bot, grantsKnown ? scope.granted : null, deps.home, deps.fetchImpl) : null;
+      const ready = scope.ok && member !== null && channels.every((c) => c.member.isMember) && (directMessages?.ready ?? true);
       if (opts.json) {
-        log(JSON.stringify({ scope, member, ...(cfg.channelMap?.length ? { channels } : {}), ready, missingFeatures }));
+        log(JSON.stringify({ scope, member, ...(cfg.channelMap?.length ? { channels } : {}), ready, missingFeatures,
+          ...(directMessages ? { directMessages: directMessages.check } : {}) }));
       } else {
         log(`granted scopes: ${scope.granted.join(", ") || "(none)"}`);
         if (!scope.ok) log(`✗ MISSING scopes (configured != granted — reinstall the app): ${scope.missing.join(", ")}${scope.error ? ` [${scope.error}]` : ""}`);
@@ -430,6 +480,10 @@ export function slackCommand(deps: SlackDeps = {}): Command {
         }
         for (const feature of missingFeatures ?? []) {
           log(`⚠ ${feature.scope} missing: ${feature.usedBy}. Reinstall the app with this scope to use the feature.`);
+        }
+        if (directMessages) for (const line of directMessages.lines) log(line);
+        else if (grantsKnown && scope.granted.includes("im:history")) {
+          log("… direct messages are off in OpenRig (asks post to the channel). The app can read DMs, so if it subscribes to message.im a DM a person sends it is answered in that DM. `rig slack setup --direct-messages on` sends each person's asks to their DM too.");
         }
         log(ready ? "READY" : "NOT ready");
       }
