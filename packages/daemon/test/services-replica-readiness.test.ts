@@ -30,6 +30,25 @@ describe("Compose replica readiness", () => {
     expect(await read([run])).toEqual({ ok: true, services: [] });
   });
 
+  // Without labels the container name is all there is to go by. These two pin what that check gets wrong.
+  describe("on a Compose release without labels", () => {
+    const status = async (row: Record<string, string>) => (await new ComposeServicesAdapter(async () => JSON.stringify(
+      { Service: "db", State: "running", Health: "healthy", Status: "Up", ...row },
+    )).status({ composeFile: "/owned/compose.yaml", projectName: "owned" })).services.map((service) => service.name);
+
+    it("leaves out a service whose own container_name ends like a one-off's", async () => {
+      const Name = "nightly-run-0123456789ab";
+      expect(await status({ Name })).toEqual([]);
+      expect(await status({ Name, Labels: "com.docker.compose.oneoff=False" })).toEqual(["db"]);
+    });
+
+    it("keeps a one-off started with docker compose run --name", async () => {
+      const Name = "my-shell";
+      expect(await status({ Name })).toEqual(["db"]);
+      expect(await status({ Name, Labels: "com.docker.compose.oneoff=True" })).toEqual([]);
+    });
+  });
+
   it.each([
     [["healthy", "healthy"], "healthy"],
     [["healthy", "unhealthy"], "unhealthy"],
