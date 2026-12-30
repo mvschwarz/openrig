@@ -185,8 +185,16 @@ window.harness.run = async () => {
     if (u === "/api/studio/files/write" && init?.method === "POST") {
       const b = JSON.parse(init.body); A.posts.push(b);
       if (A.mode === "maybe") return wire(503, { ok: false, code: "maybe_saved", why: "It may have been saved. Open the file again to check before saving again." });
-      if (b.baseMtime !== A.mtime) return wire(409, { ok: false, conflict: true, why: "It changed since you opened it, so nothing was saved.", text: A.text, mtime: A.mtime });
-      A.text = b.content; A.mtime += 1; A.versions += 1; return wire(200, { ok: true, mtime: A.mtime, rev: "a".repeat(40) });
+      // The answer lost before the write is made: the fetch fails.
+      if (A.mode === "lost") throw new TypeError("Failed to fetch");
+      // The writers' own version check (studio-host's filesWrite, machinefiles' Core bridge): a change of more than 1 ms since the version
+      // the box was opened at is a conflict, with what's there now.
+      if (Math.abs(b.baseMtime - A.mtime) > 1) return wire(409, { ok: false, conflict: true, why: "It changed since you opened it, so nothing was saved.", text: A.text, mtime: A.mtime });
+      A.text = b.content; A.mtime += 1000; A.versions += 1;
+      // The write made, and its answer lost on the way back: no answer at all, or a gateway's (its own problem shape, no Studio fields).
+      if (A.mode === "landed-lost") throw new TypeError("Failed to fetch");
+      if (A.mode === "landed-gateway") return wire(502, { type: "about:blank", title: "Bad Gateway", status: 502, detail: "origin unreachable" });
+      return wire(200, { ok: true, mtime: A.mtime, rev: "a".repeat(40) });
     }
     return wire(404, { ok: false, why: "Not a Studio route." });
   };
@@ -216,7 +224,7 @@ window.harness.run = async () => {
   check("a conflict: theirs shown beside, the person's words kept", pv.querySelector("[data-file-theirs]")?.textContent === "changed on the lab box\n" && !!pv.querySelector("[data-file-over]"), pv.textContent.slice(0, 300));
   const before = A.posts.length; pv.querySelector("[data-file-over]")?.click();
   await until(() => /Saved on Lab box\./.test(pv.textContent));
-  check("Save mine over it: saved against the version there now", A.posts.length === before + 1 && A.posts.at(-1).baseMtime === A.mtime - 1 && A.text === "my stale edit\n" && /Saved on Lab box\./.test(pv.textContent), JSON.stringify(A.posts.at(-1)));
+  check("Save mine over it: saved against the version there now", A.posts.length === before + 1 && A.posts.at(-1).baseMtime === A.mtime - 1000 && A.text === "my stale edit\n" && /Saved on Lab box\./.test(pv.textContent), JSON.stringify(A.posts.at(-1)));
   // A file made on Windows (CRLF, with a byte-order mark): a save keeps its line endings and the mark; only what was typed changes.
   A.text = "\ufeffline1\r\nline2\r\n";
   pv = await openPaired(true); pv.querySelector("[data-file-edit]").click(); await until(() => pv.querySelector("textarea[data-file-text]"));
@@ -277,6 +285,58 @@ window.harness.run = async () => {
   pv.querySelector("[data-file-save]")?.click(); late?.click(); await wait(100);
   check("a late conflict read after a maybe-saved: no Save mine over it that can write, and nothing writes until it's opened again",
     (!late || late.disabled) && pv.querySelector("[data-file-save]")?.disabled && A.posts.length === latePosts, `over ${late ? (late.disabled ? "disabled" : "ENABLED") : "none"} posts ${A.posts.length - latePosts}`);
+  A.text = "first line\n";
+  // A save whose answer didn't come back. It's said as what's known, the words stay in the box, and Save stays. Saving again goes by the
+  // version the box was opened at (each writer's own check), so it saves, or comes back as a conflict showing what's there now, and
+  // nothing made since is replaced without the person seeing it.
+  const savedWords = (v) => /answer didn't come back, so this may or may not have saved\. Your words are still here: Save again checks the version there first\./.test(v.textContent);
+  // 1. Lost before the write was made: Save again saves.
+  pv = await openPaired(true); pv.querySelector("[data-file-edit]").click(); await until(() => pv.querySelector("textarea[data-file-text]"));
+  let v0 = A.versions; A.mode = "lost"; type(pv, "mine, lost first\n"); pv.querySelector("[data-file-save]").click();
+  await until(() => savedWords(pv)); A.mode = "";
+  check("lost before the write: said as may or may not, the words kept, Save still there", savedWords(pv) && !pv.querySelector("[data-file-save]")?.disabled
+    && pv.querySelector("textarea[data-file-text]")?.value === "mine, lost first\n" && A.versions === v0, pv.textContent.slice(0, 240));
+  pv.querySelector("[data-file-save]").click(); await until(() => /Saved on Lab box/.test(pv.textContent));
+  check("…and Save again saves them, once", /Saved on Lab box/.test(pv.textContent) && A.text === "mine, lost first\n" && A.versions === v0 + 1);
+  // 2. Made, and its answer lost on the way back (no answer, and a gateway's): Save again comes back as a conflict showing what's there now,
+  // the person's own words, so nothing is written twice or over anything unseen.
+  for (const mode of ["landed-lost", "landed-gateway"]) {
+    A.text = "first line\n";
+    pv = await openPaired(true); pv.querySelector("[data-file-edit]").click(); await until(() => pv.querySelector("textarea[data-file-text]"));
+    v0 = A.versions; A.mode = mode; type(pv, `mine, ${mode}\n`); pv.querySelector("[data-file-save]").click();
+    await until(() => savedWords(pv)); A.mode = "";
+    check(`made, its answer lost (${mode}): said as may or may not, the words kept, Save still there`, savedWords(pv) && !pv.querySelector("[data-file-save]")?.disabled
+      && pv.querySelector("textarea[data-file-text]")?.value === `mine, ${mode}\n` && A.versions === v0 + 1 && A.text === `mine, ${mode}\n`);
+    const p0 = A.posts.length; pv.querySelector("[data-file-save]").click(); await until(() => pv.querySelector("[data-file-theirs]"));
+    check(`…Save again: a conflict showing what's there now (the save that landed), nothing written twice`, A.posts.length === p0 + 1 && A.versions === v0 + 1
+      && pv.querySelector("[data-file-theirs]")?.textContent === `mine, ${mode}\n` && !!pv.querySelector("[data-file-over]") && pv.querySelector("textarea[data-file-text]")?.value === `mine, ${mode}\n`);
+  }
+  // 3. Another edit made there before the retry: Save again is a conflict showing it; it isn't replaced.
+  A.text = "first line\n";
+  pv = await openPaired(true); pv.querySelector("[data-file-edit]").click(); await until(() => pv.querySelector("textarea[data-file-text]"));
+  A.mode = "lost"; type(pv, "mine, then theirs\n"); pv.querySelector("[data-file-save]").click(); await until(() => savedWords(pv)); A.mode = "";
+  A.text = "theirs, made meanwhile\n"; A.mtime += 1000; v0 = A.versions;
+  pv.querySelector("[data-file-save]").click(); await until(() => pv.querySelector("[data-file-theirs]"));
+  check("another edit before the retry: Save again shows it as what's there now, and doesn't replace it", A.text === "theirs, made meanwhile\n" && A.versions === v0
+    && pv.querySelector("[data-file-theirs]")?.textContent === "theirs, made meanwhile\n" && pv.querySelector("textarea[data-file-text]")?.value === "mine, then theirs\n");
+  // 4. The deliberate overwrite: Save mine over it saves against the whole version shown, and only that one.
+  const shownAt = A.mtime, p4 = A.posts.length; pv.querySelector("[data-file-over]").click(); await until(() => /Saved on Lab box/.test(pv.textContent));
+  check("…Save mine over it saves the person's words over the version shown", /Saved on Lab box/.test(pv.textContent) && A.text === "mine, then theirs\n" && A.versions === v0 + 1
+    && A.posts.length === p4 + 1 && A.posts.at(-1)?.baseMtime === shownAt);
+  // A second conflict: the earlier Save mine over it goes as the new read starts, so it can't write while that read is on its way; a new
+  // one comes only with the whole current version (CodeRabbit on #5644).
+  A.text = "first line\n";
+  pv = await openPaired(true); pv.querySelector("[data-file-edit]").click(); await until(() => pv.querySelector("textarea[data-file-text]"));
+  A.text = "changed there once\n"; A.mtime += 1000;
+  type(pv, "mine, twice\n"); pv.querySelector("[data-file-save]").click();
+  await until(() => pv.querySelector("[data-file-over]"));
+  A.text = "changed there twice\n"; A.mtime += 1000;
+  let releaseRead2 = () => {}; A.readGate = new Promise((r) => { releaseRead2 = r; });
+  pv.querySelector("[data-file-save]").click(); await wait(120);
+  const pendingOver = pv.querySelector("[data-file-over]"), pendingPosts = A.posts.length; pendingOver?.click(); await wait(60);
+  check("a second conflict: while its read is on its way, no Save mine over it is left to press", !pendingOver && A.posts.length === pendingPosts, pendingOver ? "the earlier one is still there" : "");
+  releaseRead2(); A.readGate = null; await until(() => pv.querySelector("[data-file-over]"));
+  check("…and once the whole current version has come, Save mine over it is offered against it", !!pv.querySelector("[data-file-over]") && /changed there twice/.test(pv.querySelector("[data-file-theirs]")?.textContent ?? ""));
   A.text = "first line\n";
   // Read-only controls: the folder says writes: false, or says nothing.
   for (const w of [false, undefined]) {

@@ -360,3 +360,36 @@ test("an origin authentication door's own 401 says sign-in refused on folder and
     assert.deepEqual(await call(path), { status: 502, body: { ok: false, status: 502, why: "This Studio couldn't sign in to Rosa's laptop's OpenRig just now." } }, path);
   }
 });
+
+// A save whose answer was lost after it was made, saved again from the same box: the Files page keeps Save, so the
+// retry carries the version the box was opened at. To a folder its Core writes itself, the bridge reads the file first: the save that landed
+// moved its time, so the retry is a conflict showing what's there now (the landed words), and nothing is sent. Within the bridge's 1 ms
+// allowance it would go to Core's own check with the current hash: a change that close isn't told apart, so no claim is made that every
+// retry is a conflict.
+test("a paired machine's Core-written folder: a retry after a save that landed is a conflict showing it, and sends nothing", async () => {
+  const file = { content: "first", at: Date.parse("2026-12-30T12:00:00.000Z"), hash: "h-first" }, posted = [];
+  const daemon = {
+    get: async (p) => p.startsWith("/api/files/roots?host=laptop") ? { status: 200, body: { roots: [{ name: "notes", writes: true, studioFiles: false }] } }
+      : p === "/api/files/read?root=notes&path=n.md&host=laptop" ? { status: 200, body: { content: file.content, mtime: new Date(file.at).toISOString(), contentHash: file.hash } }
+      : { status: 404, body: { error: "not_found" } },
+    // Core's own write: its mtime and hash check, then the file changes and its time moves on.
+    post: async (p, body) => { posted.push(body);
+      if (body.expectedMtime !== new Date(file.at).toISOString() || body.expectedContentHash !== file.hash) return { status: 409, body: { error: "write_conflict" } };
+      Object.assign(file, { content: body.content, at: file.at + 1000, hash: `h-${body.content}` }); return { status: 200, body: { newMtime: new Date(file.at).toISOString() } }; },
+  };
+  const h = createMachineFiles({ machines: MACHINES });
+  const save = async (content, baseMtime) => { let out; await h({ method: "POST", url: "/laptop/write", headers: {} }, null, { path: "/laptop/write", daemon,
+    json: (status, body) => { out = { status, body }; }, body: { root: "m:laptop:notes", path: "n.md", content, baseMtime } }); return out; };
+  const opened = file.at;
+  const first = await save("mine", opened);   // made; the browser never sees this answer
+  assert.equal(first.status, 200); assert.equal(file.content, "mine"); assert.equal(posted.length, 1);
+  const again = await save("mine", opened);   // Save again from the same box
+  assert.deepEqual([again.status, again.body.conflict, again.body.text], [409, true, "mine"], "a conflict showing what's there now: the save that landed");
+  assert.equal(posted.length, 1, "nothing sent the second time"); assert.equal(file.content, "mine");
+  // The deliberate overwrite names the version shown, and saves.
+  const over = await save("mine, again", again.body.mtime);
+  assert.equal(over.status, 200); assert.equal(file.content, "mine, again"); assert.equal(posted.length, 2);
+  // Within the bridge's 1 ms allowance a retry goes on to Core's check with the current hash (not told apart from the version read).
+  const close = await save("close", file.at - 1);
+  assert.equal(close.status, 200, "within 1 ms: not a conflict at the bridge, so no claim that every retry is one");
+});

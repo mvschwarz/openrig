@@ -59,6 +59,9 @@ export const FWORDS = Object.freeze({
   downloadTheirs: "Download what's there now",
   theirs: (/** @type {string} */ m) => `What's on ${m} now. Your words are still in the box.`,
   saveOver: "Save mine over it",
+  // A save whose answer didn't come back (no answer, or a gateway's in the Studio's place): it may or may not have been made. The words stay
+  // in the box and Save stays: saving again goes by the version it was opened at, so a save that did land comes back as what's there now.
+  lost: (/** @type {string} */ m) => `${m}'s answer didn't come back, so this may or may not have saved. Your words are still here: Save again checks the version there first.`,
   noMachineFolders: (/** @type {string} */ m) => `${m} shares no folders.`,
   openThere: (/** @type {string} */ m) => `This didn't come through from ${m}. Open it on ${m} itself, or try again in a moment.`,
   readOnly: (/** @type {string} */ m) => `Read only: change it on ${m}.`,
@@ -395,12 +398,18 @@ async function mainOf(el, route, ctx, signal, show, again) {
       if (a && a.ok !== false) { await stop(FWORDS.saved(there)); return; }
       // Not saved, or not known: the person's text stays in the box, and the server's own words say which. A save that may have gone
       // through keeps Save and Save mine over it off, so a second press can't read the person's own words as someone else's change.
-      say(a?.why || "That didn't save. Nothing was changed.");
+      // No answer at all (the fetch failed: status 0) or a gateway's in its place (unreached): said as what's known, and Save stays. A retry
+      // goes by the version the box was opened at (each writer's own check), so one that landed comes back as a conflict showing it.
+      const lost = !a || a.status === 0 || a.unreached === true;
+      say(lost ? FWORDS.lost(there) : a?.why || "That didn't save. Nothing was changed.");
       if (a?.code === "maybe_saved") uncertain = true;
       for (const b of fv()?.querySelectorAll("[data-file-save],[data-file-over]") ?? []) /** @type {HTMLButtonElement} */ (b).disabled = uncertain;
       // Changed there since it was opened: what's there now is shown beside the person's words, and Save mine over it saves against that
       // version (the person has seen it). Nothing is lost either way; Cancel still leaves the file as it is there.
       if (a?.status === 409 && a.code !== "maybe_saved") {
+        // An earlier conflict's Save mine over it goes first, so nothing can write while this read is on its way; a new one comes only
+        // with the whole current version.
+        const before = fv()?.querySelector("[data-file-conflict]"); if (before) draw(before, nothing);
         const now = await ctx.api(filesUrl("read", root, path), { signal, fresh: true }); if (signal.aborted || uncertain) return;
         const slot = fv()?.querySelector("[data-file-conflict]");
         // What's there now came cut short (it grew past the read limit): never offered to be saved over, since that would replace a part
