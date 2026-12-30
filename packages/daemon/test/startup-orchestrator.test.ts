@@ -38,6 +38,20 @@ import * as nodeFs from "node:fs";
 import * as nodeOs from "node:os";
 import * as nodePath from "node:path";
 import { Hono } from "hono";
+import type { ProcessTableRow } from "../src/domain/process-table.js";
+
+// The shared process table and a census begun now, as the orchestrator reads them when it's given no lister of its own (as
+// the daemon's startup builds it). A test can stand in for either; otherwise each is the real read.
+const processTable = vi.hoisted(() => ({ shared: null as null | (() => ProcessTableRow[]), now: null as null | (() => ProcessTableRow[]) }));
+vi.mock("../src/domain/process-table.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/domain/process-table.js")>();
+  return {
+    ...actual,
+    readProcessTable: () => (processTable.shared ? Promise.resolve(processTable.shared()) : actual.readProcessTable()),
+    readProcessTableCensusNow: () => (processTable.now ? Promise.resolve({ rows: processTable.now(), permissionHiddenPids: [] }) : actual.readProcessTableCensusNow()),
+  };
+});
+afterEach(() => { processTable.shared = null; processTable.now = null; });
 import { execFileSync } from "node:child_process";
 import { nodesRoutes } from "../src/routes/sessions.js";
 import { compactNodeProjection } from "../../cli/src/commands/ps.js";
@@ -4412,6 +4426,10 @@ describe("StartupOrchestrator, a Claude launch's record (#3766)", () => {
     duringRead?: (file: string) => void;
     /** The first process read after the launch's environment read shows its pid with another start time: a pid reused. */
     pidReusedAtEnvRead?: boolean;
+    /** No lister of its own, as the daemon's startup builds the orchestrator: process reads go to the shared table, which
+     *  lists `rows` throughout (a read under way since before the environment read), and to a census begun now, which shows
+     *  the reused pid once the environment was read (with pidReusedAtEnvRead). */
+    defaultLister?: boolean;
     /** The pane's foreground label (`claude` unless given), and whether the start is expected to succeed. */
     paneCommand?: string; expectOk?: boolean }) {
     db = createFullTestDb();
@@ -4422,15 +4440,20 @@ describe("StartupOrchestrator, a Claude launch's record (#3766)", () => {
     sessions.updateStatus(session.id, "running");
     const versionsRead: string[] = [];
     let reusedOnce = false;
+    const reusedRows = () => opts.rows.map((row) => ({ ...row, startedAt: "Sat Jan  1 00:00:00 2101" }));
+    if (opts.defaultLister) {
+      processTable.shared = () => opts.rows as never;
+      processTable.now = () => (reusedOnce ? reusedRows() : opts.rows) as never;
+    }
     const orchestrator = new StartupOrchestrator({ db, sessionRegistry: sessions, eventBus: new EventBus(db),
       tmuxAdapter: mockTmux(opts.paneCommand ? { getPaneCommand: vi.fn(async () => opts.paneCommand!) } : {}),
       readinessSettings: { resolveOne: () => ({ value: 30, source: "default", defaultValue: 30 }) } as unknown as Pick<SettingsStore, "resolveOne">,
       sleep: async () => {},
-      listProcesses: async () => {
+      ...(opts.defaultLister ? {} : { listProcesses: async () => {
         if (!reusedOnce) return opts.rows as never;
         reusedOnce = false;
-        return opts.rows.map((row) => ({ ...row, startedAt: "Sat Jan  1 00:00:00 2101" })) as never;
-      },
+        return reusedRows() as never;
+      } }),
       claudeLaunchIo: { readLaunch: async () => { if (opts.pidReusedAtEnvRead) reusedOnce = true; return opts.argv ? { argv: opts.argv, env: opts.env ?? {} } : null; },
         readVersion: async (file) => { versionsRead.push(file); opts.duringRead?.(file); return opts.version === undefined ? "2.1.301" : opts.version; } } });
     const adapter = mockAdapter({ launchHarness: vi.fn(async (_binding, o) => ({ ok: true as const,
@@ -4521,6 +4544,30 @@ describe("StartupOrchestrator, a Claude launch's record (#3766)", () => {
       pidReusedAtEnvRead: true });
     expect(record).toMatchObject({ pid: 4242, startedAt: STARTED, launcher: n.stable, executable: n.V300 });
     expect(record).not.toHaveProperty("rigCli");
+  });
+
+  // The daemon's startup gives the orchestrator no lister of its own. A shared read of the process table already under way may
+  // have listed the processes before the launched pid was reused, so the rig is confirmed by a census begun after the
+  // environment read: here the shared read still lists the launched process, while the census shows the pid reused.
+  it.skipIf(process.platform === "win32").each([
+    ["adds no rig when the census begun after its environment read shows the launched pid with another start time", true],
+    ["adds the rig when that census shows the launched process", false],
+  ] as const)("with no lister of its own, %s, whatever a shared read under way lists", async (_name, reused) => {
+    const n = native("2.1.300");
+    const pkg = nodePath.join(root, "openrig", "cli");
+    const cli = nodePath.join(pkg, "dist", "index.js");
+    nodeFs.mkdirSync(nodePath.dirname(cli), { recursive: true });
+    nodeFs.writeFileSync(nodePath.join(pkg, "package.json"), JSON.stringify({ name: "@openrig/cli", version: "0.8.4", bin: { rig: "dist/index.js" } }));
+    nodeFs.writeFileSync(cli, "#!/usr/bin/env node\n", { mode: 0o755 });
+    const bin = nodePath.join(root, "tools", "bin");
+    nodeFs.mkdirSync(bin, { recursive: true });
+    nodeFs.symlinkSync(cli, nodePath.join(bin, "rig"));
+    const { record } = await launch({ rows: paneClaude(`${n.V300} --resume t`, n.V300), resumeToken: "t", version: "2.1.300",
+      launchedExecutable: { path: n.V300, isScript: false, launcher: n.stable }, argv: [n.V300], env: { PATH: `${bin}:${n.PATH}` },
+      pidReusedAtEnvRead: reused, defaultLister: true });
+    expect(record).toMatchObject({ pid: 4242, startedAt: STARTED, launcher: n.stable, executable: n.V300 });
+    if (reused) expect(record).not.toHaveProperty("rigCli");
+    else expect(record).toMatchObject({ rigCli: cli, rigVia: "path", rigPath: nodePath.join(bin, "rig") });
   });
 
   // A Windows npm Claude runs as Node with the package's cli.js, and its pane reads `node`. The launch is observed as Node

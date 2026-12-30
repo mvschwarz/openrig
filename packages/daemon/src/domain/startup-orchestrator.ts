@@ -37,7 +37,7 @@ import { SettingsStore } from "./user-settings/settings-store.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 import { claudeCommandSessionToken, observeClaudePaneRuntime, observeClaudeResumeLaunch, processArgv, verifyAgentExitedToShell, verifyClaudePaneRuntime, verifyPaneEmptyShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "./native-process-lineage.js";
 import { readNativeProcessLaunch, type NativeProcessLaunch } from "./native-process-arguments.js";
-import { readProcessTable } from "./process-table.js";
+import { readProcessTableCensusNow } from "./process-table.js";
 import { claudeVersion } from "./hook-bridge.js";
 import { isCustomLauncherScript, isVersionFile, launcherTarget, resolveClaudeLauncher, runningClaudeFile, versionOfRunningFile } from "./claude-launch-record.js";
 import { readNativeExecutablePaths } from "./native-process-executable.js";
@@ -517,10 +517,11 @@ export class StartupOrchestrator {
       // The rig command this Claude's own PATH leads to (seat-rig-cli.ts): its seat link, or for a managed launch the first
       // rig on the PATH it was given. rig ps and rig doctor compare it with the daemon's. Only those paths are kept from
       // the environment. The environment read is by pid: it counts only while that pid is still this process, read again
-      // after it, so a pid another process took meanwhile adds no rig to this record.
+      // after it by a census begun then (a shared read already under way may have listed the processes before a pid was
+      // reused), so a pid another process took meanwhile adds no rig to this record.
       const env = (await readLaunch())?.env;
       const listed = async (): Promise<Array<{ pid: number; startedAt?: string }>> =>
-        this.listProcesses ? await this.listProcesses() : await readProcessTable();
+        this.listProcesses ? await this.listProcesses() : (await readProcessTableCensusNow()).rows;
       const still = !!env && (await listed().catch(() => [])).some((row) => row.pid === process.pid && row.startedAt === process.startedAt);
       const rig = still ? launchedRigRecord(env) : null;
       this.sessionRegistry.recordClaudeLaunch(sessionId, { pid: process.pid, startedAt: process.startedAt, launcher,

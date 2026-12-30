@@ -14,6 +14,18 @@ vi.mock("../src/domain/native-process-executable.js", () => ({
   readNativeExecutablePaths: async (pids: number[]) => new Map(pids.filter((pid) => osPaths.has(pid)).map((pid) => [pid, osPaths.get(pid)!] as const)),
 }));
 afterEach(() => osPaths.clear());
+// The shared process table and a census begun now, as the restart reads them when it's given no lister of its own (as the
+// daemon builds it). A test can stand in for either; otherwise each is the real read.
+const processTable = vi.hoisted(() => ({ shared: null as null | (() => NativeProcessRow[]), now: null as null | (() => NativeProcessRow[]) }));
+vi.mock("../src/domain/process-table.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/domain/process-table.js")>();
+  return {
+    ...actual,
+    readProcessTable: () => (processTable.shared ? Promise.resolve(processTable.shared()) : actual.readProcessTable()),
+    readProcessTableCensusNow: () => (processTable.now ? Promise.resolve({ rows: processTable.now(), permissionHiddenPids: [] }) : actual.readProcessTableCensusNow()),
+  };
+});
+afterEach(() => { processTable.shared = null; processTable.now = null; });
 import { AppliedLaunchObservationStore } from "../src/domain/applied-launch-observation-store.js";
 import { observeClaudePermission } from "../src/domain/permission-drift.js";
 import type { StatusLineDecision } from "../src/domain/types.js";
@@ -116,6 +128,10 @@ interface WorldOptions {
   seatEnv?: Record<string, string> | null;
   /** Once the replacement's (pid 300's) environment is read, pid 300's row has another start time: a pid reused. */
   replacementPidReusedAtEnvRead?: boolean;
+  /** No lister of its own, as the daemon builds the restart: process reads go to the shared table and to a census begun now
+   *  (processTable). Once pid 300 is reused at its environment read, the shared table keeps listing the processes as they
+   *  were before it (a read under way since then), while a census begun now shows the reuse. */
+  defaultLister?: boolean;
   /** What a file answers to --version when asked in the seat's environment, where that differs from `versions`. */
   versionsInSeatEnv?: Record<string, string>;
   /** #3766 slice 03: what the running Claude's launch recorded (for the verified process unless `pid` says otherwise). */
@@ -407,6 +423,11 @@ function world(options: WorldOptions = {}) {
 
   let versionReads = 0;
   let replacementSwapped = false;
+  let sharedBeforeReuse: NativeProcessRow[] | undefined;
+  if (options.defaultLister) {
+    processTable.shared = () => sharedBeforeReuse ?? rows;
+    processTable.now = () => rows;
+  }
   const versionAsks: Array<{ executable: string; env: boolean; cwd: string | null }> = [];
   const realTarget = (path: string | null) => { const target = path ? launcherTarget(path) : null; return target ? { target, customScript: isCustomLauncherScript(target) } : null; };
   const launcherInputs: Array<{ typed?: string | null; lookedUpBy?: string }> = [];
@@ -430,7 +451,10 @@ function world(options: WorldOptions = {}) {
       : env && options.versionsInSeatEnv && executable in options.versionsInSeatEnv ? options.versionsInSeatEnv[executable]!
       : options.versions && executable in options.versions ? options.versions[executable]! : "2.1.300"),
     readEnvironment: async (pid) => {
-      if (options.replacementPidReusedAtEnvRead && pid === 300) rows = rows.map((row) => row.pid === 300 ? { ...row, startedAt: "Mon Jan  1 00:00:00 2120" } : row);
+      if (options.replacementPidReusedAtEnvRead && pid === 300) {
+        sharedBeforeReuse ??= rows;
+        rows = rows.map((row) => row.pid === 300 ? { ...row, startedAt: "Mon Jan  1 00:00:00 2120" } : row);
+      }
       return options.seatEnv === null ? null : options.seatEnv ?? {};
     },
     statFile: (path) => options.targetCtimeMs === null ? null
@@ -442,7 +466,7 @@ function world(options: WorldOptions = {}) {
   const service = new SeatLifecycleService({
     db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux,
     runtimeAdapters: { "claude-code": claude as never },
-    listProcesses: () => {
+    ...(options.defaultLister ? {} : { listProcesses: () => {
       if (pid300Swapped && options.pid300After) {
         const after = options.pid300After;
         if ("executablePath" in after) {
@@ -455,7 +479,7 @@ function world(options: WorldOptions = {}) {
         }
       }
       return tableUnreadable ? [] : ((options.unreadableAfterStop || (options.unreadableUntilPaneCheck && !paneChecked)) && stopped && !relaunched ? [] : rows);
-    },
+    } }),
     activityOracle: { declareOccupantSwap: () => {}, getSeatState: () => null },
     claudeRestartIo: io,
     inPlaceRestartTiming: { pollMs: 1, timeoutMs: 2, sleep },
@@ -844,6 +868,36 @@ describe("rig seat restart --keep-conversation, Claude: the installed version (#
         expect(w.launchRecord()).toMatchObject({ pid: 300, by: "restart_in_place" });
         expect(w.launchRecord()).not.toHaveProperty("rigCli");
       }
+    } finally {
+      setDaemonRigCliForTest();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // The daemon gives the restart no lister of its own. A shared read of the process table already under way may have listed
+  // the processes before the replacement's pid was reused, so its rig is confirmed by a census begun after the environment
+  // read: here the shared read still lists the replacement, while the census shows the pid reused.
+  it.skipIf(process.platform === "win32").each([
+    ["names no rig when the census begun after its environment read shows the replacement's pid with another start time", true],
+    ["names the rig when that census shows the replacement", false],
+  ] as const)("with no lister of its own, the replacement's record %s, whatever a shared read under way lists", async (_name, reused) => {
+    const root = fs.realpathSync(fs.mkdtempSync(nodePath.join(os.tmpdir(), "openrig-restart-rig-")));
+    try {
+      const home = nodePath.join(root, "home");
+      const pkg = nodePath.join(root, "openrig", "cli");
+      const cli = nodePath.join(pkg, "dist", "index.js");
+      fs.mkdirSync(nodePath.dirname(cli), { recursive: true });
+      fs.writeFileSync(nodePath.join(pkg, "package.json"), JSON.stringify({ name: "@openrig/cli", version: "0.8.4", bin: { rig: "dist/index.js" } }));
+      fs.writeFileSync(cli, "#!/usr/bin/env node\n", { mode: 0o755 });
+      const link = seatRigLinkPath(home, cli);
+      fs.mkdirSync(nodePath.dirname(link), { recursive: true });
+      fs.symlinkSync(cli, link);
+      setDaemonRigCliForTest({ cli, openrigHome: home });
+      const w = world({ seatEnv: { PATH: nodePath.dirname(link) }, replacementPidReusedAtEnvRead: reused, defaultLister: true });
+      expect(await planThenRun(w)).toMatchObject({ outcome: "restarted", newProcess: { pid: 300 } });
+      expect(w.launchRecord()).toMatchObject({ pid: 300, by: "restart_in_place" });
+      if (reused) expect(w.launchRecord()).not.toHaveProperty("rigCli");
+      else expect(w.launchRecord()).toMatchObject({ rigCli: cli, rigVia: "seat-link" });
     } finally {
       setDaemonRigCliForTest();
       fs.rmSync(root, { recursive: true, force: true });

@@ -39,7 +39,8 @@ export type SpawnFn = (
 export const SEND_FROM_ANOTHER_HOST_ENV = "OPENRIG_SEND_FROM_ANOTHER_HOST";
 
 /** Set on a `rig ps` the SSH relay runs on another host for `rig ps --host <id>` here: `<id>`, this caller's id for that host.
- *  A restart step the `rig ps --nodes` there prints then ends in `--host <id>`, so run here it reaches that host's daemon. */
+ *  A restart step the `rig ps --nodes` there gives (its lines and its JSON) then ends in `--host <id>`, so run here it
+ *  reaches that host's daemon. */
 export const VIA_HOST_ENV = "OPENRIG_VIA_HOST";
 
 export interface RunCrossHostCommandOpts {

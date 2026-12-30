@@ -33,11 +33,15 @@ describe("rig ps --nodes: seats whose rig command isn't the daemon's", () => {
     expect(seatRigLines([node("lead", current), node("old-daemon")])).toEqual([]);
   });
 
-  it("adds --host to a remote seat's restart, so it reaches that host's daemon, and leaves a plain step as it is", () => {
+  // A remote seat's step was made right for this machine once, before every view (--host on an SSH entry, the host to run
+  // it on otherwise), so the lines print it as given and add no second --host.
+  it("prints a remote seat's restart step as given, with no second --host, and names the host in the unknown line", () => {
+    const viaSsh: SeatRigState = { ...stale, nextStep: `${NEXT} --host 'other-host'` };
+    const viaHttp: SeatRigState = { ...broken, nextStep: `On host other-host, run: ${NEXT}` };
     const plain: SeatRigState = { ...stale, nextStep: "Relaunch this seat so its agent starts with the daemon's rig command." };
-    expect(seatRigLines([node("worker", stale), node("review", broken), node("runner", plain), node("lead", current), node("helper", unknown)], "other-host")).toEqual([
+    expect(seatRigLines([node("worker", viaSsh), node("review", viaHttp), node("runner", plain), node("lead", current), node("helper", unknown)], "other-host")).toEqual([
       `Rig command (worker@team): stale: it runs rig 0.7.27 at ${OLD}, not the daemon's rig 0.8.4 at ${NEW}. Next step: ${NEXT} --host 'other-host'`,
-      `Rig command (review@team): broken: its rig link points to ${OLD}, which no longer exists; the daemon's is rig (version unknown) at ${NEW}. Next step: ${NEXT} --host 'other-host'`,
+      `Rig command (review@team): broken: its rig link points to ${OLD}, which no longer exists; the daemon's is rig (version unknown) at ${NEW}. Next step: On host other-host, run: ${NEXT}`,
       `Rig command (runner@team): stale: it runs rig 0.7.27 at ${OLD}, not the daemon's rig 0.8.4 at ${NEW}. Next step: ${plain.nextStep}`,
       "Rig command: unknown for 1 running seat (rig ps reads only what a seat's launch recorded); rig doctor on host other-host reads it live.",
     ]);
@@ -89,20 +93,8 @@ describe("rig ps --nodes --host over SSH: a restart step names the host", () => 
   });
 
   it("run with that id, ends each restart step in --host <id> and names the host in the unknown line; without it, as before", async () => {
-    const nodes = [node("worker", stale), node("helper", unknown)];
-    const deps = {
-      lifecycleDeps: { spawn: () => ({ pid: 1, unref() {} }), fetch: async () => ({ ok: true }), kill: () => true, readFile: (p: string) => (p === STATE_FILE ? JSON.stringify({ pid: 1, port: 1, db: "x", startedAt: "x" }) : null), writeFile() {}, removeFile() {}, exists: (p: string) => p === STATE_FILE, mkdirp() {}, openForAppend: () => 3, isProcessAlive: () => true },
-      clientFactory: () => ({
-        get: async (path: string) => path.startsWith("/api/ps") ? { status: 200, data: [{ rigId: "rig-1", rigName: "team", name: "team", status: "running" }] }
-          : /^\/api\/rigs\/rig-1\/nodes/.test(path) ? { status: 200, data: nodes } : { status: 200, data: [] },
-      }),
-    } as unknown as PsDeps;
-    const printed = async (): Promise<string[]> => {
-      const lines: string[] = [];
-      const log = vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => { lines.push(a.join(" ")); });
-      try { await psCommand(deps).parseAsync(["--nodes", "-A"], { from: "user" }); } finally { log.mockRestore(); }
-      return lines.filter((line) => line.startsWith("Rig command"));
-    };
+    const deps = localDeps([node("worker", stale), node("helper", unknown)]);
+    const printed = async (): Promise<string[]> => (await output(deps, ["--nodes", "-A"])).filter((line) => line.startsWith("Rig command"));
     vi.stubEnv("OPENRIG_VIA_HOST", "vm-a");
     expect(await printed()).toEqual([
       `Rig command (worker@team): stale: it runs rig 0.7.27 at ${OLD}, not the daemon's rig 0.8.4 at ${NEW}. Next step: ${NEXT} --host 'vm-a'`,
@@ -114,4 +106,92 @@ describe("rig ps --nodes --host over SSH: a restart step names the host", () => 
       "Rig command: unknown for 1 running seat (rig ps reads only what a seat's launch recorded); rig doctor reads it live.",
     ]);
   });
+
+  it("run with that id, gives the same step in --json, --full and --fields seatRig; without it, the step as served", async () => {
+    const deps = localDeps([node("worker", stale), node("helper", unknown)]);
+    vi.stubEnv("OPENRIG_VIA_HOST", "vm-a");
+    expect(await jsonSteps(deps, ["--nodes", "-A"])).toEqual([`${NEXT} --host 'vm-a'`]);
+    vi.stubEnv("OPENRIG_VIA_HOST", "");
+    expect(await jsonSteps(deps, ["--nodes", "-A"])).toEqual([NEXT]);
+  });
 });
+
+// `rig ps --host <id>` through an HTTP entry reads that host's daemon from here. `rig seat restart --host` runs only through an
+// SSH entry, so a stale or broken seat's step there names the host to run it on, and every view gives that same step.
+describe("rig ps --nodes from another host's daemon: one restart step for every view", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    process.exitCode = undefined;
+  });
+
+  const ON_HOST = `On host vm-h, run: ${NEXT}`;
+  const plain: SeatRigState = { ...stale, nextStep: "Relaunch this seat so its agent starts with the daemon's rig command." };
+
+  it("through an HTTP entry, names the host to run the restart on, in the lines, --json, --full and --fields seatRig", async () => {
+    const deps = remoteDeps([node("worker", stale), node("review", broken), node("runner", plain), node("helper", unknown)]);
+    const lines = (await output(deps, ["--host", "vm-h", "--nodes", "--rig", "team"])).filter((line) => line.startsWith("Rig command"));
+    expect(lines).toEqual([
+      `Rig command (worker@team): stale: it runs rig 0.7.27 at ${OLD}, not the daemon's rig 0.8.4 at ${NEW}. Next step: ${ON_HOST}`,
+      `Rig command (review@team): broken: its rig link points to ${OLD}, which no longer exists; the daemon's is rig (version unknown) at ${NEW}. Next step: ${ON_HOST}`,
+      `Rig command (runner@team): stale: it runs rig 0.7.27 at ${OLD}, not the daemon's rig 0.8.4 at ${NEW}. Next step: ${plain.nextStep}`,
+      "Rig command: unknown for 1 running seat (rig ps reads only what a seat's launch recorded); rig doctor on host vm-h reads it live.",
+    ]);
+    expect(lines.join("\n")).not.toContain("--host");
+    expect(await jsonSteps(deps, ["--host", "vm-h", "--nodes", "--rig", "team"])).toEqual([ON_HOST, ON_HOST, plain.nextStep]);
+  });
+
+  it("across --all-hosts, gives each host's seat the step for that host, compact and --fields seatRig", async () => {
+    const deps = remoteDeps([node("worker", stale), node("runner", plain)]);
+    for (const extra of [[], ["--fields", "seatRig"]]) {
+      const payload = JSON.parse((await output(deps, ["--all-hosts", "--nodes", "-A", "--json", ...extra])).join("")) as { items: Array<{ seatRig?: { nextStep?: string } }> };
+      expect(payload.items.map((item) => item.seatRig?.nextStep)).toEqual([ON_HOST, plain.nextStep]);
+    }
+  });
+});
+
+/** What rig ps writes to stdout, one entry per console.log. */
+async function output(deps: PsDeps, argv: string[]): Promise<string[]> {
+  const lines: string[] = [];
+  const log = vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => { lines.push(a.join(" ")); });
+  try { await psCommand(deps).parseAsync(argv, { from: "user" }); } finally { log.mockRestore(); }
+  return lines;
+}
+
+/** Each stale or broken seat's step as --json, --full and --fields seatRig give it (the last in its envelope); they must agree. */
+async function jsonSteps(deps: PsDeps, argv: string[]): Promise<string[]> {
+  const views: string[][] = [];
+  for (const extra of [[], ["--full"], ["--fields", "seatRig"]]) {
+    const parsed = JSON.parse((await output(deps, [...argv, "--json", ...extra])).join("")) as Array<{ seatRig?: { nextStep?: string } }>
+      | { entries: Array<{ seatRig?: { nextStep?: string } }> };
+    const entries = Array.isArray(parsed) ? parsed : parsed.entries;
+    views.push(entries.flatMap((entry) => entry.seatRig?.nextStep ? [entry.seatRig.nextStep] : []));
+  }
+  expect(views[1]).toEqual(views[0]);
+  expect(views[2]).toEqual(views[0]);
+  return views[0]!;
+}
+
+/** This machine's daemon, serving one rig, `team`, with these seats. */
+function localDeps(nodes: NodeEntry[]): PsDeps {
+  return {
+    lifecycleDeps: { spawn: () => ({ pid: 1, unref() {} }), fetch: async () => ({ ok: true }), kill: () => true, readFile: (p: string) => (p === STATE_FILE ? JSON.stringify({ pid: 1, port: 1, db: "x", startedAt: "x" }) : null), writeFile() {}, removeFile() {}, exists: (p: string) => p === STATE_FILE, mkdirp() {}, openForAppend: () => 3, isProcessAlive: () => true },
+    clientFactory: () => nodesClient(nodes),
+  } as unknown as PsDeps;
+}
+
+/** One registered host, vm-h, reached over HTTP, whose daemon serves one rig, `team`, with these seats. */
+function remoteDeps(nodes: NodeEntry[]): PsDeps {
+  return {
+    lifecycleDeps: {} as PsDeps["lifecycleDeps"],
+    clientFactory: () => nodesClient(nodes),
+    hostRegistryLoader: () => ({ ok: true, registry: { hosts: [{ id: "vm-h", transport: "http", url: "http://vm-h.local:7433" }] } }),
+  } as unknown as PsDeps;
+}
+
+function nodesClient(nodes: NodeEntry[]) {
+  return {
+    get: async (path: string) => path.startsWith("/api/ps") ? { status: 200, data: [{ rigId: "rig-1", rigName: "team", name: "team", status: "running" }] }
+      : /^\/api\/rigs\/rig-1\/nodes/.test(path) ? { status: 200, data: nodes } : { status: 200, data: [] },
+  };
+}

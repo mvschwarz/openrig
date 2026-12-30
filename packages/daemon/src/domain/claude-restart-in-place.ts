@@ -34,6 +34,7 @@ import {
   type InPlaceRestartTmux, type ProcessFacts,
 } from "./seat-restart-in-place.js";
 import { launchedRigRecord } from "./seat-rig-cli.js";
+import { readProcessTableCensusNow } from "./process-table.js";
 
 /**
  * #3766 — restart ONE Claude Code seat in place (revision 3 on the issue): stop Claude in the seat's own pane and start it
@@ -1014,14 +1015,17 @@ export class ClaudeInPlaceRestart {
     // The rig command the replacement's own PATH leads to (seat-rig-cli.ts): its seat link, or for a managed relaunch the
     // first rig on the PATH it was given. Read once per launched process before its record is written; only those paths
     // are kept from the environment. The environment read is by pid: it counts only while that pid is still the launched
-    // process, read again after it, as the executable's path read below is.
+    // process, read again after it by a census begun then (the injected lister, when there is one). A shared read already
+    // under way may have listed the processes before a pid was reused.
     type RigRead = { pid: number; startedAt: string; rig: ReturnType<typeof launchedRigRecord> };
     let rigCliRead: RigRead | null = null;
+    const listNow = async (): Promise<Array<{ pid: number; startedAt?: string }>> =>
+      this.deps.listProcesses ? await this.deps.listProcesses() : (await readProcessTableCensusNow()).rows;
     const readRigCli = async (launched: ClaudeLaunchedProcess): Promise<void> => {
       const known = rigCliRead as RigRead | null;
       if (known && known.pid === launched.pid && known.startedAt === launched.startedAt) return;
       const env = await this.io.readEnvironment(launched.pid).catch(() => null);
-      const still = !!env && (await Promise.resolve().then(() => this.listProcesses()).catch(() => [] as NativeProcessRow[]))
+      const still = !!env && (await Promise.resolve().then(listNow).catch(() => []))
         .some((row) => row.pid === launched.pid && (row.startedAt ?? null) === (launched.startedAt ?? null));
       rigCliRead = { pid: launched.pid, startedAt: launched.startedAt, rig: still ? launchedRigRecord(env) : null };
     };
