@@ -1043,8 +1043,10 @@ export async function findInRecord(handle: Pick<import("node:fs/promises").FileH
     if (bytes <= FIND_LINE) return { offset: start, bytes, line: (buf ?? await read(start, stop)).toString("utf8") };
     return { offset: start, bytes, head: (await read(start, start + FIND_HEAD)).toString("utf8"), long: true };
   };
-  let e = o.end, chunks = 0;
-  while (e > o.since && !full()) {
+  // stop: a hit that doesn't fit the budget ends this scan (the next one starts at it); without it the loop read the same chunk again until
+  // the clock ran out.
+  let e = o.end, chunks = 0, stop = false;
+  while (e > o.since && !full() && !stop) {
     if (chunks++ && now() - t0 >= maxMs) break;
     if (o.signal?.aborted) break;   // its reader has gone: no one reads the rest
     const s = Math.max(o.since, e - FIND_CHUNK), buf = await read(s, e);
@@ -1089,7 +1091,7 @@ export async function findInRecord(handle: Pick<import("node:fs/promises").FileH
     let next = s === o.since ? o.since : s + first;
     for (let k = found.length - 2; k >= 0; k -= 2) {
       const a = found[k]!, b = found[k + 1]!;
-      if (!fits(b - a)) { next = s + first + b + 1; break; }
+      if (!fits(b - a)) { next = s + first + b + 1; stop = true; break; }
       keep(await hit(s + first + a, s + first + b, buf.subarray(first + a, first + b)));
     }
     e = next;

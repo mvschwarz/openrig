@@ -880,6 +880,24 @@ describe("GET /api/sessions/:sessionName/generation-record — the consumption-b
       expect(body.scannedAt).toBe("2026-12-16T08:00:00.000Z");   // line 5 has none; line 6's
     });
 
+    it("a hit that doesn't fit the budget ends the scan at once: the record isn't read again until the clock runs out", async () => {
+      const { findInRecord } = await import("../src/routes/sessions.js");
+      const { open } = await import("node:fs/promises");
+      const dir = mkdtempSync(join(tmpdir(), "find-budget-")), file = join(dir, "big.jsonl");
+      // 17 lines of about 250 KiB, every one a hit: 16 fit in 4 MiB, and the 17th ends the scan.
+      writeFileSync(file, Array.from({ length: 17 }, (_, i) => `${i} zebra ${"x".repeat(250 * 1024 - 80)}\n`).join(""));
+      const real = await open(file, "r"), size = (await real.stat()).size;
+      let reads = 0;
+      const handle = { read: (...a: Parameters<typeof real.read>) => { reads++; return real.read(...a); } } as Pick<typeof real, "read">;
+      try {
+        const t0 = Date.now();
+        const r = await findInRecord(handle, { since: 0, end: size, literal: "zebra" });
+        expect(r.hits.length).toBe(16); expect(r.done).toBe(false);
+        expect(reads).toBeLessThanOrEqual(3);   // one read a chunk of this 4.25 MB record; before the stop flag, about 200 of the same chunk, for 2 s
+        expect(Date.now() - t0).toBeLessThan(1500);
+      } finally { await real.close(); rmSync(dir, { recursive: true, force: true }); }
+    });
+
     it("keeps one answer within 4 MiB of lines (a slow link carries it in seconds) and goes on from there; nothing lost or twice", async () => {
       const big = (n: number) => JSON.stringify({ type: "user", sessionId: "gen-find", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: `deploy ${n} ` + "x".repeat(250 * 1024) }] } }) + "\n";
       const lines = Array.from({ length: 40 }, (_, i) => big(i));
