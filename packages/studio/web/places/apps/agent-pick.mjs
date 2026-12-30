@@ -50,8 +50,16 @@ export async function openPick(slot, a, ctx, signal, opts) {
   const draw = (/** @type {unknown} */ body) => render(html`<section class="ap-pick" data-app-pick aria-labelledby="ap-pick-t"><h2 class="ap-pick-title" id="ap-pick-t">${PWORDS.title(a.name)}</h2>${
     opts.talk ? html`<p class="ap-pick-sub" data-app-pick-talk>${PWORDS.talkFirst}</p>` : nothing}${
     a.skills === true ? html`<p class="ap-pick-sub" data-app-pick-disclose>${PWORDS.disclose(a.name, opts.computer ?? "")}</p>` : nothing}${body}<button class="or-btn small ap-pick-close" type="button" data-app-pick-close>${PWORDS.close}</button></section>`, slot);
-  const close = () => render(nothing, slot);
+  // The keyboard goes with the step: into it when it opens (its title), back to what opened it when it closes (Close, Escape, a pick
+  // that keeps the page). Escape anywhere in the step closes it.
+  const opener = /** @type {HTMLElement | null} */ (slot.ownerDocument?.activeElement ?? null);
+  const close = () => { render(nothing, slot); slot.removeEventListener("keydown", onKey); if (opener?.isConnected) opener.focus(); };
+  const onKey = (/** @type {KeyboardEvent} */ e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); } };
+  slot.addEventListener("keydown", onKey);
+  signal.addEventListener("abort", () => slot.removeEventListener("keydown", onKey), { once: true });
   draw(html`<p class="ap-pick-sub" aria-busy="true">…</p>`);
+  const title = /** @type {HTMLElement | null} */ (slot.querySelector("#ap-pick-t"));
+  if (title) { title.tabIndex = -1; title.focus(); }
   const roster = await ctx.api("/api/studio/agents", { signal }).catch(() => null);
   if (signal.aborted) return;
   const list = pickable(roster);
