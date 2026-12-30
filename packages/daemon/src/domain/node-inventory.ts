@@ -126,6 +126,8 @@ interface InventoryRow {
   intentionally_stopped: number | null;
   stop_attempt: string | null;
   startup_status: string | null;
+  /** The session's origin: launched by OpenRig, or adopted (claimed). */
+  session_origin?: string | null;
   resume_type: string | null;
   resume_token: string | null;
   resume_provenance?: string | null;
@@ -426,11 +428,17 @@ function deriveNodeKind(runtime: string | null): "agent" | "infrastructure" {
  *  marks the session running on its default shell before the agent starts there. */
 function deriveAgentLiveness(
   runtime: string | null, sessionStatus: string | null, startupStatus: NodeInventoryEntry["startupStatus"],
-  verdict: SeatIdentityVerdict | null,
+  verdict: SeatIdentityVerdict | null, adopted = false,
 ): NodeInventoryEntry["agentLiveness"] {
   const command = verdict?.evidence.observedCommand?.trim().toLowerCase();
   if (!runtime || sessionStatus !== "running" || startupStatus === "pending" || deriveNodeKind(runtime) !== "agent"
     || !verdict || verdict.verdict === "verified" || !command || !isShellForeground(command)) return undefined;
+  // The identity poll's two-sample idle-shell proof: the agent exited into its shell.
+  if (verdict.reason === "agent_exited_to_shell") {
+    // An adopted seat says so: rig seat stop refuses it, so its steps are rig unclaim's.
+    return { state: "exited", reason: "agent_exited_to_shell", command: command.replace(/^-/, ""), observedAt: verdict.observedAt,
+      ...(adopted ? { adopted: true as const } : {}) };
+  }
   return { state: "not_verified", reason: "shell_foreground", command: command.replace(/^-/, ""), observedAt: verdict.observedAt };
 }
 
@@ -1122,6 +1130,7 @@ function runInventoryRowQuery(db: Database.Database, whereClause: string, orderC
       s.intentionally_stopped,
       ${sessionStopAttemptSelect} as stop_attempt,
       s.startup_status,
+      s.origin as session_origin,
       s.resume_type,
       s.resume_token,
       s.resume_provenance,
@@ -1302,8 +1311,11 @@ function buildInventoryItem(
     currentSeatSession: sessionStatus !== "running"
       ? psCurrentSeatSession(db, row.rig_id, row.node_id, row.runtime, row.restore_policy, usableSnapshot, launchSnapshotByRig, freshOccupantRelationsByRig) : undefined,
   });
-  const agentLiveness = deriveAgentLiveness(row.runtime, sessionStatus, startupStatus, identityVerdict);
+  const agentLiveness = deriveAgentLiveness(row.runtime, sessionStatus, startupStatus, identityVerdict, row.session_origin === "claimed");
   const conversationUnverified = deriveConversationUnverified(db, row, sessionStatus, startupStatus, restore);
+  // This session's own startup failure, when it's the node's newest startup event: read once, for its stage and its error.
+  const ownFailure = (row.startup_status === "attention_required" || row.startup_status === "failed") && row.session_id
+    ? getLatestStartupFailedEvent(db, row.node_id, row.session_id) : null;
   const entry: NodeInventoryEntry = {
     nodeId: row.node_id,
     ...(row.runtime === "claude-code" && recordedLaunch?.statusLineDecision
@@ -1370,8 +1382,11 @@ function buildInventoryItem(
     latestError: row.startup_status === "ready" ? null : getLatestError(db, row.rig_id, row.node_id),
     // The stage of this session's own startup failure, when it is the node's newest startup event: a later launch's
     // attention never inherits an earlier session's stage.
-    latestErrorStage: row.startup_status === "attention_required" && row.session_id
-      ? getLatestStartupFailedEvent(db, row.node_id, row.session_id)?.stage ?? null : null,
+    latestErrorStage: row.startup_status === "attention_required" ? ownFailure?.stage ?? null : null,
+    // That failure's error, for a start that failed or ended needing attention: null when this session has none of its own (a
+    // restore's check can leave a start needing attention without one), so a reader never shows an earlier start's error as
+    // this one's. latestError stays the node's newest recorded error, whichever session wrote it.
+    startupError: typeof ownFailure?.error === "string" && ownFailure.error ? ownFailure.error : null,
     sessionStartedAt: row.session_created_at ? isoUtc(row.session_created_at) : null,
     // The effective session status, as reported above: a stored running whose tmux session the identity check found
     // missing reads detached, and an exited pane reads exited, so neither is offered as continuable.
@@ -2029,12 +2044,15 @@ export function attachTerminalActivityAndWork(
     }
     // S19 — the arbitrated taxonomy state from the ONE oracle, display pre-derived
     // through the single bridge (consumers render, never re-arbitrate).
-    let activityState: NodeInventoryEntry["activityState"] = sessionMissing ? null : undefined;
+    // An agent proven exited to its shell has no activity to serve: its last hook state (working, a pending prompt) would
+    // read beside "exited" as current, so neither its state nor its needs-input count is served.
+    const agentExited = entry.agentLiveness?.state === "exited";
+    let activityState: NodeInventoryEntry["activityState"] = sessionMissing || agentExited ? null : undefined;
     // Capability-checked: a partial injected double without the S19 surface keeps the
     // pre-taxonomy shape (undefined) rather than faking a null oracle answer.
-    const arb = !sessionMissing && seatActivity && entry.canonicalSessionName && typeof seatActivity.getSeatStateBySession === "function"
+    const arb = !sessionMissing && !agentExited && seatActivity && entry.canonicalSessionName && typeof seatActivity.getSeatStateBySession === "function"
       ? seatActivity.getSeatStateBySession(entry.canonicalSessionName) : null;
-    if (!sessionMissing && seatActivity && entry.canonicalSessionName && typeof seatActivity.getSeatStateBySession === "function") {
+    if (!sessionMissing && !agentExited && seatActivity && entry.canonicalSessionName && typeof seatActivity.getSeatStateBySession === "function") {
       activityState = arb
         ? {
             activity: arb.activity,
@@ -2525,9 +2543,9 @@ export async function attachAgentActivity(
   const sampledAt = deps.now ?? new Date();
   const captureFallback = deps.captureFallback ?? false;
   const attached = await Promise.all(entries.map(async (entry): Promise<NodeInventoryEntry> => {
-    // A cached hook, pane sample or motion cannot revive a confirmed absent executor.
-    // Preserve the applicable missing-session or exited-pane observation without probing.
-    if (identityVerdictConfirmsExecutorStopped(entry.identityVerdict)) {
+    // A cached hook, pane sample or motion cannot revive a confirmed absent executor, nor an agent the identity poll
+    // proved exited into its shell (agent_exited_to_shell). Preserve the applicable observation without probing.
+    if (identityVerdictConfirmsExecutorStopped(entry.identityVerdict) || entry.agentLiveness?.state === "exited") {
       return {
         ...entry,
         agentActivity: {

@@ -272,6 +272,33 @@ test("Change and Retire need no pick: anyone admitted retires, recorded by who t
   assert.ok(core.posts.length > before);
 });
 
+test("behind a door, someone admitted with no person and no email who views as Maya: the decision never names Maya", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;
+  const visitor = { owner: true, entityId: "maya", viewEntityId: "maya", name: "Maya", people: [{ id: "maya", name: "Maya" }], actorEntityId: null, actorSession: null, actorLocal: false };
+  const r = await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/retire`, body: { viewKey: "maya" }, who: visitor });
+  assert.equal(r.code, 200, JSON.stringify(r.body));
+  assert.equal(r.body.decision.retiredBy, "Someone signed in to this Studio");
+  assert.notEqual(r.body.decision.retiredBy, "Maya");
+});
+
+// Behind a door, a visitor with no person of their own changes or retires with no decider id, as a Decide already does: never this
+// computer's person (human@host), whose id the record would otherwise carry beside "Someone signed in to this Studio" or the visitor's email.
+test("behind a door, a visitor with no person changes or retires a decision with no decider id, never this computer's person", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;
+  const visitor = { owner: true, actorEntityId: null, actorSession: null, actorLocal: false, admittedEmail: "visitor@example.com" };
+  const ch = await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/change`, body: { viewKey: null, title: "Importer database: Postgres", decision: "Postgres everywhere.", reason: "Parity." }, who: visitor });
+  assert.equal(ch.code, 200, JSON.stringify(ch.body));
+  const rec = JSON.parse(core.stream.find((x) => x.streamItemId === ch.body.decision.id).body);
+  assert.ok(!rec["decided-by-id"] && !rec.decidedBy?.entityId, `no decider id: ${JSON.stringify(rec.decidedBy ?? rec["decided-by-id"])}`);
+  assert.doesNotMatch(JSON.stringify(rec), /human@host/, "never this computer's person");
+  assert.equal(rec.decidedBy?.name ?? rec["decided-by"], "visitor@example.com", "who decided is the email they signed in with");
+  const rt = await call(decisions, core.d, cfg, { method: "POST", p: `/${ch.body.decision.id}/retire`, body: { viewKey: null }, who: visitor });
+  assert.equal(rt.code, 200, JSON.stringify(rt.body));
+  assert.ok(!core.stream.some((x) => /human@host/.test(String(x.body ?? ""))), "no stored record carries this computer's person");
+});
+
 // Keep Studio light on the daemon: Work's count reads no actions, and screens within CACHE_MS share one set of reads.
 test("light on the daemon: the count reads only the list; screens share the reads; a write drops the cache", async () => {
   const core = fakeCore(), cfg = cfgOf();
@@ -695,6 +722,20 @@ test("via Change: making a no-area decision Standing needs reach 'rig'; with it,
   assert.deepEqual([recOfId(core, shown.body.decision.id).kind, recOfId(core, shown.body.decision.id).scope], ["standing", { rig: "greystone" }]);
 });
 
+test("who a decision record names: behind a door, a visitor with no person is never given the card's person, even when the write goes as them", async () => {
+  const { decidedBy } = await import("../server/places/needs.mjs");
+  const people = [{ id: "maya", name: "Maya" }];
+  // The write goes as Maya's address (her card, answered for her); the record must not copy it.
+  // A door visitor with no person and no email carries "Someone signed in to this Studio" as who acted (actedByOf).
+  assert.deepEqual(decidedBy({ door: true, verified: false, actedBy: "Someone signed in to this Studio", person: { entityId: "maya", name: "Maya" }, who: { people } }, "maya@external"),
+    { actorId: null, name: "Someone signed in to this Studio" });
+  assert.deepEqual(decidedBy({ door: true, verified: false, actedBy: "visitor@example.com", person: null, who: { people } }, "maya@external"),
+    { actorId: null, name: "visitor@example.com" });
+  // A verified person behind a door, and the local route, read as before.
+  assert.deepEqual(decidedBy({ door: true, verified: true, actedBy: null, person: null, who: { people } }, "maya@external"), { actorId: "maya", name: "Maya" });
+  assert.deepEqual(decidedBy({ door: false, verified: false, actedBy: null, person: { entityId: "maya", name: "Maya" }, who: { people } }, "maya@external"), { actorId: "maya", name: "Maya" });
+});
+
 test("Already done on a Decide card records the person's 'Already done.' and writes no Decisions record: it isn't a decision", async () => {
   const core = fakeCore(), cfg = cfgOf();
   const items = await call(needs, core.d, cfg, { p: "/items" });
@@ -873,6 +914,44 @@ test("a card read that failed once, then a Decide read that succeeds: Standing s
   assert.equal(r.body.outcome, "recorded", JSON.stringify(r.body));
   const rec = JSON.parse(core.stream.find((s) => s.streamItemId === r.body.decision.id).body);
   assert.equal(rec.kind, "one-time");
+});
+
+test("an admitted email longer than the record's 120 characters is shortened as who decided, never the reason the decision is lost", async () => {
+  const core = fakeCore();
+  const it = { id: ASK, title: "Importer retry policy?", from: { address: "builder@importer" }, body: "Decision title: Importer retry policy: 3 tries\nStanding: no", ask: { intent: "decision", questions: [] }, project: "importer" };
+  const long = `${"a".repeat(130)}@example.com`;
+  const r = await recordFromAnswer(core.d, { it, text: "3 tries", person: { entityId: null }, name: long, actor: "maya@external" });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  const rec = JSON.parse(core.stream.find((s) => s.streamItemId === r.id).body);
+  assert.ok(Array.from(rec.decidedBy?.name ?? rec["decided-by"] ?? "").length <= 120, JSON.stringify(rec.decidedBy));
+  assert.match(rec.decidedBy?.name ?? rec["decided-by"], /^a{100}.*…$/, "its start kept, shortened");
+});
+
+test("a Change by an admitted email longer than the record's 120 characters is saved, its who-decided shortened", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;
+  const long = `${"a".repeat(130)}@example.com`;
+  const visitor = { owner: true, actorEntityId: null, actorLocal: false, admittedEmail: long };
+  const ch = await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/change`, body: { viewKey: null, decision: "Postgres everywhere." }, who: visitor });
+  assert.equal(ch.code, 200, JSON.stringify(ch.body)); assert.equal(ch.body.outcome, "changed");
+  assert.ok(ch.body.decision.decidedBy.name.length <= 120, ch.body.decision.decidedBy.name);
+  assert.match(ch.body.decision.decidedBy.name, /^a{100}.*…$/, "its start kept, shortened");
+});
+
+test("an admitted email with characters outside the basic plane, within 120 characters but over 120 UTF-16 units, is shortened whole and the decision kept", async () => {
+  const { withinName } = await import("../server/places/lib/decision-from-answer.mjs");
+  const core = fakeCore();
+  const it = { id: ASK, title: "Importer retry policy?", from: { address: "builder@importer" }, body: "Decision title: Importer retry policy: 3 tries\nStanding: no", ask: { intent: "decision", questions: [] }, project: "importer" };
+  const astral = `${"\u{1F600}".repeat(70)}@example.com`;   // 82 characters, 152 UTF-16 units
+  assert.ok(Array.from(astral).length <= 120 && astral.length > 120);
+  const r = await recordFromAnswer(core.d, { it, text: "3 tries", person: { entityId: null }, name: astral, actor: "maya@external" });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  const kept = withinName(astral);
+  assert.ok(kept.length <= 120, `${kept.length} units`);
+  assert.ok(kept.endsWith("…"));
+  assert.ok(!/[\uD800-\uDBFF]…$/.test(kept), "never a split pair before the ellipsis");
+  assert.equal(withinName("maya@example.com"), "maya@example.com", "a name that fits is unchanged");
+  assert.equal(withinName("a".repeat(120)), "a".repeat(120), "exactly 120 fits");
 });
 
 test("a mixed Decide's record holds what Core holds: a real question Core already answered keeps that answer, never a different pick that wasn't sent (CodeRabbit on #5538)", async () => {
