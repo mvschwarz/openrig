@@ -103,13 +103,14 @@ export async function coreRoster(daemon, cfg) {
  *  A duty for any other seat would keep its first interval and fire every few hours. The skill's pod is every node of that pod in its own
  *  rig, in Core's order (`rig ps --nodes`, the same order as the rig's nodes read here), so this applies the same rule to the same list:
  *  the pod's <pod>-lead seat, else its first node. When that seat isn't an agent seat, the pod is no team (`unled`). The config's lead
- *  never changes a post's seat. The kernel is never a team. @returns {{ teams: Team[], unled: { rigId: string, pod: string }[] }} */
+ *  never changes a post's seat. The kernel is never a team, nor is a Studio app's own rig (appRigsOf). @returns {{ teams: Team[], unled: { rigId: string, pod: string }[] }} */
 export function podsOf(nodes) {
   /** @type {Map<string, { rigId: string, pod: string, members: any[] }>} */
   const pods = new Map();
-  for (const n of Array.isArray(nodes) ? nodes : []) {
+  const list = Array.isArray(nodes) ? nodes : [], apps = appRigsOf(list);
+  for (const n of list) {
     const seat = str(n?.canonicalSessionName), lid = str(n?.logicalId), rigId = str(n?.rigId);
-    if (!seat || !lid || !rigId || n.rigName === "kernel" || seat.endsWith("@kernel")) continue;
+    if (!seat || !lid || !rigId || n.rigName === "kernel" || seat.endsWith("@kernel") || apps.has(rigId)) continue;
     const dot = lid.indexOf("."), pod = lid.slice(0, dot);
     if (dot < 1 || !NAME.test(pod)) continue;
     const key = `${rigId}\n${pod}`;
@@ -124,6 +125,14 @@ export function podsOf(nodes) {
     else unled.push({ rigId, pod });
   }
   return { teams, unled };
+}
+/** The role a rig's spec gives a seat that is a Studio app's own agent (Rig Architect's architect, for one). */
+export const APP_AGENT_ROLE = "studio-app";
+/** The rigs that declare themselves a Studio app's own (a seat whose spec role is APP_AGENT_ROLE): like the kernel, none of the person's
+ *  teams, so no post duty and never the front page's writer. Declared in the rig's spec, never matched by name.
+ *  @param {any[]} nodes @returns {Set<string>} rig ids */
+export function appRigsOf(nodes) {
+  return new Set((Array.isArray(nodes) ? nodes : []).filter((n) => n && n.role === APP_AGENT_ROLE && str(n.rigId)).map((n) => str(n.rigId)));
 }
 /** @returns {Team[]} */
 export const teamsOf = (/** @type {any} */ nodes) => podsOf(nodes).teams;

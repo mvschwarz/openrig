@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { reminder as skillReminder, shellWord, WHOLE_RIG } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs";
-import { pressDuties, teamsOf, frontLeadOf, findSkill, coreRoster, envAs, REGISTRAR } from "../server/press-duties.mjs";
+import { pressDuties, teamsOf, frontLeadOf, findSkill, coreRoster, envAs, REGISTRAR, appRigsOf, APP_AGENT_ROLE } from "../server/press-duties.mjs";
 
 const SKILL = "/core/plugins/openrig-core/skills/digests/scripts/digests.mjs";
 const SRC = 'const x = flags["registered-by"]; export function ensureFrontPage() {}';
@@ -715,4 +715,22 @@ test("off: \"--config\" written in the skill's own path doesn't hide this Studio
   const w = world({ jobs: [job] });
   await make(w, { cfg: OFF, configFile: "/srv/my studio/s.json" }).d.check();
   assert.equal(w.active().length, 0);
+});
+
+// A Studio app's own rig (Rig Architect's architect: pod architect, member lead, declared role studio-app in its spec) is none of the
+// person's teams, like the kernel: no post duty, and never the front page's writer, even though its seat is a <pod>-lead.
+test("a rig that declares itself a Studio app's own gets no post and never takes the front page", async () => {
+  const ARCH = [node("01AAARCH", "rig-architect", "architect.lead", { role: APP_AGENT_ROLE })];
+  // The starter shape: no <pod>-lead seat, so without the marker the architect's lead seat would win the front page.
+  const STARTER = [node("01STARTER", "starter", "dev.build"), node("01STARTER", "starter", "dev.review")];
+  assert.deepEqual([...appRigsOf([...ARCH, ...STARTER])], ["01AAARCH"]);
+  assert.deepEqual(teamsOf([...KERNEL, ...ARCH, ...STARTER]).map((t) => t.pod), ["dev"]);
+  const w = world(), { d } = make(w, { roster: [...KERNEL, ...ARCH, ...STARTER] });
+  await d.check();
+  const front = w.skillCalls.find((c) => c.args.includes("--front-page"));
+  assert.equal(front?.args[front.args.indexOf("--lead") + 1], "dev-review@starter");
+  assert.ok(!w.skillCalls.some((c) => c.env?.OPENRIG_SESSION_NAME === "architect-lead@rig-architect"), "nothing set up for the architect");
+  assert.ok(!w.active().some((j) => j.targetSession === "architect-lead@rig-architect"));
+  // The role is read from the spec, never from the name: the same rig without it is a team as before.
+  assert.deepEqual(teamsOf([node("01AAARCH", "rig-architect", "architect.lead")]).map((t) => t.lead), ["architect-lead@rig-architect"]);
 });
