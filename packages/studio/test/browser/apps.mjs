@@ -140,7 +140,7 @@ window.harness.run = async () => {
   check("an app open: Apps › its group, its name, Agent: <its agent> · Change and Talk to <agent> (its conversation beside the app)", [...main.querySelectorAll(".or-crumbs li")].map((l) => l.textContent).join(" > ") === "Apps > web" && main.querySelector(".or-crumbs a")?.getAttribute("href") === "/apps/"
     && main.querySelector("#apptitle")?.textContent === "Kept one" && main.querySelector(".ap-sub")?.textContent === "Kept by its agent." && main.querySelector("#appagent")?.textContent === "Agent: rosa · Change" && main.querySelector("button[data-app-talk]")?.getAttribute("aria-pressed") === "false"
     && main.querySelector("a[data-app-talk-menu]")?.getAttribute("href") === "/apps/kept?peek=app-agent:rosa@team"
-    && main.querySelector("button[data-app-talk]")?.textContent === "Talk to rosa" && !main.querySelector("a[data-app-newtab]"), clean(main).slice(0, 500));
+    && main.querySelector("button[data-app-talk]")?.textContent === "Talk to" && main.querySelector("button[data-app-talk]")?.getAttribute("aria-label") === "Talk to rosa" && !main.querySelector("a[data-app-newtab]"), clean(main).slice(0, 500));
   // Talk to is pressed while its conversation is open in the drawer (the kit's pressed button), and pressing it again closes it.
   {
     const talk = main.querySelector("button[data-app-talk]"), viewer = document.createElement("div"); viewer.id = "viewer"; document.body.append(viewer);

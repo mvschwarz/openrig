@@ -7,6 +7,8 @@ import { html, nothing, render } from "../../shell/tpl.mjs";
 import { ADD_ROUTE } from "../agents/machines.mjs";
 
 const KIND = { "claude-code": "Claude Code", codex: "Codex" };
+/** A name's possessive: one ending in "s" takes only an apostrophe ("deliveries' skill"), any other "'s". */
+export const poss = (/** @type {string} */ name) => (/s$/i.test(String(name)) ? `${name}'` : `${name}'s`);
 const short = (/** @type {unknown} */ who) => String(who ?? "").split("@")[0];
 
 export const PWORDS = {
@@ -17,16 +19,16 @@ export const PWORDS = {
   current: (/** @type {string} */ app) => `Works with ${app} now`,
   noAgents: "No Claude Code or Codex agent here yet.", addMachine: "Add a machine or app",
   picked: (/** @type {string} */ agent, /** @type {string} */ app) => `${agent} works with ${app} now.`,
-  switched: (/** @type {string} */ agent, /** @type {string} */ app, /** @type {string} */ old) => `${agent} works with ${app} now. Removed ${app}'s skill from ${old}.`,
-  unpicked: (/** @type {string} */ app, /** @type {string} */ old) => `Removed ${app}'s skill from ${old}.`,
+  switched: (/** @type {string} */ agent, /** @type {string} */ app, /** @type {string} */ old) => `${agent} works with ${app} now. Removed ${poss(app)} skill from ${old}.`,
+  unpicked: (/** @type {string} */ app, /** @type {string} */ old) => `Removed ${poss(app)} skill from ${old}.`,
   // Only where it's true: the agent took the skill on disk but isn't reading it yet (its running session didn't reload).
-  nextStart: (/** @type {string} */ agent, /** @type {string} */ app) => `${agent} gets ${app}'s skill when it next starts.`,
-  clash: (/** @type {string} */ agent, /** @type {string} */ app, /** @type {string} */ skill) => `${agent} didn't get ${app}'s ${skill} skill: it already has one called ${skill}.`,
-  capped: (/** @type {string} */ agent, /** @type {string} */ app, /** @type {number} */ n) => `${agent} got 16 of ${app}'s ${n} skills, the most one app can give.`,
-  nextStartTalk: (/** @type {string} */ agent, /** @type {string} */ app) => `${agent} gets ${app}'s skill when it next starts, so it doesn't know ${app} yet.`,
+  nextStart: (/** @type {string} */ agent, /** @type {string} */ app) => `${agent} gets ${poss(app)} skill when it next starts.`,
+  clash: (/** @type {string} */ agent, /** @type {string} */ app, /** @type {string} */ skill) => `${agent} didn't get ${poss(app)} ${skill} skill: it already has one called ${skill}.`,
+  capped: (/** @type {string} */ agent, /** @type {string} */ app, /** @type {number} */ n) => `${agent} got 16 of ${poss(app)} ${n} skills, the most one app can give.`,
+  nextStartTalk: (/** @type {string} */ agent, /** @type {string} */ app) => `${agent} gets ${poss(app)} skill when it next starts, so it doesn't know ${app} yet.`,
   failed: "The app's agent couldn't be changed just now.", unread: "The agents here couldn't be read just now.",
   close: "Close", noAgent: "No agent",
-  removes: (/** @type {string} */ app, /** @type {string} */ old) => `Removes ${app}'s skill from ${old}.`,
+  removes: (/** @type {string} */ app, /** @type {string} */ old) => `Removes ${poss(app)} skill from ${old}.`,
 };
 
 /** The agents a person may pick: Claude Code and Codex agents from Studio's roster, as { id, name, kind }. null when the roster isn't read. */
@@ -37,7 +39,7 @@ export function pickable(/** @type {any} */ roster) {
 }
 
 /** The header part. */
-export const agentPartTpl = (/** @type {{ by: string | null }} */ a, /** @type {string} */ name = a.by ? short(a.by) : "") => html`<span class="ap-part ap-agent" data-app-agent>${PWORDS.agent} ${a.by ? name : PWORDS.none} · <button class="ap-agent-btn" type="button" data-app-agent-open>${a.by ? PWORDS.change : PWORDS.choose}</button></span>`;
+export const agentPartTpl = (/** @type {{ by: string | null }} */ a, /** @type {string} */ name = a.by ? short(a.by) : "") => html`<span class="ap-part ap-agent" data-app-agent>${PWORDS.agent} <span class="ap-agent-name" title=${a.by ? name : nothing}>${a.by ? name : PWORDS.none}</span> · <button class="ap-agent-btn" type="button" data-app-agent-open>${a.by ? PWORDS.change : PWORDS.choose}</button></span>`;
 
 /**
  * Draws the pick step into `slot` and handles a pick. `opts.talk`: opened from Talk to with no agent (the pick opens Talk to with it).

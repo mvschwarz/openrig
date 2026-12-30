@@ -944,7 +944,7 @@ openrig-shell[narrow] .ap-sub,openrig-shell[narrow] .ap-head .or-crumbs{display:
 .ap-actions #archbtn{display:none}   /* the menu item runs it */
 .ap-more [data-app-talk-menu]{display:none}   /* Talk to is in the row on a wider screen */
 /* An app's agent (agent-pick.mjs): beside the line, whole; on a phone it's in the … menu */
-.ap-agentwrap{flex:none;white-space:nowrap;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+.ap-agentwrap{white-space:nowrap;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
 .ap-agent .ap-agent-btn{padding:0;border:0;background:none;color:var(--or-link,var(--or-text));font:inherit;text-decoration:underline;cursor:pointer}
 .ap-more [data-app-agent-menu]{display:none}
 openrig-shell[narrow] .ap-agentwrap{display:none}
@@ -962,7 +962,7 @@ openrig-shell[narrow] .ap-more [data-app-agent-menu]{display:block}
 .ap-open > .ap-agentmsg:not(:empty){padding:4px 16px}
 openrig-shell[narrow] .ap-more [data-app-talk-menu]{display:block}
 .ap-more > .or-menu > summary{min-width:32px;height:32px}
-openrig-shell[narrow] .ap-actions .or-btn:not([data-app-newtab]){display:none}   /* on a phone: the name, Open in a new tab and "…" */
+openrig-shell[narrow] .ap-actions .or-btn:not([data-app-newtab]){display:none}   /* on a phone: the name and "…" (Open in a new tab is in the menu, below) */
 openrig-shell[narrow] .ap-more{display:inline-block}
 /* On a phone the app takes the screen between the top bar and the tool bar: an explicit height, so it never depends on the narrow grid's rows. */
 #studio > openrig-shell[narrow]:has(.ap-open)::part(frame){padding-top:0}
@@ -1168,3 +1168,13 @@ a.gc-node:hover{box-shadow:inset 0 0 0 1px var(--or-muted);background:var(--or-r
 openrig-shell[narrow] .v2a-chint{display:none}
 .v2a-cbar > .or-btn{flex:none}   /* the request's words keep one line; the line beside them wraps */
 @media (prefers-reduced-motion: reduce){ .v2a-composer .box.v2a-cbox{transition:none} }
+/* "Agent: <name> · Change": the part gives way before the app's title does; a long name is cut with "…"; Change never is */
+.ap-agentwrap{flex:0 1 auto;min-width:0}
+.ap-agent{display:inline-flex;gap:4px;min-width:0;max-width:100%}
+.ap-agent .ap-agent-name{min-width:0;max-width:22ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ap-agent .ap-agent-btn{flex:none}
+.ap-head .ap-title{min-width:12ch;flex:0 1 auto}
+/* On a phone, Open in a new tab is in the "…" menu too, so the row keeps the app's name */
+.ap-more [data-app-newtab-menu]{display:none}
+openrig-shell[narrow] .ap-more [data-app-newtab-menu]{display:block}
+openrig-shell[narrow] .ap-actions [data-app-newtab]{display:none}

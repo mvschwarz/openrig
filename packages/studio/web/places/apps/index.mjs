@@ -55,6 +55,8 @@ export const seatName = (/** @type {unknown} */ who) => (/@kernel$/.test(String(
   ? (([p]) => p.charAt(0).toUpperCase() + p.slice(1))(short(who).split("-")) : short(who));
 /** What the last pick moved, said once on the app's next draw (agent-pick.mjs's lines). */
 const AGENT_LINE = new Map();
+/** The agent a pick from Talk to chose: its conversation opens beside the app once the app is drawn with it. */
+const TALK_AFTER = new Map();
 
 // Apps draws through the template layer: the sidebar keeps one render root, so drawing it again (Archived opened, a search, the
 // list refreshed after Archive) updates only what changed; rows are keyed, so the control you pressed stays the same element.
@@ -549,14 +551,14 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // preview has none.
       agentable ? html`<span class="ap-agentwrap" id="appagent">${agentPartTpl(a, a.by ? seatName(a.by) : "")}</span>` : nothing}</div><div class="ap-actions"><span class="ap-appacts" id="appactions" role="group" aria-label=${`${a.name} actions`}></span><span class="ap-markup" id="appmarkup"></span>${
       a.readme === true ? html`<a class="or-btn small" href=${ctx.href({ app: route.app, peek: { kind: "app-about", ref: a.id } })} data-app-about=${a.id}>${AWORDS.about}</a>` : nothing}${
-      talker ? html`<button class="or-btn small" type="button" data-app-talk aria-pressed=${String(talking)}>${AWORDS.talk(talker)}</button>`
+      talker ? html`<button class="or-btn small" type="button" data-app-talk aria-pressed=${String(talking)} aria-label=${AWORDS.talk(talker)} title=${AWORDS.talk(talker)}>${AWORDS.talkChoose}</button>`
         : agentable ? html`<button class="or-btn small" type="button" data-app-talk-choose>${AWORDS.talkChoose}</button>` : nothing}${
       a.url ? html`<a class="or-btn small" href=${a.url} target="_blank" rel="noopener" data-app-newtab>${AWORDS.newTab}<or-icon name="external" size="14"></or-icon><span class="or-sr"> (opens in a new tab)</span></a>` : nothing}<button class="or-btn small" type="button" id="archbtn" title=${a.archived ? "Show it with your apps again" : "Hide it in Archived; nothing about the app changes"}>${a.archived ? AWORDS.restore : AWORDS.archive}</button>${
       // On a phone the row is the name and Open in a new tab; Talk to and Archive move into this menu, so nothing is out of reach.
       html`<or-menu class="ap-more" label=${`More for ${a.name}`}><details class="or-menu"><summary aria-label=${`More for ${a.name}`}><or-icon name="more" size="18"></or-icon></summary><div class="or-menu-panel" role="menu" aria-label=${`More for ${a.name}`}>${
         talker ? html`<a role="menuitem" href=${talkHref} data-app-talk-menu>${AWORDS.talk(talker)}</a>`
           : agentable ? html`<button role="menuitem" type="button" data-app-talk-menu data-app-talk-choose-menu>${AWORDS.talkChoose}</button>` : nothing}${
-        agentable ? html`<button role="menuitem" type="button" data-app-agent-menu>${a.by ? `${PWORDS.agent} ${seatName(a.by)} · ${PWORDS.change}` : `${PWORDS.agent} ${PWORDS.none} · ${PWORDS.choose}`}</button>` : nothing}<button role="menuitem" type="button" id="archbtn2">${a.archived ? AWORDS.restore : AWORDS.archive}</button></div></details></or-menu>`}</div></header>${agentable ? html`<div id="apppick"></div><p class="ap-msg ap-agentmsg" id="agentmsg" role="status"></p>` : nothing}${
+        agentable ? html`<button role="menuitem" type="button" data-app-agent-menu>${a.by ? `${PWORDS.agent} ${seatName(a.by)} · ${PWORDS.change}` : `${PWORDS.agent} ${PWORDS.none} · ${PWORDS.choose}`}</button>` : nothing}${a.url ? html`<a role="menuitem" href=${a.url} target="_blank" rel="noopener" data-app-newtab-menu>${AWORDS.newTab}<span class="or-sr"> (opens in a new tab)</span></a>` : nothing}<button role="menuitem" type="button" id="archbtn2">${a.archived ? AWORDS.restore : AWORDS.archive}</button></div></details></or-menu>`}</div></header>${agentable ? html`<div id="apppick"></div><p class="ap-msg ap-agentmsg" id="agentmsg" role="status"></p>` : nothing}${
       // The box owner's one-line note for the preview (why this Studio has two apps; the host passes it as a.note), plain text.
       a.note ? html`<p class="ap-note" data-app-note>${a.note}</p>` : ""}${signin}<div class="ap-frame">${
       !a.frame && !popout ? html`<p class="v2-sub ap-empty">${a.url ? AWORDS.ownTab : AWORDS.gone}</p>`
@@ -578,10 +580,14 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // The pick step opens in place under the header. A pick redraws the app from Core's record (header, Talk to, the phone menu) and
       // says what moved once, on that draw; from Talk to, the redraw opens the picked agent's conversation beside the app.
       const slot = /** @type {HTMLElement} */ (el.querySelector("#apppick")), said = /** @type {HTMLElement} */ (el.querySelector("#agentmsg"));
+      // A pick from Talk to redraws the app too (its header names the agent at once), then opens that agent's conversation beside it.
       const opened = (/** @type {boolean} */ talk) => openPick(slot, a, ctx, signal, { talk, computer: "", done: (seat, line) => {
         if (line) AGENT_LINE.set(a.id, line);
-        ctx.go(ctx.href(talk && seat ? { app: route.app, peek: { kind: "app-agent", ref: seat } } : { app: route.app }), { replace: true });
+        if (talk && seat) TALK_AFTER.set(a.id, seat);
+        ctx.go(ctx.href({ app: route.app }), { replace: true });
       } });
+      const after = TALK_AFTER.get(a.id); TALK_AFTER.delete(a.id);
+      if (after && a.by === after) ctx.peek?.({ kind: "app-agent", ref: after });
       const line = AGENT_LINE.get(a.id); AGENT_LINE.delete(a.id);
       // Just picked: the line says what moved, and the keyboard is back on the agent part (or, on a phone, the menu it was opened from).
       if (line) {

@@ -70,7 +70,7 @@ test("the place draws the app-agent peek: the choice in the drawer, or the agent
 test("Talk to <keeper> (the row and the phone's menu) opens the conversation beside the app, not the Agents page", async (t) => {
   const p = page([BOARD]); t.after(() => p.done());
   await p.open("board");
-  assert.match(p.el.innerHTML, /<button class="or-btn small" type="button" data-app-talk aria-pressed="false">Talk to keeper<\/button>/);
+  assert.match(p.el.innerHTML, /<button class="or-btn small" type="button" data-app-talk aria-pressed="false" aria-label="Talk to keeper" title="Talk to keeper">Talk to<\/button>/);
   p.part("[data-app-talk]").onclick();
   assert.deepEqual(p.peeks, [{ kind: "app-agent", ref: "keeper@team" }], "the row's button opens it beside the app");
   assert.match(p.el.innerHTML, /<a role="menuitem" href="\/apps\/board\?peek=app-agent:keeper@team" data-app-talk-menu>Talk to keeper<\/a>/);
@@ -82,14 +82,14 @@ test("an app with no agent picked offers Talk to that picks one first (no pick, 
   await p.open("loose");
   assert.match(p.el.innerHTML, /<button class="or-btn small" type="button" data-app-talk-choose>Talk to<\/button>/);
   assert.doesNotMatch(p.el.innerHTML, /data-app-talk aria-pressed|Kept by|Talk to lead/, "the lead isn't the app's agent unless someone picks it");
-  assert.match(p.el.innerHTML, /Agent: none · <button class="ap-agent-btn" type="button" data-app-agent-open>Choose<\/button>/);
+  assert.match(p.el.innerHTML, /Agent: <span class="ap-agent-name">none<\/span> · <button class="ap-agent-btn" type="button" data-app-agent-open>Choose<\/button>/);
 });
 
 test("Talk to names a kernel agent as the person knows it: Talk to Operator, not Talk to operator-agent, and Agent: Operator", async (t) => {
   const p = page([{ ...LOOSE, by: "operator-agent@kernel" }]); t.after(() => p.done());
   await p.open("loose");
-  assert.match(p.el.innerHTML, /data-app-talk aria-pressed="false">Talk to Operator<\/button>/);
-  assert.match(p.el.innerHTML, /Agent: Operator · <button class="ap-agent-btn" type="button" data-app-agent-open>Change<\/button>/);
+  assert.match(p.el.innerHTML, /data-app-talk aria-pressed="false" aria-label="Talk to Operator" title="Talk to Operator">Talk to<\/button>/);
+  assert.match(p.el.innerHTML, /Agent: <span class="ap-agent-name" title="Operator">Operator<\/span> · <button class="ap-agent-btn" type="button" data-app-agent-open>Change<\/button>/);
   p.part("[data-app-talk]").onclick();
   assert.deepEqual(p.peeks, [{ kind: "app-agent", ref: "operator-agent@kernel" }], "it still opens the seat itself");
 });
@@ -120,7 +120,7 @@ test("at desktop width the app gives the drawer its room (a split, not an overla
 test("Talk to <keeper> is pressed while that conversation is open, and pressing it again closes it", async (t) => {
   const p = page([BOARD]); t.after(() => p.done());
   await p.open("board", { peek: "app-agent:keeper@team" });
-  assert.match(p.el.innerHTML, /<button class="or-btn small" type="button" data-app-talk aria-pressed="true">Talk to keeper<\/button>/, "opened at its address: pressed");
+  assert.match(p.el.innerHTML, /<button class="or-btn small" type="button" data-app-talk aria-pressed="true" aria-label="Talk to keeper" title="Talk to keeper">Talk to<\/button>/, "opened at its address: pressed");
   const talk = p.part("[data-app-talk]");
   talk.onclick();
   assert.deepEqual(p.went.at(-1), ["/apps/board", true], "pressed again: the app alone, as the drawer's ✕ leaves it");

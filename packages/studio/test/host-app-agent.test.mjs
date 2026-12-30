@@ -98,3 +98,9 @@ test('the pick offers only Claude Code and Codex agents; the step says what it d
   assert.equal(PWORDS.switched('cx', 'Sketch', 'rosa'), "cx works with Sketch now. Removed Sketch's skill from rosa.");
   assert.equal(PWORDS.unpicked('Sketch', 'cx'), "Removed Sketch's skill from cx.");
 });
+
+test("a name ending in s takes only an apostrophe in the step's lines; any other name takes 's", () => {
+  assert.equal(PWORDS.unpicked('Northside deliveries', 'cx'), "Removed Northside deliveries' skill from cx.");
+  assert.equal(PWORDS.nextStart('cx', 'Sketch'), "cx gets Sketch's skill when it next starts.");
+  assert.equal(PWORDS.capped('cx', 'Orders', 18), "cx got 16 of Orders' 18 skills, the most one app can give.");
+});
