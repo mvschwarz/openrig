@@ -1,6 +1,6 @@
 // Local per-tool MCP counts: one row per hour, tool, profile and outcome, with only a count; the shape the network hub's
 // tool_calls uses, with profile for its place. Malformed reports write nothing, and old hours are pruned.
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type Database from "better-sqlite3";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import { MCP_TOOL_CALL_READ_LIMIT, McpToolCallStore, toolCallHour } from "../src/domain/mcp-tool-calls.js";
@@ -89,5 +89,30 @@ describe("MCP tool call counts", () => {
       const read = await app.request("/?since=2026-12-28T11");
       expect((await read.json()).counts).toEqual([{ hour: "2026-12-28T11", tool: "rig_send", profile: "http", code: "", calls: 1 }]);
     } finally { other.close(); daemonDb.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  // A count is telemetry: a write that fails for a reason other than a busy database (a full disk, a read-only file) never
+  // leaves the timer, which nothing would catch. It's said once, tried again, and after a few failures the counts are dropped.
+  it("a count write that fails for another reason is logged once from the timer, never thrown, and dropped after a few tries", async () => {
+    const store = new McpToolCallStore(db, () => now, 5);
+    const real = db.prepare.bind(db);
+    const full = vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+      if (sql.startsWith("INSERT INTO mcp_tool_calls")) throw Object.assign(new Error("database or disk is full"), { code: "SQLITE_FULL" });
+      return real(sql);
+    }) as never);
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const uncaught: unknown[] = [];
+    const onUncaught = (e: unknown) => { uncaught.push(e); };
+    process.on("uncaughtException", onUncaught);
+    try {
+      expect(store.record({ tool: "rig_send", profile: "http", code: "" })).toBe(true);
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(uncaught).toEqual([]);
+      expect(err.mock.calls.filter((c) => String(c[0]).includes("database or disk is full"))).toHaveLength(1);
+      expect(err.mock.calls.some((c) => String(c[0]).includes("dropped 1 waiting"))).toBe(true);
+    } finally { process.off("uncaughtException", onUncaught); full.mockRestore(); err.mockRestore(); }
+    // Writes work again: new calls are counted.
+    store.record({ tool: "rig_send", profile: "http", code: "" });
+    expect(store.list().counts).toEqual([{ hour: "2026-12-28T11", tool: "rig_send", profile: "http", code: "", calls: 1 }]);
   });
 });

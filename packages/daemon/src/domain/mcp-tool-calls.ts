@@ -24,10 +24,15 @@ export function toolCallHour(at: Date): string {
  *  written. Pruned past the retention as hours turn over. Shapes are checked so a malformed report can't grow the table with
  *  arbitrary text; nothing identifying is accepted. */
 export const MCP_TOOL_CALL_PENDING_LIMIT = 1000;
+/** Failed writes in a row (for a reason other than a busy database) after which the waiting counts are dropped. */
+export const MCP_TOOL_CALL_FAILED_WRITES = 3;
 export class McpToolCallStore {
   private prunedHour: string | null = null;
   private readonly pending = new Map<string, McpToolCallCount>();
   private scheduled: ReturnType<typeof setTimeout> | null = null;
+  /** Writes that failed for a reason other than a busy database, since the last one that worked. */
+  private failures = 0;
+  private readonly logged = new Set<string>();
   constructor(private readonly db: Database.Database, private readonly now: () => Date = () => new Date(),
     private readonly retryMs = 1000) {}
 
@@ -47,11 +52,30 @@ export class McpToolCallStore {
 
   private schedule(ms: number): void {
     if (this.scheduled) return;
-    this.scheduled = setTimeout(() => { this.scheduled = null; this.flush(); }, ms);
+    this.scheduled = setTimeout(() => { this.scheduled = null; this.flushFromTimer(); }, ms);
     this.scheduled.unref?.();
   }
 
-  /** Writes the waiting counts if the database is free now; true when nothing is left waiting. Never waits on a lock. */
+  /** The timer's write: a count is telemetry, so no failure may leave the timer (nothing catches it there, and the daemon would
+   *  end). A busy database is tried again (flush schedules it); any other failure is logged once per kind and tried again,
+   *  and after MCP_TOOL_CALL_FAILED_WRITES of them in a row the waiting counts are dropped, saying so. */
+  private flushFromTimer(): void {
+    try {
+      if (this.flush()) this.failures = 0;
+    } catch (error) {
+      this.failures++;
+      const why = error instanceof Error ? error.message : String(error);
+      if (!this.logged.has(why)) { this.logged.add(why); console.error(`[mcp-tool-calls] couldn't write MCP tool call counts: ${why}`); }
+      if (this.failures >= MCP_TOOL_CALL_FAILED_WRITES) {
+        console.error(`[mcp-tool-calls] dropped ${this.pending.size} waiting MCP tool call count(s) after ${this.failures} failed writes; new calls are counted again from now`);
+        this.pending.clear();
+        this.failures = 0;
+      } else this.schedule(this.retryMs);
+    }
+  }
+
+  /** Writes the waiting counts if the database is free now; true when nothing is left waiting. Never waits on a lock. A
+   *  failure other than a busy database is thrown to the caller (the timer's path catches it; a read's caller gets it). */
   flush(): boolean {
     if (this.pending.size === 0) return true;
     if (this.db.inTransaction) { this.schedule(this.retryMs); return false; }
