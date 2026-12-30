@@ -51,12 +51,12 @@ test("createHost: a local socket only with a door; the agent port only beside a 
   await assert.rejects(createHost({ ...base, door, localSocket: sock, agentPort: 24440 }), /the agent port can't be the ingress port/);
 });
 
-test("the digests scripts' way to Studio: a socket the config names, alone once it's there; else the default socket, then the port", () => {
+test("the digests scripts' way to Studio: a socket the config names, alone once it's there; else the port, then the default socket", () => {
   const there = (...paths) => (p) => paths.includes(p);
   const home = "/home/owner", fallback = "/home/owner/.studio-ui/local.sock";
   assert.deepEqual(studioRouteOf("/home/owner/s/l.sock", { exists: there("/home/owner/s/l.sock"), home }), { socket: "/home/owner/s/l.sock", port: false });
   assert.deepEqual(studioRouteOf("/home/owner/s/l.sock", { exists: there(fallback), home }), { socket: null, port: true }, "named but not there: the port, never the default socket");
-  assert.deepEqual(studioRouteOf(undefined, { exists: there(fallback), home }), { socket: fallback, port: true });
+  assert.deepEqual(studioRouteOf(undefined, { exists: there(fallback), home }), { socket: null, port: true, fallback }, "none named: the port, the default socket only after it");
   assert.deepEqual(studioRouteOf(undefined, { exists: there(), home }), { socket: null, port: true });
 });
 

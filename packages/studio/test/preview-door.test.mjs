@@ -17,6 +17,9 @@ import { PREVIEW_WORDS } from "../server/preview-gateway.mjs";
 const tmp = (p) => fs.mkdtempSync(path.join(os.tmpdir(), p));
 const listen = (srv) => new Promise((r) => srv.listen(0, "127.0.0.1", () => r(srv.address().port)));
 const freePort = async () => { const s = net.createServer(); const p = await listen(s); await new Promise((r) => s.close(r)); return p; };
+// A free port that isn't one already handed out: a port freed by freePort can be the next one listen(0) draws, so Studio binds
+// a port of its own, never the slot's.
+const otherPort = async (taken) => { for (;;) { const p = await freePort(); if (!taken.includes(p)) return p; } };
 
 // A door, as an operator would write one: a cookie s=ada is Ada's sign-in (and e=<seconds>, when there, its exp); anything else goes to
 // the sign-in page.
@@ -49,7 +52,7 @@ async function world(t) {
   const h = await createHost(cfg, { fetchImpl, previews });
   const asLocal = (fn) => (req, ...rest) => { req.openrigLocal = true; return fn(req, ...rest); };
   const s = attachHost(http.createServer(), Object.assign(asLocal(h), { upgrade: asLocal(h.upgrade), door: h.door }));
-  cfg.port = await listen(s);
+  cfg.port = await new Promise((r) => otherPort([slotPort]).then((p) => s.listen(p, "127.0.0.1", () => r(p))));
   // The slot listeners, started the way the host's main starts them.
   const slots = h.previews.listen(h.previewGuard); await new Promise((r) => setTimeout(r, 30));
   t.after(() => { slots.forEach((x) => { x.closeAllConnections(); x.close(); }); s.closeAllConnections(); s.close(); });

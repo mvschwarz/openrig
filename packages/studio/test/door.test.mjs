@@ -54,13 +54,13 @@ async function fakeSdk(t) {
 }
 
 // Core, invented: two registered people, one agent, and the seat verbs a Restart uses (the operator field is who acted).
-function fakeCore() {
+function fakeCore(people = [{ entityId: "ada", displayName: "Ada" }, { entityId: "owner", displayName: "Owner" }]) {
   const writes = [];
   const fetchImpl = async (u, init = {}) => {
     const p = String(u).replace("http://daemon.invalid", "").split("?")[0], method = init.method ?? "GET";
     if (method !== "GET") writes.push({ p, body: init.body ? JSON.parse(init.body) : null });
     const ok = (b) => new Response(JSON.stringify(b), { status: 200 });
-    if (p === "/api/gateway/connections") return ok({ humans: [{ entityId: "ada", displayName: "Ada" }, { entityId: "owner", displayName: "Owner" }] });   // Core's list carries no email
+    if (p === "/api/gateway/connections") return ok({ humans: people });   // Core's list carries no email unless a test gives one
     if (p === "/api/ps") return ok([{ rigId: "rig-1", name: "team" }]);
     if (p === "/api/rigs/rig-1/nodes") return ok([{ rigName: "team", logicalId: "build.qa", canonicalSessionName: "dev-qa@team", nodeKind: "agent", runtime: "codex", sessionStatus: "running" }]);
     if (p.startsWith("/api/seat/stop/")) return ok({ ok: true });
@@ -73,8 +73,8 @@ function fakeCore() {
 const chat = { handle: async (_req, verb) => (verb === "roster" ? [200, { groups: [{ agents: [{ key: "agent-b", seat: "dev-qa@team", runtime: "codex", logicalId: "build.qa", available: true, conversation: "c-2", state: "running" }] }] }] : [200, { messages: [] }]) };
 
 // The host as production starts it (every TCP request marked local, attachHost gating every event), on a real port.
-async function studio(t, extra = {}) {
-  const core = fakeCore(), sdk = await fakeSdk(t);
+async function studio(t, extra = {}, people = undefined) {
+  const core = fakeCore(people), sdk = await fakeSdk(t);
   const cfg = { port: 0, daemon: "http://daemon.invalid", bearer: "op-token", owner: { name: "Owner" }, person: "owner", writes: true, roots: {}, apps: [], origins: [], sdkRuntime: sdk.url, doorTimeoutMs: 300, ...extra };
   const h = await createHost(cfg, { boxChat: chat, fetchImpl: core.fetchImpl });
   const asLocal = (fn) => (req, ...rest) => { req.openrigLocal = true; return fn(req, ...rest); };
@@ -135,6 +135,32 @@ test("an admitted principal that names no registered person is served but acts a
     const stop = s.core.writes.find((w) => w.p.startsWith("/api/seat/stop/"));
     assert.equal(stop.body.operator, undefined, JSON.stringify(principal));
   }
+  globalThis.__door = {};
+});
+
+test("a door's person id that isn't registered acts as no one, never as another person who carries its email", async (t) => {
+  // Ada's entry keeps her email; the door names her new id, which Core doesn't list yet.
+  globalThis.__door = { principal: { person: "ada-new", email: "ada@example.test" } };
+  const ada = { entityId: "ada", displayName: "Ada", email: "Ada@Example.test" }, owner = { entityId: "owner", displayName: "Owner" };
+  const before = await studio(t, { door: doorFile("cookie") }, [ada, owner]);
+  assert.equal((await before.restart(SIGNED_IN)).status, 200);
+  assert.equal(before.core.writes.find((w) => w.p.startsWith("/api/seat/stop/")).body.operator, undefined, "not as Ada through her email");
+  // Once the new id is listed, it acts as that id.
+  const after = await studio(t, { door: doorFile("cookie") }, [ada, owner, { entityId: "ada-new", displayName: "Ada" }]);
+  assert.equal((await after.restart(SIGNED_IN)).status, 200);
+  assert.equal(after.core.writes.find((w) => w.p.startsWith("/api/seat/stop/")).body.operator, "ada-new@external");
+  // A person value the door gave in a shape that isn't an id (an address, mixed case) is still a person given: no one, never Ada by email.
+  for (const person of ["ada-new@external", "Ada"]) {
+    globalThis.__door = { principal: { person, email: "ada@example.test" } };
+    const bad = await studio(t, { door: doorFile("cookie") }, [ada, owner]);
+    assert.equal((await bad.restart(SIGNED_IN)).status, 200);
+    assert.equal(bad.core.writes.find((w) => w.p.startsWith("/api/seat/stop/")).body.operator, undefined, person);
+  }
+  // With no person id, the email still names who acts.
+  globalThis.__door = { principal: { person: undefined, email: "ada@example.test" } };
+  const byEmail = await studio(t, { door: doorFile("cookie") }, [ada, owner]);
+  assert.equal((await byEmail.restart(SIGNED_IN)).status, 200);
+  assert.equal(byEmail.core.writes.find((w) => w.p.startsWith("/api/seat/stop/")).body.operator, "ada@external");
   globalThis.__door = {};
 });
 

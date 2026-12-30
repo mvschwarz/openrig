@@ -39,7 +39,7 @@ export { agoWords };   // the footer's "<2 hours ago>": times.mjs owns the one a
 /** The tool strip: this place's sections (a section the Studio doesn't have isn't passed in), the open one marked, each with its badge. */
 export function toolsHtml(places, cur, badges = {}, icon) {
   // The strip is icons only on a wide screen (it was 1.7-2x a normal tool strip's width); the label is the link's name and shows
-  // beside it on hover or focus (studio.css, .t). A phone's bottom bar still shows it under the icon.
+  // beside it on hover or focus (the kit shell's, 1.33.0: the link's child after its icon). A phone's bottom bar still shows it under the icon.
   return places.map((p) => `<a slot="tools" href="/${esc(p.id)}" data-place="${esc(p.id)}"${cur === p.id ? ' aria-current="page"' : ""}>`
     + `${icon(p.glyph)}<span class="t">${esc(p.label)}</span>${badges[p.id] ? `<span class="badge">${esc(badges[p.id])}</span>` : ""}</a>`).join("");
 }
@@ -57,8 +57,12 @@ export function placesHtml({ networksHref = "", desk = null, chosen = "", stale 
     out.push(`<h2 slot="places">${WORDS.places}</h2>`);
     for (const n of desk) {
       const body = `<span class="or-dot ${n === cur && !stale ? "working" : n.connected ? "idle" : "hollow"}" aria-hidden="true"></span><span>${esc(deskName(n))}</span><small>${n.connected ? WORDS.connected : WORDS.notConnected}</small>`;
-      out.push(n.connected ? `<a slot="places" href="#"${n === cur ? ' aria-current="page"' : ""} data-place="network" data-choose-network="${esc(n.id)}">${body}</a>`
-        : `<a slot="places" aria-disabled="true" data-place="network">${body}</a>`);
+      // A network the host gives an address for (a network-only Studio, where each network is its own page) is a link to it; else this
+      // browser remembers the choice in place.
+      const to = chooserHref(n.href);
+      out.push(!n.connected ? `<a slot="places" aria-disabled="true" data-place="network">${body}</a>`
+        : to ? `<a slot="places" href="${esc(to)}"${n === cur ? ' aria-current="page"' : ""} data-place="network" data-network-link="${esc(n.id)}">${body}</a>`
+        : `<a slot="places" href="#"${n === cur ? ' aria-current="page"' : ""} data-place="network" data-choose-network="${esc(n.id)}">${body}</a>`);
     }
     if (networksHref) out.push(`<hr slot="places">`);   // only above "All networks →"; nothing follows otherwise
   }
@@ -71,8 +75,16 @@ export function placesHtml({ networksHref = "", desk = null, chosen = "", stale 
  *  first connected one (the host lists connected first); null when none is connected. @param {any[] | null | undefined} networks @param {string} [chosen] */
 export function deskCurrent(networks, chosen = "") {
   const on = (Array.isArray(networks) ? networks : []).filter((n) => n?.connected === true);
-  return on.find((n) => n.id === chosen) ?? on[0] ?? null;
+  // The host may say which one this page is (current: true): that wins over this browser's earlier choice.
+  return on.find((n) => n.current === true) ?? on.find((n) => n.id === chosen) ?? on[0] ?? null;
 }
+/** A chooser entry's address, when the host gives one: a path on this origin or an https address with a host; anything else is no link.
+ *  A control character refuses it: a browser drops tabs and line breaks from a URL, so "/\t/elsewhere" would leave this origin. @param {unknown} href */
+export const chooserHref = (href) => {
+  if (typeof href !== "string" || /[\u0000-\u001f\u007f]/.test(href)) return "";
+  if (/^\/(?![\/\\])/.test(href)) return href;
+  try { const u = new URL(href); return u.protocol === "https:" && !!u.hostname && /^https:\/\//.test(href) ? href : ""; } catch { return ""; }
+};
 /** A network's name, or "A network on <site>" when openrig.ai never named it. @param {{ name?: string, site?: string }} n */
 export const deskName = (n) => (String(n?.name ?? "").trim() || (n?.unnamed ? WORDS.yourNetwork : WORDS.onSite(String(n?.site ?? "openrig.ai"))));
 

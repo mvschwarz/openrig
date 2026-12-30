@@ -241,6 +241,15 @@ export interface FourBlockReadModel {
   /** Slice 01 — each live seat's CONFIGURED account and its source, kept apart from observed allowances
    *  (never linked to a usage row). ADDITIVE and present only while `provider.usage_windows` is on. */
   seatAccounts?: SeatConfiguredAccount[];
+  /** #2771: present only on a view asked for one rig (?rig=), naming the scope actually applied. */
+  scope?: ProviderRigScope;
+}
+
+/** #2771: the rig a view was narrowed to. It limits what the caller is shown; it isn't a security boundary. */
+export interface ProviderRigScope {
+  rigId: string;
+  rigName: string;
+  note: string;
 }
 
 /** Slice 01 — where a seat's account configuration comes from. A registry row is metadata: it doesn't prove
@@ -360,6 +369,10 @@ export interface CodexCreditsFact extends CodexReportedFacts {
   availabilityReason?: string;
 }
 
+/** #5537: whether the provider reports paid use beyond the allowance for a Claude credential, from a fresh token probe's
+ *  `overageStatus` alone. It doesn't say that a request used credits, how many are left, or whether a seat can run. */
+export type ClaudeCreditsFact = Omit<CodexCreditsFact, keyof CodexReportedFacts>;
+
 /** Slice 01: whether an account's sign-in is usable, read only from the evidence a refresh already holds, apart
  *  from usage. `unknown` is neither usable nor unusable, and nothing decides on it. Ages from `at`; a daemon restart
  *  forgets it, as it forgets the refresh outcome. */
@@ -392,6 +405,8 @@ export interface ProviderUsageAllowance {
   /** Codex (#5203): the bucket's reported credit and spend-control facts. Absent on Claude rows, on rows with no
    *  reading, and from an older daemon. */
   codexCredits?: CodexCreditsFact;
+  /** #5537: a Claude token probe's paid-use fact. Absent on every other row and from an older daemon. */
+  claudeCredits?: ClaudeCreditsFact;
   /** False when this row came from an earlier read than the latest one (kept; the latest read didn't match it;
    *  its windows read stale: a later read exists). */
   latestFromSource: boolean;

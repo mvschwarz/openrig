@@ -97,8 +97,17 @@ describe("scope convention teaching-site sweep", () => {
     const skill = read("packages/daemon/specs/agents/shared/skills/pm/requirements-writer/SKILL.md");
     expect(skill).toContain("intent:");
     expect(skill).toMatch(/depends_on:[\s\S]*sibling[\s-]*build[\s-]*order/i);
-    expect(skill).toContain("## Mini-requirements");
-    expect(skill).toContain("## Proof contract");
+    // Studio's plan shape: numbered R promises with their Observable checks, then what's out and where the plan comes from.
+    expect(skill).toContain("## Requirements");
+    expect(skill).toMatch(/^- R1\. .*Observable:/m);
+    expect(skill).toContain("## Out of scope");
+    expect(skill).toContain("## Plan basis");
+  });
+
+  it("the slice SOP teaches the plan and proof shape Studio's Work reads", () => {
+    const sop = read("packages/daemon/assets/plugins/openrig-core/skills/mission-slice-sop/SKILL.md");
+    for (const words of ["## Requirements", "## Out of scope", "## Plan basis", "Verdict: Proven", "`Change:` block", "## Result"]) expect(sop).toContain(words);
+    expect(sop).toMatch(/^\s*## R1$/m);
   });
 
   it("continuity teachers no longer prescribe altitude-specific mission notes", () => {
