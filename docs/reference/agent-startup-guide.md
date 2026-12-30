@@ -943,8 +943,8 @@ configured, currently intended, registered and active tools, including the TUI/R
 Exclude `.openrig/compaction` from build contexts, folder sync and archives unless you intend
 to share its contents. By default, the launch project's folder holds restore maps under `preparation/`,
 transcript extracts under `packets/`, copied restore instructions and full saved hook messages.
-These files can contain private text or credentials. They can also grow large: a long session's
-extract can occupy several MB. Seats sharing a launch project can read that project's restore material.
+These files can contain private text or credentials. Each compaction can add tens of MB,
+and the packets stay until they're removed. Seats sharing a launch project can read that project's restore material.
 
 The folder's `.gitignore` protects against ordinary Git tracking, not Docker build contexts,
 folder sync or archives. OpenRig does not edit your Docker, sync or archive exclusions.
