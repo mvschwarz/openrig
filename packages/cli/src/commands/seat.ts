@@ -413,6 +413,8 @@ function printHuman(status: SeatStatusResponse): void {
       "ineligible": "it isn't idle at its prompt, or it's a kind of seat that doesn't sleep (one OpenRig didn't start, a fresh-start restore policy, a pool seat)",
       "defer-probe-failed": "its activity or conversation couldn't be read",
       "post-compact-stage-owed": "it owes a post-compaction restore step",
+      "guard-holds": "its typing protection keeps OpenRig from stopping it",
+      "activity-moved": "it started working again just as it was going to sleep",
     };
     if (status.on_demand && status.on_demand_sleep === "on" && status.reaper_decision)
       console.log(`  Not asleep now: ${notYet[status.reaper_decision] ?? status.reaper_decision}.`);

@@ -1530,9 +1530,10 @@ The daemon cold-starts a seat only when all of these hold:
   stopped the seat, not merely that it is stopped:
   - a human `rig seat stop`, `rig down`, or a seat removal records a deliberate end
     state, and cold start never revives it;
-  - the only revivable stop is a resource-reclaiming daemon stop — the idle reaper (a
+  - the only revivable stops are the daemon's resource-reclaiming ones: the idle reaper (a
     separate feature) stops a seat as operator `daemon:seat-reaper` with reason
-    `idle_reap` precisely so new work can wake it again;
+    `idle_reap`, and an `on_demand` seat sleeps after its work with reason `work_done`, precisely so new work can wake
+    it again;
   - a seat that was never stopped intentionally (a crash, a lost session) is dormant;
   - a rolled-back launch (`superseded` row, a failed start) is refused like an intentional
     stop — a failed start is never auto-revived;

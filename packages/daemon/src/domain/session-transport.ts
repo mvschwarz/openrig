@@ -1,3 +1,4 @@
+import { readStandbyStop } from "./seat-standby.js";
 import { isIssuedConversationAddress } from "./return-route.js";
 import { inputReadDiagnostic, type InputReadDiagnostic } from "./input-read-diagnostic.js";
 import { RunnerChannel, RunnerChannelError } from "./runner-channel.js";
@@ -3935,6 +3936,12 @@ export class SessionTransport {
         if (taken) return taken;
         const members = recheck(false);
         if (members === false || opts?.notificationCurrent?.() === false) return superseded();
+        // A send that waited for this seat's lease while the daemon put the seat to sleep (a standby stop, after its work
+        // or idle): its agent is gone, so nothing is typed into its pane. Whatever wakes the seat (queued work, a reminder)
+        // finds it asleep. If the stop can't be read, the send goes as today.
+        const asleep = this.standbyStopped(sessionName);
+        if (asleep) return { ok: false, sessionName, sent: false, inputPhase: "not_reached", reason: "seat_asleep",
+          error: `${sessionName} was put to sleep (its work was done) while this send waited, so nothing was typed. Queued work wakes it: rig queue create --destination ${sessionName} ...` };
         const memberText = members?.text ?? text;
         const memberOpts = members ? { ...sendOpts, committedOutboxIds: members.outboxIds } : sendOpts;
         const currentIds = memberOpts?.committedOutboxIds ?? ids;
@@ -4246,6 +4253,17 @@ export class SessionTransport {
       } };
     }
     return { ok: true, evidence: { activity: preWait.activity, waitedMs: preWait.waitedMs, attempts: preWait.attempts, deadlineAt }, bound };
+  }
+
+  /** Whether the seat this name reaches is in a daemon standby stop now (its latest session's confirmed standby stop).
+   *  Unknown (no seat, or a read that fails) is false: the send goes as today. */
+  private standbyStopped(sessionName: string): boolean {
+    try {
+      const nodeId = this.getSessionMeta(sessionName).nodeId;
+      return !!nodeId && readStandbyStop(this.db, nodeId) !== null;
+    } catch {
+      return false;
+    }
   }
 
   private async sendUnguarded(sessionName: string, text: string, opts?: SendOpts): Promise<SendResult> {

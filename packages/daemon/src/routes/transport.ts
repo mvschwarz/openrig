@@ -357,6 +357,7 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
         draft_hold_expired: 409,
         draft_wake_superseded: 409,
         session_missing: 404,
+        seat_asleep: 409,
         tmux_unavailable: 503,
         transport_unavailable: 409,
         mid_work: 409,
@@ -509,6 +510,7 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     if (!result.ok) {
       const statusMap: Record<string, number> = {
         session_missing: 404,
+        seat_asleep: 409,
         tmux_unavailable: 503,
         transport_unavailable: 409,
         capture_failed: 502,

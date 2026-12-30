@@ -13,6 +13,10 @@ import { SeatReaperStore } from "./seat-reaper-store.js";
 import { reapWorkspacePaths, probeReapWorkspace, type WorkspaceProbe } from "./seat-reaper-workspace.js";
 import type { SeatReapedEvent } from "./seat-reaper-events.js";
 
+/** The guard's refusals of a lifecycle lease before anything is written (as the cold start reads them): the seat stays as
+ *  it is, and the pass hasn't failed. */
+const GUARD_REFUSALS: ReadonlySet<string> = new Set(["draft_aware_lifecycle", "typing_guard_enabled", "guard_target_changed", "guard_target_unknown"]);
+
 /** The in-lease workspace re-check runs inside the seat's delivery lease, so it gets a
  * TOTAL deadline: each git call is bounded (10 s) but a rig with many repos could
  * otherwise hold the lease for minutes and delay that seat's queued work. */
@@ -44,8 +48,9 @@ export interface SeatReaperDeps {
   readonly postCompactStagePending?: (sessionName: string) => boolean;
   /** On demand: the seat's launch recipe marks it `on_demand` (member, else pod). Such a seat sleeps once its work is
    *  done: blocked rows don't hold it, the quiet window (seconds) replaces the idle threshold, its rig needn't be in
-   *  opt_in_rigs, and its stop is recorded `work_done`. Everything else (enabled, observe, protected rigs, the cap, the
-   *  workspace check, the capture and the checked stop) is the reaper's as it is. */
+   *  opt_in_rigs, the workspace check doesn't apply, its sleeps don't count toward the daily cap, and its stop is recorded
+   *  `work_done`. Enabled, observe, protected rigs, the reaper's own durable end, the capture and the checked stop are the
+   *  reaper's as they are. */
   readonly onDemand?: (nodeId: string) => boolean;
   /** After a completed stop, once the seat's lease is released: wake again any work that arrived while the stop was under
    *  way (QueueRepository.rewakeAfterStandbyStop), since its wake can only have reached the pane being stopped. */
@@ -99,7 +104,8 @@ export class SeatReaperService {
         if (this.activated) this.store.resetClocks();
         this.activated = false; this.lastTick = null; this.failures = 0; return;
       }
-      if (this.store.terminalReason()) { this.ended = true; this.stop(); return; }
+      // Its recorded end: no pass runs and the timer stops. That isn't the daemon shutting down (see terminate).
+      if (this.store.terminalReason()) { this.ended = true; if (this.timer) clearInterval(this.timer); this.timer = null; return; }
       const at = this.now();
       if (!this.activated || this.lastTick === null || at - this.lastTick > 120_000 || at < this.lastTick) this.store.resetClocks();
       this.activated = true; this.lastTick = at;
@@ -175,7 +181,8 @@ export class SeatReaperService {
     const now = this.now();
     if (previous && previous.decision === decision && now - previous.at < 3_600_000) return;
     this.lastDecision.set(nodeId, { decision, at: now });
-    this.emit({ phase: "decision", nodeId, decision, ...extra });
+    // An on_demand seat's decisions are its sleep after work's (work_done), as its capture and effect are.
+    this.emit({ phase: "decision", nodeId, decision, ...extra }, extra["onDemand"] === true ? "work_done" : "idle_reap");
   }
 
   private async consider(seat: NodeInventoryEntry, settings: SeatReaperSettings, workspaceCheck: () => Promise<WorkspaceProbe>): Promise<void> {
@@ -218,8 +225,11 @@ export class SeatReaperService {
         }
         if (since === null || !quietLongEnough(since, settings)) return;
         const common = { rigId: seat.rigId, rigName: seat.rigName, nodeId: seat.nodeId, sessionName: current.canonicalSessionName,
-          idleMinutes: Math.floor((this.now() - since) / 60_000), thresholdMinutes: settings.idleThresholdMinutes,
-          eligibility: { ...proof.snapshot, workspace: "clean" as const, protectedRig: false as const, optedIn: true as const, deliveryLease: true as const },
+          idleMinutes: Math.floor((this.now() - since) / 60_000), ...(onDemand ? {} : { thresholdMinutes: settings.idleThresholdMinutes }),
+          // What was checked: an on_demand seat's workspace isn't probed and its rig needn't be opted in, so the receipt
+          // says so rather than recording checks that didn't happen.
+          eligibility: { ...proof.snapshot, workspace: onDemand ? "not_checked" as const : "clean" as const, protectedRig: false as const,
+            optedIn: !onDemand || settings.optInRigs.includes(seat.rigName), deliveryLease: true as const },
           ...(onDemand ? { onDemand: true as const, quietSeconds: settings.onDemandQuietSeconds } : {}) };
         if (settings.observe) { this.emitDecisionOnce(seat.nodeId, "would-reap-observe", common); return; }
         const liveSettings = (this.deps.settings ?? readSeatReaperSettings)();
@@ -266,18 +276,34 @@ export class SeatReaperService {
           this.emitDecisionOnce(seat.nodeId, "post-compact-stage-owed", common); return;
         }
         this.emit({ ...common, phase: "capture", sessionId: proof.session.id, resumeToken: captured.token, resumeType: captured.resumeType }, reason);
-        const finalProof = reapEligibility(this.deps.db, current, this.deps.activity.getSeatStateBySession(current.canonicalSessionName), { onDemand });
-        if (!finalProof.eligible || finalProof.activitySeq !== proof.activitySeq) { this.store.reset(seat.nodeId); return; }
         // An on_demand seat sleeps minutes after its turn, when a person may be writing to it: its input box must read
         // positively empty, whatever its typing protection. Text, or a box that can't be read, keeps it awake (unknown
         // isn't empty). As at the check before the capture, the quiet window isn't started again: the box is read on the
-        // next pass, and the seat sleeps then if it's empty.
+        // next pass, and the seat sleeps then if it's empty. It's read first, so the last activity and queue check below
+        // runs after it, with no await between that check and the stop (a prompt submitted while the box was read shows
+        // there as moved activity).
         if (onDemand && inputBoxMustReadEmpty(current.runtime) && await guard.inputPositivelyEmpty?.(current.canonicalSessionName) !== true) {
           this.emitDecisionOnce(seat.nodeId, "input-not-empty", common); return;
         }
+        const finalProof = reapEligibility(this.deps.db, current, this.deps.activity.getSeatStateBySession(current.canonicalSessionName), { onDemand });
+        if (!finalProof.eligible || finalProof.activitySeq !== proof.activitySeq) { this.store.reset(seat.nodeId); return; }
         attempted = true;
+        // The checked stop reruns this at its last step before each effect: the seat must still be eligible with its
+        // activity unmoved since the check above, and the daemon not shutting down. A refusal there is the seat waking up
+        // (or the daemon going down), not a failed stop.
+        let recheckRefused = false;
+        const recheck = () => {
+          const now = reapEligibility(this.deps.db, current, this.deps.activity.getSeatStateBySession(current.canonicalSessionName!), { onDemand });
+          if (now.eligible && now.activitySeq === proof.activitySeq && !this.shuttingDown) return null;
+          recheckRefused = true;
+          return { ok: false as const, code: "selection_changed" as const,
+            message: this.shuttingDown ? "The daemon is shutting down." : "The seat's activity moved or it isn't eligible any more: it stays awake." };
+        };
         const result = await this.deps.lifecycle.stopSeat({ seatRef: current.canonicalSessionName, expected: precondition.expected,
-          reason, operator: "daemon:seat-reaper" });
+          reason, operator: "daemon:seat-reaper", recheck });
+        if (!result.ok && recheckRefused && !result.partialEffect) {
+          this.store.reset(seat.nodeId); this.emitDecisionOnce(seat.nodeId, "activity-moved", common); return;
+        }
         const budgetConsumed = result.ok || !!result.partialEffect;
         const attentionRequired = !result.ok && (result.code === "stop_uncertain" || !!result.partialEffect);
         this.store.reset(seat.nodeId);
@@ -293,6 +319,14 @@ export class SeatReaperService {
         if (this.store.recentEffects(this.now()) >= liveSettings.maxReapsPer24h) this.terminate("reap-cap");
       });
     } catch (error) {
+      // The seat's guard refused the lease before any stop began (its typing protection holds it, a draft-aware seat has
+      // a draft, its target moved): the seat stays awake for now. That's a refusal, not a failed pass, so a protected seat
+      // can't end the reaper by three of them.
+      const code = (error as { code?: string } | null)?.code;
+      if (!attempted && code && GUARD_REFUSALS.has(code)) {
+        this.store.reset(seat.nodeId); this.emitDecisionOnce(seat.nodeId, "guard-holds", { rigId: seat.rigId, code });
+        return;
+      }
       this.store.reset(seat.nodeId); this.failed = true;
       // A stop that threw after it began is uncertain too: the work filed during it is woken again, below.
       if (attempted) { this.store.attention(seat.nodeId); this.terminate("stop_uncertain"); stopped.session ??= seat.canonicalSessionName ?? null; }

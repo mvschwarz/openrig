@@ -18,7 +18,9 @@ export type SeatReapedEvent = {
   /** An on_demand seat's sleep after its work (reason work_done): its quiet window, in seconds. */
   readonly onDemand?: true;
   readonly quietSeconds?: number;
-  readonly eligibility?: ReapEligibility["snapshot"] & { readonly workspace: "clean"; readonly protectedRig: false; readonly optedIn: true; readonly deliveryLease: true };
+  /** What the stop was checked against. `workspace: "not_checked"` for an on_demand seat (the workspace check doesn't apply);
+   *  `optedIn` is whether its rig is in opt_in_rigs (an on_demand seat's needn't be). */
+  readonly eligibility?: ReapEligibility["snapshot"] & { readonly workspace: "clean" | "not_checked"; readonly protectedRig: false; readonly optedIn: boolean; readonly deliveryLease: true };
   readonly sessionId?: string;
   readonly resumeToken?: string;
   readonly resumeType?: string;
