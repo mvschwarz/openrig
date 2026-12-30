@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { reminder as skillReminder, shellWord, WHOLE_RIG } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs";
-import { pressDuties, teamsOf, frontLeadOf, findSkill, coreRoster, envAs, REGISTRAR, appRigsOf, APP_AGENT_ROLE } from "../server/press-duties.mjs";
+import { pressDuties, teamsOf, frontLeadOf, findSkill, coreRoster, envAs, REGISTRAR, APP_AGENT_ROLE } from "../server/press-duties.mjs";
 
 const SKILL = "/core/plugins/openrig-core/skills/digests/scripts/digests.mjs";
 const SRC = 'const x = flags["registered-by"]; export function ensureFrontPage() {}';
@@ -723,7 +723,6 @@ test("a rig that declares itself a Studio app's own gets no post and never takes
   const ARCH = [node("01AAARCH", "rig-architect", "architect.lead", { role: APP_AGENT_ROLE })];
   // The starter shape: no <pod>-lead seat, so without the marker the architect's lead seat would win the front page.
   const STARTER = [node("01STARTER", "starter", "dev.build"), node("01STARTER", "starter", "dev.review")];
-  assert.deepEqual([...appRigsOf([...ARCH, ...STARTER])], ["01AAARCH"]);
   assert.deepEqual(teamsOf([...KERNEL, ...ARCH, ...STARTER]).map((t) => t.pod), ["dev"]);
   const w = world(), { d } = make(w, { roster: [...KERNEL, ...ARCH, ...STARTER] });
   await d.check();
@@ -733,4 +732,10 @@ test("a rig that declares itself a Studio app's own gets no post and never takes
   assert.ok(!w.active().some((j) => j.targetSession === "architect-lead@rig-architect"));
   // The role is read from the spec, never from the name: the same rig without it is a team as before.
   assert.deepEqual(teamsOf([node("01AAARCH", "rig-architect", "architect.lead")]).map((t) => t.lead), ["architect-lead@rig-architect"]);
+});
+
+// The marker is per seat: a person's own team rig that also runs one app seat keeps its pods; only the app seat is left out.
+test("a team rig with one app seat stays a team; only the app seat is no team's", () => {
+  const MIXED = [node("01MIXED", "shop", "booking.lead"), node("01MIXED", "shop", "booking.dev"), node("01MIXED", "shop", "helper.lead", { role: APP_AGENT_ROLE })];
+  assert.deepEqual(teamsOf(MIXED).map((t) => [t.pod, t.lead]), [["booking", "booking-lead@shop"]]);
 });
