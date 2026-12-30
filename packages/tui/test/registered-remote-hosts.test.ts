@@ -42,7 +42,7 @@ function daemon(fake: Fake): DaemonClient {
       const host = u.searchParams.get("host");
       if (!host) return Response.json(LOCAL_RIGS);
       if (fake.remoteStatus) return Response.json({ error: "remote_read_failed" }, { status: fake.remoteStatus });
-      return Response.json(host === "vps" ? REMOTE_RIGS : []);
+      return Response.json(host === "vps" || host === "laptop" ? REMOTE_RIGS : []);
     }
     if (u.pathname === "/api/health") {
       return Response.json({ schema: "openrig.health-list/v0alpha1", evaluatedAt: "2026-10-25T19:00:00.000Z", total: 0, limit: 200, truncated: false, records: [] });
@@ -424,5 +424,20 @@ describe("a registered remote host in the topology tree (#2049)", () => {
     const text = renderScreen(view.get(), failed, { cols: 160, rows: 50, colorMode: "none" }).lines.join("\n");
     expect(text).toContain("✕ host vps not listed: the hosts read failed — named in the status line");
     expect(text).not.toContain("proven empty");
+  });
+});
+
+describe("an ssh-registered host, which the host list never probes", () => {
+  const LAPTOP = { id: "laptop", transport: "ssh", target: "laptop.example", selected: false, status: "unknown" };
+  const fake = (extra: Partial<Fake> = {}): Fake => ({ calls: [], hosts: [{ ...LAPTOP }], ...extra });
+  const laptop = (snap: FleetSnapshot) => snap.hosts.find((h) => h.id === "laptop");
+
+  it("is unknown until opened, then reachable once its rigs are read from it", async () => {
+    expect(laptop((await page(fake())).snap)?.reachable).toBeNull();
+    expect(laptop((await page(fake(), "host laptop")).snap)?.reachable).toBe(true);
+  });
+
+  it("stays unknown when that read fails", async () => {
+    expect(laptop((await page(fake({ remoteStatus: 502 }), "host laptop")).snap)?.reachable).toBeNull();
   });
 });

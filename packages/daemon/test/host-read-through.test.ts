@@ -438,7 +438,7 @@ describe("hostReadThrough — registry validated BEFORE any dial (arch P2)", () 
 
   it("ssh-transport host → structured unsupported-transport, zero forwards", async () => {
     const { app, fetchCalls } = makeApp();
-    const res = await app.request("/api/rigs/summary?host=vm-ssh");
+    const res = await app.request("/api/slices?host=vm-ssh");
     expect(res.status).toBe(502);
     expect(await res.json()).toMatchObject({ error: "remote_read_failed", hostId: "vm-ssh", failureClass: "unsupported-transport" });
     expect(fetchCalls).toEqual([]);

@@ -21,14 +21,18 @@
 // the person (`x-openrig-by`, unchanged) and this daemon's relay stamp, as the mission-control forward does for an
 // actor; the origin records both as claims, never as verified.
 //
+// An ssh-registered host gets two of these reads, over ssh (SSH_READ_THROUGH_ALLOWLIST).
+//
 // local / absent host param short-circuits to the existing handler before
 // any of this logic runs — the local path is unchanged by construction
 // (FR-2 zero-regression negative).
 
 import type { Context, Next } from "hono";
+import { isDirectLoopbackPeer } from "../gateway/relay-inbound.js";
 import { getSelfHostId, resolvesToLocalHost } from "./fanout-contract.js";
 import { loadHostRegistry, resolveHost } from "./hosts-registry-reader.js";
 import { remoteRawRequest, requestNeverConnected, type RemoteRawBytesResult, type RemoteRawResult } from "./remote-daemon-http.js";
+import { SSH_REMOTE_DAEMON_URL, sshDaemonFetch, type SshSpawn } from "./ssh-daemon-fetch.js";
 import { authBearerTokenMiddleware } from "../../middleware/auth-bearer-token.js";
 import { BY_HEADER, resolveActorWithDeferral, transportSenderSession } from "../../routes/require-sender-identity.js";
 
@@ -136,6 +140,11 @@ export const READ_THROUGH_ALLOWLIST = [
   "/api/files/asset",
 ] as const;
 
+/** The reads that also cross to an ssh-registered host: its rigs and a rig's seats, what the topology view lists. They go
+ *  over ssh to that machine's loopback daemon (ssh-daemon-fetch.ts), for loopback callers only. Everything else still needs
+ *  an http entry. */
+export const SSH_READ_THROUGH_ALLOWLIST: readonly string[] = ["/api/rigs/summary", "/api/rigs/:rigId/nodes"];
+
 /** Allowlisted reads that serve raw native records: terminal-class at their route, so forwarding them needs the same
  *  terminal credential here, before anything is dialed (this edge runs before the route table and its guard). */
 const TERMINAL_CLASS_READS = [/^\/api\/sessions\/[^/]+\/generation-record(-session|-expected)?$/];
@@ -165,6 +174,11 @@ const ASSET_PATH = "/api/files/asset";
 
 export function isReadThroughWrite(method: string, path: string): boolean {
   return method === "POST" && (READ_THROUGH_WRITES as readonly string[]).includes(path);
+}
+
+function isSshReadThroughPath(path: string): boolean {
+  return isReadThroughPath(path) && SSH_READ_THROUGH_ALLOWLIST.some((pattern) =>
+    new RegExp(`^${pattern.replace(/:[^/]+/g, "[^/]+")}$`).test(path));
 }
 
 export function isReadThroughPath(path: string): boolean {
@@ -250,8 +264,19 @@ export function hostReadThrough() {
     if (!reg.ok) return fail(reg.error, "registry");
     const resolved = resolveHost(reg.registry, hostId);
     if (!resolved.ok) return fail(resolved.error, "unknown-host");
-    if (resolved.host.transport !== "http") {
-      return fail(`host '${hostId}' is SSH-declared; the read-through requires an http-transport registry entry (url; bearer optional)`, "unsupported-transport");
+    let host = resolved.host.transport === "http" ? resolved.host : undefined;
+    let sshFetch: typeof fetch | undefined;
+    if (resolved.host.transport === "ssh" && !write && isSshReadThroughPath(path)) {
+      // This daemon also answers the tailnet without a token, and the read spends its owner's ssh key.
+      const peer = (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming?.socket?.remoteAddress;
+      if (!isDirectLoopbackPeer(peer)) {
+        return fail(`host '${hostId}' is SSH-declared; it is read over ssh only for callers on this daemon's own machine`, "local-caller-only");
+      }
+      host = { id: resolved.host.id, transport: "http", url: SSH_REMOTE_DAEMON_URL };
+      sshFetch = sshDaemonFetch(resolved.host, c.get("sshSpawnImpl" as never) as SshSpawn | undefined);
+    }
+    if (!host) {
+      return fail(`host '${hostId}' is SSH-declared; this ${write ? "save" : "read"} requires an http-transport registry entry (url; bearer optional)`, "unsupported-transport");
     }
 
     // Arch P2 leg 2: STRIP IS TOTAL — the forwarded request carries no host
@@ -267,12 +292,12 @@ export function hostReadThrough() {
     const history = path === "/api/files/versions" || (path === "/api/files/read" && !!url.searchParams.get("rev"));
     const timeoutMs = write ? READ_THROUGH_WRITE_TIMEOUT_MS : asset ? READ_THROUGH_ASSET_TIMEOUT_MS
       : history ? READ_THROUGH_HISTORY_TIMEOUT_MS : READ_THROUGH_TIMEOUT_MS;
-    const common = { timeoutMs, fetchImpl, passHeaders: asset ? ASSET_RESPONSE_HEADERS : READ_THROUGH_RESPONSE_HEADERS };
+    const common = { timeoutMs, fetchImpl: sshFetch ?? fetchImpl, passHeaders: asset ? ASSET_RESPONSE_HEADERS : READ_THROUGH_RESPONSE_HEADERS };
     const res: RemoteRawResult | RemoteRawBytesResult = write
-      ? await remoteRawRequest(resolved.host, forwardPath, { ...common, method: "POST", ...await forwardedSave(c) })
+      ? await remoteRawRequest(host, forwardPath, { ...common, method: "POST", ...await forwardedSave(c) })
       : asset
-        ? await remoteRawRequest(resolved.host, forwardPath, { ...common, as: "bytes", ...(range ? { headers: { Range: range } } : {}) })
-        : await remoteRawRequest(resolved.host, forwardPath, common);
+        ? await remoteRawRequest(host, forwardPath, { ...common, as: "bytes", ...(range ? { headers: { Range: range } } : {}) })
+        : await remoteRawRequest(host, forwardPath, common);
     if (res.ok) {
       // Arch P3: the origin ANSWERED — its status/content-type/body ARE the
       // answer, passed through untouched (its own 404/409/500 included), with the
