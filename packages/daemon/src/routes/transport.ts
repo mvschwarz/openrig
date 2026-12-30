@@ -356,6 +356,19 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     if (shellLine && (result.ok || result.outcome === "retained")) result.warning = joinWarnings(result.warning, shellLine);
     if (result.outcome === "retained") return c.json(result);
 
+    // The send waited for the seat while the daemon put it to sleep, and nothing was typed (seat_asleep): it's kept for the
+    // seat and wakes it, as a send to a sleeping seat is, so it's delivered once after the wake rather than lost.
+    if (result.reason === "seat_asleep" && result.sent === false && keepable && standbySends && target) {
+      const seat = standbySends.standbyFor(target);
+      if (seat) {
+        const kept = standbySends.keep({ sessionName: target, text, sender: derivedActor, deliveryId: body.deliveryId,
+          ...(body.urgent === true ? { urgent: true } : {}),
+          ...(sendIdentity.identityProvenance ? { identityProvenance: sendIdentity.identityProvenance } : {}),
+          ...("identityPrincipal" in sendIdentity && sendIdentity.identityPrincipal ? { identityPrincipal: sendIdentity.identityPrincipal } : {}) }, seat);
+        return c.json(kept, kept.ok ? 200 : 409);
+      }
+    }
+
     if (!result.ok) {
       const statusMap: Record<string, number> = {
         expected_identity_mismatch: 409,

@@ -411,6 +411,25 @@ describe("a send to a standby seat wakes it and keeps the message", () => {
     expect(kept()).toHaveLength(1);
   });
 
+  it("a send that waited through the seat's stop (seat_asleep, nothing typed) is kept and delivered once after the wake", async () => {
+    // The seat is awake when the send arrives, so it goes to the transport; the daemon puts it to sleep while the send
+    // waits for its lease, and the transport types nothing (seat_asleep). The seat's standby stop is recorded by then.
+    db.prepare("UPDATE sessions SET status = 'running', intentionally_stopped = 0 WHERE id = 'session-worker'").run();
+    let finish!: (woke: boolean) => void;
+    wake.mockImplementation(() => new Promise<boolean>(resolve => { finish = resolve; }));
+    transportSend.mockImplementation(async () => {
+      db.prepare("UPDATE sessions SET status = 'exited', intentionally_stopped = 1 WHERE id = 'session-worker'").run();
+      return { ok: false, sessionName: SEAT, sent: false, inputPhase: "not_reached", reason: "seat_asleep", error: "put to sleep" };
+    });
+    const body = await (await send("during the stop")).json();
+    expect(body).toMatchObject({ ok: true, outcome: "retained", reason: "seat_waking" });
+    expect(kept().map(r => r.body)).toEqual(["during the stop"]);
+    wakeUp(); finish(true);
+    await vi.waitFor(() => expect(typed.map(t => t.text)).toEqual(["during the stop"]));
+    await keeper.deliverHeld(SEAT);
+    expect(typed).toHaveLength(1);
+  });
+
   it("edge 6: the resumed conversation is the same session in the seat's history, not a new one", async () => {
     await send("hello");
     wakeUp("conv-1");
