@@ -4,6 +4,8 @@ import { SeatReaperService } from "../src/domain/seat-reaper-service.js";
 import { classifyColdStartStop } from "../src/domain/seat-cold-start.js";
 import { onDemandInSpec, readStandbyStop } from "../src/domain/seat-standby.js";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
+import { QueueRepository } from "../src/domain/queue-repository.js";
+import { vi } from "vitest";
 import { RigSpecSchema } from "../src/domain/rigspec-schema.js";
 import { RigSpecCodec } from "../src/domain/rigspec-codec.js";
 import type { RigSpec } from "../src/domain/types.js";
@@ -102,8 +104,10 @@ describe("an on_demand seat sleeps once its work is done", () => {
     expect(f.events().some(e => e.decision === "input-not-empty")).toBe(true);
     // Read before the capture: a draft costs no conversation capture.
     expect(f.events().some(e => e.phase === "capture")).toBe(false);
+    // Once it's empty it sleeps on the next pass: the draft didn't restart its quiet window. (The stand-in stop leaves it
+    // running, so it may sleep again within these passes.)
     f.input.empty = true;
-    for (let i = 0; i < 4; i++) await f.tick();
+    await f.tick();
     expect(f.stops).toHaveLength(1);
   });
 
@@ -131,6 +135,33 @@ describe("an on_demand seat sleeps once its work is done", () => {
     expect(f.stops).toEqual([]);
   });
 
+  it("work that arrives while the stop is under way is woken again once it's done, outside the seat's lease", async () => {
+    const f = onDemandFixture(); f.result(stopped);
+    const order: string[] = [];
+    const lifecycle = f.deps.guard.lifecycle;
+    const guard = { ...f.deps.guard, inputPositivelyEmpty: async () => true,
+      lifecycle: async <T>(ids: string[], fn: () => Promise<T>) => { const out = await lifecycle(ids, fn); order.push("lease released"); return out; } };
+    let at = 0;
+    const rewakes: string[] = [];
+    const service = new SeatReaperService({ ...f.deps, guard, now: () => at, onDemand: () => true,
+      lifecycle: { ...f.deps.lifecycle, stopSeat: async (input: unknown) => {
+        // A row filed while the stop runs (networkqa2's race: filed 2 s into a 7 s stop).
+        row(f, "pending", "q-race"); order.push("stopped"); f.stops.push(input); return stopped; } },
+      rewakeAfterStop: async session => { order.push("rewoken"); rewakes.push(session); } });
+    for (let i = 0; i < 4; i++) { at += 60_000; await service.tick(); }
+    expect(rewakes[0]).toBe("worker@test");
+    // The first stop, then its lease released, then the wake: never the wake inside the lease.
+    const first = order.indexOf("stopped");
+    expect(order.slice(first, first + 3)).toEqual(["stopped", "lease released", "rewoken"]);
+  });
+
+  it("the reaper's latest reason for leaving a seat awake is readable (a draft in its box)", async () => {
+    const f = onDemandFixture(); f.result(stopped);
+    f.input.empty = false;
+    for (let i = 0; i < 4; i++) await f.tick();
+    expect(f.service.decisionFor("a")).toMatchObject({ decision: "input-not-empty" });
+  });
+
   it("a protected rig's on_demand seat stays awake", async () => {
     const f = onDemandFixture(); f.result(stopped); f.settings.protectedRigs = ["test"];
     for (let i = 0; i < 4; i++) await f.tick();
@@ -151,6 +182,20 @@ describe("an on_demand seat sleeps once its work is done", () => {
     f.db.prepare("UPDATE queue_items SET state = 'done' WHERE qitem_id = 'q'").run();
     for (let i = 0; i < 70; i++) await f.tick();
     expect(f.stops).toEqual([expect.objectContaining({ reason: "idle_reap" })]);
+  });
+});
+
+describe("work that arrived during a stop is woken again", () => {
+  it("rewakeAfterStandbyStop nudges each pending row for the seat once, oldest first, and leaves claimed or done rows", async () => {
+    const f = fixture();
+    const queue = new QueueRepository(f.db, f.bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
+    queue.attachTransport({ send: async () => ({ ok: true, sent: true, verified: true }) } as never);
+    const nudged = vi.spyOn(queue, "maybeNudge").mockResolvedValue(undefined);
+    for (const [id, state, at] of [["q-old", "pending", "1"], ["q-new", "pending", "2"], ["q-done", "done", "0"], ["q-claimed", "in-progress", "0"]] as const) {
+      f.db.prepare(`INSERT INTO queue_items(qitem_id,ts_created,ts_updated,source_session,destination_session,state,body) VALUES (?,?,?,'lead@test','worker@test',?,'b')`).run(id, at, at, state);
+    }
+    expect(await queue.rewakeAfterStandbyStop("worker@test")).toEqual(["q-old", "q-new"]);
+    expect(nudged.mock.calls.map(call => call[0])).toEqual(["q-old", "q-new"]);
   });
 });
 

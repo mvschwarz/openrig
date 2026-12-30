@@ -93,6 +93,19 @@ describe("POST /api/rigs/:rigId/expand", () => {
     expect(body.nodes[0].logicalId).toBe("infra.server");
   });
 
+  it("carries a new pod's on_demand into its seats' launch recipes, as rig up saves it", async () => {
+    const rig = seedRig();
+    const res = await setup.app.request(`/api/rigs/${rig.id}/expand`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pod: { ...terminalPod("late", "l1"), on_demand: true } }),
+    });
+    expect(res.status).toBe(201);
+    const body = await res.json();
+    const recipe = setup.rigRepo.getNodeLaunchRecipe(body.nodes[0].nodeId ?? body.nodes[0].id);
+    expect(recipe?.rigSpec.pods.find(pod => pod.id === "late")?.onDemand).toBe(true);
+  });
+
   // T2: Nonexistent rig -> 404
   it("returns 404 for nonexistent rig", async () => {
     const res = await setup.app.request("/api/rigs/nonexistent/expand", {
