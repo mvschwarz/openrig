@@ -81,14 +81,14 @@ describe("an app's declared skills (app.json skills, provisional)", () => {
     expect(s.entries[0]!.files).toHaveProperty("scripts/sketch_kit.py");
     expect(s.refused.map((r) => r.path)).toEqual(["../../../etc", "skills/linked", "elsewhere", ".", "/abs", "skills/drawing-in-sketch"]);
   });
-  it("an app may ship at most 16 skills: each one past that is said, not dropped unseen", () => {
+  it("every skill an app declares is read: no count refuses one (18 declared, 18 given)", () => {
     const ws = scratch("app-skills-ws-");
     const many = Array.from({ length: 18 }, (_, i) => `skills/s${i}`);
     put(join(ws, "extensions", "apps", "big"), { "app.json": JSON.stringify({ id: "big", skills: many }),
       ...Object.fromEntries(many.map((p) => [`${p}/SKILL.md`, "x"])) });
     const s = appSkillsOf(ws, "big")!;
-    expect(s.entries).toHaveLength(16);
-    expect(s.refused).toEqual([{ path: "skills/s16", why: "past the 16 skills an app may ship" }, { path: "skills/s17", why: "past the 16 skills an app may ship" }]);
+    expect(s.entries).toHaveLength(18);
+    expect(s.refused).toEqual([]);
   });
   it("finds an app the release ships by its app.json id, and none for an app that isn't here", () => {
     const ws = scratch("app-skills-ws-");

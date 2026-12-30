@@ -24,7 +24,6 @@ export const PWORDS = {
   // Only where it's true: the agent took the skill on disk but isn't reading it yet (its running session didn't reload).
   nextStart: (/** @type {string} */ agent, /** @type {string} */ app) => `${agent} gets ${poss(app)} skill when it next starts.`,
   clash: (/** @type {string} */ agent, /** @type {string} */ app, /** @type {string} */ skill) => `${agent} didn't get ${poss(app)} ${skill} skill: it already has one called ${skill}.`,
-  capped: (/** @type {string} */ agent, /** @type {string} */ app, /** @type {number} */ n) => `${agent} got 16 of ${poss(app)} ${n} skills, the most one app can give.`,
   nextStartTalk: (/** @type {string} */ agent, /** @type {string} */ app) => `${agent} gets ${poss(app)} skill when it next starts, so it doesn't know ${app} yet.`,
   failed: "The app's agent couldn't be changed just now.", unread: "The agents here couldn't be read just now.",
   close: "Close", noAgent: "No agent",
@@ -79,10 +78,9 @@ export async function openPick(slot, a, ctx, signal, opts) {
     }
     const name = seat ? (list?.find((x) => x.id === seat)?.name ?? short(seat)) : "", old = r.removedFrom ? (list?.find((x) => x.id === r.removedFrom)?.name ?? short(r.removedFrom)) : "";
     const later = !!seat && a.skills === true && r.givenLive === false ? (opts.talk ? PWORDS.nextStartTalk(name, a.name) : PWORDS.nextStart(name, a.name)) : "";
-    // A skill it didn't get, said: one named like a skill it already has, and those past the 16 one app can give.
-    const notGiven = seat && Array.isArray(r.notGiven) ? r.notGiven : [], over = notGiven.filter((/** @type {any} */ x) => x.kind === "cap").length;
-    const skipped = [...notGiven.filter((/** @type {any} */ x) => x.kind === "clash").map((/** @type {any} */ x) => PWORDS.clash(name, a.name, String(x.skill))),
-      ...(over ? [PWORDS.capped(name, a.name, 16 + over)] : [])];
+    // A skill it didn't get, said: one named like a skill it already has.
+    const notGiven = seat && Array.isArray(r.notGiven) ? r.notGiven : [];
+    const skipped = notGiven.filter((/** @type {any} */ x) => x.kind === "clash").map((/** @type {any} */ x) => PWORDS.clash(name, a.name, String(x.skill)));
     const line = [!seat ? (old && a.skills === true ? PWORDS.unpicked(a.name, old) : "")
       : old && a.skills === true ? PWORDS.switched(name, a.name, old) : PWORDS.picked(name, a.name), later, ...skipped].filter(Boolean).join(" ");
     close();

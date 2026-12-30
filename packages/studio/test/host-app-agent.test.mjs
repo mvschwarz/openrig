@@ -46,10 +46,10 @@ test('a pick goes to Core as exactly { seat, by } with the owner\'s token, and w
 
 test('a skill the agent couldn\'t take comes back as notGiven, with why, for the pick\'s line', async (t) => {
   const c = await core(t, { '/api/studio/app-agents/sketch': { status: 200, body: { ...moved, refused: [{ path: 'skills/queue-handoff', why: "a skill with this name is already this agent's" },
-    { path: 'skills/s16', why: 'past the 16 skills an app may ship' }, { path: '../x', why: "not a path inside the app's folder" }] } } });
+    { path: '../x', why: "not a path inside the app's folder" }] } } });
   const w = await world(t, c.url);
   const r = await (await w.post('/api/studio/apps/sketch/agent', { seat: 'cx@studio' })).json();
-  assert.deepEqual(r.notGiven, [{ skill: 'queue-handoff', kind: 'clash' }, { skill: 's16', kind: 'cap' }], "the app's own path mistakes aren't the person's");
+  assert.deepEqual(r.notGiven, [{ skill: 'queue-handoff', kind: 'clash' }], "the app's own path mistakes aren't the person's");
 });
 
 test('no agent is { seat: null }; Core\'s refusal comes back in its words', async (t) => {
@@ -102,5 +102,5 @@ test('the pick offers only Claude Code and Codex agents; the step says what it d
 test("a name ending in s takes only an apostrophe in the step's lines; any other name takes 's", () => {
   assert.equal(PWORDS.unpicked('Northside deliveries', 'cx'), "Removed Northside deliveries' skill from cx.");
   assert.equal(PWORDS.nextStart('cx', 'Sketch'), "cx gets Sketch's skill when it next starts.");
-  assert.equal(PWORDS.capped('cx', 'Orders', 18), "cx got 16 of Orders' 18 skills, the most one app can give.");
+  assert.equal(PWORDS.clash('cx', 'Orders', 'filing'), "cx didn't get Orders' filing skill: it already has one called filing.");
 });
