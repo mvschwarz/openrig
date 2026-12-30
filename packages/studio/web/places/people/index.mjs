@@ -80,7 +80,8 @@ const NET = new Set(["chat", "coding", "personal", "elsewhere", "internet"]);
  * yours), and the network agents that are yours. Anyone else: the network agents listed as theirs. A member sees the network's computers
  * and hosted machines too, on one card of their own (the list doesn't say whose each one is). A count is given only when every location in
  * it has one.
- * @param {{ model: { locations: any[] } | null, role?: string, owns?: boolean, you?: { name?: string, email?: string } | null, hereKnown?: boolean, networkKnown?: boolean, placed?: boolean }} o
+ * @param {{ model: { locations: any[] } | null, role?: string, owns?: boolean, you?: { name?: string, email?: string } | null, hereKnown?: boolean, networkKnown?: boolean, placed?: boolean , here?: { name?: string, owner?: boolean } | null}} o
+ *   here: this machine's owner, never the viewer (owner: they own the network). The card takes their name only when it's known for sure.
  *   placed: the network's agents were placed on their machines (the host's match answered), so a machine's count is known.
  * @returns {Person[]}
  */
@@ -258,7 +259,7 @@ function personsNow(ctx, roster, net) {
   // else their own name.
   const ownsNetwork = Array.isArray(net?.agents) && net.agents.some((/** @type {any} */ a) => a?.owner?.role === "yours" && /^The (?:network )?owner's /.test(String(a?.label ?? "")));
   const persons = peopleOf({ model, owns, hereKnown, networkKnown, you: { name: v?.name || me?.name || "", email: v?.email ?? "" },
-    here: { name: me?.name || "", ...(ownsNetwork ? { owner: true } : {}) } })
+    here: { ...(ownsNetwork ? { owner: true } : {}) } })
     .filter((p) => !(p.you && !owns && !p.locations.length && !p.agents.length))
     .map((p) => (!p.you && /^the network owner$/i.test(p.name) ? { ...p, name: PWORDS.networkOwner(name), role: ROLE.owner } : p));
   return { network: name, persons,

@@ -50,6 +50,18 @@ test("a member viewing a machine they don't own: the agents the network calls 'y
   assert.equal(peopleOf({ model: model(false), owns: false, you: {} }).find((p) => p.key === "here-owner")?.name, PWORDS.hereOwner);
 });
 
+test("the network's owner viewing a member's Studio: the member's agents go on 'This machine's owner', never on a second card of the viewer's name", () => {
+  const all = peopleOf({ model: model(false), role: "owner", owns: false, you: { name: "Rosa" }, here: {} });
+  assert.deepEqual(all.filter((p) => p.name === "Rosa").map((p) => p.key), ["you"], "one Rosa card, and it's the viewer's");
+  const theirs = all.find((p) => p.key === "here-owner");
+  assert.deepEqual([theirs?.name, theirs?.agents.map((a) => a.name)], [PWORDS.hereOwner, ["my-claude"]]);
+});
+
+test("the network owner's own agents are recognized by the hub's label ('The owner's …'): a change to that wording moves them to the fallback card", async () => {
+  const src = (await import("node:fs")).readFileSync(new URL("../web/places/people/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /a\?\.owner\?\.role === "yours" && \/\^The \(\?:network \)\?owner's \/\.test\(String\(a\?\.label \?\? ""\)\)/);
+});
+
 test("the owner and a member viewing the same Studio get the same agents, each attributed to the one who brought it", () => {
   const as = (/** @type {boolean} */ owns) => {
     const all = peopleOf({ model: model(owns), role: owns ? "owner" : "member", owns, you: { name: owns ? "Rosa" : "Theo" }, here: { name: "Rosa" } });
