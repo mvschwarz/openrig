@@ -129,8 +129,9 @@ it("an on_demand seat's sleep goes through the same real checked stop, as a stan
   expect(classifyColdStartStop(f.db, "a")).toMatchObject({ kind: "daemon_reclaim", reason: "work_done" });
 });
 
-it("an on_demand seat with text in its input box isn't stopped, through the real guard reading", async () => {
+it("an on_demand Claude seat with text in its input box isn't stopped, through the real guard reading", async () => {
   const f = fixture();
+  f.db.prepare("UPDATE nodes SET runtime = 'claude-code' WHERE id = 'a'").run();
   f.settings.optInRigs = [];
   const { guard, lifecycle, paneExited } = wiring(f);
   guard.attachInputInspection(async () => ({ state: "text" }) as never, async () => false);

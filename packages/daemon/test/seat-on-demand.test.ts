@@ -13,8 +13,10 @@ import type { RigSpec } from "../src/domain/types.js";
 // On-demand seats, PR 1: an on_demand seat sleeps once its work is done (the reaper's own standby stop, `work_done`),
 // and new work wakes it into the same conversation through the existing standby wake.
 
-function onDemandFixture(opts: { onDemand?: boolean; optedIn?: boolean; inputReader?: boolean } = {}) {
+function onDemandFixture(opts: { onDemand?: boolean; optedIn?: boolean; inputReader?: boolean; runtime?: string } = {}) {
   const f = fixture();
+  // A Claude seat by default: its input box is one the guard can read. (The shared fixture's seat is a Pi seat.)
+  f.db.prepare("UPDATE nodes SET runtime = ? WHERE id = 'a'").run(opts.runtime ?? "claude-code");
   if (opts.optedIn !== true) f.settings.optInRigs = [];
   // The service reads its clock when it's built, so the clock this fixture moves is the one it's given.
   let at = 0;
@@ -109,6 +111,13 @@ describe("an on_demand seat sleeps once its work is done", () => {
     f.input.empty = true;
     await f.tick();
     expect(f.stops).toHaveLength(1);
+  });
+
+  it("a Pi seat has no input-box condition yet: it sleeps after its work as today, draft or not", async () => {
+    const f = onDemandFixture({ runtime: "pi" }); f.result(stopped);
+    f.input.empty = false;
+    for (let i = 0; i < 4; i++) await f.tick();
+    expect(f.stops).toEqual([expect.objectContaining({ reason: "work_done" })]);
   });
 
   it("an input box that can't be read keeps it awake: unknown isn't empty", async () => {
