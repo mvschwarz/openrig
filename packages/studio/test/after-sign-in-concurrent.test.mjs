@@ -3,6 +3,55 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { createHost } from "../server/host.mjs";
 
+for (const outcome of ["preview-refused", "launched", "launch-uncertain"]) test(`Accounts keeps the in-flight reservation and retries only a known preview refusal (${outcome})`, async (t) => {
+  const seat = "dev-lead@qa", launches = [];
+  let plans = 0, releasePlan, sawPlan;
+  const pendingPlan = new Promise((resolve) => { releasePlan = resolve; });
+  const planStarted = new Promise((resolve) => { sawPlan = resolve; });
+  const cfg = { port: 0, daemon: "http://daemon.invalid", sdkRuntime: "http://signin.invalid", workspace: "QA", lead: seat,
+    customer: "owner@qa", owner: { name: "Owner" }, origins: [], writes: true, appsRoot: null, roots: {}, dataDir: null,
+    tokenWaitMs: 1, tokenPollMs: 1, settleMs: 20 };
+  const fetchImpl = async (url) => {
+    const u = new URL(url), json = (body) => new Response(JSON.stringify(body), { status: 200 });
+    if (u.origin === cfg.sdkRuntime) return json({ current: { codex: { signedIn: true, since: "2026-11-30T12:00:00Z" } } });
+    if (u.pathname === "/api/ps") return json([{ rigId: "qa" }]);
+    if (u.pathname === "/api/rigs/qa/nodes") return json([{ canonicalSessionName: seat, runtime: "codex", startupStatus: "attention_required",
+      startupCompletedAt: null, sessionStatus: "running", resumeTokenPresent: true }]);
+    if (u.pathname.startsWith("/api/seat/launch-plan/")) {
+      plans++;
+      if (plans === 1) { sawPlan(); await pendingPlan; }
+      return json({ ok: true, launchable: !(outcome === "preview-refused" && plans === 1) });
+    }
+    if (u.pathname.startsWith("/api/seat/launch/")) {
+      launches.push(u.pathname);
+      if (outcome === "launch-uncertain") throw new Error("The launch was dispatched but its answer was lost");
+      return json({ ok: true });
+    }
+    return new Response("{}", { status: 404 });
+  };
+  const chat = { handle: async () => [200, { groups: [{ agents: [] }] }] };
+  const host = await createHost(cfg, { fetchImpl, boxChat: chat, accessGate: null }), server = http.createServer(host);
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => { releasePlan(); server.close(); });
+  cfg.port = server.address().port;
+  const origin = `http://127.0.0.1:${cfg.port}`;
+  const post = async () => (await fetch(origin + "/api/studio/agents/after-sign-in", { method: "POST", headers: { origin, "content-type": "application/json" },
+    body: JSON.stringify({ provider: "codex" }), signal: AbortSignal.timeout(5000) })).json();
+  const first = post();
+  await planStarted;
+  assert.deepEqual((await post()).relaunched, [], "another request cannot enter while the preview is in flight");
+  assert.equal(plans, 1);
+  releasePlan();
+  assert.equal((await first).relaunched[0].launched, outcome === "launched");
+  if (outcome === "preview-refused") {
+    assert.equal(launches.length, 0, "a refused preview never dispatches the launch");
+    assert.equal((await post()).relaunched[0]?.launched, true, "correcting the startup file permits retrying the same sign-in");
+    assert.equal(plans, 2);
+  }
+  assert.deepEqual((await post()).relaunched, [], "an actual or uncertain launch keeps its one-shot protection");
+  assert.equal(launches.length, 1);
+});
+
 for (const hadWorked of [false, true]) test(`two Accounts requests for one attempt ${hadWorked ? "wake a previously working seat" : "launch a banner-only seat"} once across the awaited conversation read`, async (t) => {
   const seat = "dev-lead@qa", launches = [], wakes = [];
   const cfg = { port: 0, daemon: "http://daemon.invalid", sdkRuntime: "http://signin.invalid", workspace: "QA", lead: seat,

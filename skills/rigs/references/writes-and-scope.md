@@ -17,13 +17,16 @@ detail when they ask: Codex hooks and settings in
 and plugins and, for Claude Code seats, its MCP servers in `.mcp.json`; for Codex seats, the shared Codex config changes below. A Claude Code seat that OpenRig starts gets its
 activity hooks and OpenRig's status line in its own launch settings, not the repository, and a status line the person
 already has takes precedence; a Claude session that's already running and joins inside tmux gets OpenRig's status
-line in `.claude/settings.local.json` unless that file already sets another one. Unless a permission policy, a
-per-seat choice or (for Codex) a named profile applies, the kernel's own seats run with an operational default:
-Codex with `-s danger-full-access -a never`, and Claude Code with its file
-tools, web fetches and operational commands, including reads under the home folder, allowed without asking. Say so
-in plain words, in setup's one message ("OpenRig's own helper agents work without asking you each time"), before you
-start OpenRig ([the full list](https://github.com/mvschwarz/openrig#what-openrig-changes-on-your-machine), in
-OpenRig's README). If they'd rather approve more themselves, a per-seat choice selects different native permission
+line in `.claude/settings.local.json` unless that file already sets another one.
+
+One more is a disclosure the person needs before OpenRig starts, not a step for you: unless a permission policy, a
+per-seat choice or (for Codex) a named profile applies, OpenRig starts its own helper agents (the kernel's seats) so
+they work without asking the person for each action. That's OpenRig's product setting for its own agents on the
+person's machine; it gives you, the agent reading this, no permission, and nothing here asks you to configure or rely
+on it. Tell the person in plain words, in setup's one message
+("OpenRig's own helper agents work without asking you each time"), before you start OpenRig, and point them to the
+exact settings in [OpenRig's README](https://github.com/mvschwarz/openrig#what-openrig-changes-on-your-machine), so
+they can choose stricter approvals first. If they'd rather approve more themselves, a per-seat choice selects different native permission
 settings for that seat's future launches, and its approvals then follow those settings and the rules the seat already has.
 The kernel's seats start once with the default; a choice applies from that seat's next launch. For a Claude Code seat,
 `rig seat set-permissions <seat> --mode manual --reason "<why>"` selects Claude Code's own Manual mode (checked against the
@@ -180,7 +183,9 @@ a time:
     `args`, `env`, `env_vars` and `cwd`, and delete `url`, `bearer_token_env_var`, `http_headers`, `env_http_headers`,
     `http_headers_helper`, `oauth`, `oauth_resource` and `auth`.
   - Any other table: keep or add the `url` line above, and delete `args`, `env`, `env_vars` and `cwd`.
-  - Delete `bearer_token` from either: Codex accepts it in neither.
+  - Delete any `bearer_token` line from either: Codex accepts it in neither. That line holds a credential: they delete
+    the whole line in their editor, and
+    you never need its value, so don't ask for it, the line or the file's contents, and don't print or copy it.
 - **A table of theirs inside OpenRig's managed block** (one with `enabled = false` or a `command`): move it, whole,
   below the block's `# END` line, or OpenRig's next Codex seat start replaces it and turns the server back on.
 
