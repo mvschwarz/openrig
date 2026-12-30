@@ -181,9 +181,17 @@ window.harness.run = async () => {
     if (u === "/api/places/machines/") return wire(200, { machines: [{ id: "lab", name: "Lab box", reach: "ok" }] });
     if (u === "/api/places/machinefiles/lab/roots") return wire(200, { roots: [{ id: "m:lab:notes", name: "notes", ...(A.rootsWrites === undefined ? {} : { writes: A.rootsWrites }) }] });
     if (u.startsWith("/api/places/machinefiles/lab/tree")) return wire(404, { ok: false, why: "Not here." });
-    if (u.startsWith("/api/places/machinefiles/lab/read")) return wire(200, { text: A.text, truncated: !!A.cut, mtime: A.mtime });
+    if (u.startsWith("/api/places/machinefiles/lab/read")) {
+      // holdNext: the next read waits until the test lets it go, then answers with what's there at that moment.
+      if (A.holdNext) { A.holdNext = false; await new Promise((go) => { A.release = go; }); }
+      // holdReads: the next n reads each wait, in order, until the test lets them go (A.held[i]()).
+      else if (A.holdReads) { A.holdReads--; await new Promise((go) => { (A.held ??= []).push(go); }); }
+      return wire(200, { text: A.text, truncated: !!A.cut, mtime: A.mtime });
+    }
     if (u === "/api/studio/files/write" && init?.method === "POST") {
       const b = JSON.parse(init.body); A.posts.push(b);
+      // holdWrite: this write waits until the test lets it go (a save still on its way when the person presses Cancel).
+      if (A.holdWrite) { A.holdWrite = false; await new Promise((go) => { A.releaseWrite = go; }); }
       if (A.mode === "maybe") return wire(503, { ok: false, code: "maybe_saved", why: "It may have been saved. Open the file again to check before saving again." });
       if (b.baseMtime !== A.mtime) return wire(409, { ok: false, conflict: true, why: "It changed since you opened it, so nothing was saved.", text: A.text, mtime: A.mtime });
       A.text = b.content; A.mtime += 1; A.versions += 1; return wire(200, { ok: true, mtime: A.mtime, rev: "a".repeat(40) });
@@ -262,6 +270,64 @@ window.harness.run = async () => {
   check("Save mine over it may have gone through: said, both Save and Save mine over it off, text kept", /It may have been saved/.test(pv.textContent) && A.posts.length === overPosts + 1
     && pv.querySelector("[data-file-save]")?.disabled && pv.querySelector("[data-file-over]")?.disabled && pv.querySelector("textarea[data-file-text]")?.value === "mine, uncertain\n",
     `save ${pv.querySelector("[data-file-save]")?.disabled} over ${pv.querySelector("[data-file-over]")?.disabled} posts ${A.posts.length - overPosts}`);
+  // A closed editor's late reread never acts in the editor that replaced it: a CRLF file changed there to LF; the person's save is refused,
+  // and before its reread of what's there now lands, they Cancel and Edit again (the file's LF now). The old editor's conflict, and its Save
+  // mine over it (with the old editor's CRLF and version), never appear in the new one; the new one saves with the file's own LF.
+  A.text = "one\r\ntwo\r\n";
+  pv = await openPaired(true); pv.querySelector("[data-file-edit]").click(); await until(() => pv.querySelector("textarea[data-file-text]"));
+  A.text = "one\ntwo\nthree\n"; A.mtime += 5; A.holdNext = true;
+  type(pv, "mine in the first editor\n"); pv.querySelector("[data-file-save]").click();
+  await until(() => /It changed since you opened it/.test(pv.textContent) && A.release);
+  pv.querySelector("[data-file-cancel]").click(); await until(() => pv.querySelector("[data-file-edit]"));
+  pv.querySelector("[data-file-edit]").click(); await until(() => pv.querySelector("textarea[data-file-text]")?.value === "one\ntwo\nthree\n");
+  A.release?.(); A.release = null; await wait(150);
+  check("a closed editor's late reread: nothing of it in the editor that replaced it (no theirs, no Save mine over it, no old words)", !pv.querySelector("[data-file-theirs]") && !pv.querySelector("[data-file-over]")
+    && !/It changed since you opened it/.test(pv.textContent) && pv.querySelector("textarea[data-file-text]")?.value === "one\ntwo\nthree\n", pv.querySelector("[data-file-conflict]")?.innerHTML ?? "no slot");
+  const reopened = A.posts.length; type(pv, "one\ntwo\nthree\nfour\n"); pv.querySelector("[data-file-save]").click();
+  await until(() => /Saved on Lab box\./.test(pv.textContent));
+  check("…and the new editor saves with the file's own line endings, at its version", A.posts.length === reopened + 1 && A.posts.at(-1).content === "one\ntwo\nthree\nfour\n" && A.posts.at(-1).baseMtime === A.mtime - 1, JSON.stringify(A.posts.at(-1)));
+  // Save, then Cancel while the save is on its way: the editor is gone, but a save that landed is still said, on the page itself, and the
+  // page shows what's there now.
+  A.text = "first line\n";
+  pv = await openPaired(true); pv.querySelector("[data-file-edit]").click(); await until(() => pv.querySelector("textarea[data-file-text]"));
+  A.holdWrite = true; type(pv, "saved after cancel\n"); pv.querySelector("[data-file-save]").click();
+  await until(() => A.releaseWrite);
+  pv.querySelector("[data-file-cancel]").click(); await until(() => pv.querySelector("[data-file-edit]"));
+  A.releaseWrite?.(); A.releaseWrite = null;
+  await until(() => /Saved on Lab box\./.test(pv.textContent) && /saved after cancel/.test(pv.textContent));
+  check("Save then Cancel: the save that landed is still said, on the page, with the text there now", /Saved on Lab box\./.test(pv.textContent) && /saved after cancel/.test(pv.textContent)
+    && !pv.querySelector("textarea[data-file-text]"), pv.textContent.slice(0, 300));
+  // …and that refresh never draws over an editor opened while it was reading: Save, Cancel, the save lands and its refresh's read is held,
+  // Edit again and type, then the refresh's read lands. The new editor and its words stay.
+  A.text = "first line\n";
+  pv = await openPaired(true); pv.querySelector("[data-file-edit]").click(); await until(() => pv.querySelector("textarea[data-file-text]"));
+  A.holdWrite = true; type(pv, "saved, then reopened\n"); pv.querySelector("[data-file-save]").click();
+  await until(() => A.releaseWrite);
+  pv.querySelector("[data-file-cancel]").click(); await until(() => pv.querySelector("[data-file-edit]"));
+  await wait(100);   // Cancel's own refresh finishes
+  A.holdNext = true; A.releaseWrite?.(); A.releaseWrite = null;
+  await until(() => A.release);   // the landed save's refresh is reading, held
+  pv.querySelector("[data-file-edit]")?.click(); await until(() => pv.querySelector("textarea[data-file-text]"));
+  type(pv, "my words in the new editor\n");
+  A.release?.(); A.release = null; await wait(150);
+  check("a refresh that lands after a new editor opened never draws over it: the editor and its words stay", pv.querySelector("textarea[data-file-text]")?.value === "my words in the new editor\n"
+    && !pv.querySelector("[data-file-edit]"), pv.textContent.slice(0, 300));
+  // The other order: the landed save's view starts while the new editor's own first read is still out. The editor takes the page when it
+  // draws, so that view never replaces it either.
+  A.text = "first line\n";
+  pv = await openPaired(true); pv.querySelector("[data-file-edit]").click(); await until(() => pv.querySelector("textarea[data-file-text]"));
+  A.holdWrite = true; type(pv, "saved, then the other order\n"); pv.querySelector("[data-file-save]").click();
+  await until(() => A.releaseWrite);
+  pv.querySelector("[data-file-cancel]").click(); await until(() => pv.querySelector("[data-file-edit]"));
+  await wait(100);   // Cancel's own view finishes
+  A.held = []; A.holdReads = 2;
+  pv.querySelector("[data-file-edit]")?.click(); await until(() => A.held.length === 1);   // the new editor's first read, held
+  A.releaseWrite?.(); A.releaseWrite = null; await until(() => A.held.length === 2);   // the landed save's view read, held
+  A.held[0](); await until(() => pv.querySelector("textarea[data-file-text]"));
+  type(pv, "words while a view was still reading\n");
+  A.held[1](); await wait(150); A.held = []; A.holdReads = 0;
+  check("a view started while a new editor was opening never replaces it: the editor and its words stay", pv.querySelector("textarea[data-file-text]")?.value === "words while a view was still reading\n"
+    && !pv.querySelector("[data-file-edit]"), pv.textContent.slice(0, 300));
   A.text = "first line\n";
   // Read-only controls: the folder says writes: false, or says nothing.
   for (const w of [false, undefined]) {

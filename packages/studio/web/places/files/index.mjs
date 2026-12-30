@@ -358,6 +358,15 @@ async function mainOf(el, route, ctx, signal, show, again) {
   // conflict and nothing is overwritten. Any other folder of another machine stays read only, as before.
   const writable = !!mr && (KIND(path) === "text" || KIND(path) === "markdown") && await folderWrites(ctx, mr, root, signal); if (signal.aborted) return;
   /** @type {{ editing: boolean, note: string }} */ const ed = { editing: false, note: "" };
+  // Which Edit is the current one: each Edit takes the next number, and anything one of them awaited (its save, its reread of what's there
+  // now) acts only while it is still the open editor. A closed editor's late answer never draws into, or saves from, the one that replaced
+  // it with that one's line endings and version.
+  let editorNow = 0;
+  // Each view of the file drawn into the page (the first one, Cancel's, and a closed editor's landed save) reads under its own signal, which an
+  // editor aborts when it takes the page (when it draws, whatever started before or during its own read): a view still reading then never
+  // draws over it. An editor that couldn't open aborts nothing, so the file still shows. The page's signal still ends it on leaving.
+  let viewing = /** @type {AbortController | null} */ (null);
+  const viewSignal = () => { viewing?.abort(); viewing = new AbortController(); return AbortSignal.any([signal, viewing.signal]); };
   const sub = () => (!mr ? nothing : html`<p class="v2-sub" data-file-where>${ed.note || (writable ? FWORDS.onMachine(there) : FWORDS.readOnly(there))}</p>`);
   const acts = () => (ed.editing ? nothing : html`<div class="v2-switches">${
     writable ? html`<button class="or-btn small" type="button" data-file-edit @click=${() => edit()}>${FWORDS.edit}</button>` : nothing}<a class="or-btn small" href=${rawUrl(root, path)} download=${name}>${trusted(icon("download", { size: 14 }))}${FWORDS.download}</a></div>`);
@@ -365,12 +374,13 @@ async function mainOf(el, route, ctx, signal, show, again) {
   show(() => html`<div class="v2-page fl-page"><div data-file-head>${head()}</div><div id="fv" class="fl-view"></div></div>`);
   const redrawHead = () => { const h = el.querySelector("[data-file-head]"); if (h) draw(h, head()); };
   const fv = () => el.querySelector("#fv");
-  await view(fv(), root, path, ctx, signal);
+  await view(fv(), root, path, ctx, viewSignal());
 
   // Edit: the file read fresh (its whole text and the version it's at), in a plain text box. Save sends it with that version; the
   // answers are machinefiles' own (saved; changed since, so nothing saved; may have been saved; folder doesn't take changes; gone).
   async function edit() {
-    const r = await ctx.api(filesUrl("read", root, path), { signal, fresh: true }); if (signal.aborted) return;
+    const mine = ++editorNow, current = () => !signal.aborted && mine === editorNow;
+    const r = await ctx.api(filesUrl("read", root, path), { signal, fresh: true }); if (!current()) return;
     if (!r || r.ok === false || typeof r.text !== "string" || r.truncated || !Number.isFinite(r.mtime)) { ed.note = (r?.ok === false && r.why) || FWORDS.cantEdit; redrawHead(); return; }
     // The file's own line endings are kept: a text box turns every CRLF into LF, so its text goes back with the file's CRLF. A file that
     // mixes them isn't changed here (any save would rewrite them all), nor one with a lone CR (an old Mac file, a log's progress line), which
@@ -379,16 +389,32 @@ async function mainOf(el, route, ctx, signal, show, again) {
     if (/\r(?!\n)/.test(r.text)) { ed.note = FWORDS.loneCr(there); redrawHead(); return; }
     if (crlf && /(^|[^\r])\n/.test(r.text)) { ed.note = FWORDS.mixedEnds(there); redrawHead(); return; }
     const ends = (/** @type {string} */ t) => (crlf ? t.replace(/\r?\n/g, "\r\n") : t);
+    // The editor takes the page now: any view started while it was opening (a closed editor's save landing during its read) is dropped too,
+    // so nothing draws over it. An editor that couldn't open (above) leaves those views to finish.
+    viewing?.abort();
     ed.editing = true; ed.note = ""; redrawHead();
     let base = /** @type {number} */ (r.mtime), busy = false;
     const say = (/** @type {string} */ t) => { const s = fv()?.querySelector("[data-file-state]"); if (s) s.textContent = t; };
-    const stop = async (/** @type {string} */ note) => { ed.editing = false; ed.note = note; redrawHead(); await view(fv(), root, path, ctx, signal); };
+    // Closed (Cancel or saved): no longer the current editor, so what it still awaits is dropped.
+    const stop = async (/** @type {string} */ note) => { if (mine === editorNow) editorNow++; ed.editing = false; ed.note = note; redrawHead();
+      // The closed editor's form goes at once: its typed words never linger to be reused by an editor opened before the view reads.
+      const v = fv(); if (v) draw(v, nothing);
+      await view(fv(), root, path, ctx, viewSignal()); };
     const put = async () => {
-      if (busy) return;
+      if (busy || !current()) return;
       const box = /** @type {HTMLTextAreaElement | null} */ (fv()?.querySelector("textarea[data-file-text]")), btn = /** @type {HTMLButtonElement | null} */ (fv()?.querySelector("[data-file-save]"));
       if (!box) return;
       busy = true; if (btn) btn.disabled = true; say(FWORDS.saving);
       const a = await ctx.api("/api/studio/files/write", { method: "POST", body: { root, path, content: ends(box.value), baseMtime: base }, signal }); if (signal.aborted) return;
+      // Closed while its save was on its way (Cancel stays pressable): the answer never touches any editor, but what happened is said on the
+      // page itself (saved, or may have been saved, in the server's words), and with no editor open the page shows what's there now.
+      if (!current()) {
+        const said = a && a.ok !== false ? FWORDS.saved(there) : a?.code === "maybe_saved" ? (a.why || "") : "";
+        if (!said) return;
+        ed.note = said; redrawHead();
+        if (!ed.editing) await view(fv(), root, path, ctx, viewSignal());
+        return;
+      }
       busy = false;
       if (a && a.ok !== false) { await stop(FWORDS.saved(there)); return; }
       // Not saved, or not known: the person's text stays in the box, and the server's own words say which. A save that may have gone
@@ -398,7 +424,7 @@ async function mainOf(el, route, ctx, signal, show, again) {
       // Changed there since it was opened: what's there now is shown beside the person's words, and Save mine over it saves against that
       // version (the person has seen it). Nothing is lost either way; Cancel still leaves the file as it is there.
       if (a?.status === 409 && a.code !== "maybe_saved") {
-        const now = await ctx.api(filesUrl("read", root, path), { signal, fresh: true }); if (signal.aborted) return;
+        const now = await ctx.api(filesUrl("read", root, path), { signal, fresh: true }); if (!current()) return;
         const slot = fv()?.querySelector("[data-file-conflict]");
         // What's there now came cut short (it grew past the read limit): never offered to be saved over, since that would replace a part
         // the person never saw. Said; their words stay in the box.
