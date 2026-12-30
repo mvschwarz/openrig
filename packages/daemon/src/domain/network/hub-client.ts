@@ -34,6 +34,8 @@ export interface HubItem {
   attachments?: HubAttachment[];
   /** How many files a read of it brings, as a list row says (the hub's `files`): a row with any is read whole for them. */
   fileCount?: number;
+  /** When the hub last changed it (its tsUpdated), when the hub says: an unchanged item needn't be read again soon. */
+  updatedAt?: string | null;
 }
 
 /** A file a hub keeps with an item's answer: its id (the same bytes on the same item are the same file), name, type as
@@ -139,6 +141,9 @@ export interface HubSession {
   /** The network's guidance for sharing outside it, as its owner wrote it (rig_policy, where the hub offers it): its text
    *  (empty when none is written), who wrote it, when it last changed, and the hub's own note on what it covers. */
   policy?(): Promise<HubPolicy>;
+  /** This session seen by one look or pass: the same connection, with every call bounded by `signal`, and an `end` that leaves the
+   *  connection open for the next. Offered by a kept session (HubConnect's keep). */
+  scoped?(signal?: AbortSignal): HubSession;
   end(): Promise<void>;
 }
 
@@ -296,7 +301,9 @@ function contactFailure(error: unknown, token = "", hubUrl = ""): { result: "une
 }
 
 /** `signal` closes the connection when it aborts, which ends any call still waiting on the hub. */
-export type HubConnect = (hubUrl: string, token: string, signal?: AbortSignal) => Promise<HubSession>;
+/** keep: the session outlives `signal`, which bounds only its first contact (initialize); each call then takes its own deadline through
+ *  `scoped(signal)`. Without it, the signal ends the whole session, as one pass's connection always did. */
+export type HubConnect = (hubUrl: string, token: string, signal?: AbortSignal, opts?: { keep?: boolean }) => Promise<HubSession>;
 
 /** A failure, sorted. The hub's own MCP endpoint answers 401 for an unknown or revoked credential and 503 when its grant
  *  authority can't answer (`packages/cli/src/mcp-http.ts`). */
@@ -387,6 +394,7 @@ const item = (value: unknown): HubItem => {
     blockedOn: typeof row.blockedOn === "string" ? row.blockedOn : null,
     requesterOf: typeof row.requesterOf === "string" ? row.requesterOf : null,
     ...(Number.isInteger(row.files) && (row.files as number) > 0 ? { fileCount: row.files as number } : {}),
+    ...(typeof row.tsUpdated === "string" && row.tsUpdated ? { updatedAt: row.tsUpdated } : {}),
   };
 };
 
@@ -400,7 +408,7 @@ const successorId = (value: unknown): string | null => {
 /** Connect to a hub as one participant. The bearer goes only in this transport's Authorization header. The SDK's
  *  same-origin policy, set explicitly, follows a redirect only within the hub's origin, or to its https form on the same
  *  host with default ports, so the bearer follows only those; any other redirect fails with its target named. */
-export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
+export const connectMcpHub: HubConnect = async (hubUrl, token, signal, opts = {}) => {
   const transport = new StreamableHTTPClientTransport(new URL(hubUrl), {
     requestInit: { headers: { Authorization: `Bearer ${token}` } },
     redirectPolicy: "same-origin",
@@ -422,84 +430,97 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
     await client.close().catch(() => {});
     throw hubFailure(error, token, hubUrl);
   }
-  const call = async (name: string, args: Record<string, unknown>): Promise<unknown> => {
-    try {
-      return parseHubToolResult(await client.callTool({ name, arguments: args }) as { isError?: boolean; content?: unknown; structuredContent?: unknown });
-    } catch (error) {
-      throw hubFailure(error, token, hubUrl);
-    }
-  };
-  return {
-    listOwned: async (state, limit) => {
-      const rows = await call("rig_queue_list", { owned: true, state, limit });
-      if (!Array.isArray(rows)) throw new HubError("refused", "The hub's list wasn't a list.");
-      return rows.map(item);
-    },
-    claim: async (qitemId) => { await call("rig_queue_claim", { qitemId }); },
-    show: async (qitemId) => {
-      const shown = await call("rig_queue_show", { qitemId }) as Record<string, unknown>;
-      const files = hubAttachments(shown?.attachments);
-      return { ...item(shown?.item ?? shown), successor: successorId(shown?.successor), ...(files.length ? { attachments: files } : {}) };
-    },
-    file: async (qitemId, fileId) => {
-      const read = await call("rig_queue_show", { qitemId, fileId }) as Record<string, unknown> | null;
-      const f = (read?.file ?? null) as Record<string, unknown> | null;
-      if (!f || typeof f.id !== "string" || typeof f.sha256 !== "string" || typeof f.data !== "string" || f.encoding !== "base64") {
-        throw new HubError("refused", "The hub's file wasn't one file with its bytes.");
-      }
-      return { id: f.id, name: String(f.name ?? ""), mimeType: String(f.mimeType ?? ""), size: Number(f.size) || 0, sha256: f.sha256, data: f.data };
-    },
-    note: async (qitemId, note) => { await call("rig_queue_update", { qitemId, note }); },
-    release: async (qitemId, note) => { await call("rig_queue_update", { qitemId, state: "pending", note }); },
-    block: async (qitemId, blockedOn) => { await call("rig_queue_update", { qitemId, state: "blocked", blockedOn }); },
-    close: async (qitemId, input) => {
-      const closed = await call("rig_queue_update", { qitemId, state: input.state, ...(input.closureReason ? { closureReason: input.closureReason } : {}), resolution: input.resolution,
-        ...(input.note ? { note: input.note } : {}), ...(input.attachments?.length ? { attachments: input.attachments } : {}) }) as Record<string, unknown> | null;
-      const refused = (Array.isArray(closed?.attachmentsRefused) ? closed.attachmentsRefused : []) as Array<Record<string, unknown> | null>;
-      return { attachments: hubAttachments(closed?.attachments),
-        attachmentsRefused: refused.map((r) => ({ name: String(r?.name ?? ""), code: String(r?.code ?? ""), message: String(r?.message ?? "") })) };
-    },
-    team: async (rigId) => {
-      const team = await call("rig_team", rigId ? { rigId } : {});
-      if (!team || typeof team !== "object" || Array.isArray(team)) throw new HubError("refused", "The hub's team wasn't an object.");
-      return team as HubTeam;
-    },
-    create: async (input) => {
-      const created = await call("rig_queue_create", { qitemId: input.qitemId,
-        ...(input.askPerson ? {} : input.requesterOf !== undefined ? { requesterOf: input.requesterOf } : { destination: input.destination }),
-        body: input.body, ...(input.summary ? { summary: input.summary } : {}), ...(input.attachments?.length ? { attachments: input.attachments } : {}),
-        ...(input.askPerson && input.humanQuestions?.length ? { humanQuestions: input.humanQuestions } : {}),
-        ...(input.askPerson && input.tags?.length ? { tags: input.tags } : {}) }) as Record<string, unknown>;
-      const warning = (created?.createWarning ?? null) as { code?: unknown } | null;
-      if (!input.attachments?.length) return { ...item(created), ...(typeof warning?.code === "string" ? { createWarning: warning.code } : {}) };
-      // A create says what became of its file as the hub's file outcome does: each kept one by its id,
-      // name, type and size (no sha256: the seat reads it back by its id), and each that didn't go under attachmentsNotSent.
-      const kept = (Array.isArray(created?.attachments) ? created.attachments : []) as Array<Record<string, unknown> | null>;
-      const refused = (Array.isArray(created?.attachmentsNotSent) ? created.attachmentsNotSent : []) as Array<Record<string, unknown> | null>;
-      return { ...item(created), ...(typeof warning?.code === "string" ? { createWarning: warning.code } : {}),
-        attachments: kept.flatMap((f) => typeof f?.id === "string" ? [{ id: f.id, name: String(f.name ?? ""), mimeType: String(f.mimeType ?? ""), size: Number(f.size) || 0, sha256: "" }] : []),
-        attachmentsRefused: refused.map((r) => ({ name: String(r?.name ?? ""), code: String(r?.code ?? ""), message: String(r?.message ?? "") })) };
-    },
-    policy: async () => readHubPolicy(await call("rig_policy", {})),
-    offers: async (tool, inputProperty) => {
-      const pages = catalog ??= [];
+  // A kept session belongs to its binding, not to the look that opened it: that look's deadline no longer closes it.
+  if (opts.keep) signal?.removeEventListener("abort", close);
+  const views = (callSignal?: AbortSignal): Omit<HubSession, "end" | "scoped"> => {
+    const call = async (name: string, args: Record<string, unknown>): Promise<unknown> => {
+      if (callSignal?.aborted) throw new HubError("unavailable", "The pass ended before it reached the hub.");
       try {
-        let cursor: string | undefined;
-        for (let index = 0; ; index++) {
-          pages[index] ??= client.listTools(cursor === undefined ? undefined : { cursor });
-          const page = await pages[index]!;
-          // A list-changed notification during the read withdraws this catalog, including positive matches.
-          if (catalog !== pages) return false;
-          const listed = page.tools.find(entry => entry.name === tool);
-          if (listed) return inputProperty === undefined || Object.hasOwn(listed.inputSchema.properties ?? {}, inputProperty);
-          if (!page.nextCursor) return false;
-          cursor = page.nextCursor;
-        }
+        const params = { name, arguments: args };
+        const answer = callSignal ? await client.callTool(params, undefined, { signal: callSignal }) : await client.callTool(params);
+        return parseHubToolResult(answer as { isError?: boolean; content?: unknown; structuredContent?: unknown });
       } catch (error) {
-        if (catalog === pages) catalog = null;
         throw hubFailure(error, token, hubUrl);
       }
-    },
-    end: async () => { signal?.removeEventListener("abort", close); await client.close().catch(() => {}); },
+    };
+    return {
+      listOwned: async (state, limit) => {
+        const rows = await call("rig_queue_list", { owned: true, state, limit });
+        if (!Array.isArray(rows)) throw new HubError("refused", "The hub's list wasn't a list.");
+        return rows.map(item);
+      },
+      claim: async (qitemId) => { await call("rig_queue_claim", { qitemId }); },
+      show: async (qitemId) => {
+        const shown = await call("rig_queue_show", { qitemId }) as Record<string, unknown>;
+        const files = hubAttachments(shown?.attachments);
+        return { ...item(shown?.item ?? shown), successor: successorId(shown?.successor), ...(files.length ? { attachments: files } : {}) };
+      },
+      file: async (qitemId, fileId) => {
+        const read = await call("rig_queue_show", { qitemId, fileId }) as Record<string, unknown> | null;
+        const f = (read?.file ?? null) as Record<string, unknown> | null;
+        if (!f || typeof f.id !== "string" || typeof f.sha256 !== "string" || typeof f.data !== "string" || f.encoding !== "base64") {
+          throw new HubError("refused", "The hub's file wasn't one file with its bytes.");
+        }
+        return { id: f.id, name: String(f.name ?? ""), mimeType: String(f.mimeType ?? ""), size: Number(f.size) || 0, sha256: f.sha256, data: f.data };
+      },
+      note: async (qitemId, note) => { await call("rig_queue_update", { qitemId, note }); },
+      release: async (qitemId, note) => { await call("rig_queue_update", { qitemId, state: "pending", note }); },
+      block: async (qitemId, blockedOn) => { await call("rig_queue_update", { qitemId, state: "blocked", blockedOn }); },
+      close: async (qitemId, input) => {
+        const closed = await call("rig_queue_update", { qitemId, state: input.state, ...(input.closureReason ? { closureReason: input.closureReason } : {}), resolution: input.resolution,
+          ...(input.note ? { note: input.note } : {}), ...(input.attachments?.length ? { attachments: input.attachments } : {}) }) as Record<string, unknown> | null;
+        const refused = (Array.isArray(closed?.attachmentsRefused) ? closed.attachmentsRefused : []) as Array<Record<string, unknown> | null>;
+        return { attachments: hubAttachments(closed?.attachments),
+          attachmentsRefused: refused.map((r) => ({ name: String(r?.name ?? ""), code: String(r?.code ?? ""), message: String(r?.message ?? "") })) };
+      },
+      team: async (rigId) => {
+        const team = await call("rig_team", rigId ? { rigId } : {});
+        if (!team || typeof team !== "object" || Array.isArray(team)) throw new HubError("refused", "The hub's team wasn't an object.");
+        return team as HubTeam;
+      },
+      create: async (input) => {
+        const created = await call("rig_queue_create", { qitemId: input.qitemId,
+          ...(input.askPerson ? {} : input.requesterOf !== undefined ? { requesterOf: input.requesterOf } : { destination: input.destination }),
+          body: input.body, ...(input.summary ? { summary: input.summary } : {}), ...(input.attachments?.length ? { attachments: input.attachments } : {}),
+          ...(input.askPerson && input.humanQuestions?.length ? { humanQuestions: input.humanQuestions } : {}),
+          ...(input.askPerson && input.tags?.length ? { tags: input.tags } : {}) }) as Record<string, unknown>;
+        const warning = (created?.createWarning ?? null) as { code?: unknown } | null;
+        if (!input.attachments?.length) return { ...item(created), ...(typeof warning?.code === "string" ? { createWarning: warning.code } : {}) };
+        // A create says what became of its file as the hub's file outcome does: each kept one by its id,
+        // name, type and size (no sha256: the seat reads it back by its id), and each that didn't go under attachmentsNotSent.
+        const kept = (Array.isArray(created?.attachments) ? created.attachments : []) as Array<Record<string, unknown> | null>;
+        const refused = (Array.isArray(created?.attachmentsNotSent) ? created.attachmentsNotSent : []) as Array<Record<string, unknown> | null>;
+        return { ...item(created), ...(typeof warning?.code === "string" ? { createWarning: warning.code } : {}),
+          attachments: kept.flatMap((f) => typeof f?.id === "string" ? [{ id: f.id, name: String(f.name ?? ""), mimeType: String(f.mimeType ?? ""), size: Number(f.size) || 0, sha256: "" }] : []),
+          attachmentsRefused: refused.map((r) => ({ name: String(r?.name ?? ""), code: String(r?.code ?? ""), message: String(r?.message ?? "") })) };
+      },
+      policy: async () => readHubPolicy(await call("rig_policy", {})),
+      offers: async (tool, inputProperty) => {
+        const pages = catalog ??= [];
+        try {
+          let cursor: string | undefined;
+          for (let index = 0; ; index++) {
+            const cursorParams = cursor === undefined ? undefined : { cursor };
+            pages[index] ??= callSignal ? client.listTools(cursorParams, { signal: callSignal }) : client.listTools(cursorParams);
+            const page = await pages[index]!;
+            // A list-changed notification during the read withdraws this catalog, including positive matches.
+            if (catalog !== pages) return false;
+            const listed = page.tools.find(entry => entry.name === tool);
+            if (listed) return inputProperty === undefined || Object.hasOwn(listed.inputSchema.properties ?? {}, inputProperty);
+            if (!page.nextCursor) return false;
+            cursor = page.nextCursor;
+          }
+        } catch (error) {
+          if (catalog === pages) catalog = null;
+          throw hubFailure(error, token, hubUrl);
+        }
+      },
+    };
+  };
+  const end = async () => { signal?.removeEventListener("abort", close); await client.close().catch(() => {}); };
+  return {
+    ...views(),
+    ...(opts.keep ? { scoped: (callSignal?: AbortSignal) => ({ ...views(callSignal), end: async () => {} }) } : {}),
+    end,
   };
 };
