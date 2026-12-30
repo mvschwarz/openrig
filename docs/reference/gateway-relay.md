@@ -136,6 +136,10 @@ Both endpoints require a direct loopback TCP peer (`127.0.0.1/8` or `::1`), reje
 - **`GET /api/gateway/relay/outbox?limit=<1..200>`** (default `50`): Returns `{ "ok": true, "connectorRef": "<ref>", "deliveries": [ <RelayOutboundEnvelope>, ... ] }` with complete pending envelopes from `DispatchBuffer` belonging to the authenticated `connectorRef` in FIFO buffer order. Strictly read-only (no leases or read receipts).
 - **`POST /api/gateway/relay/outbox/ack`**: Closed JSON object `{ "deliveryId": "<decisionId>" }` accepting any non-empty string `deliveryId` the outbox can list, within the 64 KiB request-body size bound (`413 payload_too_large`); unknown fields or an empty or non-string `deliveryId` return `400 invalid_envelope`. Finishes any remaining `relay-owner-notification-accepted` transition receipts, marks `slack-outbound-seen.jsonl` and `relay-delivered-decisions.jsonl`, releases the in-memory outbound poll guard, and drains `deliveryId` from `DispatchBuffer`. Returns `200 { "ok": true, "deliveryId": "<id>", "connectorRef": "<ref>", "alreadyAccepted": false }` (`"alreadyAccepted": true` on duplicate ack for the same `connectorRef`, or `404 unknown_delivery` if unknown or owned by another connector; duplicate and unknown acks are answered from `relay-delivered-decisions.jsonl` and `relay-attempted-decisions.jsonl`, and the transition receipt scan runs only when those disagree). On any `503` partial failure, a retry with the same `deliveryId` finishes the remaining receipt and drain steps.
 
+### What `rig queue create --verify` reports
+
+`--verify` waits for the connector's receipt on the row. Two receipts are final success, and `--json` reports each under its own name with `connectorAccepted: true`: Slack's `posted`, and a relay bridge's `accepted`. `accepted` means the bridge has custody of the message (a push `2xx`, or a pull ack). It does not mean posted, seen, answered, or approved, and `--verify` never reports it as `posted`. `transport-failed` and `never-posted` are failures, and no receipt within the wait (30 seconds by default) is `still-pending`, which is not a failure: a pull bridge that has not acked yet leaves the row without a receipt. The failure and pending lines name no connector, so a person reached through a relay does not see Slack wording; only Slack's own lines (a `posted` receipt, a `--reply-to` thread) say Slack.
+
 ### Inbound Envelope (`POST /api/gateway/relay/inbound`)
 
 ```json
@@ -229,10 +233,9 @@ rig gateway default alice
 ### Step 3: Activate Daemon
 When bindings or secrets files change, restart the daemon process:
 ```bash
-rig daemon stop
-rig daemon start
+rig daemon restart
 ```
-*(OpenRig does not provide a `rig daemon restart` command).*
+It goes through the OS manager when `rig daemon startup on` registered the daemon, and is a stop then a start otherwise.
 
 ### Step 4: Verify Readiness & Status
 ```bash

@@ -234,14 +234,21 @@ function registerPermissionCommands(cmd: Command, getDeps: () => StatusDeps): vo
     .option("--spec <path>", "Rig spec (file or directory) whose directory anchors a custom ref")
     .option("--json", "Machine-readable output")
     .action((nameOrRef: string, opts: { spec?: string; json?: boolean }) => {
-      if ((POLICY_CHOICES as readonly string[]).includes(nameOrRef)) {
+      const builtinName = nameOrRef.startsWith("builtin:")
+        ? ((BUILTIN_POLICY_NAMES as readonly string[]).includes(nameOrRef.slice("builtin:".length))
+          ? nameOrRef.slice("builtin:".length)
+          : null)
+        : (POLICY_CHOICES as readonly string[]).includes(nameOrRef)
+          ? nameOrRef
+          : null;
+      if (builtinName) {
         const out = {
-          name: nameOrRef,
-          ref: refFor(nameOrRef),
-          origin: nameOrRef === "none" ? "deliberate_none" : "builtin",
-          description: BUILTIN_DESCRIPTIONS[nameOrRef] ?? "",
-          recordedAs: `permission_policy: ${refFor(nameOrRef)}`,
-          launchPosture: builtinLaunchPosture(nameOrRef),
+          name: builtinName,
+          ref: refFor(builtinName),
+          origin: builtinName === "none" ? "deliberate_none" : "builtin",
+          description: BUILTIN_DESCRIPTIONS[builtinName] ?? "",
+          recordedAs: `permission_policy: ${refFor(builtinName)}`,
+          launchPosture: builtinLaunchPosture(builtinName),
           enforcement: HONESTY_PIN,
         };
         if (opts.json) console.log(JSON.stringify(out));
@@ -253,7 +260,7 @@ function registerPermissionCommands(cmd: Command, getDeps: () => StatusDeps): vo
         return;
       }
       // Custom ref path — AUTHORITATIVE validation first; an invalid ref is a loud refusal.
-      const ref = nameOrRef.startsWith("builtin:") ? nameOrRef : nameOrRef;
+      const ref = nameOrRef;
       const invalid = validatePermissionPolicyRef(ref, "policy ref");
       if (invalid) {
         console.error(invalid);

@@ -290,6 +290,24 @@ describe("recent turn results", () => {
     expect(projectTurnResults(db, "node", "first").failureEpisodes).toHaveLength(1);
   });
 
+  it("a retried older success, stored under a failure, still ends that failure's episode", () => {
+    using fixture = setup();
+    const { db } = fixture;
+    // The reporter ran failure 1, success 2, failure 3. Failure 3 arrived first and opened an episode; then the
+    //  posts for success 2 and failure 1 were retried. The recovered success must not carry failure 3's episode,
+    //  or the recovered failure 1 joins it across the success and the two failures owe one notice, not two.
+    const report = (sequence: number, atSecond: string, marker: "error" | "stop", entryId: string) =>
+      recordTurnResult(db, { nodeId: "node", generation: "first", sequence, source: "omp-extension",
+        at: `2026-12-03T08:00:${atSecond}.000Z`, marker, reporterId: "run", entryId });
+    report(3, "25", "error", "fail-3");
+    report(2, "15", "stop", "stop-2");
+    report(1, "05", "error", "fail-1");
+    const { failureEpisodes } = projectTurnResults(db, "node", "first");
+    expect(failureEpisodes.map((e) => e.at)).toEqual(["2026-12-03T08:00:05.000Z", "2026-12-03T08:00:25.000Z"]);
+    expect(new Set(failureEpisodes.map((e) => e.episode)).size).toBe(2);
+    expect(readTurnResults(db, "node", "first")).toMatchObject({ state: "failed", counts: { failed: 2, succeeded: 1 } });
+  });
+
   it("a retried older failure joins the episode its run already opened", () => {
     using fixture = setup();
     const { db } = fixture;

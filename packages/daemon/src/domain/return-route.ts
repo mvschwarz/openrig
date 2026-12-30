@@ -51,6 +51,19 @@ export const RELAY_CLAIMED_PREFIX = `${RETURN_ROUTE_NOTE_PREFIX}relay-claimed`;
 export const RELAY_TAG = "return-route-relay";
 export const RELAY_FOR_PREFIX = "relay-for:";
 export const RELAY_KEY_PREFIX = "relay-notification-key:";
+/** The escalation and notification key of OpenRig's own relay task, read from its one `relay-for:` and one notification-key
+ *  tag and checked against its id and source (isEpisodeRelay). Null for any other row, one that copies a relay's tags
+ *  included. */
+export function genuineRelayOf(row: { qitemId: string; sourceSession: string; tags?: string[] | null }, openRigSender: string):
+  { escalationId: string; notificationKey: string } | null {
+  const tags = row.tags ?? [];
+  const escalations = tags.filter((tag) => tag.startsWith(RELAY_FOR_PREFIX));
+  const keys = tags.filter((tag) => tag.startsWith(RELAY_KEY_PREFIX));
+  if (!tags.includes(RELAY_TAG) || escalations.length !== 1 || keys.length !== 1) return null;
+  const escalationId = escalations[0]!.slice(RELAY_FOR_PREFIX.length), notificationKey = keys[0]!.slice(RELAY_KEY_PREFIX.length);
+  return isEpisodeRelay(row, escalationId, notificationKey, openRigSender) ? { escalationId, notificationKey } : null;
+}
+
 /** A prompt alert raised for routed work stuck at a seat's prompt (held by the seat, or waiting on it) names that row. */
 export const PROMPT_ROUTED_WORK_PREFIX = "prompt-routed-work:";
 

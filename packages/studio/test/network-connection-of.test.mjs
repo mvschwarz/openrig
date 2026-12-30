@@ -42,3 +42,14 @@ test("this Studio's own seat isn't an agent it can look up", async () => {
   const n = network();
   assert.equal((await n.agents()).agents.some((a) => a.name === "lead"), false);
 });
+
+test("an agent's group comes through the team read when the hub names one of the five; anything else is left out", async () => {
+  const seats = [entry(HUB, "lead", "con_lead"), { ...entry("ann-notes@claudecode@claude", "Claude Code Project 1", "con_proj"), participant: { app: "claude", kind: "" }, group: "coding" },
+    { ...entry("ann-chat1@chats@claude", "Trip planner", "con_chat"), participant: { app: "claude", kind: "" } }, { ...entry("odd@chats@claude", "Odd", "con_odd"), group: "admin" }];
+  const getG = async (p) => (/\/peers$/.test(p) ? { status: 200, body: { bindingId: "netb-0000example0000000b", hubSeat: HUB, team: { ...team, seats } } } : get(p));
+  const n = createCoreNetwork({}, { get: getG, post: async () => ({ status: 500, body: null }), lead: "lead-agent@my-rig", ownSeats: () => [HUB], secret: Buffer.alloc(32, 9), log: () => {} });
+  const by = Object.fromEntries((await n.agents()).agents.map((a) => [a.name, a]));
+  assert.equal(by["Claude Code Project 1"].group, "coding");
+  assert.equal(by["Trip planner"].group, undefined);
+  assert.equal(by.Odd.group, undefined, "only one of the five passes");
+});

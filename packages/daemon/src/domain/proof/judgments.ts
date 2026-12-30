@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import YAML from "yaml";
 import { parseAddress, resolveAddress } from "../markdown-address.js";
 import { extractProofContractSelected, parseLogicalCheckboxes, proofItemIdentity } from "../review/compose.js";
+import { requirementsSection } from "../scope/requirement-items.js";
 import { validateMissionComposition } from "../lifecycle-manifest.js";
 import type { ScopeFsDeps } from "../scope/scope-view-projection.js";
 import { resolveNodeFileVia } from "../scope/node-file.js";
@@ -12,26 +13,44 @@ import { parseFrontmatter } from "../slices/slice-indexer.js";
 /** Addressed Markdown owns judgments. These views are rebuilt, never written upstream. */
 export type JudgmentVerdict = "accept" | "reject" | "withdraw";
 export interface Evidence { ref: string; sha256: string }
+export type SubjectCoverage =
+  | { state: "not-recorded"; reason: string }
+  | { state: "covered" | "changed"; ref: string; recordedSha256: string; currentSha256: string }
+  | { state: "missing"; ref: string; recordedSha256: string; reason: string }
+  | { state: "unknown"; ref?: string; recordedSha256?: string; reason: string };
+export type ProofSubjectRead = { ref: string; scope: string | null; reason: string } & (
+  | { state: "unknown" | "not-recorded"; judgment: null }
+  | { state: SubjectCoverage["state"]; judgment: Judgment; readiness: ItemReadiness["state"]; coverage: SubjectCoverage }
+);
 export interface Judgment {
   version: 1; sequence: number; scope: string; id: string; operationId: string;
   itemId: string; itemRevision: string; policyRevision: string; policySource: string;
   /** The policy's everyJudge when recorded (#3621). Receipts without it stay bound to the whole policy revision. */
   policyEveryJudge?: boolean;
+  /** "requirements" when the item is an R of SPEC.md's R list. A checkbox item's receipts carry none, so a checkbox and an R that
+   *  share an id ("R1") keep their own histories, and switching between the two shapes never masks the other's judgments. */
+  catalog?: "requirements";
   previous: string | null; actor: string; provenance: string; at: string;
   verdict: JudgmentVerdict; reason: string; evidence: Evidence[];
   subject: { kind: "artifact" | "commit" | "patch-equivalent"; ref: string; comparison?: string };
+  /** Project-relative file identity captured by the writer, not supplied by the caller.
+   * Absent on older receipts, non-file subjects, and files that could not be hashed at recording. */
+  subjectHash?: Evidence;
   intent: string;
 }
 export interface ItemReadiness {
   id: string; text: string; revision: string; index: number; source: { file: string; line: number };
   state: "accepted" | "pending" | "rejected" | "withdrawn" | "unknown";
   reason: string; judgment: Judgment | null;
+  /** Advisory file coverage; the judgment's verdict and readiness rules remain as recorded. */
+  subjectCoverage: SubjectCoverage;
   /** Each judge the policy names: its own latest receipt on this item, evaluated now. `decides` says whether that receipt
    *  counts toward the item's state: every judge's under `everyJudge`, otherwise only the item's latest receipt. */
   judges: JudgeReadiness[];
 }
 export interface JudgeReadiness {
   actor: string; state: ItemReadiness["state"]; reason: string; sequence: number | null; decides: boolean;
+  subjectCoverage: SubjectCoverage;
 }
 export interface ScopeReadiness {
   configured: boolean; revision: string; state: "ready" | "not-ready" | "unknown" | "legacy";
@@ -58,10 +77,34 @@ export class JudgmentError extends Error {
   constructor(public code: string, message: string, public status = 400) { super(message); }
 }
 const hash = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+/** Whole-file binary hashes never allocate the file's size (video evidence can exceed Buffer's limit). */
+function hashFile(file: string): string | null {
+  let fd: number;
+  try {
+    if (!fs.statSync(file).isFile()) throw new Error("Proof subject/evidence is not a regular file");
+    fd = fs.openSync(file, "r");
+  }
+  catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return null; throw e; }
+  try {
+    const before = fs.fstatSync(fd);
+    if (!before.isFile()) throw new Error("Proof subject/evidence is not a regular file");
+    const digest = createHash("sha256"), buffer = Buffer.allocUnsafe(64 * 1024);
+    for (;;) {
+      const bytes = fs.readSync(fd, buffer, 0, buffer.length, null);
+      if (bytes === 0) break;
+      digest.update(buffer.subarray(0, bytes));
+    }
+    const after = fs.fstatSync(fd);
+    if (before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs)
+      throw new Error("File changed while hashing; inspect it again");
+    return digest.digest("hex");
+  } finally { fs.closeSync(fd); }
+}
 export const proofFs: ScopeFsDeps = {
   exists: fs.existsSync,
   readFile: p => { try { return fs.readFileSync(p, "utf8"); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return null; throw e; } },
   readBytes: p => { try { return fs.readFileSync(p); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return null; throw e; } },
+  hashFile,
   listDir: p => fs.readdirSync(p),
   isDirectory: p => fs.statSync(p).isDirectory(),
 };
@@ -130,7 +173,14 @@ export function readProofContract(dir: string, io: ScopeFsDeps) {
   const files = { prd: "IMPLEMENTATION-PRD.md", readme: "README.md", spec: "SPEC.md" };
   const contents = Object.fromEntries(Object.entries(files).map(([key, file]) => [key, io.readFile(path.join(dir, file))]));
   const selected = extractProofContractSelected(contents.prd ?? null, contents.readme ?? null, contents.spec ?? null);
-  if (!selected.source || !selected.items.length) return [];
+  if (!selected.source || !selected.items.length) {
+    // A slice in Studio's plan shape has no checkbox contract: its promises are SPEC.md's R items, judged as <slice>#R1. The same
+    // reader as `rig proof add` and the review composer (requirement-items), so all three name the same promises Work shows.
+    const spec = contents.spec ?? null;
+    if (selected.source || spec === null) return [];
+    return (requirementsSection(spec)?.items ?? []).map((r, index) => ({ id: r.id, text: r.promise, rawText: r.text, observable: r.observable, index: index + 1,
+      source: { file: files.spec, line: r.line } }));
+  }
   const file = files[selected.source], section = resolveAddress(contents[selected.source]!, ["proof-contract"]);
   const logical = parseLogicalCheckboxes(section.text);
   return selected.items.map((item, index) => {
@@ -155,8 +205,14 @@ function ledger(dir: string, io: ScopeFsDeps): Judgment[] {
     const subject = mapping(obj.subject, name);
     if ([obj.scope, obj.itemId, obj.itemRevision, obj.policyRevision, obj.policySource, obj.actor, obj.operationId, obj.intent, obj.reason, obj.provenance, obj.at].some(v => typeof v !== "string" || !v.trim()) || !Number.isFinite(Date.parse(String(obj.at))) || !["artifact", "commit", "patch-equivalent"].includes(String(subject.kind)) || typeof subject.ref !== "string" || !subject.ref.trim() || (subject.comparison !== undefined && typeof subject.comparison !== "string") || obj.evidence.some(e => !e || typeof e !== "object" || typeof e.ref !== "string" || !e.ref || typeof e.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(e.sha256))) throw new JudgmentError("journal_invalid", `${home}/${name}: malformed judgment fields`);
     if (obj.policyEveryJudge !== undefined && typeof obj.policyEveryJudge !== "boolean") throw new JudgmentError("journal_invalid", `${home}/${name}: malformed judgment fields`);
+    if (obj.catalog !== undefined && obj.catalog !== "requirements") throw new JudgmentError("journal_invalid", `${home}/${name}: malformed judgment fields`);
+    if (obj.subjectHash !== undefined) {
+      const digest = mapping(obj.subjectHash, name);
+      if (subject.kind !== "artifact" || typeof digest.ref !== "string" || !digest.ref || typeof digest.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(digest.sha256))
+        throw new JudgmentError("journal_invalid", `${home}/${name}: malformed subject hash`);
+    }
     if (receipts.some(r => r.operationId === obj.operationId)) throw new JudgmentError("journal_conflict", `${home}/${name}: repeated operation identity`);
-    const prior = receipts.filter(r => r.itemId === obj.itemId).at(-1);
+    const prior = receipts.filter(r => r.itemId === obj.itemId && r.catalog === obj.catalog).at(-1);
     if (obj.previous !== (prior?.id ?? null)) throw new JudgmentError("journal_conflict", `${home}/${name}: conflicting correction lineage`);
     receipts.push(obj as unknown as Judgment);
   }
@@ -180,19 +236,95 @@ function contained(root: string, target: string): string {
   if (full !== base && !full.startsWith(base + path.sep)) throw new JudgmentError("path_escape", `Path escapes ${base}; paths must stay within the selected workspace`);
   return full;
 }
+function namedEvidenceFile(root: string, dir: string, file: string): string {
+  return path.isAbsolute(file) || file.startsWith("missions/") ? path.resolve(root, file) : path.resolve(dir, file);
+}
 export function evidenceAt(root: string, dir: string, ref: string): Evidence {
   if (!ref || typeof ref !== "string") throw new JudgmentError("evidence_required", "Reference readable evidence under the project workspace");
   const { ref: file, headerPath } = parseAddress(ref);
   const fragment = headerPath.join("/");
-  const target = contained(root, path.isAbsolute(file!) ? file! : file!.startsWith("missions/") ? file! : path.resolve(dir, file!));
+  const target = contained(root, namedEvidenceFile(root, dir, file!));
   if (!fs.existsSync(target) || !fs.statSync(target).isFile()) throw new JudgmentError("evidence_missing", `Evidence is unavailable: ${ref}`);
-  const bytes = fs.readFileSync(target);
-  let addressed: Buffer | string = bytes;
+  let sha256: string;
   if (headerPath.length) {
-    try { addressed = resolveAddress(bytes.toString("utf8"), headerPath).text; }
+    try { sha256 = createHash("sha256").update(resolveAddress(fs.readFileSync(target, "utf8"), headerPath).text).digest("hex"); }
     catch (e) { throw new JudgmentError("evidence_address", (e as Error).message); }
+  } else {
+    const digest = hashFile(target);
+    if (digest === null) throw new JudgmentError("evidence_missing", `Evidence is unavailable: ${ref}`);
+    sha256 = digest;
   }
-  return { ref: path.relative(fs.realpathSync(root), target).split(path.sep).join("/") + (fragment ? `#${fragment}` : ""), sha256: createHash("sha256").update(addressed).digest("hex") };
+  return { ref: path.relative(fs.realpathSync(root), target).split(path.sep).join("/") + (fragment ? `#${fragment}` : ""), sha256 };
+}
+
+function digestAt(io: ScopeFsDeps, file: string, headers: string[] = []): string | null {
+  if (!headers.length && io.hashFile) return io.hashFile(file);
+  const bytes = io.readBytes ? io.readBytes(file) : io.readFile(file);
+  if (bytes === null) return null;
+  const addressed = headers.length ? resolveAddress(typeof bytes === "string" ? bytes : Buffer.from(bytes).toString("utf8"), headers).text : bytes;
+  return createHash("sha256").update(addressed).digest("hex");
+}
+
+/** Subject paths supplied by a judge are project-relative; capture the whole file even for an addressed subject.
+ * Outside-project paths, missing files and I/O failures never prevent recording the verdict. */
+function captureSubject(root: string, subject: Judgment["subject"]): Evidence | undefined {
+  if (subject.kind !== "artifact") return undefined;
+  try {
+    const { ref, target } = subjectFile(root, subject.ref), sha256 = proofFs.hashFile!(target);
+    return sha256 === null ? undefined : { ref, sha256 };
+  } catch { return undefined; }
+}
+
+function subjectFile(root: string, ref: string): { ref: string; target: string } {
+  const resolvedRoot = path.resolve(root), realRoot = fs.realpathSync(root), file = path.resolve(root, parseAddress(ref).ref);
+  // Resolve only the project-root alias; keep internal directory/leaf names for later retargeting checks.
+  let prefix = [resolvedRoot, realRoot].find(base => file === base || file.startsWith(base + path.sep));
+  if (!prefix) {
+    const ancestors: string[] = [];
+    for (let dir = path.dirname(file); ; dir = path.dirname(dir)) {
+      ancestors.push(dir);
+      if (dir === path.dirname(dir)) break;
+    }
+    // The outermost match is the root alias even if an internal link also points back to the root.
+    prefix = ancestors.reverse().find(base => fs.realpathSync(base) === realRoot);
+  }
+  if (!prefix) throw new JudgmentError("path_escape", "Subject is outside the project");
+  const named = path.join(realRoot, path.relative(prefix, file));
+  if (named !== realRoot && !named.startsWith(realRoot + path.sep)) throw new JudgmentError("path_escape", "Subject is outside the project");
+  return { ref: path.relative(realRoot, named).split(path.sep).join("/"), target: contained(realRoot, named) };
+}
+
+export function readSubjectCoverage(root: string, judgment: Judgment | null, io: ScopeFsDeps = proofFs,
+  observe?: (file: string) => void): SubjectCoverage {
+  const recorded = judgment?.subjectHash;
+  if (!recorded) return { state: "not-recorded", reason: "No subject file hash was recorded" };
+  try {
+    const file = path.resolve(root, recorded.ref);
+    observe?.(file);
+    if (io.readBytes || io.hashFile) contained(root, file);
+    const currentSha256 = digestAt(io, file);
+    return currentSha256 === null
+      ? { state: "missing", ref: recorded.ref, recordedSha256: recorded.sha256, reason: "Subject file is missing" }
+      : { state: currentSha256 === recorded.sha256 ? "covered" : "changed", ref: recorded.ref, recordedSha256: recorded.sha256, currentSha256 };
+  } catch {
+    return { state: "unknown", ref: recorded.ref, recordedSha256: recorded.sha256, reason: "Subject file cannot be read within the project" };
+  }
+}
+
+/** An R of SPEC.md's R list carries its Observable check (null when it has none); a checkbox item has no such field. */
+const catalogOf = (item: object): "requirements" | undefined => "observable" in item ? "requirements" : undefined;
+
+/** The one item a judge's selector names, as `rig proof judge` selects it (packages/cli/src/commands/proof.ts keeps the same rule).
+ *  An R is named by its number (r2 is R2, as an evidence ref reads it), else by a position in range, else by the first R with that promise: each form alone, in that order,
+ *  as an evidence ref names it. A checkbox item is named by its id, its position or its text, and a selector that names two
+ *  different items those ways (a second row whose declared id is "1", say) is "ambiguous": the judge picks the form. */
+export function selectProofItem<T extends { id: string; text: string; index: number }>(items: readonly T[], selector: string): T | "ambiguous" | null {
+  if (items.length && items.every(i => catalogOf(i))) {
+    const position = /^\d+$/.test(selector) ? Number.parseInt(selector, 10) : 0;
+    return items.find(i => i.id === selector.toUpperCase()) ?? items.find(i => position > 0 && i.index === position) ?? items.find(i => i.text === selector) ?? null;
+  }
+  const named = new Set([items.find(i => i.id === selector), items.find(i => String(i.index) === selector), items.find(i => i.text === selector)].filter((i): i is T => !!i));
+  return named.size > 1 ? "ambiguous" : [...named][0] ?? null;
 }
 
 /** `root` (a selected catalog project's root) bounds the policy search and the scope identity; without it they derive
@@ -206,18 +338,31 @@ export function readSliceReadiness(dir: string, io: ScopeFsDeps = proofFs, readP
     policy = readPolicy(dir, io, root); policyRead = true;
     receipts = ledger(dir, io);
     const scopeRoot = root ?? workspaceOf(dir, io, false), promises = readProofContract(dir, io);
+    const scope = path.relative(scopeRoot, dir).split(path.sep).join("/");
+    const coverage = new Map<string, SubjectCoverage>();
+    const subjectCoverage = (j: Judgment | null): SubjectCoverage => {
+      if (!j) return readSubjectCoverage(scopeRoot, null, io, observe);
+      if (j.scope !== scope) return { state: "unknown", reason: "Judgment was recorded for a different slice scope",
+        ...(j.subjectHash ? { ref: j.subjectHash.ref, recordedSha256: j.subjectHash.sha256 } : {}) };
+      if (!coverage.has(j.id)) coverage.set(j.id, readSubjectCoverage(scopeRoot, j, io, observe));
+      return coverage.get(j.id)!;
+    };
     if (new Set(promises.map(p => p.id)).size !== promises.length) throw new JudgmentError("item_ambiguous", "Repeated item identity; give distinct promises explicit <!-- proof-item: id --> markers");
     items = promises.map(p => {
-      const scope = path.relative(scopeRoot, dir).split(path.sep).join("/");
-      const revision = hash([scope, p.id, p.text, policy?.revision ?? null]);
+      // An R binds to its Observable check too, so changing what counts as proof asks for a new judgment. A checkbox item has none, and
+      // keeps the revision it always had.
+      const observable = (p as { observable?: string | null }).observable;
+      const revisionAt = (policyRevision: string | null) => hash(observable === undefined ? [scope, p.id, p.text, policyRevision] : [scope, p.id, p.text, policyRevision, observable]);
+      const revision = revisionAt(policy?.revision ?? null);
       // `judgment` stays the item's latest receipt from any judge: corrections chain on it.
-      const judgment = receipts.filter(r => r.itemId === p.id).at(-1) ?? null;
+      const own = receipts.filter(r => r.itemId === p.id && r.catalog === catalogOf(p));
+      const judgment = own.at(-1) ?? null;
       const evaluate = (j: Judgment): [ItemReadiness["state"], string] => {
         // #3621: the item binds to the policy revision it was judged under, so a policy edit that keeps the actor listed and
         // everyJudge as it was (adding a judge, say) leaves it current. Receipts that don't record everyJudge need the
         // whole revision unchanged, as before.
         const policyBound = !!policy && (j.policyRevision === policy.revision || j.policyEveryJudge === policy.everyJudge);
-        if (!policy || !policyBound || j.scope !== scope || j.itemRevision !== hash([scope, p.id, p.text, j.policyRevision])) return ["unknown", "Scope, item or policy changed; record a judgment on the current revision"];
+        if (!policy || !policyBound || j.scope !== scope || j.itemRevision !== revisionAt(j.policyRevision)) return ["unknown", "Scope, item or policy changed; record a judgment on the current revision"];
         if (!policy.judges.includes(j.actor)) return ["unknown", "Judgment actor is outside the selected policy"];
         if (j.verdict !== "accept") return [j.verdict === "reject" ? "rejected" : "withdrawn", j.reason];
         const valid = j.evidence.length > 0 && j.evidence.every(e => {
@@ -225,19 +370,16 @@ export function readSliceReadiness(dir: string, io: ScopeFsDeps = proofFs, readP
           try {
             const address = parseAddress(e.ref), file = path.resolve(scopeRoot, address.ref);
             observe?.(file);
-            if (io.readBytes) contained(scopeRoot, file);
-            const bytes = io.readBytes ? io.readBytes(file) : io.readFile(file);
-            if (bytes === null) return false;
-            const addressed = address.headerPath.length ? resolveAddress(typeof bytes === "string" ? bytes : Buffer.from(bytes).toString("utf8"), address.headerPath).text : bytes;
-            return createHash("sha256").update(addressed).digest("hex") === e.sha256;
+            if (io.readBytes || io.hashFile) contained(scopeRoot, file);
+            return digestAt(io, file, address.headerPath) === e.sha256;
           } catch { return false; }
         });
         return valid ? ["accepted", j.reason] : ["unknown", "Evidence missing or changed; inspect the retained judgment"];
       };
       const judges: JudgeReadiness[] = (policy?.judges ?? []).map(actor => {
-        const own = receipts.filter(r => r.itemId === p.id && r.actor === actor).at(-1);
-        const [state, reason] = own ? evaluate(own) : ["pending" as const, "No judgment from this judge"];
-        return { actor, state, reason, sequence: own?.sequence ?? null, decides: !!own && (policy!.everyJudge || own.id === judgment?.id) };
+        const latest = own.filter(r => r.actor === actor).at(-1);
+        const [state, reason] = latest ? evaluate(latest) : ["pending" as const, "No judgment from this judge"];
+        return { actor, state, reason, sequence: latest?.sequence ?? null, decides: !!latest && (policy!.everyJudge || latest.id === judgment?.id), subjectCoverage: subjectCoverage(latest ?? null) };
       });
       let state: ItemReadiness["state"] = "pending", reason = "No current attributed judgment";
       if (policy?.everyJudge) {
@@ -248,15 +390,21 @@ export function readSliceReadiness(dir: string, io: ScopeFsDeps = proofFs, readP
         else if (worst === "pending") { state = "pending"; reason = `Waiting on ${judges.filter(j => j.state === "pending").map(j => j.actor).join(", ")}`; }
         else { const by = judges.find(j => j.state === worst)!; state = worst; reason = `${by.actor}: ${by.reason}`; }
       } else if (judgment) [state, reason] = evaluate(judgment);
-      return { ...p, revision, state, reason, judgment, judges };
+      // The authored line is for matching evidence refs (the scope view), not part of an item's readiness.
+      const { rawText: _rawText, ...shown } = p as typeof p & { rawText?: string };
+      return { ...shown, revision, state, reason, judgment, judges, subjectCoverage: subjectCoverage(judgment) };
     });
     if (policy && !items.length) issues.push("No authored proof contract");
   } catch (e) { issues.push(e instanceof Error ? e.message : String(e)); }
   const configured = policy !== null || io.exists(path.join(dir, "proof", "judgments")) || (!policyRead && issues.length > 0);
   const state = issues.length ? "unknown" : !configured ? "legacy" : items.some(i => i.state === "unknown") ? "unknown" : items.length && items.every(i => i.state === "accepted") ? "ready" : "not-ready";
-  // The per-judge view is derived from the same receipts and adds nothing the state doesn't, so it stays out of the
-  // revision: a wait or watcher that recorded a revision before it existed still sees the same one.
-  const revision = hash([policy?.revision, items.map(({ judges: _judges, ...item }) => item), issues]);
+  // Keep the exact pre-coverage basis when no subject hash was recorded. Only recorded file coverage adds revision
+  // inputs: a non-latest judge's subject can change independently of the item's state and its latest judgment.
+  const revision = hash([policy?.revision, items.map(({ judges, subjectCoverage, ...item }) => {
+    const recorded = judges.filter(j => j.subjectCoverage.state !== "not-recorded").map(j => [j.actor, j.subjectCoverage]);
+    return { ...item, ...(subjectCoverage.state !== "not-recorded" ? { subjectCoverage } : {}),
+      ...(recorded.length ? { judgeSubjectCoverage: recorded } : {}) };
+  }), issues]);
   const history = receipts.map(r => ({ ref: `${r.scope}/proof/judgments/${String(r.sequence).padStart(8, "0")}.md`, id: r.id, itemId: r.itemId, verdict: r.verdict, previous: r.previous }));
   return { configured, revision, state, history, items, issues, policy, attention: { scope: dir, revision } };
 }
@@ -265,6 +413,44 @@ export function resolveProofScope(root: string, scope: string): string {
   const dir = contained(root, scope);
   if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) throw new JudgmentError("scope_missing", "Select an existing mission or slice directory", 404);
   return dir;
+}
+
+/** One selected slice only. Use its current item judgments, never an older superseded receipt or another ledger.
+ * Coverage describes bytes; the retained verdict and item's readiness remain separate facts. */
+export function readProofSubject(scopeDir: string, ref: string): ProofSubjectRead {
+  let dir = scopeDir;
+  const unknown = (reason: string): ProofSubjectRead => ({ ref, scope: dir, state: "unknown", reason, judgment: null });
+  try {
+    // Keep the written scope's project boundary before resolving a link to its actual owning project.
+    const selectedRoot = resolveProjectRoot(dir);
+    dir = resolveProofScope(selectedRoot, dir);
+    const root = resolveProjectRoot(dir);
+    if (path.basename(path.dirname(dir)) !== "slices" && manifest(proofFs, path.join(dir, "slice.yaml"))?.kind !== "slice")
+      return unknown("Proof subject scope must be a slice directory");
+    // existsSync alone hides EACCES as absence. Prove the selected directory/ledger can be enumerated first.
+    fs.readdirSync(dir);
+    try { fs.readdirSync(contained(root, path.join(dir, "proof", "judgments"))); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    const subject = subjectFile(root, ref), readiness = readSliceReadiness(dir, proofFs, defaultPolicyRead, root);
+    if (readiness.issues.length || readiness.state === "legacy" || readiness.items.length === 0)
+      return unknown(readiness.issues.join("; ") || "No readable slice proof contract");
+    const matched = readiness.items.filter(item => {
+      const j = item.judgment;
+      if (!j || j.subject.kind !== "artifact") return false;
+      try { return (j.subjectHash?.ref ?? subjectFile(root, j.subject.ref).ref) === subject.ref; }
+      catch { return false; }
+    }).sort((a, b) => b.judgment!.sequence - a.judgment!.sequence)[0];
+    if (!matched?.judgment || matched.subjectCoverage.state === "not-recorded") {
+      if (!fs.statSync(subject.target).isFile()) return unknown("Subject ref is not a file");
+      const fd = fs.openSync(subject.target, "r");
+      fs.closeSync(fd);
+    }
+    if (matched?.judgment) {
+      return { ref, scope: dir, state: matched.subjectCoverage.state, judgment: matched.judgment,
+        readiness: matched.state, coverage: matched.subjectCoverage, reason: matched.reason };
+    }
+    return { ref, scope: dir, state: "not-recorded", reason: "No current item judgment names this subject file", judgment: null };
+  } catch { return unknown("Subject ref or selected slice judgments cannot be read"); }
 }
 
 export interface JudgeInput {
@@ -292,7 +478,8 @@ export function recordJudgment(missionsRoot: string, input: JudgeInput, actor: s
   if (!current.policy) throw new JudgmentError("policy_required", "Author proofPolicy.judges at the slice, mission or project before judging");
   if (!current.policy.judges.includes(actor)) throw new JudgmentError("actor_not_authorized", `${actor} is not a judge under ${current.policy.source}`, 403);
   if (current.issues.length) throw new JudgmentError("readiness_unavailable", current.issues.join("; "), 409);
-  const item = current.items.find(i => i.id === input.item || String(i.index) === input.item || i.text === input.item);
+  const item = selectProofItem(current.items, input.item);
+  if (item === "ambiguous") throw new JudgmentError("item_ambiguous", `'${input.item}' names more than one item (one's id, another's position or text); select it another way from rig proof show`, 409);
   if (!item) throw new JudgmentError("item_missing", "Select one current item from rig proof show");
   if (!["accept", "reject", "withdraw"].includes(input.verdict) || !input.reason?.trim()) throw new JudgmentError("judgment_invalid", "Provide accept, reject or withdraw and the reason for that judgment");
   const evidence = input.evidence?.map(ref => evidenceAt(root, dir, ref)) ?? (input.verdict !== "accept" ? item.judgment?.evidence ?? [] : []);
@@ -315,9 +502,16 @@ export function recordJudgment(missionsRoot: string, input: JudgeInput, actor: s
     if (priorOperation.intent !== intent) throw new JudgmentError("operation_conflict", "Operation identity already records different contents", 409);
     return { judgment: priorOperation, readiness: readSliceReadiness(dir, proofFs, defaultPolicyRead, projectRoot), replayed: true };
   }
-  const latest = receipts.filter(r => r.itemId === item.id).at(-1);
+  const catalog = catalogOf(item), latest = receipts.filter(r => r.itemId === item.id && r.catalog === catalog).at(-1);
   if (input.expectedRevision !== item.revision || input.expectedPrevious !== (latest?.id ?? null)) throw new JudgmentError("revision_conflict", "Item or correction changed; inspect rig proof show and judge the current evidence", 409);
-  const payload = { version: 1 as const, scope: path.relative(root, dir).split(path.sep).join("/"), sequence: receipts.length + 1, operationId, itemId: item.id, itemRevision: item.revision, policyRevision: current.policy.revision, policySource: path.relative(root, current.policy.source), policyEveryJudge: current.policy.everyJudge, previous: latest?.id ?? null, actor, provenance, at: new Date().toISOString(), verdict: input.verdict, reason: input.reason, evidence, subject, intent };
+  // Keep the inferred/inherited hash's named path; receipt refs and retry intent stay canonical.
+  const skipSubjectHash = subject.ref.split("#", 1)[0]!.split(/[\\/]/).includes("..")
+    || (!input.subject && item.judgment !== null && !item.judgment.subjectHash);
+  const subjectHash = skipSubjectHash ? undefined : captureSubject(root, !input.subject && item.judgment?.subjectHash
+    ? { ...subject, ref: item.judgment.subjectHash.ref }
+    : !input.subject && !item.judgment && input.evidence?.length
+      ? { kind: "artifact", ref: namedEvidenceFile(root, dir, parseAddress(input.evidence[0]!).ref) } : subject);
+  const payload = { version: 1 as const, scope: path.relative(root, dir).split(path.sep).join("/"), sequence: receipts.length + 1, operationId, itemId: item.id, itemRevision: item.revision, policyRevision: current.policy.revision, policySource: path.relative(root, current.policy.source), policyEveryJudge: current.policy.everyJudge, ...(catalog ? { catalog } : {}), previous: latest?.id ?? null, actor, provenance, at: new Date().toISOString(), verdict: input.verdict, reason: input.reason, evidence, subject, ...(subjectHash ? { subjectHash } : {}), intent };
   const judgment: Judgment = { ...payload, id: hash(payload) };
   const home = contained(root, path.join(dir, "proof", "judgments"));
   fs.mkdirSync(home, { recursive: true });
