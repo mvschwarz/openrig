@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { readInputBox, readSeatBeforePaste, type InputBoxReading, type SeatReading } from "../src/domain/session-transport.js";
+import { isCodexLiveWorkingFrame, readInputBox, readSeatBeforePaste, type InputBoxReading, type SeatReading } from "../src/domain/session-transport.js";
 
 // Real Claude Code 2.1.296 and Codex 0.160.0 frames (see fixtures/input-box/README.md), plus upstream's own
 // 2.1.289 crops and the Codex 0.160.0 update menu. Frames not captured are one-line edits of a real frame,
@@ -265,6 +265,64 @@ describe("readInputBox: Codex 0.171.0 frames at 80 columns, the status line wrap
   });
 });
 
+// Real Codex 0.177.3 frames from native Windows (fixtures/input-box/codex-0.177.3): the box between two rules, as #5213
+// reported for 0.179. Each shows Codex's session header (`>_ OpenAI Codex (v0.177.3)`) and its update notice
+// (`Update available! 0.177.3 -> 0.179.0`), so each read `unrecognized` while 0.177.3 wasn't a recorded version.
+describe("readInputBox: Codex 0.177.3 frames, the box drawn between two rules (native Windows, psmux)", () => {
+  const frame = (name: string) => read(`codex-0.177.3/${name}.txt`);
+  const staged: Array<[string, TextName]> = [
+    ["staged-short.raw", "short"], ["staged-short.J", "short"],
+    ["staged-envelope.raw", "envelope"], ["staged-envelope.J", "envelope"],
+    ["staged-wrapped.raw", "wrapped"], ["staged-wrapped.J", "wrapped"],
+    ["submit-staged.raw", "submit"], ["submit-staged.J", "submit"],
+  ];
+
+  it.each(staged)("%s holds its own text and reads other for every other text", (name, own) => {
+    for (const text of TEXT_NAMES) {
+      const reading = readInputBox(frame(name), "codex", texts[text]);
+      if (text === own) expect(["exact", "ambiguous"], text).toContain(reading);
+      else expect(reading, text).toBe("other");
+    }
+  });
+
+  it.each(["staged-large-collapsed.raw", "staged-large-collapsed.J"])("%s: the collapsed paste reads hidden", (name) => {
+    for (const text of TEXT_NAMES) expect(readInputBox(frame(name), "codex", texts[text]), text).toBe("hidden");
+  });
+
+  it.each(["idle.raw", "idle.J", "cleared-without-enter.raw", "cleared-without-enter.J"])("%s: empty box", (name) => {
+    expect(readInputBox(frame(name), "codex", texts.short)).toBe("empty");
+  });
+
+  it.each(["after-enter-0.4s.J", "after-enter-1s.J", "after-enter-15s.J"])("%s: the submitted text left the box", (name) => {
+    expect(readInputBox(frame(name), "codex", texts.submit, frame("submit-staged.J"))).toBe("empty");
+  });
+
+  // Edit (no frame shows a queued message): a row between the running turn and the box's opening rule reads as a message
+  // waiting behind the turn. A plain row: a `↳ ` row would read queued on its own (CODEX_PENDING_INPUT_ROW).
+  it("a row between the running turn and the opening rule reads queued", () => {
+    const edited = editLine(frame("after-enter-0.4s.J"), (line) => line.startsWith("• Working"),
+      ["• Working (0s • esc to interrupt)", "  a follow-up drawn behind the turn"]);
+    expect(readInputBox(edited, "codex", texts.short)).toBe("queued");
+  });
+
+  it("a running turn above the opening rule reads as live working", () => {
+    expect(isCodexLiveWorkingFrame(frame("after-enter-0.4s.J"))).toBe(true);
+  });
+
+  // Edit: a live OpenRig seat on the same Codex drew no hint row under the status line (seen on 2026-12-18 with a
+  // collapsed paste in the box; see the 0.177.3 README).
+  it("a staged box with no hint row under the status line", () => {
+    const noHint = frame("staged-short.raw").split("\n").filter((line) => !line.includes("f2 to view")).join("\n");
+    expect(readInputBox(noHint, "codex", texts.short)).toBe("exact");
+  });
+
+  it("another 0.177 patch is still another version", () => {
+    const header = (name: string) => editLine(frame(name), (line) => line.includes(">_ OpenAI Codex"), "  >_ OpenAI Codex (v0.177.4)");
+    expect(readInputBox(header("staged-short.J"), "codex", texts.short)).toBe("unrecognized");
+    expect(readSeatBeforePaste(header("after-enter-15s.J"), "codex")).toBe("unknown");
+  });
+});
+
 describe("readInputBox: upstream Claude 2.1.289 crops", () => {
   it.each([
     ["empty-paste-hint-effort", "empty"], ["empty-paste-hint", "empty"],
@@ -359,6 +417,8 @@ describe("readSeatBeforePaste: verified needs a seat proven idle before the past
       ["Codex hint row with a warning, fresh session", "codex", codex("idle")],
       ["Codex fresh session after a paste cleared with C-c", "codex", codex("cleared-without-enter.J")],
       ["Codex finished turn: the completion row above the box", "codex", codex("after-enter-15s.J")],
+      ["Codex 0.177.3 finished turn: the completion row above the box's opening rule", "codex",
+        read("codex-0.177.3/after-enter-15s.J.txt")],
     ] as const)("%s: idle", (_entry, runtime, frame) => {
       expect(readSeatBeforePaste(frame, runtime)).toBe("idle");
     });

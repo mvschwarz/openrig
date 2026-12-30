@@ -2,7 +2,7 @@
 // Views over Core's items, read only: nothing here writes to Core or to Studio's store. Every read is headerless (no sender), so a
 // Studio read never counts as an agent checking in.
 import { missionScopes, sliceScopeKept, forgetScopes, runOf, notInSlice } from "./lib/scope-read.mjs";
-import { readExecution } from "./lib/exec-view.mjs";
+import { readExecutionResult } from "./lib/exec-view.mjs";
 import { requestContext, normalize, classify, personAddress } from "./lib/context.mjs";
 import { recordedViaSlack, slackReplyStep, slackPosted } from "./lib/items.mjs";   // also Work's list rows (closersFor)
 import { waiting, homeOf } from "./needs.mjs";
@@ -16,6 +16,7 @@ export const LATEST_READ = 12;
 /** What a link to one of OpenRig's own checks says. */
 export const OWN_CHECK_WHY = "This is one of OpenRig's own checks on the team's work, so it isn't shown as an item.";
 import { blockerOf, isOwnerHold } from "../../web/places/work/blocker.mjs";
+import { proofChanged } from "../../web/places/work/proof-changed.mjs";
 import { HOST_ID } from "./machinefiles.mjs";
 import fs, { machineBase, machinePathOf, setMachineReads, machinesUnread, noteMachineRead, machineDown, KEEP_MS, forgetReads, throttle, listingSig } from "./lib/hostfs.mjs";   // this machine's disk, or a paired machine's shared folder through home's Core (read only)
 import nodePath from "node:path";
@@ -181,17 +182,29 @@ export async function projectFolders(base) {
 // Core's project catalog (/api/scopes/projects): each registered project's root, read at most every CATALOG_MS, its last good list kept
 // when a read fails. A Studio with Files roots of its own reads its own Core's; a fleet primary reads paired machines' folders instead.
 export const CATALOG_MS = 30_000, CATALOG_MAX = 200;
-const catalog = { at: 0, roots: /** @type {string[]} */ ([]), entries: /** @type {{ id: string, aliases: string[], rigs: string[] }[]} */ ([]),
-  flight: /** @type {Promise<void> | null} */ (null) };
+const catalog = { at: 0, roots: /** @type {string[]} */ ([]),
+  /** Each project's id, aliases and the rigs Core associates with it; rigsUnread when Core listed the project but couldn't read that
+   *  association (its rigs null, with rigsError). */
+  entries: /** @type {{ id: string, aliases: string[], rigs: string[], rigsUnread?: true }[]} */ ([]),
+  /** Core has answered a read with a project list, so entries is what Core listed rather than nothing yet. */
+  read: false,
+  /** Core listed more projects than entries keeps (CATALOG_MAX), so a project missing from entries may still be Core's. */
+  cut: false, flight: /** @type {Promise<void> | null} */ (null) };
 /** @param {any} daemon @param {number} [now] */
 export async function readCatalog(daemon, now = Date.now()) {
   if (now - catalog.at < CATALOG_MS) return;
   return (catalog.flight ??= (async () => {
     const r = await Promise.resolve(daemon("/api/scopes/projects")).catch(() => null);
+    // Core answered with its project list: what it listed (or that it listed nothing) is known. A read that failed, or an answer
+    // with no list Studio can read, leaves the Operator unchecked (operatorNodeOf) until a good read.
     if (r?.status === 200 && Array.isArray(r.body?.projects)) {
       catalog.roots = [...new Set(r.body.projects.map((x) => (typeof x?.root === "string" && nodePath.isAbsolute(x.root) && !x.root.includes("\0") ? nodePath.resolve(x.root) : null)).filter(Boolean))].slice(0, CATALOG_MAX);
       const strs = (/** @type {unknown} */ a) => (Array.isArray(a) ? a.filter((v) => typeof v === "string" && v) : []);
-      catalog.entries = r.body.projects.filter((x) => typeof x?.id === "string" && x.id).slice(0, CATALOG_MAX).map((x) => ({ id: x.id, aliases: strs(x.aliases), rigs: strs(x.rigs) }));
+      const listed = r.body.projects.filter((x) => typeof x?.id === "string" && x.id);
+      catalog.entries = listed.slice(0, CATALOG_MAX)
+        .map((x) => ({ id: x.id, aliases: strs(x.aliases), rigs: strs(x.rigs), ...(x.rigs === null || typeof x.rigsError === "string" ? { rigsUnread: /** @type {true} */ (true) } : {}) }));
+      catalog.cut = listed.length > CATALOG_MAX;
+      catalog.read = true;
     }
     catalog.at = now;   // a failed read waits CATALOG_MS too (its last good list stands), never one retry per Work read
   })().finally(() => { catalog.flight = null; }));
@@ -199,7 +212,76 @@ export async function readCatalog(daemon, now = Date.now()) {
 /** Core's catalog entries as last read (id, aliases, the rigs Core associates with each), for the library's Operator. One read for both. */
 export const catalogEntries = () => catalog.entries;
 /** Tests: forget the catalog. */
-export const forgetCatalog = () => { catalog.at = 0; catalog.roots = []; catalog.entries = []; catalog.flight = null; };
+export const forgetCatalog = () => { catalog.at = 0; catalog.roots = []; catalog.entries = []; catalog.read = false; catalog.cut = false; catalog.flight = null; };
+
+/** The library's filer: the kernel's Operator (its pod operator, member agent). The person's library lists the kernel under rigs. */
+export const OPERATOR = "operator.agent";
+const OPERATOR_SEAT = /^[^\s@]{1,120}@[^\s@]{1,120}$/;
+/** The library's Operator, as Core's node list gives it: the one `operator.agent` seat of the rig Core's workspace catalog associates
+ *  with the library's project (the kernel). null when Core names no rig for it, or not exactly one such seat; `{ unread: true }` when
+ *  Core's catalog (with no earlier good copy), the project's rig association, its rig list or one of those rigs' node lists couldn't be
+ *  read, or the project has more rigs than one read checks, or isn't among the first CATALOG_MAX of a longer catalog, so whether
+ *  there is one isn't known.
+ *  `skipUnread` is a correction's lookup, as corrections found the Operator before Work's status did: a rig whose node list can't
+ *  be read is passed over, and the one Operator among the rigs that were read is the answer; it's unchecked only when none could
+ *  be read, and a project past a cut catalog is null. Work's own status never skips one, so it doesn't say down or reading from a partial read.
+ *  @param {(p: string) => Promise<any>} get @param {string} project @param {{ skipUnread?: boolean }} [opts] */
+export async function operatorNodeOf(get, project, { skipUnread = false } = {}) {
+  // Core's catalog through Work's own read of it (readCatalog: at most every CATALOG_MS, its last good list kept), never a second one.
+  await readCatalog(get);
+  if (!catalog.read) return { unread: true };
+  const list = catalogEntries();
+  const entry = list.find((x) => x.id === project) ?? list.find((x) => x.aliases.includes(project));
+  // Work's status: a project missing from a list cut at CATALOG_MAX may be one Core listed further on, so unchecked, never "no Operator".
+  // A correction keeps its earlier answer there (none found), since trying again wouldn't find it either.
+  if (!entry && catalog.cut && !skipUnread) return { unread: true };
+  if (entry?.rigsUnread) return { unread: true };
+  const rigs = Array.isArray(entry?.rigs) ? entry.rigs.filter((r) => typeof r === "string" && r) : [];
+  if (!rigs.length) return null;
+  const ps = await Promise.resolve(get("/api/ps")).catch(() => null);
+  if (ps?.status !== 200 || !Array.isArray(ps.body)) return { unread: true };
+  // The project's own rigs from Core's whole list (it isn't capped, and a rig can sit anywhere in it), at most 50 node lists a read.
+  const own = ps.body.filter((r) => r && !r.isArchived && typeof r.rigId === "string" && rigs.includes(r.rigName ?? r.name));
+  if (own.length > 50 && !skipUnread) return { unread: true };
+  const seats = new Map();
+  let read = 0;
+  for (const r of own.slice(0, 50)) {
+    const n = await Promise.resolve(get(`/api/rigs/${encodeURIComponent(r.rigId)}/nodes`)).catch(() => null);
+    const nodes = n?.status === 200 && Array.isArray(n.body) ? n.body : n?.status === 200 && Array.isArray(n.body?.nodes) ? n.body.nodes : null;
+    if (!nodes) { if (skipUnread) continue; return { unread: true }; }
+    read += 1;
+    for (const x of nodes) {
+      const lid = typeof x?.logicalId === "string" ? x.logicalId : "", seat = x?.canonicalSessionName;
+      if (lid === OPERATOR && (!x.nodeKind || x.nodeKind === "agent") && typeof seat === "string" && OPERATOR_SEAT.test(seat) && !seats.has(seat)) seats.set(seat, x);
+    }
+  }
+  if (own.length > 0 && read === 0) return { unread: true };
+  return seats.size === 1 ? [...seats.values()][0] : null;
+}
+
+/** Why the Operator is down, from its node: the failed start's stage and error as Core recorded them for this start (startupError, never
+ *  latestError, which can be an earlier start's), on one line, or null when none was recorded. @param {any} node */
+function downWhy(node) {
+  const line = (/** @type {unknown} */ s) => (typeof s === "string" ? s.replace(/\s+/g, " ").trim() : "");
+  const error = line(node?.startupError), stage = line(node?.latestErrorStage).replace(/_/g, " ");
+  if (!error) return null;
+  const why = stage ? `${stage}: ${error}` : error;
+  return why.length > 240 ? `${why.slice(0, 239)}…` : why;
+}
+
+/** A start that failed or ended needing attention leaves the Operator down. */
+const DOWN_STARTS = new Set(["attention_required", "failed"]);
+/** A library whose Operator's newest start failed or ended needing attention (Core's recorded startup status) says its Operator is down,
+ *  with the recorded reason (status.down), so Work never says it's reading while nothing is. When Core couldn't be read, it says Studio
+ *  couldn't check (status.operatorUnread), never down or reading. A library whose Operator Core doesn't name changes nothing.
+ *  @param {any} daemon @param {any} library libraryOf's, or null @param {string} project */
+export async function withOperatorDown(daemon, library, project) {
+  if (!library) return library;
+  const node = await operatorNodeOf(daemon, project).catch(() => ({ unread: true }));
+  if (node?.unread === true) return { ...library, status: { ...library.status, operatorUnread: true } };
+  if (!DOWN_STARTS.has(node?.storedStartupStatus ?? node?.startupStatus)) return library;
+  return { ...library, status: { ...library.status, down: { why: downWhy(node) } } };
+}
 
 /** Where a mission's folder is: <root>/missions/<m>, <root>/<m> (a root that is a missions folder), or <project>/missions/<m> in a
  *  project folder (projectFolders: <root>/<project> or <root>/projects/<project>). */
@@ -730,6 +812,8 @@ export async function sharedStuck(args) {
 export const WORK_STUCK_WAIT_MS = 15_000;
 /** Said where the shared read couldn't answer: stuck isn't known, never "nothing's stuck" (the services' words). */
 export const STUCK_UNKNOWN = "Studio couldn't check whether open items are past their pickup deadline, so some stuck items may not be marked.";
+/** A mission whose execution view this machine's Core couldn't give just now (the read failed or was refused). */
+export const EXECUTION_UNREAD = "This mission's diagram couldn't be read just now. Reload the page to check again.";
 const judgedAsIs = { of: (/** @type {any} */ row) => stuckOf(row), known: true };
 /** A service's (or area's) health from its items: open count, the oldest open item's creation, what needs you, what's stuck, and the newest
  *  item (rough edge 2: the newest ROW's time, summary and state, not its newest transition). */
@@ -813,8 +897,10 @@ async function planOf(c, daemon, roots, { mission, slice, project, dir = null, c
   const parent = nodePath.dirname(mdir.real);
   const projectDir = nodePath.basename(parent) === "missions" ? nodePath.dirname(parent) : parent;
   const projectId = found.projectUnverified ? null : metadataId((await readText(roots, nodePath.join(projectDir, "project.yaml"))).text, "openrig.project/v0alpha1");
-  // A library's mission or thread page carries its progress and projects (the project list reads it once for all its missions).
-  const library = !listOnly && projectId ? await withChatsOffer(daemon, await libraryOf(roots, projectDir)) : null;
+  // A library's mission or thread page carries its progress and projects (the project list reads it once for all its missions), and
+  // whether its Operator is down (only for this machine's library: a paired machine's Operator isn't in this Core's catalog).
+  const shown = !listOnly && projectId ? await withChatsOffer(daemon, await libraryOf(roots, projectDir)) : null;
+  const library = onMachine ? shown : await withOperatorDown(daemon, shown, projectId);
   const aliases = [...new Set([nodePath.basename(mdir.real), ...(missionId ? [missionId] : [])])];
   const queries = aliases.map((m) => queryFor({ mission: m }, c));
   const collections = await Promise.all(queries.map((q) => (onMachine ? listKept(daemon, q, onMachine) : list(daemon, q))));
@@ -1064,13 +1150,19 @@ async function planOf(c, daemon, roots, { mission, slice, project, dir = null, c
     // so nothing says "No one on this" or names an owner from an empty list (a cold load painted
     // every slice Paused while its work was unread). The page says the work couldn't be read instead (itemsWhy).
     x.run = items === null ? null : runOf(items.filter((i) => (i.slices ?? []).some((k) => keys.has(k))),
-      { proven: sc ? sc.total > 0 && sc.paired === sc.total : x.total > 0 && x.proven === x.total, started: sc ? (sc.dropped ?? sc.paired) > 0 : (x.proven ?? 0) > 0, anySeat: !!onMachine });
+      // Never proven while a changed promise's proof may not apply (Studio's own reading), whatever Core pairs.
+      { proven: !proofChanged(x) && (sc ? sc.total > 0 && sc.paired === sc.total : x.total > 0 && x.proven === x.total), started: sc ? (sc.dropped ?? sc.paired) > 0 : (x.proven ?? 0) > 0, anySeat: !!onMachine });
     if (items === null) x.runUnknown = true;
   }
   // How the work runs: Core's execution view for this mission (the TUI's projection), on the mission's own page only.
-  const execution = isService || listOnly || slice ? null : await readExecution(daemon, { project: projectId ?? project, mission: nodePath.basename(mdir.real) });
-  // The diagram from a paired machine whose Core doesn't relay the execution view: said, never an empty space where it would be.
-  const executionWhy = !execution && onMachine && !isService && !listOnly && !slice ? `This mission's diagram is on ${machineNames.get(onMachine) ?? onMachine} and can't be shown here yet.` : null;
+  const exec = isService || listOnly || slice ? null : await readExecutionResult(daemon, { project: projectId ?? project, mission: nodePath.basename(mdir.real) });
+  const execution = exec?.view ?? null;
+  // The diagram from a paired machine whose Core doesn't relay the execution view, or one this machine's Core couldn't give: said, never an
+  // empty space where it would be, and never read as a mission not started (missionUnstarted). Core answering with nothing recorded is
+  // neither: no notice.
+  const executionWhy = execution || isService || listOnly || slice ? null
+    : onMachine ? `This mission's diagram is on ${machineNames.get(onMachine) ?? onMachine} and can't be shown here yet.`
+    : exec?.failed ? EXECUTION_UNREAD : null;
   const wsOut = { ...(execution ? { execution } : {}), ...(executionWhy ? { executionWhy } : {}), ...(ms?.tour ? { tour: true } : {}), workshape: ws.workshape, ...(ws.source ? { workshapeSource: ws.source } : {}), ...(ws.conflict ? { workshapeConflict: true } : {}), ...(service ? { service } : {}) };
   if (slice) {
     const s = out.find((x) => x.key === picked.key);
@@ -1158,6 +1250,8 @@ async function projectMissions(c, daemon, roots, project) {
       // Its stuck count couldn't be checked in full (the shared read failed): said with the counts, wherever they're shown.
       ...(plan.stuckWhy ? { stuckWhy: plan.stuckWhy } : {}),
       slices: (plan.slices ?? []).map((x) => ({ key: x.key, id: x.id ?? null, aliases: x.aliases ?? [], title: x.title ?? x.key, stage: x.stage ?? null, ...(x.unlabelled ? { unlabelled: x.unlabelled } : {}),
+        // The changed-proof mark, so the overview and the board read Changed as the mission page does, even where the slice's work read failed.
+        ...(proofChanged(x) ? { changedProof: true } : {}),
         ...(x.scope ? { scope: x.scope } : {}), ...(x.run ? { run: { owner: x.run.owner, open: x.run.open, needsYou: x.run.needsYou, stuck: x.run.stuck, noOne: x.run.noOne, ...(x.run.awaitingProof ? { awaitingProof: true } : {}), last: x.run.last?.at ?? null, ...(x.run.since ? { since: x.run.since } : {}), ...runNext(x.run) } } : {}),
         ...(x.runUnknown ? { runUnknown: true } : {}),
         // The step board's two gate facts (plan.mjs sliceStep: In review, In QA), so a read of every mission places each slice (Live's structure).
@@ -1170,7 +1264,9 @@ async function projectMissions(c, daemon, roots, project) {
   let next = 0;
   await Promise.all(Array.from({ length: Math.min(MISSION_READS, names.length) }, async () => { while (next < names.length) { const i = next++; got[i] = await one(names[i]); } }));
   const out = got.filter(Boolean);
-  const library = await withChatsOffer(daemon, await libraryOf(roots, dirs[0].real));
+  const shown = await withChatsOffer(daemon, await libraryOf(roots, dirs[0].real));
+  // Whether its Operator is down: only for this machine's library (a paired machine's Operator isn't in this Core's catalog).
+  const library = machinePathOf(dirs[0].real) ? shown : await withOperatorDown(daemon, shown, project);
   return { ok: true, project, title: dirs[0].title, missions: out, ...(library ? { library } : {}) };
 }
 

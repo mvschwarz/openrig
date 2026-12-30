@@ -12,10 +12,10 @@ test('the count comes from each slice\'s own records when Core\'s execution view
   assert.equal(p.line,'1 Done · 2 Building · 1 In review');
   assert.equal(PROGRESS_WORDS.done(1,4),'1 of 4 done');});
 
-test('Core\'s execution view wins when the host read it (the TUI\'s own numbers and words)',()=>{
+test('Core\'s execution view wins when the host read it (its numbers, in the mission page\'s plain words)',()=>{
   const p=missionProgress(rel([slice('a','done'),slice('b','build')],{execution:{complete:3,total:5,working:1,waiting:0,proofUnknown:1,open:true,now:[],waves:[]}}));
   assert.deepEqual({done:p.done,total:p.total,known:p.known},{done:3,total:5,known:true});
-  assert.equal(p.line,'3/5 outcomes complete · 1 working · 1 proof unknown');});
+  assert.equal(p.line,'3 of 5 slices done · 1 working');});
 test('an execution view without a number of done isn\'t drawn as a bar (no NaN): the slices\' own records count instead',()=>{
   const p=missionProgress(rel([slice('a','done'),slice('b','build')],{execution:{total:5,working:1,open:true,now:[],waves:[]}}));
   assert.deepEqual({done:p.done,total:p.total,known:p.known},{done:1,total:2,known:true});});

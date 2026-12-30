@@ -9,7 +9,7 @@ import { emitCrossHostError, emitRemoteHttpFailure } from "../cross-host-cli-hel
 import { requestMayHaveArrived, runRemoteHttpOp } from "../remote-host-ops.js";
 import { resolveContextRef, walkSizedWarning } from "../context-resolve.js";
 import { resolveSenderSession, SENDER_FALLBACK } from "../sender-identity.js";
-import { heldSuffix, refuseEmptyMessage } from "./send.js";
+import { anyHeld, heldSuffix, refuseEmptyMessage } from "./send.js";
 import { readMessageFile, TEXT_FILE_HELP } from "../prose-input.js";
 
 /**
@@ -68,6 +68,13 @@ topology and its per-target results print verbatim — a partial fan-out exits
 non-zero exactly as a local one does. The positional is message text (never
 parsed as a target), so broadcast takes --host or the persisted host
 selection, not the agent@rig@host sugar.
+
+A held recipient ("retained, not delivered"; rig seat held-messages lists it)
+makes the broadcast exit 1, as a failed one does. The summary counts it as
+held, not delivered ("1/3 delivered, 1 held"), and the other recipients'
+sends stand. A nonzero exit is not blanket permission to resend: a lost
+response may have delivered, and a retained draft-only attempt may still have
+recovery pending. Inspect the recorded outcome before deciding what to do.
 
 The daemon answers once it has tried every recipient. If this command stops
 waiting first, the daemon keeps going through the recipients (an older daemon
@@ -175,8 +182,8 @@ broadcast can duplicate the message.`)
 
       if (opts.json) {
         console.log(JSON.stringify(res.data));
-        const results = ((res.data as Record<string, unknown>)["results"] as Array<{ ok: boolean }> | undefined) ?? [];
-        if (res.status >= 400 || (res.data["indeterminateNative"] as number) > 0 || results.some((r) => !r.ok)) process.exitCode = 1;
+        const results = ((res.data as Record<string, unknown>)["results"] as Array<{ ok: boolean; outcome?: string }> | undefined) ?? [];
+        if (res.status >= 400 || (res.data["indeterminateNative"] as number) > 0 || results.some((r) => !r.ok) || anyHeld(results)) process.exitCode = 1;
         return;
       }
 
@@ -252,8 +259,8 @@ async function runCrossHostBroadcast(
       result,
       ...(hint ? { hint } : {}),
     }));
-    const results = ((result.data as Record<string, unknown> | undefined)?.["results"] as Array<{ ok: boolean }> | undefined) ?? [];
-    if (!result.ok || ((result.data as Record<string, unknown> | undefined)?.["indeterminateNative"] as number) > 0 || results.some((r) => !r.ok)) process.exitCode = 1;
+    const results = ((result.data as Record<string, unknown> | undefined)?.["results"] as Array<{ ok: boolean; outcome?: string }> | undefined) ?? [];
+    if (!result.ok || ((result.data as Record<string, unknown> | undefined)?.["indeterminateNative"] as number) > 0 || results.some((r) => !r.ok) || anyHeld(results)) process.exitCode = 1;
     return;
   }
 
@@ -337,7 +344,8 @@ function renderBroadcastResults(data: Record<string, unknown>): void {
     console.log(`Advisory: ${advisory}`);
   }
 
-  if ((data["failed"] as number) > 0 || (data["indeterminateNative"] as number) > 0 || results.some((r) => !r.ok)) {
+  // A held recipient wasn't delivered either: it exits 1 too, counted as held, not as failed.
+  if ((data["failed"] as number) > 0 || (data["indeterminateNative"] as number) > 0 || results.some((r) => !r.ok) || anyHeld(results)) {
     process.exitCode = 1;
   }
 }

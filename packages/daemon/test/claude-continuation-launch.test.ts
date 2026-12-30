@@ -37,6 +37,22 @@ it("an unavailable capture uses generated arguments without a new hold", () => {
 });
 
 describe.skipIf(!["linux", "darwin"].includes(process.platform))("native launch capture, owned scratch process only", () => {
+  it.each([undefined, "0", "1"])("captures only OpenRig opt-out provenance from the owned process (%s)", async marker => {
+    const child = spawn(process.execPath, ["-e", 'console.log("ready");setInterval(()=>{},1000)', "--", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}'], {
+      env: { PATH: process.env.PATH!, HOME: "/fixture", SYNTHETIC_UNRELATED: "must-not-be-carried",
+        ...(marker === undefined ? {} : { OPENRIG_CLAUDE_MCP_OPTOUT: marker }) }, stdio: ["ignore", "pipe", "ignore"],
+    });
+    try {
+      await once(child.stdout!, "data");
+      const fakeHelp = "  --settings <file>  Settings\n  --resume [id]  Resume\n  --strict-mcp-config  Strict\n  --mcp-config <configs...>  MCP";
+      const kept = await captureClaudeContinuation(child.pid!, "/bin/echo", undefined, fakeHelp);
+      expect(kept.args).toEqual(["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']);
+      expect(kept.openrigMcpOptOut).toBe(marker === "1" ? true : undefined);
+      expect(JSON.stringify(kept)).not.toContain("must-not-be-carried");
+      expect(kept).not.toHaveProperty("env");
+    } finally { child.kill("SIGTERM"); await once(child, "close"); }
+  });
+
   it("reads exact argv/config/environment and excludes old auth from the continuation", async () => {
     const child = spawn(process.execPath, ["-e", 'console.log("ready");setInterval(()=>{},1000)', "a b", "Ω"], {
       env: { PATH: process.env.PATH!, HOME: "/tmp", CLAUDE_CONFIG_DIR: "/custom config", CUSTOM_SETTING: "a=b\nΩ", NPM_TOKEN: "synthetic-unrelated-secret-2853", CLAUDE_CODE_OAUTH_TOKEN: "synthetic-old-token" }, stdio: ["ignore", "pipe", "ignore"],

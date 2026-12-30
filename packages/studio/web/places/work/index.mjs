@@ -6,7 +6,7 @@
 // draw into the same element updates only what changed (the sidebar redraws as each read answers).
 import { liveClient, aboutItem } from "../../live.mjs";
 import { liveMain } from "./live.mjs";
-import { runLevel, missionAt, missionRowAt, notYetTpl, liveParams, setLiveParams, viewOf, piecesTpl, piecesOf, rowsTpl, boardTpl, diagramTpl, feedTpl, feedRows, latestOf, workspaceTpl, besideTpl, splitOf, onHold, agentsTpl, LW_WORDS, setPlaces, viewsOf, shownView, stepsRecorded } from "./live-work.mjs";   // Calm and Live: one page per level
+import { runLevel, isLive, newest, missionAt, missionRowAt, notYetTpl, liveParams, setLiveParams, viewOf, piecesTpl, piecesOf, rowsTpl, boardTpl, diagramTpl, feedTpl, feedRows, latestOf, workspaceTpl, besideTpl, splitOf, onHold, agentsTpl, LW_WORDS, setPlaces, viewsOf, shownView, stepsRecorded } from "./live-work.mjs";   // Calm and Live: one page per level
 import { SIDEBAR_KINDS, sidebarPeek } from "./live-sidebar.mjs";   // Live's readings in the drawer: a slice and an agent
 import { lastUpdated } from "../../shell/times.mjs";
 import { html, nothing, render, trusted, mount, appIcon, live } from "../../shell/tpl.mjs";
@@ -338,9 +338,18 @@ function missionLevel(el, r, d, plan, ctx, signal, planQ) {
     missionMain(sp.work, r, d, shown, ctx, signal);
     if (sp.side) render(html`<h3 class="h3s">${LW_WORDS.latest}</h3>${feedTpl({ rows: feedRows(one, r.project ?? ""), latest: latestOf(o.steps, o.now), live: true, ctx, project: r.project ?? "", key: body, now: o.now, compact: true, r, within: one })}`, sp.side);
   };
-  const head = { at: 2, project: r.project ?? m.project ?? "", mission: m.id, missionTitle: m.title ?? m.id, views: viewsOf(r, stepsRecorded([{ slices: plan.slices }])) };
-  return runLevel(el, { r, ctx, signal, head, paint, scope: () => new Set(names), missions: () => [{ id: m.id, recordedId: m.recordedId, project: r.project ?? m.project ?? "", slices: cur.slices }],
-    reread: async () => { const p = await ctx.api(`/api/places/work/plan?${new URLSearchParams(planQ)}`, { fresh: true }).catch(() => null); if (p?.ok && last) { cur = p; paint(last.body, last.o); } } });
+  const headOf = (/** @type {any} */ p) => ({ missionTitle: p.mission?.title ?? m.id, views: viewsOf(r, stepsRecorded([{ slices: p.slices }])) });
+  const head = { at: 2, project: r.project ?? m.project ?? "", mission: m.id, ...headOf(plan) };
+  // Live isn't redrawn by the shell (it keeps the feed's scroll): after the instant draw from the page cache, the plan (it carries the
+  // mission's items) is read fresh once and with each reread, and painted in place with the heading and views it gives, unless a later
+  // read was painted already.
+  const freshPlan = newest(signal);
+  let drawTop = () => {};
+  const reread = () => freshPlan(() => ctx.api(`/api/places/work/plan?${new URLSearchParams(planQ)}`, { signal, fresh: true }).then((/** @type {any} */ p) => (p?.ok ? p : null)),
+    (p) => { cur = p; Object.assign(head, headOf(p)); if (last) paint(last.body, last.o); drawTop(); });
+  const run = runLevel(el, { r, ctx, signal, head, paint, scope: () => new Set(names), missions: () => [{ id: m.id, recordedId: m.recordedId, project: r.project ?? m.project ?? "", slices: cur.slices }], reread, onTop: (f) => { drawTop = f; } });
+  if (isLive(r)) void reread();
+  return run;
 }
 function missionMain(el, r, d, plan, ctx, signal) {
   const m = plan.mission, scope = JSON.stringify([r.project ?? "", r.mission]), asItems = itemsView.has(scope);
@@ -506,7 +515,7 @@ async function sentMain(el, ctx, signal, fresh = false) {
   }
   const rows = s.sent;
   const row = (q) => {
-    const name = netName({ name: q.agentName }) || q.agentName || "a network agent";
+    const name = netName({ name: q.agentName, address: q.agentAddress }) || q.agentName || "a network agent";
     const title = q.summary ? (q.summaryTruncated === true ? clipAtWord(q.summary) : q.summary) : `Message to ${name}${q.at && when(q.at) !== "not stated" ? " · " + when(q.at) : ""}`;
     const href = q.agentId ? ctx.href({ agent: "net:" + q.agentId, tab: "conv", ref: q.id }) : "";
     const link = href ? html`<a href="${href}"><b style="font-weight:500">${title}</b></a>` : html`<b style="font-weight:500">${title}</b>`;
@@ -632,7 +641,7 @@ export const placeKey = (f, up = 0) => {
 };
 // The rows the person opened or closed, kept per workspace in THIS browser (localStorage, as Agents keeps its tree), else the tab's store,
 // and this page's memory so a redraw keeps a choice when storage is off. Every read and write may throw; the tree draws without them.
-const treeOpenKey = (/** @type {any} */ ctx) => `studio:${ctx?.workspace || "-"}:work:tree.open`;
+const treeOpenKey = (/** @type {any} */ ctx) => `studio:${(ctx?.workspaceKey ?? ctx?.workspace) || "-"}:work:tree.open`;
 const openMem = new Map();
 const asMap = (/** @type {unknown} */ o) => (o && typeof o === "object" && !Array.isArray(o) ? /** @type {Record<string, boolean>} */ (o) : null);
 /** @param {any} ctx @returns {Record<string, boolean>} */
@@ -1075,8 +1084,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const ts = opening && !fleet ? trustSlot(el) : null;
     let latestTpl = /** @type {any} */ (nothing);
     if (opening) styles("/places/home/home.css");   // the shared places' sheet: Latest's rows and the trust chart
-    const [d, plan] = await Promise.all([ctx.api(`/api/places/work/list?${new URLSearchParams({ ...parents, [k]: r[k], ...(r.window ? { window: r.window } : {}) })}`),
+    const listUrl = `/api/places/work/list?${new URLSearchParams({ ...parents, [k]: r[k], ...(r.window ? { window: r.window } : {}) })}`;
+    const [d0, plan] = await Promise.all([ctx.api(listUrl),
       planQ ? (k === "project" && r.project ? askMissions(ctx, String(r.project), {}, { signal }) : ctx.api(`/api/places/work/plan?${new URLSearchParams(planQ)}`)).catch(() => null) : null]); if (signal.aborted) return;
+    let d = d0;   // Live replaces it in place with a fresh read (liveFresh below)
     // A person's library (its project folder keeps SOURCES.md's status): the library, a project in it, or a thread, with their cited lines.
     if (plan?.ok && (plan.library || plan.mission?.library) && planQ)
       followLibrary(`/api/places/work/plan?${new URLSearchParams(planQ)}`, plan, ctx, signal);
@@ -1116,16 +1127,18 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const kind = { view: "View", stream: "Workstream", project: "", mission: "Mission", slice: "Slice", agent: "Agent" }[k];
     if (d.ok === false) { draw(el, html`<div class="v2-page wk-page"><div class="v2-headtext">${k !== "view" && kind ? html`<p class="v2-kicker">${kind}</p>` : ""}<h1 class="v2-title">${title}</h1></div><p class="v2-none">${d.why}</p></div>`); return; }
     const sub = k === "slice" ? "Slice · a shared space for this piece of work" : k === "stream" ? "A theme across missions" : "";
-    const notes = [d.why, d.bounded && !d.window && "Showing the newest 2,000 items.", d.unreadable && `${d.unreadable} item${d.unreadable === 1 ? "" : "s"} couldn't be read.`, ...(d.notices ?? [])].filter(Boolean);
-    // Why the map or plan isn't shown is said too; the ordinary work table still follows.
-    if (plan && plan.ok === false && plan.why && k !== "project") notes.push(plan.why);   // the project page says its own (projectMissionsHtml)
-    if (plan?.ok === false && plan.anomaly) notes.push(`Ask ${ctx.lead ? ctx.lead.split("@")[0] : "your lead"} to fix the slice's records.`);
+    // The list's notes come from the list drawn (Live replaces it with a fresh read); why the map or plan isn't shown is said too, and the
+    // ordinary work table still follows.
+    const planNotes = [];
+    if (plan && plan.ok === false && plan.why && k !== "project") planNotes.push(plan.why);   // the project page says its own (projectMissionsHtml)
+    if (plan?.ok === false && plan.anomaly) planNotes.push(`Ask ${ctx.lead ? ctx.lead.split("@")[0] : "your lead"} to fix the slice's records.`);
+    const notesOf = () => [d.why, d.bounded && !d.window && "Showing the newest 2,000 items.", d.unreadable && `${d.unreadable} item${d.unreadable === 1 ? "" : "s"} couldn't be read.`, ...(d.notices ?? []), ...planNotes].filter(Boolean);
     const first = k === "slice" ? d.items[0] : null;
     // The title and its summary with the Order select, the chips with live counts, the "waiting at a prompt"
     // notice, then the kit's table. The chip and the find narrow the list on the page; the order is this tab's (view.mjs ORDER).
     styles("/places/work/work-v2.css");
     const roster = await rosterRead; if (signal.aborted) return;
-    const items = d.items ?? [], agents = agentsOf(roster), me = String(/** @type {any} */ (ctx.me)?.name ?? ""), key = JSON.stringify(r);
+    let items = d.items ?? [], agents = agentsOf(roster); const me = String(/** @type {any} */ (ctx.me)?.name ?? ""), key = JSON.stringify(r);
     // With other machines paired, an empty list draws no "Nothing in flight" (nor Latest's empty line) that would read as the fleet's.
     // An empty In flight says where conversations live and what shows up here; the lead tracks real work.
     const empty = fleet ? "" : k === "view" && r.view === "in-flight" ? IN_FLIGHT_EMPTY : "Nothing here.";
@@ -1143,7 +1156,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         html`<div class="v2-head wk-head"><div class="v2-headtext">${k !== "view" && (kind || sub) ? html`<p class="v2-kicker">${[kind, sub].filter(Boolean).join(" · ")}</p>` : ""}<h1 class="v2-title">${title}</h1>${
           items.length ? html`<p class="wk-sum" data-work-summary>${summaryWords(m)}</p>` : ""}</div>${order("wk-desk")}</div>${k === "project" && lwP ? html`<div data-lw-under></div>` : ""}`,
         html`<div class="v2-phone-only or-searchbar wk-findp">${findField(ctx)}${order("wk-phoneorder")}</div>`,
-        notes.map((t) => html`<p class="v2-none wk-note" role="note">${t}</p>`),
+        notesOf().map((t) => html`<p class="v2-none wk-note" role="note">${t}</p>`),
         plan?.candidates?.length ? html`<ul class="outl">${plan.candidates.map((c) => html`<li><a class="lnk" href="${ctx.href({ work: { mission: c.mission, slice: c.slice, ...(c.folder ? { folder: true } : {}), ...(c.project ? { project: c.project } : {}) } })}">${c.path}</a></li>`)}</ul>` : "",
         k === "project" ? projectMissionsHtml(then, r.project, ctx, lwP ? { ...lwP, r, views: projectViews, key: lwKey, more: () => lwMore, onMore: () => { lwMore = !lwMore; drawList(); } } : null) : "",
         items.length ? chipsTpl(m, onShow) : "",
@@ -1162,11 +1175,26 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (more) more.onclick = () => ctx.go(ctx.href({ work: { ...r, window: more.dataset.window } }));
     };
     // A project, Calm or Live (live-work.mjs): its missions as Rows (or the Diagram, By agent), the level line and switches on top.
-    const projectViews = viewsOf(r, stepsRecorded((planNow?.missions ?? []).filter((/** @type {any} */ m) => m.ok !== false && !m.ended && m.workshape !== "service")));
-    if (k === "project" && r.project) void runLevel(el, { r, ctx, signal, head: { at: 1, project: r.project, projectTitle: planNow?.title ?? "", views: projectViews }, missions: () => (planNow?.missions ?? []).map((/** @type {any} */ x) => ({ ...x, project: x.project ?? r.project ?? "" })),
-      paint: (body, o) => { lwBody = body; lwP = o; drawList(); },
-      reread: async () => { const p = await askMissions(ctx, String(r.project), {}, { signal, fresh: true }).catch(() => null); if (p) { planNow = p; drawList(); } } });
+    const viewsNow = () => viewsOf(r, stepsRecorded((planNow?.missions ?? []).filter((/** @type {any} */ m) => m.ok !== false && !m.ended && m.workshape !== "service")));
+    let projectViews = viewsNow();
+    // Live isn't redrawn by the shell (it keeps the feed's scroll): after the instant draw from the page cache, the list and the roster are
+    // read fresh once and with each reread (the reread waits only on the plan, as before), and each answer is drawn in place when it
+    // arrives, unless a later read of the same thing was drawn already.
+    const fresh = { list: newest(signal), roster: newest(signal), plan: newest(signal) }, usable = (/** @type {any} */ x) => (x && x.ok !== false ? x : null);
+    const liveFresh = () => {
+      void fresh.list(() => ctx.api(listUrl, { signal, fresh: true }).then(usable), (l) => { d = l; items = d.items ?? []; drawList(); });
+      void fresh.roster(() => ctx.api("/api/studio/agents", { signal, fresh: true }).then(usable), (ro) => { agents = agentsOf(ro); drawList(); });
+    };
+    // A fresh plan also gives the heading its title and the views it offers (the Diagram once steps are recorded); a failed read keeps
+    // what was drawn.
+    const projectHead = { at: 1, project: r.project, projectTitle: planNow?.title ?? "", views: projectViews };
+    let drawTop = () => {};
+    if (k === "project" && r.project) void runLevel(el, { r, ctx, signal, head: projectHead, missions: () => (planNow?.missions ?? []).map((/** @type {any} */ x) => ({ ...x, project: x.project ?? r.project ?? "" })),
+      paint: (body, o) => { lwBody = body; lwP = o; drawList(); }, onTop: (f) => { drawTop = f; },
+      reread: () => { liveFresh(); return fresh.plan(() => askMissions(ctx, String(r.project), {}, { signal, fresh: true }).then(usable), (p) => {
+        planNow = p; projectViews = viewsNow(); Object.assign(projectHead, { projectTitle: planNow?.title ?? "", views: projectViews }); drawList(); drawTop(); }); } });
     else drawList();
+    if (k === "project" && r.project && isLive(r)) liveFresh();
     globalThis.document?.addEventListener?.("work-find", drawList, { signal });
     if (ts) drawTrust(ts, ctx, signal).catch(() => {});
     if (latestRead) { const x = await latestRead; if (signal.aborted) return; latestTpl = latest(x, ctx, { fleet }); drawList(); }

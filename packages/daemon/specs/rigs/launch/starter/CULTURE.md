@@ -21,11 +21,16 @@ For the first meaningful code change, ask dev-review for an independent check
 of the exact diff and the behavior it promises. Subsequent checks should match
 the consequence of the work. Hand off through `rig queue handoff` with a
 `--summary` and the project, mission and slice tags, giving the
-repository path, candidate commit or diff, checks run and any limits. Consult
+repository path, candidate commit or diff, each behavior it claims with the check
+that showed it and the inputs it tried, how to run the result, and any limits. A
+behavior, or a case of one, that no check exercised is listed as not checked,
+never as working. Consult
 `--help` for current syntax. Do not use chat text as the work record.
 
-The checker records observations against that candidate and returns actionable
-findings to the owner. The owner resolves findings and records the final result
+The checker runs the candidate the way the owner did, exercises each claimed
+behavior (through its code when the running result can't be opened), records
+observations against that candidate and returns actionable findings to the
+owner. A claim it couldn't exercise is a finding. The owner resolves findings and records the final result
 and continuation on the queue. Point to evidence in the project's existing
 work artifacts, or a repository-local task note if it has no work tree yet.
 Do not mark a change accepted because another row closed.

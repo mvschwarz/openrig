@@ -272,6 +272,33 @@ test("Change and Retire need no pick: anyone admitted retires, recorded by who t
   assert.ok(core.posts.length > before);
 });
 
+test("behind a door, someone admitted with no person and no email who views as Maya: the decision never names Maya", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;
+  const visitor = { owner: true, entityId: "maya", viewEntityId: "maya", name: "Maya", people: [{ id: "maya", name: "Maya" }], actorEntityId: null, actorSession: null, actorLocal: false };
+  const r = await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/retire`, body: { viewKey: "maya" }, who: visitor });
+  assert.equal(r.code, 200, JSON.stringify(r.body));
+  assert.equal(r.body.decision.retiredBy, "Someone signed in to this Studio");
+  assert.notEqual(r.body.decision.retiredBy, "Maya");
+});
+
+// Behind a door, a visitor with no person of their own changes or retires with no decider id, as a Decide already does: never this
+// computer's person (human@host), whose id the record would otherwise carry beside "Someone signed in to this Studio" or the visitor's email.
+test("behind a door, a visitor with no person changes or retires a decision with no decider id, never this computer's person", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;
+  const visitor = { owner: true, actorEntityId: null, actorSession: null, actorLocal: false, admittedEmail: "visitor@example.com" };
+  const ch = await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/change`, body: { viewKey: null, title: "Importer database: Postgres", decision: "Postgres everywhere.", reason: "Parity." }, who: visitor });
+  assert.equal(ch.code, 200, JSON.stringify(ch.body));
+  const rec = JSON.parse(core.stream.find((x) => x.streamItemId === ch.body.decision.id).body);
+  assert.ok(!rec["decided-by-id"] && !rec.decidedBy?.entityId, `no decider id: ${JSON.stringify(rec.decidedBy ?? rec["decided-by-id"])}`);
+  assert.doesNotMatch(JSON.stringify(rec), /human@host/, "never this computer's person");
+  assert.equal(rec.decidedBy?.name ?? rec["decided-by"], "visitor@example.com", "who decided is the email they signed in with");
+  const rt = await call(decisions, core.d, cfg, { method: "POST", p: `/${ch.body.decision.id}/retire`, body: { viewKey: null }, who: visitor });
+  assert.equal(rt.code, 200, JSON.stringify(rt.body));
+  assert.ok(!core.stream.some((x) => /human@host/.test(String(x.body ?? ""))), "no stored record carries this computer's person");
+});
+
 // Keep Studio light on the daemon: Work's count reads no actions, and screens within CACHE_MS share one set of reads.
 test("light on the daemon: the count reads only the list; screens share the reads; a write drops the cache", async () => {
   const core = fakeCore(), cfg = cfgOf();
@@ -768,6 +795,101 @@ test("a long answer over several parts still saves its Decision: its words fit t
   assert.equal(short.decision.words, "Short and whole.");
 });
 
+test("who a decision record names: behind a door, a visitor with no person is never given the card's person, even when the write goes as them", async () => {
+  const { decidedBy } = await import("../server/places/needs.mjs");
+  const people = [{ id: "maya", name: "Maya" }];
+  // The write goes as Maya's address (her card, answered for her); the record must not copy it.
+  // A door visitor with no person and no email carries "Someone signed in to this Studio" as who acted (actedByOf).
+  assert.deepEqual(decidedBy({ door: true, verified: false, actedBy: "Someone signed in to this Studio", person: { entityId: "maya", name: "Maya" }, who: { people } }, "maya@external"),
+    { actorId: null, name: "Someone signed in to this Studio" });
+  assert.deepEqual(decidedBy({ door: true, verified: false, actedBy: "visitor@example.com", person: null, who: { people } }, "maya@external"),
+    { actorId: null, name: "visitor@example.com" });
+  // A verified person behind a door, and the local route, read as before.
+  assert.deepEqual(decidedBy({ door: true, verified: true, actedBy: null, person: null, who: { people } }, "maya@external"), { actorId: "maya", name: "Maya" });
+  assert.deepEqual(decidedBy({ door: false, verified: false, actedBy: null, person: { entityId: "maya", name: "Maya" }, who: { people } }, "maya@external"), { actorId: "maya", name: "Maya" });
+});
+
+test("Already done on a Decide card records the person's 'Already done.' and writes no Decisions record: it isn't a decision", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const items = await call(needs, core.d, cfg, { p: "/items" });
+  const it = items.body.items.find((i) => i.id === ASK);
+  // The page sends what the card showed, as for any quick answer; the server keeps the words its own and records nothing in Decisions.
+  const r = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, already: true, text: "anything the page sent", operationId: "op-already-0001", viewKey: "maya", decision: { kind: "one-time" } } });
+  assert.equal(r.code, 200, JSON.stringify(r.body)); assert.equal(r.body.outcome, "recorded");
+  assert.equal(r.body.decision, undefined); assert.equal(r.body.decisionWhy, undefined);
+  assert.equal(core.stream.filter((s) => (s.hintTags ?? []).includes("decision")).length, 0, "no decision record");
+});
+
+test("a card of steps (each question has a 'done' option) writes no Decisions record when its last step is ticked: steps aren't decisions", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  core.rows.set(ASK, { ...core.rows.get(ASK), humanQuestions: [{ id: "nas", question: "Connect the NAS", options: [{ id: "done", label: "Done" }, { id: "not-yet", label: "Not yet" }] }] });
+  const it = (await call(needs, core.d, cfg, { p: "/items" })).body.items.find((i) => i.id === ASK);
+  const r = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, choices: { nas: "done" }, operationId: "op-steps-0001", viewKey: "maya", decision: { kind: "one-time" } } });
+  assert.equal(r.body.outcome, "recorded", JSON.stringify(r.body));
+  assert.equal(r.body.decision, undefined); assert.equal(r.body.decisionWhy, undefined);
+  assert.equal(core.stream.filter((s) => (s.hintTags ?? []).includes("decision")).length, 0);
+});
+
+// CodeRabbit on #5538 (thread at needs/index.mjs:1647, A3): a card with a real question beside a step saves its Decision at the person's
+// Decide, with the settings and the person of that Decide, while the step is still open; the step's tick that closes it saves nothing.
+// Core as it is for a set: each answer recorded, the revision moved, the ask closed (and the answer returned as a new row) by the last one.
+function mixedCore() {
+  const core = fakeCore(), r0 = core.rows.get(ASK);
+  core.rows.set(ASK, { ...r0, humanQuestions: [r0.humanQuestions[0], { id: "nas", question: "Connect the NAS", options: [{ id: "done", label: "Done" }, { id: "not-yet", label: "Not yet" }] }], humanAnswers: {} });
+  const post = core.d.post; let n = 0;
+  core.d.post = async (p, b) => {
+    if (p !== "/api/mission-control/action" || b.verb !== "answer" || !b.questionId) return post(p, b);
+    core.posts.push({ p, b });
+    const r = core.rows.get(b.qitemId);
+    if (b.expectedRevision !== undefined && b.expectedRevision !== r.decisionRevision) return { status: 409, body: { message: "stale" } };
+    const answers = { ...(r.humanAnswers ?? {}), [b.questionId]: b.optionId }, done = Object.keys(answers).length === r.humanQuestions.length;
+    core.rows.set(r.qitemId, { ...r, humanAnswers: answers, decisionRevision: `rm${++n}`, ...(done ? { state: "done", answers: [{ by: b.actorSession, at: "2026-11-23T04:41:07Z", text: "set" }] } : {}) });
+    // Core's answer: a new row back to the asker, or the ask's own id. Its own id comes back for a kept answer (the asker's rig unknown here,
+    // with Core's "Your answer is kept on …" message) and for a runner's permission request or a host pairing ask (answered in the ask).
+    return { status: 200, body: { ok: true, ...(done ? { createdQitemId: core.kept || core.ownAsk ? b.qitemId : "qitem-20261123050000-reply0001",
+      answer: { outcome: "answered", unanswered: [], ...(core.kept ? { message: `Your answer is kept on ${b.qitemId}. It couldn't go back to dev-review@greystone: this OpenRig doesn't know that seat's rig, and the ask's history says so.` } : {}) } } : {}) } };
+  };
+  return core;
+}
+test("a mixed card: the person's Decide saves its Decision with their settings while the step is open; the step's tick that closes it saves nothing", async () => {
+  const core = mixedCore(), cfg = cfgOf();
+  const it = (await call(needs, core.d, cfg, { p: "/items" })).body.items.find((i) => i.id === ASK);
+  const d = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, choices: { q1: "sqlite" }, operationId: "op-mixed-0001", viewKey: "maya", decision: { title: "Importer database: SQLite, for now", kind: "one-time" } } });
+  assert.equal(d.body.outcome, "partial", JSON.stringify(d.body));
+  assert.ok(d.body.decision?.id, "saved at the Decide, though the step is open");
+  const rec = JSON.parse(core.stream.find((s) => s.streamItemId === d.body.decision.id).body);
+  assert.equal(rec.title, "Importer database: SQLite, for now", "the person's own title"); assert.equal(rec.decidedBy.name, "Maya");
+  assert.equal(rec.decision, "SQLite", "the real question's answer only, never a step's Done");
+  const now = (await call(needs, core.d, cfg, { p: "/items" })).body.items.find((i) => i.id === ASK);
+  const tick = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: now.revision, shape: now.shape, seen: now.ask?.answers ?? {}, choices: { nas: "done" }, operationId: "op-mixed-0002", viewKey: "maya" } });
+  assert.equal(tick.body.outcome, "recorded", JSON.stringify(tick.body)); assert.equal(tick.body.decision, undefined); assert.equal(tick.body.decisionWhy, undefined);
+  assert.equal(core.stream.filter((s) => (s.hintTags ?? []).includes("decision")).length, 1, "one record, the Decide's");
+  assert.equal(tick.body.delivered, true, "Core returned the answer as a new row: delivered");
+});
+test("an answer Core kept on the ask (the asker's rig unknown here) is said kept, never delivered (CodeRabbit A2 on #5538)", async () => {
+  const core = mixedCore(), cfg = cfgOf(); core.kept = true;
+  core.rows.set(ASK, { ...core.rows.get(ASK), humanAnswers: { q1: "sqlite" } });
+  const it = (await call(needs, core.d, cfg, { p: "/items" })).body.items.find((i) => i.id === ASK);
+  const r = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, shape: it.shape, seen: it.ask?.answers ?? {}, choices: { nas: "done" }, operationId: "op-kept-0001", viewKey: "maya" } });
+  assert.equal(r.body.outcome, "recorded", JSON.stringify(r.body));
+  assert.equal(r.body.kept, true); assert.equal(r.body.delivered, undefined);
+});
+
+test("a runner's permission prompt answered in its ask (Core's own id, no kept message) is never said kept (CodeRabbit A2 on #5538)", async () => {
+  const core = mixedCore(), cfg = cfgOf(); core.ownAsk = true;
+  core.rows.set(ASK, { ...core.rows.get(ASK), tags: [...(core.rows.get(ASK).tags ?? []), "runner-permission"], humanAnswers: { q1: "sqlite" } });
+  const it = (await call(needs, core.d, cfg, { p: "/items" })).body.items.find((i) => i.id === ASK);
+  const r = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, shape: it.shape, seen: it.ask?.answers ?? {}, choices: { nas: "done" }, operationId: "op-perm-0001", viewKey: "maya" } });
+  assert.equal(r.body.outcome, "recorded", JSON.stringify(r.body));
+  assert.equal(r.body.kept, undefined, "answered in its ask, where its runner reads it: not kept"); assert.equal(r.body.delivered, undefined);
+  // The same own id with no runner tag but no kept message either (a host pairing ask): not kept.
+  const core2 = mixedCore(), cfg2 = cfgOf(); core2.ownAsk = true;
+  core2.rows.set(ASK, { ...core2.rows.get(ASK), humanAnswers: { q1: "sqlite" } });
+  const it2 = (await call(needs, core2.d, cfg2, { p: "/items" })).body.items.find((i) => i.id === ASK);
+  const r2 = await call(needs, core2.d, cfg2, { method: "POST", p: "/answer", body: { id: ASK, revision: it2.revision, shape: it2.shape, seen: it2.ask?.answers ?? {}, choices: { nas: "done" }, operationId: "op-pair-0001", viewKey: "maya" } });
+  assert.equal(r2.body.kept, undefined, "Core's own id alone never means kept");
+});
+
 // A kernel's asks carry a mission (and slice) tag but no project. A mission with no project is still an area: the card offers the
 // mission or the slice, defaulting to the mission, and the save keeps the reach the card showed, so "from now on" reaches the team's next
 // slice. Card and save get it from one function (askReach), so a reach the person wasn't shown is never saved.
@@ -901,4 +1023,100 @@ test("a re-send carrying the words Core already holds for their question, with t
   const again = await recordFromAnswer(core.d, { it, choices: { when: "change", who: "team" }, text: "Only weekdays", textFor: "when", person: { entityId: "maya" }, name: "Maya", actor: "maya@external" });
   assert.equal(again.decision.decision, "Change: Only weekdays; The team");
   assert.equal(again.decision.words, "Change: Only weekdays");
+});
+
+test("an admitted email longer than the record's 120 characters is shortened as who decided, never the reason the decision is lost", async () => {
+  const core = fakeCore();
+  const it = { id: ASK, title: "Importer retry policy?", from: { address: "builder@importer" }, body: "Decision title: Importer retry policy: 3 tries\nStanding: no", ask: { intent: "decision", questions: [] }, project: "importer" };
+  const long = `${"a".repeat(130)}@example.com`;
+  const r = await recordFromAnswer(core.d, { it, text: "3 tries", person: { entityId: null }, name: long, actor: "maya@external" });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  const rec = JSON.parse(core.stream.find((s) => s.streamItemId === r.id).body);
+  assert.ok(Array.from(rec.decidedBy?.name ?? rec["decided-by"] ?? "").length <= 120, JSON.stringify(rec.decidedBy));
+  assert.match(rec.decidedBy?.name ?? rec["decided-by"], /^a{100}.*…$/, "its start kept, shortened");
+});
+
+test("a Change by an admitted email longer than the record's 120 characters is saved, its who-decided shortened", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;
+  const long = `${"a".repeat(130)}@example.com`;
+  const visitor = { owner: true, actorEntityId: null, actorLocal: false, admittedEmail: long };
+  const ch = await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/change`, body: { viewKey: null, decision: "Postgres everywhere." }, who: visitor });
+  assert.equal(ch.code, 200, JSON.stringify(ch.body)); assert.equal(ch.body.outcome, "changed");
+  assert.ok(ch.body.decision.decidedBy.name.length <= 120, ch.body.decision.decidedBy.name);
+  assert.match(ch.body.decision.decidedBy.name, /^a{100}.*…$/, "its start kept, shortened");
+});
+
+test("an admitted email with characters outside the basic plane, within 120 characters but over 120 UTF-16 units, is shortened whole and the decision kept", async () => {
+  const { withinName } = await import("../server/places/lib/decision-from-answer.mjs");
+  const core = fakeCore();
+  const it = { id: ASK, title: "Importer retry policy?", from: { address: "builder@importer" }, body: "Decision title: Importer retry policy: 3 tries\nStanding: no", ask: { intent: "decision", questions: [] }, project: "importer" };
+  const astral = `${"\u{1F600}".repeat(70)}@example.com`;   // 82 characters, 152 UTF-16 units
+  assert.ok(Array.from(astral).length <= 120 && astral.length > 120);
+  const r = await recordFromAnswer(core.d, { it, text: "3 tries", person: { entityId: null }, name: astral, actor: "maya@external" });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  const kept = withinName(astral);
+  assert.ok(kept.length <= 120, `${kept.length} units`);
+  assert.ok(kept.endsWith("…"));
+  assert.ok(!/[\uD800-\uDBFF]…$/.test(kept), "never a split pair before the ellipsis");
+  assert.equal(withinName("maya@example.com"), "maya@example.com", "a name that fits is unchanged");
+  assert.equal(withinName("a".repeat(120)), "a".repeat(120), "exactly 120 fits");
+});
+
+test("a mixed Decide's record holds what Core holds: a real question Core already answered keeps that answer, never a different pick that wasn't sent (CodeRabbit on #5538)", async () => {
+  const core = mixedCore(), cfg = cfgOf(), r0 = core.rows.get(ASK);
+  const q2 = { id: "q2", question: "Where should the archive go?", options: [{ id: "a", label: "Archive share" }, { id: "b", label: "Backups share" }] };
+  core.rows.set(ASK, { ...r0, humanQuestions: [r0.humanQuestions[0], q2, r0.humanQuestions[1]], humanAnswers: { q1: "sqlite" } });
+  const it = (await call(needs, core.d, cfg, { p: "/items" })).body.items.find((i) => i.id === ASK);
+  const d = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, choices: { q1: "pg", q2: "a" }, operationId: "op-mixed-0101", viewKey: "maya", decision: { kind: "one-time" } } });
+  assert.equal(d.body.outcome, "partial", JSON.stringify(d.body)); assert.ok(d.body.decision?.id, JSON.stringify(d.body));
+  assert.deepEqual(core.posts.filter((x) => x.b?.verb === "answer").map((x) => x.b.questionId), ["q2"], "q1 isn't sent again");
+  const rec = JSON.parse(core.stream.find((s) => s.streamItemId === d.body.decision.id).body);
+  assert.match(rec.decision, /SQLite/); assert.doesNotMatch(rec.decision, /Postgres/);
+});
+
+test("a mixed Decide's record keeps a typed answer Core holds for another real question (CodeRabbit on #5538)", async () => {
+  const core = mixedCore(), cfg = cfgOf(), r0 = core.rows.get(ASK);
+  const q2 = { id: "q2", question: "Where should the archive go?", options: [{ id: "a", label: "Archive share" }, { id: "b", label: "Backups share" }] };
+  core.rows.set(ASK, { ...r0, humanQuestions: [r0.humanQuestions[0], q2, r0.humanQuestions[1]],
+    humanAnswers: { q1: { kind: "typed-reply", text: "Use the legacy database", placement: "explicit" } } });
+  const it = (await call(needs, core.d, cfg, { p: "/items" })).body.items.find((i) => i.id === ASK);
+  const d = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, choices: { q2: "a" }, operationId: "op-mixed-0201", viewKey: "maya", decision: { kind: "one-time" } } });
+  assert.ok(d.body.decision?.id, JSON.stringify(d.body));
+  const rec = JSON.parse(core.stream.find((s) => s.streamItemId === d.body.decision.id).body);
+  assert.match(rec.decision, /Use the legacy database/); assert.match(rec.decision, /Archive share/);
+});
+
+test("a mixed Decide's record is the answer set Core holds after it: another person's answer that completed the real questions is in it (CodeRabbit on #5538)", async () => {
+  const core = mixedCore(), cfg = cfgOf(), r0 = core.rows.get(ASK);
+  const q2 = { id: "q2", question: "Where should the archive go?", options: [{ id: "a", label: "Archive share" }, { id: "b", label: "Backups share" }] };
+  core.rows.set(ASK, { ...r0, humanQuestions: [r0.humanQuestions[0], q2, r0.humanQuestions[1]], humanAnswers: {} });
+  const it = (await call(needs, core.d, cfg, { p: "/items" })).body.items.find((i) => i.id === ASK);
+  // Maya answers q1; before Studio reads the ask back, someone else's answer fills q2.
+  const inner = core.d.post;
+  core.d.post = async (p, b) => { const r = await inner(p, b);
+    if (p === "/api/mission-control/action" && b.verb === "answer" && b.questionId === "q1") { const row = core.rows.get(ASK); core.rows.set(ASK, { ...row, humanAnswers: { ...row.humanAnswers, q2: "b" }, decisionRevision: "rm-other" }); }
+    return r; };
+  const d = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, choices: { q1: "sqlite" }, operationId: "op-mixed-0202", viewKey: "maya", decision: { kind: "one-time" } } });
+  assert.ok(d.body.decision?.id, JSON.stringify(d.body));
+  const rec = JSON.parse(core.stream.find((s) => s.streamItemId === d.body.decision.id).body);
+  assert.match(rec.decision, /SQLite/); assert.match(rec.decision, /Backups share/, "the answer set the completeness check saw");
+});
+
+test("a mixed Decide's record follows a correction Core holds by its post-write read, over the choice that was sent (CodeRabbit on #5538)", async () => {
+  const core = mixedCore(), cfg = cfgOf(), r0 = core.rows.get(ASK);
+  const q2 = { id: "q2", question: "Where should the archive go?", options: [{ id: "a", label: "Archive share" }, { id: "b", label: "Backups share" }] };
+  core.rows.set(ASK, { ...r0, humanQuestions: [r0.humanQuestions[0], q2, r0.humanQuestions[1]], humanAnswers: {} });
+  const it = (await call(needs, core.d, cfg, { p: "/items" })).body.items.find((i) => i.id === ASK);
+  // Maya answers both real questions; before Studio reads the ask back, another answer corrects q1.
+  const inner = core.d.post;
+  core.d.post = async (p, b) => { const r = await inner(p, b);
+    if (p === "/api/mission-control/action" && b.verb === "answer" && b.questionId === "q2") { const row = core.rows.get(ASK); core.rows.set(ASK, { ...row, humanAnswers: { ...row.humanAnswers, q1: "pg" }, decisionRevision: "rm-fix" }); }
+    return r; };
+  const d = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, choices: { q1: "sqlite", q2: "a" }, operationId: "op-mixed-0203", viewKey: "maya", decision: { kind: "one-time" } } });
+  assert.ok(d.body.decision?.id, JSON.stringify(d.body));
+  assert.equal(d.body.item.ask.answers.q1, "pg", "the page gets the corrected answer");
+  const rec = JSON.parse(core.stream.find((s) => s.streamItemId === d.body.decision.id).body);
+  assert.match(rec.decision, /Postgres/, "the record says what the page got"); assert.doesNotMatch(rec.decision, /SQLite/);
+  assert.match(rec.decision, /Archive share/);
 });

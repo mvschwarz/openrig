@@ -142,11 +142,16 @@ has the cases.
   one message, plain words first and each with its default, for example: "Here's what I'll set up: tmux, which keeps
   the agents running, with a few OpenRig lines in its settings file; Herdr, a window for watching your team (yes); and,
   because Tailscale is on, OpenRig reachable from your other computers on your Tailscale network (yes, or keep it on
-  this computer only). OK, or tell me what to leave out?" Name only what the dry run shows: tmux or the
+  this computer only). Then I'll start OpenRig, which adds some settings and skills for Claude Code and Codex in your
+  home folder and starts OpenRig's own helper agents. OpenRig's agents are set up to use two online services, Exa
+  for web search and research and Context7 for library documentation: what an agent asks one goes to it and can
+  include project information, and Claude Code may connect to them at startup. OK, or tell me what to leave out?" Name only what the dry run shows: tmux or the
   harness only if it would install them (the lines in tmux's settings file always), and the Tailscale line only when
   it reports `daemonBind`. A no to Herdr is
   `--no-herdr`; keeping it on this computer is `rig config set daemon.host 127.0.0.1` before the daemon starts. Don't
-  ask again about anything this message settled. Setup doesn't start the daemon.
+  ask again about anything this message settled. Setup doesn't start the daemon: the start sentence is always in the
+  message, and so is the online services one (its full words, and the folders it also applies to, are in
+  [references/writes-and-scope.md](references/writes-and-scope.md)), and the same yes covers step 2's `rig daemon start`.
   Leave setup's router-line question out of that message (its `router_line` step, which shows a line naming
   `OPENRIG_SESSION_NAME` and `rig skill loadout`): a newcomer can't judge it, and with no answer OpenRig writes nothing,
   while seats still find their own skills. Raise it only if they ask what OpenRig writes into `CLAUDE.md` or
@@ -467,6 +472,7 @@ does the operator own this follow-through.
 - **How OpenRig works:** `rig context profile world-public --situation fresh`.
 - **What you can do:** `rig context get onboarding-width` (the capability map).
 - **Everything in the library:** `rig context list`.
+- **Joining the person's machines over Tailscale:** `rig context get reference/tailscale-fleets.md`.
 - **Exact syntax:** `rig <command> --help` is always current for the installed version.
 
 When something here and `rig <command> --help` disagree, `--help` wins.

@@ -95,6 +95,10 @@ const SANCTIONED: Record<string, { sites: number; why: string }> = {
     sites: 1,
     why: "missed scheduled reminder notice: a non-terminal transition note, or closing only that notice with no-follow-on when the duty's newest reminder reaches the seat, in the same transaction as the occurrence's tag on it and the delivery receipt's record of the report; notifications after commit",
   },
+  "domain/operator-down-notice.ts": {
+    sites: 1,
+    why: "Operator-down notice: a later failed start in the same episode rewrites the still-open notice's summary and body and writes a non-terminal transition note (no state; expectState only checks the state it was read in), both in one transaction, so a note that can't be written leaves the words as they were; notifications after commit",
+  },
 };
 
 // NOT listed, deliberately: domain/queue-repository.ts. It DEFINES
@@ -230,9 +234,9 @@ describe("P34 RED 3 — the enumeration guard (rev 2: call-site granularity)", (
   it("the LIVE corpus matches the sanctioned set exactly, by CALL SITE", () => {
     const result = checkCallSites(realCorpus(), SANCTIONED);
     expect(result.violations).toEqual([]);
-    // Counts SITES, not files. 24 sites across 10 files.
+    // Counts SITES, not files. 25 sites across 11 files.
     expect(result.examined).toBe(TOTAL_SITES);
-    expect(result.examined).toBe(24);
+    expect(result.examined).toBe(25);
     expect(result.vacuous).toBe(false);
   });
 
@@ -336,6 +340,6 @@ describe("P34 RED 5 — KNOWN-NEGATIVE: a guard that examines nothing must FAIL"
   it("the LIVE run is NOT vacuous and examined the expected number of SITES", () => {
     const live = checkCallSites(realCorpus(), SANCTIONED);
     expect(live.vacuous).toBe(false);
-    expect(live.examined).toBe(24);
+    expect(live.examined).toBe(25);
   });
 });

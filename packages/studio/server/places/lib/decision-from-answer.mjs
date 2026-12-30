@@ -43,6 +43,13 @@ function fitWords(said) {
 
 /** The record for an answered item. `choices` {questionId: optionId} or `text` (a typed answer); `edit` the person's edits from the card
  *  ({ title?, kind?, reason? }). Returns writeRecord's answer, or { ok: false, why } without writing. */
+/** A name kept within the record's 120 UTF-16 units: unchanged when it fits; else its whole leading characters up to 119 units, then "…". */
+export function withinName(/** @type {string} */ n) {
+  if (n.length <= 120) return n;
+  let out = "";
+  for (const ch of n) { if (out.length + ch.length > 119) break; out += ch; }
+  return `${out}\u2026`;
+}
 export async function recordFromAnswer(daemon, { it, choices, text, textFor, edit, person, name, actor, now = Date.now() }) {
   if (!it?.id || it.ask?.intent === "update" || it.contextRepair) return { ok: false, why: "not a decision" };
   const qs = it.ask?.questions ?? [];
@@ -103,7 +110,9 @@ export async function recordFromAnswer(daemon, { it, choices, text, textFor, edi
   invalidateDecisions();   // the next read shows it (and again after the write)
   const written = await writeRecord(daemon, {
     title, decision, reason: oneLine(edit?.reason ?? "").slice(0, 600), kind,
-    "decided-by": name, "decided-by-id": person.entityId, at: new Date(now).toISOString(), "asked-by": asker, source: it.id,
+    // Who decided, within the record's 120 (UTF-16 units, as decision-record.mjs counts): a long admitted email is shortened, never a reason
+    // to lose the decision after Core has the answer. Whole characters only (a pair for an emoji is never split), then "…".
+    "decided-by": withinName(String(name ?? "")), "decided-by-id": person.entityId, at: new Date(now).toISOString(), "asked-by": asker, source: it.id,
     project: scope.project, mission: scope.mission, slice: scope.slice, "asked-in": areaKey(area),
     rig: asker ? asker.split("@")[1] : undefined, words,
   }, actor);
