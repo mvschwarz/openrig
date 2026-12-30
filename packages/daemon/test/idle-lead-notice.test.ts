@@ -21,7 +21,8 @@ import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.j
 import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
 import { WatchdogPolicyEngine } from "../src/domain/watchdog-policy-engine.js";
 import {
-  makeIdleLeadNoticePolicy, idleLeadNoticeId, IDLE_LEAD_NOTHING_NEW, IDLE_LEAD_NO_LEAD, type IdleLeadNoticeDeps, type IdleLeadNotice,
+  makeIdleLeadNoticePolicy, idleLeadNoticeId, IDLE_LEAD_NOTHING_NEW, IDLE_LEAD_NO_LEAD, IDLE_LEAD_NOTICE_TAG, IDLE_LEAD_NOTICE_ID_PREFIX,
+  type IdleLeadNoticeDeps, type IdleLeadNotice,
 } from "../src/domain/policies/idle-lead-notice.js";
 import {
   idleLeadNoticeDeps, idleLeadRigAnchor, idleLeadSeatsOf, isIdleLeadInformational, idleLeadLastActiveAt, idleLeadLastNoticeAt,
@@ -237,6 +238,15 @@ describe("idle lead notice: records, lead and delivery on a real database", () =
     // Bounded: a change at or before the bound isn't read; one after it is.
     expect(idleLeadLastWorkChangeAt(db, ["dev-impl@team"], change)).toBeNull();
     expect(idleLeadLastWorkChangeAt(db, ["dev-impl@team"], new Date(Date.parse(change!) - 1).toISOString())).toBe(change);
+    // A notice pulled from another host arrives under a new id; the pull's own tag keeps the sender's id, and that reads as the notice.
+    const pulled = await queue.create({ sourceSession: "daemon@kernel@host-b", destinationSession: "dev-impl@team", body: "notice", nudge: false,
+      tags: [IDLE_LEAD_NOTICE_TAG, "idle-seat:dev-x@other@host-b", "pulled-from:entry-1", `pull-remote-id:${IDLE_LEAD_NOTICE_ID_PREFIX}0123456789abcdef0123`] });
+    expect(pulled.qitemId.startsWith(IDLE_LEAD_NOTICE_ID_PREFIX)).toBe(false);
+    expect(isIdleLeadInformational(db, pulled.qitemId)).toBe(true);
+    // The notice's tag alone, or a pulled row whose sender's id was something else, is work.
+    const other = await queue.create({ sourceSession: "x@team", destinationSession: "dev-impl@team", body: "w", nudge: false,
+      tags: [IDLE_LEAD_NOTICE_TAG, "pull-remote-id:qitem-20261230000000-aaaaaaaaaaaaaaaa"] });
+    expect(isIdleLeadInformational(db, other.qitemId)).toBe(false);
   });
 
   it("reads the last recorded activity and the last notice from durable records", () => {

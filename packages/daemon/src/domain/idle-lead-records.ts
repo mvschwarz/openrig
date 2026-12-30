@@ -32,7 +32,8 @@ export function idleLeadSeatsOf(db: Database.Database, target: string): IdleLead
 }
 
 /** A row that informs its seat and isn't work: OpenRig's roster-ready and network-instruction notices, a parked-owner
- *  escalation, or an idle lead notice. Each is read by its id as well as its sender or tag, which any row can carry alone. */
+ *  escalation, or an idle lead notice (pushed here under its own id, or pulled here under a new one). Each is read by its id
+ *  as well as its sender or tag, which any row can carry alone. */
 export function isIdleLeadInformational(db: Database.Database, qitemId: string): boolean {
   const row = db.prepare("SELECT qitem_id, source_session, tags FROM queue_items WHERE qitem_id = ?").get(qitemId) as
     | { qitem_id: string; source_session: string; tags: string | null } | undefined;
@@ -41,8 +42,13 @@ export function isIdleLeadInformational(db: Database.Database, qitemId: string):
   let tags: unknown = null;
   try { tags = row.tags ? JSON.parse(row.tags) : null; } catch { tags = null; }
   const tagged = (tag: string) => Array.isArray(tags) && tags.includes(tag);
+  // A notice pulled from another host gets a new id here; the pull records the sender's id in a tag only this host writes
+  // (pull-remote-id:, which a pulled row's own tags can't set), so that id is read in its place.
+  const pulledFrom = Array.isArray(tags) ? tags.find((t): t is string => typeof t === "string" && t.startsWith("pull-remote-id:")) : undefined;
+  const idleNoticeId = row.qitem_id.startsWith(IDLE_LEAD_NOTICE_ID_PREFIX)
+    || (pulledFrom?.slice("pull-remote-id:".length).startsWith(IDLE_LEAD_NOTICE_ID_PREFIX) ?? false);
   return (row.qitem_id.startsWith("qitem-parked-unclaimed-") && tagged(PARKED_UNCLAIMED_TAG))
-    || (row.qitem_id.startsWith(IDLE_LEAD_NOTICE_ID_PREFIX) && tagged(IDLE_LEAD_NOTICE_TAG));
+    || (idleNoticeId && tagged(IDLE_LEAD_NOTICE_TAG));
 }
 
 /** The latest transition on any row addressed to the seat (under any of its addresses) that isn't only information: when its
