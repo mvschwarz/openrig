@@ -164,6 +164,39 @@ describe("an on_demand seat sleeps once its work is done", () => {
     expect(order.slice(first, first + 3)).toEqual(["stopped", "lease released", "rewoken"]);
   });
 
+  it.each([
+    ["uncertain", async () => ({ ok: false, code: "stop_uncertain", message: "the stop couldn't be confirmed" })],
+    ["thrown", async () => { throw new Error("the stop threw after it began"); }],
+  ] as const)("work filed during a stop that ended %s is woken again too", async (_how, outcome) => {
+    const f = onDemandFixture();
+    let at = 0;
+    const rewakes: string[] = [];
+    const service = new SeatReaperService({ ...f.deps, guard: { ...f.deps.guard, inputPositivelyEmpty: async () => true }, now: () => at,
+      onDemand: () => true,
+      lifecycle: { ...f.deps.lifecycle, stopSeat: async () => { row(f, "pending", "q-during"); return await outcome() as never; } },
+      rewakeAfterStop: async session => { rewakes.push(session); } });
+    for (let i = 0; i < 4; i++) { at += 60_000; await service.tick(); }
+    expect(rewakes).toEqual(["worker@test"]);
+  });
+
+  it("a draft started during the capture keeps it awake without starting its quiet window again", async () => {
+    const f = onDemandFixture(); f.result(stopped);
+    let at = 0;
+    const input = { empty: true };
+    let typed = false;
+    const service = new SeatReaperService({ ...f.deps, guard: { ...f.deps.guard, inputPositivelyEmpty: async () => input.empty }, now: () => at,
+      onDemand: () => true,
+      // The person starts typing while the conversation is captured: the check just before the stop sees text.
+      capture: async seat => { const out = await f.deps.capture(seat); if (!typed) { typed = true; input.empty = false; } return out; } });
+    for (let i = 0; i < 4 && service.decisionFor("a")?.decision !== "input-not-empty"; i++) { at += 60_000; await service.tick(); }
+    expect(f.stops).toEqual([]);
+    expect(service.decisionFor("a")).toMatchObject({ decision: "input-not-empty" });
+    // The box is empty again: it sleeps at the very next pass, as its window since the last turn has passed.
+    input.empty = true;
+    at += 60_000; await service.tick();
+    expect(f.stops).toHaveLength(1);
+  });
+
   it("the reaper's latest reason for leaving a seat awake is readable (a draft in its box)", async () => {
     const f = onDemandFixture(); f.result(stopped);
     f.input.empty = false;
