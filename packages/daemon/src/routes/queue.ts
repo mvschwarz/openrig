@@ -3913,7 +3913,7 @@ export function queueRoutes(opts: {
     let resolvedFromShortId = false;
     if (!exactExists && matches.length === 0 && isShortIdCandidate) {
       shortIdChecked = true;
-      const found = repo.findByShortId(requestedId);
+      const found = await repo.findByShortId(requestedId);
       if (found.totalMatches > 1) {
         const qitemIds = found.matches.map((m) => m.qitemId);
         const remaining = found.totalMatches - qitemIds.length;
