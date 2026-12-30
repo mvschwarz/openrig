@@ -79,7 +79,7 @@ describe("claude_auth through the login shell", () => {
   const NEW_TERMINAL = (shell: string) => new RegExp(`^exec ${reEscape(shell)} -lic 'claude auth status >/dev/null 2>&1; echo openrig-claude-status-[0-9a-f]{16}=\\$\\?' </dev/null$`);
   const LOGIN_WORDS = "Claude Code isn't signed in here or in a new terminal on this machine, which is where your team's agents start. "
     + "If you signed in with a token (claude setup-token), Claude Code doesn't pass it to the commands it runs. In your own terminal, add "
-    + "`export CLAUDE_CODE_OAUTH_TOKEN=<your token>` to your shell's startup file (the one a new terminal reads: ~/.zshrc for zsh; for bash, ~/.bash_profile, or ~/.bashrc only if ~/.bash_profile sources it), then run `rig setup` again. "
+    + "`export CLAUDE_CODE_OAUTH_TOKEN=<your token>` to your shell's startup file (the one a new terminal reads: ~/.zshrc for zsh; for bash, the first of ~/.bash_profile, ~/.bash_login or ~/.profile that you already have, or ~/.bashrc if that file sources it), then run `rig setup` again. "
     + "Otherwise, run `claude auth login` (or open `claude` once), then run `rig setup` again.";
   it("a token in the shell's startup files: passes, and says that's where the team's agents get it", () => {
     const check = checkClaudeAuth(shellDeps({ CLAUDECODE: "1", SHELL: "/bin/bash" }, true), true);
@@ -118,7 +118,7 @@ describe("claude_auth through the login shell", () => {
     expect(check.status).toBe("fail");
     expect(check.fix).toBe("Claude Code isn't signed in here. A new terminal on this machine, which is where your team's agents start, didn't answer in 15 s, "
       + "so whether it's signed in there isn't known. If you signed in with a token (claude setup-token), Claude Code doesn't pass it to the commands it runs: "
-      + "in your own terminal, check that your shell's startup file (the one a new terminal reads: ~/.zshrc for zsh; for bash, ~/.bash_profile, or ~/.bashrc only if ~/.bash_profile sources it) has `export CLAUDE_CODE_OAUTH_TOKEN=<your token>`, "
+      + "in your own terminal, check that your shell's startup file (the one a new terminal reads: ~/.zshrc for zsh; for bash, the first of ~/.bash_profile, ~/.bash_login or ~/.profile that you already have, or ~/.bashrc if that file sources it) has `export CLAUDE_CODE_OAUTH_TOKEN=<your token>`, "
       + "then run `rig setup` there. Otherwise, run `claude auth login` (or open `claude` once), then run `rig setup` again.");
     expect(check.fix).not.toMatch(/or in a new terminal/);
   });

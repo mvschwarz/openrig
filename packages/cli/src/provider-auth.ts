@@ -96,9 +96,9 @@ const insideClaudeFix = (said: Exclude<NewTerminal, "signed-in">): string => {
   const login = "Otherwise, run `claude auth login` (or open `claude` once), then run `rig setup` again.";
   const token = "If you signed in with a token (claude setup-token), Claude Code doesn't pass it to the commands it runs";
   if (said === "not-signed-in") return "Claude Code isn't signed in here or in a new terminal on this machine, which is where your team's agents start. "
-    + `${token}. In your own terminal, add \`export CLAUDE_CODE_OAUTH_TOKEN=<your token>\` to your shell's startup file (the one a new terminal reads: ~/.zshrc for zsh; for bash, ~/.bash_profile, or ~/.bashrc only if ~/.bash_profile sources it), then run \`rig setup\` again. ${login}`;
+    + `${token}. In your own terminal, add \`export CLAUDE_CODE_OAUTH_TOKEN=<your token>\` to your shell's startup file (the one a new terminal reads: ~/.zshrc for zsh; for bash, the first of ~/.bash_profile, ~/.bash_login or ~/.profile that you already have, or ~/.bashrc if that file sources it), then run \`rig setup\` again. ${login}`;
   if (said === "timed-out") return "Claude Code isn't signed in here. A new terminal on this machine, which is where your team's agents start, didn't answer in 15 s, "
-    + `so whether it's signed in there isn't known. ${token}: in your own terminal, check that your shell's startup file (the one a new terminal reads: ~/.zshrc for zsh; for bash, ~/.bash_profile, or ~/.bashrc only if ~/.bash_profile sources it) has `
+    + `so whether it's signed in there isn't known. ${token}: in your own terminal, check that your shell's startup file (the one a new terminal reads: ~/.zshrc for zsh; for bash, the first of ~/.bash_profile, ~/.bash_login or ~/.profile that you already have, or ~/.bashrc if that file sources it) has `
     + `\`export CLAUDE_CODE_OAUTH_TOKEN=<your token>\`, then run \`rig setup\` there. ${login}`;
   return `Claude Code isn't signed in here. ${token}: run \`rig setup\` from your own terminal instead, after adding \`export CLAUDE_CODE_OAUTH_TOKEN=<your token>\` `
     + `to your shell's startup file if it isn't there, so your team's agents get it too. ${login}`;
