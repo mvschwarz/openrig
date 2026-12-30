@@ -1,4 +1,5 @@
-// The macOS package suites are required checks that run only for a head a maintainer approved. These cells test
+// The macOS CLI suite is a required check that runs only for a head a maintainer approved; the macOS daemon suite runs
+// on main in batches (macos-daemon-main.yml), after merges, and is no pull request's check. These cells test
 // the decision for each event shape, and the workflow shapes that keep a required check from passing without a
 // test: no `package-tests (daemon|cli)` job on any push, no job-level skip of a required-named job, and a checkout
 // bound to the approved head. They read files and run the plan script; nothing reaches GitHub.
@@ -17,7 +18,9 @@ const ROOT = path.join(import.meta.dirname, "..");
 const WORKFLOWS = path.join(ROOT, ".github", "workflows");
 const HEAD = "a".repeat(40);
 const OLDER = "b".repeat(40);
-const REQUIRED_MACOS = ["package-tests (daemon)", "package-tests (cli)"];
+const REQUIRED_MACOS = ["package-tests (cli)"];
+// No longer a pull request's check: the macOS daemon suite runs on main (macos-daemon-main.yml). No job may report it.
+const RETIRED_MACOS = ["package-tests (daemon)"];
 
 const approval = (overrides = {}) => ({
   action: "submitted",
@@ -27,7 +30,7 @@ const approval = (overrides = {}) => ({
 
 const checks = (plan) => plan.matrix.map((entry) => entry.check);
 
-test("an approval of the current head by a maintainer runs both macOS suites for that head", () => {
+test("an approval of the current head by a maintainer runs the macOS CLI suite for that head", () => {
   for (const author_association of ["OWNER", "MEMBER", "COLLABORATOR"]) {
     const plan = planMacosPackageTests("pull_request_review", approval({ review: { author_association } }));
     assert.equal(plan.eligible, true);
@@ -166,12 +169,39 @@ test("the macOS workflow runs on an approval, its pull request's own events or b
   assert.ok(checkoutAt < guardAt && guardAt < testAt, "the guard runs after the checkout and before the suite");
 });
 
+// The macOS daemon suite runs on main, not for a pull request: one run at a time with at most one waiting. Merges that land
+// while a run is in progress collapse into the waiting run, which tests the newest main commit, and the run in progress
+// is never canceled, so new merges can't keep a full run from finishing.
+test("the macOS daemon suite runs on main in batches, never for a pull request, under a name no required check uses", () => {
+  const doc = workflow("macos-daemon-main.yml");
+  assert.deepEqual(Object.keys(doc.on).sort(), ["push", "workflow_dispatch"]);
+  assert.deepEqual(doc.on.push, { branches: ["main"] });
+  assert.equal(doc.concurrency["cancel-in-progress"], false);
+  assert.equal(doc.concurrency.queue, "single", "one waiting run, which each newer merge replaces");
+  assert.doesNotMatch(doc.concurrency.group, /run_id|sha|run_number/, "one group for all of main's pushes, so they coalesce");
+  const jobs = Object.entries(doc.jobs);
+  assert.equal(jobs.length, 1);
+  const [, job] = jobs[0];
+  assert.equal(job["runs-on"], "macos-latest");
+  assert.ok(!String(job.name).startsWith("package-tests"), job.name);
+  assert.equal(job.if, undefined);
+  // The same confinement and command as the pull request workflow's suite step, with the package fixed to daemon
+  // (comment lines may differ).
+  const suite = (steps) => steps.find((step) => /npm run test -w/.test(String(step.run ?? ""))).run
+    .split("\n").filter((line) => !line.trim().startsWith("#")).join("\n");
+  const perPullRequest = suite(workflow("macos-package-tests.yml").jobs["package-tests"].steps)
+    .replace("${{ matrix.package == 'daemon' && 'VITEST_MAX_WORKERS=3' || '' }}", "VITEST_MAX_WORKERS=3")
+    .replace('"${{ matrix.package }}"', '"daemon"');
+  assert.doesNotMatch(perPullRequest, /\$\{\{/, "every expression in the pull request step was substituted");
+  assert.equal(suite(job.steps), perPullRequest);
+});
+
 test("no other job anywhere can report a macOS package check", () => {
   for (const file of readdirSync(WORKFLOWS).filter((name) => name.endsWith(".yml"))) {
     for (const [id, job] of Object.entries(workflow(file).jobs ?? {})) {
       if (file === "macos-package-tests.yml" && id === "package-tests") continue;
       const name = String(job?.name ?? id);
-      for (const required of REQUIRED_MACOS) assert.notEqual(name, required, `${file} job ${id}`);
+      for (const required of [...REQUIRED_MACOS, ...RETIRED_MACOS]) assert.notEqual(name, required, `${file} job ${id}`);
       if (/package-tests/.test(name) && /matrix\.package/.test(name)) {
         const packages = job.strategy?.matrix?.package ?? (job.strategy?.matrix?.include ?? []).map((entry) => entry.package);
         assert.ok(Array.isArray(packages), `${file} job ${id} has a static package list`);
@@ -254,8 +284,8 @@ test("a dismissed approval and a head that moves before cancellation cannot reti
 });
 
 // Fix G: GitHub's required checks read only the latest run of this workflow on a commit. A repeat approval's run is that
-// run, so reporting the placeholder after an earlier pass would erase the pass: it tests both suites again.
-test("a repeat approval tests both suites again, whatever an earlier run on the head concluded", async () => {
+// run, so reporting the placeholder after an earlier pass would erase the pass: it tests the CLI suite again.
+test("a repeat approval tests the CLI suite again, whatever an earlier run on the head concluded", async () => {
   for (const conclusion of ["success", "failure", "cancelled"]) {
     const earlier = run(10, HEAD, { status: "completed", conclusion });
     const f = fixture({ runs: [earlier], jobs: { 10: passedJobs() } });
@@ -264,7 +294,7 @@ test("a repeat approval tests both suites again, whatever an earlier run on the 
   }
 });
 
-test("an explicit current-head retry executes both suites and observes the target's latest attempt", async () => {
+test("an explicit current-head retry executes the CLI suite and observes the target's latest attempt", async () => {
   const f = fixture({ current: run(200, HEAD, { run_attempt: 2 }), runs: [run(10, OLDER), run(20, HEAD, { status: "completed", conclusion: "success" })],
     jobs: { 20: passedJobs() }, target: id => run(id, OLDER, { run_attempt: 4 }) });
   assert.deepEqual(checks(await f.plan()), REQUIRED_MACOS);
@@ -295,7 +325,7 @@ test("unknown GitHub identity stops reconciliation without a successful required
   await assert.rejects(f.plan(), /identity/); assert.deepEqual(f.posts(), []);
 });
 
-test("a fork's approval runs both suites; its peer runs also carry a PR-number title", async () => {
+test("a fork's approval runs the CLI suite; its peer runs also carry a PR-number title", async () => {
   // GitHub leaves a workflow run's pull_requests empty for a pull request from a fork.
   const forkRun = (id, head = HEAD, extra = {}) => run(id, head, { pull_requests: [], head_repository: { full_name: "contrib/openrig" },
     head_branch: "feature", display_title: "macOS package tests PR #7", ...extra });
@@ -307,7 +337,7 @@ test("a fork's approval runs both suites; its peer runs also carry a PR-number t
   assert.deepEqual(checks(plan), REQUIRED_MACOS);
   // Only the same fork branch's older run is a cancellation target (a fork's read-only token may refuse it; that's logged).
   assert.deepEqual(f.posts().map(c => c.path), ["/actions/runs/10/cancel"]);
-  // Fix G: a repeat approval of the fork's head is the head's newest run, so it tests both suites again, as for a
+  // Fix G: a repeat approval of the fork's head is the head's newest run, so it tests the CLI suite again, as for a
   // same-repository pull request: a placeholder there would erase the earlier pass.
   const repeat = fixture({ current: forkRun(201), runs: [forkRun(20, HEAD, { status: "completed", conclusion: "success" })], jobs: { 20: passedJobs() } });
   assert.deepEqual(checks(await repeat.plan(forkApproval(), 201)), REQUIRED_MACOS);
@@ -326,7 +356,7 @@ test("a fork approval can report the base repository while its PR title still bi
     forkRun(13, OLDER, { head_repository: { full_name: "other/openrig" } })] });
   assert.deepEqual(checks(await f.plan(event)), REQUIRED_MACOS);
   assert.deepEqual(f.posts().map(c => c.path), ["/actions/runs/10/cancel"]);
-  // Fix G: a repeat approval tests both suites again (it's the head's newest run).
+  // Fix G: a repeat approval tests the CLI suite again (it's the head's newest run).
   const repeat = fixture({ current: forkRun(201), runs: [forkRun(20, HEAD,
     { status: "completed", conclusion: "success" })], jobs: { 20: passedJobs() } });
   assert.deepEqual(checks(await repeat.plan(event)), REQUIRED_MACOS);
@@ -363,7 +393,7 @@ test("the real planner entry point writes an eligible matrix after API reconcili
       GITHUB_RUN_ID: "200", GITHUB_REPOSITORY: "owner/repo", GITHUB_TOKEN: "fixture-token", GITHUB_API_URL: `http://127.0.0.1:${server.address().port}` }, stdio: ["ignore", "pipe", "pipe"] });
     let out = ""; child.stdout.on("data", d => { out += d; }); child.stderr.on("data", d => { out += d; });
     const code = await new Promise(resolve => child.on("close", resolve)); assert.equal(code, 0, out);
-    const output = readFileSync(outputPath, "utf8"); assert.match(output, /eligible=true/); assert.match(output, /package-tests \(daemon\)/);
+    const output = readFileSync(outputPath, "utf8"); assert.match(output, /eligible=true/); assert.match(output, /package-tests \(cli\)/); assert.doesNotMatch(output, /package-tests \(daemon\)/);
     assert.equal(f.posts().length, 1);
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
@@ -619,8 +649,8 @@ test("a fork's read-only token can't cancel older runs, and its approved head st
   assert.deepEqual(checks(await f.plan(pullRequestEvent(), 200, "pull_request")), REQUIRED_MACOS);
   assert.deepEqual(f.posts().map(c => c.path), ["/actions/runs/10/cancel"]);
   assert.ok(f.logs.some(line => line.includes(refusal)));
-  // Fix G: an approval run of the same head that already passed both suites isn't reused: this pull_request run is now
-  // the head's newest run, so it tests both suites, as a repeat approval does.
+  // Fix G: an approval run of the same head that already passed the CLI suite isn't reused: this pull_request run is now
+  // the head's newest run, so it tests the CLI suite, as a repeat approval does.
   const reused = fixture({ current: prRun(200), runs: [reviewRun(253), run(20, HEAD, { status: "completed", conclusion: "success", pull_requests: [],
     head_repository: { full_name: "mvschwarz/openrig" }, head_branch: "feature", display_title: "macOS package tests PR #7" })],
   jobs: { 20: passedJobs() }, reviews: [reviewAt(250)] });
@@ -662,7 +692,7 @@ test("the real planner entry point tests an approved pull_request head, and a fa
 
 // Fix G (#4552 at 5420268d): CodeRabbit's COMMENTED review 12 minutes after the approval started a newer run of this
 // workflow on the same head, and its placeholder-only suite became the one GitHub's required checks read. A review run on
-// a head with a standing maintainer approval tests both suites; one on a head with none reports the placeholder.
+// a head with a standing maintainer approval tests the CLI suite; one on a head with none reports the placeholder.
 const reviewEvent = (extra = {}) => approval({ review: { id: 30, state: "commented", author_association: "NONE", commit_id: HEAD, ...extra } });
 const botComment = (seconds) => reviewAt(seconds, { id: seconds, user: { id: 9, login: "coderabbitai[bot]" }, state: "COMMENTED", author_association: "NONE" });
 const sameRepoRun = (seconds, head = HEAD, extra = {}) => reviewRun(seconds, head, { pull_requests: [{ number: 7 }], conclusion: "success", ...extra });
@@ -671,7 +701,7 @@ const planReview = (options, event = reviewEvent()) => {
   return { f, result: f.plan(event, 200, "pull_request_review") };
 };
 
-test("a later review of an approved head tests both suites again, so its run doesn't erase the approval's pass", async () => {
+test("a later review of an approved head tests the CLI suite again, so its run doesn't erase the approval's pass", async () => {
   for (const [name, reviews, runs, event] of [
     ["a bot's comment after the approval", [reviewAt(150), botComment(160)], [sameRepoRun(151)]],
     ["the approving maintainer's own later comment", [reviewAt(150), reviewAt(170, { id: 170, state: "COMMENTED" })], [sameRepoRun(151)]],
