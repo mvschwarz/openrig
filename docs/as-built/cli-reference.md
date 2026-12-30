@@ -307,8 +307,12 @@ one (see [Run the daemon under a supervisor](../reference/getting-started.md#run
 | `rig package validate <path>` | — | — |
 | `rig package plan <path>` | — | `--target <dir>`<br>`--runtime <runtime>`<br>`--role <name>` |
 | `rig package install <path>` | — | `--target <dir>`<br>`--runtime <runtime>`<br>`--role <name>`<br>`--allow-merge` |
-| `rig package rollback <installId>` | — | — |
+| `rig package rollback <installId>` | — | `--discard-edits` |
 | `rig package list` | — | — |
+
+`rig package rollback` checks the whole install first. When a file was edited since the install it stops, names the file and
+changes nothing; `--discard-edits` rolls back even so and names the files whose edits it threw away. A missing backup always
+stops it.
 
 `rig package plan` and `rig package install` end with an "Outside the usual folder (installed as named):" list when a
 skill or agent export lands outside its kind's usual folder but still inside the target, such as a name containing `..`
@@ -846,6 +850,7 @@ Only Claude and Codex tenures can be woken.
 | `rig context reconstruction view <revision>` | — | `--store <absolute-path>`<br>`--store-map <file>`<br>`--project <id>`<br>`--mission <id>`<br>`--slice <id>`<br>`--cwd <path>`<br>`--item <id>`<br>`--category <name>`<br>`--tag <name>`<br>`--check-sources`<br>`--max-bytes <bytes>`<br>`--json` |
 | `rig context work-install` | — | `--project <id>`<br>`--mission <id>`<br>`--slice <id>`<br>`--deliver`<br>`--runtime <runtime>`<br>`--cwd <path>`<br>`--topology <ids>`<br>`--apply-skills`<br>`--json` |
 | `rig context trace` | — | `--rig <rig>` **required**<br>`--pod <pod>`<br>`--seat <seat>`<br>`--name <file>` **required**<br>`--json` |
+| `rig context craft-refresh` | — | `--rig <rig>` **required**<br>`--spec <name-or-id>` **required**<br>`--replace <path>`<br>`--expect-current <sha256>`<br>`--expect-default <sha256>`<br>`--json` |
 | `rig context compose` | — | `--out <ref>` **required**<br>`--from <files...>` **required** |
 | `rig context list` | — | `--json` |
 | `rig context show <name-or-ref>` | — | `--json` |
@@ -859,6 +864,46 @@ Only Claude and Codex tenures can be woken.
 | `rig context source inspect <ref>` | — | `--json` |
 | `rig context source update <ref>` | — | `--json` |
 | `rig context rm <ref>` | — | `--json` |
+
+#### Preview and replace shipped craft files
+
+Run `rig context craft-refresh --rig my-team --spec factory` on the daemon host to compare
+the installed built-in spec's craft defaults with `topology.root`. Choose the built-in spec
+explicitly; OpenRig does not infer a template from a custom rig. The preview changes nothing.
+Each file starts with **same**, **different**, or **missing**. A difference may be older text
+or a local edit; without an earlier baseline, OpenRig cannot tell. Full current and chosen
+bytes follow as JSON-escaped text and base64, with their byte counts and SHA-256 values.
+
+The starting topology and spec folders are resolved once, so linked starting folders work.
+The preview displays canonical (resolved) destinations; use that spelling with `--replace`.
+Symbolic links below either starting folder remain refused. Shipped source files may be
+hard-linked; the writable target and backup must each have only one link.
+
+To replace one existing file, copy its exact destination and both hashes from the preview:
+
+```sh
+rig context craft-refresh --rig my-team --spec factory --replace /exact/destination/CRAFT.md --expect-current CURRENT_SHA256 --expect-default DEFAULT_SHA256
+```
+
+Only shipped `CRAFT.md` files at instance, rig and seat levels, and rig-level
+`ORCHESTRATION-CRAFT.md`, can be selected. Missing files cannot be replaced. Unsafe links and changed
+bytes refuse the operation; no whole-tree replacement, merge or restart occurs. The command
+moves the actual target to a random backup name and checks those moved bytes before publishing
+complete staged text at the free target name. A late edit is preserved; if another file takes
+the name, both paths are retained and named for inspection. On drives without hard links, an
+exclusive copy is used and readers may briefly see incomplete copy content. Restoration always uses an
+exclusive copy (or recreates a moved symlink); the real original remains at the named backup.
+An unsuccessful temporary-file cleanup adds its path to the receipt or refusal without hiding the outcome;
+remove that temporary file before the next preview.
+POSIX owner and
+permission bits are retained; a target owned by another user is refused before moving it.
+On Windows, the new file inherits the folder's permissions rather than copying the original custom ACL.
+If interrupted after moving the original, preview reports **Missing** and keeps the backup;
+a later rig-up or rematerialization can refill the missing default through the copy-if-absent installer.
+This protects ordinary saves, not another program with the same filesystem rights swapping
+parent folders during the operation. Before recovery, preserve any newer target and inspect
+the named backup; `--json` returns the same exact-byte preview and receipt.
+Earned files such as `LEARNED.md`, `CULTURE.md` and checkpoints are never selected.
 
 ### plugin
 
@@ -1432,7 +1477,7 @@ reports launch intent, not the model actually used by the successor. Older daemo
 | `rig network sharing <network> [choice]` | — | `--json` |
 | `rig network disconnect <binding-or-seat>` | — | `--reason <text>`<br>`--json` |
 | `rig network peers [binding-or-seat]` | — | `--json` |
-| `rig network request [binding-or-seat] [peer]` | — | `--id <request-id>` **required**<br>`--body-file <path>` **required**<br>`--summary <text>`<br>`--requester-of <qitemId>` (excludes a peer; without it, a peer is required)<br>`--json` |
+| `rig network request [binding-or-seat] [peer]` | — | `--id <request-id>` **required**<br>`--body-file <path>` **required**<br>`--summary <text>`<br>`--requester-of <qitemId>` (excludes a peer; without it, a peer is required)<br>`--file <path>`<br>`--json` |
 
 ### startup-proof
 

@@ -377,7 +377,9 @@ describe("network bindings", () => {
     const app = (bearerToken: string | null = null, selfHostId: string | null = SELF) => {
       const router = new Hono();
       router.use("*", async (c, next) => { c.set("rigRepo" as never, rigs as never); await next(); });
-      router.route("/api/network", networkRoutes({ bearerToken, home, selfHostId: () => selfHostId }));
+      // A hub that answers as one (its first contact offers rig_team), so these never reach a real address.
+      const hubConnect = async () => ({ offers: async () => true, end: async () => {} }) as never;
+      router.route("/api/network", networkRoutes({ bearerToken, home, selfHostId: () => selfHostId, hubConnect }));
       return router;
     };
     const post = (a: Hono, path: string, body: unknown, auth?: string) => a.request(path, {

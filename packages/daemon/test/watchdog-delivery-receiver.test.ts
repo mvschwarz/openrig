@@ -3,7 +3,7 @@
 // start asked for as a queue wake asks, the occurrence still owed. Before, a reminder typed into tmux and failed
 // session_missing, and only a park wake resumed a standby seat.
 import { describe, expect, it } from "vitest";
-import { makeWatchdogDeliver, type WatchdogDeliverySource } from "../src/domain/watchdog-delivery.js";
+import { makeWatchdogDeliver, remoteSeatOfTarget, type WatchdogDeliverySource } from "../src/domain/watchdog-delivery.js";
 import type { SendResult } from "../src/domain/session-transport.js";
 
 const seat = "dev-impl@test";
@@ -76,5 +76,12 @@ describe("a watchdog reminder's receiver", () => {
     } as never);
     expect(await deliver({ targetSession: seat, message: "check" }, { jobId: "j", policy: "periodic-reminder", occurrenceId: "o" })).toMatchObject({ status: "ok" });
     expect(typed).toEqual([seat]);
+  });
+
+  // The address split: a target with this host's own suffix, or none, stays local.
+  it("a target with this host's own suffix, or none, stays local", () => {
+    expect(remoteSeatOfTarget("dev-impl@test@host-a", (h) => h === "host-a")).toBeNull();
+    expect(remoteSeatOfTarget("dev-impl@test", () => false)).toBeNull();
+    expect(remoteSeatOfTarget("dev-impl@test@host-b", (h) => h === "host-a")).toEqual({ hostId: "host-b", session: "dev-impl@test" });
   });
 });
