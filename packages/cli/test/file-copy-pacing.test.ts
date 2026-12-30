@@ -2,7 +2,7 @@
 // copy, unset is unlimited), and retry an interruption without a partial file replacing a good destination.
 import { describe, it, expect } from "vitest";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdtempSync, writeFileSync, mkdirSync, symlinkSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseCopyRate, formatCopyRate } from "../src/lib/copy-rate.js";
@@ -302,6 +302,47 @@ describe("#5725 review round 2: a folder copy's partials", () => {
     child.emit("close", 12);
     const result = await running;
     expect(result.partialFolder).toBeUndefined();
-    expect(result.hint).toContain("If any of an interrupted file arrived, it's kept in a .rig-partial folder in that file's own destination folder (for a file at the top, slow-box:/srv/dir/.rig-partial)");
+    // Copied without a trailing slash, the folder arrives under its own name: a top-level file's partial is there.
+    expect(result.hint).toContain(`If any of an interrupted file arrived, it's kept in a .rig-partial folder in that file's own destination folder (for a file at the top, slow-box:/srv/dir/${path.basename(dir)}/.rig-partial)`);
+  });
+
+  it("a folder copied with a trailing slash arrives as its contents: a top-level file's partial is in the destination's own", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "pace-dir-"));
+    writeFileSync(path.join(dir, "data.bin"), "data");
+    const child = fakeChild();
+    const running = runFileCopy(plan(`${dir}/`, "slow-box:/srv/dir/"), { spawn: (() => child) as never, signals: new EventEmitter() });
+    child.stderr.emit("data", "rsync: connection unexpectedly closed\n");
+    child.emit("close", 12);
+    expect((await running).hint).toContain("(for a file at the top, slow-box:/srv/dir/.rig-partial)");
+  });
+
+  it("a remote source without a trailing slash may be a file or a folder: the hint names no top-level folder it can't know", async () => {
+    const out = mkdtempSync(path.join(os.tmpdir(), "pace-out-"));
+    const child = fakeChild();
+    const running = runFileCopy(plan("slow-box:/srv/data", `${out}/`), { spawn: (() => child) as never, signals: new EventEmitter() });
+    child.stderr.emit("data", "rsync: connection unexpectedly closed\n");
+    child.emit("close", 12);
+    const hint = (await running).hint ?? "";
+    expect(hint).toContain("a .rig-partial folder in that file's own destination folder");
+    expect(hint).not.toContain("for a file at the top");
+  });
+
+  it("a download into a link to a folder keeps its partial inside the linked folder", () => {
+    const base = mkdtempSync(path.join(os.tmpdir(), "pace-link-"));
+    mkdirSync(path.join(base, "real"));
+    symlinkSync(path.join(base, "real"), path.join(base, "linkdir"));
+    expect(partialFolders(plan("slow-box:/srv/report.bin", path.join(base, "linkdir")))).toEqual([path.join(base, "linkdir", ".rig-partial")]);
+  });
+
+  it("a paced copy says which source folders named .rig-partial rsync left out, never silently", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "pace-named-"));
+    mkdirSync(path.join(dir, ".rig-partial"));
+    writeFileSync(path.join(dir, ".rig-partial", "report.txt"), "mine");
+    writeFileSync(path.join(dir, "data.bin"), "data");
+    const child = fakeChild();
+    const running = runFileCopy(plan(`${dir}/`, "slow-box:/srv/dir/"), { spawn: (() => child) as never, signals: new EventEmitter() });
+    child.emit("close", 0);
+    const result = await running;
+    expect(result.warnings).toEqual([expect.stringContaining("so these weren't copied: .rig-partial")]);
   });
 });

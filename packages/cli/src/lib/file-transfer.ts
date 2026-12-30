@@ -50,7 +50,7 @@ import { looksLikePermissionGate } from "./../cross-host-executor.js";
 import { getDefaultOpenRigPath, getOpenRigHome } from "./../openrig-compat.js";
 import { runNativeLocalCopy } from "./native-local-copy.js";
 import { parseCopyRate, type CopyRateLimit } from "./copy-rate.js";
-import { lstatSync, readdirSync } from "node:fs";
+import { lstatSync, readdirSync, statSync } from "node:fs";
 import { runNativeSftpCopy } from "./native-sftp-copy.js";
 
 // ── grammar ────────────────────────────────────────────────────────────────
@@ -378,6 +378,24 @@ function localSize(root: string, limit = 100_000): number | null {
   return walk(root) ? total : null;
 }
 
+/** A local source's folders named like a paced copy's partial folder, relative to the source: a relative `--partial-dir`
+ *  makes rsync leave them out of the copy. Null when the walk can't finish (unreadable, or past its bound). */
+export function partialNamedSourceFolders(root: string, limit = 100_000): string[] | null {
+  const found: string[] = [];
+  let seen = 0;
+  const walk = (p: string): boolean => {
+    if (++seen > limit) return false;
+    let st;
+    try { st = lstatSync(p); } catch { return false; }
+    if (!st.isDirectory()) return true;
+    if (p !== root && path.basename(p) === PARTIAL_DIR) { found.push(path.relative(root, p)); return true; }
+    let names: string[];
+    try { names = readdirSync(p); } catch { return false; }
+    return names.every(name => walk(path.join(p, name)));
+  };
+  return walk(root) ? found : null;
+}
+
 // ── the CLOSED argv builder ─────────────────────────────────────────────────
 
 function sideOperand(side: CopySide): string {
@@ -462,7 +480,8 @@ export function partialFolders(plan: CopyPlan): string[] | null {
   if (dst.path.endsWith("/")) folders = [inside];
   else if (dst.kind === "local") {
     let isFolder = false;
-    try { isFolder = lstatSync(dst.path).isDirectory(); } catch { /* not there yet: rsync creates the file beside */ }
+    // Followed: a link to a folder is received into, as rsync does, so its partial folder is inside the linked folder.
+    try { isFolder = statSync(dst.path).isDirectory(); } catch { /* not there yet: rsync creates the file beside */ }
     folders = [isFolder ? inside : beside];
   } else folders = [beside, inside];
   return dst.kind === "remote" ? folders.map((folder) => `${dst.host!.id}:${folder}`) : folders;
@@ -567,13 +586,28 @@ export async function runFileCopy(plan: CopyPlan, deps: { spawn?: SpawnFn; signa
   // A folder copy keeps each interrupted file's partial beside that file, in its own folder's .rig-partial: only a single
   // local file's is one known folder. A remote source may be a folder too.
   let singleFile = false;
-  if (plan.src.kind === "local") { try { singleFile = lstatSync(plan.src.path).isFile(); } catch { /* unknown: not one folder */ } }
+  let srcFolder: boolean | null = plan.src.kind === "local" ? false : null;
+  if (plan.src.kind === "local") {
+    try { const st = lstatSync(plan.src.path); singleFile = st.isFile(); srcFolder = st.isDirectory(); } catch { srcFolder = null; }
+  }
+  // A folder copied without a trailing slash arrives under its own name, so a file at its top keeps its partial there; with
+  // the slash, its contents arrive directly. A remote source without one may be either, so no concrete folder is named.
+  const nested = srcFolder === true && !plan.src.path.endsWith("/") ? path.posix.basename(plan.src.path.replace(/\/+$/, "")) : null;
+  const layoutKnown = plan.src.kind === "local" || plan.src.path.endsWith("/");
   // Whether any data arrived isn't known here, and a killed rsync (a second stop) may not have kept what it had.
   const killed = cancelled !== null && killedHard;
+  // A paced copy's relative partial folder makes rsync leave out any source folder of that name: said, with each one, never
+  // silently. (A local source only; a remote one can't be read here.)
+  const named = folders !== null && plan.src.kind === "local" && srcFolder ? partialNamedSourceFolders(plan.src.path) : null;
+  const leftOut = (result: FileCopyResult): FileCopyResult => !named?.length ? result : { ...result, warnings: [...(result.warnings ?? []),
+    `A paced copy leaves out source folders named ${PARTIAL_DIR} (rsync keeps interrupted files in folders of that name), so these weren't copied: ${named.join(", ")}. Copy them without a rate, or rename them, if they're your data.`] };
   const keep = (result: FileCopyResult): FileCopyResult => {
     if (result.ok || folders === null || folders.length === 0) return result;
-    const top = folders.length === 1 ? folders[0]! : `${folders[0]} (or ${folders[1]}, if the destination is a folder)`;
-    const where = singleFile ? top : `a .rig-partial folder in that file's own destination folder (for a file at the top, ${top})`;
+    const atTop = nested ? folders.map((folder) => folder.replace(/\/\.rig-partial$/, `/${nested}/${PARTIAL_DIR}`)) : folders;
+    const top = atTop.length === 1 ? atTop[0]! : `${atTop[0]} (or ${atTop[1]}, if the destination is a folder)`;
+    const where = singleFile ? top : layoutKnown
+      ? `a .rig-partial folder in that file's own destination folder (for a file at the top, ${top})`
+      : "a .rig-partial folder in that file's own destination folder";
     const said = killed
       ? `rsync was killed, so data from an interrupted file may not have been kept; any that was is in ${where}, never over the destination.`
       : `If any of an interrupted file arrived, it's kept in ${where} (once the receiving rsync has ended), never over the destination; run the same copy again to finish from it.`;
@@ -592,5 +626,5 @@ export async function runFileCopy(plan: CopyPlan, deps: { spawn?: SpawnFn; signa
       hint: "rsync is not installed locally. macOS: `brew install rsync` (or use the system openrsync ≥ the one shipped with your OS); Linux: install the rsync package.",
     };
   }
-  return keep(classifyRsyncResult(exitCode, stdout, stderr));
+  return leftOut(keep(classifyRsyncResult(exitCode, stdout, stderr)));
 }
