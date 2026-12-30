@@ -3,6 +3,7 @@
 //
 // Honest stages, kept apart on the hub item:
 // - a hub claim is the connector taking custody of the item, not the agent picking it up;
+// - a take whose wake was refused is given back: the hub reads it waiting, never in progress, until the seat takes it here;
 // - "picked up" is reported only once the local item is claimed;
 // - the result is the local item's own closing outcome.
 //
@@ -14,6 +15,7 @@
 // run again.
 import type Database from "better-sqlite3";
 import { runNetworkProviderRemovalPass } from "./network-provider-removal.js";
+import { readWakeOutcome } from "../connection-contract.js";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { QueueRepositoryError, type KeptWake, type QueueItem, type QueueRepository } from "../queue-repository.js";
@@ -36,6 +38,8 @@ const MAX_PAGES = 8;
  *  finish, each needing its result, so reporting keeps pace with intake at twice that. Those with something to send go
  *  first, the least recently looked at first within each kind, so a long backlog still gives every item a turn. */
 const REPORT_LIMIT = 2 * PAGE * MAX_PAGES;
+/** The most items the hub's list gives in one read (rig_queue_list caps its limit at 500). */
+const HUB_LIST_MAX = 500;
 /** How long one binding's pass may take before its connection is closed, so one slow hub can't hold the others. */
 const PASS_TIMEOUT_MS = 60_000;
 /** Reporting starts no new receipt past this share of the pass's deadline. On a slow hub the pass then ends on its own,
@@ -115,6 +119,8 @@ export interface NetworkPassResult {
   bindingId: string;
   taken: number;
   pickupsSent: number;
+  /** Takes given back because their seat couldn't be woken (wakeRefused): the hub reads them waiting again. */
+  released?: number;
   resultsSent: number;
   unknown: number;
   /** The hub's stuck-sweep findings about items this binding holds, answered from the local item, never taken as work. */
@@ -370,23 +376,37 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
           else if (await ensureLocal(deps, binding, hub, held, destination, now, live, instructions, takesFiles)) result.taken++;
         }
       }
-      // New work, a page at a time: a claim moves an item out of pending, so each page is new items.
-      for (let page = 0; page < MAX_PAGES && taking(); page++) {
-        const pending = await hub.listOwned("pending", PAGE);
+      // New work, a page at a time: a claim moves an item out of pending, so each page is new items. An item left waiting there keeps
+      // its place in the hub's list (newest first, no cursor), so a read reaches past it: past every take this binding gave back (its
+      // receipts say how many, so that depth carries from pass to pass), and past what this pass leaves (not this binding's, a claim
+      // another took). The hub lists at most HUB_LIST_MAX at once. Takes per pass stay bounded (PAGE * MAX_PAGES); reads end when a
+      // read brings nothing new.
+      const givenBack = (deps.db.prepare("SELECT COUNT(*) AS n FROM network_receipts WHERE binding_id = ? AND settled_at IS NULL AND outcome = ?")
+        .get(binding.id, GIVEN_BACK) as { n: number }).n;
+      const passed = new Set<string>();
+      let claims = 0;
+      while (taking() && claims < PAGE * MAX_PAGES) {
+        const limit = Math.min(HUB_LIST_MAX, PAGE + givenBack + passed.size);
+        const pending = await hub.listOwned("pending", limit);
+        let fresh = 0;
         for (const item of pending) {
-          if (!taking()) break;
-          if (!own(item)) continue;
+          if (!taking() || claims >= PAGE * MAX_PAGES) break;
+          if (passed.has(item.qitemId)) continue;
+          fresh++;
+          // Given back because its seat couldn't be woken (reportBack): it stays waiting on the hub until the seat takes it here.
+          if (!own(item) || wakeRefused(deps.queueRepo.getById(heldLocalId(deps.db, binding, item.qitemId)))) { passed.add(item.qitemId); continue; }
           try {
             await hub.claim(item.qitemId);
           } catch (error) {
             // Another claimant, or the item closed meanwhile: it isn't this binding's to take.
-            if (error instanceof HubError && error.kind === "refused") continue;
+            if (error instanceof HubError && error.kind === "refused") { passed.add(item.qitemId); continue; }
             throw error;
           }
+          claims++;
           if (await answerFinding(deps, binding, hub, item, live)) result.findingsAnswered++;
           else if (await ensureLocal(deps, binding, hub, item, destination, now, live, instructions, takesFiles)) result.taken++;
         }
-        if (pending.length < PAGE) break;
+        if (pending.length < limit || !fresh) break;
       }
     }
     // Report back what happened locally, for the items this binding holds. A revoked binding never gets here.
@@ -461,6 +481,32 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
     await hub?.end();
   }
 }
+
+/** A local item this connector took whose seat couldn't be woken for it: still waiting here, nobody has it, and its last
+ *  wake was refused or failed (a seat whose agent had exited: "The bound foreground is an idle shell with no receiving
+ *  child. No text was sent.", while the hub read the take as work in progress). A wake not yet confirmed isn't refused. */
+export const wakeRefused = (local: QueueItem | null | undefined): boolean => !!local && local.state === "pending" && !local.claimedAt
+  // Core's one reading of a wake's result (readWakeOutcome): not delivered, a refusal or an address nothing holds. A hosted member
+  // whose work waits to be read (awaiting-pickup) reads it itself, so that one isn't refused.
+  && readWakeOutcome(local.lastNudgeResult)?.fact === "not-delivered" && !String(local.lastNudgeResult).startsWith("awaiting-pickup:");
+/** A receipt whose take was given back (wakeRefused): the hub item waits there, so nothing is reported for it until the
+ *  hub shows it this connector's again. Cleared then; a receipt that settles never keeps it. */
+const GIVEN_BACK = "given_back";
+/** Whose the hub item is, by the hub's own word only: "ours" and "elsewhere" each need it. Ours: an active item held by this
+ *  connection. Elsewhere: a closed item, or an active one held by another connection. An active item whose holder the hub
+ *  doesn't name, a holder this binding can't compare, or a state it doesn't know is "unknown": nothing is released, cleared or
+ *  cancelled on it, and the next pass reads it again. */
+export const custodyOf = (shown: Pick<HubItem, "state" | "claimedByConnection">, ours: string | null): "ours" | "elsewhere" | "waiting" | "unknown" => {
+  if (HUB_CLOSED.has(shown.state)) return "elsewhere";
+  if (shown.state === "pending") return "waiting";
+  if (shown.state !== "in-progress" && shown.state !== "blocked") return "unknown";
+  if (!shown.claimedByConnection || !ours) return "unknown";
+  return shown.claimedByConnection === ours ? "ours" : "elsewhere";
+};
+/** What the hub's requester reads when a take is given back: the true stage, not why the seat couldn't be woken. */
+export const NOT_WOKEN_NOTE = "Queued for the connected local seat, but its agent couldn't be woken for it, so it hasn't started. It waits here until the agent takes it.";
+/** What the local item reads when someone else on the network took or closed the request it was waiting with. */
+export const TAKEN_ELSEWHERE_NOTE = "This request was taken or closed on the network while this seat couldn't be woken for it, so it isn't this seat's to do. Nothing more is needed here.";
 
 /** The receipt for a local item, if it was taken already, perhaps through an earlier binding for this seat, hub and
  *  participant (heldLocalId): this binding reports it from now on, with what was already sent and its outcome, unknown
@@ -768,12 +814,15 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
   const mark = (column: "queued_sent_at" | "pickup_sent_at" | "settled_at", receipt: Receipt, outcome?: string, lastError: string | null = null) =>
     deps.db.prepare(`UPDATE network_receipts SET ${column} = ?, outcome = COALESCE(?, outcome), last_error = ? WHERE local_qitem_id = ?`)
       .run(now().toISOString(), outcome ?? null, lastError, receipt.local_qitem_id);
+  // Given back (wakeRefused): the hub reads it waiting, and the queued stage counts as said.
+  const giveBack = (receipt: Receipt) => deps.db.prepare("UPDATE network_receipts SET outcome = ?, queued_sent_at = COALESCE(queued_sent_at, ?), last_error = NULL WHERE local_qitem_id = ?")
+    .run(GIVEN_BACK, now().toISOString(), receipt.local_qitem_id);
   for (const receipt of open) {
     // Past the reporting share of the deadline: the rest keep their place for the next pass.
     if (pastShare()) break;
     deps.db.prepare("UPDATE network_receipts SET checked_at = ? WHERE local_qitem_id = ?").run(now().toISOString(), receipt.local_qitem_id);
     try {
-      const local = deps.queueRepo.getById(receipt.local_qitem_id);
+      let local = deps.queueRepo.getById(receipt.local_qitem_id);
       const unknown = async (why: string) => {
         await hub.note(receipt.hub_qitem_id, why);
         mark("settled_at", receipt, "unknown");
@@ -784,6 +833,49 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
         // host's receipt keeps it.
         await unknown("This item's local record is gone, so whether it ran is unknown. It won't be run again.");
         continue;
+      }
+      // A take whose wake was refused (wakeRefused): never left reading as in progress. Still this connector's, it's given back
+      // with the true stage, and its receipt says so (GIVEN_BACK). Once given back, nothing goes out for it until the hub shows
+      // it this connector's again, even if the seat takes it here first: if someone else on the network took or closed it
+      // meanwhile, it stands down here at this pass. That's reconciliation, not a lock: a seat that took it here may have started
+      // before this pass reads the hub. Only the hub's positive word counts (custodyOf); anything else waits for the next pass.
+      const givenBack = receipt.outcome === GIVEN_BACK;
+      if (givenBack || wakeRefused(local)) {
+        const shown = await hub.show(receipt.hub_qitem_id);
+        // The seat may have taken it here while the hub answered: what's done next rests on the item as it is now.
+        const current = deps.queueRepo.getById(local.qitemId) ?? local;
+        const custody = custodyOf(shown, binding.connectionId ?? null);
+        if (custody === "unknown") {
+          // Neither ours nor another's by the hub's word: left as it is, said in the log, and read again next pass.
+          deps.log?.(`network ${binding.id}: hub item ${receipt.hub_qitem_id} reads ${shown.state || "no state"} with ${shown.claimedByConnection ? "a holder this binding can't compare" : "no holder named"}; it's left for the next pass`);
+          continue;
+        }
+        if (custody === "elsewhere") {
+          // A local item that already ended keeps its outcome; one still open stands down.
+          if (!FINAL.has(current.state) && current.state !== "handed-off") {
+            deps.queueRepo.update({ qitemId: current.qitemId, actorSession: LOCAL_SOURCE, state: "done", closureReason: "canceled", transitionNote: TAKEN_ELSEWHERE_NOTE });
+          }
+          // Status lists it with the hub items closed elsewhere (networkClosedElsewhere), saying how.
+          mark("settled_at", receipt, "closed_on_hub", `The hub item was ${HUB_CLOSED.has(shown.state) ? "closed" : "taken by someone else"} on the network (${shown.state}) while this seat couldn't be woken for it. ${current.qitemId} was closed here.`);
+          deps.log?.(`network ${binding.id}: hub item ${receipt.hub_qitem_id} was taken or closed elsewhere while its seat couldn't be woken; ${current.qitemId} stands down`);
+          continue;
+        }
+        if (wakeRefused(current)) {
+          if (custody === "ours") {
+            await hub.release(receipt.hub_qitem_id, NOT_WOKEN_NOTE);
+            result.released = (result.released ?? 0) + 1;
+            giveBack(receipt);
+          } else if (shown.state === "pending" && !givenBack) giveBack(receipt);
+          continue;
+        }
+        // Taken here (or woken) since it was given back: reported as usual once the hub item is this connector's again
+        // (the take loop claims it back from pending), with its queued stage said afresh.
+        if (custody !== "ours") continue;
+        if (givenBack) {
+          deps.db.prepare("UPDATE network_receipts SET outcome = NULL, queued_sent_at = NULL WHERE local_qitem_id = ?").run(receipt.local_qitem_id);
+          receipt.queued_sent_at = null;
+        }
+        local = current;
       }
       const end = local.state === "handed-off" ? finalItem(deps.queueRepo, local) : local;
       // A stage note goes out only while it's still true: an item already picked up here gets no "Not picked up yet",

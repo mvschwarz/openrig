@@ -1,0 +1,189 @@
+// A Studio environment file (studio.environment_file) puts a door in front of the managed Studio: a server hooks module the UI and
+// the SDK both load. Without one, the composition is 0.8.0's byte for byte. A file that can't be read or fails a check keeps Studio
+// off with the reason. All data here is invented.
+import { describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import net from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { localStudioComposition, type LocalStudioCompositionOptions } from "../src/domain/studio-local-composition.js";
+import { readStudioEnvironment, type StudioEnvironment } from "../src/domain/studio-environment.js";
+import { helperPorts, serverHooksRefusal, startManagedStudio, StudioStaysOff } from "../src/domain/studio-startup.js";
+
+const options = (): LocalStudioCompositionOptions => ({
+  uiEntry: "/payload/ui/server/host.mjs", uiConfigFile: "/studio/ui.json", uiPort: 24440, sdkPort: 25550,
+  sdkRoot: "/payload/sdk", appsRoot: "/studio/apps", studioDir: "/studio", daemonUrl: "http://127.0.0.1:7433",
+  workspaceName: "machine", ownerName: "owner", ownerTimeZone: "Europe/Paris", lead: "lead@team", roots: { project: "/work" },
+  served: { origins: ["https://machine.example.ts.net"], publicOrigins: [] },
+  bearerToken: "synthetic-operator", terminalBearerToken: "synthetic-terminal", environment: { PATH: "/usr/bin" },
+  signIn: { home: "/studio/data/signin", box: "core-x", agentHome: "/home/owner", codexHome: "/home/owner/.codex",
+    claudeConfigDir: "/home/owner/.claude", tmuxSocket: "openrig-signin-core-x", claude: "/bin/claude", codex: "/bin/codex",
+    gh: "/bin/gh", vercel: "/bin/vercel", ghConfigDir: "/home/owner/.config/gh", vercelDir: "/home/owner/.vercel", agentEnvTokens: [] },
+  onError: () => {},
+});
+const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+
+describe("no environment file: the composition is 0.8.0's", () => {
+  it("studio-ui.json, byte for byte, and the processes' environments", () => {
+    const { uiConfig, runtime } = localStudioComposition(options());
+    // Hashes of v0.8.0's output for these exact options (its studio-ui.json text as Core writes it, and the runtime options as JSON).
+    expect(sha(JSON.stringify(uiConfig, null, 2) + "\n")).toBe("26acb2f64795ebebf8e24cc592b69af7dbe213efc6edb353f23e06db73d27dd2");
+    expect(sha(JSON.stringify(runtime))).toBe("a58d7079b0c222aa75542a0f1fdaf3f6700e9cfe4284701699d8ae423606c57c");
+    expect(uiConfig).not.toHaveProperty("door");
+    expect(runtime.sdkEnvironment).not.toHaveProperty("STUDIO_SERVER_HOOKS");
+  });
+});
+
+describe("with an environment file", () => {
+  const env: StudioEnvironment = { file: "/etc/studio-environment.json", door: "/opt/door/door.mjs", port: 24440,
+    origins: ["https://studio.example.test"], account: { url: "https://account.example.test/a" },
+    machinePage: { studio: "https://studio.example.test/" }, network: false };
+  it("the UI gets the door and settings; the SDK gets the same door as its server hooks", () => {
+    const { uiConfig, runtime } = localStudioComposition({ ...options(), environmentFile: env });
+    expect(uiConfig).toMatchObject({ door: "/opt/door/door.mjs", noShell: true, account: env.account, machinePage: env.machinePage, network: false, port: 24440, frontDoor: "desk" });
+    expect(uiConfig.origins).toEqual(["https://machine.example.ts.net", "https://studio.example.test", "http://127.0.0.1:24440", "http://localhost:24440"]);
+    expect(runtime.sdkEnvironment!.STUDIO_SERVER_HOOKS).toBe("/opt/door/door.mjs");
+    expect(runtime.sdkEnvironment!.STUDIO_ALLOWED_ORIGINS).toContain("https://studio.example.test");
+    expect(runtime.sdkEnvironment!.STUDIO_LOCAL_SERVE_ORIGINS).toBe("https://machine.example.ts.net,https://studio.example.test");
+    // The Apps' sign-in provider takes only loopback here while STUDIO_LOCAL_OWNER=1; it stays as it was.
+    expect(runtime.sdkEnvironment!.SIGNIN_ORIGINS).toBe("http://127.0.0.1:24440,http://localhost:24440");
+  });
+  it("only the keys it names are added, plus noShell: behind a door the shell Terminal is always off", () => {
+    const { uiConfig } = localStudioComposition({ ...options(), environmentFile: { file: "/e.json", door: "/d.mjs", origins: [] } });
+    const base = localStudioComposition(options()).uiConfig as Record<string, unknown>;
+    expect(Object.keys(uiConfig).filter((k) => !(k in base))).toEqual(["door", "noShell"]);
+    expect(uiConfig).toMatchObject({ noShell: true });
+  });
+});
+
+describe("reading the environment file", () => {
+  const setup = (door = "export default () => ({ admission: { http() {}, upgrade() {} } });\n") => {
+    const dir = mkdtempSync(join(tmpdir(), "studio-env-"));
+    const doorFile = join(dir, "door.mjs");
+    writeFileSync(doorFile, door); chmodSync(doorFile, 0o644);
+    const write = (value: unknown) => { const f = join(dir, "env.json"); writeFileSync(f, typeof value === "string" ? value : JSON.stringify(value)); return f; };
+    return { dir, doorFile, write };
+  };
+  const quiet = { log: () => {} };
+  const refused = async (file: string, says: string, opts: { uid?: number } = {}) => {
+    const error = await readStudioEnvironment(file, { ...quiet, ...opts }).then(() => null, (e) => e);
+    expect(error).toBeInstanceOf(StudioStaysOff);
+    expect(error.message).toContain(says);
+    expect(error.message).toContain("Studio stays off");
+    expect(error.command).toBe('rig config set studio.environment_file ""');
+  };
+
+  it("a good file: its door (real path), port, origins and settings; unknown keys are logged and ignored", async () => {
+    const { dir, doorFile, write } = setup();
+    const link = join(dir, "door-link.mjs"); symlinkSync(doorFile, link);
+    const lines: string[] = [];
+    const env = await readStudioEnvironment(write({ door: link, port: 24440, origins: ["https://studio.example.test", "https://studio.example.test:8443"], extra: 1 }), { log: (l) => lines.push(l) });
+    expect(env).toMatchObject({ door: realpathSync(doorFile), port: 24440, origins: ["https://studio.example.test", "https://studio.example.test:8443"] });
+    expect(lines).toEqual([expect.stringContaining('ignoring unknown key "extra"')]);
+  });
+
+  it("a malformed or unreadable file", async () => {
+    const { dir, write } = setup();
+    await refused(write("{ not json"), "isn't valid JSON");
+    await refused(write("[1]"), "isn't a JSON object");
+    await refused(join(dir, "missing.json"), "can't be read");
+    await refused("relative.json", "isn't an absolute path");
+  });
+
+  it("no door, or a door that can't be used", async () => {
+    const { dir, doorFile, write } = setup();
+    await refused(write({ port: 24440 }), "names no door");
+    await refused(write({ door: "door.mjs" }), "door must be an absolute path");
+    await refused(write({ door: join(dir, "absent.mjs") }), "can't be read");
+    await refused(write({ door: dir }), "isn't a regular file");
+  });
+
+  // The shared table of door-module file cases (test/fixtures/door-file-cases.json): Core's check and Studio's agree on every one.
+  // What can't be used keeps Studio off; an owner or mode only warns, once, and Studio runs.
+  it("the door file cases: what can't be used stops it, and an owner or mode only warns", async () => {
+    const { cases } = JSON.parse(readFileSync(join(__dirname, "fixtures", "door-file-cases.json"), "utf8")) as { cases: Array<{
+      name: string; file?: string; dir?: string; owner?: string; missing?: boolean; directory?: boolean; link?: boolean; unreadable?: boolean; ok: boolean; why?: string; warnings?: string[] }> };
+    for (const c of cases) {
+      const d = mkdtempSync(join(tmpdir(), "door-case-")), folder = join(d, "door"); mkdirSync(folder);
+      let file = join(folder, "door.mjs");
+      if (c.directory) mkdirSync(file);
+      else if (!c.missing) { writeFileSync(file, "export default () => ({});\n"); chmodSync(file, parseInt(c.file!, 8)); }
+      if (c.dir) chmodSync(folder, parseInt(c.dir, 8));
+      if (c.link) { const l = join(d, "link.mjs"); symlinkSync(file, l); file = l; }
+      const owner = c.missing || c.directory ? 0 : statSync(file).uid;
+      if (c.owner === "other" && owner === 0) continue;   // root's file is always accepted
+      if (c.unreadable && process.getuid?.() === 0) continue;   // root reads any file
+      const env = join(d, "studio-environment.json"); writeFileSync(env, JSON.stringify({ door: file }));
+      const lines: string[] = [];
+      const uid = c.owner === "other" ? owner + 1 : owner;
+      try {
+        if (!c.ok) { await expect(readStudioEnvironment(env, { uid, log: (l) => lines.push(l) }), c.name).rejects.toThrow(c.why!); continue; }
+        const got = await readStudioEnvironment(env, { uid, log: (l) => lines.push(l) });
+        expect(got.door, c.name).toBe(realpathSync(file));
+        const warned = lines.filter((l) => l.includes("warning:"));
+        expect(warned, c.name).toHaveLength(c.warnings!.length);
+        for (const w of c.warnings!) expect(warned.some((l) => l.includes(w)), `${c.name}: warns ${w}`).toBe(true);
+      } finally { if (c.dir) chmodSync(folder, 0o755); }
+    }
+  });
+
+  it("a bad port, origin or passed-through setting", async () => {
+    const { doorFile, write } = setup();
+    for (const port of [80, 65536, 24440.5, "24440"]) await refused(write({ door: doorFile, port }), "port");
+    for (const origin of ["http://studio.example.test", "https://studio.example.test/", "https://studio.example.test/path", "https://user@studio.example.test", "studio.example.test"])
+      await refused(write({ door: doorFile, origins: [origin] }), "origin");
+    await refused(write({ door: doorFile, origins: "https://studio.example.test" }), "origins that aren't a list");
+    await refused(write({ door: doorFile, machinePage: { studio: "http://studio.example.test" } }), "machinePage");
+    await refused(write({ door: doorFile, account: { url: "javascript:alert(1)" } }), "account");
+    await refused(write({ door: doorFile, network: { module: "../x.mjs" } }), "network");
+  });
+});
+
+describe("a declared port", () => {
+  it("is used when free, and never moved when taken: Studio stays off saying so", async () => {
+    const probe = net.createServer(); await new Promise<void>((r) => probe.listen(0, "127.0.0.1", r));
+    const port = (probe.address() as net.AddressInfo).port;
+    await expect(helperPorts(undefined, undefined, undefined, port)).rejects.toBeInstanceOf(StudioStaysOff);
+    await expect(helperPorts(undefined, undefined, undefined, port)).rejects.toThrow(`port ${port}`);
+    await new Promise<void>((r) => probe.close(() => r()));
+    const ports = await helperPorts(undefined, undefined, undefined, port);
+    expect(ports.ui).toBe(port); expect(ports.moved).toBeUndefined(); expect(Math.abs(ports.sdk - port)).toBeGreaterThanOrEqual(64);
+  });
+});
+
+describe("a studio.json that names server hooks", () => {
+  it("is accepted only when it is the environment file's door", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "studio-hooks-"));
+    const door = join(dir, "door.mjs"); writeFileSync(door, "");
+    const real = realpathSync(door);
+    const studioJson = join(dir, "studio.json");
+    expect(await serverHooksRefusal(studioJson, undefined, real)).toBeUndefined();
+    expect(await serverHooksRefusal(studioJson, "door.mjs", real)).toBeUndefined();
+    expect(await serverHooksRefusal(studioJson, door, real)).toBeUndefined();
+    expect(await serverHooksRefusal(studioJson, "other.mjs", real)).toBeInstanceOf(StudioStaysOff);
+    // Behind a door, an empty or false value would put the SDK on local-owner admission (it reads studio.json's before Core's): refused.
+    for (const v of ["", "  ", false, 0]) expect(await serverHooksRefusal(studioJson, v, real), JSON.stringify(v)).toBeInstanceOf(StudioStaysOff);
+    expect(await serverHooksRefusal(studioJson, null, real)).toBeUndefined();
+    // With no door, an empty value changes nothing, as before.
+    for (const v of ["", false, 0]) expect(await serverHooksRefusal(studioJson, v), JSON.stringify(v)).toBeUndefined();
+    expect((await serverHooksRefusal(studioJson, "door.mjs"))?.message).toContain("isn't the door in studio.environment_file");
+  });
+});
+
+describe("a saved UI port beside a declared one", () => {
+  // A declared port of 65535, saved by the last start, failed the saved pair's check on the next one (its partner would be 65536) and kept
+  // Studio off for good. A declared port wins, so the saved one isn't read; with the declaration gone, a saved 65535 is no saved port.
+  const start = (studioDir: string, environmentFile?: Partial<StudioEnvironment>) => startManagedStudio({
+    payload: { sdkRoot: join(studioDir, "no-sdk"), uiEntry: join(studioDir, "unused"), releaseDescriptor: join(studioDir, "none.json") },
+    studioDir, roots: {}, coreVersion: "0.0.0", environment: {}, ...(environmentFile ? { environmentFile } : {}),
+  } as unknown as Parameters<typeof startManagedStudio>[0]).then(() => null, (e: unknown) => e as Error);
+  const saved = (port: number) => { const d = mkdtempSync(join(tmpdir(), "studio-saved-")); mkdirSync(join(d, ".runtime/core"), { recursive: true });
+    writeFileSync(join(d, ".runtime/core/studio-ui.json"), JSON.stringify({ port })); return d; };
+  it("a declared port starts past a saved 65535; with none declared, a saved 65535 is no saved port, and an impossible one is refused", async () => {
+    expect((await start(saved(65535), { port: 65535, door: "/x/door.mjs" } as Partial<StudioEnvironment>))?.message ?? "").not.toMatch(/Saved Studio UI port is not usable/);
+    // With the declaration gone, a saved 65535 is no saved port: Studio isn't kept off by it.
+    expect((await start(saved(65535)))?.message ?? "").not.toMatch(/Saved Studio UI port is not usable/);
+    expect((await start(saved(70000)))?.message).toMatch(/Saved Studio UI port is not usable/);
+  });
+});
