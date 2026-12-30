@@ -1358,8 +1358,8 @@ export class WorkflowProjector {
 
     const mappedTarget = currentStep.next_hop?.on?.[input.exit];
     const completesPrerequisite = input.exit === "done" || input.exit === "handoff";
-    const completed = completedStepIds(spec, this.trailLog.listForInstanceInAppendOrder(instance.instanceId),
-      completesPrerequisite ? currentStep.id : undefined);
+    const trail = this.trailLog.listForInstanceInAppendOrder(instance.instanceId);
+    const completed = completedStepIds(spec, trail, completesPrerequisite ? currentStep.id : undefined);
 
     const liveBindings = this.instanceStore.listFrontierBindings(instance.instanceId);
     const liveStepIds = new Set(liveBindings.map((binding) => binding.stepId));
@@ -1371,16 +1371,33 @@ export class WorkflowProjector {
       if (!target) {
         throw new WorkflowProjectorError("branch_target_missing", `step "${currentStep.id}" maps ${input.exit} to missing step "${mappedTarget}"`, { instanceId: instance.instanceId, stepId: currentStep.id, mappedTarget });
       }
-      nextSteps = [target];
+      // A done or handoff route into a step that another packet holds already adds no second packet: that one runs it.
+      const targetLive = completesPrerequisite && liveBindings
+        .some((binding) => binding.stepId === target.id && binding.packetId !== input.currentPacketId);
+      nextSteps = targetLive ? [] : [target];
     } else if (completesPrerequisite) {
-      nextSteps = spec.steps.filter((candidate) => {
-        const dependencies = candidate.depends_on;
-        if (!dependencies || dependencies.length === 0) return false;
-        if (!dependencies.includes(currentStep.id)) return false;
-        if (!dependencies.every((dependency) => completed.has(dependency))) return false;
-        if (completed.has(candidate.id) || liveStepIds.has(candidate.id) || unresolvedStepIds.has(candidate.id)) return false;
-        return true;
-      });
+      const open = (step: WorkflowStepSpec) =>
+        !completed.has(step.id) && !liveStepIds.has(step.id) && !unresolvedStepIds.has(step.id);
+      const successors = spec.steps.filter((candidate) => (candidate.depends_on ?? []).includes(currentStep.id) && open(candidate));
+      const ready = (step: WorkflowStepSpec) => (step.depends_on ?? []).every((dependency) => completed.has(dependency));
+      // A successor held up by a prerequisite that completed before an earlier step ran again gets that work run again,
+      // from the earliest stale step whose own prerequisites count, unless it is live already. Nothing else would start
+      // it, and the run would end with the successor never run.
+      const ranBefore = new Set([currentStep.id, ...trail
+        .filter((entry) => entry.closureReason === "done" || entry.closureReason === "handoff").map((entry) => entry.stepId)]);
+      const rerun = new Set<string>();
+      const visited = new Set<string>();
+      const findStale = (stepId: string): void => {
+        const step = spec.steps.find((candidate) => candidate.id === stepId);
+        if (visited.has(stepId) || !step || !ranBefore.has(stepId) || !open(step)) return;
+        visited.add(stepId);
+        const pending = (step.depends_on ?? []).filter((dependency) => !completed.has(dependency));
+        if (pending.length === 0) rerun.add(stepId);
+        else pending.forEach(findStale);
+      };
+      successors.filter((candidate) => !ready(candidate))
+        .forEach((candidate) => (candidate.depends_on ?? []).forEach(findStale));
+      nextSteps = spec.steps.filter((step) => (successors.includes(step) && ready(step)) || rerun.has(step.id));
     }
 
     // A dependency graph advances each branch from its own durable binding,
@@ -2126,23 +2143,61 @@ export function workflowHumanGateGuidance(person: string): string[] {
   ];
 }
 
-/** The steps whose latest done or handoff completion is newer than each of their prerequisites' latest completion,
- *  under `spec`'s dependencies. Ranked by trail append order, not closed_at, so a clock step-back can't reorder
- *  completions; a completion older than a prerequisite's latest one no longer counts, so a step re-run through a routed
- *  exit sends the steps that depend on it round again. `justCompleted` counts as the latest completion of all. */
+/** The steps whose latest done or handoff completion still counts under `spec`'s dependencies. Ranked by trail append
+ *  order, not closed_at, so a clock step-back can't reorder completions. A completion counts while each prerequisite's
+ *  latest completion is older and still counts itself, so a step re-run through a routed exit sends every step after it
+ *  round again, not only the next one; a prerequisite that never completed doesn't hold a step up. A completion whose
+ *  exit the step routes straight to a later step (`next_hop.on`) skipped the steps on the dependency path between them,
+ *  so it doesn't make their earlier completions stale; every other step after it still has to run after it. A route to a
+ *  step that is newer than the step's latest completion sent it round again, so that completion doesn't count.
+ *  `justCompleted` counts as the latest completion of all. */
 export function completedStepIds(spec: WorkflowSpec, trail: ReadonlyArray<{ stepId: string; closureReason: string }>,
   justCompleted?: string): Set<string> {
-  const latestCompletion = new Map<string, number>();
+  const stepById = new Map(spec.steps.map((step) => [step.id, step]));
+  const completions = new Map<string, Array<{ rank: number; routedTo: string | undefined }>>();
+  const latestRouteTo = new Map<string, number>();
+  const add = (stepId: string, rank: number, routedTo: string | undefined) => {
+    const list = completions.get(stepId);
+    if (list) list.push({ rank, routedTo });
+    else completions.set(stepId, [{ rank, routedTo }]);
+    if (routedTo !== undefined) latestRouteTo.set(routedTo, rank);
+  };
+  // Whether `stepId` depends on `ancestor`, directly or through other steps.
+  const dependsOn = (stepId: string, ancestor: string, seen = new Set<string>()): boolean => {
+    if (seen.has(stepId)) return false;
+    seen.add(stepId);
+    return (stepById.get(stepId)?.depends_on ?? [])
+      .some((dependency) => dependency === ancestor || dependsOn(dependency, ancestor, seen));
+  };
   trail.forEach((entry, index) => {
-    if (entry.closureReason === "done" || entry.closureReason === "handoff") latestCompletion.set(entry.stepId, index + 1);
+    if (entry.closureReason === "done" || entry.closureReason === "handoff") {
+      add(entry.stepId, index + 1, stepById.get(entry.stepId)?.next_hop?.on?.[entry.closureReason]);
+    }
   });
-  if (justCompleted !== undefined) latestCompletion.set(justCompleted, trail.length + 1);
-  return new Set(
-    [...latestCompletion]
-      .filter(([stepId, rank]) => (spec.steps.find((step) => step.id === stepId)?.depends_on ?? [])
-        .every((dependency) => (latestCompletion.get(dependency) ?? 0) < rank))
-      .map(([stepId]) => stepId),
-  );
+  if (justCompleted !== undefined) add(justCompleted, trail.length + 1, undefined);
+  const counts = new Map<string, boolean>();
+  const visiting = new Set<string>();
+  const stillCounts = (stepId: string): boolean => {
+    const known = counts.get(stepId);
+    if (known !== undefined) return known;
+    if (visiting.has(stepId)) return false;
+    visiting.add(stepId);
+    const rank = completions.get(stepId)!.at(-1)!.rank;
+    const result = (latestRouteTo.get(stepId) ?? 0) < rank
+      && (stepById.get(stepId)?.depends_on ?? []).every((dependency) => {
+        const dependencyCompletions = completions.get(dependency);
+        if (dependencyCompletions === undefined) return true;
+        // The prerequisite's latest completion that didn't route past this step, to a step that depends on it.
+        const dependencyRank = dependencyCompletions
+          .filter((completion) => completion.routedTo === undefined || !dependsOn(completion.routedTo, stepId))
+          .at(-1)?.rank ?? 0;
+        return dependencyRank < rank && stillCounts(dependency);
+      });
+    visiting.delete(stepId);
+    counts.set(stepId, result);
+    return result;
+  };
+  return new Set([...completions.keys()].filter(stillCounts));
 }
 
 function workflowHandoffBody(input: {

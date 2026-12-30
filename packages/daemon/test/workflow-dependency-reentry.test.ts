@@ -110,6 +110,35 @@ const ALL_GATED = fanOut("gated-successors", [{ id: "legal_signoff", gated: true
 const TWO_OPEN_ONE_GATED = fanOut("two-open-one-gated", [
   { id: "review_a", gated: false }, { id: "review_b", gated: false }, { id: "signoff", gated: true }]);
 
+// One owner, the exits handoff and done, and failed where a step routes it. `on` maps an exit to the step it goes to.
+type GraphStep = { id: string; dependsOn: string[]; on?: { handoff?: string; done?: string; failed?: string } };
+const graph = (id: string, steps: GraphStep[], maxHops?: number) => `workflow:
+  id: ${id}
+  version: 1
+  entry: {role: owner}
+${maxHops === undefined ? "" : `  loop_guards: {max_hops: ${maxHops}}\n`}  roles:
+    owner: {preferred_targets: [owner@rig]}
+  steps:
+${steps.map((step) => `    - id: ${step.id}
+      actor_role: owner
+      depends_on: [${step.dependsOn.join(", ")}]
+      allowed_exits: [handoff, done${step.on?.failed ? ", failed" : ""}]
+${step.on ? `      next_hop: {on: {${Object.entries(step.on).map(([exit, target]) => `${exit}: ${target}`).join(", ")}}}\n` : ""}`).join("")}`;
+// docs fails back to implement; release needs package and docs.
+const RELEASE: GraphStep[] = [{ id: "implement", dependsOn: [] }, { id: "build", dependsOn: ["implement"] },
+  { id: "package", dependsOn: ["build"] }, { id: "docs", dependsOn: ["implement"], on: { failed: "implement" } },
+  { id: "release", dependsOn: ["package", "docs"] }];
+// d fails back to a, and a's done exit goes straight to c, past b.
+const A_DONE_TO_C: GraphStep[] = [{ id: "a", dependsOn: [], on: { done: "c" } }, { id: "b", dependsOn: ["a"] },
+  { id: "c", dependsOn: ["b"] }, { id: "d", dependsOn: ["c"], on: { failed: "a" } }];
+// The same route, and d also needs f, which the route doesn't pass through.
+const D_ALSO_NEEDS_F: GraphStep[] = [{ id: "a", dependsOn: [], on: { done: "c" } }, { id: "b", dependsOn: ["a"] },
+  { id: "f", dependsOn: ["a"] }, { id: "c", dependsOn: ["b"] }, { id: "d", dependsOn: ["c", "f"], on: { failed: "a" } }];
+const D_ALSO_NEEDS_F_ROUND = ["a.handoff", "b.handoff", "f.handoff", "c.handoff", "d.failed", "a.done"];
+// The same, and x's done or handoff exit also goes to f; x stays live from the first round.
+const dAlsoNeedsFAndX = (exit: "done" | "handoff"): GraphStep[] => [...D_ALSO_NEEDS_F.slice(0, 3),
+  { id: "x", dependsOn: ["a"], on: { [exit]: "f" } }, ...D_ALSO_NEEDS_F.slice(3)];
+
 describe("dependency graph re-entry through a routed exit", () => {
   let db: ReturnType<typeof createDb>;
   let runtime: WorkflowRuntime;
@@ -320,5 +349,204 @@ describe("dependency graph re-entry through a routed exit", () => {
     expect(afterC.nextStepIds).toEqual(["gate"]);
     expect(afterC.instance.status).toBe("waiting");
     expect(afterC.emittedEventTypes).not.toContain("workflow.completed");
+  });
+
+  // Closes the live packet of each "step.exit" in turn, with "<step> result" as its note. Fails at once if a step would
+  // have two live packets, or if the instance's frontier differs from the packets the projections returned.
+  async function drive(run: { id: string; entry: string }, moves: string[], live = new Map([[moves[0]!.split(".")[0]!, run.entry]])) {
+    const results: Array<Awaited<ReturnType<typeof project>>> = [];
+    for (const move of moves) {
+      const [stepId, exit] = move.split(".") as [string, "handoff" | "done" | "failed"];
+      const packet = live.get(stepId);
+      expect(packet, `${move}: no live packet`).toBeDefined();
+      live.delete(stepId);
+      const projected = await runtime.project({ instanceId: run.id, currentPacketId: packet!, actorSession: "owner@rig",
+        exit, resultNote: `${stepId} result ${results.length + 1}` });
+      projected.nextStepIds.forEach((next, index) => {
+        expect(live.has(next), `${move}: a second live packet of ${next}`).toBe(false);
+        live.set(next, projected.nextQitemIds[index]!);
+      });
+      expect(runtime.instanceStore.listFrontierBindings(run.id).map((binding) => binding.stepId).sort(), move)
+        .toEqual([...live.keys()].sort());
+      results.push(projected);
+    }
+    return { results, result: results.at(-1)!, live };
+  }
+  // Every packet the run created for a step, oldest first.
+  const packetsOf = (instanceId: string, stepId: string) => (db.prepare(`SELECT qitem_id FROM queue_items
+    WHERE EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?) AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)
+    ORDER BY rowid`).all(`instance:${instanceId}`, `step:${stepId}`) as Array<{ qitem_id: string }>).map((row) => row.qitem_id);
+
+  it("holds the release join until build and package run again after implement, then releases once", async () => {
+    const run = await start(graph("release-join", RELEASE, 20));
+    const { results, live } = await drive(run, ["implement.handoff", "build.handoff", "package.handoff", "docs.failed",
+      "implement.handoff", "docs.handoff", "build.handoff", "package.handoff"]);
+    expect(results.map((result) => result.nextStepIds)).toEqual([["build", "docs"], ["package"], [], ["implement"],
+      ["build", "docs"], [], ["package"], ["release"]]);
+    expect(results[5]!.instance.status).toBe("active");
+
+    const released = await project(run.id, live.get("release")!, "done");
+    expect(released.instance.status).toBe("completed");
+    expect(packetsOf(run.id, "release")).toHaveLength(1);
+  });
+
+  it("re-runs build and package before release when implement.done goes straight to docs", async () => {
+    const run = await start(graph("release-join-routed", RELEASE.map((step) =>
+      step.id === "implement" ? { ...step, on: { done: "docs" } } : step), 20));
+    const { results, live } = await drive(run, ["implement.handoff", "build.handoff", "package.handoff", "docs.failed",
+      "implement.done", "docs.handoff", "build.handoff", "package.handoff"]);
+    expect(results.slice(4).map((result) => result.nextStepIds)).toEqual([["docs"], ["build"], ["package"], ["release"]]);
+    expect(results[5]!.instance.status).toBe("active");
+
+    const released = await project(run.id, live.get("release")!, "done");
+    expect(released.instance.status).toBe("completed");
+    expect(packetsOf(run.id, "release")).toHaveLength(1);
+  });
+
+  it("lets c finish and queue d once after a.done goes straight to c, past b", async () => {
+    const run = await start(graph("routed-past-b", A_DONE_TO_C, 20));
+    const { results, live } = await drive(run, ["a.handoff", "b.handoff", "c.handoff", "d.failed", "a.done", "c.handoff"]);
+    expect(results.map((result) => result.nextStepIds)).toEqual([["b"], ["c"], ["d"], ["a"], ["c"], ["d"]]);
+    expect(results.at(-1)!.instance.status).toBe("active");
+
+    const finished = await project(run.id, live.get("d")!, "done");
+    expect(finished.instance.status).toBe("completed");
+    expect(packetsOf(run.id, "b")).toHaveLength(1);
+    expect(packetsOf(run.id, "d")).toHaveLength(2);
+  });
+
+  it("runs a stale f again before d when a.done goes straight to c and d also needs f", async () => {
+    const run = await start(graph("d-also-needs-f", D_ALSO_NEEDS_F, 20));
+    const { results, live } = await drive(run, [...D_ALSO_NEEDS_F_ROUND, "c.handoff"]);
+    const cAgain = results.at(-1)!;
+    // The route skipped b, so c counts; f ran before the re-run of a, so it runs again before d.
+    expect(cAgain.nextStepIds).toEqual(["f"]);
+    expect(cAgain.instance.status).toBe("active");
+    expect(cAgain.emittedEventTypes).not.toContain("workflow.completed");
+    const freshF = live.get("f")!;
+    expect(packetsOf(run.id, "f")).toEqual([expect.any(String), freshF]);
+
+    const { result: fAgain } = await drive(run, ["f.handoff"], live);
+    expect(fAgain.nextStepIds).toEqual(["d"]);
+    const dAgain = queue.getById(live.get("d")!)!;
+    // d's new packet comes from the fresh f and carries its note, not the note of the f that ran before a again.
+    expect(dAgain.chainOfRecord).toEqual([freshF]);
+    expect(dAgain.body).toContain("Prior step note: f result 1");
+    expect(dAgain.body).not.toContain("f result 3");
+
+    const finished = await project(run.id, live.get("d")!, "done");
+    expect(finished.instance.status).toBe("completed");
+    expect(packetsOf(run.id, "b")).toHaveLength(1);
+    expect(packetsOf(run.id, "c")).toHaveLength(2);
+    expect(packetsOf(run.id, "d")).toHaveLength(2);
+  });
+
+  it("starts no second f when c's handoff is replayed", async () => {
+    const run = await start(graph("d-also-needs-f-replay", D_ALSO_NEEDS_F, 20));
+    const { live } = await drive(run, D_ALSO_NEEDS_F_ROUND);
+    const cPacket = live.get("c")!;
+    // An ordinary queue handoff closes c's packet first; the workflow then records the exit once.
+    await queue.handoff({ qitemId: cPacket, fromSession: "owner@rig", toSession: "reviewer@rig" });
+    const recorded = await project(run.id, cPacket, "handoff");
+    expect(recorded.nextStepIds).toEqual(["f"]);
+    const rows = () => db.prepare("SELECT COUNT(*) AS count FROM queue_items").get();
+    const before = rows();
+
+    const replayed = await project(run.id, cPacket, "handoff");
+    expect(replayed).toMatchObject({ absorbedReplay: true, nextQitemIds: recorded.nextQitemIds, emittedEventTypes: [] });
+    expect(rows()).toEqual(before);
+    expect(packetsOf(run.id, "f")).toHaveLength(2);
+    expect(runtime.instanceStore.listFrontierBindings(run.id).map((binding) => binding.stepId)).toEqual(["f"]);
+  });
+
+  it("starts no second f for a sibling's handoff while the fresh f is live", async () => {
+    const run = await start(graph("d-needs-e-and-f", [{ id: "a", dependsOn: [], on: { done: "c" } },
+      { id: "b", dependsOn: ["a"] }, { id: "e", dependsOn: ["a"] }, { id: "f", dependsOn: ["a"] },
+      { id: "c", dependsOn: ["b"] }, { id: "d", dependsOn: ["c", "e", "f"], on: { failed: "a" } }], 20));
+    const { results, live } = await drive(run, ["a.handoff", "b.handoff", "e.handoff", "f.handoff", "c.handoff",
+      "d.failed", "a.done", "c.handoff", "e.handoff"]);
+    const [cAgain, eAgain] = results.slice(-2);
+    expect(cAgain!.nextStepIds).toEqual(["e", "f"]);
+    // f is live, so e's handoff neither starts f again nor queues d.
+    expect(eAgain!.nextStepIds).toEqual([]);
+    expect(eAgain!.instance.status).toBe("active");
+    expect([...live.keys()]).toEqual(["f"]);
+
+    const { result: fAgain } = await drive(run, ["f.handoff"], live);
+    expect(fAgain.nextStepIds).toEqual(["d"]);
+    expect((await project(run.id, live.get("d")!, "done")).instance.status).toBe("completed");
+    expect(packetsOf(run.id, "f")).toHaveLength(2);
+    expect(packetsOf(run.id, "d")).toHaveLength(2);
+  });
+
+  it.each([
+    { exit: "done", xFirst: false }, { exit: "done", xFirst: true },
+    { exit: "handoff", xFirst: false }, { exit: "handoff", xFirst: true },
+  ] as Array<{ exit: "done" | "handoff"; xFirst: boolean }>)(
+    "keeps one live f when x's $exit also routes to f (x first: $xFirst)", async ({ exit, xFirst }) => {
+    const run = await start(graph(`d-also-needs-f-and-x-${exit}-${xFirst}`, dAlsoNeedsFAndX(exit), 20));
+    const { live } = await drive(run, D_ALSO_NEEDS_F_ROUND);
+    const tail = xFirst ? [`x.${exit}`, "c.handoff"] : ["c.handoff", `x.${exit}`];
+    const { results } = await drive(run, tail.slice(0, 1), live);
+    // The first of the two closures starts f; the second starts no other packet of f.
+    const freshF = live.get("f")!;
+    expect(results[0]!.nextStepIds).toEqual(["f"]);
+    const { results: [second] } = await drive(run, tail.slice(1), live);
+    expect(second!.nextStepIds).toEqual([]);
+    expect(second!.instance.status).toBe("active");
+    expect([...live.keys()]).toEqual(["f"]);
+    expect(live.get("f")).toBe(freshF);
+
+    const { result: fAgain } = await drive(run, ["f.handoff"], live);
+    expect(fAgain.nextStepIds).toEqual(["d"]);
+    const dAgain = queue.getById(live.get("d")!)!;
+    expect(dAgain.chainOfRecord).toEqual([freshF]);
+    expect(dAgain.body).toContain("Prior step note: f result 1");
+    expect(dAgain.body).not.toContain("f result 3");
+    expect((await project(run.id, live.get("d")!, "done")).instance.status).toBe("completed");
+    expect(packetsOf(run.id, "f")).toHaveLength(2);
+    expect(packetsOf(run.id, "d")).toHaveLength(2);
+  });
+
+  it("still starts a step again when its own done exit routes back to it", async () => {
+    const run = await start(graph("routes-to-itself", [{ id: "a", dependsOn: [] },
+      { id: "s", dependsOn: ["a"], on: { done: "s" } }], 3));
+    const { results, live } = await drive(run, ["a.handoff", "s.done"]);
+    expect(results[1]!.nextStepIds).toEqual(["s"]);
+    expect(live.get("s")).not.toBe(results[0]!.nextQitemIds[0]);
+    expect(packetsOf(run.id, "s")).toHaveLength(2);
+  });
+
+  it("starts no second c when a second done route reaches c while it is live", async () => {
+    const run = await start(graph("two-routes-into-c", [{ id: "a", dependsOn: [] },
+      { id: "p", dependsOn: ["a"], on: { done: "c" } }, { id: "q", dependsOn: ["a"], on: { done: "c" } },
+      { id: "c", dependsOn: ["p", "q"] }, { id: "d", dependsOn: ["c"] }]));
+    const { results, live } = await drive(run, ["a.handoff", "p.done", "q.done", "c.handoff"]);
+    expect(results.map((result) => result.nextStepIds)).toEqual([["p", "q"], ["c"], [], ["d"]]);
+    expect((await project(run.id, live.get("d")!, "done")).instance.status).toBe("completed");
+    expect(packetsOf(run.id, "c")).toHaveLength(1);
+  });
+
+  it("doesn't count the old run of the route's target while its new run is live", async () => {
+    const run = await start(graph("routed-target-live", [{ id: "s", dependsOn: [] },
+      { id: "a", dependsOn: ["s"], on: { done: "c" } }, { id: "b", dependsOn: ["a"] }, { id: "c", dependsOn: ["b"] },
+      { id: "x", dependsOn: ["s"] }, { id: "d", dependsOn: ["c", "x"], on: { failed: "s" } }], 20));
+    const { results } = await drive(run, ["s.handoff", "a.handoff", "b.handoff", "c.handoff", "x.handoff", "d.failed",
+      "s.handoff", "a.done", "x.handoff", "c.handoff"]);
+    const [xAgain, cAgain] = results.slice(-2);
+    expect(xAgain!.nextStepIds).toEqual([]);
+    expect(cAgain!.nextStepIds).toEqual(["d"]);
+  });
+
+  it("counts the re-run of a stale f against max_hops, and fails at the guard instead of completing", async () => {
+    // c's second packet is hop 5, so the re-run of f would be hop 6.
+    const run = await start(graph("d-also-needs-f-max-hops", D_ALSO_NEEDS_F, 5)
+      .replace("  steps:", "  exception_routing: {orchestrator_role: owner}\n  steps:"));
+    const { result } = await drive(run, [...D_ALSO_NEEDS_F_ROUND, "c.handoff"]);
+    expect(result.closureReason).toBe("failed");
+    expect(result.nextStepIds).toEqual([]);
+    expect(result.instance.status).toBe("failed");
+    expect(runtime.inspect(run.id).failures).toMatchObject([{ stepId: "c", status: "unresolved" }]);
+    expect(packetsOf(run.id, "f")).toHaveLength(1);
   });
 });
