@@ -737,9 +737,10 @@ install:
         expect(requests.filter((request) => request.ref === "work-world")).toEqual([
           { ref: "work-world", situation: "fresh", runtime: "claude", profile: "work-guided", project: "home", mission: "home-m", slice: "01-s" },
         ]);
-        // The System World's guided profile still falls back here (no seat); its fallback request carries no work.
+        // The System World's guided profile retries the legacy work first, then falls back here (no seat).
         expect(requests.filter((request) => request.ref === "world-public")).toEqual([
           { ref: "world-public", situation: "fresh", runtime: "claude", profile: "guided", project: "home", mission: "home-m", slice: "01-s" },
+          { ref: "world-public", situation: "fresh", runtime: "claude", profile: "guided", mission: "home-m", slice: "01-s" },
           { ref: "world-public", situation: "fresh", runtime: "claude" },
         ]);
       } finally {

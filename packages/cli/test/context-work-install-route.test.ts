@@ -19,14 +19,14 @@ afterEach(() => {
   for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true });
 });
 
-function fixture({ inside = false, complete = false, runtime = "codex", missionFolder = "missions", movedSlicesRoot = false } = {}) {
+function fixture({ inside = false, complete = false, runtime = "codex", missionFolder = "missions", movedSlicesRoot = false, projectId = "selected", manifestId = JSON.stringify(projectId), reservedAtom = false, responseFault = "" } = {}) {
   const home = mkdtempSync(join(tmpdir(), "work-install-real-route-")); homes.push(home);
   const workspace = join(home, "workspace"), project = inside ? workspace : join(home, "project");
   const mission = join(project, missionFolder, "release"), slice = join(mission, "slices", "01-work");
   const libraryRoot = join(home, "context"), pack = join(libraryRoot, "packs", "world");
   mkdirSync(workspace, { recursive: true }); mkdirSync(slice, { recursive: true }); mkdirSync(pack, { recursive: true });
-  writeFileSync(join(workspace, "workspace.yaml"), `projects:\n  - { id: selected, root: ${project}, rigs: [walk] }\n  - { id: other, root: ${home}, rigs: [other] }\n`);
-  writeFileSync(join(project, "project.yaml"), `id: selected\nmissions: { root: ${missionFolder} }\n`);
+  writeFileSync(join(workspace, "workspace.yaml"), `projects:\n  - { id: ${JSON.stringify(projectId)}, root: ${project}, rigs: [walk] }\n  - { id: other, root: ${home}, rigs: [other] }\n`);
+  writeFileSync(join(project, "project.yaml"), `id: ${manifestId}\nmissions: { root: ${missionFolder} }\n`);
   writeFileSync(join(project, "SPEC.md"), "# Selected project");
   writeFileSync(join(mission, "SPEC.md"), "# Selected mission");
   writeFileSync(join(slice, "SPEC.md"), "# Selected slice");
@@ -40,6 +40,7 @@ taxonomy: world
 files: [{ path: world.md, role: world }]
 atoms:
   - { id: world, address: world.md, taxonomy: world, situations: [fresh], purpose: depth, order: 1, priority: core }
+${reservedAtom ? "  - { id: profile-project-spec, address: world.md, taxonomy: world, situations: [fresh], purpose: depth, order: 2, priority: core }" : ""}
 profiles:
   - id: work
     situations: [fresh]
@@ -66,11 +67,17 @@ skills: []
   app.use("*", async (c, next) => { c.set("contextPackLibrary" as never, library); await next(); });
   app.route("/api/context-packs", contextPacksRoutes());
   const requests: Array<{ path: string; status: number; data: Record<string, unknown> }> = [];
+  const profileCalls: string[] = [];
   const client = {
     baseUrl: "http://127.0.0.1:7433",
     get: async (path: string) => {
-      const response = await app.request(path), data = await response.json() as Record<string, unknown>;
-      if (path.startsWith("/api/context-packs/library/by-ref/profile?")) requests.push({ path, status: response.status, data });
+      const profileCall = path.startsWith("/api/context-packs/library/by-ref/profile?");
+      if (profileCall) profileCalls.push(path);
+      const fault = profileCall && (responseFault.startsWith("all") || (responseFault.startsWith("work") && new URL(path, "http://fixture.invalid").searchParams.has("project")));
+      if (fault && responseFault.endsWith("throw")) throw new Error("fixture transport unavailable");
+      const response = fault ? Response.json({ error: "fixture_server_error", message: "fixture HTTP failure" }, { status: 500 }) : await app.request(path);
+      const data = await response.json() as Record<string, unknown>;
+      if (profileCall) requests.push({ path, status: response.status, data });
       return { status: response.status, data };
     },
   } as unknown as DaemonClient;
@@ -94,14 +101,58 @@ skills: []
     } finally { process.exitCode = savedExit; out.mockRestore(); err.mockRestore(); }
   };
   return {
-    requests, home, workspace, project, mission, slice, run,
-    work: (explicit = false) => run(["work-install", "--mission", "release", "--slice", "01-work", "--deliver", "--json", ...(explicit ? ["--project", "selected"] : [])]),
+    requests, profileCalls, home, workspace, project, mission, slice, run,
+    work: (explicit = false) => run(["work-install", "--mission", "release", "--slice", "01-work", "--deliver", "--json", ...(explicit ? ["--project", projectId] : [])]),
   };
 }
 
 const worldOf = (run: Run) => (JSON.parse(run.logs.join("")) as { worldContent: World[] }).worldContent[0]!;
 
 describe("work-install through the real profile route", () => {
+  it.each([
+    { inside: false, explicit: false }, { inside: false, explicit: true },
+    { inside: true, explicit: false }, { inside: true, explicit: true },
+  ])("preserves main's world delivery for a numeric manifest ID, inside=$inside, explicit=$explicit", async ({ inside, explicit }) => {
+    const f = fixture({ inside, complete: true, projectId: "2048", manifestId: "2048" }), result = await f.work(explicit);
+    expect(result.exitCode, result.logs.join("\n")).toBeUndefined();
+    expect(worldOf(result).error).toBeUndefined();
+    expect(worldOf(result).pieces.map(piece => piece.text)).toContain(WORLD);
+  });
+
+  it.each([false, true])("keeps main's result for a reserved work atom, inside=%s", async inside => {
+    const f = fixture({ inside, complete: true, reservedAtom: true }), result = await f.work();
+    if (inside) {
+      expect(result.exitCode).toBe(1); expect(worldOf(result).error).toContain("reserved atom");
+    } else {
+      expect(result.exitCode).toBeUndefined(); expect(worldOf(result).error).toBeUndefined();
+      expect(worldOf(result).pieces.map(piece => piece.text)).toContain(WORLD);
+    }
+  });
+
+  it("uses the legacy result after an HTTP failure of the enriched request", async () => {
+    const f = fixture({ complete: true, responseFault: "work-http" }), result = await f.work();
+    expect(result.exitCode).toBeUndefined(); expect(worldOf(result).error).toBeUndefined();
+    expect(worldOf(result).pieces.map(piece => piece.text)).toEqual([WORLD]);
+    const enriched = new URL(f.profileCalls[0]!, "http://fixture.invalid").searchParams.has("project");
+    expect(f.profileCalls).toHaveLength(enriched ? 3 : 2);
+    if (enriched) expect(worldOf(result).note).toContain("fixture HTTP failure");
+  });
+
+  it("keeps the legacy HTTP error when the world itself fails", async () => {
+    const f = fixture({ complete: true, responseFault: "all-http" }), result = await f.work();
+    expect(result.exitCode).toBe(1); expect(worldOf(result).pieces).toEqual([]);
+    expect(worldOf(result).error).toBe("fixture HTTP failure");
+    const enriched = new URL(f.profileCalls[0]!, "http://fixture.invalid").searchParams.has("project");
+    expect(f.profileCalls).toHaveLength(enriched ? 2 : 1);
+    if (enriched) expect(worldOf(result).note).toContain("fixture HTTP failure");
+  });
+
+  it("reports a transport failure without a second attempt", async () => {
+    const f = fixture({ complete: true, responseFault: "all-throw" }), result = await f.work();
+    expect(result.exitCode).toBe(1); expect(worldOf(result).error).toBe("fixture transport unavailable");
+    expect(f.profileCalls).toHaveLength(1);
+  });
+
   it.each(["claude", "codex"])("keeps %s world context for implicit outside work without mission.yaml", async runtime => {
     const f = fixture({ runtime }), result = await f.work();
     expect(result.exitCode, result.logs.join("\n")).toBeUndefined();
@@ -117,7 +168,10 @@ describe("work-install through the real profile route", () => {
     const f = fixture({ inside: true }), result = await f.work();
     expect(result.exitCode).toBe(1);
     expect(worldOf(result).pieces).toEqual([]); expect(worldOf(result).error).toContain("mission.yaml");
-    expect(f.requests).toHaveLength(1); expect(f.requests[0]).toMatchObject({ status: 422, data: { error: "profile_compose_failed" } });
+    expect(f.requests).toHaveLength(2);
+    for (const request of f.requests) expect(request).toMatchObject({ status: 422, data: { error: "profile_compose_failed" } });
+    const legacy = new URL(f.requests[1]!.path, "http://fixture.invalid").searchParams;
+    expect(legacy.has("project")).toBe(false); expect(legacy.get("mission")).toBe("release"); expect(legacy.get("slice")).toBe("01-work");
   });
 
   it("keeps world context for explicitly selected outside work without mission.yaml", async () => {
