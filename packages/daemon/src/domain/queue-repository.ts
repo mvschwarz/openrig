@@ -2746,12 +2746,15 @@ export class QueueRepository {
   /** #2789: a wake committed while its seat had no pane froze a binding that can never match once the seat is bound, so
    *  the delivery guard refused it on every retry. Such an intent takes its first live binding, on the same node and
    *  canonical session, only when it is known to have written no input (pending, or failed, which a send records only
-   *  without a write) and carries no expected identity of its own. Previously pane-bound intents use the separate,
-   *  proof-only reconciliation at claim below; the guard's write-time check against the selected binding still holds.
-   *  `entry` is the intent as read before its claim. Called inside the claim's transaction. */
+   *  without a write) and carries no expected identity of its own. A wake still pending was never sent at all, so the
+   *  same holds for one frozen with a pane: a wake held while its seat's terminal server was gone, whose seat a restore
+   *  then relaunched as a new occupant, goes to that occupant (the row is the seat's). Other previously pane-bound intents
+   *  use the separate, proof-only reconciliation at claim below; the guard's write-time check against the selected
+   *  binding still holds. `entry` is the intent as read before its claim. Called inside the claim's transaction. */
   private bindFirstTarget(entry: OutboxEntry): void {
     const frozen = entry.guardBinding;
-    if (!frozen || frozen.pane !== null || (entry.deliveryState !== "pending" && entry.deliveryState !== "failed")) return;
+    if (!frozen || (frozen.pane !== null && entry.deliveryState !== "pending")
+      || (entry.deliveryState !== "pending" && entry.deliveryState !== "failed")) return;
     if (this.outbox!.expectedIdentity(entry.outboxId)) return;
     const live = this.transport?.deliveryTarget?.(entry.destinationSession);
     if (!live?.pane || live.nodeId !== frozen.nodeId || live.session !== frozen.session) return;
@@ -3408,7 +3411,9 @@ export class QueueRepository {
   }
 
   /** Re-send an unroutable wake, or the same failed intent with typed proof that its latest attempt never reached input,
-   *  when its seat returns running/idle. Unknown delivery stays unknown; deliberate quiet and compaction keep custody. */
+   *  when its seat returns running/idle. Unknown delivery stays unknown; deliberate quiet and compaction keep custody.
+   *  A wake still pending for the seat, never sent, goes too: one held while its terminal server was gone whose hold
+   *  ended while a restore was still relaunching the seat, so the server's return found the seat unbound and passed it. */
   async retryUnroutableWakesOnReachable(sessionName: string, state: AgentActivity["state"] | undefined): Promise<void> {
     if (state !== "running" && state !== "idle") return;
     const addresses = this.resolveSessionAddresses(sessionName);
@@ -3453,6 +3458,15 @@ export class QueueRepository {
       if (intents.length) {
         for (const intent of intents) if (intent.delivery_state === "failed") await this.deliverWakeIntent(intent.outbox_id, attempted, eligible);
       } else if (this.unroutableWakeRetryable(row, now)) await this.maybeNudge(qitem_id, row.destinationSession, undefined, row.sourceSession);
+    }
+    // The seat's own wakes still pending, never sent: through the same claim as any drain, which checks every hold again.
+    // One cheap read first, so a seat with none (the usual case) does nothing more on each activity change.
+    if (this.outbox && this.transport && this.db.prepare(`SELECT 1 FROM queue_items q JOIN outbox_entries o ON o.audit_pointer = q.qitem_id
+        AND o.destination_session = q.destination_session
+      WHERE q.destination_session IN (${addresses.map(() => "?").join(",")}) AND q.state = 'pending'
+        AND substr(o.outbox_id, 1, ?) = ? AND o.delivery_state = 'pending' LIMIT 1`)
+      .get(...addresses, WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX)) {
+      await this.drainPendingWakeIntents({ eligible: (entry) => entry.deliveryState === "pending" && addresses.includes(entry.destinationSession) });
     }
   }
 

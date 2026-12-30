@@ -79,18 +79,37 @@ describe("a wake committed before its seat had a pane (#2789)", () => {
     expect(f.intentOf(item.qitemId).deliveryState).toBe("delivered");
   });
 
-  it("control: a wake bound to an earlier occupant's pane is still refused when the seat is relaunched", async () => {
+  // A queue wake that was never sent follows its durable seat to the current
+  // occupant after a relaunch, fresh launch or handover, on the same node and session. The row is the seat's work.
+  it("a wake never sent, bound to an earlier occupant's pane, reaches the relaunched occupant once", async () => {
     const f = unboundSeat();
     f.relaunch("occupant-1", 1, "%1"); // bound from the start
     const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: "work", nudge: false });
     f.repo.stageWakeIntent(item.qitemId, "sender@test", "worker@test", null, true);
-    const bound = f.intentOf(item.qitemId).guardBinding;
-    expect(bound).toMatchObject({ occupant: "occupant-1", pane: "%1" });
+    expect(f.intentOf(item.qitemId).guardBinding).toMatchObject({ occupant: "occupant-1", pane: "%1" });
     f.relaunch("occupant-2", 2, "%2");
 
     await f.repo.drainPendingWakeIntents();
-    expect(f.intentOf(item.qitemId).deliveryState).toBe("failed");
-    expect(f.repo.getById(item.qitemId)!.lastNudgeResult).toContain("identity changed");
+    expect(f.intentOf(item.qitemId).deliveryState).toBe("delivered");
+    expect(f.intentOf(item.qitemId).guardBinding).toEqual({ nodeId: "a", session: "worker@test", occupant: "occupant-2", pane: "%2" });
+    expect(f.repo.getById(item.qitemId)!.lastNudgeResult).not.toMatch(/identity changed/);
+    expect(f.sendsFor(item.qitemId)).toBe(1);
+    await f.repo.drainPendingWakeIntents();
+    expect(f.sendsFor(item.qitemId)).toBe(1);
+  });
+
+  // A does not replay a delivery already attempted, or one whose outcome isn't known: those keep the earlier occupant's binding.
+  for (const state of ["failed", "indeterminate"] as const) it(`control: a ${state} wake bound to an earlier occupant's pane stays with it when the seat is relaunched`, async () => {
+    const f = unboundSeat();
+    f.relaunch("occupant-1", 1, "%1");
+    const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: "work", nudge: false });
+    f.repo.stageWakeIntent(item.qitemId, "sender@test", "worker@test", null, true);
+    const bound = f.intentOf(item.qitemId).guardBinding;
+    f.db.prepare("UPDATE outbox_entries SET delivery_state = ? WHERE outbox_id = ?").run(state, `wake-intent-${item.qitemId}`);
+    f.relaunch("occupant-2", 2, "%2");
+
+    await f.repo.retryUnroutableWakesOnReachable("worker@test", "idle");
+    await f.repo.drainPendingWakeIntents();
     expect(f.intentOf(item.qitemId).guardBinding).toEqual(bound);
     expect(f.sendsFor(item.qitemId)).toBe(0);
   });
