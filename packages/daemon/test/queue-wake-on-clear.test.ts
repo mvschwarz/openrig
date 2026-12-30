@@ -8,6 +8,12 @@ import { hookOrPaneActivity } from "../src/domain/node-inventory.js";
 import { runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
 import type { AgentActivity } from "../src/domain/types.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ClaudeCompactionEnforcer } from "../src/domain/claude-compaction-enforcer.js";
+import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
+import type { SessionTransport } from "../src/domain/session-transport.js";
 
 const destination = "worker@demo";
 const databases: ReturnType<typeof createDb>[] = [];
@@ -60,6 +66,34 @@ it("a prompt-clear retry waits while a managed compaction owes the seat a post-c
   expect(f.send).toHaveBeenCalledTimes(2);
   expect(f.send.mock.calls[1][1]).toContain("Recovered queue notification");
   expect(f.outbox.getById(WAKE_INTENT_PREFIX + id)?.deliveryState).toBe("delivered");
+});
+
+it("the real combined restore keeps a refused queue wake held through its busy turn and releases it after idle", async () => {
+  const home = mkdtempSync(join(tmpdir(), "combined-wake-"));
+  try {
+    let active: ClaudeCompactionEnforcer | null = null, restoring = false;
+    const f = fixture(undefined, name => active?.hasPendingPostCompactStage(name) ?? false);
+    await f.observe("needs_input"); const id = await f.handoff(); f.clear();
+    const settings = new SettingsStore(join(home, "config.json"));
+    settings.set("policies.claude_compaction.enabled", "true");
+    settings.set("policies.claude_compaction.post_restore_audit_mode", "with_restore");
+    const writes: string[] = [];
+    const transport = {
+      send: async (_session: string, text: string) => { writes.push(text); if (text.includes("restoring this Claude session")) restoring = true; return {ok:true}; },
+      waitUntilIdle: async () => ({ok:!restoring,activity:{state:restoring?"running":"idle",reason:"fixture",evidenceSource:"fixture"}}),
+    } as unknown as SessionTransport;
+    const e = new ClaudeCompactionEnforcer(settings, transport, {openrigHome:home,resolveOccupantGeneration:()=>"generation-one"}); active = e;
+    const input = {sessionName:destination,runtime:"claude-code",usedPercentage:90};
+    await e.triggerManualCompact(input,{operatorInitiated:true,skipMap:true});
+    await e.drainPendingPostCompactStage(input); await e.drainPendingPostCompactStage(input);
+    await f.observe("idle"); await f.observe("running");
+    expect(f.send).toHaveBeenCalledTimes(1);expect(e.hasPendingPostCompactStage(destination)).toBe(true);
+    expect(f.outbox.getById(WAKE_INTENT_PREFIX+id)?.deliveryState).toBe("failed");
+    const count=writes.length; await e.drainPendingPostCompactStage(input);expect(writes).toHaveLength(count);
+    restoring=false;await e.drainPendingPostCompactStage(input);await f.observe("idle");
+    expect(writes).toHaveLength(count);expect(f.send).toHaveBeenCalledTimes(2);
+    expect(f.outbox.getById(WAKE_INTENT_PREFIX+id)?.deliveryState).toBe("delivered");
+  } finally {rmSync(home,{recursive:true,force:true});}
 });
 
 it("a retry refused by a returning prompt stops after that one attempt", async () => {

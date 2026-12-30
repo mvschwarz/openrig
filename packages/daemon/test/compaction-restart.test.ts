@@ -25,7 +25,7 @@ function fixture(){
  const writes:string[]=[];
  // onWrite sees each text as it is written; busy holds the seat non-idle; failCompact loses a /compact's result; box is
  // what the seat's input box reads.
- const hooks:{onWrite?:(text:string)=>void;busy?:boolean;failCompact?:boolean;box?:string}={};
+ const hooks:{onWrite?:(text:string)=>void;busy?:boolean;unreadable?:boolean;failCompact?:boolean;box?:string}={};
  const policy:ClaudeCompactionPolicy={preparationRoot:'',enabled:true,thresholdPercent:80,preCompactInstruction:'Write a restore map.',compactInstruction:'',messageInline:'',messageFilePath:'',postRestoreAuditInstruction:''};
  const tmux={probeSession:vi.fn(async()=>({state:'present'})),sendKeys:vi.fn(async(_:string,keys:string[])=>{if(keys.includes('Enter'))body='';return{ok:true};}),sendText:vi.fn(async(_:string,text:string)=>{
   writes.push(text);body+=text;hooks.onWrite?.(text);
@@ -36,7 +36,7 @@ function fixture(){
  const transport=new SessionTransport({db,rigRepo:{} as any,sessionRegistry:{} as any,tmuxAdapter:tmux as any,sleep:async(ms)=>{clock+=ms;},now:()=>new Date(clock),monotonicNow:()=>clock,waitForIdlePollMs:5});
  (transport as any).getSessionMeta=()=>({runtime:'claude-code',attachmentType:'tmux',nodeId:'node-one',pane:'%1',occupant:generation,resumeToken:'native-one'});
  (transport as any).claudeDeliveryObservation=async()=>({state:'unknown',detail:'injected process observation'});
- (transport as any).classifySendReadiness=async()=>({state:hooks.busy?'running':'idle',reason:'fixture',evidenceSource:'fixture'});
+ (transport as any).classifySendReadiness=async()=>({state:hooks.unreadable?'unknown':hooks.busy?'running':'idle',reason:'fixture',evidenceSource:'fixture'});
  (transport as any).diagnoseProducerLink=async()=>'fixture';
  (transport as any).capture=async()=>({ok:true,sessionName:seat,content:body,inputBox:{status:hooks.box??(body?'typed':'empty')}});
  const settings={resolveClaudeCompactionPolicy:()=>policy};
@@ -130,6 +130,8 @@ it('a combined attempt reports completion as a combined restore delivery, before
  const e=f.daemon(undefined,{onRestoreDeliveryComplete:completed});
  await e.maybeAutoCompact(high);completeMap(e);await e.maybeAutoCompact(high);
  for(let i=0;i<2;i++)await staleTick(e);
+ expect(completed).not.toHaveBeenCalled();expect(e.hasPendingPostCompactStage(seat)).toBe(true);
+ await staleTick(e);
  expect(completed).toHaveBeenCalledTimes(1);
  expect(completed).toHaveBeenCalledWith(expect.objectContaining({postRestoreAuditMode:'with_restore',lastDelivery:expect.objectContaining({stage:'restore_prompt',ok:true})}));
  expect(audits(f)).toHaveLength(0);
@@ -153,7 +155,7 @@ it('combined mode still carries a custom instruction that explicitly asks for a 
  expect(audits(f)).toHaveLength(0);
 });
 
-it('a combined request still restores when a later journal write fails, then saves completion on retry',async()=>{
+it('a combined request still restores when a later journal write fails, then records its completion after idle',async()=>{
  const f=fixture();f.policy.postRestoreAuditMode='with_restore';const e=await compactedBy(f),record=recordFile(e);
  const temporary=`${record}.${process.pid}.tmp`;
  // Fail later writes without touching the earlier record that already holds this attempt's mode.
@@ -163,35 +165,83 @@ it('a combined request still restores when a later journal write fails, then sav
  expect(JSON.parse(readFileSync(record,'utf8'))).toMatchObject({postRestoreAuditMode:'with_restore',phase:'turn_boundary'});
  await staleTick(e);expect(restores(f)).toHaveLength(1);expect(audits(f)).toHaveLength(0);
  rmSync(temporary,{recursive:true});e.reconcilePreparations();expect(e.hasUnsavedRecord(seat)).toBe(false);
- expect(JSON.parse(readFileSync(record,'utf8'))).toMatchObject({phase:'done',doneAt:expect.any(Number)});
+ expect(JSON.parse(readFileSync(record,'utf8'))).toMatchObject({phase:'compliance_prompt'});
  const restarted=f.daemon();for(let i=0;i<3;i++)await staleTick(restarted);
  expect(restores(f)).toHaveLength(1);expect(audits(f)).toHaveLength(0);
 });
 
-it.each(['separate','with_restore'] satisfies NonNullable<ClaudeCompactionPolicy['postRestoreAuditMode']>[])('an unsaved completed record does not hold the next compaction (%s)',async mode=>{
+it.each(['separate','with_restore'] satisfies NonNullable<ClaudeCompactionPolicy['postRestoreAuditMode']>[])('a failed completion write leaves no active finished record (%s)',async mode=>{
  const f=fixture();f.policy.postRestoreAuditMode=mode;const e=await compactedBy(f),record=recordFile(e),temporary=`${record}.${process.pid}.tmp`;
  const firstAttempt=e.getPreparationState(seat)!.attemptId;
  f.hooks.onWrite=text=>{if(mode==='with_restore'?text.includes('restoring this Claude session'):text.startsWith('Now audit your compaction restore'))mkdirSync(temporary);};
  for(let i=0;i<3;i++)await staleTick(e);f.hooks.onWrite=undefined;
- expect(e.hasUnsavedRecord(seat)).toBe(true);expect(e.getOwedRestore(seat)).toBeNull();
+ expect(e.hasUnsavedRecord(seat)).toBe(false);expect(e.getOwedRestore(seat)).toBeNull();
  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT+1);
  await e.maybeAutoCompact({...high,usedPercentage:20});await e.maybeAutoCompact(high);
  expect(prepPrompts(f)).toHaveLength(2);expect(e.getPreparationState(seat)?.attemptId).not.toBe(firstAttempt);
  completeMap(e);await e.maybeAutoCompact(high);expect(compacts(f)).toHaveLength(2);
 });
 
-it('a failed combined completion write is retried with doneAt, preserving uptake tracking after restart',async()=>{
- const f=fixture();f.policy.postRestoreAuditMode='with_restore';const e=await compactedBy(f),record=recordFile(e);await staleTick(e);
- f.hooks.onWrite=text=>{if(text.includes('restoring this Claude session')){rmSync(record);mkdirSync(record);}};
- await staleTick(e);f.hooks.onWrite=undefined;
- expect(e.hasUnsavedRecord(seat)).toBe(true);expect(e.getOwedRestore(seat)).toBeNull();
- rmSync(record,{recursive:true});e.reconcilePreparations();
- expect(e.hasUnsavedRecord(seat)).toBe(false);
- expect(JSON.parse(readFileSync(record,'utf8'))).toMatchObject({phase:'done',doneAt:expect.any(Number),postRestoreAuditMode:'with_restore'});
- const unknown=vi.fn(async()=>{}),restarted=f.daemon(undefined,{onRestoreUptakeUnknown:unknown});await staleTick(restarted);
- f.advance(31*60_000);await restarted.drainPendingPreparedCompact({sessionName:seat,runtime:'claude-code'});
- await new Promise(resolve=>setImmediate(resolve));expect(unknown).toHaveBeenCalledTimes(1);
- expect(restores(f)).toHaveLength(1);expect(audits(f)).toHaveLength(0);
+it('completion is not repeated by normal polls after a failed write or allowed to overwrite cancellation',async()=>{
+ const f=fixture();f.policy.postRestoreAuditMode='with_restore';const completed=vi.fn(async()=>{}),unknown=vi.fn(async()=>{});
+ const e=f.daemon(undefined,{onRestoreDeliveryComplete:completed,onRestoreUptakeUnknown:unknown});
+ await e.maybeAutoCompact(high);completeMap(e);await e.maybeAutoCompact(high);
+ const record=recordFile(e),temporary=`${record}.${process.pid}.tmp`;
+ await staleTick(e);await staleTick(e);mkdirSync(temporary);await staleTick(e);
+ expect(completed).toHaveBeenCalledTimes(1);expect(e.hasUnsavedRecord(seat)).toBe(false);
+ rmSync(temporary,{recursive:true});
+ for(let i=0;i<4;i++)await e.maybeAutoCompact({...high,usedPercentage:25});
+ expect(completed).toHaveBeenCalledTimes(1);
+ e.cancelPreparation(seat);
+ const cancelled=JSON.parse(readFileSync(record,'utf8'));
+ expect(cancelled.uptakeCancelledAt).toBeTypeOf('number');
+ e.reconcilePreparations();expect(JSON.parse(readFileSync(record,'utf8')).uptakeCancelledAt).toBe(cancelled.uptakeCancelledAt);
+});
+
+it('a combined restore stays owed while busy, including restart, then finishes without another send or pre-restore receipt',async()=>{
+ const f=fixture();f.policy.postRestoreAuditMode='with_restore';const receipt=vi.fn(async()=>{});
+ const e=await compactedBy(f);await staleTick(e);await staleTick(e);const sent=f.writes.length;
+ f.hooks.busy=true;const restarted=f.daemon(undefined,{onPostRestoreComplete:receipt});
+ await restarted.maybeAutoCompact({...high,usedPercentage:12,sampledAt:new Date(f.now()).toISOString()});
+ expect(restarted.hasPendingPostCompactStage(seat)).toBe(true);expect(restarted.observedCompaction(seat)?.stage).toBe('restoring');
+ expect(receipt).not.toHaveBeenCalled();expect(f.writes).toHaveLength(sent);
+ f.advance(1000);f.hooks.busy=false;
+ await restarted.maybeAutoCompact({...high,usedPercentage:48,sampledAt:new Date(f.now()).toISOString()});
+ expect(receipt).toHaveBeenCalledWith(expect.objectContaining({postRestoreUsedPercentage:48}));
+ expect(restarted.hasPendingPostCompactStage(seat)).toBe(false);expect(f.writes).toHaveLength(sent);expect(audits(f)).toHaveLength(0);
+});
+
+it.each([undefined,'1970-01-01T00:00:01.000Z','invalid'])('a pre-request or unavailable usage timestamp produces no combined receipt: %s',async sampledAt=>{
+ const f=fixture();f.policy.postRestoreAuditMode='with_restore';const receipt=vi.fn(async()=>{});
+ const e=f.daemon(undefined,{onPostRestoreComplete:receipt});await e.maybeAutoCompact(high);completeMap(e);await e.maybeAutoCompact(high);
+ await staleTick(e);await staleTick(e);await e.maybeAutoCompact({...high,usedPercentage:8,sampledAt});
+ expect(receipt).not.toHaveBeenCalled();expect(e.hasPendingPostCompactStage(seat)).toBe(false);
+});
+
+it('a throwing combined receipt never resends a known-delivered restore or keeps completion owed',async()=>{
+ const f=fixture();f.policy.postRestoreAuditMode='with_restore';const receipt=vi.fn(async()=>{throw new Error('fixture receipt failure');});
+ const warn=vi.spyOn(console,'warn').mockImplementation(()=>{});
+ const e=f.daemon(undefined,{onPostRestoreComplete:receipt});await e.maybeAutoCompact(high);completeMap(e);await e.maybeAutoCompact(high);
+ await staleTick(e);
+ // The context monitor catches a poll failure and continues. A receipt failure must not make that next poll resend.
+ for(let i=0;i<7;i++){
+  f.advance(1000);
+  try{await e.maybeAutoCompact({...high,usedPercentage:25,sampledAt:new Date(f.now()).toISOString()});}catch{}
+ }
+ expect(restores(f)).toHaveLength(1);expect(audits(f)).toHaveLength(0);expect(receipt).toHaveBeenCalledTimes(1);
+ expect(e.hasPendingPostCompactStage(seat)).toBe(false);expect(warn).toHaveBeenCalledWith('[compaction] post-restore usage receipt failed',expect.objectContaining({sessionName:seat}));
+});
+
+it.each(['busy','unreadable'])('a completion wait reports %s activity to its owner without sending more input',async activity=>{
+ const f=fixture();f.policy.postRestoreAuditMode='with_restore';const warning=vi.fn(async()=>{});
+ const e=f.daemon(undefined,{onRestoreDeliveryFailure:warning,restoreUptakeWaitMs:60_000});
+ await e.maybeAutoCompact(high);completeMap(e);await e.maybeAutoCompact(high);await staleTick(e);await staleTick(e);
+ const sent=f.writes.length;f.hooks.busy=activity==='busy';f.hooks.unreadable=activity==='unreadable';
+ await staleTick(e);expect(warning).not.toHaveBeenCalled();
+ if(activity==='busy')f.advance(60_000);
+ await staleTick(e);await new Promise(resolve=>setImmediate(resolve));
+ expect(warning).toHaveBeenCalledWith(expect.objectContaining({postRestoreAuditMode:'with_restore',lastDelivery:expect.objectContaining({reason:`restore_completion_${activity==='busy'?'busy':'unknown'}`})}));
+ expect(e.hasPendingPostCompactStage(seat)).toBe(true);expect(f.writes).toHaveLength(sent);
 });
 
 it('a crash at the combined restore write keeps completion tracking and never changes to a separate audit',async()=>{

@@ -999,6 +999,16 @@ custom instructions still apply and can require their own table. The held packet
 remains in the restore request. Journal writes stay best-effort: a failed write does not withhold the
 restore. If no record can be saved, recovery after a daemon restart has the existing journal limitation.
 
+After delivery, the combined attempt stays pending until the seat is observed idle. Queue wakes and
+parked-owner reminders wait through that restore turn; completion sends no additional input. Usage
+is recorded only from an available sample newer than the restore request. An unreadable activity
+observation warns the owner after two failed polls; a still-busy turn warns after the existing
+restore-uptake monitoring window. These warnings do not replay input or release the pending hold.
+The existing warning for a fresh context sample over the threshold still applies during this wait.
+The saved completion wait uses the existing audit phase so an older daemon can still recover it
+using its separate-audit behavior. Completed records are dropped as in separate mode, including
+after failed writes; no additional completion retry list is kept.
+
 Delivery does not prove uptake. OpenRig keeps its existing check for a note newer than the map in
 this attempt's folder, including after a restart, and reports unknown uptake if none appears. An older
 note never selects a mode or suppresses a request. As before, `--skip-map` without a completed map

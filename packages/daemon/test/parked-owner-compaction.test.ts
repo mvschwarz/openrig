@@ -25,7 +25,7 @@ const high = { sessionName: seat, runtime: "claude-code", usedPercentage: 90 };
 const disposers: Array<() => void> = [];
 afterEach(() => { for (const dispose of disposers.splice(0)) dispose(); });
 
-async function fixture() {
+async function fixture(mode: "separate" | "with_restore" = "separate") {
   const home = mkdtempSync(join(tmpdir(), "parked-compaction-"));
   const db = cloneAllMigrationsTestDb();
   disposers.push(() => { db.close(); rmSync(home, { recursive: true, force: true }); });
@@ -43,15 +43,18 @@ async function fixture() {
   const qitem = seats[0]!.obligations.items[0]!.qitemId;
   let clock = Date.now();
   const writes: string[] = [];
+  let restoring = false;
   const transport = {
     send: async (_session: string, text: string, opts?: { beforeWrite?: () => void }) => {
-      opts?.beforeWrite?.(); writes.push(text); return { ok: true };
+      opts?.beforeWrite?.(); writes.push(text);
+      if (mode === "with_restore" && text.includes("restoring this Claude session")) restoring = true;
+      return { ok: true };
     },
-    waitUntilIdle: async () => ({ ok: true }),
+    waitUntilIdle: async () => ({ ok: !restoring, activity: {state: restoring ? "running" : "idle", reason: "fixture", evidenceSource: "fixture"} }),
   } as unknown as SessionTransport;
   const e = new ClaudeCompactionEnforcer({ resolveClaudeCompactionPolicy: () => ({
     enabled: true, thresholdPercent: 80, preCompactInstruction: "Write a restore map.",
-    compactInstruction: "", messageInline: "", messageFilePath: "", postRestoreAuditInstruction: "",
+    compactInstruction: "", messageInline: "", messageFilePath: "", postRestoreAuditInstruction: "", postRestoreAuditMode: mode,
   }) } as never, transport, { openrigHome: home, resolveOccupantGeneration: () => "gen-1", now: () => clock });
   const jobs = new WatchdogJobsRepository(db);
   const history = new WatchdogHistoryLog(db);
@@ -90,10 +93,25 @@ async function fixture() {
   rows.attachCompactionReader(pickupCompaction);
   const views = new ViewProjector(db, bus);
   views.setExecutionDeps({ db, slicesRoot: () => null, pickupCompaction });
-  return { e, home, rows, views, jobs, job, deliveries, tick, reserveNotes, compact, drain, qitem,
+  return { e, home, rows, views, jobs, job, deliveries, tick, reserveNotes, compact, drain, qitem, writes, idle: () => { restoring = false; },
     addOtherSeat: async () => { seats.push(await addSeat("z-reviewer@demo")); },
   };
 }
+
+it("combined restoration holds real parked-owner reminders until idle without another input", async () => {
+  const f = await fixture("with_restore");
+  await f.compact(); await f.drain(); await f.drain();
+  const count = f.writes.length;
+  expect(f.e.hasPendingPostCompactStage(seat)).toBe(true);
+  expect((await f.tick()).outcome.action).toBe("skip");
+  expect(f.deliveries).toHaveLength(0); expect(f.reserveNotes()).toHaveLength(0);
+  expect(await f.drain()).toEqual({triggered:false, reason:"waiting_for_idle"});
+  expect((await f.tick()).outcome.action).toBe("skip");
+  f.idle(); expect(await f.drain()).toEqual({triggered:true});
+  expect(f.writes).toHaveLength(count);
+  expect((await f.tick()).outcome.action).toBe("send");
+  expect(f.deliveries).toHaveLength(1);
+});
 
 it("defers the parked row from submission through boundary/restore/audit without reserving its wake, then waits for a change after recorded success", async () => {
   const f = await fixture();

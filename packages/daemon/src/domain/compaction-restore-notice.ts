@@ -155,6 +155,8 @@ const RESTORE_THRESHOLD_TAG = "restore-threshold";
  *  delivery-failure item exists yet, so closing that early warning cannot suppress a later real delivery failure. */
 export async function reportRestoreDeliveryFailure(db: Database.Database, queue: QueueRepository, failure: RestoreDeliveryFailure, options?: { completed?: boolean; unable?: RecoveryInability }): Promise<void> {
   const { sessionName, attemptId, lastDelivery } = failure;
+  const completionWait = failure.postRestoreAuditMode === "with_restore" && lastDelivery.stage === "compliance_prompt"
+    && lastDelivery.reason.startsWith("restore_completion_");
   const failureId = `qitem-compaction-restore-${attemptId}`;
   const thresholdId = `qitem-compaction-restore-threshold-${attemptId}`;
   const reason = [lastDelivery.reason, lastDelivery.activity?.reason, lastDelivery.errorClass].filter(Boolean).join("; ");
@@ -222,7 +224,9 @@ export async function reportRestoreDeliveryFailure(db: Database.Database, queue:
   const thresholdSummary = threshold
     ? `${threshold.stage} pending for ${pendingText} with context at ${threshold.usedPercentage}% (threshold ${threshold.thresholdPercent}%)`
     : "";
-  const summary = threshold
+  const summary = completionWait
+    ? `Managed restore for ${sessionName}: restore delivered, completion waiting for verified idle (${reason})${threshold ? `; ${thresholdSummary}` : ""}`
+    : threshold
     ? escalatedFailure
       ? `Managed restore for ${sessionName}: ${lastDelivery.stage} undeliverable (${reason}); ${thresholdSummary}${lastDelivery.reason === "conversation_identity_unknown" ? "; confirm the conversation before manual restore" : ""}`
       : `Managed restore for ${sessionName}: ${thresholdSummary}${reason ? ` (${reason})` : ""}`
@@ -285,7 +289,9 @@ export async function reportRestoreDeliveryFailure(db: Database.Database, queue:
     summary: recipient.unresolved ? `${summary}${NO_CAPABLE_RECIPIENT}` : summary, wakeTrigger: "openrig",
     tags: ["compaction", "restore-delivery", ...(threshold ? thresholdTagsToAdd(null) : []), `attempt:${attemptId}`],
     evidenceRef: recipient.kind === "agent" ? failure.mapPath : null,
-    body: recipient.kind === "human"
+    body: completionWait
+      ? `${summary}. ${recipient.note} OpenRig has already delivered the restore request. The seat is still busy or its activity cannot be read; completion is unknown. No separate audit or repeated restore request is sent. Queue wakes and parked-owner reminders remain held while the existing polls check idle. Inspect rig compact ${seat} --state and rig seat status ${seat} before deciding whether intervention is needed. Do not issue another /compact. If you choose manual recovery, cancel the managed attempt first with rig compact ${seat} --cancel, then inspect the seat and its restore map before sending any recovery instruction.`
+      : recipient.kind === "human"
       ? `${summary}. ${recipient.note} ${humanLead} rig seat status ${seat} shows the seat. Do not issue another /compact. ${possibleWriteHold}${identityRecovery}To restore the seat yourself instead: read rig compact ${seat} --state first, then run rig compact ${seat} --cancel so OpenRig stops owing the remaining steps (a step it is already pasting at that moment can still land). Then send the seat a restore request naming the restore map --state showed. If it showed none, because this compaction skipped its map, ask the seat to restore from its restore-pending marker, or from its own transcript if the marker is missing.`
       : `${summary}. ${recipient.note} ${agentLead} Inspect rig compact ${shellQuote(sessionName)} --state --json and rig seat status ${shellQuote(sessionName)} before acting. Do not issue another /compact. Restore map: ${failure.mapPath}. The latest reason is in this item's summary and transition notes. Restore input follows ordinary delivery defaults: a draft can receive and submit the restore text unless the operator enabled draft protection. The seat's draft-aware mode and transport.draft_delivery=refuse keep their existing protections. A lost /compact result is not replayed. ${possibleWriteHold}${identityRecovery}To restore the seat yourself instead: first run rig compact ${shellQuote(sessionName)} --cancel, so OpenRig stops owing the remaining steps (a step it is already pasting at that moment can still land), then send the seat a restore request naming the restore map${failure.markerPath ? `, its restore-pending marker ${failure.markerPath}` : ""} and the packet the marker names.`,
   });
@@ -300,9 +306,11 @@ export async function reportRestoreUptakeUnknown(db: Database.Database, queue: Q
   const recipient = recoveryRecipient(db, queue, sessionName, unable);
   const seat = shellQuote(sessionName);
   const combined = unknown.postRestoreAuditMode === "with_restore";
-  const summary = `Managed restore for ${sessionName}: uptake unknown (no restore note ${waitedMinutes} minutes after the ${combined ? "restore request" : "audit"} was sent)`;
+  const summary = combined
+    ? `Managed restore for ${sessionName}: uptake unknown (no restore note ${waitedMinutes} minutes after the seat read idle)`
+    : `Managed restore for ${sessionName}: uptake unknown (no restore note ${waitedMinutes} minutes after the audit was sent)`;
   const what = combined
-    ? `OpenRig delivered this compaction's restore request with its audit instruction at ${doneAt}. That request asks the seat to write a RESTORED note beside this attempt's restore map, and none appeared within ${waitedMinutes} minutes. Whether the seat took up the restore is unknown. Nothing failed that OpenRig can see, and OpenRig resends nothing.`
+    ? `OpenRig delivered this compaction's restore request with its audit instruction, then observed the seat idle at ${doneAt}. The request asks the seat to write a RESTORED note beside this attempt's restore map, and none appeared within ${waitedMinutes} minutes of that idle observation. Whether the seat took up the restore is unknown. Nothing failed that OpenRig can see, and OpenRig resends nothing.`
     : `OpenRig delivered this compaction's restore request and post-restore audit, the last at ${doneAt}. The audit asks the seat to write a RESTORED note beside its restore map, and none appeared within ${waitedMinutes} minutes. So whether the seat took up the restore is unknown: it may still be at the post-compaction boundary, or it may have restored without writing the note. Nothing failed that OpenRig can see, and OpenRig resends nothing.`;
   await queue.create({
     qitemId, sourceSession: sessionName,

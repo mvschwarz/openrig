@@ -333,7 +333,7 @@ function manualOutcomeMessage(sessionName: string, outcome: Extract<ManualCompac
   // whether or not a preparation request went out (--skip-map can send none).
   if (outcome.reason === "seat_compacted_on_its_own" && outcome.restoreOwed) {
     const seat = shellQuote(sessionName), own = outcome.preparation;
-    return `'${sessionName}' compacted on its own after this attempt began, so /compact was not sent and won't be. Its restore steps follow, as after a managed /compact: a turn boundary, then a normal restore request that names this attempt's restore map (with --skip-map, only one the seat completed anyway), then the post-restore audit.${own ? ` Its map (attempt ${own.attemptId}), if written, is at ${own.mapPath}.` : ""} Follow them with rig compact ${seat} --state; rig compact ${seat} --cancel stops them.`;
+    return `'${sessionName}' compacted on its own after this attempt began, so /compact was not sent and won't be. Its restore steps follow, as after a managed /compact: a turn boundary, then a normal restore request that names this attempt's restore map (with --skip-map, only one the seat completed anyway), with audit delivery following this attempt's selected mode.${own ? ` Its map (attempt ${own.attemptId}), if written, is at ${own.mapPath}.` : ""} Follow them with rig compact ${seat} --state; rig compact ${seat} --cancel stops them.`;
   }
   const prep = outcome.preparation;
   if (!prep || prep.delivery === "not_sent") return manualReasonMessage(sessionName, outcome.reason);

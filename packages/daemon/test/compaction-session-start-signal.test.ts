@@ -277,8 +277,9 @@ it('a manual request whose seat compacts on its own after writing its map writes
   expect(compacts(f)).toHaveLength(0);
 });
 
-it('rig compact tells the caller /compact was not sent because the seat compacted on its own', async () => {
+it.each(['separate','with_restore'])('rig compact describes the selected audit mode when the seat compacted on its own (%s)', async mode => {
   const f = fixture(); const e = f.daemon();
+  Object.assign(f.policy, {postRestoreAuditMode: mode});
   f.signals.push({observedAt: f.now(), generation: 'generation-one'});
   vi.spyOn(f.transport, 'resolveSessions').mockResolvedValue({ok: true, sessions: [seat]} as any);
   const app = new Hono();
@@ -293,7 +294,8 @@ it('rig compact tells the caller /compact was not sent because the seat compacte
   const response = await app.request('/api/compaction/trigger', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({session: seat, skipMap: true})});
   const body = await response.json();
   // What the person reads: /compact was not sent, and the restore steps follow, naming the map only if there is one.
-  expect(body.error).toContain('Its restore steps follow, as after a managed /compact: a turn boundary, then a normal restore request that names this attempt\'s restore map (with --skip-map, only one the seat completed anyway), then the post-restore audit.');
+  expect(body.error).toContain('with audit delivery following this attempt\'s selected mode.');
+  expect(body.error).not.toContain('then the post-restore audit.');
   expect(body.error).toContain(`Its map (attempt ${body.preparation.attemptId}), if written, is at ${body.preparation.mapPath}.`);
   expect(body.error).not.toContain('disarmed');
   expect(body.reason).toBe('seat_compacted_on_its_own');
