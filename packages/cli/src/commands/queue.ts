@@ -1634,10 +1634,10 @@ function requireSeatSession(ignoredFlag: string, personAnswer = false): string |
   return undefined;
 }
 
-/** The flags `rig queue update` takes that write more than a note. `--source` records a note only (#2866). */
+/** The flags `rig queue update` takes that write more than a note. `--source` records a note (#2866), or withdraws a row. */
 const UPDATE_STATE_WRITE_FLAGS = [
   ["state", "--state"], ["reopen", "--reopen"], ["closureReason", "--closure-reason"], ["closureTarget", "--closure-target"],
-  ["closureRequiredAt", "--closure-required-at"], ["resolution", "--resolution"], ["blockedOn", "--blocked-on"],
+  ["closureRequiredAt", "--closure-required-at"], ["resolution", "--resolution"], ["resolutionFile", "--resolution-file"], ["blockedOn", "--blocked-on"],
   ["wakeWatchdog", "--wake-watchdog"], ["wakeAfter", "--wake-after"], ["summary", "--summary"], ["evidenceRef", "--evidence-ref"],
 ] as const;
 
@@ -1660,16 +1660,16 @@ function resolveUpdateActor(source: string | undefined, opts: Record<string, unk
       return refuse(`--source must be <name>@external (got '${source}'): it names a routine outside any seat, never a seat. Nothing was sent.`);
     }
     const writes = UPDATE_STATE_WRITE_FLAGS.filter(([key]) => opts[key] !== undefined).map(([, flag]) => flag);
-    // A routine may also take back an ask it created: --state done --closure-reason canceled, with a note if it likes, and
-    // nothing else that writes. Which row is its own is checked before anything is sent.
+    // A routine may also take back an ask: --state done --closure-reason canceled, with a note if it likes, and nothing else
+    // that writes. Any row, as the daemon itself allows; one already closed is left as it is (below).
     const withdraw = opts.state === "done" && opts.closureReason === "canceled"
       && writes.every((flag) => flag === "--state" || flag === "--closure-reason");
     if (!withdraw && (!hasNote || writes.length > 0)) {
-      return refuse(`--source records a note (--note or --note-file), or withdraws a row it created (--state done --closure-reason canceled), and nothing else that writes${writes.length > 0 ? ` (got ${writes.join(", ")})` : ""}. ` +
+      return refuse(`--source records a note (--note or --note-file), or withdraws a row (--state done --closure-reason canceled), and nothing else that writes${writes.length > 0 ? ` (got ${writes.join(", ")})` : ""}. ` +
         "Any other change to a row needs a seat. Nothing was sent.");
     }
     if (seat) {
-      process.stderr.write(`warning: --source ${trimmed} is ignored: this runs in the seat ${seat}, which is the note's actor.\n`);
+      process.stderr.write(`warning: --source ${trimmed} is ignored: this runs in the seat ${seat}, which is the actor.\n`);
       return {};
     }
     return { actorSession: trimmed, ...(withdraw ? { withdraw: true as const } : {}) };
@@ -2426,7 +2426,7 @@ The note can accompany the closing update or be appended later; a separate note 
 A trailing period, comma, semicolon, colon or closing parenthesis is accepted; a longer or different target is not.
 For a new cross-host transfer, prefer rig queue handoff --host <registered-host>.
 `)
-    .option("--source <name@external>", "Outside a managed seat: the external routine that appends the --note / --note-file, or withdraws a row it created (--state done --closure-reason canceled), recorded as an external actor (claimed:v1), never a seat; on this host's daemon (a --host that resolves to another host is refused). A managed seat stays the actor. Like any note, it resets the item's stall and notification timing (and its recovery and operator episodes) and advances a claimed item's last activity, but never resets how long an unclaimed item has waited")
+    .option("--source <name@external>", "Outside a managed seat: the external routine that appends the --note / --note-file, or withdraws a row (--state done --closure-reason canceled; a closed row is left as it is), recorded as an external actor (claimed:v1), never a seat; on this host's daemon (a --host that resolves to another host is refused). A managed seat stays the actor. Like any note, it resets the item's stall and notification timing (and its recovery and operator episodes) and advances a claimed item's last activity, but never resets how long an unclaimed item has waited")
     .option("--host <id>", QUEUE_HOST_ROW_OPTION_HELP)
     .option("--full", "Print the whole response row(s) as today, even when output.compact is on (the receipt's waiting keeps only blocker and nextBackstop)")
     .option("--json", "JSON output for agents")
@@ -2504,21 +2504,24 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
           process.exitCode = 1;
           return;
         }
-        // A withdraw is for the routine's own ask: a row another sender created stays as it is. A row that can't be read here
-        // is sent as asked, and the daemon decides, as for any update.
+        // A withdraw never relabels a row that's already closed (the person may have answered it first): it writes nothing
+        // there and says how it closed. It goes with the state it read, so a close that lands meanwhile is refused by the
+        // daemon's own check. A row that can't be read here is sent as asked, and the daemon decides, as for any update.
+        let withdrawFrom: string | undefined;
         if (actor.withdraw) {
-          const own = await local.get<{ sourceSession?: string }>(`/api/queue/${encodeURIComponent(qitemId)}`).catch(() => null);
-          const from = own?.status === 200 ? own.data?.sourceSession : undefined;
-          if (from !== undefined && from !== actor.actorSession) {
-            console.error(`${qitemId} was created by ${from}, not ${actor.actorSession}: --source withdraws only a row it created. Nothing was sent.`);
+          const row = await local.get<{ state?: string; closureReason?: string | null }>(`/api/queue/${encodeURIComponent(qitemId)}`).catch(() => null);
+          const read = row?.status === 200 ? row.data : undefined;
+          if (read?.state === "done") {
+            console.error(`${qitemId} is already closed (done${read.closureReason ? `, ${read.closureReason}` : ""}): nothing to withdraw. Nothing was sent.`);
             process.exitCode = 1;
             return;
           }
+          if (opts.expectState === undefined && typeof read?.state === "string") withdrawFrom = read.state;
         }
         const { withdraw: _withdraw, ...actorBody } = actor;
         const requested = {
           state: opts.state,
-          ...(opts.expectState !== undefined ? { expectState: opts.expectState } : {}),
+          ...(opts.expectState !== undefined ? { expectState: opts.expectState } : withdrawFrom !== undefined ? { expectState: withdrawFrom } : {}),
           reopen: opts.reopen,
           closureReason: opts.closureReason,
           closureTarget: opts.closureTarget,

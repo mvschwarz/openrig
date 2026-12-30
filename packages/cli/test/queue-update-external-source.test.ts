@@ -3,6 +3,9 @@
 // talks over LOOPBACK HTTP to the real queueRoutes + QueueRepository on a fully migrated test DB, so the recorded
 // transition (actor + provenance) is read back from the store, not from a stubbed response.
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import type Database from "better-sqlite3";
@@ -233,7 +236,7 @@ describe("#2866 rig queue update --source <name>@external (note only, external a
     const beforeTxns = transitions(id).length;
     const { out, exit } = await runCli(["update", id, "--source", "routine-nightly@external", "--note", "x", ...extra]);
     expect(exit).toBe(1);
-    expect(out).toContain("--source records a note (--note or --note-file), or withdraws a row it created");
+    expect(out).toContain("--source records a note (--note or --note-file), or withdraws a row");
     expect(seenHeaders).toEqual([]);
     expect(transitions(id).length).toBe(beforeTxns);
     expect(repo.getByIdOrThrow(id)).toEqual(before);
@@ -251,12 +254,40 @@ describe("#2866 rig queue update --source <name>@external (note only, external a
     expect(seenHeaders.every((h) => h === undefined)).toBe(true);
   });
 
-  it("doesn't withdraw a row another sender created; nothing is written", async () => {
+  // Any row, as the daemon itself allows: an ask a seat created on the routine's behalf is withdrawn the same way.
+  it("withdraws a row another sender created too", async () => {
+    const { out, exit } = await runCli(["update", id, "--source", "t3-bridge@external", "--state", "done", "--closure-reason", "canceled"]);
+    expect(exit, out).toBeFalsy();
+    expect(repo.getByIdOrThrow(id)).toMatchObject({ state: "done", closureReason: "canceled" });
+  });
+
+  // A withdraw is the close and a note, nothing else: a resolution, inline or from a file, isn't part of it.
+  it.each([
+    ["--resolution", ["--resolution", "answered"]],
+    ["--resolution-file", ["--resolution-file", "__FILE__"]],
+  ] as const)("refuses a withdraw that also sends %s; nothing is written", async (_label, extra) => {
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "withdraw-")), "resolution.txt");
+    fs.writeFileSync(file, "answered");
     const before = repo.getByIdOrThrow(id);
     const beforeTxns = transitions(id).length;
-    const { out, exit } = await runCli(["update", id, "--source", "t3-bridge@external", "--state", "done", "--closure-reason", "canceled"]);
+    const { out, exit } = await runCli(["update", id, "--source", "t3-bridge@external", "--state", "done", "--closure-reason", "canceled",
+      ...extra.map((a) => (a === "__FILE__" ? file : a))]);
     expect(exit).toBe(1);
-    expect(out).toContain("was created by orch@rig, not t3-bridge@external");
+    expect(out).toContain("--source records a note (--note or --note-file), or withdraws a row");
+    expect(transitions(id).length).toBe(beforeTxns);
+    expect(repo.getByIdOrThrow(id)).toEqual(before);
+  });
+
+  // The order the bridge exists for, the other way round: the person answered in Needs you first, then the bridge withdraws.
+  // The person's close stands; the withdraw writes nothing and says how the row closed.
+  it("leaves a row that's already closed as it is, and says how it closed", async () => {
+    repo.update({ qitemId: id, actorSession: "dev-x@rig", state: "done", closureReason: "no-follow-on", resolution: "Ship" });
+    const before = repo.getByIdOrThrow(id);
+    const beforeTxns = transitions(id).length;
+    const { out, exit } = await runCli(["update", id, "--source", "t3-bridge@external", "--state", "done", "--closure-reason", "canceled",
+      "--note", "Answered in T3 Code first."]);
+    expect(exit).toBe(1);
+    expect(out).toContain(`${id} is already closed (done, no-follow-on): nothing to withdraw. Nothing was sent.`);
     expect(transitions(id).length).toBe(beforeTxns);
     expect(repo.getByIdOrThrow(id)).toEqual(before);
   });
@@ -264,7 +295,7 @@ describe("#2866 rig queue update --source <name>@external (note only, external a
   it("refuses --source without --note; nothing is sent", async () => {
     const { out, exit } = await runCli(["update", id, "--source", "routine-nightly@external"]);
     expect(exit).toBe(1);
-    expect(out).toContain("--source records a note (--note or --note-file), or withdraws a row it created");
+    expect(out).toContain("--source records a note (--note or --note-file), or withdraws a row");
     expect(seenHeaders).toEqual([]);
   });
 
