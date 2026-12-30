@@ -5,7 +5,8 @@ import { compactionPacketLaunchEnv, managedRestoreReadRules, restoreSessionUserH
 import { decisionsReaderRules, operationalLaunchArgs, teamRosterEditRules, replacedTeamRosterEditRules, withAllowRules } from "./kernel-authority.js";
 import { transportClaudeSettings } from "./claude-settings-transport.js";
 import type { ClaudeLaunchTelemetry } from "./claude-launch-telemetry.js";
-import { claudeMcpArgs, type ClaudeMcp } from "../domain/claude-mcp.js";
+import { claudeMcpArgs, claudeMcpLaunchEnv, type ClaudeMcp } from "../domain/claude-mcp.js";
+import { claudeRoleMcpLaunchError, legacyClaudeMcpOptOutWarning, reconcileClaudeRoleMcp, type RoleMcpReader } from "../domain/role-mcp.js";
 import { claudeSeatTokenFallbackNotice, claudeSeatTokenUnknownNotice, isClaudeSeatTokenFallback } from "../domain/claude-seat-token.js";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { TmuxAdapter } from "./tmux.js";
@@ -43,6 +44,7 @@ export function isClaudeResumeType(resumeType: string | null | undefined): boole
 }
 
 interface ClaudeResumeOptions {
+  roleMcp?: RoleMcpReader;
   openrigHome?: string;
   /** The compaction settings the restore reads from, so the launch grants those files too. */
   restoreReadPolicy?: () => RestoreReadPolicy | null;
@@ -118,11 +120,15 @@ export class ClaudeResumeAdapter {
     const effortArg = effort ? ` --effort ${shellQuote(effort)}` : "";
     advisor = advisor?.trim();
     const advisorArg = advisor ? ` --advisor ${shellQuote(advisor)}` : "";
-    const mcpArgs = claudeMcpArgs(claudeMcp);
+    const roleMcp = this.options.roleMcp?.(nodeId, "claude-code") ?? { args: [], warnings: [] };
+    const mcpError = !claudeMcp && claudeRoleMcpLaunchError(roleMcp.args);
+    if (mcpError) return { ok: false, code: "mcp_configuration_too_large", message: mcpError };
+    const mcpArgs = [...claudeMcpArgs(claudeMcp), ...(claudeMcp ? [] : roleMcp.args)];
     const mcpArg = mcpArgs.map(arg => ` ${shellQuote(arg)}`).join("");
     const additionArgs = seatLaunchAdditionArgs(launchAdditions);
     const additionArg = seatLaunchAdditionShellArgs(launchAdditions, shellQuote); // each flag bare, each value quoted
-    const defaultWarnings: string[] = [];
+    const defaultWarnings: string[] = claudeMcp ? [] : [...roleMcp.warnings];
+    if (claudeMcp && roleMcp.args.length) defaultWarnings.push("Role MCP servers were not loaded because this seat explicitly selects claude_mcp: none.");
     let managed: Awaited<ReturnType<ClaudeManagedLaunch["prepare"]>> | undefined;
     if (selectedPermissionMode !== undefined) {
       try {
@@ -183,6 +189,11 @@ export class ClaudeResumeAdapter {
     let nativeArgs = resumedClaudeArguments(continuation, ["--permission-mode", selectedPermissionMode!, ...launchArgs, ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), ...(advisor ? ["--advisor", advisor] : []), ...mcpArgs, ...additionArgs, "--resume", resumeToken!], resumeToken!, effort, posture, autoMode.block ?? null, settingsSeat, seatPolicy,
       continuation?.args ? [...managedRestoreReadRules(restoreContext), ...rosterRules, ...decisionsReaderRules(choice)] : [],
       replacedRosterRules, modelChoice);
+    if (continuation?.args) {
+      const warning = legacyClaudeMcpOptOutWarning(continuation.args, claudeMcp, continuation.openrigMcpOptOut);
+      if (warning) tokenWarnings.push(warning);
+      nativeArgs = reconcileClaudeRoleMcp(nativeArgs, roleMcp.args, claudeMcp, continuation.openrigMcpOptOut);
+    }
     const sentNative = !!managed || !!(continuation?.args && executable);
     // The captured arguments were what this resume sent; otherwise it sent its ordinary ones, which carry the seat's own
     // choices, so the continuation's notes don't apply.
@@ -192,7 +203,8 @@ export class ClaudeResumeAdapter {
       tokenWarnings.push(...continuationChoiceNotes(continuation, posture, modelChoice, { rules: replacedRosterRules, sentArgs: nativeArgs, seat: settingsSeat }));
     }
     // The packet variable follows the grant this resume sends: a continuation sends the running Claude's arguments.
-    const packetEnv = compactionPacketLaunchEnv(sentNative ? nativeArgs : launchArgs, { openrigHome: this.options.openrigHome, nativeSessionId: resumeToken! });
+    const packetEnv = { ...compactionPacketLaunchEnv(sentNative ? nativeArgs : launchArgs, { openrigHome: this.options.openrigHome, nativeSessionId: resumeToken! }),
+      ...claudeMcpLaunchEnv(claudeMcp, continuation?.openrigMcpOptOut) };
     // The survey default (CLAUDE_FEEDBACK_SURVEY_ENV) for the classic commands below; a managed command decides it itself.
     const surveyEnv = nodeId && !managed ? await this.options.claudeManagedLaunch?.feedbackSurveyDefault?.(nodeId, tmuxSessionName) ?? {} : {};
     let statusLineDecision: import("../domain/types.js").StatusLineDecision | null = null;
