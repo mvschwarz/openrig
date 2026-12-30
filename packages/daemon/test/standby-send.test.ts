@@ -328,6 +328,54 @@ describe("a send to a standby seat wakes it and keeps the message", () => {
     expect(offered).toEqual([SEAT]);
   });
 
+  it("a kept message whose paste is refused for good doesn't hold the ones after it; it stays held and readable", async () => {
+    let finish!: (woke: boolean) => void;
+    wake.mockImplementation(() => new Promise<boolean>(resolve => { finish = resolve; }));
+    await send("has\ta tab");
+    await send("plain");
+    queue.attachTransport({ send: async (session: string, text: string, opts: Record<string, unknown>) => {
+      const id = (opts.committedOutboxIds as string[])[0]!;
+      if (text.includes("\t")) {
+        // The guard's permanent refusal (paste_controls): its settlement withdraws the message from automatic delivery.
+        outbox.withdrawDraftHeld(id);
+        return { ok: false, sessionName: session, sent: false, inputPhase: "not_reached", reason: "paste_controls" };
+      }
+      typed.push({ session, text, opts });
+      outbox.finalizeDelivery(id, "delivered");
+      return { ok: true, sessionName: session, sent: true, verified: true, outcome: "delivered" };
+    }, deliveryTarget: () => null } as never);
+    wakeUp(); finish(true);
+    await vi.waitFor(() => expect(typed.map(t => t.text)).toEqual(["plain"]));
+    const refused = db.prepare("SELECT delivery_state, tags FROM outbox_entries WHERE body = ?").get("has\ta tab") as { delivery_state: string; tags: string };
+    expect(refused.delivery_state).toBe("retained");
+    expect(JSON.parse(refused.tags)).not.toContain(STANDBY_WAKE_HELD_TAG);
+  });
+
+  it("a later kept message waits while an earlier one is being sent by another pass", async () => {
+    await send("A, first");
+    await send("B, second");
+    wakeUp();
+    const [a] = kept();
+    outbox.reopenHeld(a!.outbox_id); outbox.claimForDelivery(a!.outbox_id);   // another pass has A in flight
+    expect(await queue.deliverStandbyKeptMessages(SEAT)).toBe("held");
+    expect(typed).toEqual([]);
+    outbox.finalizeDelivery(a!.outbox_id, "delivered");
+    expect(await queue.deliverStandbyKeptMessages(SEAT)).toBe("done");
+    expect(typed.map(t => t.text)).toEqual(["B, second"]);
+  });
+
+  it("a retry of a still-kept delivery ID after the seat woke gets the kept answer, not a false refusal", async () => {
+    await send("again", { deliveryId: "d-3" });
+    wakeUp();
+    // The kept message hasn't gone yet: a queue notice from before is still owed.
+    outbox.record({ outboxId: `${WAKE_INTENT_PREFIX}owed`, senderSession: "openrig@system", destinationSession: SEAT, body: "n" });
+    db.prepare("UPDATE outbox_entries SET ts_dispatched = '2000-01-01T00:00:00.000Z' WHERE outbox_id = ?").run(`${WAKE_INTENT_PREFIX}owed`);
+    const response = await send("again", { deliveryId: "d-3" });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ ok: true, outcome: "retained", outboxIds: ["d-3"] });
+    expect(kept()).toHaveLength(1);
+  });
+
   it("edge 6: the resumed conversation is the same session in the seat's history, not a new one", async () => {
     await send("hello");
     wakeUp("conv-1");
