@@ -184,6 +184,19 @@ those two refuse `--workspace` and use the daemon's own workspace. When no
 project lists the rig, they use the configured default; when several do, or the
 one that does can't be used, they warn and use the configured default.
 
+When `rig scope` uses the configured default, it also names each other
+catalogued project on stderr, with its mission count and the `--workspace` value
+that selects it, and marks the one holding the working directory (the project
+step 4 above would choose). A project with no missions tree yet, or whose root
+or missions tree can't be reached, is named without that value, because listing
+it would fall back to the configured default. A mission named by its absolute
+path lists no other project. A mission it can't find under the selected root is
+looked up by name in the other catalogued projects: the refusal names each
+project that has it, the command that reaches it, and any project whose missions
+couldn't be checked. `rig scope mission create` adds an advisory when another
+catalogued project already has a mission of that name, or couldn't be checked.
+None of this changes which project a command uses.
+
 ## TUI project selection
 
 Open **PROJECTS** (or enter `projects`) to choose an ID and root from the
