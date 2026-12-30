@@ -1,7 +1,7 @@
 // An ssh-registered host's topology reads cross over ssh's own stdio forward (`ssh -W`) to that machine's loopback daemon.
 // The fake ssh below joins the child's stdio to a real HTTP server, so the request and answer are real HTTP framing.
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { connect } from "node:net";
@@ -19,10 +19,10 @@ afterEach(() => { server?.close(); server = null; });
 
 const DEFAULT_BODY = JSON.stringify([{ name: "build", nodeKind: "agent" }]);
 
-async function remoteDaemon(seen: IncomingMessage[], status?: number, body = DEFAULT_BODY): Promise<number> {
+async function remoteDaemon(seen: IncomingMessage[], status?: number, body = DEFAULT_BODY, headers: Record<string, string> = {}): Promise<number> {
   server = createServer((req, res) => {
     seen.push(req);
-    res.writeHead(status ?? (req.url?.startsWith("/api/rigs/r1/") ? 404 : 200), { "content-type": "application/json" });
+    res.writeHead(status ?? (req.url?.startsWith("/api/rigs/r1/") ? 404 : 200), { "content-type": "application/json", ...headers });
     res.end(body);
   });
   await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
@@ -152,10 +152,12 @@ describe("hostReadThrough — ssh-registered host", () => {
 
   // These statuses carry no body; `Response` refuses even an empty one.
   it.each([204, 205, 304])("passes a %d through without a body", async (status) => {
-    const ssh = fakeSsh(await remoteDaemon([], status));
+    const ssh = fakeSsh(await remoteDaemon([], status, DEFAULT_BODY,
+      { "content-type": "text/SECRET", "x-openrig-limit": "SECRET", "x-openrig-truncated": "SECRET" }));
     const res = await makeApp(ssh.spawn).request("/api/rigs/summary?host=laptop");
     expect(res.status).toBe(status);
     expect(await res.text()).toBe("");
+    expect([...res.headers].join()).not.toContain("SECRET");
     expect(ssh.kills()).toBe(1);
   });
 
@@ -167,12 +169,22 @@ describe("hostReadThrough — ssh-registered host", () => {
     expect(ssh.kills()).toBe(1);
   });
 
-  it("an ssh failure is a structured unreachable read that names ssh's own reason", async () => {
-    const ssh = fakeSsh(null, "Permission denied (publickey).\n");
+  // ssh's stderr can carry a server's banner and local paths: it goes to this daemon's log, and the answer only classifies it.
+  it.each([
+    ["me@laptop.example: Permission denied (publickey).", "ssh authentication was refused"],
+    ["Host key verification failed.", "ssh did not accept the host key"],
+    ["ssh: connect to host laptop.example port 22: Operation timed out", "ssh did not complete the read"],
+  ])("an ssh failure is a structured unreachable read that carries none of ssh's text: %s", async (line, detail) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const ssh = fakeSsh(null, `SECRET banner\n${line}\n`);
     const res = await makeApp(ssh.spawn).request("/api/rigs/summary?host=laptop");
     expect(res.status).toBe(502);
-    expect(await res.json()).toMatchObject({ error: "remote_read_failed", hostId: "laptop", failureClass: "unreachable",
-      detail: expect.stringContaining("Permission denied (publickey)") });
+    const text = await res.text();
+    expect(text).not.toContain("SECRET");
+    expect(text).not.toContain("laptop.example");
+    expect(JSON.parse(text)).toEqual({ error: "remote_read_failed", hostId: "laptop", failureClass: "unreachable", detail });
+    expect(warn.mock.calls.join()).toContain(line);
+    warn.mockRestore();
   });
 
   // This daemon answers the tailnet without a token, and these reads use its owner's ssh key.

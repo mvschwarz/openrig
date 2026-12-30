@@ -300,8 +300,9 @@ export function hostReadThrough() {
       : asset
         ? await remoteRawRequest(host, forwardPath, { ...common, as: "bytes", ...(range ? { headers: { Range: range } } : {}) })
         : await remoteRawRequest(host, forwardPath, common);
-    if (res.ok && sshFetch && !NULL_BODY_STATUSES.has(res.status)) {
-      // Nothing of an ssh host's own body crosses: the named fields of a 200, and otherwise only the status.
+    if (res.ok && sshFetch) {
+      // Nothing of an ssh host's own headers or body crosses: the named fields of a 200, and otherwise only the status.
+      if (NULL_BODY_STATUSES.has(res.status)) return c.body(null, res.status as never);
       if (res.status !== 200) {
         return c.json({ error: "remote_read_failed", hostId, failureClass: "remote-error", remoteStatus: res.status }, res.status as never);
       }
@@ -318,6 +319,11 @@ export function hostReadThrough() {
       return c.body("bodyBytes" in res ? res.bodyBytes : res.bodyText, res.status as never, headers);
     }
     const verb = write ? "save" : "read";
+    if (sshFetch && res.kind === "network") {
+      // The transport's error carries ssh's stderr, which can hold a server's banner and local paths: log it here only.
+      console.warn(`[read-through] ssh read of host '${hostId}' failed: ${res.detail}`);
+      return fail(sshFailureDetail(res.detail), "unreachable");
+    }
     switch (res.kind) {
       case "bearer":
         return fail(res.detail, "auth-failed");
@@ -334,6 +340,13 @@ export function hostReadThrough() {
         return fail(res.detail, "unreachable", undefined, requestNeverConnected(res) ? "not_sent" : "indeterminate");
     }
   };
+}
+
+/** What an ssh failure says to the caller: one of our own sentences, never ssh's text. */
+function sshFailureDetail(stderr: string): string {
+  if (stderr.includes("Permission denied")) return "ssh authentication was refused";
+  if (stderr.includes("Host key verification failed")) return "ssh did not accept the host key";
+  return "ssh did not complete the read";
 }
 
 /** The forwarded save: its body as sent, the person (`x-openrig-by`) unchanged, and this daemon's relay stamp. When the
