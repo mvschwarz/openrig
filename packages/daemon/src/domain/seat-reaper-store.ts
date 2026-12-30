@@ -41,9 +41,13 @@ export class SeatReaperStore {
     this.db.prepare("UPDATE seat_reaper_control SET terminal_reason=? WHERE singleton=1").run(reason);
     this.resetClocks();
   }
+  /** Idle reaping's stops in the last 24 hours, for its daily cap (`max_reaps_per_24h`), a breaker against a runaway loop.
+   *  An on_demand seat's sleep after its work (`work_done`) is the feature working, so it doesn't count: otherwise a few
+   *  busy on-demand seats would trip the breaker within a day and end all sleeping until a database edit. */
   recentEffects(now: number): number {
     return z.object({ count: z.number() }).parse(this.db.prepare(`SELECT count(*) AS count FROM events
       WHERE type='seat.reaped' AND json_extract(payload,'$.phase')='effect'
+      AND COALESCE(json_extract(payload,'$.reason'), 'idle_reap') = 'idle_reap'
       AND json_extract(payload,'$.budgetConsumed')=1 AND json_extract(payload,'$.timestampMs') >= ?`)
       .get(now - 86_400_000)).count;
   }

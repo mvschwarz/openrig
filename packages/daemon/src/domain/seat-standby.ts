@@ -10,6 +10,8 @@ export function isPoolAgent(db: Database.Database, nodeId: string): boolean {
  *  on_demand seat put to sleep once its work was done (`work_done`). Both are the reaper's own, and any new work wakes either. */
 export const STANDBY_STOP_REASONS = ["idle_reap", "work_done"] as const;
 export type StandbyStopReason = (typeof STANDBY_STOP_REASONS)[number];
+/** The same list as a SQL `IN (...)` body, for the queries that read a standby stop. */
+export const STANDBY_REASONS_SQL = STANDBY_STOP_REASONS.map(reason => `'${reason}'`).join(", ");
 export const isStandbyStopReason = (reason: string | null | undefined): reason is StandbyStopReason =>
   (STANDBY_STOP_REASONS as readonly string[]).includes(reason ?? "");
 
@@ -24,7 +26,7 @@ export function readStandbyStop(db: Database.Database, nodeId: string) {
       AND b.attachment_type = 'tmux' AND json_valid(e.payload)
       AND json_extract(e.payload, '$.sessionId') = s.id
       AND json_extract(e.payload, '$.operator') = 'daemon:seat-reaper'
-      AND json_extract(e.payload, '$.reason') IN ('idle_reap', 'work_done')`).get(nodeId);
+      AND json_extract(e.payload, '$.reason') IN (${STANDBY_REASONS_SQL})`).get(nodeId);
   const result = z.object({ sessionId: z.string(), session: z.string(), pane: z.string(), stopSeq: z.number().int().positive(),
     identity: z.string().regex(/^\$\d+\|\d+\|\d+\|%\d+$/) }).safeParse(row);
   return result.success && result.data.identity.endsWith(`|${result.data.pane}`) ? { ...result.data, nodeId } : null;

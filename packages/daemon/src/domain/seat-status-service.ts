@@ -2,6 +2,7 @@ import { claudeAutoModeStatus, type ClaudeAutoModeStatus } from "./claude-auto-m
 import { readObservedCompactions, type ObservedCompactionsStatus } from "./compaction-observations.js";
 import type { ClaudeCompactionEnforcer, ObservedCompaction } from "./claude-compaction-enforcer.js";
 import path from "node:path";
+import { readSeatReaperSettings, type SeatReaperSettings } from "./seat-reaper-settings.js";
 import { homedir } from "node:os";
 import { readPlatformEnv } from "./platform-env.js";
 import { TerminalPolicyStore } from "./terminal-policy.js";
@@ -64,6 +65,9 @@ export interface SeatStatus {
   standby_stopped?: true;
   /** The seat is on_demand: it sleeps once its work is done, and new work wakes it (node-inventory's onDemand). */
   on_demand?: true;
+  /** Whether an on_demand seat actually sleeps here now: `on`, or why not (seat scaling is off, observe only, its rig is
+   *  protected), or `unknown` when the settings can't be read. Only present with `on_demand`. */
+  on_demand_sleep?: "on" | "seat_scale_off" | "observe_only" | "rig_protected" | "unknown";
   /** The seat's state as `rig ps --nodes` shows it (node-inventory's lifecycleState): `attention_required`, never
    *  `running`, while startup needs attention or the pane's process identity down-ranks it. */
   lifecycle_state: NodeInventoryEntry["lifecycleState"];
@@ -128,9 +132,12 @@ export class SeatStatusService {
   private compactionEnforcer?: Pick<ClaudeCompactionEnforcer, "recoverSeat" | "observedCompaction" | "getOwedRestore">;
   private activityStore?: Pick<AgentActivityStore, "getPermissionStopForNode">;
   private seatActivity?: SeatActivityService;
+  /** The reaper's settings, read for an on_demand seat's line (a test seam; production reads the config). */
+  private readReaperSettings: () => SeatReaperSettings;
 
   constructor(deps: { rigRepo: RigRepository; env?: NodeJS.ProcessEnv; compactionEnforcer?: SeatStatusService["compactionEnforcer"];
-    activityStore?: SeatStatusService["activityStore"]; seatActivity?: SeatActivityService }) {
+    activityStore?: SeatStatusService["activityStore"]; seatActivity?: SeatActivityService; readReaperSettings?: () => SeatReaperSettings }) {
+    this.readReaperSettings = deps.readReaperSettings ?? (() => readSeatReaperSettings());
     this.activityStore = deps.activityStore;
     this.seatActivity = deps.seatActivity;
     this.compactionEnforcer = deps.compactionEnforcer;
@@ -255,7 +262,7 @@ export class SeatStatusService {
       session_status: entry.sessionStatus,
       ...(entry.externalAttachment ? { external_attachment: entry.externalAttachment } : {}),
       ...(entry.standbyStopped ? { standby_stopped: true as const } : {}),
-      ...(entry.onDemand ? { on_demand: true as const } : {}),
+      ...(entry.onDemand ? { on_demand: true as const, on_demand_sleep: onDemandSleep(entry.rigName, this.readReaperSettings) } : {}),
       lifecycle_state: entry.lifecycleState,
       ...(entry.agentLiveness ? { agent_liveness: entry.agentLiveness } : {}),
       ...(entry.conversationUnverified ? { conversation_unverified: entry.conversationUnverified } : {}),
@@ -398,4 +405,15 @@ export class SeatStatusService {
       ...(errors.length ? { error: errors.join("; ") } : {}), ...autoModeStatus(account) };
   }
 
+}
+
+/** Whether an on_demand seat of this rig sleeps now, from the reaper's settings: the flag alone doesn't make it sleep. */
+export function onDemandSleep(rigName: string | null | undefined, read: () => SeatReaperSettings = readSeatReaperSettings):
+  "on" | "seat_scale_off" | "observe_only" | "rig_protected" | "unknown" {
+  let settings: SeatReaperSettings;
+  try { settings = read(); } catch { return "unknown"; }
+  if (!settings.enabled) return "seat_scale_off";
+  if (settings.observe) return "observe_only";
+  if (!rigName || rigName === "coordination" || settings.protectedRigs.includes(rigName)) return rigName ? "rig_protected" : "unknown";
+  return "on";
 }

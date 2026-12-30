@@ -10,7 +10,7 @@ import { ActivityGrantStore } from "./domain/activity-grants.js";
 import { judgeContextGrantDelivery, runnerGrantIssuer } from "./domain/runner-grant-launch.js";
 import { piAccountStateRoot } from "./domain/pi-account-state.js";
 import { SeatColdStarter } from "./domain/seat-cold-start.js";
-import { onDemandInSpec } from "./domain/seat-standby.js";
+import { readSeatOnDemand } from "./domain/seat-standby.js";
 import { EnvironmentStartup } from "./domain/environment-startup.js";
 import { EnvironmentPlatform } from "./domain/environment-platform.js";
 import { OpenShellDriver } from "./adapters/openshell-driver.js";
@@ -3322,7 +3322,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       db, eventBus, activity: seatActivityService, guard: tmuxAdapter.deliveryGuard,
       postCompactStagePending: (sessionName) => deps.compactionEnforcer?.hasPendingPostCompactStage(sessionName) ?? false,
       // On demand: the seat's saved launch recipe says so (member, else pod), as it says cold_start.
-      onDemand: (nodeId) => onDemandInSpec(rigRepo.getNodeLaunchRecipe(nodeId)?.rigSpec,
+      onDemand: (nodeId) => readSeatOnDemand(db, nodeId,
         (db.prepare("SELECT logical_id FROM nodes WHERE id = ?").get(nodeId) as { logical_id: string } | undefined)?.logical_id),
       lifecycle: new SeatLifecycleService({ db, eventBus, rigRepo, sessionRegistry, tmuxAdapter }),
       capture: seat => deriveResumeToken({ runtime: seat.runtime, sessionName: seat.canonicalSessionName ?? "", nodeId: seat.nodeId }, {

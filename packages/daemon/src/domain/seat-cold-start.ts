@@ -36,7 +36,7 @@ import type Database from "better-sqlite3";
 import { parseSessionName } from "./session-name.js";
 import type { RigSpec } from "./types.js";
 import type { SeatDeliveryGuard } from "./seat-delivery-guard.js";
-import { isPoolAgent, readStandbyStop, type StandbyStop } from "./seat-standby.js";
+import { isPoolAgent, readStandbyStop, STANDBY_STOP_REASONS, type StandbyStop } from "./seat-standby.js";
 import { stopBeforeStart } from "./seat-stop-before-start.js";
 
 /** Minimum time between cold-start attempts for one seat. */
@@ -53,9 +53,8 @@ export const COLD_START_EVALUATION_TTL_MS = 1_000;
  * end state, and cold start never revives it.
  */
 export const COLD_START_REVIVABLE_STOPS: ReadonlyArray<{ operator: string; reason: string }> = [
-  { operator: "daemon:seat-reaper", reason: "idle_reap" },
-  // An on_demand seat put to sleep once its work was done: the same standby stop, for the same wake.
-  { operator: "daemon:seat-reaper", reason: "work_done" },
+  // The reaper's standby stops: an idle seat reaped, and an on_demand seat put to sleep once its work was done.
+  ...STANDBY_STOP_REASONS.map(reason => ({ operator: "daemon:seat-reaper", reason })),
 ];
 
 /** Why a seat is stopped, from the daemon's own records. Only `dormant` and `daemon_reclaim`

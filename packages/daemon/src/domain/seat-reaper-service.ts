@@ -31,7 +31,7 @@ export interface SeatReaperDeps {
   readonly db: Database.Database;
   readonly eventBus: EventBus;
   readonly lifecycle: Pick<SeatLifecycleService, "stopPrecondition" | "stopSeat">;
-  readonly guard?: Pick<SeatDeliveryGuard, "lifecycle">;
+  readonly guard?: Pick<SeatDeliveryGuard, "lifecycle"> & Partial<Pick<SeatDeliveryGuard, "inputPositivelyEmpty">>;
   readonly activity: { getSeatStateBySession(name: string): ReaperActivity | null };
   readonly capture: (seat: NodeInventoryEntry) => Promise<ResumeTokenDeriveResult>;
   readonly settings?: () => SeatReaperSettings;
@@ -242,6 +242,12 @@ export class SeatReaperService {
         this.emit({ ...common, phase: "capture", sessionId: proof.session.id, resumeToken: captured.token, resumeType: captured.resumeType }, reason);
         const finalProof = reapEligibility(this.deps.db, current, this.deps.activity.getSeatStateBySession(current.canonicalSessionName), { onDemand });
         if (!finalProof.eligible || finalProof.activitySeq !== proof.activitySeq) { this.store.reset(seat.nodeId); return; }
+        // An on_demand seat sleeps minutes after its turn, when a person may be writing to it: its input box must read
+        // positively empty, whatever its typing protection. Text, or a box that can't be read, keeps it awake (unknown
+        // isn't empty), and the window starts again.
+        if (onDemand && await guard.inputPositivelyEmpty?.(current.canonicalSessionName) !== true) {
+          this.store.reset(seat.nodeId); this.emitDecisionOnce(seat.nodeId, "input-not-empty", common); return;
+        }
         attempted = true;
         const result = await this.deps.lifecycle.stopSeat({ seatRef: current.canonicalSessionName, expected: precondition.expected,
           reason, operator: "daemon:seat-reaper" });
