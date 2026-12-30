@@ -14,7 +14,7 @@ import { existsSync, renameSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { displayLine, displayText } from "../text-cut.js";
 import { resolveRigRepresentativeNodeId } from "../queue-owner.js";
-import { withoutToken } from "./hub-client.js";
+import { cleanHubText, withoutToken } from "./hub-client.js";
 import { NetworkBindingError, readPrivateToken, writePrivateToken, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
 import { hubDeadline } from "./hub-deadline.js";
 
@@ -951,9 +951,11 @@ export class NetworkInstallationStore {
     const answer = await this.call(installation.site, "POST", "/api/connector/invite", key,
       { instance: this.instance(), name, op_id: opId, ...(agent ? { agent } : {}) }, this.deadline());
     const body = (answer.body ?? {}) as Record<string, unknown>;
-    // The account's words reach a terminal: terminal sequences and control characters come out, then any echo of the key this
-    // call sent (as sent or URL-encoded), and only then the cut, so a cut can never keep part of the key.
-    const said = typeof body.message === "string" ? displayText(withoutToken(displayLine(body.message), key), 300) : "";
+    // The account's words reach a terminal through the hub's own cleaning (cleanHubText): words too long to check for the key are
+    // withheld whole before any matching runs (the account's answer is bounded only by the account); then any echo of the key this call
+    // sent and the site's hidden URL parts come out, terminal sequences and control characters go, and the key is checked again; only
+    // then the cut, so a cut can never keep part of the key.
+    const said = typeof body.message === "string" ? displayText(cleanHubText(body.message, key, installation.site), 300) : "";
     // The link, the agent and the expiry reach a terminal as they are. A link with a character a terminal acts on (a control, a C1 control
     // or a direction mark, which can move, clear, rewrite or reorder what the person sees) isn't shown at all, as stripping one would hand
     // back a different link; every other printable character stays, so an internationalised link works as before. The agent is kept only
@@ -961,7 +963,7 @@ export class NetworkInstallationStore {
     if (answer.status === 200 && body.state === "invited" && typeof body.link === "string" && TERMINAL_ACTS.test(body.link)) {
       throw new NetworkBindingError("unavailable", "The account answered with an invitation link holding characters a terminal would act on, so it isn't shown. Ask for the same one again with the same invitation id; if it comes back the same way, cancel it on the network's People page and invite from there.", 503);
     }
-    if (answer.status === 200 && body.state === "invited" && typeof body.link === "string" && /^https?:\/\/[^\s]+\/join#t=\S+$/.test(body.link)) {
+    if (answer.status === 200 && body.state === "invited" && typeof body.link === "string" && openableInviteLink(body.link)) {
       return { enrollment: installation.id, network: installation.network, state: "invited", link: body.link,
         member: typeof body.member === "string" ? body.member : null,
         expiresAt: typeof body.expiresAt === "string" && INVITE_EXPIRY.test(body.expiresAt) ? body.expiresAt : null,
@@ -1554,4 +1556,17 @@ function validSite(raw: unknown, allowHttp: boolean): string {
     throw new NetworkBindingError("http_not_allowed", `${url.origin} is plain http, so the installation key and every participant's token would cross the network unencrypted, where they can be read. Use the site's https URL, or enroll again with --allow-http to accept that.`);
   }
   return url.origin + "/";
+}
+
+/** An invitation link the person can open: the account's join page (an http(s) URL whose path ends in /join, with its #t= token), that a
+ *  URL parser accepts as written, so a malformed one (a bad port, a broken host) is refused rather than printed. The link is returned as
+ *  the account gave it, so an internationalised host or path works as before. */
+export function openableInviteLink(link: string): boolean {
+  if (!/^https?:\/\/[^\s]+\/join#t=\S+$/.test(link)) return false;
+  try {
+    const url = new URL(link);
+    return (url.protocol === "https:" || url.protocol === "http:") && !!url.hostname && /\/join$/.test(url.pathname) && /^#t=./.test(url.hash);
+  } catch {
+    return false;
+  }
 }

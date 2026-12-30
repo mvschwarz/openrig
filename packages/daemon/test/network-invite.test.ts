@@ -20,7 +20,7 @@ class FakeAccount {
   readonly invites: Array<{ url: URL; auth: string | undefined; body: Record<string, unknown> }> = [];
   mode: "ok" | "used" | "full" | "no_inviter" | "older" | "down" | "escapes" | "only_escapes"
     | "echo_plain" | "echo_encoded" | "echo_long" | "echo_conflict" | "down_echo" | "down_echo_long"
-    | "link_escapes" | "link_c1" | "link_bidi" | "link_rlm" | "link_isolate" | "link_intl" | "field_escapes" = "ok";
+    | "link_escapes" | "link_c1" | "link_bidi" | "link_rlm" | "link_isolate" | "link_intl" | "link_bad_port" | "link_bad_host" | "echo_huge" | "field_escapes" = "ok";
   readonly fetch: AccountFetch = async (url, init) => {
     const u = new URL(url);
     const reply = (status: number, json: unknown) => ({ status, json: async () => json });
@@ -38,6 +38,7 @@ class FakeAccount {
       if (this.mode === "echo_plain") return reply(401, { error: "bad_key", message: `Key not accepted. You sent Authorization: ${sent}. Enroll again.` });
       if (this.mode === "echo_encoded") return reply(403, { error: "bad_key", message: `Key not accepted for ${sent.replace(/_/g, "%5f").replace("Bearer ", "Bearer%20")} here.` });
       if (this.mode === "echo_conflict") return reply(409, { error: "refused", message: `Refused (${sent}).` });
+      if (this.mode === "echo_huge") return reply(409, { error: "refused", message: `${"q".repeat(400_000)} ${sent}` });
       if (this.mode === "echo_long") return reply(502, { message: `Upstream failed: ${"y".repeat(270)} ${sent} end` });
       if (this.mode === "older") return { status: 404, json: async () => { throw new SyntaxError("Unexpected token <"); } };
       if (this.mode === "escapes") return reply(409, { error: "refused", message: "\u001b[2J\u001b[HReplacement output\u0007" });
@@ -51,6 +52,8 @@ class FakeAccount {
       if (this.mode === "link_bidi") return reply(200, { ...invited, link: "https://account.example/join#t=mi2.\u202etok" });
       if (this.mode === "link_rlm") return reply(200, { ...invited, link: "https://account.example/join#t=mi2.\u200ftok" });
       if (this.mode === "link_isolate") return reply(200, { ...invited, link: "https://account.example/join#t=mi2.\u2066tok\u2069" });
+      if (this.mode === "link_bad_port") return reply(200, { ...invited, link: "https://account.example:99999/join#t=mi2.tok" });
+      if (this.mode === "link_bad_host") return reply(200, { ...invited, link: "https://[::1/join#t=mi2.tok" });
       if (this.mode === "link_intl") return reply(200, { ...invited, link: "https://account.example/\u00e9quipe/join#t=mi2.\u00fc-tok" });
       if (this.mode === "field_escapes") {
         return reply(200, { ...invited, link: `https://account.example/join#t=mi2.${body.op_id}.sig`, agent: "chatgpt\u001b[2J", expiresAt: "soon\u001b[H\u0007" });
@@ -142,6 +145,28 @@ describe("an invitation from this computer, through the enrolled account", () =>
       expect(r.data.message).toMatch(/isn't shown.*same invitation id/);
       expect(JSON.stringify(r.data)).not.toMatch(/join#t|\\u001b|[\u0080-\u009f\u200f\u202e\u2066\u2069]/i);
     }
+  });
+
+  it("a link a URL parser refuses (a bad port, a broken host) is never printed as if it could open", async () => {
+    await enroll();
+    for (const mode of ["link_bad_port", "link_bad_host"] as const) {
+      account.mode = mode;
+      const r = await invite({ name: "Dana", opId: `l-${mode}` });
+      expect(r.status).toBe(503);
+      expect(r.data.error).toBe("unavailable");
+      expect(JSON.stringify(r.data)).not.toMatch(/join#t/);
+    }
+  });
+
+  it("an account answer too long to check for the key is withheld whole, before any matching runs", async () => {
+    await enroll();
+    account.mode = "echo_huge";
+    const started = Date.now();
+    const r = await invite({ name: "Dana", opId: "h1" });
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(r.status).toBe(409);
+    expect(r.data.message).toBe("[its words are withheld: too long to check for the token]");
+    expect(JSON.stringify(r.data)).not.toContain(KEY);
   });
 
   it("any other printable character stays, so an internationalised link still reaches the person as the account sent it", async () => {
