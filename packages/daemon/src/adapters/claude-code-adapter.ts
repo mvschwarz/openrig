@@ -2355,8 +2355,9 @@ export async function claudeDialogHeldByCurrentProcess(input: {
     return now.pid === pid && !!now.startedAt && Date.parse(now.startedAt) === Date.parse(startedAt);
   };
   // Bracketed: the verified process holds the PID before and after a fresh read of its report, and the identity `owns` reads
-  // by is still that process after each wait.
-  try { return await current() && same() && input.owns() && await current() && same(); } catch { return false; }
+  // by is still that process after each wait. The report is read again last: a clear that arrived during the second census
+  // ends the hold.
+  try { return await current() && same() && input.owns() && await current() && same() && input.owns(); } catch { return false; }
 }
 
 /** Read the freshest self-report for `sessionName` as ladder evidence, or null.

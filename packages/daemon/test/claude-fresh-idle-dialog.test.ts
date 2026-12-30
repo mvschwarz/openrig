@@ -78,6 +78,18 @@ describe("a fresh idle hook doesn't let a send type into a current Claude dialog
     expect(sent.result.ok).toBe(true);
   });
 
+  // A draft typed after the panel closed, with the cursor moved back to its start, reads as unknown content: the box is
+  // there all the same (a steady cursor on its text), so the hold ends and the draft is the delivery guard's, as any draft is.
+  it("a live input box ends the hold even when its draft can't be classified (cursor moved to its start)", async () => {
+    const lines = readFileSync(join(import.meta.dirname, "fixtures/input-box/claude-code-2.1.296/openrig-seat-accept-edits-idle.txt"), "utf8")
+      .replace(/\n$/, "").split("\n");
+    const row = lines.findLastIndex((line) => line.startsWith("❯"));
+    lines[row] = "❯ unfinished message";
+    const sent = await sendAfterHook("Stop", "\x1b[0m" + lines.join("\n"), true, { x: 2, y: row });
+    expect(sent.result).not.toMatchObject({ reason: "target_needs_input" });
+    expect(sent.result.ok).toBe(true);
+  });
+
   // The send goes to the bound pane, so that pane's screen decides: an input box in a sibling pane that happens to be active
   // doesn't end the hold, and a sibling's shell doesn't keep a bound pane that shows its box held.
   it("reads the bound pane, not the session's active sibling, for the input box that ends the hold", async () => {

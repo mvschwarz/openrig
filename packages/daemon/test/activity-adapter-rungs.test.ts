@@ -121,6 +121,12 @@ describe("S19 A5 — readClaudeSelfReportEvidence: the pid.json rung, undocument
     expect(await claudeDialogHeldByCurrentProcess({ pid: 123, startedAt: started, census: async () => { throw new Error("EIO"); }, owns })).toBe(false);
     expect(await claudeDialogHeldByCurrentProcess({ pid: 123, startedAt: undefined, census: at(started), owns })).toBe(false);
     expect(await claudeDialogHeldByCurrentProcess({ pid: 123, startedAt: started, census: at(started), owns: () => false })).toBe(false);
+    // A newer report that clears the dialog while a census runs ends the hold, whichever census it arrives during.
+    for (const clearAt of [1, 2]) {
+      let censuses = 0;
+      const census = async () => { censuses++; return [{ pid: 123, startedAt: started }]; };
+      expect(await claudeDialogHeldByCurrentProcess({ pid: 123, startedAt: started, census, owns: () => censuses < clearAt })).toBe(false);
+    }
   });
 
   // The bytes and their write time come from one descriptor: a report that replaces the file between two path reads can't

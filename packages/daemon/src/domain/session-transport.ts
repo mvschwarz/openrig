@@ -5929,7 +5929,12 @@ export class SessionTransport {
       const target = binding?.pane ?? input.sessionName;
       const box = await this.captureInputBox(target, "claude-code", { remainingMs: INPUT_BOX_READ_DEADLINE_MS }, target !== input.sessionName).catch(() => null);
       const shown = box?.status;
-      if (shown !== "empty" && shown !== "typed" && shown !== "likely-suggestion" && shown !== "typed-with-suggestion") {
+      // The box is there whatever its text reads as: a steady cursor (read, not moved) on its text rows shows the live box, even
+      // when the content can't be classified (a draft with the cursor moved back to its start). Classifying it stays with
+      // the draft checks; the dialog hold only asks whether the box is there.
+      const liveBox = shown === "unknown" && !!box?.cursor && !!box.input
+        && box.cursor.y >= box.input.startRow && box.cursor.y <= box.input.endRow;
+      if (!liveBox && shown !== "empty" && shown !== "typed" && shown !== "likely-suggestion" && shown !== "typed-with-suggestion") {
         return { ...(hookActivity ?? { evidenceSource: "pane_heuristic" as const, evidence: null }), state: "needs_input",
           reason: "selection_prompt", sampledAt: now.toISOString(), evidence: "Claude reports a dialog owns its input" };
       }
