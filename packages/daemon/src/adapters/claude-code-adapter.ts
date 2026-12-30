@@ -2,7 +2,7 @@ import { readNamedSessionCommand, readNamedSessionPid } from "./session-pane-loo
 import { listNamedSessionPanes } from "./session-pane-lookup.js";
 import { restoreSessionUserHome } from "../domain/managed-restore-read-access.js";
 import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resumedClaudeArguments, sendsSeatPermissionPolicy, sentClaudeAutoMode } from "../domain/claude-continuation-launch.js";
-import { compactionPacketLaunchEnv, managedRestoreReadRules, withManagedRestoreReads, type RestoreReadPolicy } from "../domain/managed-restore-read-access.js";
+import { managedRestoreReadRules, withManagedRestoreReads, type RestoreReadPolicy } from "../domain/managed-restore-read-access.js";
 import { decisionsReaderRules, operationalLaunchArgs, teamRosterEditRules, replacedTeamRosterEditRules, withAllowRules } from "./kernel-authority.js";
 import { readSettingsFile, transportClaudeSettings } from "./claude-settings-transport.js";
 import type { ClaudeLaunchTelemetry, ClaudeLocalSettingsCleanup } from "./claude-launch-telemetry.js";
@@ -705,15 +705,14 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       }
       const forkSessionId = this.sessionIdFactory();
       const forkArgs = permissionArgs(forkSessionId);
-      const packetEnv = compactionPacketLaunchEnv(forkArgs, { openrigHome: this.stateDir, nativeSessionId: forkSessionId });
       const launchArgs = await transportSettings(forkArgs);
       const permissionMode = permissionArg(launchArgs);
       const cmd = managed ? managed.command(["--permission-mode", binding.permissionMode!, ...launchArgs, ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), ...(advisor ? ["--advisor", advisor] : []), ...mcpArgs, ...additionArgs,
-        "--resume", parentId, "--fork-session", "--session-id", forkSessionId, "--name", opts.name], packetEnv)
+        "--resume", parentId, "--fork-session", "--session-id", forkSessionId, "--name", opts.name])
         // The non-managed command text is parsed by the pane shell, so the
         // parent id needs the same quoting as --model/--effort above (and as
         // the codex fork path) — a hostile id must not leave --resume.
-        : `${commandEnvPrefix({ ...surveyEnv, ...packetEnv })}${rendererPrefix}${claudeCommand} ${permissionMode}${modelArg}${effortArg}${advisorArg}${mcpArg}${additionArg} --resume ${shellQuote(parentId)} --fork-session --session-id ${forkSessionId} --name ${shellWord(opts.name)}`;
+        : `${commandEnvPrefix(surveyEnv)}${rendererPrefix}${claudeCommand} ${permissionMode}${modelArg}${effortArg}${advisorArg}${mcpArg}${additionArg} --resume ${shellQuote(parentId)} --fork-session --session-id ${forkSessionId} --name ${shellWord(opts.name)}`;
       let shellInvocation = cmd;
       const onInvocation = (invocation: string) => { shellInvocation = invocation; };
       const textResult = managed ? await this.tmux.sendShellCommand(binding.tmuxSession, cmd, beforeManagedInput, { onInvocation })
@@ -752,19 +751,16 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     if (seatPolicy && continuation?.args && sentNative && !sendsSeatPermissionPolicy(nativeArgs, seatPolicy, settingsSeat)) tokenWarnings.push(CONTINUATION_RULES_NOT_APPLIED);
     tokenWarnings.push(...continuationChoiceNotes(binding.claudeLaunch, posture, model,
       sentNative && continuation?.args ? { rules: replacedRosterRules, sentArgs: nativeArgs, seat: settingsSeat } : undefined));
-    // The packet variable follows the grant this launch sends: a continuation sends the running Claude's arguments.
-    const packetEnv = compactionPacketLaunchEnv(sentNative ? nativeArgs : launchArgs,
-      { openrigHome: this.stateDir, nativeSessionId: opts.resumeToken ?? generatedSessionId! });
     if (sentNative) nativeArgs = await transportSettings(nativeArgs);
     else launchArgs = await transportSettings(launchArgs);
     const permissionMode = permissionArg(launchArgs);
-    const cmd = managed ? managed.command(nativeArgs, { ...(opts.resumeToken ? claudeResumeLaunchEnv(opts.resumeToken) : {}), ...packetEnv }) : opts.resumeToken
-      ? `${claudeResumeLaunchPrefix(opts.resumeToken)}${commandEnvPrefix({ ...surveyEnv, ...packetEnv })}${rendererPrefix}${claudeCommand} ${permissionMode}${modelArg}${effortArg}${advisorArg}${mcpArg}${additionArg} --resume ${shellQuote(opts.resumeToken)} --name ${shellWord(opts.name)}`
-      : `${commandEnvPrefix({ ...surveyEnv, ...packetEnv })}${rendererPrefix}${claudeCommand} ${permissionMode}${modelArg}${effortArg}${advisorArg}${mcpArg}${additionArg} --session-id ${generatedSessionId} --name ${shellWord(opts.name)}`;
+    const cmd = managed ? managed.command(nativeArgs, opts.resumeToken ? claudeResumeLaunchEnv(opts.resumeToken) : {}) : opts.resumeToken
+      ? `${claudeResumeLaunchPrefix(opts.resumeToken)}${commandEnvPrefix(surveyEnv)}${rendererPrefix}${claudeCommand} ${permissionMode}${modelArg}${effortArg}${advisorArg}${mcpArg}${additionArg} --resume ${shellQuote(opts.resumeToken)} --name ${shellWord(opts.name)}`
+      : `${commandEnvPrefix(surveyEnv)}${rendererPrefix}${claudeCommand} ${permissionMode}${modelArg}${effortArg}${advisorArg}${mcpArg}${additionArg} --session-id ${generatedSessionId} --name ${shellWord(opts.name)}`;
 
     const configPrefix = binding.claudeLaunch?.configDir != null && this.seatLaunchEnvironment ? `CLAUDE_CONFIG_DIR=${shellQuote(binding.claudeLaunch.configDir)} ` : "";
     const classicCommand = configPrefix + (opts.resumeToken && binding.claudeLaunch?.args && binding.claudeExecutable
-      ? `${claudeResumeLaunchPrefix(opts.resumeToken)}${commandEnvPrefix({ ...surveyEnv, ...packetEnv })}exec ${wrapperPrefix}${shellQuote(binding.claudeExecutable)}${binding.claudeScript ? ` ${shellQuote(binding.claudeScript)}` : ""} ${nativeArgs.map(shellQuote).join(" ")}` : cmd);
+      ? `${claudeResumeLaunchPrefix(opts.resumeToken)}${commandEnvPrefix(surveyEnv)}exec ${wrapperPrefix}${shellQuote(binding.claudeExecutable)}${binding.claudeScript ? ` ${shellQuote(binding.claudeScript)}` : ""} ${nativeArgs.map(shellQuote).join(" ")}` : cmd);
     if (!managed && binding.claudeLaunch?.configDir !== undefined && !configPrefix) tokenWarnings.push("This classic launch cannot privately apply the captured config selector; ordinary pane selection is used.");
     // Recorded from the arguments actually sent: captured continuation arguments carry the running process's settings.
     const sentAutoMode = sentNative ? sentClaudeAutoMode(nativeArgs, settingsSeat) : autoMode.block ?? null;
@@ -861,7 +857,6 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       }
     }
     let composed: string[] = [...opts.args, "--resume", opts.resumeToken];
-    const packetEnv = compactionPacketLaunchEnv(composed, { openrigHome: this.stateDir, nativeSessionId: opts.resumeToken });
     // The survey default (CLAUDE_FEEDBACK_SURVEY_ENV) for the classic command below; a managed command decides it itself.
     const surveyEnv = managed ? {} : await this.claudeManagedLaunch?.feedbackSurveyDefault?.(binding.nodeId, session) ?? {};
     // The step every launch runs on its settings: OpenRig's status line (the collector, throttled as the seat selects now)
@@ -881,7 +876,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     if (managed) {
       warnings.push(...managed.warnings);
       try {
-        const command = managed.command(nativeArgs, { ...claudeResumeLaunchEnv(opts.resumeToken), ...packetEnv });
+        const command = managed.command(nativeArgs, claudeResumeLaunchEnv(opts.resumeToken));
         return { ok: true, command, core: command, posix: false, warnings, ...launchResult() };
       } catch (error) { return { ok: false, error: (error as Error).message }; }
     }
@@ -897,7 +892,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // The guard exits only the staged subshell, including when the pane itself is fish.
     const guardedCwd = fellBack && !!binding.cwd && process.platform !== "win32";
     const inWorkingDirectory = (command: string) => guardedCwd ? `cd ${shellQuote(binding.cwd)} || exit\n${command}` : command;
-    const core = `${configPrefix}${claudeResumeLaunchPrefix(opts.resumeToken)}${commandEnvPrefix({ ...surveyEnv, ...packetEnv })}exec ${wrapperPrefix}${shellQuote(opts.executable)} ${nativeArgs.map(shellQuote).join(" ")}`;
+    const core = `${configPrefix}${claudeResumeLaunchPrefix(opts.resumeToken)}${commandEnvPrefix(surveyEnv)}exec ${wrapperPrefix}${shellQuote(opts.executable)} ${nativeArgs.map(shellQuote).join(" ")}`;
     if (!this.seatLaunchEnvironment) return { ok: true, command: inWorkingDirectory(core), core: inWorkingDirectory(core), posix: guardedCwd, warnings, ...launchResult() };
     let seatToken: ReturnType<ClaudeManagedLaunch["seatTokenLaunch"]> = null;
     try { seatToken = this.claudeManagedLaunch?.seatTokenLaunch?.(binding.nodeId) ?? null; }

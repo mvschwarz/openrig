@@ -1,7 +1,7 @@
 import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resumedClaudeArguments, sendsSeatPermissionPolicy, sentClaudeAutoMode, type ClaudeContinuationLaunch } from "../domain/claude-continuation-launch.js";
 import type { ClaudePermissionRules } from "../domain/claude-permission-rules.js";
 import { claudeAutoModeForLaunch, type ClaudeAutoModeChoice } from "../domain/claude-auto-mode.js";
-import { compactionPacketLaunchEnv, managedRestoreReadRules, restoreSessionUserHome, withManagedRestoreReads, type RestoreReadPolicy } from "../domain/managed-restore-read-access.js";
+import { managedRestoreReadRules, restoreSessionUserHome, withManagedRestoreReads, type RestoreReadPolicy } from "../domain/managed-restore-read-access.js";
 import { decisionsReaderRules, operationalLaunchArgs, teamRosterEditRules, replacedTeamRosterEditRules, withAllowRules } from "./kernel-authority.js";
 import { transportClaudeSettings } from "./claude-settings-transport.js";
 import type { ClaudeLaunchTelemetry } from "./claude-launch-telemetry.js";
@@ -184,8 +184,6 @@ export class ClaudeResumeAdapter {
     if (seatPolicy && continuation?.args && sentNative && !sendsSeatPermissionPolicy(nativeArgs, seatPolicy, settingsSeat)) tokenWarnings.push(CONTINUATION_RULES_NOT_APPLIED);
     tokenWarnings.push(...continuationChoiceNotes(continuation, posture, model,
       sentNative && continuation?.args ? { rules: replacedRosterRules, sentArgs: nativeArgs, seat: settingsSeat } : undefined));
-    // The packet variable follows the grant this resume sends: a continuation sends the running Claude's arguments.
-    const packetEnv = compactionPacketLaunchEnv(sentNative ? nativeArgs : launchArgs, { openrigHome: this.options.openrigHome, nativeSessionId: resumeToken! });
     // The survey default (CLAUDE_FEEDBACK_SURVEY_ENV) for the classic commands below; a managed command decides it itself.
     const surveyEnv = nodeId && !managed ? await this.options.claudeManagedLaunch?.feedbackSurveyDefault?.(nodeId, tmuxSessionName) ?? {} : {};
     let statusLineDecision: import("../domain/types.js").StatusLineDecision | null = null;
@@ -198,13 +196,13 @@ export class ClaudeResumeAdapter {
     if (sentNative) nativeArgs = await transportSettings(nativeArgs);
     else launchArgs = await transportSettings(launchArgs);
     const permissionMode = posture + launchArgs.map(arg => ` ${shellQuote(arg)}`).join("");
-    const cmd = managed ? managed.command(nativeArgs, { ...claudeResumeLaunchEnv(resumeToken!), ...packetEnv })
-      : `${claudeResumeLaunchPrefix(resumeToken!)}${commandEnvPrefix({ ...surveyEnv, ...packetEnv })}${claudeClassicRendererEnvPrefix(process.env)}${executable ? `exec ${wrapperPrefix}${shellQuote(executable)}${script ? ` ${shellQuote(script)}` : ""}` : "claude"} ${permissionMode}${modelArg}${effortArg}${advisorArg}${mcpArg}${additionArg} --resume ${shellQuote(resumeToken!)}`;
+    const cmd = managed ? managed.command(nativeArgs, claudeResumeLaunchEnv(resumeToken!))
+      : `${claudeResumeLaunchPrefix(resumeToken!)}${commandEnvPrefix(surveyEnv)}${claudeClassicRendererEnvPrefix(process.env)}${executable ? `exec ${wrapperPrefix}${shellQuote(executable)}${script ? ` ${shellQuote(script)}` : ""}` : "claude"} ${permissionMode}${modelArg}${effortArg}${advisorArg}${mcpArg}${additionArg} --resume ${shellQuote(resumeToken!)}`;
 
     const configPrefix = continuation?.configDir != null && this.options.seatLaunchEnvironment ? `CLAUDE_CONFIG_DIR=${shellQuote(continuation.configDir)} ` : "";
     const generationPrefix = occupantGeneration ? `OPENRIG_OCCUPANT_GENERATION=${shellQuote(occupantGeneration)} ` : "";
     const classicCommand = generationPrefix + configPrefix + (continuation?.args && executable
-      ? `${claudeResumeLaunchPrefix(resumeToken!)}${commandEnvPrefix({ ...surveyEnv, ...packetEnv })}exec ${wrapperPrefix}${shellQuote(executable)}${script ? ` ${shellQuote(script)}` : ""} ${nativeArgs.map(shellQuote).join(" ")}` : cmd);
+      ? `${claudeResumeLaunchPrefix(resumeToken!)}${commandEnvPrefix(surveyEnv)}exec ${wrapperPrefix}${shellQuote(executable)}${script ? ` ${shellQuote(script)}` : ""} ${nativeArgs.map(shellQuote).join(" ")}` : cmd);
     if (!managed && continuation?.configDir !== undefined && !configPrefix) tokenWarnings.push("This classic launch cannot privately apply the captured config selector; ordinary pane selection is used.");
     // Recorded from the arguments actually sent: captured continuation arguments carry the running process's settings.
     const sentAutoMode = managed || (continuation?.args && executable) ? sentClaudeAutoMode(nativeArgs, settingsSeat) : autoMode.block ?? null;

@@ -5,6 +5,12 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
+import { createRequire } from "node:module";
+
+// A skill-folder copy carries this helper. A single-script export still supports --out, explicit roots and home fallback.
+let projectStorage = null;
+try { projectStorage = createRequire(import.meta.url)("./project-compaction.cjs"); }
+catch (error) { if (error.code !== "MODULE_NOT_FOUND") throw error; /* portable single-script copy */ }
 
 const TEXT_LIMIT = 4000;
 const BASE64_RUN = 800; // strip contiguous base64 runs at least this long (screenshots, data URIs)
@@ -25,41 +31,20 @@ function stripBinary(text) {
 }
 // Where packets go without --out (the PreCompact hook gives none, so this is the one place it's decided). The folder is
 // created owner-only by writeOutputs:
-// 1. OPENRIG_COMPACTION_OUT_ROOT, an explicit root (the test suites' own folder);
-// 2. OPENRIG_COMPACTION_PACKET_ROOT: the OpenRig home's packet folder, which a seat's launch names when it grants the seat
-//    reads of its own packets there;
-// 3. without it (a seat launched before packets moved into the OpenRig home, whose grant names only the old /tmp folder),
-//    the `packets` folder in the seat's launch project's OpenRig compaction folder, beside its restore maps: a seat reads its own working
-//    directory without a grant. The compaction folder ignores itself in Git, as the daemon makes it for the maps;
-//    without OpenRig's ignore file there, or a folder it can write, it's
-// 4. the OpenRig home's packet folder.
+// 1. OPENRIG_COMPACTION_OUT_ROOT, an explicit operator root;
+// 2. the launch project's ignored .openrig/compaction/packets, readable with Claude's working-directory read block;
+// 3. the OpenRig home's packet folder when the project is unavailable. Older pending packets keep their recorded paths.
 function defaultOutRoot(env = process.env) {
   if (env.OPENRIG_COMPACTION_OUT_ROOT) return env.OPENRIG_COMPACTION_OUT_ROOT;
-  const granted = env.OPENRIG_COMPACTION_PACKET_ROOT;
-  if (granted && path.isAbsolute(granted)) return granted;
+  if (!projectStorage && (env.OPENRIG_SEAT_PROJECT_DIR || env.CLAUDE_PROJECT_DIR)) {
+    process.stderr.write("Launch-project packet selection is unavailable in this single-script copy; using the OpenRig home fallback. Copy the full skill folder or use --out to select project storage.\n");
+  }
   return launchProjectPackets(env)
     ?? path.join(env.OPENRIG_HOME || env.RIGGED_HOME || path.join(os.homedir(), ".openrig"), "run", "compaction-restore");
 }
 
 function launchProjectPackets(env) {
-  const project = env.OPENRIG_SEAT_PROJECT_DIR || env.CLAUDE_PROJECT_DIR;
-  if (!project || !path.isAbsolute(project) || !fs.existsSync(project)) return null;
-  try {
-    const compaction = path.join(project, ".openrig", "compaction");
-    fs.mkdirSync(compaction, { recursive: true });
-    const ignore = path.join(compaction, ".gitignore");
-    try {
-      fs.writeFileSync(ignore, "*\n", { flag: "wx", mode: 0o600 });
-    } catch (error) {
-      if (error.code !== "EEXIST" || !fs.lstatSync(ignore).isFile() || fs.readFileSync(ignore, "utf8") !== "*\n") return null;
-    }
-    const packets = path.join(compaction, "packets");
-    fs.mkdirSync(packets, { recursive: true, mode: 0o700 });
-    fs.accessSync(packets, fs.constants.W_OK | fs.constants.X_OK);
-    return packets;
-  } catch {
-    return null;
-  }
+  return projectStorage?.projectCompactionDir(projectStorage.launchProject(env), { packets: true }) ?? null;
 }
 
 function parseArgs(argv) {

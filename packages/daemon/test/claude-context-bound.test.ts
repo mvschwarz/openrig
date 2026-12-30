@@ -5,7 +5,7 @@
 // show what the hook wrote, not what a Claude model received.
 import { describe, expect, it, vi, type TestContext } from "vitest";
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -160,13 +160,21 @@ if [ -n "$STUB_TRACE_FILE" ]; then cat "$STUB_TRACE_FILE"; else echo "TRACE OK";
   return { root, home, bin };
 }
 
-interface Run { stdout: string; stderr: string }
+interface Run { stdout: string; stderr: string; status: number | null }
 
-function refocus(f: Fixture, event: string, extra: Record<string, string> = {}, opts: { promptId?: string; harness?: "claude" | "codex"; preload?: string } = {}): Promise<Run> {
+// The vendored layout after skills.core_leave_out removes this optional skill folder.
+function withoutRestoreSkill(root: string): string {
+  const plugin = join(root, "plugins", "openrig-core");
+  cpSync(resolve(SCRIPTS, "../.."), plugin, { recursive: true });
+  rmSync(join(plugin, "skills", "claude-compaction-restore"), { recursive: true });
+  return join(plugin, "hooks", "scripts");
+}
+
+function refocus(f: Fixture, event: string, extra: Record<string, string> = {}, opts: { promptId?: string; harness?: "claude" | "codex"; preload?: string; cwd?: string; scripts?: string } = {}): Promise<Run> {
   const transcript = join(f.root, "s1.jsonl");
   if (!existsSync(transcript)) writeFileSync(transcript, "");
   return new Promise((done) => {
-    const child = spawn(process.execPath, [...(opts.preload ? ["--require", opts.preload] : []), REFOCUS, "--runtime", opts.harness ?? "claude"], {
+    const child = spawn(process.execPath, [...(opts.preload ? ["--require", opts.preload] : []), opts.scripts ? join(opts.scripts, "refocus.cjs") : REFOCUS, "--runtime", opts.harness ?? "claude"], {
       env: {
         PATH: `${f.bin}:${process.env.PATH}`, HOME: f.root, OPENRIG_HOME: f.home, OPENRIG_SESSION_NAME: SEAT,
         PYTHON: join(f.bin, "trace"), OPENRIG_REFOCUS_WORK_NODE: f.home, OPENRIG_WORKSPACE_ROOT: f.home,
@@ -177,8 +185,8 @@ function refocus(f: Fixture, event: string, extra: Record<string, string> = {}, 
     let stderr = "";
     child.stdout.on("data", (chunk) => { stdout += chunk; });
     child.stderr.on("data", (chunk) => { stderr += chunk; });
-    child.on("close", () => done({ stdout, stderr }));
-    child.stdin.end(JSON.stringify({ hook_event_name: event, session_id: "s1", transcript_path: transcript, prompt: "next", prompt_id: opts.promptId }));
+    child.on("close", (status) => done({ stdout, stderr, status }));
+    child.stdin.end(JSON.stringify({ hook_event_name: event, session_id: "s1", transcript_path: transcript, prompt: "next", prompt_id: opts.promptId, cwd: opts.cwd }));
   });
 }
 
@@ -188,6 +196,22 @@ const savedFiles = (f: Fixture) => readdirSync(join(f.home, "refocus")).filter((
 const standing = (f: Fixture, text: string) => { const file = join(f.root, "standing.md"); writeFileSync(file, text); return file; };
 
 describe("refocus on Claude stays within the hook field", () => {
+  it.for(["claude", "codex"] as const)("refocus still delivers on %s when the restore skill is left out", async (harness, { onTestFinished }) => {
+    const f = fixture(onTestFinished);
+    const scripts = withoutRestoreSkill(f.root);
+    const project = join(f.root, "launch"); mkdirSync(project);
+    const content = standing(f, `STANDING START\n${MIXED.repeat(300)}\nSTANDING END`);
+    await refocus(f, "PostCompact", {}, { harness, scripts });
+    const run = await refocus(f, "UserPromptSubmit", { OPENRIG_REFOCUS_CONTENT_FILE: content, OPENRIG_SEAT_PROJECT_DIR: project }, { harness, scripts });
+    expect(run.status, run.stderr).toBe(0);
+    expect(run.stderr).not.toContain("MODULE_NOT_FOUND");
+    const state = stateOf(f);
+    expect(readFileSync(state.contextOutput.fullPath, "utf8")).toContain("STANDING END");
+    expect(dirname(state.contextOutput.fullPath)).toBe(join(f.home, "refocus"));
+    expect(existsSync(join(project, ".openrig"))).toBe(false);
+    if (harness === "claude") expect(context(run)).toContain("may be blocked by Claude's read policy");
+  });
+
   it("delivers long standing instructions once, shortened, with the complete text saved", async ({ onTestFinished }) => {
     const f = fixture(onTestFinished);
     const content = standing(f, `STANDING START\n${MIXED.repeat(300)}\nSTANDING END`);
@@ -212,6 +236,20 @@ describe("refocus on Claude stays within the hook field", () => {
     expect(state.firedAt).toEqual(expect.any(String));
     expect(state.pendingOn).toBeUndefined();
     expect(context(await refocus(f, "UserPromptSubmit", { OPENRIG_REFOCUS_CONTENT_FILE: content }))).toBe("");
+  });
+
+  it("saves the real Claude refocus's full text in its fixed launch project, not the hook's changing cwd", async ({ onTestFinished }) => {
+    const f = fixture(onTestFinished);
+    const project = join(f.root, "launch");
+    mkdirSync(project);
+    const content = standing(f, `STANDING START\n${MIXED.repeat(300)}\nSTANDING END`);
+    const env = { OPENRIG_SEAT_PROJECT_DIR: project, CLAUDE_PROJECT_DIR: project, OPENRIG_REFOCUS_CONTENT_FILE: content };
+    await refocus(f, "PostCompact", env);
+    const run = await refocus(f, "UserPromptSubmit", env, { cwd: f.root });
+    const fullPath = savedPath(context(run));
+    expect(dirname(fullPath)).toBe(join(project, ".openrig", "compaction"));
+    expect(readFileSync(fullPath, "utf8").endsWith("STANDING END")).toBe(true);
+    expectWithinCap(context(run), run.stdout);
   });
 
   it("keeps a long trace's notice and path at the top; the standing instructions after it are in the saved file", async ({ onTestFinished }) => {
@@ -343,19 +381,36 @@ describe("the compaction restore bridge stays within the hook field", () => {
     return file;
   }
 
-  function runBridge(home: string, preload?: string): Promise<Run> {
+  function runBridge(home: string, preload?: string, project?: string, scripts?: string): Promise<Run> {
     return new Promise((done) => {
-      const child = spawn(process.execPath, [...(preload ? ["--require", preload] : []), BRIDGE], {
-        env: { PATH: process.env.PATH, HOME: dirname(home), OPENRIG_HOME: home, OPENRIG_SESSION_NAME: SEAT },
+      const child = spawn(process.execPath, [...(preload ? ["--require", preload] : []), scripts ? join(scripts, "compaction-restore-bridge.cjs") : BRIDGE], {
+        env: { PATH: process.env.PATH, HOME: dirname(home), OPENRIG_HOME: home, OPENRIG_SESSION_NAME: SEAT, OPENRIG_SEAT_PROJECT_DIR: project },
       });
       let stdout = "";
       let stderr = "";
       child.stdout.on("data", (chunk) => { stdout += chunk; });
       child.stderr.on("data", (chunk) => { stderr += chunk; });
-      child.on("close", () => done({ stdout, stderr }));
+      child.on("close", (status) => done({ stdout, stderr, status }));
       child.stdin.end(JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "s1" }));
     });
   }
+
+  it("the bridge still delivers and preserves full text when the restore skill is left out", async ({ onTestFinished }) => {
+    const root = tempDir(onTestFinished, "bridge-left-out-");
+    const scripts = withoutRestoreSkill(root);
+    const home = join(root, "home");
+    const project = join(root, "launch"); mkdirSync(project);
+    const instruction = `OPERATOR START\n${MIXED.repeat(300)}\nOPERATOR END`;
+    const marker = writeMarker(home, { postCompactInstruction: instruction });
+    const run = await runBridge(home, undefined, project, scripts);
+    expect(run.status, run.stderr).toBe(0);
+    const text = context(run);
+    expectWithinCap(text, run.stdout);
+    expect(text).toContain("may be blocked by Claude's read policy");
+    expect(dirname(savedPath(text))).toBe(dirname(marker));
+    expect(readFileSync(savedPath(text), "utf8").endsWith(instruction)).toBe(true);
+    expect(existsSync(join(project, ".openrig"))).toBe(false);
+  });
 
   it("shortens long operator text, keeps OpenRig's lines and its informational meaning, and delivers once", async ({ onTestFinished }) => {
     const home = join(tempDir(onTestFinished, "bridge-bound-"), ".openrig");
@@ -390,6 +445,20 @@ describe("the compaction restore bridge stays within the hook field", () => {
     expect(text.startsWith("OpenRig compaction restore packet is available for this Claude session.")).toBe(true);
     expect(text.endsWith("Operator post-compaction context: Read your map first.")).toBe(true);
     expect(JSON.parse(readFileSync(markerFile, "utf8")).contextOutput).toMatchObject({ status: "full", omittedChars: 0, outputChars: text.length });
+  });
+
+  it("saves the real restore hook's complete context in the launch project while keeping its operational marker", async ({ onTestFinished }) => {
+    const root = tempDir(onTestFinished, "bridge-project-");
+    const home = join(root, "home");
+    const project = join(root, "launch"); mkdirSync(project);
+    const instruction = `OPERATOR START\n${MIXED.repeat(300)}\nOPERATOR END`;
+    const marker = writeMarker(home, { postCompactInstruction: instruction });
+    const run = await runBridge(home, undefined, project);
+    const fullPath = savedPath(context(run));
+    expect(dirname(fullPath)).toBe(join(project, ".openrig", "compaction"));
+    expect(readFileSync(fullPath, "utf8").endsWith(instruction)).toBe(true);
+    expect(JSON.parse(readFileSync(marker, "utf8")).deliveryCount).toBe(1);
+    expectWithinCap(context(run), run.stdout);
   });
 
   it("puts the packet release line before the operator text, so a cut can't reach it", ({ onTestFinished }) => {

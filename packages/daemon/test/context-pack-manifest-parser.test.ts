@@ -94,7 +94,7 @@ files:
     expect(m.files).toHaveLength(5);
   });
 
-  it("accepts inert UTF-8 script helpers with sh/ts/mjs/py suffixes", () => {
+  it("accepts inert UTF-8 script helpers with sh/ts/mjs/cjs/py suffixes", () => {
     const ok = `name: helpers
 version: 1
 taxonomy: skills
@@ -103,6 +103,7 @@ files:
   - { path: scripts/b.ts, role: reference }
   - { path: scripts/c.mjs, role: reference }
   - { path: scripts/d.py, role: reference }
+  - { path: scripts/project-compaction.cjs, role: reference }
 `;
     const m = parseManifest(ok, "/helpers.yaml");
     expect(m.files.map((file) => file.path)).toEqual([
@@ -110,6 +111,7 @@ files:
       "scripts/b.ts",
       "scripts/c.mjs",
       "scripts/d.py",
+      "scripts/project-compaction.cjs",
     ]);
   });
 

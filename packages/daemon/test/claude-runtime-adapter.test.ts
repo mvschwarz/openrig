@@ -19,6 +19,7 @@ import { ObservationPass } from "../src/domain/process-observation-pass.js";
 import { CLAUDE_PROCESS_ONLY_RESUME, claudeResumeSignInMessage } from "../src/domain/native-resume-probe.js";
 import { transportClaudeSettings } from "../src/adapters/claude-settings-transport.js";
 import type { ClaudeLaunchRecord } from "../src/domain/claude-launch-record.js";
+import { compactionPacketRoot } from "../src/domain/managed-restore-read-access.js";
 
 const probeEvidence = expect.objectContaining({
   status: expect.any(String), code: expect.any(String),
@@ -223,8 +224,9 @@ describe("automatic new-team Auto availability", () => {
       expect(sent.args.slice(-2)).toEqual(["--resume", token]);
       const settings = JSON.parse(sent.args[sent.args.indexOf("--settings") + 1]);
       expect(settings.custom).toBe("kept");
-      expect(sent.packetRoot).toEqual(expect.any(String));
-      expect(settings.permissions.allow).toContain(`Read(/${sent.packetRoot}/${token}-*/restore-instructions.md)`);
+      expect(sent.packetRoot).toBeUndefined();
+      // Both an explicit runner root and the ordinary home default keep their grant without a launch override.
+      expect(settings.permissions.allow).toContain(`Read(/${compactionPacketRoot(stateDir)}/${token}-*/restore-instructions.md)`);
       expect(settings.permissions.allow).toContain(`Read(/${stateDir}/compaction/restore-pending/r01-impl.json)`);
       expect(result.warnings.join(" ")).toContain("Native Auto default unavailable");
       expect(result).toMatchObject({ appliedLaunch: { value: "acceptEdits", state: "observed", claudeAutoMode: null } });
