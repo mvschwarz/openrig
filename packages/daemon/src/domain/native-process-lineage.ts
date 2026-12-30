@@ -17,6 +17,7 @@ import { windowsScopedShellPid } from "./windows-cmd-bridge.js";
 export interface NativeProcessRow {
   platform?: "win32";
   identityReadable?: false;
+  ended?: true;
   pid: number;
   ppid: number;
   command: string;
@@ -897,12 +898,30 @@ function candidatesMatching(rows: NativeProcessRow[], panePid: number, runtime: 
     if (byPid.size !== rows.length || !root.startedAt) return [];
     // A partially readable process in this pane's tree may be another receiver.
     // Keep its observed PID/parent, and refuse uniqueness rather than drop it.
+    const ended: Set<number>[] = [];
     for (const candidate of rows.filter(row => row.identityReadable === false)) {
       const seen = new Set<number>();
       let current: NativeProcessRow | undefined = candidate;
+      let ordered = true;
       while (current && !seen.has(current.pid)) {
-        if (current.pid === panePid) return [];
-        seen.add(current.pid); current = byPid.get(current.ppid);
+        if (current.pid === panePid) {
+          // One with the runtime's own name, or no name, may have been the receiver below its launcher. One without a
+          // start time can hide that a live process below it belongs to this pane.
+          if (!candidate.ended || !candidate.executableName
+            || windowsExecutableName(candidate.executableName) === (runtime === "claude-code" ? "claude" : "codex")
+            || !Number.isFinite(Date.parse(candidate.startedAt ?? ""))) return [];
+          // Windows reuses PIDs. An ended one is placed only in creation order: every parent up to the pane started
+          // before its child, and nothing naming it as parent started before it. Otherwise the walk below can't place
+          // a process that may be another receiver here.
+          if (!ordered || rows.some(row => row.ppid === candidate.pid && Date.parse(candidate.startedAt!) > Date.parse(row.startedAt ?? ""))) return [];
+          // The pane's own process counts too: the agent can be it.
+          ended.push(seen.add(current.pid));
+          break;
+        }
+        seen.add(current.pid);
+        const parent = byPid.get(current.ppid);
+        ordered &&= !(Date.parse(parent?.startedAt ?? "") > Date.parse(current.startedAt ?? ""));
+        current = parent;
       }
     }
     // A unique native child rooted in this pane is the Windows occupancy proof.
@@ -934,12 +953,14 @@ function candidatesMatching(rows: NativeProcessRow[], panePid: number, runtime: 
       let current: NativeProcessRow | undefined = row;
       while (current?.platform === "win32" && current.startedAt && !visited.has(current.pid)) {
         visited.add(current.pid); chain.push(current);
-        if (current.pid === panePid) { matches.push({ panePid, process: row, fingerprint: JSON.stringify(chain) }); break; }
+        if (current.pid === panePid) { matches.push({ panePid, paneStartedAt: root.startedAt, process: row, fingerprint: JSON.stringify(chain) }); break; }
         const parent = byPid.get(current.ppid);
         if (!parent?.startedAt || Date.parse(parent.startedAt) > Date.parse(current.startedAt)) break;
         current = parent;
       }
     }
+    // An ended process is out of the question only as a tool of the agent found: anything else may have been the receiver.
+    if (ended.some(chain => !matches.some(match => chain.has(match.process.pid)))) return [];
     return matches;
   }
   if (byPid.size !== rows.length || !root?.startedAt || !root.tpgid || root.tpgid <= 0) return [];
@@ -1501,6 +1522,22 @@ export async function verifyPaneIdleShell(input: {
   };
   const first = await sample();
   return first !== null && await sample() === first;
+}
+
+/** Whether the agent in the pane has exited to its shell, on positive evidence only: tmux names a shell as the pane's
+ *  foreground command, and `verifyPaneIdleShell` then finds the pane's own shell holding the foreground with nothing
+ *  else. Text typed there goes to the shell, which runs it as commands. False when either reading fails or anything
+ *  else is in front (an agent, or a shell running a job), so a caller's own rule decides those. tmux's reading comes
+ *  first, so a pane showing its agent costs no process listing. */
+export async function verifyAgentExitedToShell(input: {
+  target: string;
+  tmux: { getPaneCommand(target: string): Promise<string | null>; getPanePid(target: string): Promise<number | null> };
+  listProcesses?: NativeProcessLister;
+}): Promise<boolean> {
+  let command: string | null;
+  try { command = await input.tmux.getPaneCommand(input.target); } catch { return false; }
+  if (!command || !isShellForeground(command.trim())) return false;
+  return verifyPaneIdleShell(input);
 }
 
 /** Whether the bound pane holds nothing but its idle shell: `verifyPaneIdleShell`'s two matching samples, and in each

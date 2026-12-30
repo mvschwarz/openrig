@@ -12,6 +12,24 @@ Studio configuration, registered extensions and data live under `OPENRIG_HOME/st
 
 By default Studio has no sign-in: it answers only this computer. To put your own admission in front of it, such as a sign-in, set `studio.environment_file` to a JSON file that names a door, a server hooks module that Studio's UI and its SDK both load (the Studio package's `server/door.md` describes the file and the module). Core reads and checks the file at every Studio start. If it can't be read or fails a check, Studio stays off: `/healthz` shows `studio.state` as `failed` with the reason, and `rig daemon start` prints it. Fix the file, or clear it with `rig config set studio.environment_file ""`; Studio starts on the daemon's next try, with no restart.
 
+## Turning off the Press
+
+Studio schedules each team's daily post, the front page and the workstream journals as reminders registered by `openrig-studio`. To turn
+that off and keep it off:
+
+```bash
+rig config set press.enabled false
+rig daemon stop && rig daemon start
+```
+
+The setting is read at every Studio start (`OPENRIG_PRESS_ENABLED` sets it too); the default is `true`. With `false`, Studio registers
+no Press reminder and stops the active ones `openrig-studio` registered, recording why; `rig watchdog list --all` still shows them.
+Reminders you, a seat or anyone else registered keep running, as do another Studio's (those naming a different `--config`). Turning it
+back on and restarting sets the reminders up again, without duplicates; one you stopped yourself with no reason stays off.
+
+Turning Studio itself off (`ui.enabled false`) stops no reminder and removes no one: change `press.enabled` while Studio is on if you
+want the reminders stopped.
+
 ## What Studio needs
 
 Studio runs on the Node.js that runs OpenRig. Three parts of it need more on this computer: Sign-ins needs Python 3 to sign agents in to Claude and Codex, the Terminal app's Shell tab needs ttyd, and Herdr in the browser needs ttyd and Herdr. A later release moves the Claude and Codex sign-ins to Node, so Studio won't need Python 3. Each is described below.

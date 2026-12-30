@@ -9,6 +9,7 @@ import { resolveRigHandle } from "../rig-handle.js";
 import { shellQuote } from "../cross-host-executor.js";
 import { resolveIdentitySource } from "./whoami.js";
 import { ROUTING_REPORT_MAX_BYTES, ROUTING_REPORT_TIMEOUT_MS, RoutingReportNotOffered, showRoutingBeforeDown } from "../routing-report.js";
+import { printKeptSkills } from "./kept-skills-output.js";
 
 interface DownOptions {
   delete?: boolean;
@@ -362,10 +363,7 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
 
       const result = res.data as TeardownResult;
       // Cleanup also keeps recorded saved copies whose sources changed or cannot be read.
-      if (result.keptSkills && result.keptSkills.length > 0) {
-        console.log(`Kept ${result.keptSkills.length} team skill file(s) in the seats' own storage (edited, not recorded as OpenRig's, or a saved copy whose source has changed or can't be read):`);
-        for (const file of result.keptSkills) console.log(`  ${file}`);
-      }
+      printKeptSkills(result.keptSkills ?? []);
       if (result.keptGuidance && result.keptGuidance.length > 0) {
         console.log(`Kept ${result.keptGuidance.length} edited OpenRig block(s) in guidance files; remove them by hand if you don't want them:`);
         for (const block of result.keptGuidance) console.log(`  ${block}`);

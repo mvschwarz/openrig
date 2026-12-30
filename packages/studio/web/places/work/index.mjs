@@ -513,7 +513,7 @@ async function sentMain(el, ctx, signal, fresh = false) {
   }
   const rows = s.sent;
   const row = (q) => {
-    const name = netName({ name: q.agentName }) || q.agentName || "a network agent";
+    const name = netName({ name: q.agentName, address: q.agentAddress }) || q.agentName || "a network agent";
     const title = q.summary ? (q.summaryTruncated === true ? clipAtWord(q.summary) : q.summary) : `Message to ${name}${q.at && when(q.at) !== "not stated" ? " · " + when(q.at) : ""}`;
     const href = q.agentId ? ctx.href({ agent: "net:" + q.agentId, tab: "conv", ref: q.id }) : "";
     const link = href ? html`<a href="${href}"><b style="font-weight:500">${title}</b></a>` : html`<b style="font-weight:500">${title}</b>`;

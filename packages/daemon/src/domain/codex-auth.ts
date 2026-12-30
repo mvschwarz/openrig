@@ -25,7 +25,8 @@ import { windowsAuthFile } from "./windows-owned-text.js";
 import { createPrivateTextFile } from "./private-text-file.js";
 import { resolveCodexCommand } from "./windows-provider-command.js";
 import { readPlatformEnv } from "./platform-env.js";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess, type SpawnOptions } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
 import { prepareWindowsJobProcess } from "./windows-job-process.js";
 
 /** Strict profile-name whitelist: alnum-led, then [A-Za-z0-9._-], 1..64 chars. Excludes /, \, ~,
@@ -526,6 +527,8 @@ export type AuthSignOutResult =
       outcome: "signed_out" | "incomplete" | "absent";
       removedActive: boolean;
       removedProfiles: string[];
+      /** Copies of the login removed from sign-in folders that rig auth login left behind; absent when there were none. */
+      removedStagedLogins?: number;
       /** Copies of the login that couldn't be removed (named by their place in the home). */
       notRemoved: string[];
       /** Saved profiles kept because they hold another login (another person, workspace or API key). */
@@ -539,7 +542,7 @@ export type AuthSignOutResult =
     }
   | { ok: false; reason: "invalid_profile" };
 
-export const SIGN_OUT_NOTE = "Checked locations: auth.json and auth-profiles/*.json in this Codex home. Other locations are not scanned. "
+export const SIGN_OUT_NOTE = "Checked locations: auth.json, auth-profiles/*.json and auth-login/*/auth.json in this Codex home. Other locations are not scanned. "
   + "This local cleanup doesn't revoke the login at OpenAI. "
   + "Native Codex logout, this local cleanup and revocation at the provider are separate operations.";
 
@@ -593,7 +596,8 @@ function tokenAuthClaims(idToken: unknown): { chatgpt_user_id?: unknown; user_id
 }
 
 /** Sign out one login from one Codex home: remove the active auth.json and every saved profile holding the same login,
- *  whatever saved it (rig auth save, a provider switch's before-switch copy, or a sign-in page's account pool). The login
+ *  whatever saved it (rig auth save, a provider switch's before-switch copy, or a sign-in page's account pool), and every
+ *  copy a rig auth login left in its own folder, which the next one would save as a profile again. The login
  *  is the named profile's, or the active auth.json's when none is named. Same login means the same person in the same
  *  ChatGPT workspace (tokens.account_id, else the id_token's chatgpt_account_id, as Codex fills it), so a refreshed copy
  *  counts and a colleague's login in that workspace stays. When a person or workspace needed to tell two logins apart is
@@ -606,7 +610,8 @@ export function authSignOut(paths: CodexAuthPaths, profile?: string): AuthSignOu
   if (profile !== undefined && !validateProfileName(profile)) return { ok: false, reason: "invalid_profile" };
   const targetPath = profile === undefined ? paths.activeAuth : path.join(paths.profileDir, `${profile}.json`);
   const result = { ok: true as const, target: (profile === undefined ? "active" : "profile") as "profile" | "active",
-    outcome: "signed_out" as "signed_out" | "incomplete", removedActive: false, removedProfiles: [] as string[], notRemoved: [] as string[],
+    outcome: "signed_out" as "signed_out" | "incomplete", removedActive: false, removedProfiles: [] as string[],
+    removedStagedLogins: undefined as number | undefined, notRemoved: [] as string[],
     keptProfiles: 0, unchecked: [] as string[], note: SIGN_OUT_NOTE };
   const targetLabel = profile === undefined ? "auth.json" : `auth-profiles/${profile}.json`;
   const uncheckedTarget = (label = targetLabel): AuthSignOutResult => ({ ...result, target: "unchecked", outcome: "incomplete",
@@ -635,7 +640,7 @@ export function authSignOut(paths: CodexAuthPaths, profile?: string): AuthSignOu
   if (read === null) return uncheckedTarget();
   const target = read.bytes, id = loginIdentity(target);
   if (id === undefined) { target.fill(0); return uncheckedTarget(); }
-  const candidates: Array<{ file: string; name: string | null; label: string }> = [];
+  const candidates: Array<{ file: string; name: string | null; label: string; attemptDir?: string }> = [];
   if (lstatSafe(paths.activeAuth) !== null) candidates.push({ file: paths.activeAuth, name: null, label: "auth.json" });
   if (!profileDirUnchecked()) try {
     for (const n of fs.readdirSync(paths.profileDir).filter((f) => f.endsWith(".json")).sort()) {
@@ -644,6 +649,21 @@ export function authSignOut(paths: CodexAuthPaths, profile?: string): AuthSignOu
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") result.unchecked.push("auth-profiles/");
   }
+  const loginRoot = path.join(paths.codexHome, LOGIN_DIR);
+  // As for the profile folder: a sign-in folder that is a link, or resolves outside the home, is never read through.
+  const attemptSafe = (dir: string): boolean => [loginRoot, dir].every((d) => isDir(d)) && realDirContained(dir, paths.codexHome);
+  if (lstatSafe(loginRoot) !== null) try {
+    if (!attemptSafe(loginRoot)) throw new Error("not a folder in this home");
+    for (const id of fs.readdirSync(loginRoot).sort()) {
+      const attemptDir = path.join(loginRoot, id), file = path.join(attemptDir, "auth.json");
+      if (!isDir(attemptDir)) continue;
+      try { fs.lstatSync(file); } catch (error) {
+        // Any other error may hide a login: it stays a candidate, can't be read, and so is named unchecked.
+        if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) continue;
+      }
+      candidates.push({ file, name: null, label: `${LOGIN_DIR}/${id}/auth.json`, attemptDir });
+    }
+  } catch { result.unchecked.push(`${LOGIN_DIR}/`); }
   // The selected file was already read. Use the listed name that is that same file (another spelling of it on a
   // case-insensitive volume), or keep its identity even if it disappeared from the listing.
   const selected = candidates.find((c) => c.file === targetPath)
@@ -656,7 +676,8 @@ export function authSignOut(paths: CodexAuthPaths, profile?: string): AuthSignOu
   try {
     for (const c of candidates) {
       if (c.name !== null && profileDirUnchecked()) continue;
-      const copy: ReturnType<typeof readLoginFile> = c.file === selectedFile ? read : readLoginFile(c.file);
+      const copy: ReturnType<typeof readLoginFile> = c.file === selectedFile ? read
+        : c.attemptDir !== undefined && !attemptSafe(c.attemptDir) ? null : readLoginFile(c.file);
       if (copy === null) { result.unchecked.push(c.label); continue; }
       if (c.name !== null && profileDirUnchecked()) {
         if (copy !== read) copy.bytes.fill(0);
@@ -680,14 +701,429 @@ export function authSignOut(paths: CodexAuthPaths, profile?: string): AuthSignOu
       }
       // Remove the file that was read: one swapped in since (another inode) is left alone and named.
       const now = lstatSafe(c.file);
-      if (now === null || !now.isFile() || now.nlink !== 1 || now.dev !== copy.dev || now.ino !== copy.ino) { result.notRemoved.push(c.label); continue; }
+      if (now === null || !now.isFile() || now.nlink !== 1 || now.dev !== copy.dev || now.ino !== copy.ino
+        || (c.attemptDir !== undefined && !attemptSafe(c.attemptDir))) { result.notRemoved.push(c.label); continue; }
       if (c.name !== null && profileDirUnchecked()) continue;
       try { fs.unlinkSync(c.file); } catch { result.notRemoved.push(c.label); continue; }
-      if (c.name === null) result.removedActive = true; else result.removedProfiles.push(c.name);
+      if (c.attemptDir !== undefined) {
+        result.removedStagedLogins = (result.removedStagedLogins ?? 0) + 1;
+        // The rest of the folder holds no login. It stays while its sign-in may still be running.
+        const record = readAttemptRecord(c.attemptDir);
+        if (!pidAlive(record?.pid) && !pidAlive(record?.codexPid)) removeAttemptHome(c.attemptDir);
+      } else if (c.name === null) result.removedActive = true; else result.removedProfiles.push(c.name);
     }
   } finally { target.fill(0); }
   if (result.unchecked.length || result.notRemoved.length) result.outcome = "incomplete";
   return result;
+}
+
+// --- rig auth login: sign in inside one attempt's own home, then import only that attempt's login ---
+//
+// Each sign-in runs `codex login --device-auth` with CODEX_HOME set to a fresh, empty attempt home at
+// <codexHome>/auth-login/<attemptId>/, so codex never sees the target home (its device login first signs out of the
+// home it is given). What happened is always read from the attempt's files after codex has stopped, never from the exit
+// code alone. Nothing is activated: the target's auth.json and config.toml are never written.
+
+const LOGIN_DIR = "auth-login";
+const ATTEMPT_FILE = "attempt.json";
+const STAGING_SUFFIX = ".new";
+const STAGING_STALE_MS = 60 * 60 * 1000;
+const ATTEMPT_CONFIG = 'cli_auth_credentials_store = "file"\n';
+const DEFAULT_LOGIN_TIMEOUT_MS = 16 * 60_000;
+const DEFAULT_HEARTBEAT_MS = 15_000;
+const DEFAULT_KILL_GRACE_MS = 3_000;
+/** How long to wait for codex's output to close after it exits; a child it left behind can hold the pipe open. */
+const OUTPUT_CLOSE_GRACE_MS = 500;
+/** Output read while looking for the device prompt; past this the prompt is not looked for any more. */
+const PROMPT_SCAN_LIMIT = 64 * 1024;
+
+export type AuthLoginEvent =
+  | { state: "starting" }
+  | { state: "replaces"; profile: string; note: string }
+  | { state: "waiting"; verificationUrl: string; userCode: string }
+  | { state: "heartbeat" }
+  | { state: "signed_in" }
+  /** An attempt an earlier run left, reconciled before this one signs in, so it's said before the code. */
+  | { state: "earlier_attempt"; name: string | null; outcome: AuthLoginOutcome; attemptDir?: string };
+
+export type AuthLoginOutcome =
+  | "saved"
+  | "signed_in_not_saved"
+  | "not_saved_profile_changed"
+  | "failed"
+  | "timed_out"
+  | "cancelled"
+  | "unknown"
+  | "refused";
+
+export interface AuthLoginResult {
+  outcome: AuthLoginOutcome;
+  name: string;
+  /** Saved: a profile of that name was there before, and the login replaced it. */
+  replaced?: boolean;
+  profilePath?: string;
+  /** The attempt home, kept for the person to decide about when the login was not saved but may hold a sign-in. */
+  attemptDir?: string;
+  /** The command that would activate the profile. Nothing is activated by the login. */
+  switchCommand: string;
+  /** Saved into a home whose store is keyring or auto: why the switch command may not select this login. */
+  storeNote?: string;
+  /** The returned outcome is an earlier attempt's, reconciled before a new sign-in would have started. */
+  fromEarlierAttempt?: boolean;
+  /** Refused: the name or a path was unsafe. Failed: codex could not be started. */
+  reason?: "invalid_profile" | "unsafe_path" | "codex_unavailable";
+  /** Earlier attempts reconciled first, other than the one returned. */
+  earlierAttempts?: Array<{ name: string | null; outcome: AuthLoginOutcome; attemptDir?: string }>;
+}
+
+export interface AuthLoginOptions {
+  onProgress?: (event: AuthLoginEvent) => void;
+  /** Default 16 minutes; codex gives up by itself after 15. */
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  /** Default 15 seconds. */
+  heartbeatMs?: number;
+  /** Time codex has to stop after SIGTERM before SIGKILL. */
+  killGraceMs?: number;
+  /** The environment codex runs with, with CODEX_HOME set to the attempt home. Default process.env. */
+  env?: NodeJS.ProcessEnv;
+  /** Starts codex. Default node's spawn. */
+  spawn?: (command: string, args: string[], options: SpawnOptions) => ChildProcess;
+}
+
+/** A profile file's state when a login started, to tell at import time whether something else changed it. */
+type ProfileState = { absent: true } | { dev: number; ino: number; size: number; mtimeMs: number; sha256: string };
+
+/** attempt.json: what a later run needs to reconcile an attempt it finds left over. Holds no secret. */
+interface AttemptRecord {
+  name: string;
+  startedAt: string;
+  deadline: string;
+  pid: number;
+  codexPid?: number;
+  profileStart: ProfileState;
+}
+
+interface CodexExit {
+  code: number | null;
+  timedOut: boolean;
+  aborted: boolean;
+  started: boolean;
+}
+
+type Reconciled = Pick<AuthLoginResult, "outcome" | "replaced" | "profilePath" | "attemptDir">;
+
+function replacesNote(name: string): string {
+  return `This replaces the existing profile ${name}. Any provider account that refers to this profile by name will use the replacement when it next reads it.`;
+}
+
+function storeNote(name: string, store: string | null | undefined): string | undefined {
+  const note = `rig auth switch ${name} writes auth.json, which won't select this login while Codex uses this home's keyring entry`;
+  if (store === "keyring") return `${note}.`;
+  if (store === "auto") return `${note} (with the auto store, that depends on whether the keyring entry is available).`;
+  return undefined;
+}
+
+/** The profile file's state; null when it is not a plain single-link file or can't be read. */
+function profileState(p: string): ProfileState | null {
+  let st: fs.Stats;
+  try { st = fs.lstatSync(p); } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR" ? { absent: true } : null;
+  }
+  const read = readLoginFile(p);
+  if (read === null || read.dev !== st.dev || read.ino !== st.ino) return null;
+  try {
+    return { dev: st.dev, ino: st.ino, size: st.size, mtimeMs: st.mtimeMs, sha256: createHash("sha256").update(read.bytes).digest("hex") };
+  } finally { read.bytes.fill(0); }
+}
+
+function sameProfileState(a: ProfileState, b: ProfileState): boolean {
+  if ("absent" in a || "absent" in b) return "absent" in a && "absent" in b;
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs && a.sha256 === b.sha256;
+}
+
+/** <codexHome>/auth-login as a 0700 folder inside the home (on Windows, one with the owner-only ACL of the profile folder,
+ *  which every attempt home made in it inherits); null when it is a link, not a folder, or can't be made. */
+function prepareLoginRoot(codexHome: string): string | null {
+  const dir = path.join(codexHome, LOGIN_DIR);
+  const st = lstatSafe(dir);
+  if (st !== null && (st.isSymbolicLink() || !st.isDirectory())) return null;
+  try {
+    if (process.platform === "win32") {
+      fs.mkdirSync(codexHome, { recursive: true });
+      windowsAuthFile("auth-directory", dir);
+    } else {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      fs.chmodSync(dir, 0o700);
+    }
+  } catch { return null; }
+  const now = lstatSafe(dir);
+  return now !== null && now.isDirectory() && realDirContained(dir, codexHome) ? dir : null;
+}
+
+function writeAttemptRecord(attemptDir: string, record: AttemptRecord): void {
+  const tmp = path.join(attemptDir, `${ATTEMPT_FILE}.tmp`);
+  fs.writeFileSync(tmp, `${JSON.stringify(record)}\n`, { mode: 0o600 });
+  fs.renameSync(tmp, path.join(attemptDir, ATTEMPT_FILE));
+}
+
+function readAttemptRecord(attemptDir: string): Partial<AttemptRecord> | null {
+  const file = path.join(attemptDir, ATTEMPT_FILE);
+  if (!isFile(file)) return null;
+  try {
+    const record = JSON.parse(fs.readFileSync(file, "utf8")) as unknown;
+    return record && typeof record === "object" ? record as Partial<AttemptRecord> : null;
+  } catch { return null; }
+}
+
+/** A fresh 0700 attempt home with its record and its own file-store config; null when it can't be made safely. */
+function createAttemptHome(loginRoot: string, record: AttemptRecord): string | null {
+  const id = `${Date.now()}-${randomBytes(4).toString("hex")}`;
+  // Made under a dot name that reconciling skips, then renamed into place whole, so a run reconciling at the same time
+  // never finds it half made.
+  const staging = path.join(loginRoot, `.${id}${STAGING_SUFFIX}`);
+  const dir = path.join(loginRoot, id);
+  try {
+    fs.mkdirSync(staging, { mode: 0o700 }); // not recursive: fails if anything is already there
+  } catch { return null; }
+  try {
+    const st = fs.lstatSync(staging);
+    if (!st.isDirectory()) throw new Error("not a folder");
+    fs.chmodSync(staging, 0o700);
+    writeAttemptRecord(staging, record);
+    fs.writeFileSync(path.join(staging, "config.toml"), ATTEMPT_CONFIG, { mode: 0o600, flag: "wx" });
+    fs.renameSync(staging, dir);
+    return dir;
+  } catch {
+    removeAttemptHome(staging);
+    return null;
+  }
+}
+
+/** Removed directly: running codex logout or login here could revoke the sign-in a saved profile shares. False when any
+ *  of it is still there, left for a later run to reconcile. */
+function removeAttemptHome(attemptDir: string): boolean {
+  try { fs.rmSync(attemptDir, { recursive: true, force: true }); } catch { /* reported by the check below */ }
+  return lstatSafe(attemptDir) === null;
+}
+
+/** The attempt's login and the profile hold the same bytes: authSave copies them unchanged, so that save happened. Only
+ *  the hashes are compared; the copy is a new file, so its inode and times differ. */
+function alreadySaved(paths: CodexAuthPaths, attemptDir: string, name: string): boolean {
+  const staged = profileState(path.join(attemptDir, "auth.json"));
+  const saved = profileState(path.join(paths.profileDir, `${name}.json`));
+  return staged !== null && saved !== null && !("absent" in staged) && !("absent" in saved) && staged.sha256 === saved.sha256;
+}
+
+function dirIsEmpty(dir: string): boolean {
+  try { return fs.readdirSync(dir).length === 0; } catch { return false; }
+}
+
+function pastDeadline(record: Partial<AttemptRecord>): boolean {
+  const deadline = typeof record.deadline === "string" ? Date.parse(record.deadline) : NaN;
+  return Number.isFinite(deadline) && Date.now() > deadline + DEFAULT_KILL_GRACE_MS;
+}
+
+function pidAlive(pid: unknown): boolean {
+  if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
+}
+
+/** An earlier attempt may still be signing in while its run or its codex is alive and its deadline has not passed. */
+function attemptMayBeRunning(record: Partial<AttemptRecord> | null): boolean {
+  if (record === null || pastDeadline(record)) return false;
+  return pidAlive(record.pid) || pidAlive(record.codexPid);
+}
+
+/** What an attempt came to, read from its files after codex has stopped. `start` undefined: no start state was recorded,
+ *  so the profile-changed check is skipped. `exit` undefined: an earlier run's attempt, whose exit is not known. */
+function reconcileAttempt(
+  paths: CodexAuthPaths, attemptDir: string, name: string | null, start: ProfileState | undefined, exit: CodexExit | undefined,
+): Reconciled {
+  const login = path.join(attemptDir, "auth.json");
+  try { fs.lstatSync(login); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return { outcome: "unknown", attemptDir };
+    removeAttemptHome(attemptDir);
+    if (exit === undefined) return { outcome: "failed" };
+    if (exit.timedOut) return { outcome: "timed_out" };
+    if (exit.aborted) return { outcome: "cancelled" };
+    return { outcome: exit.code === 0 ? "signed_in_not_saved" : "failed" };
+  }
+  if (name === null) return { outcome: "unknown", attemptDir };
+  if (start !== undefined) {
+    const now = profileState(path.join(paths.profileDir, `${name}.json`));
+    if (now === null || !sameProfileState(now, start)) return { outcome: "not_saved_profile_changed", attemptDir };
+  }
+  const saved = authSave({ ...paths, activeAuth: login }, name);
+  if (!saved.ok) return { outcome: "unknown", attemptDir };
+  const done = { outcome: "saved" as const, replaced: saved.replaced, profilePath: saved.path };
+  return removeAttemptHome(attemptDir) ? done : { ...done, attemptDir };
+}
+
+/** Attempts left by earlier runs, reconciled by the same rules. One that may still be signing in is left alone. */
+function reconcileLeftovers(paths: CodexAuthPaths, loginRoot: string): Array<Reconciled & { name: string | null }> {
+  let entries: fs.Dirent[];
+  try { entries = fs.readdirSync(loginRoot, { withFileTypes: true }); } catch { return []; }
+  const results: Array<Reconciled & { name: string | null }> = [];
+  for (const entry of entries.filter((e) => e.isDirectory() && e.name.startsWith("."))) {
+    // A half-made attempt home holds no login (codex never ran in it); one older than STAGING_STALE_MS was abandoned.
+    const staging = path.join(loginRoot, entry.name);
+    const st = entry.name.endsWith(STAGING_SUFFIX) ? lstatSafe(staging) : null;
+    if (st !== null && Date.now() - st.mtimeMs > STAGING_STALE_MS) removeAttemptHome(staging);
+  }
+  for (const entry of entries.filter((e) => e.isDirectory() && !e.name.startsWith(".")).sort((a, b) => a.name.localeCompare(b.name))) {
+    const attemptDir = path.join(loginRoot, entry.name);
+    const record = readAttemptRecord(attemptDir);
+    const name = validateProfileName(record?.name) ? record.name : null;
+    // An earlier save whose folder couldn't be removed (its login is already the profile, byte for byte), or that
+    // removal's empty remains: nothing left to report.
+    if ((name !== null && alreadySaved(paths, attemptDir, name)) || (record === null && dirIsEmpty(attemptDir))) {
+      removeAttemptHome(attemptDir);
+      continue;
+    }
+    if (attemptMayBeRunning(record)) continue;
+    // No login yet and still time to sign in: its PIDs read as gone here also when it runs on another host or in another
+    // container that shares this home. There's nothing to save, so a run after the deadline clears it up.
+    if (record !== null && !pastDeadline(record) && lstatSafe(path.join(attemptDir, "auth.json")) === null) continue;
+    // Its run is gone but its codex is alive past the deadline: an orphan that may still write a login. Kept, not read.
+    if (record !== null && pastDeadline(record) && pidAlive(record.codexPid)) {
+      results.push({ outcome: "unknown", attemptDir, name });
+      continue;
+    }
+    const start = record?.profileStart && typeof record.profileStart === "object" ? record.profileStart : undefined;
+    results.push({ ...reconcileAttempt(paths, attemptDir, name, start, undefined), name });
+  }
+  return results;
+}
+
+const ANSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]/g;
+const PROMPT_URL_RE = /^https:\/\/[\x21-\x7e]+$/;
+const PROMPT_CODE_RE = /^[A-Za-z0-9-]{4,32}$/;
+
+/** The link and one-time code from codex's device prompt, once both lines are complete; null until then. Only these two
+ *  values are taken from codex's output, and only when they look like a link and a code. */
+function parseDevicePrompt(text: string): { url: string; code: string } | null {
+  const lines = text.replace(ANSI_RE, "").split(/\r?\n/);
+  lines.pop(); // the last piece may be an unfinished line
+  const linkLabel = lines.findIndex((l) => l.includes("Open this link"));
+  if (linkLabel < 0) return null;
+  const url = lines.find((l, i) => i > linkLabel && l.trim().startsWith("https://"))?.trim();
+  const codeLabel = lines.findIndex((l, i) => i > linkLabel && l.includes("one-time code"));
+  const code = codeLabel < 0 ? undefined : lines[codeLabel + 1]?.trim();
+  if (url === undefined || code === undefined || !PROMPT_URL_RE.test(url) || !PROMPT_CODE_RE.test(code)) return null;
+  return { url, code };
+}
+
+/** Feeds codex's output to the prompt parser and reports the prompt once. The output is never kept or passed on. */
+function devicePromptReader(onPrompt: (url: string, code: string) => void): (chunk: Buffer) => void {
+  let text = "";
+  let done = false;
+  return (chunk) => {
+    if (done) return;
+    text += chunk.toString("utf8");
+    const prompt = parseDevicePrompt(text);
+    if (prompt !== null || text.length > PROMPT_SCAN_LIMIT) {
+      done = true;
+      text = "";
+      if (prompt !== null) onPrompt(prompt.url, prompt.code);
+    }
+  };
+}
+
+/** Runs `codex login --device-auth` in the attempt home until it exits, the timeout passes or the signal aborts; on
+ *  timeout or abort codex gets SIGTERM, then SIGKILL after the grace. Resolves once codex has stopped. */
+function runDeviceLogin(
+  attemptDir: string, options: AuthLoginOptions, emit: (event: AuthLoginEvent) => void, onStart: (pid: number) => void,
+): Promise<CodexExit> {
+  const env = { ...(options.env ?? process.env), CODEX_HOME: attemptDir };
+  const exit: CodexExit = { code: null, timedOut: false, aborted: false, started: false };
+  if (options.signal?.aborted) return Promise.resolve({ ...exit, aborted: true });
+  return new Promise((resolve) => {
+    let child: ChildProcess;
+    // On Windows an npm-installed codex is a Node launcher whose own child signs in, and killing the launcher doesn't
+    // reach that child: a job object that ends every descendant does, as for this module's other codex runs.
+    let job: ReturnType<typeof prepareWindowsJobProcess> | undefined;
+    try {
+      const launch = resolveCodexCommand(env);
+      const args = [...launch.prefix, "login", "--device-auth"];
+      const spawnOptions: SpawnOptions = { env, stdio: ["ignore", "pipe", "ignore"], windowsHide: true };
+      if (process.platform === "win32") job = prepareWindowsJobProcess(launch.command, args, spawnOptions);
+      child = (options.spawn ?? spawn)(job?.file ?? launch.command, job?.args ?? args, job?.options ?? spawnOptions);
+    } catch { job?.dispose(); resolve(exit); return; }
+    const timers: NodeJS.Timeout[] = [];
+    const stop = () => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      child.kill("SIGTERM");
+      timers.push(setTimeout(() => child.kill("SIGKILL"), options.killGraceMs ?? DEFAULT_KILL_GRACE_MS));
+    };
+    const onAbort = () => { exit.aborted = true; stop(); };
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      for (const timer of timers) clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
+      child.stdout?.destroy();
+      job?.dispose();
+      if (exit.code === 0) emit({ state: "signed_in" });
+      resolve(exit);
+    };
+    child.stdout?.on("data", devicePromptReader((verificationUrl, userCode) => emit({ state: "waiting", verificationUrl, userCode })));
+    child.on("error", () => { if (child.pid === undefined) finish(); });
+    child.on("exit", (code) => {
+      exit.code = code;
+      timers.push(setTimeout(finish, OUTPUT_CLOSE_GRACE_MS));
+    });
+    child.on("close", finish);
+    if (child.pid === undefined) return;
+    exit.started = true;
+    onStart(child.pid);
+    timers.push(setInterval(() => emit({ state: "heartbeat" }), options.heartbeatMs ?? DEFAULT_HEARTBEAT_MS));
+    timers.push(setTimeout(() => { exit.timedOut = true; stop(); }, options.timeoutMs ?? DEFAULT_LOGIN_TIMEOUT_MS));
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/** Sign in to Codex in a fresh attempt home inside the target home and import only that attempt's login into the named
+ *  profile, through authSave's guards. Leftover attempts from earlier runs are reconciled first; one for this name that
+ *  saved a profile is returned instead of starting a new sign-in. Only the link and code from codex's prompt reach a
+ *  progress event, and no event or result carries a token. */
+export async function authLogin(paths: CodexAuthPaths, name: string, options: AuthLoginOptions = {}): Promise<AuthLoginResult> {
+  const emit = (event: AuthLoginEvent) => options.onProgress?.(event);
+  if (!validateProfileName(name)) return { outcome: "refused", reason: "invalid_profile", name, switchCommand: "rig auth switch <name>" };
+  const result = (r: Reconciled, extra: Partial<AuthLoginResult> = {}): AuthLoginResult => {
+    const note = r.outcome === "saved" ? storeNote(name, codexCredentialStore(paths.codexHome)) : undefined;
+    return { ...r, name, switchCommand: `rig auth switch ${name}`, ...(note ? { storeNote: note } : {}), ...extra };
+  };
+  emit({ state: "starting" });
+  const loginRoot = prepareLoginRoot(paths.codexHome);
+  if (loginRoot === null) return result({ outcome: "refused" }, { reason: "unsafe_path" });
+  const earlier = reconcileLeftovers(paths, loginRoot);
+  const same = earlier.find((r) => r.name === name && r.outcome === "saved");
+  const others = earlier.filter((r) => r !== same).map(({ name: n, outcome, attemptDir }) => ({ name: n, outcome, ...(attemptDir ? { attemptDir } : {}) }));
+  const earlierAttempts = others.length > 0 ? { earlierAttempts: others } : {};
+  for (const other of others) emit({ state: "earlier_attempt", ...other });
+  if (same) {
+    const { name: _name, ...reconciled } = same;
+    return result(reconciled, { fromEarlierAttempt: true, ...earlierAttempts });
+  }
+  const start = profileState(path.join(paths.profileDir, `${name}.json`));
+  if (start === null) return result({ outcome: "refused" }, { reason: "unsafe_path", ...earlierAttempts });
+  if (!("absent" in start)) emit({ state: "replaces", profile: name, note: replacesNote(name) });
+  const timeoutMs = options.timeoutMs ?? DEFAULT_LOGIN_TIMEOUT_MS;
+  const startedAt = new Date();
+  const record: AttemptRecord = {
+    name, startedAt: startedAt.toISOString(), deadline: new Date(startedAt.getTime() + timeoutMs).toISOString(), pid: process.pid, profileStart: start,
+  };
+  const attemptDir = createAttemptHome(loginRoot, record);
+  if (attemptDir === null) return result({ outcome: "refused" }, { reason: "unsafe_path", ...earlierAttempts });
+  const exit = await runDeviceLogin(attemptDir, options, emit, (codexPid) => {
+    try { writeAttemptRecord(attemptDir, { ...record, codexPid }); } catch { /* the run's own pid still marks it as running */ }
+  });
+  const reconciled = reconcileAttempt(paths, attemptDir, name, start, exit);
+  const unavailable = !exit.started && !exit.aborted && reconciled.outcome === "failed" ? { reason: "codex_unavailable" as const } : {};
+  return result(reconciled, { ...unavailable, ...earlierAttempts });
 }
 
 // --- Auth-B: seat -> profile METADATA registry (product-native; NO resume_token per orch D2) ---

@@ -454,7 +454,11 @@ export function checkOptionalSliceDocs(opts: CheckSliceDocsInput): DoctorCheck {
 
 // The SDLC convention sections a slice SPEC (or legacy node file) must carry.
 // SSOT: docs/reference/sdlc-conventions.md.
+// A slice written in Studio's shape carries `## Requirements` (numbered R promises, each with its Observable check) in place of the older
+// pair, `## Mini-requirements` and `## Proof contract`; either shape passes.
 const SDLC_CONVENTION_SECTIONS = ["## Intent", "## Mini-requirements", "## Proof contract"] as const;
+const REQUIREMENTS_SECTION = "## Requirements";
+const hasSection = (text: string, section: string): boolean => new RegExp(`^${section.replace("## ", "##\\s+")}\\s*$`, "m").test(text);
 
 interface SliceMissingSections {
   mission: string;
@@ -467,8 +471,8 @@ interface SliceMissingSections {
  * Check #8 — SDLC convention sections (OPR.0.4.4.23).
  *
  * Walks each mission's slices and reports work-node files missing any of the
- * convention sections (`## Intent` / `## Mini-requirements` /
- * `## Proof contract`). Warn-only (advisory /
+ * convention sections (`## Intent` and `## Requirements`, or the older
+ * `## Mini-requirements` / `## Proof contract` pair). Warn-only (advisory /
  * fail-open — the deep per-slice audit is `rig scope audit`; this row is
  * the workspace-level pointer). Slices with no work-node file are check #6's
  * concern, not double-reported here.
@@ -514,9 +518,13 @@ export function checkSdlcConventionSections(opts: CheckSliceDocsInput): DoctorCh
         continue; // no work-node file = check #6's finding, not a section finding
       }
       slicesChecked++;
-      const missing = SDLC_CONVENTION_SECTIONS.filter(
-        (section) => !new RegExp(`^${section.replace("## ", "##\\s+")}\\s*$`, "m").test(readme),
-      );
+      const missing: string[] = hasSection(readme, REQUIREMENTS_SECTION)
+        ? (hasSection(readme, "## Intent") ? [] : ["## Intent"])
+        : SDLC_CONVENTION_SECTIONS.filter((section) => !hasSection(readme, section));
+      // Neither shape: name the current one, not the older pair.
+      if (!hasSection(readme, REQUIREMENTS_SECTION) && missing.includes("## Mini-requirements") && missing.includes("## Proof contract")) {
+        missing.splice(0, missing.length, ...missing.filter((m) => m !== "## Mini-requirements" && m !== "## Proof contract"), REQUIREMENTS_SECTION);
+      }
       if (missing.length > 0) {
         offenders.push({ mission, slice, path: slicePath, missing: [...missing] });
       }
