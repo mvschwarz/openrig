@@ -130,6 +130,23 @@ describe("rig mcp serve --tool-profile", () => {
     expect(claude.env).toMatchObject({ OPENRIG_MCP_TOOL_PROFILE: "lean" });
   });
 
+  // A value set elsewhere never stops the server: an unknown one is said, and the default (every tool) is served.
+  it("an unknown OPENRIG_MCP_TOOL_PROFILE warns and serves the default, with no exit", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.stubEnv("OPENRIG_MCP_TOOL_PROFILE", "tiny");
+    try {
+      await mcpCommand(deps()).parseAsync(["serve", "--front-door"], { from: "user" });
+      expect(process.exitCode).toBeUndefined();
+      expect(err).toHaveBeenCalledWith(expect.stringContaining('OPENRIG_MCP_TOOL_PROFILE is "tiny"'));
+      const server = (vi.mocked(serveStdio).mock.calls[0]![0] as () => ReturnType<typeof createMcpServer>)();
+      const [a, b] = InMemoryTransport.createLinkedPair();
+      const client = new Client({ name: "cli", version: "1.0.0" });
+      await server.connect(b); await client.connect(a);
+      expect((await client.listTools()).tools.length).toBeGreaterThan(LEAN.length);
+      await client.close(); await server.close();
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it("OPENRIG_MCP_TOOL_PROFILE chooses the profile when --tool-profile isn't given; the flag wins", async () => {
     const listed = async (argv: string[]) => {
       vi.mocked(serveStdio).mockClear();

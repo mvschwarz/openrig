@@ -141,12 +141,20 @@ stays the endpoint; a proxy in front forwards the metadata path unchanged.`)
 
       // OPENRIG_MCP_TOOL_PROFILE chooses it when --tool-profile isn't given: a plugin's manifest sets the variable, not the flag,
       // so an older CLI that doesn't know the flag still starts (with every tool) instead of exiting.
-      let toolProfile = opts.toolProfile ?? (process.env.OPENRIG_MCP_TOOL_PROFILE?.trim() || undefined);
-      if (toolProfile !== undefined && !(MCP_TOOL_PROFILES as readonly string[]).includes(toolProfile)) {
+      // An unknown value there is said and the default served: an environment set elsewhere never stops the server. An unknown
+      // --tool-profile, typed on this command, is refused as before.
+      const fromEnv = process.env.OPENRIG_MCP_TOOL_PROFILE?.trim() || undefined;
+      const envProfile = fromEnv !== undefined && !(MCP_TOOL_PROFILES as readonly string[]).includes(fromEnv)
+        ? (console.error(`Warning: OPENRIG_MCP_TOOL_PROFILE is ${JSON.stringify(fromEnv)}, not ${MCP_TOOL_PROFILES.join(" or ")}; serving the default (full).`), undefined)
+        : fromEnv;
+      let toolProfile = opts.toolProfile ?? envProfile;
+      if (opts.toolProfile !== undefined && !(MCP_TOOL_PROFILES as readonly string[]).includes(opts.toolProfile)) {
         console.error(`--tool-profile takes ${MCP_TOOL_PROFILES.join(" or ")}`);
         process.exitCode = 1;
         return;
       }
+      // A profile from the environment means nothing over HTTP and is left aside quietly.
+      if (opts.toolProfile === undefined && opts.http) toolProfile = undefined;
       // Over HTTP each caller's grant decides what it's offered, so a profile there means nothing: said once, and the server starts.
       if (toolProfile !== undefined && opts.http) {
         console.error("Note: --tool-profile applies to the stdio server; over --http each caller's grant decides its tools, so it's ignored here.");
