@@ -3233,6 +3233,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       return typeof e?.surface === "string" ? e.surface : /^\/surfaces\/([A-Za-z0-9._-]+)\.html$/.exec(e?.frame ?? "")?.[1] ?? app;
     })();
     let body, merge = null, turn = "";
+    /** Marks this write gave ids to, by their place in it: said in the answer. */
+    const assigned = /** @type {Array<{ record: number, id: string }>} */ ([]);
     if (req.method === "POST") {
       // Refused as the runtime refuses, with the contract's { ok: false, error }: an empty body too (an op of nothing but a surface).
       const raw = await readBody(req, 256 * 1024);
@@ -3250,10 +3252,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const ids = new Set();
         for (const [i, r] of b.records.entries()) {
           if (!r || typeof r !== "object" || Array.isArray(r)) return json(res, 400, { ok: false, error: `annotations write record ${i + 1} is not an object — each mark is one JSON object` });
-          // A mark with no id could never be changed or removed by this seat later (its list is matched by id): refused at the boundary.
-          if (typeof r.id !== "string" || !r.id) return json(res, 400, { ok: false, error: `annotations write record ${i + 1} has no id — give each mark its own id, so it can be changed or removed later` });
-          if (ids.has(r.id)) return json(res, 400, { ok: false, error: `annotations write names mark "${r.id}" twice — each mark has its own id` });
-          ids.add(r.id);
+          // A mark with no id is given one here, so this seat can change or remove it later (its list is matched by id); the answer says
+          // which id each such record got (assigned, by its place in the write). A caller's own id is kept as it came.
+          if (typeof r.id !== "string" || !r.id) { const id = `mark-${randomUUID().replace(/-/g, "").slice(0, 12)}`; b.records[i] = { ...r, id }; assigned.push({ record: i + 1, id }); }
+          const id = b.records[i].id;
+          if (ids.has(id)) return json(res, 400, { ok: false, error: `annotations write names mark "${id}" twice — each mark has its own id` });
+          ids.add(id);
         }
         // The board is its scope alone, as the runtime stores it: every writer to one board (any app's route, and the page) shares its turn.
         turn = typeof b.scope === "string" ? b.scope : "";
@@ -3334,6 +3338,11 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     });
     const out = merge ? await queued() : await forward(body);
     if (out.fail) return json(res, out.fail[0], { ok: false, why: out.fail[1] });
+    // A write that gave marks their ids says which, in the runtime's own answer (one added field; the answer is otherwise as it came).
+    if (assigned.length && out.status >= 200 && out.status < 300) {
+      let j = null; try { j = JSON.parse(out.text); } catch { j = null; }
+      if (j && typeof j === "object" && !Array.isArray(j)) out.text = JSON.stringify({ ...j, assigned });
+    }
     // The runtime keeps one focus record, whichever app wrote it last: a read for this app answers with it only when it's this app's
     // surface's, never another app's view or selection as this one's.
     if (verb === "focus" && req.method === "GET" && out.status === 200) {

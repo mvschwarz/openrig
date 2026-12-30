@@ -171,14 +171,20 @@ test("annotations: a record that isn't an object, or an id named twice, is refus
   assert.equal(h.seen.filter((x) => x.method === "POST").length, 0, "nothing written");
 });
 
-// A mark with no id could never be changed or removed by its seat later (the seat's list is matched by id), so it's refused at the
-// boundary; any id-less mark of this seat's already on the board goes when the seat replaces its list.
-test("annotations: an agent's mark without an id is refused; one already held as this seat's goes when it replaces its list", async (t) => {
+// A mark with no id gets one from Studio, so its seat can change or remove it later; the answer says which id each such mark got. A
+// caller's own id is kept as it came, and any id-less mark of this seat's already on the board goes when the seat replaces its list.
+test("annotations: an agent's mark without an id is given one and the answer says which; a caller's own id stays; an old id-less mark goes on replace", async (t) => {
   const h = await host(t, { liveBoard: true, board: [{ note: "old, no id", source: "agent", by: SEAT }, { id: "p1", source: "person", note: "theirs" }] });
   const write = (records) => h.send("/api/studio/agent-write/quickstart/annotations", { body: { scope: "quickstart", records } });
-  assert.deepEqual(await write([{ note: "x" }]), { status: 400, body: { ok: false, error: "annotations write record 1 has no id — give each mark its own id, so it can be changed or removed later" } });
-  assert.equal((await write([])).status, 200);
-  assert.deepEqual(h.board().map((r) => r.id ?? r.note), ["p1"], "the seat's id-less mark is gone; the person's stays");
+  const r = await write([{ note: "new" }, { id: "mine1", note: "named" }]);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const given = h.board().find((x) => x.note === "new");
+  assert.match(String(given?.id), /^mark-[0-9a-f]{12}$/, "a fresh id, Studio's");
+  assert.deepEqual(r.body.assigned, [{ record: 1, id: given.id }], "the answer names it, by the record's place in the write");
+  assert.deepEqual(h.board().map((x) => x.id ?? x.note).sort(), ["mine1", given.id, "p1"].sort(), "the old id-less mark of this seat's is gone; the person's stays");
+  const again = await write([{ id: given.id, note: "changed" }, { id: "mine1", note: "named" }]);
+  assert.equal(again.status, 200); assert.equal(again.body.assigned, undefined, "nothing assigned, nothing added to the answer");
+  assert.equal(h.board().find((x) => x.id === given.id)?.note, "changed", "the seat changes it by the id it was given");
 });
 
 // A mark the board already holds keeps who made it, or that nobody was named, whatever the caller sends: a later save never moves a
