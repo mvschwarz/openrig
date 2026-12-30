@@ -368,11 +368,15 @@ async function mainOf(el, route, ctx, signal, show, again) {
   show(() => html`<div class="v2-page fl-page"><div data-file-head>${head()}</div><div id="fv" class="fl-view"></div></div>`);
   const redrawHead = () => { const h = el.querySelector("[data-file-head]"); if (h) draw(h, head()); };
   const fv = () => el.querySelector("#fv");
-  await view(fv(), root, path, ctx, signal);
+  // The file's view as it's drawn now: Edit waits for one still being drawn (the one Cancel draws), so it can't land over an editor opened
+  // again meanwhile and take the words typed there (CodeRabbit on #5644).
+  let drawing = view(fv(), root, path, ctx, signal);
+  await drawing;
 
   // Edit: the file read fresh (its whole text and the version it's at), in a plain text box. Save sends it with that version; the
   // answers are machinefiles' own (saved; changed since, so nothing saved; may have been saved; folder doesn't take changes; gone).
   async function edit() {
+    await drawing; if (signal.aborted) return;
     const r = await ctx.api(filesUrl("read", root, path), { signal, fresh: true }); if (signal.aborted) return;
     if (!r || r.ok === false || typeof r.text !== "string" || r.truncated || !Number.isFinite(r.mtime)) { ed.note = (r?.ok === false && r.why) || FWORDS.cantEdit; redrawHead(); return; }
     // The file's own line endings are kept: a text box turns every CRLF into LF, so its text goes back with the file's CRLF. A file that
@@ -385,15 +389,17 @@ async function mainOf(el, route, ctx, signal, show, again) {
     ed.editing = true; ed.note = ""; redrawHead();
     // uncertain: a save that may have gone through (maybe_saved). Until the editor is opened again nothing writes from this box: not Save,
     // not Save mine over it, and a conflict read still on its way draws no button that could (CodeRabbit on #5644).
-    let base = /** @type {number} */ (r.mtime), busy = false, uncertain = false;
+    // closed: this editor was left (Cancel, or a save that closed it). A save's answer belongs to the editor that sent it: one that comes
+    // back after that, to an editor opened again since, changes nothing there (CodeRabbit on #5644).
+    let base = /** @type {number} */ (r.mtime), busy = false, uncertain = false, closed = false;
     const say = (/** @type {string} */ t) => { const s = fv()?.querySelector("[data-file-state]"); if (s) s.textContent = t; };
-    const stop = async (/** @type {string} */ note) => { ed.editing = false; ed.note = note; redrawHead(); await view(fv(), root, path, ctx, signal); };
+    const stop = async (/** @type {string} */ note) => { closed = true; ed.editing = false; ed.note = note; redrawHead(); drawing = view(fv(), root, path, ctx, signal); await drawing; };
     const put = async () => {
       if (busy || uncertain) return;
       const box = /** @type {HTMLTextAreaElement | null} */ (fv()?.querySelector("textarea[data-file-text]")), btn = /** @type {HTMLButtonElement | null} */ (fv()?.querySelector("[data-file-save]"));
       if (!box) return;
       busy = true; if (btn) btn.disabled = true; say(FWORDS.saving);
-      const a = await ctx.api("/api/studio/files/write", { method: "POST", body: { root, path, content: ends(box.value), baseMtime: base }, signal }); if (signal.aborted) return;
+      const a = await ctx.api("/api/studio/files/write", { method: "POST", body: { root, path, content: ends(box.value), baseMtime: base }, signal }); if (signal.aborted || closed) return;
       busy = false;
       if (a && a.ok !== false) { await stop(FWORDS.saved(there)); return; }
       // Not saved, or not known: the person's text stays in the box, and the server's own words say which. A save that may have gone
@@ -410,7 +416,7 @@ async function mainOf(el, route, ctx, signal, show, again) {
         // An earlier conflict's Save mine over it goes first, so nothing can write while this read is on its way; a new one comes only
         // with the whole current version.
         const before = fv()?.querySelector("[data-file-conflict]"); if (before) draw(before, nothing);
-        const now = await ctx.api(filesUrl("read", root, path), { signal, fresh: true }); if (signal.aborted || uncertain) return;
+        const now = await ctx.api(filesUrl("read", root, path), { signal, fresh: true }); if (signal.aborted || closed || uncertain) return;
         const slot = fv()?.querySelector("[data-file-conflict]");
         // What's there now came cut short (it grew past the read limit): never offered to be saved over, since that would replace a part
         // the person never saw. Said; their words stay in the box.

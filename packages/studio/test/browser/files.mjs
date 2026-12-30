@@ -181,9 +181,11 @@ window.harness.run = async () => {
     if (u === "/api/places/machines/") return wire(200, { machines: [{ id: "lab", name: "Lab box", reach: "ok" }] });
     if (u === "/api/places/machinefiles/lab/roots") return wire(200, { roots: [{ id: "m:lab:notes", name: "notes", ...(A.rootsWrites === undefined ? {} : { writes: A.rootsWrites }) }] });
     if (u.startsWith("/api/places/machinefiles/lab/tree")) return wire(404, { ok: false, why: "Not here." });
-    if (u.startsWith("/api/places/machinefiles/lab/read")) { if (A.readGate) await A.readGate; return wire(200, { text: A.text, truncated: !!A.cut, mtime: A.mtime }); }
+    // readGate holds the next read only (the one a check is about); reads after it answer at once.
+    if (u.startsWith("/api/places/machinefiles/lab/read")) { if (A.readGate) { const g = A.readGate; A.readGate = null; await g; } return wire(200, { text: A.text, truncated: !!A.cut, mtime: A.mtime }); }
     if (u === "/api/studio/files/write" && init?.method === "POST") {
       const b = JSON.parse(init.body); A.posts.push(b);
+      if (A.writeGate) await A.writeGate;
       if (A.mode === "maybe") return wire(503, { ok: false, code: "maybe_saved", why: "It may have been saved. Open the file again to check before saving again." });
       // The answer lost before the write is made: the fetch fails.
       if (A.mode === "lost") throw new TypeError("Failed to fetch");
@@ -323,6 +325,35 @@ window.harness.run = async () => {
   const shownAt = A.mtime, p4 = A.posts.length; pv.querySelector("[data-file-over]").click(); await until(() => /Saved on Lab box/.test(pv.textContent));
   check("…Save mine over it saves the person's words over the version shown", /Saved on Lab box/.test(pv.textContent) && A.text === "mine, then theirs\n" && A.versions === v0 + 1
     && A.posts.length === p4 + 1 && A.posts.at(-1)?.baseMtime === shownAt);
+  // Edit again right after Cancel, while Cancel's own view of the file is still being read: that view lands first, never over the editor
+  // opened again, so the words typed there stay (CodeRabbit on #5644).
+  { A.text = "first line\n";
+    pv = await openPaired(true); pv.querySelector("[data-file-edit]").click(); await until(() => pv.querySelector("textarea[data-file-text]"));
+    const oldBox = pv.querySelector("textarea[data-file-text]");
+    let releaseView = () => {}; A.readGate = new Promise((r) => { releaseView = r; });
+    pv.querySelector("[data-file-cancel]").click(); await until(() => pv.querySelector("[data-file-edit]"));
+    pv.querySelector("[data-file-edit]").click(); await wait(120);
+    releaseView();
+    if (await until(() => { const b = pv.querySelector("textarea[data-file-text]"); return b && b !== oldBox; })) type(pv, "typed in the editor opened again\n");
+    await wait(250);
+    check("Edit again before Cancel's view had landed: the editor opened again keeps the words typed there", pv.querySelector("textarea[data-file-text]")?.value === "typed in the editor opened again\n",
+      JSON.stringify(pv.querySelector("textarea[data-file-text]")?.value ?? "no editor")); }
+  // A save still on its way when the person cancels and opens the editor again: its answer (here "may have been saved") belongs to the
+  // editor that sent it, so the one opened since keeps its Save, its words and its own status (CodeRabbit on #5644).
+  A.text = "first line\n";
+  pv = await openPaired(true); pv.querySelector("[data-file-edit]").click(); await until(() => pv.querySelector("textarea[data-file-text]"));
+  let releaseWrite = () => {}; A.writeGate = new Promise((r) => { releaseWrite = r; });
+  type(pv, "mine, sent then left\n"); pv.querySelector("[data-file-save]").click(); await wait(60);
+  const leftBox = pv.querySelector("textarea[data-file-text]");
+  pv.querySelector("[data-file-cancel]").click(); await until(() => pv.querySelector("[data-file-edit]"));
+  pv.querySelector("[data-file-edit]").click(); await until(() => { const b = pv.querySelector("textarea[data-file-text]"); return b && b !== leftBox; });
+  type(pv, "mine, in the editor opened again\n");
+  const typedBefore = pv.querySelector("textarea[data-file-text]")?.value;
+  A.mode = "maybe"; releaseWrite(); A.writeGate = null; await wait(200); A.mode = "";
+  check("a save's answer after its editor was left: the editor opened again keeps its Save, its words and its status",
+    !pv.querySelector("[data-file-save]")?.disabled && pv.querySelector("textarea[data-file-text]")?.value === "mine, in the editor opened again\n"
+    && !/It may have been saved/.test(pv.textContent), `save ${pv.querySelector("[data-file-save]")?.disabled ? "OFF" : "on"} · before ${JSON.stringify(typedBefore)} after ${JSON.stringify(pv.querySelector("textarea[data-file-text]")?.value)}`);
+  A.text = "first line\n";
   // A second conflict: the earlier Save mine over it goes as the new read starts, so it can't write while that read is on its way; a new
   // one comes only with the whole current version (CodeRabbit on #5644).
   A.text = "first line\n";
