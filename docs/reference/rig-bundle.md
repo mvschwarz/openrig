@@ -332,7 +332,7 @@ installed straight from a GitHub link carries no project, and carries a context 
 
 The create command:
 1. Validates the rig spec, and refuses a spec that differs from the running rig of the same name (see `--allow-drift`)
-2. Collects the culture file, docs files, and rig-, pod- and member-level startup files
+2. Collects the culture file, docs files, rig-, pod- and member-level startup files, and each member's `agent_file`, `append_system_prompt_file` and `plugin_dirs` folders
 3. Resolves all `agent_ref` paths and their imports, vendors the agent specs and their resources, and rewrites the refs to bundle-relative `local:` paths
 4. Adds the author's `bundle.yaml` contents (preconditions, skills, plugins, workflow specs, context packs, agent images), the carried packs and project, and the configuration and assembler stamps
 5. Computes per-file integrity hashes, refusing sensitive paths (such as `.env`, `*.pem`, `*.key`, `*.p12`, `credentials.*` and `tokens.*`), and writes the manifest (`bundle.yaml`)
@@ -399,7 +399,7 @@ rig bundle install <bundle-path-or-github-link> [--plan] [--yes] [--target <root
 | Flag | Required | Default | Description |
 |------|----------|---------|-------------|
 | `<bundle-path-or-github-link>` | yes | — | Path to the `.rigbundle` file, or a GitHub folder link. |
-| `--plan` | no | `false` | Preview without installing or launching. Not side-effect free: it records a bootstrap run and runs the preflight, which for a pod-aware bundle runs `pi --version` or `omp --version` for Pi or OMP seats and `codex -p <profile> mcp list` for a Codex seat that names a `codex_config_profile`. It writes nothing to the target. |
+| `--plan` | no | `false` | Preview without installing or launching. Not side-effect free: it records a bootstrap run and runs the preflight, which for a pod-aware bundle runs `pi --version` or `omp --version` for Pi or OMP seats, `codex -p <profile> mcp list` for a Codex seat that names a `codex_config_profile`, and, for each Codex seat, a login-shell lookup (`$SHELL -lc 'command -v rig'`) that only warns. It writes nothing to the target. |
 | `--yes` | no | `false` | Auto-approve trusted actions during apply mode. |
 | `--target <root>` | yes in apply mode, for an archive path | the current directory for a link | Directory the bundle is installed into and launched from. Required for an archive path unless `--plan` is used. |
 | `--cwd <dir>` | no | — | Working directory for every launched member, for this install only (for example, the repository the rig works on). Does not change the install target. |
@@ -507,20 +507,23 @@ registered root, while restore retains the saved resolved cwd.
 rig up <bundle-path-or-github-link> [--target <root>] [--cwd <dir>] [--plan] [--yes] [--preset <name>] [--seat <pod.member=runtime>]... [--non-interruptive | --no-non-interruptive] [--host <id>] [--json]
 ```
 
-`rig up` auto-detects `.rigbundle` files and GitHub folder links and prints the behaviour view before it acts. The two
-take different routes:
-- **A GitHub link** builds the archive and installs it through the `rig bundle install` path, with its compatibility
-  and rig-name checks and the install audit.
-- **A local `.rigbundle` path** goes through the bundle bootstrap path directly. It skips the compatibility check,
-  isn't recorded in the install audit (so `rig bundle history` doesn't list it), and doesn't print the routing summary.
-  For a pod-aware archive, a running team with the same name is still refused before target files are written, and a
-  stopped one is replaced as described under "Install a bundle". A legacy (schema 1) archive runs its approved install
-  steps before its rig-name check, which then refuses a running team and fails preflight for a stopped one; it also
-  gets no post-install routing this way. To get the checks and the audit for a local archive, use `rig bundle install`
-  or `rig bootstrap`.
+`rig up` auto-detects `.rigbundle` files and GitHub folder links and prints the behaviour view before it acts. Every
+door that launches an archive runs the same install checks before it writes or launches anything: a local path, a GitHub
+link, `rig up --host`, the MCP tool `rig_up`, `rig bundle install` and `rig bootstrap`. They are the manifest's safety
+check, the compatibility check (the bundle's minimum daemon and CLI versions) and the refusal of a running team with the
+rig's name. Each launch is recorded in the install audit (`rig bundle history`), and `rig up` prints the routing summary.
+A bundle whose minimum version is newer than yours is handled by the route a command takes:
+- `rig bundle install`, `rig bootstrap <archive>` and `rig up <GitHub link>` go through the install route, which stops.
+  `--skip-version-check` overrides the stop.
+- `rig up <local archive>`, `rig up --host`, the MCP tool `rig_up`, and the HTTP routes `POST /api/up` and
+  `POST /api/bootstrap/apply` warn and launch. The warning names both versions. `rig up --skip-version-check` (and
+  `rig_up`'s `skipVersionCheck`) skips the check.
 
-`rig bootstrap <bundle-path>` also accepts archives and uses the ordinary bundle
-install path, including compatibility checks and the install audit. Use `--plan`
+To override the name check (`--force`), use `rig bundle install`.
+A stopped team with the same name is replaced as described under "Install a bundle".
+
+`rig bootstrap <bundle-path>` also accepts archives and uses the same bundle
+install path. Use `--plan`
 to preview, or `--target <root>` to choose the persistent install directory. Its
 default target is the caller's current directory; `--cwd` only changes the agents'
 working directory. YAML files and library spec names keep the spec bootstrap path.
@@ -541,8 +544,9 @@ rig bundle history [--rig <name>] [--since <iso>] [--json]
 
 Lists the install audit records in `bundle-audit.jsonl` in the OpenRig home (default `~/.openrig`): when, the outcome,
 the rig and the bundle path.
-`--rig` filters by target rig name and `--since` by install time. Installs through `rig bundle install`,
-`rig bootstrap <archive>` and `rig up <link>` are recorded; `rig up <local archive>` isn't.
+`--rig` filters by target rig name and `--since` by install time. Every door that installs or launches an archive is
+recorded: `rig bundle install`, `rig bootstrap <archive>`, `rig up` with a link or a local archive, the MCP tool `rig_up`,
+and `POST /api/bootstrap/apply`. A `rig up --host` launch is recorded in the history of the machine it launched on.
 
 ---
 
@@ -558,6 +562,7 @@ steps 5-7:
    - Docs files (if `docs` array is set) — **required: missing docs fail assembly**
    - Rig-level startup files
    - Pod-level and member-level startup files
+   - Each member's `agent_file`, `append_system_prompt_file` and `plugin_dirs` folders, at their spec-relative paths — **required: a missing one fails assembly**
 3. **For each member's `agent_ref`:**
    - Resolve the ref to an agent spec directory
    - Copy the agent spec and all its resources (skills, guidance, hooks, startup, runtime resources)
@@ -613,7 +618,7 @@ The manifest validator doesn't check `integrity`; unpack does (below).
 1. Rig spec must validate
 2. All `agent_ref` paths must resolve to valid agent specs
 3. All declared `docs` files must exist on disk (missing docs fail assembly)
-4. Culture file and startup files are collected best-effort (missing = skipped)
+4. Culture file and startup files are collected best-effort (missing = skipped); a member's declared `agent_file`, `append_system_prompt_file` or `plugin_dirs` folder that is missing fails assembly
 5. A declared skill that's missing or unreadable is a warning, written into the manifest's provenance notes; it
    doesn't stop the build
 6. Sensitive paths ("Sensitive paths detected in bundle") and content that can't be shipped publicly ("Public artifact

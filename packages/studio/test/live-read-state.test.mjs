@@ -127,9 +127,9 @@ test("Live's header: the open snapshot is read fresh, and a failed or partial on
     assert.ok(calls.some(([p, fresh]) => p === "/api/live/open" && fresh), "the snapshot is read fresh, never the page cache's last answer");
   }
   const cut = await run({ events: OPEN_ONE.events.slice(0, 1), more: true });
-  assert.match(cut.h, /At least 2 open\./, "a snapshot cut short is a floor, not a count");
+  assert.match(cut.h, /At least 2 open\b/, "a snapshot cut short is a floor, not a count");
   const whole = await run({ events: OPEN_ONE.events.slice(0, 1) });
-  assert.match(whole.h, /(?<!least )2 open\./, "a whole snapshot plus its history: exactly 2 (the control)"); assert.doesNotMatch(whole.h, /At least/);
+  assert.match(whole.h, /(?<!least )2 open\b/, "a whole snapshot plus its history: exactly 2 (the control)"); assert.doesNotMatch(whole.h, /At least/);
 });
 
 test("the seen point keeps where the person left off across a restart, when the data folder didn't exist yet (a bearer, the network off)", async (t) => {
@@ -171,7 +171,7 @@ test("'At least' is a floor only once the log since the snapshot was read throug
   };
   const owed = await run(true);
   assert.doesNotMatch(owed, /\b\d+ open\b/, "history not read through: no count at all"); assert.match(owed, /hasn't read all the open requests yet, so it can't say how many are open/);
-  assert.match(await run(false), /At least 2 open\./, "read through: every counted request has its whole story, so it's a floor");
+  assert.match(await run(false), /At least 2 open\b/, "read through: every counted request has its whole story, so it's a floor");
 });
 
 test("a denied request reads Denied in the drawer, never Done", () => {

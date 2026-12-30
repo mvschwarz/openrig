@@ -10,8 +10,11 @@ Clients that present a specific seat can save its later-launch settings using it
 | Permission policy | `POST /api/seat/set-policy/node/:nodeId` |
 | Model | `POST /api/seat/set-model/node/:nodeId` |
 | Effort | `POST /api/seat/set-effort/node/:nodeId` |
+| Launch wrapper | `POST /api/seat/set-launch-wrapper/node/:nodeId` |
+| Status line throttle | `POST /api/seat/set-statusline-throttle/node/:nodeId` |
+| Launch environment | `POST /api/seat/set-env/node/:nodeId` |
 
-The POST bodies and responses follow the corresponding name-addressed routes. A successful save's `seat.nodeId` and `seat.rigId` identify the node actually updated. The exact status response adds `node_id`, `contract: "seat-node.v1"`, and `supported_actions` listing the four setters. Existing name status responses retain their shape.
+The POST bodies and responses follow the corresponding name-addressed routes. A successful save's `seat.nodeId` and `seat.rigId` identify the node actually updated. The exact status response adds `node_id`, `contract: "seat-node.v1"`, and `supported_actions` listing four of them (`set-permissions`, `set-policy`, `set-model`, `set-effort`). Existing name status responses retain their shape.
 
 An unknown, deleted, or archived node returns `seat_not_found` (HTTP 404) at node resolution. After awaited validation of a native Claude permission mode or Codex profile returns, the exact node-ID path checks availability again before saving; an unavailable node then returns `seat_not_found` without a setting or audit write. Existing native validation may refuse a changed target before this check: for example, Claude's managed context guard can report `permission_selection_refused` during preparation. The daemon never resolves a node ID through a reusable seat name. Setting writes have no general session precondition; a changed occupant on the same available node can receive a later save.
 

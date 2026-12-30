@@ -88,11 +88,18 @@ approval. So keep commands plain:
 ## A person's goal becomes a mission
 
 When a person's goal is real continuing work, it is recorded in their project as a mission and slice with `rig scope`,
-following the packaged `mission-slice-sop` skill: `## Intent`, `## Mini-requirements` and `## Proof contract` in plain
-words. Look for an existing mission first (`rig scope mission ls`), so new work joins its history. Queue rows for the
+following the packaged `mission-slice-sop` skill: `## Intent`, then `## Requirements` (numbered `R1.` promises,
+each with its `Observable:` check), `## Out of scope` and `## Plan basis`, in plain words; PROOF.md gets a `## R<n>` section
+with its `Verdict:` per promise as it's proven, so Studio's Work can count it. Look for an existing mission first (`rig scope mission ls`), so new work joins its history. Queue rows for the
 work carry `project:`, `mission:` and `slice:` tags, so Studio's Work shows who is on it. The records live in the
 project, not the kernel. The light default is one mission and one slice, then the work, with no workflow or review
 ceremony the work doesn't call for.
+
+## A person's decisions stand
+
+When a person answers a question in Studio's Needs you, Studio can keep the answer as a decision (Work › Decisions). Before
+you act on work or ask the person anything, read what's already decided for it with the packaged `decisions` skill, follow
+it rather than ask again, and cite the decision you act on. A new question goes to them as a queue ask, never only in a pane.
 
 ## What the kernel is NOT
 

@@ -1,6 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { attentionLines, checkKernelAttention, checkSeatAttention, kernelSignInConfirmed, withKernelSignInRecovery, withoutContinueAdvice }
   from "../src/seat-attention.js";
+import { claudeResumeSignInMessage } from "../../daemon/src/domain/native-resume-probe.js";
 
 type Reply = { status: number; data: unknown } | Error;
 function client(routes: Record<string, Reply>) {
@@ -452,4 +453,63 @@ it("#5275: a check whose caller passed no sign-in reads the kernel's itself, so 
   const { get: once, client: kernel } = client(routes({ status: 200, data: { kernel_state: "partial_ready", agents } }));
   expect((await checkKernelAttention(kernel)).attention[0]!.reason).toBe(STARTUP_SIGN_IN_FAILED);
   expect(once.mock.calls.filter(([url]) => url === "/api/kernel/status")).toHaveLength(1);
+});
+
+// #5275: after a reboot, the kernel's restore resumes each Claude seat's conversation in a new terminal. A seat whose resumed
+// conversation's latest reply is Claude's login refusal records the error below (as a restored kernel served it), which says to run
+// /login in the seat. While the kernel's sign-in is unconfirmed, that seat gets the first boot's recovery, the fresh launch, instead.
+// The error is the daemon's own message, so a change to its wording shows here.
+const RESUMED_REFUSAL = `Harness launch requires attention: ${claudeResumeSignInMessage({ loginRefusal: { message: "Not logged in · Please run /login", row: "response" } })}`;
+const REFUSAL = "The resumed Claude conversation's latest reply is Claude's login refusal (\"Not logged in · Please run /login\")";
+const restored = (name: string, over: Record<string, unknown> = {}) => ({ canonicalSessionName: name, rigName: "kernel", runtime: "claude-code",
+  needsAttention: true, startupStatus: "attention_required", latestError: RESUMED_REFUSAL, finishedTurnAt: null,
+  agentActivity: { state: "unknown", reason: "session_start_observed", evidenceSource: "runtime_hook", rawEvent: "SessionStart", stale: false }, ...over });
+const restoredKernel = (data: Record<string, unknown>, nodes: unknown[]) => ({
+  "/api/kernel/status": { status: 200, data: { kernel_state: "partial_ready", existing_restore: "finished", agents: [
+    { session_name: "queue-worker@kernel", runtime: "claude-code", startup_status: "attention_required" },
+    { session_name: "advisor-lead@kernel", runtime: "claude-code", startup_status: "attention_required" },
+    { session_name: "operator-human@kernel", runtime: "terminal", startup_status: "ready" } ], ...data } },
+  "/api/ps": { status: 200, data: [{ rigId: "k1", rigName: "kernel" }] },
+  "/api/rigs/k1/nodes": { status: 200, data: nodes },
+});
+
+it("#5275: a restored seat whose resumed conversation ends in Claude's login refusal gets the fresh launch, not /login in the seat", async () => {
+  const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
+  // A seat that answered a turn since its resume: the refusal is old, so it keeps its recorded error and gets no fresh launch.
+  const answered = restored("advisor-lead@kernel", { finishedTurnAt: "2026-12-24T10:20:00Z" });
+  const { client: c } = client(restoredKernel({ sign_in_unconfirmed: note }, [restored("queue-worker@kernel"), answered]));
+  const check = await checkKernelAttention(c);
+  expect(check.attention).toEqual([
+    { seat: "queue-worker@kernel", reason: REFUSAL, waitingOnPerson: false },
+    { seat: "advisor-lead@kernel", reason: RESUMED_REFUSAL, waitingOnPerson: false },
+  ]);
+  expect(check.signIn?.signedOut).toEqual(["queue-worker@kernel"]);
+  const lines = attentionLines(check, "pane");
+  expect(lines.filter(line => line.includes("rig seat launch"))).toEqual(['  rig seat launch queue-worker@kernel --fresh --stop --reason "Claude sign-in"']);
+  expect(lines[0]).toBe(`queue-worker@kernel needs attention: ${REFUSAL}. Look at it with: rig capture queue-worker@kernel`);
+  expect(lines).toContain("Claude sign-in failed for queue-worker@kernel. Once Claude's login is in place (a stored login, or CLAUDE_CODE_OAUTH_TOKEN exported in your shell's startup files), start it again in a new terminal. A token exported in your shell's startup files never reaches the old terminal, which rig seat continue, rig seat restart and a daemon restart keep.");
+
+  // A kernel whose sign-in was confirmed: the seat keeps its recorded error and its /login step, and nothing is offered.
+  const { client: confirmed } = client(restoredKernel({}, [restored("queue-worker@kernel")]));
+  const kept = await checkKernelAttention(confirmed);
+  expect(kept.attention).toEqual([{ seat: "queue-worker@kernel", reason: RESUMED_REFUSAL, waitingOnPerson: false }]);
+  expect(attentionLines(kept, "pane").join("\n")).not.toContain("rig seat launch");
+});
+
+it("#5275: rig ps shows a restored seat's login refusal with the fresh launch while the kernel's sign-in is unconfirmed, and as recorded otherwise", async () => {
+  const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
+  const worker = restored("queue-worker@kernel");
+  const { client: c } = client(restoredKernel({ sign_in_unconfirmed: note }, []));
+  const shown = await withKernelSignInRecovery(c, [worker] as never);
+  expect([...shown.signedOut]).toEqual(["queue-worker@kernel"]);
+  expect(shown.nodes[0]!.latestError).toBe(`${REFUSAL}. Claude sign-in failed for queue-worker@kernel. `
+    + "Once Claude's login is in place (a stored login, or CLAUDE_CODE_OAUTH_TOKEN exported in your shell's startup files), start it again "
+    + "in a new terminal. A token exported in your shell's startup files never reaches the old terminal, which rig seat continue, rig seat restart and a daemon restart keep. "
+    + 'Start it with: rig seat launch queue-worker@kernel --fresh --stop --reason "Claude sign-in"');
+  expect(shown.nodes[0]!.latestError).not.toContain("run /login there");
+
+  const { client: confirmed } = client(restoredKernel({}, []));
+  const kept = await withKernelSignInRecovery(confirmed, [worker] as never);
+  expect(kept.nodes[0]).toBe(worker);
+  expect(kept.signedOut.size).toBe(0);
 });
