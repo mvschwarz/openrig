@@ -328,7 +328,7 @@ function missionLevel(el, r, d, plan, ctx, signal, planQ) {
     // Rows, Board (today's step board, the default), Diagram (only with recorded steps) or Agents, in the board's place; Live's slices
     // table is the feed (Calm keeps today's).
     shown.lwUnder = true;   // the sentence and the time bar go under the mission's title
-    shown.lwVisual = v === "rows" ? rowsTpl({ missions: one, services: [], requests: o.requests, project: r.project ?? "", r, ctx, now: o.now })
+    shown.lwVisual = v === "rows" ? rowsTpl({ missions: one, services: [], requests: o.requests, project: r.project ?? "", r, ctx, now: o.now, unfiled: false })
       : v === "diagram" ? diagramTpl({ missions: one, requests: o.requests, project: r.project ?? "", ctx, now: o.now, r })
       : v === "agents" ? agentsTpl({ requests: o.requests, r, ctx, now: o.now, scope: new Set(names), missions: one }) : null;
     // Live: the slices table is the feed, beside the page on a wide window (live-work.css's one width), after it on a narrow one.
@@ -455,10 +455,10 @@ function projectMissionsHtml(plan, project, ctx, lw = /** @type {any} */ (null))
   // The project's work: Rows (the default), Board or Diagram, then its slices table, the live feed (five, then Show all).
   const v = lw ? shownView(lw.r, lw.views ?? viewsOf(lw.r)) : "rows", readable = (/** @type {any[]} */ ms) => ms.filter((m) => m.ok !== false);
   if (lw) setPlaces(readable(missions), project);
-  const visual = (/** @type {any[]} */ ms) => (v === "board" ? boardTpl({ missions: readable(ms), requests: lw.requests, project, r: lw.r, ctx, now: lw.now, all: lw.all, end: lw.end })
+  const visual = (/** @type {any[]} */ ms) => (v === "board" ? boardTpl({ missions: readable(ms), requests: lw.requests, project, r: lw.r, ctx, now: lw.now, all: lw.all, end: lw.end, everyMission: plan.missions })
     : v === "diagram" ? diagramTpl({ missions: readable(ms), requests: lw.requests, project, ctx, now: lw.now, r: lw.r })
     : v === "agents" ? agentsTpl({ requests: lw.requests, r: lw.r, ctx, now: lw.now, scope: new Set(readable(ms).flatMap((m) => [m.id, m.recordedId].filter(Boolean).map(String))), missions: readable(ms) })
-    : rowsTpl({ missions: readable(ms), services: [], requests: lw.requests, project, r: lw.r, ctx, now: lw.now }));
+    : rowsTpl({ missions: readable(ms), services: [], requests: lw.requests, project, r: lw.r, ctx, now: lw.now, everyMission: plan.missions }));
   const feed = (/** @type {any[]} */ ms) => html`<h3 class="h3s">${lw.live ? LW_WORDS.latest : "Slices"}</h3>${feedTpl({ rows: feedRows(readable(ms), project), latest: latestOf(lw.steps, lw.now), live: lw.live, ctx, project, cap: 5, key: lw.key, within: readable(ms),
     now: lw.now, more: lw.more?.(), onMore: lw.onMore, many: ms.length > 1, r: lw.r })}`;
   // Live: the feed goes beside the whole page (drawList); Calm: it follows the work here.

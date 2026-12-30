@@ -36,7 +36,7 @@
 .lw-mk{position:absolute;top:2px;left:calc(var(--c,0)*20%);width:20%;min-height:20px;display:flex;align-items:center;padding:2px 6px;border-radius:6px;background:var(--or-panel);box-shadow:inset 0 0 0 1px var(--or-line);transition:left .9s cubic-bezier(.35,.05,.15,1)}
 .lw-full .lw-mk{left:0;width:100%;background:none;box-shadow:none;padding:0}
 .lw-who{position:absolute;top:4px;left:calc((var(--c,0) + 1)*20% + 6px);max-width:calc((4 - var(--c,0))*20% - 8px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;transition:left .9s cubic-bezier(.35,.0,.25,1)}
-.lw-svh{margin:16px 0 4px}.lw-unf{margin-top:8px;padding-top:8px;border-top:1px dashed var(--or-line)}
+.lw-svh{margin:16px 0 4px}.lw-unf{margin-top:8px;padding-top:8px;border-top:1px dashed var(--or-line)}.lw-unf-line{margin:2px 0 0}
 /* the Diagram: agents under the step they do */
 .lw-dg{max-width:1040px}.lw-dg .lw-cols{display:block}
 .lw-dgc{align-items:start;margin-top:8px}.lw-dcol{display:grid;gap:8px;align-content:start}

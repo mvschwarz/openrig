@@ -486,3 +486,53 @@ test("the Diagram's own grouping keeps two holders with one short name apart: a 
   const one = toHtml(diagramTpl({ missions: [{ id: "m", title: "M", slices: [{ key: "a", title: "A", run: own("dev-build@alpha") }] }], requests: new Map(), ctx }));
   assert.match(one, /data-lw-agent="dev-build"/);
 });
+
+test("the unfiled row carries one muted line: a choice to show, not an error", () => {
+  const q = { id: "qitem-u1", st: "waiting", since: Date.now() - 60_000, summary: "A one-off ask" };
+  const line = /<p class="sub lw-unf-line" data-lw-unfiled-line>Requests no one put in a mission\. That's fine for one-off asks\.<\/p>/;
+  const rows = toHtml(rowsTpl({ missions: [], services: [], requests: new Map([[q.id, q]]), project: null, r: {}, ctx }));
+  assert.match(rows, /Not in a mission or service/); assert.match(rows, line);
+  assert.doesNotMatch(rows, /warn|lw-red|danger/, "no warning colour");
+  const wall = toHtml(workspaceTpl({ groups: [], requests: new Map([[q.id, q]]), r: {}, ctx }));
+  assert.match(wall, line);
+  assert.doesNotMatch(toHtml(rowsTpl({ missions: [], services: [], requests: new Map(), project: null, r: {}, ctx })), /data-lw-unfiled-line/, "no unfiled requests: no line");
+});
+
+test("Rows' unfiled row holds only requests outside every mission and service the project has; a mission page draws none", () => {
+  const filed = { id: "qitem-s1", st: "waiting", since: Date.now() - 60_000, summary: "Help desk ask", mission: "help-desk", project: "p" };
+  const other = { id: "qitem-m1", st: "claimed", since: Date.now() - 60_000, summary: "Release work", mission: "launch", project: "p" };
+  const requests = new Map([[filed.id, filed], [other.id, other]]);
+  const site = { id: "site", title: "New website", slices: [] };
+  const every = [site, { id: "help-desk", workshape: "service" }, { id: "launch", shape: { shape: "release" } }];
+  // The project page draws its other missions, and knows every one: a service's or a release's request isn't "in no mission".
+  const page = toHtml(rowsTpl({ missions: [site], services: [], requests, project: "p", r: {}, ctx, everyMission: every }));
+  assert.doesNotMatch(page, /Not in a mission or service|data-lw-unfiled-line/);
+  // Without the whole list (before), the same requests read as unfiled.
+  assert.match(toHtml(rowsTpl({ missions: [site], services: [], requests, project: "p", r: {}, ctx })), /data-lw-unfiled-line/);
+  // A mission page is about its mission: no unfiled row, even with a request truly in none.
+  const loose = { id: "qitem-u2", st: "waiting", since: Date.now() - 60_000, summary: "One-off", project: "p" };
+  assert.doesNotMatch(toHtml(rowsTpl({ missions: [site], services: [], requests: new Map([[loose.id, loose]]), project: "p", r: {}, ctx, unfiled: false })), /Not in a mission or service/);
+  // A request truly in none still shows, with its line, on the project page.
+  assert.match(toHtml(rowsTpl({ missions: [site], services: [], requests: new Map([[loose.id, loose]]), project: "p", r: {}, ctx, everyMission: every })), /data-lw-unfiled-line/);
+});
+
+test("Board's folded view (five or more missions) counts a request as unfiled only outside every mission and service the project has", () => {
+  const now = Date.now();
+  const filed = { id: "qitem-s2", st: "waiting", since: now - 60_000, summary: "Help desk ask", mission: "help-desk", project: "p" };
+  const other = { id: "qitem-m2", st: "claimed", since: now - 60_000, summary: "Release work", mission: "launch", project: "p" };
+  const old = { id: "qitem-c2", st: "waiting", since: now - 60_000, summary: "Left in a closed mission", mission: "spring", project: "p" };
+  // Another project's request: the machine's open list carries every project's, and a project page counts only its own (as Rows does).
+  const theirs = { id: "qitem-x2", st: "waiting", since: now - 60_000, summary: "Their work", mission: "elsewhere", project: "other" };
+  const requests = new Map([[filed.id, filed], [other.id, other], [old.id, old], [theirs.id, theirs]]);
+  const drawn = ["a", "b", "c", "d", "e"].map((id) => ({ id, title: `Mission ${id}`, slices: [] }));
+  const every = [...drawn, { id: "help-desk", workshape: "service" }, { id: "launch", shape: { shape: "release" } }, { id: "spring", ended: true }];
+  const board = (o) => toHtml(boardTpl({ missions: drawn, requests, project: "p", r: {}, ctx, now, ...o }));
+  assert.match(board({}), /lw-wsv/, "five missions: the workspace's compact lines");
+  // Before: the fold knew only the drawn missions, so a service's, a release's and a closed mission's requests read as in no mission.
+  assert.match(board({}), /Not in a mission or service/);
+  // With the whole list, as the project page passes it (plan.missions), none of them is unfiled, and another project's request isn't either.
+  assert.doesNotMatch(board({ everyMission: every }), /Not in a mission or service|data-lw-unfiled-line/);
+  // A request truly in none still shows, with its line.
+  const loose = { id: "qitem-u3", st: "waiting", since: now - 60_000, summary: "One-off", project: "p" };
+  assert.match(toHtml(boardTpl({ missions: drawn, requests: new Map([...requests, [loose.id, loose]]), project: "p", r: {}, ctx, now, everyMission: every })), /data-lw-unfiled-line/);
+});

@@ -38,6 +38,8 @@ export const LW_WORDS = Object.freeze({
   steps: [["planned", "Planned"], ["building", "Building"], ["review", "In review"], ["qa", "In QA"], ["proven", "Proven"]],
   heads: ["Planned", "Building", "Review", "QA", "Proven"],   // over narrow columns; the full word is the title
   notInSlice: "Not in a slice", noSlice: "No slice", unfiled: "Not in a mission or service",
+  // The unfiled row's one muted line: a choice to show, not an error (plain styling, no warning colour).
+  unfiledLine: "Requests no one put in a mission. That's fine for one-off asks.",
   quiet: (/** @type {number} */ n) => `${n} quiet mission${n === 1 ? "" : "s"}, nothing in the last day`,
   // A past moment: slices the log can't place (nothing in it yet, a step it doesn't record, a close it didn't see) aren't placed, and the page says how many.
   notYet: (/** @type {number} */ n) => `Where ${n === 1 ? "1 slice" : `${n} slices`} stood at this moment isn't recorded, so ${n === 1 ? "it isn't" : "they aren't"} placed.`, more: (/** @type {number} */ n) => `and ${n} more`, onHold: "On hold", noOne: "No one on it", nobody: "No one", notStarted: "Not started", done: "Done",
@@ -279,15 +281,18 @@ export const stepIndex = (step) => Math.max(0, STEP_KEYS.indexOf(step));
 
 /**
  * Rows (a project's main view): one line for each slice, across the five steps, under its mission; its requests as pieces at its step.
- * Services follow as standing lines, then "Not in a mission or service". @param {{ missions: any[], services: any[], requests: Map<string, any>,
- * project: string, r: any, ctx: any, now?: number }} p
+ * Services follow as standing lines, then "Not in a mission or service": only requests outside every mission and service the project has, so
+ * everyMission names them all (releases, services and closed ones included, drawn or not); a page about one mission draws no such row
+ * (unfiled: false). @param {{ missions: any[], services: any[], requests: Map<string, any>, project: string, r: any, ctx: any, now?: number,
+ * everyMission?: any[], unfiled?: boolean }} p
  */
-export function rowsTpl({ missions, services, requests, project, r, ctx, now = Date.now() }) {
+export function rowsTpl({ missions, services, requests, project, r, ctx, now = Date.now(), everyMission = [], unfiled = true }) {
   const keep = isLive(r) ? { live: true } : {};
-  const named = levelNames(missions), ms = missions.map((m) => missionModel(m, named)), known = new Set([...ms.flatMap((m) => m.names), ...services.flatMap((s) => [s.id, s.recordedId].filter(Boolean).map(String))]);
+  const named = levelNames(missions), ms = missions.map((m) => missionModel(m, named)), known = new Set([...ms.flatMap((m) => m.names), ...services.flatMap((s) => [s.id, s.recordedId].filter(Boolean).map(String)),
+    ...everyMission.flatMap((/** @type {any} */ m) => [m?.id, m?.recordedId, m?.key].filter(Boolean).map(String))]);
   // A project with more than four missions folds each one's proven and not-started slices into one line, so what's moving reads first.
   const big = ms.length > FOLD_MISSIONS, moving = (/** @type {any} */ s) => s.step !== "proven" && s.step !== "planned";
-  const loose = [...requests.values()].filter((q) => inProject(q, project)).filter((q) => !inMissions(q, known)).filter((q) => q.st !== "done");
+  const loose = unfiled ? [...requests.values()].filter((q) => inProject(q, project)).filter((q) => !inMissions(q, known)).filter((q) => q.st !== "done") : [];
   const row = (/** @type {any} */ m, /** @type {any} */ s) => html`<div class="lw-row" data-lw-slice=${`${m.id}/${s.key}`} style=${`--c:${stepIndex(s.step)}`}>
     <a class="lw-n lnk" href=${ctx.href({ work: { ...r }, peek: { kind: SLICE_PEEK, ref: sliceRef(m.id, s.key, project) } })}>${s.title}</a>
     <span class="lw-tr"><span class="lw-trail"></span><span class="lw-mk">${piecesTpl(piecesOf(requests, { mission: m.names, slice: s.names, project }), { now })}</span>${
@@ -303,7 +308,7 @@ export function rowsTpl({ missions, services, requests, project, r, ctx, now = D
     ${services.length ? html`<h3 class="lab lw-svh">${LW_WORDS.services}</h3>${repeat(services, (v) => v.id, (v) => html`<div class="lw-row lw-svc" data-lw-svc=${v.id}>
       <a class="lw-n lnk" href=${ctx.href({ work: { mission: v.id, ...(project ? { project } : {}) } })}>${v.title ?? v.id}</a>
       <span class="lw-tr lw-full"><span class="lw-mk">${piecesTpl([...requests.values()].filter((q) => inProject(q, project)).filter((q) => inMissions(q, new Set([v.id, v.recordedId].filter(Boolean).map(String))) && q.st !== "done"), { now })}</span></span></div>`)}` : nothing}
-    ${loose.length ? html`<div class="lw-row lw-unf"><a class="lw-n lnk" href=${ctx.href({ work: { view: "not-in-a-slice" } })}>${LW_WORDS.unfiled}</a><span class="lw-tr lw-full"><span class="lw-mk">${piecesTpl(loose, { now })}</span></span></div>` : nothing}${notYetTpl(missions)}</section>`;
+    ${loose.length ? html`<div class="lw-row lw-unf"><a class="lw-n lnk" href=${ctx.href({ work: { view: "not-in-a-slice" } })}>${LW_WORDS.unfiled}</a><span class="lw-tr lw-full"><span class="lw-mk">${piecesTpl(loose, { now })}</span></span></div>` : nothing}${loose.length ? html`<p class="sub lw-unf-line" data-lw-unfiled-line>${LW_WORDS.unfiledLine}</p>` : nothing}${notYetTpl(missions)}</section>`;
 }
 
 /**
@@ -344,11 +349,18 @@ export function diagramTpl({ missions, requests, project = "", ctx, now = Date.n
 
 /**
  * Board (a project's): each mission a row of five step columns, its slices as small cards carrying their requests as pieces. A mission's own
- * page has today's step board (plan.mjs executionHtml) instead. @param {{ missions: any[], requests: Map<string, any>, project?: string, r: any, ctx: any, now?: number, all?: Map<string, any>, end?: number }} p
+ * page has today's step board (plan.mjs executionHtml) instead. everyMission names all the project's missions (releases, services and closed
+ * ones included, drawn or not), as for Rows, so the folded view's "Not in a mission or service" holds only requests truly in none.
+ * @param {{ missions: any[], requests: Map<string, any>, project?: string, r: any, ctx: any, now?: number, all?: Map<string, any>, end?: number, everyMission?: any[] }} p
  */
-export function boardTpl({ missions, requests, project = "", r, ctx, now = Date.now(), all = requests, end = now }) {
+export function boardTpl({ missions, requests, project = "", r, ctx, now = Date.now(), all = requests, end = now, everyMission = [] }) {
   // More than four missions: the workspace's compact lines (a block per slice on the five steps), not a card per slice.
-  if (missions.length > FOLD_MISSIONS) return workspaceTpl({ groups: [{ project, title: "", missions, services: [] }], requests, r, ctx, now, all, end });
+  // The fold counts only this project's requests, as Rows does (inProject): the machine's open list carries every project's. all stays paired with
+  // them in the calm view, where workspaceTpl tells calm from replay by all === requests.
+  if (missions.length > FOLD_MISSIONS) {
+    const mine = project ? new Map([...requests].filter(([, q]) => inProject(q, project))) : requests;
+    return workspaceTpl({ groups: [{ project, title: "", missions, services: [], everyMission }], requests: mine, r, ctx, now, all: all === requests ? mine : all, end });
+  }
   const keep = isLive(r) ? { live: true } : {};
   const named = levelNames(missions), ms = missions.map((m) => missionModel(m, named));
   return html`<section class="lw-bd">${legendTpl()}<div class="lw-cols" aria-hidden="true"><span></span><span class="lw-five">${headsTpl()}</span><span></span></div>
@@ -361,7 +373,8 @@ export function boardTpl({ missions, requests, project = "", r, ctx, now = Date.
  * The workspace (the sidebar's top row): everything at once. Each project a tile; each mission a line; each slice a block standing in its step;
  * the dots inside a block are its open requests (being worked on, waiting; a long wait warns). Services are lines of dots, work in no mission
  * or service one line. Built to stay smooth at a few hundred slices: one block per slice, a dot per open request, no per-request layout.
- * @param {{ groups: { project: string, title: string, missions: any[], services: any[] }[], requests: Map<string, any>, r: any, ctx: any, now?: number, all?: Map<string, any>, end?: number }} p
+ * A group's everyMission (the Board's fold) adds missions it knows but doesn't draw, so their requests aren't counted as in no mission.
+ * @param {{ groups: { project: string, title: string, missions: any[], services: any[], everyMission?: any[] }[], requests: Map<string, any>, r: any, ctx: any, now?: number, all?: Map<string, any>, end?: number }} p
  */
 export function workspaceTpl({ groups, requests, r, ctx, now = Date.now(), all = requests, end = now }) {
   const keep = isLive(r) ? { live: true } : {}, lateMs = 2 * 3_600_000;
@@ -372,7 +385,7 @@ export function workspaceTpl({ groups, requests, r, ctx, now = Date.now(), all =
     for (const ms of missionsOf(q)) { const k = placeKey({ ...q, mission: ms }); (q.slice ? bySlice : byMission).set(k, [...((q.slice ? bySlice : byMission).get(k) ?? []), q]); } }
   const of = (/** @type {Map<string, any[]>} */ m, /** @type {string[]} */ ms, /** @type {string[] | null} */ ss, /** @type {string} */ project) =>
     (ss ? ms.flatMap((a) => ss.flatMap((b) => placeKeys({ project, mission: a, slice: b }))) : ms.flatMap((a) => placeKeys({ project, mission: a }))).flatMap((k) => m.get(k) ?? []);
-  const known = new Set(groups.flatMap((g) => [...g.missions, ...g.services].flatMap((m) => [m.id, m.recordedId].filter(Boolean).flatMap((n) => placeKeys({ project: g.project, mission: n })))));
+  const known = new Set(groups.flatMap((g) => [...g.missions, ...g.services, ...(g.everyMission ?? [])].flatMap((m) => [m?.id, m?.recordedId, m?.key].filter(Boolean).map(String).flatMap((n) => placeKeys({ project: g.project, mission: n })))));
   const loose = [...requests.values()].filter((q) => q.st !== "done" && !missionsOf(q).some((ms) => known.has(placeKey({ ...q, mission: ms, slice: null }))));
   // Whether any mission here has work in no slice: then every line keeps a column for it, or the steps wouldn't line up with their headings.
   // In the replay (all: the whole log) the column is there from the start if the night had any such work, so nothing shifts when it comes up.
@@ -394,7 +407,7 @@ export function workspaceTpl({ groups, requests, r, ctx, now = Date.now(), all =
       ${((ms) => html`${ms.some(lively) ? heads : nothing}${repeat(ms.filter(lively), (m) => m.id, (m) => line(g, m))}${((q) => (q.length ? html`<details class="lw-quiet"><summary class="sub">${LW_WORDS.quiet(q.length)}</summary>${repeat(q, (m) => m.id, (m) => line(g, m))}</details>` : nothing))(ms.filter((m) => !lively(m)))}`)(g.missions.filter((m) => m.ok !== false && !m.ended).map((m) => ({ ...m, project: g.project })))}
       ${g.services.filter((m) => lively({ ...m, project: g.project })).length ? repeat(g.services.filter((m) => lively({ ...m, project: g.project })), (v) => v.id, (v) => html`<div class="lw-wl lw-svl" data-lw-svc=${v.id}><a class="lw-n lnk" href=${ctx.href({ work: { mission: v.id, project: g.project } })}>${v.title ?? v.id}</a>
         <span class="lw-ds">${dots([...requests.values()].filter((q) => inProject(q, g.project)).filter((q) => inMissions(q, new Set([v.id, v.recordedId].filter(Boolean).map(String)))))}</span></div>`) : nothing}</section>`)}
-    ${loose.length ? html`<div class="lw-wl lw-svl lw-unf"><a class="lw-n lnk" href=${ctx.href({ work: { view: "not-in-a-slice" } })}>${LW_WORDS.unfiled}</a><span class="lw-ds">${dots(loose)}</span></div>` : nothing}${notYetTpl(groups.flatMap((g) => g.missions))}</section>`;
+    ${loose.length ? html`<div class="lw-wl lw-svl lw-unf"><a class="lw-n lnk" href=${ctx.href({ work: { view: "not-in-a-slice" } })}>${LW_WORDS.unfiled}</a><span class="lw-ds">${dots(loose)}</span></div>` : nothing}${loose.length ? html`<p class="sub lw-unf-line" data-lw-unfiled-line>${LW_WORDS.unfiledLine}</p>` : nothing}${notYetTpl(groups.flatMap((g) => g.missions))}</section>`;
 }
 /** The workspace page: the work, and the feed beside it on a wide window (below it on a narrow one). @param {any} work @param {any} feed */
 export const besideTpl = (work, feed) => html`<div class="lw-split"><div class="lw-work">${work}</div><aside class="lw-side" aria-label="What's happening">${feed}</aside></div>`;
