@@ -329,6 +329,12 @@ function resolveSeatNode(db: Database.Database, session: string) {
 }
 
 function manualOutcomeMessage(sessionName: string, outcome: Extract<ManualCompactionOutcome, { triggered: false }>): string {
+  // The seat compacted on its own: nothing of /compact was written, and the restore steps it would have brought follow,
+  // whether or not a preparation request went out (--skip-map can send none).
+  if (outcome.reason === "seat_compacted_on_its_own" && outcome.restoreOwed) {
+    const seat = shellQuote(sessionName), own = outcome.preparation;
+    return `'${sessionName}' compacted on its own after this attempt began, so /compact was not sent and won't be. Its restore steps follow, as after a managed /compact: a turn boundary, then a normal restore request that names this attempt's restore map (with --skip-map, only one the seat completed anyway), then the post-restore audit.${own ? ` Its map (attempt ${own.attemptId}), if written, is at ${own.mapPath}.` : ""} Follow them with rig compact ${seat} --state; rig compact ${seat} --cancel stops them.`;
+  }
   const prep = outcome.preparation;
   if (!prep || prep.delivery === "not_sent") return manualReasonMessage(sessionName, outcome.reason);
   const effect = prep.delivery === "delivered" ? "Preparation was sent" : "Preparation may have reached the seat (delivery is unconfirmed)";
@@ -336,7 +342,8 @@ function manualOutcomeMessage(sessionName: string, outcome: Extract<ManualCompac
   // below is what the person needs, and a retry is refused while it's owed.
   const heldBeforeCompact = outcome.reason.startsWith("draft_input_") && prep.compact === "not_sent" && !outcome.restoreOwed;
   const detail = (outcome.reason === "preparation_incomplete" || outcome.reason === "map_complete_seat_never_idle"
-    || outcome.reason === "preparation_needs_input" || heldBeforeCompact)
+    || outcome.reason === "preparation_needs_input" || heldBeforeCompact
+    || (outcome.reason === "seat_compacted_on_its_own" && prep.compact === "not_sent" && !outcome.restoreOwed))
     ? manualReasonMessage(sessionName, outcome.reason)
     : outcome.restoreOwed
       ? `/compact was not confirmed (${outcome.reason}) and is never sent again. Its restore steps follow in case it ran; the restore request tells the seat to say so and skip if it didn't compact.`
@@ -372,6 +379,8 @@ function manualReasonMessage(sessionName: string, reason: string): string {
       return `Compaction for '${sessionName}': map complete, seat never idle within the bounded wait; managed compaction is disarmed. Inspect rig compact ${shellQuote(sessionName)} --state before an explicit retry.`;
     case "preparation_needs_input":
       return `Compaction for '${sessionName}' waited for the seat to answer a prompt (a permission request in its preparation turn, say) and it didn't become idle within the bounded wait; managed compaction is disarmed. Answer the prompt in the seat, then retry explicitly: rig compact ${shellQuote(sessionName)}. Inspect rig compact ${shellQuote(sessionName)} --state first.`;
+    case "seat_compacted_on_its_own":
+      return `'${sessionName}' compacted on its own after this attempt began, so /compact was not sent and managed compaction is disarmed. Inspect rig compact ${shellQuote(sessionName)} --state before an explicit retry.`;
     case "preparation_incomplete":
       return `The restore map was not completed in time for '${sessionName}'; managed compaction is disarmed. Inspect rig compact ${sessionName} --state, retry explicitly, or use --skip-map once.`;
     case "pane_unknown_protected":
