@@ -236,6 +236,23 @@ describe("a person's signals", () => {
     expect(own?.answer).toEqual({ choices: ["Merge it"], words: "And ship it Monday" });
   });
 
+  // Times are milliseconds, not an order: Maya's pick and Rosa's closing reply in the same millisecond still leave the words Rosa's.
+  it("a typed close in the same millisecond as the person's pick is still the closer's words, never the person's", async () => {
+    const f = fixture();
+    const card = (await f.repo.create({ sourceSession: ASKER, destinationSession: PERSON, body: "b", summary: "Same moment", humanIntent: "decision", evidenceRef: "/fixture",
+      humanQuestions: [questions[0]!, { id: "q2", question: "Ship it?", options: [{ id: "go", label: "Ship it" }, { id: "wait", label: "Not yet" }] }], nudge: false })).qitemId;
+    await f.contract.act({ verb: "answer", qitemId: card, actorSession: PERSON, questionId: "q1", optionId: "yes" });
+    expect(f.repo.resolveDirectHumanReply({ qitemId: card, actorSession: "rosa@external", decision: "Rosa says hold it", primaryUser: true })).toBe(true);
+    const at = "2026-12-26T10:00:00.000Z";
+    f.db.prepare("UPDATE mission_control_actions SET acted_at = ? WHERE qitem_id = ?").run(at, card);
+    f.db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ?").run(at, card);
+    const read = personSignals(f.db, "maya", { since: "2026-01-01T00:00:00.000Z", now: f.now });
+    if (!read.ok) throw new Error(read.error);
+    const c = read.cards.find((x) => x.title === "Same moment");
+    expect(JSON.stringify(c?.answer ?? {})).not.toContain("Rosa says hold it");
+    expect(c?.answer?.choices).toEqual(["Merge it"]);
+  });
+
   it("an answer to an ask with no questions keeps the person's words", async () => {
     const f = fixture();
     const plain = (await f.repo.create({ sourceSession: ASKER, destinationSession: PERSON, body: "b", summary: "When should we ship?", humanIntent: "decision",
