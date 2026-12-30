@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { reminder as skillReminder, shellWord, WHOLE_RIG } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs";
-import { pressDuties, teamsOf, frontLeadOf, findSkill, coreRoster, envAs, REGISTRAR, APP_AGENT_ROLE } from "../server/press-duties.mjs";
+import { pressDuties, teamsOf, frontLeadOf, frontWriterOf, findSkill, coreRoster, envAs, REGISTRAR, APP_AGENT_ROLE } from "../server/press-duties.mjs";
 
 const SKILL = "/core/plugins/openrig-core/skills/digests/scripts/digests.mjs";
 const SRC = 'const x = flags["registered-by"]; export function ensureFrontPage() {}';
@@ -761,4 +761,41 @@ test("Studio's own post and front-page duties for an app's own seat, registered 
   assert.ok(active().includes("wd-person"));
   assert.ok(w.active().some((j) => j.registeredBySession === REGISTRAR && /draft post --pod booking/.test(j.specYaml)), "the rest of the rig is still a team with its post");
   assert.ok(!w.active().some((j) => j.registeredBySession === REGISTRAR && j.targetSession === "helper-lead@shop"), "and nothing new for the app seat");
+});
+
+// The post, the front page and the stopping of old duties agree on app seats, so no duty is stopped and registered again on every check.
+const APP = { role: APP_AGENT_ROLE };
+test("the front page never goes to an app's own seat: a marked reviewer is passed over for the pod's own seat", () => {
+  const TEAM = [node("01TEAM", "team", "dev.build"), node("01TEAM", "team", "dev.review", APP)];
+  assert.equal(frontWriterOf(TEAM), "dev-build@team");
+  assert.equal(frontWriterOf([...KERNEL, ...TEAM]), "operator-agent@kernel", "with a kernel, its operator, as for any team with no reviewer");
+});
+
+test("a pod whose lead seat is an app's own agent has no post duty: the digests skill would register it for that seat, not another", async () => {
+  const TEAM = [node("01TEAM", "team", "dev.lead", APP), node("01TEAM", "team", "dev.build"), node("01TEAM", "team", "dev.review")];
+  assert.deepEqual(teamsOf(TEAM), [], "no team picks dev-build while the skill would pick dev-lead");
+  const FIRST = [node("01TEAM", "team", "dev.helper", APP), node("01TEAM", "team", "dev.build")];
+  assert.deepEqual(teamsOf(FIRST), [], "no lead seat: the skill's first seat is the app's, so no post either");
+  const w = world(), { d, logs } = make(w, { roster: [...KERNEL, ...SHOP, ...TEAM] });
+  w.skillLeadOf = (pod) => (pod === "dev" ? "dev-lead@team" : undefined);
+  await d.check();
+  assert.ok(!w.skillCalls.some((c) => c.args.includes("--pod") && c.args[c.args.indexOf("--pod") + 1] === "dev"), "setup never runs for that pod");
+  assert.ok(!w.active().some((j) => /draft post --pod dev(?![\w.-])/.test(j.specYaml)), "and no post duty exists for it");
+  assert.equal(d.status()["post:01TEAM\ndev"].state, "no-lead");
+  assert.ok(logs.some((l) => /dev: the seat that would write its post, dev-lead@team, is a Studio app's own agent, so no post duty/.test(l)));
+  assert.ok(w.active().some((j) => /draft post --pod booking/.test(j.specYaml)), "another team's post is untouched");
+});
+
+test("two checks in a row stop nothing and register nothing again, with app seats as a pod's lead and as their own rig", async () => {
+  const TEAM = [node("01TEAM", "team", "dev.lead", APP), node("01TEAM", "team", "dev.build"), node("01TEAM", "team", "dev.review")];
+  const ARCH = [node("01AAARCH", "rig-architect", "architect.lead", APP)];
+  const w = world(), { d } = make(w, { roster: [...KERNEL, ...SHOP, ...TEAM, ...ARCH] });
+  w.skillLeadOf = (pod) => (pod === "dev" ? "dev-lead@team" : undefined);   // the real skill's leadOf: the pod's dev-lead seat, role unread
+  await d.check();
+  const stops = () => w.calls.filter((c) => c.args[1] === "stop").length, regs = () => w.skillCalls.length + w.calls.filter((c) => c.args[1] === "register").length;
+  const [s1, r1] = [stops(), regs()];
+  await d.check(); await d.check();
+  assert.equal(stops(), s1, "no stop on a later check");
+  assert.equal(regs(), r1, "no registration on a later check");
+  assert.ok(!w.active().some((j) => ["dev-lead@team", "architect-lead@rig-architect"].includes(j.targetSession)), "no duty for any app seat");
 });

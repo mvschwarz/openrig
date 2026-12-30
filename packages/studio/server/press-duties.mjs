@@ -110,25 +110,30 @@ export function podsOf(nodes) {
   const pods = new Map();
   for (const n of Array.isArray(nodes) ? nodes : []) {
     const seat = str(n?.canonicalSessionName), lid = str(n?.logicalId), rigId = str(n?.rigId);
-    // A Studio app's own agent (its spec's role APP_AGENT_ROLE) is left out like the kernel's seats; the rest of its rig stays a team.
-    if (!seat || !lid || !rigId || n.rigName === "kernel" || seat.endsWith("@kernel") || n.role === APP_AGENT_ROLE) continue;
+    if (!seat || !lid || !rigId || n.rigName === "kernel" || seat.endsWith("@kernel")) continue;
     const dot = lid.indexOf("."), pod = lid.slice(0, dot);
     if (dot < 1 || !NAME.test(pod)) continue;
     const key = `${rigId}\n${pod}`;
     if (!pods.has(key)) pods.set(key, { rigId, pod, members: [] });
-    /** @type {any} */ (pods.get(key)).members.push({ seat, agent: (!n.nodeKind || n.nodeKind === "agent") && SEAT.test(seat) });
+    /** @type {any} */ (pods.get(key)).members.push({ seat, agent: (!n.nodeKind || n.nodeKind === "agent") && SEAT.test(seat), app: isAppSeat(n) });
   }
   const teams = [], unled = [];
   for (const { rigId, pod, members } of pods.values()) {
+    // A Studio app's own agent (its spec's role APP_AGENT_ROLE) is no team's seat: a pod of app seats only is no team at all. The writer
+    // is picked from the whole pod, app seats included, because that's the list the digests skill picks from (`rig ps` carries no role).
+    // When its pick is an app seat, the pod has no post duty: the skill would register the post for that seat, not for another.
+    if (members.every((x) => x.app)) continue;
     const m = members.find((x) => x.seat.startsWith(`${pod}-lead@`)) ?? members[0];
     const firstSeat = !m?.seat.startsWith(`${pod}-lead@`) && members.length > 1;   // chosen by Core's order, not by name
-    if (m?.agent) teams.push({ rigId, pod, lead: m.seat, ...(firstSeat ? { firstSeat, seats: members.filter((x) => x.agent).map((x) => x.seat) } : {}) });
-    else unled.push({ rigId, pod });
+    if (m?.agent && !m.app) teams.push({ rigId, pod, lead: m.seat, ...(firstSeat ? { firstSeat, seats: members.filter((x) => x.agent && !x.app).map((x) => x.seat) } : {}) });
+    else unled.push({ rigId, pod, ...(m?.app ? { app: m.seat } : {}) });
   }
   return { teams, unled };
 }
 /** The role a rig's spec gives a seat that is a Studio app's own agent (Rig Architect's architect, for one): never a team's seat. */
 export const APP_AGENT_ROLE = "studio-app";
+/** Whether a roster node is a Studio app's own agent: the one test the post, the front page and the stopping of old duties share. */
+export const isAppSeat = (/** @type {any} */ n) => n?.role === APP_AGENT_ROLE;
 /** @returns {Team[]} */
 export const teamsOf = (/** @type {any} */ nodes) => podsOf(nodes).teams;
 
@@ -158,7 +163,7 @@ export function frontWriterOf(nodes, configLead = null) {
   const ordered = [...teams].sort((a, b) => cmp(a.rigId, b.rigId) || cmp(a.pod, b.pod));
   const led = ordered.find((t) => t.lead.startsWith(`${t.pod}-lead@`));
   if (led) return led.lead;
-  const agents = (Array.isArray(nodes) ? nodes : []).filter((n) => n && (!n.nodeKind || n.nodeKind === "agent") && SEAT.test(str(n.canonicalSessionName)));
+  const agents = (Array.isArray(nodes) ? nodes : []).filter((n) => n && (!n.nodeKind || n.nodeKind === "agent") && SEAT.test(str(n.canonicalSessionName)) && !isAppSeat(n));
   for (const t of ordered) {
     const members = agents.filter((n) => n.rigId === t.rigId && str(n.logicalId).startsWith(`${t.pod}.`)).map((n) => ({ seat: str(n.canonicalSessionName), role: roleOf(str(n.logicalId).slice(t.pod.length + 1)) }));
     for (const role of ["orchestrator", "planner", "reviewer"]) { const m = members.find((x) => x.role === role); if (m) return m.seat; }
@@ -622,9 +627,11 @@ export function pressDuties({ readRoster, rig = rigCli(), skill = skillCli(), cf
     const { teams, unled } = podsOf(nodes);
     // A Studio app's own agent is no team's seat. Studio's own post or front-page duty for it, registered before the Press left such seats
     // out, would keep its daily turn, so it is stopped. Only Studio's own for this host; a seat's or a person's reminder for it stays.
-    const appSeats = new Set(nodes.filter((n) => n?.role === APP_AGENT_ROLE).map((n) => str(n.canonicalSessionName)).filter(Boolean));
+    const appSeats = new Set(nodes.filter(isAppSeat).map((n) => str(n.canonicalSessionName)).filter(Boolean));
     const appSig = JSON.stringify([...appSeats].sort());
-    for (const u of unled) note(`post:${u.rigId}\n${u.pod}`, "no-lead", `${u.pod}: its first seat isn't an agent and it has no ${u.pod}-lead seat, so no seat writes its post; no post duty`);
+    for (const u of unled) note(`post:${u.rigId}\n${u.pod}`, "no-lead", u.app
+      ? `${u.pod}: the seat that would write its post, ${u.app}, is a Studio app's own agent, so no post duty`
+      : `${u.pod}: its first seat isn't an agent and it has no ${u.pod}-lead seat, so no seat writes its post; no post duty`);
     // Only the kernel (or no team with a lead) yet: no post or front page to set up, but a workstream an Advisor leads still gets its journal.
     const front = teams.length ? frontWriterOf(nodes, str(cfg.lead)) : null;
     // The front page is settled for its writer (a later lead, or a new config lead, settles it again), or for good (a person stopped it), or there's none to set up (no team yet).
