@@ -126,6 +126,9 @@ starts listening on it, without a restart. So after the join, do one of these.
       that's in use, ask the person first, or use Serve instead.
     - If OpenRig starts at login there (`rig daemon status` says so), run `rig daemon startup on`
       instead of the restart: a restart keeps the settings recorded for starting at login.
+      `rig daemon startup on` records the environment of the shell you run it from in place of the one
+      recorded before, so run it from a shell that has every variable the daemon needs (its operator token
+      and any other settings it starts with), with `OPENRIG_BIND_HOST` unset to return to the default bind.
   - **With Tailscale in userspace-networking mode** (common in containers and some Linux setups), there's
     no Tailscale address for OpenRig to find, and `rig daemon status` shows it listening on loopback only.
     Other devices on the tailnet can still reach that port: Tailscale passes each incoming connection to
@@ -194,13 +197,17 @@ Not yet run over Tailscale. There are two ways, from the machine that reads the 
     - **An operator token,** a secret OpenRig's daemon checks on its operator routes.
       `OPENRIG_AUTH_BEARER_TOKEN` must be set in the environment its daemon starts with, and the
       daemon restarted. If OpenRig starts at login there, `rig daemon startup on` from a shell that
-      has the token does both. Without it, Studio says the machine "needs an operator token before it
+      has the token does both; that shell needs the daemon's other settings too, since it replaces the
+      environment recorded before. Without it, Studio says the machine "needs an operator token before it
       can be linked". [Writing a daemon client](daemon-http-clients.md) says which routes check it.
     - **One registered person to approve:** a person OpenRig on that machine knows, added with
       `rig gateway human add` (its `--help` has the flags). Without one, Studio says "Nobody on <name>
-      is set up to approve a link".
+      is set up to approve a link". When several people are registered there, one must be the default:
+      choose one with `rig gateway default <id>` (adding another person doesn't help).
     - **Someone to approve the code.** Studio on the reading machine shows a code. Approve it on the
-      other machine, in its Studio or with `rig host approve <code>` in a terminal there.
+      other machine, in its Studio or with `rig host approve <code>` in a terminal there. That terminal
+      needs the machine's operator token: set `OPENRIG_AUTH_BEARER_TOKEN` there, or pass `--bearer <token>`.
+      Without it the approval is refused and nothing is decided.
   - When it's linked, the machine's agents show in Studio's Locations.
 - **From the CLI, for a machine without an operator token:**
   `rig host add --id <id> --transport http --url http://<name>:<tailnet port>`, then
@@ -223,9 +230,13 @@ connections to that machine's OpenRig, and the address in the person's SSH alias
 tailnet would have cut both. What was done instead keeps the old way in place during the move:
 
 - **A second Tailscale.** It ran as an ordinary user in userspace mode, with its own state and socket,
-  and joined the new tailnet. The machine's own Tailscale stayed on the old one:
+  and joined the new tailnet. The machine's own Tailscale stayed on the old one. `tailscaled` keeps
+  running where it's started, so start it in its own terminal (or as the service below), then run the
+  `tailscale --socket` lines in another:
   ```
   tailscaled --tun=userspace-networking --socket=$HOME/.tailscale-second/sock --statedir=$HOME/.tailscale-second/state --port=0
+  ```
+  ```
   tailscale --socket=$HOME/.tailscale-second/sock up --auth-key=file:<key file> --hostname=<name> --timeout=60s
   tailscale --socket=$HOME/.tailscale-second/sock serve --bg --tcp=7433 tcp://127.0.0.1:7433
   ```
@@ -260,8 +271,11 @@ tailnet would have cut both. What was done instead keeps the old way in place du
 
 If OpenRig listens on 127.0.0.1 inside a container, the host has nothing to forward to.
 
-- **The usual way, not tried in the move:** publish the container's port on the host's loopback
-  (`-p 127.0.0.1:7433:7433`), then on the host run `sudo tailscale serve --bg --tcp=7433 tcp://127.0.0.1:7433`.
+- **The usual way, not tried in the move:** a published port reaches the container's own network address,
+  not its loopback, so start the container's OpenRig with `OPENRIG_BIND_HOST=0.0.0.0` and
+  `OPENRIG_AUTH_BEARER_TOKEN` set (a bind other than loopback needs the operator token). Publish its port
+  on the host's loopback only (`-p 127.0.0.1:7433:7433`), then on the host run
+  `sudo tailscale serve --bg --tcp=7433 tcp://127.0.0.1:7433`.
   - Publishing a port means recreating the container.
 - **In the real move, the container wasn't recreated, because it was in use.** A systemd socket on the
   host's 127.0.0.1:7433 passed each connection into the container instead.
@@ -273,8 +287,14 @@ If OpenRig listens on 127.0.0.1 inside a container, the host has nothing to forw
 ## The way back
 
 Keep the old way in until the reading machine reaches this one over Tailscale. The move recorded these
-steps for each server but didn't need them, apart from logging a test device out and deleting it. On the
-machine:
+steps for each server but didn't need them, apart from logging a test device out and deleting it.
+
+**A machine that also runs a second Tailscale for this move** (above) keeps its own Tailscale on the old
+tailnet: undo only the second one, with the steps under "A second Tailscale" below. The machine-wide steps
+here would act on the machine's own Tailscale (its default socket), stopping its forwarding and the old
+tailnet, SSH included.
+
+On a machine whose only Tailscale was added for this move:
 
 - **Stop forwarding:** `sudo tailscale serve --tcp=7433 off`.
 - **Leave the tailnet:** `sudo tailscale logout`, or `sudo tailscale down` to pause.
@@ -282,7 +302,8 @@ machine:
     stayed listed after logout until it was deleted.
 - **Remove Tailscale:** remove the package, then remove Tailscale's package source and signing key if
   you added them.
-- **A second Tailscale:** first turn its Serve off and log it out while it still runs. Then:
+- **A second Tailscale:** every command names its own socket (`tailscale --socket=$HOME/.tailscale-second/sock ...`),
+  so the machine's own Tailscale isn't touched. First turn its Serve off and log it out while it still runs. Then:
   - `systemctl --user disable --now <service>`;
   - remove the service file, then `systemctl --user daemon-reload`;
   - remove its state folder, and delete the device in the admin console.
