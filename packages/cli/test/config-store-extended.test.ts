@@ -207,6 +207,7 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       "policies.seat_scale.observe",
       "policies.seat_scale.idle_threshold_minutes",
       "policies.seat_scale.max_reaps_per_24h",
+      "policies.seat_scale.on_demand_quiet_seconds",
       "policies.seat_scale.protected_rigs",
       "policies.seat_scale.opt_in_rigs",
       "snapshots.periodic.enabled",

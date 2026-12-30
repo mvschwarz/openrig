@@ -685,6 +685,23 @@ describe("OPR.0.4.0.25 — rig ps token-safe defaults", () => {
     }
   });
 
+  it("a seat the daemon put to sleep reads asleep, and an on_demand seat says so in compact JSON", async () => {
+    const node = RIG_C_NODES[0] as Record<string, unknown>;
+    const saved = { ...node };
+    Object.assign(node, { standbyStopped: true, onDemand: true, sessionStatus: "exited", lifecycleState: "recoverable" });
+    try {
+      const { logs } = await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A"]); });
+      const line = logs.join("\n").split("\n").find((l) => l.includes(String(node["canonicalSessionName"])));
+      expect(line).toContain("asleep");
+      const { logs: json } = await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A", "--json"]); });
+      const rows = JSON.parse(json.join("")) as Array<Record<string, unknown>>;
+      expect(rows.find((r) => r["canonicalSessionName"] === node["canonicalSessionName"])).toMatchObject({ standbyStopped: true, onDemand: true });
+    } finally {
+      for (const key of Object.keys(node)) delete node[key];
+      Object.assign(node, saved);
+    }
+  });
+
   it("compact default human table uses compact columns and omits full-only columns", async () => {
     const { logs } = await captureLogs(async () => {
       await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A"]);

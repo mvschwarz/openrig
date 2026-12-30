@@ -87,6 +87,20 @@ describe("SeatStatusService", () => {
     expect(status.ok && status.status).not.toHaveProperty("standby_stopped");
   });
 
+  it("reports an on_demand seat put to sleep after its work (work_done) as standby and on demand", () => {
+    const rig = rigRepo.createRig("on-demand-status");
+    const node = rigRepo.addNode(rig.id, "worker", { runtime: "pi" });
+    const session = sessionRegistry.registerSession(node.id, "worker@on-demand-status");
+    sessionRegistry.updateBinding(node.id, { attachmentType: "tmux", tmuxSession: session.sessionName, tmuxPane: "%1" });
+    db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?").run(JSON.stringify({ version: 1, rigRoot: "/tmp", rigSpec: {
+      version: "0.2", name: "on-demand-status", pods: [{ id: "worker", label: "W", onDemand: true,
+        members: [{ id: "worker", agentRef: "local:a", profile: "default", runtime: "pi", cwd: "/tmp" }], edges: [] }], edges: [] } }), node.id);
+    sessionRegistry.markIntentionallyStopped(session.id);
+    new EventBus(db).emit({ type: "session.stopped", rigId: rig.id, nodeId: node.id, sessionId: session.id,
+      sessionName: session.sessionName, operator: "daemon:seat-reaper", reason: "work_done", standbyPane: "$1|42|100|%1" } as never);
+    expect(service.getStatus(session.sessionName)).toMatchObject({ ok: true, status: { session_status: "exited", standby_stopped: true, on_demand: true } });
+  });
+
   it("reads only the selected node input route and observes route changes", () => {
     const rig = rigRepo.createRig("routes");
     const node = rigRepo.addNode(rig.id, "worker", { runtime: "pi" });

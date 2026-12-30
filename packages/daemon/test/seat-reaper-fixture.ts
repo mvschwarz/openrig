@@ -32,7 +32,7 @@ export function fixture() {
     VALUES ('s','a','worker@test','running','launched','ready',?,'pi_session_file')`).run(sessionFile);
   let at = 0;
   const settings: SeatReaperSettings = { enabled: true, observe: false, idleThresholdMinutes: 60,
-    maxReapsPer24h: 12, protectedRigs: [], optInRigs: ["test"] };
+    maxReapsPer24h: 12, onDemandQuietSeconds: 120, protectedRigs: [], optInRigs: ["test"] };
   const state: ReaperActivity = { activity: "idle-at-prompt", needsInput: { count: 0, reason: null }, backgroundWork: null, seq: 1 };
   let workspace: "clean" | "dirty-workspace" | "defer-probe-failed" = "clean";
   const stops: unknown[] = [];

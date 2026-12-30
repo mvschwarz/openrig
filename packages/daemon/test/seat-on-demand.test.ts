@@ -1,0 +1,160 @@
+import { describe, expect, it } from "vitest";
+import { fixture } from "./seat-reaper-fixture.js";
+import { SeatReaperService } from "../src/domain/seat-reaper-service.js";
+import { classifyColdStartStop } from "../src/domain/seat-cold-start.js";
+import { onDemandInSpec, readStandbyStop } from "../src/domain/seat-standby.js";
+import { getNodeInventory } from "../src/domain/node-inventory.js";
+import { RigSpecSchema } from "../src/domain/rigspec-schema.js";
+import { RigSpecCodec } from "../src/domain/rigspec-codec.js";
+import type { RigSpec } from "../src/domain/types.js";
+
+// On-demand seats, PR 1: an on_demand seat sleeps once its work is done (the reaper's own standby stop, `work_done`),
+// and new work wakes it into the same conversation through the existing standby wake.
+
+function onDemandFixture(opts: { onDemand?: boolean; optedIn?: boolean } = {}) {
+  const f = fixture();
+  if (opts.optedIn !== true) f.settings.optInRigs = [];
+  // The service reads its clock when it's built, so the clock this fixture moves is the one it's given.
+  let at = 0;
+  const service = new SeatReaperService({ ...f.deps, now: () => at, onDemand: () => opts.onDemand ?? true });
+  const tick = async (seconds = 60) => { at += seconds * 1000; await service.tick(); };
+  return { ...f, service, tick };
+}
+const row = (f: ReturnType<typeof fixture>, state: string, id = "q") => f.db.prepare(`INSERT INTO queue_items(qitem_id,ts_created,ts_updated,source_session,destination_session,state,body)
+  VALUES (?, '0', '0', 'lead@test', 'worker@test', ?, 'b')`).run(id, state);
+// The fixture's stop result: a completed checked stop.
+const stopped = { ok: true, stopPhase: "completed" } as never;
+
+describe("an on_demand seat sleeps once its work is done", () => {
+  it("sleeps after the quiet window, as the reaper's standby stop with reason work_done, though its rig isn't opted in to idle reaping", async () => {
+    const f = onDemandFixture(); f.result(stopped);
+    for (let i = 0; i < 4; i++) await f.tick();   // 4 minutes: past the 120 s quiet window, far short of the 60-minute idle threshold
+    expect(f.stops).toEqual([{ seatRef: "worker@test", expected: { nodeId: "a", sessionId: "s" }, reason: "work_done", operator: "daemon:seat-reaper" }]);
+    expect(f.events().filter(e => e.phase === "effect")).toEqual([expect.objectContaining({ reason: "work_done", onDemand: true, quietSeconds: 120 })]);
+  });
+
+  it("doesn't sleep before its quiet window has passed", async () => {
+    const f = onDemandFixture(); f.result(stopped);
+    await f.tick(); await f.tick(30);   // observed, then 30 s quiet
+    expect(f.stops).toEqual([]);
+  });
+
+  it("a row blocked on a dependency doesn't keep it awake: the answer wakes it", async () => {
+    const f = onDemandFixture(); f.result(stopped);
+    row(f, "blocked");
+    for (let i = 0; i < 4; i++) await f.tick();
+    expect(f.stops).toHaveLength(1);
+  });
+
+  it.each(["pending", "in-progress"])("a row that's %s keeps it awake", async state => {
+    const f = onDemandFixture(); f.result(stopped);
+    row(f, state);
+    for (let i = 0; i < 6; i++) await f.tick();
+    expect(f.stops).toEqual([]);
+  });
+
+  it("a question at its prompt or background work keeps it awake", async () => {
+    const f = onDemandFixture(); f.result(stopped);
+    f.state.needsInput = { count: 1, reason: "permission_prompt" } as never;
+    for (let i = 0; i < 4; i++) await f.tick();
+    f.state.needsInput = { count: 0, reason: null } as never;
+    f.state.backgroundWork = { kind: "shell" } as never;
+    for (let i = 0; i < 4; i++) await f.tick();
+    expect(f.stops).toEqual([]);
+  });
+
+  it("new activity restarts its quiet window", async () => {
+    const f = onDemandFixture(); f.result(stopped);
+    await f.tick(); await f.tick(90);
+    f.state.seq = 2;   // a turn ran: the seat's activity moved
+    await f.tick(60);
+    expect(f.stops).toEqual([]);
+    await f.tick(60); await f.tick(60);
+    expect(f.stops).toHaveLength(1);
+  });
+
+  it("observe mode only records that it would sleep", async () => {
+    const f = onDemandFixture(); f.result(stopped); f.settings.observe = true;
+    for (let i = 0; i < 4; i++) await f.tick();
+    expect(f.stops).toEqual([]);
+    expect(f.events().some(e => e.decision === "would-reap-observe" && e.onDemand === true)).toBe(true);
+  });
+
+  it("a protected rig's on_demand seat stays awake", async () => {
+    const f = onDemandFixture(); f.result(stopped); f.settings.protectedRigs = ["test"];
+    for (let i = 0; i < 4; i++) await f.tick();
+    expect(f.stops).toEqual([]);
+  });
+
+  it("guard: a seat that isn't on_demand, in a rig not opted in, is left alone", async () => {
+    const f = onDemandFixture({ onDemand: false }); f.result(stopped);
+    for (let i = 0; i < 70; i++) await f.tick();
+    expect(f.stops).toEqual([]);
+  });
+
+  it("guard: an ordinary reaped seat with a blocked row still isn't reaped, and is reaped as idle_reap", async () => {
+    const f = onDemandFixture({ onDemand: false, optedIn: true }); f.result(stopped);
+    row(f, "blocked");
+    for (let i = 0; i < 70; i++) await f.tick();
+    expect(f.stops).toEqual([]);
+    f.db.prepare("UPDATE queue_items SET state = 'done' WHERE qitem_id = 'q'").run();
+    for (let i = 0; i < 70; i++) await f.tick();
+    expect(f.stops).toEqual([expect.objectContaining({ reason: "idle_reap" })]);
+  });
+});
+
+describe("work_done is a standby stop: new work wakes it into the same conversation", () => {
+  function reap(reason: string) {
+    const f = fixture();
+    f.db.prepare("UPDATE sessions SET status = 'exited', intentionally_stopped = 1 WHERE id = 's'").run();
+    f.db.prepare("UPDATE bindings SET attachment_type = 'tmux' WHERE id = 'b'").run();
+    f.db.transaction(() => f.bus.persistWithinTransaction({ type: "session.stopped", rigId: "r", nodeId: "a", sessionName: "worker@test",
+      sessionId: "s", reason, operator: "daemon:seat-reaper", standbyPane: "$7|4242|1700000000|%1" } as never))();
+    return f;
+  }
+  it.each(["work_done", "idle_reap"])("%s reads as standby, and cold start treats it as the daemon's own reclaim", reason => {
+    const f = reap(reason);
+    expect(readStandbyStop(f.db, "a")).toMatchObject({ sessionId: "s", pane: "%1" });
+    expect(classifyColdStartStop(f.db, "a")).toEqual({ kind: "daemon_reclaim", operator: "daemon:seat-reaper", reason });
+    expect(getNodeInventory(f.db, "r")[0]).toMatchObject({ standbyStopped: true });
+  });
+  it("guard: any other reason from the reaper isn't standby", () => {
+    const f = reap("something_else");
+    expect(readStandbyStop(f.db, "a")).toBeNull();
+    expect(classifyColdStartStop(f.db, "a").kind).toBe("intentional");
+  });
+});
+
+describe("on_demand in the RigSpec and the lead's view", () => {
+  const raw = (pod: Record<string, unknown>, member: Record<string, unknown> = {}) => ({ version: "0.2", name: "team",
+    pods: [{ id: "dev", label: "Dev", ...pod, members: [{ id: "impl", agent_ref: "local:agents/impl", profile: "default", runtime: "claude-code", cwd: "/tmp", ...member }], edges: [] }], edges: [] });
+
+  it("validates as a boolean on a pod or a member", () => {
+    expect(RigSpecSchema.validate(raw({ on_demand: true })).valid).toBe(true);
+    expect(RigSpecSchema.validate(raw({}, { on_demand: "yes" })).errors.join(" ")).toContain("on_demand: must be a boolean");
+    expect(RigSpecSchema.validate(raw({ on_demand: 1 })).errors.join(" ")).toContain("on_demand: must be a boolean");
+  });
+
+  it("round-trips, and a member's own flag wins over its pod's", () => {
+    const spec = RigSpecSchema.normalize(raw({ on_demand: true }, { on_demand: false })) as RigSpec;
+    expect(spec.pods[0]!.onDemand).toBe(true);
+    expect(spec.pods[0]!.members[0]!.onDemand).toBe(false);
+    expect(onDemandInSpec(spec, "dev.impl")).toBe(false);
+    expect(onDemandInSpec(RigSpecSchema.normalize(raw({ on_demand: true })) as RigSpec, "dev.impl")).toBe(true);
+    expect(onDemandInSpec(spec, "dev.other")).toBe(false);
+    const yaml = RigSpecCodec.serialize(spec);
+    expect(yaml).toContain("on_demand: true");
+    expect(yaml).toContain("on_demand: false");
+  });
+
+  it("rig ps reads onDemand from the seat's launch recipe", () => {
+    const f = fixture();
+    const spec = RigSpecSchema.normalize({ version: "0.2", name: "test", pods: [{ id: "worker", label: "W", on_demand: true,
+      members: [{ id: "worker", agent_ref: "local:a", profile: "default", runtime: "pi", cwd: "/tmp" }], edges: [] }], edges: [] }) as RigSpec;
+    f.db.prepare("UPDATE nodes SET logical_id = 'worker.worker', launch_recipe_json = ? WHERE id = 'a'")
+      .run(JSON.stringify({ version: 1, rigRoot: "/fixture", rigSpec: spec }));
+    expect(getNodeInventory(f.db, "r")[0]).toMatchObject({ onDemand: true });
+    f.db.prepare("UPDATE nodes SET launch_recipe_json = NULL WHERE id = 'a'").run();
+    expect(getNodeInventory(f.db, "r")[0]!.onDemand).toBeUndefined();
+  });
+});
