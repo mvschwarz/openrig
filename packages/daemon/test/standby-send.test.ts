@@ -351,6 +351,20 @@ describe("a send to a standby seat wakes it and keeps the message", () => {
     expect(JSON.parse(refused.tags)).not.toContain(STANDBY_WAKE_HELD_TAG);
   });
 
+  it("a retry of a message refused for good says it wasn't sent and won't be, not that it's kept", async () => {
+    await send("has\ta tab", { deliveryId: "d-4" });
+    // The guard refused its paste for good: held, its kept tag withdrawn, the refusal recorded.
+    outbox.withdrawDraftHeld("d-4");
+    db.prepare("UPDATE outbox_entries SET guard_delivery = ? WHERE outbox_id = 'd-4'").run(JSON.stringify({ result: { reason: "paste_controls" } }));
+    const response = await send("has\ta tab", { deliveryId: "d-4" });
+    expect(response.status).toBe(409);
+    const body = await response.json();
+    expect(body).toMatchObject({ ok: false, sent: false, reason: "delivery_already_attempted" });
+    expect(body.error).toContain("can't be typed");
+    expect(body.error).toContain("paste_controls");
+    expect(outbox.getById("d-4")?.deliveryState).toBe("retained");
+  });
+
   it("a later kept message waits while an earlier one is being sent by another pass", async () => {
     await send("A, first");
     await send("B, second");
