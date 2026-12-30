@@ -409,6 +409,7 @@ export class RigSpecExporter {
     if (authored?.compactionStrategy) member.compactionStrategy = authored.compactionStrategy;
     if (authored?.mechanic) member.mechanic = authored.mechanic;
     if (authored?.coldStart !== undefined) member.coldStart = authored.coldStart;
+    if (authored?.onDemand !== undefined) member.onDemand = authored.onDemand;
     return member;
   }
 
@@ -473,6 +474,16 @@ export class RigSpecExporter {
       } else {
         members.forEach((member, i) => {
           if (member.coldStart === undefined && savedPods[i]?.coldStart !== undefined) member.coldStart = savedPods[i]!.coldStart;
+        });
+      }
+      // The same for on_demand: the pod's value when every member's recipe agrees, else each member carries its pod's.
+      const podOnDemand = new Set(savedPods.map((saved) => saved?.onDemand));
+      if (podOnDemand.size === 1) {
+        const [onDemand] = podOnDemand;
+        if (onDemand !== undefined) podSpec.onDemand = onDemand;
+      } else {
+        members.forEach((member, i) => {
+          if (member.onDemand === undefined && savedPods[i]?.onDemand !== undefined) member.onDemand = savedPods[i]!.onDemand;
         });
       }
       const podFiles = startupLayers?.podStartupFiles?.[pod.namespace];

@@ -76,6 +76,7 @@ export interface NodeEntry {
   sessionStatus: string | null;
   intentionallyStopped?: boolean;
   standbyStopped?: true;
+  onDemand?: true;
   keepAlive?: boolean;
   keepAliveIncident?: { attempts: number; exhausted: boolean; lastError: string | null; lastAttemptAt: string | null };
   startupStatus: "pending" | "ready" | "attention_required" | "failed" | null;
@@ -268,6 +269,7 @@ const ALLOWED_NODE_FIELDS = new Set([
   "sessionStatus",
   "intentionallyStopped",
   "standbyStopped",
+  "onDemand",
   "keepAlive",
   "keepAliveIncident",
   "startupStatus",
@@ -896,6 +898,7 @@ export function compactNodeProjection(nodes: NodeEntry[]): Array<Record<string, 
     };
     if (n.intentionallyStopped !== undefined) compact.intentionallyStopped = n.intentionallyStopped;
     if (n.standbyStopped) compact.standbyStopped = true;
+    if (n.onDemand) compact.onDemand = true;
     if (n.keepAlive !== undefined) compact.keepAlive = n.keepAlive;
     if (n.keepAliveIncident) {
       const { attempts, exhausted, lastAttemptAt } = n.keepAliveIncident;
@@ -1032,6 +1035,13 @@ function abbrevRigLifecycle(state: PsEntry["lifecycleState"] | undefined): strin
   if (state === "attention_required") return "att";
   if (state === "not_answering") return "not answering";
   return "—";
+}
+
+/** A seat the daemon put to sleep (the idle reaper, or an on_demand seat after its work) reads asleep, not detached or
+ *  recoverable: new work wakes it into the same conversation. Anything else keeps its lifecycle code; unknown stays unknown. */
+function nodeLifecycleCell(n: NodeEntry): string {
+  if (n.standbyStopped && n.sessionStatus !== "running") return "asleep";
+  return abbrevNodeLifecycle(n.lifecycleState);
 }
 
 // Compact per-node lifecycle codes for the nodes table.
@@ -1704,7 +1714,7 @@ async function handleNodes(
       console.log(padCompactNodeRow(
         n.rigName,
         n.canonicalSessionName ?? "—",
-        abbrevNodeLifecycle(n.lifecycleState),
+        nodeLifecycleCell(n),
         formatActivity(n),
         formatHasWork(n.hasAssignedWork, n.assignedWorkCount ?? n.pendingWorkCount),
         reason,
@@ -1729,7 +1739,7 @@ async function handleNodes(
         terminalNotAnswering(n) ? NOT_ANSWERING_CELL : n.sessionStatus ?? "—",
         n.startupStatus ?? "—",
         n.oriented ?? "—",
-        abbrevNodeLifecycle(n.lifecycleState),
+        nodeLifecycleCell(n),
         formatTerminalActive(n.terminalActive),
         formatHasWork(n.hasAssignedWork, n.assignedWorkCount ?? n.pendingWorkCount),
         formatActivity(n),

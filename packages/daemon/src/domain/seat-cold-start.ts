@@ -54,6 +54,8 @@ export const COLD_START_EVALUATION_TTL_MS = 1_000;
  */
 export const COLD_START_REVIVABLE_STOPS: ReadonlyArray<{ operator: string; reason: string }> = [
   { operator: "daemon:seat-reaper", reason: "idle_reap" },
+  // An on_demand seat put to sleep once its work was done: the same standby stop, for the same wake.
+  { operator: "daemon:seat-reaper", reason: "work_done" },
 ];
 
 /** Why a seat is stopped, from the daemon's own records. Only `dormant` and `daemon_reclaim`

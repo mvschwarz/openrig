@@ -154,7 +154,7 @@ export interface RiggedConfig {
   // defaults to loading the canonical restore skill plus a user-owned
   // extra instruction file path for mission-specific reading lists.
   policies: {
-    seatScale: { enabled: boolean; observe: boolean; idleThresholdMinutes: number; maxReapsPer24h: number; protectedRigs: string; optInRigs: string };
+    seatScale: { enabled: boolean; observe: boolean; idleThresholdMinutes: number; maxReapsPer24h: number; onDemandQuietSeconds: number; protectedRigs: string; optInRigs: string };
     claudeCompaction: {
       preparationRoot: string;
       enabled: boolean;
@@ -384,7 +384,7 @@ const DEFAULTS = {
   },
   // Slice 27 — opt-in default-off. Threshold default 80% per spec.
   policies: {
-    seatScale: { enabled: false, observe: true, idleThresholdMinutes: 240, maxReapsPer24h: 12, protectedRigs: '["coordination"]', optInRigs: "[]" },
+    seatScale: { enabled: false, observe: true, idleThresholdMinutes: 240, maxReapsPer24h: 12, onDemandQuietSeconds: 120, protectedRigs: '["coordination"]', optInRigs: "[]" },
     claudeCompaction: {
       preparationRoot: "",
       enabled: false,
@@ -611,6 +611,7 @@ export const VALID_KEYS = [
   "policies.seat_scale.observe",
   "policies.seat_scale.idle_threshold_minutes",
   "policies.seat_scale.max_reaps_per_24h",
+  "policies.seat_scale.on_demand_quiet_seconds",
   "policies.seat_scale.protected_rigs",
   "policies.seat_scale.opt_in_rigs",
   "snapshots.periodic.enabled",
@@ -783,6 +784,7 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "policies.seat_scale.observe": { primary: "OPENRIG_POLICIES_SEAT_SCALE_OBSERVE" },
   "policies.seat_scale.idle_threshold_minutes": { primary: "OPENRIG_POLICIES_SEAT_SCALE_IDLE_THRESHOLD_MINUTES" },
   "policies.seat_scale.max_reaps_per_24h": { primary: "OPENRIG_POLICIES_SEAT_SCALE_MAX_REAPS_PER_24H" },
+  "policies.seat_scale.on_demand_quiet_seconds": { primary: "OPENRIG_POLICIES_SEAT_SCALE_ON_DEMAND_QUIET_SECONDS" },
   "policies.seat_scale.protected_rigs": { primary: "OPENRIG_POLICIES_SEAT_SCALE_PROTECTED_RIGS" },
   "policies.seat_scale.opt_in_rigs": { primary: "OPENRIG_POLICIES_SEAT_SCALE_OPT_IN_RIGS" },
   "snapshots.periodic.enabled": { primary: "OPENRIG_SNAPSHOTS_PERIODIC_ENABLED" },
@@ -922,6 +924,7 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "policies.seat_scale.observe": ["policies", "seatScale", "observe"],
   "policies.seat_scale.idle_threshold_minutes": ["policies", "seatScale", "idleThresholdMinutes"],
   "policies.seat_scale.max_reaps_per_24h": ["policies", "seatScale", "maxReapsPer24h"],
+  "policies.seat_scale.on_demand_quiet_seconds": ["policies", "seatScale", "onDemandQuietSeconds"],
   "policies.seat_scale.protected_rigs": ["policies", "seatScale", "protectedRigs"],
   "policies.seat_scale.opt_in_rigs": ["policies", "seatScale", "optInRigs"],
   "snapshots.periodic.enabled": ["snapshots", "periodic", "enabled"],
@@ -1359,6 +1362,11 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
     positiveIntegerConstraint("policies.seat_scale.max_reaps_per_24h")(raw, value);
     if (typeof value !== "number" || value > 10000) throw new RangeError("Seat reap cap must be 1..10000 reaps per 24h");
   },
+  "policies.seat_scale.on_demand_quiet_seconds": (raw, value) => {
+    // An on-demand seat sleeps this long after its work is done: at least 30 seconds, at most a day.
+    positiveIntegerConstraint("policies.seat_scale.on_demand_quiet_seconds")(raw, value);
+    if (typeof value !== "number" || value < 30 || value > 86400) throw new RangeError("On-demand quiet window must be 30..86400 whole seconds");
+  },
   "policies.seat_scale.protected_rigs": seatScaleRigListConstraint,
   "policies.seat_scale.opt_in_rigs": seatScaleRigListConstraint,
   "policies.idle_gate_qitem.active_wake_interval_seconds": positiveIntegerConstraint("policies.idle_gate_qitem.active_wake_interval_seconds"),
@@ -1760,6 +1768,7 @@ export class ConfigStore {
           observe: v("policies.seat_scale.observe") === true,
           idleThresholdMinutes: Number(v("policies.seat_scale.idle_threshold_minutes")),
           maxReapsPer24h: Number(v("policies.seat_scale.max_reaps_per_24h")),
+          onDemandQuietSeconds: Number(v("policies.seat_scale.on_demand_quiet_seconds")),
           protectedRigs: String(v("policies.seat_scale.protected_rigs")),
           optInRigs: String(v("policies.seat_scale.opt_in_rigs")),
         },

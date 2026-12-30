@@ -13,12 +13,15 @@ export type ReapEligibility = ReturnType<typeof reapEligibility>;
 
 const inboxRows = z.array(z.object({ qitem_id: z.string(), source_session: z.string() }));
 
-export function reapEligibility(db: Database.Database, seat: NodeInventoryEntry, activity: ReaperActivity | null) {
+/** `onDemand`: an on_demand seat sleeps once its work is done, so a row blocked on a dependency doesn't keep it awake (the
+ *  answer or the dependency wakes it, as any new work does). Pending and in-progress rows still do. */
+export function reapEligibility(db: Database.Database, seat: NodeInventoryEntry, activity: ReaperActivity | null, opts: { onDemand?: boolean } = {}) {
+  const openStates = opts.onDemand ? "('pending','in-progress')" : "('pending','blocked','in-progress')";
   // Open work addressed to any name that reaches this seat blocks it, not only its canonical name: delivery and
   // the pool drain resolve a seat's logical address through the registry too, so a row sent to that alias is its inbox.
   const addresses = seat.canonicalSessionName ? new SessionRegistry(db).sessionAddresses(seat.canonicalSessionName) : [];
   const inbox = addresses.length === 0 ? 0 : inboxRows.parse(db.prepare(`SELECT qitem_id, source_session FROM queue_items
-    WHERE destination_session IN (${addresses.map(() => "?").join(",")}) AND state IN ('pending','blocked','in-progress')`).all(...addresses))
+    WHERE destination_session IN (${addresses.map(() => "?").join(",")}) AND state IN ${openStates}`).all(...addresses))
     .filter(row => !isRosterReadyNotice(row)).length;
   const session = z.object({ id: z.string(), origin: z.string(), status: z.string(), resume_token: z.string().nullable(), restore_policy: z.enum(["resume_if_possible", "relaunch_fresh", "checkpoint_only"]).nullable() }).nullable()
     .parse(db.prepare("SELECT id,origin,status,resume_token,restore_policy FROM sessions WHERE node_id=? ORDER BY id DESC LIMIT 1").get(seat.nodeId) ?? null);

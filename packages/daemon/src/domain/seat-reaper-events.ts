@@ -6,7 +6,7 @@ export type SeatReapedEvent = {
   readonly phase: "decision" | "capture" | "effect" | "terminal";
   readonly passId: string;
   readonly timestampMs: number;
-  readonly reason: "idle_reap";
+  readonly reason: "idle_reap" | "work_done";
   readonly operator: "daemon:seat-reaper";
   readonly rigId?: string;
   readonly rigName?: string;
@@ -15,6 +15,9 @@ export type SeatReapedEvent = {
   readonly decision?: string;
   readonly idleMinutes?: number;
   readonly thresholdMinutes?: number;
+  /** An on_demand seat's sleep after its work (reason work_done): its quiet window, in seconds. */
+  readonly onDemand?: true;
+  readonly quietSeconds?: number;
   readonly eligibility?: ReapEligibility["snapshot"] & { readonly workspace: "clean"; readonly protectedRig: false; readonly optedIn: true; readonly deliveryLease: true };
   readonly sessionId?: string;
   readonly resumeToken?: string;

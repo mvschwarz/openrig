@@ -1,9 +1,17 @@
 import type Database from "better-sqlite3";
 import { z } from "zod";
+import type { RigSpec } from "./types.js";
 
 export function isPoolAgent(db: Database.Database, nodeId: string): boolean {
   return db.prepare("SELECT 1 FROM seat_pool_slots WHERE node_id = ? LIMIT 1").get(nodeId) !== undefined;
 }
+
+/** The daemon's standby stops, which keep the seat's pane identity for a resume: an idle seat reaped (`idle_reap`), and an
+ *  on_demand seat put to sleep once its work was done (`work_done`). Both are the reaper's own, and any new work wakes either. */
+export const STANDBY_STOP_REASONS = ["idle_reap", "work_done"] as const;
+export type StandbyStopReason = (typeof STANDBY_STOP_REASONS)[number];
+export const isStandbyStopReason = (reason: string | null | undefined): reason is StandbyStopReason =>
+  (STANDBY_STOP_REASONS as readonly string[]).includes(reason ?? "");
 
 /** Attributed to a confirmed stop of the exact latest session, never to a reusable address. */
 export function readStandbyStop(db: Database.Database, nodeId: string) {
@@ -16,10 +24,35 @@ export function readStandbyStop(db: Database.Database, nodeId: string) {
       AND b.attachment_type = 'tmux' AND json_valid(e.payload)
       AND json_extract(e.payload, '$.sessionId') = s.id
       AND json_extract(e.payload, '$.operator') = 'daemon:seat-reaper'
-      AND json_extract(e.payload, '$.reason') = 'idle_reap'`).get(nodeId);
+      AND json_extract(e.payload, '$.reason') IN ('idle_reap', 'work_done')`).get(nodeId);
   const result = z.object({ sessionId: z.string(), session: z.string(), pane: z.string(), stopSeq: z.number().int().positive(),
     identity: z.string().regex(/^\$\d+\|\d+\|\d+\|%\d+$/) }).safeParse(row);
   return result.success && result.data.identity.endsWith(`|${result.data.pane}`) ? { ...result.data, nodeId } : null;
 }
 
 export type StandbyStop = NonNullable<ReturnType<typeof readStandbyStop>>;
+
+/** Whether a seat is on_demand in its saved launch recipe: the member's own flag, else its pod's. A seat with no recipe,
+ *  or one no longer in it, isn't. */
+export function onDemandInSpec(spec: RigSpec | null | undefined, logicalId: string | null | undefined): boolean {
+  if (!spec || !logicalId) return false;
+  const dot = logicalId.indexOf(".");
+  const podId = dot > 0 ? logicalId.slice(0, dot) : logicalId;
+  const memberId = dot > 0 ? logicalId.slice(dot + 1) : logicalId;
+  const pod = spec.pods.find(p => p.id === podId);
+  const member = pod?.members.find(m => m.id === memberId);
+  return !!member && (member.onDemand ?? pod?.onDemand) === true;
+}
+
+/** The same, read straight from the node's stored recipe for the inventory: only a recipe that names onDemand is parsed. */
+export function readSeatOnDemand(db: Database.Database, nodeId: string, logicalId: string | null | undefined): boolean {
+  try {
+    const row = db.prepare(`SELECT launch_recipe_json AS recipe FROM nodes WHERE id = ? AND launch_recipe_json LIKE '%"onDemand":true%'`)
+      .get(nodeId) as { recipe: string } | undefined;
+    if (!row) return false;
+    const recipe = JSON.parse(row.recipe) as { rigSpec?: RigSpec };
+    return onDemandInSpec(recipe.rigSpec, logicalId);
+  } catch {
+    return false;
+  }
+}

@@ -216,6 +216,7 @@ export const SETTINGS_VALID_KEYS = [
   "policies.seat_scale.observe",
   "policies.seat_scale.idle_threshold_minutes",
   "policies.seat_scale.max_reaps_per_24h",
+  "policies.seat_scale.on_demand_quiet_seconds",
   "policies.seat_scale.protected_rigs",
   "policies.seat_scale.opt_in_rigs",
   "snapshots.periodic.enabled",
@@ -399,6 +400,7 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "policies.seat_scale.observe": { primary: "OPENRIG_POLICIES_SEAT_SCALE_OBSERVE" },
   "policies.seat_scale.idle_threshold_minutes": { primary: "OPENRIG_POLICIES_SEAT_SCALE_IDLE_THRESHOLD_MINUTES" },
   "policies.seat_scale.max_reaps_per_24h": { primary: "OPENRIG_POLICIES_SEAT_SCALE_MAX_REAPS_PER_24H" },
+  "policies.seat_scale.on_demand_quiet_seconds": { primary: "OPENRIG_POLICIES_SEAT_SCALE_ON_DEMAND_QUIET_SECONDS" },
   "policies.seat_scale.protected_rigs": { primary: "OPENRIG_POLICIES_SEAT_SCALE_PROTECTED_RIGS" },
   "policies.seat_scale.opt_in_rigs": { primary: "OPENRIG_POLICIES_SEAT_SCALE_OPT_IN_RIGS" },
   "snapshots.periodic.enabled": { primary: "OPENRIG_SNAPSHOTS_PERIODIC_ENABLED" },
@@ -535,6 +537,7 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "policies.seat_scale.observe": ["policies", "seatScale", "observe"],
   "policies.seat_scale.idle_threshold_minutes": ["policies", "seatScale", "idleThresholdMinutes"],
   "policies.seat_scale.max_reaps_per_24h": ["policies", "seatScale", "maxReapsPer24h"],
+  "policies.seat_scale.on_demand_quiet_seconds": ["policies", "seatScale", "onDemandQuietSeconds"],
   "policies.seat_scale.protected_rigs": ["policies", "seatScale", "protectedRigs"],
   "policies.seat_scale.opt_in_rigs": ["policies", "seatScale", "optInRigs"],
   "snapshots.periodic.enabled": ["snapshots", "periodic", "enabled"],
@@ -945,6 +948,7 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case "policies.seat_scale.observe": return true;
     case "policies.seat_scale.idle_threshold_minutes": return 240;
     case "policies.seat_scale.max_reaps_per_24h": return 12;
+    case "policies.seat_scale.on_demand_quiet_seconds": return 120;
     case "policies.seat_scale.protected_rigs": return '["coordination"]';
     case "policies.seat_scale.opt_in_rigs": return "[]";
     case "snapshots.periodic.enabled": return true;
@@ -1106,6 +1110,11 @@ const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
     // bad write turns every read into a failed pass and the reaper terminates itself.
     positiveIntegerConstraint("policies.seat_scale.max_reaps_per_24h")(raw, value);
     if (typeof value !== "number" || value > 10000) throw new RangeError("Seat reap cap must be 1..10000 reaps per 24h");
+  },
+  "policies.seat_scale.on_demand_quiet_seconds": (raw, value) => {
+    // An on-demand seat sleeps this long after its work is done: at least 30 seconds, at most a day.
+    positiveIntegerConstraint("policies.seat_scale.on_demand_quiet_seconds")(raw, value);
+    if (typeof value !== "number" || value < 30 || value > 86400) throw new RangeError("On-demand quiet window must be 30..86400 whole seconds");
   },
   "policies.seat_scale.protected_rigs": seatScaleRigListConstraint,
   "policies.seat_scale.opt_in_rigs": seatScaleRigListConstraint,

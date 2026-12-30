@@ -106,6 +106,7 @@ interface SeatStatusResponse {
   external_attachment?: { liveness: "unknown"; lastOwnQueueAction: { at: string; qitemId: string; state: string } | null;
     lastOwnQueueActionRead?: "read" | "unavailable" };
   standby_stopped?: true;
+  on_demand?: true;
   /** The seat's state as `rig ps --nodes` shows it; absent from an older daemon. */
   lifecycle_state?: string;
   /** Beside the lifecycle: the identity check saw a shell in the pane's foreground and didn't verify the seat's agent. */
@@ -388,10 +389,12 @@ function printHuman(status: SeatStatusResponse): void {
     console.log(`  Its own last queue action: ${attached.lastOwnQueueActionRead === "unavailable" ? "couldn't be read"
       : last ? `${last.state} on ${last.qitemId} at ${last.at}` : "none recorded"}. Work sent to it waits until that program reads its queue.`);
   } else {
-    console.log(`Session: ${status.standby_stopped ? "standby (wakes for queued work)" : status.session_status === "running" && status.lifecycle_state === "attention_required"
+    console.log(`Session: ${status.standby_stopped ? "asleep (new work wakes it)" : status.session_status === "running" && status.lifecycle_state === "attention_required"
       ? "needs attention (its session record is running; rig ps shows it as att)"
       : status.lifecycle_state === "not_answering" ? "not answering (its session record is running, but its tmux server gives no answer)"
       : display(status.session_status, "unknown")}`);
+    // An on_demand seat sleeps once its work is done: said beside its session, asleep or awake.
+    if (status.on_demand) console.log("On demand: yes (it sleeps once its work is done, and new work wakes it into the same conversation)");
   }
   // Beside the lifecycle, as rig ps shows it: a shell where the seat's agent should be, not proof the agent stopped.
   const agent = status.agent_liveness;

@@ -1,3 +1,4 @@
+import { isStandbyStopReason } from "./seat-standby.js";
 import { readPlatformEnv } from "./platform-env.js";
 import { claudePostureFlag } from "../adapters/yolo-mode.js";
 import { earlierHandoverSuccessorQuery } from "../db/migrations/200_sessions_earlier_handover_origin.js";
@@ -3188,7 +3189,7 @@ export class SeatLifecycleService {
       if (unavailable) refuse(unavailable);
     }) : undefined;
     // Only the checked daemon reaper requests standby. Ordinary operator stops still close the pane.
-    const standby = checked && operator === "daemon:seat-reaper" && reason === "idle_reap";
+    const standby = checked && operator === "daemon:seat-reaper" && isStandbyStopReason(reason);
     const binding = standby ? this.sessionRegistry.getBindingForNode(resolved.nodeId) : null;
     const target = binding?.attachmentType === "tmux" && binding.tmuxSession === session.session_name && binding.tmuxPane
       ? { session: session.session_name, pane: binding.tmuxPane, nodeId: resolved.nodeId } : null;

@@ -566,7 +566,7 @@ export class RigTeardownOrchestrator {
             SELECT 1 FROM events e WHERE e.node_id = s.node_id AND e.type = 'session.stopped'
               AND json_extract(e.payload, '$.sessionId') = s.id
               AND json_extract(e.payload, '$.operator') = 'daemon:seat-reaper'
-              AND json_extract(e.payload, '$.reason') = 'idle_reap'
+              AND json_extract(e.payload, '$.reason') IN ('idle_reap', 'work_done')
               AND e.seq = (SELECT MAX(last.seq) FROM events last
                 WHERE last.node_id = s.node_id AND last.type = 'session.stopped')
           ))

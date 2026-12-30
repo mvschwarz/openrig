@@ -62,6 +62,8 @@ export interface SeatStatus {
    *  action is the only evidence (node-inventory's externalAttachment). */
   external_attachment?: NonNullable<NodeInventoryEntry["externalAttachment"]>;
   standby_stopped?: true;
+  /** The seat is on_demand: it sleeps once its work is done, and new work wakes it (node-inventory's onDemand). */
+  on_demand?: true;
   /** The seat's state as `rig ps --nodes` shows it (node-inventory's lifecycleState): `attention_required`, never
    *  `running`, while startup needs attention or the pane's process identity down-ranks it. */
   lifecycle_state: NodeInventoryEntry["lifecycleState"];
@@ -253,6 +255,7 @@ export class SeatStatusService {
       session_status: entry.sessionStatus,
       ...(entry.externalAttachment ? { external_attachment: entry.externalAttachment } : {}),
       ...(entry.standbyStopped ? { standby_stopped: true as const } : {}),
+      ...(entry.onDemand ? { on_demand: true as const } : {}),
       lifecycle_state: entry.lifecycleState,
       ...(entry.agentLiveness ? { agent_liveness: entry.agentLiveness } : {}),
       ...(entry.conversationUnverified ? { conversation_unverified: entry.conversationUnverified } : {}),

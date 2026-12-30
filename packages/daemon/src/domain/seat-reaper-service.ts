@@ -42,6 +42,11 @@ export interface SeatReaperDeps {
   /** #3836 review: a seat owing a post-compact restore stage can read idle-at-prompt while
    *  the stage is still owed — reap-proof it (checked both before the threshold and in-lease). */
   readonly postCompactStagePending?: (sessionName: string) => boolean;
+  /** On demand: the seat's launch recipe marks it `on_demand` (member, else pod). Such a seat sleeps once its work is
+   *  done: blocked rows don't hold it, the quiet window (seconds) replaces the idle threshold, its rig needn't be in
+   *  opt_in_rigs, and its stop is recorded `work_done`. Everything else (enabled, observe, protected rigs, the cap, the
+   *  workspace check, the capture and the checked stop) is the reaper's as it is. */
+  readonly onDemand?: (nodeId: string) => boolean;
 }
 
 export class SeatReaperService {
@@ -100,10 +105,14 @@ export class SeatReaperService {
         .parse(this.deps.db.prepare("SELECT id,name,workspace_json FROM rigs WHERE archived_at IS NULL ORDER BY id").all());
       for (const rig of rigs) {
         const seats = getNodeInventory(this.deps.db, rig.id);
-        if (rig.name === "coordination" || settings.protectedRigs.includes(rig.name) || !settings.optInRigs.includes(rig.name)) {
+        if (rig.name === "coordination" || settings.protectedRigs.includes(rig.name)) {
           for (const seat of seats) this.store.reset(seat.nodeId);
           continue;
         }
+        // A rig that isn't opted in to idle reaping still puts its on_demand seats to sleep after their work.
+        const candidates = settings.optInRigs.includes(rig.name) ? seats : seats.filter(seat => this.isOnDemand(seat.nodeId));
+        for (const seat of seats) if (!candidates.includes(seat)) this.store.reset(seat.nodeId);
+        if (candidates.length === 0) continue;
         let workspace: WorkspaceProbe;
         try {
           const paths = reapWorkspacePaths(rig.workspace_json, seats.flatMap(s => s.cwd ? [s.cwd] : []));
@@ -113,10 +122,10 @@ export class SeatReaperService {
           workspace = "defer-probe-failed";
         }
         if (workspace !== "clean") {
-          for (const seat of seats) { this.store.reset(seat.nodeId); this.emitDecisionOnce(seat.nodeId, workspace, { rigId: rig.id }); }
+          for (const seat of candidates) { this.store.reset(seat.nodeId); this.emitDecisionOnce(seat.nodeId, workspace, { rigId: rig.id }); }
           this.failed ||= workspace === "defer-probe-failed"; continue;
         }
-        for (const seat of seats) {
+        for (const seat of candidates) {
           if (this.ended || this.shuttingDown) break;
           await this.consider(seat, settings, async () => {
             const currentRig = z.object({ workspace_json: z.string().nullable() }).parse(
@@ -159,11 +168,18 @@ export class SeatReaperService {
       return;
     }
     let attempted = false;
+    const onDemand = this.isOnDemand(seat.nodeId);
+    // An on_demand seat sleeps after its quiet window (seconds); any other seat after the idle threshold (minutes).
+    const quietLongEnough = (since: number, s: SeatReaperSettings) => onDemand
+      ? this.now() - since >= s.onDemandQuietSeconds * 1000
+      : Math.floor((this.now() - since) / 60_000) >= s.idleThresholdMinutes;
+    const optedIn = (s: SeatReaperSettings) => onDemand || s.optInRigs.includes(seat.rigName);
+    const reason = onDemand ? "work_done" as const : "idle_reap" as const;
     try {
       await guard.lifecycle([seat.nodeId], async () => {
         const current = getNodeInventory(this.deps.db, seat.rigId).find(s => s.nodeId === seat.nodeId);
         if (!current?.canonicalSessionName) { this.store.reset(seat.nodeId); return; }
-        const proof = reapEligibility(this.deps.db, current, this.deps.activity.getSeatStateBySession(current.canonicalSessionName));
+        const proof = reapEligibility(this.deps.db, current, this.deps.activity.getSeatStateBySession(current.canonicalSessionName), { onDemand });
         if (!proof.eligible || !proof.session || !proof.generation) {
           this.store.reset(seat.nodeId);
           this.emitDecisionOnce(seat.nodeId,
@@ -172,7 +188,7 @@ export class SeatReaperService {
           return;
         }
         const since = this.store.observe({ nodeId: seat.nodeId, sessionId: proof.session.id, generation: proof.generation, activitySeq: proof.activitySeq }, this.now());
-        if (since === null || Math.floor((this.now() - since) / 60_000) < settings.idleThresholdMinutes) return;
+        if (since === null || !quietLongEnough(since, settings)) return;
         // #3836 review: a seat owing a post-compact restore stage reads idle at the prompt
         // with an empty inbox; reaping it would stop the seat before its restore runs. The
         // idle clock keeps running (observe above) — the stage makes the seat not reapable-YET,
@@ -181,13 +197,14 @@ export class SeatReaperService {
           this.emitDecisionOnce(seat.nodeId, "post-compact-stage-owed", { rigId: seat.rigId });
           return;
         }
-        if (since === null || Math.floor((this.now() - since) / 60_000) < settings.idleThresholdMinutes) return;
+        if (since === null || !quietLongEnough(since, settings)) return;
         const common = { rigId: seat.rigId, rigName: seat.rigName, nodeId: seat.nodeId, sessionName: current.canonicalSessionName,
           idleMinutes: Math.floor((this.now() - since) / 60_000), thresholdMinutes: settings.idleThresholdMinutes,
-          eligibility: { ...proof.snapshot, workspace: "clean" as const, protectedRig: false as const, optedIn: true as const, deliveryLease: true as const } };
+          eligibility: { ...proof.snapshot, workspace: "clean" as const, protectedRig: false as const, optedIn: true as const, deliveryLease: true as const },
+          ...(onDemand ? { onDemand: true as const, quietSeconds: settings.onDemandQuietSeconds } : {}) };
         if (settings.observe) { this.emitDecisionOnce(seat.nodeId, "would-reap-observe", common); return; }
         const liveSettings = (this.deps.settings ?? readSeatReaperSettings)();
-        if (!liveSettings.enabled || liveSettings.observe || !liveSettings.optInRigs.includes(seat.rigName) || liveSettings.protectedRigs.includes(seat.rigName)) {
+        if (!liveSettings.enabled || liveSettings.observe || !optedIn(liveSettings) || liveSettings.protectedRigs.includes(seat.rigName)) {
           this.store.reset(seat.nodeId); return;
         }
         if (this.store.recentEffects(this.now()) >= liveSettings.maxReapsPer24h) { this.terminate("reap-cap"); return; }
@@ -207,14 +224,14 @@ export class SeatReaperService {
           this.emitDecisionOnce(seat.nodeId, workspace, common); return;
         }
         const finalSettings = (this.deps.settings ?? readSeatReaperSettings)();
-        if (!finalSettings.enabled || finalSettings.observe || !finalSettings.optInRigs.includes(seat.rigName)
-          || finalSettings.protectedRigs.includes(seat.rigName) || Math.floor((this.now() - since) / 60_000) < finalSettings.idleThresholdMinutes) {
+        if (!finalSettings.enabled || finalSettings.observe || !optedIn(finalSettings)
+          || finalSettings.protectedRigs.includes(seat.rigName) || !quietLongEnough(since, finalSettings)) {
           this.store.reset(seat.nodeId); return;
         }
         if (this.store.recentEffects(this.now()) >= finalSettings.maxReapsPer24h) { this.terminate("reap-cap"); return; }
         const refreshed = getNodeInventory(this.deps.db, seat.rigId).find(s => s.nodeId === seat.nodeId);
         if (!refreshed) { this.store.reset(seat.nodeId); return; }
-        const after = reapEligibility(this.deps.db, refreshed, this.deps.activity.getSeatStateBySession(current.canonicalSessionName));
+        const after = reapEligibility(this.deps.db, refreshed, this.deps.activity.getSeatStateBySession(current.canonicalSessionName), { onDemand });
         if (!after.eligible || after.activitySeq !== proof.activitySeq || after.session?.id !== proof.session.id || after.generation !== proof.generation) {
           this.store.reset(seat.nodeId); return;
         }
@@ -222,18 +239,18 @@ export class SeatReaperService {
         if (this.deps.postCompactStagePending?.(current.canonicalSessionName)) {
           this.emitDecisionOnce(seat.nodeId, "post-compact-stage-owed", common); return;
         }
-        this.emit({ ...common, phase: "capture", sessionId: proof.session.id, resumeToken: captured.token, resumeType: captured.resumeType });
-        const finalProof = reapEligibility(this.deps.db, current, this.deps.activity.getSeatStateBySession(current.canonicalSessionName));
+        this.emit({ ...common, phase: "capture", sessionId: proof.session.id, resumeToken: captured.token, resumeType: captured.resumeType }, reason);
+        const finalProof = reapEligibility(this.deps.db, current, this.deps.activity.getSeatStateBySession(current.canonicalSessionName), { onDemand });
         if (!finalProof.eligible || finalProof.activitySeq !== proof.activitySeq) { this.store.reset(seat.nodeId); return; }
         attempted = true;
         const result = await this.deps.lifecycle.stopSeat({ seatRef: current.canonicalSessionName, expected: precondition.expected,
-          reason: "idle_reap", operator: "daemon:seat-reaper" });
+          reason, operator: "daemon:seat-reaper" });
         const budgetConsumed = result.ok || !!result.partialEffect;
         const attentionRequired = !result.ok && (result.code === "stop_uncertain" || !!result.partialEffect);
         this.store.reset(seat.nodeId);
         if (attentionRequired) this.store.attention(seat.nodeId);
         this.emit({ ...common, phase: "effect", result, budgetConsumed, attentionRequired,
-          stopPhase: result.ok ? "completed" : result.stopPhase ?? "none" });
+          stopPhase: result.ok ? "completed" : result.stopPhase ?? "none" }, reason);
         this.failed ||= !result.ok;
         if (attentionRequired) { this.terminate("stop_uncertain"); return; }
         if (this.store.recentEffects(this.now()) >= liveSettings.maxReapsPer24h) this.terminate("reap-cap");
@@ -250,7 +267,11 @@ export class SeatReaperService {
     this.store.terminate(reason); this.ended = true; this.stop();
     this.emit({ phase: "terminal", decision: reason });
   }
-  private emit(event: Omit<SeatReapedEvent, "type" | "passId" | "timestampMs" | "operator" | "reason">): void {
-    this.deps.eventBus.emit({ ...event, type: "seat.reaped", passId: this.passId, timestampMs: this.now(), operator: "daemon:seat-reaper", reason: "idle_reap" });
+  private emit(event: Omit<SeatReapedEvent, "type" | "passId" | "timestampMs" | "operator" | "reason">, reason: SeatReapedEvent["reason"] = "idle_reap"): void {
+    this.deps.eventBus.emit({ ...event, type: "seat.reaped", passId: this.passId, timestampMs: this.now(), operator: "daemon:seat-reaper", reason });
+  }
+
+  private isOnDemand(nodeId: string): boolean {
+    try { return this.deps.onDemand?.(nodeId) === true; } catch { return false; }
   }
 }
