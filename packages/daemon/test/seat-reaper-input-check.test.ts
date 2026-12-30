@@ -23,6 +23,16 @@ it("a draft in an idle seat's input box keeps it up, and costs no capture", asyn
   expect(f.events().some(e => e.phase === "capture")).toBe(false);
 });
 
+it("a draft started during the capture keeps it up", async () => {
+  const f = claudeFixture(); f.result(stopped);
+  const capture = f.deps.capture;
+  f.deps.capture = async () => { f.inputBox.empty = false; return capture(); };
+  await f.mature();
+  expect(f.stops).toEqual([]);
+  expect(f.events().some(e => e.phase === "capture")).toBe(true);
+  expect(f.events().some(e => e.decision === "input-not-empty")).toBe(true);
+});
+
 it("an input box that can't be read keeps it up: unknown isn't empty", async () => {
   const f = claudeFixture(); f.result(stopped);
   f.inputBox.empty = null;
