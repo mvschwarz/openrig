@@ -549,6 +549,26 @@ test("a team whose seats can't be read just now is said plainly, as a try-again 
   assert.equal(rig.calls().filter((c) => c.startsWith("ps ")).length, 3, "the seat read was tried three times");
 });
 
+// A retried seat read can cross the owner's midnight: the post is dated by the clock read after the retries, the same one
+// its window ends at, so a new day's window never goes under the day before's date (where that day's post reads as one to correct).
+test("a post whose seat read is retried across midnight is dated the new day, as its window is", { skip }, async (t) => {
+  const dir = tmp(t), fx = { whoami: { identity: { rigName: "press", sessionName: "writer@press" } }, nodes: NODES, jobs: [] };
+  const rig = rigOnDisk(dir, fx), cfg = path.join(dir, "studio.json"), out = path.join(dir, "d.json"), marker = path.join(dir, "first-read-failed");
+  fs.writeFileSync(cfg, JSON.stringify({ roots: { work: dir }, dataDir: path.join(dir, "data") }));
+  // The first seat read fails (and leaves a mark); the retry reads. The script's clock reads 23:59:50 until that mark, 00:00:20 after.
+  fs.writeFileSync(rig.env.RIG_BIN, fs.readFileSync(rig.env.RIG_BIN, "utf8").replace('else if (a[0] === "ps") out',
+    `else if (a[0] === "ps" && !fs.existsSync(${JSON.stringify(marker)})) { fs.writeFileSync(${JSON.stringify(marker)}, ""); process.stderr.write("timed out"); process.exit(1); }\nelse if (a[0] === "ps") out`));
+  const clock = path.join(dir, "clock.mjs");
+  fs.writeFileSync(clock, `import fs from "node:fs";\nDate.now = () => Date.parse(fs.existsSync(${JSON.stringify(marker)}) ? "2026-12-31T00:00:20Z" : "2026-12-30T23:59:50Z");\n`);
+  const env = { ...rig.env, DIGESTS_SEAT_RETRY_DELAYS_MS: "0" };
+  delete env.OPENRIG_DIGESTS_NOW;
+  await run$(process.execPath, ["--import", clock, script, "draft", "post", "--host", "vm1", "--rig", "demo", "--pod", "shop", "--tz", "UTC", "--studio", STUDIO_DIR,
+    "--config", cfg, "--press-folder", path.join(dir, "press"), "--out", out], { env });
+  assert.equal(rig.calls().filter((call) => call.startsWith("ps ")).length, 2, "the seat read failed once, then read");
+  const draft = JSON.parse(fs.readFileSync(out, "utf8"));
+  assert.equal(draft.date, "2026-12-31", JSON.stringify({ date: draft.date, daily: draft.daily }));
+});
+
 // The front page runs as the kernel's Advisor; a team in another rig (starter's dev), set up by its own lead with a plain
 // `draft post --pod dev`, is read in that team's rig, where its seats are, not in the Advisor's.
 test("a team whose reminder names no rig is read in its reminded seat's rig, never the writer's; the writer's own rig is always named", { skip }, async (t) => {

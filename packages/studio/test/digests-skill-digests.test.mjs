@@ -491,6 +491,15 @@ test("the team's seat read is tried again after a jittered wait, and the last fa
   assert.ok(one[0] >= 750 && one[0] <= 1250, String(one[0]));
 });
 
+// Node runs a timer longer than 2,147,483,647 ms after 1 ms, so a wait is capped there: a configured huge delay, or one
+// jitter pushes over, still waits (the longest a timer can), never retries at once.
+test("a retry wait is never longer than Node's longest timer, whatever the delay or its jitter", async () => {
+  const waits = [];
+  const failing = () => { throw new Error("timed out"); };
+  await assert.rejects(podSeatsWithRetries(failing, { delaysMs: [3_000_000_000, 2_000_000_000, 1000], sleep: async (ms) => { waits.push(ms); }, random: () => 1 }));
+  assert.deepEqual(waits, [2_147_483_647, 2_147_483_647, 1250]);
+});
+
 // The retry waits from the environment: a blank value (or only spaces and commas) is the default backoff, never a single
 // zero wait; real values are kept, and anything else dropped.
 test("a blank DIGESTS_SEAT_RETRY_DELAYS_MS is the default backoff, not one zero wait", () => {
