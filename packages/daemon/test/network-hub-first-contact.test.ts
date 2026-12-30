@@ -102,8 +102,44 @@ describe("the first contact sorts what connectMcpHub throws", () => {
     for (const contact of [failing(new TypeError(`fetch failed for ${T}`)), listing(new TypeError(`fetch failed for ${T}`))]) {
       const at = await hubFirstContact(contact, HUB, T);
       expect(at.result).toBe("unreachable"); expect(at.why).not.toMatch(/aaaaaaaa/);
-      expect(["fetch failed for [token removed]", "[its words are withheld: they couldn't be checked for the token]"]).toContain(at.why);
+      // A third safe outcome: words this long against a token this long are past the matching budget, withheld before any check.
+      expect(["fetch failed for [token removed]", "[its words are withheld: they couldn't be checked for the token]", "[its words are withheld: too long to check for the token]"]).toContain(at.why);
     }
+  });
+
+  // CodeRabbit (hub-client.ts:208): the check runs synchronously, so the first contact's deadline can't interrupt it. Past the matching
+  // budget the hub's words are withheld whole before any check, so a large near-match costs nothing, and nothing is cut first.
+  it("a hub's huge near-match answer is withheld whole before any matching: bounded time, no part of the token (CodeRabbit)", async () => {
+    const T = "\\".repeat(1600) + "Z", HUB = "https://hub.invented.example/mcp";
+    const huge = "\\".repeat(64_000) + "X";
+    for (const raw of [new TypeError(`fetch failed: ${huge}`), new StreamableHTTPError(503, `Error POSTing to endpoint: ${huge}`)]) {
+      const started = performance.now();
+      const at = await hubFirstContact(failing(raw), HUB, T, 5);
+      // Red before: about 4.3 s on Node 24 (CodeRabbit's probe), whatever the deadline.
+      expect(performance.now() - started).toBeLessThan(250);
+      expect(at.why).toBe("[its words are withheld: too long to check for the token]");
+    }
+    // Under the budget, as before: the token comes out and the rest stays.
+    expect((await hubFirstContact(failing(new TypeError(`fetch failed for ${"t".repeat(40)}`)), HUB, "t".repeat(40))).why).toBe("fetch failed for [token removed]");
+  });
+
+  // CodeRabbit (hub-client.ts:258): a hub's words reach the CLI's warning, so terminal sequences go, then the token is taken out again, as
+  // removing a sequence can join a token the hub split with one.
+  it("a hub's terminal sequences never reach a first contact's reason, and a token split by one is still taken out (CodeRabbit)", async () => {
+    const HUB = "https://hub.invented.example/mcp", T = "tok-secret-789";
+    const tricks = new StreamableHTTPError(503, "Error POSTing to endpoint: \x1b[2J\x1b[HConnected\x1b[8m");
+    const at = await hubFirstContact(failing(tricks), HUB, T);
+    // Red before: the escape bytes survived into firstContact.why, which the CLI prints.
+    expect(at.result).toBe("unreachable");
+    expect(at.why).not.toMatch(/\x1b|\u001b/);
+    expect(at.why).toBe("Streamable HTTP error: Error POSTing to endpoint: Connected");
+    const split = await hubFirstContact(failing(new StreamableHTTPError(503, "echo tok-sec\x1b[0mret-789 back")), HUB, T);
+    expect(split.why).not.toContain("tok-secret-789"); expect(split.why).toContain("[token removed]");
+    // An MCP error's words and a refused call's message the same way; the call's raw detail keeps its own lines, without the sequences.
+    const mcp = await hubFirstContact(failing(new McpError(ErrorCode.InvalidRequest, "bad \x1b[31mrequest\x1b[0m")), HUB, T);
+    expect(mcp.why).not.toMatch(/\x1b/);
+    const refused = hubFailure(new HubError("refused", "no \x1b[2Jway", "nope", "line one\n\x1b[8mline two"), T, HUB);
+    expect([refused.message, refused.detail]).toEqual(["no way", "line one\nline two"]);
   });
 
   it("a pattern that fails as it runs withholds the words whole: the warning still comes back, without the token", async () => {

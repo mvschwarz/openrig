@@ -6,6 +6,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
+import { stripVTControlCharacters } from "node:util";
+import { displayLine } from "../text-cut.js";
 
 export interface HubItem {
   qitemId: string;
@@ -211,6 +213,22 @@ export function withoutToken(text: string, token: string): string {
     return "[its words are withheld: they couldn't be checked for the token]";
   }
 }
+/** The most matching work a hub's words may cost before they're checked for the token: their length times the token's. A hub's answer is
+ *  bounded only by the hub, and the check runs synchronously, so a first contact's deadline can't interrupt it: past this, the words are
+ *  withheld whole, never cut first (a cut could leave part of the token). Normal answers (a few hundred characters, a token of 64) are far
+ *  under it; it's about 30 ms at worst. */
+export const HUB_TEXT_MATCH_BUDGET = 1_000_000;
+const HUB_TEXT_WITHHELD = "[its words are withheld: too long to check for the token]";
+/** A hub's words as a person or the daemon's caller may read them: too long to check is withheld whole; the URL's hidden parts and the
+ *  token come out; terminal sequences and control characters go (displayLine), so an answer can't clear or restyle the CLI's warning; and
+ *  then the URL's parts and the token come out again, as removing a sequence can join a token the hub split with one ("tok\x1b[0men").
+ *  line: false keeps the text's own lines and spacing (a refused call's raw detail), with only terminal sequences removed. */
+export function cleanHubText(text: string, token: string, hubUrl: string, { line = true }: { line?: boolean } = {}): string {
+  if (token && text.length * [...token].length > HUB_TEXT_MATCH_BUDGET) return HUB_TEXT_WITHHELD;
+  const scrub = (s: string) => withoutToken(withoutHiddenUrlParts(s, hubUrl), token);
+  const once = scrub(text);
+  return scrub(line ? displayLine(once) : stripVTControlCharacters(once));
+}
 /** A hub URL as queue text, whoami and a first contact's reason show it. A query string or a fragment can carry a credential the person
  *  pasted, so both are hidden there, as rig network status hides them; the full URL stays only in the binding, the connection and
  *  the receipt. A URL with only a query reads as it always has, so request items recorded before still match. */
@@ -255,7 +273,8 @@ function contactFailure(error: unknown, token = "", hubUrl = ""): { result: "une
   // returned, so neither reaches the answer's firstContact or the CLI's warning.
   // The URL's parts first: taking the token out first could change a URL that carries it, so the URL would no longer match
   // (a query holding both the token and another secret).
-  const message = withoutToken(withoutHiddenUrlParts(error instanceof Error ? error.message : String(error), hubUrl), token);
+  // One cleaning (cleanHubText), before any cut: bounded, the URL's parts and the token out, no terminal sequences.
+  const message = cleanHubText(error instanceof Error ? error.message : String(error), token, hubUrl);
   if (status === 401 || (error instanceof HubError && error.kind === "revoked")) return { result: "refused", why: "it refused this token" };
   if (unreadableAnswer(error)) return { result: "unexpected", why: `it answered, but not with MCP (${UNREADABLE_ANSWER})` };
   // The SDK's -1: an answer that isn't MCP (a web page's 200, say).
@@ -276,11 +295,11 @@ export type HubConnect = (hubUrl: string, token: string, signal?: AbortSignal) =
 export function hubFailure(error: unknown, token = "", hubUrl = ""): HubError {
   // The hub's words can echo what it was sent: the token, and the URL's query and fragment (those first, as above), come out here, before
   // any message below is cut short, so a 500- or 300-character cut can never leave the start of either behind.
-  const scrubbed = (text: string) => withoutToken(withoutHiddenUrlParts(text, hubUrl), token);
+  const scrubbed = (text: string) => cleanHubText(text, token, hubUrl);
   // A refused tool call is already sorted (parseHubToolResult), but its message and detail are the hub's own words, which reach the
-  // daemon's caller (hubRefusal): they're scrubbed the same way.
+  // daemon's caller (hubRefusal): they're cleaned the same way (the detail keeps its own lines, a raw body's shape).
   if (error instanceof HubError) {
-    const message = scrubbed(error.message), detail = error.detail === undefined ? undefined : scrubbed(error.detail);
+    const message = scrubbed(error.message), detail = error.detail === undefined ? undefined : cleanHubText(error.detail, token, hubUrl, { line: false });
     return message === error.message && detail === error.detail ? error : new HubError(error.kind, message, error.code, detail, error.answered);
   }
   const said = scrubbed(error instanceof Error ? error.message : String(error));
