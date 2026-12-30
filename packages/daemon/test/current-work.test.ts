@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { deriveCurrentWork } from "../src/domain/current-work.js";
+import { deriveCurrentWork, deriveWorkCandidates } from "../src/domain/current-work.js";
 import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { coreSchema } from "../src/db/migrations/001_core_schema.js";
@@ -308,5 +308,26 @@ describe("deriveCurrentWork — ambiguity is counted on RESOLVED nodes", () => {
     expect(notClaimed.currentWorkBasis).toContain("blocked");
     expect(deriveCurrentWork([row("release-0.5.8", "OPR.0.5.8.14")], null))
       .toMatchObject({ currentWork: null });
+  });
+});
+
+describe("deriveCurrentWork — a place the resolver doesn't look up on this host", () => {
+  it("reads as unresolved with the resolver's reason, even when the root holds a mission of the same name", () => {
+    const missions = tree();
+    const why = "came from another host and names no project catalogued here";
+    const resolver = () => ({ root: missions, unresolved: why });
+    const typed = { ...row("release-0.5.8", "OPR.0.5.8.14"), qitemId: "q-far" };
+
+    expect(deriveCurrentWork([typed], missions).currentWork).not.toBeNull();
+    expect(deriveCurrentWork([typed], resolver)).toEqual({ currentWork: null,
+      currentWorkBasis: `typed work did not resolve: row q-far — ${why}` });
+
+    const lookups = { getRow: () => null, continuationOf: () => null };
+    const held = { ...typed, qitemId: "q-held", state: "blocked" };
+    const work = deriveWorkCandidates([typed, held], resolver, lookups, missions);
+    expect(work.candidates).toEqual([expect.objectContaining({ qitemId: "q-far", mission: "release-0.5.8",
+      slice: "OPR.0.5.8.14", workNodePath: null, intent: null, unresolved: why })]);
+    expect(work.held).toEqual([expect.objectContaining({ qitemId: "q-held", missionPath: null, slicePath: null,
+      unresolved: why, missionsRootFallback: null })]);
   });
 });

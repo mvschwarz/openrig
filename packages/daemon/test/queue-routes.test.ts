@@ -4123,6 +4123,138 @@ describe("queue routes", () => {
       });
     });
 
+    // A row from another host carries the place its sender filed it under. Here it's read only in the catalogued project
+    // it names; anywhere else it reads as unresolved, as filed and from where, never as a local mission that shares the
+    // name. A row from this host with the same tags keeps today's answer.
+    describe("a row that came from another host", () => {
+      const FROM = ["cross-host", "from-host:far-box"];
+      const PLACE = ["mission:release", "slice:01-work"];
+      const unresolved = (place: string[], why: string) => `came from another host (from-host:far-box) filed as ${place.join(", ")}; `
+        + `not resolved on this host because ${why}, and a mission of the same name here isn't taken for it`;
+      const setup = (catalog: string | null) => {
+        temporaryWorkspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "openrig-whoami-from-another-host-")));
+        if (catalog !== null) fs.writeFileSync(path.join(temporaryWorkspace, "workspace.yaml"), catalog);
+        const slices: Record<string, string> = {};
+        // The configured root holds a local mission that shares the sender's mission and slice names.
+        const configured = path.join(temporaryWorkspace, "configured");
+        for (const [name, missionsRoot] of [["namesake", configured], ["alpha", path.join(temporaryWorkspace, "alpha", "work-items")],
+          ["gamma", path.join(temporaryWorkspace, "gamma", "work-items")]] as const) {
+          const slice = path.join(missionsRoot, "release", "slices", "01-work");
+          fs.mkdirSync(slice, { recursive: true });
+          fs.writeFileSync(path.join(missionsRoot, "release", "SPEC.md"), "---\nid: release\n---\n# Release\n");
+          fs.writeFileSync(path.join(slice, "SPEC.md"), "---\nid: 01-work\n---\n# Work\n");
+          slices[name] = slice;
+        }
+        for (const project of ["alpha", "gamma"]) {
+          // gamma is catalogued but unhealthy: its project file names another id.
+          fs.writeFileSync(path.join(temporaryWorkspace, project, "project.yaml"), `id: ${project === "gamma" ? "not-gamma" : project}\nmissions:\n  root: work-items\n`);
+          fs.writeFileSync(path.join(temporaryWorkspace, project, "SPEC.md"), `---\nid: ${project}\n---\n# ${project}\n`);
+        }
+        app = buildApp({
+          eventBus: bus, queueRepo, inboxHandler: inbox, outboxHandler: outbox,
+          settingsStore: { resolveOne: (key) => ({ value: key === "workspace.catalog_path" ? path.join(temporaryWorkspace!, "workspace.yaml")
+            : key === "workspace.slices_root" ? configured : temporaryWorkspace }) },
+        });
+        return slices;
+      };
+      const claimed = async (seat: string, tags: string[], state: "in-progress" | "blocked" = "in-progress") => {
+        const item = await queueRepo.create({ sourceSession: "alice@r", destinationSession: seat, body: "work", tags, nudge: false });
+        queueRepo.claim({ qitemId: item.qitemId, destinationSession: seat });
+        if (state === "blocked") queueRepo.update({ qitemId: item.qitemId, actorSession: seat, state: "blocked", blockedOn: "external:waiting" });
+        return item.qitemId;
+      };
+      type Candidate = { kind: string; qitemId: string; projects: string[]; mission: string; slice: string | null;
+        workNodePath: string | null; intent: string | null; source: string; unresolved: string | null };
+      type Whoami = {
+        currentWork: { workNodePath: string } | null;
+        currentWorkBasis: string;
+        currentWorkChoice?: { candidates: Candidate[] };
+        workCandidates: { candidates: Candidate[] };
+      };
+      const whoami = async (seat: string) => (await (await app.request(`/api/queue/whoami?session=${seat}&candidates=1`)).json()) as Whoami;
+      const BOTH_PROJECTS = "projects:\n  - id: alpha\n    root: alpha\n    rigs: [r]\n  - id: gamma\n    root: gamma\n";
+
+      it("reads as unresolved, from its host, where the same tags on a row from this host resolve to the local namesake", async () => {
+        const slices = setup(BOTH_PROJECTS);
+        const place = ["project:remote", ...PLACE];
+        const foreign = await claimed("bob@r", [...place, ...FROM]);
+        await claimed("carol@r", place);
+
+        const local = await whoami("carol@r");
+        expect(local.currentWork?.workNodePath).toBe(slices.namesake);
+        expect(local.currentWorkBasis).toContain("project:remote is not in the project catalogue; used configured root");
+
+        const body = await whoami("bob@r");
+        const why = unresolved(place, "project:remote is not in this host's project catalogue");
+        expect(body.currentWork).toBeNull();
+        expect(body.currentWorkBasis).toBe(`typed work did not resolve: row ${foreign} — ${why}`);
+        const candidate: Candidate = { kind: "tag", qitemId: foreign, projects: ["remote"], mission: "release", slice: "01-work",
+          workNodePath: null, intent: null, source: `tag mission:release + slice:01-work on row ${foreign}`, unresolved: why };
+        expect(body.workCandidates.candidates).toEqual([candidate]);
+        expect(body.currentWorkChoice?.candidates).toEqual([candidate]);
+      });
+
+      it("reads a row with only a from-host tag, as a handoff here leaves it, as unresolved, not as the local namesake", async () => {
+        const slices = setup(BOTH_PROJECTS);
+        const place = ["project:remote", ...PLACE];
+        const handedOn = await claimed("bob@r", ["gate:review", ...place, "from-host:far-box"]);
+        const body = await whoami("bob@r");
+        expect(body.currentWork).toBeNull();
+        expect(body.currentWorkBasis).toBe(`typed work did not resolve: row ${handedOn} — ${unresolved(place, "project:remote is not in this host's project catalogue")}`);
+        expect(JSON.stringify(body)).not.toContain(slices.namesake);
+      });
+
+      it.each([
+        { name: "names no project, though this seat's rig selects one", catalog: BOTH_PROJECTS, tags: [], why: "the row names no project" },
+        { name: "names several projects", catalog: BOTH_PROJECTS, tags: ["project:alpha", "project:gamma"],
+          why: "it names several projects (alpha, gamma)" },
+        { name: "names a project with no catalog here", catalog: null, tags: ["project:alpha"],
+          why: "this host's workspace catalog is not configured, so project:alpha can't be looked up" },
+        { name: "names a catalogued project that's unavailable", catalog: BOTH_PROJECTS, tags: ["project:gamma"],
+          why: "project:gamma is unavailable in this host's project catalogue" },
+      ])("reads as unresolved when it $name, never as a mission found by name", async ({ catalog, tags, why }) => {
+        setup(catalog);
+        const place = [...tags, ...PLACE];
+        const foreign = await claimed("bob@r", [...place, ...FROM]);
+        const body = await whoami("bob@r");
+        expect(body.currentWork).toBeNull();
+        expect(body.currentWorkBasis).toBe(`typed work did not resolve: row ${foreign} — ${unresolved(place, why)}`);
+        expect(body.workCandidates.candidates).toEqual([expect.objectContaining({ workNodePath: null, unresolved: unresolved(place, why) })]);
+      });
+
+      it("resolves in the catalogued project it names, as a row from this host does, and never falls back by name", async () => {
+        const slices = setup(BOTH_PROJECTS);
+        await claimed("bob@r", ["project:alpha", ...PLACE, ...FROM]);
+        await claimed("carol@r", ["project:alpha", ...PLACE]);
+        const foreign = await whoami("bob@r");
+        const local = await whoami("carol@r");
+        expect(foreign.currentWork?.workNodePath).toBe(slices.alpha);
+        expect(foreign.currentWorkBasis).toBe(local.currentWorkBasis);
+        expect(foreign.currentWorkBasis).not.toContain("another host");
+
+        // A mission only the configured root holds isn't found by name outside the project the row names.
+        const elsewhere = path.join(path.dirname(path.dirname(path.dirname(slices.namesake))), "elsewhere");
+        fs.mkdirSync(path.join(elsewhere, "slices", "01-work"), { recursive: true });
+        fs.writeFileSync(path.join(elsewhere, "SPEC.md"), "---\nid: elsewhere\n---\n# Elsewhere\n");
+        const missing = await claimed("dave@r", ["project:alpha", "mission:elsewhere", "slice:01-work", ...FROM]);
+        const absent = await whoami("dave@r");
+        expect(absent.currentWork).toBeNull();
+        expect(absent.currentWorkBasis).toBe(`typed work did not resolve: row ${missing} — mission elsewhere resolves to 0 directories`);
+      });
+
+      it("shows a held row's place as unresolved, from its host", async () => {
+        setup(BOTH_PROJECTS);
+        const place = ["project:remote", ...PLACE];
+        const held = await claimed("bob@r", [...place, ...FROM], "blocked");
+        const body = (await (await app.request("/api/queue/whoami?session=bob@r&held=1")).json()) as {
+          heldAndPendingWork: { held: Array<Record<string, unknown>> };
+        };
+        expect(body.heldAndPendingWork.held).toEqual([expect.objectContaining({ qitemId: held, missions: ["release"], slice: "01-work",
+          missionPath: null, slicePath: null, missionsRootFallback: null,
+          unresolved: unresolved(place, "project:remote is not in this host's project catalogue") })]);
+      });
+    });
+
     it.each([
       {
         name: "an unknown project tag",

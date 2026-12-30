@@ -59,6 +59,7 @@ import {
   toCreateScopeAdvisory,
   type CreateScopeAdvisoryContext,
   type CurrentWorkRow,
+  type MissionsRootResolution,
   type MissionsRootResolver,
   type RoleOrientation,
 } from "../domain/current-work.js";
@@ -188,11 +189,25 @@ function carriedRouteBasis(route: string, basis: unknown): ReturnRouteBasis {
     ? basis as ReturnRouteBasis : "named";
 }
 
+const FROM_HOST_TAG_PREFIX = "from-host:";
 export function crossHostProvenanceTags(existing: string[] | undefined): string[] {
   const base = existing ?? [];
-  const fromHost = `from-host:${osHostname()}`;
+  const fromHost = `${FROM_HOST_TAG_PREFIX}${osHostname()}`;
   const additions = [CROSS_HOST_TAG, fromHost].filter((t) => !base.includes(t));
   return [...base, ...additions];
+}
+
+/** A row whose place was filed on another host (the cross-host tag a forward, a cross-host handoff and a pull all carry,
+ *  or a from-host: tag, which a handoff here keeps with a place it inherits) names the place its sender filed it under,
+ *  which this host reads only in the catalogued project the row names. Anywhere else its place is unresolved here, said
+ *  as the sender filed it, with the host the row says it came from; a mission of the same name under another root is
+ *  never taken for it. Null for a row whose place was filed here. */
+function foreignPlaceUnresolved(tags: readonly string[] | null | undefined, why: string): { root: null; unresolved: string } | null {
+  const from = (tags ?? []).filter((tag) => tag.startsWith(FROM_HOST_TAG_PREFIX));
+  if (!tags?.includes(CROSS_HOST_TAG) && from.length === 0) return null;
+  const place = (tags ?? []).filter((tag) => /^(project|mission|slice):/.test(tag));
+  return { root: null, unresolved: `came from another host (${from.length ? from.join(", ") : "the row doesn't name it"}) filed as `
+    + `${place.join(", ")}; not resolved on this host because ${why}, and a mission of the same name here isn't taken for it` };
 }
 
 /**
@@ -3425,6 +3440,11 @@ export function queueRoutes(opts: {
       const projectTags = (row.tags ?? []).flatMap((tag) => tag.split(",").map((part) => part.trim()))
         .filter((tag) => tag.startsWith("project:"));
       const projectIds = [...new Set(projectTags.map((tag) => tag.slice("project:".length).trim()).filter(Boolean))];
+      // Every answer below but the last stands in for the row's own catalogued project. A row from another host gets no
+      // stand-in: its place is unresolved here (foreignPlaceUnresolved). A row from this host keeps the stand-in.
+      const standIn = (why: string, local: MissionsRootResolution): MissionsRootResolution => foreignPlaceUnresolved(row.tags, why) ?? local;
+      const foreignWithoutProject = projectIds.length === 0 ? foreignPlaceUnresolved(row.tags, "the row names no project") : null;
+      if (foreignWithoutProject) return foreignWithoutProject;
       // It stands in for the row's own project, and the configured root could hold a mission of the same name: ambiguous,
       // so a held or pending row's scope carries the label too.
       if (projectTags.length === 0 && inferredRoot) {
@@ -3441,16 +3461,21 @@ export function queueRoutes(opts: {
       // configured the configured root is the only one, so the stand-in is no ambiguity (the reasons are unchanged).
       const otherRoots = catalogStatus === "unavailable" || (catalogStatus === "usable" && projectMissionsRoots.size > 0);
       if (projectIds.length !== 1) {
-        return { root: missionsRoot, reason: `multiple project tags (${projectIds.join(", ")}); used configured root`, ambiguous: otherRoots };
+        return standIn(`it names several projects (${projectIds.join(", ")})`,
+          { root: missionsRoot, reason: `multiple project tags (${projectIds.join(", ")}); used configured root`, ambiguous: otherRoots });
       }
       const projectId = projectIds[0]!;
       if (catalogStatus !== "usable") {
-        return { root: missionsRoot, reason: `project:${projectId} could not be used because the workspace catalog is ${catalogStatus === "missing" ? "not configured" : "unavailable"}; used configured root`, ambiguous: otherRoots };
+        const catalog = catalogStatus === "missing" ? "not configured" : "unavailable";
+        return standIn(`this host's workspace catalog is ${catalog}, so project:${projectId} can't be looked up`,
+          { root: missionsRoot, reason: `project:${projectId} could not be used because the workspace catalog is ${catalog}; used configured root`, ambiguous: otherRoots });
       }
       const project = projectMissionsRoots.get(projectId);
-      if (!project) return { root: missionsRoot, reason: `project:${projectId} is not in the project catalogue; used configured root`, ambiguous: otherRoots };
+      if (!project) return standIn(`project:${projectId} is not in this host's project catalogue`,
+        { root: missionsRoot, reason: `project:${projectId} is not in the project catalogue; used configured root`, ambiguous: otherRoots });
       // The row's own project is catalogued but its root can't be read: its mission may be there.
-      if (project.error || !project.root) return { root: missionsRoot, reason: `project:${projectId} is unavailable in the project catalogue; used configured root`, ambiguous: true };
+      if (project.error || !project.root) return standIn(`project:${projectId} is unavailable in this host's project catalogue`,
+        { root: missionsRoot, reason: `project:${projectId} is unavailable in the project catalogue; used configured root`, ambiguous: true });
       return { root: project.root };
     };
     // Deliberately NOT position.asDestination.recent: that is a capped, mixed-state display
