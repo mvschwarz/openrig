@@ -47,16 +47,39 @@ it("stops the pass and persists attention and terminal state on stop_uncertain",
   expect(f.db.prepare("SELECT attention_required FROM seat_reap_state").get()).toEqual({ attention_required: 1 });
 });
 
-it("terminates at the rolling twelve-effect cap without attempting another stop", async () => {
+it("pauses at the rolling twelve-effect cap and resumes with a fresh idle clock", async () => {
   // Given twelve successful effects in the rolling window, plus an older one.
   const f = fixture();
   for (let i = 0; i < 12; i++) f.bus.emit({ type: "seat.reaped", phase: "effect", passId: `previous-${i}`, timestampMs: 0,
     operator: "daemon:seat-reaper", reason: "idle_reap", budgetConsumed: true });
   // When the next pass starts.
   await f.tick(); await f.tick();
-  // Then the breaker self-terminates once, without any lifecycle call.
-  expect(f.stops).toEqual([]); expect(f.events().filter(e => e.phase === "terminal")).toHaveLength(1);
-  expect(f.events().at(-1)).toMatchObject({ decision: "reap-cap" });
+  expect(f.stops).toEqual([]);
+  expect(f.db.prepare("SELECT terminal_reason FROM seat_reaper_control").get()).toEqual({ terminal_reason: null });
+  expect(f.events().filter(e => e.phase === "terminal")).toHaveLength(0);
+  // Once the rolling window expires, the paused day must not satisfy the idle threshold.
+  f.result({ ok: true });
+  await f.tick(1440);
+  expect(f.stops).toEqual([]);
+  for (let i = 0; i < 59; i++) await f.tick();
+  expect(f.stops).toEqual([]);
+  await f.tick();
+  expect(f.stops).toHaveLength(1);
+});
+
+it("keeps the cap pause across a service restart without clearing a separate terminal stop", async () => {
+  const f = fixture(); f.settings.maxReapsPer24h = 1; f.result({ ok: true });
+  await f.mature();
+  expect(f.stops).toHaveLength(1);
+  expect(f.db.prepare("SELECT terminal_reason FROM seat_reaper_control").get()).toEqual({ terminal_reason: null });
+  await new SeatReaperService(f.deps).tick();
+  expect(f.stops).toHaveLength(1);
+  f.db.prepare("UPDATE seat_reaper_control SET terminal_reason='failed-passes'").run();
+  const restarted = new SeatReaperService(f.deps);
+  await restarted.tick();
+  await f.tick(1440);
+  expect(f.stops).toHaveLength(1);
+  expect(f.db.prepare("SELECT terminal_reason FROM seat_reaper_control").get()).toEqual({ terminal_reason: "failed-passes" });
 });
 
 it("terminates after three consecutive failed workspace passes", async () => {
