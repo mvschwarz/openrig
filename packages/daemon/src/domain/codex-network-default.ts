@@ -18,12 +18,19 @@ import { spawnWindowsJobProcess } from "./windows-job-process.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 import type { AppliedLaunchObservation } from "./permission-drift.js";
 import { codexGuidanceSettings, type CodexGuidanceObservation } from "./codex-guidance-budget.js";
+import type { CodexConfiguredWorkspaceWrite } from "./codex-thread-roots.js";
 
 /** The override added to an eligible launch. */
 export const CODEX_NETWORK_DEFAULT_OVERRIDE = "sandbox_workspace_write.network_access=true";
 
 export type CodexNetworkDecision = { apply: true } | { apply: false; reason: string };
-export type CodexNetworkDefault = CodexNetworkDecision & { elapsedMs: number };
+export type CodexNetworkDefault = CodexNetworkDecision & {
+  elapsedMs: number;
+  /** #5016: the workspace-write values Codex's configuration gives a `-s workspace-write` launch that doesn't override
+   *  them, when its answers show them and no requirement that could change them. A fork on Codex 0.178.0 or later, which
+   *  can't carry those overrides, runs with these. */
+  configuredWorkspaceWrite?: CodexConfiguredWorkspaceWrite;
+};
 /** Reads the network default for a seat that would run in `cwd`. */
 /** `codexHome` is the seat's own home when it has one; it wins over the reader's own. */
 export type CodexNetworkDefaultReader = (cwd: string, codexHome?: string, guidance?: CodexGuidanceObservation) => Promise<CodexNetworkDefault>;
@@ -79,19 +86,45 @@ export function decideCodexNetworkDefault(configRead: unknown, requirementsRead:
       return no("config/read returned an unrecognized network_access value");
     }
   }
+  const restriction = requirementRestriction(requirementsRead);
+  return restriction ? no(restriction) : { apply: true };
+}
+
+/** Why the requirements answer may restrict network inside workspace-write, or undefined when it can't. */
+function requirementRestriction(requirementsRead: unknown): string | undefined {
   if (!isRecord(requirementsRead) || !("requirements" in requirementsRead)) {
-    return no("configRequirements/read returned an unrecognized shape");
+    return "configRequirements/read returned an unrecognized shape";
   }
   const requirements = requirementsRead.requirements;
-  if (requirements !== null) {
-    if (!isRecord(requirements)) return no("configRequirements/read returned an unrecognized shape");
-    for (const [key, value] of Object.entries(requirements)) {
-      if (value == null || UNRELATED_REQUIREMENTS.has(key)) continue;
-      if (key === "allowedSandboxModes" && Array.isArray(value) && value.includes("workspace-write")) continue;
-      return no(`a managed requirement (${key}) may restrict network access`);
-    }
+  if (requirements === null) return undefined;
+  if (!isRecord(requirements)) return "configRequirements/read returned an unrecognized shape";
+  for (const [key, value] of Object.entries(requirements)) {
+    if (value == null || UNRELATED_REQUIREMENTS.has(key)) continue;
+    if (key === "allowedSandboxModes" && Array.isArray(value) && value.includes("workspace-write")) continue;
+    return `a managed requirement (${key}) may restrict network access`;
   }
-  return { apply: true };
+  return undefined;
+}
+
+/** #5016: the effective `sandbox_workspace_write` values from the same two answers (each false when no layer sets it), or
+ *  undefined when the answers don't show them or a requirement could change them. */
+export function configuredWorkspaceWrite(configRead: unknown, requirementsRead: unknown): CodexConfiguredWorkspaceWrite | undefined {
+  if (!isRecord(configRead) || !isRecord(configRead.config) || requirementRestriction(requirementsRead) !== undefined) return undefined;
+  const table = configRead.config.sandbox_workspace_write;
+  if (table != null && !isRecord(table)) return undefined;
+  const read = (key: keyof CodexConfiguredWorkspaceWrite): boolean | undefined => {
+    const value = table?.[key];
+    return value == null ? false : typeof value === "boolean" ? value : undefined;
+  };
+  const values = { network_access: read("network_access"), exclude_tmpdir_env_var: read("exclude_tmpdir_env_var"),
+    exclude_slash_tmp: read("exclude_slash_tmp") };
+  return Object.values(values).every((value) => value !== undefined) ? values as CodexConfiguredWorkspaceWrite : undefined;
+}
+
+/** Whether a launch is the plain `-s workspace-write` floor, the only launch whose network choice the reader decides:
+ *  a named profile, YOLO, full bypass and every permission envelope (which sends -a) are not. */
+export function codexNetworkDefaultApplies(appliedLaunch: AppliedLaunchObservation): boolean {
+  return appliedLaunch.state === "observed" && appliedLaunch.value === "workspace-write" && appliedLaunch.approvalPolicy == null;
 }
 
 /**
@@ -107,7 +140,7 @@ export async function codexNetworkDefaultArg(
   guidance?: CodexGuidanceObservation,
   codexHome?: string,
 ): Promise<string> {
-  if (!read || appliedLaunch.state !== "observed" || appliedLaunch.value !== "workspace-write" || appliedLaunch.approvalPolicy != null) {
+  if (!read || !codexNetworkDefaultApplies(appliedLaunch)) {
     return "";
   }
   let result: CodexNetworkDefault;
@@ -145,12 +178,13 @@ export function codexNetworkDefaultReader(options: CodexNetworkReaderOptions = {
       args: ["-c", 'sandbox_mode="workspace-write"', "-c", "features.plugins=false", "-c", "features.apps=false"] });
     const decision = result.ok ? decideCodexNetworkDefault(result.configRead, result.requirementsRead) : no(result.reason);
     if (guidance) guidance.configuration = result.ok ? codexGuidanceSettings(result.configRead) : { reason: result.reason };
-    return { ...decision, elapsedMs: Math.round(performance.now() - started) };
+    const configured = result.ok ? configuredWorkspaceWrite(result.configRead, result.requirementsRead) : undefined;
+    return { ...decision, elapsedMs: Math.round(performance.now() - started), ...(configured ? { configuredWorkspaceWrite: configured } : {}) };
   };
 }
 
 export type CodexConfigurationRead = { ok: true; configRead: unknown; requirementsRead: unknown } | { ok: false; reason: string };
-const unread = (reason: string): CodexConfigurationRead => ({ ok: false, reason });
+const unread = (reason: string): { ok: false; reason: string } => ({ ok: false, reason });
 
 /** A launch that wrote project guidance can reuse any existing response or read it once here. */
 export async function readCodexGuidanceIfNeeded(
@@ -171,6 +205,26 @@ export async function readCodexGuidanceIfNeeded(
 export async function readCodexConfiguration(options: CodexNetworkReaderOptions & {
   cwd: string; args: readonly string[]; configurationOnly?: boolean;
 }): Promise<CodexConfigurationRead> {
+  const answers = await askCodexAppServer(options, [
+    { method: "config/read", params: { includeLayers: true, cwd: options.cwd } },
+    ...(options.configurationOnly ? [] : [{ method: "configRequirements/read", params: {} }]),
+  ]);
+  return answers.ok ? { ok: true, configRead: answers.results[0], requirementsRead: answers.results[1] } : answers;
+}
+
+/** The hooks a Codex started now in `cwd` would find, with Codex's own trust answer for each (`hooks/list`, #5208). It is a
+ *  new process: it says nothing by itself about a Codex that is already running. */
+export async function readCodexHookList(options: CodexNetworkReaderOptions & { cwd: string }): Promise<{ ok: true; list: unknown } | { ok: false; reason: string }> {
+  const answers = await askCodexAppServer({ ...options, args: ["-c", "features.plugins=false", "-c", "features.apps=false"] },
+    [{ method: "hooks/list", params: { cwds: [options.cwd] } }]);
+  return answers.ok ? { ok: true, list: answers.results[0] } : answers;
+}
+
+type CodexAppServerRequest = { method: string; params: Record<string, unknown> };
+type CodexAppServerAnswers = { ok: true; results: unknown[] } | { ok: false; reason: string };
+
+/** Start one `codex app-server`, ask it `requests`, and stop it. */
+async function askCodexAppServer(options: CodexNetworkReaderOptions & { cwd: string; args: readonly string[] }, requests: readonly CodexAppServerRequest[]): Promise<CodexAppServerAnswers> {
   const deadlineMs = options.deadlineMs ?? CODEX_NETWORK_READER_DEADLINE_MS;
   const graceMs = options.graceMs ?? 500;
   const maxOutputBytes = options.maxOutputBytes ?? 4 * 1024 * 1024;
@@ -191,18 +245,18 @@ export async function readCodexConfiguration(options: CodexNetworkReaderOptions 
   } catch (error) {
     return unread(`codex app-server could not start: ${firstLine(error)}`);
   }
-  const decision = await converse(child, cwd, deadlineMs, maxOutputBytes, options.configurationOnly ?? false);
+  const decision = await converse(child, requests, deadlineMs, maxOutputBytes);
   await stopGroup(child, graceMs);
   return decision;
 }
 
-function converse(child: ReturnType<typeof spawn>, cwd: string, deadlineMs: number, maxOutputBytes: number, configurationOnly: boolean): Promise<CodexConfigurationRead> {
+function converse(child: ReturnType<typeof spawn>, requests: readonly CodexAppServerRequest[], deadlineMs: number, maxOutputBytes: number): Promise<CodexAppServerAnswers> {
   return new Promise((resolve) => {
     const answers = new Map<number, Record<string, unknown>>();
     let buffered = "";
     let received = 0;
     let settled = false;
-    const finish = (decision: CodexConfigurationRead) => {
+    const finish = (decision: CodexAppServerAnswers) => {
       if (settled) return;
       settled = true;
       clearTimeout(deadline);
@@ -232,13 +286,12 @@ function converse(child: ReturnType<typeof spawn>, cwd: string, deadlineMs: numb
         if (message.error !== undefined) return finish(unread(`codex app-server returned an error for request ${message.id}`));
         if (message.id === 1) {
           send({ method: "initialized", params: {} });
-          send({ id: 2, method: "config/read", params: { includeLayers: true, cwd } });
-          if (!configurationOnly) send({ id: 3, method: "configRequirements/read", params: {} });
+          requests.forEach((request, index) => send({ id: index + 2, ...request }));
           continue;
         }
         answers.set(message.id, message);
-        if (answers.has(2) && (configurationOnly || answers.has(3))) {
-          return finish({ ok: true, configRead: answers.get(2)?.result, requirementsRead: answers.get(3)?.result });
+        if (requests.every((_, index) => answers.has(index + 2))) {
+          return finish({ ok: true, results: requests.map((_, index) => answers.get(index + 2)?.result) });
         }
       }
     });

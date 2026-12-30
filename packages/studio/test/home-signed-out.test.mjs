@@ -34,7 +34,9 @@ test("the agents answer carries Core's own reason only: auth_blocked -> kernelBl
   assert.equal((await agents(t, { kernel: { error: "kernel_boot_tracker_unavailable" }, status: 503 })).body.kernelBlocked, undefined, "a status Core can't give: nothing said");
   const listed = await agents(t, { kernel: { kernel_state: "auth_blocked" }, roster: [{ key: "k-a", seat: "advisor-lead@kernel", runtime: "claude-code", logicalId: "advisor.lead", available: true, conversation: "c", state: "running" }] });
   assert.equal(listed.body.kernelBlocked, undefined, "a roster with agents: the team runs, nothing to say");
-  assert.ok(!listed.asked.includes("/api/kernel/status"), "and Core's status isn't even asked");
+  // Its status is still read, once, for whether the kernel is ready (kernel_state, Home's leadUp), never said as a block.
+  assert.equal(listed.asked.filter((p) => p === "/api/kernel/status").length, 1, "Core's status is read once, for readiness");
+  assert.equal(listed.body.leadUp, undefined, "auth_blocked is neither ready nor starting");
 });
 
 test("the coding agents chosen at setup ride along (Core counts only those); none chosen: none named; every outcome kept 10 s, one call", async (t) => {

@@ -1,6 +1,6 @@
 # HTTP operation correlation
 
-`GET /api/operations/capabilities` advertises `operation-correlation.v1` and the supported kinds: `rig.create`, `rig.import`, `rig.materialize`, and `member.add`. A client should check the required kind before relying on correlation; an older daemon may ignore an unfamiliar request header.
+`GET /api/operations/capabilities` advertises `operation-correlation.v1` and the supported kinds: `rig.create`, `rig.import`, `rig.materialize`, `member.add`, and `seat.resume-original` (an original-only resume, which takes its ID as `operationId` in the request body; this page doesn't cover it). A client should check the required kind before relying on correlation; an older daemon may ignore an unfamiliar request header.
 
 For `POST /api/rigs`, `POST /api/rigs/import`, `POST /api/rigs/import/materialize`, and `POST /api/rigs/:rigId/pods/:podNamespace/members`, send a UUID in `X-OpenRig-Operation-Id`. Keep the same daemon, route targets, original request text, and behavior-changing headers for a retry. Materialization binds the target rig (when expanding), source root and cwd override as well as the spec text; it is distinct from launching import. IDs are case-normalized. An ID that isn't an RFC UUID receives HTTP 400 `Invalid X-OpenRig-Operation-Id` before the route does anything else. Once a request passes the route's own validation, a different request using the same ID receives HTTP 409 `operation_id_conflict`. Matching compares the exact request text, so a change in whitespace or key order is a different request, not an equivalent one; an exact replay receives HTTP 200 with `replayed: true` and current database state. A first request retains its usual status and response fields and adds `operation`.
 
@@ -12,7 +12,7 @@ This contract stores neither the original response nor a recovery verdict. An HT
 
 `rig import ./team.yaml --materialize-only --operation-id <uuid> --json` prepares topology without starting sessions.
 Save the UUID before running the command and reuse the exact command after a lost response. The CLI checks that the
-daemon advertises `rig.materialize` before writing; a daemon without that capability refuses the explicit retry request.
+daemon advertises `rig.materialize` before writing; against a daemon without that capability the CLI sends nothing and exits nonzero.
 `--operation-id` and `--json` apply only to `--materialize-only`, without other import modes. Omitting the operation id
 keeps ordinary materialization behavior; it does not make repeated imports idempotent.
 

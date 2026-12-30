@@ -6,9 +6,9 @@ This isn't a schedule or a promise: we release often, and an item ships when a g
 To see what's being worked on, by release and theme, open the [OpenRig roadmap board](https://github.com/users/mvschwarz/projects/1).
 Issues labelled `good first issue` are also listed on the [contribute page](https://github.com/mvschwarz/openrig/contribute).
 
-## Released in 0.7.32
+## Released in 0.8.6
 
-[0.7.32 is published](https://github.com/mvschwarz/openrig/releases/tag/v0.7.32): OpenRig 0.7.32 makes a team of coding agents more dependable day to day. Messages and wakes reach seats that 0.7.31 misread, more kinds of stalled work reach someone who can move it, and restores and handovers keep the right conversation. Queue listings and workflow reads do far less work as history grows. Most of the changes come from people using OpenRig. Before you upgrade, note the database migrations, the bundled plugin that replaces its installed copy at the first start, and the inventory a `rig network` enrollment may now share. See its release notes for what shipped, known limits, upgrade instructions and contributor credits.
+[0.8.6 is published](https://github.com/mvschwarz/openrig/releases/tag/v0.8.6): OpenRig 0.8.6 is a patch with no database updates, and a Studio workspace on 0.8.0 to 0.8.5 upgrades in place, keeping its settings and data. A message to an agent whose terminal has frozen now arrives on its own or says it wasn't delivered or confirmed. Agents asked to build a Studio app find the skill for it, and Studio, Windows, Codex and Claude Code get fixes. Read the release notes' **Before you upgrade** section first for seven changes you may notice. The notes also cover known limits and upgrade instructions.
 
 ## How to help
 

@@ -310,8 +310,12 @@ function nowRows(seatActivity: SeatActivitySummary[], inProgress: QueueRead[], s
  * DESC (the finish time) and cap to a recent window (count == rendered — this is
  * inherently a WINDOW, not a total). Time = the transition's tsUpdated (HH:MM). */
 function finishedRows(recent: QueueRead[], cap: number, snap: FleetSnapshot, timeZone: string): PulseLaneRow[] {
+  const finishTime = (row: QueueRead) => {
+    const ms = timestampMs(row.tsUpdated);
+    return Number.isFinite(ms) ? ms : -Infinity;
+  };
   return [...recent]
-    .sort((a, b) => timestampMs(b.tsUpdated) - timestampMs(a.tsUpdated))
+    .sort((a, b) => finishTime(b) - finishTime(a))
     .slice(0, cap)
     .map((q) => {
       const label = q.summary ?? bodyHead(q.body);

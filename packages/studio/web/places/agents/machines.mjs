@@ -11,7 +11,7 @@ import { waiting } from "../../kit/waiting.mjs";   // one way to say a view is w
 import { drawSeatWork, pairedConversationApi, PAIRED_STATE_MS, TWORDS, askOutcome, SWORDS } from "./machine-seat.mjs";   // the seat's real Work and its Conversation's reads and send, through home's Core
 import { pairedTerminal, pairedTermInfo, pairedTypingAt, MTWORDS, terminalWhyNot } from "./machine-term.mjs";   // its Terminal, relayed by home's Core
 import { SIGNIN_HINT } from "./signin-banner.mjs";
-import { checkingLine } from "./recovery.mjs";   // a sign-in the host is checking
+import { checkingLine, followLimit } from "./recovery.mjs";   // a sign-in the host is checking; the usage-limit note
 import { linkForm, linkMachine, dialForm, KWORDS } from "./link.mjs";   // link a machine through Core's own pairing
 import { installCopy } from "../../kit/copy.mjs";   // the step's Copy command button
 import { knowsView, KWORDS as KNOWS } from "./knows.mjs";   // What it knows, the local page's own view, reading that machine's seat files
@@ -248,7 +248,9 @@ export async function machineAgent(el, route, ctx, signal, ui) {
     r.why ? html`<p class="sub" role="status" style="padding:0 24px">${r.readAt && hhmm(r.readAt) ? MWORDS.asOf(name, hhmm(r.readAt)) : r.why}</p>` : nothing}${
     // Waiting at its sign-in (Core's startup state, server signinNeeded): the local page's words; 'Sign in …'s agents' below opens its machine.
     (a.signinNeeded === "claude" || a.signinNeeded === "codex") && a.signinChecking === true ? html`<p class="v2a-note" role="status" data-signin-hint data-signin-checking style="padding:0 24px">${checkingLine(a.signinNeeded, name)}</p>`
-    : a.signinNeeded === "claude" || a.signinNeeded === "codex" ? html`<p class="v2a-note" role="status" data-signin-hint style="padding:0 24px">${SIGNIN_HINT[a.signinNeeded]}</p>` : nothing}</div>${tabs}${
+    : a.signinNeeded === "claude" || a.signinNeeded === "codex" ? html`<p class="v2a-note" role="status" data-signin-hint style="padding:0 24px">${SIGNIN_HINT[a.signinNeeded]}</p>` : nothing}${
+    // Out of usage on its plan: the local page's line (followLimit draws it, below).
+    html`<div data-limit-slot></div>`}</div>${tabs}${
     tab === "term" && canTerm ? html`<div class="v2a-body" data-machine-term></div>`
     : tab === "term" ? html`<div class="pad"><div data-term-gap-slot></div>${
       whyNot ? html`<p class="sub">${whyNot}</p>` : nothing}</div>`
@@ -266,8 +268,23 @@ export async function machineAgent(el, route, ctx, signal, ui) {
   // The chip now, again when Needs you answers (an open ask from it is "Needs you"), and when the Terminal hears Core say its session is
   // gone (machine-term.mjs: it sets the agent exited and says 'agent-state').
   chip();
+  // Out of usage on its plan, as on its card and the local page (limitLine says nothing for a sign-in or a stop); kept current as its
+  // state is read again (freshState) and when its stated reset passes.
+  const limitSlot = el.querySelector("[data-limit-slot]");
+  const drawLimit = followLimit(a, (line) => { if (limitSlot) render(line ? html`<p class="v2a-note" role="status" data-limit style="padding:0 24px">${line}</p>` : nothing, limitSlot); }, signal);
   Promise.resolve(ctx.api("/api/places/needs/items", { signal })).then((d) => { if (signal.aborted) return; asks = new Map([...asksFrom(d)].map(([k, v]) => [k, v?.at ?? ""])); chip(); }).catch(() => {});
-  el.addEventListener("agent-state", chip, { signal });
+  // A stop the Terminal hears changes what the note may say (limitLine says nothing for a stop), so both follow it.
+  el.addEventListener("agent-state", () => { chip(); drawLimit(); }, { signal });
+  // Its state (the chip and the usage-limit note) is read again, fresh, every PAIRED_STATE_MS while the page is visible, on every tab, as a
+  // local agent's follows its seat (the chip kept 'Idle' through a 45 s task, a stop or start showed only after a reload, and a limit with no
+  // stated reset stayed after the agent resumed).
+  const freshState = () => Promise.resolve(ctx.api(`/api/places/machines/${encodeURIComponent(machine)}/agents`, { signal, fresh: true })).then((/** @type {any} */ d) => {
+    const now = !signal.aborted && d?.ok !== false && Array.isArray(d?.agents) ? d.agents.find((/** @type {any} */ x) => x?.seat === seat) : null;
+    // A limit that's over is absent from the new read, so it's taken off too (assigning the new read alone would keep it).
+    if (now) { if (!Object.hasOwn(now, "usageLimit")) delete a.usageLimit; Object.assign(a, now); chip(); drawLimit(); }
+  }).catch(() => {});
+  const stateTick = setInterval(() => { if (globalThis.document?.visibilityState !== "hidden") void freshState(); }, PAIRED_STATE_MS);
+  signal.addEventListener("abort", () => clearInterval(stateTick), { once: true });
   // Watch by default, Type on choice, as a local terminal; no size poll (its pane size isn't known here, and the view says so).
   if (tab === "term" && canTerm) return ui.terminal(el.querySelector("[data-machine-term]"), a, ctx, signal, null, { info: pairedTermInfo(r.machine?.id ?? machine, a.seat), typingAt: pairedTypingAt(r.machine?.id ?? machine, a.seat), machine: name, typed: ui.typed === true });
   // An agent this Studio never types into (its machine's list): the Terminal tab says typing is off here, not "yet", with the same
@@ -296,14 +313,7 @@ export async function machineAgent(el, route, ctx, signal, ui) {
     // The seat stopping or starting while the tab is open enters the page again: its chip, its conversation and its earlier sessions are
     // read anew (a stopped seat's last conversation is its newest earlier one). Drafts are kept across the entry.
     const onSession = () => { if (!signal.aborted) ctx.go(ctx.href({ agent: route.agent, ...(route.tab ? { tab: route.tab } : {}) }), { replace: true }); };
-    // Its state (the chip) is read again, fresh, every PAIRED_STATE_MS while the page is visible, as a local agent's follows its seat (the
-    // The chip kept 'Idle' through a 45 s task, and a stop or start showed only after a reload).
-    const freshState = () => Promise.resolve(ctx.api(`/api/places/machines/${encodeURIComponent(machine)}/agents`, { signal, fresh: true })).then((/** @type {any} */ d) => {
-      const now = !signal.aborted && d?.ok !== false && Array.isArray(d?.agents) ? d.agents.find((/** @type {any} */ x) => x?.seat === seat) : null;
-      if (now) { Object.assign(a, now); chip(); }
-    }).catch(() => {});
-    const stateTick = setInterval(() => { if (globalThis.document?.visibilityState !== "hidden") void freshState(); }, PAIRED_STATE_MS);
-    signal.addEventListener("abort", () => clearInterval(stateTick), { once: true });
+    // Read its state at once as the Conversation opens (it's followed on every tab, above).
     void freshState();
     // One place to write (an Ask box under Work beside the Conversation's box left people guessing which to use): the chat box
     // can send as a tracked request too, the same request Work's Ask made (machineask); its answer shows in Work.

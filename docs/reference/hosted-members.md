@@ -501,24 +501,20 @@ id or version. Revoking the grant stops both tools on its next request.
 ### A member of the network
 
 A grant answered with `connection: "member"` is a member of a network this instance's seats are bound to (with
-`rig network connect`), not an outside assistant. Its `seat` is the participant's address in the network's hub
-(`member@<network>`), and `rigs` names the networks it belongs to, which must include that one.
+`rig network connect`), not an outside assistant. Its `seat` is the participant's address on the network
+(`pod-seat@rig@location`, three parts), and `rigs` names the rigs it belongs to, which must include that address's rig. The
+grant also names the participant's connection (`grant.connection`), which is what the seat here is found by.
 
-- **Its seat is its own bound seat here:** the seat whose active network binding is the grant's participant. The grant
-  service names the account's installation for this instance in that network (`environment.installation_id`) when the
-  seat was connected through an enrollment (`rig network enroll`, then `rig network connect <seat> --as <name>`):
-  - With it, the seat is the one bound to that hub address through the enrollment that has that installation now. The
-    same address bound through another enrollment is another network's participant with the same spelling, so it's
-    never chosen, even when it's the only one here. With no such binding, a seat bound to that address with a hub URL
-    (`rig network connect <seat> --hub <url> --token-file <file>`) is chosen when there's exactly one: it records no
-    installation, so the grant neither confirms nor contradicts it.
-  - Without it (an older grant service), the seat is the one binding here to that hub address, taken as the grant's
-    without being checked against an installation.
-  - Two candidates are refused with `seat_ambiguous`, never chosen by a list's order. None (no binding, or one that was
-    disconnected or revoked) is refused with `seat_unavailable`. A null or empty value counts as none; any other value
-    that isn't a string is an answer the server can't use (`grant_authority_unavailable`).
-  - `rig_whoami`'s `identity.networkBinding` names the binding the connection was admitted by and how it was known to be
-    the grant's (`basis`): `installation`, `hub-binding`, or `assumed` when the grant named no installation.
+- **Its seat is its own bound seat here:** the seat of the one active network binding whose connection is the grant's
+  (`grant.connection`): the hub's id for that participant, which names it alone, never its address, which a rename moves. It
+  doesn't matter whether the seat was connected through an enrollment (`rig network enroll`, then `rig network connect <seat>`;
+  the seat joins as its own name, so `--as` is for `--hub` only) or with a hub URL
+  (`rig network connect <seat> --hub <url> --token-file <file> --as <address>`).
+  - A grant that names no connection isn't served: this version of OpenRig finds the member's seat by it.
+  - Two bindings with that connection are refused with `seat_ambiguous`, never chosen by a list's order. None (no binding,
+    or one that was disconnected or revoked) is refused with `seat_unavailable`.
+  - `rig_whoami`'s `identity.networkBinding` names the binding the connection was admitted by, with `basis: "connection"`,
+    and the enrollment it was made through or the hub URL it's bound to.
 - **Its room** is every seat on this instance with an active binding in the same room as its own seat's. A binding made
   through an enrollment is in that enrollment's room, so two seats connected through one enrollment are one room, even
   when the network's name changed between their connects. A binding made with a hub URL is in the room of that network on that hub: the network in its hub
@@ -607,8 +603,6 @@ A grant answered with `connection: "member"` is a member of a network this insta
   packs, snapshots and telemetry belong to the whole instance; nobody brought them into the network, so a member isn't
   offered them. What a member can read is every room item and its evidence (above). Sharing the workspace into a room
   is a later feature.
-- **A grant without an installation is taken on trust.** A grant service that doesn't name its installation
-  (`environment.installation_id`) is served the one binding here to its hub address, shown as `basis: "assumed"`; when
-  that address is bound here more than once, the request is refused (`seat_ambiguous`) rather than guessed. A seat
-  connected with a hub URL records no installation, so a grant's installation can't confirm it either
-  (`basis: "hub-binding"`).
+- **A member's seat is its connection's binding, nothing else.** The grant's installation (`environment.installation_id`)
+  and the address in its `seat` don't choose the binding: the connection does (above), so a rename, a reused address or
+  the same address in another network never picks another seat.

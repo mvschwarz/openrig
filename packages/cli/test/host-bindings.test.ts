@@ -128,16 +128,16 @@ describe("resolveCrossHostTarget — the lived reply-hint scenario via the sidec
     registry: { hosts: [{ id: "mock-host", transport: "http" as const, url: "http://x:7433" }] },
   });
 
-  it("a pasted reply hint resolves through the LEARNED binding and normalizes to the alias", () => {
-    const out = resolveCrossHostTarget("pm@some-rig@host-84c37990", undefined, registryLoader, undefined, () => ({
+  it("a pasted reply hint resolves through the LEARNED binding and normalizes to the alias", async () => {
+    const out = await resolveCrossHostTarget("pm@some-rig@host-84c37990", undefined, registryLoader, undefined, () => ({
       version: 1,
       bindings: { "mock-host": { hostId: "host-84c37990", firstObservedAt: "x", lastObservedAt: "x" } },
     }));
     expect(out).toEqual({ ok: true, target: "pm@some-rig", sugarHost: "mock-host", hint: undefined });
   });
 
-  it("resolution through an entry with a recorded contradiction carries a loud warning naming both ids", () => {
-    const out = resolveCrossHostTarget("pm@some-rig@host-84c37990", undefined, registryLoader, undefined, () => ({
+  it("resolution through an entry with a recorded contradiction carries a loud warning naming both ids", async () => {
+    const out = await resolveCrossHostTarget("pm@some-rig@host-84c37990", undefined, registryLoader, undefined, () => ({
       version: 1,
       bindings: {
         "mock-host": {
@@ -155,11 +155,12 @@ describe("resolveCrossHostTarget — the lived reply-hint scenario via the sidec
     }
   });
 
-  it("an unlearned suffix still passes through unchanged with the loud unregistered hint", () => {
-    const out = resolveCrossHostTarget("pm@some-rig@host-unknown", undefined, registryLoader, undefined, () => ({
+  it("an unlearned suffix still passes through unchanged with the loud unregistered hint", async () => {
+    // With no network binding on this machine (0.8.2: with one, the target is refused in words instead).
+    const out = await resolveCrossHostTarget("pm@some-rig@host-unknown", undefined, registryLoader, undefined, () => ({
       version: 1,
       bindings: {},
-    }));
+    }), async () => ({ ok: true, bindings: [] }));
     expect(out.ok).toBe(true);
     if (out.ok) {
       expect(out.target).toBe("pm@some-rig@host-unknown");
@@ -274,7 +275,7 @@ describe("doctorLegs — Source-1 learning from the healthz body already in hand
     expect(route.detail).toContain("go to 'old-box-b', not 'box-b'");
     expect(route.fix).toContain("rig host doctor old-box-b");
     // The entry doctor names is the one rig send's own resolver picks.
-    const sent = resolveCrossHostTarget("pm@some-rig@host-0b0b0b0b", undefined, () => ({ ok: true as const, registry }), undefined, () => loadHostBindings(p));
+    const sent = await resolveCrossHostTarget("pm@some-rig@host-0b0b0b0b", undefined, () => ({ ok: true as const, registry }), undefined, () => loadHostBindings(p));
     expect(sent).toMatchObject({ ok: true, sugarHost: "old-box-b" });
 
     const dead = await doctorLegs(stale, { ...deps, httpGet: async () => { throw new Error("read ECONNRESET"); } } as never);

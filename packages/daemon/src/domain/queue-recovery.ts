@@ -43,10 +43,12 @@ function failedAttempt(db: Database.Database, qitemId: string): string | null {
   // the unclaimed baton's retry path.
   return (db.prepare("SELECT last_nudge_attempt AS at FROM queue_items WHERE qitem_id = ? AND (last_nudge_result LIKE 'failed:%' OR last_nudge_result LIKE 'retained:%')").get(qitemId) as { at: string | null } | undefined)?.at ?? null;
 }
-export function recoveryId(db: Database.Database, qitemId: string, overdueDeadline?: string, afterFolded?: string): string {
+export function recoveryId(db: Database.Database, qitemId: string, overdueDeadline?: string, afterFolded?: string, loopSince?: string): string {
   const evidence: unknown[] = [qitemId, lastMeaningfulTransition(db, qitemId)?.id ?? null, failedAttempt(db, qitemId)];
   // Keep existing IDs byte-for-byte unless a newer deadline needs its own recovery episode.
   if (overdueDeadline !== undefined) evidence.push(["overdue-claim", overdueDeadline]);
+  // #4712: a blocker loop that formed again downstream of an unchanged row is a new episode too.
+  if (loopSince !== undefined) evidence.push(["blocker-loop", loopSince]);
   // A folded finding (#2988) took this row's id without owning it: a new finding is a new episode.
   if (afterFolded !== undefined) evidence.push(["after-folded", afterFolded]);
   return `qitem-recovery-${createHash("sha256").update(JSON.stringify(evidence)).digest("hex").slice(0, 16)}`;
@@ -55,11 +57,11 @@ export function recoveryId(db: Database.Database, qitemId: string, overdueDeadli
  *  backlog notice (#2988). A fold holds its id without owning the row, and the same episode can be folded more than once
  *  (the route to the parent comes and goes), so each folded id chains one level further until an id is free. Every level
  *  exists only as a row that was created and folded, so the chain ends. */
-export function freshRecoveryId(db: Database.Database, qitemId: string, overdueDeadline?: string): string {
+export function freshRecoveryId(db: Database.Database, qitemId: string, overdueDeadline?: string, loopSince?: string): string {
   const folded = db.prepare(`SELECT 1 FROM queue_items WHERE qitem_id = ? AND json_valid(tags)
     AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)`);
-  let id = recoveryId(db, qitemId, overdueDeadline);
-  while (folded.get(id, BACKLOG_FOLDED_TAG)) id = recoveryId(db, qitemId, overdueDeadline, id);
+  let id = recoveryId(db, qitemId, overdueDeadline, undefined, loopSince);
+  while (folded.get(id, BACKLOG_FOLDED_TAG)) id = recoveryId(db, qitemId, overdueDeadline, id, loopSince);
   return id;
 }
 /** Rows whose tag text could hold a recovery tag: valid JSON stores a string verbatim or with
@@ -105,13 +107,39 @@ export function withRecoveryIndex<T>(db: Database.Database, fn: () => T): T {
   scope = { db, byTag: null };
   try { return fn(); } finally { scope = previous; }
 }
+/** Databases known to hold queue_item_tags (migration 231). Only a positive answer is kept: a database migrated short of
+ *  it is asked again, so it reads the tag table once it has one. */
+const withTagTable = new WeakSet<Database.Database>();
+function hasTagTable(db: Database.Database): boolean {
+  if (withTagTable.has(db)) return true;
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'queue_item_tags'").get()) return false;
+  withTagTable.add(db);
+  return true;
+}
+/** #4489: one row's recovery read from queue_item_tags. The table holds every text value of each row's valid tags (array
+ *  items and object members alike, kept in step by its triggers), under (tag, qitem_id), so the rows carrying the tag and
+ *  each exclusion are key lookups. The json_each query below decoded the tags of every recovery-tagged row on each call
+ *  instead, and the wake ladder makes one call per row it walks: with thousands of each, a tick held the daemon for
+ *  minutes. It chooses the same row: a recovery tag and the folded tag are plain strings, which only a text value can
+ *  equal, and a row whose tags aren't valid JSON has none in the table, as json_valid excluded it. A caller's excludeTag
+ *  is still tested with json_each, where value = ? also compares a nested array or object as its JSON text, but only on
+ *  the few rows that carry the recovery tag. */
+const TAG_TABLE_RECOVERY_SQL = (excludeTag: boolean) => `SELECT qitem_id, state, ts_updated FROM queue_items
+    WHERE qitem_id IN (SELECT qitem_id FROM queue_item_tags WHERE tag = ?)
+    AND NOT EXISTS (SELECT 1 FROM queue_item_tags WHERE tag = '${BACKLOG_FOLDED_TAG}' AND qitem_id = queue_items.qitem_id)
+    ${excludeTag ? "AND json_valid(tags) AND NOT EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)" : ""}
+    ${RECOVERY_ORDER}`;
 export function findQueueRecovery(db: Database.Database, qitemId: string, excludeTag?: string): { qitemId: string; state: string } | null {
   const tag = recoveryTag(qitemId);
   let row: { qitem_id: string; state: string; ts_updated: string } | undefined;
   if (scope?.db === db) {
     const byTag = scope.byTag ??= buildRecoveryIndex(db);
     row = pickFromIndex(byTag, qitemId, excludeTag);
+  } else if (hasTagTable(db)) {
+    row = db.prepare(TAG_TABLE_RECOVERY_SQL(!!excludeTag))
+      .get(...(excludeTag ? [tag, excludeTag] : [tag])) as { qitem_id: string; state: string; ts_updated: string } | undefined;
   } else {
+    // A database migrated short of queue_item_tags matches as before.
     row = db.prepare(`SELECT qitem_id, state, ts_updated FROM queue_items
     WHERE ${RECOVERY_TAG_ROWS} AND json_valid(tags) AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)
     AND NOT EXISTS (SELECT 1 FROM json_each(tags) WHERE value = '${BACKLOG_FOLDED_TAG}')

@@ -93,6 +93,8 @@ export interface RiggedConfig {
   };
   // Preview Terminal v0 (PL-018) — UI-side preferences for the live
   // terminal preview pane.
+  /** Studio's daily Press reminders; the daemon reads it at every Studio start. */
+  press: { enabled: boolean };
   ui: {
     /** Serve the web UI and its terminal WebSocket. Off by default; the daemon reads it at start. */
     enabled: boolean;
@@ -190,6 +192,8 @@ export interface RiggedConfig {
     historyLimit: number;
     fixedGeometry: boolean;
     inheritTmuxEnvironment: boolean;
+    /** macOS `--window` launcher app: unset keeps automatic detection; ghostty, terminal, or iterm2 wins over it. */
+    macosApp: "" | "ghostty" | "terminal" | "iterm2";
   };
   // Slice 15 (OPR.0.7.0.15) — the ONE switch for compact command-output
   // defaults (default off: today's output). Read by the CLI only; the daemon
@@ -250,6 +254,7 @@ export interface RiggedConfig {
     eventsDays: number;
     closedContentDays: number;
     closedMetadataDays: number;
+    sendLogTextDays: number;
     erasureLedger: string;
     batchSize: number;
   };
@@ -331,6 +336,7 @@ const DEFAULTS = {
   files: { allowlist: "", studioSocket: "" },
   progress: { scanRoots: "" },
   studio: { environmentFile: "" },
+  press: { enabled: true },
   ui: {
     enabled: true,
     topologyRemoteSeats: false,
@@ -411,6 +417,7 @@ const DEFAULTS = {
     historyLimit: 10000,
     fixedGeometry: false,
     inheritTmuxEnvironment: false,
+    macosApp: "",
   },
   // Slice 15 — compact command-output defaults OFF until the switch is on.
   output: {
@@ -465,6 +472,7 @@ const DEFAULTS = {
     eventsDays: 0,
     closedContentDays: 0,
     closedMetadataDays: 0,
+    sendLogTextDays: 90,
     erasureLedger: "",
     batchSize: 500,
   },
@@ -557,8 +565,10 @@ export const VALID_KEYS = [
   "ui.preview.default_lines",
   "ui.timezone",
   "ui.enabled",
-  // A sign-in door's settings file for the managed Studio. This release has no sign-in door, so a set value keeps Studio off (with the
-  // reason) rather than run without the sign-in it asks for; read at every Studio start. Default unset: the local owner's Studio.
+  // Studio's daily Press reminders; false stops the ones Studio registered. Read at every Studio start.
+  "press.enabled",
+  // The managed Studio's environment file: a door (a server hooks module) in front of it and its settings, read and checked at every
+  // Studio start; one that fails a check keeps Studio off with the reason. Default unset: the local owner's Studio.
   "studio.environment_file",
   "ui.topology_remote_seats",
   // The legacy web client's cap on simultaneously-live terminals. The daemon store
@@ -615,6 +625,8 @@ export const VALID_KEYS = [
   "terminal.history_limit",
   "terminal.fixed_geometry",
   "terminal.inherit_tmux_environment",
+  // macOS window launcher app choice; CLI-read, twin of the daemon key (#5642).
+  "terminal.macos_app",
   // Slice 15 — compact command-output defaults; lockstep with the daemon twin.
   "output.compact",
   "output.whoami_peers",
@@ -658,6 +670,8 @@ export const VALID_KEYS = [
   // lockstep with the daemon twin.
   "retention.closed_content_days",
   "retention.closed_metadata_days",
+  // A completed send-log message's text goes N days after it was sent; 90 (default), 0 keeps it; lockstep with the daemon twin.
+  "retention.send_log_text_days",
   // Queue erasure's ledger file (JSON lines of erased ids and actions); empty keeps none; lockstep with the daemon twin.
   "retention.erasure_ledger",
   "stream.intake",
@@ -731,6 +745,7 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "ui.preview.max_pins": { primary: "OPENRIG_UI_PREVIEW_MAX_PINS" },
   "ui.timezone": { primary: "OPENRIG_UI_TIMEZONE" },
   "ui.enabled": { primary: "OPENRIG_UI_ENABLED" },
+  "press.enabled": { primary: "OPENRIG_PRESS_ENABLED" },
   "studio.environment_file": { primary: "OPENRIG_STUDIO_ENVIRONMENT_FILE" },
   "ui.topology_remote_seats": { primary: "OPENRIG_UI_TOPOLOGY_REMOTE_SEATS" },
   "ui.terminal.max_live_terminals": { primary: "OPENRIG_UI_TERMINAL_MAX_LIVE_TERMINALS" },
@@ -779,6 +794,7 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "terminal.history_limit": { primary: "OPENRIG_TERMINAL_HISTORY_LIMIT" },
   "terminal.fixed_geometry": { primary: "OPENRIG_TERMINAL_FIXED_GEOMETRY" },
   "terminal.inherit_tmux_environment": { primary: "OPENRIG_TERMINAL_INHERIT_TMUX_ENVIRONMENT" },
+  "terminal.macos_app": { primary: "OPENRIG_TERMINAL_MACOS_APP" },
   "output.compact": { primary: "OPENRIG_OUTPUT_COMPACT" },
   "output.whoami_peers": { primary: "OPENRIG_OUTPUT_WHOAMI_PEERS" },
   "output.rebuild_recaps": { primary: "OPENRIG_OUTPUT_REBUILD_RECAPS" },
@@ -810,6 +826,7 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "retention.events_days": { primary: "OPENRIG_RETENTION_EVENTS_DAYS" },
   "retention.closed_content_days": { primary: "OPENRIG_RETENTION_CLOSED_CONTENT_DAYS" },
   "retention.closed_metadata_days": { primary: "OPENRIG_RETENTION_CLOSED_METADATA_DAYS" },
+  "retention.send_log_text_days": { primary: "OPENRIG_RETENTION_SEND_LOG_TEXT_DAYS" },
   "retention.erasure_ledger": { primary: "OPENRIG_RETENTION_ERASURE_LEDGER" },
   "stream.intake": { primary: "OPENRIG_STREAM_INTAKE" },
   "retention.batch_size": { primary: "OPENRIG_RETENTION_BATCH_SIZE" },
@@ -871,6 +888,7 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "ui.preview.max_pins": ["ui", "preview", "maxPins"],
   "ui.timezone": ["ui", "timezone"],
   "ui.enabled": ["ui", "enabled"],
+  "press.enabled": ["press", "enabled"],
   "studio.environment_file": ["studio", "environmentFile"],
   "ui.topology_remote_seats": ["ui", "topologyRemoteSeats"],
   "ui.terminal.max_live_terminals": ["ui", "terminal", "maxLiveTerminals"],
@@ -914,6 +932,7 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "terminal.history_limit": ["terminal", "historyLimit"],
   "terminal.fixed_geometry": ["terminal", "fixedGeometry"],
   "terminal.inherit_tmux_environment": ["terminal", "inheritTmuxEnvironment"],
+  "terminal.macos_app": ["terminal", "macosApp"],
   "output.compact": ["output", "compact"],
   "output.whoami_peers": ["output", "whoamiPeers"],
   "output.rebuild_recaps": ["output", "rebuildRecaps"],
@@ -944,6 +963,7 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "retention.events_days": ["retention", "eventsDays"],
   "retention.closed_content_days": ["retention", "closedContentDays"],
   "retention.closed_metadata_days": ["retention", "closedMetadataDays"],
+  "retention.send_log_text_days": ["retention", "sendLogTextDays"],
   "retention.erasure_ledger": ["retention", "erasureLedger"],
   "stream.intake": ["stream", "intake"],
   "retention.batch_size": ["retention", "batchSize"],
@@ -1220,7 +1240,7 @@ function retryInteger(max: number) {
 
 const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | number | boolean) => void>> = {
   "studio.environment_file": (raw) => {
-    // Require sign-in: the managed Studio's door settings. An absolute path, or "" for none (the ordinary local Studio).
+    // The managed Studio's environment file (its door and settings). An absolute path, or "" for none (the ordinary local Studio).
     if (raw.trim() && !isAbsolute(raw.trim())) throw new Error(`Invalid value for studio.environment_file: an absolute path, or "" for none, got "${raw}"`);
   },
   "skills.core_leave_out": (raw) => {
@@ -1239,6 +1259,12 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
   "terminal.tmux_server": (raw) => {
     if (raw !== "inherit" && raw !== "isolated") {
       throw new Error(`Invalid value for terminal.tmux_server: must be "inherit" or "isolated", got "${raw}"`);
+    }
+  },
+  "terminal.macos_app": (raw, value) => {
+    // Check the typed value: a hand-edited ["iterm2"] stringifies to a valid raw.
+    if (typeof value !== "string" || (value !== "" && value !== "ghostty" && value !== "terminal" && value !== "iterm2")) {
+      throw new Error(`Invalid value for terminal.macos_app: must be "", "ghostty", "terminal", or "iterm2", got "${raw}"`);
     }
   },
   "daemon.db_conflict": (raw) => {
@@ -1472,6 +1498,14 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
       throw new Error(`Invalid value for retention.closed_metadata_days: must be an integer >= 0 (0 keeps the rows), got "${raw}"`);
     }
   },
+  "retention.send_log_text_days": (raw, coerced) => {
+    // A saved 1000000000000000000000 reads back from the file as the number 1e21, written "1e+21": the same whole number,
+    // so it's kept, never swapped for the 90-day default that would remove text this setting keeps.
+    const r = (raw ?? "").trim();
+    if (!(/^-?\d+$/.test(r) || r === String(coerced)) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 0) {
+      throw new Error(`Invalid value for retention.send_log_text_days: must be an integer >= 0 (0 keeps the text), got "${raw}"`);
+    }
+  },
   // Empty (the default) keeps no erasure ledger; otherwise an absolute file path, kept outside the backed-up data.
   "retention.erasure_ledger": (raw) => {
     const value = (raw ?? "").trim();
@@ -1673,6 +1707,7 @@ export class ConfigStore {
       progress: {
         scanRoots: v("progress.scan_roots") as string,
       },
+      press: { enabled: v("press.enabled") as boolean },
       ui: {
         enabled: v("ui.enabled") as boolean,
         topologyRemoteSeats: v("ui.topology_remote_seats") as boolean,
@@ -1748,6 +1783,7 @@ export class ConfigStore {
         historyLimit: v("terminal.history_limit") as number,
         fixedGeometry: v("terminal.fixed_geometry") as boolean,
         inheritTmuxEnvironment: v("terminal.inherit_tmux_environment") as boolean,
+        macosApp: v("terminal.macos_app") as "" | "ghostty" | "terminal" | "iterm2",
       },
       output: {
         compact: v("output.compact") as boolean,
@@ -1782,6 +1818,7 @@ export class ConfigStore {
         eventsDays: v("retention.events_days") as number,
         closedContentDays: v("retention.closed_content_days") as number,
         closedMetadataDays: v("retention.closed_metadata_days") as number,
+        sendLogTextDays: v("retention.send_log_text_days") as number,
         erasureLedger: v("retention.erasure_ledger") as string,
         batchSize: v("retention.batch_size") as number,
       },
@@ -1839,6 +1876,31 @@ export class ConfigStore {
     const fileConfig = this.readConfigFile();
     const workspaceRoot = this.resolveOne("workspace.root", fileConfig, DEFAULT_WORKSPACE_ROOT).value as string;
     return this.resolveOne(key, fileConfig, workspaceRoot);
+  }
+
+  /**
+   * Read a validated file declaration without environment overrides or default
+   * substitution (#5009: resolveWithSource reports only the winning layer, so an
+   * env value can hide whether the file declared anything). Same file-branch
+   * validation as the resolver; paired-key cross-validation (context pressure)
+   * remains resolveWithSource's job.
+   */
+  resolveFileValue(key: string): string | number | boolean | undefined {
+    const removedMessage = removedContextSettingMessage(key);
+    if (removedMessage) throw new Error(removedMessage);
+    const feedHost = parseFeedHostSubscriptionKey(key);
+    if (feedHost) {
+      const fileVal = getNestedValue(this.readConfigFile(), ["feed", "subscriptions", feedHost.hostId, "enabled"]);
+      return typeof fileVal === "boolean" ? fileVal : undefined;
+    }
+    if (!isValidKey(key)) {
+      throw new Error(`Unknown config key "${key}". Valid keys: ${VALID_KEYS.join(", ")}`);
+    }
+    const fileConfig = this.readConfigFile();
+    // Same workspace-root derivation as resolveWithSource, so legacy-default
+    // detection in the file branch answers identically on both paths.
+    const workspaceRoot = this.resolveOne("workspace.root", fileConfig, DEFAULT_WORKSPACE_ROOT).value as string;
+    return this.resolveFileValueFromConfig(key, fileConfig, workspaceRoot);
   }
 
   /** Resolve all valid keys with sources. Convenience for the UI. */
@@ -1928,18 +1990,29 @@ export class ConfigStore {
       }
     }
     // 2. Config file
+    const fileVal = this.resolveFileValueFromConfig(key, fileConfig, workspaceRoot);
+    if (fileVal !== undefined) return { value: fileVal, source: "file", defaultValue };
+    // 3. Default
+    return { value: defaultValue, source: "default", defaultValue };
+  }
+
+  private resolveFileValueFromConfig(
+    key: ValidKey,
+    fileConfig: Record<string, unknown>,
+    workspaceRoot: string,
+  ): string | number | boolean | undefined {
     const fileVal = getNestedValue(fileConfig, KEY_TO_PATH[key]);
     if (fileVal !== undefined && fileVal !== null && fileVal !== "") {
       const legacyDefault = deriveLegacyWorkspaceDefault(key, workspaceRoot);
       if (legacyDefault !== null && matchesLegacyWorkspaceDefault(fileVal, legacyDefault)) {
-        return { value: defaultValue, source: "default", defaultValue };
+        return undefined;
       }
       // Validate the file-source value too. Hand-edited config.json with
       // a bad threshold (e.g. thresholdPercent: 0 or "80abc") falls back
       // to default rather than poisoning the trigger contract.
       try {
         validateTypedFileValue(key, fileVal as string | number | boolean);
-        return { value: fileVal as string | number | boolean, source: "file", defaultValue };
+        return fileVal as string | number | boolean;
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
         process.stderr.write(
@@ -1947,8 +2020,7 @@ export class ConfigStore {
         );
       }
     }
-    // 3. Default
-    return { value: defaultValue, source: "default", defaultValue };
+    return undefined;
   }
 
   get(key: string): string | number | boolean {

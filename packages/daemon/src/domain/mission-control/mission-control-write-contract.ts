@@ -44,7 +44,7 @@ import type { NotifyRegister } from "../event-bus.js";
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { EventBus } from "../event-bus.js";
-import { humanAnswerId, isBlockerLive, isTypedGateBlocker, mcOperationTag, UNATTRIBUTED_ACTOR, QueueRepositoryError, type QueueRepository, type QueueItem } from "../queue-repository.js";
+import { humanAnswerId, isStepQuestion, isBlockerLive, isTypedGateBlocker, mcOperationTag, UNATTRIBUTED_ACTOR, QueueRepositoryError, type QueueRepository, type QueueItem } from "../queue-repository.js";
 import { askBackRoute, terminalAnswerMeaning } from "../receiver-context.js";
 import type { PersistedEvent } from "../types.js";
 import {
@@ -53,8 +53,8 @@ import {
   type MissionControlVerb,
 } from "./mission-control-action-log.js";
 import { isHumanSeatSessionRef } from "../session-name.js";
-import { humanAnswerText, formatHumanAnswers, unansweredQuestions, type HumanAnswers } from "@openrig/work-rules/human-questions";
-import { nativeAnswerReach, nativeAskPastWindow, nativePermissionHook, plainYesOrNo, runnerPermissionOrigin } from "../runner-permissions.js";
+import { humanAnswerText, formatHumanAnswers, unansweredQuestions, type HumanAnswers, type HumanQuestion } from "@openrig/work-rules/human-questions";
+import { nativeAnswerReach, nativeAskPastWindow, nativePermissionHook, nativeWordsQitemId, plainYesOrNo, runnerPermissionOrigin, WORDS_PASSED_NOTE } from "../runner-permissions.js";
 import { isHostPairingAsk } from "../hosts/pairing-ask.js";
 
 /** The terminal's act, which names no responder: the generic human seat the web UI also records, read as explicitly
@@ -152,7 +152,9 @@ export interface MissionControlActionResult {
   auditedAt: string;
   /** For `answer`: recorded with questions still open, or answered (returned to the asker, and the ask closed). */
   /** unplaced: the person's words went back to the asker without going under a question, and no answer changed (#3556). */
-  answer?: { outcome: "recorded" | "answered"; unanswered: string[]; message?: string; unplaced?: true;
+  /** judging: the person's own words on a seat's permission prompt went to their conversation's agent to judge; they allowed
+   *  or denied nothing themselves. */
+  answer?: { outcome: "recorded" | "answered"; unanswered: string[]; message?: string; unplaced?: true; judging?: true; notNotified?: true;
     /** kept: the asker's rig isn't known here, so the unplaced words are kept on the ask, not delivered. */
     kept?: true };
   /** With expectedRevision only: the decision's revision as saved. */
@@ -214,8 +216,15 @@ export class MissionControlWriteContract {
         : this.actionLog.listForQitem(input.qitemId, 1)[0];
       // The caller's own committed operation retried after an uncertain result: answered from its record, nothing written.
       if (operation && last?.auditNotes?.operation === operation) {
+        // The person's own words on a seat's permission prompt, passed to their conversation's agent to judge: the retry says so
+        // again (judging), so it never reads as a decision.
+        // Its receipt is the first answer's, from what Core recorded: the words' row, and whether its agent was notified.
+        const judging = input.verb === "answer" && nativePermissionHook(item) !== null
+          && this.queueRepo.closingTransition(item.qitemId, item.state)?.transitionNote?.startsWith(WORDS_PASSED_NOTE) === true;
+        const delivered = judging ? nativeWordsQitemId(item.qitemId) : null;
         return { actionId: last.actionId, verb: input.verb, qitemId: input.qitemId, closedQitem: item, createdQitemId: null,
-          notifyAttempted: false, notifyResult: null, auditedAt: last.actedAt, reconciled: true, decisionRevision: current! };
+          notifyAttempted: false, notifyResult: null, auditedAt: last.actedAt, reconciled: true, decisionRevision: current!,
+          ...(delivered ? { answer: wordsPassedAnswer(delivered, this.queueRepo.wakeNotRetained(delivered)) } : {}) };
       }
       const withoutOwnReply =
         operation && input.verb === "answer"
@@ -302,6 +311,7 @@ export class MissionControlWriteContract {
     let createdDestination: string | undefined;
     let createdNudge: boolean | undefined;
     let actionEntry: ReturnType<MissionControlActionLog["record"]> | null = null;
+    let dropNotice: ReturnType<QueueRepository["returnDropToAsker"]> | null = null;
     try {
       this.eventBus.withNotifyEnvelope((register) => {
         // 1. Close/transition the source via Phase A's queue closure primitive.
@@ -317,6 +327,10 @@ export class MissionControlWriteContract {
           transitionNote: `mission-control:${input.verb}${input.reason ? ` (${input.reason})` : ""}${acting.note}`,
         });
         register(closeResult.persistedEvent);
+
+        // A drop tells the asker it was canceled, and why, in this same transaction (returnDropToAsker); its wake goes after the commit.
+        if (input.verb === "drop") dropNotice = this.queueRepo.returnDropToAsker({ dropped: source, actorSession: input.actorSession,
+          reason: input.reason ?? "no reason given", identityProvenance: input.identityProvenance ?? null });
 
         // 2. For route/handoff: create the destination packet in same txn.
         if ((input.verb === "route" || input.verb === "handoff") && input.destinationSession) {
@@ -434,6 +448,17 @@ export class MissionControlWriteContract {
       }
     }
 
+    // A drop's notice to the asker: written with its wake staged (delivery follows the commit) or held by the asker's guard, written
+    // but its wake not staged, not written (each miss is on the dropped row), or not owed (the asker dropped it). Never "told":
+    // staging isn't delivery.
+    // Set inside the transaction's callback, which TypeScript's narrowing doesn't follow.
+    const notice = dropNotice as ReturnType<QueueRepository["returnDropToAsker"]> | null;
+    if (notice && "noticeId" in notice) {
+      notifyAttempted = true;
+      notifyResult = notice.wake === "not-staged" ? `asker-notice-not-woken:${notice.noticeId}: ${notice.why}`
+        : `asker-notice-${notice.wake}:${notice.noticeId}`;
+    }
+    else if (notice && "failed" in notice) { notifyAttempted = true; notifyResult = `failed:${notice.failed}`; }
     return {
       actionId: actionEntry!.actionId,
       verb: input.verb,
@@ -549,7 +574,7 @@ export class MissionControlWriteContract {
     if (source.state !== "blocked" || (!humanPark && !isTypedGateBlocker(source.blockedOn))) {
       throw new MissionControlWriteContractError(
         "qitem_not_leg1_parked",
-        `verb=resolve requires state=blocked on a human seat or a well-formed external:, fold: or auth: gate; ` +
+        `verb=resolve requires state=blocked on a human seat or a well-formed external:, fold:, auth: or host: gate; ` +
           `qitem ${input.qitemId} is state=${source.state}, blocked_on=${source.blockedOn ?? "null"}. ` +
           `Re-resolving an already-resolved item is a no-op error, not a double transition.`,
         { qitemId: input.qitemId, state: source.state, blockedOn: source.blockedOn },
@@ -812,9 +837,10 @@ export class MissionControlWriteContract {
               { qitemId: input.qitemId, reason: recorded.reason });
           }
           const [just] = formatHumanAnswers(recorded.questions.filter(q => q.id === recorded.questionId), recorded.answers);
+          const progress = this.stepProgress(input, recorded, { register, afterCommit });
           return this.recordAnswer(input, before, just ?? `answered ${recorded.questionId}`, {
             outcome: "recorded", unanswered: unansweredQuestions(recorded.questions, recorded.answers).map(q => q.question),
-          }, null, undefined, register);
+          }, progress, undefined, register);
         });
       }
       // Only an app submission verifies, checkpoints and commits under one transaction and envelope; the ordinary
@@ -839,8 +865,10 @@ export class MissionControlWriteContract {
       wrote = JSON.stringify(recorded.answers) !== JSON.stringify(ask.humanAnswers ?? {});
       const [just] = formatHumanAnswers(recorded.questions.filter((q) => q.id === recorded.questionId), recorded.answers);
       if (!recorded.complete) {
+        // A step marked done with others still open: the asker hears now (stepProgress); any other partial answer waits for the set.
+        const progress = wrote ? this.stepProgress(input, recorded) : null;
         return this.recordAnswer(input, before, just ?? `answered ${recorded.questionId}`, {
-          outcome: "recorded", unanswered: unansweredQuestions(recorded.questions, recorded.answers).map((q) => q.question) });
+          outcome: "recorded", unanswered: unansweredQuestions(recorded.questions, recorded.answers).map((q) => q.question) }, progress);
       }
       reply = answersReply(recorded.answers);
     } else if (resume) {
@@ -1021,7 +1049,8 @@ export class MissionControlWriteContract {
   /**
    * The person's own answer, from Needs you, to a seat's own permission prompt sent to their conversation: one of the offered
    * options, or a plain yes or no in words, recorded as theirs (as a chosen person's own answer is), so the seat's permission
-   * hook takes it. Other words aren't decided here: the conversation's agent judges whether the exact action meets them. A
+   * hook takes it. Other words aren't decided here: they're recorded as the person's answer and go to the conversation's
+   * agent as their message (passNativeWords), which judges whether the exact action meets them; they never allow or deny it. A
    * prompt that ended (answered or ended in the seat's terminal, or past its window, or its seat restarted) is refused with
    * `prompt_ended`, so the person can be sent to the terminal; one already answered says where and when.
    */
@@ -1058,11 +1087,7 @@ export class MissionControlWriteContract {
       choice = { optionId: input.optionId };
       shown = formatHumanAnswers([question], { [question.id]: input.optionId }).join("\n");
     } else if (words) {
-      if (!plainYesOrNo(words)) {
-        throw new MissionControlWriteContractError("answer_not_recorded",
-          `Only one of its options, or a plain yes or no, answers ${ask.sourceSession}'s prompt from here. Tell your conversation with the team anything else: its agent judges whether this exact action meets your words. Nothing was recorded or sent.`,
-          { qitemId: input.qitemId, reason: "words_need_judging", askedIn: "conversation" });
-      }
+      if (!plainYesOrNo(words)) return this.passNativeWords(input, ask, words);
       choice = { text: words };
       shown = words;
     } else {
@@ -1085,6 +1110,35 @@ export class MissionControlWriteContract {
         if (now?.state === "canceled") return this.answerNativeConversationPrompt(input, now);
         throw (now && this.alreadyAnswered(now))
           ?? new MissionControlWriteContractError("qitem_already_terminal", `${err.message} Nothing was recorded or sent.`, { qitemId: ask.qitemId });
+      }
+      throw err;
+    }
+  }
+
+  /** The person's own words on a seat's permission prompt in their conversation, neither one of its options nor a plain yes or
+   *  no: recorded as their answer, and delivered to the conversation's agent as their message to judge and decide on, or to ask
+   *  them back about. Nothing is allowed or denied by the words themselves: the seat's hook keeps waiting for that decision. */
+  private passNativeWords(input: MissionControlActionInput, ask: QueueItem, words: string): MissionControlActionResult {
+    const before = snapshotQitem(ask);
+    try {
+      return this.withWakesAfterCommit((register, afterCommit) => {
+        const passed = this.queueRepo.passNativeWordsToConversation({ qitemId: ask.qitemId, actorSession: input.actorSession, words,
+          expectState: ask.state, identityProvenance: input.identityProvenance ?? null, nudge: input.notify }, { register, afterCommit });
+        // Queued either way; when the agent's wake couldn't be kept (its held messages are full), it wasn't notified, and the
+        // receipt says that rather than that the agent has the words.
+        return this.recordAnswer(input, before, words, wordsPassedAnswer(passed.deliveredQitemId, passed.wakeNotRetained),
+          passed.deliveredQitemId, undefined, register);
+      });
+    } catch (err) {
+      // The conversation or the seat's terminal answered meanwhile: say where and when, or that the prompt ended.
+      if (err instanceof QueueRepositoryError && (err.code === "qitem_already_terminal" || err.code === "qitem_state_changed")) {
+        const now = this.queueRepo.getById(ask.qitemId);
+        if (now?.state === "canceled") return this.answerNativeConversationPrompt(input, now);
+        throw (now && this.alreadyAnswered(now))
+          ?? new MissionControlWriteContractError("qitem_already_terminal", `${err.message} Nothing was recorded or sent.`, { qitemId: ask.qitemId });
+      }
+      if (err instanceof QueueRepositoryError && err.code === "answer_not_placed") {
+        throw new MissionControlWriteContractError("answer_not_recorded", `${err.message} Nothing was sent.`, { qitemId: ask.qitemId, reason: "answer_not_placed" });
       }
       throw err;
     }
@@ -1138,6 +1192,17 @@ export class MissionControlWriteContract {
    * Typed words no question of the ask can take (#3556) go back to the asker whole, as an unplaced reply that changes no
    * answer, with the audit under the same envelope. The person is told they weren't placed, and why.
    */
+  /** A step (a question offering "done") just answered done, others still open: one progress reply to the asker, which wakes it; the
+   *  ask stays open. Its row id, or null when this answer isn't a step's done or nothing new went (a retry). */
+  private stepProgress(input: MissionControlActionInput, recorded: { questionId?: string; questions: HumanQuestion[]; answers: HumanAnswers },
+    envelope?: { register: NotifyRegister; afterCommit: (wake: () => void) => void }): string | null {
+    const id = recorded.questionId, q = id ? recorded.questions.find((x) => x.id === id) : undefined;
+    if (!id || !q || !isStepQuestion(q) || recorded.answers[id] !== "done" || input.optionId !== "done") return null;
+    const sent = this.queueRepo.returnStepProgress({ qitemId: input.qitemId, actorSession: input.actorSession, questionId: id,
+      nudge: input.notify, identityProvenance: input.identityProvenance ?? undefined }, envelope);
+    return sent.created ? sent.qitemId : null;
+  }
+
   private returnUnplacedWords(input: MissionControlActionInput, before: Record<string, unknown>, ask: QueueItem, words: string,
     reason: string, register: NotifyRegister, afterCommit: (wake: () => void) => void): MissionControlActionResult {
     const why = reason === "unknown-question" || reason === "no-questions" ? `The ask has no question ${JSON.stringify(input.questionId)}.`
@@ -1305,7 +1370,8 @@ export class MissionControlWriteContract {
   /**
    * A network member's request (its MCP answer route, `network-member`) acts only as its room is now, checked here at
    * commit: its MCP preflight read the room earlier, and a binding can end or move in between. Its seat still holds an
-   * active network binding, to the participant the request was admitted as (`hubSeat`, when the route names it) and, when
+   * active network binding, to the participant the request was admitted as (its `connection`, when the route names it;
+   * `hubSeat` is its address then, for the words) and, when
    * the route names the binding it was admitted by (`binding`: its id, and its enrollment or hub URL), that same binding:
    * one ended and made again under the same spelling, through another enrollment or to another hub, is another network's
    * participant. The row is its room's question (an ask a seat in that room sent, or a row a seat in that room holds parked
@@ -1319,14 +1385,19 @@ export class MissionControlWriteContract {
     };
     const actor = input.actorSession;
     if (!this.queueRepo.isNetworkMember(actor)) refuse(`${actor} has no active network binding now, so it doesn't act in a network's room.`);
-    const admittedAs = input.auditNotes?.hubSeat;
+    const admittedAs = input.auditNotes?.connection;
+    const shownAs = typeof input.auditNotes?.hubSeat === "string" ? input.auditNotes.hubSeat : admittedAs;
+    // A participant named by its address alone can't be checked: the binding it's admitted by is known by its connection.
+    if (typeof input.auditNotes?.hubSeat === "string" && typeof admittedAs !== "string") {
+      refuse(`This request names its participant ${input.auditNotes.hubSeat} without its connection, which this version of OpenRig admits a network member by, so it isn't admitted.`);
+    }
     // A request from before the binding was named carries the participant alone, which is checked as it was.
     const admittedBy = input.auditNotes?.binding === undefined ? undefined : admittedBinding(input.auditNotes?.binding);
     if (admittedBy === null) return refuse("The binding this request names can't be read, so it isn't admitted.");
     if (typeof admittedAs === "string" && !this.queueRepo.holdsNetworkBinding(actor, admittedAs, admittedBy)) {
       refuse(admittedBy
-        ? `${actor} doesn't hold binding ${admittedBy.id} to ${admittedAs} ${admittedBy.enrollment !== undefined ? `through enrollment ${admittedBy.enrollment}` : "with the same hub URL"} now, the binding this request was admitted by.`
-        : `${actor} isn't bound to ${admittedAs} now, the participant this request was admitted as.`);
+        ? `${actor} doesn't hold binding ${admittedBy.id} to ${shownAs} ${admittedBy.enrollment !== undefined ? `through enrollment ${admittedBy.enrollment}` : "with the same hub URL"} now, the binding this request was admitted by.`
+        : `${actor} isn't bound to ${shownAs} now, the participant this request was admitted as.`);
     }
     if (runnerPermissionOrigin(row) || isHostPairingAsk(row)) refuse(`${row.qitemId} is a person's own decision, which a network member's agent doesn't settle.`);
     const parked = row.state === "blocked";
@@ -1440,6 +1511,16 @@ function verbToClosure(input: MissionControlActionInput): ClosureMapping {
         "answer verb should have been routed to answerAsk",
       );
   }
+}
+
+/** The answer for the person's own words on a seat's permission prompt, passed to their conversation's agent to judge (queued as
+ *  `deliveredQitemId`): the first answer and a retry Core reconciles from its record say the same, including when that agent's wake
+ *  couldn't be kept (its held messages were full), so it wasn't notified. */
+function wordsPassedAnswer(deliveredQitemId: string, wakeNotRetained: boolean): NonNullable<MissionControlActionResult["answer"]> {
+  return { outcome: "answered", unanswered: [], judging: true, ...(wakeNotRetained ? { notNotified: true as const } : {}),
+    message: wakeNotRetained
+      ? `Your words were recorded and queued for your conversation with the team as ${deliveredQitemId}, but its agent wasn't notified: too many messages are already waiting for it. Your words alone allowed or denied nothing.`
+      : `Your words went to your conversation with the team as ${deliveredQitemId}. Its agent judges whether this exact action meets them, then allows or denies it, or asks you back. Your words alone allowed or denied nothing.` };
 }
 
 /** What became of a person's answer on a runner's permission request: handed to the receiving agent, or kept (the

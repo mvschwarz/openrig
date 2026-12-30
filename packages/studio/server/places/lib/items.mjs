@@ -4,6 +4,7 @@
 // stays missing (null) and the page says so in words.
 
 import { proposalOf } from "./decision-record.mjs";
+import { shownAddress } from "../../../web/places/agents/address.mjs";
 
 export const STATE_WORDS = Object.freeze({
   pending: "Waiting to start", "in-progress": "In progress", blocked: "Blocked", done: "Done", "handed-off": "Delegated",
@@ -17,6 +18,22 @@ const ID = /^[A-Za-z0-9][\w.:-]{2,160}$/;
 export const itemKey = (id, machine = null) => (machine && machine !== "local" ? `${machine}/${id}` : id);
 const STREAM = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 export const REF = /^([A-Z]{2,4})-(\d{4,})$/;
+/** What the person reads on an ask apart from its answers: its title, words, kind, questions, detail and addressee, as a short fingerprint
+ *  (cyrb53; plain JS, since the page imports this file). Core's revision moves with every answer, so a step's Done is taken at Core's
+ *  current revision only while this is the one the person saw (CodeRabbit A1 on #5538); otherwise the tick keeps Core's revision check. */
+export function askShape(row) {
+  // The evidence pointer too: the card shows it, and Core's revision covers it (CodeRabbit on #5538). And the agents' relays on the ask:
+  // Core's revision covers them but the answers the page draws don't hold them, so a relay beside a step newly done would otherwise go
+  // unseen (CodeRabbit on #5538). Only the relays: a person's own direct answers and corrections are in the answers, compared by seen.
+  const relays = Array.isArray(row?.relayedAnswers?.relays) && row.relayedAnswers.relays.length ? row.relayedAnswers.relays : null;
+  const s = JSON.stringify([row?.summary ?? null, row?.body ?? null, row?.humanIntent ?? null, row?.humanQuestions ?? null, row?.humanDetail ?? null, row?.destinationSession ?? null, row?.evidenceRef ?? null,
+    ...(relays ? [relays] : [])]);
+  let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+  for (let i = 0; i < s.length; i++) { const ch = s.charCodeAt(i); h1 = Math.imul(h1 ^ ch, 2654435761); h2 = Math.imul(h2 ^ ch, 1597334677); }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return "a1:" + (h2 >>> 0).toString(16).padStart(8, "0") + (h1 >>> 0).toString(16).padStart(8, "0");
+}
 
 /** Cut text by code points (never inside a surrogate pair). */
 export const cut = (s, n) => { const a = Array.from(String(s ?? "")); return a.length > n ? a.slice(0, n - 1).join("") + "…" : a.join(""); };
@@ -181,33 +198,60 @@ export function answeredTitle(title, who = {}) {
 // Core's network hub stores a network request's summary as "From <hub seat> via network hub:
 // <task>". The title is the task; who it's from is the seat's listed name from the network read (who.netName), else unknown, and a later
 // read that learns the name names it. The hub address never reaches the page.
+// With the requester's connection Core's row records (network-requester-connection:<connection>), the name and id are that agent's,
+// wherever its address is now, never those of whoever holds the title's address since; a row from before Core tagged one is named by
+// its address, as before.
 const NET_TITLE = /^From (\S+@\S+) via network hub(?:: ([\s\S]*))?$/;
-export function networkTitle(title, who = {}) {
+export function networkTitle(title, who = {}, connection = null) {
   const m = NET_TITLE.exec(String(title ?? ""));
   if (!m) return null;
-  let name = null; try { name = typeof who.netName === "function" ? who.netName(m[1]) : null; } catch { name = null; }
+  const c = typeof connection === "string" && connection ? connection : null;
+  let name = null; try { name = typeof who.netName === "function" ? who.netName(m[1], c) : null; } catch { name = null; }
   // A placeholder for a seat with no name isn't a name.
   const listed = typeof name === "string" && name.trim() && !/@|\bcus-/.test(name) && !/^unnamed agent$/i.test(name.trim()) ? name.trim() : null;
-  // No network read to name it (a rebuilt Hosted box has none): the seat's own slug, the agent name its person
-  // connected under ("claude-ai@n-example…" -> "claude-ai"), as the hub itself names it. Never an account id (cus-…) or a placeholder.
-  const slug = /^([a-z0-9][a-z0-9-]{0,40})@n-/.exec(m[1])?.[1] ?? null;
-  const from = listed ?? (slug && !/^cus-/.test(slug) && !/^unnamed(-agent)?$/.test(slug) ? slug : null);
+  // No network read to name it (a rebuilt Hosted box has none): the address's pod-seat, the agent's name as the hub itself gives it
+  // ("claude-ai@chats@claude" -> "claude-ai"). Never an account id (cus-…), a person's seat id or a placeholder.
+  const from = listed ?? addressName(m[1]);
   // The sender's id in the network module (who.netId), so the page can name the machine it runs on when it shares a name with one of this
   // Studio's own agents ("From workshop-lead via the network · Assigned to workshop-lead", two different agents).
-  let fromId = null; try { fromId = typeof who.netId === "function" ? who.netId(m[1]) : null; } catch { fromId = null; }
+  let fromId = null; try { fromId = typeof who.netId === "function" ? who.netId(m[1], c) : null; } catch { fromId = null; }
   // With no task text Core writes "From <hub seat> via network hub" (no colon): it reads as a network request, never the address.
   // A person's address in the task text reads as this viewer's words too.
+  const fromAddress = addressOf(m[1], c, who);
   return { title: namePeople(redactHub(m[2]?.trim() || ""), who) || "A network request", from,
-    ...(typeof fromId === "string" && /^[A-Za-z0-9_-]{1,80}$/.test(fromId) ? { fromId } : {}) };
+    ...(typeof fromId === "string" && /^[A-Za-z0-9_-]{1,80}$/.test(fromId) ? { fromId } : {}), ...(fromAddress ? { fromAddress } : {}) };
 }
-// A hub address (the requester's <slug>@n-cus-<id>, or ours) reaches no page, in any title or body, on any row: a successor
-// handed on without a new body copies Core's header too. Core's connector header line ("From <seat> through the network hub <url>, as
-// <seat> (hub item ...)") is dropped from a body (the page says who it's from); any other hub address reads "a network agent".
-// A hub rig is "n-" plus an account id, which needn't start "cus-" (test and demo ids).
-// Not when a domain follows ("bob@n-tech.example" is an e-mail, not a hub seat).
-const HUB_ADDR = /[A-Za-z0-9][\w.-]*@n-[a-z0-9][a-z0-9-]*\b(?![\w-]*\.[A-Za-z0-9])/gi;
+// A network agent's address beside its name (a page shows it muted, or in the name's tooltip): with the row's connection, where that
+// agent is now (who.netAddress, the host's lookup), or none when the network doesn't list it now (the address the row recorded may be
+// another agent's since); a row with no connection, the address it recorded. Never the flat <slug>@n-<id>.
+function addressOf(recorded, connection, who) {
+  if (!connection) return shownAddress(recorded);
+  let now = null; try { now = typeof who.netAddress === "function" ? who.netAddress(recorded, connection) : null; } catch { now = null; }
+  return shownAddress(now);
+}
+// An agent's network address (<pod-seat>@<rig>@<location>, or with the network's id as a fourth part to leave it) reaches no page whole,
+// in any title or body, on any row: a successor handed on without a new body copies Core's header too. Core's connector header line
+// ("From <address> through the network hub <url>, as <address> (hub item ...)") is dropped from a body (the page says who it's from); any
+// other address reads as its pod-seat, the agent's name as the hub gives it, or "a network agent" when that part isn't a name.
+// A computer seat's network address is its Core cross-host name, so that reads the same way. Only a whole token of three or four
+// @-separated parts whose pod-seat is lowercase, as the network's are: an e-mail (bob@example.com) and a local seat (dev-impl@lab) have one
+// @ and read as they are. Core's issued conversation address (conversation-<hex>@kernel@<host>) and a person's address (…@external…) keep
+// their own readers.
+const HUB_ADDR = /(?<![\w.+@/-])([a-z0-9][a-z0-9-]*)@([\w-]+)@[A-Za-z0-9](?:[\w.-]*[A-Za-z0-9])?(?:@[A-Za-z0-9][\w-]*)?(?![\w@-]|\.[A-Za-z0-9])/g;
 const HUB_HEADER = /^From \S+ through the network hub [^\n]*(?:\n|$)/gm;
-export const redactHub = (s) => String(s ?? "").replace(HUB_ADDR, "a network agent");
+// The hub's name for an agent: a lowercase pod-seat, never an account id (cus-…), a person's seat id (person-<16>, the hub's sender seat
+// for a person) or a placeholder (unnamed, unnamed-agent).
+const hubName = (seat) => (/^[a-z0-9][a-z0-9-]{0,40}$/.test(seat) && !/^cus-/.test(seat) && !/^unnamed(-agent)?$/.test(seat)
+  && !/^person-[a-z0-9]{16}(?:-[a-z0-9]{1,6})?$/.test(seat) ? seat : null);
+/** The name a whole network address gives its agent (its pod-seat, as the hub names it), or null when it isn't an address or that part
+ *  isn't a name. @param {unknown} a */
+export const addressName = (a) => { const m = /^([^@\s]+)@[^@\s]+@[^@\s]+(?:@[^@\s]+)?$/.exec(String(a ?? "")); return m ? hubName(m[1]) : null; };
+// The old flat hub seat (<slug>@n-<network id>, often with an account id): gone as an address, but rows recorded before the address
+// change still carry it, so it's redacted as before ("a network agent"), never read as an address or a name. Not when a domain follows
+// ("bob@n-tech.example" is an e-mail).
+const OLD_HUB_ADDR = /[A-Za-z0-9][\w.-]*@n-[a-z0-9][a-z0-9-]*\b(?![\w-]*\.[A-Za-z0-9])/gi;
+export const redactHub = (s) => String(s ?? "").replace(HUB_ADDR, (a, seat, rig) => (rig === "external" || ISSUED.test(a) ? a : hubName(seat) ?? "a network agent"))
+  .replace(OLD_HUB_ADDR, "a network agent");
 /** A row Core's network connector made: a network request (Core network-connector.ts: networkLocalItemId, LOCAL_SOURCE daemon@kernel). */
 export const connectorRow = (row) => typeof row?.qitemId === "string" && /^qitem-net-[0-9a-f]{20}$/.test(row.qitemId) && row.sourceSession === "daemon@kernel";
 export const scrubHubBody = (s) => (typeof s === "string" ? redactHub(s.replace(HUB_HEADER, "")) : s);
@@ -229,23 +273,31 @@ export function dropConnectorFooter(body, id) {
 const NET_TO = /^(?:(?:Answered|Failed|Canceled|Refused): )?To (\S+@\S+) via network hub(?:: ([\s\S]*))?$/;
 const OUT_HEAD = /^To \S+ through the network hub [^\n]*\(hub item [^)\n]*\)\.\n\n?/;
 const OUT_FOOT = /\n*---\nWhen the hub item closes, OpenRig closes this item with its answer and says who gave it\. Read it with rig queue show \S+\.\s*$/;
+/** OpenRig's own sender address (Core's OPENRIG_SENDER, pane-envelope.ts): the rows and asks OpenRig itself files. */
+export const OPENRIG_SENDER = "daemon@kernel";
 export const outboundRow = (row) => row?.destinationSession === "daemon@kernel" && Array.isArray(row?.tags) && row.tags.includes("network-direction:outbound");
-export function networkToTitle(title, who = {}) {
+/** The connection Core's row records for its network agent: the requester's on an incoming item, the pinned recipient's on a request
+ *  this Studio sent; null on a row from before Core tagged it. */
+export const requesterConnection = (tags) => tagValues(tags, "network-requester-connection")[0] ?? null;
+export const peerConnection = (tags) => tagValues(tags, "network-peer-connection")[0] ?? null;
+// With the recipient's connection Core pinned (network-peer-connection:<connection>): that agent's name and id, as networkTitle.
+export function networkToTitle(title, who = {}, connection = null) {
   const m = NET_TO.exec(String(title ?? ""));
   if (!m) return null;
-  let name = null; try { name = typeof who.netName === "function" ? who.netName(m[1]) : null; } catch { name = null; }
+  const c = typeof connection === "string" && connection ? connection : null;
+  let name = null; try { name = typeof who.netName === "function" ? who.netName(m[1], c) : null; } catch { name = null; }
   const listed = typeof name === "string" && name.trim() && !/@|\bcus-/.test(name) && !/^unnamed agent$/i.test(name.trim()) ? name.trim() : null;
-  const slug = /^([a-z0-9][a-z0-9-]{0,40})@n-/.exec(m[1])?.[1] ?? null;
   // The agent's id in the network module (who.netId), so the page can name the machine it runs on when its name is shared.
-  let toId = null; try { toId = typeof who.netId === "function" ? who.netId(m[1]) : null; } catch { toId = null; }
-  return { title: namePeople(redactHub(m[2]?.trim() || ""), who) || "A network request", to: listed ?? (slug && !/^cus-/.test(slug) && !/^unnamed(-agent)?$/.test(slug) ? slug : null),
-    ...(typeof toId === "string" && /^[A-Za-z0-9_-]{1,80}$/.test(toId) ? { toId } : {}) };
+  let toId = null; try { toId = typeof who.netId === "function" ? who.netId(m[1], c) : null; } catch { toId = null; }
+  const toAddress = addressOf(m[1], c, who);
+  return { title: namePeople(redactHub(m[2]?.trim() || ""), who) || "A network request", to: listed ?? addressName(m[1]),
+    ...(typeof toId === "string" && /^[A-Za-z0-9_-]{1,80}$/.test(toId) ? { toId } : {}), ...(toAddress ? { toAddress } : {}) };
 }
 export const scrubOutboundBody = (s) => (typeof s === "string" ? redactHub(s.replace(OUT_HEAD, "").replace(OUT_FOOT, "")).trim() : s);
 /** A row's summary as any page may show it: a connector row's task (or "A network request"), else the summary with hub addresses redacted. */
 export function displaySummary(row, who = {}) {
   const stored = typeof row?.summary === "string" ? row.summary.trim() : "";
-  const net = connectorRow(row) ? networkTitle(stored, who) : outboundRow(row) ? networkToTitle(stored, who) : null;
+  const net = connectorRow(row) ? networkTitle(stored, who, requesterConnection(row?.tags)) : outboundRow(row) ? networkToTitle(stored, who, peerConnection(row?.tags)) : null;
   return net ? net.title : namePeople(redactHub(answeredTitle(stored, who)), who);
 }
 // A person's address (their customer id, <id>@external) reached titles in shapes answeredTitle
@@ -338,6 +390,9 @@ export const systemRow = (row) => {
     // title named both: "Stuck sweep: unclaimed-backlog on <seat>, for its delegation parent <parent> (<n> row…)".
     || (backlog[1].includes("=>") && summary.startsWith(`Stuck sweep: unclaimed-backlog on ${backlog[1].split("=>")[0]}, for its delegation parent ${backlog[1].split("=>").slice(1).join("=>")} (`));
 };
+/** A relay this Studio's mirror wrote from a network copy's answer (needs-notify mirrorPass, channel "network-request"): given on the network,
+ *  by the one person the network lists (the mirror files there only then). @param {any} a */
+const mirrorRelay = (a) => a?.kind === "relayed-answer" && a.channel === "network-request";
 /**
  * @param {any} row a Core queue row
  * @param {{ who?: Parameters<typeof classify>[1], refs?: (id: string, tags: string[]) => any, layer?: (id: string, row: any) => string }} [opts]
@@ -354,8 +409,8 @@ export function toItem(row, { who = {}, refs = () => null, layer = () => "curren
   // the daemon (Core network-connector.ts: networkLocalItemId, LOCAL_SOURCE daemon@kernel). Any other row that merely starts its summary
   // "From x@y via network hub: …" keeps its own title, so it can't pass as a network agent's request.
   const fromHub = connectorRow(row);
-  const net = fromHub ? networkTitle(stored, who) : null;
-  const toHub = !fromHub && outboundRow(row), out = toHub ? networkToTitle(stored, who) : null;
+  const net = fromHub ? networkTitle(stored, who, requesterConnection(tags)) : null;
+  const toHub = !fromHub && outboundRow(row), out = toHub ? networkToTitle(stored, who, peerConnection(tags)) : null;
   // Core's own permission ask (tagged runner-permission) reads "<agent> asks to run: <command>"; its command is code on the card.
   // The list's title keeps the summary's short form; the asking card shows the whole command (wholeCommand), clamped until Show all.
   const shortForm = tags.includes("runner-permission") ? permissionParts(stored) : null, permission = wholeCommand(shortForm, row.body);
@@ -363,14 +418,18 @@ export function toItem(row, { who = {}, refs = () => null, layer = () => "curren
   const q = Array.isArray(row.humanQuestions) ? row.humanQuestions : null;
   const questionsOk = q === null || q.every((x) => x && typeof x.id === "string" && typeof x.question === "string" && Array.isArray(x.options) && x.options.length >= 2 && x.options.every((o) => o && typeof o.id === "string" && typeof o.label === "string"));
   // A request sent to a network agent is that agent's to answer, not Core's relay (daemon@kernel): named as the network names it.
-  const assignee = out ? /** @type {const} */ ({ kind: "agent", address: "", name: out.to ?? "a network agent", rig: "" }) : classify(row.destinationSession, who);
+  // Its address stays "" (no seat on this machine: nothing local acts on it); networkAddress is the network's address for it, so the page's
+  // one naming rule (partyAddress -> namesOf) reads it apart from a same-named seat here ("dev-build · beta" / "dev-build · alpha").
+  const assignee = out ? /** @type {const} */ ({ kind: "agent", address: "", name: out.to ?? "a network agent", rig: "", ...(out.toAddress ? { networkAddress: out.toAddress } : {}) })
+    : classify(row.destinationSession, who);
   const lastAnswer = Array.isArray(row.answers) ? row.answers.at(-1) : null;
   const delegated = row.delegatedDecision;
   return {
     id: row.qitemId,
     title: title ? cutWords(title, 160) : null,
     ...(permission ? { permission } : {}),
-    ...(net ? { network: { from: net.from, ...(net.fromId ? { fromId: net.fromId } : {}) } } : out ? { network: { from: null, to: out.to, ...(out.toId ? { toId: out.toId } : {}) } } : {}),
+    ...(net ? { network: { from: net.from, ...(net.fromId ? { fromId: net.fromId } : {}), ...(net.fromAddress ? { fromAddress: net.fromAddress } : {}) } }
+      : out ? { network: { from: null, to: out.to, ...(out.toId ? { toId: out.toId } : {}), ...(out.toAddress ? { toAddress: out.toAddress } : {}) } } : {}),
     body: typeof row.body === "string" ? permissionLines(out ? scrubOutboundBody(row.body) : scrubHubBody(fromHub ? dropConnectorFooter(row.body, row.qitemId) : row.body)) : null,
     // The item's evidence (Core's evidenceRef: a file path or a link), shown as a link into Files when it resolves.
     evidence: typeof row.evidenceRef === "string" && row.evidenceRef.trim() ? row.evidenceRef.trim().slice(0, 500) : null,
@@ -409,6 +468,8 @@ export function toItem(row, { who = {}, refs = () => null, layer = () => "curren
         text: lastAnswer.text, at: typeof lastAnswer.at === "string" ? lastAnswer.at : null,
         by: classify(lastAnswer.by, who), provenance: lastAnswer.recordedIdentity?.provenance ?? null,
         reply: typeof lastAnswer.qitemId === "string" && ID.test(lastAnswer.qitemId) ? lastAnswer.qitemId : null,   // its own reply row
+        // An answer this Studio's mirror brought back from the network's Needs you (channel "network-request"): said as given on the network.
+        ...(mirrorRelay(lastAnswer) ? { via: "network" } : {}),
       } : null,
     },
     delegatedDecision: delegated && typeof delegated.decidedBy === "string" ? {
@@ -417,6 +478,7 @@ export function toItem(row, { who = {}, refs = () => null, layer = () => "curren
       choices: Array.isArray(delegated.choices) ? delegated.choices.map((q) => ({ question: q.question, chosen: q.chosen, options: q.options })) : [],
     } : null,
     revision: typeof row.decisionRevision === "string" && row.decisionRevision ? row.decisionRevision : null,
+    shape: askShape(row),
     urgency: typeof row.priority === "string" && row.priority !== "routine" ? row.priority : null,
     createdAt: typeof row.tsCreated === "string" ? row.tsCreated : null,
     updatedAt: typeof row.tsUpdated === "string" ? row.tsUpdated : null,
@@ -424,6 +486,9 @@ export function toItem(row, { who = {}, refs = () => null, layer = () => "curren
     answersRead: Array.isArray(row.answers),
     // A staged tour item carries the tag 'tour' and is labelled so nobody takes it for real work.
     tour: tags.includes("tour"),
+    // A context repair OpenRig asks about (Core's context-repair:<id> tag): an action with its own record and undo, so its Accept is
+    // no team Decision, and only its options mean anything.
+    ...(tags.some((t) => /^context-repair:[0-9a-f]{16}$/.test(t)) ? { contextRepair: tags.find((t) => /^context-repair:[0-9a-f]{16}$/.test(t)).slice(15) } : {}),
     layer: layer(row.qitemId, row),
   };
 }

@@ -1030,6 +1030,208 @@ describe("TerminalSessionBroker - per-subscriber scroll-back (OPR.0.4.0.39)", ()
     }, { timeout: 1000 });
   });
 
+  it("a slow scroll-back capture that finishes after a return to live paints nothing", async () => {
+    let releaseHistory!: () => void;
+    const historyGate = new Promise<void>((resolve) => { releaseHistory = resolve; });
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneContent: async () => { await historyGate; return "OLD-1\nOLD-2\nOLD-3\nOLD-4"; },
+      capturePaneScreen: async () => "LIVE-SCREEN",
+    }), { pollMs: 10, rows: 3 }));
+    const a = makeSub();
+    await broker.attach(a);
+    a.received.length = 0;
+
+    const back = broker.scroll(a, 2); // its capture waits
+    await broker.scroll(a, 0); // the newer return to live
+    releaseHistory();
+    await back;
+    fs.appendFileSync(broker.pipeOutputPath!, "LIVE-BYTES");
+    await vi.waitFor(() => {
+      expect(a.received.join("")).toContain("LIVE-BYTES");
+    }, { timeout: 1000 });
+
+    const painted = a.received.join("");
+    expect(painted).toContain("LIVE-SCREEN");
+    expect(painted).not.toContain("OLD-");
+  });
+
+  it("a return to live that finishes after a newer scroll-back keeps the newer offset and paints nothing", async () => {
+    let releaseScreen!: () => void;
+    let screenStarted!: () => void;
+    const screenGate = new Promise<void>((resolve) => { releaseScreen = resolve; });
+    const screenStartedGate = new Promise<void>((resolve) => { screenStarted = resolve; });
+    let blockScreen = false;
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneContent: async () => "OLD-1\nOLD-2\nOLD-3\nOLD-4",
+      capturePaneScreen: async () => {
+        if (blockScreen) { screenStarted(); await screenGate; }
+        return "LIVE-SCREEN";
+      },
+    }), { pollMs: 10, rows: 3 }));
+    const a = makeSub();
+    const live = makeSub();
+    await broker.attach(a);
+    await broker.attach(live);
+    await broker.scroll(a, 2);
+
+    blockScreen = true;
+    const toLive = broker.scroll(a, 0);
+    await screenStartedGate;
+    await broker.scroll(a, 1); // newer: back into history
+    a.received.length = 0;
+    releaseScreen();
+    await toLive;
+
+    // The stale return to live neither repaints the live screen over history nor rejoins the fanout.
+    expect(a.received.join("")).not.toContain("LIVE-SCREEN");
+    fs.appendFileSync(broker.pipeOutputPath!, "LIVE-BYTES");
+    await vi.waitFor(() => {
+      expect(live.received.join("")).toContain("LIVE-BYTES");
+    }, { timeout: 1000 });
+    expect(a.received.join("")).not.toContain("LIVE-BYTES");
+  });
+
+  it("a scroll-back capture from before a detach paints nothing after the same viewer attaches again", async () => {
+    let releaseStale!: () => void;
+    let staleStarted!: () => void;
+    const staleGate = new Promise<void>((resolve) => { releaseStale = resolve; });
+    const staleStartedGate = new Promise<void>((resolve) => { staleStarted = resolve; });
+    let captures = 0;
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneContent: async () => {
+        captures += 1;
+        if (captures === 1) { staleStarted(); await staleGate; return "STALE-1\nSTALE-2\nSTALE-3\nSTALE-4"; }
+        return "NEW-1\nNEW-2\nNEW-3\nNEW-4";
+      },
+    }), { pollMs: 10, rows: 3 }));
+    await broker.attach(makeSub()); // keeps the broker alive across the detach
+    const a = makeSub();
+    await broker.attach(a);
+
+    const stale = broker.scroll(a, 2);
+    await staleStartedGate;
+    broker.detach(a);
+    await broker.attach(a);
+    await broker.scroll(a, 1);
+    a.received.length = 0;
+    releaseStale();
+    await stale;
+
+    expect(a.received.join("")).not.toContain("STALE-");
+  });
+
+  it("an older return to live whose size read finishes last does not send its older size", async () => {
+    let size = { x: 0, y: 0, width: 80, height: 24 };
+    let releaseOld!: () => void;
+    let oldStarted!: () => void;
+    const oldGate = new Promise<void>((resolve) => { releaseOld = resolve; });
+    const oldStartedGate = new Promise<void>((resolve) => { oldStarted = resolve; });
+    let holdNext = false;
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneScreen: async () => "LIVE-SCREEN",
+      getPaneCursorPosition: async () => {
+        const read = size; // the size when the read starts
+        if (holdNext) { holdNext = false; oldStarted(); await oldGate; }
+        return read;
+      },
+    }), { pollMs: 10, rows: 3 }));
+    const sizes: Array<[number, number]> = [];
+    const a: TerminalSubscriber = { ...makeSub(), geometry: (cols, rows) => { sizes.push([cols, rows]); } };
+    await broker.attach(a);
+    expect(sizes).toEqual([[80, 24]]);
+
+    holdNext = true;
+    const older = broker.scroll(a, 0); // reads 80x24, then waits
+    await oldStartedGate;
+    size = { x: 0, y: 0, width: 100, height: 30 };
+    await broker.scroll(a, 0); // reads and sends 100x30
+    releaseOld();
+    await older;
+
+    expect(sizes).toEqual([[80, 24], [100, 30]]);
+  });
+
+  it("clamps a very large or exponent-form offset before it reaches the capture", async () => {
+    const capturePaneContent = vi.fn(async () => "h1\nh2\nh3");
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ capturePaneContent }), { pollMs: 10, rows: 3 }));
+    const a = makeSub();
+    await broker.attach(a);
+
+    await broker.scroll(a, 1e21);
+    await broker.scroll(a, Number.MAX_SAFE_INTEGER);
+    await broker.scroll(a, Infinity);
+    for (const [, lines] of capturePaneContent.mock.calls as unknown as [string, number][]) {
+      expect(Number.isSafeInteger(lines)).toBe(true);
+      expect(lines).toBeLessThanOrEqual(1_000_000 + 3);
+    }
+    expect(capturePaneContent).toHaveBeenCalledTimes(3);
+
+    capturePaneContent.mockClear();
+    await broker.scroll(a, Number.NaN); // not a number: treated as live, no history capture
+    expect(capturePaneContent).not.toHaveBeenCalled();
+  });
+
+  it("a failed history capture repaints the live screen and the viewer rejoins the fanout", async () => {
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneContent: async () => { throw new Error("capture failed"); },
+      capturePaneScreen: async () => "LIVE-SCREEN",
+    }), { pollMs: 10, rows: 3 }));
+    const a = makeSub();
+    await broker.attach(a);
+    a.received.length = 0;
+
+    await broker.scroll(a, 2);
+
+    expect(a.received.join("")).toContain("LIVE-SCREEN");
+    fs.appendFileSync(broker.pipeOutputPath!, "LIVE-BYTES");
+    await vi.waitFor(() => {
+      expect(a.received.join("")).toContain("LIVE-BYTES");
+    }, { timeout: 1000 });
+  });
+
+  it("a failed history capture whose live repaint also fails keeps the viewer out of the fanout", async () => {
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneContent: async () => null,
+      capturePaneScreen: async () => null,
+    }), { pollMs: 10, rows: 3 }));
+    const a = makeSub();
+    const live = makeSub();
+    await broker.attach(a);
+    await broker.attach(live);
+    a.received.length = 0;
+
+    await broker.scroll(a, 2);
+
+    fs.appendFileSync(broker.pipeOutputPath!, "LIVE-BYTES");
+    await vi.waitFor(() => {
+      expect(live.received.join("")).toContain("LIVE-BYTES");
+    }, { timeout: 1000 });
+    expect(a.received.join("")).not.toContain("LIVE-BYTES");
+  });
+
+  it("a return to live whose repaint fails keeps the viewer on its history, out of the fanout", async () => {
+    let screen: string | null = "LIVE-SCREEN";
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneContent: async () => "OLD-1\nOLD-2\nOLD-3\nOLD-4",
+      capturePaneScreen: async () => screen,
+    }), { pollMs: 10, rows: 3 }));
+    const a = makeSub();
+    const live = makeSub();
+    await broker.attach(a);
+    await broker.attach(live);
+    await broker.scroll(a, 2);
+
+    screen = null;
+    await broker.scroll(a, 0);
+    a.received.length = 0;
+
+    fs.appendFileSync(broker.pipeOutputPath!, "LIVE-BYTES");
+    await vi.waitFor(() => {
+      expect(live.received.join("")).toContain("LIVE-BYTES");
+    }, { timeout: 1000 });
+    expect(a.received.join("")).not.toContain("LIVE-BYTES");
+  });
+
   it("scroll on an UNKNOWN subscriber is a no-op (never throws, sends nothing)", async () => {
     const broker = track(new TerminalSessionBroker("dev@rig", makeTmux(), { pollMs: 10, rows: 3 }));
     await broker.attach(makeSub());
@@ -1041,8 +1243,8 @@ describe("TerminalSessionBroker - per-subscriber scroll-back (OPR.0.4.0.39)", ()
 });
 
 // ---- explicit web pins release to inherited sizing --------------------------
-// While a browser explicitly opts into fixed geometry the window is pinned (window-size manual). On last release,
-// the local override is unset, so native clients size it under the inherited policy. The
+// While a browser explicitly opts into fixed geometry the window is pinned (window-size manual). On last release the
+// window gets its own `window-size` back, or has the override unset when it had none. The
 // window is named by its id, and the pin is recorded on the window with its holders, so another live broker keeps it
 // and a later broker gives back a pin whose holders are gone.
 
@@ -1093,7 +1295,7 @@ describe("TerminalSessionBroker - window sizing after the last viewer", () => {
   it.each([
     ["the window's own value", "largest" as string | null],
     ["none (inherited)", null],
-  ])("last opt-in viewer releases %s to inherited sizing, once", async (_, prior) => {
+  ])("last opt-in viewer gives back %s, once", async (_, prior) => {
     const resizeWindow = vi.fn(async () => ({ ok: true as const }));
     const { tmux, calls, window, restoreWindowOption } = sizingTmux(prior, { resizeWindow });
     const evicted: string[] = [];
@@ -1111,11 +1313,11 @@ describe("TerminalSessionBroker - window sizing after the last viewer", () => {
     expect(calls).toEqual([
       `set:@2:@openrig-window-size-prior=${prior ?? "inherit"} H`,
       "set:@2:window-size=manual",
-      "restore:@2:window-size=null",
+      `restore:@2:window-size=${prior}`,
       "restore:@2:@openrig-window-size-prior=null",
       "empty",
     ]);
-    expect(window).toEqual({ own: null, recorded: "" });
+    expect(window).toEqual({ own: prior, recorded: "" });
   });
 
   it.each(["first", "second"])("two brokers on one window: the pin lasts until the last leaves, whichever leaves %s", async (order) => {
@@ -1131,7 +1333,7 @@ describe("TerminalSessionBroker - window sizing after the last viewer", () => {
     expect(window.own).toBe("manual"); // the other browser still watches: still pinned
     expect(calls.filter((call) => call.startsWith("restore:"))).toEqual([]);
     stays[0].detach(stays[1]);
-    await vi.waitFor(() => expect(window).toEqual({ own: null, recorded: "" }));
+    await vi.waitFor(() => expect(window).toEqual({ own: "largest", recorded: "" }));
   });
 
   it("a pin held by a broker in another live daemon is kept; this broker only drops itself", async () => {
@@ -1151,11 +1353,17 @@ describe("TerminalSessionBroker - window sizing after the last viewer", () => {
     expect(norm(window.recorded)).toBe(`${record} H`);
     expect(window.own).toBe("manual");
     await visit(tmux);
-    expect(window).toEqual({ own: null, recorded: "" });
+    expect(window).toEqual({ own: prior, recorded: "" });
   });
 
   it("a pin whose holder's daemon is gone is given back by the next broker", async () => {
     const { tmux, window } = sizingTmux("manual", {}, `largest ${deadPid}.1`);
+    await visit(tmux);
+    expect(window).toEqual({ own: "largest", recorded: "" });
+  });
+
+  it("a recorded manual is unset, so a leftover pin never leaves the window fixed", async () => {
+    const { tmux, window } = sizingTmux("manual", {}, `manual ${deadPid}.1`);
     await visit(tmux);
     expect(window).toEqual({ own: null, recorded: "" });
   });
@@ -1186,7 +1394,7 @@ describe("TerminalSessionBroker - window sizing after the last viewer", () => {
     expect(norm(window.recorded)).toBe("largest H");
     const next = sizingTmux("manual", {}, window.recorded); // its holder is no longer live
     await visit(next.tmux);
-    expect(next.window).toEqual({ own: null, recorded: "" });
+    expect(next.window).toEqual({ own: "largest", recorded: "" });
   });
 
   it("a window whose sizing could not be read receives no untracked pin", async () => {
@@ -1239,8 +1447,8 @@ describe("TerminalSessionBroker - window sizing after the last viewer", () => {
     await b.attach(a);
     await vi.waitFor(() => expect(calls.at(-1)).toBe("empty"));
     expect(a.closed[0]?.code).toBe(1001);
-    expect(calls.slice(-3)).toEqual(["restore:@2:window-size=null", "restore:@2:@openrig-window-size-prior=null", "empty"]);
-    expect(window).toEqual({ own: null, recorded: "" });
+    expect(calls.slice(-3)).toEqual(["restore:@2:window-size=largest", "restore:@2:@openrig-window-size-prior=null", "empty"]);
+    expect(window).toEqual({ own: "largest", recorded: "" });
   });
 
   it("dispose gives the sizing back before the registry can create a new broker", async () => {
@@ -1291,7 +1499,7 @@ describe("TerminalSessionBroker - window sizing after the last viewer", () => {
     await Promise.all([attached, disposed]);
     expect(a.closed[0]?.code).toBe(1011);
     expect(calls.at(-1)).toBe("empty");
-    expect(window).toEqual({ own: null, recorded: "" });
+    expect(window).toEqual({ own: "largest", recorded: "" });
   });
 });
 

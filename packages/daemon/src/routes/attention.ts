@@ -30,6 +30,11 @@ export function attentionRoutes(): Hono {
     // The Feed's perspective, whose queue it shows (`view`). With no person registered the Feed is as before.
     const view = feedPerspective(queue, c.req.query("view"));
     if (view.perspective) result.perspective = view.perspective;
+    // A person registry that didn't load leaves no perspective too, as nobody registered does: it's named, so a reader that
+    // must know whether an address is a person can tell "nobody is" from "couldn't say".
+    let people: ReturnType<QueueRepository["humanRegistry"]> | undefined;
+    try { people = queue?.humanRegistry(); } catch (e) { people = { ok: false, error: e instanceof Error ? e.message : String(e) }; }
+    if (people && !people.ok && !people.noHumans) result.sources.push({ source: "person registry", state: "unavailable", detail: people.error });
     // Whether an item is in the queue this Feed shows; an item opened by id is shown in full whatever the view.
     const inView = view.inView;
     // A view naming no registered person shows nothing, so with no item opened there's nothing to read for it.
@@ -107,8 +112,9 @@ export function attentionRoutes(): Hono {
         const conversationActor = view.perspective?.viewing ?? UNNAMED_PRIMARY_USER;
         // A seat's own permission prompt, answered: whose answer it is and whose words, as the prompt's own read keeps them apart.
         const nativeAnswered = (row: QueueItem) => {
-          const { answeredAs, said, reported } = nativeAnswerAttribution(queue, row);
-          return { ...(answeredAs ? { answeredAs } : {}), ...(said ? { said } : {}), ...(reported ? { reported } : {}) };
+          const { answeredAs, said, reported, ended, notNotified } = nativeAnswerAttribution(queue, row);
+          return { ...(answeredAs ? { answeredAs } : {}), ...(said ? { said } : {}), ...(reported ? { reported } : {}), ...(ended ? { ended } : {}),
+            ...(notNotified ? { notNotified } : {}) };
         };
         // The same prompt asked of a person, answered: who closed it, when and where (a person in Studio or Steering, else an
         // agent), with whose answer it is, as the conversation's case says it.

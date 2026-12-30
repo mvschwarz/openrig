@@ -4,7 +4,7 @@ import { readProcessTableCensus } from "./process-table.js";
 import { recordedProcessStillRunning } from "./reconciler.js";
 import { nodeSessionConfirmedMissing } from "./node-inventory.js";
 import { ActivityGrantStore, hasActivityGrantsTable } from "./activity-grants.js";
-import { observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, listNativeProcesses, mergeNativeProcessEvidence, nativeProcessEvidence, nativeProcessContradicts, nativeProcessIdentityChanged, type NativeProcessLister, type NativeProcessObservation, type NativeProcessRow } from "./native-process-lineage.js";
+import { observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, listNativeProcesses, verifyPaneEmptyShell, mergeNativeProcessEvidence, nativeProcessEvidence, nativeProcessContradicts, nativeProcessIdentityChanged, type NativeProcessLister, type NativeProcessObservation, type NativeProcessRow } from "./native-process-lineage.js";
 import { isShellForeground } from "./shell-classifier.js";
 import { claudeResumeRotation, codexResumeRotation } from "./session-registry.js";
 import { SessionRegistry } from "./session-registry.js";
@@ -14,7 +14,8 @@ import { decodeTime } from "ulid";
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import { probeShowsNoServer, type TmuxAdapter } from "../adapters/tmux.js";
-import type { SeatIdentityVerdict } from "./types.js";
+import { tmuxNotAnswering } from "../adapters/tmux-diagnostics.js";
+import { TMUX_NOT_ANSWERING_REASON, type SeatIdentityVerdict } from "./types.js";
 import { SeatIdentityStore, SelfHostIdentityStore, sameVerdictContent } from "./seat-identity-store.js";
 import { RESERVED_HOST_IDS, validateHostRegistry } from "./hosts/hosts-registry-reader.js";
 import { communityHarnessOf } from "./built-in-runtimes.js";
@@ -167,6 +168,8 @@ type TimedNativeProof = NativeProcessObservation & { observedAt: string };
 export function tmuxUnavailableIdentity(input: {
   nodeId: string; runtime: string | null; sessionName: string; registeredPane: string | null; observedAt: string;
   db?: Database.Database; retainStopped?: boolean;
+  /** The server didn't answer at all (TMUX_NOT_ANSWERING_REASON), rather than answering with an error. */
+  notAnswering?: boolean;
 }): SeatIdentityVerdict {
   const stopped = input.db && input.retainStopped !== false && nodeSessionConfirmedMissing(input.db, input.nodeId)
     ? new SeatIdentityStore(input.db).getForNode(input.nodeId) : null;
@@ -174,7 +177,7 @@ export function tmuxUnavailableIdentity(input: {
     return { ...stopped, reason: "session_missing_tmux_unavailable", observedAt: input.observedAt };
   }
   return { nodeId: input.nodeId, verdict: "tmux_unavailable",
-    evidenceSource: null, reason: "tmux_unavailable", sessionName: input.sessionName, observedAt: input.observedAt,
+    evidenceSource: null, reason: input.notAnswering ? TMUX_NOT_ANSWERING_REASON : "tmux_unavailable", sessionName: input.sessionName, observedAt: input.observedAt,
     evidence: { registeredPane: input.registeredPane, observedPid: null, observedCommand: null, matchedLayer: null } };
 }
 
@@ -204,6 +207,9 @@ export class SeatIdentityReconciler {
   private readonly now: () => Date;
   private readonly store: SeatIdentityStore;
   private readonly listProcesses: NativeProcessLister;
+  /** A fixture's own lister, when one was given: the exited proof takes it. Without one the proof reads its strict census
+   *  (verifyPaneEmptyShell's own: hidden pids and the shell's children list count), never the plain default listing. */
+  private readonly injectedListProcesses?: NativeProcessLister;
   private readonly readPiRunnerState?: SeatIdentityReconcilerDeps["readPiRunnerState"];
   private readonly readRunnerCensus: () => Promise<RunnerProcessCensus>;
   private readonly canSampleBackground: boolean;
@@ -221,6 +227,7 @@ export class SeatIdentityReconciler {
     this.now = deps.now ?? (() => new Date());
     this.store = new SeatIdentityStore(deps.db);
     this.listProcesses = deps.listProcesses ?? listNativeProcesses;
+    this.injectedListProcesses = deps.listProcesses;
     this.readPiRunnerState = deps.readPiRunnerState;
     this.canSampleBackground = !deps.listProcesses || !!deps.readProcessTableCensus;
     // Unlike the native best-effort recognizer, absence proof must not turn a census failure into an empty table.
@@ -354,14 +361,29 @@ export class SeatIdentityReconciler {
     // the DB, treat it as a transient tmux blip and record `tmux_unavailable`
     // for legacy runtimes. Codex remains non-green without native evidence.
     let liveSessions: Set<string> | null = null;
+    let notAnswering = false;
     try {
       const sessions = await this.tmux.listSessions();
       liveSessions = new Set(sessions.map((s) => s.name));
-    } catch {
+    } catch (error) {
       liveSessions = null;
+      // The adapter confirmed the server doesn't answer (the listing got no answer, and a quick check got none either,
+      // or it refused the call while the server read not answering).
+      notAnswering = tmuxNotAnswering(error) !== null;
     }
     const observedAt = this.now().toISOString();
     if (generation !== this.generation) return;
+    if (notAnswering) {
+      // Each seat's own probe would wait out the same deadline and can't show absence from a server that doesn't
+      // answer, so every running seat records not answering at once. A seat already confirmed stopped stays stopped.
+      for (const seat of seats) {
+        if (!this.selectionIsCurrent(seat)) continue;
+        this.store.upsert(tmuxUnavailableIdentity({ nodeId: seat.node_id, runtime: seat.runtime, sessionName: seat.session_name,
+          registeredPane: seat.tmux_pane, observedAt, db: this.db, notAnswering: true }));
+      }
+      await this.refreshBackgroundEvidence(seats, null, occupantGenerations, generation);
+      return;
+    }
     if (liveSessions === null || liveSessions.size === 0) {
       // An empty listing can't tell a blip from a server that's gone, but each seat's own probe can: tmux saying no
       // server runs on the daemon's socket, or a live server without the session, is positive absence, as rig down
@@ -483,7 +505,11 @@ export class SeatIdentityReconciler {
     if (generation !== this.generation) return;
     const nativeProofs = new Map<string, TimedNativeProof | null>();
     const contradictedNative = new Set<string>();
+    // The pass's latest process listing per native seat: the exited proof below takes its first sample from it.
+    const passRows = new Map<string, NativeProcessRow[]>();
     nativeSeats.forEach((seat, index) => {
+      const rows = second[index]?.rows ?? first[index]?.rows;
+      if (rows) passRows.set(seat.node_id, rows);
       const earlier = first[index]?.proof;
       const later = second[index]?.proof;
       nativeProofs.set(seat.node_id, earlier && later && mergeNativeProcessEvidence(nativeProcessEvidence(earlier), nativeProcessEvidence(later)) ? later : null);
@@ -500,19 +526,46 @@ export class SeatIdentityReconciler {
       panes = await readPanes();
       if (generation !== this.generation) return;
     }
+    // One process listing for the whole pass, for exited proofs whose seat has no listing from its native proof.
+    let passListing: ReturnType<NativeProcessLister> | undefined;
+    const readPassListing = () => passListing ??= this.listProcesses();
     let runnerProcesses: Promise<RunnerProcessCensus> | undefined;
     const readRunnerProcesses = () => runnerProcesses ??= Promise.resolve().then(() => this.readRunnerCensus());
     for (const seat of seats) {
       try {
-        const verdict = await this.computeVerdict(seat, liveSessions, observedAt, nativeProofs.get(seat.node_id) ?? null, panes, readRunnerProcesses, contradictedNative.has(seat.node_id), nativeProofs.has(seat.node_id));
+        let verdict = await this.computeVerdict(seat, liveSessions, observedAt, nativeProofs.get(seat.node_id) ?? null, panes, readRunnerProcesses, contradictedNative.has(seat.node_id), nativeProofs.has(seat.node_id));
         if (generation !== this.generation) return;
+        // A shell where the agent should be: the two-sample idle-shell proof a launch uses, with no child of the shell at all
+        // (verifyPaneEmptyShell), says the agent exited into it (a crash). A Claude suspended to its shell (Ctrl+Z) is still
+        // its child, so it isn't called exited: `fg` resumes it. Only that proof marks it; anything else (a proof that fails or can't read) leaves the mismatch as it was.
+        // A community runner's bare shell keeps its own detection (above), so it isn't marked here. Nor is a seat whose startup is
+        // pending: a launch marks it running on its default shell before the agent starts there, and that shell is idle and empty.
+        if (verdict.verdict === "mismatch" && verdict.reason === "process_identity_mismatch" && seat.tmux_pane
+          && seat.startup_status !== "pending"
+          && !communityHarnessOf(seat.community_harness, seat.runtime)
+          && isShellForeground(verdict.evidence.observedCommand?.trim().toLowerCase() ?? "")) {
+          const exited = await verifyPaneEmptyShell({ target: seat.tmux_pane, tmux: this.tmux,
+            ...(this.injectedListProcesses ? { listProcesses: this.injectedListProcesses } : {}),
+            // Its first sample is this pass's own batch (the pane pid and process listing it already read), so a shell
+            // that isn't idle and empty costs no read; only one that is gets the second, fresh sample.
+            ...(() => {
+              // On a process_identity_mismatch the verdict's own pane read gave both: the pane pid it observed.
+              const observed = verdict.evidence.observedPanePid ?? verdict.evidence.observedPid;
+              const pid = typeof observed === "number" ? observed : panes?.get(seat.tmux_pane)?.pid ?? null;
+              return pid !== null ? { first: { pid, rows: passRows.get(seat.node_id) ?? readPassListing } } : {};
+            })() }).catch(() => false);
+          // A stop while the proof ran fences this sweep, whatever the proof found.
+          if (generation !== this.generation) return;
+          if (exited) verdict = { ...verdict, reason: "agent_exited_to_shell" };
+        }
         if (!this.selectionIsCurrent(seat)) continue;
         // #3895: an unchanged verdict is not rewritten (a WAL append per seat per tick), but only while the stored
         // observation still orders after every event its readers compare observed_at with; it then counts as accepted.
         if (!this.unchangedAndCurrent(seat, verdict) && !this.store.upsert(verdict)) continue;
         const observedGrant = observedGrants.get(seat.node_id);
         if (observedGrant && (verdict.verdict === "pane_missing"
-          || (verdict.verdict === "mismatch" && verdict.reason === "process_identity_mismatch" && observedGrant.shellExitConfirmed))) {
+          || (verdict.verdict === "mismatch" && (verdict.reason === "process_identity_mismatch" || verdict.reason === "agent_exited_to_shell")
+            && observedGrant.shellExitConfirmed))) {
           grants!.revoke({ grantId: observedGrant.grantId }, "runner_exit_observed");
         }
       } catch {
@@ -837,7 +890,9 @@ export class SeatIdentityReconciler {
     if (this.timer) return;
     this.pollIntervalMs = intervalMs;
     this.timer = setInterval(() => {
-      void this.reconcileAll();
+      void this.reconcileAll().catch((error) => {
+        console.error("[seat-identity] reconciliation failed", error);
+      });
     }, intervalMs);
     if (this.timer && typeof this.timer === "object" && "unref" in this.timer) {
       (this.timer as NodeJS.Timeout).unref();
