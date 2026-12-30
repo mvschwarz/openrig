@@ -380,11 +380,13 @@ async function mainOf(el, route, ctx, signal, show, again) {
     if (crlf && /(^|[^\r])\n/.test(r.text)) { ed.note = FWORDS.mixedEnds(there); redrawHead(); return; }
     const ends = (/** @type {string} */ t) => (crlf ? t.replace(/\r?\n/g, "\r\n") : t);
     ed.editing = true; ed.note = ""; redrawHead();
-    let base = /** @type {number} */ (r.mtime), busy = false;
+    // uncertain: a save that may have gone through (maybe_saved). Until the editor is opened again nothing writes from this box: not Save,
+    // not Save mine over it, and a conflict read still on its way draws no button that could (CodeRabbit on #5644).
+    let base = /** @type {number} */ (r.mtime), busy = false, uncertain = false;
     const say = (/** @type {string} */ t) => { const s = fv()?.querySelector("[data-file-state]"); if (s) s.textContent = t; };
     const stop = async (/** @type {string} */ note) => { ed.editing = false; ed.note = note; redrawHead(); await view(fv(), root, path, ctx, signal); };
     const put = async () => {
-      if (busy) return;
+      if (busy || uncertain) return;
       const box = /** @type {HTMLTextAreaElement | null} */ (fv()?.querySelector("textarea[data-file-text]")), btn = /** @type {HTMLButtonElement | null} */ (fv()?.querySelector("[data-file-save]"));
       if (!box) return;
       busy = true; if (btn) btn.disabled = true; say(FWORDS.saving);
@@ -394,11 +396,12 @@ async function mainOf(el, route, ctx, signal, show, again) {
       // Not saved, or not known: the person's text stays in the box, and the server's own words say which. A save that may have gone
       // through keeps Save and Save mine over it off, so a second press can't read the person's own words as someone else's change.
       say(a?.why || "That didn't save. Nothing was changed.");
-      for (const b of fv()?.querySelectorAll("[data-file-save],[data-file-over]") ?? []) /** @type {HTMLButtonElement} */ (b).disabled = a?.code === "maybe_saved";
+      if (a?.code === "maybe_saved") uncertain = true;
+      for (const b of fv()?.querySelectorAll("[data-file-save],[data-file-over]") ?? []) /** @type {HTMLButtonElement} */ (b).disabled = uncertain;
       // Changed there since it was opened: what's there now is shown beside the person's words, and Save mine over it saves against that
       // version (the person has seen it). Nothing is lost either way; Cancel still leaves the file as it is there.
       if (a?.status === 409 && a.code !== "maybe_saved") {
-        const now = await ctx.api(filesUrl("read", root, path), { signal, fresh: true }); if (signal.aborted) return;
+        const now = await ctx.api(filesUrl("read", root, path), { signal, fresh: true }); if (signal.aborted || uncertain) return;
         const slot = fv()?.querySelector("[data-file-conflict]");
         // What's there now came cut short (it grew past the read limit): never offered to be saved over, since that would replace a part
         // the person never saw. Said; their words stay in the box.
@@ -407,7 +410,7 @@ async function mainOf(el, route, ctx, signal, show, again) {
         if (slot && now && now.ok !== false && typeof now.text === "string" && Number.isFinite(now.mtime) && now.mtime !== base) {
           const theirsAt = /** @type {number} */ (now.mtime);
           draw(slot, html`<p class="sub">${FWORDS.theirs(there)}</p><pre class="term" data-file-theirs style="white-space:pre-wrap;box-shadow:none;max-height:40vh;overflow:auto">${now.text}</pre>
-            <p class="row" style="gap:8px"><button class="or-btn small" type="button" data-file-over @click=${() => { base = theirsAt; put(); }}>${FWORDS.saveOver}</button></p>`);
+            <p class="row" style="gap:8px"><button class="or-btn small" type="button" data-file-over ?disabled=${uncertain} @click=${() => { if (uncertain) return; base = theirsAt; put(); }}>${FWORDS.saveOver}</button></p>`);
         }
       }
     };

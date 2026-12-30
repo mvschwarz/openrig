@@ -181,7 +181,7 @@ window.harness.run = async () => {
     if (u === "/api/places/machines/") return wire(200, { machines: [{ id: "lab", name: "Lab box", reach: "ok" }] });
     if (u === "/api/places/machinefiles/lab/roots") return wire(200, { roots: [{ id: "m:lab:notes", name: "notes", ...(A.rootsWrites === undefined ? {} : { writes: A.rootsWrites }) }] });
     if (u.startsWith("/api/places/machinefiles/lab/tree")) return wire(404, { ok: false, why: "Not here." });
-    if (u.startsWith("/api/places/machinefiles/lab/read")) return wire(200, { text: A.text, truncated: !!A.cut, mtime: A.mtime });
+    if (u.startsWith("/api/places/machinefiles/lab/read")) { if (A.readGate) await A.readGate; return wire(200, { text: A.text, truncated: !!A.cut, mtime: A.mtime }); }
     if (u === "/api/studio/files/write" && init?.method === "POST") {
       const b = JSON.parse(init.body); A.posts.push(b);
       if (A.mode === "maybe") return wire(503, { ok: false, code: "maybe_saved", why: "It may have been saved. Open the file again to check before saving again." });
@@ -262,6 +262,21 @@ window.harness.run = async () => {
   check("Save mine over it may have gone through: said, both Save and Save mine over it off, text kept", /It may have been saved/.test(pv.textContent) && A.posts.length === overPosts + 1
     && pv.querySelector("[data-file-save]")?.disabled && pv.querySelector("[data-file-over]")?.disabled && pv.querySelector("textarea[data-file-text]")?.value === "mine, uncertain\n",
     `save ${pv.querySelector("[data-file-save]")?.disabled} over ${pv.querySelector("[data-file-over]")?.disabled} posts ${A.posts.length - overPosts}`);
+  A.text = "first line\n";
+  // A conflict read still on its way when a later save comes back "may have been saved": it draws no Save mine over it that could write,
+  // and nothing writes from the box until it's opened again (CodeRabbit on #5644).
+  pv = await openPaired(true); pv.querySelector("[data-file-edit]").click(); await until(() => pv.querySelector("textarea[data-file-text]"));
+  A.text = "changed on the lab box, late read\n"; A.mtime += 5;
+  let releaseRead = () => {}; A.readGate = new Promise((r) => { releaseRead = r; });
+  type(pv, "mine, late\n"); pv.querySelector("[data-file-save]").click();
+  await until(() => /changed since you opened it/.test(pv.textContent));
+  A.mode = "maybe"; pv.querySelector("[data-file-save]").click();
+  await until(() => /It may have been saved/.test(pv.textContent)); A.mode = "";
+  releaseRead(); A.readGate = null; await wait(150);
+  const late = pv.querySelector("[data-file-over]"), latePosts = A.posts.length;
+  pv.querySelector("[data-file-save]")?.click(); late?.click(); await wait(100);
+  check("a late conflict read after a maybe-saved: no Save mine over it that can write, and nothing writes until it's opened again",
+    (!late || late.disabled) && pv.querySelector("[data-file-save]")?.disabled && A.posts.length === latePosts, `over ${late ? (late.disabled ? "disabled" : "ENABLED") : "none"} posts ${A.posts.length - latePosts}`);
   A.text = "first line\n";
   // Read-only controls: the folder says writes: false, or says nothing.
   for (const w of [false, undefined]) {
