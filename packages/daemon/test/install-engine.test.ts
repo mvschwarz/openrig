@@ -316,6 +316,26 @@ describe("InstallEngine", () => {
     },
   );
 
+  it("discards edits only when asked, and names the files", () => {
+    const pkg = seedPackage();
+    const sourcePath = writeSource("input.md", "Package notes");
+    const paths = ["AGENTS.md", "SKILL.md", "untouched.md"].map((name) => path.join(repoRoot, name));
+    fs.writeFileSync(paths[0]!, "Original");
+    const entries = paths.map((targetPath, i) => makeEntry({ exportType: i === 0 ? "guidance" : "skill", targetPath, sourcePath }));
+    const engine = new InstallEngine(installRepo, realFs(tmpDir));
+    const install = engine.apply(makePolicy(entries), makePlan(entries), pkg.id, repoRoot);
+    const edited = paths.slice(0, 2);
+    for (const file of edited) fs.appendFileSync(file, "\nMy notes");
+
+    expect(() => engine.rollback(install.installId)).toThrow(expect.objectContaining({ editedFiles: edited, message: expect.stringContaining(edited.join(", ")) }));
+    expect(fs.readFileSync(edited[1]!, "utf-8")).toContain("My notes");
+
+    expect(engine.rollback(install.installId, { discardEdits: true }).discardedEdits).toEqual(edited);
+    expect(fs.readFileSync(paths[0]!, "utf-8")).toBe("Original");
+    expect(paths.slice(1).some((file) => fs.existsSync(file))).toBe(false);
+    expect(installRepo.getInstall(install.installId)?.status).toBe("rolled_back");
+  });
+
   it.each(["Original", null])("rolls back an install that wrote one file twice (before: %s)", (original) => {
     const pkg = seedPackage();
     const targetPath = path.join(repoRoot, "AGENTS.md");
@@ -343,6 +363,8 @@ describe("InstallEngine", () => {
     const before = fs.readFileSync(targetPath, "utf-8");
 
     expect(() => engine.rollback(install.installId)).toThrow("missing backup");
+    expect(() => engine.rollback(install.installId, { discardEdits: true }))
+      .toThrow(expect.objectContaining({ editedFiles: [], message: expect.stringContaining("The original can't be restored without it, even when edits are discarded.") }));
     expect(fs.readFileSync(targetPath, "utf-8")).toBe(before);
   });
 

@@ -463,7 +463,7 @@ roles:
     expect(fs.existsSync(skillPath)).toBe(false);
   });
 
-  it("returns a conflict when a skill has changed since installation", async () => {
+  it("returns a conflict when a skill has changed since installation, and discards the edits only when asked", async () => {
     writePkg(pkgDir, VALID_MANIFEST_YAML, { "skills/helper/SKILL.md": SKILL_CONTENT });
     const install = await app.request("/api/packages/install", {
       method: "POST",
@@ -476,7 +476,15 @@ roles:
 
     const res = await app.request(`/api/packages/${installId}/rollback`, { method: "POST" });
     expect(res.status).toBe(409);
-    expect(await res.json()).toMatchObject({ code: "rollback_conflict", error: expect.stringContaining(skillPath) });
+    expect(await res.json()).toMatchObject({ code: "rollback_conflict", error: expect.stringContaining(skillPath), editedFiles: [skillPath] });
+
+    const send = (body: string) => app.request(`/api/packages/${installId}/rollback`, { method: "POST", headers: { "Content-Type": "application/json" }, body });
+    for (const body of ["{}", '{"discardEdits":"no"}', "null", "{"]) expect((await send(body)).status).toBe(409);
+    expect(fs.readFileSync(skillPath, "utf-8")).toContain("My edits");
+    const discarded = await send('{"discardEdits":true}');
+    expect(discarded.status).toBe(200);
+    expect(await discarded.json()).toMatchObject({ deleted: [skillPath], discardedEdits: [skillPath] });
+    expect(fs.existsSync(skillPath)).toBe(false);
   });
 
   // --- Test 11: POST /rollback not found → 404 ---

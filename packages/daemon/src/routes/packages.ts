@@ -309,7 +309,7 @@ packagesRoutes.post("/install", async (c) => {
   }, 201);
 });
 
-// POST /api/packages/:installId/rollback
+// POST /api/packages/:installId/rollback — `{ "discardEdits": true }` throws away edits made since the install.
 packagesRoutes.post("/:installId/rollback", async (c) => {
   const { installEngine, installRepo } = getDeps(c);
   const installId = c.req.param("installId")!;
@@ -323,14 +323,15 @@ packagesRoutes.post("/:installId/rollback", async (c) => {
     return c.json({ error: "Install is not in applied state", code: "not_applied", status: install.status }, 409);
   }
 
+  const body = await c.req.json<{ discardEdits?: unknown } | null>().catch(() => null);
   try {
-    const result = installEngine.rollback(installId);
+    const result = installEngine.rollback(installId, { discardEdits: body?.discardEdits === true });
     const { eventBus } = getDeps(c);
     eventBus.emit({ type: "package.rolledback", installId, restored: result.restored.length });
     return c.json(result);
   } catch (err) {
     if (err instanceof RollbackConflictError) {
-      return c.json({ error: err.message, code: "rollback_conflict" }, 409);
+      return c.json({ error: err.message, code: "rollback_conflict", ...(err.editedFiles.length ? { editedFiles: err.editedFiles } : {}) }, 409);
     }
     return c.json({ error: (err as Error).message }, 500);
   }

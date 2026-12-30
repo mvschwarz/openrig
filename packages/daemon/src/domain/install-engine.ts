@@ -28,6 +28,8 @@ export interface RollbackResult {
   installId: string;
   restored: string[];
   deleted: string[];
+  /** Files among these that had been edited since the install, so the rollback threw those edits away. */
+  discardedEdits: string[];
 }
 
 const BLOCK_START = (name: string) => `<!-- BEGIN OpenRig MANAGED BLOCK: ${name} -->`;
@@ -37,7 +39,10 @@ function hashContent(content: string): string {
   return createHash("sha256").update(content).digest("hex");
 }
 
-export class RollbackConflictError extends Error {}
+export class RollbackConflictError extends Error {
+  /** `editedFiles`: the files whose edits stop the rollback. Empty when `discardEdits` wouldn't let it go on. */
+  constructor(message: string, readonly editedFiles: string[] = []) { super(message); }
+}
 
 export class InstallEngine {
   private installRepo: InstallRepository;
@@ -141,26 +146,27 @@ export class InstallEngine {
     };
   }
 
-  rollback(installId: string): RollbackResult {
+  /** Stops before undoing anything when that would discard edits made since the install, unless `discardEdits` is set. */
+  rollback(installId: string, opts: { discardEdits?: boolean } = {}): RollbackResult {
     const entries = this.installRepo.getJournalEntries(installId);
     const applyEntries = entries.filter((e) => e.action !== "rollback");
     // Check the entire install before undoing any of it. The journal records
     // whole files, so even edits outside a managed block need to be kept.
     for (const entry of applyEntries) {
       if (entry.backupPath && !this.fs.exists(entry.backupPath)) {
-        throw new RollbackConflictError(`Cannot roll back ${entry.targetPath}: missing backup ${entry.backupPath}`);
+        throw new RollbackConflictError(`Cannot roll back ${entry.targetPath}: missing backup ${entry.backupPath}. The original can't be restored without it, even when edits are discarded.`);
       }
     }
     // Two entries can write the same file: only the last one says what the install left there.
-    const lastEntries = new Map(applyEntries.map((entry) => [entry.targetPath, entry])).values();
-    for (const entry of lastEntries) {
-      if (entry.afterHash && this.fs.exists(entry.targetPath) && hashContent(this.fs.readFile(entry.targetPath)) !== entry.afterHash) {
-        throw new RollbackConflictError(`Cannot roll back ${entry.targetPath}: file changed since install`);
-      }
+    const lastEntries = [...new Map(applyEntries.map((entry) => [entry.targetPath, entry])).values()];
+    const editedFiles = lastEntries.filter((entry) => entry.afterHash && this.fs.exists(entry.targetPath)
+      && hashContent(this.fs.readFile(entry.targetPath)) !== entry.afterHash).map((entry) => entry.targetPath);
+    if (editedFiles.length > 0 && !opts.discardEdits) {
+      throw new RollbackConflictError(`Cannot roll back: changed since install: ${editedFiles.join(", ")}`, editedFiles);
     }
     const { restored, deleted } = this.rollbackEntries(installId, applyEntries);
     this.installRepo.updateInstallStatus(installId, "rolled_back");
-    return { installId, restored, deleted };
+    return { installId, restored, deleted, discardedEdits: editedFiles.filter((file) => restored.includes(file) || deleted.includes(file)) };
   }
 
   private rollbackEntries(
