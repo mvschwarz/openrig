@@ -24,8 +24,9 @@ export interface WorldContent {
 }
 
 /** The selected work, for a declared profile that composes the project, mission and slice. `limit` says why it can't be
- *  passed (for example, no slice is selected). */
-export type WorldWork = { project?: string; mission: string; slice: string } | { limit: string };
+ *  passed (for example, no slice is selected). Implicit outside work may retain the world's fresh context when its
+ *  named profile cannot compose, as it did before the route could read catalog work. */
+export type WorldWork = { project?: string; mission: string; slice: string; implicitOutsideWorkspace?: boolean } | { limit: string };
 
 type ProfileWire = { pieces?: WorldContentPiece[]; warnings?: string[]; provenanceWarnings?: string[]; error?: string; message?: string };
 type PreviewWire = { bundleText?: string; estimatedTokens?: number; missingFiles?: Array<{ path: string; role: string }> };
@@ -80,7 +81,8 @@ export async function composeWorlds(input: {
     try {
       let res = await compose(declared);
       let note: string | undefined;
-      if (declared && res.status === 400 && res.data?.error === "profile_context_missing") {
+      const unreadableWork = work?.implicitOutsideWorkspace && res.status === 422 && res.data?.error === "profile_compose_failed";
+      if (declared && ((res.status === 400 && res.data?.error === "profile_context_missing") || unreadableWork)) {
         const why = res.data.message ?? "it needs more context";
         note = `its ${input.runtime} profile "${declared}" didn't compose here (${why}${workLimit ? `; ${workLimit}` : ""}), so this is the pack's own fresh context`;
         res = await compose(null);

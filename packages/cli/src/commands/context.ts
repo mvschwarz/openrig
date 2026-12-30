@@ -482,7 +482,8 @@ Examples:
     // Unbounded manifest/catalog IDs keep the legacy workspace readability check below.
     if (position.projectId && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(position.projectId)) {
       if (dirname(sliceRoot) !== join(missionRoot, "slices")) return { limit: "the profile route needs a conventional mission/slices/<slice> layout" };
-      return { project: position.projectId, mission: position.mission, slice: basename(sliceRoot) };
+      return { project: position.projectId, mission: position.mission, slice: basename(sliceRoot),
+        implicitOutsideWorkspace: position.selectedBy !== "explicit" && real(position.projectRoot) !== workspaceRoot };
     }
     const readable = real(position.projectRoot) === workspaceRoot && slicesRoot === join(workspaceRoot, "missions")
       && dirname(missionRoot) === slicesRoot && dirname(sliceRoot) === join(missionRoot, "slices");
