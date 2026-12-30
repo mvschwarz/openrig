@@ -139,17 +139,16 @@ stays the endpoint; a proxy in front forwards the metadata path unchanged.`)
         return;
       }
 
-      const toolProfile = opts.toolProfile;
+      let toolProfile = opts.toolProfile;
       if (toolProfile !== undefined && !(MCP_TOOL_PROFILES as readonly string[]).includes(toolProfile)) {
         console.error(`--tool-profile takes ${MCP_TOOL_PROFILES.join(" or ")}`);
         process.exitCode = 1;
         return;
       }
-      // Over HTTP each caller's grant decides what it's offered; a profile there would silently mean nothing.
+      // Over HTTP each caller's grant decides what it's offered, so a profile there means nothing: said once, and the server starts.
       if (toolProfile !== undefined && opts.http) {
-        console.error("--tool-profile applies to the stdio server; over --http each caller's grant decides its tools");
-        process.exitCode = 1;
-        return;
+        console.error("Note: --tool-profile applies to the stdio server; over --http each caller's grant decides its tools, so it's ignored here.");
+        toolProfile = undefined;
       }
 
       let queueWaitCeilingSeconds: number | undefined;

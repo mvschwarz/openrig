@@ -11,6 +11,13 @@ import { mcpCommand } from "../src/commands/mcp.js";
 import * as lifecycle from "../src/daemon-lifecycle.js";
 import { createMcpServer, MCP_OPERATIONS, type McpAccess } from "../src/mcp-server.js";
 import type { StatusDeps } from "../src/commands/status.js";
+import { startMcpHttpServer } from "../src/mcp-http.js";
+
+// The HTTP server stands in: its start is recorded and it serves nothing.
+vi.mock("../src/mcp-http.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/mcp-http.js")>()),
+  startMcpHttpServer: vi.fn(async () => ({ url: "http://127.0.0.1:0/mcp", authenticated: false, close: async () => {} })),
+}));
 
 vi.mock("@modelcontextprotocol/server/stdio", () => ({
   serveStdio: vi.fn(() => {
@@ -89,9 +96,20 @@ describe("rig mcp serve --tool-profile", () => {
     await client.close(); await server.close();
   });
 
+  // Over HTTP each caller's grant decides its tools, so a profile there means nothing. It's said, and the server still starts.
+  it("serves over --http with --tool-profile, saying the profile applies only to stdio", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const running = mcpCommand(deps()).parseAsync(["serve", "--http", "--tool-profile", "lean"], { from: "user" });
+    await vi.waitFor(() => expect(startMcpHttpServer).toHaveBeenCalled());
+    process.emit("SIGINT");
+    await running;
+    expect(process.exitCode).toBeUndefined();
+    expect(err).toHaveBeenCalledWith(expect.stringContaining("--tool-profile applies to the stdio server"));
+    expect(serveStdio).not.toHaveBeenCalled();
+  });
+
   it.each([
     [["serve", "--tool-profile", "tiny"], "--tool-profile takes full or lean"],
-    [["serve", "--http", "--tool-profile", "lean"], "--tool-profile applies to the stdio server"],
   ])("refuses %j before serving", async (argv, said) => {
     const err = vi.spyOn(console, "error").mockImplementation(() => {});
     await mcpCommand(deps()).parseAsync(argv, { from: "user" });

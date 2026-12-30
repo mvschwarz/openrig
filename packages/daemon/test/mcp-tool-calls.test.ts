@@ -5,6 +5,11 @@ import type Database from "better-sqlite3";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import { MCP_TOOL_CALL_READ_LIMIT, McpToolCallStore, toolCallHour } from "../src/domain/mcp-tool-calls.js";
 import { mcpToolCallRoutes } from "../src/routes/mcp-tool-calls.js";
+import Sqlite from "better-sqlite3";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { mcpToolCallsSchema } from "../src/db/migrations/241_mcp_tool_calls.js";
 
 describe("MCP tool call counts", () => {
   let db: Database.Database;
@@ -58,5 +63,31 @@ describe("MCP tool call counts", () => {
     const read = await app.request("/?since=2026-12-28T11");
     expect(await read.json()).toEqual({ ok: true, truncated: false, counts: [{ hour: "2026-12-28T11", tool: "rig_send", profile: "http", code: "", calls: 1 }] });
     expect((await app.request("/?since=yesterday")).status).toBe(400);
+  });
+
+  // A count is best-effort and never waits: while another writer holds the database (as a long queue write does), the
+  // production route still answers at once, well inside the connection's busy timeout, and the count isn't lost: it's
+  // written once the writer lets go.
+  it("while another writer holds the database, a count answers at once and is written after the writer lets go", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-counts-"));
+    const file = path.join(dir, "openrig.sqlite");
+    const daemonDb = new Sqlite(file, { timeout: 5000 });
+    daemonDb.pragma("journal_mode = WAL");
+    daemonDb.exec(mcpToolCallsSchema.sql);
+    const other = new Sqlite(file, { timeout: 0 });
+    try {
+      const app = mcpToolCallRoutes({ db: () => daemonDb, now: () => now });
+      other.exec("BEGIN IMMEDIATE");
+      const started = performance.now();
+      const res = await app.request("/", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tool: "rig_send", profile: "http", code: "" }) });
+      await new Promise((resolve) => setTimeout(resolve, 20)); // the write's own tick, which finds the database held
+      expect(res.status).toBe(204);
+      expect(performance.now() - started, "never waits through the 5 s busy timeout").toBeLessThan(2500);
+      expect(other.prepare("SELECT COUNT(*) AS n FROM mcp_tool_calls").get()).toEqual({ n: 0 });
+      other.exec("COMMIT");
+      const read = await app.request("/?since=2026-12-28T11");
+      expect((await read.json()).counts).toEqual([{ hour: "2026-12-28T11", tool: "rig_send", profile: "http", code: "", calls: 1 }]);
+    } finally { other.close(); daemonDb.close(); fs.rmSync(dir, { recursive: true, force: true }); }
   });
 });
