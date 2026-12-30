@@ -173,15 +173,19 @@ export class SeatStructuralActivityService {
       return null;
     }
     // A community seat's screen is read as its runtime's, as `rig send` reads it, so an answered dialog in its scrollback
-    // is history here too. Only Codex's hook-review menu, command approval and empty input box change the built-in structural
-    // classification, and Claude's MCP approval prompt on a Codex, Pi or OMP seat, which is that agent's output, as `rig send`
-    // reads it.
-    const c = communityHarnessPaneActivity(classifyPaneActivity(content,
-      communityHarness ? { runtime: communityHarness }
-        : (runtime === "codex" && (looksLikeCodexHookReviewPrompt(content) || currentCodexCommandApproval(content) !== null
-          || codexEmptyBoxPromptRow(content) !== undefined))
-          || ((runtime === "codex" || runtime === "pi" || runtime === "omp" || runtime === "omp-tui") && currentClaudeMcpMenu(content) !== null)
-          ? { runtime } : {}), communityHarness, content);
+    // is history here too. Only Codex's hook-review menu and command approval change the built-in structural classification,
+    // and Claude's MCP approval prompt on a Codex, Pi or OMP seat, which is that agent's output, as `rig send` reads it.
+    const runtimeRead = communityHarness ? { runtime: communityHarness }
+      : (runtime === "codex" && (looksLikeCodexHookReviewPrompt(content) || currentCodexCommandApproval(content) !== null))
+        || ((runtime === "codex" || runtime === "pi" || runtime === "omp" || runtime === "omp-tui") && currentClaudeMcpMenu(content) !== null)
+        ? { runtime } : null;
+    let read = classifyPaneActivity(content, runtimeRead ?? {});
+    // An empty Codex input box is read as `rig send` reads it too, so a tall footer can't hide it, unless the plain read
+    // finds a question: Codex's read doesn't count a numbered menu drawn above the box as one.
+    if (!runtimeRead && runtime === "codex" && read.state !== "attention" && codexEmptyBoxPromptRow(content) !== undefined) {
+      read = classifyPaneActivity(content, { runtime });
+    }
+    const c = communityHarnessPaneActivity(read, communityHarness, content);
     // Redraws from an unrecorded Codex layout cannot establish work or completed idle.
     // Keep positive work and attention visible; native hooks are resolved separately by the activity fold.
     const unrecognizedVersion = runtime === "codex" && c.state !== "attention" && c.state !== "agent_active" && namesAnotherClientVersion(content, "codex");

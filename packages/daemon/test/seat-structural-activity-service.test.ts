@@ -35,6 +35,24 @@ describe("SeatStructuralActivityService — classification", () => {
     expect(await svc.pollSeat("dev@rig", null, "codex")).toMatchObject({ state: "agent_idle", reason: "idle_prompt" });
   });
 
+  // The plain read takes "Working" in a finished reply for work; Codex's read of the box doesn't. Red when only an unknown
+  // plain read gets the box read.
+  it("reads a ruled idle Codex box under a finished reply that mentions Working", async () => {
+    const rule = "─".repeat(80);
+    const pane = `• Working tree is clean.\n${rule}\n› Ask Codex to do anything\n${rule}\n  GPT-6.3-Astra default · C:\\work\n  ? for shortcuts`;
+    const svc = new SeatStructuralActivityService(mkTmux(pane));
+    expect(await svc.pollSeat("dev@rig", null, "codex")).toMatchObject({ state: "agent_idle", reason: "idle_prompt" });
+  });
+
+  // Codex's read doesn't count a numbered menu above the box as a question; the plain read does. Red when the box read
+  // replaces a question.
+  it("keeps a numbered menu above a ruled Codex box a question", async () => {
+    const rule = "─".repeat(80);
+    const pane = `❯ 1. First option\n  2. Second option\n${rule}\n› Ask Codex to do anything\n${rule}\n  GPT-6.3-Astra default · C:\\work\n  ? for shortcuts`;
+    const svc = new SeatStructuralActivityService(mkTmux(pane));
+    expect(await svc.pollSeat("dev@rig", null, "codex")).toMatchObject({ state: "attention", reason: "selection_prompt" });
+  });
+
   it("classifies a mid-work spinner pane (incl. a 'Drizzling' gerund) as agent_active + caches it", async () => {
     const svc = new SeatStructuralActivityService(mkTmux("some output\n⠋ Drizzling… (esc to interrupt)"));
     expect((await svc.pollSeat("dev@rig"))?.state).toBe("agent_active"); // structural markers, NOT a verb allowlist
