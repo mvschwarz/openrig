@@ -80,13 +80,23 @@ function showCommand(id: string, remoteHost?: string): string {
 
 /** A note written with `--host` gets its `note_without_wake` advice from that host's daemon, whose commands reach the
  *  owner from there. The writer runs its next command here, so both commands carry the same `--host`, and the advisory
- *  names the host. Wording this CLI doesn't recognize keeps its text and gains one sentence saying so. Every other
- *  advisory, and a write with no `--host`, is returned unchanged. */
+ *  names the host. Wording this CLI doesn't recognize keeps its text and gains one sentence saying so. A
+ *  closed receipt names this history's host and a plain closer's contact route, without assigning a foreign successor
+ *  or an explicitly located closer to that host. Every other advisory, and a write with no `--host`, is unchanged. */
 export function noteAdvisoriesForHost<T>(data: T, remoteHost: string | undefined): T {
   if (!remoteHost || !isRow(data) || !Array.isArray(data.advisories)) return data;
   const host = shellWord(remoteHost);
   const advisories = data.advisories.map((a) => {
-    if (!isRow(a) || a.code !== "note_without_wake" || typeof a.owner !== "string" || typeof a.message !== "string") return a;
+    if (!isRow(a) || a.code !== "note_without_wake" || typeof a.message !== "string") return a;
+    if (typeof a.closedState === "string") {
+      const closer = typeof a.closedBy === "string" && a.closedBy.split("@").length === 2 && a.closedBy.split("@").every(Boolean)
+        ? shellWord(a.closedBy) : null;
+      const contact = closer
+        ? ` To contact the recorded closer on that host, use rig send ${closer} "<message>" --host ${host}, or rig queue create --destination ${closer} --host ${host} --summary "<what they need>" --body-file <file>, after checking their current address.`
+        : " The closer's host was not inferred; keep any recorded location when resolving their address.";
+      return { ...a, host: remoteHost, message: `${a.message} This closed history is on host ${host}.${contact} A recorded successor is not assumed to be on this host.` };
+    }
+    if (typeof a.owner !== "string") return a;
     const send = `rig send ${a.owner} "<message>"`, create = `rig queue create --destination ${a.owner}`;
     const message = a.message.includes(send) && a.message.includes(create)
       ? a.message.replace(send, () => `${send} --host ${host}`).replace(create, () => `${create} --host ${host}`)

@@ -4789,6 +4789,8 @@ describe("RestoreOrchestrator", () => {
     // A fresh seat launch refuses without a saved startup context, so the rollback offers none.
     expect(node0.error ?? "").not.toContain("--fresh");
     if (status === "awaiting-decision") expect(node0.error).toContain("This seat has no saved startup context, and no command records one for it yet, so no fresh start is offered here. Restore the original session manually.");
+    // And `rig up` / `rig start` don't offer it one either: the seat says it has no startup context, as an unresumable seat with none does.
+    if (status === "awaiting-decision") expect(node0.noStartupContext).toBe(true);
     expect(node0.restoreGaps).toEqual(["startup_context: no saved startup context; restore tried the saved conversation without replaying a saved startup plan."]);
     expect(result.result.warnings).toContain("Restore: dev.moved: no saved startup context, so restore tries its saved conversation without replaying a saved startup plan.");
     expect([...(node0.restoreGaps ?? []), ...result.result.warnings].filter((line) => line.includes("startup context"))
@@ -4909,11 +4911,85 @@ describe("RestoreOrchestrator", () => {
       const node0 = result.result.nodes[0]!;
       expect(node0).toMatchObject({ status: "awaiting-decision", stage: "resume_rolled_back" });
       expect(node0.error).toContain("the runtime reported fresh continuity");
+      // It has no saved startup context, so nothing offers it a fresh start.
+      expect(node0.noStartupContext).toBe(true);
       expect(notice).toHaveBeenCalledWith(expect.objectContaining({
         seats: [{ nodeId: node0.nodeId, logicalId: "dev.moved", cause: node0.error, rolledBack: true }],
       }));
       expect(result.result.rigResult).toBe("partially_restored");
     } finally { start.mockRestore(); }
+  });
+
+  // The same seat whose Claude fork couldn't be reopened is rolled back too, and has no startup context to start fresh from either.
+  it("a seat with no saved startup context whose Claude fork can't be reopened isn't offered a fresh start", async () => {
+    const token = "00000000-0000-4000-8000-0000000f0c4a";
+    const { snap, adapter } = seatWithoutStartupContext("claude-code", token);
+    const { StartupOrchestrator } = await import("../src/domain/startup-orchestrator.js");
+    const start = vi.spyOn(StartupOrchestrator.prototype, "startNode").mockResolvedValue({ ok: false, startupStatus: "failed",
+      errors: ["The saved Claude fork can't be reopened."], warnings: [], missingConversation: true, claudeForkUnavailable: true } as never);
+    try {
+      const result = await createOrchestrator({ listProcesses: nativeLineage("claude-code", token) }).restore(snap.id, { adapters: { "claude-code": adapter } });
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      const node0 = result.result.nodes[0]!;
+      expect(node0).toMatchObject({ status: "awaiting-decision", stage: "resume_rolled_back" });
+      expect(node0.error).toContain("The saved Claude fork can't be reopened.");
+      expect(node0.noStartupContext).toBe(true);
+    } finally { start.mockRestore(); }
+  });
+
+  // The fork's rollback says why no fresh start is offered, as the other two no-context rollbacks do, after the fork's own message.
+  it("a no-context seat's fork rollback says why no fresh start is offered, after the fork's own message", async () => {
+    const token = "00000000-0000-4000-8000-0000000f0c4b";
+    const { snap, adapter } = seatWithoutStartupContext("claude-code", token);
+    const { StartupOrchestrator } = await import("../src/domain/startup-orchestrator.js");
+    const start = vi.spyOn(StartupOrchestrator.prototype, "startNode").mockResolvedValue({ ok: false, startupStatus: "failed",
+      errors: ["The saved Claude fork can't be reopened."], warnings: [], missingConversation: true, claudeForkUnavailable: true } as never);
+    try {
+      const result = await createOrchestrator({ listProcesses: nativeLineage("claude-code", token) }).restore(snap.id, { adapters: { "claude-code": adapter } });
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.result.nodes[0]!.error).toBe("The saved Claude fork can't be reopened. This seat has no saved startup context, and no command records one for it yet, so no fresh start is offered here.");
+    } finally { start.mockRestore(); }
+  });
+
+  // Whether a fresh start is offered is read from the seat's live saved context, as the fresh launch reads it: a context saved after the
+  // snapshot makes that start good, so the seat is offered one again, with the ordinary words, and isn't marked as having none.
+  it("a context saved after the snapshot: a failed context-free resume offers the fresh start again and isn't marked", async () => {
+    const token = "00000000-0000-4000-8000-0000000f0c4c";
+    const { node, snap, adapter } = seatWithoutStartupContext("claude-code", token);
+    db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, ?, ?, ?)")
+      .run(node.id, "[]", "[]", "[]", "claude-code");
+    adapter.launchHarness.mockResolvedValueOnce({ ok: false as const, error: "Claude resume failed: no conversation found for the requested session", recovery: "retry_fresh", missingConversation: true as const } as never);
+    const result = await createOrchestrator({ listProcesses: nativeLineage("claude-code", token) }).restore(snap.id, { adapters: { "claude-code": adapter } });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const node0 = result.result.nodes[0]!;
+    expect(node0.status).toBe("awaiting-decision");
+    expect(node0.noStartupContext).toBeUndefined();
+    expect(node0.error).not.toContain("no fresh start is offered here");
+    expect(node0.error).toContain("--fresh");
+  });
+
+  // A seat recreated after the snapshot runs under a new node id, the one its launch registers; its context, saved under that id, makes the
+  // fresh start good too, so it isn't marked as having none.
+  it("a seat recreated after the snapshot, with a context saved under its new node id, isn't marked as having none", async () => {
+    const token = "00000000-0000-4000-8000-0000000f0c4d";
+    const { node, snap, adapter } = seatWithoutStartupContext("claude-code", token);
+    const podId = (db.prepare("SELECT pod_id FROM nodes WHERE id = ?").get(node.id) as { pod_id: string }).pod_id;
+    db.prepare("DELETE FROM nodes WHERE id = ?").run(node.id);
+    const live = rigRepo.addNode(snap.rigId, "dev.moved", { runtime: "claude-code", podId });
+    expect(live.id).not.toBe(node.id);
+    db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, ?, ?, ?)")
+      .run(live.id, "[]", "[]", "[]", "claude-code");
+    adapter.launchHarness.mockResolvedValueOnce({ ok: false as const, error: "Claude resume failed: no conversation found for the requested session", recovery: "retry_fresh", missingConversation: true as const } as never);
+    const result = await createOrchestrator({ listProcesses: nativeLineage("claude-code", token) }).restore(snap.id, { adapters: { "claude-code": adapter } });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const node0 = result.result.nodes[0]!;
+    expect(node0.status).toBe("awaiting-decision");
+    expect(node0.noStartupContext).toBeUndefined();
+    expect(node0.error).not.toContain("no fresh start is offered here");
   });
 
   it("a full restore reports a recreated seat's current session to its owner", async () => {
@@ -5471,6 +5547,58 @@ describe("RestoreOrchestrator", () => {
     expect(result.warnings).toContain("dev.impl was stopped before it ever started, and its runtime found no conversation to resume, so it was started fresh.");
     const running = db.prepare("SELECT status FROM sessions WHERE node_id = ? AND status = 'running'").all(node.id);
     expect(running).toHaveLength(1);
+  });
+
+  // OpenRig's own kernel agents come back with the computer: a whole-rig restore (the one a daemon start runs for a kernel it found
+  // down) starts one fresh, with its saved startup files and actions, when its runtime itself finds no conversation to resume.
+  // Left at a shell, the kernel's queue worker never runs again. Any other rig's seat in the same case still waits for a decision.
+  it.each([
+    ["kernel", "fresh-primed", 2],
+    ["test-rig", "awaiting-decision", 1],
+  ] as const)("a whole-rig restore of %s whose seat's conversation is missing: %s", async (rigName, status, launches) => {
+    const token = "00000000-0000-4000-8000-00000000c0de";
+    const rig = rigRepo.createRig(rigName);
+    db.prepare("INSERT INTO pods (id, rig_id, label) VALUES (?, ?, ?)").run(`pod-${rigName}-qw`, rig.id, "Queue");
+    const node = rigRepo.addNode(rig.id, "queue.worker", { runtime: "claude-code", podId: `pod-${rigName}-qw` });
+    const session = sessionRegistry.registerSession(node.id, `queue-worker@${rigName}`);
+    sessionRegistry.updateStatus(session.id, "running");
+    sessionRegistry.updateResumeToken(session.id, "claude_id", token, "scrape");
+    const role = { path: "role.md", absolutePath: "/tmp/openrig-kernel-fresh-role.md", ownerRoot: "/tmp", deliveryHint: "guidance_merge", required: false, appliesOn: ["fresh_start", "restore"] };
+    const action = { type: "send_text", value: "the queue worker's role text", phase: "after_ready", appliesOn: ["fresh_start", "restore"], idempotent: true };
+    db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', ?, ?, 'claude-code')")
+      .run(node.id, JSON.stringify([role]), JSON.stringify([action]));
+    const snap = snapshotCapture.captureSnapshot(rig.id, "test");
+    sessionRegistry.updateStatus(session.id, "exited");
+    db.prepare("DELETE FROM bindings WHERE node_id = ?").run(node.id);
+
+    const launchHarness = vi.fn()
+      .mockResolvedValueOnce({ ok: false as const, error: "Claude resume failed: no conversation found for the requested session", recovery: "retry_fresh", missingConversation: true as const })
+      .mockResolvedValueOnce({ ok: true as const, resumeToken: "fresh-claude-id", resumeType: "claude_id" });
+    const deliverStartup = vi.fn(async () => ({ delivered: 0, failed: [] }));
+    const adapter = { runtime: "claude-code", listInstalled: vi.fn(async () => []), project: vi.fn(async () => ({ projected: [], skipped: [], failed: [] })),
+      deliverStartup, checkReady: vi.fn(async () => ({ ready: true })), launchHarness };
+    const tmux = mockTmux();
+    const result = await createOrchestrator({ tmux, listProcesses: nativeLineage("claude-code", token) }).restore(snap.id, { adapters: { "claude-code": adapter } });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(launchHarness).toHaveBeenCalledTimes(launches);
+    expect(launchHarness.mock.calls[0]![1].resumeToken).toBe(token);
+    const nodeResult = result.result.nodes.find((n) => n.nodeId === node.id)!;
+    expect(nodeResult.status).toBe(status);
+    const said = "queue.worker is one of OpenRig's own kernel agents, and its runtime found no conversation to resume, so it was started fresh with its startup files.";
+    if (rigName === "kernel") {
+      expect(launchHarness.mock.calls[1]![1].resumeToken).toBeUndefined();
+      expect(nodeResult.error).toBeUndefined();
+      expect(result.result.warnings).toContain(said);
+      const delivered = deliverStartup.mock.calls.flatMap((call) => (call as unknown as [Array<{ path: string }>])[0].map((file) => file.path));
+      expect(delivered).toContain("role.md");
+      expect(vi.mocked(tmux.sendText).mock.calls.map((call) => call[1])).toContain("the queue worker's role text");
+      expect(db.prepare("SELECT status FROM sessions WHERE node_id = ? AND status = 'running'").all(node.id)).toHaveLength(1);
+    } else {
+      expect(result.result.warnings).not.toContain(said);
+      expect(result.result.warnings ?? []).not.toEqual(expect.arrayContaining([expect.stringContaining("started fresh")]));
+    }
   });
 
   // #4527: that fresh start gets the seat's saved startup context, as a fresh launch of it would. Its resume replayed none of

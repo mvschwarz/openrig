@@ -9,6 +9,7 @@ import { resolveRigHandle } from "../rig-handle.js";
 import { shellQuote } from "../cross-host-executor.js";
 import { resolveIdentitySource } from "./whoami.js";
 import { ROUTING_REPORT_MAX_BYTES, ROUTING_REPORT_TIMEOUT_MS, RoutingReportNotOffered, showRoutingBeforeDown } from "../routing-report.js";
+import { printKeptSkills } from "./kept-skills-output.js";
 
 interface DownOptions {
   delete?: boolean;
@@ -186,7 +187,7 @@ Once no live seat uses a working folder, rig down also takes back what OpenRig a
 guidance blocks, and in a Claude seat's folder the status line, activity hooks and context collector.
 It keeps and lists an edited skills-line block, edited team skill files, and settings or a collector
 that don't match what OpenRig wrote or that another seat shares by a link. Any other guidance block
-goes even if someone edited it. rig up <rig> --existing puts the guidance back.
+someone edited is kept and listed too. rig up <rig> --existing puts the guidance back.
 Before stopping, rig down also shows (on stderr, never in --json) what still depends on the rig's seats: open rows
 routed or addressed to them, the receiving agent, rows handed on in the last hour, and escalations that go to them
 or have no single owner, each with a possible action. It only reports, and only a complete report is shown: when the
@@ -362,10 +363,7 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
 
       const result = res.data as TeardownResult;
       // Cleanup also keeps recorded saved copies whose sources changed or cannot be read.
-      if (result.keptSkills && result.keptSkills.length > 0) {
-        console.log(`Kept ${result.keptSkills.length} team skill file(s) in the seats' own storage (edited, not recorded as OpenRig's, or a saved copy whose source has changed or can't be read):`);
-        for (const file of result.keptSkills) console.log(`  ${file}`);
-      }
+      printKeptSkills(result.keptSkills ?? []);
       if (result.keptGuidance && result.keptGuidance.length > 0) {
         console.log(`Kept ${result.keptGuidance.length} edited OpenRig block(s) in guidance files; remove them by hand if you don't want them:`);
         for (const block of result.keptGuidance) console.log(`  ${block}`);
