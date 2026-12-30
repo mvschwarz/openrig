@@ -678,7 +678,8 @@ export function executionHtml(d, ctx, named = missionNames(d)) {
   const link = (/** @type {any} */ sl) => html`<a class="lnk" href="${missionHref(ctx, m, { slice: sl.key })}">${sliceName(sl.title ?? sl.key)}</a>`;
   const counts = (/** @type {any[]} */ xs) => { const t = new Map(); for (const s of xs) t.set(s.state, (t.get(s.state) ?? 0) + 1); return [...t].sort((a, b) => b[1] - a[1]).map(([w, n]) => `${n} ${w}`).join(", "); };
   const glance = x ? (() => { const pct = x.total ? Math.round((x.complete / x.total) * 100) : 0;
-    const nowLink = (/** @type {any} */ n) => { const sl = slices.find((k) => k.key === n.dir || (n.id && k.id === n.id)); return sl ? link(sl) : n.dir ?? n.id; };
+    // A slice by its name, never Core's dotted id ("OPR.99.0.1.1"): its folder's name in words when the slice isn't in this read.
+    const nowLink = (/** @type {any} */ n) => { const sl = slices.find((k) => k.key === n.dir || (n.id && k.id === n.id)); return sl ? link(sl) : n.dir ? sliceName(n.dir) : "a slice"; };
     return html`<div class="wk-glance wk-xglance" role="list">
       <div role="listitem"><span class="lab">${EXEC_WORDS.progress}</span><span class="wk-bar" aria-hidden="true"><i style=${`width:${pct}%`}></i></span><span class="sub">${EXEC_WORDS.progressLine(x)}</span></div>
       <div role="listitem"><span class="lab">${EXEC_WORDS.now}</span>${x.now.length ? html`<b>${x.now.length} slice${x.now.length === 1 ? "" : "s"} with work</b><span class="sub">${counts(x.now)}</span><span class="wk-xnow">${

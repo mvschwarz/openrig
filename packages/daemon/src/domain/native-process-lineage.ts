@@ -461,7 +461,8 @@ const CLAUDE_EXACT_SWITCH_FLAGS: ReadonlySet<string> = new Set([
   "--restricted", "--safe-mode", "--strict-mcp-config", "--tmux",
 ]);
 
-function claudeExactOptionEnd(args: string[], index: number): number | null | undefined {
+/** Shared exact-argv option boundaries; required values remain opaque even when they look like options. */
+export function claudeExactOptionEnd(args: string[], index: number): number | null | undefined {
   const arg = args[index]!, flag = arg.split("=", 1)[0]!;
   if (CLAUDE_EXACT_SWITCH_FLAGS.has(arg)) return index;
   const arity = CLAUDE_EXACT_VALUE_FLAGS.get(flag);
@@ -953,7 +954,7 @@ function candidatesMatching(rows: NativeProcessRow[], panePid: number, runtime: 
       let current: NativeProcessRow | undefined = row;
       while (current?.platform === "win32" && current.startedAt && !visited.has(current.pid)) {
         visited.add(current.pid); chain.push(current);
-        if (current.pid === panePid) { matches.push({ panePid, process: row, fingerprint: JSON.stringify(chain) }); break; }
+        if (current.pid === panePid) { matches.push({ panePid, paneStartedAt: root.startedAt, process: row, fingerprint: JSON.stringify(chain) }); break; }
         const parent = byPid.get(current.ppid);
         if (!parent?.startedAt || Date.parse(parent.startedAt) > Date.parse(current.startedAt)) break;
         current = parent;
@@ -1576,7 +1577,14 @@ export async function verifyPaneEmptyShell(input: {
   tmux: { getPanePid(target: string): Promise<number | null> };
   listProcesses?: NativeProcessLister;
   consoleProcesses?: typeof readWindowsConsoleProcesses;
+  /** The first sample as a caller's batch already read it (its pane pid and process listing), so a pane that isn't an
+   *  empty shell costs no read of its own. The second sample is always read anew. */
+  first?: { pid: number; rows: readonly NativeProcessRow[] | (() => readonly NativeProcessRow[] | Promise<readonly NativeProcessRow[]>) };
 }): Promise<boolean> {
+  const fingerprint = async (pid: number, rows: readonly NativeProcessRow[]): Promise<string | null> => {
+    const root = await observedIdleShellRoot(rows as NativeProcessRow[], pid, input.consoleProcesses);
+    return root && !rows.some(row => row.ppid === root.pid) ? shellFingerprint(root) : null;
+  };
   const sample = async (): Promise<string | null> => {
     try {
       const pid = await input.tmux.getPanePid(input.target);
@@ -1591,11 +1599,12 @@ export async function verifyPaneEmptyShell(input: {
           if (children && children.length > 0) throw new Error("the shell has a child process");
           return census.rows;
         });
-      const root = await observedIdleShellRoot(rows, pid, input.consoleProcesses);
-      return root && !rows.some(row => row.ppid === root.pid) ? shellFingerprint(root) : null;
+      return await fingerprint(pid, rows);
     } catch { return null; }
   };
-  const first = await sample();
+  const given = input.first;
+  const first = given ? await Promise.resolve(typeof given.rows === "function" ? given.rows() : given.rows)
+    .then((rows) => fingerprint(given.pid, rows)).catch(() => null) : await sample();
   return first !== null && await sample() === first;
 }
 

@@ -489,7 +489,9 @@ installed by `herdr-app-install.ts`.
 
 Before reconciliation, `startup.ts` calls `selectTmuxServer` in
 `domain/tmux-server-selection.ts`. `terminal.tmux_server` defaults to `inherit`;
-`isolated` selects a socket derived from the canonical OpenRig home. The effective
+`isolated` selects a socket derived from the canonical OpenRig home. Unset, a new home
+whose first kernel boot finds another home's seats on the server it would inherit
+isolates itself and keeps that server (see `docs/reference/tmux-servers.md`). The effective
 choice is persisted in `tmux-server.json`. A registered live seat, or an
 uninspectable old server, defers a requested change until a later restart.
 The persisted `pinned` flag and active marker make isolation and migration records

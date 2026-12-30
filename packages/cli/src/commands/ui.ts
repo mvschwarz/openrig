@@ -144,7 +144,7 @@ const INSTALL_REFUSALS = new Set(["app_refused", "invalid_app_source"]);
 const ENABLE_REFUSALS = new Set(["app_not_shipped", "invalid_app_id", "app_incomplete", "restart_unsupported"]);
 
 export function uiCommand(depsOverride?: UiDeps): Command {
-  const cmd = new Command("ui").description("UI commands: open the Studio, add an app to it");
+  const cmd = new Command("ui").description("UI commands: open the Studio, list and turn on its apps, add an app to it");
   const getDeps = (): UiDeps => depsOverride ?? {
     lifecycleDeps: realDeps(),
     exec: async (cmd, args) => {
