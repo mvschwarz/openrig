@@ -238,11 +238,19 @@ describe("idle lead notice: records, lead and delivery on a real database", () =
     // Bounded: a change at or before the bound isn't read; one after it is.
     expect(idleLeadLastWorkChangeAt(db, ["dev-impl@team"], change)).toBeNull();
     expect(idleLeadLastWorkChangeAt(db, ["dev-impl@team"], new Date(Date.parse(change!) - 1).toISOString())).toBe(change);
-    // A notice pulled from another host arrives under a new id; the pull's own tag keeps the sender's id, and that reads as the notice.
+    // A notice pulled from another host arrives under a new id; the pull's receipt keeps the sender's id, and that reads as the notice.
+    const remoteId = `${IDLE_LEAD_NOTICE_ID_PREFIX}0123456789abcdef0123`;
     const pulled = await queue.create({ sourceSession: "daemon@kernel@host-b", destinationSession: "dev-impl@team", body: "notice", nudge: false,
-      tags: [IDLE_LEAD_NOTICE_TAG, "idle-seat:dev-x@other@host-b", "pulled-from:entry-1", `pull-remote-id:${IDLE_LEAD_NOTICE_ID_PREFIX}0123456789abcdef0123`] });
+      tags: [IDLE_LEAD_NOTICE_TAG, "idle-seat:dev-x@other@host-b", "pulled-from:entry-1", `pull-remote-id:${remoteId}`] });
+    db.prepare(`INSERT INTO queue_pull_receipts (sender_entry, remote_qitem_id, local_qitem_id, digest, sender_host_id, accepted_at)
+      VALUES ('entry-1', ?, ?, 'digest', 'host-b', '2026-12-30T00:00:00.000Z')`).run(remoteId, pulled.qitemId);
     expect(pulled.qitemId.startsWith(IDLE_LEAD_NOTICE_ID_PREFIX)).toBe(false);
     expect(isIdleLeadInformational(db, pulled.qitemId)).toBe(true);
+    // A tag isn't the record: an ordinary row can carry a copied pull-remote-id tag (a create or a tag add keeps it), so a
+    // work row tagged as a notice, with a notice's id in that tag and no pull receipt, is work, and its lead isn't idle.
+    const copied = await queue.create({ sourceSession: "x@team", destinationSession: "dev-impl@team", body: "real work", nudge: false,
+      tags: [IDLE_LEAD_NOTICE_TAG, `pull-remote-id:${remoteId}`] });
+    expect(isIdleLeadInformational(db, copied.qitemId)).toBe(false);
     // The notice's tag alone, or a pulled row whose sender's id was something else, is work.
     const other = await queue.create({ sourceSession: "x@team", destinationSession: "dev-impl@team", body: "w", nudge: false,
       tags: [IDLE_LEAD_NOTICE_TAG, "pull-remote-id:qitem-20261230000000-aaaaaaaaaaaaaaaa"] });

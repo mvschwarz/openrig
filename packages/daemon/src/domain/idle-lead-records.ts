@@ -31,6 +31,13 @@ export function idleLeadSeatsOf(db: Database.Database, target: string): IdleLead
   return rows.map((row) => ({ seatNodeId: row.node_id, sessionName: row.session_name }));
 }
 
+/** The sender's id of a row this host pulled from another, from the pull's receipt; null for a row that wasn't pulled. */
+function pulledRemoteId(db: Database.Database, localQitemId: string): string | null {
+  const receipt = db.prepare("SELECT remote_qitem_id FROM queue_pull_receipts WHERE local_qitem_id = ? LIMIT 1").get(localQitemId) as
+    | { remote_qitem_id: string } | undefined;
+  return receipt?.remote_qitem_id ?? null;
+}
+
 /** A row that informs its seat and isn't work: OpenRig's roster-ready and network-instruction notices, a parked-owner
  *  escalation, or an idle lead notice (pushed here under its own id, or pulled here under a new one). Each is read by its id
  *  as well as its sender or tag, which any row can carry alone. */
@@ -42,13 +49,13 @@ export function isIdleLeadInformational(db: Database.Database, qitemId: string):
   let tags: unknown = null;
   try { tags = row.tags ? JSON.parse(row.tags) : null; } catch { tags = null; }
   const tagged = (tag: string) => Array.isArray(tags) && tags.includes(tag);
-  // A notice pulled from another host gets a new id here; the pull records the sender's id in a tag only this host writes
-  // (pull-remote-id:, which a pulled row's own tags can't set), so that id is read in its place.
-  const pulledFrom = Array.isArray(tags) ? tags.find((t): t is string => typeof t === "string" && t.startsWith("pull-remote-id:")) : undefined;
-  const idleNoticeId = row.qitem_id.startsWith(IDLE_LEAD_NOTICE_ID_PREFIX)
-    || (pulledFrom?.slice("pull-remote-id:".length).startsWith(IDLE_LEAD_NOTICE_ID_PREFIX) ?? false);
+  // A notice pulled from another host gets a new id here; the pull's receipt records the sender's id against it, so that id
+  // is read in its place. Only the receipt: a row's tags (a pull-remote-id: one included) can be copied by any create.
+  // The receipt is read only for a row tagged as a notice, so other rows cost no extra read.
+  const idleNoticeId = tagged(IDLE_LEAD_NOTICE_TAG) && (row.qitem_id.startsWith(IDLE_LEAD_NOTICE_ID_PREFIX)
+    || pulledRemoteId(db, row.qitem_id)?.startsWith(IDLE_LEAD_NOTICE_ID_PREFIX) === true);
   return (row.qitem_id.startsWith("qitem-parked-unclaimed-") && tagged(PARKED_UNCLAIMED_TAG))
-    || (idleNoticeId && tagged(IDLE_LEAD_NOTICE_TAG));
+    || idleNoticeId;
 }
 
 /** The latest transition on any row addressed to the seat (under any of its addresses) that isn't only information: when its
