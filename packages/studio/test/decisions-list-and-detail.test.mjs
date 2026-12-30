@@ -24,7 +24,8 @@ test("dates read day first: Today, Yesterday, '26 Nov, 4:20 PM'; the year only w
 });
 
 // ---- the detail -----------------------------------------------------------------------------------------------------------------------------
-test("the detail: the state chip, the title, the decision and who decided; never the raw decision id; no 'Cited in'", () => {
+test("the detail: the state chip, the title, the decision and who decided; never the raw decision id; no 'Cited in'", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: NOW }); // Keep the rendering clock in the fixture year.
   const h = view(dec({ citedIn: [{ agent: "harbor@shop", sentence: "Per Refund window." }], cited: 1 }));
   assert.match(h, /<span class="or-chip mono ok" data-status="active">DECIDED<\/span>/);
   assert.doesNotMatch(h, /decision-20261126-1620-refund-window/, "the id is never shown");
@@ -58,7 +59,8 @@ test("what was weighed: the ask's own options, the chosen one marked; a question
   assert.match(two, /<p class="dec-q">How long\?<\/p>.*<p class="dec-q">Refund how\?<\/p>/s);
 });
 
-test("why: the decider's own reason, quoted; Change and Retire on an active decision only; the drawer's peek has no actions", () => {
+test("why: the decider's own reason, quoted; Change and Retire on an active decision only; the drawer's peek has no actions", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: NOW }); // Keep the rendering clock in the fixture year.
   const h = view(dec({ reason: "Two weeks is fair." }));
   assert.match(h, /<h3 class="dec-kicker">Why<\/h3><p>Rosa: “Two weeks is fair\.”<\/p>/);
   assert.match(h, /<button class="or-act main" type="button">Change this decision<\/button><button class="or-act danger" type="button">Retire it<\/button>/, "Retire is the red one");
@@ -86,7 +88,8 @@ async function page(id, api) {
 const LIST = [dec(), dec({ id: "decision-20261203-0905-waves", title: "Three waves", at: at(1, 9, 5) }), dec({ id: "decision-20261201-1140-gift", title: "Gift cards", status: "retired", kind: "one-time" })];
 const api = async (p) => p === "/api/places/decisions/" ? { ok: true, decisions: LIST, more: true } : { ok: true, decision: LIST.find((d) => p.endsWith(d.id)) ?? LIST[0] };
 
-test("the page: the kit's list and detail; rows say who decided and the day; the open one is current; Show more stays", async () => {
+test("the page: the kit's list and detail; rows say who decided and the day; the open one is current; Show more stays", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: NOW }); // Keep the rendering clock in the fixture year.
   const h = await page(null, api);
   assert.match(h, /<h1 class="v2-title">Decisions<\/h1><p class="v2-sub">What's been settled, so nobody asks twice\.<\/p>/);
   assert.match(h, /<div class="or-tabs segmented dec-filter" role="group" aria-label="Show"><button type="button" aria-pressed="false">Standing<\/button><button type="button" aria-pressed="false">One-time<\/button><button type="button" aria-pressed="true">All<\/button><\/div>/);
