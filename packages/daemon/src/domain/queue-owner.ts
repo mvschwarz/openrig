@@ -1,4 +1,4 @@
-import { resolveCurrentSessionAddress } from "./session-registry.js";
+import { resolveCurrentSessionAddress } from "./session-address.js";
 import { isHumanSeatSessionRef, parseSessionName } from "./session-name.js";
 import { SettingsStore, type SettingSource } from "./user-settings/settings-store.js";
 import type Database from "better-sqlite3";
