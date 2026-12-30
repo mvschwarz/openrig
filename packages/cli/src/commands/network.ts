@@ -705,8 +705,10 @@ export function inviteWords(d: InviteAnswer, name: string, opId: string): string
 /** The command that asks for the same invitation again: its id, its agent, and its network (the enrollment it used, once known),
  *  so it reaches the same network however many this computer is enrolled in. Each argument is quoted for a POSIX shell, so a
  *  copied command passes exactly these words, with nothing in them expanded. A word that starts with "=" is quoted too: zsh, a Mac's
- *  default shell, replaces an unquoted one with a command's path. */
-function sameInviteCommand(name: string, opId: string, agent?: string, network?: string): string {
+ *  default shell, replaces an unquoted one with a command's path. A name that starts with "-" goes last, after "--": quoting doesn't
+ *  stop the CLI reading it as an option, so `rig network invite -Dana --id dana-1` would be refused as an unknown option. */
+export function sameInviteCommand(name: string, opId: string, agent?: string, network?: string): string {
   const word = (s: string) => (s.startsWith("=") ? shellQuote(s) : shellWord(s));
-  return `rig network invite ${word(name)} --id ${word(opId)}${agent ? ` --agent ${word(agent)}` : ""}${network ? ` --network ${word(network)}` : ""}`;
+  const options = `--id ${word(opId)}${agent ? ` --agent ${word(agent)}` : ""}${network ? ` --network ${word(network)}` : ""}`;
+  return name.startsWith("-") ? `rig network invite ${options} -- ${word(name)}` : `rig network invite ${word(name)} ${options}`;
 }

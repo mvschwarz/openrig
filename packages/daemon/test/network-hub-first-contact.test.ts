@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ErrorCode, JSONRPCMessageSchema, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
-import { hubFailure, hubFirstContact, type HubConnect, type HubSession } from "../src/domain/network/hub-client.js";
+import { HubError, hubFailure, hubFirstContact, parseHubToolResult, withoutToken, type HubConnect, type HubSession } from "../src/domain/network/hub-client.js";
 import { networkRoutes } from "../src/routes/network.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
@@ -135,6 +135,49 @@ describe("the first contact sorts what connectMcpHub throws", () => {
         expect(at.why).toContain('{"credential":"[token removed]"}');
         expect(at.why).not.toContain("tok\\");
       }
+    }
+  });
+
+  it("repeated backslashes never make the token's pattern backtrack without bound, and a JSON-escaped backslash still comes out (CodeRabbit)", () => {
+    // CodeRabbit's input: the token "\\"*n + "Z" and text "\\"*2n + "X" took about 140 ms at n=20 and over 2 s at n=26 before.
+    for (const n of [26, 200, 1600]) {
+      const at = performance.now();
+      const text = "\\".repeat(2 * n) + "X";
+      expect(withoutToken(text, "\\".repeat(n) + "Z")).toBe(text);
+      expect(performance.now() - at).toBeLessThan(1000);
+    }
+    const T = "k\\e\\y";
+    for (const echoed of [T, JSON.stringify(T).slice(1, -1), encodeURIComponent(T)]) expect(withoutToken(`bad credential ${echoed}.`, T)).toBe("bad credential [token removed].");
+  });
+
+  it("a token with < > or & is taken out of a body an HTML-safe JSON encoder wrote (\\u003c, \\u003e, \\u0026), either case of hex (CodeRabbit)", () => {
+    const T = "tok<en>&9";
+    for (const body of [`{"credential":"tok\\u003cen\\u003e\\u00269"}`, `{"credential":"tok\\u003Cen\\u003E\\u00269"}`, JSON.stringify({ credential: T })]) {
+      expect(withoutToken(body, T)).toBe('{"credential":"[token removed]"}');
+    }
+  });
+
+  it("a hub tool's refusal never carries the token or the URL's query to the daemon's caller, in its message or its detail (CodeRabbit)", () => {
+    const T = "bearer-123", HUB = "https://hub.example/mcp?key=query-secret-77";
+    let refused: unknown;
+    try { parseHubToolResult({ isError: true, content: [{ type: "text", text: `credential ${T} isn't known at ${HUB}` }], structuredContent: { code: "out_of_scope" } }); } catch (error) { refused = error; }
+    expect(refused).toBeInstanceOf(HubError);
+    const sorted = hubFailure(refused, T, HUB);
+    expect(sorted).toBeInstanceOf(HubError);
+    expect([sorted.kind, sorted.code]).toEqual([(refused as HubError).kind, "out_of_scope"]);
+    for (const text of [sorted.message, sorted.detail ?? ""]) { expect(text).not.toContain(T); expect(text).not.toContain("query-secret"); expect(text).toContain("[token removed]"); }
+    // One with nothing to take out is passed on as it is.
+    const plain = new HubError("refused", "No such destination.", "destination_not_found");
+    expect(hubFailure(plain, T, HUB)).toBe(plain);
+  });
+
+  it("a URL whose query holds the token and another secret: the URL's parts come out before the token, so neither is left (CodeRabbit)", async () => {
+    const T = "bearer-123", HUB = `https://hub.example/mcp?access_token=${T}&key=query-secret-77`;
+    for (const raw of [new TypeError(`fetch failed for ${HUB}`), new StreamableHTTPError(503, `no route for ${HUB}`)]) {
+      const at = await hubFirstContact(failing(raw), HUB, T);
+      expect(at.why).not.toContain("query-secret"); expect(at.why).not.toContain(T); expect(at.why).not.toMatch(/key=|access_token=/);
+      const said = hubFailure(raw, T, HUB).message;
+      expect(said).not.toContain("query-secret"); expect(said).not.toContain(T);
     }
   });
 

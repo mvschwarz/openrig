@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { NetworkBindingStore } from "../../daemon/src/domain/network/network-bindings.js";
 import { hubFailure, type HubConnect, type HubSession } from "../../daemon/src/domain/network/hub-client.js";
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
-import { networkCommand, shownHubUrl, type NetworkDeps } from "../src/commands/network.js";
+import { networkCommand, sameInviteCommand, shownHubUrl, type NetworkDeps } from "../src/commands/network.js";
 import { STATE_FILE, type LifecycleDeps } from "../src/daemon-lifecycle.js";
 import { DaemonConnectionError } from "../src/client.js";
 import { ALL_MIGRATIONS } from "../../daemon/src/db/all-migrations.js";
@@ -1211,6 +1211,24 @@ it("rig network invite's printed same-invitation command keeps a word that start
   const given = ["rig", "network", "invite", "=sh", "--id", "=id", "--agent", "codex", "--network", "=team"];
   expect(shellArgs(failure)).toEqual(given);
   if (existsSync("/bin/zsh")) expect(zshArgs(failure)).toEqual(given);
+});
+
+it("rig network invite's printed same-invitation command keeps a name that starts with - as the name (CodeRabbit)", async () => {
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  const sent: unknown[] = [];
+  const lost = { clientFactory: () => ({ post: async (_path: string, body: unknown) => { sent.push(body); throw new DaemonConnectionError("socket hang up"); } }) as never };
+  await cli({}, lost).parseAsync(["node", "rig", "network", "invite", "--id", "dana-1", "--", "-Dana"]);
+  const failure = /To ask for the same one again: (.*)$/m.exec(printed(err))?.[1] ?? "";
+  // The options first, then "--" and the name: quoting alone doesn't stop a leading "-" being read as an option.
+  expect(failure).toBe("rig network invite --id dana-1 -- -Dana");
+  // Run as printed, it asks for the same invitation for the same name.
+  const again = shellArgs(failure);
+  await cli({}, lost).parseAsync(["node", ...again]);
+  expect(sent).toHaveLength(2);
+  expect(sent[1]).toEqual(sent[0]);
+  expect(JSON.stringify(sent[1])).toContain('"-Dana"');
+  // A name without a leading "-" keeps the command it always had.
+  expect(sameInviteCommand("Dana", "dana-1", "chatgpt")).toBe("rig network invite Dana --id dana-1 --agent chatgpt");
 });
 
 it("rig network invite never prints this computer's installation key when the account's refusal echoes it", async () => {
