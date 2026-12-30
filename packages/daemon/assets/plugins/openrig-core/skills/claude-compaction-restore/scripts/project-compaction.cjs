@@ -49,7 +49,7 @@ function projectCompactionDir(project, { packets = false } = {}) {
         catch (error) { if (error.code !== "ENOENT") throw error; }
         try { fs.linkSync(staged, ignore); }
         catch (error) {
-          if (["ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EPERM"].includes(error.code)) {
+          if (error.code !== "EEXIST") {
             // Filesystems without hard links keep the exclusive-write route; remove our own incomplete file on failure.
             try {
               const fd = fs.openSync(ignore, "wx", 0o600);
@@ -57,7 +57,7 @@ function projectCompactionDir(project, { packets = false } = {}) {
               catch (writeError) { fs.unlinkSync(ignore); throw writeError; }
               finally { fs.closeSync(fd); }
             } catch (writeError) { if (writeError.code !== "EEXIST" || !ordinaryIgnore()) throw writeError; }
-          } else if (error.code !== "EEXIST" || !ordinaryIgnore()) throw error;
+          } else if (!ordinaryIgnore()) throw error;
         }
       } finally { fs.rmSync(staged, { force: true }); }
     }

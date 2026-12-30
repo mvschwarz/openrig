@@ -72,7 +72,7 @@
       "claude-compaction-restore/SKILL.md": "1be92266d5d2f5444828892dd7a35d83e990c961f323b6bbdb5b3d5726124112",
       "claude-compaction-restore/reference/SKILL-v1.md": "6af2a889c9c38227fb186897c6e29185f81b215822070b469a6ceeb47734e133",
       "claude-compaction-restore/scripts/precompact-hook.mjs": "966b88d373be0597d78193dd2b3b75d4abbf9b2295699ab03cd4a877c26220f9",
-      "claude-compaction-restore/scripts/project-compaction.cjs": "a0c856c24e056a90fed0c2b173888d350fc4164af197356e5c920b8894107427",
+      "claude-compaction-restore/scripts/project-compaction.cjs": "2011b0efb2d88b12f1c6d026e0c1b3de6f0dbe5e17dd7866a5462b56d2dd4048",
       "claude-compaction-restore/scripts/restore-from-jsonl.mjs": "9e528caa8d23647838deea85e185484df338229de1abdb5c50fc0a86171093b8",
       "claude-compaction-restore/templates/compact-instruction.md": "682c778464517b831902ddc2678c055545899b4751a1d32391ce965d5eb7061d",
       "claude-compaction-restore/templates/post-compact-restore-instruction.md": "10a5a7e5e052f3aa000a4209f386dc4eb90a3c2bba449ca685f124714f59e47a",

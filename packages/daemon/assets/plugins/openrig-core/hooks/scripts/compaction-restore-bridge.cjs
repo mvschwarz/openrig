@@ -233,7 +233,7 @@ function buildRestoreContext(marker) {
   const claim = marker.claim || null;
   if (claim && claim.refused) return refusedContext(claim.refused);
   // A marker names its packet. For older markers lacking that path, retain the explicit/legacy launch root or home fallback.
-  // New launches and packet writes no longer set or select OPENRIG_COMPACTION_PACKET_ROOT.
+  // New launches use OPENRIG_COMPACTION_PACKET_ROOT for an explicit daemon root, after the seat's own OUT_ROOT.
   const outputDir = firstString(marker.data.outputDir) || firstString(process.env.OPENRIG_COMPACTION_OUT_ROOT)
     || firstString(process.env.OPENRIG_COMPACTION_PACKET_ROOT) || path.join(openrigHome(), "run", "compaction-restore");
   const ack = firstString(marker.data.expectedAck) || "restored from packet at <path>; resumed at step <X>";
