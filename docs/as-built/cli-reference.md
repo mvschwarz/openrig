@@ -307,8 +307,12 @@ one (see [Run the daemon under a supervisor](../reference/getting-started.md#run
 | `rig package validate <path>` | — | — |
 | `rig package plan <path>` | — | `--target <dir>`<br>`--runtime <runtime>`<br>`--role <name>` |
 | `rig package install <path>` | — | `--target <dir>`<br>`--runtime <runtime>`<br>`--role <name>`<br>`--allow-merge` |
-| `rig package rollback <installId>` | — | — |
+| `rig package rollback <installId>` | — | `--discard-edits` |
 | `rig package list` | — | — |
+
+`rig package rollback` checks the whole install first. When a file was edited since the install it stops, names the file and
+changes nothing; `--discard-edits` rolls back even so and names the files whose edits it threw away. A missing backup always
+stops it.
 
 `rig package plan` and `rig package install` end with an "Outside the usual folder (installed as named):" list when a
 skill or agent export lands outside its kind's usual folder but still inside the target, such as a name containing `..`
