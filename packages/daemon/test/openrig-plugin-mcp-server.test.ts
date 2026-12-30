@@ -14,7 +14,9 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 const plugin = fileURLToPath(new URL("../assets/plugins/openrig", import.meta.url));
 const launcher = join(plugin, "scripts", "run-rig.cjs");
-const SERVER_ARGS = ["mcp", "serve", "--front-door", "--tool-profile", "lean"];
+// The lean tool list is chosen by the environment (OPENRIG_MCP_TOOL_PROFILE), not an argument: a `rig` from before the
+// profile existed ignores the variable and serves every tool, where it would refuse an argument it doesn't know.
+const SERVER_ARGS = ["mcp", "serve", "--front-door"];
 
 let root: string;
 beforeEach(() => { root = mkdtempSync(join(tmpdir(), "openrig-plugin-mcp-")); });
@@ -41,17 +43,17 @@ describe("the openrig plugin's MCP server in Claude Code", () => {
     expect(manifest.mcpServers).toEqual({ openrig: {
       command: "node",
       args: ["${CLAUDE_PLUGIN_ROOT}/scripts/run-rig.cjs", ...SERVER_ARGS],
-      env: { OPENRIG_SESSION_NAME: "${user_config.seat}" },
+      env: { OPENRIG_SESSION_NAME: "${user_config.seat}", OPENRIG_MCP_TOOL_PROFILE: "lean" },
     } });
     expect(existsSync(launcher)).toBe(true);
   });
 
   it.skipIf(process.platform === "win32")("runs a `rig` installed only in the project with the same arguments on the same stdio, and passes its exit status back", () => {
     const project = join(root, "project");
-    script(join(project, "node_modules", ".bin", "rig"), 'echo "args: $*"\necho "project: $CLAUDE_PROJECT_DIR"\n/bin/cat\nexit 3\n');
-    const run = serve({ PATH: join(root, "no-bin"), CLAUDE_PROJECT_DIR: project }, '{"jsonrpc":"2.0","id":1,"method":"initialize"}\n');
+    script(join(project, "node_modules", ".bin", "rig"), 'echo "args: $*"\necho "profile: $OPENRIG_MCP_TOOL_PROFILE"\necho "project: $CLAUDE_PROJECT_DIR"\n/bin/cat\nexit 3\n');
+    const run = serve({ PATH: join(root, "no-bin"), CLAUDE_PROJECT_DIR: project, OPENRIG_MCP_TOOL_PROFILE: "lean" }, '{"jsonrpc":"2.0","id":1,"method":"initialize"}\n');
     expect(run.stderr).toBe("");
-    expect(run.stdout).toBe(`args: mcp serve --front-door --tool-profile lean\nproject: ${project}\n{"jsonrpc":"2.0","id":1,"method":"initialize"}\n`);
+    expect(run.stdout).toBe(`args: mcp serve --front-door\nprofile: lean\nproject: ${project}\n{"jsonrpc":"2.0","id":1,"method":"initialize"}\n`);
     expect(run.status).toBe(3);
   });
 
@@ -59,7 +61,7 @@ describe("the openrig plugin's MCP server in Claude Code", () => {
     const chosen = script(join(root, "custom", "rig-dev"), 'echo "chosen: $*"\n');
     script(join(root, "project", "node_modules", ".bin", "rig"), 'echo "project"\n');
     const run = serve({ PATH: join(root, "no-bin"), CLAUDE_PROJECT_DIR: join(root, "project"), OPENRIG_RIG_BIN: chosen });
-    expect(run.stdout).toBe("chosen: mcp serve --front-door --tool-profile lean\n");
+    expect(run.stdout).toBe("chosen: mcp serve --front-door\n");
     expect(run.status).toBe(0);
   });
 
@@ -73,7 +75,7 @@ describe("the openrig plugin's MCP server in Claude Code", () => {
     const run = serve({ PATH: join(root, "no-bin"), CLAUDE_PROJECT_DIR: join(root, "project"), SHELL: shell },
       '{"jsonrpc":"2.0","id":1,"method":"initialize"}\n');
     expect(run.stderr).toBe("");
-    expect(run.stdout).toBe(`args: mcp serve --front-door --tool-profile lean\npath: ${loginPath}\n{"jsonrpc":"2.0","id":1,"method":"initialize"}\n`);
+    expect(run.stdout).toBe(`args: mcp serve --front-door\npath: ${loginPath}\n{"jsonrpc":"2.0","id":1,"method":"initialize"}\n`);
     expect(run.status).toBe(4);
     expect(readFileSync(log, "utf8")).toBe("-lc\n");
   });
@@ -93,7 +95,7 @@ describe("the openrig plugin's MCP server in Claude Code", () => {
     const run = serve({ PATH: join(root, "no-bin"), CLAUDE_PROJECT_DIR: join(root, "project"), SHELL: shell, OPENRIG_HOME: home },
       '{"jsonrpc":"2.0","id":1,"method":"initialize"}\n');
     expect(run.stderr).toBe("");
-    expect(run.stdout).toBe(`node: ${entry} mcp serve --front-door --tool-profile lean\n{"jsonrpc":"2.0","id":1,"method":"initialize"}\n`);
+    expect(run.stdout).toBe(`node: ${entry} mcp serve --front-door\n{"jsonrpc":"2.0","id":1,"method":"initialize"}\n`);
     expect(run.status).toBe(5);
     // The login shell is still asked first: the record is the last place looked.
     expect(readFileSync(log, "utf8")).toBe("-lc\n");
