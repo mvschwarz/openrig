@@ -31,11 +31,14 @@ function stripBinary(text) {
 }
 // Where packets go without --out (the PreCompact hook gives none, so this is the one place it's decided). The folder is
 // created owner-only by writeOutputs:
-// 1. OPENRIG_COMPACTION_OUT_ROOT, an explicit operator root;
-// 2. the launch project's ignored .openrig/compaction/packets, readable with Claude's working-directory read block;
-// 3. the OpenRig home's packet folder when the project is unavailable. Older pending packets keep their recorded paths.
+// 1. OPENRIG_COMPACTION_OUT_ROOT, the seat's explicit root;
+// 2. OPENRIG_COMPACTION_PACKET_ROOT, the daemon's explicit root (older home-default handoffs are ignored);
+// 3. the launch project's ignored .openrig/compaction/packets, readable with Claude's working-directory read block;
+// 4. the OpenRig home's packet folder when the project is unavailable. Older pending packets keep their recorded paths.
 function defaultOutRoot(env = process.env) {
   if (env.OPENRIG_COMPACTION_OUT_ROOT) return env.OPENRIG_COMPACTION_OUT_ROOT;
+  const daemon = daemonOutRoot(env);
+  if (daemon) return daemon;
   if (!projectStorage && (env.OPENRIG_SEAT_PROJECT_DIR || env.CLAUDE_PROJECT_DIR)) {
     process.stderr.write("Launch-project packet selection is unavailable in this single-script copy; using the OpenRig home fallback. Copy the full skill folder or use --out to select project storage.\n");
   }
@@ -44,6 +47,12 @@ function defaultOutRoot(env = process.env) {
 
 function homeOutRoot(env = process.env) {
   return path.join(env.OPENRIG_HOME || env.RIGGED_HOME || path.join(os.homedir(), ".openrig"), "run", "compaction-restore");
+}
+
+function daemonOutRoot(env = process.env) {
+  const root = env.OPENRIG_COMPACTION_PACKET_ROOT;
+  // Before project-local storage, every granted launch carried the home default here, including still-running seats.
+  return root && path.isAbsolute(root) && path.resolve(root) !== path.resolve(homeOutRoot(env)) ? root : null;
 }
 
 function launchProjectPackets(env) {
@@ -570,7 +579,7 @@ async function main() {
   // comes from the transcript), so they start in a staging folder beside it. Packet readers match `<session id>-*`.
   const outRoot = path.resolve(args.out ?? defaultOutRoot());
   const fallback = path.resolve(homeOutRoot());
-  const automaticProject = args.out === null && !process.env.OPENRIG_COMPACTION_OUT_ROOT && outRoot !== fallback;
+  const automaticProject = args.out === null && !process.env.OPENRIG_COMPACTION_OUT_ROOT && !daemonOutRoot() && outRoot !== fallback;
   // A handled stop part way still removes the staging folder: SIGTERM (the PreCompact hook's time limit) exits 143, and
   // SIGINT (a person's Ctrl-C on the manual route) exits 130. A stop that can't be handled (SIGKILL) or a failed removal
   // can still leave it.

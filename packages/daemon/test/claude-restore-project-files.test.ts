@@ -31,6 +31,57 @@ function fixture(seat = "one@lab", root?: string) {
 
 const copies = (prompt: string): string[] => [...prompt.matchAll(/(?:at |file: )(.*?)\.context\.txt\./g)].map(m => `${m[1]}.context.txt`);
 
+it("a second creator can use storage while the first ignore file is being written", () => {
+  const f = fixture(), dir = path.join(f.project, ".openrig", "compaction");
+  const write = fs.writeFileSync;
+  let paused = false, second: string | null = null;
+  vi.spyOn(fs, "writeFileSync").mockImplementation((file, ...args) => {
+    if (!paused && path.dirname(String(file)) === dir) {
+      paused = true;
+      write(file, "", { flag: "wx", mode: 0o600 });
+      second = projectCompactionDir(f.project);
+      return write(file, "*\n", { flag: "w", mode: 0o600 });
+    }
+    return write(file, ...args);
+  });
+  expect(projectCompactionDir(f.project)).toBe(dir);
+  expect(second).toBe(dir);
+  expect(fs.readFileSync(path.join(dir, ".gitignore"), "utf8")).toBe("*\n");
+});
+
+it("a full drive leaves no incomplete ignore file and storage recovers after space returns", () => {
+  const f = fixture(), dir = path.join(f.project, ".openrig", "compaction");
+  const write = fs.writeFileSync;
+  const fault = vi.spyOn(fs, "writeFileSync").mockImplementation((file, ...args) => {
+    if (path.dirname(String(file)) === dir) {
+      write(file, "", { flag: "wx", mode: 0o600 });
+      throw Object.assign(new Error("fixture full ignore drive"), { code: "ENOSPC" });
+    }
+    return write(file, ...args);
+  });
+  expect(projectCompactionDir(f.project)).toBe(null);
+  expect(fs.readdirSync(dir)).toEqual([]);
+  fault.mockRestore();
+  expect(projectCompactionDir(f.project)).toBe(dir);
+  expect(fs.readFileSync(path.join(dir, ".gitignore"), "utf8")).toBe("*\n");
+});
+
+it("repairs an empty own ignore file left by an earlier failed write", () => {
+  const f = fixture(), dir = path.join(f.project, ".openrig", "compaction");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, ".gitignore"), "");
+  expect(projectCompactionDir(f.project)).toBe(dir);
+  expect(fs.readFileSync(path.join(dir, ".gitignore"), "utf8")).toBe("*\n");
+});
+
+it("keeps project storage on filesystems without hard links", () => {
+  const f = fixture(), dir = path.join(f.project, ".openrig", "compaction");
+  vi.spyOn(fs, "linkSync").mockImplementation(() => { throw Object.assign(new Error("fixture no hard links"), { code: "EOPNOTSUPP" }); });
+  expect(projectCompactionDir(f.project)).toBe(dir);
+  expect(fs.readdirSync(dir)).toEqual([".gitignore"]);
+  expect(fs.readFileSync(path.join(dir, ".gitignore"), "utf8")).toBe("*\n");
+});
+
 it.each(["directory", "ignore"].flatMap(kind => [true, false].map(valid => ({ kind, valid }))))(
   "rechecks a concurrent $kind creator once with the same checks (valid=$valid)", ({ kind, valid }) => {
     const f = fixture();
@@ -46,12 +97,12 @@ it.each(["directory", "ignore"].flatMap(kind => [true, false].map(valid => ({ ki
         return mkdir(file, ...args);
       });
     } else {
-      vi.spyOn(fs, "writeFileSync").mockImplementation((file, ...args) => {
+      vi.spyOn(fs, "linkSync").mockImplementation((source, file) => {
         if (String(file) === path.join(dir, ".gitignore") && conflicts++ === 0) {
           write(file, valid ? "*\n" : "x\n");
           throw Object.assign(new Error("fixture concurrent ignore"), { code: "EEXIST" });
         }
-        return write(file, ...args);
+        throw new Error(`unexpected fixture link ${source} to ${file}`);
       });
     }
     expect(projectCompactionDir(f.project)).toBe(valid ? dir : null);
@@ -59,7 +110,22 @@ it.each(["directory", "ignore"].flatMap(kind => [true, false].map(valid => ({ ki
   },
 );
 
-it.each(["staging", "stream", "publish"].flatMap(stage => ["automatic", "env", "argument"].map(selection => ({ stage, selection }))))(
+it("cleans a failed exclusive ignore write when hard links are unavailable", () => {
+  const f = fixture(), dir = path.join(f.project, ".openrig", "compaction");
+  vi.spyOn(fs, "linkSync").mockImplementation(() => { throw Object.assign(new Error("fixture no hard links"), { code: "EOPNOTSUPP" }); });
+  const write = fs.writeFileSync;
+  vi.spyOn(fs, "writeFileSync").mockImplementation((file, ...args) => {
+    if (typeof file === "number") {
+      write(file, "*");
+      throw Object.assign(new Error("fixture full fallback drive"), { code: "ENOSPC" });
+    }
+    return write(file, ...args);
+  });
+  expect(projectCompactionDir(f.project)).toBe(null);
+  expect(fs.readdirSync(dir)).toEqual([]);
+});
+
+it.each(["staging", "stream", "publish"].flatMap(stage => ["automatic", "env", "daemon", "argument"].map(selection => ({ stage, selection }))))(
   "packet $stage failure uses home only for automatic project output ($selection)", ({ stage, selection }) => {
     const f = fixture();
     const packets = path.join(f.project, ".openrig", "compaction", "packets");
@@ -83,6 +149,7 @@ fs.writeFileSync = (file, ...args) => {
     const writer = fileURLToPath(new URL("../assets/plugins/openrig-core/skills/claude-compaction-restore/scripts/restore-from-jsonl.mjs", import.meta.url));
     const run = spawnSync(process.execPath, ["--require", preload, writer, "--jsonl", transcript, "--json", ...(selection === "argument" ? ["--out", packets] : [])], {
       encoding: "utf8", env: { ...process.env, OPENRIG_COMPACTION_OUT_ROOT: selection === "env" ? packets : undefined,
+        OPENRIG_COMPACTION_PACKET_ROOT: selection === "daemon" ? packets : undefined,
         OPENRIG_HOME: f.home, OPENRIG_SEAT_PROJECT_DIR: f.project },
     });
     if (selection === "automatic") {
@@ -99,6 +166,33 @@ fs.writeFileSync = (file, ...args) => {
       expect(run.stderr).not.toContain("retrying");
     }
     expect(fs.readdirSync(packets)).toEqual([]);
+  },
+);
+
+it.each(["both", "daemon", "old-home", "old-home-no-project", "relative-daemon", "relative-seat", "argument"])(
+  "writer packet root precedence ($0)", selection => {
+    const f = fixture();
+    const writer = fileURLToPath(new URL("../assets/plugins/openrig-core/skills/claude-compaction-restore/scripts/restore-from-jsonl.mjs", import.meta.url));
+    const seat = selection === "relative-seat" ? "relative seat packets" : path.join(f.root, "seat packets");
+    const daemon = path.join(f.root, "daemon packets");
+    const home = path.join(f.home, "run", "compaction-restore");
+    const transcript = path.join(f.root, "transcript.jsonl");
+    fs.writeFileSync(transcript, JSON.stringify({ type: "user", sessionId: "precedence", message: { role: "user", content: "ROOT_PRECEDENCE_CANARY" } }) + "\n");
+    const run = spawnSync(process.execPath, [writer, "--jsonl", transcript, "--json",
+      ...(selection === "argument" ? ["--out", path.join(f.root, "argument packets")] : [])], {
+      cwd: f.project, encoding: "utf8", env: { ...process.env, OPENRIG_HOME: f.home,
+        OPENRIG_SEAT_PROJECT_DIR: selection === "old-home-no-project" ? undefined : f.project, CLAUDE_PROJECT_DIR: undefined,
+        OPENRIG_COMPACTION_OUT_ROOT: ["both", "relative-seat", "argument"].includes(selection) ? seat : undefined,
+        OPENRIG_COMPACTION_PACKET_ROOT: selection.startsWith("old-home") ? home : selection === "relative-daemon" ? "relative daemon packets" : daemon },
+    });
+    expect(run.status, run.stderr).toBe(0);
+    const output = JSON.parse(run.stdout).outputDir;
+    const expected = selection === "argument" ? path.join(f.root, "argument packets")
+      : ["both", "relative-seat"].includes(selection) ? path.resolve(f.project, seat)
+      : selection === "daemon" ? daemon
+      : selection === "old-home-no-project" ? home : path.join(f.project, ".openrig", "compaction", "packets");
+    expect(path.dirname(output)).toBe(expected);
+    expect(fs.readFileSync(path.join(output, "transcript.txt"), "utf8")).toContain("ROOT_PRECEDENCE_CANARY");
   },
 );
 

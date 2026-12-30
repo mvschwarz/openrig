@@ -103,11 +103,11 @@ export function compactionPacketRoot(openrigHome: string): string {
   return path.resolve(process.env.OPENRIG_COMPACTION_OUT_ROOT || path.join(openrigHome, "run", "compaction-restore"));
 }
 
-/** Forward an explicit daemon setting, resolved in the daemon's cwd as before. The project/home default is the writer's,
- *  independent of the launch's current grants or whether its settings travel by value or by file. */
+/** Forward an explicit daemon setting separately from the seat's OUT_ROOT, which takes precedence. Resolve in the
+ *  daemon's cwd as before; the writer owns project/home defaults, independent of grants or settings transport. */
 export function compactionPacketLaunchEnv(): Record<string, string> {
   const explicit = process.env.OPENRIG_COMPACTION_OUT_ROOT;
-  return explicit ? { OPENRIG_COMPACTION_OUT_ROOT: path.resolve(explicit) } : {};
+  return explicit ? { OPENRIG_COMPACTION_PACKET_ROOT: path.resolve(explicit) } : {};
 }
 
 /** Where restore packets went by default before they moved into the OpenRig home. With no OPENRIG_COMPACTION_OUT_ROOT, a

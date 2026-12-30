@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import nodePath from "node:path";
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import { ClaudeCodeAdapter, type ClaudeAdapterFsOps } from "../src/adapters/claude-code-adapter.js";
 import { SeatLaunchEnvironment, WRAPPED_CLAUDE_LOOKUP_REFUSAL } from "../src/domain/seat-launch-environment.js";
 import type { NodeBinding, ResolvedStartupFile } from "../src/domain/runtime-adapter.js";
@@ -20,6 +20,10 @@ import { CLAUDE_PROCESS_ONLY_RESUME, claudeResumeSignInMessage } from "../src/do
 import { transportClaudeSettings } from "../src/adapters/claude-settings-transport.js";
 import type { ClaudeLaunchRecord } from "../src/domain/claude-launch-record.js";
 import { compactionPacketRoot } from "../src/domain/managed-restore-read-access.js";
+
+// Exact command assertions describe default launches; managed-restore-read-access covers explicit daemon/seat roots.
+beforeEach(() => { vi.stubEnv("OPENRIG_COMPACTION_OUT_ROOT", undefined); });
+afterEach(() => { vi.unstubAllEnvs(); });
 
 const probeEvidence = expect.objectContaining({
   status: expect.any(String), code: expect.any(String),

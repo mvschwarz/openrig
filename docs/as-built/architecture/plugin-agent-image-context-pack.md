@@ -344,7 +344,9 @@ when its complete contents match. Two seats keep their own filename prefixes.
 
 New packets default to `.openrig/compaction/packets/` in the launch project. An explicit
 `OPENRIG_COMPACTION_OUT_ROOT` or `--out` is preserved, without mirroring conversation text
-into the project. Packet claims, release and opt-in limits follow each job's recorded
+into the project. The seat's own output root wins over a daemon root, which launches pass
+separately in `OPENRIG_COMPACTION_PACKET_ROOT`. A value there equal to the home default is
+ignored for compatibility with older launches. Packet claims, release and opt-in limits follow each job's recorded
 output directory, so they cover project-local packets too. Full shortened Claude restore
 and refocus hook text is also saved in `.openrig/compaction/`, with an exclusive filename
 and owner-only mode. Codex's saved hook text is unchanged.
@@ -352,8 +354,11 @@ and owner-only mode. Codex's saved hook text is unchanged.
 The launch project may have a symlinked spelling, but `.openrig`, `compaction` and the
 selected `packets` component must be ordinary directories at their canonical project-local
 paths. All existing components are checked before creating missing ones; a linked storage
-component uses home fallback. An existing ignore file must be an ordinary two-byte `*\n`
-file and is never replaced. Packet read-block warnings compare physical paths on both sides.
+component uses home fallback. A nonempty ignore file must be an ordinary two-byte `*\n`
+file and is never replaced. New ignore files are written completely before linking into
+place; an empty ordinary file in owned storage can be repaired after an older failed write.
+Filesystems without hard links retain exclusive creation, with cleanup on a failed write.
+Packet read-block warnings compare physical paths on both sides.
 
 When creating or writing project storage fails, the existing home fallback for complete
 hook text remains. When a local marker/extra copy cannot be saved, the request names its

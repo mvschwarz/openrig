@@ -76,10 +76,11 @@ function settings(command: string) {
 
 it.each(
   ["fresh", "fork", "resume", "continuation", "restart", "legacy", "legacy-continuation"].flatMap(kind =>
-    [false, true].flatMap(managed => ["unset", "absolute", "relative"].map(selection => ({ kind, managed, selection })))),
+    [false, true].flatMap(managed => ["unset", "absolute", "relative", "both"].map(selection => ({ kind, managed, selection })))),
 )("$kind managed=$managed forwards only the daemon's explicit packet root ($selection)", async ({ kind, managed, selection }) => {
   const f = fixture(managed);
-  const selected = selection === "unset" ? undefined : selection === "absolute" ? path.join(f.root, "selected packets") : "relative packet root";
+  const selected = selection === "unset" ? undefined : selection === "relative" ? "relative packet root" : path.join(f.root, "selected packets");
+  const seatRoot = selection === "both" ? path.join(f.cwd, "seat packets") : undefined;
   vi.stubEnv("OPENRIG_COMPACTION_OUT_ROOT", selected);
   const executable = path.join(f.root, "claude-env-fixture");
   writeFileSync(executable, `#!${process.execPath}\nprocess.stdout.write(JSON.stringify({ root: process.env.OPENRIG_COMPACTION_OUT_ROOT ?? null, legacy: process.env.OPENRIG_COMPACTION_PACKET_ROOT ?? null }));\n`, { mode: 0o700 });
@@ -103,11 +104,11 @@ it.each(
       ...(kind === "resume" || kind === "continuation" ? { resumeToken: CHILD } : {}) })).ok).toBe(true);
     command = f.commands.at(-1)!;
   }
-  // The child has no inherited root and runs elsewhere: only the built launch can convey the daemon's setting.
+  // The child runs elsewhere with its own optional root: daemon transfer must not overwrite that seat setting.
   const output = execFileSync("/bin/sh", ["-c", `claude() { ${shellQuote(executable)} "$@"; }; ${command}`], {
-    encoding: "utf8", cwd: f.cwd, env: { PATH: process.env.PATH, HOME: f.root },
+    encoding: "utf8", cwd: f.cwd, env: { PATH: process.env.PATH, HOME: f.root, OPENRIG_COMPACTION_OUT_ROOT: seatRoot },
   });
-  expect(JSON.parse(output)).toEqual({ root: selected ? path.resolve(selected) : null, legacy: null });
+  expect(JSON.parse(output)).toEqual({ root: seatRoot ?? null, legacy: selected ? path.resolve(selected) : null });
 });
 
 it.each([
