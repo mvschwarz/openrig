@@ -35,12 +35,14 @@ export function fixture() {
     maxReapsPer24h: 12, protectedRigs: [], optInRigs: ["test"] };
   const state: ReaperActivity = { activity: "idle-at-prompt", needsInput: { count: 0, reason: null }, backgroundWork: null, seq: 1 };
   let workspace: "clean" | "dirty-workspace" | "defer-probe-failed" = "clean";
+  const inputBox: { empty: boolean | null } = { empty: true };
   const stops: unknown[] = [];
   const bus = new EventBus(db);
   let result: StopSeatResult = { ok: false, code: "selection_changed", message: "changed" };
   const deps = { db, eventBus: bus, now: () => at, settings: () => settings,
     activity: { getSeatStateBySession: (): ReaperActivity | null => state },
-    guard: { lifecycle: async <T>(_ids: string[], fn: () => Promise<T>) => fn() },
+    // The seat's input box reads empty unless a test says otherwise (inputBox.empty = false; null: unreadable).
+    guard: { lifecycle: async <T>(_ids: string[], fn: () => Promise<T>) => fn(), inputPositivelyEmpty: async () => inputBox.empty === true },
     workspaceProbe: async () => workspace,
     capture: async (): Promise<ResumeTokenDeriveResult> => ({ outcome: "captured", resumeType: "pi_session_file", token: sessionFile }),
     lifecycle: { stopPrecondition: () => ({ contract: "seat-stop.v1" as const, expected: { nodeId: "a", sessionId: "s" } }),
@@ -49,6 +51,6 @@ export function fixture() {
   const tick = async (minutes = 1) => { at += minutes * 60_000; await service.tick(); };
   const mature = async () => { await tick(); for (let i = 0; i < 60; i++) await tick(); };
   const events = () => bus.replayAll(0).filter(e => e.type === "seat.reaped");
-  return { db, deps, service, settings, state, stops, tick, mature, events, bus, sessionFile,
+  return { db, deps, service, settings, state, stops, tick, mature, events, bus, sessionFile, inputBox,
     workspace: (value: typeof workspace) => { workspace = value; }, result: (value: StopSeatResult) => { result = value; } };
 }

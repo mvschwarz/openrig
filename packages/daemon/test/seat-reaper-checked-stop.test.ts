@@ -33,7 +33,8 @@ it.each([false, true])("uses the real checked stop and lifecycle lease with an o
   tmux.standbyProcessCensus = async () => ({ permissionHiddenPids: [], rows: killed ? [] : [
     { pid: 4343, ppid: 1, pgid: 4343, tpgid: 4343, executableName: "fixture", startedAt: "fixture", command: "fixture" },
   ] });
-  const guard = new SeatDeliveryGuard(f.db, name => resolveGuardTarget(f.db, name)); tmux.deliveryGuard = guard;
+  const guard = new SeatDeliveryGuard(f.db, name => resolveGuardTarget(f.db, name)); tmux.deliveryGuard = guard; // the adapter attaches its own input reader; the test reads an empty composer instead
+  guard.attachInputInspection(async () => ({ state: "empty" }) as never, async () => false);
   const lifecycle = new SeatLifecycleService({ db: f.db, rigRepo: new RigRepository(f.db), sessionRegistry: new SessionRegistry(f.db), eventBus: f.bus, tmuxAdapter: tmux,
     inPlaceRestartTiming: { pollMs: 1, timeoutMs: 1, sleep: async () => {} } });
   let at = 0;
