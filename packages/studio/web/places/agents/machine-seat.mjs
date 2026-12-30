@@ -10,7 +10,7 @@ import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's):
 // characters, plus a blank line), so no send takes words the server then refuses as too long. machine-talk.test pins the two together.
 export const TALK_MAX = 3909;
 // Ask's box: the same rule for the line machineask adds to every Ask: the answer goes on the row. machine-ask.test pins the two.
-export const ASK_MAX = 3780;
+export const ASK_MAX = 3608;
 
 // The section is Needs you, as in Studio; the outcomes match the composer's.
 export const SWORDS = Object.freeze({

@@ -1,17 +1,159 @@
 # OpenRig UI kit: changelog
 
+## 1.37.5 (2026-12-28)
+
+- **The installed app window keeps a visible Back and Reload (`mark.mjs` manifest):** `display_override`
+  now tries `minimal-ui` before falling back to `standalone`, so an installed window whose browser
+  honors `minimal-ui` keeps its browser chrome (Back arrow, Reload, title bar) instead of hiding it
+  entirely. The controls are the browser's to provide: one that doesn't support `minimal-ui` falls
+  back to `standalone` (the second override entry, or the plain `display` value) and may not show
+  them - today's unchanged behavior there.
+
+## 1.37.4 (2026-12-28)
+
+- **The focused menu item shows the focus ring (`components.css`):** a menu item reached by keyboard draws `--or-focus` inside its edge
+  (outline-offset -2px), as well as the hover background. Hover alone draws no ring. Core made this fix in its own copy (its #5471);
+  it lives here now, so a re-pin keeps it.
+
+## 1.37.3 (2026-12-28)
+
+- **An agent's group can come from its network (topology.mjs `groupOf`, `GROUPS`):** `buildTopology` files each of the viewer's agents by
+  the `group` its network names for it (one of chat, coding, personal, elsewhere, internet), else by its app (`placeOf`). A session in a
+  vendor's coding project comes through its chat app's door, yet sits with the coding agents, as it does on the network's own pages.
+
+## 1.37.2 (2026-12-28)
+
+- **`agent-state.mjs`:** comments' wording only; no change in behaviour or words.
+
+## 1.37.1 (2026-12-28)
+
+- **`agent-state.mjs`:** a comment's wording only; no change in behaviour or words.
+
+## 1.37.0 (2026-12-27)
+
+- **An agent's real state (`agent-state.mjs`):** a seat Core stopped while idle, which new work wakes, reads asleep, never offline.
+  - `seatSleepOf` reads only Core's own fields: standbyStopped is asleep, and lifecycleState gives waking, waiting_for_capacity or
+    wake_failed, with the reason and the wake's times. It never reads asleep from a failure, an unknown state, a person's stop or a hub claim.
+  - One set of words for the Agents card (`sleepCard`), the conversation (`wakeLines`, the `wokeIn` fold, `lastWoke`), and the owner's
+    held-reply words (`heldWords`).
+  - `.or-dot.asleep` (a crescent) and `.or-dot.waking` (the crescent, pulsing).
+
+## 1.36.7 (2026-12-27)
+
+- **With narrow-headless, Escape gives focus back to the button that opened the folded sidebar (openrig-shell.mjs):** the header isn't drawn
+  then, so its menu button can't take focus; the consumer's own button (an open app's ☰) does. With the header drawn (narrow-menu), the
+  header's menu, as before.
+
+## 1.36.6 (2026-12-27)
+
+- **A copy button can say its own words (`copy.mjs`):** a `data-copy-said` attribute on the button replaces the default "Copied" line it
+  announces, for a page whose copy needs its own confirmation. Without the attribute, nothing changes.
+
+## 1.36.5 (2026-12-25)
+
+- **1.32.1 carried forward:** an agent's full address makes a link (`crossing.mjs` `networkAgentHref`, up to 257 characters), and the
+  topology tree reuses one name collator (`topology.mjs`; the same order, faster on large rosters). 1.33.0 to 1.36.4 were made beside
+  1.32.1, so neither had the other's changes; this release has both.
+
+## 1.36.4 (2026-12-25)
+
+- **A long sidebar's list ends above its foot (openrig-shell.mjs):** the foot ("Get help", "Add a location") was sticky over the list, and a
+  tree's labels and toggles, drawn at z-index 1, printed over it wherever the sidebar was long (Work, a mission, a slice, services, Agents,
+  Apps). The list now scrolls inside itself and stops above the foot, which sits outside that scroll on a solid background and above the
+  list's layers. Folded on a phone, the list is part of the page and scrolls with it, as before.
+
+## 1.36.3 (2026-12-24)
+
+- **Gemini CLI is grouped with the coding apps (topology.mjs `CODING`):** an agent whose app is `gemini-cli` (Gemini CLI joined the network on
+  12-24) read "on the internet"; it's a coding agent on a computer, like Claude Code and Codex.
+
+## 1.36.2 (2026-12-23)
+
+- **On a phone, a tap on a page row drawn above the open folded sidebar's clear layer folds it too (openrig-shell.mjs):** an open app's
+  own sticky bar sits above that layer, so a tap on its title left the sidebar open. A tap anywhere in the main area folds it now, except on a
+  control (a link, a button, a field, a frame), which does its own thing; the bar's ☰ still toggles it once.
+- **On a phone, typing in a page's own text field takes the bottom bar away too (openrig-shell.mjs `keyboard`):** on iOS Safari the window
+  shrinks with the visual viewport for a field of the page itself (not one in an app's frame), so 1.36.0's gap never showed and the bar stayed
+  over the keyboard. A focused text field (a text input, a text area, editable text) on a touch screen with no mouse or trackpad now counts as
+  the keyboard being up; a checkbox, a button, a mouse-driven narrow window or an iPad with its keyboard and trackpad doesn't. A field in an
+  app's frame keeps the viewport's rule.
+
+## 1.36.1 (2026-12-23)
+
+- **On a phone, a tap below the open folded sidebar folds it (`.ors-scrim`):** a clear layer over the main area while `rail-open` takes the
+  tap, so it works inside an app's frame too (iOS Safari passes neither the click nor a blur up from a frame).
+
+## 1.36.0 (2026-12-22)
+
+- **On a phone, the keyboard takes the bottom bar's place (openrig-shell.mjs `keyboard`):** while an on-screen keyboard is up (the visual
+  viewport more than 150px short of the window, at normal zoom), the narrow bottom bar isn't drawn, and neither is the room kept for it.
+- **The visual viewport's height for the page (`--ors-vvh`):** the shell keeps it on itself, so a page can size a full-height area (an app's
+  frame) above an iPhone keyboard, where 100dvh doesn't shrink.
+- **`narrow-headless`:** narrow, the shell draws no header; the consumer draws its own one row with a button that calls `toggleRail()`, and
+  the folded sidebar opens with the network chooser at its top. Wide, nothing changes. For an app open on a phone, whose own bar is then
+  the only top row.
+- **A tap inside an app's frame closes the chooser's list (openrig-shell.mjs):** the tap never reaches the page's click, so the list stayed
+  open over the app; focus moving into the frame now closes it, as a click outside it does.
+
+## 1.35.4 (2026-12-20)
+
+- **On an iPhone held upright, text no longer runs behind the clock (openrig-shell.mjs):** Safari there reports no top safe-area inset, so a
+  page draws under the status bar. The narrow header now stays at the top, in the page's colour, when the screen is upright, and Safari
+  colours the status bar from it. Seen in the iOS 27.3 Simulator. Sideways, the header scrolls away as before.
+
+## 1.35.3 (2026-12-20)
+
+- **The chat box shows its focus in forced colors (components.css `.or-cbox`):** its edge and focus are shadows, which that mode drops; they're outlines there.
+- **A focused tool's label is placed when the strip becomes icon-only (openrig-shell.mjs):** a window widened, or `tool-labels` removed, while a tool had focus left its
+  label off screen until focus moved.
+
+## 1.35.2 (2026-12-19)
+
+- **Arrows stay text on an iPhone (tokens.css, the app scope's `--or-sans`; openrig-shell.mjs):** iOS drew the ↗ in "Terminal ↗" and "Open in Claude ↗", and a ▶, as blue emoji
+  tiles, because none of the named fonts has them. The system font (`-apple-system`) now comes just before `sans-serif`, so it draws them
+  as plain glyphs; letters stay Helvetica Neue. Seen in the iOS 27.3 Simulator, where `font-variant-emoji` isn't
+  supported. The public tokens don't change.
+
+## 1.35.1 (2026-12-17)
+
+- The chat box's phone font rule joins the original one (`.or-select, .or-select.lg, .or-composer textarea, .or-cbox textarea`), with its
+  one comment (1.35.0 split it and moved the comment). No visible change.
+
+## 1.35.0 (2026-12-17)
+
+- **The chat box (components.css `.or-cbox`, `.or-cbar`, `.or-chint`, one UI):** Studio's box for every conversation: one
+  rounded box, the text above a bar with an option, how to send ("Enter to send") and Send; a ring on focus. The network's agent page
+  takes it in place of the one-row `.or-composer` box and Send.
+
+## 1.34.0 (2026-12-17)
+
+- **Mistral's mark (logos.mjs, for Studio's Agents tab):** from LobeHub Icons 6.20.0 (the same tarball as the other LobeHub marks,
+  sha256 checked), Mistral's Mono in MARKS and its five-stripe Color in BRAND (#fa520f), paths unchanged. VS Code and T3 have no licensed
+  mark in either source set (Simple Icons 16.38.1 has VSCodium only; LobeHub has Microsoft's own mark, not VS Code's), so they keep the
+  letter tile; the header says so.
+
+## 1.33.2 (2026-12-17)
+
+- **The strip's label uses only the kit's own tokens:** its corner is `--or-radius-badge` (1.33.0 named a token the kit doesn't have) and its
+  place (`--tip-x`, `--tip-y`) is declared on the tool link, so every var() components.css uses is defined (the network's kit-components test).
+
+## 1.33.1 (2026-12-17)
+
+- **An agent's page head says its state in words (components.css `.or-agent-head .or-agent-chip`):** a dot and sentence case
+  ("● Idle · 57 min"), as Studio's head has since 12-16, never mono capitals in a box. The boards' cards keep the mono chip.
+
+## 1.33.0 (2026-12-17)
+
+- **One tool strip for Studio and the network (openrig-shell.mjs, components.css):** on a wide screen the strip is icons only,
+  44px; each section's name shows beside its icon on hover or keyboard focus, placed by the shell so the strip's scroll never clips it. The
+  label is the link's child after its icon (a span), never its badge. `tool-labels` on `<openrig-shell>` keeps the 72px icon-over-label strip.
+  A phone's bottom bar is unchanged. Studio's own copy of this (studio.css, app.mjs) is removed.
+
 ## 1.32.1 (2026-12-21)
 
 - **An agent's full address makes a link (`crossing.mjs` `networkAgentHref`):** the agent it names may be its whole address,
   pod-seat@rig@location (and @ the network's id), up to 257 characters: a long name with its location went past the old 128 and gave no
   link. Anything longer still gives "".
-
-## 1.31.0 (2026-12-16)
-
-- Loading labels shrink inside their button, keeping the spinner visible and the button width steady.
-
-Each release has a version (VERSION) and a manifest of every file's sha256 (release.json). Consumers pin a version with `pin.mjs`, and
-their tests check that their copy equals the declared release.
 
 ## 1.32.0 (2026-12-16)
 
@@ -19,6 +161,13 @@ their tests check that their copy equals the declared release.
   Codex, Pi, Cursor, VS Code, Windsurf, Zed, Copilot, OpenCode, T3), Personal agents (Hermes, OpenClaw; new `PERSONAL`), Other computers (an
   OpenRig team on a computer this view doesn't reach; was "Elsewhere on the network") and Other agents (an app nobody recorded; was "On the
   internet"). `TWORDS` gains `personal`; the group order is chat, coding, personal, other computers, other agents.
+
+## 1.31.0 (2026-12-16)
+
+- Loading labels shrink inside their button, keeping the spinner visible and the button width steady.
+
+Each release has a version (VERSION) and a manifest of every file's sha256 (release.json). Consumers pin a version with `pin.mjs`, and
+their tests check that their copy equals the declared release.
 
 ## 1.30.0 (2026-12-16)
 
@@ -93,6 +242,7 @@ their tests check that their copy equals the declared release.
 ## 1.23.0 (2026-12-10)
 
 The network side and Studio match one design:
+
 - **The shell's sidebar foot stays on screen:** `.ors-side` and `.ors-tools` are `calc(100vh - header)` tall, not `100vh`, so the foot
   (Add a location) shows before the page scrolls, not one header height under the window's edge.
 - **A folded sidebar folds its foot too:** narrow with `narrow-menu` and the menu closed, `.ors-side-foot` is hidden with the list; before,
@@ -248,6 +398,7 @@ the self-hosted Studio follow it together.
 ## 1.14.2 (2026-12-04)
 
 One header on both sides:
+
 - **The account button stays round** when it's an `<or-menu>`'s summary (`.or-menu > summary.or-avatar`): the menu summary's rule
   outweighed `.or-avatar`, so the network's button was a 40px square while Studio's was round.
 - **Help in the shell's header** is the second ink and turns the accent on hover or focus (it turned ink).
@@ -260,6 +411,7 @@ One header on both sides:
 ## 1.14.0 (2026-12-04)
 
 Parts for Studio's Sign-ins page. Public pages are unchanged.
+
 - **A state in its colour** (`.or-status.ok`, `.wait`, `.bad`, `.off`): the word takes its dot's colour ('Signed in' / 'Signed out' at a
   card's right); the dot keeps the shape, so colour never carries it alone.
 - **A 36px logo tile** (`.or-logo.md`), between 28px and `.lg`'s 44px: a service's mark on a card.
@@ -274,6 +426,7 @@ Parts for Studio's Sign-ins page. Public pages are unchanged.
 ## 1.13.0 (2026-12-04)
 
 Parts for Studio's Apps page. Public pages are unchanged.
+
 - **A card that is a link** (`.or-card.link` with `.or-card-link`, `.or-card-thumb`, `.or-card-body`): the whole card one link, a picture
   band on top (88px; 56px in a narrow shell); other links or buttons in it stay their own targets.
 - **The search key** (`search-key.mjs`, `installSearchKey(root)`): "/" moves to the first search showing the key hint, unless the person
@@ -289,6 +442,7 @@ Parts for Studio's Apps page. Public pages are unchanged.
 ## 1.12.0 (2026-12-04)
 
 Parts for Studio's Needs you and Work pages. Public pages are unchanged.
+
 - **New items held back** (`.or-held` in `.or-heldbar`): "3 new · Show" over a list that doesn't move until it's pressed. Amber surface and
   ring, the control's corners (never a pill).
 - **A done row** (`.or-done-row`): Answered, one line each: a check, the ref, the title (cut with an ellipsis), who chose what, when.
@@ -307,6 +461,7 @@ Parts for Studio's Needs you and Work pages. Public pages are unchanged.
 ## 1.11.0 (2026-12-04)
 
 Three small parts for Studio's Files, People and Decisions pages. Public pages are unchanged.
+
 - **A document icon** (`document`, Lucide's file-text, vendored byte for byte from lucide-static 1.77.0): a file row that isn't a picture
   or a film.
 - **Chips that are links** (`a.or-chip`): the chip's look with no underline, a hover ring and the focus ring; a leading icon or app mark
@@ -317,6 +472,7 @@ Three small parts for Studio's Files, People and Decisions pages. Public pages a
 ## 1.10.0 (2026-12-04)
 
 The parts an agent's page needs, for Studio's agent page. Public pages are unchanged.
+
 - **A conversation** (`.or-thread`, `.or-msg`, `.or-day`, `.or-composer`): the agent's message is its "name · time" label
   (`.or-msg-by`) over plain text (`.or-msg-text`); yours is a bubble on the right (`.or-msg.me`); `.or-day` is a day's line; the composer
   puts the box and Send on one row under the thread. Tighter padding inside a narrow shell.
@@ -329,6 +485,7 @@ The parts an agent's page needs, for Studio's agent page. Public pages are uncha
 ## 1.9.1 (2026-12-04)
 
 The graph's small fixes, from its first two real pages (the network page and Studio):
+
 - **The legend's marks** are at a chip's size (12px). 1.9.0 sized a mark only inside an agent chip.
 - **The side column:** a location's count goes under its name, so a location with a note and 'Not reported' keeps its name readable in
   256px.
@@ -514,6 +671,7 @@ byte-identical (a test pins it), and every change below is in the app scope (`:w
 ## 1.1.0 (2026-11-22)
 
 Before the reference baseline:
+
 - A button label never wraps (`.or-btn`: `white-space: nowrap`); a narrow cell grows or scrolls instead.
 - Orange is for actions only: `.or-notice.confirm` takes the neutral line (red stays on its danger button), and `.or-notice.accent`
   now reads as the neutral notice (the class still works; the page no longer shows it).
@@ -524,6 +682,7 @@ Before the reference baseline:
 ## 1.0.0 (2026-11-21)
 
 The first versioned release: the kit as its consumers (openrig.ai, the Studio shell and the Studio Apps among them) ship it.
+
 - Tokens (tokens.css): colour, type, space, shape, focus. Dark only; system font stacks, no web fonts.
 - Components (components.css): fields, search, tables, status dots, chips, notices, menus, drawers, buttons (`.or-btn`: a dashed outline
   when disabled; busy keeps its look), the arrow link (`.or-arrow`), the in-text link (`.or-link`), cards, disclosures, logo tiles, page

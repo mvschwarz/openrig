@@ -107,12 +107,19 @@ node <this skill's folder>/scripts/digests.mjs draft front-page --out <absolute 
 The draft gathers today's journals, the posts no journal used, and what's waiting on people in Needs you. Again, these are your notes.
 Written by hand later in its day (a first edition, or a page asked for now), add `--through-now`: the page then covers from yesterday
 morning up to now, and its band says so. The daily reminder never adds it.
+A page always covers 24 hours that have ended. Run before this morning's 07:00 (a reminder that came late, after a restart or a machine
+that was off), the draft is for the page before it, whose 24 hours are complete, and says so (`early`); this morning's page is written at
+07:00, never earlier. A daily reminder that fires a moment before 07:00 waits for it (up to a minute and a half), then drafts this
+morning's whole page.
 `sinceLastPost` is the work each team finished after its last daily post, from the team's own records: write it as that team's stories,
 as you would a post's, each line linked down to the work. A team marked `noPost` writes no daily post (an Operator, a worker): its lines
 are its work in the whole band. Tell it the same way, so work nobody posted about still reaches the page.
 
 Read the draft's first answer before you write:
 - **`already`:** today's front page is already written. Write a correction only if something in it is wrong; it keeps the earlier version.
+  Before this morning's 07:00 it means the page before is written, and there's nothing to write now.
+- **`earlier`:** a page for this day was written before its 24 hours ended. Write the whole page now from the draft: it's filed as the
+  day's next version, and the Press shows it in place of the early one.
 - **`quiet`:** nothing happened since yesterday morning (no posts, journals, work finished since a team's last post or new waiting items in the band). Still write the page, the short
   quiet-day one: "A quiet day: nothing new since yesterday.", then, only if any wait, "2 decisions are waiting on you:" with each one's
   Needs you link (the draft's `needs`), then when work picks up, only when known. Mark that line `data-quiet`. A morning with no page reads
@@ -179,7 +186,7 @@ At most 12 stories and 30 briefs.
 - Something waiting on a person is a link to it in Needs you, in the words (for example "[the pricing decision](mention:2) waits on
   Dana"). Never write an action into the page itself ("click", "approve here").
 - **Links in a page you write** (a journal, the front page), the shapes Studio opens on a click:
-  - a Needs you item: `/needs?ref=ND-0042`;
+  - a Needs you item: `/needs?ref=ND-0042`, or for one with no ref yet, the link the draft's `needs` gives it (`/needs?open=…`);
   - a front page: `/home/<date>/front-page`;
   - a journal: `/home/<date>/journals/<workstream>`;
   - a post: `/home/<date>/posts/<id>`;
@@ -264,8 +271,9 @@ The skill uses Studio's own rules and folder setting, never a copy of them. It f
 2. `OPENRIG_STUDIO_UI_DIR` and `OPENRIG_STUDIO_UI_CONFIG`;
 3. the Studio UI host running on this machine.
 
-On a machine that runs more than one Studio, run `setup` with `--config <that Studio's studio-ui.json>`: every command its reminders
-give then carries the same `--config`, so they reach that Studio with nothing in the seat's environment.
+On a machine that runs more than one Studio, the one OpenRig itself runs is used when none is named. To reach another, run `setup` with
+`--config <that Studio's studio-ui.json>`: every command its reminders give then carries the same `--config`, so they reach that Studio
+with nothing in the seat's environment.
 
 If none is named and no Studio is running, the skill says Studio isn't running right now (it's most likely restarting after an update)
 and exits with code 75. Wait two minutes and run the same command again, up to three times. Only if it still isn't running, say so in

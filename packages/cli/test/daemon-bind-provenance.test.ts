@@ -110,6 +110,16 @@ describe("#5009 — file bind intent survives the injected routing environment",
       .toEqual({ explicit: fileHost !== undefined, host: fileHost });
   });
 
+  it("rig daemon startup records the file's host, as rig daemon start binds it, with OPENRIG_HOST set", async () => {
+    vi.stubEnv("OPENRIG_HOME", tmpDir);
+    vi.stubEnv("OPENRIG_BIND_HOST", "");
+    writeFileSync(configPath, JSON.stringify({ daemon: { host: "100.88.0.20" } }));
+    const { configStartOptions } = await import("../src/daemon-auto-start.js");
+    expect((await configStartOptions()).host).toBe("100.88.0.20");
+    const { currentStartupInstall } = await import("../src/commands/daemon.js");
+    expect((await currentStartupInstall()).env.find(([key]) => key === "OPENRIG_BIND_HOST")?.[1]).toBe("100.88.0.20");
+  });
+
   it("reads typed file values without substituting environment values or defaults", () => {
     writeFileSync(configPath, JSON.stringify({ daemon: { port: 0 }, transcripts: { enabled: false } }));
     vi.stubEnv("OPENRIG_PORT", "7555");

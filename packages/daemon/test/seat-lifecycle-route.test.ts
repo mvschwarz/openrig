@@ -33,6 +33,16 @@ describe("POST /api/seat/{set-model,stop,clean}/:seatRef", () => {
     return { rig, node, session, sessionName };
   }
 
+  it.each([true, false, "true"])("accepts scope cleanup only on explicit boolean true (%s)", async flag => {
+    const stop = vi.spyOn(SeatLifecycleService.prototype, "stopSeat").mockResolvedValue({ ok: false, code: "scope_stop_failed",
+      message: "Session stopped; scope failed", scopeStop: { state: "failed", unit: "openrig-seat-test-123.scope", message: "failed" } });
+    const res = await setup.app.request("/api/seat/stop/worker%40fixture", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reason: "test", stopScopes: flag }) });
+    expect(res.status).toBe(502);
+    expect(stop.mock.calls[0]?.[0].stopScopes).toBe(flag === true ? true : undefined);
+    expect(await res.json()).toMatchObject({ scopeStop: { state: "failed" } });
+  });
+
   function tmux() {
     const t = setup.tmuxAdapter as unknown as Record<string, ReturnType<typeof vi.fn>>;
     // Fix r1 (row 9baac99f): the service consumes the CLASSIFIED probeSession.
