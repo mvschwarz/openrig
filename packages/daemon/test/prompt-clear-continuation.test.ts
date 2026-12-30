@@ -185,12 +185,15 @@ describe("original wake continuation after prompt clearing", () => {
   // The seat's own report of a Claude dialog (older than the refusal, and never rewritten after a settings panel closes), with no
   // stored hook waiting on a person: the refused wake isn't held as blocked, so no alert is raised; nothing is recorded as cleared,
   // since nothing showed it clear.
-  it("a dialog only the seat's own report shows raises no alert and records no clear", async () => {
+  it("a dialog only the seat's own report shows raises no alert, records no clear, and the wake still retries", async () => {
     const f = await fixture("pending-failed", true, { activity: "idle-at-prompt", needsInput: { count: 1, reason: "dialog owns input" },
       needsInputEvidence: { rung: "self-report", observedAt: at(1).toISOString() }, changedAt: at(1).toISOString(),
       rungs: [{ rung: "self-report", sourceId: "fixture", trust: "authoritative", lastEvidenceAt: at(1).toISOString() }] });
     expect(f.alert).toBeUndefined();
     expect(repo.listTransitions(f.id).some(t => t.transitionNote?.includes("interactive prompt cleared"))).toBe(false);
+    // Left open with no alert and no clear, the refusal still doesn't hold the wake: it retries on the ladder's own cadence.
+    for (const second of [20, 60]) await f.tick(second);
+    expect(f.wakes).toEqual([{ via: "ladder", qitemId: f.id, second: 60 }]);
   });
 
   it("keeps the original retry count and last-attempt cadence after clear", async () => {
