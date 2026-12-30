@@ -143,7 +143,8 @@ export function pathsIn(text: string): Array<{ path: string; line: number }> {
   const lines = withoutFences(text).split("\n");
   // `)`, `}` and `$` before the slash: the rest of a shell expression ($(rig config get topology.root)/rigs/..., ${HOME}/x), not a path.
   // `@` before it: a Claude Code import, which the check judges as one (piece.imports).
-  const re = /(?<![\w:/.~$)}@-])(~\/|\/)(?:[\w.@+-]+\/?)+(?:#[\w-]+(?:\/[\w-]+)*)?/g;
+  // Namespaced skill names have a colon before a letter; a colon after an extension or before a slash/number separates references.
+  const re = /(?<![\w:/.~$)}@-])(~\/|\/)(?:(?:[\w.@+-]|(?<!\.[\w@+-]*):(?=[A-Za-z]))+\/?)+(?:#[\w-]+(?:\/[\w-]+)*)?/g;
   // A path the text tells the seat to create (or not to create) isn't one to read. Judged within the path's own sentence, which can
   // run onto the next line ("`~/PAUSE` pauses every agent ... don't create it"), never by a neighbouring sentence: "Make worktrees
   // here." on the next line doesn't make "Read ~/x/PLAN.md." a path to create, and "make sure you read" is a read.

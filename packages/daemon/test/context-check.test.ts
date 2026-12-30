@@ -49,6 +49,49 @@ describe("reading references in text", () => {
     const text = "Read /etc/team/a.md and ~/notes/b.md.\nRun /compact.\n```\ncat /etc/in/fence.md\n```\nWorktrees go in ~/work/wt/<name>.\nGET /api/rigs/x\n";
     expect(pathsIn(text).map((p) => [p.path, p.line])).toEqual([["/etc/team/a.md", 1], ["~/notes/b.md", 1]]);
   });
+  it("preserves colons in filenames while removing trailing line and column references", () => {
+    const text = [
+      "Read /home/me/skills/shared:orchestration-team/SKILL.md.",
+      "Read ~/skills/shared:orchestration-team/SKILL.md:48.",
+      "Read /home/me/notes:review.md.",
+      "Read /home/me/file.md:48 and /home/me/file.md:48:7.",
+      "Read /home/me/skills/shared:orchestration-team/SKILL.md:48#details.",
+    ].join("\n");
+    expect(pathsIn(text)).toEqual([
+      { path: "/home/me/skills/shared:orchestration-team/SKILL.md", line: 1 },
+      { path: "~/skills/shared:orchestration-team/SKILL.md", line: 2 },
+      { path: "/home/me/notes:review.md", line: 3 },
+      { path: "/home/me/file.md", line: 4 },
+      { path: "/home/me/file.md", line: 4 },
+      { path: "/home/me/skills/shared:orchestration-team/SKILL.md", line: 5 },
+    ]);
+  });
+  it("checks the full namespaced skill path on disk and reports only a genuinely missing file", () => {
+    const s = seat(({ home }) => `Read ${home}/skills/shared:orchestration-team/SKILL.md:48.\nRead ${home}/skills/shared:missing/SKILL.md.`);
+    write(path.join(s.home, "skills", "shared:orchestration-team", "SKILL.md"), "# Orchestration");
+    const findings = checkSeatContext(buildSeatContext(s.input), s.env()).findings
+      .filter((f) => f.kind === "path" && f.ref.startsWith(`${s.home}/skills/`));
+    expect(findings.map((f) => [f.severity, f.ref])).toEqual([
+      ["gap", `${s.home}/skills/shared:missing/SKILL.md`],
+    ]);
+  });
+  it.each([
+    ["Read /home/me/a.md:/home/me/b.md before you start.", "/home/me/a.md"],
+    ["export PATH=/usr/bin:/bin", "/usr/bin"],
+    ["Read /home/me/a.md:12-20", "/home/me/a.md"],
+    ["Mount /srv/data:/data:ro", "/srv/data"],
+    ["Run /home/me/test_x.py::test_one", "/home/me/test_x.py"],
+    ["See /home/me/check.ts:pathsIn", "/home/me/check.ts"],
+  ])("keeps colon-separated expressions from becoming a filename: %s", (text, expected) => {
+    expect(pathsIn(text)).toEqual([{ path: expected, line: 1 }]);
+  });
+  it("offers no destructive path repair for existing colon-separated files or a line range", () => {
+    const s = seat(({ home }) => `Read ${home}/a.md:${home}/b.md before you start.\nRead ${home}/a.md:12-20.`);
+    write(path.join(s.home, "a.md"), "a");
+    write(path.join(s.home, "b.md"), "b");
+    expect(checkSeatContext(buildSeatContext(s.input), s.env()).findings
+      .filter((f) => f.kind === "path" && f.ref.startsWith(`${s.home}/`))).toEqual([]);
+  });
   it("skips paths the text tells the seat to create, across a sentence that runs onto the next line", () => {
     expect(pathsIn("Make a key: ssh-keygen -f ~/keys/deploy\n`~/PAUSE` pauses every agent (all of\nthem): don't create it")).toEqual([]);
   });
