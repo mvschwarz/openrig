@@ -50,6 +50,95 @@ async function cli(f: ReturnType<typeof fixture>, args: string[] = [], type = "b
 }
 
 describe("craft refresh", () => {
+  it("keeps the live name absent when both replacement and restoration staging run out of space", () => {
+    const f = fixture(), s = selected(f), prior = fs.readFileSync(f.target), write = fs.writeFileSync;
+    vi.spyOn(fs, "writeFileSync").mockImplementation((...args: Parameters<typeof fs.writeFileSync>) => {
+      write(args[0], "Partial text"); throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+    });
+    expect(() => replaceCraft(s.preview, f.target, s.current, s.chosen)).toThrow(/both paths need inspection.*Original retained at.*no space left/);
+    expect(fs.existsSync(f.target)).toBe(false);
+    const remaining = fs.readdirSync(f.root);
+    expect(remaining).toHaveLength(1);
+    expect(fs.readFileSync(join(f.root, remaining[0]!))).toEqual(prior);
+  });
+
+  it("links the complete restoration copy into place and retains a separate original inode", () => {
+    const f = fixture(), s = selected(f), prior = fs.readFileSync(f.target), link = fs.linkSync;
+    fs.chmodSync(f.target, 0o640);
+    vi.spyOn(fs, "writeFileSync").mockImplementationOnce(() => { throw new Error("replacement staging failed"); });
+    const observations: Array<{ from: string; absent: boolean; bytes: Buffer }> = [];
+    vi.spyOn(fs, "linkSync").mockImplementation((from, to) => {
+      observations.push({ from: String(from), absent: !fs.existsSync(to), bytes: fs.readFileSync(from) });
+      link(from, to);
+    });
+    expect(() => replaceCraft(s.preview, f.target, s.current, s.chosen)).toThrow(/Original restored.*replacement staging failed/);
+    expect(observations).toEqual([{ from: expect.stringMatching(/\.restore\.tmp$/), absent: true, bytes: prior }]);
+    expect(fs.existsSync(observations[0]!.from)).toBe(false);
+    const backup = join(f.root, fs.readdirSync(f.root).find(name => name !== "CRAFT.md")!);
+    expect(fs.readFileSync(f.target)).toEqual(prior); expect(fs.readFileSync(backup)).toEqual(prior);
+    expect(fs.statSync(f.target).ino).not.toBe(fs.statSync(backup).ino);
+    expect(fs.statSync(f.target).nlink).toBe(1); expect(fs.statSync(backup).nlink).toBe(1);
+    if (process.platform !== "win32") expect(fs.statSync(f.target).mode & 0o777).toBe(0o640);
+  });
+
+  it("preserves a newer live name taken just before restoration publication", () => {
+    const f = fixture(), s = selected(f), prior = fs.readFileSync(f.target), link = fs.linkSync;
+    const write = fs.writeFileSync;
+    vi.spyOn(fs, "writeFileSync").mockImplementationOnce(() => { throw new Error("replacement staging failed"); });
+    vi.spyOn(fs, "linkSync").mockImplementation((from, to) => {
+      write(to, "Newer editor save\n"); link(from, to);
+    });
+    expect(() => replaceCraft(s.preview, f.target, s.current, s.chosen)).toThrow(/both paths need inspection.*Original retained at/);
+    expect(fs.readFileSync(f.target, "utf8")).toBe("Newer editor save\n");
+    const backup = join(f.root, fs.readdirSync(f.root).find(name => name !== "CRAFT.md")!);
+    expect(fs.readFileSync(backup)).toEqual(prior);
+  });
+
+  it("does not copy to the live name after a restoration link fails with EIO", () => {
+    const f = fixture(), s = selected(f), prior = fs.readFileSync(f.target);
+    vi.spyOn(fs, "writeFileSync").mockImplementationOnce(() => { throw new Error("replacement staging failed"); });
+    vi.spyOn(fs, "linkSync").mockImplementation(() => { throw Object.assign(new Error("link I/O failure"), { code: "EIO" }); });
+    expect(() => replaceCraft(s.preview, f.target, s.current, s.chosen)).toThrow(/both paths need inspection.*Original retained at/);
+    expect(fs.existsSync(f.target)).toBe(false);
+    const remaining = fs.readdirSync(f.root);
+    expect(remaining).toHaveLength(1); expect(fs.readFileSync(join(f.root, remaining[0]!))).toEqual(prior);
+  });
+
+  it("names a retained restoration temporary and its cleanup restores a usable preview", () => {
+    const f = fixture(), s = selected(f), prior = fs.readFileSync(f.target), unlink = fs.unlinkSync;
+    vi.spyOn(fs, "writeFileSync").mockImplementationOnce(() => { throw new Error("replacement staging failed"); });
+    let retained = "";
+    vi.spyOn(fs, "unlinkSync").mockImplementation(path => {
+      if (String(path).endsWith(".restore.tmp")) { retained = String(path); throw new Error("cleanup denied"); }
+      unlink(path);
+    });
+    let failure: unknown;
+    try { replaceCraft(s.preview, f.target, s.current, s.chosen); } catch (error) { failure = error; }
+    expect(retained).not.toBe("");
+    expect(String(failure)).toContain(`Staged craft text remains at ${retained}: cleanup denied`);
+    expect(String(failure)).toMatch(/Original restored.*Remove it before the next preview/);
+    expect(fs.readFileSync(f.target)).toEqual(prior); expect(fs.readFileSync(retained)).toEqual(prior);
+    expect(fs.statSync(f.target).nlink).toBe(2);
+    expect(() => previewCraft(f.spec, f.root, "example")).toThrow(/single-link/);
+    unlink(retained);
+    expect(previewCraft(f.spec, f.root, "example").files[0]?.current?.sha256).toBe(s.current);
+  });
+
+  it("leaves an unowned restoration temporary alone when exclusive creation refuses it", () => {
+    const f = fixture(), s = selected(f), prior = fs.readFileSync(f.target), open = fs.openSync, write = fs.writeFileSync;
+    vi.spyOn(fs, "writeFileSync").mockImplementationOnce(() => { throw new Error("replacement staging failed"); });
+    let occupied = "";
+    vi.spyOn(fs, "openSync").mockImplementation((...args: Parameters<typeof fs.openSync>) => {
+      if (!occupied && String(args[0]).endsWith(".restore.tmp")) { occupied = String(args[0]); write(occupied, "Other writer\n"); }
+      return open(...args);
+    });
+    expect(() => replaceCraft(s.preview, f.target, s.current, s.chosen)).toThrow(/both paths need inspection.*Original retained at/);
+    expect(occupied).not.toBe(""); expect(fs.readFileSync(occupied, "utf8")).toBe("Other writer\n");
+    expect(fs.existsSync(f.target)).toBe(false);
+    const backup = fs.readdirSync(f.root).find(name => !name.endsWith(".tmp"))!;
+    expect(fs.readFileSync(join(f.root, backup))).toEqual(prior);
+  });
+
   it.skipIf(process.platform !== "linux")("refuses a named pipe during restoration without reading it or overwriting files", () => {
     const f = fixture(), prior = fs.readFileSync(f.target), source = fs.readFileSync(f.source);
     const preserved = join(f.home, "preserved-original.md"), neighbour = join(f.root, "LEARNED.md");
@@ -159,7 +248,7 @@ describe("craft refresh", () => {
       const fd = open(...args); opened.set(fd, String(args[0])); return fd;
     });
     vi.spyOn(fs, "linkSync").mockImplementation((from, to) => {
-      link(from, to); if (from === backup && to === f.target) save();
+      link(from, to); if (to === f.target) save();
     });
     vi.spyOn(fs, "writeFileSync").mockImplementation((...args: Parameters<typeof fs.writeFileSync>) => {
       write(...args); if (typeof args[0] === "number" && opened.get(args[0]) === f.target) save();
@@ -174,7 +263,7 @@ describe("craft refresh", () => {
     const f = fixture(), s = selected(f), open = fs.openSync;
     let occupied = "";
     vi.spyOn(fs, "openSync").mockImplementation((...args: Parameters<typeof fs.openSync>) => {
-      if (String(args[0]).endsWith(".tmp")) {
+      if (!occupied && String(args[0]).endsWith(".tmp")) {
         occupied = String(args[0]); fs.writeFileSync(occupied, "Other writer\n");
       }
       return open(...args);

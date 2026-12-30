@@ -91,11 +91,12 @@ export function replaceCraft(preview: CraftPreview, selected: string, expectedCu
   if (current.sha256 === chosen.sha256) return { path: file.path, state: "same", backup: null };
   const owner = fs.lstatSync(file.path);
   if (process.getuid && owner.uid !== process.getuid()) throw new Error("The craft file belongs to another user; nothing changed.");
-  const backup = buildBackupPath(file.path, path => fs.lstatSync(path, { throwIfNoEntry: false }) !== undefined) + `.${randomUUID()}`, temporary = `${backup}.tmp`;
+  const backup = buildBackupPath(file.path, path => fs.lstatSync(path, { throwIfNoEntry: false }) !== undefined) + `.${randomUUID()}`, temporary = `${backup}.tmp`, restoration = `${backup}.restore.tmp`;
   const recovery = `Original retained at ${backup}; target: ${file.path}. To restore, preserve any newer target, then move the original back.`;
-  let moved = false, staged = false, warning = "", failure: unknown, outcome = "Cannot move the craft file; nothing changed";
+  const staged = new Set<string>();
+  let moved = false, warning = "", failure: unknown, outcome = "Cannot move the craft file; nothing changed";
   const write = (to: string, data: string | Buffer, metadata: fs.Stats) => {
-    const fd = fs.openSync(to, "wx", 0o600); if (to === temporary) staged = true;
+    const fd = fs.openSync(to, "wx", 0o600); if (to === temporary || to === restoration) staged.add(to);
     let error: unknown;
     try { fs.writeFileSync(fd, data); if (process.getuid) fs.fchownSync(fd, metadata.uid, metadata.gid); fs.fchmodSync(fd, metadata.mode & 0o777); }
     catch (caught) { error = caught; }
@@ -104,11 +105,15 @@ export function replaceCraft(preview: CraftPreview, selected: string, expectedCu
   };
   const publish = (from: string, to: string, restore = false) => {
     if (fs.lstatSync(from).isSymbolicLink()) { fs.symlinkSync(fs.readlinkSync(from), to); return true; }
-    if (!restore) try { fs.linkSync(from, to); return true; }
+    if (!fs.lstatSync(from).isFile()) throw new Error(`Craft publication requires an ordinary file: ${from}`);
+    if (restore) {
+      write(restoration, fs.readFileSync(from), fs.lstatSync(from));
+      from = restoration;
+    }
+    try { fs.linkSync(from, to); return true; }
     catch (error) {
       if (!["ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
     }
-    if (!fs.lstatSync(from).isFile()) throw new Error(`Craft publication requires an ordinary file: ${from}`);
     write(to, fs.readFileSync(from), fs.lstatSync(from)); return false;
   };
   try {
@@ -131,8 +136,8 @@ export function replaceCraft(preview: CraftPreview, selected: string, expectedCu
       catch { /* Both paths remain for inspection. */ }
     }
   }
-  if (staged) try { fs.unlinkSync(temporary); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") warning = ` Staged craft text remains at ${temporary}: ${(error as Error).message}. Remove it before the next preview.`; }
+  for (const path of staged) try { fs.unlinkSync(path); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") warning += ` Staged craft text remains at ${path}: ${(error as Error).message}. Remove it before the next preview.`; }
   if (failure) throw new Error(`${outcome}. ${failure instanceof Error ? failure.message : String(failure)}${warning}`);
   return { path: file.path, state: "replaced", backup, recovery: recovery + warning };
 }
