@@ -93,6 +93,8 @@ export interface RiggedConfig {
   };
   // Preview Terminal v0 (PL-018) — UI-side preferences for the live
   // terminal preview pane.
+  /** Studio's daily Press reminders; the daemon reads it at every Studio start. */
+  press: { enabled: boolean };
   ui: {
     /** Serve the web UI and its terminal WebSocket. Off by default; the daemon reads it at start. */
     enabled: boolean;
@@ -190,6 +192,8 @@ export interface RiggedConfig {
     historyLimit: number;
     fixedGeometry: boolean;
     inheritTmuxEnvironment: boolean;
+    /** macOS `--window` launcher app: unset keeps automatic detection; ghostty, terminal, or iterm2 wins over it. */
+    macosApp: "" | "ghostty" | "terminal" | "iterm2";
   };
   // Slice 15 (OPR.0.7.0.15) — the ONE switch for compact command-output
   // defaults (default off: today's output). Read by the CLI only; the daemon
@@ -332,6 +336,7 @@ const DEFAULTS = {
   files: { allowlist: "", studioSocket: "" },
   progress: { scanRoots: "" },
   studio: { environmentFile: "" },
+  press: { enabled: true },
   ui: {
     enabled: true,
     topologyRemoteSeats: false,
@@ -412,6 +417,7 @@ const DEFAULTS = {
     historyLimit: 10000,
     fixedGeometry: false,
     inheritTmuxEnvironment: false,
+    macosApp: "",
   },
   // Slice 15 — compact command-output defaults OFF until the switch is on.
   output: {
@@ -559,6 +565,8 @@ export const VALID_KEYS = [
   "ui.preview.default_lines",
   "ui.timezone",
   "ui.enabled",
+  // Studio's daily Press reminders; false stops the ones Studio registered. Read at every Studio start.
+  "press.enabled",
   // The managed Studio's environment file: a door (a server hooks module) in front of it and its settings, read and checked at every
   // Studio start; one that fails a check keeps Studio off with the reason. Default unset: the local owner's Studio.
   "studio.environment_file",
@@ -617,6 +625,8 @@ export const VALID_KEYS = [
   "terminal.history_limit",
   "terminal.fixed_geometry",
   "terminal.inherit_tmux_environment",
+  // macOS window launcher app choice; CLI-read, twin of the daemon key (#5642).
+  "terminal.macos_app",
   // Slice 15 — compact command-output defaults; lockstep with the daemon twin.
   "output.compact",
   "output.whoami_peers",
@@ -735,6 +745,7 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "ui.preview.max_pins": { primary: "OPENRIG_UI_PREVIEW_MAX_PINS" },
   "ui.timezone": { primary: "OPENRIG_UI_TIMEZONE" },
   "ui.enabled": { primary: "OPENRIG_UI_ENABLED" },
+  "press.enabled": { primary: "OPENRIG_PRESS_ENABLED" },
   "studio.environment_file": { primary: "OPENRIG_STUDIO_ENVIRONMENT_FILE" },
   "ui.topology_remote_seats": { primary: "OPENRIG_UI_TOPOLOGY_REMOTE_SEATS" },
   "ui.terminal.max_live_terminals": { primary: "OPENRIG_UI_TERMINAL_MAX_LIVE_TERMINALS" },
@@ -783,6 +794,7 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "terminal.history_limit": { primary: "OPENRIG_TERMINAL_HISTORY_LIMIT" },
   "terminal.fixed_geometry": { primary: "OPENRIG_TERMINAL_FIXED_GEOMETRY" },
   "terminal.inherit_tmux_environment": { primary: "OPENRIG_TERMINAL_INHERIT_TMUX_ENVIRONMENT" },
+  "terminal.macos_app": { primary: "OPENRIG_TERMINAL_MACOS_APP" },
   "output.compact": { primary: "OPENRIG_OUTPUT_COMPACT" },
   "output.whoami_peers": { primary: "OPENRIG_OUTPUT_WHOAMI_PEERS" },
   "output.rebuild_recaps": { primary: "OPENRIG_OUTPUT_REBUILD_RECAPS" },
@@ -876,6 +888,7 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "ui.preview.max_pins": ["ui", "preview", "maxPins"],
   "ui.timezone": ["ui", "timezone"],
   "ui.enabled": ["ui", "enabled"],
+  "press.enabled": ["press", "enabled"],
   "studio.environment_file": ["studio", "environmentFile"],
   "ui.topology_remote_seats": ["ui", "topologyRemoteSeats"],
   "ui.terminal.max_live_terminals": ["ui", "terminal", "maxLiveTerminals"],
@@ -919,6 +932,7 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "terminal.history_limit": ["terminal", "historyLimit"],
   "terminal.fixed_geometry": ["terminal", "fixedGeometry"],
   "terminal.inherit_tmux_environment": ["terminal", "inheritTmuxEnvironment"],
+  "terminal.macos_app": ["terminal", "macosApp"],
   "output.compact": ["output", "compact"],
   "output.whoami_peers": ["output", "whoamiPeers"],
   "output.rebuild_recaps": ["output", "rebuildRecaps"],
@@ -1245,6 +1259,12 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
   "terminal.tmux_server": (raw) => {
     if (raw !== "inherit" && raw !== "isolated") {
       throw new Error(`Invalid value for terminal.tmux_server: must be "inherit" or "isolated", got "${raw}"`);
+    }
+  },
+  "terminal.macos_app": (raw, value) => {
+    // Check the typed value: a hand-edited ["iterm2"] stringifies to a valid raw.
+    if (typeof value !== "string" || (value !== "" && value !== "ghostty" && value !== "terminal" && value !== "iterm2")) {
+      throw new Error(`Invalid value for terminal.macos_app: must be "", "ghostty", "terminal", or "iterm2", got "${raw}"`);
     }
   },
   "daemon.db_conflict": (raw) => {
@@ -1687,6 +1707,7 @@ export class ConfigStore {
       progress: {
         scanRoots: v("progress.scan_roots") as string,
       },
+      press: { enabled: v("press.enabled") as boolean },
       ui: {
         enabled: v("ui.enabled") as boolean,
         topologyRemoteSeats: v("ui.topology_remote_seats") as boolean,
@@ -1762,6 +1783,7 @@ export class ConfigStore {
         historyLimit: v("terminal.history_limit") as number,
         fixedGeometry: v("terminal.fixed_geometry") as boolean,
         inheritTmuxEnvironment: v("terminal.inherit_tmux_environment") as boolean,
+        macosApp: v("terminal.macos_app") as "" | "ghostty" | "terminal" | "iterm2",
       },
       output: {
         compact: v("output.compact") as boolean,

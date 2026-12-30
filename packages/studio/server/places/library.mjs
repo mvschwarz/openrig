@@ -24,14 +24,21 @@ const CODEX_LAYOUT = /^\d{4}\/\d{2}\/\d{2}\/rollout-[^/]+\.jsonl$/;
 
 // ---- The person's and Claude's words in a session record (the Operator's intake rules, kept the same) ----
 const OPENRIG_SEAT = /OpenRig session identity:|OpenRig-generated identity context|^# Seat rebuild handover/m;
+const MACHINE_TAG = /^<(command-name|command-message|local-command-stdout|local-command-caveat|system-reminder|pasted_content|task-notification)\b/;
+/** A message's text blocks from the first that doesn't start with a machine tag: the Claude desktop app puts a <system-reminder> block
+ *  ahead of the person's words. null when every block starts with one. @param {any[]} blocks */
+const afterTagged = (blocks) => {
+  const from = blocks.findIndex((x) => !MACHINE_TAG.test(String(x.text ?? "").trim()));
+  return from < 0 ? null : blocks.slice(from).map((x) => x.text).join("\n");
+};
 /** The person's own text in a user record: not a tool result, meta, a command or OpenRig's delivery. @param {any} rec */
 export function humanText(rec) {
   if (rec?.type !== "user" || rec.isSidechain === true || rec.isMeta === true) return null;
   const c = rec.message?.content;
-  const text = typeof c === "string" ? c : Array.isArray(c) && c.every((x) => x?.type === "text") ? c.map((x) => x.text).join("\n") : null;
+  const text = typeof c === "string" ? c : Array.isArray(c) && c.every((x) => x?.type === "text") ? afterTagged(c) : null;
   if (!text || !text.trim()) return null;
   const t = text.trim();
-  if (/^<(command-name|command-message|local-command-stdout|local-command-caveat|system-reminder|pasted_content|task-notification)\b/.test(t)) return null;
+  if (MACHINE_TAG.test(t)) return null;
   if (/^From: \S+\nTo: /.test(t) || /^\[OpenRig /.test(t) || OPENRIG_SEAT.test(t)) return null;
   return t;
 }
