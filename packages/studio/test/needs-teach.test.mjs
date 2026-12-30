@@ -78,6 +78,14 @@ test("a press that didn't go through says why and keeps its buttons to try again
   assert.match(toHtml(notesChangeRow(i, undo, null)), /That wasn't undone\. <button[^>]*data-notes-undo=/);
   undo.set(`notes-undo:${i.id}`, { ok: true });
   assert.doesNotMatch(toHtml(notesChangeRow(i, undo, null)), /data-notes-undo=/);
+  // An Undo under way is the view's, not the button's: a page entered again while it's out draws Undo waiting, and a second press is
+  // ignored until the first is answered.
+  undo.set(`notes-undo:${i.id}`, { busy: true });
+  const waiting = toHtml(notesChangeRow(i, undo, null));
+  assert.match(waiting, /<button[^>]*data-notes-undo="[^"]*"[^>]*disabled/);
+  assert.doesNotMatch(waiting, /undefined/, "no words before the button while it waits");
+  const src = fs.readFileSync(new URL("../web/places/needs/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /if \(ds\.notesUndo\) \{ if \(notes\.get\(`notes-undo:\$\{ds\.notesUndo\}`\)\?\.busy\) return; notes\.set\(`notes-undo:\$\{ds\.notesUndo\}`, \{ busy: true \}\);/);
 });
 
 // A conversation's card, both buttons while one press is out, and a press answered after leaving the page.

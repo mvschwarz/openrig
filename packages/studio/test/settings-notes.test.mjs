@@ -242,6 +242,28 @@ test("a save refused because the notes changed shows the newer notes, and the ne
   assert.deepEqual(posts[1], { person: "maya", text: "- My own words\n", expect: "zzz999" }, "saved over the newer version on purpose, from it");
 });
 
+test("a save that went through whose read-back fails says both: saved, and that the notes couldn't be read again", async () => {
+  const { fakeEl } = await import("./browser/tpl-string.mjs");
+  const { bringMain } = await import("../web/places/settings/notes.mjs");
+  let reads = 0;
+  const ctx = { href: () => "/settings/notes", api: async (/** @type {string} */ _u, /** @type {any} */ o) => {
+    if (o?.method === "POST") return { ok: true, changed: true, revision: "new000", told: null };
+    reads++; return reads === 1 ? page() : { ok: false, why: "Studio couldn't read the notes." };
+  } };
+  let onClick = /** @type {any} */ (null);
+  const el = fakeEl({}); const make = el.ownerDocument.createElement;
+  el.ownerDocument.createElement = () => { const r = make(); r.addEventListener = (/** @type {string} */ t, /** @type {any} */ fn) => { if (t === "click") onClick = fn; };
+    r.querySelector = (/** @type {string} */ s) => s === "[data-bring-text]" ? { value: "- My own words\n", focus() {} } : null; return r; };
+  await bringMain(el, { notes: true }, ctx, new AbortController().signal);
+  const press = async (/** @type {string} */ key) => { onClick({ target: { closest: () => ({ dataset: { [key]: "" } }) } }); await new Promise((ok) => setTimeout(ok, 20)); };
+  await press("bringEdit");
+  await press("bringSave");
+  const h = el.innerHTML.replace(/&#39;/g, "'");
+  assert.match(h, /data-bring-said>[^<]*Saved/, "the save is still said");
+  assert.ok(h.includes(BRING_WORDS.readBackFailed), "and that the notes couldn't be read back");
+  assert.doesNotMatch(h, /role="alert">Studio couldn't read the notes/, "the read error doesn't replace the page");
+});
+
 test("writes off: the reason under the notes says changing notes is turned off, never that Studio doesn't know who you are", async () => {
   const r = await run("GET", "/notes", { writes: false });
   assert.equal(r.body.writesOff, true); assert.equal(r.body.canEdit, false);

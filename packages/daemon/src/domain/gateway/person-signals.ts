@@ -104,6 +104,10 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
     UNION SELECT actor_session AS who FROM queue_transitions WHERE qitem_id = ? AND transition_note LIKE 'human-answer-recorded:%'
     UNION SELECT actor_session AS who FROM queue_transitions WHERE qitem_id = ? AND owner_notification_kind = 'human-decision-resolved'`);
   const ANSWER_NOTE = "human-answer-recorded: ";
+  // The card's last answer, by whoever gave it: a typed reply with no record of its own question (a Slack reply that closes the card) is
+  // that answerer's words, so it's the person's only when they answered last.
+  const lastAnswerer = db.prepare(`SELECT who FROM (SELECT actor_session AS who, acted_at AS ts FROM mission_control_actions WHERE qitem_id = ? AND action_verb IN ('answer', 'approve', 'deny', 'resolve')
+    UNION ALL SELECT actor_session AS who, ts FROM queue_transitions WHERE qitem_id = ? AND owner_notification_kind = 'human-decision-resolved') WHERE who IS NOT NULL ORDER BY ts DESC LIMIT 1`);
   const answerNotes = db.prepare(`SELECT actor_session AS who, transition_note AS note FROM queue_transitions WHERE qitem_id = ? AND transition_note LIKE 'human-answer-recorded:%'
     ORDER BY transition_id`);
   const closingOf = db.prepare(`SELECT ts, state, closure_target, actor_session FROM queue_transitions
@@ -140,8 +144,11 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
       const q = parse<{ questionId?: unknown }>(t.note.slice(ANSWER_NOTE.length), {})?.questionId;
       if (typeof q === "string" && typeof t.who === "string") answeredBy.set(q, t.who);
     }
+    const lastBy = (lastAnswerer.get(id, id) as { who: string | null } | undefined)?.who ?? null;
     for (const [qid, v] of Object.entries(answers ?? {})) {
       if (answeredBy.has(qid) && answeredBy.get(qid) !== address) continue;
+      // Typed words no record ties to their question are the card's last answerer's (none recorded at all: an old card, still the person's).
+      if (!answeredBy.has(qid) && v && typeof v === "object" && lastBy && lastBy !== address) continue;
       if (typeof v === "string") {
         const label = questions.find((q) => q.id === qid)?.options?.find((o) => o.id === v)?.label;
         choices.push(label ?? v);

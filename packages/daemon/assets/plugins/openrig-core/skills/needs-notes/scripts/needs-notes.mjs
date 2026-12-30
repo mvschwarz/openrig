@@ -46,11 +46,13 @@ const lastLook = (notes) => [notes?.last?.at, notes?.observedAt].map((t) => (typ
 
 /** Whether a distill is due: DUE_SIGNALS or more new signals, or a week since the notes were last looked at (since the oldest card,
  *  before the first distill) with at least one, or any left of a read cut at its limit (the notes keep its card cursor, observedAfter,
- *  until a distill saves the rest). */
+ *  until a distill saves the rest), or a read cut at its limit now with none in what it holds (the cards past the cut aren't read yet). */
 export function isDue(read, notes, now = Date.now()) {
   const n = signalCount(read);
   if (n >= DUE_SIGNALS) return { due: true, signals: n, why: `${n} new signals` };
-  if (n === 0) return { due: false, signals: 0, why: "nothing new" };
+  // A read cut at its limit holds the oldest cards: with no signal among them, the newer ones past the cut are still unread, so it's due
+  // (a distill that keeps the notes as they are moves the read on past the cut), never "nothing new".
+  if (n === 0) return read?.truncated ? { due: true, signals: 0, why: "no signals in the cards read so far, and more past the read's limit" } : { due: false, signals: 0, why: "nothing new" };
   if (typeof notes?.observedAfter === "string" && notes.observedAfter) return { due: true, signals: n, why: `${n} new signal${n === 1 ? "" : "s"}, the rest of a read cut at its limit` };
   const last = lastLook(notes);
   const oldest = Math.min(...(read.cards ?? []).map((c) => Date.parse(c.createdAt)).filter(Number.isFinite));

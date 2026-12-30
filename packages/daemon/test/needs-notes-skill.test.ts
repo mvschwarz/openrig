@@ -53,6 +53,13 @@ describe("needs-notes: who's due", () => {
     expect(isDue(read([card({ answer: { words: "ok" }, createdAt: "2026-12-10T00:00:00.000Z" })]), { last: null }, NOW)).toMatchObject({ due: true });
     expect(isDue(read([]), { last: { at: "2026-01-01T00:00:00.000Z" } }, NOW)).toMatchObject({ due: false, why: "nothing new" });
   });
+
+  // A read cut at its limit holds the oldest cards: none of them counting says nothing of the cards past the cut, so it isn't "nothing new".
+  it("a read cut at its limit with no signal in what it holds is due, to read on past the cut", () => {
+    const cut = { ...read(Array.from({ length: 3 }, () => card({}))), truncated: true };
+    expect(isDue(cut, { last: { at: "2026-12-26T00:00:00.000Z" } }, NOW)).toMatchObject({ due: true, signals: 0, why: expect.stringMatching(/limit/) });
+    expect(isDue({ ...cut, truncated: false }, { last: { at: "2026-12-26T00:00:00.000Z" } }, NOW)).toMatchObject({ due: false, why: "nothing new" });
+  });
 });
 
 describe("needs-notes: gather", () => {

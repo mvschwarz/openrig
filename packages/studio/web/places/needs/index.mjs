@@ -404,7 +404,7 @@ export const NOTES_CHANGE_WORDS = { undo: "Undo it", see: "See what I bring you"
  *  @param {any} i @param {Map<string, any>} notes @param {any} ctx */
 export const notesChangeRow = (i, notes, ctx) => {
   const k = keyOf(i), said = notes.get(`notes-undo:${k}`), href = ctx?.href ? ctx.href({ settings: { notes: true } }) : "/settings/notes";
-  return html`<p class="muted nd-notes-change" data-notes-change=${k}>${said?.ok ? html`${NOTES_CHANGE_WORDS.undone} ` : html`${said ? html`${said.why} ` : nothing}<button class="btn ghost sm" type="button" data-notes-undo=${k} data-person=${i.notesChange.person} data-of=${i.notesChange.revision}>${NOTES_CHANGE_WORDS.undo}</button> `}<a class="or-link" href=${href}>${NOTES_CHANGE_WORDS.see}</a></p>`;
+  return html`<p class="muted nd-notes-change" data-notes-change=${k}>${said?.ok ? html`${NOTES_CHANGE_WORDS.undone} ` : html`${said?.why ? html`${said.why} ` : nothing}<button class="btn ghost sm" type="button" data-notes-undo=${k} data-person=${i.notesChange.person} data-of=${i.notesChange.revision} ?disabled=${!!said?.busy}>${NOTES_CHANGE_WORDS.undo}</button> `}<a class="or-link" href=${href}>${NOTES_CHANGE_WORDS.see}</a></p>`;
 };
 /** The pair shows on a card addressed to the person themselves, on this machine, where they can act; never on a link request, never on
  *  a context repair OpenRig's context check asks about (its asks don't come from the notes, so "fewer like this" would change nothing),
@@ -2013,7 +2013,9 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // A recovery card's Dismiss: for everyone, until its cause changes. A refusal means the card has gone already; the read shows it.
       if (ds.dismissRecovery) { t.disabled = true; await writeApi("/api/places/needs/recovery-dismiss", { method: "POST", body: { id: ds.dismissRecovery } }); fresh(); ctx.refreshSidebar?.()?.catch?.(() => {}); ctx.go(location.pathname + location.search, { replace: true }); return; }
       // Undo an agent's change to the person's notes, from its update: What I bring you's own undo, by the revision the update names.
-      if (ds.notesUndo) { t.disabled = true; const res = await writeApi("/api/places/settings/notes/undo", { method: "POST", body: { person: ds.person, of: ds.of } }); t.disabled = false; notes.set(`notes-undo:${ds.notesUndo}`, res.ok === false ? { ok: false, why: res.why ?? "That wasn't undone." } : { ok: true }); drawLive(); return; }
+      // One Undo at a time, kept in the view's state (as the Fewer/More pair is), not on the button: a page entered again while it's out
+      // draws it waiting, and a second press waits for the first.
+      if (ds.notesUndo) { if (notes.get(`notes-undo:${ds.notesUndo}`)?.busy) return; notes.set(`notes-undo:${ds.notesUndo}`, { busy: true }); drawLive(); const res = await writeApi("/api/places/settings/notes/undo", { method: "POST", body: { person: ds.person, of: ds.of } }); notes.set(`notes-undo:${ds.notesUndo}`, res.ok === false ? { ok: false, why: res.why ?? "That wasn't undone." } : { ok: true }); drawLive(); return; }
       // Fewer or More like this: one signal for the person's notes. The card stays as it is; the pair becomes the line saying it was noted.
       // One press at a time for the pair: both wait (busy) until it's answered, then the row says what came of it, or offers both again.
       // Answered after the person left the page, it's kept and drawn only on Needs you's page open now for the same view (drawLive): the

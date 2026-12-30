@@ -31,6 +31,7 @@ export const BRING_WORDS = Object.freeze({
   edit: "Edit", save: "Save", cancel: "Cancel", saving: "Saving…", saved: "Saved.",
   earlier: "Earlier versions", show: "Show", hide: "Hide",
   others: "Other people's notes", failed: "That didn't go through. Try again.",
+  readBackFailed: "Studio couldn't read the notes again to show them: reload the page to see them.",
   // A save refused because the notes changed while you wrote: the newer version, and a choice before saving again.
   newer: "The notes now (changed since you started):", fromNewer: "Start again from these", keepMine: "Save my words over them",
 });
@@ -114,7 +115,12 @@ export async function bringMain(el, route, ctx, signal) {
     const r = await Promise.resolve(ctx.api(path, { method: "POST", body })).catch(() => null);
     if (signal.aborted) return;
     const name = String(d?.person?.name ?? "");
-    if (r?.ok) { closed(); st.said = { text: doneWords(r, name, done) }; d = await loadWho(); if (signal.aborted) return; }
+    // A change that went through stays said even when its read-back fails: the page keeps what it showed and says both.
+    if (r?.ok) {
+      closed(); const after = await loadWho(); if (signal.aborted) return;
+      if (after?.ok) { d = after; st.said = { text: doneWords(r, name, done) }; }
+      else st.said = { text: `${doneWords(r, name, done)} ${BRING_WORDS.readBackFailed}` };
+    }
     else {
       const again = await loadWho(); if (signal.aborted) return; if (again?.ok) d = again;
       // A save Core never answered whose exact words are now the notes (Core keeps the text as sent): it went through. On someone else's

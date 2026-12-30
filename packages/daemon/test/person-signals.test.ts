@@ -217,6 +217,25 @@ describe("a person's signals", () => {
     expect(read.cards.find((x) => x.title === "Two calls")?.answer).toEqual({ choices: ["Merge it"] });
   });
 
+  it("a typed close by someone else after the person's own answer doesn't put their words in the person's answer", async () => {
+    const f = fixture();
+    const two = (title: string) => f.repo.create({ sourceSession: ASKER, destinationSession: PERSON, body: "b", summary: title, humanIntent: "decision", evidenceRef: "/fixture",
+      humanQuestions: [questions[0]!, { id: "q2", question: "Ship it?", options: [{ id: "go", label: "Ship it" }, { id: "wait", label: "Not yet" }] }], nudge: false }).then((x) => x.qitemId);
+    const card = await two("Answered, then closed by Rosa");
+    await f.contract.act({ verb: "answer", qitemId: card, actorSession: PERSON, questionId: "q1", optionId: "yes" });
+    expect(f.repo.resolveDirectHumanReply({ qitemId: card, actorSession: "rosa@external", decision: "Rosa says hold it", primaryUser: true })).toBe(true);
+    const mine = await two("Answered, then closed by Maya");
+    await f.contract.act({ verb: "answer", qitemId: mine, actorSession: PERSON, questionId: "q1", optionId: "yes" });
+    expect(f.repo.resolveDirectHumanReply({ qitemId: mine, actorSession: PERSON, decision: "And ship it Monday" })).toBe(true);
+    const read = personSignals(f.db, "maya", { since: "2026-01-01T00:00:00.000Z", now: f.now });
+    if (!read.ok) throw new Error(read.error);
+    const theirs = read.cards.find((x) => x.title === "Answered, then closed by Rosa");
+    expect(JSON.stringify(theirs?.answer ?? {})).not.toContain("Rosa says hold it");
+    expect(theirs?.answer?.choices).toEqual(["Merge it"]);
+    const own = read.cards.find((x) => x.title === "Answered, then closed by Maya");
+    expect(own?.answer).toEqual({ choices: ["Merge it"], words: "And ship it Monday" });
+  });
+
   it("an answer to an ask with no questions keeps the person's words", async () => {
     const f = fixture();
     const plain = (await f.repo.create({ sourceSession: ASKER, destinationSession: PERSON, body: "b", summary: "When should we ship?", humanIntent: "decision",

@@ -158,6 +158,11 @@ describe("person notes", () => {
     writePersonNotes("maya", { text: long, by: "operator-agent@kernel", kind: "distill", reason: "r", observed: "2099-01-01T00:00:00.000Z" }, home);
     const n = readPersonNotes("maya", home);
     expect(n.ok && n.observedThrough).toBe(n.ok && n.observedAt);
+    // A five-digit year is a later time too, though its text ("+020000-…") sorts before "2026-…": compared as times, it stops at the save.
+    writePersonNotes("maya", { text: long, by: "operator-agent@kernel", kind: "distill", reason: "r", observed: "+020000-01-01T00:00:00.000Z", observedAfter: "q-1" }, home);
+    const far = readPersonNotes("maya", home);
+    expect(far.ok && far.observedThrough).toBe(far.ok && far.observedAt);
+    expect(far.ok && far.observedAfter).toBeFalsy();
     expect(readFileSync(personNotesPaths("maya", home).archive, "utf8")).toContain("12-27: noted");
     expect(writePersonNotes("maya", { text: long + "- more\n", by: "operator-agent@kernel", kind: "distill", reason: "r" }, home)).toMatchObject({ ok: false, code: "too_long" });
   });
