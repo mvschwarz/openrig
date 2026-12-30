@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { LegacyRigSpecSchema, RigSpecSchema } from "../src/domain/rigspec-schema.js";
 import { ClaudeCodeAdapter, type ClaudeAdapterFsOps } from "../src/adapters/claude-code-adapter.js";
+import { compileRoleMcp, type RoleMcpReader } from "../src/domain/role-mcp.js";
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { operationalLaunchArgs } from "../src/adapters/kernel-authority.js";
@@ -196,11 +197,11 @@ describe("what a launch sends and records for denied MCP servers", () => {
   const keptStart = "has a deniedMcpServers that OpenRig didn't send";
   const keptWarning = "The running Claude's --settings has a deniedMcpServers that OpenRig didn't send, and this seat has no saved claude_denied_mcp_servers, so the relaunch kept it. To replace it, run `rig seat set-permissions seat --denied-mcp-servers <names...> --reason \"<why>\"`.";
   type Launched = { ok: boolean; warnings?: string[]; appliedLaunch?: { claudeDeniedMcpServers?: unknown; claudeAutoMode?: unknown } };
-  type Input = { list?: unknown; captured?: string[]; recorded?: unknown; managed: boolean };
+  type Input = { list?: unknown; captured?: string[]; recorded?: unknown; managed: boolean; roleMcp?: RoleMcpReader };
 
   const launch = async (input: Input) => {
     const command = vi.fn((_args: string[]) => "private-launch"), terminal = tmux();
-    const adapter = new ClaudeCodeAdapter({ tmux: terminal, fsOps: files, sleep: async () => {},
+    const adapter = new ClaudeCodeAdapter({ tmux: terminal, fsOps: files, sleep: async () => {}, roleMcp: input.roleMcp,
       ...(input.managed ? { claudeManagedLaunch: { prepare: async () => ({ command, assertCurrent: () => {}, warnings: [] }) } as never } : {}) });
     const result = await adapter.launchHarness({ ...binding, ...(input.managed ? { permissionMode: "auto" } : {}), claudeDeniedMcpServers: input.list,
       ...(input.captured ? { claudeExecutable: "/native/claude", claudeLaunch: { args: input.captured, configDir: null, warnings: [], appliedDeniedMcpServers: input.recorded } } : {}) } as never,
@@ -209,7 +210,7 @@ describe("what a launch sends and records for denied MCP servers", () => {
   };
   const resume = async (input: Input) => {
     const command = vi.fn((_args: string[]) => "private-launch"), terminal = tmux();
-    const adapter = new ClaudeResumeAdapter(terminal, { pollMs: 0, maxWaitMs: 0, sleep: async () => {},
+    const adapter = new ClaudeResumeAdapter(terminal, { pollMs: 0, maxWaitMs: 0, sleep: async () => {}, roleMcp: input.roleMcp,
       ...(input.managed ? { claudeManagedLaunch: { prepare: async () => ({ command, assertCurrent: () => {}, warnings: [] }) } as never } : {}) });
     const args: Parameters<ClaudeResumeAdapter["resume"]> = ["seat", "claude_id", "same", "/project"];
     if (input.managed) { args[6] = "auto"; args[7] = "n1"; }
@@ -336,6 +337,19 @@ describe("what a launch sends and records for denied MCP servers", () => {
         }
         expect(command).not.toHaveBeenCalled();
       });
+    });
+
+    it.each([true, false])("sends a role's MCP servers and the saved list together (managed: %s)", async managed => {
+      const declared = compileRoleMcp({ text: JSON.stringify({ mcpServers: { docs: { type: "stdio", command: "docs-server" } } }),
+        resourceId: "role:builder", runtime: "claude-code" });
+      const { result, sent } = await start({ list: names, captured: ["--settings", running], managed, roleMcp: () => declared });
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      expect(sent.split("--settings")).toHaveLength(2);
+      expect(sent).toContain("deniedMcpServers");
+      for (const name of names) expect(sent).toContain(name);
+      expect(sent).toContain("--mcp-config");
+      expect(sent).toMatch(/openrig_[a-f0-9]{12}_docs/);
+      expect(result.appliedLaunch!.claudeDeniedMcpServers).toEqual(names);
     });
 
     it.each([true, false])("removes a saved list that was sent and then cleared (managed: %s)", async managed => {

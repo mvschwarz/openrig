@@ -1,18 +1,19 @@
 import { AppliedLaunchObservationStore } from "./applied-launch-observation-store.js";
 import type { AppliedClaudeDeniedMcpServers } from "./claude-denied-mcp-servers.js";
+import { getSelfHostId } from "./hosts/fanout-contract.js";
 import type { StatusLineDecision } from "./types.js";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import nodePath from "node:path";
 import type BetterSqlite3 from "better-sqlite3";
-import { shellQuote } from "../adapters/shell-quote.js";
+import { shellQuote, shellWord } from "../adapters/shell-quote.js";
 import type { ArbitratedSeatState } from "./activity-taxonomy.js";
 import type { EventBus } from "./event-bus.js";
 import { claudeResumeRotation, type ClaudeLaunchFenceSnapshot, type SessionRegistry } from "./session-registry.js";
 import type { HarnessLaunchResult, NodeBinding } from "./runtime-adapter.js";
 import type { PersistedEvent, RigEvent } from "./types.js";
 import {
-  claudeCommandSessionToken, commandNamesClaude, listNativeProcesses, observeClaudeResumeLaunch, processArgv, verifyClaudePaneProcess,
+  claudeCommandSessionToken, commandNamesClaude, listNativeProcesses, observeClaudeResumeLaunch, processArgv, verifyClaudePaneProcess, verifyPaneEmptyShell,
   type ClaudeLaunchedProcess, type NativeProcessLister, type NativeProcessRow,
 } from "./native-process-lineage.js";
 import { readNativeExecutablePaths } from "./native-process-executable.js";
@@ -28,6 +29,8 @@ import { claudeVersion } from "./hook-bridge.js";
 import { readNativeProcessLaunch } from "./native-process-arguments.js";
 import { isCustomLauncherScript, isVersionFile, launcherTarget, resolveClaudeLauncher, samePath, versionOfRunningFile, type ClaudeLaunchRecord } from "./claude-launch-record.js";
 import { composeClaudeRestartArguments, isHookBridgeHook, type OwnedSettingOutcome, type OwnedSettingSelection } from "./claude-restart-compose.js";
+import { claudeMcpConfiguration, claudeRoleMcpLaunchError, legacyClaudeMcpOptOutWarning, reconcileClaudeRoleMcp, type RoleMcpLaunch } from "./role-mcp.js";
+import { claudeMcpLaunchEnv } from "./claude-mcp.js";
 import {
   defaultInPlaceRestartIo, descendants, executableBase, isStagedLaunchScript, latestRestartStartedSeq, type LastRestart, observeAfterStop, RESTART_FINISHED, RESTART_STARTED, restartHistory, whileRestartInFlight,
   type InPlaceRestartTmux, type ProcessFacts,
@@ -50,7 +53,9 @@ import {
 /** The Claude launch surface this restart reuses (ClaudeCodeAdapter). */
 export interface InPlaceClaudeLauncher {
   restartSelections(nodeId: string, executable: string, opts?: { preview?: boolean }): Promise<OwnedSettingSelection>;
+  restartRoleMcp(binding: NodeBinding): RoleMcpLaunch;
   buildRestartCommand(binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[];
+    mcpEnv?: Readonly<Record<string, string>>;
     liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string; appliedDeniedMcpServers?: AppliedClaudeDeniedMcpServers }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[]; statusLineDecision?: StatusLineDecision | null; appliedLaunch?: import("./permission-drift.js").AppliedLaunchObservation } | { ok: false; error: string }>;
   sendRestartCommand(binding: NodeBinding, built: { command: string; posix: boolean }, launch: { resumeToken: string; executable: string }): Promise<HarnessLaunchResult>;
   verifyRestartInPane(binding: NodeBinding, launch: { resumeToken: string; executable: string }): Promise<HarnessLaunchResult>;
@@ -242,6 +247,7 @@ interface Observed {
   relaunchArgs: string[];
   /** The running Claude's own arguments, as captured: the settings files they name stay while it may still run. */
   liveArgs: readonly string[];
+  mcpEnv: Readonly<Record<string, string>>;
   configDir: string | null | undefined;
   executable: string;
   priorRemainOnExit: string | null;
@@ -262,6 +268,8 @@ export class ClaudeInPlaceRestart {
   private readonly io: ClaudeRestartIo;
   private readonly timing: PaneCutoverTiming;
   private readonly listProcesses: NativeProcessLister;
+  /** A fixture's own lister, when given: the exited proof takes it; otherwise it reads its strict census. */
+  private readonly injectedListProcesses?: NativeProcessLister;
   private readonly now: () => Date;
   private readonly daemonStartedAt: Date;
 
@@ -273,6 +281,7 @@ export class ClaudeInPlaceRestart {
       sleep: deps.timing?.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms))),
     };
     this.listProcesses = deps.listProcesses ?? listNativeProcesses;
+    this.injectedListProcesses = deps.listProcesses;
     this.now = deps.now ?? (() => new Date());
     this.daemonStartedAt = deps.daemonStartedAt ?? new Date(Date.now() - process.uptime() * 1000);
   }
@@ -399,7 +408,8 @@ export class ClaudeInPlaceRestart {
     // The relaunch runs in the folder the running Claude runs in (Claude keeps conversations per folder): a managed
     // launch's recorded folder only when it is that folder (checked in observe).
     const built = await this.deps.claude.buildRestartCommand({ ...binding, cwd: observed.relaunchCwd }, { resumeToken: launch.resumeToken, executable: launch.executable,
-      args: observed.relaunchArgs, liveArgs: observed.liveArgs, configDir: observed.configDir, ...(observed.launchShell ? { launchShell: observed.launchShell } : {}),
+      args: observed.relaunchArgs, liveArgs: observed.liveArgs, configDir: observed.configDir,
+      ...(Object.keys(observed.mcpEnv).length ? { mcpEnv: observed.mcpEnv } : {}), ...(observed.launchShell ? { launchShell: observed.launchShell } : {}),
       appliedDeniedMcpServers: new AppliedLaunchObservationStore(this.deps.db).readCurrent(target.seat.nodeId)?.claudeDeniedMcpServers });
     if (!built.ok) {
       return { ...report, outcome: "not_started", message: `Nothing was stopped: the restart command couldn't be built: ${built.error}` };
@@ -607,7 +617,7 @@ export class ClaudeInPlaceRestart {
     if (claudeConversationNeverSaved(this.deps.db, target.seat.nodeId, token)) {
       return { ok: false, code: "conversation_not_saved",
         message: `Claude has no saved conversation ${token} for ${target.sessionName}: it never took a prompt, so there is no conversation to keep. Nothing was stopped.`,
-        guidance: `Let its first prompt be taken (rig capture ${target.sessionName} shows it), or start it on a blank conversation: rig seat launch ${target.sessionName} --fresh --stop --reason "<why>"` };
+        guidance: `Let its first prompt be taken (rig capture ${shellWord(target.sessionName)} shows it), or start it on a blank conversation: rig seat launch ${shellWord(target.sessionName)} --fresh --stop --reason "<why>"` };
     }
     // The process must be on the stored conversation: its argv names it, or names the token a recorded, process-bound
     // rotation started from (#1077).
@@ -620,6 +630,28 @@ export class ClaudeInPlaceRestart {
     const native = await verifyClaudePaneProcess({ target: pane, tmux: { getPanePid: async () => panePid, getPaneCommand: pane => this.deps.tmux.getPaneCommand(pane) }, listProcesses: async () => rows,
       expectedToken: token, rotation });
     if (!native || native.panePid !== panePid) {
+      // The agent exited (a crash, its pane back at a prompt): the two-sample idle-shell proof a launch uses, with no child of
+      // the shell at all, so a Claude suspended to it (Ctrl+Z) isn't called gone. There's no
+      // Claude to restart; the snapshot, the stop and the launch that bring it back on its conversation are named. Same code:
+      // readers key on it.
+      if (await verifyPaneEmptyShell({ target: pane, tmux: { getPanePid: (p) => this.deps.tmux.getPanePid(p) },
+        ...(this.injectedListProcesses ? { listProcesses: this.injectedListProcesses } : {}) }).catch(() => false)) {
+        // A snapshot taken now, while the seat is still recorded running, records its current conversation: one taken after the
+        // stop records it absent, and an earlier one can hold an older conversation, so no earlier snapshot is named. The shell
+        // was seen at one moment, so the check that justifies the stop is named for just before it. The machine these act on is
+        // named when this daemon knows its id, so a restart relayed from another machine isn't followed there. A restore keeps a
+        // seat's earlier name, so a launched seat can have one the shell would split or run: each name is one shell word.
+        const rigName = shellWord(target.seat.rigName), logicalId = shellWord(target.seat.logicalId), seat = shellWord(target.sessionName);
+        const selfHost = getSelfHostId();
+        return { ok: false, code: "resume_binding_unverified",
+          message: `${target.sessionName}'s agent isn't running: its pane holds an idle shell, so there is no Claude process to restart. Nothing was stopped.`,
+          guidance: `${selfHost ? `These steps act on the daemon they run on: run them on ${selfHost}, where this seat is. ` : ""}`
+            + `To bring it back on its conversation: run rig snapshot ${rigName} now, while this seat is still recorded running, and use the id it prints: `
+            + `that snapshot records the seat's current conversation (one taken after the stop records the seat absent, and an earlier one can hold an older conversation). `
+            + `Just before the stop, check that rig seat status ${seat} still says its agent exited; if an agent is running there again, don't stop it. `
+            + `Then rig seat stop ${seat} --reason "<why>", then rig launch ${rigName} ${logicalId} --snapshot-id <that id> `
+            + `(the stop closes the pane; the launch resumes the conversation that snapshot records where the seat's restore policy allows, or says what it would do instead).` };
+      }
       return { ok: false, code: "resume_binding_unverified", message: "No single Claude process in the seat's pane could be tied to the stored conversation (its command line couldn't be read as a Claude resume of that conversation: an option OpenRig doesn't recognise, another id, or none, with no recorded rotation covering it). Nothing was stopped." };
     }
     const process = native.process;
@@ -717,6 +749,14 @@ export class ClaudeInPlaceRestart {
 
     const selection = await this.deps.claude.restartSelections(seat.nodeId, launcher.target, { preview: seenStartedSeq === null });
     const composed = composeClaudeRestartArguments(captured.args, selection, { session: sessionName });
+    const roleMcp = this.deps.claude.restartRoleMcp(binding);
+    const mcpError = !binding.claudeMcp && claudeRoleMcpLaunchError(roleMcp.args);
+    if (mcpError) return { ok: false, code: "relaunch_unavailable", message: `${mcpError} Nothing was stopped.` };
+    warnings.push(...roleMcp.warnings);
+    const legacyMcpWarning = legacyClaudeMcpOptOutWarning(captured.args, binding.claudeMcp, captured.openrigMcpOptOut);
+    if (legacyMcpWarning) warnings.push(legacyMcpWarning);
+    const relaunchArgs = reconcileClaudeRoleMcp(composed.args, roleMcp.args, binding.claudeMcp, captured.openrigMcpOptOut);
+    const mcpEnv = claudeMcpLaunchEnv(binding.claudeMcp, captured.openrigMcpOptOut);
     // The target file's identity, taken before its version is read: the relaunch's record credits that version only when
     // the file it launches still has it.
     const targetStamp = this.io.statFile(launcher.target);
@@ -765,9 +805,13 @@ export class ClaudeInPlaceRestart {
     for (const setting of composed.settings) {
       if (setting.result === "set" || setting.result === "cleared") reasons.push(`${setting.name}: ${setting.detail}`);
     }
+    if (claudeMcpConfiguration(captured.args) !== claudeMcpConfiguration(relaunchArgs)
+      || (binding.claudeMcp === "none") !== (captured.openrigMcpOptOut === true)) {
+      reasons.push("MCP: the current role servers or OpenRig opt-out differ from the running launch");
+    }
     const applies = reasons.length > 0 || unknown.length > 0;
 
-    const options = composed.args.filter((arg) => arg.startsWith("-")).map((arg) => arg.split("=", 1)[0]!);
+    const options = relaunchArgs.filter((arg) => arg.startsWith("-")).map((arg) => arg.split("=", 1)[0]!);
     const valueOf = (flag: string) => {
       const at = composed.args.lastIndexOf(flag);
       const inline = [...composed.args].reverse().find((arg) => arg.startsWith(`${flag}=`));
@@ -789,7 +833,7 @@ export class ClaudeInPlaceRestart {
     const configDir = captured.configDir ?? null;
     const fingerprint = digest({
       pid: process.pid, startedAt: process.startedAt ?? null, pane, paneShape, conversation: token,
-      launcher: launcher.launcher, target: launcher.target, targetStamp, args: composed.args,
+      launcher: launcher.launcher, target: launcher.target, targetStamp, args: relaunchArgs, mcpEnv,
       configDir, cwd, wrapper: binding.launchWrapper ?? null, settings: composed.settings.map((s) => [s.name, s.result, s.composed]),
       // What the run applies besides the arguments: the seat's token reference, the permission selection that picks the
       // managed or classic launch, and the shell a wrapped relaunch runs in.
@@ -837,7 +881,8 @@ export class ClaudeInPlaceRestart {
       notVerified: NOT_VERIFIED,
       warnings,
     };
-    return { report, top, chain: [...below, ...chain], panePid, relaunchCwd, relaunchArgs: composed.args, liveArgs: captured.args, configDir: captured.configDir, executable: launcher.target, priorRemainOnExit, terminal,
+    return { report, top, chain: [...below, ...chain], panePid, relaunchCwd, relaunchArgs, liveArgs: captured.args,
+      mcpEnv, configDir: captured.configDir, executable: launcher.target, priorRemainOnExit, terminal,
       ...(launchShell ? { launchShell } : {}),
       launchRecord: { launcher: launcher.launcher,
         // The seat's start path (this Claude's record, else the seat's latest) keeps its own account of where it came from.

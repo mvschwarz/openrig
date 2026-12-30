@@ -40,6 +40,8 @@ export interface NodeBinding extends Binding {
   claudeAutoMode?: import("./claude-auto-mode.js").ClaudeAutoModeChoice;
   claudeDeniedMcpServers?: import("./claude-denied-mcp-servers.js").ClaudeDeniedMcpServersChoice;
   claudeMcp?: import("./claude-mcp.js").ClaudeMcp;
+  /** A staged runtime switch's target selection; [] means none. Never saved before cutover. */
+  roleMcpEntries?: readonly import("./projection-planner.js").ProjectionEntry[];
   launchWrapper?: readonly string[];
   /** A Codex seat's own permission envelope, read live; emitted instead of the posture decision. */
   codexPermissions?: import("./codex-member-permissions.js").CodexMemberPermissions;

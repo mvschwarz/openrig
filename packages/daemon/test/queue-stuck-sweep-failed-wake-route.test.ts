@@ -95,13 +95,24 @@ describe("stuck sweep: a failed wake at a seat with no declared route", () => {
     expect(finding!.body).toContain("so this finding goes to operator-admin@kernel, the operator agent (agents.operator_session)");
   });
 
-  it("with no operator agent, a self-sent row's finding stays with the seat and says so", async () => {
+  // Nobody in the seat's own line can act on it: its person can, as for a compaction recovery notice (#5110).
+  it("with no operator agent, a self-sent row's finding goes to the registered person, and says why", async () => {
     seat("front", "door.root", "root@front");
     const row = await failedWake("root@front", "root@front");
-    await sweep();
+    await sweep({ resolvePerson: () => "human@kernel" });
+    const [finding, ...more] = findingsFor(row);
+    expect(more).toHaveLength(0);
+    expect(finding!.destinationSession).toBe("human@kernel");
+    expect(finding!.body).toContain("are each unset, missing, this seat, OpenRig's own machinery, a terminal seat or not an address this queue takes, so this finding goes to the registered person, human@kernel");
+  });
+
+  it("with no operator agent and no person that resolves, a self-sent row's finding stays with the seat and says so", async () => {
+    seat("front", "door.root", "root@front");
+    const row = await failedWake("root@front", "root@front");
+    await sweep({ resolvePerson: () => { throw new Error("no person is registered"); } });
     const [finding] = findingsFor(row);
     expect(finding!.destinationSession).toBe("root@front");
-    expect(finding!.body).toContain("its creator and the operator agent (agents.operator_session) are each unset, missing, this seat, OpenRig's own machinery, a terminal seat or not an address this queue takes, so this finding stays addressed to it");
+    expect(finding!.body).toContain("not an address this queue takes, and the registered person couldn't be resolved (no person is registered), so this finding stays addressed to it");
   });
 
   // Rows that OpenRig's own machinery creates (stream intake and startup write them as daemon@kernel) have no creator that

@@ -896,6 +896,9 @@ export interface SeatIdentityVerdict {
   /** The specific reason for a non-verified verdict. Null for `verified`. */
   reason:
     | "process_identity_mismatch"
+    /** A mismatch whose foreground is a shell that also passed the two-sample idle-shell proof a launch uses
+     *  (verifyPaneIdleShell): the agent exited into its shell, a crash say. */
+    | "agent_exited_to_shell"
     | "process_identity_ambiguous"
     | "process_identity_unconfirmed"
     | "pane_ambiguous"
@@ -1050,6 +1053,9 @@ export interface NodeInventoryEntry {
   latestError: string | null;
   /** The stage of this session's own startup failure, read only while startup needs attention (`harness_not_started`: no harness). */
   latestErrorStage?: string | null;
+  /** This session's own startup failure's error, when that failure is the node's newest startup event and the start failed or
+   *  needs attention; null otherwise. Unlike latestError, never an earlier session's. */
+  startupError?: string | null;
   /** When the current session began (its session row, ISO UTC): a startup error from before it belongs to an earlier session. */
   sessionStartedAt?: string | null;
   /** Whether this session's owed startup can be continued (`rig seat continue`; POST /api/seat/continue/<seat>): the route's first
@@ -1176,7 +1182,11 @@ export interface NodeInventoryEntry {
    *  is no longer pending. It shows a stored shell observation; delivery checks the target again and applies its runtime's
    *  own policy. It isn't proof the agent stopped: it can run behind a wrapper. Absent otherwise, which claims nothing. Read
    *  from the stored verdict; nothing new is probed. */
-  agentLiveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string };
+  /** not_verified: a shell in the foreground, one sample. exited: that shell also passed the two-sample idle-shell proof
+   *  (agent_exited_to_shell), so the agent exited into it; adopted when the seat's session was adopted (origin=claimed),
+   *  which rig seat stop refuses. */
+  agentLiveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string }
+    | { state: "exited"; reason: "agent_exited_to_shell"; command: string; observedAt: string; adopted?: true };
   /** #4443: a running Codex seat whose startup reads ready from its pane while the conversation it was asked to resume
    *  isn't proven. The current session's harness launch recorded that it couldn't prove the requested conversation
    *  (a later ready event without proof doesn't end that), and no proof of that conversation ordered after it followed:
