@@ -101,7 +101,7 @@ test("the queue request: no write where this Studio makes none; Core's refusal o
   const reuse = await serve(t, { answer: () => [200, {}], queue: () => ({ status: 409, body: { error: "qitem_id_reuse", message: "another seat's" } }) });
   const r1 = await reuse.req("/api/studio/agents/helper%40team/wake-request", { method: "POST", body });
   const j1 = await r1.json();
-  assert.equal(j1.ok, false, "a repeated id Core refuses isn't filed"); assert.ok(r1.status >= 400 && r1.status < 500, String(r1.status)); assert.equal(j1.unknown, undefined);
+  assert.equal(j1.ok, false, "a repeated id Core refuses isn't filed"); assert.equal(r1.status, 502); assert.equal(j1.unknown, true, "another party's row may hold it: unconfirmed, never a sure refusal");
   const no = await serve(t, { answer: () => [200, {}], queue: () => ({ status: 400, body: { error: "bad_request" } }) });
   const r2 = await no.req("/api/studio/agents/helper%40team/wake-request", { method: "POST", body });
   const j2 = await r2.json();

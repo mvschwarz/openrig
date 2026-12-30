@@ -131,14 +131,14 @@ export async function requestContext({ viewer, daemon, cfg, netName = null, netI
   /** Whether an address is the acting person. @param {unknown} address */
   const actorIs = (address) => typeof address === "string" && !!address && typeof actor === "string" && !!actor
     && (address === actor || (!!addressIdentity(actor) && addressIdentity(actor) === addressIdentity(address)));
-  /** A held reply its asker reads: not delivered yet, so they see only the wait, with nothing to press. Everyone
-   *  else sees the words and acts, recorded as themselves. A copy; the item itself (a shared read's) is never changed. @param {any} it */
+  /** A held reply its asker reads: not delivered yet, so they see only the wait, with nothing to press. Everyone else sees the words and
+   *  acts, recorded as themselves. A request row's held reply whose asker couldn't be read (that row unreadable, or past the list's lookups)
+   *  fails open and says so: every viewer keeps the words and the actions, marked heldAskerUnknown, which the card says ("Couldn't check who
+   *  asked this"; review on #5747). A copy; the item itself (a shared read's) is never changed. @param {any} it */
   const hideHeld = (it) => {
     const h = it?.heldReply;
-    // A request row's held reply whose asker couldn't be read (that row unreadable, or past the lookups' limit): its asker may be anyone, so
-    // only its owner's own card (routed to the viewer: "you", no "For") keeps the words; anyone else gets the wait (CodeRabbit on #5747).
-    const unknownAsker = !!h && !h.asker && !!h.for, ownersCard = it?.assignee?.kind === "you" && !it?.for;
-    if (!h || !(unknownAsker ? !ownersCard : !!h.asker && actorIs(h.asker))) return it;
+    if (h && !h.asker && h.for) return { ...it, heldAskerUnknown: true };
+    if (!h?.asker || !actorIs(h.asker)) return it;
     const owner = typeof it.assignee?.name === "string" && it.assignee.name ? it.assignee.name : typeof it.for?.name === "string" && it.for.name ? it.for.name : "its owner";
     return { ...it, body: heldWords.wait(owner, String(h.agent ?? "")), heldWait: true, readOnly: true,
       ...(it.ask ? { ask: { ...it.ask, questions: null, detail: null, proposal: null } } : {}) };

@@ -34,3 +34,9 @@ test("the owner's held-reply card: Approve and Decline, and no Decision to save"
   assert.match(h, /data-opt="[^"]*"[^>]*data-q="send"|data-q="send"/, "its approval options stay");
   assert.doesNotMatch(h, /data-dkind|data-dedit|data-dshown/, "no 'Saves to Decisions as' and no 'Agents follow this from now on'");
 });
+
+test("a held reply whose asker couldn't be checked: the words, Approve and Decline, and one line that says so", async () => {
+  const h = await page({ ...base, heldReply: { for: "qitem-20261227182000-bbbb2222bbbb2222", asker: null, agent: "helper" }, heldAskerUnknown: true, body: "64", ask: { intent: "decision", questions: SEND } });
+  assert.match(h, /data-held-asker-unknown>Couldn(?:'|&#39;)t check who asked this\.</);
+  assert.match(h, /data-q="send"/, "its approval options stay");
+});

@@ -160,16 +160,16 @@ test("a paired machine's request-row held reply: its asker is read on that machi
   assert.equal(it.heldReply.asker, "sam@external", "the list's card names its asker, so its asker's copy hides");
 });
 
-// CodeRabbit on #5747: a request-row held reply whose asker can't be read (the request row unreadable, or past the lookups' limit) shows its
-// words only on its owner's own card; anyone else, its asker perhaps, gets the wait. A write's answer is the same per-viewer copy as the list.
-test("a request row's held reply whose asker can't be read: the owner reads the words; anyone else only the wait, in Needs and on Work", async (t) => {
+// A request-row held reply whose asker can't be read (the request row unreadable, or past the list's lookups) fails open, and says so: every
+// viewer keeps the words and Approve and Decline, with "Couldn't check who asked this" on the card (review on #5747: an unknown asker
+// is routine past 8 such replies, and hiding it took the actions from every teammate). A write's answer is the same per-viewer copy as the list.
+test("a request row's held reply whose asker can't be read: everyone keeps the words and the actions, and the card says it couldn't check", async (t) => {
   const w = world(t, { who: [...people(), { id: "pat", name: "Pat" }] }); const id = seed(w.rows, `held-for:${REQ}`);
   w.rows.delete(REQ);   // the request row can't be read
-  const maya = (await w.call("items", MAYA)).body.items.find((i) => i.id === id);
-  assert.equal(maya.body, SECRET, "the owner's own card keeps the words"); assert.ok(maya.ask.questions?.length);
-  for (const v of [SAM, PAT]) {
+  for (const v of [MAYA, SAM, PAT]) {
     const card = (await w.call("items", v)).body.items.find((i) => i.id === id);
-    assert.ok(hidden(card), `${v.entityId}: only the wait while its asker isn't known`);
+    assert.equal(card.body, SECRET, `${v.entityId}: the words`); assert.ok(card.ask.questions?.length, `${v.entityId}: Approve and Decline`);
+    assert.notEqual(card.readOnly, true); assert.equal(card.heldAskerUnknown, true, `${v.entityId}: said, never hidden`);
     _resetNeedsCache();
   }
   const d = async (p) => { const u = new URL(p, "http://d"); const m = u.pathname.match(/^\/api\/queue\/([^/]+)(\/transitions)?$/);
@@ -179,7 +179,7 @@ test("a request row's held reply whose asker can't be read: the owner reads the 
   d.get = d;
   const page = async (v) => { const out = {}; await work({ method: "GET", url: `http://x/api/places/work/item/${id}`, headers: {} }, {}, { path: `item/${id}`, viewer: { admitted: true, people: people(), ...v }, daemon: d, cfg: w.cfg,
     json: (_r, c, b) => { out.c = c; out.b = b; return true; }, readBody: async () => "{}" }); return out; };
-  assert.ok(!JSON.stringify((await page(SAM)).b).includes(SECRET), "Work: the words never reach a possible asker");
+  assert.ok(JSON.stringify((await page(PAT)).b).includes(SECRET), "Work: an unknown asker fails open there too");
   // With the request row readable again, a teammate who isn't its asker reads the words on Work (the raw item, then the asker's rule).
   w.rows.set(REQ, { qitemId: REQ, sourceSession: "sam@external", destinationSession: "helper@team", state: "blocked", body: "q", tags: [], tsCreated: AT, tsUpdated: AT });
   assert.ok(JSON.stringify((await page(PAT)).b).includes(SECRET), "Work: a teammate who isn't the asker reads the words");

@@ -8,6 +8,8 @@
 
 /** The words. */
 export const NWORDS = {
+  // A held reply whose asker couldn't be read: delivered, and said (review on #5747).
+  heldAskerUnknown: "Couldn't check who asked this.",
   // Nobody chosen: everything that needs anyone on the team, each card for its person; picking a name puts theirs first.
   everyoneLine: "These need someone on your team. To see yours first, pick your name:",
   everyoneNone: "Nothing needs anyone right now.",

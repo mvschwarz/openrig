@@ -3839,9 +3839,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const q = await daemonPost("/api/queue/create", { body: text, destinationSession: a.seat, sourceSession: actor ? `${actor}@external` : UNATTRIBUTED_PERSON, qitemId,
             summary: text.split("\n")[0].slice(0, 120), nudge: true, tags: ["studio-ask"] }).catch(() => ({ status: 0, body: null }));
           // A retry with the same id from the same person to the same seat gets Core's stored row back (200/201): filed once. Core's 409 for a
-          // repeated id is another party's, so it's a refusal, never a delivery (CodeRabbit on #5747).
+          // repeated id is another party's, so it's never a delivery (CodeRabbit on #5747).
           if (q.status === 200 || q.status === 201) return json(res, 200, { ok: true, request: qitemId });
-          if (!q.status || q.status >= 500) return json(res, 502, { ok: false, unknown: true, why: "We couldn't confirm it went in the queue. Check its queue in Work before you send it again." });
+          // Core's 409 for a repeated id another party holds: its one real route is the seat's address changing between tries, with a row already
+          // filed under the old one, so it may be in a queue: unconfirmed, as a missing answer is (review on #5747).
+          const reused = q.status === 409 && (q.body?.error === "qitem_id_reuse" || q.body?.code === "qitem_id_reuse");
+          if (!q.status || q.status >= 500 || reused) return json(res, 502, { ok: false, unknown: true, why: "We couldn't confirm it went in the queue. Check its queue in Work before you send it again." });
           // Core's definite refusal is a refusal (409), so the page keeps its words and the way to try again; only no answer or Core's 5xx is
           // unknown (CodeRabbit on #5747).
           return json(res, 409, { ok: false, why: "It wasn't put in the queue." });
