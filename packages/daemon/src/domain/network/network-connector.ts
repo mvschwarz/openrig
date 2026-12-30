@@ -211,10 +211,16 @@ export const closedOnHubWords = (hubWords: string): string =>
  * local item (the end of its hand-on chain) closes as canceled with the hub's closing words, and its receipt settles as closed on
  * the hub, which status shows (networkClosedElsewhere). A failed read changes nothing; it's read again on the next pass.
  */
-// live: the credential is still the one this pass started with (a read that fails after it changed surfaces); inBudget: this pass still has
-// time for these reads. Only live() decides a rethrow: past the budget the loop just stops, so a transient read failure late in the pass is
-// skipped as before and the pass goes on to report.
-async function closedOnHub(deps: NetworkConnectorDeps, binding: NetworkBinding, hub: HubSession, heldNow: Set<string>, live: () => boolean, inBudget: () => boolean = () => true): Promise<number> {
+// live: the credential is still the one this pass started with (a read that fails after it changed surfaces); timeLeft: the ms left in
+// this pass's share for these reads, and each read is held to it, so a slow one can't run into the report's time. Only live() decides a
+// rethrow: past the share the loop just stops, so a transient read failure late in the pass is skipped as before and the pass goes on to
+// report. result: each item ended counts there as it ends, so a later read that throws doesn't lose it.
+async function closedOnHub(deps: NetworkConnectorDeps, binding: NetworkBinding, hub: HubSession, heldNow: Set<string>, live: () => boolean,
+  timeLeft: () => number = () => Infinity, result?: NetworkPassResult): Promise<number> {
+  // The local item's latest change, read with its state: a close and a reopen while the hub is read leave the same state but a new
+  // change, and the item is left alone then.
+  const lastChange = (qitemId: string): number =>
+    (deps.db.prepare("SELECT MAX(transition_id) AS t FROM queue_transitions WHERE qitem_id = ?").get(qitemId) as { t: number | null } | undefined)?.t ?? 0;
   const rows = deps.db.prepare(`SELECT r.hub_qitem_id, r.local_qitem_id FROM network_receipts r JOIN queue_items q ON q.qitem_id = r.local_qitem_id
       WHERE r.binding_id = ? AND r.settled_at IS NULL AND r.outcome IS NULL AND q.state IN ('pending', 'in-progress', 'blocked', 'handed-off')
       ORDER BY COALESCE(r.checked_at, ''), r.created_at`).all(binding.id) as Array<{ hub_qitem_id: string; local_qitem_id: string }>;
@@ -225,24 +231,43 @@ async function closedOnHub(deps: NetworkConnectorDeps, binding: NetworkBinding, 
   const from = after ? rows.findIndex((row) => row.hub_qitem_id === after) + 1 : 0;
   for (const row of [...rows.slice(from), ...rows.slice(0, from)]) {
     if (heldNow.has(row.hub_qitem_id)) continue;
-    if (reads >= CLOSED_ON_HUB_READS || !live() || !inBudget()) break;
+    if (reads >= CLOSED_ON_HUB_READS || !live() || timeLeft() <= 0) break;
     const local = deps.queueRepo.getById(row.local_qitem_id);
     const end = local ? (local.state === "handed-off" ? finalItem(deps.queueRepo, local) : local) : null;
     if (!end || FINAL.has(end.state)) continue;
     reads++;
     closedOnHubCursor.set(binding.id, row.hub_qitem_id);
+    const changed = lastChange(end.qitemId);
     let shown: HubItem;
-    try { shown = await hub.show(row.hub_qitem_id); } catch (error) {
+    let timer: ReturnType<typeof setTimeout> | undefined, late = false;
+    try {
+      const left = timeLeft();
+      shown = Number.isFinite(left)
+        ? await Promise.race([hub.show(row.hub_qitem_id), new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => { late = true; reject(new Error("past this pass's share for closed work")); }, Math.max(1, left));
+          timer.unref?.();
+        })])
+        : await hub.show(row.hub_qitem_id);
+    } catch (error) {
+      // Past its share: what's left waits for the next pass, so the report keeps its time.
+      if (late) break;
       if (!(error instanceof HubError) || error.kind === "revoked" || !live()) throw error;
       continue;
+    } finally {
+      clearTimeout(timer);
     }
     // The credential may have changed during the read: what it says is left for a pass on the current one.
     if (!live()) break;
     if (!HUB_CLOSED.has(shown.state)) continue;
     const hubWords = String(shown.resolution ?? "").split("\n")[0]!.trim().slice(0, 300);
     const words = closedOnHubWords(hubWords);
-    // The seat may have answered, handed it on or closed it while the hub was read: only the item as it was read is ended; one
-    // that changed meanwhile is left to the next pass, which no longer finds it open or reads it again.
+    // The seat may have answered, handed it on or closed it while the hub was read, or closed and reopened it: only the item as it was
+    // read is ended. One that changed meanwhile (a new change, even in the same state) is left to the next pass. Nothing runs between
+    // this check and the write (both are synchronous), and expectState still guards the write.
+    if (lastChange(end.qitemId) !== changed) {
+      deps.log?.(`network ${binding.id}: ${end.qitemId} changed while hub item ${row.hub_qitem_id} was read; left for the next pass`);
+      continue;
+    }
     try {
       deps.queueRepo.update({ qitemId: end.qitemId, actorSession: LOCAL_SOURCE, expectState: end.state, state: "done", closureReason: "canceled", resolution: words, transitionNote: words });
     } catch (error) {
@@ -255,6 +280,7 @@ async function closedOnHub(deps: NetworkConnectorDeps, binding: NetworkBinding, 
       .run(new Date().toISOString(), words, row.local_qitem_id);
     deps.log?.(`network ${binding.id}: hub item ${row.hub_qitem_id} was closed on the hub (${shown.state}) before ${end.qitemId} was answered; ${end.qitemId} is closed as canceled`);
     ended++;
+    if (result) result.closedOnHub = (result.closedOnHub ?? 0) + 1;
   }
   return ended;
 }
@@ -491,6 +517,8 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
             throw error;
           }
           claims++;
+          // Held now: closedOnHub doesn't spend a read on work this pass just took.
+          heldNow.add(item.qitemId);
           if (await answerFinding(deps, binding, hub, item, live)) result.findingsAnswered++;
           else if (await ensureLocal(deps, binding, hub, item, destination, now, live, instructions, takesFiles)) result.taken++;
         }
@@ -499,7 +527,10 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
     }
     // Then work taken here that its hub item closed first (closedOnHub): after new work, so intake always has its share, and in its own
     // slice of the pass, so the report below keeps its time.
-    if (heldReadAll && live()) result.closedOnHub = await closedOnHub(deps, binding, hub, heldNowAll, live, () => used() < timeoutMs * CLOSED_SHARE);
+    if (heldReadAll && live()) {
+      result.closedOnHub = 0;
+      await closedOnHub(deps, binding, hub, heldNowAll, live, () => timeoutMs * CLOSED_SHARE - used(), result);
+    }
     // Report back what happened locally, for the items this binding holds. A revoked binding never gets here.
     if (live()) await reportBack(deps, binding, hub, now, result, live, () => used() >= timeoutMs * REPORT_SHARE);
     // Then the requests this seat sent through the hub: a create whose answer was lost, and each answer that arrived.

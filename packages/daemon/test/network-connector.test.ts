@@ -2682,6 +2682,58 @@ describe("network connector", () => {
       hub.duringShow = null;
     });
 
+    it("a local item changed while its hub item was read, even back to the same state, is left alone (a close and a reopen)", async () => {
+      const b = bind();
+      hub.add("hub-gone-touched");
+      await pass(b.id);
+      const local = runs("hub-gone-touched")[0]!;
+      closeOnHub("hub-gone-touched");
+      let once = true;
+      hub.duringShow = (id: string) => {
+        if (!once || id !== "hub-gone-touched") return;
+        once = false;
+        // A change that leaves the state as it was read: a state check alone would cancel it.
+        repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", transitionNote: "the seat touched it" });
+      };
+      expect(await pass(b.id)).toMatchObject({ closedOnHub: 0 });
+      expect(repo.getById(local.qitemId)!.state).toBe("pending");
+      hub.duringShow = null;
+      // The next pass reads it as it is now, and ends it.
+      expect(await pass(b.id)).toMatchObject({ closedOnHub: 1 });
+    });
+
+    it("work this pass just took isn't read again by the closed-work check in the same pass", async () => {
+      const b = bind();
+      hub.add("hub-just-taken");
+      const shows: string[] = [];
+      hub.duringShow = (id: string) => { shows.push(id); };
+      await pass(b.id);
+      expect(runs("hub-just-taken")).toHaveLength(1);
+      // One read, the take's own: without the held set, the closed-work check read it a second time.
+      expect(shows.filter((id) => id === "hub-just-taken")).toHaveLength(1);
+      hub.duringShow = null;
+    });
+
+    it("an item ended before a later read throws stays counted in the pass's result", async () => {
+      const b = bind();
+      hub.add("hub-end-a");
+      hub.add("hub-end-b");
+      await pass(b.id);
+      closeOnHub("hub-end-a");
+      closeOnHub("hub-end-b");
+      let shown = 0;
+      hub.duringShow = (id: string) => {
+        if (!id.startsWith("hub-end-")) return;
+        if (++shown === 2) {
+          bindings.rotateCredential(b.id, { expectedRevision: bindings.get(b.id)!.credentialRevision ?? 0, token: "tok-3" });
+          throw new HubError("unavailable", "The hub couldn't be reached: reset");
+        }
+      };
+      const r = await pass(b.id);
+      expect(r).toMatchObject({ error: "credential_changed", closedOnHub: 1 });
+      hub.duringShow = null;
+    });
+
     it("a credential changed during the hub read: the local work and its receipt stay for a pass on the current one", async () => {
       const b = bind();
       hub.add("hub-gone-rotated");
