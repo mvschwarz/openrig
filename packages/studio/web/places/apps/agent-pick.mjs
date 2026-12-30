@@ -1,0 +1,84 @@
+// @ts-check
+// An app's agent (the app skills contract): the open app's header part "Agent: <name> · Change" / "Agent: none · Choose", and the pick step
+// it opens in place. Picking moves the app's skill (if it ships one) to that agent; Core records it (POST /api/studio/apps/<id>/agent) and
+// takes it from the agent before. Any admitted person may pick or change it. Talk to with no agent opens the same step; the pick then opens
+// Talk to with that agent, in one click. Only Claude Code and Codex agents are offered: those are the runtimes whose seats take skills.
+import { html, nothing, render } from "../../shell/tpl.mjs";
+import { ADD_ROUTE } from "../agents/machines.mjs";
+
+const KIND = { "claude-code": "Claude Code", codex: "Codex" };
+const short = (/** @type {unknown} */ who) => String(who ?? "").split("@")[0];
+
+export const PWORDS = {
+  agent: "Agent:", none: "none", change: "Change", choose: "Choose",
+  title: (/** @type {string} */ app) => `Which agent works with ${app}?`,
+  disclose: (/** @type {string} */ app, /** @type {string} */ computer) => `${app} gives the agent you choose its skill: how to use ${app}, including scripts that run on ${computer || "this computer"}.`,
+  talkFirst: "Choose one, and Talk to opens with it.",
+  current: (/** @type {string} */ app) => `Works with ${app} now`,
+  noAgents: "No Claude Code or Codex agent here yet.", addMachine: "Add a machine or app",
+  picked: (/** @type {string} */ agent, /** @type {string} */ app) => `${agent} works with ${app} now.`,
+  switched: (/** @type {string} */ agent, /** @type {string} */ app, /** @type {string} */ old) => `${agent} works with ${app} now. Removed ${app}'s skill from ${old}.`,
+  unpicked: (/** @type {string} */ app, /** @type {string} */ old) => `Removed ${app}'s skill from ${old}.`,
+  // Only where it's true: the agent took the skill on disk but isn't reading it yet (its running session didn't reload).
+  nextStart: (/** @type {string} */ agent, /** @type {string} */ app) => `${agent} gets ${app}'s skill when it next starts.`,
+  nextStartTalk: (/** @type {string} */ agent, /** @type {string} */ app) => `${agent} gets ${app}'s skill when it next starts, so it doesn't know ${app} yet.`,
+  failed: "The app's agent couldn't be changed just now.", unread: "The agents here couldn't be read just now.",
+  close: "Close", noAgent: "No agent",
+  removes: (/** @type {string} */ app, /** @type {string} */ old) => `Removes ${app}'s skill from ${old}.`,
+};
+
+/** The agents a person may pick: Claude Code and Codex agents from Studio's roster, as { id, name, kind }. null when the roster isn't read. */
+export function pickable(/** @type {any} */ roster) {
+  if (!roster || !Array.isArray(roster.agents)) return null;
+  return roster.agents.map((/** @type {any} */ a) => ({ id: String(a?.id ?? ""), name: String(a?.name || short(a?.id)), kind: KIND[/** @type {keyof KIND} */ (a?.about?.runtime || a?.app || "")] }))
+    .filter((a) => a.id.includes("@") && a.kind);
+}
+
+/** The header part. */
+export const agentPartTpl = (/** @type {{ by: string | null }} */ a, /** @type {string} */ name = a.by ? short(a.by) : "") => html`<span class="ap-part ap-agent" data-app-agent>${PWORDS.agent} ${a.by ? name : PWORDS.none} · <button class="ap-agent-btn" type="button" data-app-agent-open>${a.by ? PWORDS.change : PWORDS.choose}</button></span>`;
+
+/**
+ * Draws the pick step into `slot` and handles a pick. `opts.talk`: opened from Talk to with no agent (the pick opens Talk to with it).
+ * `done(seat, line)`: called after Core took the pick, with the new agent (or null) and what moved, so the page redraws (and, from Talk to,
+ * opens the conversation with it).
+ * @param {HTMLElement} slot @param {any} a the app @param {any} ctx @param {AbortSignal} signal
+ * @param {{ talk?: boolean, computer?: string, done: (seat: string | null, line: string) => void }} opts
+ */
+export async function openPick(slot, a, ctx, signal, opts) {
+  const draw = (/** @type {unknown} */ body) => render(html`<section class="ap-pick" data-app-pick aria-labelledby="ap-pick-t"><h2 class="ap-pick-title" id="ap-pick-t">${PWORDS.title(a.name)}</h2>${
+    opts.talk ? html`<p class="ap-pick-sub" data-app-pick-talk>${PWORDS.talkFirst}</p>` : nothing}${
+    a.skills === true ? html`<p class="ap-pick-sub" data-app-pick-disclose>${PWORDS.disclose(a.name, opts.computer ?? "")}</p>` : nothing}${body}<button class="or-btn small ap-pick-close" type="button" data-app-pick-close>${PWORDS.close}</button></section>`, slot);
+  const close = () => render(nothing, slot);
+  draw(html`<p class="ap-pick-sub" aria-busy="true">…</p>`);
+  const roster = await ctx.api("/api/studio/agents", { signal }).catch(() => null);
+  if (signal.aborted) return;
+  const list = pickable(roster);
+  const pick = async (/** @type {string | null} */ seat) => {
+    slot.querySelectorAll("button[data-app-pick-seat]").forEach((b) => { /** @type {HTMLButtonElement} */ (b).disabled = true; });
+    const r = await ctx.api(`/api/studio/apps/${encodeURIComponent(a.id)}/agent`, { method: "POST", body: { seat } }).catch(() => null);
+    if (signal.aborted) return;
+    if (!r?.ok) {
+      draw(html`<p class="ap-pick-sub" role="alert" data-app-pick-failed>${typeof r?.why === "string" && r.why ? r.why : PWORDS.failed}</p>`);
+      slot.querySelector("[data-app-pick-close]")?.addEventListener("click", close);
+      return;
+    }
+    const name = seat ? (list?.find((x) => x.id === seat)?.name ?? short(seat)) : "", old = r.removedFrom ? (list?.find((x) => x.id === r.removedFrom)?.name ?? short(r.removedFrom)) : "";
+    const later = !!seat && a.skills === true && r.givenLive === false ? (opts.talk ? PWORDS.nextStartTalk(name, a.name) : PWORDS.nextStart(name, a.name)) : "";
+    const line = [!seat ? (old && a.skills === true ? PWORDS.unpicked(a.name, old) : "")
+      : old && a.skills === true ? PWORDS.switched(name, a.name, old) : PWORDS.picked(name, a.name), later].filter(Boolean).join(" ");
+    close();
+    opts.done(seat, line);
+  };
+  draw(list === null ? html`<p class="ap-pick-sub" role="alert">${PWORDS.unread}</p>`
+    : !list.length ? html`<p class="ap-pick-sub" data-app-pick-none>${PWORDS.noAgents} <a class="or-link" href=${ctx.href({ agent: ADD_ROUTE })}>${PWORDS.addMachine}</a></p>`
+    : html`<ul class="ap-pick-list" role="list">${list.map((x) => html`<li><button class="ap-pick-row" type="button" data-app-pick-seat=${x.id} aria-current=${x.id === a.by ? "true" : nothing}><span class="ap-pick-name">${x.name}</span><span class="ap-pick-kind">${x.kind}</span>${x.id === a.by ? html`<span class="ap-pick-now">${PWORDS.current(a.name)}</span>` : nothing}</button></li>`)}${
+      a.by ? html`<li><button class="ap-pick-row" type="button" data-app-pick-none><span class="ap-pick-name">${PWORDS.noAgent}</span>${a.skills === true
+        ? html`<span class="ap-pick-kind">${PWORDS.removes(a.name, list.find((x) => x.id === a.by)?.name ?? short(a.by))}</span>` : nothing}</button></li>` : nothing}</ul>`);
+  slot.querySelector("[data-app-pick-none]")?.addEventListener("click", () => pick(null));
+  slot.querySelector("[data-app-pick-close]")?.addEventListener("click", close);
+  slot.querySelectorAll("button[data-app-pick-seat]").forEach((b) => b.addEventListener("click", () => {
+    const seat = /** @type {HTMLElement} */ (b).dataset.appPickSeat ?? "";
+    if (seat === a.by) { close(); if (opts.talk) opts.done(seat, ""); return; }
+    pick(seat);
+  }));
+}

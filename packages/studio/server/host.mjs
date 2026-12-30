@@ -708,7 +708,9 @@ export function registeredApps(cfg, readFile = (f) => fs.readFileSync(f, "utf8")
     // The team made it: installed under <studioDir>/extensions/apps (where a lead's install-app puts its apps) or one of the team's mounted
     // extensions, and not a shipped built-in the profile keeps. Shipped surfaces carry no field.
     const made = (fromExtension || team.has(id)) && !(shipped.has(id) && kept.has(id) && !fromExtension);
-    out.push({ id: String(id), name: String(m?.name ?? id), sub: String(m?.summary ?? ""), folder: String(m?.category ?? ""), ...(cfg.sdkRuntime && surface ? { frame: surface } : {}), ...(m ? {} : { sub: "Its description couldn't be read" }), ...appMark(m), ...(made ? { made: true } : {}), ...(readmeNameOf(m) ? { readme: true } : {}), ...frameRules(m) });
+    out.push({ id: String(id), name: String(m?.name ?? id), sub: String(m?.summary ?? ""), folder: String(m?.category ?? ""), ...(cfg.sdkRuntime && surface ? { frame: surface } : {}), ...(m ? {} : { sub: "Its description couldn't be read" }), ...appMark(m), ...(made ? { made: true } : {}), ...(readmeNameOf(m) ? { readme: true } : {}), ...frameRules(m) ,
+      // It ships its own agent skill(s) (app.json skills, provisional): the pick step then says so. Core reads and checks the folders.
+      ...(Array.isArray(m?.skills) && m.skills.some((x) => typeof x === "string" && x) ? { skills: true } : {}) });
   }
   return out;
 }
@@ -1567,9 +1569,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // Studio with it on (this host restarts with it, so it never waits on that); the page then waits for the app to be listed.
   const appTurnOn = (p, b) => p === "/api/studio/apps/enable" && !!b && typeof b === "object" && JSON.stringify(Object.keys(b)) === JSON.stringify(["id", "wait"])
     && typeof b.id === "string" && APP_ID.test(b.id) && b.wait === false;
+  // Apps (places/apps): an app's agent (the app skills contract), exactly { seat, by } with seat an agent's session or null and by the
+  // viewer's name (attribution only). Core moves the app's skills from the old agent to the new one.
+  const appAgentSet = (p, b) => /^\/api\/studio\/app-agents\/[a-z0-9][a-z0-9._-]{0,63}$/i.test(p) && !!b && typeof b === "object"
+    && JSON.stringify(Object.keys(b)) === JSON.stringify(["seat", "by"]) && (b.seat === null || (typeof b.seat === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(b.seat)))
+    && typeof b.by === "string" && b.by.length <= 200;
   const daemonPost = async (p, body, timeoutMs = 15000) => {
     const talk = studioTalk(p, body), decide = linkDecide(p, body);
-    if (!DAEMON_WRITES.has(p) && !DECISION_WRITE.test(p) && !appTurnOn(p, body) && !contextCheck(p, body) && !contextPropose(p, body) && !decisionNotice(p, body) && !studioAsk(p, body) && !studioCorrection(p, body) && !talk && !linkStart(p, body) && !linkAttempt(p, body) && !decide && !linkForget(p, body) && !linkFeed(p, body) && !linkAccept(p, body) && !networkRequest(p, body) && !relayedAnswer(p, body)) return { status: 403, body: { error: "not a write this machine makes" } };
+    if (!DAEMON_WRITES.has(p) && !DECISION_WRITE.test(p) && !appTurnOn(p, body) && !appAgentSet(p, body) && !contextCheck(p, body) && !contextPropose(p, body) && !decisionNotice(p, body) && !studioAsk(p, body) && !studioCorrection(p, body) && !talk && !linkStart(p, body) && !linkAttempt(p, body) && !decide && !linkForget(p, body) && !linkFeed(p, body) && !linkAccept(p, body) && !networkRequest(p, body) && !relayedAnswer(p, body)) return { status: 403, body: { error: "not a write this machine makes" } };
     const bearer = p.startsWith("/api/terminal/") || talk ? (cfg.terminalBearer || cfg.bearer) : cfg.bearer;
     const sent = talk ? { host: body.host, session: body.session, text: body.text, readsBack: true } : decide ? { request: body.request, decision: body.decision } : body;
     const session = talk ? body.author : decide ? body.author : undefined;
@@ -3749,6 +3756,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const known = (registeredApps(cfg) ?? cfg.apps).some((x) => x.id === am[1]);
         if (!known) return json(res, 404, { ok: false, why: "That app isn't registered on this machine." });
         const r = await archive.set(am[1], am[2] === "archive");
+        // Archived, the app has no agent (no agent, no skill): Core takes its skill away. Restored, a person picks again.
+        if (r.ok && am[2] === "archive") await daemonPost(`/api/studio/app-agents/${am[1]}`, { seat: null, by: (await personId(req)) ?? "" }).catch(() => null);
         return r.ok ? json(res, 200, { ok: true, archived: r.archived }) : json(res, 409, { ok: false, why: r.why });
       }
       // About this app: its README's text (appReadme), for the Apps place's About drawer.
@@ -3758,11 +3767,29 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         return r.ok ? json(res, 200, r) : json(res, r.code === "none" ? 404 : r.code === "too_large" ? 413 : 503, { ok: false, code: r.code,
           why: r.code === "none" ? "This app has no About page here." : r.code === "too_large" ? "This app's About page is too large to show here." : "Its About page couldn't be read just now." });
       }
+      // An app's agent (the app skills contract): { seat: <agent's session> | null }. Any admitted person may pick or change it; Core records
+      // who did (attribution only) and moves the app's skill from the old agent to the new one. The answer says what moved, for the line.
+      const agm = p.match(/^\/api\/studio\/apps\/([a-z0-9][a-z0-9._-]{0,63})\/agent$/i);
+      if (agm && req.method === "POST") {
+        if (cfg.writes !== true) return json(res, 403, { ok: false, why: "This Studio doesn't make changes." });
+        let b; try { b = JSON.parse(await readBody(req) || "{}"); } catch { b = null; }
+        if (!(b && typeof b === "object" && JSON.stringify(Object.keys(b)) === JSON.stringify(["seat"]) && (b.seat === null || (typeof b.seat === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(b.seat)))))
+          return json(res, 400, { ok: false, why: "Give one agent, or none." });
+        if (!(registeredApps(cfg) ?? cfg.apps).some((x) => x.id === agm[1])) return json(res, 404, { ok: false, why: "That app isn't registered on this machine." });
+        const r = await daemonPost(`/api/studio/app-agents/${agm[1]}`, { seat: b.seat, by: String((await personId(req)) ?? "").slice(0, 200) }, 30000);
+        if (r.status === 200 && r.body?.ok) return json(res, 200, { ok: true, seat: b.seat, removedFrom: r.body.removedFrom?.seat ?? null, givenTo: r.body.givenTo?.seat ?? null,
+          givenRuntime: r.body.givenTo?.runtime ?? null, givenLive: r.body.givenTo?.live === true, skills: Array.isArray(r.body.skills) ? r.body.skills : [] });
+        return json(res, r.status >= 400 ? r.status : 502, { ok: false, why: typeof r.body?.message === "string" && r.body.message ? r.body.message : "The app's agent couldn't be changed just now." });
+      }
       if (p === "/api/studio/apps" && req.method === "GET") {
         // Registered apps keep same-origin frames. Only the project preview may frame its exact own https URL.
         const reg = registeredApps(cfg);
         const arch = archive.read();
-        const appsList = (reg ?? cfg.apps).map((x) => ({ ...x, archived: arch.ok ? arch.archived.has(x.id) : null }));
+        // Each app's agent is Core's record (the app skills contract); an unread record leaves by as the registry has it.
+        const agentsRead = await daemon("/api/studio/app-agents", 3000).catch(() => null);
+        const agentOf = new Map(agentsRead?.status === 200 && Array.isArray(agentsRead.body?.agents)
+          ? agentsRead.body.agents.filter((g) => typeof g?.app === "string" && typeof g?.seat === "string").map((g) => [g.app, g.seat]) : []);
+        const appsList = (reg ?? cfg.apps).map((x) => ({ ...x, ...(agentOf.has(x.id) ? { by: agentOf.get(x.id) } : {}), archived: arch.ok ? arch.archived.has(x.id) : null }));
         return json(res, 200, { apps: appsList.map((x) => {
           const own = x.id === "local-preview" && x.own === true && typeof x.url === "string" && x.frame === x.url && HTTPS_ORIGIN.test(originOf(x.url));
           const localFrame = typeof x.frame === "string" && x.frame.startsWith("/") && !x.frame.startsWith("//");
@@ -3776,6 +3803,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             ...(x.made === true ? { made: true } : {}),
             // It ships an About page (its README): the card's About link and the open app's About button.
             ...(x.readme === true ? { readme: true } : {}),
+            // It ships an agent skill: the pick step says so.
+            ...(x.skills === true ? { skills: true } : {}),
             // Its frame rules (frameRules): the Apps place drops its frame when another app is shown, or opens it in a new tab.
             ...(x.unmountOnBlur === true ? { unmountOnBlur: true } : {}), ...(x.popout === true ? { popout: true } : {}) };
         }),

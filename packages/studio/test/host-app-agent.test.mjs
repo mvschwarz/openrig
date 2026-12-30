@@ -1,0 +1,92 @@
+// An app's agent (the app skills contract): the host passes a pick to Core's app-agents route with the owner's token and the person who
+// picked (attribution only), lists each app's agent from Core's record, and clears it when the app is archived. Anything else is refused
+// before Core is asked.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import fs from 'node:fs';
+import {createHost} from '../server/host.mjs';
+import { pickable, PWORDS } from '../web/places/apps/agent-pick.mjs';
+
+async function core(t, answers) {
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    let raw = ''; req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+      seen.push({ method: req.method, path: req.url, authorization: req.headers.authorization, body: raw ? JSON.parse(raw) : null });
+      const a = answers[req.url] ?? { status: 404, body: { error: 'not_found' } };
+      res.writeHead(a.status, { 'content-type': 'application/json' }); res.end(JSON.stringify(a.body));
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r)); t.after(() => server.close());
+  return { url: 'http://127.0.0.1:' + server.address().port, seen };
+}
+async function world(t, daemon, extra = {}) {
+  const data = fs.mkdtempSync(path.join(os.tmpdir(), 'app-agent-')); t.after(() => fs.rmSync(data, { recursive: true, force: true }));
+  const cfg = { port: 0, daemon, bearer: 'synthetic-owner', owner: { name: 'QA person' }, lead: 'lead@qa', customer: 'owner@qa', writes: true, origins: [], roots: {}, dataDir: data,
+    apps: [{ id: 'sketch', name: 'Sketch', skills: true }], ...extra };
+  const h = await createHost(cfg); const server = http.createServer(h); await new Promise((r) => server.listen(0, '127.0.0.1', r)); t.after(() => server.close());
+  cfg.port = server.address().port; const origin = 'http://127.0.0.1:' + cfg.port;
+  return { get: (p) => fetch(origin + p), post: (p, body, headers = { Origin: origin }) => fetch(origin + p, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) }) };
+}
+const moved = { ok: true, removedFrom: { seat: 'old@studio', runtime: 'claude-code' }, givenTo: { seat: 'cx@studio', runtime: 'codex' }, skills: ['drawing-in-sketch'] };
+
+test('a pick goes to Core as exactly { seat, by } with the owner\'s token, and what moved comes back', async (t) => {
+  const c = await core(t, { '/api/studio/app-agents/sketch': { status: 200, body: moved } });
+  const w = await world(t, c.url);
+  const r = await w.post('/api/studio/apps/sketch/agent', { seat: 'cx@studio' });
+  assert.equal(r.status, 200);
+  assert.deepEqual(await r.json(), { ok: true, seat: 'cx@studio', removedFrom: 'old@studio', givenTo: 'cx@studio', givenRuntime: 'codex', givenLive: false, skills: ['drawing-in-sketch'] });
+  const sent = c.seen.find((x) => x.path === '/api/studio/app-agents/sketch');
+  assert.equal(sent.method, 'POST'); assert.equal(sent.authorization, 'Bearer synthetic-owner');
+  assert.deepEqual(Object.keys(sent.body), ['seat', 'by']); assert.equal(sent.body.seat, 'cx@studio'); assert.equal(typeof sent.body.by, 'string');
+});
+
+test('no agent is { seat: null }; Core\'s refusal comes back in its words', async (t) => {
+  const c = await core(t, { '/api/studio/app-agents/sketch': { status: 404, body: { error: 'seat_not_found', message: 'no OpenRig seat has the session gone@studio' } } });
+  const w = await world(t, c.url);
+  const r = await w.post('/api/studio/apps/sketch/agent', { seat: 'gone@studio' });
+  assert.equal(r.status, 404); assert.equal((await r.json()).why, 'no OpenRig seat has the session gone@studio');
+  await w.post('/api/studio/apps/sketch/agent', { seat: null });
+  assert.equal(c.seen.at(-1).body.seat, null);
+});
+
+test('refused before Core: another shape, a seat that isn\'t one, an app not here, another page, a Studio that makes no changes', async (t) => {
+  const c = await core(t, {});
+  const w = await world(t, c.url);
+  for (const body of [{}, { seat: 5 }, { seat: 'no-at-sign' }, { seat: 'a@b', by: 'me' }]) assert.equal((await w.post('/api/studio/apps/sketch/agent', body)).status, 400, JSON.stringify(body));
+  assert.equal((await w.post('/api/studio/apps/other/agent', { seat: 'a@b' })).status, 404);
+  assert.ok((await w.post('/api/studio/apps/sketch/agent', { seat: 'a@b' }, { Origin: 'https://elsewhere.example' })).status >= 400);
+  const ro = await world(t, c.url, { writes: false });
+  assert.equal((await ro.post('/api/studio/apps/sketch/agent', { seat: 'a@b' })).status, 403);
+  assert.equal(c.seen.filter((x) => x.path.startsWith('/api/studio/app-agents/')).length, 0);
+});
+
+test('the apps list takes each app\'s agent from Core\'s record, and says the app ships a skill', async (t) => {
+  const c = await core(t, { '/api/studio/app-agents': { status: 200, body: { agents: [{ app: 'sketch', seat: 'cx@studio', runtime: 'codex' }] } } });
+  const w = await world(t, c.url);
+  const sketch = (await (await w.get('/api/studio/apps')).json()).apps.find((a) => a.id === 'sketch');
+  assert.equal(sketch.by, 'cx@studio'); assert.equal(sketch.skills, true);
+});
+
+test('archiving an app clears its agent in Core (no agent, no skill)', async (t) => {
+  const c = await core(t, { '/api/studio/app-agents/sketch': { status: 200, body: { ok: true, removedFrom: { seat: 'cx@studio' }, givenTo: null, skills: [] } } });
+  const w = await world(t, c.url);
+  assert.equal((await w.post('/api/studio/apps/sketch/archive', {})).status, 200);
+  const sent = c.seen.find((x) => x.path === '/api/studio/app-agents/sketch');
+  assert.equal(sent?.body?.seat, null);
+});
+
+test('the pick offers only Claude Code and Codex agents; the step says what it does in its own words', () => {
+  assert.equal(pickable(null), null);
+  assert.deepEqual(pickable({ agents: [
+    { id: 'rosa@studio', name: 'rosa', app: 'claude-code' }, { id: 'cx@studio', name: 'cx', about: { runtime: 'codex' } },
+    { id: 'chat@studio', app: 'chatgpt' }, { id: 'nohost', app: 'codex' }] }),
+  [{ id: 'rosa@studio', name: 'rosa', kind: 'Claude Code' }, { id: 'cx@studio', name: 'cx', kind: 'Codex' }]);
+  assert.equal(PWORDS.title('Sketch'), 'Which agent works with Sketch?');
+  assert.equal(PWORDS.disclose('Sketch', ''), 'Sketch gives the agent you choose its skill: how to use Sketch, including scripts that run on this computer.');
+  assert.equal(PWORDS.switched('cx', 'Sketch', 'rosa'), "cx works with Sketch now. Removed Sketch's skill from rosa.");
+  assert.equal(PWORDS.unpicked('Sketch', 'cx'), "Removed Sketch's skill from cx.");
+});

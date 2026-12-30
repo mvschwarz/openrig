@@ -10,6 +10,7 @@ import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's):
 import { kernelNameOf } from "../agents/kernel-team.mjs";   // the kernel's members by their names (the one mapping)
 import { markdown } from "../../shell/markdown.mjs";
 import { ICONS } from "../../kit/icons.mjs";
+import { agentPartTpl, openPick, PWORDS } from "./agent-pick.mjs";   // an app's agent: the header part and the pick step
 
 /** Apps with none yet (not a failed read): what lands here and the one way to get one, asking the team's lead. @param {any} ctx */
 export const emptyTpl = (ctx) => { const lead = typeof ctx?.lead === "string" && ctx.lead ? ctx.lead : "", k = kernelNameOf(lead), name = k ? `your ${k}` : lead.split("@")[0];
@@ -21,7 +22,7 @@ export const AWORDS = Object.freeze({
   count: (/** @type {number} */ n, /** @type {number} */ groups) => `${n} app${n === 1 ? "" : "s"}${groups > 1 ? ` in ${groups} groups` : ""}`,
   find: "Find an app", all: "All apps", noMatch: "No app matches.", archived: "Archived",
   newApp: "New app", ask: (/** @type {string} */ lead) => `ask ${lead}`, askTitle: (/** @type {string} */ lead) => `Ask ${lead} to build one`,
-  open: "Open", keptBy: (/** @type {string} */ who) => `Kept by ${who}`, talk: (/** @type {string} */ who) => `Talk to ${who}`,
+  open: "Open", keptBy: (/** @type {string} */ who) => `Kept by ${who}`, talk: (/** @type {string} */ who) => `Talk to ${who}`, talkChoose: "Talk to",
   newTab: "Open in a new tab", archive: "Archive", restore: "Restore", isArchived: "archived",
   none: "No apps yet.", gone: "This app isn’t available here.",
   // An empty Apps says what it's for and how to get one ("No apps are registered" read as broken).
@@ -52,6 +53,8 @@ const short = (/** @type {unknown} */ who) => String(who ?? "").split("@")[0];
 /** An agent as a person reads it: a kernel seat by its KERNEL-WORDS name ("Operator" for operator-agent@kernel), else its short name. */
 export const seatName = (/** @type {unknown} */ who) => (/@kernel$/.test(String(who ?? ""))
   ? (([p]) => p.charAt(0).toUpperCase() + p.slice(1))(short(who).split("-")) : short(who));
+/** What the last pick moved, said once on the app's next draw (agent-pick.mjs's lines). */
+const AGENT_LINE = new Map();
 
 // Apps draws through the template layer: the sidebar keeps one render root, so drawing it again (Archived opened, a search, the
 // list refreshed after Archive) updates only what changed; rows are keyed, so the control you pressed stays the same element.
@@ -520,13 +523,15 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const signin = a.own ? ((back) => back
       ? html`<p class="ap-note">Blank, or asking you to sign in? <a class="or-link" href=${back} data-app-signin>Sign in to ${a.name}</a> and you’ll come back here, or <button class="or-btn small" type="button" data-app-reload>Reload</button></p>`
       : html`<p class="ap-note">Blank, or asking you to sign in? Open it in its own tab once, then <button class="or-btn small" type="button" data-app-reload>Reload</button></p>`)(authReturnHref(a, location.origin)) : "";
-    const by = a.by ? short(a.by) : "";
+    const by = a.by ? short(a.by) : "", agentable = a.id !== "local-preview" && !a.own;
     // Talk to <keeper>: its conversation beside the app (the drawer), so the app stays on screen and keeps running. The row's button is
     // pressed while that conversation is open, and pressing it again closes it (as its ✕ does); the phone's menu item opens it (the sheet
     // then covers the menu, and its own way back closes it).
     // An app with no keeper (Core's registered apps carry none) talks to this Studio's lead, as its own open-agent does (chatRef); the
     // lead isn't named as its keeper.
-    const talkTo = chatRef(undefined, a, ctx.lead), talker = talkTo === "-" ? "" : seatName(talkTo);
+    // An app that can have an agent (app skills) talks only to its picked agent: with none, Talk to opens the pick step first (one click
+    // picks, gives the app's skill and opens the conversation), so no app is quietly given to the lead.
+    const talkTo = agentable ? (a.by || "-") : chatRef(undefined, a, ctx.lead), talker = talkTo === "-" ? "" : seatName(talkTo);
     const talkHref = talker ? ctx.href({ app: route.app, peek: { kind: "app-agent", ref: talkTo } }) : "";
     const talkKey = talker ? `app-agent:${talkTo}` : "";
     let talking = !!talkKey && new URL(location.href).searchParams.get("peek") === talkKey;
@@ -539,13 +544,18 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const st = a.frame && !popout ? keptStage(el) : null;
     if (!st) kept?.hideAll();
     fresh(el, html`<div class="ap-open" data-staged=${st ? "" : nothing}><header class="ap-head"><div class="ap-headtext"><nav class="or-crumbs" aria-label="Breadcrumb"><ol><li><a href=${ctx.href({ app: "" })}>${AWORDS.title}</a></li><li><span>${folderOf(a)}</span></li></ol></nav><h1 class="ap-title"><span class="ap-mark">${appMark(a, 20)}</span><span id="apptitle">${a.name}</span></h1><p class="ap-sub"><span class="ap-part" id="appcrumb">${a.sub ?? ""}</span>${
-      by ? html`<span class="ap-part">${AWORDS.keptBy(by)}</span>` : nothing}${a.url ? html`<span class="ap-part ap-url">${shownAddress(a.url)}</span>` : nothing}<span class="ap-part" id="archstate">${a.archived ? AWORDS.isArchived : ""}</span></p></div><div class="ap-actions"><span class="ap-appacts" id="appactions" role="group" aria-label=${`${a.name} actions`}></span><span class="ap-markup" id="appmarkup"></span>${
+      !agentable && by ? html`<span class="ap-part">${AWORDS.keptBy(by)}</span>` : nothing}${a.url ? html`<span class="ap-part ap-url">${shownAddress(a.url)}</span>` : nothing}<span class="ap-part" id="archstate">${a.archived ? AWORDS.isArchived : ""}</span></p>${
+      // An app's agent (agent-pick.mjs): Core's record, changeable by anyone here; beside the line, never cut by its ellipsis. The project
+      // preview has none.
+      agentable ? html`<span class="ap-agentwrap" id="appagent">${agentPartTpl(a, a.by ? seatName(a.by) : "")}</span>` : nothing}</div><div class="ap-actions"><span class="ap-appacts" id="appactions" role="group" aria-label=${`${a.name} actions`}></span><span class="ap-markup" id="appmarkup"></span>${
       a.readme === true ? html`<a class="or-btn small" href=${ctx.href({ app: route.app, peek: { kind: "app-about", ref: a.id } })} data-app-about=${a.id}>${AWORDS.about}</a>` : nothing}${
-      talker ? html`<button class="or-btn small" type="button" data-app-talk aria-pressed=${String(talking)}>${AWORDS.talk(talker)}</button>` : nothing}${
+      talker ? html`<button class="or-btn small" type="button" data-app-talk aria-pressed=${String(talking)}>${AWORDS.talk(talker)}</button>`
+        : agentable ? html`<button class="or-btn small" type="button" data-app-talk-choose>${AWORDS.talkChoose}</button>` : nothing}${
       a.url ? html`<a class="or-btn small" href=${a.url} target="_blank" rel="noopener" data-app-newtab>${AWORDS.newTab}<or-icon name="external" size="14"></or-icon><span class="or-sr"> (opens in a new tab)</span></a>` : nothing}<button class="or-btn small" type="button" id="archbtn" title=${a.archived ? "Show it with your apps again" : "Hide it in Archived; nothing about the app changes"}>${a.archived ? AWORDS.restore : AWORDS.archive}</button>${
       // On a phone the row is the name and Open in a new tab; Talk to and Archive move into this menu, so nothing is out of reach.
       html`<or-menu class="ap-more" label=${`More for ${a.name}`}><details class="or-menu"><summary aria-label=${`More for ${a.name}`}><or-icon name="more" size="18"></or-icon></summary><div class="or-menu-panel" role="menu" aria-label=${`More for ${a.name}`}>${
-        talker ? html`<a role="menuitem" href=${talkHref} data-app-talk-menu>${AWORDS.talk(talker)}</a>` : nothing}<button role="menuitem" type="button" id="archbtn2">${a.archived ? AWORDS.restore : AWORDS.archive}</button></div></details></or-menu>`}</div></header>${
+        talker ? html`<a role="menuitem" href=${talkHref} data-app-talk-menu>${AWORDS.talk(talker)}</a>` : nothing}${
+        agentable ? html`<button role="menuitem" type="button" data-app-agent-menu>${a.by ? `${PWORDS.agent} ${seatName(a.by)} · ${PWORDS.change}` : `${PWORDS.agent} ${PWORDS.none} · ${PWORDS.choose}`}</button>` : nothing}<button role="menuitem" type="button" id="archbtn2">${a.archived ? AWORDS.restore : AWORDS.archive}</button></div></details></or-menu>`}</div></header>${agentable ? html`<div id="apppick"></div><p class="ap-msg ap-agentmsg" id="agentmsg" role="status"></p>` : nothing}${
       // The box owner's one-line note for the preview (why this Studio has two apps; the host passes it as a.note), plain text.
       a.note ? html`<p class="ap-note" data-app-note>${a.note}</p>` : ""}${signin}<div class="ap-frame">${
       !a.frame && !popout ? html`<p class="v2-sub ap-empty">${a.url ? AWORDS.ownTab : AWORDS.gone}</p>`
@@ -563,6 +573,20 @@ export default /** @satisfies {import("../../types").Place} */ ({
     } else { frame = /** @type {HTMLIFrameElement | null} */ (el.querySelector("iframe")); isNew = true; }
     el.querySelector("[data-app-reload]")?.addEventListener("click", () => { const f = frame; if (f) { f.style.colorScheme = "normal"; f.src = frameAt(a.frame); } });
     el.querySelector("[data-app-talk-menu]")?.addEventListener("click", (e) => /** @type {HTMLElement} */ (e.target)?.closest?.("details")?.removeAttribute("open"));
+    if (agentable) {
+      // The pick step opens in place under the header. A pick redraws the app from Core's record (header, Talk to, the phone menu) and
+      // says what moved once, on that draw; from Talk to, the redraw opens the picked agent's conversation beside the app.
+      const slot = /** @type {HTMLElement} */ (el.querySelector("#apppick")), said = /** @type {HTMLElement} */ (el.querySelector("#agentmsg"));
+      const opened = (/** @type {boolean} */ talk) => openPick(slot, a, ctx, signal, { talk, computer: "", done: (seat, line) => {
+        if (line) AGENT_LINE.set(a.id, line);
+        ctx.go(ctx.href(talk && seat ? { app: route.app, peek: { kind: "app-agent", ref: seat } } : { app: route.app }), { replace: true });
+      } });
+      const line = AGENT_LINE.get(a.id); AGENT_LINE.delete(a.id);
+      if (line) said.textContent = line;
+      el.querySelector("[data-app-agent-open]")?.addEventListener("click", () => opened(false));
+      el.querySelector("[data-app-talk-choose]")?.addEventListener("click", () => opened(true));
+      el.querySelector("[data-app-agent-menu]")?.addEventListener("click", (e) => { /** @type {HTMLElement} */ (e.target)?.closest?.("details")?.removeAttribute("open"); opened(false); });
+    }
     const talk = /** @type {HTMLButtonElement | null} */ (el.querySelector("[data-app-talk]"));
     if (talk) {
       const press = (/** @type {boolean} */ on) => { talking = on; talk.setAttribute("aria-pressed", String(on)); };
