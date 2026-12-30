@@ -36,6 +36,9 @@ export const onNetworkAddress = (v, id) => {
  *  exactly as the hub gave it (today "con" and 26 base32 characters) and never checked against one producer's format, only bounded
  *  (printable, no spaces). null when there's none. */
 export const memberConnection = (v) => (typeof v === "string" && /^[!-~]{1,256}$/.test(v) ? v : null);
+/** The hub's own opaque id for a member (rig_team's agentId: the id openrig.ai's Studio keys the same agent by), stable across a rename and
+ *  safe for a browser: 22 letters and digits, or null when the hub gives none (an older hub). */
+export const hubAgentId = (v) => (typeof v === "string" && /^[A-Za-z0-9]{22}$/.test(v) ? v : null);
 /** The words beside an agent's name on a row that names it by address alone: the row was recorded before rows carried the agent's
  *  connection, so the address may belong to another agent since. */
 export const ADDRESS_ONLY = "matched by address only";
@@ -187,7 +190,9 @@ export default function createNetwork(cfg, deps = {}) {
   const ownMember = (own, conns, session, connection) => own.has(session) || (!!memberConnection(connection) && conns.has(memberConnection(connection)));
   // A member's opaque id: from its connection when the hub gives one, so the same agent keeps its id (and its conversation) across a
   // rename; from its address otherwise. Its address is what the page shows (`address`).
+  // The hub's own id first, so this Studio and openrig.ai's key the same agent alike.
   const memberId = (key, s) => {
+    const hub = hubAgentId(s?.agentId); if (hub) return hub;
     const connection = memberConnection(s?.connection);
     return connection ? opaque(key, "connection", connection) : opaque(key, "seat", s.session);
   };

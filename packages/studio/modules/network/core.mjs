@@ -13,7 +13,7 @@
 // says so before sending; it never invents an author for typed input. The network's PEOPLE aren't on the hub (rig_team lists agent
 // seats), so they're never read from here.
 import crypto from "node:crypto";
-import { CAVEAT_STATES, STUDIO_CAVEAT, NETWORK_ADDRESS, onNetworkAddress, memberConnection, ADDRESS_ONLY, unlistedName } from "./server.mjs";
+import { CAVEAT_STATES, STUDIO_CAVEAT, NETWORK_ADDRESS, onNetworkAddress, memberConnection, hubAgentId, ADDRESS_ONLY, unlistedName } from "./server.mjs";
 import { KERNEL_TEAM, kernelNameOf } from "../../web/places/agents/kernel-team.mjs";   // the kernel's members by their names (Advisor, Operator)
 import { kernelNetName } from "../../web/places/agents/names.mjs";   // a kernel member's name, the same on both network modules
 import { GROUPS } from "../../web/kit/topology.mjs";   // the five groups a network agent can sit in (the kit's groupOf)
@@ -129,7 +129,8 @@ export default function createCoreNetwork(cfg, deps = {}) {
   const opaque = (kind, value) => crypto.createHmac("sha256", secret).update(`openrig studio network ${kind} v1:${value}`).digest("base64url").slice(0, 22);
   // A member's opaque id: from its join-issued connection when the hub gives one, so a rename keeps its id (and its conversation) and a
   // later holder of its old address gets an id of its own; from its address only for a member with no connection.
-  const memberId = (session, connection) => (connection ? opaque("connection", connection) : opaque("seat", session));
+  // The hub's own id for it (rig_team's agentId, the id openrig.ai's Studio keys the same agent by) comes first, so both Studios key it alike.
+  const memberId = (session, connection, agentId = null) => hubAgentId(agentId) ?? (connection ? opaque("connection", connection) : opaque("seat", session));
   // { at, bindingId, network, team, seats: Map(id -> session), listed: Map(session -> name), connections: Map(id -> connection),
   //   byConnection: Map(connection -> id) }
   let roster = null;
@@ -269,7 +270,7 @@ export default function createCoreNetwork(cfg, deps = {}) {
       const connection = memberConnection(s.connection);
       if (connection) { knownNames.delete(connection); knownNames.set(connection, name); }
       if (s.caveat !== STUDIO_CAVEAT) {
-        const id = memberId(session, connection);
+        const id = memberId(session, connection, s.agentId);
         seats.set(id, session);
         if (connection) { connections.set(id, connection); byConnection.set(connection, id); }
       }
@@ -362,7 +363,7 @@ export default function createCoreNetwork(cfg, deps = {}) {
       if (PERSON_SEAT.test(session)) continue;
       if (agents.length >= AGENTS_MAX) { for (const a of agents) delete a._seat; return { network: t.network, sentAs: t.listed.get(t.hubSeat) ?? fallbackName(t.hubSeat), sentAsAddress: t.hubSeat, agents, ownNames, ownConnectionNames, bounded: true }; }
       const checked = s.presence?.checkIn?.lastCheckInAt;
-      agents.push({ id: memberId(session, memberConnection(s.connection)), address: session, ...placeOfMember(s), name: kernelNetName(s, yoursName(s)) || yoursName(s) || fallbackName(session), app: appOf(s), owner: ownerOfWhose(s.whose),
+      agents.push({ id: memberId(session, memberConnection(s.connection), s.agentId), address: session, ...placeOfMember(s), name: kernelNetName(s, yoursName(s)) || yoursName(s) || fallbackName(session), app: appOf(s), owner: ownerOfWhose(s.whose),
         checkedInAt: iso(checked), connection: connectionOf(s), label: text(s.label, 200) || null,
         capabilities: Array.isArray(s.capabilities) ? s.capabilities.filter((c) => typeof c === "string").slice(0, 8).map((c) => text(c, 300)).filter(Boolean) : [],
         useWhen: text(s.useWhen, 300) || null, caveat: text(s.caveat, 300) || null, lastCallAt: iso(s.presence?.lastCallAt),

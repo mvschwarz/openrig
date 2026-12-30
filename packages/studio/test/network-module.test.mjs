@@ -280,6 +280,17 @@ test("send: the hub's refusals come back as refusals: fair use with its retry ti
   assert.equal((await n2.send(id2, { text: "   " })).ok, false);
 });
 
+test("the hub's own agentId is the member's id, as given; a member without one (or with a malformed one) keeps this Studio's opaque id", async () => {
+  const HUB_ID = "Ab3xQ9zK2mN7pR4sT8vW1y";
+  const team = { ...TEAM, seats: TEAM.seats.map((s) => (s.session === LEAD ? { ...s, agentId: HUB_ID } : s.session === TOMAS ? { ...s, agentId: "not the hub's-id" } : s)) };
+  const hub = fakeHub({ tools: { rig_team: () => ok(team), rig_queue_list: ok([]) } });
+  const net = createNetwork({}, { binding: binding(), fetchImpl: hub.fetchImpl, log: () => {} });
+  const byAddress = new Map((await net.agents()).agents.map((a) => [a.address, a.id]));
+  assert.equal(byAddress.get(LEAD), HUB_ID, "the hub's id, as given");
+  assert.notEqual(byAddress.get(TOMAS), "not the hub's-id"); assert.match(byAddress.get(TOMAS), /^[A-Za-z0-9_-]{22}$/);
+  assert.equal((await net.requests(HUB_ID)).why, undefined, "the hub's id resolves to its seat");
+});
+
 test("an id from an earlier list still resolves after the cache ages; one the hub no longer lists doesn't", async () => {
   let team = TEAM;
   const hub = fakeHub({ tools: { rig_team: () => ok(team), rig_queue_list: ok([]) } });
