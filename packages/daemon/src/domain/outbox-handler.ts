@@ -829,12 +829,12 @@ export class OutboxHandler {
   /** A held message that can't be typed as it is (its own paste was refused) is no longer owed to a clearing draft, nor
    *  to its seat's wake: it keeps its custody and result (rig seat held-messages shows why it wasn't typed), and later work
    *  stops waiting behind it. */
-  withdrawDraftHeld(outboxId: string): void {
+  withdrawDraftHeld(outboxId: string, opts: { pasteRefused?: boolean } = {}): void {
     this.db.prepare(`UPDATE outbox_entries SET tags=(SELECT json_group_array(value) FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value NOT IN (?, ?))
       WHERE outbox_id=? AND EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value IN (?, ?))`)
       .run(DRAFT_HELD_ELIGIBLE_TAG, STANDBY_WAKE_HELD_TAG, outboxId, DRAFT_HELD_ELIGIBLE_TAG, STANDBY_WAKE_HELD_TAG);
-    // Said explicitly, so a retry can tell it from a message that's only waiting.
-    this.db.prepare(`UPDATE outbox_entries SET tags=json_insert(COALESCE(tags,'[]'),'$[#]',?) WHERE outbox_id=?
+    // Said explicitly, only for the guard's own-paste refusal, so a retry can tell it from a message that's only waiting.
+    if (opts.pasteRefused) this.db.prepare(`UPDATE outbox_entries SET tags=json_insert(COALESCE(tags,'[]'),'$[#]',?) WHERE outbox_id=?
       AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value=?)`).run(PASTE_REFUSED_TAG, outboxId, PASTE_REFUSED_TAG);
   }
 

@@ -381,7 +381,7 @@ export class DraftAwareDelivery {
           superseded.length = 0;
           for (const id of receipt.ids) {
             this.outbox.finalizeDelivery(id, state);
-            if (ownPasteRefused) this.outbox.withdrawDraftHeld(id);
+            if (ownPasteRefused) this.outbox.withdrawDraftHeld(id, { pasteRefused: true });
             if (draftHeld) {
               this.db.prepare(`UPDATE outbox_entries SET tags=json_insert(COALESCE(tags,'[]'),'$[#]',?)
                 WHERE outbox_id=? AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value=?)`)
