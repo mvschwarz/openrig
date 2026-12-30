@@ -206,7 +206,8 @@ Keys:
                          If the scoped boundary is unavailable, launch continues with its previous environment and a diagnostic.
   terminal.fixed_geometry  use 90x27 web geometry while subscribed (default off; other viewers share the pinned size)
   terminal.status_bar    show the inner tmux status bar on launch (default off)
-  terminal.tmux_server   inherit the launching server, or isolated per OpenRig home (restart required)
+  terminal.tmux_server   inherit the launching server, or isolated per OpenRig home (restart required). Unset, a new home
+                         whose first kernel boot finds another home's seats on that server isolates itself
   terminal.history_limit rows of tmux scrollback per pane in the ~/.tmux.conf block rig setup writes (2000-1000000; default 10000).
                          To keep more: rig config set terminal.history_limit 50000, then rig setup. A running tmux server keeps
                          its old limit until it restarts or you run tmux source-file ~/.tmux.conf; before tmux 3.7 that changes new panes only
