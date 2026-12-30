@@ -2262,6 +2262,8 @@ export interface ClaudeSelfReportRead {
   readFile(path: string): string;
   /** Whether a process with this PID is running. Default: signal 0 (a process we may not signal still exists). */
   isAlive?(pid: number): boolean;
+  /** Set on a shared reader: the reader it shares, for what a seat must read as it is observed. */
+  unshared?: ClaudeSelfReportRead;
 }
 
 const defaultSelfReportRead: ClaudeSelfReportRead = {
@@ -2271,7 +2273,8 @@ const defaultSelfReportRead: ClaudeSelfReportRead = {
 };
 
 /** A reader that lists a folder, reads a file and checks a PID once, however many seats ask: make one per sweep, never
- *  keep it. A read that throws isn't kept. */
+ *  keep it. A read that throws isn't kept. The name match uses the shared copies only to find a seat's files: the seat
+ *  reads those, and its verified PID's own file, again through `unshared`, since its Claude may have written since. */
 export function sharedClaudeSelfReportRead(read: ClaudeSelfReportRead = defaultSelfReportRead): ClaudeSelfReportRead {
   const once = <K, V>(get: (key: K) => V): ((key: K) => V) => {
     const seen = new Map<K, V>();
@@ -2280,7 +2283,7 @@ export function sharedClaudeSelfReportRead(read: ClaudeSelfReportRead = defaultS
       return seen.get(key)!;
     };
   };
-  return { listFiles: once(read.listFiles), readFile: once(read.readFile), isAlive: once(read.isAlive ?? defaultSelfReportRead.isAlive!) };
+  return { listFiles: once(read.listFiles), readFile: once(read.readFile), isAlive: once(read.isAlive ?? defaultSelfReportRead.isAlive!), unshared: read };
 }
 
 /** The seat's verified native Claude PID for the self-report read: only from a verified verdict for this same session.
@@ -2312,9 +2315,10 @@ export function readClaudeSelfReportEvidence(input: {
   const isAlive = read.isAlive ?? defaultSelfReportRead.isAlive!;
   try {
     let best: { status: string; statusUpdatedAt: number; file: string } | null = null;
-    if (input.pid !== undefined && isAlive(input.pid)) {
+    const own = read.unshared ?? read;
+    if (input.pid !== undefined && (own.isAlive ?? defaultSelfReportRead.isAlive!)(input.pid)) {
       try {
-        const record = JSON.parse(read.readFile(nodePath.join(input.sessionsDir, `${input.pid}.json`))) as
+        const record = JSON.parse(own.readFile(nodePath.join(input.sessionsDir, `${input.pid}.json`))) as
           { pid?: unknown; status?: unknown; statusUpdatedAt?: unknown };
         if (record.pid === input.pid && typeof record.status === "string" && typeof record.statusUpdatedAt === "number") {
           best = { status: record.status, statusUpdatedAt: record.statusUpdatedAt, file: `${input.pid}.json` };
@@ -2328,7 +2332,9 @@ export function readClaudeSelfReportEvidence(input: {
       if (filePid && !isAlive(Number(filePid))) continue;
       let record: { name?: unknown; status?: unknown; statusUpdatedAt?: unknown };
       try {
-        record = JSON.parse(read.readFile(nodePath.join(input.sessionsDir, file))) as typeof record;
+        const path = nodePath.join(input.sessionsDir, file);
+        record = JSON.parse(read.readFile(path)) as typeof record;
+        if (read.unshared && record.name === input.sessionName) record = JSON.parse(own.readFile(path)) as typeof record;
       } catch {
         continue; // one malformed file never breaks the rung
       }

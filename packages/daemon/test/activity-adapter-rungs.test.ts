@@ -260,7 +260,19 @@ describe("S19 A5 — production wiring: the sweep auto-declares, consults self-r
     expect(svc.getSeatState(SEAT)!.activity).not.toBe("working");
   });
 
-  it("#5684: the seats of one sweep list the folder, check each PID and read each file once between them", async () => {
+  it.each([["name match", undefined], ["verified PID", 102]] as const)(
+    "#5684: a seat reads its own file as it is observed, not the copy an earlier seat's scan took (%s)", (_, pid) => {
+      const file = (status: string, statusUpdatedAt: number) => JSON.stringify({ pid: 102, name: "b@rig", status, statusUpdatedAt });
+      let current = file("idle", 1);
+      const shared = sharedClaudeSelfReportRead({ listFiles: () => ["102.json"], readFile: () => current, isAlive: () => true });
+      const observe = (sessionName: string, verified?: number) =>
+        readClaudeSelfReportEvidence({ sessionsDir: "/cfg/sessions", sessionName, seatNodeId: SEAT, pid: verified, read: shared });
+      expect(observe("a@rig")).toBeNull(); // an earlier seat's scan reads b's file
+      current = file("shell", 2); // b's Claude writes before b is observed
+      expect(observe("b@rig", pid)).toMatchObject({ activity: "idle-at-prompt", backgroundWork: true });
+    });
+
+  it("#5684: the seats of one sweep list the folder and check each PID once, and each reads only its own file again", async () => {
     const files: Record<string, string> = {
       "101.json": JSON.stringify({ name: "a@rig", status: "busy", statusUpdatedAt: 1 }),
       "102.json": JSON.stringify({ name: "b@rig", status: "busy", statusUpdatedAt: 1 }),
@@ -281,7 +293,8 @@ describe("S19 A5 — production wiring: the sweep auto-declares, consults self-r
       selfReportSweepReader: () => reader(sharedClaudeSelfReportRead(read)),
     });
     const db = { prepare: () => ({ all: () => seats }) } as unknown as Database.Database;
-    const once = ["alive 101", "alive 102", "alive 103", "list", "read 101.json", "read 102.json"];
+    // Each live file is read once for the scan, and once more by the seat it names.
+    const once = ["alive 101", "alive 102", "alive 103", "list", "read 101.json", "read 101.json", "read 102.json", "read 102.json"];
     for (const sweep of [1, 2]) { // nothing is kept for the next sweep
       calls.length = 0;
       await svc.pollAllRunningTmuxSeats(db);
