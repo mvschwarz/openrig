@@ -99,6 +99,12 @@ test("a person's answer handed to an agent reads You, their name or Someone in t
   // An agent's (a member's) address goes with its name, for its tooltip (CodeRabbit on #5734); a person's @external id never does.
   const all = (await (await get("/api/studio/agents/lead%40team/conversation")).json()).messages;
   assert.deepEqual(all.map((m) => m.address ?? null), [null, null, null, "workshop-build@team"]);
+  // A person's address in its relayed form (name@external@<host>, PERSON_FROM's) never reaches the page either (CodeRabbit on #5734).
+  const relayed = { from: "user", text: env("maya@external@host-home", "A note from home"), at: "t5" };
+  const chat2 = { handle: async (req, verb) => verb === "roster" ? [200, { groups: [{ agents: AGENTS }] }] : [200, { viewer: { address: "maya@external" }, messages: [...MSGS, relayed].map((m) => ({ ...m })) }] };
+  const get2 = await serve(t, CFG, { boxChat: chat2, fetchImpl });
+  const withRelayed = (await (await get2("/api/studio/agents/lead%40team/conversation")).json()).messages;
+  assert.ok(!JSON.stringify(withRelayed.map((m) => m.address ?? "")).includes("@external"), "no person form, relayed or not");
   assert.ok(!JSON.stringify(all.map((m) => m.address ?? "")).includes("@external"));
 });
 
