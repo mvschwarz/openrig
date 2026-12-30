@@ -153,7 +153,6 @@
   .wk-slices td.wk-c-where,.wk-slices td.wk-c-proof{width:auto;font-size:var(--or-meta-size);line-height:var(--or-meta-lh)}
   .wk-slices td.wk-c-proof{color:var(--or-muted)}
   .wk-slices td.wk-c-proof::before{content:"Proof "}
-  .wk-slices td.wk-c-proof.none{display:none}
 }
 
 /* After walking both pages at the real width: one-line crumbs and states, the next step on one quiet line, the slice's work
