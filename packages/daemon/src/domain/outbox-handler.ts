@@ -45,6 +45,9 @@ export const HELD_RETRY_NOT_ADMITTED = "held_retry_not_admitted";
  *  a draft known to be there), a drain, restore or mode change stopped it (`paused`), nothing eligible was left to try
  *  (`done`), or it didn't run (`skipped`: not idle, not draft-aware, or a pass already running). */
 export type DraftHeldPassEnd = "draft" | "unknown" | "paused" | "done" | "skipped";
+/** The held-message pass's end for kept-for-wake messages too: the seat is still asleep, a queue notification owed from
+ *  before goes first, or one stayed held (and so do the ones after it). */
+export type HeldPassEnd = DraftHeldPassEnd | "asleep" | "behind_queue" | "held";
 /** The draft-aware refusals that mean only "a draft is in the input", and the hold that keeps a sender's order behind one. */
 export const DRAFT_HELD_REASONS: ReadonlySet<string> = new Set(["draft_input_busy", "draft_input_unknown", "draft_input_changed", DRAFT_HELD_BEHIND_EARLIER]);
 /** How many draft-held messages one sender keeps at a seat, each with its own outcome. Past it, the sender's oldest is
@@ -785,6 +788,13 @@ export class OutboxHandler {
 
   /** #48: a queue wake the draft-aware guard held goes back to pending for one more guarded attempt, which re-checks the
    *  input and holds it again if it still can't go. Only a held entry moves; any other state is left as it is. */
+  /** Wake on a send: a message kept for a sleeping seat follows the same seat to its woken pane. Only a held entry, and
+   *  only to a binding for the same node, moves. */
+  rebindHeld(outboxId: string, binding: NonNullable<OutboxEntry["guardBinding"]>): boolean {
+    return this.db.prepare(`UPDATE outbox_entries SET guard_binding = ? WHERE outbox_id = ? AND delivery_state = 'retained'
+      AND json_extract(guard_binding, '$.nodeId') = ?`).run(JSON.stringify(binding), outboxId, binding.nodeId).changes === 1;
+  }
+
   reopenHeld(outboxId: string): boolean {
     return this.db.prepare("UPDATE outbox_entries SET delivery_state='pending' WHERE outbox_id=? AND delivery_state='retained'")
       .run(outboxId).changes === 1;

@@ -2274,10 +2274,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     // Wake on a send: the seat's standby wake (the queue's and the watchdog's), then the ordinary guarded send once it runs.
     standbySends: new StandbySends({ db,
       wakeStandby: (destination, owed) => seatColdStarter.wakeStandby(destination, owed),
-      send: (session, text, opts) => {
-        if (!deps.sessionTransport) return Promise.resolve({ ok: false, sessionName: session, sent: false, inputPhase: "not_reached", reason: "transport_unavailable", error: "The transport isn't ready." });
-        return deps.sessionTransport.send(session, text, opts);
-      },
+      wakeRefusal: (destination) => seatColdStarter.standbyWakeRefusal(destination),
+      // The one held-message pass, which the draft-held messages use too.
+      deliverKept: (session) => queueRepoInstance.deliverStandbyKeptMessages(session),
       deliveryTarget: (session) => deps.sessionTransport?.deliveryTarget(session) ?? null }),
     shadowCapture: shadow.capture,
     shadowCaptureError: shadow.error,

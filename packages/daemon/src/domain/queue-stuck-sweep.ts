@@ -1579,7 +1579,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       // delivery problem, and no couldn't-wake finding goes to a seat that's waiting for work. One that stops listening is
       // checked again on a later pass.
       if (!humanNotice && listeningNow(row.destinationSession)) return null;
-      // Edge 7: a seat the reaper put to sleep that's waking inside its wake window, or that woke after this row's wake
+      // A seat the reaper put to sleep that's waking inside its wake window, or that woke after this row's wake
       // attempt, is a normal wake, not an owner that couldn't be woken. A failed or overrun wake is still reported.
       if (!humanNotice && wakingNormally(deps.db, row, now)) return null;
       const notification = humanNotice ? deps.queueRepo.transitionLog.latestOwnerNotificationForQitem(row.qitemId) : null;

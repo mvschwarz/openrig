@@ -11,7 +11,7 @@
 // person is told about. Nothing here reads asleep from an unknown state or a person's stop.
 import type Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
-import { OutboxHandler, OutboxHandlerError, STANDBY_WAKE_HELD_TAG, WAKE_INTENT_PREFIX, type OutboxEntry } from "./outbox-handler.js";
+import { OutboxHandler, OutboxHandlerError, STANDBY_WAKE_HELD_TAG, type OutboxEntry } from "./outbox-handler.js";
 import { readStandbyStop, type StandbyStop } from "./seat-standby.js";
 import { physicalSessionName } from "./session-registry.js";
 import type { SendResult } from "./session-transport.js";
@@ -39,8 +39,10 @@ function nodeForSession(db: Database.Database, sessionName: string): string | nu
 }
 
 /** The seat's wake from the cold-start ledger. A ledger row counts for the current standby stop only when it names that
- *  stop; an older stop's attempt says nothing about this one. */
-export function readSeatWake(db: Database.Database, nodeId: string, standby: StandbyStop | null = readStandbyStop(db, nodeId)): SeatWake {
+ *  stop; an older stop's attempt says nothing about this one. A wake still recorded as launching past the wake window
+ *  didn't finish (the daemon may have stopped during it), and that stop isn't tried again: it reads as failed. */
+export function readSeatWake(db: Database.Database, nodeId: string, standby: StandbyStop | null = readStandbyStop(db, nodeId),
+  now: number = Date.now()): SeatWake {
   let row: LedgerRow | undefined;
   try {
     row = db.prepare("SELECT last_attempt_at, last_outcome, consecutive_failures, last_success_at, standby_stop_seq FROM seat_cold_starts WHERE node_id = ?")
@@ -49,12 +51,20 @@ export function readSeatWake(db: Database.Database, nodeId: string, standby: Sta
     return {};
   }
   if (!row) return {};
-  const lastWokeAt = row.last_success_at ? { lastWokeAt: row.last_success_at } : {};
+  // When a launch last brought the seat up; a seat merely seen running (observed_running) isn't a wake.
+  const lastWokeAt = row.last_success_at && WOKE_OUTCOMES.has(row.last_outcome) ? { lastWokeAt: row.last_success_at } : {};
   if (!standby || row.standby_stop_seq !== standby.stopSeq) return lastWokeAt;
-  if (row.last_outcome === "launching") return { wakeState: "waking", wakeStartedAt: row.last_attempt_at, ...lastWokeAt };
+  if (row.last_outcome === "launching") {
+    if (now - Date.parse(row.last_attempt_at) <= STANDBY_WAKE_WINDOW_MS) return { wakeState: "waking", wakeStartedAt: row.last_attempt_at, ...lastWokeAt };
+    return { wakeState: "wake_failed", wakeStartedAt: row.last_attempt_at, ...lastWokeAt,
+      wakeReason: `its wake started at ${row.last_attempt_at} and didn't finish within ${STANDBY_WAKE_WINDOW_MS / 60_000} minutes (the daemon may have stopped during it)` };
+  }
   // Still standby after an attempt on this very stop: the wake didn't bring it back.
   return { wakeState: "wake_failed", wakeReason: wakeFailureReason(row.last_outcome), wakeStartedAt: row.last_attempt_at, ...lastWokeAt };
 }
+
+/** The cold-start ledger's outcomes for a launch that brought the seat up. */
+const WOKE_OUTCOMES = new Set(["resumed", "fresh_primed", "already_running"]);
 
 /** How long a standby wake may run before its seat's waiting work counts as undelivered (the stuck sweep). A resume
  *  normally takes seconds to a couple of minutes; past this the wake has overrun and is reported like a failed one. */
@@ -72,7 +82,7 @@ export function seatWakeForSession(db: Database.Database, sessionName: string): 
   }
 }
 
-/** Edge 7: a seat waking normally isn't a seat that couldn't be woken. True when the row's wake is (or was) the seat's
+/** A seat waking normally isn't a seat that couldn't be woken. True when the row's wake is (or was) the seat's
  *  ordinary wake: the seat is waking inside the wake window, or it has woken since the row's last wake attempt. A wake that
  *  failed, one that overran the window, and an asleep seat with no wake under way still count. */
 export function wakingNormally(db: Database.Database, row: { destinationSession: string; lastNudgeAttempt?: string | null; tsCreated: string }, now: Date): boolean {
@@ -97,8 +107,11 @@ export interface StandbySendDeps {
   db: Database.Database;
   /** SeatColdStarter.wakeStandby: joins a wake already under way for the seat. */
   wakeStandby: (destination: string, owed: () => boolean) => Promise<boolean> | undefined;
-  /** The ordinary send, for typing a kept message once the seat runs. */
-  send: (sessionName: string, text: string, opts: { committedOutboxIds: string[]; actorSession: string }) => Promise<SendResult>;
+  /** SeatColdStarter.standbyWakeRefusal: why the seat's wake can't start at all (a pool agent, a seat no longer in its
+   *  spec), read before it's asked for, so the sender is told rather than shown progress. */
+  wakeRefusal?: (destination: string) => string | null;
+  /** The one held-message pass (QueueRepository.deliverStandbyKeptMessages): types the seat's kept messages once it runs. */
+  deliverKept: (sessionName: string) => Promise<string>;
   /** The delivery guard's current target for the seat, when it has one. */
   deliveryTarget?: (sessionName: string) => NonNullable<OutboxEntry["guardBinding"]> | null;
   log?: (line: string) => void;
@@ -112,10 +125,11 @@ export interface KeepInput {
   identityProvenance?: string;
   identityPrincipal?: string;
   deliveryId?: string;
+  /** The sender marked it urgent: it's kept as urgent and typed with the mark, as an urgent send is. */
+  urgent?: boolean;
 }
 
 export class StandbySends {
-  private readonly passes = new Set<string>();
   private readonly outbox: OutboxHandler;
 
   constructor(private readonly deps: StandbySendDeps) {
@@ -133,47 +147,84 @@ export class StandbySends {
     }
   }
 
-  /** Keep a send for a standby seat and start its wake. Answers at once; never waits for the wake. */
-  keep(input: KeepInput, seat: { nodeId: string; stop: StandbyStop }): SendResult & Record<string, unknown> {
+  /** An awake seat with messages still kept from its sleep: a new send goes behind them, so they arrive in order. */
+  keptFor(sessionName: string): { nodeId: string; count: number } | null {
+    try {
+      const nodeId = nodeForSession(this.deps.db, sessionName);
+      const count = nodeId ? this.heldFor(nodeId).length : 0;
+      return nodeId && count > 0 ? { nodeId, count } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Keep a send for a standby seat and start its wake; or, for an awake seat with kept messages (`seat` null), keep it
+   *  behind them and type them in order. Answers at once; never waits for the wake. */
+  keep(input: KeepInput, seat: { nodeId: string; stop: StandbyStop } | { nodeId: string; stop?: undefined }): SendResult & Record<string, unknown> {
     const { sessionName } = input;
+    const asleep = !!seat.stop;
     const outboxId = input.deliveryId ?? `standby-held-${randomUUID()}`;
-    const binding = this.deps.deliveryTarget?.(sessionName) ?? { nodeId: seat.nodeId, session: seat.stop.session, occupant: null, pane: seat.stop.pane };
+    const binding = this.deps.deliveryTarget?.(sessionName)
+      ?? { nodeId: seat.nodeId, session: seat.stop?.session ?? sessionName, occupant: null, pane: seat.stop?.pane ?? null };
+    const where = asleep ? `${sessionName} is asleep, and` : `${sessionName} still has messages kept from its sleep, and`;
     try {
       this.outbox.retain({ outboxId, senderSession: input.sender ?? "unknown", destinationSession: sessionName, body: input.text,
-        tags: [STANDBY_WAKE_HELD_TAG],
+        tags: [STANDBY_WAKE_HELD_TAG], ...(input.urgent ? { urgency: "urgent" as const } : {}),
         ...(input.identityProvenance ? { identityProvenance: input.identityProvenance } : {}),
         ...(input.identityPrincipal ? { identityPrincipal: input.identityPrincipal } : {}) },
       { ...binding, nodeId: seat.nodeId }, false, { coalesce: false });
     } catch (error) {
       const code = error instanceof OutboxHandlerError ? error.code : "send_failed";
-      return { ok: false, sessionName, sent: false, inputPhase: "not_reached", reason: code, standbyStopped: true,
+      return { ok: false, sessionName, sent: false, inputPhase: "not_reached", reason: code, ...(asleep ? { standbyStopped: true } : {}),
         error: code === "retained_quota_full"
-          ? `${sessionName} is asleep, and its held-message quota is full, so this message wasn't kept or sent. See its held messages with: rig seat held-messages ${sessionName}`
-          : `${sessionName} is asleep, and this message couldn't be kept (${error instanceof Error ? error.message : String(error)}). Nothing was sent.` };
+          ? `${where} its held-message quota is full, so this message wasn't kept or sent. See its held messages with: rig seat held-messages ${sessionName}`
+          : code === "delivery_already_attempted"
+          // A retry of a delivery ID that already has an outcome: that earlier send stands, and this one adds nothing.
+          ? `This delivery ID was already sent to ${sessionName}, and that send has its outcome; this retry kept or typed nothing more. Check it with: rig seat held-messages ${sessionName}`
+          : `${where} this message couldn't be kept (${error instanceof Error ? error.message : String(error)}). It wasn't sent.` };
+    }
+    const kept = (count: number) => (count === 1 ? "" : ` (${count} kept messages for it now)`);
+    if (!asleep) {
+      void this.deps.deliverKept(sessionName)
+        .catch(error => this.log(`${sessionName}: kept-message delivery: ${error instanceof Error ? error.message : String(error)}`));
+      return { ok: true, sessionName, outcome: "retained", sent: false, verified: false, inputPhase: "not_reached", outboxIds: [outboxId],
+        reason: "kept_in_order",
+        warning: `${sessionName} still has messages kept from while it slept, so this one is typed after them, in order${kept(this.heldFor(seat.nodeId).length)}.` };
     }
     const owed = () => this.heldFor(seat.nodeId).length > 0;
-    const previous = readSeatWake(this.deps.db, seat.nodeId, seat.stop);
+    const previous = readSeatWake(this.deps.db, seat.nodeId, seat.stop!);
+    let refusal: string | null = null;
+    try { refusal = this.deps.wakeRefusal?.(sessionName) ?? null; } catch { refusal = null; }
     let starting: Promise<boolean> | undefined;
-    try {
-      starting = this.deps.wakeStandby(sessionName, owed);
-    } catch (error) {
-      this.log(`${sessionName}: standby wake threw: ${error instanceof Error ? error.message : String(error)}`);
+    if (!refusal && previous.wakeState !== "wake_failed") {
+      try {
+        starting = this.deps.wakeStandby(sessionName, owed);
+      } catch (error) {
+        this.log(`${sessionName}: standby wake threw: ${error instanceof Error ? error.message : String(error)}`);
+      }
     }
     if (starting) {
-      starting.then(woke => (woke ? this.deliverHeld(sessionName) : undefined))
+      starting.then(woke => (woke ? this.deps.deliverKept(sessionName) : undefined))
         .catch(error => this.log(`${sessionName}: kept-message delivery after wake: ${error instanceof Error ? error.message : String(error)}`));
     }
-    // This stop's wake already failed (a failed wake is never retried on its own): the message is kept for the seat's next start.
-    const failed = previous.wakeState === "wake_failed" || !starting;
+    // This stop's wake already failed (a failed wake is never retried on its own), or it can't start: the message is
+    // kept for the seat's next start, and the sender is told why rather than shown progress.
+    const failed = !starting;
     const wake: SeatWake = failed
-      ? { wakeState: "wake_failed", wakeReason: previous.wakeReason ?? "the seat couldn't be woken (it isn't a seat this machine can start)",
+      ? { wakeState: "wake_failed", wakeReason: refusal ?? previous.wakeReason ?? "the seat couldn't be woken (it isn't a seat this machine can start)",
         ...(previous.wakeStartedAt ? { wakeStartedAt: previous.wakeStartedAt } : {}), ...(previous.lastWokeAt ? { lastWokeAt: previous.lastWokeAt } : {}) }
       : { wakeState: "waking", wakeStartedAt: previous.wakeStartedAt ?? new Date().toISOString(), ...(previous.lastWokeAt ? { lastWokeAt: previous.lastWokeAt } : {}) };
+    const count = this.heldFor(seat.nodeId).length;
     return { ok: true, sessionName, outcome: "retained", sent: false, verified: false, inputPhase: "not_reached", outboxIds: [outboxId],
       reason: failed ? "seat_wake_failed" : "seat_waking", standbyStopped: true, ...wake,
       warning: failed
-        ? `${sessionName} is asleep and couldn't be woken: ${wake.wakeReason}. Your message is kept and is typed once when the seat next runs (start it with rig launch).`
-        : `${sessionName} is asleep; OpenRig is waking it. Your message is kept and is typed once when it's awake. Its state: rig ps --nodes` };
+        ? `${sessionName} is asleep and couldn't be woken: ${wake.wakeReason}. Your message is kept and is typed once when the seat next runs (start it with rig launch)${kept(count)}.`
+        : `${sessionName} is asleep; OpenRig is waking it. Your message is kept and is typed once when it's awake${kept(count)}. Its state: rig ps --nodes` };
+  }
+
+  /** Type the seat's kept messages once it runs, through the one held-message pass. Safe on any activity reading. */
+  deliverHeld(sessionName: string): Promise<string> {
+    return this.deps.deliverKept(sessionName);
   }
 
   /** Kept messages for a seat, oldest first. */
@@ -182,56 +233,6 @@ export class StandbySends {
       AND json_extract(guard_binding, '$.nodeId') = ?
       AND EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value = ?)
       ORDER BY ts_dispatched, rowid`).all(nodeId, STANDBY_WAKE_HELD_TAG) as Array<{ outbox_id: string }>;
-  }
-
-  /** A queue notification still owed to the seat from before `before`: it goes first. */
-  private queueOwedBefore(nodeId: string, before: string): boolean {
-    return this.deps.db.prepare(`SELECT 1 FROM outbox_entries o WHERE o.outbox_id LIKE ? AND o.delivery_state IN ('pending','sending')
-      AND o.ts_dispatched <= ? AND o.destination_session IN (SELECT session_name FROM sessions WHERE node_id = ?
-        UNION SELECT tmux_session FROM bindings WHERE node_id = ?) LIMIT 1`)
-      .get(`${WAKE_INTENT_PREFIX}%`, before, nodeId, nodeId) !== undefined;
-  }
-
-  /** Type the seat's kept messages once it runs: oldest first, each once (held → claimed → sent), behind queue
-   *  notifications owed from before it. Safe to call on any activity: a standby seat, or a pass already running, is left. */
-  async deliverHeld(sessionName: string): Promise<"done" | "asleep" | "behind_queue" | "held" | "skipped"> {
-    const nodeId = nodeForSession(this.deps.db, sessionName);
-    if (!nodeId || this.passes.has(nodeId)) return "skipped";
-    if (readStandbyStop(this.deps.db, nodeId)) return "asleep";
-    this.passes.add(nodeId);
-    try {
-      for (const { outbox_id } of this.heldFor(nodeId)) {
-        const entry = this.outbox.getById(outbox_id);
-        if (!entry) continue;
-        if (this.queueOwedBefore(nodeId, entry.tsDispatched)) return "behind_queue";
-        // The woken seat is the same seat with a new pane: the message follows it, never another seat.
-        const target = this.deps.deliveryTarget?.(entry.destinationSession) ?? null;
-        if (target && target.nodeId === nodeId && JSON.stringify(target) !== JSON.stringify(entry.guardBinding)) {
-          this.deps.db.prepare("UPDATE outbox_entries SET guard_binding = ? WHERE outbox_id = ? AND delivery_state = 'retained'")
-            .run(JSON.stringify(target), outbox_id);
-        }
-        if (!this.outbox.reopenHeld(outbox_id) || !this.outbox.claimForDelivery(outbox_id)) continue;
-        let result: SendResult;
-        try {
-          result = await this.deps.send(entry.destinationSession, entry.body, { committedOutboxIds: [outbox_id], actorSession: entry.senderSession });
-        } catch (error) {
-          this.outbox.finalizeDelivery(outbox_id, "indeterminate");
-          throw error;
-        }
-        const after = this.outbox.getById(outbox_id)?.deliveryState;
-        if (after === "sending") {
-          const state = result.ok && result.verified ? "delivered" : result.ok ? "indeterminate"
-            : result.sent === false && (result.inputPhase === "not_reached" || result.inputPhase === undefined) ? "retained" : "indeterminate";
-          if (state === "retained") this.outbox.retainUnwritten(outbox_id);
-          else this.outbox.finalizeDelivery(outbox_id, state);
-        }
-        // Not typed (held by the guard, or refused before input): it stays kept, and so do the ones after it, in order.
-        if (this.outbox.getById(outbox_id)?.deliveryState === "retained") return "held";
-      }
-      return "done";
-    } finally {
-      this.passes.delete(nodeId);
-    }
   }
 
   private log(line: string): void {

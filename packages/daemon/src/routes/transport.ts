@@ -304,12 +304,19 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     // it, its wake starts, and the answer comes now: kept, and waking (or why it can't be woken). Keys for a prompt, a bare
     // Enter, a conversation-conditioned send and a fan-out keep today's handling.
     const standbySends = c.get("standbySends" as never) as StandbySends | undefined;
-    const asleep = target && standbySends && !expectedIdentity && !activity && !body.submitOnly && !body.dangerouslyInteract
-      && !body.typeWithoutChecking ? standbySends.standbyFor(target) : null;
-    if (asleep && standbySends && target) {
+    // A seat that's awake again but still has messages kept from its sleep takes a new message behind them, so they
+    // arrive in the order they were sent.
+    const keepable = target && standbySends && !expectedIdentity && !activity && !body.submitOnly && !body.dangerouslyInteract
+      && !body.typeWithoutChecking;
+    const asleep = keepable ? standbySends.standbyFor(target) : null;
+    const behindKept = keepable && !asleep ? standbySends.keptFor(target) : null;
+    if ((asleep || behindKept) && standbySends && target) {
       const kept = standbySends.keep({ sessionName: target, text, sender: derivedActor, deliveryId: body.deliveryId,
+        // Anyone may mark a send urgent; who marked it is the transport-derived sender, as for any send.
+        ...(body.urgent === true ? { urgent: true } : {}),
         ...(sendIdentity.identityProvenance ? { identityProvenance: sendIdentity.identityProvenance } : {}),
-        ...("identityPrincipal" in sendIdentity && sendIdentity.identityPrincipal ? { identityPrincipal: sendIdentity.identityPrincipal } : {}) }, asleep);
+        ...("identityPrincipal" in sendIdentity && sendIdentity.identityPrincipal ? { identityPrincipal: sendIdentity.identityPrincipal } : {}) },
+        asleep ?? { nodeId: behindKept!.nodeId });
       return c.json(kept, kept.ok ? 200 : 409);
     }
 
