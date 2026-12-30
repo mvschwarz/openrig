@@ -32,13 +32,30 @@ test("you, as the network's owner on your own machine: this machine (counted) an
   assert.deepEqual(others[0].locations.map((l) => [l.name, l.count]), [["Chat agents", 2]]);
 });
 
-test("a member on a machine they don't own: their network agents are theirs, and only those", () => {
-  const [you] = peopleOf({ model: model(false), role: "member", owns: false, you: { email: "theo@harbor.invalid" } });
-  assert.equal(you.name, "You"); assert.equal(you.role, "Member");
-  assert.deepEqual(you.locations.map((l) => [l.name, l.count]), [["Chat agents", 1]]);
-  assert.equal(you.count, 1, "every part is known, so the total is said");
-  const all = peopleOf({ model: model(false), role: "member", owns: false, you: { email: "theo@harbor.invalid" } });
+// An agent's card follows who brought it, never who's looking. The network says "yours" for this machine's own seat, so on a machine a member
+// doesn't own those are the machine owner's agents, on the owner's card, never the member's (a member saw the owner's 4 agents as theirs).
+test("a member viewing a machine they don't own: the agents the network calls 'yours' are on this machine's owner's card, not theirs", () => {
+  const all = peopleOf({ model: model(false), role: "member", owns: false, you: { email: "theo@harbor.invalid" }, here: { name: "Harbor's owner", owner: true } });
+  const [you] = all;
+  assert.equal(you.key, "you"); assert.equal(you.role, "Member");
+  assert.deepEqual([you.locations, you.agents], [[], []], "nothing of the owner's on the member's own card");
+  const owner = all.find((p) => p.key === "here-owner");
+  assert.deepEqual([owner?.name, owner?.role, owner?.count], ["Harbor's owner", "Owner", 1]);
+  assert.deepEqual(owner?.agents.map((a) => a.name), ["my-claude"]);
   assert.equal(all.find((p) => p.key === "machines"), undefined, "no machines card without the network's machines");
+  // Without a name for the owner, the plain words.
+  assert.equal(peopleOf({ model: model(false), owns: false, you: {} }).find((p) => p.key === "here-owner")?.name, PWORDS.hereOwner);
+});
+
+test("the owner and a member viewing the same Studio get the same agents, each attributed to the one who brought it", () => {
+  const as = (/** @type {boolean} */ owns) => {
+    const all = peopleOf({ model: model(owns), role: owns ? "owner" : "member", owns, you: { name: owns ? "Rosa" : "Theo" }, here: { name: "Rosa" } });
+    const net = (/** @type {any} */ p) => p.agents.filter((a) => ["my-claude", "ana-chatgpt", "ana-gemini"].includes(a.name)).map((a) => a.name);
+    // Rosa's own: on "you" for Rosa, on Rosa's card for Theo. Ana's: on Ana's card for both.
+    return { rosa: net(owns ? all[0] : all.find((p) => p.key === "here-owner")), ana: net(all.find((p) => p.key === "n:Ana")) };
+  };
+  assert.deepEqual(as(true), as(false));
+  assert.deepEqual(as(false), { rosa: ["my-claude"], ana: ["ana-chatgpt", "ana-gemini"] });
 });
 
 test("a person's card: avatar, '(you)', email and a whole count, the role chip, location chips into Agents, agent chips, 'and N more'", () => {

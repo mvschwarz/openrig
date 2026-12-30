@@ -54,6 +54,7 @@ export const PWORDS = Object.freeze({
   netLink: "See them on openrig.ai →",
   inNetwork: (/** @type {string} */ network) => `In ${network || "your network"}`,
   you: "You", youMark: (/** @type {string} */ name) => `${name} (you)`, viewingAs: "Viewing as",
+  hereOwner: "This machine's owner",
   role: { owner: "Owner", member: "Member" },
   locations: "Locations", agents: "Agents",
   count: (/** @type {number} */ n) => `${n} agent${n === 1 ? "" : "s"}`,
@@ -83,9 +84,11 @@ const NET = new Set(["chat", "coding", "personal", "elsewhere", "internet"]);
  *   placed: the network's agents were placed on their machines (the host's match answered), so a machine's count is known.
  * @returns {Person[]}
  */
-export function peopleOf({ model, role = "", owns = false, you = null, hereKnown = true, networkKnown = true, placed = false }) {
+export function peopleOf({ model, role = "", owns = false, you = null, here = null, hereKnown = true, networkKnown = true, placed = false }) {
   const locs = model?.locations ?? [];
-  /** @type {{ l: PLoc, rows: any[] }[]} */ const mine = [], machines = [];
+  // A network agent the network calls "yours" is this machine's owner's (the bound seat's own person), never the viewer's: a member who
+  // opens the owner's Studio sees them on the owner's card, not their own. An agent's card follows who brought it, never who's looking.
+  /** @type {{ l: PLoc, rows: any[] }[]} */ const mine = [], machines = [], owners = [];
   const loc = (/** @type {any} */ l, /** @type {number | null} */ count) => ({ key: l.key, name: l.name, sub: l.sub ?? "", kind: l.kind, count });
   for (const l of locs) {
     if (l.kind === "here" && owns) mine.push({ l: loc(l, hereKnown ? l.rows.length : null), rows: l.rows });
@@ -93,7 +96,7 @@ export function peopleOf({ model, role = "", owns = false, you = null, hereKnown
     // under "Other agents". The network's owner's are theirs; a member's go on the network's machines card. Counted only when the
     // placement is known; a machine whose agents couldn't be read stays uncounted.
     else if (l.kind === "rig" || l.kind === "hosted") (role === "owner" ? mine : machines).push({ l: loc(l, placed && !l.why ? l.rows.length : null), rows: l.rows });
-    else if (NET.has(l.kind)) { const rows = l.rows.filter((/** @type {any} */ r) => r.whose === "yours"); if (rows.length) mine.push({ l: loc(l, rows.length), rows }); }
+    else if (NET.has(l.kind)) { const rows = l.rows.filter((/** @type {any} */ r) => r.whose === "yours"); if (rows.length) (owns ? mine : owners).push({ l: loc(l, rows.length), rows }); }
   }
   const total = (/** @type {{ l: PLoc, rows: any[] }[]} */ ls) => (networkKnown && ls.every((x) => x.l.count !== null) ? ls.reduce((n, x) => n + (x.l.count ?? 0), 0) : null);
   // The agents shown first: the network's (named and personal), then this machine's, as the board lists them.
@@ -111,6 +114,7 @@ export function peopleOf({ model, role = "", owns = false, you = null, hereKnown
     for (const r of l.rows) if (r.whose && r.whose !== "yours" && r.whose !== "shared") { if (!here.has(r.whose)) here.set(r.whose, []); here.get(r.whose)?.push(r); }
     for (const [who, rows] of here) { if (!byWho.has(who)) byWho.set(who, []); byWho.get(who)?.push({ l: loc(l, rows.length), rows }); }
   }
+  if (owners.length) out.push({ key: "here-owner", name: here?.name || PWORDS.hereOwner, you: false, role: here?.owner ? ROLE.owner : "", email: "", count: total(owners), locations: owners.map((x) => x.l), agents: agentsOf(owners) });
   for (const [who, ls] of [...byWho].sort(([a], [b]) => a.localeCompare(b)))
     out.push({ key: `n:${who}`, name: who, you: false, role: "", email: "", count: null, locations: ls.map((x) => x.l), agents: agentsOf(ls) });
   if (machines.length) out.push({ key: "machines", name: PWORDS.networkMachines, you: false, role: "", email: "", count: total(machines), locations: machines.map((x) => x.l), agents: agentsOf(machines) });
@@ -246,7 +250,11 @@ function personsNow(ctx, roster, net) {
   const name = netNameOf(ctx, net);
   // Someone who doesn't own this machine and has no agents on the network gets no "(you)" card. The network's "the network owner" is
   // named as the owner, in words.
-  const persons = peopleOf({ model, owns, hereKnown, networkKnown, you: { name: v?.name || me?.name || "", email: v?.email ?? "" } })
+  // This machine's owner, as a member viewing it reads them: the network's owner (the hub labels the owner's own seats "The owner's …"),
+  // else their own name.
+  const ownsNetwork = Array.isArray(net?.agents) && net.agents.some((/** @type {any} */ a) => a?.owner?.role === "yours" && /^The (?:network )?owner's /.test(String(a?.label ?? "")));
+  const persons = peopleOf({ model, owns, hereKnown, networkKnown, you: { name: v?.name || me?.name || "", email: v?.email ?? "" },
+    here: { name: ownsNetwork ? PWORDS.networkOwner(netNameOf(ctx, net)) : me?.name || "", ...(ownsNetwork ? { owner: true } : {}) } })
     .filter((p) => !(p.you && !owns && !p.locations.length && !p.agents.length))
     .map((p) => (!p.you && /^the network owner$/i.test(p.name) ? { ...p, name: PWORDS.networkOwner(name), role: ROLE.owner } : p));
   return { network: name, persons,
