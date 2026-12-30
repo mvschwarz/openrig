@@ -670,6 +670,8 @@ export class HerdrAdapter implements TerminalProvider {
     const spaces = (Array.isArray(list) ? list : []).filter((w): w is Record<string, unknown> => !!w && typeof w === "object"
       && typeof (w as Record<string, unknown>)["workspace_id"] === "string" && typeof (w as Record<string, unknown>)["label"] === "string"
       && ours((w as Record<string, unknown>)["label"] as string));
+    // Its rig's space first (where its teammates are), then the agent's own.
+    spaces.sort((x, y) => Number(String(x["label"]).startsWith("seat:")) - Number(String(y["label"]).startsWith("seat:")));
     for (const w of spaces) {
       if (await focusSeatPane(this.transport, w["workspace_id"] as string, view, seat, [])) return { focused: true };
     }

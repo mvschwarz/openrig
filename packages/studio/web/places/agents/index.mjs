@@ -17,7 +17,7 @@ import { machineAgent, isMachineAgent, isAddMachine, hereName, forgetMachines, p
 import { agentsSidebar, agentsMain, addLocationView } from "./views.mjs";
 // The agent page.
 import { needsPollMs } from "../needs/filters.mjs";   // its asks re-read on Needs you's clock
-import { headTpl, followCrumbs, NOW_READ, stateChip, needsSignIn, followConversation, followReturn, headActions, aboutCards, aboutWrites, aboutSignin, aboutFolder, inlineAsks, headState, atPermission, promptRef, PWORDS, onSigninAnywhere, restartNote, herdrWhere, openInTpl, openInSaid, herdrOpenBody } from "./agent-page.mjs";
+import { headTpl, followCrumbs, NOW_READ, stateChip, needsSignIn, followConversation, followReturn, headActions, aboutCards, aboutWrites, aboutSignin, aboutFolder, inlineAsks, headState, atPermission, promptRef, PWORDS, onSigninAnywhere, restartNote, herdrWhere, herdrOpenBody } from "./agent-page.mjs";
 import { installCopy } from "../../kit/copy.mjs";
 import { AWORDS, TABS as VIEW_TABS, headerLine, KINDS } from "../../kit/agent-view.mjs";   // one agent view with the network
 import { networkAgentLink, networkAgentLinkHref } from "../../shell/crossing.mjs";   // the link back to this agent's page on the network
@@ -1344,31 +1344,6 @@ export const herdrFailed = (/** @type {unknown} */ why) => {
 const HERDR_WORDS = { label: HERDR_LABEL, tip: HERDR_TIP, appTip: HERDR_APP_TIP, desktopTip: HERDR_DESKTOP_TIP, opened: HERDR_OPENED, openedSome: HERDR_OPENED_SOME, down: HERDR_DOWN, failed: herdrFailed };
 /** What an agent's Herdr open sends (agent-page.mjs): its rig and seat, never every rig on the machine (an empty body is open-all). */
 export { herdrOpenBody };
-async function herdrLink(bar, ctx, signal, /** @type {any} */ a = null) {
-  if (!bar) return;
-  // Where Herdr opens comes from the Agents page's own read (herdrWhere, kept a minute), NOT the terminal info route: attach
-  // never waits on Core's Herdr status (#5241). Read here, after the terminal is drawn, so the socket opens regardless of its answer.
-  const { at: herdr, show } = await herdrWhere(ctx);
-  if (signal.aborted) return;
-  // Only when the real Herdr runs here, its app is here and Herdr opens from this browser (herdrWhere's show), and only on the owner's own
-  // computer: through /team/ a link can't open this agent alone or focus its pane (the machine's Location offers that link). Never Studio's app.
-  const body = herdrOpenBody(a);
-  if (!show || herdr !== "desktop" || !body) return;
-  {
-    const where = ctx.workspace || "this computer", name = String(a?.name || a?.id || "");
-    // A phone has no Herdr to open (as the header): desktop only. The Terminal tab's own menu: Terminal is where it is now.
-    const slot = document.createElement("span"); slot.className = "herdr row v2a-desk-only"; slot.style.marginLeft = "auto";
-    let busy = false, said = "";
-    const draw = () => render(openInTpl(a, ctx, { where, here: true, busy, said, go }), slot);
-    async function go() {
-      busy = true; said = ""; draw();
-      const r = await ctx.api("/api/studio/terminal/open-all", { method: "POST", body }).catch(() => null);
-      busy = false; if (signal.aborted) return;
-      said = openInSaid(r, name, where, HERDR_WORDS); draw();
-    }
-    draw(); bar.lastElementChild?.before(slot);
-  }
-}
 
 // The Terminal tab's words No Allow/Deny anywhere: the person answers in the terminal itself.
 export const TWORDS = Object.freeze({
@@ -1488,7 +1463,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   Promise.resolve(needs).then((d) => { if (signal.aborted || !d) return; asks = asksFrom(d); ref = promptRef(d, a); follow(); });
   // Only this machine's own terminal offers it: on a paired machine's terminal the button would act on THIS Studio — opening this
   // computer's rigs or linking this Studio's /team/ — and that route never carried a Herdr answer. The read stays off the attach path (#5241, #5292).
-  if (!paired) herdrLink(el.querySelector(".bigterm > .row"), ctx, signal, a);   // the button's own read, off the attach path
+  // The page's header carries the agent's one Open in menu on every tab, so the Terminal tab has no second one.
   if (r.ws) {
     let Terminal; try { Terminal = await loadXterm(); } catch (e) { tv.textContent = r.text; tl.textContent = e.message; return; }
     if (signal.aborted) return;

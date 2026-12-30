@@ -159,14 +159,15 @@ window.harness.run = async () => {
   check("an opening whose own read says no Herdr offers nothing", !main().querySelector('a[href="/team/"]') && !main().textContent.includes("Side-by-side"));
   await open({ herdr: "forwarded", team: null }); await sleep(200);
   check("no Herdr on the machine: nothing offered", !main().querySelector('a[href="/team/"]') && !main().textContent.includes("Side-by-side"));
-  // 9. The owner's own computer: the Terminal tab's Open in menu (Terminal is where it is; Herdr on <computer> asks Core for this agent
-  // alone), and its result lines.
-  const herdrButton = () => main().querySelector(".herdr [data-open-in] [data-open-herdr]");
-  const clickAndRead = async () => { herdrButton().click(); await until(() => main().querySelector('.herdr [role="status"]'), 2000); return main().querySelector('.herdr [role="status"]')?.textContent ?? ""; };
-  const menu = () => main().querySelector(".herdr [data-open-in]");
+  // 9. The owner's own computer: the page's one Open in menu, in its header on every tab (Herdr on <computer> asks Core for this agent
+  // alone), and its result lines. The Terminal tab has no second one.
+  const herdrButton = () => main().querySelector("[data-open-in] [data-open-herdr]");
+  const said = () => main().querySelector('#aact [role="status"]');
+  const clickAndRead = async () => { herdrButton().click(); await until(() => said(), 2000); return said()?.textContent ?? ""; };
+  const menu = () => main().querySelector("[data-open-in]");
   await open({ herdr: "desktop" }); await until(herdrButton, 2000);
-  check("on this computer: one Open in menu, Terminal (here) and Herdr on the machine, each with its hint (no new tab)", !!herdrButton() && !main().querySelector('a[href="/team/"]')
-    && !!menu()?.querySelector("summary")?.textContent.startsWith("Open in") && menu()?.querySelector("[data-open-terminal]")?.getAttribute("aria-current") === "page"
+  check("on this computer: one Open in menu on the page, Terminal and Herdr on the machine, each with its hint (no new tab)", !!herdrButton() && !main().querySelector('a[href="/team/"]')
+    && !!menu()?.querySelector("summary")?.textContent.startsWith("Open in") && !!menu()?.querySelector("[data-open-terminal]") && main().querySelectorAll("[data-open-in]").length === 1
     && herdrButton().textContent.startsWith("Herdr on harness") && herdrButton().textContent.includes("in its own space"), menu()?.textContent);
   H.posts = []; H.openAll = { ok: true, opened: 1, absent: 0 };
   const said1 = await clickAndRead();
