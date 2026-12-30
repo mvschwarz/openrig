@@ -65,6 +65,12 @@
       ],
       "category": "pm"
     },
+    "claude-artifacts": {
+      "edges": [
+        "plugin"
+      ],
+      "category": null
+    },
     "claude-compaction-restore": {
       "edges": [
         "plugin"

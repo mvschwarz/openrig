@@ -36,6 +36,9 @@ const EXPECTED_SKILLS = [
   "agent-operated-software",
   "agent-operated-workflows",
   "applying-a-permission-policy",
+  // Any agent starts a Claude artifacts folder in Studio's Files and builds pages in it; a Claude seat with the artifacts connector moves
+  // a person's Claude artifacts in and publishes them back.
+  "claude-artifacts",
   "claude-compaction-restore",
   "delegating-work",
   // The person's decisions for a seat's work, read before acting or asking, and cited when used.
