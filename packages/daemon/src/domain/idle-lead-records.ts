@@ -1,0 +1,125 @@
+// The durable records the idle lead notice reads (policies/idle-lead-notice.ts): which running seats a job covers, when a
+// seat's work or recorded activity last changed, when it was last noticed, and which of its rows are only information.
+// Read from the database, so a daemon restart reads the same answers.
+import type Database from "better-sqlite3";
+import { isRosterReadyNotice } from "./roster-ready-notice.js";
+import { isNetworkInstructionsNotice } from "./network/network-instructions-notice.js";
+import { PARKED_UNCLAIMED_TAG } from "./parked-owner-escalation.js";
+import { IDLE_LEAD_NOTICE_ID_PREFIX, IDLE_LEAD_NOTICE_POLICY_NAME, IDLE_LEAD_NOTICE_TAG, IDLE_SEAT_TAG_PREFIX, idleLeadNoticeText,
+  type IdleLeadNoticeDeps, type IdleLeadSeat } from "./policies/idle-lead-notice.js";
+import { diagnoseSeatParked, type ParkedQueryDeps } from "./parked-query.js";
+import { resolveEscalationOwner } from "./escalation-owner.js";
+import { escalationTargetHost } from "./escalation-target-ref.js";
+import { resolvesToLocalHost } from "./hosts/fanout-contract.js";
+import { OPENRIG_SENDER } from "../lib/pane-envelope.js";
+import type { QueueRepository } from "./queue-repository.js";
+
+/** A job's per-rig target: `idle-lead-notice@<rig>` covers every running seat of the rig. Any other target is one seat. */
+export function idleLeadRigAnchor(rigName: string): string {
+  return `${IDLE_LEAD_NOTICE_POLICY_NAME}@${rigName}`;
+}
+
+/** The running seats a job covers, each by its node and current session. A seat that isn't running (stopped, standby) isn't
+ *  listed: it isn't idle. */
+export function idleLeadSeatsOf(db: Database.Database, target: string): IdleLeadSeat[] {
+  const rig = target.startsWith(`${IDLE_LEAD_NOTICE_POLICY_NAME}@`) ? target.slice(IDLE_LEAD_NOTICE_POLICY_NAME.length + 1) : null;
+  const rows = db.prepare(`SELECT n.id AS node_id, s.session_name AS session_name FROM nodes n
+      JOIN rigs r ON r.id = n.rig_id
+      JOIN sessions s ON s.node_id = n.id AND s.id = (SELECT s2.id FROM sessions s2 WHERE s2.node_id = n.id ORDER BY s2.id DESC LIMIT 1)
+     WHERE s.status = 'running' AND s.session_name IS NOT NULL AND ${rig !== null ? "r.name = ?" : "s.session_name = ?"}`)
+    .all(rig ?? target) as Array<{ node_id: string; session_name: string }>;
+  return rows.map((row) => ({ seatNodeId: row.node_id, sessionName: row.session_name }));
+}
+
+/** A row that informs its seat and isn't work: OpenRig's roster-ready and network-instruction notices, a parked-owner
+ *  escalation, or an idle lead notice. Each is read by its id as well as its sender or tag, which any row can carry alone. */
+export function isIdleLeadInformational(db: Database.Database, qitemId: string): boolean {
+  const row = db.prepare("SELECT qitem_id, source_session, tags FROM queue_items WHERE qitem_id = ?").get(qitemId) as
+    | { qitem_id: string; source_session: string; tags: string | null } | undefined;
+  if (!row) return false;
+  if (isRosterReadyNotice(row) || isNetworkInstructionsNotice(row)) return true;
+  let tags: unknown = null;
+  try { tags = row.tags ? JSON.parse(row.tags) : null; } catch { tags = null; }
+  const tagged = (tag: string) => Array.isArray(tags) && tags.includes(tag);
+  return (row.qitem_id.startsWith("qitem-parked-unclaimed-") && tagged(PARKED_UNCLAIMED_TAG))
+    || (row.qitem_id.startsWith(IDLE_LEAD_NOTICE_ID_PREFIX) && tagged(IDLE_LEAD_NOTICE_TAG));
+}
+
+/** The latest transition on any row addressed to the seat (under any of its addresses) that isn't only information: when its
+ *  work last changed (created, claimed, parked, handed on, finished). */
+export function idleLeadLastWorkChangeAt(db: Database.Database, addresses: readonly string[]): string | null {
+  if (!addresses.length) return null;
+  const rows = db.prepare(`SELECT q.qitem_id AS qitem_id, MAX(t.ts) AS ts FROM queue_items q JOIN queue_transitions t ON t.qitem_id = q.qitem_id
+     WHERE q.destination_session IN (${addresses.map(() => "?").join(",")}) GROUP BY q.qitem_id ORDER BY ts DESC LIMIT 50`)
+    .all(...addresses) as Array<{ qitem_id: string; ts: string }>;
+  return rows.find((row) => !isIdleLeadInformational(db, row.qitem_id))?.ts ?? null;
+}
+
+/** When the seat was last recorded doing anything other than idling (a durable `agent.activity` event), as ISO time. */
+export function idleLeadLastActiveAt(db: Database.Database, seatNodeId: string): string | null {
+  const row = db.prepare(`SELECT created_at FROM events WHERE node_id = ? AND type = 'agent.activity'
+      AND json_valid(payload) AND COALESCE(json_extract(payload, '$.activity.state'), '') NOT IN ('idle', '')
+     ORDER BY seq DESC LIMIT 1`).get(seatNodeId) as { created_at: string } | undefined;
+  return row ? sqliteTimeToIso(row.created_at) : null;
+}
+
+/** When an idle lead notice about this seat was last sent, from the notice jobs' own history (the lead may be on another
+ *  host, where its row lives). */
+export function idleLeadLastNoticeAt(db: Database.Database, seat: string): string | null {
+  const row = db.prepare(`SELECT MAX(h.evaluated_at) AS at FROM watchdog_history h JOIN watchdog_jobs j ON j.job_id = h.job_id
+     WHERE j.policy = ? AND h.skip_reason IN ('idle_lead_noticed', 'idle_lead_notice_failed') AND json_valid(h.evaluation_notes)
+       AND EXISTS (SELECT 1 FROM json_each(h.evaluation_notes, '$.noticed') n WHERE json_extract(n.value, '$.seat') = ?)`)
+    .get(IDLE_LEAD_NOTICE_POLICY_NAME, seat) as { at: string | null } | undefined;
+  return row?.at ?? null;
+}
+
+/** SQLite's `datetime('now')` text (UTC, no zone) as ISO time; an ISO value passes through. */
+function sqliteTimeToIso(value: string): string {
+  return /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(value) ? `${value.replace(" ", "T")}Z` : value;
+}
+
+/** The idle lead notice's dependencies, from this daemon's records. `diagnosis` is the seat diagnosis's own inputs (the
+ *  parked-owner consumer's), and `createOnHost` is this daemon's queue create with a host named, as
+ *  `rig queue create --host` sends it (pushed, or staged for a host that pulls): the route's HTTP status and JSON body. */
+export function idleLeadNoticeDeps(db: Database.Database, queue: QueueRepository, wiring: {
+  diagnosis: ParkedQueryDeps;
+  createOnHost: (body: Record<string, unknown>) => Promise<{ status: number; body: unknown }>;
+  selfHostId: () => string | null;
+}): IdleLeadNoticeDeps {
+  return {
+    seatsOf: (target) => idleLeadSeatsOf(db, target),
+    diagnoseSeat: (seat) => diagnoseSeatParked(wiring.diagnosis, seat),
+    isInformational: (qitemId) => isIdleLeadInformational(db, qitemId),
+    lastWorkChangeAt: (seat) => idleLeadLastWorkChangeAt(db, queue.sessionAddresses(seat.sessionName)),
+    lastActiveAt: (seat) => idleLeadLastActiveAt(db, seat.seatNodeId),
+    lastNoticeAt: (seat) => idleLeadLastNoticeAt(db, seat.sessionName),
+    // Its delegation parent, else its one escalates_to seat, which may be on another host: this notice can go there.
+    leadOf: (seat) => {
+      const owner = resolveEscalationOwner(db, seat.sessionName, (destination) => queue.acceptsDestination(destination), { allowRemote: true });
+      return { owner: owner.owner, reason: owner.reason };
+    },
+    notify: async (notice) => {
+      const tags = [IDLE_LEAD_NOTICE_TAG, `${IDLE_SEAT_TAG_PREFIX}${notice.seat}`];
+      const host = escalationTargetHost(notice.lead);
+      if (!host || resolvesToLocalHost(host)) {
+        const lead = host ? notice.lead.split("@").slice(0, 2).join("@") : notice.lead;
+        try {
+          const item = await queue.create({ qitemId: notice.qitemId, sourceSession: OPENRIG_SENDER, destinationSession: lead,
+            wakeTrigger: "openrig", tags, ...idleLeadNoticeText(notice) });
+          return { ok: true, qitemId: item.qitemId };
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      }
+      // A lead on another host reads the seat by its host-qualified address.
+      const self = wiring.selfHostId();
+      const text = idleLeadNoticeText({ ...notice, seat: self ? `${notice.seat}@${self}` : notice.seat });
+      const res = await wiring.createOnHost({ qitemId: notice.qitemId, hostId: host, destinationSession: notice.lead.split("@").slice(0, 2).join("@"),
+        tags, ...text });
+      const body = (res.body && typeof res.body === "object" ? res.body : {}) as Record<string, unknown>;
+      if (res.status >= 200 && res.status < 300) return { ok: true, qitemId: typeof body.qitemId === "string" ? body.qitemId : notice.qitemId };
+      const detail = [body.detail, body.message, body.error].find((v): v is string => typeof v === "string") ?? `HTTP ${res.status}`;
+      return { ok: false, error: `couldn't be queued on ${host}: ${detail}` };
+    },
+  };
+}

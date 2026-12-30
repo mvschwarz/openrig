@@ -1,0 +1,271 @@
+// 0.8.7 slice 05: a seat's lead hears once per sustained episode that the seat sits idle with no work. Unknown or stale is
+// never idle; held work is waiting; a working seat isn't idle, row or no row; usage-limited, stopped and standby seats are
+// excluded; information isn't work. One notice per episode: a daemon restart or the lead closing the notice doesn't make
+// another, and a durable work or activity change starts the next. The lead may be on another host (escalates_to
+// member@rig@host), reached through the queue's own create; every other escalation keeps treating that as unavailable.
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type Database from "better-sqlite3";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { RigRepository } from "../src/domain/rig-repository.js";
+import { EventBus } from "../src/domain/event-bus.js";
+import { QueueRepository } from "../src/domain/queue-repository.js";
+import { OutboxHandler } from "../src/domain/outbox-handler.js";
+import { addRigEdge } from "../src/domain/rig-edge-ops.js";
+import { resolveEscalationOwner } from "../src/domain/escalation-owner.js";
+import { isEscalationTargetRef } from "../src/domain/escalation-target-ref.js";
+import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
+import { idleWithNoWork, type SeatParkedDiagnosis } from "../src/domain/parked-query.js";
+import { rosterReadyNoticeId } from "../src/domain/roster-ready-notice.js";
+import { PARKED_UNCLAIMED_TAG } from "../src/domain/parked-owner-escalation.js";
+import {
+  makeIdleLeadNoticePolicy, idleLeadNoticeId, IDLE_LEAD_NOTHING_NEW, IDLE_LEAD_NO_LEAD, type IdleLeadNoticeDeps, type IdleLeadNotice,
+} from "../src/domain/policies/idle-lead-notice.js";
+import {
+  idleLeadNoticeDeps, idleLeadRigAnchor, idleLeadSeatsOf, isIdleLeadInformational, idleLeadLastActiveAt, idleLeadLastNoticeAt,
+  idleLeadLastWorkChangeAt,
+} from "../src/domain/idle-lead-records.js";
+import type { PolicyJob } from "../src/domain/policies/types.js";
+
+const T0 = Date.parse("2026-12-30T00:00:00.000Z");
+const at = (minutes: number) => new Date(T0 + minutes * 60_000).toISOString();
+
+function diagnosis(over: { parked?: SeatParkedDiagnosis["parked"]; activity?: Partial<SeatParkedDiagnosis["activity"]>;
+  items?: string[]; held?: string[]; complete?: boolean } = {}): SeatParkedDiagnosis {
+  return {
+    seatNodeId: "n-impl", sessionName: "impl@team", parked: over.parked ?? false, reason: "",
+    activity: { value: "idle-at-prompt", needsInput: { count: 0, reason: null }, decidedBy: "hook", confidence: "oracle",
+      since: at(0), backgroundWork: null, usageLimit: false, ...over.activity },
+    obligations: { scope: "", openCount: over.items?.length ?? 0, heldCount: over.held?.length ?? 0, unhealthyHeldCount: 0,
+      complete: over.complete ?? true, limit: 500, items: (over.items ?? []).map((qitemId) => ({ qitemId, state: "pending" as const })),
+      held: (over.held ?? []).map((qitemId) => ({ qitemId, state: "blocked" as const } as never)) },
+    confidence: { activity: "high", obligations: "complete" },
+  };
+}
+
+const job = (target = "impl@team", context: Record<string, unknown> = {}) => ({ jobId: "job-1", policy: "idle-lead-notice", target: { session: target }, context } as unknown as PolicyJob);
+
+/** The policy over stub records: the diagnosis, the durable times, and what was sent. */
+function stub(over: Partial<IdleLeadNoticeDeps> & { diag?: SeatParkedDiagnosis; nowMin?: number } = {}) {
+  const sent: IdleLeadNotice[] = [];
+  const state = { lastNotice: null as string | null, lastWork: null as string | null, lastActive: null as string | null, nowMin: over.nowMin ?? 61 };
+  const deps: IdleLeadNoticeDeps = {
+    seatsOf: () => [{ seatNodeId: "n-impl", sessionName: "impl@team" }],
+    diagnoseSeat: () => over.diag ?? diagnosis(),
+    isInformational: () => false,
+    lastWorkChangeAt: () => state.lastWork,
+    lastActiveAt: () => state.lastActive,
+    lastNoticeAt: () => state.lastNotice,
+    leadOf: () => ({ owner: "lead@desk@host-b", reason: "escalates_to routed" }),
+    notify: async (notice) => { sent.push(notice); state.lastNotice = new Date(T0 + state.nowMin * 60_000).toISOString(); return { ok: true, qitemId: notice.qitemId }; },
+    now: () => new Date(T0 + state.nowMin * 60_000),
+    ...over,
+  };
+  return { policy: makeIdleLeadNoticePolicy(deps), sent, state };
+}
+
+describe("idle lead notice: what counts as idle with no work", () => {
+  it("a seat idle past the threshold with an empty board: exactly one notice to its lead, then none while nothing changes", async () => {
+    const s = stub();
+    expect(await s.policy.evaluate(job())).toMatchObject({ action: "skip", reason: "idle_lead_noticed" });
+    expect(s.sent).toEqual([expect.objectContaining({ seat: "impl@team", lead: "lead@desk@host-b", idleSince: at(0), thresholdMinutes: 60 })]);
+    s.state.nowMin = 300;
+    expect(await s.policy.evaluate(job())).toMatchObject({ action: "skip", reason: IDLE_LEAD_NOTHING_NEW });
+    expect(s.sent).toHaveLength(1);
+  });
+
+  it("nothing before the threshold, which a job can set", async () => {
+    expect((await stub({ nowMin: 59 }).policy.evaluate(job())).reason).toBe(IDLE_LEAD_NOTHING_NEW);
+    const s = stub({ nowMin: 16 });
+    await s.policy.evaluate(job("impl@team", { thresholdMinutes: 15 }));
+    expect(s.sent).toHaveLength(1);
+  });
+
+  it.each([
+    ["unknown or stale activity", diagnosis({ parked: "indeterminate", activity: { value: "unknown", confidence: "unknown" } })],
+    ["held work (waiting)", diagnosis({ held: ["q-held"] })],
+    ["open work", diagnosis({ parked: true, items: ["q-open"] })],
+    ["working with no row", diagnosis({ activity: { value: "running" } })],
+    ["input pending", diagnosis({ activity: { needsInput: { count: 1, reason: "permission" } } })],
+    ["a usage limit", diagnosis({ activity: { usageLimit: true } })],
+    ["background work", diagnosis({ activity: { backgroundWork: { rung: "shell", observedAt: at(0) } } })],
+    ["obligations not read completely", diagnosis({ complete: false })],
+  ])("no notice for %s", async (_what, diag) => {
+    const s = stub({ diag });
+    expect((await s.policy.evaluate(job())).reason).toBe(IDLE_LEAD_NOTHING_NEW);
+    expect(s.sent).toEqual([]);
+  });
+
+  it("information isn't work: a seat whose only open row is a notice is idle", async () => {
+    const s = stub({ diag: diagnosis({ parked: true, items: ["q-notice"] }), isInformational: (id) => id === "q-notice" });
+    await s.policy.evaluate(job());
+    expect(s.sent).toHaveLength(1);
+  });
+
+  it("the episode starts at the later of entering idle and the last work change, not an old activity time", async () => {
+    const s = stub({ nowMin: 100 });
+    s.state.lastWork = at(50);
+    expect((await s.policy.evaluate(job())).reason).toBe(IDLE_LEAD_NOTHING_NEW);
+    s.state.nowMin = 111;
+    await s.policy.evaluate(job());
+    expect(s.sent[0]!.idleSince).toBe(at(50));
+  });
+});
+
+describe("idle lead notice: one notice per episode", () => {
+  it("a daemon restart (the live idle time reset) or the lead closing the notice makes no second notice", async () => {
+    const s = stub();
+    await s.policy.evaluate(job());
+    // After a restart the seat reads idle only since the restart, and the notice may have been closed: no durable change.
+    const restarted = stub({ diag: diagnosis({ activity: { since: at(200) } }), nowMin: 400 });
+    restarted.state.lastNotice = s.state.lastNotice;
+    expect((await restarted.policy.evaluate(job())).reason).toBe(IDLE_LEAD_NOTHING_NEW);
+    expect(restarted.sent).toEqual([]);
+  });
+
+  it("a durable work change after the notice starts a new episode, with its own row id", async () => {
+    const s = stub();
+    await s.policy.evaluate(job());
+    s.state.lastWork = at(120);
+    s.state.nowMin = 150;
+    expect((await s.policy.evaluate(job())).reason).toBe(IDLE_LEAD_NOTHING_NEW);
+    s.state.nowMin = 181;
+    await s.policy.evaluate(job());
+    expect(s.sent).toHaveLength(2);
+    expect(s.sent[1]!.qitemId).not.toBe(s.sent[0]!.qitemId);
+    expect(s.sent[1]!.qitemId).toBe(idleLeadNoticeId("impl@team", at(120)));
+  });
+
+  it("recorded activity after the notice starts a new episode too", async () => {
+    const s = stub();
+    await s.policy.evaluate(job());
+    s.state.lastActive = at(70);
+    s.state.nowMin = 200;
+    await s.policy.evaluate(job());
+    expect(s.sent).toHaveLength(2);
+  });
+
+  it("an idle seat with no lead is told in the job's history, and nothing is sent", async () => {
+    const s = stub({ leadOf: () => ({ owner: null, reason: "no escalation destination declared" }) });
+    expect(await s.policy.evaluate(job())).toMatchObject({ reason: IDLE_LEAD_NO_LEAD, notes: { noLead: [{ seat: "impl@team", reason: "no escalation destination declared" }] } });
+    expect(s.sent).toEqual([]);
+  });
+});
+
+describe("idle lead notice: records, lead and delivery on a real database", () => {
+  let db: Database.Database;
+  let rigs: RigRepository;
+  let queue: QueueRepository;
+  let seq = 0;
+  beforeEach(() => {
+    db = cloneAllMigrationsTestDb();
+    rigs = new RigRepository(db);
+    queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
+    queue.attachOutbox(new OutboxHandler(db));
+    setSelfHostId("host-a");
+  });
+  afterEach(() => { setSelfHostId(null); db.close(); });
+
+  function seat(rigName: string, logicalId: string, session: string, status = "running") {
+    const rig = rigs.listRigs().find(r => r.name === rigName) ?? rigs.createRig(rigName);
+    const node = rigs.addNode(rig.id, logicalId, { runtime: "claude-code" });
+    db.prepare("INSERT INTO sessions (id,node_id,session_name,status) VALUES (?,?,?,?)").run(`session-${++seq}`, node.id, session, status);
+    return { rig, node, session };
+  }
+
+  it("covers a seat, or every running seat of a rig; a stopped or standby seat isn't listed", () => {
+    seat("team", "dev.impl", "dev-impl@team");
+    seat("team", "dev.lead", "dev-lead@team");
+    seat("team", "dev.off", "dev-off@team", "exited");
+    expect(idleLeadSeatsOf(db, "dev-impl@team").map(s => s.sessionName)).toEqual(["dev-impl@team"]);
+    expect(idleLeadSeatsOf(db, idleLeadRigAnchor("team")).map(s => s.sessionName).sort()).toEqual(["dev-impl@team", "dev-lead@team"]);
+    expect(idleLeadSeatsOf(db, "dev-off@team")).toEqual([]);
+  });
+
+  it("reads a notice as information by its id with its sender or tag; a row that only carries the tag is work", async () => {
+    const roster = rosterReadyNoticeId("rig-1", "dev-impl@team");
+    await queue.create({ qitemId: roster, sourceSession: "daemon@kernel", destinationSession: "dev-impl@team", body: "roster", nudge: false });
+    await queue.create({ qitemId: "qitem-parked-unclaimed-0123456789abcdef0123", sourceSession: "x@team", destinationSession: "dev-impl@team", body: "n", tags: [PARKED_UNCLAIMED_TAG], nudge: false });
+    const work = await queue.create({ sourceSession: "x@team", destinationSession: "dev-impl@team", body: "work", tags: [PARKED_UNCLAIMED_TAG], nudge: false });
+    expect(isIdleLeadInformational(db, roster)).toBe(true);
+    expect(isIdleLeadInformational(db, "qitem-parked-unclaimed-0123456789abcdef0123")).toBe(true);
+    expect(isIdleLeadInformational(db, work.qitemId)).toBe(false);
+    // The last work change skips information.
+    const change = idleLeadLastWorkChangeAt(db, ["dev-impl@team"]);
+    expect(change).toBe((db.prepare("SELECT MAX(ts) AS ts FROM queue_transitions WHERE qitem_id = ?").get(work.qitemId) as { ts: string }).ts);
+  });
+
+  it("reads the last recorded activity and the last notice from durable records", () => {
+    const { node } = seat("team", "dev.impl", "dev-impl@team");
+    const event = (state: string, createdAt: string) => db.prepare("INSERT INTO events (rig_id, node_id, type, payload, created_at) VALUES (?, ?, 'agent.activity', ?, ?)")
+      .run(null, node.id, JSON.stringify({ type: "agent.activity", activity: { state } }), createdAt);
+    event("running", "2026-12-30 00:05:00");
+    event("idle", "2026-12-30 00:06:00");
+    expect(idleLeadLastActiveAt(db, node.id)).toBe("2026-12-30T00:05:00Z");
+    db.prepare(`INSERT INTO watchdog_jobs (job_id, policy, target_session, interval_seconds, registered_by_session, registered_at, spec_yaml, state)
+      VALUES ('job-1', 'idle-lead-notice', 'dev-impl@team', 60, 'x@team', ?, 'policy: idle-lead-notice', 'active')`).run(at(0));
+    db.prepare(`INSERT INTO watchdog_history (history_id, job_id, evaluated_at, outcome, skip_reason, evaluation_notes) VALUES ('h1', 'job-1', ?, 'skipped', 'idle_lead_noticed', ?)`)
+      .run(at(61), JSON.stringify({ noticed: [{ seat: "dev-impl@team", lead: "l@x", qitemId: "q", idleSince: at(0) }] }));
+    expect(idleLeadLastNoticeAt(db, "dev-impl@team")).toBe(at(61));
+    expect(idleLeadLastNoticeAt(db, "dev-lead@team")).toBeNull();
+  });
+
+  it("escalates_to may name a seat on another host: routed only for a caller that can deliver there", () => {
+    const { rig } = seat("team", "dev.impl", "dev-impl@team");
+    expect(isEscalationTargetRef("lead@desk@host-b")).toBe(true);
+    expect(isEscalationTargetRef("lead@external")).toBe(false);
+    expect(isEscalationTargetRef("human@kernel")).toBe(false);
+    expect(addRigEdge(rigs, { rigId: rig.id, from: "dev.impl", to: "lead@desk@host-b", kind: "escalates_to" })).toMatchObject({ ok: true, outcome: "added" });
+    expect(resolveEscalationOwner(db, "dev-impl@team")).toMatchObject({ owner: null, outcome: "unavailable" });
+    expect(resolveEscalationOwner(db, "dev-impl@team", undefined, { allowRemote: true })).toMatchObject({ owner: "lead@desk@host-b", outcome: "routed" });
+  });
+
+  it("a seat that escalates to one whose own lead is on another host isn't left unknown by the cycle check", () => {
+    const { rig } = seat("team", "dev.impl", "dev-impl@team");
+    seat("team", "dev.lead", "dev-lead@team");
+    addRigEdge(rigs, { rigId: rig.id, from: "dev.impl", to: "dev.lead", kind: "escalates_to" });
+    addRigEdge(rigs, { rigId: rig.id, from: "dev.lead", to: "boss@hq@host-b", kind: "escalates_to" });
+    expect(resolveEscalationOwner(db, "dev-impl@team")).toMatchObject({ owner: "dev-lead@team", outcome: "routed" });
+  });
+
+  it("a target naming this host is the seat here", () => {
+    const { rig } = seat("team", "dev.impl", "dev-impl@team");
+    seat("desk", "plan.lead", "plan-lead@desk");
+    addRigEdge(rigs, { rigId: rig.id, from: "dev.impl", to: "plan-lead@desk@host-a", kind: "escalates_to" });
+    expect(resolveEscalationOwner(db, "dev-impl@team")).toMatchObject({ owner: "plan-lead@desk", outcome: "routed" });
+  });
+
+  const wiring = (createOnHost: (body: Record<string, unknown>) => Promise<{ status: number; body: unknown }>) =>
+    idleLeadNoticeDeps(db, queue, { diagnosis: { getSeatState: () => null, listOpenObligations: () => ({ rows: [], limit: 500 }) }, createOnHost, selfHostId: () => "host-a" });
+  const notice = (lead: string): IdleLeadNotice => ({ qitemId: idleLeadNoticeId("dev-impl@team", null), seat: "dev-impl@team", lead, idleSince: at(0), thresholdMinutes: 60 });
+
+  it("a lead here gets an ordinary row from OpenRig, woken as OpenRig's notice, and read as information", async () => {
+    seat("team", "dev.impl", "dev-impl@team");
+    seat("desk", "plan.lead", "plan-lead@desk");
+    const sent = await wiring(async () => { throw new Error("not remote"); }).notify(notice("plan-lead@desk"));
+    expect(sent).toEqual({ ok: true, qitemId: notice("x").qitemId });
+    const row = queue.getById(notice("x").qitemId)!;
+    expect(row).toMatchObject({ destinationSession: "plan-lead@desk", sourceSession: "daemon@kernel", summary: `dev-impl@team has been idle with no work since ${at(0)}` });
+    expect(row.tags).toEqual(expect.arrayContaining(["idle-lead-notice", "idle-seat:dev-impl@team"]));
+    const tags = JSON.parse((db.prepare("SELECT tags FROM outbox_entries WHERE outbox_id = ?").get(`wake-intent-${row.qitemId}`) as { tags: string }).tags);
+    expect(tags).toContain("queue:wake-trigger:openrig");
+    expect(isIdleLeadInformational(db, row.qitemId)).toBe(true);
+  });
+
+  it("a lead on another host gets the row through the queue's create with the host named, the seat named with its host", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const sent = await wiring(async (body) => { bodies.push(body); return { status: 202, body: { qitemId: body.qitemId, staged: true, state: "awaiting-pull" } }; })
+      .notify(notice("lead@desk@host-b"));
+    expect(sent).toMatchObject({ ok: true });
+    expect(bodies[0]).toMatchObject({ hostId: "host-b", destinationSession: "lead@desk", qitemId: notice("x").qitemId,
+      summary: `dev-impl@team@host-a has been idle with no work since ${at(0)}` });
+    const refused = await wiring(async () => ({ status: 502, body: { error: "remote_queue_write_failed", detail: "unreachable" } })).notify(notice("lead@desk@host-b"));
+    expect(refused).toEqual({ ok: false, error: "couldn't be queued on host-b: unreachable" });
+  });
+});
+
+describe("the shared idle rule", () => {
+  it("is the diagnosis read for 'idle at its prompt with nothing to do'", () => {
+    expect(idleWithNoWork(diagnosis())).toBe(true);
+    expect(idleWithNoWork(diagnosis({ activity: { needsInput: { count: 0, reason: "usage limit reached" } } }))).toBe(false);
+  });
+});

@@ -58,6 +58,9 @@ export const PHASE_D_POLICIES = [
   // Seat pool (#3395): one job per model member with a `pool` block, ensured by the daemon on launch, re-apply and
   // daemon start once the job is armed (see seat-pool-registration.ts).
   "seat-pool",
+  // 0.8.7 slice 05: a seat's lead hears once per sustained episode that the seat sits idle with no work. Registered per
+  // seat or per rig, off otherwise. Injected via additionalPolicies like parked-owner-consumer.
+  "idle-lead-notice",
 ] as const;
 
 /**

@@ -104,6 +104,8 @@ export interface SeatParkedDiagnosis {
     /** #2661 (b): a background shell outlives the turn, first seen at observedAt; null otherwise. The verdict does
      *  not change on it: the parked-owner consumer gives it a bounded grace. */
     backgroundWork: { rung: string; observedAt: string } | null;
+    /** A typed usage limit holds the seat (it can't take work until its reset). */
+    usageLimit?: boolean;
   };
   obligations: {
     /** The EXACT scope that ran — named, so a false absence is auditable. */
@@ -118,6 +120,18 @@ export interface SeatParkedDiagnosis {
     held: HeldObligation[];
   };
   confidence: { activity: "high" | "none"; obligations: "complete" | "truncation-possible" | "unavailable" };
+}
+
+/** A seat positively observed idle with nothing to do, by the same diagnosis the parked-owner consumer reads: its activity
+ *  is known (unknown or stale is never idle), it's idle at its prompt with no input pending, no background work and no usage
+ *  limit, its obligations were read completely, and it has no held row (that's waiting) and no open row other than
+ *  information (`informational`, such as a notice OpenRig sent it). A working seat, with or without a row, isn't idle. */
+export function idleWithNoWork(diagnosis: SeatParkedDiagnosis, informational: (qitemId: string) => boolean = () => false): boolean {
+  const { activity, obligations } = diagnosis;
+  return diagnosis.parked !== "indeterminate" && activity.confidence === "oracle" && activity.value === "idle-at-prompt"
+    && activity.needsInput.count === 0 && !activity.backgroundWork && !activity.usageLimit
+    && !/usage.?limit/i.test(activity.needsInput.reason ?? "")
+    && obligations.complete && obligations.held.length === 0 && obligations.items.every((row) => informational(row.qitemId));
 }
 
 export interface RigParkedDiagnosis {
@@ -213,6 +227,7 @@ export function diagnoseSeatParked(
     confidence: activityKnown ? "oracle" : "unknown",
     since: state?.changedAt ?? null,
     backgroundWork: state?.backgroundWork ?? null,
+    usageLimit: limit !== null,
   };
   const confidence: SeatParkedDiagnosis["confidence"] = {
     activity: activityKnown ? "high" : "none",

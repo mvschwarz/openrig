@@ -140,7 +140,11 @@ import { SeatIdentityStore, SelfHostIdentityStore } from "./domain/seat-identity
 import { DaemonLifecycleStore } from "./domain/daemon-lifecycle-store.js";
 import { randomUUID } from "node:crypto";
 import { homeInstanceId } from "./home-instance-id.js";
-import { setSelfHostId, setSelfHostIdSource } from "./domain/hosts/fanout-contract.js";
+import { getSelfHostId as getSelfHostIdNow, setSelfHostId, setSelfHostIdSource } from "./domain/hosts/fanout-contract.js";
+import { makeIdleLeadNoticePolicy } from "./domain/policies/idle-lead-notice.js";
+import { idleLeadNoticeDeps } from "./domain/idle-lead-records.js";
+import { SENDER_IDENTITY_HEADER } from "./routes/require-sender-identity.js";
+import { OPENRIG_SENDER } from "./lib/pane-envelope.js";
 import { UpCommandRouter } from "./domain/up-command-router.js";
 import { RigTeardownOrchestrator } from "./domain/rig-teardown.js";
 import { ResumeMetadataRefresher } from "./domain/resume-metadata-refresher.js";
@@ -399,6 +403,8 @@ export function providerAuthCredentialNames(env: Record<string, string>): string
 
 /** Assemble the daemon services and runtime adapters using the selected installation assets. */
 export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> {
+  // This daemon's own routes, once they exist: an idle lead notice for a lead on another host goes through its queue create.
+  let selfApp: Hono | null = null;
   const daemonHome = os.homedir();
   const configuredCodexHome = process.env.CODEX_HOME || undefined;
   const configuredClaudeHome = process.env.CLAUDE_CONFIG_DIR;
@@ -3155,6 +3161,30 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         // destination-scoped obligations + wake status; the same derivation
         // `rig parked` serves) consumed by one rig-level supervisor job.
         // Attempt notes preserve prompt-refusal recovery; neither notes nor history suppress current reminders.
+        // 0.8.7 slice 05: a seat's lead hears once per sustained episode that the seat sits idle with no work. Registered per
+        // seat or per rig (`idle-lead-notice@<rig>`), off otherwise. It reads the same seat diagnosis the consumer below
+        // does, with the same inputs, and tells the lead on this host or another through the queue's own create.
+        makeIdleLeadNoticePolicy(idleLeadNoticeDeps(db, queueRepoInstance, {
+          diagnosis: {
+            getSeatState: (seatNodeId: string) => nodeExecutorConfirmedStopped(db, seatNodeId) ? null : seatActivityService.getSeatState(seatNodeId),
+            listOpenObligations: (destinationSession: string, limit: number) => ({
+              rows: queueRepoInstance.listOpenObligations(destinationSession, limit),
+              limit,
+            }),
+            getParkWake: (qitemId: string) => queueRepoInstance.getParkWakeStatus(qitemId),
+            servedByOwnReminder: (qitemId: string) => queueRepoInstance.parkWakeServedByOwnReminder(qitemId),
+          },
+          // This daemon's own queue create with the host named, as `rig queue create --host` sends it, from OpenRig's own sender.
+          createOnHost: async (body) => {
+            if (!selfApp) return { status: 503, body: { error: "daemon_starting", message: "this daemon's routes aren't up yet" } };
+            const res = await selfApp.request("/api/queue/create", { method: "POST",
+              headers: { "content-type": "application/json", [SENDER_IDENTITY_HEADER]: OPENRIG_SENDER }, body: JSON.stringify(body) });
+            let answer: unknown = null;
+            try { answer = await res.json(); } catch { /* not JSON: said by the status */ }
+            return { status: res.status, body: answer };
+          },
+          selfHostId: () => getSelfHostIdNow(),
+        })),
         makeParkedOwnerConsumerPolicy({
           diagnoseRig: (rigName) => {
             const seats = db
@@ -3837,6 +3867,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // /api browser boundary: this machine's exact Tailscale MagicDNS name, looked up on demand.
   deps.selfNameDiscovery = () => discoverTailscaleSelfNames({ timeoutMs: 1500 });
   const { app, injectWebSocket, closeWebSocketConnections, closeTerminalSessions } = createAppWithWebSocket(deps);
+  selfApp = app;
 
   // The fleet inventory export: this daemon's own seats are read through its own routes, in process, so they're the
   // same records a registered daemon serves over http. Started with the connector once the listener is up.

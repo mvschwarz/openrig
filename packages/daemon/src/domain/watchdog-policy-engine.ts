@@ -298,6 +298,8 @@ const PHASE_C_BUILTIN_POLICIES: ReadonlyArray<Policy> = [
  */
 const QUIET_SKIP_REASONS = new Set<string>([
   "not_due",
+  // An idle lead notice job's pass with nothing new to tell (no idle seat past its threshold, or each already told).
+  "idle_lead_nothing_new",
   // Quiet hours: the window's release job while quiet is still on. Nothing changed, so no history row or event per minute.
   "quiet_hours_still_on",
   // A person's mode before its scheduled end (mode-scheduled-end): the same, for every minute it waits.
@@ -753,7 +755,8 @@ export class WatchdogPolicyEngine {
       // whether to record + emit.
       this.jobsRepo.recordEvaluation(job.jobId, evaluatedAt, false);
       this.jobsRepo.setActionable(job.jobId, false, evaluatedAt);
-      const isQuiet = QUIET_SKIP_REASONS.has(outcome.reason) || (outcome.reason === "occupant_generation_unresolved"
+      // Told once, then quiet while it repeats: an unresolved occupant, and an idle seat with no lead to tell.
+      const isQuiet = QUIET_SKIP_REASONS.has(outcome.reason) || ((outcome.reason === "occupant_generation_unresolved" || outcome.reason === "idle_lead_no_lead")
         && this.historyLog.listForJob(job.jobId, 1)[0]?.skipReason === outcome.reason);
       if (isQuiet) {
         this.countQuiet(job.jobId, outcome.reason);
