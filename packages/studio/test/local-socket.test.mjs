@@ -98,8 +98,11 @@ async function fakeDaemon(t) {
 test("the real host behind a door: the socket (0600 in a 0700 folder) skips the door, agents reach their routes there, and the agent port listens on loopback", async (t) => {
   const base = tmp(), home = path.join(base, "h");
   fs.mkdirSync(home, { mode: 0o700 });
-  const [port, agentPort] = [await freePort(), await freePort()];
-  const cfgFile = configAt(base, { port, daemon: await fakeDaemon(t), workspace: "QA", owner: { name: "Owner" }, door: doorFile(base), localSocket: "~/.studio-ui/local.sock", agentPort });
+  // The fake daemon first, then two ports that differ: a port freed before another listen(0), or a second freePort(), could be the same
+  // one, and the host then refuses to start (the agent port can't be the ingress port) or can't bind.
+  const daemon = await fakeDaemon(t), port = await freePort();
+  let agentPort = port; while (agentPort === port) agentPort = await freePort();
+  const cfgFile = configAt(base, { port, daemon, workspace: "QA", owner: { name: "Owner" }, door: doorFile(base), localSocket: "~/.studio-ui/local.sock", agentPort });
   const child = spawn(process.execPath, [HOST, "--config", cfgFile], { env: { PATH: process.env.PATH, HOME: home }, stdio: ["ignore", "ignore", "pipe"] });
   let err = ""; child.stderr.on("data", (d) => { err += d; });
   t.after(() => { try { child.kill(); } catch { /* gone */ } });
