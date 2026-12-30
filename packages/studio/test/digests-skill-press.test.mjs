@@ -94,9 +94,19 @@ test("a post or page with a commit id, a test count or a command flag isn't writ
   const bad = filePage(dir, page({ kind: "front-page", date: DAY, author: "lead@demo", title: "Today" }, "<article data-story><h2>Today</h2><p>Merged 3f2a9c1e, 40 tests passed.</p></article>"), "front-page", press);
   assert.match(bad.invalid[0], /^The page has a commit id/); assert.equal(fs.existsSync(path.join(dir, DAY)), false, "nothing written");
   // The band's list of what finished quotes the rows as they are: the records, not the writer's prose, so it isn't refused for them.
+  // A whole front page (a band, a marked story), so it's filed unless the list's words are read as the page's.
+  const band = (list) => `<div data-band><p>SINCE YESTERDAY MORNING · 24 hours · Fri 07:00 to Sat 07:00</p>${list}</div>
+<article data-story data-title="Routing works again" data-summary="Requests reach the right machine again."><h2>Routing works again</h2><p>Routing was fixed.</p></article>`;
   const listed = filePage(tmp(), page({ kind: "front-page", date: DAY, author: "lead@demo", title: "Today" },
-    '<details class="finished" data-finished><summary>What finished</summary><ul><li>Fix --host routing at 1a2b3c4d <span class="who">builder</span></li></ul></details><article data-story><h2>Today</h2><p>Routing was fixed.</p></article>'), "front-page", press);
-  assert.ok(!(listed.invalid ?? []).some((w) => /commit id|command flag/.test(w)), `the list's words aren't the page's: ${listed.invalid}`);
+    band('<details class="finished" data-finished><summary>What finished</summary><ul><li>Fix --host routing at 1a2b3c4d <span class="who">builder</span></li></ul></details>')), "front-page", press);
+  assert.equal(listed.invalid, undefined, `the list's words aren't the page's: ${listed.invalid}`);
+  assert.ok(listed.file && fs.existsSync(listed.file), "the page is filed");
+  // Only the real mark: "data-finished" as text in a story's own <details> (a quoted value) is the writer's prose, and checked.
+  for (const spoof of ['<details title="data-finished">', "<details class='x' data-title=\"data-finished\">", '<details data-finishedish>']) {
+    const prose = filePage(tmp(), page({ kind: "front-page", date: DAY, author: "lead@demo", title: "Today" },
+      band(`${spoof}<summary>Notes</summary><p>Fix --host routing at 1a2b3c4d</p></details>`)), "front-page", press);
+    assert.ok((prose.invalid ?? []).some((w) => /commit id/.test(w)), `${spoof}: still checked (${prose.invalid})`);
+  }
 });
 
 test("filing a piece writes the next version and never over a published one; Studio's refusal writes nothing", { skip }, () => {

@@ -59,8 +59,12 @@ const finishedWords = (/** @type {unknown} */ s) => { const t = String(s ?? "").
   return t.length > 140 ? `${t.slice(0, 139)}…` : t || "Untitled work"; };
 /** How many finished things the band lists by name before "and N more". */
 export const FINISHED_LISTED = 30;
-/** The band's generated list of what finished (figuresHtml's <details data-finished>), as a page carries it. */
-const FINISHED_LIST = /<details\b[^>]*\bdata-finished\b[^>]*>[\s\S]*?<\/details>/gi;
+/** A <details> block and its opening tag's attributes, for finding the band's generated list of what finished (figuresHtml's
+ *  <details data-finished>). The mark must be a real attribute: text in a quoted value (title="data-finished") isn't one. */
+const DETAILS_BLOCK = /<details\b([^>]*)>[\s\S]*?<\/details>/gi;
+const isFinishedList = (/** @type {string} */ attrs) => /(?:^|\s)data-finished(?=[\s=/]|$)/.test(attrs.replace(/"[^"]*"|'[^']*'/g, '""'));
+/** The page without the band's list of what finished. */
+const withoutFinishedList = (/** @type {string} */ html) => String(html).replace(DETAILS_BLOCK, (all, attrs) => (isFinishedList(attrs) ? " " : all));
 /** The line under the band's figures: what they count, and over how many hours (the band's own: 24, or 23 or 25 on a clock change, or
  *  more for a page written after its time). */
 export const FIGURES_FROM = (/** @type {number} */ hours) => `Counted from this computer's own work records, for these ${hours} hours.`;
@@ -303,7 +307,7 @@ export function filePage(pressDir, text, want, press) {
   if (!press.realDate(h.date)) return { invalid: ["its header's date must be a real date, YYYY-MM-DD"] };
   // The band's list of what finished quotes the rows' own words (a change id, a flag): it's the records, not the writer's prose, so the
   // speak check reads the page without it.
-  const speak = speakGaps([["The page", pageWords(String(text).replace(FINISHED_LIST, " "))], ["Its title", h.title], ["Its summary", h.summary]]);
+  const speak = speakGaps([["The page", pageWords(withoutFinishedList(text))], ["Its title", h.title], ["Its summary", h.summary]]);
   if (speak.length) return { invalid: speak };
   // A page painted light with no dark version reads white in a dark Studio: fixed before it's written.
   const colours = colourGaps(text);
