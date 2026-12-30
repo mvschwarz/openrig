@@ -96,6 +96,7 @@ export class SeatReaperService {
       if (!this.activated || this.lastTick === null || at - this.lastTick > 120_000 || at < this.lastTick) this.store.resetClocks();
       this.activated = true; this.lastTick = at;
       if (this.store.recentEffects(at) >= settings.maxReapsPer24h) { this.terminate("reap-cap"); return; }
+      const cwdProbes = new Map<string, WorkspaceProbe>();
       const rigs = z.array(z.object({ id: z.string(), name: z.string(), workspace_json: z.string().nullable() }))
         .parse(this.deps.db.prepare("SELECT id,name,workspace_json FROM rigs WHERE archived_at IS NULL ORDER BY id").all());
       for (const rig of rigs) {
@@ -120,10 +121,13 @@ export class SeatReaperService {
         for (const seat of seats) {
           if (this.ended || this.shuttingDown) break;
           // A seat's cwd protects that seat only. The rig's declared paths above protect every seat.
-          const ownPaths = seat.cwd && !sharedPaths.includes(seat.cwd) ? [seat.cwd] : [];
+          const ownPath = seat.cwd && !sharedPaths.includes(seat.cwd) ? seat.cwd : null;
+          const ownPaths = ownPath ? [ownPath] : [];
           let own: WorkspaceProbe = "clean";
-          try { if (ownPaths.length || !sharedPaths.length) own = await probe(ownPaths); }
+          const cached = ownPath ? cwdProbes.get(ownPath) : undefined;
+          try { if (cached) own = cached; else if (ownPaths.length || !sharedPaths.length) own = await probe(ownPaths); }
           catch (error) { if (!(error instanceof Error)) throw error; own = "defer-probe-failed"; }
+          if (ownPath) cwdProbes.set(ownPath, own);
           if (own !== "clean") {
             this.store.reset(seat.nodeId); this.emitDecisionOnce(seat.nodeId, own, { rigId: rig.id });
             continue;

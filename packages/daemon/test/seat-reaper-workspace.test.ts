@@ -98,6 +98,23 @@ it("a failed seat cwd does not end reaping for other seats after three passes (#
   expect(f.events().filter(e => e.phase === "terminal")).toEqual([]);
 });
 
+it.each(["clean", "defer-probe-failed"] as const)("reads a shared undeclared seat cwd once per pass: %s (#5092)", async verdict => {
+  const f = fixture(); f.settings.observe = true;
+  f.db.prepare("UPDATE nodes SET cwd=? WHERE id='a'").run("/same");
+  f.db.exec(`INSERT INTO nodes(id,rig_id,logical_id,runtime,cwd) VALUES ('a2','r','other','pi','/same');
+    INSERT INTO bindings(id,node_id,tmux_session,tmux_pane) VALUES ('b2','a2','other@test','%2');
+    INSERT INTO sessions(id,node_id,session_name,status,origin,startup_status) VALUES ('s2','a2','other@test','running','launched','ready');`);
+  const checked: string[][] = [];
+  f.deps.workspaceProbe = async paths => { checked.push([...paths]); return verdict; };
+
+  await f.tick();
+
+  expect(checked).toEqual([["/same"]]);
+  if (verdict === "defer-probe-failed") {
+    expect(new Set(f.events().filter(e => e.decision === verdict).map(e => e.nodeId))).toEqual(new Set(["a", "a2"]));
+  }
+});
+
 it("rechecks only the candidate seat's cwd inside its lease (#5092)", async () => {
   const f = fixture();
   f.db.prepare("UPDATE nodes SET cwd=? WHERE id='a'").run("/clean");
