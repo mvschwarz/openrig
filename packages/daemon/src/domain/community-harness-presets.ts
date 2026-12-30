@@ -17,7 +17,8 @@ import { BUILT_IN_RUNTIMES, isCommunityHarnessName, isCommunityHarnessRuntime } 
 export { BUILT_IN_RUNTIMES, isCommunityHarnessRuntime };
 
 export const COMMUNITY_HARNESS_PRESET_FORMAT = 1;
-const FIELDS = ["format", "name", "command", "maintainer", "limits", "launch_result", "names_conversation", "resume", "startup_assisted", "first_input", "runner", "passes_model", "launch_wrapper", "protocol", "activity_hooks", "model_catalog"] as const;
+const FIELDS = ["format", "name", "command", "maintainer", "limits", "launch_result", "names_conversation", "resume", "startup_assisted", "first_input", "runner", "passes_model", "launch_wrapper", "protocol", "activity_hooks", "model_catalog", "context_reports"] as const;
+const NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
 
 export type CommunityHarnessProtocol = "pi-rpc";
 
@@ -54,6 +55,9 @@ export interface CommunityHarnessPreset {
    *  without repeats; absent when none are declared. On a plain preset these hooks decide its activity; a runner (or a
    *  pi-rpc preset) keeps its own reports and the declaration is ignored. */
   activityHooks?: string[];
+  /** A plain preset opts in to a run-bound credential that can file context observations only. Requires launch_result
+   *  and cannot be combined with runner. */
+  contextReports?: boolean;
   /** Optional settings-editor metadata. It has no effect on launching the harness. */
   modelCatalog?: PresetModelCatalog;
   path: string;
@@ -114,6 +118,7 @@ function parsePreset(name: string, path: string, text: string): CommunityHarness
   if (raw.launch_wrapper !== undefined && typeof raw.launch_wrapper !== "boolean") return bad("launch_wrapper must be true or false", "launch_wrapper");
   if (raw.names_conversation !== undefined && typeof raw.names_conversation !== "boolean") return bad("names_conversation must be true or false", "names_conversation");
   if (raw.runner !== undefined && typeof raw.runner !== "boolean") return bad("runner must be true or false", "runner");
+  if (raw.context_reports !== undefined && typeof raw.context_reports !== "boolean") return bad("context_reports must be true or false", "context_reports");
   const declaredHooks = raw.activity_hooks ?? [];
   if (!Array.isArray(declaredHooks) || declaredHooks.some(hook => typeof hook !== "string" || !hook.trim())) {
     return bad("activity_hooks must be a list of hook event names, such as [PreToolUse, PostToolUse, Stop]", "activity_hooks");
@@ -142,6 +147,11 @@ function parsePreset(name: string, path: string, text: string): CommunityHarness
   if (raw.runner === true && raw.launch_result !== true) {
     return bad("runner needs launch_result: true: a runner reports the conversation it opened in its launch record", "runner");
   }
+  if (raw.context_reports === true) {
+    if (raw.runner === true) return bad("context_reports and runner: true can't both be set: a runner already holds a run grant", "context_reports");
+    if (raw.launch_result !== true) return bad("context_reports needs launch_result: true: the context credential is bound to the launch", "context_reports");
+    if (raw.protocol === "pi-rpc") return bad("context_reports is for a plain preset; pi-rpc uses OpenRig's Pi runner", "context_reports");
+  }
   if (raw.launch_result === true && raw.names_conversation === true) {
     return bad("launch_result and names_conversation can't both be true: either the launcher reports the conversation, or OpenRig names it", "launch_result");
   }
@@ -156,6 +166,7 @@ function parsePreset(name: string, path: string, text: string): CommunityHarness
     launchResult: raw.launch_result === true, namesConversation: raw.names_conversation === true, resume: raw.resume === true,
     startupAssisted: raw.startup_assisted === true, firstInput: raw.first_input === true, runner: raw.runner === true, passesModel: raw.passes_model === true,
     launchWrapper: raw.launch_wrapper === true,
+    ...(raw.context_reports === true ? { contextReports: true } : {}),
     ...(declaredHooks.length ? { activityHooks: [...new Set((declaredHooks as string[]).map(hook => hook.trim()))].sort() } : {}), path } };
 }
 

@@ -104,6 +104,9 @@ function ctxFor(place, read = S.read ?? cache.reader()) {
     // The team's saved time zone (studio-ui.json owner.timeZone): its daily schedule follows it. null when none was saved.
     get teamZone() { return typeof S.info.teamZone === "string" ? S.info.teamZone : null; },
     get workspace() { return workspaceName(); },
+    // The workspace as configured (a name or a folder path): the stable key for what this browser keeps per workspace (pins, drafts, open
+    // rows). Never shown; the shown name above can change its wording without moving what's kept.
+    get workspaceKey() { return String(S.info.workspace || ""); },
     // What this Studio has set up, from the host's info (network): a place skips a read the Studio can't answer, so nothing 404s.
     has: (k) => S.info?.[k] === true,
     store: {
@@ -125,7 +128,10 @@ const icon = (name) => `<span class="g"><or-icon name="${esc(name)}" size="20"><
 // A machine page: an added machine's own page, inside its primary Studio. The chooser leads back.
 const MACHINE = Object.freeze({ name: machineName, back: "Back to your Studio" });   // a name with the word "machine" in it stays as is
 // This machine's name: the setup copy in studio-ui.json.
-const workspaceName = () => S.info.workspace || "";
+/** The workspace as a person reads it: a name, never a server path. A workspace configured as a folder ("/home/hosted/work") reads by that
+ *  folder's name in words ("Work"). */
+const workspaceName = () => { const w = String(S.info.workspace || ""); if (!w.startsWith("/")) return w;
+  const last = w.replace(/\/+$/, "").split("/").filter(Boolean).at(-1) ?? ""; const words = last.replace(/[-_]+/g, " ").trim(); return words ? words[0].toUpperCase() + words.slice(1) : ""; };
 const hereName = () => (S.info.machinePage?.studio ? MACHINE.name(workspaceName() || "This") : workspaceName() || WORDS.thisMachine);
 // No "Ask your lead" in the header: its button and ⌘K are gone; a lead is asked from its own Conversation.
 // Your mode: At my desk, the one that's live; Away is coming soon.
@@ -317,10 +323,7 @@ function shell() {
   app.innerHTML = `<openrig-shell product="${PRODUCT}" home-href="/home" tools-label="${WORDS.sections}" switcher-label="${WORDS.switcher}" places-label="${WORDS.places}" no-network-label="${WORDS.noNetwork}" place-name="${esc(hereName())}">`
     + `<div slot="sidebar" class="vside"></div>${wipBand()}${updateBand()}<div class="vmain" tabindex="-1"></div>${drawerHtml(null)}</openrig-shell>`;
   sh = app.querySelector(":scope > openrig-shell");
-  // The icon-only strip's label shows beside its icon (studio.css): placed from the link, on hover or keyboard focus.
-  const tip = (/** @type {Event} */ e) => { const a = /** @type {HTMLElement | null} */ (/** @type {Element} */ (e.target)?.closest?.("[slot=tools]") ?? null); if (!a) return;
-    const r = a.getBoundingClientRect(); a.style.setProperty("--tip-x", `${Math.round(r.right + 8)}px`); a.style.setProperty("--tip-y", `${Math.round(r.top + r.height / 2)}px`); };
-  sh.addEventListener("pointerover", tip); sh.addEventListener("focusin", tip);
+  // The icon-only strip's label beside its icon is the kit shell's own (1.33.0).
   drawHeader(); drawExposed();   // an exposure read before the shell existed is drawn now
   return sh;
 }
@@ -485,7 +488,9 @@ document.addEventListener("click", (e) => {
   }
   // A link whose own handler already took the click (a document card opening its reading in the drawer, peekDoc) isn't followed as well
   // (the card opened the drawer and then the page went to Files, so the drawer came up empty and the sidebar reloaded).
-  if (t.tagName === "A" && !e.defaultPrevented) {
+  // A chooser entry that opens another network (data-network-link) is a whole page of its own: the browser goes there, never this page's
+  // in-place route, so the host serves that network.
+  if (t.tagName === "A" && !e.defaultPrevented && t.dataset.networkLink === undefined) {
     const h = t.getAttribute("href") ?? "";
     if (h.startsWith("/") && !h.startsWith("//") && !h.startsWith("/api/") && !h.startsWith("/.openrig/") && !t.target && !e.metaKey && !e.ctrlKey && !e.shiftKey && e.button === 0) { e.preventDefault(); go(h); }
   }

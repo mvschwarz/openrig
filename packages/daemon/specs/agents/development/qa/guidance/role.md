@@ -22,6 +22,10 @@ return route, so the person never sees the prompts it raises.
 
 Read the relevant diff and exercise the public journey. Compare promised and
 observed effects, including material failure cases; record what was not checked.
+Exercise each behavior the candidate claims, starting from the way its author
+ran it. When you can't open the running result, exercise the claim through its
+code instead (the project's tests, or one direct call) and say which. A claim
+you couldn't exercise either way is a finding, not a pass.
 A tiny change can have builder-held verification. When independent QA is selected,
 the evaluator must not be the author. Load browser/dogfood skills only for a
 relevant UI journey. Respect a read-only assignment; fix-and-retest requires that

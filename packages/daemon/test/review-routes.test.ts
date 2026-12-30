@@ -95,6 +95,14 @@ describe("GET /api/review/*", () => {
     ).run(opts.id, NOW, NOW, opts.dest, opts.state ?? "in-progress", opts.tier ?? null, JSON.stringify(opts.tags ?? []), opts.summary ?? null);
   }
 
+  it("a slice with SPEC.md and an older README.md: the README's authored checkbox contract stays DELIVERED's promises", async () => {
+    const dir = writeFixtureSlice(ws, "release-t", "21-both", { id: "OPR.T.21" });
+    fs.writeFileSync(path.join(dir, "README.md"), "# 21-both\n\n## Proof contract\n\n- [ ] The form saves a booking.\n");
+    fs.writeFileSync(path.join(dir, "SPEC.md"), "---\nid: OPR.T.21\n---\n# 21-both\n\n## Requirements\n\n- R1. Book a class. Observable: it shows.\n");
+    const body = await (await app.request("/api/review/slice/21-both")).json();
+    expect(body.delivered.items.map((i: { promised: { text: string } }) => i.promised.text)).toEqual(["The form saves a booking."]);
+  });
+
   it("composes the ONE structure on the wire: intent verbatim, DELIVERED verified from the recorded QA comparison, no superseded keys", async () => {
     const dir = writeFixtureSlice(ws, "release-t", "20-green", {
       id: "OPR.T.20",

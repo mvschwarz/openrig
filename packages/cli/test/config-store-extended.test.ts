@@ -163,6 +163,7 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       "progress.scan_roots",
       "ui.preview.refresh_interval_seconds", "ui.preview.max_pins", "ui.preview.default_lines", "ui.timezone",
       "ui.enabled",
+      "press.enabled",
       // Require sign-in: the managed Studio's environment file.
       "studio.environment_file",
       "ui.topology_remote_seats",
@@ -218,6 +219,7 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       "terminal.fixed_geometry",
       "terminal.sizing",
       "terminal.inherit_tmux_environment",
+      "terminal.macos_app",
       // Slice 15 (OPR.0.7.0.15) — compact command-output defaults switch.
       "output.compact",
       // Slice 15 P5 — the whoami peer bound under output.compact.

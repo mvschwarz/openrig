@@ -85,12 +85,12 @@ interface DeliveryResultBase {
   refreshFailed?: true;
 }
 
-/** The gateway (Slack connector) owns delivery; its ledger is the receipt. */
+/** The gateway connector (Slack, or a relay bridge) owns delivery; its ledger is the receipt. */
 export interface GatewayDeliveryResult extends DeliveryResultBase {
   receiptSource: "gateway";
   /** not-alerted: an ask created without --alert to a person whose Slack subscription is urgent-only, so it's on Steering and the TUI and never sent to Slack.
    *  not-requested: a blocked same-ID retry returned an existing row and started no new delivery. */
-  outcome: "posted" | "transport-failed" | "never-posted" | "still-pending" | "indeterminate" | "not-alerted" | "not-requested";
+  outcome: "posted" | "accepted" | "transport-failed" | "never-posted" | "still-pending" | "indeterminate" | "not-alerted" | "not-requested";
   /** null means no receipt can presently settle connector acceptance. */
   connectorAccepted: boolean | null;
   /** #96: present for a --reply-to update once posted; false = it posted top-level instead. */
@@ -111,7 +111,7 @@ export interface TerminalDeliveryResult extends DeliveryResultBase {
    *  pickup is the daemon's derived pickup receipt state, as the row reports it. */
   claim: { observed: boolean; claimedAt: string | null; pickup: string | null };
   /** Present when the gateway may also post this row: a registered person who is also a seat with
-   *  its own pane. The Slack receipt, kept apart from the terminal side; posted is not read. */
+   *  its own pane. The connector receipt, kept apart from the terminal side; neither posted nor accepted is read. */
   gateway?: GatewayReceipt;
 }
 
@@ -181,16 +181,17 @@ function terminalDestinationKind(destination: string | null, gatewaySide: boolea
   return gatewaySide || (destination !== null && isHumanSeatSessionRef(destination)) ? "human" : "agent";
 }
 
-/** The gateway (Slack connector) receipt on the row, in one place for both result shapes. */
+/** The gateway connector's receipt on the row (Slack's `posted`, or a relay bridge's `accepted`: it has custody, which is not posted), in one place for both result shapes. */
 interface GatewayReceipt {
-  outcome: "posted" | "transport-failed" | "never-posted" | "still-pending";
+  outcome: "posted" | "accepted" | "transport-failed" | "never-posted" | "still-pending";
   connectorAccepted: boolean | null;
   detail?: string;
 }
 
 function gatewayReceiptOf(row: QueueRow): GatewayReceipt {
   const outcome = stringField(row, "deliveryOutcome");
-  if (outcome === "posted") return { outcome, connectorAccepted: true };
+  // Either is final success; they stay apart because a relay bridge's custody is not a Slack post.
+  if (outcome === "posted" || outcome === "accepted") return { outcome, connectorAccepted: true };
   if (outcome === "transport-failed" || outcome === "never-posted") {
     const detail = stringField(row, "deliveryFailureDetail");
     return { outcome, connectorAccepted: false, ...(detail ? { detail } : {}) };
@@ -258,15 +259,17 @@ function terminalDeliveryResult(
   const slackText = gateway === null ? ""
     : gatewayHistoryOnly
       ? gateway.outcome === "posted" ? " Row history: Slack receipt was posted."
-        : gateway.outcome === "still-pending" ? " Row history: no Slack receipt recorded."
-          : ` Row history: Slack delivery ${gateway.outcome}${gateway.detail ? `: ${gateway.detail}` : ""}.`
+        : gateway.outcome === "accepted" ? " Row history: a relay bridge accepted it."
+        : gateway.outcome === "still-pending" ? " Row history: no connector receipt recorded."
+          : ` Row history: delivery ${gateway.outcome}${gateway.detail ? `: ${gateway.detail}` : ""}.`
       : gateway.outcome === "posted" ? " Slack receipt: posted."
-        : gateway.outcome === "still-pending" ? (waitedMs === null ? " No Slack receipt yet." : ` No Slack receipt within ${waitedMs}ms.`)
-          : ` Slack delivery ${gateway.outcome}${gateway.detail ? `: ${gateway.detail}` : ""}.`;
+        : gateway.outcome === "accepted" ? " Relay receipt: accepted by the bridge."
+        : gateway.outcome === "still-pending" ? (waitedMs === null ? " No connector receipt yet." : ` No connector receipt within ${waitedMs}ms.`)
+          : ` Delivery ${gateway.outcome}${gateway.detail ? `: ${gateway.detail}` : ""}.`;
   const gatewayFailed = gateway !== null && gateway.connectorAccepted === false;
   const notFailed = !claim.observed && !gatewayFailed && isKnownUnconfirmed(wakeResult, currentOutcome) ? " This is not a failed handoff." : "";
   const destinationKind = terminalDestinationKind(destination, gatewaySide);
-  const settled = !parked && claim.observed && (currentGateway === null || currentGateway.outcome === "posted");
+  const settled = !parked && claim.observed && (currentGateway === null || currentGateway.connectorAccepted === true);
   return {
     receiptSource: "terminal",
     destinationKind,
@@ -350,9 +353,11 @@ export async function waitForDeliveryOutcome(
         const prior = gatewayReceiptOf(row);
         const historyText = prior.outcome === "posted"
           ? "Row history: Slack receipt was posted."
-          : prior.outcome === "still-pending"
-            ? "Row history: no Slack receipt recorded."
-            : `Row history: Slack delivery ${prior.outcome}${prior.detail ? `: ${prior.detail}` : ""}.`;
+          : prior.outcome === "accepted"
+            ? "Row history: a relay bridge accepted it."
+            : prior.outcome === "still-pending"
+              ? "Row history: no connector receipt recorded."
+              : `Row history: delivery ${prior.outcome}${prior.detail ? `: ${prior.detail}` : ""}.`;
         return {
           ...gateway,
           outcome: "not-requested",
@@ -366,7 +371,7 @@ export async function waitForDeliveryOutcome(
         return { ...gateway, outcome: "not-alerted", connectorAccepted: null,
           ...recoveredDetail("created without --alert, and the person's Slack subscription is urgent-only, so it's not sent there; it's on Steering and the TUI for them"), nextAction: null };
       }
-      if (outcome === "posted") {
+      if (outcome === "posted" || outcome === "accepted") {
         // #96: a --reply-to update reports whether it joined the earlier item's thread.
         const replyTo = stringField(row, "replyTo");
         const fallback = stringField(row, "replyToFallback");
@@ -374,8 +379,9 @@ export async function waitForDeliveryOutcome(
           ...gateway,
           outcome,
           connectorAccepted: true,
-          ...(replyTo ? { threaded: fallback === null } : {}),
-          ...recoveredDetail(replyTo && fallback ? `posted as a new top-level message, not in ${replyTo}'s thread: ${fallback}` : undefined),
+          // Slack thread semantics: a relay's receipt says nothing about threading, so none is reported for it.
+          ...(replyTo && outcome === "posted" ? { threaded: fallback === null } : {}),
+          ...recoveredDetail(replyTo && fallback && outcome === "posted" ? `posted as a new top-level message, not in ${replyTo}'s thread: ${fallback}` : undefined),
           nextAction: recovered ? `rig queue show ${qitemId} --json` : null,
         };
       }
@@ -1508,6 +1514,7 @@ async function proseInput(source: { inline?: string; file?: string }, flags: Pro
 const NOTE_FLAGS: ProseFlags = { inline: "--note", file: "--note-file", noun: "note" };
 const REASON_FLAGS: ProseFlags = { inline: "--reason", file: "--reason-file", noun: "reason" };
 const TEXT_FLAGS: ProseFlags = { inline: "--text", file: "--text-file", noun: "text" };
+const RESOLUTION_FLAGS: ProseFlags = { inline: "--resolution", file: "--resolution-file", noun: "resolution" };
 /** `--body -` or `--body-file -` beside `--note-file -` would read stdin twice; refuse before reading either. */
 function refuseDoubleStdin(opts: { body?: string; bodyFile?: string; noteFile?: string; json?: boolean }): boolean {
   if (opts.noteFile !== "-" || (opts.body !== "-" && opts.bodyFile !== "-")) return false;
@@ -2226,8 +2233,10 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
                 `next write. Don't promise delivery in the background.`);
               // Agents reliably load this receipt; the skill's answer route for a question here may not have been read. Only a
               // person's conversation gets the answer's return when it closes a question, and the route alone doesn't say whether
-              // this address is one, so the advice names when it applies.
-              const answer = `rig queue update ${windows ? "'<id>'" : "<id>"} --state done --closure-reason no-follow-on --resolution '<their words>'`;
+              // this address is one, so the advice names when it applies. PowerShell reads a bare < as an operator, so on Windows
+              // both placeholders are quoted.
+              const file = "<a file holding their words>";
+              const answer = `rig queue update ${windows ? "'<id>'" : "<id>"} --state done --closure-reason no-follow-on --resolution-file ${windows ? `'${file}'` : file}`;
               routeLines.push(`If this address is the person's conversation, record their answer to a question that arrives there by closing it, ` +
                 `with the same OPENRIG_SESSION_NAME ${windows ? "in the PowerShell wrapper" : "in front"} ` +
                 `(a seat's permission ask there is decided with rig seat decide-permission instead): ` +
@@ -2395,9 +2404,10 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
     .option("--expect-state <state>", "Apply the update only if the row is still in this state (the one you last read), checked in the same transaction as the write; otherwise nothing is written or triggered (no note, event or wake) and the command fails with qitem_state_changed and the current state. An older daemon that doesn't know --expect-state ignores it and applies the update unchecked, so the check holds only against a daemon that has it. A closer that read pending: --expect-state pending --state done --closure-reason no-follow-on")
     .option("--reopen", "Explicitly acknowledge a deliberate terminal-to-active repair; requires --state and --note (or --note-file)")
     .option("--closure-reason <reason>", "Required for state=done. --state canceled takes no reason, except 'superseded' (with --closure-target = the successor), which records a supersession, distinct from an abandoned cancel")
-    .option("--closure-target <target>", "Required for handed_off_to, escalation, and superseded; blocked_on park records use state=blocked with --blocked-on")
+    .option("--closure-target <target>", "Required for state=done with handed_off_to or escalation, and for state=canceled with superseded (the successor qitem); state=done with superseded does not require it. blocked_on park records use state=blocked with --blocked-on")
     .option("--closure-required-at <iso>", "Accept a revised closure deadline on an in-progress item; keeps the claim and records the old/new time and accepting actor")
     .option("--resolution <text>", "The outcome, stored on the row and shown by rig queue show. Needs --state done, canceled, denied, failed or handed-off, and non-blank text. Stored when the update closes an open row, after anything the row already has (a fallback line, an earlier outcome); a row that is already closed keeps what it has")
+    .option("--resolution-file <path>", "Read the outcome from a file path (use - for stdin; mutually exclusive with --resolution), with the same rules as --resolution. The file's text is never parsed by a shell, so an answer can hold quotes, backticks or $( )")
     .option("--blocked-on <blocker>", "For state=blocked: the blocker — a qitem id (must exist and be live), a human seat (FR-6 park; requires summary + evidence_ref), or a typed non-qitem gate 'fold:<what>' / 'auth:<what>' / 'external:<what>'. 'host:<host>/<qitem-id>' waits on a live item another registered host keeps: this daemon checks it on its stuck-sweep tick and returns the row to pending when it closes, or moves the wait to its successor when it was handed off (--host still names where the row is). To wait on a person, ask them with a row to their registered address (rig gateway human list) and block on that row, which their answer resolves; an unregistered human seat such as human@host asks no one and doesn't close by itself")
     .option("--wake-watchdog <jobId>", "For state=blocked: attach an existing live watchdog id targeting the row owner")
     .option("--wake-after <duration>", "For state=blocked: atomically arm a timer (for example 90s, 15m, 2h)", wakeDurationSeconds)
@@ -2426,6 +2436,7 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
       closureTarget?: string;
       closureRequiredAt?: string;
       resolution?: string;
+      resolutionFile?: string;
       blockedOn?: string;
       wakeWatchdog?: string;
       wakeAfter?: number;
@@ -2437,13 +2448,25 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
       json?: boolean;
       full?: boolean;
     }) => {
-      // --resolution is checked here, before anything is sent: it names the outcome of a close, so it
+      if (opts.noteFile === "-" && opts.resolutionFile === "-") {
+        emitBodyResolveError(Object.assign(new Error("The note and the resolution both read stdin."), {
+          fact: "Both --note-file and --resolution-file read stdin (-), and stdin can be read only once.",
+          consequence: QUEUE_NOT_RUN,
+          action: "Read the note or the resolution from a file path instead of stdin.",
+        }), opts.json ?? false);
+        return;
+      }
+      // The outcome as given: inline, or from its file or stdin, byte for byte (a shell never reads the file form).
+      const resolution = await proseInput({ inline: opts.resolution, file: opts.resolutionFile }, RESOLUTION_FLAGS, opts.json);
+      if (resolution === PROSE_FAILED) return;
+      // The resolution is checked here, before anything is sent: it names the outcome of a close, so it
       // needs a closing --state and some text. The daemon ignores it anywhere else.
-      if (opts.resolution !== undefined) {
+      if (resolution !== undefined) {
+        const flag = opts.resolutionFile !== undefined ? "--resolution-file" : "--resolution";
         const problem = opts.state === undefined || !CLOSING_STATES.includes(opts.state)
-          ? { code: "resolution_needs_closing_state", message: `--resolution records the outcome of a close, so it needs --state ${CLOSING_STATES_PHRASE}${opts.state === undefined ? "" : ` (got '${opts.state}')`}. Nothing was sent.` }
-          : opts.resolution.trim().length === 0
-            ? { code: "resolution_needs_text", message: "--resolution needs text; it is blank. Nothing was sent." }
+          ? { code: "resolution_needs_closing_state", message: `${flag} records the outcome of a close, so it needs --state ${CLOSING_STATES_PHRASE}${opts.state === undefined ? "" : ` (got '${opts.state}')`}. Nothing was sent.` }
+          : resolution.trim().length === 0
+            ? { code: "resolution_needs_text", message: `${flag} needs text; it is blank. Nothing was sent.` }
             : null;
         if (problem) {
           if (opts.json) console.error(JSON.stringify({ error: problem.code, message: problem.message }));
@@ -2484,7 +2507,7 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
           closureReason: opts.closureReason,
           closureTarget: opts.closureTarget,
           ...(opts.closureRequiredAt !== undefined ? { closureRequiredAt: opts.closureRequiredAt } : {}),
-          resolution: opts.resolution,
+          resolution,
           blockedOn: opts.blockedOn,
           wakeWatchdogId: opts.wakeWatchdog,
           wakeAfterSeconds: opts.wakeAfter,
@@ -3593,14 +3616,15 @@ Examples:
   // #3269 — queue delivery pulled over SSH (docs/reference/queue-pull.md).
   cmd
     .command("pull")
-    .description("Collect the queue rows that registered SSH senders staged for this host, accept them here, and acknowledge them")
-    .option("--host <id>", "Pull only this entry (repeatable); default: every ssh entry with queue_pull: true", (v: string, prev: string[] = []) => [...prev, v])
+    .description("Collect the queue rows that registered senders staged for this host (over an ssh entry, or an http entry with its bearer), accept them here, and acknowledge them")
+    .option("--host <id>", "Pull only this entry (repeatable); default: every ssh or http entry with queue_pull: true", (v: string, prev: string[] = []) => [...prev, v])
     .option("--json", "JSON output for agents")
     .addHelpText("after", [
       "",
-      "This host opens every connection, over each entry's own SSH access; a sender never reaches back. Entries are pulled",
-      "at the same time, so an unreachable or older sender is reported and the others go on. An item is acknowledged only",
-      "after its row is committed here; a lost acknowledgement is acknowledged again on the next pull, with no second row.",
+      "This host opens every connection, over each entry's own SSH access or its http bearer; a sender never reaches",
+      "back. Entries are pulled at the same time, so an unreachable or older sender is reported and the others go on. An",
+      "item is acknowledged only after its row is committed here; a lost acknowledgement is acknowledged again on the next",
+      "pull, with no second row.",
       "There is no periodic pull yet: run this from your own scheduler (cron, launchd, a systemd timer).",
       "Exit 1 when any entry or item needs attention.",
     ].join("\n"))

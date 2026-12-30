@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { inspectTmuxServer, selectTmuxServer } from "../src/domain/tmux-server-selection.js";
+import { inspectTmuxServer, psmuxDataDir, selectTmuxServer } from "../src/domain/tmux-server-selection.js";
 import * as execution from "../src/adapters/tmux-exec.js";
 
 const PINNED_MARKER = "openrig-tmux-pinned-v1\n";
@@ -419,5 +419,43 @@ describe("durable tmux server selection", () => {
   ] as const)("classifies a server probe without hiding access failures: %s", async (message, state) => {
     vi.spyOn(execution, "execArgvCommand").mockRejectedValue(new Error(message));
     expect(await inspectTmuxServer(oldSocket)).toEqual({ state });
+  });
+});
+
+// psmux paths.rs psmux_dir_opt: a set PSMUX_DATA_DIR must be an absolute, non-empty path (psmux panics otherwise);
+// unset, the folder is .psmux in the home that home_dir finds: USERPROFILE, the Windows profile folder, HOMEDRIVE with
+// HOMEPATH when that is a folder, then HOME.
+describe("psmux data folder", () => {
+  const tmp = os.tmpdir();
+  const [drive, rest] = [tmp.slice(0, 2), tmp.slice(2)];
+  it.each([
+    [{ PSMUX_DATA_DIR: "C:\\rig\\psmux" }, "C:\\rig\\psmux"],
+    [{ psmux_data_dir: "\\\\server\\share\\psmux" }, "\\\\server\\share\\psmux"],
+    [{ PSMUX_DATA_DIR: "//server/share" }, "//server/share"],
+    [{ PSMUX_DATA_DIR: "\\\\server" }, null],
+    [{ PSMUX_DATA_DIR: "\\\\server\\" }, null],
+    [{ PSMUX_DATA_DIR: "\\\\server\\\\share" }, null],
+    [{ PSMUX_DATA_DIR: "", USERPROFILE: "C:\\Users\\me" }, null],
+    [{ PSMUX_DATA_DIR: "psmux", USERPROFILE: "C:\\Users\\me" }, null],
+    [{ PSMUX_DATA_DIR: "\\psmux", USERPROFILE: "C:\\Users\\me" }, null],
+    [{ USERPROFILE: "C:\\Users\\me", HOME: "/home/me" }, path.join("C:\\Users\\me", ".psmux")],
+    [{ USERPROFILE: "", HOME: "/home/me" }, path.join("C:\\Profiles\\me", ".psmux")],
+    [{ HOMEDRIVE: drive, HOMEPATH: rest, HOME: "/home/me" }, path.join(tmp, ".psmux"), ""],
+    [{ HOMEDRIVE: drive, HOMEPATH: rest + "-not-a-folder", HOME: "/home/me" }, path.join("/home/me", ".psmux"), ""],
+    [{ HOMEDRIVE: "", HOMEPATH: rest, HOME: "/home/me" }, path.join("/home/me", ".psmux"), ""],
+    [{}, null, ""],
+  ])("resolves %o as psmux does", (env, folder, profile = "C:\\Profiles\\me") => {
+    expect(psmuxDataDir(env, () => profile)).toBe(folder);
+  });
+  it("takes the profile folder from Windows, not from the daemon's own environment", () => {
+    // homedir() reads these first; psmux's profile lookup (GetUserProfileDirectoryW) doesn't.
+    vi.stubEnv("USERPROFILE", path.join(tmp, "elsewhere"));
+    vi.stubEnv("HOME", path.join(tmp, "elsewhere"));
+    try {
+      expect(psmuxDataDir({ HOME: "/home/me" })).toBe(path.join(os.userInfo().homedir, ".psmux"));
+      expect(os.userInfo().homedir).not.toBe(path.join(tmp, "elsewhere"));
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

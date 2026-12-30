@@ -23,7 +23,7 @@ export function makeRouter(places, origin = "http://studio.local") {
   }
   function href(t) {
     let out;
-    if (t.agent !== undefined) out = "/agents" + placeOf("agents").href({ agent: t.agent, open: t.open, follow: t.follow, tab: t.tab, about: t.about, folder: t.folder, kind: t.kind, ref: t.ref, title: t.title });
+    if (t.agent !== undefined) out = "/agents" + placeOf("agents").href({ agent: t.agent, open: t.open, follow: t.follow, tab: t.tab, about: t.about, folder: t.folder, kind: t.kind, ref: t.ref, title: t.title, check: t.check });
     else if (t.file) out = "/files" + placeOf("files").href({ file: t.file });
     else if (t.app !== undefined) out = "/apps" + placeOf("apps").href({ app: t.app });
     else if (t.home !== undefined) out = "/home" + placeOf("home").href(t.home);

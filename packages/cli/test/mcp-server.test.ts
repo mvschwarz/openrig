@@ -240,6 +240,8 @@ describe("MCP Server", () => {
         plan: false,
         autoApprove: true,
         targetRoot: undefined,
+        // The daemon checks a .rigbundle's minimum CLI version against it, as rig bundle install does
+        cliVersion: expect.stringMatching(/^\d+\.\d+\.\d+/),
       },
       { timeoutMs: 120_000 },
     );
@@ -247,6 +249,10 @@ describe("MCP Server", () => {
     const parsed = JSON.parse(content[0].text);
     expect(parsed.status).toBe("completed");
     expect(result.isError).toBeFalsy();
+    // One version-check override on every door: rig_up's skipVersionCheck reaches /api/up as rig up --skip-version-check does.
+    postFn.mockClear();
+    await mcpClient.callTool({ name: "rig_up", arguments: { sourceRef: "/tmp/b.rigbundle", skipVersionCheck: true } });
+    expect(postFn).toHaveBeenCalledWith("/api/up", expect.objectContaining({ sourceRef: "/tmp/b.rigbundle", skipVersionCheck: true }), { timeoutMs: 120_000 });
     await cleanup();
   });
 
@@ -524,6 +530,36 @@ describe("MCP Server", () => {
       await setup({ get: getFn }, { frontDoor: true });
       expect((await mcpClient.callTool({ name: "rig_whoami", arguments: {} })).isError).toBe(true);
       await cleanup();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("a front door with a seat and no conversation key sends auto as self, unless its seat isn't an agent's queue address", async () => {
+    try {
+      vi.stubEnv("RIGGED_SESSION_NAME", "");
+      vi.stubEnv("OPENRIG_NODE_ID", "");
+      vi.stubEnv("RIGGED_NODE_ID", "");
+      const creates: Array<Record<string, unknown>> = [];
+      const post = vi.fn(async (route: string, body?: unknown) => {
+        if (route !== "/api/queue/create") return { status: 200, data: { ok: true } };
+        creates.push(body as Record<string, unknown>);
+        return { status: 201, data: { qitemId: (body as { qitemId: string }).qitemId, state: "pending" } };
+      });
+      // A person's address isn't a return route the daemon takes as self, so auto goes as it did.
+      for (const [seat, sent] of [["claude-app@my-rig", "self"], ["human-pat@kernel", "auto"], ["pat@external", "auto"]] as const) {
+        vi.stubEnv("OPENRIG_SESSION_NAME", seat);
+        await setup({ post }, { frontDoor: true, conversationKey: () => null });
+        const result = await mcpClient.callTool({ name: "rig_queue_create", arguments: { destination: "lead@my-rig", body: "Check the build.", returnRoute: "auto" } });
+        expect(result.isError, seat).toBeFalsy();
+        expect(creates.at(-1), seat).toMatchObject({ returnRoute: sent });
+        // An omitted route asks the daemon for the seat as its last choice, only where auto went as self.
+        await mcpClient.callTool({ name: "rig_queue_create", arguments: { destination: "lead@my-rig", body: "Check the build." } });
+        expect(creates.at(-1), seat).not.toHaveProperty("returnRoute");
+        if (sent === "self") expect(creates.at(-1), seat).toMatchObject({ returnRouteFallback: "self" });
+        else expect(creates.at(-1), seat).not.toHaveProperty("returnRouteFallback");
+        await cleanup();
+      }
     } finally {
       vi.unstubAllEnvs();
     }

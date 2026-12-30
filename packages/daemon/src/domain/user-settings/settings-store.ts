@@ -143,8 +143,11 @@ export const SETTINGS_VALID_KEYS = [
   "ui.timezone",
   // The web UI pages and assets are off unless this is true (read at daemon start).
   "ui.enabled",
-  // A sign-in door's settings file for the managed Studio. This release has no sign-in door, so a set value keeps Studio off (with the
-  // reason) rather than run without the sign-in it asks for; read at every Studio start. Default unset: the local owner's Studio.
+  // Studio's daily Press reminders; false stops the ones Studio registered. Read at every Studio start.
+  "press.enabled",
+  // The managed Studio's environment file: a door (a server hooks module) in front of it and the settings that go with it
+  // (studio-environment.ts), read and checked at every Studio start; one that fails a check keeps Studio off with the reason.
+  // Default unset: the local owner's Studio.
   "studio.environment_file",
   // TUI topology: whether a remote rig's seats may be read through this daemon (off by default).
   "ui.topology_remote_seats",
@@ -231,6 +234,8 @@ export const SETTINGS_VALID_KEYS = [
   // Who sizes an agent's terminal: "lease" (the terminal service, one holder) or "latest" (tmux's own rule for native clients).
   "terminal.sizing",
   "terminal.inherit_tmux_environment",
+  // macOS window launcher app choice; CLI-read, twin of the CLI key (#5642).
+  "terminal.macos_app",
   // Slice 15 (OPR.0.7.0.15) — compact command-output defaults; CLI-read, twin of the CLI key.
   "output.compact",
   "output.whoami_peers",
@@ -353,6 +358,7 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "ui.preview.max_pins": { primary: "OPENRIG_UI_PREVIEW_MAX_PINS" },
   "ui.timezone": { primary: "OPENRIG_UI_TIMEZONE" },
   "ui.enabled": { primary: "OPENRIG_UI_ENABLED" },
+  "press.enabled": { primary: "OPENRIG_PRESS_ENABLED" },
   "studio.environment_file": { primary: "OPENRIG_STUDIO_ENVIRONMENT_FILE" },
   "ui.topology_remote_seats": { primary: "OPENRIG_UI_TOPOLOGY_REMOTE_SEATS" },
   "ui.preview.default_lines": { primary: "OPENRIG_UI_PREVIEW_DEFAULT_LINES" },
@@ -407,6 +413,7 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "terminal.fixed_geometry": { primary: "OPENRIG_TERMINAL_FIXED_GEOMETRY" },
   "terminal.sizing": { primary: "OPENRIG_TERMINAL_SIZING" },
   "terminal.inherit_tmux_environment": { primary: "OPENRIG_TERMINAL_INHERIT_TMUX_ENVIRONMENT" },
+  "terminal.macos_app": { primary: "OPENRIG_TERMINAL_MACOS_APP" },
   "output.compact": { primary: "OPENRIG_OUTPUT_COMPACT" },
   "output.whoami_peers": { primary: "OPENRIG_OUTPUT_WHOAMI_PEERS" },
   "output.rebuild_recaps": { primary: "OPENRIG_OUTPUT_REBUILD_RECAPS" },
@@ -494,6 +501,7 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "ui.preview.max_pins": ["ui", "preview", "maxPins"],
   "ui.timezone": ["ui", "timezone"],
   "ui.enabled": ["ui", "enabled"],
+  "press.enabled": ["press", "enabled"],
   "studio.environment_file": ["studio", "environmentFile"],
   "ui.topology_remote_seats": ["ui", "topologyRemoteSeats"],
   "ui.preview.default_lines": ["ui", "preview", "defaultLines"],
@@ -541,6 +549,7 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "terminal.fixed_geometry": ["terminal", "fixedGeometry"],
   "terminal.sizing": ["terminal", "sizing"],
   "terminal.inherit_tmux_environment": ["terminal", "inheritTmuxEnvironment"],
+  "terminal.macos_app": ["terminal", "macosApp"],
   "output.compact": ["output", "compact"],
   "output.whoami_peers": ["output", "whoamiPeers"],
   "output.rebuild_recaps": ["output", "rebuildRecaps"],
@@ -893,6 +902,7 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case "ui.preview.default_lines": return 50;
     case "ui.timezone": return "America/Los_Angeles";
     case "ui.enabled": return true;
+    case "press.enabled": return true;
     case "studio.environment_file": return "";
     case "ui.topology_remote_seats": return false;
     case "recovery.auto_drive_provider_prompts": return false;
@@ -953,6 +963,7 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case "terminal.fixed_geometry": return false;
     case "terminal.sizing": return "lease";
     case "terminal.inherit_tmux_environment": return false;
+    case "terminal.macos_app": return "";
     case "output.compact": return false;
     case "output.whoami_peers": return 8;
     case "output.rebuild_recaps": return 3;
@@ -1039,6 +1050,7 @@ function choiceConstraint(choices: readonly string[], message: (raw: string) => 
   });
 }
 const PROVIDER_SELECTED_CHOICES: readonly string[] = ["", "claude", "codex", "claude,codex", "codex,claude"];
+const MACOS_APP_CHOICES: readonly string[] = ["", "ghostty", "terminal", "iterm2"];
 
 function positiveIntegerConstraint(key: string) {
   return (raw: string, coerced: string | number | boolean): void => {
@@ -1077,7 +1089,7 @@ function seatScaleRigListConstraint(raw: string): void {
 
 const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
   "studio.environment_file": (raw) => {
-    // A sign-in door's settings file: an absolute path, or "" for none (the ordinary local Studio). Set, Studio stays off.
+    // The managed Studio's environment file: an absolute path, or "" for none (the ordinary local Studio).
     if (raw.trim() && !path.isAbsolute(raw.trim())) throw new Error(`Invalid value for studio.environment_file: an absolute path, or "" for none, got "${raw}"`);
   },
   "skills.core_leave_out": (raw) => {
@@ -1106,6 +1118,12 @@ const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
     (raw) => `Invalid value for terminal.sizing: must be "lease" or "latest", got "${raw}"`),
   "terminal.tmux_server": choiceConstraint(["inherit", "isolated"],
     (raw) => `Invalid value for terminal.tmux_server: must be "inherit" or "isolated", got "${raw}"`),
+  // Check the typed value: a hand-edited ["iterm2"] stringifies to a valid raw.
+  "terminal.macos_app": described({ choices: MACOS_APP_CHOICES }, (raw, value) => {
+    if (typeof value !== "string" || !MACOS_APP_CHOICES.includes(value)) {
+      throw new Error(`Invalid value for terminal.macos_app: must be "", "ghostty", "terminal", or "iterm2", got "${raw}"`);
+    }
+  }),
   // #4166 review: the daemon must reject what the CLI's retryInteger rejects, so both
   // writers stay in lockstep (same bounds, same style as the seat_scale entries above).
   "transport.retry_enabled": (_raw, value) => {
@@ -1756,7 +1774,13 @@ export class SettingsStore {
     }
     const fc = this.readConfigFile();
     const wr = this.resolveWorkspaceRootRaw(fc);
-    const coerced = coerceAndValidate(key, value, wr);
+    let coerced = coerceAndValidate(key, value, wr);
+    // The empty default leaves this key as text. Save valid limits as numbers
+    // for the CLI while preserving the API's handling of other inputs.
+    if (key === "ui.terminal.max_live_terminals" && /^\d+$/.test(value.trim())) {
+      const limit = Number(value);
+      if (Number.isSafeInteger(limit) && limit > 0) coerced = limit;
+    }
     setNestedValue(fc, KEY_TO_PATH[key], coerced);
     if (key === "health.context_pressure.warning_percent" || key === "health.context_pressure.critical_percent") {
       const warning = getNestedValue(fc, KEY_TO_PATH["health.context_pressure.warning_percent"])

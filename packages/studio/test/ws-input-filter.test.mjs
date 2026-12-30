@@ -82,3 +82,33 @@ test("Find reaches Core through every filter a watched seat's socket has, as scr
     assert.deepEqual(r.out, find, `${name}: Find passes`); assert.deepEqual(r.dropped, [JSON.stringify({ type: "keys", keys: ["Enter"] })], `${name}: keys don't`);
   }
 });
+
+test("revoked while a message is being decided (the sign-in ended): it never goes on, and nothing after it does", async () => {
+  let decide; const pending = new Promise((r) => { decide = r; });
+  const out = [], f = wsInputFilter({ allow: () => pending });
+  f.on("data", (c) => out.push(c)); f.on("error", () => {});
+  f.write(frame({ type: "text", text: "rm -rf build" }));
+  await new Promise((r) => setImmediate(r));
+  f.revoke();
+  decide(true);
+  await new Promise((r) => setImmediate(r));
+  f.write(frame({ type: "text", text: "after" }));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(Buffer.concat(out).length, 0, "nothing reached the upstream");
+});
+
+test("revoked under backpressure: frames already decided but still waiting for a slow upstream never reach it", async () => {
+  const { Writable } = await import("node:stream");
+  const got = []; let release = null;
+  // An upstream that takes one chunk and then waits: the filter's readable side fills behind it.
+  const up = new Writable({ highWaterMark: 1, write(chunk, _enc, cb) { got.push(Buffer.from(chunk)); release = cb; } });
+  const f = wsInputFilter({ allow: () => true });
+  f.pipe(up);
+  for (let i = 0; i < 5; i++) f.write(frame({ type: "text", text: `line ${i}` }));
+  await new Promise((r) => setImmediate(r)); await new Promise((r) => setImmediate(r));
+  const before = got.length;
+  assert.ok(before >= 1 && before < 5, `the upstream holds back (${before} taken)`);
+  f.revoke();
+  for (let i = 0; i < 5 && release; i++) { const cb = release; release = null; cb(); await new Promise((r) => setImmediate(r)); }
+  assert.equal(got.length, before, "nothing more reached the upstream after sign-out");
+});
