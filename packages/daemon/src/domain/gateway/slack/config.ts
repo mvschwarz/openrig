@@ -146,7 +146,7 @@ export function loadConfig(home?: string): SlackConnectorConfig {
     text = fs.readFileSync(p, "utf8");
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return { ...DEFAULT_CONFIG };
-    throw new SlackConfigFileError({ path: p, message: `Slack config file at ${p} can't be read: ${(e as Error).message}` });
+    throw new SlackConfigFileError({ path: p, message: `Slack config file at ${p} can't be read: ${(e as Error).message}` }, ". Make it readable.");
   }
   let raw: Partial<SlackConnectorConfig> & { alertTag?: unknown };
   try {

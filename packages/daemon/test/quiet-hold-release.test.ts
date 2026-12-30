@@ -21,7 +21,7 @@ import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.j
 import { HumanQuietStore, quietHoldFor } from "../src/domain/gateway/human-quiet-windows.js";
 import { decideDelivery, type DeliveryDecisionInput } from "../src/domain/gateway/delivery-rules-engine.js";
 import { runDeliveryDigestFlush } from "../src/domain/policies/delivery-digest-flush.js";
-import { formatQuietHoldNote, parseQuietHoldNote, QUIET_RELEASE_POLICY, runQuietRelease } from "../src/domain/policies/quiet-release.js";
+import { formatQuietHoldNote, makeQuietReleasePolicy, parseQuietHoldNote, QUIET_RELEASE_POLICY, runQuietRelease } from "../src/domain/policies/quiet-release.js";
 import { makeOperatorDeliveryEngine } from "../src/domain/gateway/operator-delivery-engine.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
@@ -448,33 +448,38 @@ describe("after QA: changed circumstances and a second person", () => {
       if (change === "quiet back on") expect(releaseJobs()).toHaveLength(1); // still held, still owned by the job
     });
 
-  it("a held update stays open while the Slack config can't be read, then posts under the file's own threshold once it's fixed", async () => {
+  it("while the Slack config is malformed, a held ask at the default threshold posts and one below it waits for the file", async () => {
     const file = join(home, "slack-connector.json");
     saveConfig({ ...DEFAULT_CONFIG, enabled: true, channel: "C-OWNER", secretsEnvFile: join(home, "slack.env"), minimumLevelThatPosts: "RECORD" }, home);
     quietOn();
-    const row = await ask({ humanIntent: "update" });
-    // Below the default threshold, and at the one saved here.
-    db.prepare("UPDATE queue_transitions SET owner_notification_level = 'RECORD' WHERE qitem_id = ? AND owner_notification_level IS NOT NULL").run(row.qitemId);
+    const [notice, record] = [await ask({ humanIntent: "update" }), await ask({ humanIntent: "update" })];
+    for (const [row, level] of [[notice, "NOTICE"], [record, "RECORD"]] as const) {
+      db.prepare("UPDATE queue_transitions SET owner_notification_level = ? WHERE qitem_id = ? AND owner_notification_level IS NOT NULL").run(level, row.qitemId);
+    }
     const w = wire();
-    const alert = await alertFor(row);
-    w.dispatcher.dispatch(OUTBOUND_OP, alert.destinationSession!, toPayload(alert));
+    for (const row of [notice, record]) w.dispatcher.dispatch(OUTBOUND_OP, "person@external", toPayload(await alertFor(row)));
     await settle();
+    expect(posts).toHaveLength(0);
     const [job] = releaseJobs();
     quiet.end("person", { endedBy: "t", now: new Date() });
-    const release = () => runQuietRelease({ queueRepo: repo, jobsRepo: new WatchdogJobsRepository(db), home, jobId: job!.jobId,
-      registry: { loadHumanRegistry: registry as never }, dispatch: (op, ref, payload, opts) => w.dispatcher.dispatch(op, ref, payload, opts as never) });
+    const deps = { queueRepo: repo, jobsRepo: new WatchdogJobsRepository(db), home, registry: { loadHumanRegistry: registry as never },
+      dispatch: (op: string, ref: string, payload: unknown, opts?: { decisionId?: string }) => w.dispatcher.dispatch(op, ref, payload, opts as never) };
 
     const saved = readFileSync(file, "utf8");
     writeFileSync(file, saved.replace(",", ""));
-    expect(await release()).toEqual({ state: "pending", released: 0, dispositions: 0,
-      unknown: expect.stringContaining(`the Slack config couldn't be read: Slack config file at ${file} is malformed: `) });
-    expect(notes(row).some((n) => n.startsWith("quiet-release-disposition "))).toBe(false);
+    expect(await makeQuietReleasePolicy(deps).evaluate({ jobId: job!.jobId } as never)).toEqual({ action: "skip",
+      reason: expect.stringContaining(`released 1; awaiting receipts; undecided: Slack config file at ${file} is malformed: `) });
+    await settle();
+    expect(posts).toHaveLength(1);
+    expect(JSON.stringify(posts[0])).toContain(String(notice.body));
+    for (const row of [notice, record]) expect(notes(row).some((n) => n.startsWith("quiet-release-disposition "))).toBe(false);
     expect(releaseJobs()).toHaveLength(1);
 
     writeFileSync(file, saved);
-    expect(await release()).toMatchObject({ state: "pending", released: 1, dispositions: 0 });
+    expect(await runQuietRelease({ ...deps, jobId: job!.jobId })).toEqual({ state: "pending", released: 1, dispositions: 0 });
     await settle();
-    expect(posts).toHaveLength(1);
+    expect(posts).toHaveLength(2);
+    expect(JSON.stringify(posts[1])).toContain(String(record.body));
   });
 
   it("full flow: the real release fails to post, quiet comes back under a newer window, and the restart's replay posts nothing", async () => {

@@ -17,7 +17,7 @@ import { isBlockerLive } from "../queue-repository.js";
 import type { WatchdogJobsRepository } from "../watchdog-jobs-repository.js";
 import { makeQueuePorts } from "../gateway/slack/queue-access.js";
 import { OUTBOUND_OP, toPayload } from "../gateway/slack/outbound-driver.js";
-import { loadConfig } from "../gateway/slack/config.js";
+import { readConfig } from "../gateway/slack/config.js";
 import { HumanQuietStore, quietHoldFor } from "../gateway/human-quiet-windows.js";
 import type { QueueItem } from "../gateway/slack/queue-access.js";
 import type { Policy, PolicyJob, PolicyEvaluation } from "./types.js";
@@ -152,13 +152,13 @@ export async function currentAskVerdict(input: {
   notificationKey: string;
   alerts?: QueueItem[];
 }): Promise<Exclude<ReleaseVerdict, { kind: "quiet" }>> {
-  let alerts: QueueItem[] | { unknown: string };
+  let alerts: QueueItem[] | null;
   try {
     alerts = input.alerts ?? await currentAlerts(input.queueRepo, input.home, input.registry);
   } catch (error) {
     return { kind: "unavailable", detail: (error as Error).message };
   }
-  if ("unknown" in alerts) return { kind: "unavailable", detail: alerts.unknown };
+  if (!alerts) return { kind: "unavailable", detail: "the human registry couldn't be loaded" };
   const alert = alerts.find((a) => (a.notificationKey ?? a.qitemId) === input.notificationKey);
   if (alert && (alert.destinationSession ?? "").split("@")[0] === input.entityId) return { kind: "post", alert };
   // Not a current alert for this person any more: say why, from the row as it is now.
@@ -169,6 +169,9 @@ export async function currentAskVerdict(input: {
       : alert ? "recipient-changed"
         : connectorReason(input);
   if (reason === "unread") return { kind: "unavailable", detail: "the person's connector bindings couldn't be read" };
+  // Without the config file only the default threshold is known. The person's own may be lower, so this isn't final.
+  const problem = reason === "below-posting-threshold" ? readConfig(input.home).problem : null;
+  if (problem) return { kind: "unavailable", detail: problem.message };
   return { kind: "disposition", reason };
 }
 
@@ -189,18 +192,12 @@ function connectorReason(input: { home: string; registry: RunQuietReleaseInput["
   return person && (person.connectorBindings?.length ?? 0) === 0 ? "no-connector" : "below-posting-threshold";
 }
 
-/** The current human alerts, or why they're unknown: the registry or the Slack config, which holds the posting threshold,
- *  can't be loaded. Never "none", and never the default threshold. */
-async function currentAlerts(queueRepo: QueueRepository, home: string, registry: RunQuietReleaseInput["registry"]): Promise<QueueItem[] | { unknown: string }> {
+/** The current human alerts, or null when the registry can't be loaded: "unknown", never "none". A Slack config that can't
+ *  be read gives the ones the default threshold admits. */
+async function currentAlerts(queueRepo: QueueRepository, home: string, registry: RunQuietReleaseInput["registry"]): Promise<QueueItem[] | null> {
   const reg = registry.loadHumanRegistry(home);
-  if (!reg.ok) return { unknown: "the human registry couldn't be loaded" };
-  let minimumLevel: ReturnType<typeof loadConfig>["minimumLevelThatPosts"];
-  try {
-    minimumLevel = loadConfig(home).minimumLevelThatPosts;
-  } catch (error) {
-    return { unknown: `the Slack config couldn't be read: ${(error as Error).message}` };
-  }
-  return makeQueuePorts(queueRepo, { loadHumanRegistry: () => reg } as never).listHumanAlerts({ minimumLevel });
+  if (!reg.ok) return null;
+  return makeQueuePorts(queueRepo, { loadHumanRegistry: () => reg } as never).listHumanAlerts({ minimumLevel: readConfig(home).cfg.minimumLevelThatPosts });
 }
 
 /** The gateway's half: re-check a release at post time. `post`: post it. `post-quiet-unreadable`: post it, saying the
@@ -252,8 +249,9 @@ export interface RunQuietReleaseInput {
 }
 
 /** One evaluation of a window's release job. `quiet`: nothing done. `pending`: posts dispatched, receipts awaited.
- *  `released`: every held ask has its receipt or a disposition, and the job is retired. */
-export async function runQuietRelease(input: RunQuietReleaseInput): Promise<{ state: "quiet" | "pending" | "released"; released: number; dispositions: number; unknown?: string }> {
+ *  `released`: every held ask has its receipt or a disposition, and the job is retired. `undecided`: why a held ask
+ *  couldn't be decided and stays open. */
+export async function runQuietRelease(input: RunQuietReleaseInput): Promise<{ state: "quiet" | "pending" | "released"; released: number; dispositions: number; undecided?: string }> {
   const job = input.jobsRepo.getById(input.jobId);
   const grab = (k: string) => job?.specYaml.match(new RegExp(`${k}:\\s*"([^"\\n]+)"`))?.[1];
   const windowId = grab("windowId");
@@ -270,18 +268,20 @@ export async function runQuietRelease(input: RunQuietReleaseInput): Promise<{ st
   // Every ask held under this window, whichever occurrence or revision held it.
   const held = new Map<string, string>(heldKeys(input.queueRepo, windowId)); // notification key → qitem id
 
-  // Unknown when the registry or the Slack config can't be loaded: every held ask then reads as unavailable and stays open.
+  // Unknown (null) when the registry can't be loaded: every held ask then reads as unavailable and stays open.
   const alerts = await currentAlerts(input.queueRepo, input.home, input.registry);
   let released = 0;
   let dispositions = 0;
   let open = 0;
+  let undecided: string | undefined;
   for (const [key, qitemId] of held) {
     const notes = input.queueRepo.listTransitions(qitemId).map((t) => t.transitionNote ?? "");
     if (resolved(input.queueRepo, qitemId, key, notes)) continue;
-    const verdict = "unknown" in alerts
-      ? { kind: "unavailable" as const, detail: alerts.unknown }
+    const verdict = alerts === null
+      ? { kind: "unavailable" as const, detail: "the human registry couldn't be loaded" }
       : await releaseVerdict({ queueRepo: input.queueRepo, home: input.home, registry: input.registry, entityId, qitemId,
         notificationKey: key, now, alerts, pastUnreadableQuiet: true });
+    if (verdict.kind === "unavailable") undecided = verdict.detail;
     if (verdict.kind === "quiet" || verdict.kind === "unavailable") { open++; continue; }
     if (verdict.kind === "post") {
       open++;
@@ -308,7 +308,7 @@ export async function runQuietRelease(input: RunQuietReleaseInput): Promise<{ st
     input.jobsRepo.markTerminal(input.jobId, "quiet release complete: every held ask posted, accepted by its bridge, or given a disposition");
     return { state: "released", released, dispositions };
   }
-  return { state: "pending", released, dispositions, ...("unknown" in alerts ? { unknown: alerts.unknown } : {}) };
+  return { state: "pending", released, dispositions, ...(undecided ? { undecided } : {}) };
 }
 
 function heldKeys(queueRepo: QueueRepository, windowId: string): Array<[string, string]> {
@@ -339,7 +339,7 @@ export function makeQuietReleasePolicy(deps: Omit<RunQuietReleaseInput, "jobId" 
     async evaluate(job: PolicyJob): Promise<PolicyEvaluation> {
       const r = await runQuietRelease({ ...deps, jobId: job.jobId });
       if (r.state === "released") return { action: "terminal", reason: "quiet release complete" };
-      return { action: "skip", reason: r.state === "quiet" ? "quiet_hours_still_on" : r.unknown ? `held asks kept: ${r.unknown}` : `released ${r.released}; awaiting receipts` };
+      return { action: "skip", reason: r.state === "quiet" ? "quiet_hours_still_on" : `released ${r.released}; awaiting receipts${r.undecided ? `; undecided: ${r.undecided}` : ""}` };
     },
   } as Policy;
 }
