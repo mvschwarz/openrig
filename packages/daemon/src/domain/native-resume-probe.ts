@@ -65,6 +65,8 @@ export function claudeResumeSignInEvidence(probe: Pick<NativeResumeProbeResult, 
 
 // Claude's auto-mode footer row, which Claude draws under its composer.
 const CLAUDE_AUTO_MODE_FOOTER = /^[ \t]*⏵⏵ auto mode on \(shift\+tab to cycle\)(?:[ \t]+·[^\r\n]*)?[ \t]*$/m;
+// Claude's bypass-permissions footer row. Like the auto-mode footer it makes a headerless composer Claude's drawn screen.
+const CLAUDE_BYPASS_FOOTER = /^[ \t]*⏵⏵ bypass permissions on \(shift\+tab to cycle\)(?:[ \t]+·[^\r\n]*)?[ \t]*$/m;
 
 export interface ProbeShellReadyInput {
   paneCommand: string | null;
@@ -569,13 +571,14 @@ export function assessNativeResumeProbe(
       };
     }
     const autoModeScreen = /(^|\n)\s*❯/.test(paneContent) && CLAUDE_AUTO_MODE_FOOTER.test(paneContent);
+    const bypassScreen = /(^|\n)\s*❯/.test(paneContent) && CLAUDE_BYPASS_FOOTER.test(paneContent);
     if (paneCommand === "claude" && input.claudeResumeIdentityVerified !== false) {
       return {
         status: "resumed",
         code: "active_runtime",
         detail: "Claude is the active foreground process in the probe pane.",
-        // An auto-mode composer whose header scrolled out is Claude's drawn screen, not the process alone.
-        ...(autoModeScreen ? {} : { foregroundOnly: true as const }),
+        // An auto-mode or bypass composer whose header scrolled out is Claude's drawn screen, not the process alone.
+        ...(autoModeScreen || bypassScreen ? {} : { foregroundOnly: true as const }),
       };
     }
     if (autoModeScreen) {
