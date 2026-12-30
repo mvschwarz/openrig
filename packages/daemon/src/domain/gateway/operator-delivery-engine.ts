@@ -13,7 +13,7 @@ import type { DispatchResult } from "./dispatcher.js";
 import type { HumanFragment, LoadResult } from "./human-registry.js";
 import { loadHumanRegistry } from "./human-registry.js";
 import { resolveDefaultPerson } from "./participants.js";
-import { loadConfigOrDefaults } from "./slack/config.js";
+import { readConfig } from "./slack/config.js";
 import { resolveSecret } from "./slack/secrets.js";
 import { resolveHumanDeliveryReadiness } from "./human-readiness.js";
 import { quietHoldFor } from "./human-quiet-windows.js";
@@ -251,7 +251,7 @@ export function makeOperatorDeliveryEngine(deps: {
       if (!human) {
         return { decision: reg.entities.length ? "undeliverable:no-default-person" : "undeliverable:no-registered-human", resolved: false, dispatched: false };
       }
-      const cfg = loadConfigOrDefaults(deps.home);
+      const { cfg } = readConfig(deps.home);
       // A local carrier remains visible; no new gateway decision belongs to a channel that cannot post.
       // Already-accepted decisions returned above retain gateway custody, even if readiness later changes.
       try {

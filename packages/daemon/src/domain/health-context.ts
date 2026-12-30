@@ -9,7 +9,7 @@ import type { AuthorityReference } from "./health-diagnosis.js";
 import type { HealthCheckpointSource } from "./health-checkpoints.js";
 import { parseAddress, resolveAddress } from "./markdown-address.js";
 import { loadHumanRegistry } from "./gateway/human-registry.js";
-import { loadConfigOrDefaults } from "./gateway/slack/config.js";
+import { readConfig } from "./gateway/slack/config.js";
 import { resolveSecret } from "./gateway/slack/secrets.js";
 import { resolveHumanDeliveryReadiness } from "./gateway/human-readiness.js";
 
@@ -129,11 +129,12 @@ export async function healthHumanReadiness(home: string, address: string, gatewa
   const registry = loadHumanRegistry(home);
   const human = registry.ok ? registry.entities.find((h) => h.address === address) : undefined;
   if (!human) return { ready: false, reason: "registered human primary connector unavailable" };
-  const cfg = loadConfigOrDefaults(home);
+  const { cfg, problem } = readConfig(home);
   const token = resolveSecret("SLACK_BOT_TOKEN", { envFile: cfg.secretsEnvFile ?? undefined });
   const readiness = await resolveHumanDeliveryReadiness({
     human,
     config: cfg,
+    configProblem: problem,
     gatewayState: gatewayActive ? "active" : "inactive",
     botToken: token,
   });

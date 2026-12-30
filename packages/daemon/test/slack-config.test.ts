@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { loadConfig, loadConfigOrDefaults, saveConfig, configFileExists, staticReadiness, DEFAULT_CONFIG } from "../src/domain/gateway/slack/config.js";
+import { loadConfig, readConfig, saveConfig, configFileExists, staticReadiness, DEFAULT_CONFIG } from "../src/domain/gateway/slack/config.js";
 import { parseEnvFile, resolveSecret, checkEnvFilePermissions, type SecretFsOps } from "../src/domain/gateway/slack/secrets.js";
 
 describe("Slice-11 config — first-class + honest unconfigured (item 5)", () => {
@@ -37,17 +37,29 @@ describe("Slice-11 config — first-class + honest unconfigured (item 5)", () =>
     ["a list", "[]"],
     ["null", "null"],
     ["an empty file", ""],
-  ])("a file that holds %s is an error naming the file, never the defaults", (_label, text) => {
+  ])("a file that holds %s is an error naming the file for a writer, and the defaults plus the problem for a reader", (_label, text) => {
     const file = path.join(home, "slack-connector.json");
     fs.writeFileSync(file, text);
     expect(() => loadConfig(home)).toThrow(`Slack config file at ${file} is malformed: `);
-    expect(loadConfigOrDefaults(home)).toEqual(DEFAULT_CONFIG);
+    const { cfg, problem } = readConfig(home);
+    expect(cfg).toEqual(DEFAULT_CONFIG);
+    expect(problem).toEqual({ path: file, message: expect.stringMatching(/^Slack config file at .* is malformed: .+$/) });
     expect(fs.readFileSync(file, "utf8")).toBe(text);
   });
 
-  it("a file that can't be read is an error too", () => {
-    fs.mkdirSync(path.join(home, "slack-connector.json"));
-    expect(() => loadConfig(home)).toThrow(/EISDIR/);
+  it("a file that can't be read is treated the same", () => {
+    const file = path.join(home, "slack-connector.json");
+    fs.mkdirSync(file);
+    expect(() => loadConfig(home)).toThrow(`Slack config file at ${file} can't be read: EISDIR`);
+    expect(readConfig(home)).toEqual({ cfg: DEFAULT_CONFIG, problem: { path: file, message: expect.stringContaining("EISDIR") } });
+  });
+
+  it("a reader reports no problem for a good or an absent file, and an invalid channel map still throws", () => {
+    expect(readConfig(home)).toEqual({ cfg: DEFAULT_CONFIG, problem: null });
+    fs.writeFileSync(path.join(home, "slack-connector.json"), JSON.stringify({ channel: "C123" }));
+    expect(readConfig(home)).toEqual({ cfg: { ...DEFAULT_CONFIG, channel: "C123" }, problem: null });
+    fs.writeFileSync(path.join(home, "slack-connector.json"), JSON.stringify({ channelMap: [{ match: "r", channel: "C1" }, { match: "r", channel: "C2" }] }));
+    expect(() => readConfig(home)).toThrow("channelMap has two entries for 'r'");
   });
 
   it("save + reload round-trips; inbound destination is overridable (T1075)", () => {

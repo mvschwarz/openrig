@@ -22,6 +22,16 @@ function setup(channelMap?: Array<{ match: string; channel: string }>) {
   return { home, logs, run };
 }
 
+/** One missing comma, as a hand edit leaves it. */
+function breakConfig(home: string) {
+  const file = join(home, "slack-connector.json");
+  const broken = readFileSync(file, "utf8").replace('"C0DEFAULT",', '"C0DEFAULT"');
+  writeFileSync(file, broken);
+  return { file, broken };
+}
+const noDaemon = () => ({ post: async () => { throw new Error("no daemon"); }, get: async () => { throw new Error("no daemon"); } });
+const scopesGranted = async () => new Response(JSON.stringify({ ok: true }), { headers: { "x-oauth-scopes": DEFAULT_CONFIG.requiredScopes.join(",") } });
+
 describe("rig slack channel-map", () => {
   it("set adds and replaces entries, keeps the rest of the config, and records a configure receipt", async () => {
     const { home, logs, run } = setup();
@@ -87,25 +97,68 @@ describe("rig slack channel-map", () => {
     expect(readFileSync(file, "utf8")).toBe(before);
   });
 
-  // One missing comma after a hand edit: no verb may take it for "no config yet" and save the defaults over it.
+  // One missing comma after a hand edit: no write may take it for "no config yet" and save the defaults over it.
   it.each([
-    ["setup", "--reactions", "off", "--actor", "operator@kernel"], ["status"], ["verify"],
-    ["channel-map", "list"], ["channel-map", "set", "my-rig", "C0EXAMPLE2", "--actor", "operator@kernel"],
+    ["setup", "--reactions", "off"], ["channel-map", "set", "my-rig", "C0EXAMPLE2"], ["channel-map", "remove", "my-rig"],
   ])("%s %s on a config that isn't valid JSON: names the file, exit 1, file unchanged", async (...argv) => {
     const { home, logs, run } = setup();
-    const file = join(home, "slack-connector.json");
-    const broken = readFileSync(file, "utf8").replace('"C0DEFAULT",', '"C0DEFAULT"');
-    writeFileSync(file, broken);
-    await run(argv);
+    const { file, broken } = breakConfig(home);
+    await run([...argv, "--actor", "operator@kernel"]);
     expect(process.exitCode).toBe(1);
     expect(logs).toEqual([expect.stringContaining(`✗ Slack config file at ${file} is malformed: `)]);
     expect(readFileSync(file, "utf8")).toBe(broken);
   });
 
-  it.each([["status"], ["verify"], ["channel-map", "list"]])("%s %s --json on such a config: one JSON error, exit 1, file unchanged", async (...argv) => {
+  // A read goes on with the defaults, says so first and leaves the file alone. `verify` keeps its own verdict: with no
+  // channel to check it isn't ready.
+  it.each([
+    [["status"], 0, "config: unknown, the defaults are shown"],
+    [["channel-map", "list"], 0, "The default channel and the channel map are unknown until the file is fixed."],
+    [["verify"], 1, "NOT ready"],
+  ])("%s on such a config: reports the file first, then goes on", async (argv, exitCode, later) => {
+    vi.stubEnv("SLACK_BOT_TOKEN", "xoxb-EXAMPLE-fake");
+    const { home } = setup();
+    const { file, broken } = breakConfig(home);
+    const problem = { path: file, message: expect.stringMatching(/^Slack config file at .* is malformed: /) };
+    const read = async (args: string[]) => {
+      const logs: string[] = [];
+      process.exitCode = 0;
+      await slackCommand({ home, log: (m) => logs.push(m), clientFactory: noDaemon, fetchImpl: scopesGranted }).parseAsync(["node", "slack", ...args]);
+      expect(process.exitCode).toBe(exitCode);
+      return logs;
+    };
+    const text = await read(argv);
+    expect(text[0]).toContain(`Slack config file at ${file} is malformed: `);
+    expect(text.slice(1).join("\n")).toContain(later);
+    expect(text.join("\n")).not.toMatch(/First step|no channel map entries/);
+    const json = await read([...argv, "--json"]);
+    expect(json).toHaveLength(1);
+    expect(JSON.parse(json[0]!).configProblem).toEqual(problem);
+    expect(readFileSync(file, "utf8")).toBe(broken);
+  });
+
+  it("verify --json without a bot token still says which file it couldn't use", async () => {
+    vi.stubEnv("SLACK_BOT_TOKEN", "");
+    const { home, logs, run } = setup();
+    const { file } = breakConfig(home);
+    await run(["verify", "--json"]);
+    expect(process.exitCode).toBe(1);
+    expect(logs).toHaveLength(1);
+    expect(JSON.parse(logs[0]!)).toMatchObject({ ready: false, configProblem: { path: file } });
+  });
+
+  it("status names the file a running connector started without", async () => {
     const { home, logs } = setup();
-    const file = join(home, "slack-connector.json");
-    writeFileSync(file, "{ broken");
+    const message = "Slack config file at /x/slack-connector.json is malformed: test";
+    await slackCommand({ home, log: (m) => logs.push(m), clientFactory: () => ({ ...noDaemon(),
+      get: async () => ({ status: 200, data: { state: "active", connector: { configProblem: { path: "/x/slack-connector.json", message } } } }) as never }) })
+      .parseAsync(["node", "slack", "status"]);
+    expect(logs).toContain(`  Running on the defaults since the connector started: ${message}`);
+  });
+
+  it.each([["status"], ["verify"], ["channel-map", "list"]])("%s %s --json on an invalid channel map: one JSON error, exit 1", async (...argv) => {
+    const { home, logs } = setup();
+    writeFileSync(join(home, "slack-connector.json"), JSON.stringify({ channelMap: [{ match: "my-rig", channel: "C1" }, { match: "my-rig", channel: "C2" }] }));
     const out: string[] = [];
     const err: string[] = [];
     const program = new Command().addCommand(slackCommand({ home, log: (m) => logs.push(m) }));
@@ -113,9 +166,8 @@ describe("rig slack channel-map", () => {
       { out: (l) => out.push(l), err: (l) => err.push(l), exit: () => {} });
     expect(code).toBe(1);
     expect(out).toHaveLength(1);
-    expect(JSON.parse(out[0]!).error.message).toContain(`Slack config file at ${file} is malformed: `);
+    expect(JSON.parse(out[0]!).error.message).toContain("channelMap has two entries for 'my-rig'");
     expect([...logs, ...err]).toEqual([]);
-    expect(readFileSync(file, "utf8")).toBe("{ broken");
   });
 
   it("remove drops an entry; removing the last entry returns the file to its pre-map shape", async () => {

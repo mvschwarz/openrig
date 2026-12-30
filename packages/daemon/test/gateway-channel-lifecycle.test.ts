@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gatewayRoutes } from "../src/routes/gateway.js";
-import { loadConfig, loadConfigOrDefaults, saveConfig, DEFAULT_CONFIG } from "../src/domain/gateway/slack/config.js";
+import { loadConfig, readConfig, saveConfig, DEFAULT_CONFIG } from "../src/domain/gateway/slack/config.js";
 import { createDb } from "../src/db/connection.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
@@ -49,7 +49,7 @@ function fixture(opts: { registerHuman?: boolean } = {}) {
   const app = new Hono();
   app.use("*", async (c, next) => {
     c.set("queueRepo" as never, queueRepo as never);
-    c.set("gatewaySubsystem" as never, { restart, status: () => ({ state: loadConfigOrDefaults(home).enabled ? "active" : "disabled" }) } as never);
+    c.set("gatewaySubsystem" as never, { restart, status: () => ({ state: readConfig(home).cfg.enabled ? "active" : "disabled" }) } as never);
     await next();
   });
   app.route("/", gatewayRoutes({ home }));

@@ -130,8 +130,15 @@ export function configPathFor(home?: string): string {
   return path.join(home ?? getOpenRigHome(), "slack-connector.json");
 }
 
-/** Only an absent file means the defaults. A file that can't be read or parsed throws, naming it: callers save what they
- *  load, so defaults here would replace every setting in a file with one typo. */
+/** Why a config file that is there can't be used. */
+export interface SlackConfigProblem { path: string; message: string }
+
+class SlackConfigFileError extends Error {
+  constructor(readonly problem: SlackConfigProblem, fix = "") { super(problem.message + fix); }
+}
+
+/** For a caller that saves what it loads. Only an absent file means the defaults. A file that can't be read or parsed
+ *  throws, naming it: defaults here would replace every setting in a file with one typo. */
 export function loadConfig(home?: string): SlackConnectorConfig {
   const p = configPathFor(home);
   let text: string;
@@ -139,14 +146,14 @@ export function loadConfig(home?: string): SlackConnectorConfig {
     text = fs.readFileSync(p, "utf8");
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return { ...DEFAULT_CONFIG };
-    throw e;
+    throw new SlackConfigFileError({ path: p, message: `Slack config file at ${p} can't be read: ${(e as Error).message}` });
   }
   let raw: Partial<SlackConnectorConfig> & { alertTag?: unknown };
   try {
     raw = JSON.parse(text);
     if (raw === null || typeof raw !== "object" || Array.isArray(raw)) throw new Error("it must hold a JSON object");
   } catch (e) {
-    throw new Error(`Slack config file at ${p} is malformed: ${(e as Error).message}. Fix the JSON by hand.`);
+    throw new SlackConfigFileError({ path: p, message: `Slack config file at ${p} is malformed: ${(e as Error).message.replace(/\s+/g, " ")}` }, ". Fix the JSON by hand.");
   }
   const { alertTag: _retiredAlertTag, ...supported } = raw;
   const cfg = { ...DEFAULT_CONFIG, ...supported };
@@ -154,13 +161,14 @@ export function loadConfig(home?: string): SlackConnectorConfig {
   return cfg;
 }
 
-/** For decisions about reaching a person, who may not use Slack at all: a config that can't be loaded reads as Slack not
- *  set up. Never save what this returns. */
-export function loadConfigOrDefaults(home?: string): SlackConnectorConfig {
+/** For a caller that only reads: a file that can't be read or parsed gives the defaults and the problem to report. Never
+ *  save this `cfg`. */
+export function readConfig(home?: string): { cfg: SlackConnectorConfig; problem: SlackConfigProblem | null } {
   try {
-    return loadConfig(home);
-  } catch {
-    return { ...DEFAULT_CONFIG };
+    return { cfg: loadConfig(home), problem: null };
+  } catch (e) {
+    if (!(e instanceof SlackConfigFileError)) throw e;
+    return { cfg: { ...DEFAULT_CONFIG }, problem: e.problem };
   }
 }
 

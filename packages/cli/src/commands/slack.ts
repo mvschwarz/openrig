@@ -16,6 +16,7 @@ import { DaemonClient } from "../client.js";
 import { resolveSenderSession, SENDER_FALLBACK } from "../sender-identity.js";
 import type {
   loadConfig as LoadConfigFn,
+  readConfig as ReadConfigFn,
   saveConfig as SaveConfigFn,
   staticReadiness as StaticReadinessFn,
   resolveSecret as ResolveSecretFn,
@@ -80,6 +81,7 @@ function slackTime(value: unknown): string {
 
 interface SlackSurface {
   loadConfig: typeof LoadConfigFn;
+  readConfig: typeof ReadConfigFn;
   saveConfig: typeof SaveConfigFn;
   staticReadiness: typeof StaticReadinessFn;
   resolveSecret: typeof ResolveSecretFn;
@@ -192,17 +194,24 @@ export function slackCommand(deps: SlackDeps = {}): Command {
 
   const cmd = new Command("slack").description("Slack connector: configuration + in-daemon subsystem admin (S10)");
 
-  // A config the connector cannot load (a hand edit that broke the JSON or the channel map) must fail loudly here.
-  // With --json the error goes on to the shared CLI path, which writes it as JSON.
-  const loadOrReport = (surface: SlackSurface, json = false): SlackConnectorConfig | null => {
+  // A config the connector cannot load (a hand edit that broke the channel map, or for a write the JSON too) must fail
+  // loudly here. With --json the error goes on to the shared CLI path, which writes it as JSON.
+  const orReport = <T>(load: () => T, json = false): T | null => {
     try {
-      return surface.loadConfig(deps.home);
+      return load();
     } catch (e) {
       if (json) throw e;
       log(`✗ ${(e as Error).message}`);
       process.exitCode = 1;
       return null;
     }
+  };
+
+  // A verb that only reads goes on with the defaults when the file can't be read or parsed, and says so first.
+  const readOrReport = (surface: SlackSurface, json = false) => {
+    const read = orReport(() => surface.readConfig(deps.home), json);
+    if (read?.problem && !json) log(read.problem.message);
+    return read && { cfg: read.cfg, configProblem: read.problem ? { configProblem: read.problem } : null };
   };
 
   // ---- setup ----
@@ -222,7 +231,7 @@ export function slackCommand(deps: SlackDeps = {}): Command {
     .option("--actor <actor>", "Named operator when outside a managed seat")
     .action(async (opts) => {
       const surface = await loadSurface();
-      const cur = loadOrReport(surface);
+      const cur = orReport(() => surface.loadConfig(deps.home));
       if (!cur) return;
       const next: SlackConnectorConfig = {
         ...cur,
@@ -255,14 +264,15 @@ export function slackCommand(deps: SlackDeps = {}): Command {
     .option("--json", "JSON output")
     .action(async (opts) => {
       const surface = await loadSurface();
-      const cfg = loadOrReport(surface, opts.json);
-      if (!cfg) return;
+      const read = readOrReport(surface, opts.json);
+      if (!read) return;
+      const { cfg, configProblem } = read;
       const s = resolveSecrets(surface, cfg);
       const readiness = surface.staticReadiness(cfg, s.bot !== null, s.app !== null);
       const permWarn = cfg.secretsEnvFile ? surface.checkEnvFilePermissions(cfg.secretsEnvFile) : null;
       // A channel-map warning (#192) is not missing setup: it must not send the operator to the manifest.
       const unconfigured = readiness.some((r) => !r.ok && r.label !== "channel-map");
-      const next = unconfigured ? `First step: ${MANIFEST_FIRST_STEP}.` : null;
+      const next = unconfigured && !configProblem ? `First step: ${MANIFEST_FIRST_STEP}.` : null;
       let observation: Record<string, unknown> = { state: "unknown", reason: "daemon-unavailable" };
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
@@ -279,12 +289,12 @@ export function slackCommand(deps: SlackDeps = {}): Command {
       } catch { /* Local config remains useful when daemon observation is unavailable. */ }
       finally { if (timer) clearTimeout(timer); }
       if (opts.json) {
-        log(JSON.stringify({ config: { ...cfg }, readiness, permWarning: permWarn, next, observation }));
+        log(JSON.stringify({ ...configProblem, config: { ...cfg }, readiness, permWarning: permWarn, next, observation }));
       } else {
-        log(`slack-connector configuration checks (config: ${cfg.enabled ? "enabled" : "disabled"}; delivery runs IN-DAEMON — S10 subsystem)`);
+        log(`slack-connector configuration checks (config: ${configProblem ? "unknown, the defaults are shown" : cfg.enabled ? "enabled" : "disabled"}; delivery runs IN-DAEMON — S10 subsystem)`);
         for (const r of readiness) log(`  ${r.ok ? "✓" : "✗"} ${r.label}: ${r.detail}`);
         log(`Daemon: ${observation.state}${observation.reason ? ` (${observation.reason})` : ""}`);
-        const connector = observation.connector as { configurationDigest?: string; inboundReady?: boolean; outboundReady?: boolean;
+        const connector = observation.connector as { configurationDigest?: string; configProblem?: { message: string }; inboundReady?: boolean; outboundReady?: boolean;
           inboundRouting?: { fallback: string; destination: string; destinationFrom?: string; destinationNote?: string };
           settlement?: { pending: number; lastFailure: string | null };
           deadLetterBacklog?: number | null; deadLetterBacklogState?: string; deadLetterBacklogReason?: string; relayAttemptsInFlight?: number;
@@ -297,6 +307,7 @@ export function slackCommand(deps: SlackDeps = {}): Command {
               backoff?: Record<string, number>; incomplete?: Record<string, number> };
             limits?: string[] } } | undefined;
         if (connector) {
+          if (connector.configProblem) log(`  Running on the defaults since the connector started: ${connector.configProblem.message}`);
           if (connector.settlement) {
             log(`  Ask edits: ${connector.settlement.pending} queued for reconciliation`);
             if (connector.settlement.lastFailure) log(`  Last ask-edit failure: ${connector.settlement.lastFailure}`);
@@ -396,9 +407,15 @@ export function slackCommand(deps: SlackDeps = {}): Command {
     .option("--json", "JSON output")
     .action(async (opts) => {
       const surface = await loadSurface();
-      const cfg = loadOrReport(surface, opts.json);
-      if (!cfg) return;
+      const read = readOrReport(surface, opts.json);
+      if (!read) return;
+      const { cfg, configProblem } = read;
       const s = resolveSecrets(surface, cfg);
+      if (!s.bot && opts.json && configProblem) {
+        log(JSON.stringify({ ...configProblem, scope: null, member: null, ready: false, missingFeatures: null }));
+        process.exitCode = 1;
+        return;
+      }
       if (!s.bot) {
         log("✗ bot token unresolved — set SLACK_BOT_TOKEN (env or secrets env file). Cannot verify.");
         process.exitCode = 1;
@@ -422,7 +439,7 @@ export function slackCommand(deps: SlackDeps = {}): Command {
       const missingFeatures = scope.error || scope.granted.length === 0 ? null
         : surface.FEATURE_SCOPES.filter((feature) => !scope.granted.includes(feature.scope));
       if (opts.json) {
-        log(JSON.stringify({ scope, member, ...(cfg.channelMap?.length ? { channels } : {}), ready, missingFeatures }));
+        log(JSON.stringify({ ...configProblem, scope, member, ...(cfg.channelMap?.length ? { channels } : {}), ready, missingFeatures }));
       } else {
         log(`granted scopes: ${scope.granted.join(", ") || "(none)"}`);
         if (!scope.ok) log(`✗ MISSING scopes (configured != granted — reinstall the app): ${scope.missing.join(", ")}${scope.error ? ` [${scope.error}]` : ""}`);
@@ -502,11 +519,16 @@ export function slackCommand(deps: SlackDeps = {}): Command {
     .option("--json", "JSON output")
     .action(async (opts) => {
       const surface = await loadSurface();
-      const cfg = loadOrReport(surface, opts.json);
-      if (!cfg) return;
+      const read = readOrReport(surface, opts.json);
+      if (!read) return;
+      const { cfg, configProblem } = read;
       const entries = cfg.channelMap ?? [];
       if (opts.json) {
-        log(JSON.stringify({ default: cfg.channel, entries }));
+        log(JSON.stringify({ ...configProblem, default: cfg.channel, entries }));
+        return;
+      }
+      if (configProblem) {
+        log("The default channel and the channel map are unknown until the file is fixed.");
         return;
       }
       log(`default -> ${cfg.channel ?? "(unset: rig slack setup --channel)"}`);
@@ -522,7 +544,7 @@ export function slackCommand(deps: SlackDeps = {}): Command {
     .option("--actor <actor>", "Named operator when outside a managed seat")
     .action(async (match: string, channel: string, opts) => {
       const surface = await loadSurface();
-      const cur = loadOrReport(surface);
+      const cur = orReport(() => surface.loadConfig(deps.home));
       if (!cur) return;
       if (refuseUnsupported(surface, cur)) return;
       try {
@@ -542,7 +564,7 @@ export function slackCommand(deps: SlackDeps = {}): Command {
     .option("--actor <actor>", "Named operator when outside a managed seat")
     .action(async (match: string, opts) => {
       const surface = await loadSurface();
-      const cur = loadOrReport(surface);
+      const cur = orReport(() => surface.loadConfig(deps.home));
       if (!cur) return;
       if (refuseUnsupported(surface, cur)) return;
       const { map, removed } = surface.removeChannelMapEntry(cur.channelMap, match);

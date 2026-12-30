@@ -290,8 +290,11 @@ connector reads the file, and `rig slack status` names it. A private channel can
 the app has the private-channel scopes ([Using a private channel](#using-a-private-channel)).
 Direct messages are not supported targets.
 
-After a hand edit that leaves `slack-connector.json` invalid JSON, the `rig slack` commands that read it name the file
-and the error and change nothing. The connector doesn't start until the file is fixed.
+After a hand edit that leaves `slack-connector.json` invalid JSON, commands that change it, such as `rig slack setup`,
+`channel-map set` or `enable`, name the file and the error and change nothing. `rig slack status`, `verify` and
+`channel-map list` go on with the defaults and say first that the file is malformed (`configProblem` with `--json`). A
+connector that starts with such a file runs on the defaults too: it doesn't use Slack, and it keeps delivering through a
+relay. Fix the file, then restart the daemon.
 
 ## Named bots (optional)
 
