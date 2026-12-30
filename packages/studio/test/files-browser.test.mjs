@@ -25,10 +25,10 @@ test("the rows are the kit's table; Changed and Size only when some row has them
   assert.doesNotMatch(roots, /Changed|Size/);
 });
 
-test("the sidebar: Pinned (when any), then Locations: this location with its shared folders; no folder's contents", () => {
+test("the sidebar: Pinned (when any), then Machines: this location with its shared folders; no folder's contents", () => {
   const h = toHtml(sidebarTpl({ roots: [{ id: "work", name: "work" }, { id: "media" }] }, { root: "work", path: "docs" }, ctx));
   assert.doesNotMatch(h, /Pinned/);
-  assert.match(h, /<h3 class="or-tree-head">Locations<\/h3><div class="or-tree-row" data-level="0" data-key="here"><a class="or-tree-item" href="\/files">.*<b>harbor-box<\/b><\/span>/s);
+  assert.match(h, /<h3 class="or-tree-head">Machines<\/h3><div class="or-tree-row" data-level="0" data-key="here"><a class="or-tree-item" href="\/files">.*<b>harbor-box<\/b><\/span>/s);
   assert.match(h, /data-key="root:work"><a class="or-tree-item" href="\/files\/work" aria-current="true">/);
   assert.match(h, /data-key="root:media"><a class="or-tree-item" href="\/files\/media">/);
   const pinned = toHtml(sidebarTpl({ roots: [] }, { root: "work", path: "docs" }, { ...ctx, store: { get: (k) => (k === "files:pins" ? [{ root: "work", path: "docs" }] : null), set() {} } }));
