@@ -1956,6 +1956,18 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     ownSeatsCache = b.status === 200 ? ownHubSeats(b.body, r.agents.map((a) => a.id)) : [];
     ownConnectionsCache = b.status === 200 ? ownHubConnections(b.body, r.agents.map((a) => a.id)) : [];
   };
+  // An agent's Conversation reads (its requests and its messages, only these two routes) refresh the own seats the way the other enrichments
+  // are read: one shared refresh among these reads (later ones join it; the seats are this machine's, the same for every viewer), waited for
+  // at most ENRICH_WAIT_MS. The read then goes on with whatever own-seat data is cached now, which may be empty (a cold cache, or a refresh
+  // that failed and stored none) or stale; the refresh lands behind it. Not a new cache policy. The roster provider has no bound of its own
+  // here, so a stalled one never holds these reads; the reads after the wait (the connection and the exchanges) are each bounded by daemon().
+  // A refresh that never settles stays the shared one, so these routes don't start another until it does. Other callers (matching machines,
+  // /sent, the network agents handler) still call refreshOwnSeats directly.
+  let ownSeatsFlight = /** @type {Promise<void> | null} */ (null);
+  const ownSeatsWithin = (viewer) => {
+    if (!ownSeatsFlight) ownSeatsFlight = refreshOwnSeats(viewer).catch(() => {}).finally(() => { ownSeatsFlight = null; });
+    let timer; return Promise.race([ownSeatsFlight, new Promise((ok) => { timer = setTimeout(ok, ENRICH_WAIT_MS); })]).finally(() => clearTimeout(timer));
+  };
   // Core's nodes for the agents' rigs: GET /api/ps lists the rigs (or, tolerated, nodes or rigs carrying nodes); each wanted rig's nodes come
   // from GET /api/rigs/<rigId>/nodes. A failed list or wanted rig read is unqualified, so the last good enrichment stays available.
   // Desk all-rigs: About enrichment reads every listed rig's /nodes beside box-chat's own
@@ -3509,7 +3521,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       const dmm = p.match(/^\/api\/studio\/network\/([A-Za-z0-9_-]{1,80})\/messages$/);
       if (dmm && req.method === "GET") {
         if (!net) return json(res, 200, { available: false, messages: [], why: "unavailable" });
-        try { await refreshOwnSeats(viewer); return json(res, 200, await readNetworkMessages({ net, get: (q) => daemon(q) }, dmm[1])); }
+        try { await ownSeatsWithin(viewer); return json(res, 200, await readNetworkMessages({ net, get: (q) => daemon(q) }, dmm[1])); }
         catch { return json(res, 200, { available: false, messages: [], why: "unavailable" }); }
       }
       // Its requests with other agents and people, beside its messages (places/lib/network-requests.mjs): the same guard, read-only, names and
@@ -3517,7 +3529,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       const wkm = p.match(/^\/api\/studio\/network\/([A-Za-z0-9_-]{1,80})\/work$/);
       if (wkm && req.method === "GET") {
         if (!net) return json(res, 200, { available: false, requests: [], why: "unavailable" });
-        try { await refreshOwnSeats(viewer); return json(res, 200, await readNetworkRequests({ net, get: (q) => daemon(q) }, wkm[1])); }
+        try { await ownSeatsWithin(viewer); return json(res, 200, await readNetworkRequests({ net, get: (q) => daemon(q) }, wkm[1])); }
         catch { return json(res, 200, { available: false, requests: [], why: "unavailable" }); }
       }
       if (p === "/api/studio/network/sent" && req.method === "GET") {
