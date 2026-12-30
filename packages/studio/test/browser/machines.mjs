@@ -3,7 +3,7 @@
 // agents. A slow machine never holds the others. Every address goes through the place's own parse(), as the shell's router does.
 // The old sidebar groups, Everything and the Wall are gone; their single-machine behaviour is test/browser/agents.mjs's.
 import place from "/web/places/agents/index.mjs";
-import { HERDR_LABEL, HERDR_OPENED, HERDR_OPENED_SOME } from "/web/places/agents/index.mjs";
+import { HERDR_LABEL, HERDR_RIG_LABEL, HERDR_OPENED, HERDR_OPENED_SOME } from "/web/places/agents/index.mjs";
 import { MWORDS, forgetMachines, machineRoute } from "/web/places/agents/machines.mjs";
 import { MTWORDS } from "/web/places/agents/machine-term.mjs";
 import { SWORDS } from "/web/places/agents/machine-seat.mjs";
@@ -237,14 +237,16 @@ window.harness.run = async () => {
   herdrBtn()?.click(); await until(() => main().textContent.includes(HERDR_OPENED("harness")));
   check("it opens every rig here, and says so", JSON.stringify(H.posts.at(-1)) === "{}" && main().textContent.includes(HERDR_OPENED("harness")), JSON.stringify(H.posts));
   await place.main(main(), R(agentsLink({ scope: scopeKey.rig("here", "team") })), fresh(), again());
-  await until(() => !!herdrBtn()); herdrBtn()?.click(); await until(() => main().textContent.includes(HERDR_OPENED_SOME("harness")));
+  const rigBtn = () => $$("#main .v2-head button").find((x) => x.textContent === `${HERDR_RIG_LABEL} ↗`);
+  await until(() => !!rigBtn()); check("a rig's own button says it's the whole rig", rigBtn()?.getAttribute("aria-label") === "Open team in Herdr");
+  rigBtn()?.click(); await until(() => main().textContent.includes(HERDR_OPENED_SOME("harness")));
   check("a rig here opens that rig only", JSON.stringify(H.posts.at(-1)) === JSON.stringify({ rig: "team" }) && main().textContent.includes(HERDR_OPENED_SOME("harness")), JSON.stringify(H.posts));
   await place.main(main(), R(agentsLink({ scope: scopeKey.loc("m:laptop") })), fresh(), again());
   await until(() => !!$("#main [data-location]")); await wait(100);
   check("another machine's Location offers no Open in Herdr", !!$('#main [data-location="m:laptop"]') && !herdrBtn() && !main().textContent.includes(HERDR_LABEL));
   await place.main(main(), R(agentsLink({ scope: scopeKey.rig("m:laptop", "team") })), fresh(), again());
   await until(() => tableIds().length > 0 || $$("#main article.or-agent-card").length > 0); await wait(100);
-  check("nor does a rig on another machine", !main().textContent.includes(HERDR_LABEL));
+  check("nor does a rig on another machine", !main().textContent.includes(HERDR_LABEL) && !main().textContent.includes(HERDR_RIG_LABEL));
   H.herdr = "forwarded"; H.team = "/team/";
   await place.main(main(), R(agentsLink({ scope: scopeKey.loc("here") })), fresh(), again());
   const teamLink = () => $$("#main .v2-head a").find((a) => a.textContent === `${HERDR_LABEL} ↗`);

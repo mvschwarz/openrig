@@ -159,15 +159,24 @@ window.harness.run = async () => {
   check("an opening whose own read says no Herdr offers nothing", !main().querySelector('a[href="/team/"]') && !main().textContent.includes("Side-by-side"));
   await open({ herdr: "forwarded", team: null }); await sleep(200);
   check("no Herdr on the machine: nothing offered", !main().querySelector('a[href="/team/"]') && !main().textContent.includes("Side-by-side"));
-  // 9. The owner's own computer a button that asks Core to open Herdr here, and its result lines.
-  const herdrButton = () => [...main().querySelectorAll(".herdr button")].find((b) => b.textContent.includes("Open in Herdr"));
+  // 9. The owner's own computer: the Terminal tab's Open in menu (Terminal is where it is; Herdr on <computer> asks Core for this agent
+  // alone), and its result lines.
+  const herdrButton = () => main().querySelector(".herdr [data-open-in] [data-open-herdr]");
   const clickAndRead = async () => { herdrButton().click(); await until(() => main().querySelector('.herdr [role="status"]'), 2000); return main().querySelector('.herdr [role="status"]')?.textContent ?? ""; };
+  const menu = () => main().querySelector(".herdr [data-open-in]");
   await open({ herdr: "desktop" }); await until(herdrButton, 2000);
-  check("on this computer: a button (no new tab), tooltip names the machine and Herdr's size", herdrButton() && !main().querySelector('a[href="/team/"]') && /^[^ ]+'s agents side by side, in Herdr on harness\. While Herdr is open, your agents' terminals take its size\.$/.test(herdrButton().title));
-  H.posts = []; H.openAll = { ok: true, opened: 2, absent: 0 };
-  check("it opens and says where: 'Opened in Herdr on harness.'", (await clickAndRead()) === "Opened in Herdr on harness." && H.posts.length === 1);
-  await open({ herdr: "desktop" }); await until(herdrButton, 2000); H.openAll = { ok: true, opened: 1, absent: 1 };
-  check("some agents not running: said", (await clickAndRead()) === "Opened in Herdr on harness. Some agents weren't running, so they're not in it.");
+  check("on this computer: one Open in menu, Terminal (here) and Herdr on the machine, each with its hint (no new tab)", !!herdrButton() && !main().querySelector('a[href="/team/"]')
+    && !!menu()?.querySelector("summary")?.textContent.startsWith("Open in") && menu()?.querySelector("[data-open-terminal]")?.getAttribute("aria-current") === "page"
+    && herdrButton().textContent.startsWith("Herdr on harness") && herdrButton().textContent.includes("in its own space"), menu()?.textContent);
+  H.posts = []; H.openAll = { ok: true, opened: 1, absent: 0 };
+  const said1 = await clickAndRead();
+  check("it opens this agent alone and says where", /^Opened .+ in Herdr on harness, in its own space\.$/.test(said1) && H.posts.length === 1, said1);
+  await open({ herdr: "desktop" }); await until(herdrButton, 2000); H.openAll = { ok: true, opened: 1, absent: 0, focused: true };
+  const said2 = await clickAndRead();
+  check("already open in Herdr: its pane is in front, and said", /^.+ was already open in Herdr on harness\. It's in front now\.$/.test(said2), said2);
+  await open({ herdr: "desktop" }); await until(herdrButton, 2000); H.openAll = { ok: true, opened: 0, absent: 1 };
+  const said3 = await clickAndRead();
+  check("not running: said, with what to do", /^.+ isn't running, so Herdr has nothing to show\. Start it, then open it again\.$/.test(said3), said3);
   await open({ herdr: "desktop" }); await until(herdrButton, 2000); H.openAll = { ok: false, why: "herdr exited with code 1" };
   check("a technical reason becomes the plain line", (await clickAndRead()) === "Herdr didn't open. Try again, or open Herdr yourself.");
   await open({ herdr: "desktop" }); await until(herdrButton, 2000); H.openAll = { ok: false, kind: "herdr_down", why: "Herdr isn't running on this computer." };

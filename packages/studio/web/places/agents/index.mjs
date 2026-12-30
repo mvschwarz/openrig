@@ -17,7 +17,7 @@ import { machineAgent, isMachineAgent, isAddMachine, hereName, forgetMachines, p
 import { agentsSidebar, agentsMain, addLocationView } from "./views.mjs";
 // The agent page.
 import { needsPollMs } from "../needs/filters.mjs";   // its asks re-read on Needs you's clock
-import { headTpl, followCrumbs, NOW_READ, stateChip, needsSignIn, followConversation, followReturn, headActions, aboutCards, aboutWrites, aboutSignin, aboutFolder, inlineAsks, headState, atPermission, promptRef, PWORDS, onSigninAnywhere, restartNote, herdrWhere, herdrAppHref } from "./agent-page.mjs";
+import { headTpl, followCrumbs, NOW_READ, stateChip, needsSignIn, followConversation, followReturn, headActions, aboutCards, aboutWrites, aboutSignin, aboutFolder, inlineAsks, headState, atPermission, promptRef, PWORDS, onSigninAnywhere, restartNote, herdrWhere, openInTpl, openInSaid, herdrOpenBody } from "./agent-page.mjs";
 import { installCopy } from "../../kit/copy.mjs";
 import { AWORDS, TABS as VIEW_TABS, headerLine, KINDS } from "../../kit/agent-view.mjs";   // one agent view with the network
 import { networkAgentLink, networkAgentLinkHref } from "../../shell/crossing.mjs";   // the link back to this agent's page on the network
@@ -1322,6 +1322,8 @@ export const TERM_DOWN = Object.freeze({
 // (its place says team: '/team/') AND this host can carry it (herdr 'forwarded'); elsewhere nothing. Name it by what it does; the tooltip
 // teaches the tool's name.
 // One name everywhere: "Open in Herdr ↗", the real Herdr where it can open, keeping the spaces already open there. Never Studio's app.
+// A rig's own button opens the whole rig; a machine's Location keeps "Open in Herdr" (every rig there).
+export const HERDR_RIG_LABEL = "Open the rig in Herdr", HERDR_RIG_ARIA = (/** @type {string} */ rig) => `Open ${rig} in Herdr`;
 export const HERDR_LABEL = "Open in Herdr", HERDR_TIP = "This machine's Herdr, in a new tab, beside the spaces already open there",
   HERDR_APP_TIP = "Herdr's layout of these terminals, here in Studio (Herdr itself can't be opened from this browser)";
 // On the owner's own computer (the host says herdr 'desktop': a browser on this computer, Core's Herdr running), the same control
@@ -1340,10 +1342,8 @@ export const herdrFailed = (/** @type {unknown} */ why) => {
 };
 // The Herdr words, for Everything's groups and the agent page's "Open in Herdr".
 const HERDR_WORDS = { label: HERDR_LABEL, tip: HERDR_TIP, appTip: HERDR_APP_TIP, desktopTip: HERDR_DESKTOP_TIP, opened: HERDR_OPENED, openedSome: HERDR_OPENED_SOME, down: HERDR_DOWN, failed: herdrFailed };
-/** What an agent's "Open in Herdr" asks Core to open: that agent's rig, landing on its own pane (the page's agent id is its seat's session
- *  name), as its own Herdr workspace beside the spaces already open there. Never every rig on the machine (an empty body is open-all):
- *  an agent with no rig gets null, and no button. @param {any} a */
-export const herdrOpenBody = (a) => { const rig = a?.about?.rigName || a?.rig || ""; return rig ? { rig, ...(a?.id ? { seat: String(a.id) } : {}) } : null; };
+/** What an agent's Herdr open sends (agent-page.mjs): its rig and seat, never every rig on the machine (an empty body is open-all). */
+export { herdrOpenBody };
 async function herdrLink(bar, ctx, signal, /** @type {any} */ a = null) {
   if (!bar) return;
   // Where Herdr opens comes from the Agents page's own read (herdrWhere, kept a minute), NOT the terminal info route: attach
@@ -1351,21 +1351,22 @@ async function herdrLink(bar, ctx, signal, /** @type {any} */ a = null) {
   const { at: herdr, show } = await herdrWhere(ctx);
   if (signal.aborted) return;
   // Only when the real Herdr runs here, its app is here and Herdr opens from this browser (herdrWhere's show), and only on the owner's own
-  // computer: through /team/ a link can't open this rig on this agent's pane (the machine's Location offers that link). Never Studio's app.
+  // computer: through /team/ a link can't open this agent alone or focus its pane (the machine's Location offers that link). Never Studio's app.
   const body = herdrOpenBody(a);
   if (!show || herdr !== "desktop" || !body) return;
   {
-    const where = ctx.workspace || "this computer";
-    // A phone has no Herdr to open (as the header): desktop only.
+    const where = ctx.workspace || "this computer", name = String(a?.name || a?.id || "");
+    // A phone has no Herdr to open (as the header): desktop only. The Terminal tab's own menu: Terminal is where it is now.
     const slot = document.createElement("span"); slot.className = "herdr row v2a-desk-only"; slot.style.marginLeft = "auto";
-    const draw = (busy, said = "") => render(html`${said ? html`<span class="lab lab2" role="status">${said}</span>` : nothing}<button class="or-btn small" type="button" title=${HERDR_DESKTOP_TIP(where, body.rig)} ?disabled=${busy} aria-busy=${busy ? "true" : "false"} @click=${go}>${HERDR_LABEL} ↗</button>`, slot);
+    let busy = false, said = "";
+    const draw = () => render(openInTpl(a, ctx, { where, here: true, busy, said, go }), slot);
     async function go() {
-      draw(true);
+      busy = true; said = ""; draw();
       const r = await ctx.api("/api/studio/terminal/open-all", { method: "POST", body }).catch(() => null);
-      if (signal.aborted) return;
-      draw(false, r?.ok ? (r.absent > 0 ? HERDR_OPENED_SOME(where) : HERDR_OPENED(where)) : r?.kind === "herdr_down" ? HERDR_DOWN(where) : herdrFailed(r?.why));
+      busy = false; if (signal.aborted) return;
+      said = openInSaid(r, name, where, HERDR_WORDS); draw();
     }
-    draw(false); bar.lastElementChild?.before(slot);
+    draw(); bar.lastElementChild?.before(slot);
   }
 }
 

@@ -30,6 +30,8 @@ export interface ComposedPane {
   runtime?: string;
   /** Human pane label — `<agent> · <slice>` per AC-7. */
   label: string;
+  /** The seat's pod in its rig, when known. */
+  pod?: string;
   /** Provider-neutral shell command; a provider may wrap it using runtime metadata. */
   paneCommand: string;
   /** Short, one-shot attach for a person's manual recovery instructions. */
@@ -182,6 +184,8 @@ export interface TerminalProvider {
   readonly panesPerPage?: number;
   /** Its local writable tiles pin their seat at the seat's own size instead of sizing it (`pinnedTileAttachArgv`). */
   readonly pinsWritableSeats?: boolean;
+  /** It pages a view by pod (the composer's podTabs): the fewest pages, each pod kept whole where that costs no page. */
+  readonly packsPods?: boolean;
   status(): Promise<ProviderStatus>;
   liveness(): Promise<ProviderLiveness>;
   openView(view: ComposedView, options?: OpenViewOptions): Promise<OpenViewResult>;

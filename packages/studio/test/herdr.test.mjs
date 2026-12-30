@@ -176,12 +176,12 @@ test("one rig: { rig } opens view rig:<id> through Core's open with the terminal
   assert.ok(!off.seen.some((x) => x.url === "/api/terminal/open"));
 });
 
-test("an agent's button: { rig, seat } asks Core to focus that seat's pane, and says whether it did; a seat that isn't a session name is left out", async (t) => {
+test("an agent's button: { rig, seat } asks Core for that agent alone (its pane focused where it's open, else it alone), and says whether it focused; a seat that isn't a session name is left out", async (t) => {
   const w = await desk(t, { strict: true });
   const r = await w.open({}, JSON.stringify({ rig: "research", seat: "a@research" }));
   assert.deepEqual(r.body, { ok: true, opened: 3, absent: 1, focused: true });
   const opens = () => w.seen.filter((x) => x.url === "/api/terminal/open").map((x) => JSON.parse(x.body));
-  assert.deepEqual(opens()[0], { provider: "herdr", view: "rig:rig-02", reuseLive: true, focusSeat: "a@research" });
+  assert.deepEqual(opens()[0], { provider: "herdr", view: "rig:rig-02", reuseLive: true, focusSeat: "a@research", alone: true });
   assert.deepEqual((await w.open({}, JSON.stringify({ rig: "research", seat: "b@team" }))).body, { ok: true, opened: 3, absent: 1, focused: false });
   // Not a seat's session name (<name>@<rig>, the same check as every agent route): left out.
   const bad = await w.open({}, JSON.stringify({ rig: "research", seat: "a b;rm" }));

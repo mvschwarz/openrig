@@ -507,8 +507,8 @@ async function reportResumeCommands(
   if (refused.length > 0) notes.push(`herdr didn't take the restart command for ${refused.join(", ")}; ${reopen}`);
 }
 
-/** Herdr lays out 4×4 per tab (OPR.0.6.0.8); cmux keeps the composer default. */
-export const HERDR_PANES_PER_PAGE = 16;
+/** Herdr lays a rig out 3×3 per tab, in the fewest tabs, each pod kept whole in one tab where that costs no tab (herdr-rig-tabs.ts). */
+export const HERDR_PANES_PER_PAGE = 9;
 
 /** A `tab_id` from a herdr result body (`result.tab.tab_id`, `result.layout.tab_id`, or top-level). */
 export function extractTabId(result: HerdrResult | null | undefined): string | null {
@@ -537,6 +537,7 @@ export class HerdrAdapter implements TerminalProvider {
   readonly panesPerPage = HERDR_PANES_PER_PAGE;
   /** A view shows many seats at once, and watching one must not resize its agent. */
   readonly pinsWritableSeats = true;
+  readonly packsPods = true;
   private readonly transport: HerdrTransport;
   private readonly newLaunchToken: () => string;
   private readonly tabPrefix: string;
@@ -651,6 +652,28 @@ export class HerdrAdapter implements TerminalProvider {
 
   async openView(view: ComposedView, options?: OpenViewOptions): Promise<OpenViewResult> {
     return (await this.openViewTracked(view, options, false)).result;
+  }
+
+  /**
+   * An agent's own Open in Herdr: is its terminal already open in one of its rig's Herdr spaces (the rig's, a numbered copy of it, or the
+   * agent's own)? Then that pane is focused, and nothing new opens. `view` is the agent's whole rig, so its pane is told apart from its
+   * teammates' by label (focusSeatPane). Anything uncertain answers not focused, and the caller opens the agent alone.
+   */
+  async focusSeatAnywhere(view: ComposedView, seat: string): Promise<{ focused: boolean }> {
+    const rigName = view.rigName ?? (view.id.startsWith("rig:") ? view.id.slice(4) : view.id);
+    const rigId = view.id.startsWith("rig:") ? view.id.slice(4) : rigName;
+    try { if (!(await this.transport.probe()).alive) return { focused: false }; } catch { return { focused: false }; }
+    let list: unknown;
+    try { list = (await this.transport.request("workspace.list", {}))["workspaces"]; } catch { return { focused: false }; }
+    const copy = new RegExp(`^${rigName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(\\d+\\)$`);
+    const ours = (label: string) => label === rigName || copy.test(label) || label.startsWith(`seat:${rigId}/`) || label.startsWith(`seat:${rigName}/`);
+    const spaces = (Array.isArray(list) ? list : []).filter((w): w is Record<string, unknown> => !!w && typeof w === "object"
+      && typeof (w as Record<string, unknown>)["workspace_id"] === "string" && typeof (w as Record<string, unknown>)["label"] === "string"
+      && ours((w as Record<string, unknown>)["label"] as string));
+    for (const w of spaces) {
+      if (await focusSeatPane(this.transport, w["workspace_id"] as string, view, seat, [])) return { focused: true };
+    }
+    return { focused: false };
   }
 
   async openViewTracked(view: ComposedView, options?: OpenViewOptions, collectCreated = true): Promise<HerdrTrackedOpen> {

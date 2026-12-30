@@ -3727,7 +3727,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // rig and another tmux client on every agent.
         // { rig: <name> } opens that one rig (Everything's group action): its id from Core's own rig list, then Core's open of the
         // view rig:<id> (the canonical route the rig alias delegates to). The name is checked here and never passed through raw.
-        // { rig, seat } (an agent's own button) also lands on that agent's pane: Core focuses the seat's pane once the view is on screen.
+        // { rig, seat } (an agent's own button) is that agent alone: Core focuses its pane wherever the rig's Herdr spaces already show it,
+        // else opens just that agent in a space of its own, never its whole rig (alone).
         let one = null, seat = null;
         try { const b = JSON.parse(await readBody(req, 1024) || "{}"); one = b && typeof b.rig === "string" ? b.rig : null; seat = b && typeof b.seat === "string" ? b.seat : null; } catch { one = null; }
         if (one !== null) {
@@ -3737,7 +3738,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           if (!rig) return json(res, ps.status === 200 ? 404 : 503, { ok: false, why: ps.status === 200 ? "That isn't a rig on this machine." : "This machine's rigs couldn't be read just now." });
           // A seat is a session name; anything else is left out, and the rig still opens.
           const focusSeat = seat !== null && AGENT_SEAT.test(seat) ? seat : null;
-          const v = await daemonPost("/api/terminal/open", { provider: "herdr", view: `rig:${rig.rigId}`, reuseLive: true, ...(focusSeat ? { focusSeat } : {}) }, 30000);
+          const v = await daemonPost("/api/terminal/open", { provider: "herdr", view: `rig:${rig.rigId}`, reuseLive: true, ...(focusSeat ? { focusSeat, alone: true } : {}) }, 30000);
           if (v.status !== 200 || v.body?.ok !== true) return json(res, 200, { ok: false, why: String(v.body?.error ?? v.body?.code ?? "Core didn't answer").replace(/[\x00-\x1f]/g, " ").slice(0, 200) });
           return json(res, 200, { ok: true, opened: Array.isArray(v.body.opened) ? v.body.opened.length : 0, absent: Array.isArray(v.body.absent) ? v.body.absent.length : 0,
             ...(focusSeat ? { focused: v.body.focusedSeat === focusSeat } : {}) });
@@ -3749,7 +3750,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         return json(res, 200, { ok: true, opened, absent });
       }
       // One rig's terminals as Herdr lays them out, for an app that draws them in Studio's own terminals: Core's own plan (one pane
-      // per live seat, in member order, pages of 16, a near-square grid of equal splits), read whether or not Herdr runs. Only the
+      // per live seat, in member order, pages of nine with each pod kept whole where that costs no page, a near-square grid of equal
+      // splits), read whether or not Herdr runs. Only the
       // shape and each pane's seat go to the page: the plan's tmux commands stay here.
       if (p === "/api/studio/terminal/layout" && req.method === "GET") {
         const one = url.searchParams.get("rig") ?? "";

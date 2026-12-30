@@ -100,6 +100,9 @@ export interface OpenViewRequest {
   reuseLive?: boolean;
   /** Focus this seat's pane once the view is on screen (herdr): an agent's own "Open in Herdr". */
   focusSeat?: string;
+  /** With focusSeat and a rig view (herdr): the agent alone. Its pane is focused wherever the rig's Herdr spaces already show it; else
+   *  only that agent opens, in a space of its own (view seat:<rig>/<logicalId>), never its whole rig. */
+  alone?: boolean;
   /** The herdr-app client (its app home) for provider herdr-app. */
   herdrApp?: HerdrAppTarget;
   /** True only when previewing a rig for bulk `--all` open (partitions stopped/unbound/remote). */
@@ -391,7 +394,7 @@ export const KERNEL_SPACE_LABEL = "openrig kernel";
 
 type ResolvedView = { id: string; rigName?: string; rigViewer?: boolean; members: ViewMemberInput[]; kernelLayout?: string; columns?: number; panesPerPage?: number; task?: TaskMembership } | { code: string; error: string };
 type ComposedTerminalView = ComposedView & { kernelLayout?: string };
-type TileProvider = Pick<TerminalProvider, "panesPerPage" | "pinsWritableSeats">;
+type TileProvider = Pick<TerminalProvider, "panesPerPage" | "pinsWritableSeats" | "packsPods">;
 
 export class TerminalService {
   private localTmux?: Promise<string | undefined>;
@@ -530,6 +533,16 @@ export class TerminalService {
     const composed = await this.resolveComposedWithMeta(req.view, provider, req.viewportColumns);
     if ("code" in composed) return errorResult(providerName, composed.code, composed.error);
     const { composed: composedView, rigViewer } = composed;
+    if (req.alone && req.focusSeat && composedView.id.startsWith("rig:") && provider instanceof HerdrAdapter) {
+      const seat = req.focusSeat;
+      if ((await provider.focusSeatAnywhere(composedView, seat)).focused) {
+        return { provider: providerName, ok: true, opened: [seat], absent: [], degraded: [], pages: 0, focusedSeat: seat, notes: [`${seat} was already open in Herdr, so its pane is focused.`] };
+      }
+      const rigId = composedView.id.slice("rig:".length);
+      const logicalId = ((await this.deps.listRigSeats(rigId)) ?? []).find((row) => row.canonicalSessionName === seat)?.logicalId;
+      if (!logicalId) return errorResult(providerName, "seat_not_found", `${seat} isn't an agent in this rig, so nothing was opened.`);
+      return this.openView({ ...req, alone: false, expectedPlan: undefined, view: `seat:${rigId}/${logicalId}` });
+    }
     await this.viewerMappings(provider, composedView);
     const planId = this.planId(providerName, composedView, session);
     if (req.expectedPlan !== undefined && req.expectedPlan !== planId) {
@@ -618,6 +631,7 @@ export class TerminalService {
       localTmuxServer: this.getTmuxServerArgs(),
       localTmuxServerMode: daemonTmuxServerInfo()?.mode,
       ...(provider?.pinsWritableSeats ? { pinWritableSeats: true } : {}),
+      ...(provider?.packsPods ? { podTabs: true } : {}),
       ...(viewportColumns !== undefined ? { viewportColumns } : {}),
     });
     composed.rigName = identity.name;
@@ -636,7 +650,7 @@ export class TerminalService {
     const resolved = await this.resolveView(view);
     if ("code" in resolved) return resolved;
     const rigViewer = resolved.rigViewer === true;
-    const composed = composeView(resolved.id, await this.refineLiveness(resolved.members), { resolveHost: (id) => this.deps.resolveHost(id), panesPerPage: resolved.panesPerPage ?? provider?.panesPerPage, localTmux: await this.resolveLocalTmux(), localTmuxServer: this.getTmuxServerArgs(), localTmuxServerMode: daemonTmuxServerInfo()?.mode, ...(provider?.pinsWritableSeats ? { pinWritableSeats: true } : {}) });
+    const composed = composeView(resolved.id, await this.refineLiveness(resolved.members), { resolveHost: (id) => this.deps.resolveHost(id), panesPerPage: resolved.panesPerPage ?? provider?.panesPerPage, localTmux: await this.resolveLocalTmux(), localTmuxServer: this.getTmuxServerArgs(), localTmuxServerMode: daemonTmuxServerInfo()?.mode, ...(provider?.pinsWritableSeats ? { pinWritableSeats: true } : {}), ...(provider?.packsPods && resolved.panesPerPage === undefined ? { podTabs: true } : {}) });
     if (resolved.rigName !== undefined) composed.rigName = resolved.rigName;
     const saved = view.startsWith("saved:") ? this.deps.viewsStore.get(view.slice(6))
       : !/^(qitem|mission|slice|pod|seat|rig):/.test(view) ? this.deps.viewsStore.get(view) : null;
@@ -1124,7 +1138,7 @@ export class TerminalService {
       const inventory = await this.deps.listRigSeatsBatch?.(result.rigIdentities.map(rig => rig.id));
       for (const entry of entries) {
         const rows = entry.kind === "derived" ? inventory?.get(entry.view.slice(4)) : undefined;
-        const plan = rows ? composeView(entry.view, await this.refineLiveness(deriveViewMembers(rows, { readOnly: false })), { resolveHost: id => this.deps.resolveHost(id), panesPerPage: this.deps.resolveProvider(DEFAULT_PROVIDER)?.panesPerPage, localTmux: await this.resolveLocalTmux(), localTmuxServer: this.getTmuxServerArgs(), localTmuxServerMode: daemonTmuxServerInfo()?.mode })
+        const plan = rows ? composeView(entry.view, await this.refineLiveness(deriveViewMembers(rows, { readOnly: false })), { resolveHost: id => this.deps.resolveHost(id), panesPerPage: this.deps.resolveProvider(DEFAULT_PROVIDER)?.panesPerPage, localTmux: await this.resolveLocalTmux(), localTmuxServer: this.getTmuxServerArgs(), localTmuxServerMode: daemonTmuxServerInfo()?.mode, ...(this.deps.resolveProvider(DEFAULT_PROVIDER)?.packsPods ? { podTabs: true } : {}) })
           : await this.resolveComposed(entry.view, this.deps.resolveProvider(DEFAULT_PROVIDER) ?? undefined);
         if ("code" in plan) continue;
         result.catalog.push({ ...entry, members: [...plan.opened, ...plan.absent, ...plan.degraded].map((m) => m.seat), ready: plan.opened.length, absent: plan.absent.length, degraded: plan.degraded.length, pages: plan.pages.length });

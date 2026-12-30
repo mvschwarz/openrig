@@ -27,7 +27,7 @@ import { walkTopology, TWORDS, studioPath } from "../../kit/topology.mjs";
 import { otherMachinesAgents, hereName, addMachineView, hhmm, forgetMachines, parseMachineAgent } from "./machines.mjs";
 import { incomingLinks, forgetSlot } from "./link.mjs";   // a Studio asking to link this machine: its confirm; Forget a linked one
 import { SIGNIN_CHANNEL, SIGNIN_KEY } from "./signin-banner.mjs";   // a sign-in anywhere reads the roster again
-import { networkList, netRowKeeper, noNetwork, pinsOf, kept, distinctNames, HERDR_LABEL, HERDR_TIP, HERDR_DESKTOP_TIP, HERDR_OPENED, HERDR_OPENED_SOME, HERDR_DOWN, herdrFailed } from "./index.mjs";
+import { networkList, netRowKeeper, noNetwork, pinsOf, kept, distinctNames, HERDR_LABEL, HERDR_RIG_LABEL, HERDR_RIG_ARIA, HERDR_TIP, HERDR_DESKTOP_TIP, HERDR_OPENED, HERDR_OPENED_SOME, HERDR_DOWN, herdrFailed } from "./index.mjs";
 import { reachState, shouldCheckQuietly, NOT_REACHABLE, notReachablePanel, ADDRESSES_LINE, BLOCKED, BLOCKED_PANEL, NOT_ALLOWED_PANEL, TRY_AGAIN, OPEN_TO_CHECK, OLDER_CORE } from "../../shell/reach.mjs";
 
 // ---- words ("Location", never Machines, workspace or server) --------------------------------------
@@ -785,7 +785,8 @@ function herdrButton(/** @type {any} */ ctx, /** @type {string | null} */ at, /*
     st.busy = false; if (signal.aborted) return;
     st.said = r?.ok ? (r.absent > 0 ? HERDR_OPENED_SOME(where) : HERDR_OPENED(where)) : r?.kind === "herdr_down" ? HERDR_DOWN(where) : herdrFailed(r?.why); redraw();
   };
-  return html`${st.said ? html`<span class="v2-dim v2a-desk-only" role="status">${st.said}</span>` : nothing}<button class="or-btn small v2a-desk-only" type="button" title=${HERDR_DESKTOP_TIP(where, rig)} ?disabled=${st.busy} aria-busy=${st.busy ? "true" : "false"} @click=${go}>${HERDR_LABEL} ↗</button>`;
+  // A rig's button says it's the whole rig: its space, nine to a tab, or that space in front if it's already open.
+  return html`${st.said ? html`<span class="v2-dim v2a-desk-only" role="status">${st.said}</span>` : nothing}<button class="or-btn small v2a-desk-only" type="button" title=${HERDR_DESKTOP_TIP(where, rig)} aria-label=${rig ? HERDR_RIG_ARIA(rig) : nothing} ?disabled=${st.busy} aria-busy=${st.busy ? "true" : "false"} @click=${go}>${rig ? HERDR_RIG_LABEL : HERDR_LABEL} ↗</button>`;
 }
 
 // ---- what each agent says: the latest read (this machine's agents only), on screen first, every SAY_MS while the page shows --------------
