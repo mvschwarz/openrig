@@ -14,7 +14,7 @@ export const IDLE_LEAD_NOTICE_TAG = "idle-lead-notice";
 export const IDLE_LEAD_NOTICE_ID_PREFIX = "qitem-idle-lead-";
 /** The seat a notice is about, so its next episode is read from its own notices. */
 export const IDLE_SEAT_TAG_PREFIX = "idle-seat:";
-/** Root's initial episode threshold: an unmeasured product default, configurable per job (`context.thresholdMinutes`). */
+/** The initial episode threshold: an unmeasured product default, configurable per job (`context.thresholdMinutes`). */
 export const DEFAULT_IDLE_THRESHOLD_MINUTES = 60;
 
 /** Quiet: nothing new to tell about any seat this pass. */
