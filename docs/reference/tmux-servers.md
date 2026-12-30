@@ -240,7 +240,7 @@ or removing its state when isolation or a deferred migration pins it. Ordinary
 an old advisory socket is not used to redirect it. That includes an inherited home
 whose daemon kept its seats' server at a restart inside another home's tmux session:
 run its `rig destroy --all` from the seats' own tmux server, or with `TMUX` set to it,
-since from inside the other home's session it would select that home's server. Cleanup
+since from inside the other home's session it would stop that home's seats with the same names. Cleanup
 kills only registered session names on the selected server.
 
 Dedicated selection requires POSIX tmux. On native Windows (not a supported platform;
