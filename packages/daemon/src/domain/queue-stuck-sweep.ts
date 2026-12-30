@@ -1858,6 +1858,14 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         seatSummary(dest),
         seatSummary(source),
         seatSummary(recAgent),
+        // The person fallback (personFor) a group with no live recovery seat is routed by: who, and whether this queue takes
+        // them. A group cached while the person couldn't be resolved is reconsidered once they can be.
+        (() => {
+          try {
+            const person = workflowHumanDestination(deps.resolvePerson);
+            return [person, deps.queueRepo.acceptsDestination(person)];
+          } catch (error) { return ["unresolved", error instanceof Error ? error.message : String(error)]; }
+        })(),
         seatSummary(opSeat),
       ]);
     }
