@@ -1,4 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type Database from "better-sqlite3";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
 import { createDb } from "../src/db/connection.js";
@@ -15,6 +18,7 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { NodeLauncher } from "../src/domain/node-launcher.js";
 import type { TmuxOptionDefaultsApplier } from "../src/domain/tmux-option-defaults.js";
 import type { TmuxAdapter, TmuxResult } from "../src/adapters/tmux.js";
+import { tmuxAttachCommand } from "../src/adapters/tmux-server.js";
 import type { PersistedEvent } from "../src/domain/types.js";
 import { createFullTestDb } from "./helpers/test-app.js";
 
@@ -418,6 +422,62 @@ describe("NodeLauncher", () => {
       .all();
     expect(events).toHaveLength(0);
     expect(killSpy).not.toHaveBeenCalled();
+  });
+
+  describe("a session of the seat's name already exists on the tmux server", () => {
+    // Every OpenRig home names a seat's session the same way, so tmux's own "duplicate session" can be another home's seat,
+    // this home's own from an earlier run, or anyone's. The OPENRIG_HOME in that session's own environment tells which.
+    let homes: string;
+    beforeEach(() => {
+      homes = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "launch-namesake-")));
+      fs.mkdirSync(path.join(homes, "a"));
+      fs.mkdirSync(path.join(homes, "b"));
+    });
+    afterEach(() => fs.rmSync(homes, { recursive: true, force: true }));
+    const launch = async (owner: () => string | undefined | Error) => {
+      const { rig } = seedRigWithNode();
+      const killSession = vi.fn(async () => ({ ok: true as const }));
+      const getSessionEnv = vi.fn(async () => { const value = owner(); if (value instanceof Error) throw value; return value; });
+      const tmux = { ...mockTmuxAdapter({ killSession, createSession: async () => ({ ok: false as const, code: "duplicate_session",
+        message: "Command failed: tmux source-file /x/staging.txt\nduplicate session: r01-dev1-impl\n" }) }), getSessionEnv } as unknown as TmuxAdapter;
+      const result = await createLauncher(tmux, { OPENRIG_HOME: path.join(homes, "b") }).launchNode(rig.id, "dev1-impl");
+      // The session's own environment is what's read, and whoever's it is, it's left as it is; nothing of this launch is recorded.
+      expect(getSessionEnv.mock.calls).toEqual([["r01-dev1-impl", "OPENRIG_HOME"]]);
+      expect(killSession).not.toHaveBeenCalled();
+      expect(sessionRegistry.getSessionsForRig(rig.id)).toHaveLength(0);
+      if (result.ok) throw new Error("the launch should have failed");
+      expect(result.code).toBe("duplicate_session");
+      return result.message;
+    };
+    const lookAndStop = `Look at it with \`${tmuxAttachCommand("r01-dev1-impl")}\`; if it isn't needed, stop it with `
+      + `\`tmux -S /tmp/tmux-${process.getuid!()}/default kill-session -t '=r01-dev1-impl:'\`, then try again.`;
+
+    it("another OpenRig home's: names that home and how to give this home its own tmux server", async () => {
+      expect(await launch(() => path.join(homes, "a"))).toBe(`tmux session "r01-dev1-impl" already exists on this daemon's tmux `
+        + `server, started by another OpenRig home (${path.join(homes, "a")}). Every home uses the same session names, so two homes on `
+        + "one tmux server can't both run this seat; the other home's session was left alone. Give this home its own tmux server: "
+        + "run `rig config set terminal.tmux_server isolated`, then restart this home's daemon (an OPENRIG_TMUX_SERVER set where the daemon starts wins over this setting: change it there instead).");
+    });
+
+    it("this home's own, from an earlier run its records no longer list: how to look at it and stop it", async () => {
+      // The same home spelled through a symlink is still this home.
+      if (process.platform !== "win32") fs.symlinkSync(path.join(homes, "b"), path.join(homes, "b-link"));
+      expect(await launch(() => path.join(homes, process.platform === "win32" ? "b" : "b-link"))).toBe(`tmux session "r01-dev1-impl" `
+        + "already exists on this daemon's tmux server. This OpenRig home started it, but no seat in its records is bound to it, so "
+        + `it's left from an earlier run (from before the home's database was reset, say). It was left running. ${lookAndStop}`);
+    });
+
+    it.each([
+      ["names no home", () => undefined],
+      ["names a home that isn't here (one since moved)", () => path.join(homes, "moved-away")],
+      ["names a relative home", () => "relative/home"],
+      ["can't be read", () => new Error("Cannot read the session's launch environment.")],
+    ] as Array<[string, () => string | undefined | Error]>)("one that %s: how to look at it, stop it, or keep this home apart", async (_why, owner) => {
+      expect(await launch(owner)).toBe("tmux session \"r01-dev1-impl\" already exists on this daemon's tmux server, and it doesn't "
+        + "name the OpenRig home that started it (you or another program may have made it, or an older OpenRig). It was left "
+        + `running. ${lookAndStop} To keep this home's seats apart from other sessions, give it its own tmux server: run `
+        + "`rig config set terminal.tmux_server isolated`, then restart this home's daemon (an OPENRIG_TMUX_SERVER set where the daemon starts wins over this setting: change it there instead).");
+    });
   });
 
   it("DB transaction fails after session+binding but before event -> rollback all, killSession attempted", async () => {

@@ -1,6 +1,8 @@
-// Enrolling in an account and connecting seats by name, through the daemon's real network routes, against an account
-// that answers the way the account's connector routes do: a one-time code for an installation key, then a participant
-// list that answers a bearer for each newly listed name and revokes a name dropped from it.
+// Enrolling in an account and connecting seats as themselves, through the daemon's real network routes, against an account
+// that answers the way the account's connector routes do in OpenRig 0.8.2: a one-time code for an installation key, then a
+// participant list where each seat is listed by its own name (`local`, pod-seat@rig) and, once it has one, its connection;
+// the account answers each entry by the key it was sent with: its address at this machine's id, its connection, a bearer
+// for a newly listed seat, and the network. A connection left out of the list is revoked there.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { Hono } from "hono";
@@ -9,9 +11,14 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { RigRepository } from "../src/domain/rig-repository.js";
+import { EventBus } from "../src/domain/event-bus.js";
+import { QueueRepository } from "../src/domain/queue-repository.js";
+import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
 import { readNetworkCredential, readPrivateToken } from "../src/domain/network/network-bindings.js";
-import { networkInstallationKeyFile, type AccountFetch } from "../src/domain/network/network-installations.js";
+import { NetworkBindingStore } from "../src/domain/network/network-bindings.js";
+import { NetworkInstallationStore, networkInstallationKeyFile, type AccountFetch } from "../src/domain/network/network-installations.js";
 import { networkRoutes } from "../src/routes/network.js";
+import { NETWORK_INSTRUCTIONS_TAG, networkInstructionsKey } from "../src/domain/network/network-instructions.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 /** Makes removing an existing path with this ending fail, the way a busy file does; and moving one, the way a read-only
@@ -34,6 +41,10 @@ vi.mock("node:fs", async (importOriginal) => {
 });
 
 const KEY = `oik1_cust_inst-1_${"k".repeat(43)}`;
+const NETWORK = { id: "net7f3a9c", handle: "acme", label: "Acme" };
+
+/** One entry of the participant list as OpenRig 0.8.2 sends it. */
+type Sent = { local?: string; connection?: string; previous?: string; held?: string };
 
 class FakeAccount {
   readonly codes = new Set(["ec1.good", "ec1.next"]);
@@ -46,10 +57,25 @@ class FakeAccount {
   readonly enrollNames: Array<string | undefined> = [];
   /** The `display_name` each enroll carried, or undefined when it carried none. */
   readonly enrollDisplayNames: Array<string | undefined> = [];
-  names = new Map<string, { gen: number; state: "connected" | "revoked" }>();
-  readonly elsewhere = new Set(["taken"]);
-  readonly puts: string[][] = [];
+  /** This installation's participants by connection: the address each is at, and whether it's still listed. */
+  connections = new Map<string, { local: string; address: string; gen: number; state: "connected" | "revoked" }>();
+  /** How many bearers each name has had, across connections. */
+  private gens = new Map<string, number>();
+  private minted = 0;
+  /** Addresses another machine on the network holds. */
+  readonly taken = new Set<string>();
+  readonly puts: Sent[][] = [];
   readonly leadLists: Array<string[] | undefined> = [];
+  /** Each list's runtimes, as it was sent (undefined when it carried none). */
+  readonly runtimeLists: Array<Record<string, string> | undefined> = [];
+  /** Each identities call that carried no participant list, as it was sent. */
+  readonly runtimeOnly: Array<Record<string, unknown>> = [];
+  /** An account that takes runtimes only with a participant list: a call without one is refused. */
+  needsParticipants = false;
+  /** Another answer to a call without a participant list (a refusal of those runtimes, say), as it comes. */
+  runtimesAnswer: { status: number; body: unknown } | null = null;
+  /** Another answer to a participant list, as it comes: an account on an earlier hub refusing this version's names, say. */
+  participantsAnswer: { status: number; body: unknown } | null = null;
   calls = 0;
   readonly inits: Array<{ redirect: string; signal: AbortSignal }> = [];
   /** Makes the next call fail the way fetch does on a redirect it won't follow. */
@@ -70,6 +96,12 @@ class FakeAccount {
   /** The owner removed this installation on the account page. */
   forget(): void { this.instance = null; }
 
+  /** The latest participant listed under this name, as the account holds it now. */
+  named(local: string): { connection: string; gen: number; state: "connected" | "revoked" } | undefined {
+    const found = [...this.connections].filter(([, p]) => p.local === local).at(-1);
+    return found && { connection: found[0], gen: found[1].gen, state: found[1].state };
+  }
+
   readonly fetch: AccountFetch = async (url, init) => {
     this.calls++;
     this.inits.push({ redirect: init.redirect, signal: init.signal });
@@ -77,7 +109,8 @@ class FakeAccount {
     if (this.redirectNext) { this.redirectNext = false; throw Object.assign(new TypeError("fetch failed"), { cause: new Error("unexpected redirect") }); }
     if (this.stallNext) { this.stallNext = false; await new Promise((_resolve, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true })); }
     const path = new URL(url).pathname;
-    const body = JSON.parse(init.body) as { code?: string; instance?: string; name?: string; display_name?: string; participants?: string[]; leads?: string[] };
+    const body = JSON.parse(init.body!) as { code?: string; instance?: string; host?: string; name?: string; display_name?: string; participants?: Sent[]; leads?: string[];
+      runtimes?: Record<string, string> };
     const reply = (status: number, json: unknown) => ({ status, json: async () => json });
     if (path === "/api/connector/enroll" && init.method === "POST") {
       if (this.used.has(body.code!)) return reply(409, { error: "code_not_current" });
@@ -88,29 +121,53 @@ class FakeAccount {
       this.instance = body.instance!;
       this.enrollments++;
       this.key = `${KEY}${this.enrollments}`;
-      this.names = new Map();
-      return reply(200, { installation: { id: `inst-${this.enrollments}`, name: "lab" }, key: this.key });
+      this.connections = new Map();
+      return reply(200, { installation: { id: `inst-${this.enrollments}`, name: "lab" }, key: this.key, network: NETWORK });
     }
     if (path === "/api/connector/identities" && init.method === "PUT") {
       if (init.headers.Authorization !== `Bearer ${this.key}` || body.instance !== this.instance) return reply(401, { error: "not_enrolled" });
       if (this.delayMs) await sleep(this.delayMs);
+      if (!("participants" in body)) {
+        // Runtimes on their own: an account that needs a participant list refuses it; one that takes them changes no membership.
+        this.runtimeOnly.push(body);
+        if (this.runtimesAnswer) return reply(this.runtimesAnswer.status, this.runtimesAnswer.body);
+        if (this.needsParticipants) return reply(400, { error: "bad_names" });
+        return reply(200, { runtimes: Object.keys(body.runtimes ?? {}).length });
+      }
+      if (this.participantsAnswer) return reply(this.participantsAnswer.status, this.participantsAnswer.body);
       const list = body.participants!;
-      expect(list.every(name => typeof name === "string")).toBe(true);
-      if (list.some((n) => this.elsewhere.has(n))) return reply(409, { error: "name_taken" });
+      // OpenRig 0.8.2 sends each seat by its own name, and its address's location as `host`: never a plain name.
+      expect(list.every((entry) => typeof entry === "object" && typeof entry.local === "string")).toBe(true);
+      expect(body.host).toBe(body.instance);
       if (this.dropFails > 0) { this.dropFails--; return reply(409, { error: "drop_failed" }); }
       this.puts.push(list);
       this.leadLists.push(body.leads);
-      for (const [name, entry] of this.names) if (!list.includes(name)) entry.state = "revoked";
-      const participants = list.map((name) => {
-        const entry = this.names.get(name);
-        if (entry?.state === "connected") return { name, state: "connected" };
-        const gen = (entry?.gen ?? 0) + 1;
-        this.names.set(name, { gen, state: "connected" });
-        return { name, state: "connected", bearer: `bear-${name}-${gen}` };
+      this.runtimeLists.push(body.runtimes);
+      const kept = new Set<string>();
+      const participants = list.map((entry) => {
+        const local = entry.local!;
+        const address = `${local}@${body.host}`;
+        if (this.taken.has(address)) return { local, refused: "address_taken", message: `${address} is already taken on this network`, holder: address };
+        // A seat sent by its connection moves to the name it's sent as now; one sent without, still listed under that
+        // name (an earlier answer was lost), is that same participant, with no new bearer.
+        const known = entry.connection ? this.connections.get(entry.connection)
+          : [...this.connections.values()].find((p) => p.local === local && p.state === "connected");
+        const connection = entry.connection ?? [...this.connections].find(([, p]) => p === known)?.[0];
+        if (known && known.state === "connected" && connection) {
+          known.local = local; known.address = address; kept.add(connection);
+          return { local, hubSeat: address, connection, state: "connected" };
+        }
+        const gen = (this.gens.get(local) ?? 0) + 1;
+        this.gens.set(local, gen);
+        const minted = `con_${++this.minted}`;
+        this.connections.set(minted, { local, address, gen, state: "connected" });
+        kept.add(minted);
+        return { local, hubSeat: address, connection: minted, state: "connected", bearer: `bear-${local.slice(0, local.indexOf("@"))}-${gen}` };
       });
+      for (const [connection, p] of this.connections) if (!kept.has(connection)) p.state = "revoked";
       if (this.downAfterPuts !== null && this.puts.length >= this.downAfterPuts) this.down = true;
       if (this.loseNext) { this.loseNext = false; throw new Error("socket hang up"); }
-      return reply(200, { participants, mcp: this.mcp, rig: "acct" });
+      return reply(200, { participants, mcp: this.mcp, network: NETWORK });
     }
     return reply(404, { error: "not_found" });
   };
@@ -131,14 +188,19 @@ beforeEach(() => {
   account = new FakeAccount();
   app = new Hono();
   app.use("*", async (c, next) => { c.set("rigRepo" as never, rigs as never); await next(); });
-  app.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => hostId, accountTimeoutMs: 1000, osDisplayName: async () => null }));
+  app.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => hostId, accountTimeoutMs: 1000, hostname: () => "lab-box-1",
+    osDisplayName: async () => null }));
 });
 afterEach(() => { failRemoval.suffix = null; failRename.suffixes = []; db.close(); rmSync(home, { recursive: true, force: true }); });
 
-function seat(session: string, rigName = "lab"): string {
+/** A seat as a rig spec makes one: its node `<pod>.<member>` in its pod, and its session `<pod>-<member>@<rig>` (or the
+ *  session given, for a seat that kept another name). */
+function seat(pod: string, member: string, rigName = "lab", session = `${pod}-${member}@${rigName}`): string {
   const rig = rigs.listRigs().find((r) => r.name === rigName) ?? rigs.createRig(rigName);
-  const node = rigs.addNode(rig.id, `n${++seq}`, { runtime: "claude-code" });
-  db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES (?, ?, ?, 'running')").run(`s${seq}`, node.id, session);
+  const podId = `pod-${rig.id}-${pod}`;
+  db.prepare("INSERT OR IGNORE INTO pods (id, rig_id, namespace, label) VALUES (?, ?, ?, ?)").run(podId, rig.id, pod, pod);
+  const node = rigs.addNode(rig.id, `${pod}.${member}`, { runtime: "claude-code", podId });
+  db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES (?, ?, ?, 'running')").run(`s${++seq}`, node.id, session);
   return node.id;
 }
 const post = async (path: string, body: unknown) => {
@@ -146,7 +208,8 @@ const post = async (path: string, body: unknown) => {
   return { status: res.status, data: await res.json() as Record<string, any> };
 };
 const enroll = () => post("/installations", { code: "ec1.good", site: "https://account.example" });
-const connect = (session: string, name: string) => post("/bindings", { session, participantName: name });
+/** A seat connects as itself: there's no other name to give. */
+const connect = (session: string) => post("/bindings", { session });
 const replace = () => post("/installations", { code: "ec1.next", site: "https://account.example", replace: true });
 const status = async () => (await (await app.request("/api/network/bindings")).json()) as {
   bindings: Array<{ id: string; state: string; accountRemoval: string | null; accountRemovedAt: string | null }>; installations: Array<{ installationId: string }> };
@@ -254,70 +317,113 @@ it("enrolling trades the code for a key kept privately; a used code is refused w
   expect(spent.data.message).toBe("The account refused the code (code_not_current). Get a new code from your account page.");
 });
 
-it("connecting by name lists it with the account and binds to the account's MCP front with its bearer; a second seat keeps the first listed", async () => {
-  seat("a@lab");
-  seat("b@lab");
+it("connecting lists the seat by its own name and binds to the account's MCP front with its bearer, as the address and connection the account answered; a second seat keeps the first listed by its connection", async () => {
+  seat("dev", "a");
+  seat("dev", "b");
   const enrolled = await enroll();
-  const alpha = await connect("a@lab", "alpha");
-  expect(alpha).toMatchObject({ status: 201, data: { localSession: "a@lab", hubUrl: "https://account.example/mcp", hubSeat: "alpha@acct",
-    installationId: enrolled.data.id, participantName: "alpha", state: "active" } });
-  expect(readNetworkCredential(home, alpha.data.id)).toBe("bear-alpha-1");
-  const beta = await connect("b@lab", "beta");
+  const alpha = await connect("dev-a@lab");
+  expect(alpha).toMatchObject({ status: 201, data: { localSession: "dev-a@lab", hubUrl: "https://account.example/mcp", hubSeat: "dev-a@lab@host-a",
+    connectionId: "con_1", networkId: "net7f3a9c", installationId: enrolled.data.id, participantName: "dev-a@lab", state: "active" } });
+  expect(readNetworkCredential(home, alpha.data.id)).toBe("bear-dev-a-1");
+  const beta = await connect("dev-b@lab");
   expect(beta.status).toBe(201);
-  expect(account.puts.at(-1)).toEqual(["alpha", "beta"]);
-  expect(readNetworkCredential(home, beta.data.id)).toBe("bear-beta-1");
-  expect(account.names.get("alpha")).toEqual({ gen: 1, state: "connected" });
+  expect(account.puts.at(-1)).toEqual([{ local: "dev-a@lab", connection: "con_1" }, { local: "dev-b@lab" }]);
+  expect(readNetworkCredential(home, beta.data.id)).toBe("bear-dev-b-1");
+  expect(account.named("dev-a@lab")).toEqual({ connection: "con_1", gen: 1, state: "connected" });
 });
 
-it("a lost answer to the participant list is recovered on the next connect: the name is dropped and listed again for a fresh bearer", async () => {
-  seat("a@lab");
+it("a lost answer to the participant list is recovered on the next connect: the seat is dropped and listed again for a fresh bearer", async () => {
+  seat("dev", "a");
   await enroll();
   account.loseNext = true;
-  expect(await connect("a@lab", "alpha")).toMatchObject({ status: 503, data: { error: "account_unavailable" } });
-  expect(account.names.get("alpha")).toEqual({ gen: 1, state: "connected" });
-  const again = await connect("a@lab", "alpha");
+  expect(await connect("dev-a@lab")).toMatchObject({ status: 503, data: { error: "account_unavailable" } });
+  expect(account.named("dev-a@lab")).toEqual({ connection: "con_1", gen: 1, state: "connected" });
+  const again = await connect("dev-a@lab");
   expect(again.status).toBe(201);
-  expect(account.puts.slice(-2)).toEqual([[], ["alpha"]]);
-  expect(readNetworkCredential(home, again.data.id)).toBe("bear-alpha-2");
+  expect(account.puts.slice(-2)).toEqual([[], [{ local: "dev-a@lab" }]]);
+  expect(readNetworkCredential(home, again.data.id)).toBe("bear-dev-a-2");
+  expect(again.data.connectionId).toBe("con_2");
+});
+
+// An account whose hub doesn't take this version's names refuses the participant list as names (bad_names), though every
+// name in it keeps the network's rule. The words keep the account's own, say the hub may not be updated yet (never that it
+// isn't), and say what's kept: the enrollment stays and the seat isn't connected. Red before: only the account's words,
+// which blamed a valid name. Once the hub takes the list, the same connect works as it always has.
+it("a names refusal of a seat that keeps the rule says the hub may not be updated yet, keeps the enrollment and connects nothing", async () => {
+  seat("web", "probe");
+  const enrolled = await enroll();
+  account.participantsAnswer = { status: 400, body: { error: "bad_names", message: "Names are lowercase letters, digits and inner dashes." } };
+  const refused = await connect("web-probe@lab");
+  expect(refused).toMatchObject({ status: 400, data: { error: "bad_names" } });
+  expect(refused.data.message).toBe(`The account refused web-probe@lab: "Names are lowercase letters, digits and inner dashes." `
+    + "web-probe@lab keeps OpenRig's network name rule, as does every name sent with it, so the account's network hub may not be updated "
+    + `for this version of OpenRig yet. web-probe@lab isn't connected, and this machine's enrollment (${enrolled.data.id}) is kept. If `
+    + "that's the cause, connect again once the hub is updated.");
+  const after = await status();
+  expect(after.bindings).toEqual([]);
+  expect(after.installations).toMatchObject([{ installationId: "inst-1" }]);
+  account.participantsAnswer = null;
+  expect(await connect("web-probe@lab")).toMatchObject({ status: 201,
+    data: { participantName: "web-probe@lab", hubSeat: "web-probe@lab@host-a", installationId: enrolled.data.id, state: "active" } });
+});
+
+// A name that breaks the network's rule is still refused here first, in the rule's words, and the account isn't asked; any
+// other refusal of the list keeps the account's own words, with no guess about the hub.
+it("a seat that breaks the rule is refused here before the account is asked; another 400 from the account keeps its own words", async () => {
+  seat("dev", "research-helper");
+  seat("dev", "a");
+  await enroll();
+  const calls = account.calls;
+  const broken = await connect("dev-research-helper@lab");
+  expect(broken).toMatchObject({ status: 400, data: { error: "seat_name_not_allowed" } });
+  expect(broken.data.message).toContain("dev-research-helper@lab can't join the network: its member 'research-helper' has a dash.");
+  expect(account.calls).toBe(calls);
+  account.participantsAnswer = { status: 400, body: { error: "bad_request", message: "The participant list is malformed." } };
+  expect(await connect("dev-a@lab")).toMatchObject({ status: 400, data: { error: "bad_request", message: "The participant list is malformed." } });
 });
 
 it("one deadline covers all of a command's account calls: a connect that needs three lists runs out of time instead of waiting for each", async () => {
-  seat("a@lab");
+  seat("dev", "a");
   await enroll();
   account.loseNext = true;
-  await connect("a@lab", "alpha");
+  await connect("dev-a@lab");
   // Each list now takes 600 ms against this daemon's 1 s deadline, and recovering the lost answer needs three.
   account.delayMs = 600;
-  const late = await connect("a@lab", "alpha");
+  const late = await connect("dev-a@lab");
   expect(late).toMatchObject({ status: 503, data: { error: "account_unavailable" } });
   expect(late.data.message).toContain("this command's time with the account ran out");
   expect(account.puts.at(-1)).toEqual([]);
 });
 
-it("a name another connection holds is refused, and a seat that can't be connected sends nothing to the account", async () => {
-  seat("a@lab");
+it("an address another machine on the network holds is refused for that seat in the network's words, and a seat that can't be connected sends nothing to the account", async () => {
+  seat("dev", "a");
+  seat("dev", "research-helper");
   await enroll();
-  expect(await connect("a@lab", "taken")).toMatchObject({ status: 409, data: { error: "name_taken" } });
+  account.taken.add("dev-a@lab@host-a");
+  const taken = await connect("dev-a@lab");
+  expect(taken).toMatchObject({ status: 409, data: { error: "address_taken" } });
+  expect(taken.data.message).toBe("The network refused dev-a@lab: dev-a@lab@host-a is already taken on this network. Another machine on this network has this machine's id (host-a), so their seats would share addresses. No binding was made.");
   const calls = account.calls;
-  expect(await connect("nobody@lab", "alpha")).toMatchObject({ status: 404, data: { error: "seat_not_found" } });
-  expect(await connect("a@lab", "Not A Name")).toMatchObject({ status: 400, data: { error: "invalid_name" } });
+  expect(await connect("nobody@lab")).toMatchObject({ status: 404, data: { error: "seat_not_found" } });
+  expect(await connect("dev-research-helper@lab")).toMatchObject({ status: 400, data: { error: "seat_name_not_allowed" } });
+  expect(await post("/bindings", { session: "dev-a@lab", participantName: "alpha" })).toMatchObject({ status: 400, data: { error: "name_not_chosen" } });
   expect(account.calls).toBe(calls);
   const listed = await (await app.request("/api/network/bindings")).json() as { bindings: unknown[] };
   expect(listed.bindings).toHaveLength(0);
 });
 
-it("disconnect drops the name at the account; when the account can't be reached the binding still ends, and the retry it names drops it", async () => {
-  seat("a@lab");
-  seat("b@lab");
+it("disconnect drops the seat at the account; when the account can't be reached the binding still ends, and the retry it names drops it", async () => {
+  seat("dev", "a");
+  seat("dev", "b");
   await enroll();
-  const alpha = await connect("a@lab", "alpha");
-  await connect("b@lab", "beta");
+  const alpha = await connect("dev-a@lab");
+  await connect("dev-b@lab");
   account.down = true;
-  const failed = await post("/bindings/a@lab/disconnect", {});
+  const failed = await post("/bindings/dev-a@lab/disconnect", {});
   expect(failed).toMatchObject({ status: 502, data: { error: "account_update_unconfirmed" } });
-  expect(failed.data.message).toContain("couldn't confirm that the account dropped alpha");
+  expect(failed.data.message).toContain("couldn't confirm that the account dropped dev-a@lab");
   expect(failed.data.message).toContain(`Run \`rig network disconnect ${alpha.data.id}\` again.`);
-  expect(account.names.get("alpha")!.state).toBe("connected");
+  expect(account.named("dev-a@lab")!.state).toBe("connected");
   // Status keeps saying it's unconfirmed until an answered list shows otherwise.
   const status = await (await app.request("/api/network/bindings")).json() as { bindings: Array<{ id: string; accountRemoval: string | null }> };
   expect(status.bindings.find((b) => b.id === alpha.data.id)!.accountRemoval).toBe("unconfirmed");
@@ -325,70 +431,70 @@ it("disconnect drops the name at the account; when the account can't be reached 
   const ended = await post(`/bindings/${alpha.data.id}/disconnect`, {});
   expect(ended).toMatchObject({ status: 200, data: { state: "disconnected", accountRemoval: "confirmed" } });
   expect(ended.data.accountRemovedAt).not.toBeNull();
-  expect(account.puts.at(-1)).toEqual(["beta"]);
-  expect(account.names.get("alpha")!.state).toBe("revoked");
-  expect(account.names.get("beta")!.state).toBe("connected");
+  expect(account.puts.at(-1)).toEqual([{ local: "dev-b@lab", connection: "con_2" }]);
+  expect(account.named("dev-a@lab")!.state).toBe("revoked");
+  expect(account.named("dev-b@lab")!.state).toBe("connected");
 });
 
-it("a bind that fails here after the account listed the name has the account drop it again", async () => {
-  seat("a@lab");
+it("a bind that fails here after the account listed the seat has the account drop it again", async () => {
+  seat("dev", "a");
   await enroll();
   // The account answers a plain-http front, which this binding has no --allow-http choice for.
   account.mcp = "http://account.example/mcp";
-  expect(await connect("a@lab", "alpha")).toMatchObject({ status: 400, data: { error: "http_not_allowed" } });
-  expect(account.puts).toEqual([["alpha"], []]);
-  expect(account.names.get("alpha")!.state).toBe("revoked");
+  expect(await connect("dev-a@lab")).toMatchObject({ status: 400, data: { error: "http_not_allowed" } });
+  expect(account.puts).toEqual([[{ local: "dev-a@lab" }], []]);
+  expect(account.named("dev-a@lab")!.state).toBe("revoked");
 });
 
-it("a participant list the account couldn't apply is retried once, and a second failure says to try again, not that the name is taken", async () => {
-  seat("a@lab");
-  seat("b@lab");
+it("a participant list the account couldn't apply is retried once, and a second failure says to try again, not that the seat is refused", async () => {
+  seat("dev", "a");
+  seat("dev", "b");
   await enroll();
   account.dropFails = 1;
-  expect((await connect("a@lab", "alpha")).status).toBe(201);
-  expect(account.names.get("alpha")).toEqual({ gen: 1, state: "connected" });
+  expect((await connect("dev-a@lab")).status).toBe(201);
+  expect(account.named("dev-a@lab")).toEqual({ connection: "con_1", gen: 1, state: "connected" });
   account.dropFails = 2;
-  expect(await connect("b@lab", "beta")).toMatchObject({ status: 503, data: { error: "account_busy" } });
+  expect(await connect("dev-b@lab")).toMatchObject({ status: 503, data: { error: "account_busy" } });
   const listed = await (await app.request("/api/network/bindings")).json() as { bindings: Array<{ localSession: string }> };
-  expect(listed.bindings.map((b) => b.localSession)).toEqual(["a@lab"]);
+  expect(listed.bindings.map((b) => b.localSession)).toEqual(["dev-a@lab"]);
 });
 
 it("the installation key goes only to the enrolled site: a redirect isn't followed with it, and a stalled call ends", async () => {
-  seat("a@lab");
+  seat("dev", "a");
   account.redirectNext = true;
   expect(await enroll()).toMatchObject({ status: 502, data: { error: "account_redirected" } });
   expect(account.inits.every((i) => i.redirect === "error" && i.signal instanceof AbortSignal)).toBe(true);
   expect(account.used.size).toBe(0);
   await enroll();
   account.stallNext = true;
-  const stalled = await connect("a@lab", "alpha");
+  const stalled = await connect("dev-a@lab");
   expect(stalled).toMatchObject({ status: 503, data: { error: "account_unavailable" } });
   expect(account.inits.every((i) => i.redirect === "error")).toBe(true);
 });
 
-it("concurrent account writes keep every active name: two connects started together, and a disconnect racing a connect", async () => {
-  seat("a@lab"); seat("b@lab"); seat("c@lab");
+it("concurrent account writes keep every active seat: two connects started together, and a disconnect racing a connect", async () => {
+  seat("dev", "a"); seat("dev", "b"); seat("dev", "c");
   await enroll();
   account.delayMs = 20;
-  const [alpha, beta] = await Promise.all([connect("a@lab", "alpha"), connect("b@lab", "beta")]);
+  const [alpha, beta] = await Promise.all([connect("dev-a@lab"), connect("dev-b@lab")]);
   expect([alpha.status, beta.status]).toEqual([201, 201]);
-  expect(account.names.get("alpha")!.state).toBe("connected");
-  expect(account.names.get("beta")!.state).toBe("connected");
-  const [dropped, gamma] = await Promise.all([post(`/bindings/${alpha.data.id}/disconnect`, {}), connect("c@lab", "gamma")]);
+  expect(account.named("dev-a@lab")!.state).toBe("connected");
+  expect(account.named("dev-b@lab")!.state).toBe("connected");
+  const [dropped, gamma] = await Promise.all([post(`/bindings/${alpha.data.id}/disconnect`, {}), connect("dev-c@lab")]);
   expect(dropped).toMatchObject({ status: 200, data: { accountRemoval: "confirmed" } });
   expect(gamma.status).toBe(201);
-  expect(account.names.get("alpha")!.state).toBe("revoked");
-  expect(account.names.get("beta")!.state).toBe("connected");
-  expect(account.names.get("gamma")!.state).toBe("connected");
-  expect(readNetworkCredential(home, gamma.data.id)).toBe(`bear-gamma-1`);
+  expect(account.named("dev-a@lab")!.state).toBe("revoked");
+  expect(account.named("dev-b@lab")!.state).toBe("connected");
+  expect(account.named("dev-c@lab")!.state).toBe("connected");
+  expect(readNetworkCredential(home, gamma.data.id)).toBe("bear-dev-c-1");
 });
 
 it("enroll --replace repairs an installation the account forgot: the old key works until the new code is accepted, and old bindings are ended and named", async () => {
-  seat("a@lab"); seat("b@lab");
+  seat("dev", "a"); seat("dev", "b");
   const first = await enroll();
-  const alpha = await connect("a@lab", "alpha");
+  const alpha = await connect("dev-a@lab");
   account.forget();
-  const refused = await connect("b@lab", "beta");
+  const refused = await connect("dev-b@lab");
   expect(refused).toMatchObject({ status: 401, data: { error: "not_enrolled" } });
   expect(refused.data.message).toContain("rig network enroll <code> --site https://account.example/ --replace");
   // A plain enroll never replaces: its code goes to the account, which refuses this spent one.
@@ -402,28 +508,28 @@ it("enroll --replace repairs an installation the account forgot: the old key wor
 
   const replaced = await post("/installations", { code: "ec1.next", site: "https://account.example", replace: true });
   expect(replaced).toMatchObject({ status: 201, data: { id: first.data.id, installationId: "inst-2",
-    replaced: { endedBindings: [{ id: alpha.data.id, localSession: "a@lab", participantName: "alpha" }] } } });
+    replaced: { endedBindings: [{ id: alpha.data.id, localSession: "dev-a@lab", participantName: "dev-a@lab" }] } } });
   expect(readPrivateToken(keyFile, () => "missing")).toBe(account.key);
   const status = await (await app.request("/api/network/bindings")).json() as { bindings: Array<{ id: string; state: string; accountRemoval: string | null }> };
   expect(status.bindings.find((b) => b.id === alpha.data.id)).toMatchObject({ state: "disconnected", accountRemoval: "old-installation" });
-  expect((await connect("b@lab", "beta")).status).toBe(201);
+  expect((await connect("dev-b@lab")).status).toBe(201);
 });
 
 it("a lost installation key is repaired the same way, and a failed replace keeps the old enrollment working", async () => {
-  seat("a@lab"); seat("b@lab");
+  seat("dev", "a"); seat("dev", "b");
   const first = await enroll();
-  await connect("a@lab", "alpha");
+  await connect("dev-a@lab");
   // A refused replace leaves the old key in use.
   expect(await post("/installations", { code: "ec1.spent", site: "https://account.example", replace: true })).toMatchObject({ status: 400 });
-  expect((await connect("b@lab", "beta")).status).toBe(201);
+  expect((await connect("dev-b@lab")).status).toBe(201);
 
   rmSync(join(networkInstallationKeyFile(home, first.data.id), ".."), { recursive: true });
-  seat("c@lab");
-  const missing = await connect("c@lab", "gamma");
+  seat("dev", "c");
+  const missing = await connect("dev-c@lab");
   expect(missing).toMatchObject({ status: 404, data: { error: "credential_missing" } });
   expect(missing.data.message).toContain("--replace");
   expect((await post("/installations", { code: "ec1.next", site: "https://account.example", replace: true })).status).toBe(201);
-  expect((await connect("c@lab", "gamma")).status).toBe(201);
+  expect((await connect("dev-c@lab")).status).toBe(201);
 });
 
 it("a replace that fails here after the account accepted the new code puts the old key back", async () => {
@@ -442,49 +548,49 @@ it("a replace that fails here after the account accepted the new code puts the o
 });
 
 it("an unresolved host id reads as try again, not enroll again, and sends nothing", async () => {
-  seat("a@lab");
+  seat("dev", "a");
   await enroll();
   hostId = null;
   const calls = account.calls;
-  expect(await connect("a@lab", "alpha")).toMatchObject({ status: 503, data: { error: "instance_unknown" } });
+  expect(await connect("dev-a@lab")).toMatchObject({ status: 503, data: { error: "instance_unknown" } });
   expect(account.calls).toBe(calls);
 });
 
-it("a failed bind whose drop at the account also fails says the account may still list the name", async () => {
-  seat("a@lab");
+it("a failed bind whose drop at the account also fails says the account may still list the seat", async () => {
+  seat("dev", "a");
   await enroll();
   account.mcp = "http://account.example/mcp";
   account.downAfterPuts = 1;
-  const refused = await connect("a@lab", "alpha");
+  const refused = await connect("dev-a@lab");
   expect(refused).toMatchObject({ status: 400, data: { error: "http_not_allowed" } });
-  expect(refused.data.message).toContain("OpenRig couldn't confirm the account dropped alpha again");
-  expect(account.names.get("alpha")!.state).toBe("connected");
+  expect(refused.data.message).toContain("OpenRig couldn't confirm the account dropped dev-a@lab again");
+  expect(account.named("dev-a@lab")!.state).toBe("connected");
 });
 
-it("an unconfirmed removal is confirmed by a later answered list that no longer has the name", async () => {
-  seat("a@lab"); seat("b@lab");
+it("an unconfirmed removal is confirmed by a later answered list that no longer has its connection", async () => {
+  seat("dev", "a"); seat("dev", "b");
   await enroll();
-  const alpha = await connect("a@lab", "alpha");
+  const alpha = await connect("dev-a@lab");
   account.down = true;
   expect((await post(`/bindings/${alpha.data.id}/disconnect`, {})).data.error).toBe("account_update_unconfirmed");
   account.down = false;
-  expect((await connect("b@lab", "beta")).status).toBe(201);
+  expect((await connect("dev-b@lab")).status).toBe(201);
   const status = await (await app.request("/api/network/bindings")).json() as { bindings: Array<{ id: string; accountRemoval: string | null }> };
   expect(status.bindings.find((b) => b.id === alpha.data.id)!.accountRemoval).toBe("confirmed");
 });
 
-it("a name-only connect without an enrollment says how to enroll", async () => {
-  seat("a@lab");
-  const refused = await connect("a@lab", "alpha");
+it("a connect without an enrollment says how to enroll", async () => {
+  seat("dev", "a");
+  const refused = await connect("dev-a@lab");
   expect(refused).toMatchObject({ status: 404, data: { error: "not_enrolled" } });
   expect(refused.data.message).toContain("rig network enroll <code> --site <site>");
   expect(account.calls).toBe(0);
 });
 
 it("an unconfirmed drop from before a replace stays with the old installation: the new installation's lists never confirm it", async () => {
-  seat("a@lab"); seat("b@lab");
+  seat("dev", "a"); seat("dev", "b");
   await enroll();
-  const alpha = await connect("a@lab", "alpha");
+  const alpha = await connect("dev-a@lab");
   account.down = true;
   expect(await post(`/bindings/${alpha.data.id}/disconnect`, {})).toMatchObject({ status: 502, data: { error: "account_update_unconfirmed" } });
   account.down = false;
@@ -492,9 +598,9 @@ it("an unconfirmed drop from before a replace stays with the old installation: t
   const alphaNow = async () => (await status()).bindings.find((b) => b.id === alpha.data.id);
   expect(await alphaNow()).toMatchObject({ accountRemoval: "old-installation", accountRemovedAt: null });
 
-  // The new installation's list doesn't have alpha, which was never listed there.
-  expect((await connect("b@lab", "beta")).status).toBe(201);
-  expect(account.puts.at(-1)).toEqual(["beta"]);
+  // The new installation's list doesn't have dev-a@lab, which was never listed there.
+  expect((await connect("dev-b@lab")).status).toBe(201);
+  expect(account.puts.at(-1)).toEqual([{ local: "dev-b@lab" }]);
   expect(await alphaNow()).toMatchObject({ accountRemoval: "old-installation", accountRemovedAt: null });
   // Disconnecting it again sends nothing this key could use and claims no drop.
   const puts = account.puts.length;
@@ -502,27 +608,27 @@ it("an unconfirmed drop from before a replace stays with the old installation: t
   expect(account.puts.length).toBe(puts);
 });
 
-it("a plain local failure to save the binding, with the account's drop failing too, still says the account may list the name", async () => {
-  seat("a@lab");
+it("a plain local failure to save the binding, with the account's drop failing too, still says the account may list the seat", async () => {
+  seat("dev", "a");
   await enroll();
   db.exec("CREATE TRIGGER fail_bind BEFORE INSERT ON network_bindings BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END");
   account.downAfterPuts = 1;
-  const failed = await connect("a@lab", "alpha");
+  const failed = await connect("dev-a@lab");
   expect(failed).toMatchObject({ status: 500, data: { error: "binding_write_failed" } });
   expect(failed.data.message).toContain("disk I/O error");
-  expect(failed.data.message).toContain("couldn't confirm the account dropped alpha again");
-  expect(JSON.stringify(failed.data)).not.toContain("bear-alpha");
-  expect(account.names.get("alpha")!.state).toBe("connected");
+  expect(failed.data.message).toContain("couldn't confirm the account dropped dev-a@lab again");
+  expect(JSON.stringify(failed.data)).not.toContain("bear-dev-a");
+  expect(account.named("dev-a@lab")!.state).toBe("connected");
 });
 
 it("a replace whose wait for the installation's turn uses up its deadline sends no code and changes nothing", async () => {
-  seat("a@lab");
+  seat("dev", "a");
   const first = await enroll();
   const keyFile = networkInstallationKeyFile(home, first.data.id);
   const oldKey = readPrivateToken(keyFile, () => "missing");
   // A list that overruns holds the installation's turn past the replace's 1 s deadline.
   account.delayMs = 1800;
-  const slow = connect("a@lab", "alpha");
+  const slow = connect("dev-a@lab");
   await sleep(50);
   const late = await replace();
   expect(late).toMatchObject({ status: 503, data: { error: "account_unavailable" } });
@@ -533,7 +639,7 @@ it("a replace whose wait for the installation's turn uses up its deadline sends 
 });
 
 it("a replace that fails here with only the key file missing leaves no key behind, as before it, and says what the account now has", async () => {
-  seat("a@lab");
+  seat("dev", "a");
   const first = await enroll();
   const keyFile = networkInstallationKeyFile(home, first.data.id);
   rmSync(keyFile);
@@ -545,13 +651,13 @@ it("a replace that fails here with only the key file missing leaves no key behin
   expect(readdirSync(dirname(keyFile))).toEqual([]);
   expect((await status()).installations.map((i) => i.installationId)).toEqual(["inst-1"]);
   db.exec("DROP TRIGGER fail_replace");
-  expect(await connect("a@lab", "alpha")).toMatchObject({ status: 404, data: { error: "credential_missing" } });
+  expect(await connect("dev-a@lab")).toMatchObject({ status: 404, data: { error: "credential_missing" } });
 });
 
 it("a replace whose old binding can't be ended changes nothing here: the switch and the bindings' end commit together", async () => {
-  seat("a@lab");
+  seat("dev", "a");
   const first = await enroll();
-  const alpha = await connect("a@lab", "alpha");
+  const alpha = await connect("dev-a@lab");
   const keyFile = networkInstallationKeyFile(home, first.data.id);
   const oldKey = readPrivateToken(keyFile, () => "missing");
   db.exec("CREATE TRIGGER fail_end BEFORE UPDATE OF state ON network_bindings BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END");
@@ -564,9 +670,9 @@ it("a replace whose old binding can't be ended changes nothing here: the switch 
 });
 
 it("a failed replace whose old key can't be put back names where each key is, not that nothing changed", async () => {
-  seat("a@lab");
+  seat("dev", "a");
   const first = await enroll();
-  const alpha = await connect("a@lab", "alpha");
+  const alpha = await connect("dev-a@lab");
   const keyFile = networkInstallationKeyFile(home, first.data.id);
   const oldKey = readPrivateToken(keyFile, () => "missing");
   db.exec("CREATE TRIGGER fail_end BEFORE UPDATE OF state ON network_bindings BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END");
@@ -588,9 +694,9 @@ it("a failed replace whose old key can't be put back names where each key is, no
 });
 
 it("a failed replace keeps its labelled error when the put-back and the staged key's removal both fail", async () => {
-  seat("a@lab");
+  seat("dev", "a");
   const first = await enroll();
-  const alpha = await connect("a@lab", "alpha");
+  const alpha = await connect("dev-a@lab");
   const keyFile = networkInstallationKeyFile(home, first.data.id);
   const oldKey = readPrivateToken(keyFile, () => "missing");
   // The staged key can't take key.json's place, the earlier key can't come back, and the staged key can't be removed.
@@ -613,7 +719,7 @@ it("a failed replace keeps its labelled error when the put-back and the staged k
 });
 
 it("a failed replace with no earlier key whose new key can't be removed says to delete it, and where the new key is", async () => {
-  seat("a@lab");
+  seat("dev", "a");
   const first = await enroll();
   const keyFile = networkInstallationKeyFile(home, first.data.id);
   rmSync(keyFile);
@@ -632,13 +738,13 @@ it("a failed replace with no earlier key whose new key can't be removed says to 
 });
 
 it("a replace whose old key's backup can't be removed after the switch still ends the old bindings, and reports the cleanup", async () => {
-  seat("a@lab");
+  seat("dev", "a");
   const first = await enroll();
-  const alpha = await connect("a@lab", "alpha");
+  const alpha = await connect("dev-a@lab");
   failRemoval.suffix = "key.json.prev";
   const replaced = await replace();
   failRemoval.suffix = null;
-  expect(replaced).toMatchObject({ status: 201, data: { installationId: "inst-2", replaced: { endedBindings: [{ id: alpha.data.id, participantName: "alpha" }] } } });
+  expect(replaced).toMatchObject({ status: 201, data: { installationId: "inst-2", replaced: { endedBindings: [{ id: alpha.data.id, participantName: "dev-a@lab" }] } } });
   // This account doesn't offer ending an installation, so the old one's names stay listed there: said first, with the remedy.
   expect(replaced.data.replaced.oldAccount).toBe("unconfirmed");
   expect(replaced.data.replaced.problems).toEqual([
@@ -650,42 +756,326 @@ it("a replace whose old key's backup can't be removed after the switch still end
 });
 
 
-it("exports only topology-declared lead names, keeps string participants, and drops disconnected declarations", async () => {
-  const lead = seat("entry@lab"), worker = seat("worker@lab"), ordinary = seat("lead-looking-name@lab");
-  const otherLead = seat("entry@other", "other"), otherWorker = seat("worker@other", "other");
+it("exports only topology-declared leads, by their own names, and drops disconnected declarations", async () => {
+  const lead = seat("dev", "entry"), worker = seat("dev", "worker"), ordinary = seat("lead", "looking");
+  const otherLead = seat("dev", "entry", "other"), otherWorker = seat("dev", "worker", "other");
   const lab = rigs.listRigs().find(rig => rig.name === "lab")!;
   const other = rigs.listRigs().find(rig => rig.name === "other")!;
   await enroll();
-  await connect("lead-looking-name@lab", "named-lead");
-  expect(account.leadLists.at(-1)).toBeUndefined();
+  await connect("lead-looking@lab");
+  // Every list names its leads, none when no seat is a rig's declared lead.
+  expect(account.leadLists.at(-1)).toEqual([]);
   rigs.addEdge(lab.id, lead, worker, "delegates_to");
-  const first = await connect("entry@lab", "alpha");
+  const first = await connect("dev-entry@lab");
   expect(first.status).toBe(201);
-  expect(account.leadLists.at(-1)).toEqual(["alpha"]);
+  expect(account.leadLists.at(-1)).toEqual(["dev-entry@lab"]);
   rigs.addEdge(other.id, otherLead, otherWorker, "delegates_to");
-  const beta = await connect("entry@other", "beta");
-  expect(account.leadLists.at(-1)).toEqual(["alpha", "beta"]);
+  const beta = await connect("dev-entry@other");
+  expect(account.leadLists.at(-1)).toEqual(["dev-entry@lab", "dev-entry@other"]);
   // Two delegation roots in lab mean no single representative in that rig; the other rig's declaration remains.
   rigs.addEdge(lab.id, ordinary, worker, "delegates_to");
-  await connect("worker@lab", "worker");
-  expect(account.leadLists.at(-1)).toEqual(["beta"]);
+  await connect("dev-worker@lab");
+  expect(account.leadLists.at(-1)).toEqual(["dev-entry@other"]);
   await post(`/bindings/${beta.data.id}/disconnect`, {});
-  expect(account.leadLists.at(-1)).toBeUndefined();
-  expect(account.puts.at(-1)).not.toContain("beta");
+  expect(account.leadLists.at(-1)).toEqual([]);
+  expect(account.puts.at(-1)!.map((entry) => entry.local)).not.toContain("dev-entry@other");
 });
 
-it("exports a declared lead connected by its derived address rather than its physical session name", async () => {
-  const lead = seat("staged-lead@lab"), worker = seat("worker@lab");
-  const lab = rigs.listRigs().find(rig => rig.name === "lab")!;
-  rigs.addEdge(lab.id, lead, worker, "delegates_to");
-  db.prepare("INSERT INTO bindings (id, node_id, tmux_session, attachment_type) VALUES (?, ?, ?, 'tmux')")
-    .run("lead-binding", lead, "staged-lead@lab");
-  const node = db.prepare("SELECT logical_id FROM nodes WHERE id = ?").get(lead) as { logical_id: string };
-  const address = `${node.logical_id.replaceAll(".", "-")}@lab`;
+it("a seat that kept a session name other than its own pod-seat@rig can't join, whichever address it's named by: it's refused in words and nothing is sent", async () => {
+  // An adopted seat keeps its terminal's name, while its records say it's dev-lead@lab.
+  const lead = seat("dev", "lead", "lab", "staged-lead@lab");
+  db.prepare("INSERT INTO bindings (id, node_id, tmux_session, attachment_type) VALUES (?, ?, ?, 'tmux')").run("lead-binding", lead, "staged-lead@lab");
   await enroll();
-  expect((await connect(address, "alpha")).status).toBe(201);
-  expect(account.leadLists.at(-1)).toEqual(["alpha"]);
-  // Later syncs read the existing binding, whose localSession still holds the typed derived address.
-  expect((await connect("worker@lab", "worker")).status).toBe(201);
-  expect(account.leadLists.at(-1)).toEqual(["alpha"]);
+  const calls = account.calls;
+  // Red before: the rule said pod-member@rig.
+  const words = "staged-lead@lab can't join the network: its session name 'staged-lead@lab' isn't 'dev-lead@lab', the name its records give it. A seat's name on a network is pod-seat@rig with exactly one dash: its pod and its member are each lowercase letters and digits only (a-z, 0-9), and its rig is letters, digits, dashes and underscores, at most 128 characters in all.";
+  for (const session of ["staged-lead@lab", "dev-lead@lab"]) {
+    expect(await connect(session)).toEqual({ status: 400, data: { error: "seat_name_not_allowed", message: words } });
+  }
+  expect(account.calls).toBe(calls);
+  expect((await status()).bindings).toHaveLength(0);
+});
+
+it("a binding the account's answer ends here tells its open requests, through the routes' own store, so they don't wait silently", async () => {
+  // The daemon's routes with its queue, as the daemon serves them.
+  const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+  const routed = new Hono();
+  routed.use("*", async (c, next) => { c.set("rigRepo" as never, rigs as never); c.set("queueRepo" as never, queue as never); await next(); });
+  routed.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => hostId, accountTimeoutMs: 1000, hostname: () => "lab-box-1",
+    osDisplayName: async () => null }));
+  const send = async (path: string, body: unknown) => {
+    const res = await routed.request(`/api/network${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    return { status: res.status, data: await res.json() as Record<string, any> };
+  };
+  seat("dev", "a");
+  seat("dev", "b");
+  expect((await send("/installations", { code: "ec1.good", site: "https://account.example" })).status).toBe(201);
+  const alpha = await send("/bindings", { session: "dev-a@lab" });
+  expect(alpha).toMatchObject({ status: 201, data: { connectionId: "con_1" } });
+  // A request dev-a@lab sent through its binding, still open, recorded with its connection.
+  await queue.create({ qitemId: "req-open", sourceSession: "dev-a@lab", destinationSession: OPENRIG_SENDER, body: "Review the release notes", nudge: false });
+  db.prepare(`INSERT INTO network_requests (local_qitem_id, binding_id, node_id, hub_url, hub_seat, connection_id, peer, peer_connection, hub_qitem_id, body_sha256, created_at)
+    VALUES ('req-open', ?, ?, ?, ?, 'con_1', 'sam@team@host-b', 'con_sam', 'hub-open', 'sha', '2026-12-01T00:00:00.000Z')`)
+    .run(alpha.data.id, alpha.data.nodeId, alpha.data.hubUrl, alpha.data.hubSeat);
+  // Another machine on the network now holds dev-a@lab's address: the next list's answer refuses it, sent by its connection.
+  account.taken.add("dev-a@lab@host-a");
+  expect((await send("/bindings", { session: "dev-b@lab" })).status).toBe(201);
+  expect((await status()).bindings.find((b) => b.id === alpha.data.id)).toMatchObject({ state: "disconnected" });
+  // Through the account, a new connection isn't this one. Red before: it said a new binding for the same seat and connection
+  // picks it up again, which connecting the seat again through the account doesn't promise.
+  const words = "The network binding this request was sent through has ended, so its answer can't be read here. The outcome is unknown, and this item stays open. "
+    + "A new binding for the same seat picks it up only if the account gives it the same connection again. If none does and it's still needed, send it again with rig network request.";
+  // Red before: nothing told the request its binding ended, so it waited with no word.
+  expect(queue.listTransitions("req-open").at(-1)!.transitionNote).toBe(words);
+  expect(db.prepare("SELECT last_error FROM network_requests WHERE local_qitem_id = 'req-open'").get()).toEqual({ last_error: words });
+});
+
+it("a seat the account's answer ends here, through the routes' own store, closes its standing instructions, and a close that fails is logged", async () => {
+  const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+  const routed = new Hono();
+  routed.use("*", async (c, next) => { c.set("rigRepo" as never, rigs as never); c.set("queueRepo" as never, queue as never); await next(); });
+  routed.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => hostId, accountTimeoutMs: 1000, hostname: () => "lab-box-1",
+    osDisplayName: async () => null }));
+  const send = async (path: string, body: unknown) => {
+    const res = await routed.request(`/api/network${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    return { status: res.status, data: await res.json() as Record<string, any> };
+  };
+  seat("dev", "a");
+  seat("dev", "b");
+  expect((await send("/installations", { code: "ec1.good", site: "https://account.example" })).status).toBe(201);
+  const alpha = await send("/bindings", { session: "dev-a@lab" });
+  expect(alpha.status).toBe(201);
+  // dev-a@lab's standing instructions for this connection, still open; closing them fails.
+  const key = networkInstructionsKey(new NetworkBindingStore(db, home).get(alpha.data.id)!);
+  expect(key).toMatch(/^qitem-network-instructions-[0-9a-f]{16}$/);
+  const notice = `${key}-0000abcd`;
+  await queue.create({ qitemId: notice, sourceSession: OPENRIG_SENDER, destinationSession: "dev-a@lab", body: "Standing instructions", tags: [NETWORK_INSTRUCTIONS_TAG], nudge: false });
+  const update = queue.update.bind(queue);
+  const failing = vi.spyOn(queue, "update").mockImplementation((input) => {
+    if (input.qitemId === notice) throw new Error("database is locked");
+    return update(input);
+  });
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    // Another machine on the network now holds dev-a@lab's address: the next list's answer refuses it, and it ends here.
+    account.taken.add("dev-a@lab@host-a");
+    expect((await send("/bindings", { session: "dev-b@lab" })).status).toBe(201);
+    expect((await status()).bindings.find((b) => b.id === alpha.data.id)).toMatchObject({ state: "disconnected" });
+    expect(queue.getById(notice)!.state).toBe("pending");
+    // Red before: the routes' store gave the binding-end hook no log, so the failed close was dropped. The line reads as the
+    // daemon's own network log does: its "[network]" prefix, then the hook's "network <binding>:".
+    expect(warn.mock.calls.flat().join(" ")).toContain(`[network] network ${alpha.data.id}: The seat's standing instructions for this connection couldn't be closed (database is locked)`);
+  } finally {
+    warn.mockRestore();
+    failing.mockRestore();
+  }
+});
+
+describe("each listed seat's runtime", () => {
+  const setRuntime = (nodeId: string, runtime: string | null) => db.prepare("UPDATE nodes SET runtime = ? WHERE id = ?").run(runtime, nodeId);
+  /** The installation store as a newly started daemon has it: nothing sent yet from this process. */
+  const freshProcess = async () => {
+    vi.resetModules();
+    const fresh = await import("../src/domain/network/network-installations.js");
+    return new fresh.NetworkInstallationStore(db, home, { fetch: account.fetch, selfHostId: () => hostId, timeoutMs: 1000 });
+  };
+  /** The store the daemon's routes use, in the process that connected the seats. */
+  const sameProcess = () => new NetworkInstallationStore(db, home, { fetch: account.fetch, selfHostId: () => hostId, timeoutMs: 1000 });
+  const enrolled = (store: { list(): Array<{ id: string }> }) => store.list()[0]! as Parameters<NetworkInstallationStore["refreshRuntimes"]>[1];
+
+  it("goes with the participant list, keyed by each seat's own name; a seat whose runtime isn't known, or isn't a plain word, is left out", async () => {
+    seat("dev", "a");
+    const b = seat("dev", "b"), c = seat("dev", "c"), d = seat("dev", "d");
+    setRuntime(b, "codex"); setRuntime(c, null); setRuntime(d, "Not A Runtime");
+    await enroll();
+    await connect("dev-c@lab");
+    // Red before: no list carried runtimes at all.
+    expect(account.runtimeLists.at(-1)).toBeUndefined();
+    await connect("dev-a@lab");
+    expect(account.runtimeLists.at(-1)).toEqual({ "dev-a@lab": "claude-code" });
+    await connect("dev-b@lab");
+    await connect("dev-d@lab");
+    expect(account.puts.at(-1)!.map((entry) => entry.local)).toEqual(["dev-c@lab", "dev-a@lab", "dev-b@lab", "dev-d@lab"]);
+    expect(account.runtimeLists.at(-1)).toEqual({ "dev-a@lab": "claude-code", "dev-b@lab": "codex" });
+  });
+
+  it("after a restart, the start's own list carries the runtimes, so a refresh then sends nothing more", async () => {
+    seat("dev", "a");
+    const b = seat("dev", "b");
+    setRuntime(b, "codex");
+    await enroll();
+    await connect("dev-a@lab");
+    await connect("dev-b@lab");
+    const bindings = new NetworkBindingStore(db, home);
+    const puts = account.puts.length;
+    const store = await freshProcess();
+    expect(await store.resync(bindings)).toMatchObject({ problems: [] });
+    expect(account.puts.length).toBe(puts + 1);
+    expect(account.runtimeLists.at(-1)).toEqual({ "dev-a@lab": "claude-code", "dev-b@lab": "codex" });
+    expect(await store.refreshRuntimes(bindings, enrolled(store))).toBe("unchanged");
+    expect(account.runtimeOnly).toHaveLength(0);
+    expect(account.puts.length).toBe(puts + 1);
+  });
+
+  it("a connected seat's runtime that changes goes on its own, once: no participant list, so no membership, key or binding changes", async () => {
+    const a = seat("dev", "a"), b = seat("dev", "b");
+    setRuntime(b, "codex");
+    await enroll();
+    const alpha = await connect("dev-a@lab"), beta = await connect("dev-b@lab");
+    const bindings = new NetworkBindingStore(db, home);
+    const before = { puts: account.puts.length, connections: JSON.stringify([...account.connections]),
+      credentials: [alpha, beta].map((x) => readNetworkCredential(home, x.data.id)), bindings: JSON.stringify(bindings.list()) };
+    const unchanged = () => {
+      expect(account.puts.length).toBe(before.puts);
+      expect(JSON.stringify([...account.connections])).toBe(before.connections);
+      expect([alpha, beta].map((x) => readNetworkCredential(home, x.data.id))).toEqual(before.credentials);
+      expect(JSON.stringify(new NetworkBindingStore(db, home).list())).toBe(before.bindings);
+    };
+    // In the process that listed them, the account already has them.
+    const store = sameProcess();
+    expect(await store.refreshRuntimes(bindings, enrolled(store))).toBe("unchanged");
+    expect(account.runtimeOnly).toHaveLength(0);
+    // A seat's runtime changes (a provider switch, say): that goes, once, by the seat's own name.
+    setRuntime(a, "codex");
+    expect(await store.refreshRuntimes(bindings, enrolled(store))).toBe("sent");
+    expect(account.runtimeOnly).toEqual([{ instance: "host-a", runtimes: { "dev-a@lab": "codex", "dev-b@lab": "codex" } }]);
+    unchanged();
+    expect(await store.refreshRuntimes(bindings, enrolled(store))).toBe("unchanged");
+    expect(account.runtimeOnly).toHaveLength(1);
+  });
+
+  it("an account that refuses runtimes without a participant list: said once, asked again in an hour even when they change, never sent a list", async () => {
+    const a = seat("dev", "a");
+    await enroll();
+    await connect("dev-a@lab");
+    const bindings = new NetworkBindingStore(db, home);
+    const puts = account.puts.length;
+    account.needsParticipants = true;
+    const store = sameProcess();
+    setRuntime(a, "codex");
+    await expect(store.refreshRuntimes(bindings, enrolled(store))).rejects.toMatchObject({ code: "bad_names" });
+    expect(await store.refreshRuntimes(bindings, enrolled(store))).toBe("unchanged");
+    expect(account.runtimeOnly).toHaveLength(1);
+    // A runtime that changes within the hour waits for it too: the account refused the call, not those runtimes. Red
+    // before: the changed runtimes went at once.
+    setRuntime(a, "pi");
+    expect(await store.refreshRuntimes(bindings, enrolled(store))).toBe("unchanged");
+    expect(account.runtimeOnly).toHaveLength(1);
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 3_600_001 });
+    try {
+      expect(await store.refreshRuntimes(bindings, enrolled(store))).toBe("refused");
+    } finally { vi.useRealTimers(); }
+    expect(account.runtimeOnly).toHaveLength(2);
+    expect(account.runtimeOnly.at(-1)).toMatchObject({ runtimes: { "dev-a@lab": "pi" } });
+    expect(account.puts.length).toBe(puts);
+  });
+
+  it("a participant list the account takes keeps a bad_names hour: changed runtimes still wait it", async () => {
+    const a = seat("dev", "a");
+    seat("dev", "b");
+    await enroll();
+    await connect("dev-a@lab");
+    const bindings = new NetworkBindingStore(db, home);
+    account.needsParticipants = true;
+    const store = sameProcess();
+    setRuntime(a, "codex");
+    await expect(store.refreshRuntimes(bindings, enrolled(store))).rejects.toMatchObject({ code: "bad_names" });
+    expect(account.runtimeOnly).toHaveLength(1);
+    // Another seat connects: its participant list, which carries the runtimes, is taken.
+    expect((await connect("dev-b@lab")).status).toBe(201);
+    expect(account.runtimeLists.at(-1)).toEqual({ "dev-a@lab": "codex", "dev-b@lab": "claude-code" });
+    // A runtime changes within the hour. Red before: the taken list cleared the hold, so the runtimes went on their own
+    // again and were refused again.
+    setRuntime(a, "pi");
+    await expect(store.refreshRuntimes(bindings, enrolled(store))).resolves.toBe("unchanged");
+    expect(account.runtimeOnly).toHaveLength(1);
+  });
+
+  it.each([
+    ["a refusal of those runtimes (400 bad_runtimes)", 400, { error: "bad_runtimes" }, "bad_runtimes"],
+    ["a refusal with no code (400)", 400, {}, "runtimes_refused"],
+    ["a rate limit (429)", 429, { error: "rate_limited" }, "rate_limited"],
+  ])("after %s, the same runtimes wait the hour, and changed ones go on the next round", async (_case, status, body, code) => {
+    const a = seat("dev", "a");
+    await enroll();
+    await connect("dev-a@lab");
+    const bindings = new NetworkBindingStore(db, home);
+    const puts = account.puts.length;
+    account.runtimesAnswer = { status, body };
+    const store = sameProcess();
+    setRuntime(a, "codex");
+    await expect(store.refreshRuntimes(bindings, enrolled(store))).rejects.toMatchObject({ code });
+    expect(await store.refreshRuntimes(bindings, enrolled(store))).toBe("unchanged");
+    expect(account.runtimeOnly).toHaveLength(1);
+    // Only bad_names says the account doesn't take runtimes on their own. Red before: every refusal held changed
+    // runtimes for the hour too.
+    account.runtimesAnswer = null;
+    setRuntime(a, "pi");
+    expect(await store.refreshRuntimes(bindings, enrolled(store))).toBe("sent");
+    expect(account.runtimeOnly).toHaveLength(2);
+    expect(account.runtimeOnly.at(-1)).toMatchObject({ runtimes: { "dev-a@lab": "pi" } });
+    expect(account.puts.length).toBe(puts);
+  });
+
+  it("a refresh that fails isn't sent again at once; one whose list is changing now waits for that change, which carries it", async () => {
+    const a = seat("dev", "a");
+    seat("dev", "b");
+    await enroll();
+    await connect("dev-a@lab");
+    const bindings = new NetworkBindingStore(db, home);
+    const store = sameProcess();
+    setRuntime(a, "codex");
+    account.down = true;
+    await expect(store.refreshRuntimes(bindings, enrolled(store))).rejects.toMatchObject({ code: "account_unavailable" });
+    const calls = account.calls;
+    expect(await store.refreshRuntimes(bindings, enrolled(store))).toBe("unchanged");
+    expect(account.calls).toBe(calls);
+    account.down = false;
+
+    // A connect holds the list's turn: the refresh leaves it, and the connect's own list carries the new runtime.
+    setRuntime(a, "pi");
+    account.delayMs = 50;
+    const connecting = connect("dev-b@lab");
+    await sleep(10);
+    expect(await store.refreshRuntimes(bindings, enrolled(store))).toBe("busy");
+    expect((await connecting).status).toBe(201);
+    expect(account.runtimeLists.at(-1)).toEqual({ "dev-a@lab": "pi", "dev-b@lab": "claude-code" });
+    expect(await store.refreshRuntimes(bindings, enrolled(store))).toBe("unchanged");
+    expect(account.runtimeOnly).toHaveLength(0);
+  });
+
+  it("a refresh holds the list's turn for a third of the account deadline at most, so a connect waiting behind it keeps its time", async () => {
+    const a = seat("dev", "a");
+    seat("dev", "b");
+    await enroll();
+    await connect("dev-a@lab");
+    const bindings = new NetworkBindingStore(db, home);
+    const store = sameProcess();
+    setRuntime(a, "codex");
+    // The account never answers the refresh; a connect comes in right behind it.
+    account.stallNext = true;
+    const started = Date.now();
+    const refresh = store.refreshRuntimes(bindings, enrolled(store)).then(() => "answered", (error: { code?: string }) => error.code);
+    await sleep(5);
+    const connecting = connect("dev-b@lab");
+    // Red before: it held the turn for the whole deadline (1 s here), so the connect behind it ran out of time.
+    expect(await refresh).toBe("account_unavailable");
+    expect(Date.now() - started).toBeLessThan(700);
+    expect((await connecting).status).toBe(201);
+  });
+
+  it("an enrollment with no connected seat, or none whose runtime is known, sends nothing", async () => {
+    const a = seat("dev", "a");
+    await enroll();
+    const bindings = new NetworkBindingStore(db, home);
+    const store = await freshProcess();
+    expect(await store.refreshRuntimes(bindings, enrolled(store))).toBe("none");
+    setRuntime(a, null);
+    await connect("dev-a@lab");
+    expect(account.runtimeLists.at(-1)).toBeUndefined();
+    const calls = account.calls;
+    const restarted = await freshProcess();
+    expect(await restarted.refreshRuntimes(bindings, enrolled(restarted))).toBe("none");
+    expect(account.calls).toBe(calls);
+  });
 });

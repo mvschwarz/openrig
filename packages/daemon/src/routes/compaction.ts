@@ -222,15 +222,26 @@ export function compactionRoutes(opts?: { bearerToken?: string | null; home?: st
     const body = await c.req.json<{ session?: string }>().catch(() => ({} as { session?: string }));
     if (!body.session) return c.json({ ok: false, error: "Missing required field: session" }, 400);
     const db = c.get("db" as never) as Database.Database | undefined;
-    const seat = db ? resolveSeatNode(db, body.session) : undefined;
-    const resolved = await transport.resolveSessions({ session: seat?.sessionName ?? body.session });
+    // The enforcer keeps a seat's attempts under its physical session name, as the context monitor polls it: resolve that name
+    // first, as /rearm does, so a cancel under the seat's alias ends that seat's attempt instead of answering ok for nothing.
+    const physical = db ? physicalSessionName(db, body.session) : body.session;
+    const seat = db ? resolveSeatNode(db, physical) : undefined;
+    const session = seat?.sessionName ?? physical;
+    const resolved = await transport.resolveSessions({ session });
     if (!resolved.ok) return c.json({ ok: false, error: resolved.error }, resolved.code === "ambiguous" ? 409 : 404);
     if (seat?.node.runtime === "pi") return c.json({ ok: false, session: body.session, runtime: "pi", reason: "runtime_filter" }, 422);
     if (!enforcer) return c.json({ ok: false, reason: "compaction_unavailable" }, 503);
-    const preparation = enforcer.cancelPreparation(body.session);
-    return c.json({ ok: true, session: body.session, preparation,
+    // #5053: pick the seat's record up first, as a state read does, so a cancel right after a restart ends the late-report
+    // watch that record keeps instead of leaving it for the next poll to bring back.
+    if (seat) enforcer.recoverSeat({ sessionName: session, cwd: seat.node.cwd, runtime: seat.node.runtime });
+    const preparation = enforcer.cancelPreparation(session);
+    // The cancel stops managed work in this daemon at once; whether a restart keeps it stopped depends on its record being saved.
+    const cancellationSaved = !enforcer.hasUnsavedRecord(session);
+    return c.json({ ok: true, session: body.session, preparation, cancellationSaved,
       ...(preparation ? { compact: compactResultText(preparation.compact) } : {}),
-      guidance: "Managed preparation and pending restore/audit are disarmed. Cancellation sent no input. It cannot undo a submitted /compact or confirm whether it ran. No restore request follows cancellation: check the pane before retrying. If it compacted or you cannot tell, send a normal restore request naming preparation.mapPath from --state, asking it to skip reading if it did not compact; a retry would compact it again. An explicit retry still requires the live pane to be idle.",
+      guidance: `Managed preparation and pending restore/audit are disarmed. Cancellation sent no input. It cannot undo a submitted /compact or confirm whether it ran. ${cancellationSaved
+        ? "No restore request follows cancellation: check the pane before retrying."
+        : "No restore request follows cancellation in this daemon, but its record isn't saved yet (cancellationSaved is false). OpenRig retries the write on later polls; until it's saved, a daemon restart can bring back the late-report watch or restore it ended. Check the pane before retrying."} If it compacted or you cannot tell, send a normal restore request naming preparation.mapPath from --state (or the unconfirmedCompaction.mapPath kept from --state before cancelling), asking it to skip reading if it did not compact; a retry would compact it again. An explicit retry still requires the live pane to be idle.`,
     });
   });
 
@@ -272,16 +283,21 @@ export function compactionRoutes(opts?: { bearerToken?: string | null; home?: st
     const physical = resolved?.sessionName ?? session;
     if (seat) enforcer.recoverSeat({ sessionName: session, cwd: seat.cwd, runtime: seat.runtime });
     if (seat && physical !== session) enforcer.recoverSeat({ sessionName: physical, cwd: seat.cwd, runtime: seat.runtime });
-    const preparation = enforcer.getPreparationState(session);
-    const stranded = enforcer.getStrandedCompaction(session);
-    const owedRestore = enforcer.getOwedRestore(session);
-    const preparationNotice = enforcer.getPreparationNotice(session);
+    // Attempts and manual requests are kept under the physical session name too, as /request and /cancel resolve it.
+    const preparation = enforcer.getPreparationState(physical);
+    const stranded = enforcer.getStrandedCompaction(physical);
+    const owedRestore = enforcer.getOwedRestore(physical);
+    const preparationNotice = enforcer.getPreparationNotice(physical);
+    // #5053: a /compact with no confirmed compaction, which no preparation or owed restore shows any more.
+    // Keyed, like the context monitor's attempts, by the physical session name.
+    const unconfirmedCompaction = enforcer.getUnconfirmedCompaction(physical);
     // #4839: why a new automatic preparation is waiting and until when, or that its maximum delay expired.
     const liveConversationDelay = enforcer.getLiveConversationDelay(physical);
-    return c.json({ ok: true, session, automaticThresholdLatched: enforcer.getAutomaticThresholdLatch(physical), state: enforcer.getManualCompactionState(session), preparation,
+    return c.json({ ok: true, session, automaticThresholdLatched: enforcer.getAutomaticThresholdLatch(physical), state: enforcer.getManualCompactionState(physical), preparation,
       ...(liveConversationDelay ? { liveConversationDelay } : {}),
       ...(owedRestore ? { owedRestore } : {}),
       ...(preparationNotice ? { preparationNotice } : {}),
+      ...(unconfirmedCompaction ? { unconfirmedCompaction } : {}),
       ...(preparation ? { compact: compactResultText(preparation.compact) } : {}),
       ...(preparation?.reason === "occupant_generation_unavailable"
         ? { guidance: manualReasonMessage(session, preparation.reason) } : {}),
@@ -313,6 +329,12 @@ function resolveSeatNode(db: Database.Database, session: string) {
 }
 
 function manualOutcomeMessage(sessionName: string, outcome: Extract<ManualCompactionOutcome, { triggered: false }>): string {
+  // The seat compacted on its own: nothing of /compact was written, and the restore steps it would have brought follow,
+  // whether or not a preparation request went out (--skip-map can send none).
+  if (outcome.reason === "seat_compacted_on_its_own" && outcome.restoreOwed) {
+    const seat = shellQuote(sessionName), own = outcome.preparation;
+    return `'${sessionName}' compacted on its own after this attempt began, so /compact was not sent and won't be. Its restore steps follow, as after a managed /compact: a turn boundary, then a normal restore request that names this attempt's restore map (with --skip-map, only one the seat completed anyway), then the post-restore audit.${own ? ` Its map (attempt ${own.attemptId}), if written, is at ${own.mapPath}.` : ""} Follow them with rig compact ${seat} --state; rig compact ${seat} --cancel stops them.`;
+  }
   const prep = outcome.preparation;
   if (!prep || prep.delivery === "not_sent") return manualReasonMessage(sessionName, outcome.reason);
   const effect = prep.delivery === "delivered" ? "Preparation was sent" : "Preparation may have reached the seat (delivery is unconfirmed)";
@@ -320,7 +342,8 @@ function manualOutcomeMessage(sessionName: string, outcome: Extract<ManualCompac
   // below is what the person needs, and a retry is refused while it's owed.
   const heldBeforeCompact = outcome.reason.startsWith("draft_input_") && prep.compact === "not_sent" && !outcome.restoreOwed;
   const detail = (outcome.reason === "preparation_incomplete" || outcome.reason === "map_complete_seat_never_idle"
-    || outcome.reason === "preparation_needs_input" || heldBeforeCompact)
+    || outcome.reason === "preparation_needs_input" || heldBeforeCompact
+    || (outcome.reason === "seat_compacted_on_its_own" && prep.compact === "not_sent" && !outcome.restoreOwed))
     ? manualReasonMessage(sessionName, outcome.reason)
     : outcome.restoreOwed
       ? `/compact was not confirmed (${outcome.reason}) and is never sent again. Its restore steps follow in case it ran; the restore request tells the seat to say so and skip if it didn't compact.`
@@ -356,6 +379,8 @@ function manualReasonMessage(sessionName: string, reason: string): string {
       return `Compaction for '${sessionName}': map complete, seat never idle within the bounded wait; managed compaction is disarmed. Inspect rig compact ${shellQuote(sessionName)} --state before an explicit retry.`;
     case "preparation_needs_input":
       return `Compaction for '${sessionName}' waited for the seat to answer a prompt (a permission request in its preparation turn, say) and it didn't become idle within the bounded wait; managed compaction is disarmed. Answer the prompt in the seat, then retry explicitly: rig compact ${shellQuote(sessionName)}. Inspect rig compact ${shellQuote(sessionName)} --state first.`;
+    case "seat_compacted_on_its_own":
+      return `'${sessionName}' compacted on its own after this attempt began, so /compact was not sent and managed compaction is disarmed. Inspect rig compact ${shellQuote(sessionName)} --state before an explicit retry.`;
     case "preparation_incomplete":
       return `The restore map was not completed in time for '${sessionName}'; managed compaction is disarmed. Inspect rig compact ${sessionName} --state, retry explicitly, or use --skip-map once.`;
     case "pane_unknown_protected":

@@ -314,7 +314,7 @@ async function consumeStream(
       const { done, value } = await reader.read();
       if (done) return null;
       buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n");
+      const lines = buffer.split(/\r\n|[\r\n]/);
       buffer = lines.pop() ?? "";
       for (const line of lines) {
         if (!line.startsWith("data:")) continue;

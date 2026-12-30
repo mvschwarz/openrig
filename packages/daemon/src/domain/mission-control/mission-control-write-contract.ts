@@ -44,7 +44,7 @@ import type { NotifyRegister } from "../event-bus.js";
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { EventBus } from "../event-bus.js";
-import { humanAnswerId, isBlockerLive, isTypedGateBlocker, mcOperationTag, UNATTRIBUTED_ACTOR, QueueRepositoryError, type QueueRepository, type QueueItem } from "../queue-repository.js";
+import { humanAnswerId, isStepQuestion, isBlockerLive, isTypedGateBlocker, mcOperationTag, UNATTRIBUTED_ACTOR, QueueRepositoryError, type QueueRepository, type QueueItem } from "../queue-repository.js";
 import { askBackRoute, terminalAnswerMeaning } from "../receiver-context.js";
 import type { PersistedEvent } from "../types.js";
 import {
@@ -53,7 +53,7 @@ import {
   type MissionControlVerb,
 } from "./mission-control-action-log.js";
 import { isHumanSeatSessionRef } from "../session-name.js";
-import { humanAnswerText, formatHumanAnswers, unansweredQuestions, type HumanAnswers } from "@openrig/work-rules/human-questions";
+import { humanAnswerText, formatHumanAnswers, unansweredQuestions, type HumanAnswers, type HumanQuestion } from "@openrig/work-rules/human-questions";
 import { nativeAnswerReach, nativeAskPastWindow, nativePermissionHook, nativeWordsQitemId, plainYesOrNo, runnerPermissionOrigin, WORDS_PASSED_NOTE } from "../runner-permissions.js";
 import { isHostPairingAsk } from "../hosts/pairing-ask.js";
 
@@ -558,7 +558,7 @@ export class MissionControlWriteContract {
     if (source.state !== "blocked" || (!humanPark && !isTypedGateBlocker(source.blockedOn))) {
       throw new MissionControlWriteContractError(
         "qitem_not_leg1_parked",
-        `verb=resolve requires state=blocked on a human seat or a well-formed external:, fold: or auth: gate; ` +
+        `verb=resolve requires state=blocked on a human seat or a well-formed external:, fold:, auth: or host: gate; ` +
           `qitem ${input.qitemId} is state=${source.state}, blocked_on=${source.blockedOn ?? "null"}. ` +
           `Re-resolving an already-resolved item is a no-op error, not a double transition.`,
         { qitemId: input.qitemId, state: source.state, blockedOn: source.blockedOn },
@@ -821,9 +821,10 @@ export class MissionControlWriteContract {
               { qitemId: input.qitemId, reason: recorded.reason });
           }
           const [just] = formatHumanAnswers(recorded.questions.filter(q => q.id === recorded.questionId), recorded.answers);
+          const progress = this.stepProgress(input, recorded, { register, afterCommit });
           return this.recordAnswer(input, before, just ?? `answered ${recorded.questionId}`, {
             outcome: "recorded", unanswered: unansweredQuestions(recorded.questions, recorded.answers).map(q => q.question),
-          }, null, undefined, register);
+          }, progress, undefined, register);
         });
       }
       // Only an app submission verifies, checkpoints and commits under one transaction and envelope; the ordinary
@@ -848,8 +849,10 @@ export class MissionControlWriteContract {
       wrote = JSON.stringify(recorded.answers) !== JSON.stringify(ask.humanAnswers ?? {});
       const [just] = formatHumanAnswers(recorded.questions.filter((q) => q.id === recorded.questionId), recorded.answers);
       if (!recorded.complete) {
+        // A step marked done with others still open: the asker hears now (stepProgress); any other partial answer waits for the set.
+        const progress = wrote ? this.stepProgress(input, recorded) : null;
         return this.recordAnswer(input, before, just ?? `answered ${recorded.questionId}`, {
-          outcome: "recorded", unanswered: unansweredQuestions(recorded.questions, recorded.answers).map((q) => q.question) });
+          outcome: "recorded", unanswered: unansweredQuestions(recorded.questions, recorded.answers).map((q) => q.question) }, progress);
       }
       reply = answersReply(recorded.answers);
     } else if (resume) {
@@ -1173,6 +1176,17 @@ export class MissionControlWriteContract {
    * Typed words no question of the ask can take (#3556) go back to the asker whole, as an unplaced reply that changes no
    * answer, with the audit under the same envelope. The person is told they weren't placed, and why.
    */
+  /** A step (a question offering "done") just answered done, others still open: one progress reply to the asker, which wakes it; the
+   *  ask stays open. Its row id, or null when this answer isn't a step's done or nothing new went (a retry). */
+  private stepProgress(input: MissionControlActionInput, recorded: { questionId?: string; questions: HumanQuestion[]; answers: HumanAnswers },
+    envelope?: { register: NotifyRegister; afterCommit: (wake: () => void) => void }): string | null {
+    const id = recorded.questionId, q = id ? recorded.questions.find((x) => x.id === id) : undefined;
+    if (!id || !q || !isStepQuestion(q) || recorded.answers[id] !== "done" || input.optionId !== "done") return null;
+    const sent = this.queueRepo.returnStepProgress({ qitemId: input.qitemId, actorSession: input.actorSession, questionId: id,
+      nudge: input.notify, identityProvenance: input.identityProvenance ?? undefined }, envelope);
+    return sent.created ? sent.qitemId : null;
+  }
+
   private returnUnplacedWords(input: MissionControlActionInput, before: Record<string, unknown>, ask: QueueItem, words: string,
     reason: string, register: NotifyRegister, afterCommit: (wake: () => void) => void): MissionControlActionResult {
     const why = reason === "unknown-question" || reason === "no-questions" ? `The ask has no question ${JSON.stringify(input.questionId)}.`
@@ -1340,7 +1354,8 @@ export class MissionControlWriteContract {
   /**
    * A network member's request (its MCP answer route, `network-member`) acts only as its room is now, checked here at
    * commit: its MCP preflight read the room earlier, and a binding can end or move in between. Its seat still holds an
-   * active network binding, to the participant the request was admitted as (`hubSeat`, when the route names it) and, when
+   * active network binding, to the participant the request was admitted as (its `connection`, when the route names it;
+   * `hubSeat` is its address then, for the words) and, when
    * the route names the binding it was admitted by (`binding`: its id, and its enrollment or hub URL), that same binding:
    * one ended and made again under the same spelling, through another enrollment or to another hub, is another network's
    * participant. The row is its room's question (an ask a seat in that room sent, or a row a seat in that room holds parked
@@ -1354,14 +1369,19 @@ export class MissionControlWriteContract {
     };
     const actor = input.actorSession;
     if (!this.queueRepo.isNetworkMember(actor)) refuse(`${actor} has no active network binding now, so it doesn't act in a network's room.`);
-    const admittedAs = input.auditNotes?.hubSeat;
+    const admittedAs = input.auditNotes?.connection;
+    const shownAs = typeof input.auditNotes?.hubSeat === "string" ? input.auditNotes.hubSeat : admittedAs;
+    // A participant named by its address alone can't be checked: the binding it's admitted by is known by its connection.
+    if (typeof input.auditNotes?.hubSeat === "string" && typeof admittedAs !== "string") {
+      refuse(`This request names its participant ${input.auditNotes.hubSeat} without its connection, which this version of OpenRig admits a network member by, so it isn't admitted.`);
+    }
     // A request from before the binding was named carries the participant alone, which is checked as it was.
     const admittedBy = input.auditNotes?.binding === undefined ? undefined : admittedBinding(input.auditNotes?.binding);
     if (admittedBy === null) return refuse("The binding this request names can't be read, so it isn't admitted.");
     if (typeof admittedAs === "string" && !this.queueRepo.holdsNetworkBinding(actor, admittedAs, admittedBy)) {
       refuse(admittedBy
-        ? `${actor} doesn't hold binding ${admittedBy.id} to ${admittedAs} ${admittedBy.enrollment !== undefined ? `through enrollment ${admittedBy.enrollment}` : "with the same hub URL"} now, the binding this request was admitted by.`
-        : `${actor} isn't bound to ${admittedAs} now, the participant this request was admitted as.`);
+        ? `${actor} doesn't hold binding ${admittedBy.id} to ${shownAs} ${admittedBy.enrollment !== undefined ? `through enrollment ${admittedBy.enrollment}` : "with the same hub URL"} now, the binding this request was admitted by.`
+        : `${actor} isn't bound to ${shownAs} now, the participant this request was admitted as.`);
     }
     if (runnerPermissionOrigin(row) || isHostPairingAsk(row)) refuse(`${row.qitemId} is a person's own decision, which a network member's agent doesn't settle.`);
     const parked = row.state === "blocked";

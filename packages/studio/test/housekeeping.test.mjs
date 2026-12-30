@@ -27,7 +27,7 @@ test("Core's stuck sweep, wake escalation and recovery rows are OpenRig's; each 
 });
 
 test("a network request (Core's connector files it as daemon@kernel) is the person's work, not housekeeping", () => {
-  const net = { qitemId: "qitem-net-00000000000000000002", sourceSession: "daemon@kernel", destinationSession: "workshop-lead@nwx", state: "pending", summary: "From a@n-x via network hub: Status?" };
+  const net = { qitemId: "qitem-net-00000000000000000002", sourceSession: "daemon@kernel", destinationSession: "workshop-lead@nwx", state: "pending", summary: "From a-lead@team@host-1a2b3c4d via network hub: Status?" };
   assert.equal(isOpenRigHousekeeping(net), false);
   assert.ok(toItem(net));
 });

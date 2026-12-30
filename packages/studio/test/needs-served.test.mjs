@@ -205,7 +205,7 @@ test('after a failed refresh, a recovery running behind is watched (refreshing) 
   release();f.set({gate:null});await new Promise((r)=>setTimeout(r,20));needsClock.wait=real.wait;
   b=await call(needs,f.d,cfg,'items');assert.deepEqual(ids(b),[A,B]);assert.equal(b.servedFrom,undefined);
   const src=fs.readFileSync(new URL('../web/places/needs/index.mjs',import.meta.url),'utf8');
-  assert.ok(src.includes('return x?.refresh === "running" || x?.refreshing === true || x?.conditionsRefreshing === true;')&&src.includes('if (unfinished(d)) for (const ms of [4000, 9000, 15000])'),'the page polls a running recovery too (and the team conditions read behind), by the one unfinished() test');
+  assert.ok(src.includes('return x?.refresh === "running" || x?.refreshing === true || x?.conditionsRefreshing === true;')&&src.includes('if (unfinished(d)) for (const ms of REREAD_MS)')&&src.includes('export const REREAD_MS = [4000, 9000, 15000];'),'the page polls a running recovery too (and the team conditions read behind), by the one unfinished() test');
 });
 
 

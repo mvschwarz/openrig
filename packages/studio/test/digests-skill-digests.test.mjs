@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { draftTeam, studioLink, draftEdition, writeNext, finish, reminder, podSeats, podLabel, findStudio, STUDIO_NOT_RUNNING, loadStudio, foldersOf, urlLink, changeLink, previousOf, registryOf } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs";
+import { draftTeam, studioLink, draftEdition, writeNext, finish, reminder, podSeats, podLabel, findStudio, coreStudioConfig, STUDIO_NOT_RUNNING, loadStudio, foldersOf, urlLink, changeLink, previousOf, registryOf } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs";
 
 const STUDIO_DIR = process.env.OPENRIG_STUDIO_UI_DIR || fileURLToPath(new URL("..", import.meta.url));
 const studio = await loadStudio(STUDIO_DIR);
@@ -118,7 +118,7 @@ test("a request that came through the network is the team's work, though its rig
   // A night on the kernel: the network's hourly checks reach the Advisor relayed by daemon@kernel, beside the
   // daemon's own notices. Before, every row from daemon@kernel was dropped, so a night of network work drafted as a quiet day.
   const net = (n, hh) => row({ n, destinationSession: "advisor@kernel", sourceSession: "daemon@kernel", tsUpdated: `${DAY}T${hh}:10:40.000Z`, closureReason: "no-follow-on",
-    summary: `From network-hub@n-netexample via network hub: Check the release checklist for ${DAY} ${hh}:10 UTC`, tags: ["network-binding:netb-example", `network-hub-item:qitem-check-${n}`] });
+    summary: `From network-hub@checks@hub via network hub: Check the release checklist for ${DAY} ${hh}:10 UTC`, tags: ["network-binding:netb-example", `network-hub-item:qitem-check-${n}`] });
   const run = fakeRig({ lists: { "advisor@kernel": [
     net(1, "02"), net(2, "03"), net(3, "04"),
     row({ n: 4, qitemId: "qitem-roster-ready-1", destinationSession: "advisor@kernel", sourceSession: "daemon@kernel", tags: [], summary: "Team seats and edges recorded (information only)", state: "pending", tsUpdated: `${DAY}T01:00:00.000Z` }),
@@ -128,7 +128,7 @@ test("a request that came through the network is the team's work, though its rig
   const d = draftTeam(run, { pod: "advisor", date: DAY, seats: ["advisor@kernel"], author: "advisor@kernel" });
   // The network's three hourly checks are one line (the latest), with the count; none of the daemon's own notices.
   assert.deepEqual(d.lines.map((l) => [l.facts.item, l.facts.count, l.facts.items]), [["row-3", 3, ["row-1", "row-2", "row-3"]]]);
-  assert.deepEqual([d.lines[0].facts.check, d.lines[0].facts.via, d.lines[0].facts.from, d.lines[0].facts.summary], [true, "network", "network-hub@n-netexample", `Check the release checklist for ${DAY} 04:10 UTC`]);
+  assert.deepEqual([d.lines[0].facts.check, d.lines[0].facts.via, d.lines[0].facts.from, d.lines[0].facts.summary], [true, "network", "network-hub@checks@hub", `Check the release checklist for ${DAY} 04:10 UTC`]);
   assert.match(d.notes.join(" "), /3 of these are checks the network scheduled/);
   assert.equal(d.empty, undefined, "a night of network work is never a quiet day");
 });
@@ -163,7 +163,7 @@ test("what a seat sent out through the network (a request, a question back) is i
 
 test("like checks are one line, and a check that found something keeps its words there", () => {
   const net = (n, hh, said) => row({ n, destinationSession: "advisor@kernel", sourceSession: "daemon@kernel", tsUpdated: `${DAY}T${hh}:10:40.000Z`, closureReason: "no-follow-on",
-    summary: `From network-hub@n-netexample via network hub: Check the release checklist for ${DAY} ${hh}:10 UTC`, tags: ["network-binding:netb-example", `network-hub-item:qitem-check-${n}`] });
+    summary: `From network-hub@checks@hub via network hub: Check the release checklist for ${DAY} ${hh}:10 UTC`, tags: ["network-binding:netb-example", `network-hub-item:qitem-check-${n}`] });
   const shows = { "row-1": { resolution: "No new changes at 02:10." }, "row-2": { resolution: "Asked whether to lead with command logs." }, "row-3": { resolution: "No new changes at 04:10." } };
   const d = draftTeam(fakeRig({ lists: { "advisor@kernel": [net(1, "02"), net(2, "03"), net(3, "04")] }, shows }), { pod: "advisor", date: DAY, seats: ["advisor@kernel"], author: "advisor@kernel" });
   assert.equal(d.lines.length, 1);
@@ -357,6 +357,12 @@ test("finding Studio: flags, then the environment, then the UI host running here
   // Two of this user's Studios: no guess.
   const two = findStudio({ env: {}, uid: 1, ps: () => " 1 node /a/server/host.mjs --config /a/c.json\n 2 node /b/server/host.mjs --config /b/c.json\n" });
   assert.equal(two.dir, null); assert.match(two.why, /2 Studios/);
+  // Two Studios, one of them the one OpenRig itself runs (its config in OpenRig's own Studio folder): that one is this machine's Studio, so
+  // a hand run with nothing named works; any other is chosen only by name.
+  const beside = " 1 node /opt/cli/studio/server/host.mjs --config /h/.openrig/studio/.runtime/core/studio-ui.json\n 2 node /trial/studio-ui/server/host.mjs --config /trial/studio-ui.json\n";
+  assert.deepEqual(findStudio({ env: { OPENRIG_HOME: "/h/.openrig" }, uid: 1, ps: () => beside }), { dir: "/opt/cli/studio", config: "/h/.openrig/studio/.runtime/core/studio-ui.json" });
+  assert.deepEqual(findStudio({ env: { OPENRIG_STUDIO_DIR: "/trial" }, uid: 1, ps: () => beside }).dir, null, "a Studio folder set elsewhere: neither is OpenRig's, no guess");
+  assert.equal(coreStudioConfig({}, "/home/me"), "/home/me/.openrig/studio/.runtime/core/studio-ui.json");
   // The process list asked for is this user's only (ps -U <uid>), so another user's Studio never appears in it.
   let asked = null; findStudio({ env: {}, uid: 1234, ps: () => { asked = true; return ""; } }); assert.equal(asked, true);
   const d = tmp(), cfg = path.join(d, "studio-ui.json");

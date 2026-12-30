@@ -4,7 +4,9 @@ import { createHash } from "node:crypto";
 import { parseDocument, stringify } from "yaml";
 import { ulid } from "ulid";
 import { readCompactionCondition, type CompactionCondition } from "./compaction-observations.js";
+import { readRunnerObservation } from "./agent-activity-store.js";
 import { resolveExternalCliNode, resolveGuardTarget } from "./seat-delivery-guard.js";
+import { physicalSessionName } from "./session-registry.js";
 import { LAST_DATE_MS } from "./watchdog-due.js";
 import { RIG_DOWN_STOP_REASON } from "./declared-watchdogs.js";
 import { retargetedJobSpec, sameValue } from "./yaml-spec-edit.js";
@@ -373,6 +375,36 @@ export class WatchdogJobsRepository {
     fresh: boolean;
   } | null {
     if (!occupantGeneration) return null;
+    const sessionName = physicalSessionName(this.db, targetSession);
+    const seat = this.db.prepare(`SELECT s.node_id AS nodeId, n.runtime AS runtime
+      FROM sessions s JOIN nodes n ON n.id = s.node_id
+      JOIN occupant_tenures AS tenure ON tenure.node_id = s.node_id AND tenure.generation_uuid = ?
+      WHERE s.session_name = ? ORDER BY s.id DESC LIMIT 1`).get(occupantGeneration, sessionName) as
+      { nodeId: string; runtime: string | null } | undefined;
+    // A runner report that carries only a count cannot answer a percentage question, so it must not
+    // pre-empt a stored sample that can: a percentage rule that stops evaluating silently stops
+    // the watchdog firing. The runner reading is kept as the fallback for when no stored sample can answer.
+    let runnerSample: { usedPercentage: number | null; contextWindowSize: number | null; usedTokens: number | null;
+      sampledAt: string | null; fresh: boolean } | null = null;
+    if (seat) {
+      const read = readRunnerObservation(this.db, new Date(), seat.nodeId, "context",
+        { freshnessMs: Number.POSITIVE_INFINITY, ...(seat.runtime ? { runtime: seat.runtime } : {}) });
+      if (read.report && contextSampleOwnership(this.db, seat.nodeId,
+        { occupantGeneration: read.report.generation }, occupantGeneration) === "current") {
+        const context = read.report.observations.context!;
+        const contextWindowSize = context.windowTokens ?? null;
+        const usedPercentage = context.usedPercentage ?? (context.usedTokens !== undefined && contextWindowSize != null && contextWindowSize > 0
+          ? context.usedTokens / contextWindowSize * 100 : null);
+        const sampledAt = read.report.occurredAt;
+        const sampledMs = Date.parse(sampledAt), now = Date.now();
+        runnerSample = { usedPercentage, contextWindowSize,
+          usedTokens: context.usedTokens ?? (usedPercentage != null && contextWindowSize != null && contextWindowSize > 0
+            ? Math.round(usedPercentage / 100 * contextWindowSize) : null),
+          sampledAt,
+          fresh: Number.isFinite(sampledMs) && sampledMs <= now && now - sampledMs < CONTEXT_SAMPLE_FRESHNESS_MS };
+        if (usedPercentage != null && runnerSample.fresh) return runnerSample;
+      }
+    }
     const row = this.db
       .prepare(
         `SELECT usage.*
@@ -390,7 +422,7 @@ export class WatchdogJobsRepository {
           ORDER BY session.id DESC
           LIMIT 1`,
       )
-      .get(occupantGeneration, targetSession, targetSession) as {
+      .get(occupantGeneration, sessionName, sessionName) as {
       node_id: string;
       session_id: string | null;
       session_name: string | null;
@@ -402,7 +434,7 @@ export class WatchdogJobsRepository {
       sampled_at: string | null;
     } | undefined;
     if (!row || contextSampleOwnership(this.db, row.node_id, { sessionId: row.session_id,
-      sessionName: row.session_name, occupantGeneration: row.occupant_generation }, occupantGeneration) !== "current") return null;
+      sessionName: row.session_name, occupantGeneration: row.occupant_generation }, occupantGeneration) !== "current") return runnerSample;
     const contextWindowSize = row.context_window_size ?? null;
     const usedPercentage = row.used_percentage ?? null;
     // Token estimate: seat-reported totals when present (Codex token_count),
@@ -877,11 +909,9 @@ export class WatchdogJobsRepository {
     return rows.map(rowToJob);
   }
 
-  /** One page of jobs, filtered in SQL by state and target, in a stable order (registration time, then id). The answer and
-   *  its decoding are bounded by the page; the database still reads and sorts every job the filter selects, since no index
-   *  covers that order. `after` continues after that job. `nextAfter` is the page's last id when more jobs match, and null
-   *  when this page completes the selection. */
-  listPage(opts: { states?: readonly WatchdogJobState[]; target?: string; limit?: number; after?: string }): { jobs: WatchdogJob[]; nextAfter: string | null } {
+  /** Filters by state, target and policy in SQL and orders by registration time, then job id.
+   * `after` continues after that job; `nextAfter` is the last returned id if more jobs match, otherwise null. */
+  listPage(opts: { states?: readonly WatchdogJobState[]; target?: string; policy?: string; limit?: number; after?: string }): { jobs: WatchdogJob[]; nextAfter: string | null } {
     const where: string[] = [];
     const args: unknown[] = [];
     if (opts.states && opts.states.length > 0) {
@@ -891,6 +921,10 @@ export class WatchdogJobsRepository {
     if (opts.target !== undefined) {
       where.push("target_session = ?");
       args.push(opts.target);
+    }
+    if (opts.policy !== undefined) {
+      where.push("policy = ?");
+      args.push(opts.policy);
     }
     if (opts.after !== undefined) {
       const cursor = this.db.prepare(`SELECT registered_at FROM watchdog_jobs WHERE job_id = ?`).get(opts.after) as { registered_at: string } | undefined;

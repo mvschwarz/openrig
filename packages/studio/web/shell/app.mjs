@@ -73,8 +73,9 @@ export function go(to, { replace = false } = {}) {
   // An in-place swap of the address (Needs you's ref becoming its card's own) keeps "← Back to <piece>" (web/shell/back.mjs).
   const kept = replace ? backOf(location.search) : null;
   if (kept && !next.searchParams.has("back") && !/^\/home(?:\/|$)/.test(next.pathname)) next.searchParams.set("back", kept);
+  // The hash stays: an app's deep link (/apps/herdr#rig=pm&seat=…) is read from it by the Apps place.
   const was = location.pathname + location.search;
-  history[replace ? "replaceState" : "pushState"](null, "", next.pathname + next.search);
+  history[replace ? "replaceState" : "pushState"](null, "", next.pathname + next.search + next.hash);
   const n = parse();
   // Only the reading changed (a card opened in the drawer, or the drawer closed): the page stays as it is; only the drawer is drawn.
   // The same address again is a page asking to be drawn again (a terminal's Type or Watch, a Reconnect, a retry), so it is.
@@ -281,7 +282,7 @@ function drawDrawer(sh, peek) {
   }
 }
 /** The page an address shows, without the reading open beside it (its peek). @param {string} href */
-const pageOf = (href) => { const u = new URL(href, location.origin); u.searchParams.delete("peek"); return u.pathname + u.search; };
+const pageOf = (href) => { const u = new URL(href, location.origin); u.searchParams.delete("peek"); u.searchParams.sort(); return u.pathname + u.search; };
 /** One reading's identity: the same file, or the same kind and ref, is the same reading. @param {any} peek */
 const peekKey = (peek) => (!peek ? "" : peek.file ? `file:${peek.file.root}:${peek.file.path}` : `${peek.kind}:${peek.ref ?? ""}`);
 function drawerHtml(peek) {
@@ -316,10 +317,7 @@ function shell() {
   app.innerHTML = `<openrig-shell product="${PRODUCT}" home-href="/home" tools-label="${WORDS.sections}" switcher-label="${WORDS.switcher}" places-label="${WORDS.places}" no-network-label="${WORDS.noNetwork}" place-name="${esc(hereName())}">`
     + `<div slot="sidebar" class="vside"></div>${wipBand()}${updateBand()}<div class="vmain" tabindex="-1"></div>${drawerHtml(null)}</openrig-shell>`;
   sh = app.querySelector(":scope > openrig-shell");
-  // The icon-only strip's label shows beside its icon (studio.css): placed from the link, on hover or keyboard focus.
-  const tip = (/** @type {Event} */ e) => { const a = /** @type {HTMLElement | null} */ (/** @type {Element} */ (e.target)?.closest?.("[slot=tools]") ?? null); if (!a) return;
-    const r = a.getBoundingClientRect(); a.style.setProperty("--tip-x", `${Math.round(r.right + 8)}px`); a.style.setProperty("--tip-y", `${Math.round(r.top + r.height / 2)}px`); };
-  sh.addEventListener("pointerover", tip); sh.addEventListener("focusin", tip);
+  // The icon-only strip's label beside its icon is the kit shell's own (1.33.0).
   drawHeader(); drawExposed();   // an exposure read before the shell existed is drawn now
   return sh;
 }
@@ -478,7 +476,9 @@ document.addEventListener("click", (e) => {
   if (t.tagName === "A" && t.dataset.place && t.getAttribute("slot") === "tools" && parse().place.id === t.dataset.place) { e.preventDefault(); toggleSidebar(t); return; }
   // A link whose own handler already took the click (a document card opening its reading in the drawer, peekDoc) isn't followed as well
   // (the card opened the drawer and then the page went to Files, so the drawer came up empty and the sidebar reloaded).
-  if (t.tagName === "A" && !e.defaultPrevented) {
+  // A chooser entry that opens another network (data-network-link) is a whole page of its own: the browser goes there, never this page's
+  // in-place route, so the host serves that network.
+  if (t.tagName === "A" && !e.defaultPrevented && t.dataset.networkLink === undefined) {
     const h = t.getAttribute("href") ?? "";
     if (h.startsWith("/") && !h.startsWith("//") && !h.startsWith("/api/") && !h.startsWith("/.openrig/") && !t.target && !e.metaKey && !e.ctrlKey && !e.shiftKey && e.button === 0) { e.preventDefault(); go(h); }
   }

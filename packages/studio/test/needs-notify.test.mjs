@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { notifyPass, mailsOf, linkBase, requestIdOf, startNotify, NOTIFY_ON, ownerNoticeSummary, SETTLE_MS, RETRY_MS, MAX_ATTEMPTS, LOST_MS } from "../server/places/needs-notify.mjs";
-import createCoreNetwork, { OWNER_NOTICE } from "../modules/network/core.mjs";
+import createCoreNetwork, { OWNER_NOTICE, ADDRESS, PERSON_SEAT } from "../modules/network/core.mjs";
 import { storeFor, _closeStores } from "../server/places/lib/context.mjs";
 
 const A = "qitem-20261212100001-aaaaaaaaaaaaaaaa", B = "qitem-20261212100002-bbbbbbbbbbbbbbbb";
@@ -85,6 +85,18 @@ test("refused outright (a bad link, a revoked binding): the card says it couldn'
   assert.equal(mailsOf(w.cfg, "owner").get(A)?.state, "couldnt");
 });
 
+test("the daily-email budget's held answer is final without claiming that mail was sent", async (t) => {
+  const w = world(t);
+  await w.pass(); w.at(T0 + SETTLE_MS); await w.pass();
+  const first = w.state.sends[0].requestId;
+  w.state.rows[first] = { state: "done", resolution: "The owner has had today's notices, so this goes in their daily email. It's in Needs you now.", tsUpdated: "2026-12-12T10:06:00Z" };
+  w.at(T0 + SETTLE_MS + 60_000); await w.pass();
+  assert.deepEqual(mailsOf(w.cfg, "owner").get(A), { state: "held", at: "2026-12-12T10:06:00Z" });
+  w.at(T0 + 10 * RETRY_MS); await w.pass();
+  assert.equal(w.state.sends.length, 1, "held for the daily email is not a delivery failure to retry");
+  assert.deepEqual(w.state.items, [A], "the question stays in Needs you");
+});
+
 test("no mail without an https address, a network, or a person; mails are only ever about this person's own cards", async (t) => {
   assert.equal(linkBase({ origins: ["http://127.0.0.1:1", "https://localhost:2"] }), null);
   assert.equal(linkBase({ origins: ["https://a.example.test/x"] }), "https://a.example.test");
@@ -98,7 +110,7 @@ test("no mail without an https address, a network, or a person; mails are only e
 
 test("the network module: one request to the hub's person:owner through Core's existing route, the link as its whole body", async () => {
   const posts = /** @type {any[]} */ ([]);
-  const net = createCoreNetwork({}, { get: async () => ({ status: 200, body: [{ id: "bind-1", state: "active", hubSeat: "lead@n-net-a", localSession: "lead@team" }] }),
+  const net = createCoreNetwork({}, { get: async () => ({ status: 200, body: [{ id: "bind-1", state: "active", hubSeat: "lead@team@host-1a2b3c4d", connectionId: "con_lead", networkId: "net-a", localSession: "lead@team" }] }),
     post: async (/** @type {string} */ p, /** @type {any} */ b) => { posts.push([p, b]); return { status: 201, body: { state: "sent", localQitemId: b.requestId } }; }, lead: "lead@team" });
   const req = requestIdOf("owner", [A], 1, T0);
   assert.deepEqual(await net.notifyOwner({ requestId: req, summary: "build is waiting for your answer", link: "https://studio.example.test/needs?open=x" }), { ok: true, id: req });
@@ -108,9 +120,9 @@ test("the network module: one request to the hub's person:owner through Core's e
   assert.equal((await net.notifyOwner({ requestId: req, summary: "x", link: "javascript:alert(1)" })).ok, false);
 });
 
-test("the host's write guard: person:owner passes only with one https link as the body", () => {
+test("the host's write guard: a person notice (person:owner, or person:<name>) passes only with one https link as the body", () => {
   const src = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
-  assert.ok(src.includes('(b.peer === OWNER_NOTICE && typeof b.body === "string" && /^https:\\/\\/[^\\s<>"]{1,2000}$/.test(b.body))'));
+  assert.ok(src.includes('(personNotice(b.peer) && typeof b.body === "string" && /^https:\\/\\/[^\\s<>"]{1,2000}$/.test(b.body))'));
 });
 
 test("the card's line: emailed with its time, or that it couldn't (still waiting here); nothing while sending", async () => {
@@ -119,6 +131,7 @@ test("the card's line: emailed with its time, or that it couldn't (still waiting
   assert.match(toHtml(mailLine({ mail: { state: "emailed", at: "2026-12-12T10:06:00Z" } })), /data-mailed>Emailed the owner about this at /);
   assert.match(toHtml(mailLine({ mail: { state: "couldnt", at: "x" } })), /Couldn't email the owner about this yet\. It's still waiting here\./);
   assert.equal(toHtml(mailLine({ mail: { state: "sending", at: "x" } })), "");
+  assert.equal(toHtml(mailLine({ mail: { state: "held", at: "x" } })), "", "no mail-sent claim, failure warning or extra held mark");
 });
 
 test("a stale link to a mailed card parked on the person (another agent's row) opens to its outcome, never 'no such card'", async (t) => {
@@ -275,7 +288,7 @@ test("the owner notice's summary: 'asker=<name>' for one, 'count=<n>' and one na
   assert.equal(ownerNoticeSummary({ askers: Array.from({ length: 14 }, (_, i) => `s${i}`), count: 14 }).split("\n").length, 11, "ten names at most");
   // Through the network module, the lines reach Core as they are.
   const posts = /** @type {any[]} */ ([]);
-  const net = createCoreNetwork({}, { get: async () => ({ status: 200, body: [{ id: "bind-1", state: "active", hubSeat: "lead@n-net-a", localSession: "lead@team" }] }),
+  const net = createCoreNetwork({}, { get: async () => ({ status: 200, body: [{ id: "bind-1", state: "active", hubSeat: "lead@team@host-1a2b3c4d", connectionId: "con_lead", networkId: "net-a", localSession: "lead@team" }] }),
     post: async (/** @type {string} */ _p, /** @type {any} */ b) => { posts.push(b); return { status: 201, body: { state: "sent", localQitemId: b.requestId } }; }, lead: "lead@team" });
   const req = requestIdOf("owner", [A], 1, T0);
   await net.notifyOwner({ requestId: req, summary: "count=2\nbuilder\nreviewer", link: "https://studio.example.test/needs" });
@@ -286,7 +299,7 @@ test("the owner notice's summary: 'asker=<name>' for one, 'count=<n>' and one na
 
 // A seat stuck at a terminal prompt waits on the person too (a seat sat at a permission prompt for
 // 3 h and nothing was mailed, because the pass read only Core's queued asks). Core's own node shape: activityState.display needs-input.
-import { promptsOf } from "../server/places/needs-notify.mjs";
+import { promptsOf, questionsOf } from "../server/places/needs-notify.mjs";
 test("a seat at a terminal prompt is mailed like a question: kind=prompt, since, the link is Needs you; a sign-in hold isn't one; a cleared prompt can mail again", async (t) => {
   const nodes = [
     { canonicalSessionName: "dev-build@starter", activityState: { display: "needs-input", needsInput: { count: 1, reason: "permission_prompt" }, lastSwap: "2026-12-13T06:00:04Z" } },
@@ -331,7 +344,7 @@ test("a seat at a terminal prompt is mailed like a question: kind=prompt, since,
 
 test("the seam: needs-notify's several-item summary reaches Core through notifyOwner with its tabs, each part cleaned", async () => {
   const posts = /** @type {any[]} */ ([]);
-  const net = createCoreNetwork({}, { get: async () => ({ status: 200, body: [{ id: "bind-1", state: "active", hubSeat: "lead@n-net-a", localSession: "lead@team" }] }),
+  const net = createCoreNetwork({}, { get: async () => ({ status: 200, body: [{ id: "bind-1", state: "active", hubSeat: "lead@team@host-1a2b3c4d", connectionId: "con_lead", networkId: "net-a", localSession: "lead@team" }] }),
     post: async (/** @type {string} */ _p, /** @type {any} */ b) => { posts.push(b); return { status: 201, body: { state: "sent", localQitemId: b.requestId } }; }, lead: "lead@team" });
   const summary = ownerNoticeSummary({ items: [{ asker: "build-lead", question: "Should I ship the release today or wait for QA" }, { asker: "reviewer", prompt: true }] });
   await net.notifyOwner({ requestId: requestIdOf("owner", [A], 1, T0), summary, link: "https://studio.example.test/needs" });
@@ -353,7 +366,7 @@ test("the seam: needs-notify's several-item summary reaches Core through notifyO
 
 test("a single prompt crosses notifyOwner with its stop time and no terminal text", async () => {
   const posts = /** @type {any[]} */ ([]);
-  const net = createCoreNetwork({}, { get: async () => ({ status: 200, body: [{ id: "bind-1", state: "active", hubSeat: "lead@n-net-a", localSession: "lead@team" }] }),
+  const net = createCoreNetwork({}, { get: async () => ({ status: 200, body: [{ id: "bind-1", state: "active", hubSeat: "lead@team@host-1a2b3c4d", connectionId: "con_lead", networkId: "net-a", localSession: "lead@team" }] }),
     post: async (/** @type {string} */ _p, /** @type {any} */ b) => { posts.push(b); return { status: 201, body: { state: "sent", localQitemId: b.requestId } }; }, lead: "lead@team" });
   // The single-item branch of the hub's parser.
   // The real notifyOwner runs here, not the formatter alone: a line notifyOwner drops shows only this way.
@@ -434,9 +447,9 @@ test("several waiting at once: one mail, a line each for a question or a prompt"
 test("the owner notice crosses host.mjs's write gate: one long question, several with questions, a prompt; other requests keep 120", async () => {
   const src = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
   const def = src.slice(src.indexOf("const NET_REQUEST_FIELDS"), src.indexOf("const daemonPost"));
-  const networkRequest = new Function("OWNER_NOTICE", `${def}; return networkRequest;`)(OWNER_NOTICE);
+  const networkRequest = new Function("OWNER_NOTICE", "NETWORK_ADDRESS", "PERSON_SEAT", `${def}; return networkRequest;`)(OWNER_NOTICE, ADDRESS, PERSON_SEAT);
   const posts = /** @type {any[]} */ ([]);
-  const net = createCoreNetwork({}, { get: async () => ({ status: 200, body: [{ id: "bind-1", state: "active", hubSeat: "lead@n-net-a", localSession: "lead@team" }] }),
+  const net = createCoreNetwork({}, { get: async () => ({ status: 200, body: [{ id: "bind-1", state: "active", hubSeat: "lead@team@host-1a2b3c4d", connectionId: "con_lead", networkId: "net-a", localSession: "lead@team" }] }),
     post: async (/** @type {string} */ p, /** @type {any} */ b) => { posts.push([p, b]); return { status: 201, body: { state: "sent", localQitemId: b.requestId } }; }, lead: "lead@team" });
   const req = "qitem-20261213141500-0123456789abcdef";
   const cases = [
@@ -451,7 +464,7 @@ test("the owner notice crosses host.mjs's write gate: one long question, several
   }
   assert.ok(posts[0][1].summary.length > 120, "the case that used to be refused");
   // Any other network request keeps the 120 cap; an owner notice still can't carry anything but its link.
-  const other = { peer: "lead-2@n-net-a", requestId: req, body: "hello", summary: "x".repeat(121) };
+  const other = { peer: "lead-agent@team@host-5e6f7a8b", requestId: req, body: "hello", summary: "x".repeat(121) };
   assert.equal(networkRequest("/api/network/bindings/bind-1/requests", other), false);
   assert.equal(networkRequest("/api/network/bindings/bind-1/requests", { ...other, summary: "x".repeat(120) }), true);
   assert.equal(networkRequest("/api/network/bindings/bind-1/requests", { ...posts[0][1], body: "https://x.example/needs plus words" }), false);
@@ -499,4 +512,32 @@ test("a new occupant is a new stop; Core's prompt-hook rule; away needs two read
   at = [{ id: "prompt:coder@starter", asker: "coder", prompt: true, since: "2026-12-13T14:03:00Z", gen: "g2" }]; w.at(T0 + 4 * SETTLE_MS + 120_000); await w.pass(deps());
   w.at(T0 + 6 * SETTLE_MS); await w.pass(deps());
   assert.equal(w.state.sends.length, 2, "a new occupant is a new stop");
+});
+
+// The box's questions mirrored to the network (mirrorPass): a request to a person's own network seat crosses the gate like an agent's, and
+// the person's answer comes back only as Core's relayed answer on one item, attributed to an @external person, channel "network".
+test("the write gate: a person's network seat is a request's peer; a relayed answer from the network crosses, nothing looser", () => {
+  const src = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
+  const def = src.slice(src.indexOf("const NET_REQUEST_FIELDS"), src.indexOf("const daemonPost"));
+  const [networkRequest, relayedAnswer] = new Function("OWNER_NOTICE", "NETWORK_ADDRESS", "PERSON_SEAT", `${def}; return [networkRequest, relayedAnswer];`)(OWNER_NOTICE, ADDRESS, PERSON_SEAT);
+  const req = { peer: "person-0123456789abcdef-ab12@n-x1", requestId: "qitem-20261223040400-0123456789abcdef", body: "advisor asks:\n\nWhich day?", summary: "Which day?" };
+  assert.equal(networkRequest("/api/network/bindings/netb-1/requests", req), true, "a suffixed person seat too");
+  assert.equal(networkRequest("/api/network/bindings/netb-1/requests", { ...req, peer: "person-0123456789abcdef-ab12@n-x1 extra" }), false);
+  const P = "/api/queue/qitem-20261223040300-aaaaaaaaaaaaaaaa/relayed-answer", ok = { attributedTo: "owner@external", channel: "network-request", text: "Saturday", questionId: "day", optionId: "sat", answeredAt: "2026-12-23T04:09:00.000Z", actor: "lead-agent@my-rig" };
+  assert.equal(relayedAnswer(P, ok), true);
+  for (const bad of [(({ actor, ...x }) => x)(ok), { ...ok, actor: "no-at-sign" }, { ...ok, channel: "slack" }, { ...ok, channel: "network" }, { ...ok, attributedTo: "lead@team" }, { ...ok, text: "" }, { ...ok, extra: 1 }, { ...ok, optionId: "a b" }, { ...ok, answeredAt: "soon" }])
+    assert.equal(relayedAnswer(P, bad), false, JSON.stringify(bad));
+  assert.equal(relayedAnswer("/api/queue/qitem-20261223040300-aaaaaaaaaaaaaaaa/answer", ok), false, "only the relayed-answer route");
+  // What the relay says it saw (expect: the card's summary and questions, as mirrorPass reads them with questionsOf), for Core's check inside
+  // its write. The exact body the relay builds crosses; a loose or oversized one doesn't.
+  const card = { humanQuestions: JSON.stringify([{ id: "day", question: "Which day?", options: [{ id: "sat", label: "Saturday" }, { id: "sun", label: "Sunday", recommended: true }] }]) };
+  const seen = { summary: "Which day?", humanQuestions: questionsOf(card) };
+  assert.equal(relayedAnswer(P, { ...ok, expect: seen }), true, "the relay's own expect, as mirrorPass builds it");
+  assert.equal(relayedAnswer(P, { ...ok, expect: { summary: "Publish the menu?", humanQuestions: [] } }), true, "a plain ask's");
+  // Core sets no length on a card's summary and mirrorPass sends the whole of it, so the gate doesn't either: a long one crosses.
+  for (const n of [5000, 70000]) assert.equal(relayedAnswer(P, { ...ok, expect: { summary: "x".repeat(n), humanQuestions: [] } }), true, `a ${n}-character summary`);
+  for (const bad of [{ summary: 3, humanQuestions: [] }, { summary: "x" }, { summary: "x", humanQuestions: "no" }, { summary: "x", humanQuestions: [], extra: 1 },
+    { summary: "x", humanQuestions: Array.from({ length: 5 }, () => seen.humanQuestions[0]) },
+    { summary: "x", humanQuestions: [{ ...seen.humanQuestions[0], body: "y" }] }, { summary: "x", humanQuestions: [{ ...seen.humanQuestions[0], options: [{ id: "a", label: 3 }] }] }, "seen", null])
+    assert.equal(relayedAnswer(P, { ...ok, expect: bad }), false, JSON.stringify(bad));
 });

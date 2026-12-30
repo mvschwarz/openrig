@@ -169,10 +169,13 @@ function walkYaml(root: string, visit: (absPath: string) => void): void {
 
 /** Recursively walk a parsed YAML tree and collect the `value` of any
  *  `session_source: { mode: agent_image, ref: { kind: image_name, value: <name> } }`. */
-function collectImageRefs(node: unknown, acc: Set<string> = new Set()): Set<string> {
+function collectImageRefs(node: unknown, acc: Set<string> = new Set(), visited: WeakSet<object> = new WeakSet()): Set<string> {
   if (!node || typeof node !== "object") return acc;
+  // YAML aliases can form cycles; inspect each object once without losing references.
+  if (visited.has(node)) return acc;
+  visited.add(node);
   if (Array.isArray(node)) {
-    for (const item of node) collectImageRefs(item, acc);
+    for (const item of node) collectImageRefs(item, acc, visited);
     return acc;
   }
   const obj = node as Record<string, unknown>;
@@ -190,6 +193,6 @@ function collectImageRefs(node: unknown, acc: Set<string> = new Set()): Set<stri
   }
   // Recurse into all values regardless — a rig.yaml has session_source
   // nested inside members[].
-  for (const v of Object.values(obj)) collectImageRefs(v, acc);
+  for (const v of Object.values(obj)) collectImageRefs(v, acc, visited);
   return acc;
 }

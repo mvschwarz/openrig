@@ -593,6 +593,152 @@ describe("terminal WebSocket send-at-open buffering (initialText race)", () => {
     expect(evt.code).toBe(1009);
     expect(sentTexts).toEqual([]);
   }, 10000);
+
+  // Serve the route on its own port with this tmux stub, counting the frames that reach the route's onMessage.
+  async function serveCounted(tmux: Record<string, unknown>) {
+    let frames = 0;
+    const app = new Hono();
+    app.use("*", async (c, next) => {
+      c.set("tmuxAdapter" as never, tmux as never);
+      await next();
+    });
+    const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const counted = (createEvents: (c: any) => any) => (upgradeWebSocket as any)((c: any) => {
+      const events = createEvents(c);
+      return {
+        ...events,
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        onMessage: (evt: any, ws: any) => { frames += 1; return events.onMessage(evt, ws); },
+      };
+    });
+    registerTerminalWs(app, counted as never, { bearerToken: EARLY_TOKEN });
+    const server = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" });
+    injectWebSocket(server);
+    await new Promise<void>((resolve) => {
+      if (server.listening) resolve();
+      else server.once("listening", resolve);
+    });
+    const port = (server.address() as { port: number }).port;
+    return {
+      open: (session: string) => new WebSocket(`ws://127.0.0.1:${port}/api/terminal/${session}?token=${EARLY_TOKEN}`),
+      frames: () => frames,
+      close: () => server.close(),
+    };
+  }
+
+  it("a frame that arrives while early frames drain waits behind them", async () => {
+    const order: string[] = [];
+    let releaseFirst!: () => void;
+    const firstHeld = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    let releaseAttach!: () => void;
+    const attachHeld = new Promise<void>((resolve) => { releaseAttach = resolve; });
+    const served = await serveCounted({
+      hasSession: async () => true,
+      setWindowOption: async () => ({ ok: true }),
+      resizeWindow: async () => ({ ok: true }),
+      startPipePane: async () => {
+        await attachHeld;
+        return { ok: true };
+      },
+      stopPipePane: async () => ({ ok: true }),
+      sendKeys: async () => ({ ok: true }),
+      sendText: async (_name: string, text: string) => {
+        order.push(text);
+        if (text === "E1") await firstHeld;
+        return { ok: true };
+      },
+      capturePaneScreen: async () => null,
+      getPaneCursorPosition: async () => null,
+    });
+    const ws = served.open("early-drain");
+    try {
+      ws.onopen = () => {
+        ws.send(JSON.stringify({ type: "text", text: "E1" }));
+        ws.send(JSON.stringify({ type: "text", text: "E2" }));
+      };
+      // The attach is held until the route has both frames, so E1 and E2 are queued as early frames.
+      await vi.waitFor(() => { expect(served.frames()).toBe(2); }, { timeout: 2000 });
+      expect(order).toEqual([]);
+      releaseAttach();
+      // E1 is being written: the drain is in progress. A new frame now must not pass E2.
+      await vi.waitFor(() => { expect(order).toEqual(["E1"]); }, { timeout: 2000 });
+      ws.send(JSON.stringify({ type: "text", text: "N1" }));
+      // The route has handled N1 (onMessage queues or forwards it synchronously) before E1 is released.
+      await vi.waitFor(() => { expect(served.frames()).toBe(3); }, { timeout: 2000 });
+      releaseFirst();
+      await vi.waitFor(() => { expect(order).toHaveLength(3); }, { timeout: 2000 });
+      expect(order).toEqual(["E1", "E2", "N1"]);
+    } finally {
+      releaseAttach();
+      releaseFirst();
+      ws.close();
+      served.close();
+    }
+  }, 10000);
+
+  it("an early frame still waiting for the input queue is dropped when every viewer closes during the drain", async () => {
+    const order: string[] = [];
+    const stopped: string[] = [];
+    let cursorReads = 0;
+    let captures = 0;
+    let releaseFirst!: () => void;
+    const firstHeld = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    let releaseSecondSeed!: () => void;
+    const secondSeedHeld = new Promise<void>((resolve) => { releaseSecondSeed = resolve; });
+    const served = await serveCounted({
+      hasSession: async () => true,
+      setWindowOption: async () => ({ ok: true }),
+      resizeWindow: async () => ({ ok: true }),
+      startPipePane: async () => {
+        await new Promise((r) => setTimeout(r, 120));
+        return { ok: true };
+      },
+      stopPipePane: async (name: string) => { stopped.push(name); return { ok: true }; },
+      sendKeys: async () => ({ ok: true }),
+      sendText: async (_name: string, text: string) => {
+        order.push(text);
+        if (text === "A1") await firstHeld;
+        return { ok: true };
+      },
+      // The second viewer's seed is held, so its at-open frame stays early until the test releases it.
+      capturePaneScreen: async () => {
+        captures += 1;
+        if (captures === 2) await secondSeedHeld;
+        return null;
+      },
+      getPaneCursorPosition: async () => { cursorReads += 1; return null; },
+    });
+    const a = served.open("early-close");
+    let b: WebSocket | null = null;
+    try {
+      a.onopen = () => { a.send(JSON.stringify({ type: "text", text: "A1" })); };
+      // A1 holds the broker's input queue.
+      await vi.waitFor(() => { expect(order).toEqual(["A1"]); }, { timeout: 2000 });
+      b = served.open("early-close");
+      const second = b;
+      second.onopen = () => { second.send(JSON.stringify({ type: "text", text: "B1" })); };
+      // B's seed is held: B1 reaches the route while B's attach is still in flight, so it is an early frame.
+      await vi.waitFor(() => { expect(captures).toBe(2); }, { timeout: 2000 });
+      await vi.waitFor(() => { expect(served.frames()).toBe(2); }, { timeout: 2000 });
+      releaseSecondSeed();
+      // B's seed has read the cursor, its last read: by this later check its drain has queued B1 behind A1.
+      await vi.waitFor(() => { expect(cursorReads).toBe(2); }, { timeout: 2000 });
+      second.close();
+      a.close();
+      // Both viewers detached, so the broker tears down while A1 is still held.
+      await vi.waitFor(() => { expect(stopped).toEqual(["early-close"]); }, { timeout: 1000 });
+      releaseFirst();
+      await new Promise((r) => setTimeout(r, 50));
+      expect(order).toEqual(["A1"]);
+    } finally {
+      releaseFirst();
+      releaseSecondSeed();
+      a.close();
+      b?.close();
+      served.close();
+    }
+  }, 10000);
 });
 
 // Exercise the real WebSocket callback: node-ws does not await async onOpen.
