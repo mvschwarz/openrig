@@ -17,6 +17,7 @@ import {
   PHASE_C_POLICIES,
   WatchdogJobsError,
   WatchdogJobsRepository,
+  sameSpecApartFromRecipient,
 } from "../src/domain/watchdog-jobs-repository.js";
 import { createFullTestDb } from "./helpers/test-app.js";
 
@@ -774,5 +775,44 @@ describe("WatchdogJobsRepository — duplicate auto-registration rows (#3437)", 
     const warnings: string[] = [];
     expect(repo.ensureAutoRegistrationResolvingDuplicates(job("daemon@kernel"), (m) => warnings.push(m)).jobId).toBe(first.jobId);
     expect(warnings).toEqual([]);
+  });
+});
+
+// The maintainer, on the #4420 follow-up: a canonical comparison, so key order alone doesn't make otherwise equal
+// schedules differ; it reads the stored YAML and writes nothing back.
+describe("sameSpecApartFromRecipient", () => {
+  const spec = "target:\n  session: a@rig\nmessage: check CI\ncontext:\n  steps: !!set { build, test }\n  tries: 3\n";
+  // Five sets, each holding the next one and the one after it.
+  const setRing = "&a0 !!set { &a1 !!set { &a2 !!set { &a3 !!set { &a4 !!set { *a0, *a1 }, *a0 }, *a4 }, *a3 }, *a2, mark }";
+  it.each([
+    { name: "the same spec", other: spec, same: true },
+    { name: "only the recipient changed", other: spec.replace("a@rig", "b@rig"), same: true },
+    { name: "a target name in place of a target mapping", other: spec.replace("target:\n  session: a@rig\n", "target: b@rig\n"), same: true },
+    { name: "the same keys in another order", other: "context:\n  tries: 3\n  steps: !!set { build, test }\nmessage: check CI\ntarget:\n  session: b@rig\n", same: true },
+    { name: "another message", other: spec.replace("check CI", "check the release"), same: false },
+    { name: "a set with other members", other: spec.replace("{ build, test }", "{ build, lint }"), same: false },
+    { name: "a set with the same members in another order", other: spec.replace("{ build, test }", "{ test, build }"), same: true },
+    { name: "a set whose members match the other's only one way", first: spec.replace("{ build, test }", "{ [build], [build] }"),
+      other: spec.replace("{ build, test }", "{ [lint], [build] }"), same: false },
+    { name: "a set that holds one value twice", first: spec.replace("{ build, test }", "{ [build], [build] }"),
+      other: spec.replace("{ build, test }", "{ [build] }"), same: true },
+    // `&s [*s, 1]` matches no member of the first set; a failed try against `&p [*p]` must leave nothing that a later
+    // try against `[*p, 1]` reads as equal.
+    { name: "a recursive set member that matches none of the other's", first: spec.replace("{ build, test }", "{ &p [*p], [*p, 1] }"),
+      other: spec.replace("{ build, test }", "{ &r [*r], &s [*s, 1], [*r, 1] }"), same: false },
+    // `*x` and `*y` read as equal only while `m1` against `o1` is taken as equal; that try fails on `b`, so what it took
+    // as equal inside must not count when `*y` is matched later (`*y` matches nothing; `*x` matches `*x2`).
+    { name: "a set member that equals another only through a failed try", first: spec.replace("{ build, test }",
+      "{ &m1 { a: &x { back: *m1 }, b: 1 }, *x, &n1 { a: { back: *n1 }, b: 2 } }"), other: spec.replace("{ build, test }",
+      "{ &m2 { a: &x2 { back: *m2 }, b: 1 }, *x2, &o1 { a: &y { back: *o1 }, b: 2 }, *y }"), same: false },
+    { name: "a number written as a string", other: spec.replace("tries: 3", "tries: \"3\""), same: false },
+    { name: "another target fact beside the session", other: spec.replace("  session: a@rig\n", "  session: a@rig\n  pane: \"%2\"\n"), same: false },
+    { name: "the same recursive alias written in another shape", first: `${spec}loop: &a { next: *a }\n`,
+      other: `${spec.replace("a@rig", "b@rig")}loop: &a { next: &b { next: *a } }\n`, same: true },
+    { name: "a ring of sets that hold each other", first: `${spec}ring: ${setRing}\n`,
+      other: `${spec.replace("a@rig", "b@rig")}ring: ${setRing}\n`, same: true },
+  ])("compares two specs apart from the recipient: $name", ({ first = spec, other, same }) => {
+    expect(sameSpecApartFromRecipient(first, other)).toBe(same);
+    expect(sameSpecApartFromRecipient(other, first)).toBe(same);
   });
 });

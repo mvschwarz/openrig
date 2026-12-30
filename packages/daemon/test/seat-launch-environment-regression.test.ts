@@ -8,6 +8,7 @@ import { SeatLaunchEnvironment, launchExecutable, publicSeatEnvironment, resolve
 import { shellQuote } from "../src/adapters/shell-quote.js";
 import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
 import { codexDaemonSupportProbe } from "../src/domain/codex-daemon-support.js";
+import { probeCodexVersion } from "../src/domain/codex-version.js";
 
 const exec = promisify(execFile), roots: string[] = [];
 afterEach(() => { vi.restoreAllMocks(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -132,6 +133,148 @@ it.each(["nu", "nu.exe", "fish", "csh", "", "unknown"])("Pi preserves its accoun
 });
 
 const REFUSAL_CMD = "printf '%s\\n' 'OpenRig: launch_wrapper unavailable; no agent started.' >&2; false";
+const CODEX_ENTRY_GUIDANCE = "use a native binary, a direct interpreter shebang (e.g. #!/bin/bash), or #!/usr/bin/env node.";
+const ENV_BASH_REASON = `Codex env shebang for bash is unsupported; ${CODEX_ENTRY_GUIDANCE}`;
+
+it.each(["wrapper", "account", "clearing", "failClosed", "launchShell"] as const)("Codex env-bash explains the %s refusal without exposing its body", async kind => {
+  const f = fixture(), secret = "synthetic-wrapper-body-secret";
+  const body = `printf '%s\\n' '${secret}'`;
+  f.exe(path.join(f.shared, "codex"), `#!/usr/bin/env bash\n${body}\n`);
+  f.exe(path.join(f.shared, "valid-wrapper"), "#!/bin/sh\nexec \"$@\"\n");
+  const result = f.launch.command("seat@rig", "codex --no-daemon", {
+    codexCwd: f.cwd, runtime: "codex",
+    ...(kind === "wrapper" ? { launchWrapper: ["valid-wrapper"] } : {}),
+    ...(kind === "account" ? { accountHome: path.join(f.root, "account") } : {}),
+    ...(kind === "clearing" ? { accountHome: null } : {}),
+    ...(kind === "failClosed" ? { failClosed: true as const } : {}),
+    ...(kind === "launchShell" ? { launchShell: "bash" } : {}),
+  });
+  if (kind === "failClosed" || kind === "launchShell") {
+    await expect(result).rejects.toThrow(`launch_wrapper unavailable; no agent started. ${ENV_BASH_REASON}`);
+  } else {
+    const line = `OpenRig: ${kind === "wrapper" ? "launch_wrapper" : "isolated account launch"} unavailable; no agent started. ${ENV_BASH_REASON}`;
+    const command = await result;
+    expect(command).toBe(`printf '%s\\n' ${shellQuote(line)} >&2; false`);
+    expect(command).not.toContain(secret); expect(command).not.toContain(body);
+    expect(command).not.toContain("codex --no-daemon");
+    await expect(f.run(command)).rejects.toMatchObject({ code: 1, stdout: "", stderr: line + "\n" });
+  }
+  expect(f.warn).toHaveBeenCalledTimes(1);
+  expect(f.warn.mock.calls[0]![0]).toContain(ENV_BASH_REASON);
+  expect(JSON.stringify(f.warn.mock.calls)).not.toContain(secret);
+});
+
+it.each([
+  ["assignment", "#!/usr/bin/env FOO=synthetic-env-secret node"],
+  ["split arguments", "#!/usr/bin/env -S node --synthetic-env-secret"],
+  ["node argument", "#!/usr/bin/env node --synthetic-env-secret"],
+  ["bare env", "#!/usr/bin/env"],
+  ["NUL byte", "#!/usr/bin/env bash\0synthetic-env-secret"],
+  ["long token", `#!/usr/bin/env ${"a".repeat(33)}`],
+  ["bash argument past the read limit", "#!/usr/bin/env bash".padEnd(512, " ") + "-i"],
+])("Codex %s env shebang refuses without naming any part of the form", async (_kind, firstLine) => {
+  const f = fixture();
+  f.exe(path.join(f.shared, "codex"), `${firstLine}\nprintf synthetic-body-secret\n`);
+  const reason = `Codex env shebang is unsupported; ${CODEX_ENTRY_GUIDANCE}`;
+  const line = `OpenRig: isolated account launch unavailable; no agent started. ${reason}`;
+  const command = await f.launch.command("seat@rig", "codex --no-daemon", { codexCwd: f.cwd, runtime: "codex", accountHome: path.join(f.root, "account") });
+  expect(command).toBe(`printf '%s\\n' ${shellQuote(line)} >&2; false`);
+  await expect(f.run(command)).rejects.toMatchObject({ code: 1, stdout: "", stderr: line + "\n" });
+  expect(f.warn).toHaveBeenCalledExactlyOnceWith(`[seat launch] Isolated account launch unavailable; no agent started. ${reason}`);
+});
+
+it.each([
+  ["tab separator", "#!/usr/bin/env\tbash"],
+  ["repeated spaces", "#!/usr/bin/env  bash"],
+  ["space after #!", "#! /usr/bin/env bash"],
+  ["trailing whitespace", "#!/usr/bin/env bash \t"],
+  ["CRLF line ending", "#!/usr/bin/env bash\r"],
+])("Codex env-bash with %s still names bash in the refusal", async (_kind, firstLine) => {
+  const f = fixture();
+  f.exe(path.join(f.shared, "codex"), `${firstLine}\nprintf synthetic-body-secret\n`);
+  const line = `OpenRig: isolated account launch unavailable; no agent started. ${ENV_BASH_REASON}`;
+  const command = await f.launch.command("seat@rig", "codex --no-daemon", { codexCwd: f.cwd, runtime: "codex", accountHome: path.join(f.root, "account") });
+  expect(command).toBe(`printf '%s\\n' ${shellQuote(line)} >&2; false`);
+  expect(f.warn).toHaveBeenCalledExactlyOnceWith(`[seat launch] Isolated account launch unavailable; no agent started. ${ENV_BASH_REASON}`);
+});
+
+it("Codex env-node entry padded past the read limit still launches on the pinned Node", async () => {
+  const f = fixture(), nodeBin = path.join(f.root, "node interpreter"), codex = path.join(f.runtime, "codex");
+  mkdirSync(nodeBin); symlinkSync(process.execPath, path.join(nodeBin, "node"));
+  // The bounded read sees only `#!/usr/bin/env node` plus padding and no newline, so it cannot confirm the
+  // entry point; that alone must not refuse a supported launch that works today.
+  f.exe(codex, `${"#!/usr/bin/env node".padEnd(512, " ")}\nconsole.log("codex-started");\n`);
+  f.env.PATH = [f.runtime, nodeBin, f.shared, "/usr/bin", "/bin"].join(":");
+  const launch = new (SeatLaunchEnvironment as any)(f.tmux, f.env, f.root, f.cli) as SeatLaunchEnvironment;
+  const command = await launch.command("seat@rig", "codex --no-daemon", { codexCwd: f.cwd, runtime: "codex", failClosed: true });
+  expect(command.endsWith(`${shellQuote(path.join(nodeBin, "node"))} ${shellQuote(codex)} --no-daemon`)).toBe(true);
+  expect((await f.run(command)).stdout).toBe("codex-started\n");
+  expect(f.warn).not.toHaveBeenCalled();
+});
+
+it("Codex entry truncated inside the interpreter token still launches rather than refusing on suspicion", async () => {
+  const f = fixture(), codex = path.join(f.shared, "codex");
+  const prefix = "#!/usr/bin/env ";
+  // The read ends inside `node`, so the form can't be confirmed or positively identified as unsupported.
+  f.exe(codex, `${prefix}${" ".repeat(512 - prefix.length - 3)}node\nconsole.log("codex-started");\n`);
+  const command = await f.launch.command("seat@rig", "codex --no-daemon", { codexCwd: f.cwd, runtime: "codex", failClosed: true });
+  expect(command.endsWith(`${shellQuote(codex)} --no-daemon`)).toBe(true);
+  expect(f.warn).not.toHaveBeenCalled();
+});
+
+it("a wrapped Codex restart refusal carries the safe env-shebang reason, and only that", async () => {
+  const f = fixture();
+  f.exe(path.join(f.shared, "codex"), "#!/usr/bin/env bash\nprintf synthetic-body-secret\n");
+  f.exe(path.join(f.shared, "valid-wrapper"), "#!/bin/sh\nexec \"$@\"\n");
+  const deps = { tmux: f.tmux as any, launchPath: f.env.PATH, resolveGitAddDirs: async () => [], listProcesses: () => [], sleep: async () => {},
+    fsOps: { readFile: () => "", writeFile: () => {}, exists: () => false, mkdirp: () => {}, homedir: f.root } };
+  const binding: any = { id: "b", nodeId: "node", tmuxSession: "seat@rig", tmuxPane: "%1", cwd: f.cwd, launchWrapper: ["valid-wrapper"] };
+  const adapter = new CodexRuntimeAdapter({ ...deps, seatLaunchEnvironment: f.launch });
+  expect(await adapter.buildResumeCommand(binding, { name: "seat", resumeToken: "old", launchShell: "bash" }))
+    .toEqual({ ok: false, error: `launch_wrapper unavailable; no agent started. ${ENV_BASH_REASON}` });
+  const unbranded = new CodexRuntimeAdapter({ ...deps, seatLaunchEnvironment: { command: async () => { throw new Error("synthetic-transport-secret"); } } as any });
+  expect(await unbranded.buildResumeCommand(binding, { name: "seat", resumeToken: "old", launchShell: "bash" }))
+    .toEqual({ ok: false, error: "launch_wrapper unavailable; no agent started." });
+});
+
+it("Codex direct interpreter shebang still launches the pinned executable", async () => {
+  const f = fixture(), codex = path.join(f.shared, "codex");
+  f.exe(codex, "#!/bin/sh\nprintf '%s\\n' codex-started\n");
+  const command = await f.launch.command("seat@rig", "codex --no-daemon", { codexCwd: f.cwd, runtime: "codex", failClosed: true });
+  expect(command.endsWith(`${shellQuote(codex)} --no-daemon`)).toBe(true);
+  expect((await f.run(command)).stdout).toBe("codex-started\n");
+  expect(f.warn).not.toHaveBeenCalled();
+});
+
+it("Codex env-bash keeps the previous non-isolated command and logs its safe reason once", async () => {
+  const f = fixture();
+  f.exe(path.join(f.shared, "codex"), "#!/usr/bin/env bash\nprintf synthetic-body-secret\n");
+  const previous = "codex --no-daemon resume 'old'";
+  expect(await f.launch.command("seat@rig", previous, { codexCwd: f.cwd, runtime: "codex" })).toBe(`env PATH=${shellQuote(f.env.PATH)} ${previous}`);
+  expect(f.warn).toHaveBeenCalledExactlyOnceWith(`[seat launch] Environment correction unavailable; using the previous launch command. ${ENV_BASH_REASON}`);
+});
+
+it("legacy Codex env-bash correction warns with the safe reason while retaining its account fallback", async () => {
+  const f = fixture(), accountHome = path.join(f.root, "account"), warning = vi.fn();
+  f.exe(path.join(f.shared, "codex"), "#!/usr/bin/env bash\nprintf synthetic-body-secret\n");
+  const command = await f.launch.command("seat@rig", "codex --no-daemon resume 'old'", {
+    codexCwd: f.cwd, runtime: "codex", accountHome, startOnFailedCorrection: warning,
+  });
+  expect(command).toContain(`PATH=${shellQuote(f.env.PATH)} CODEX_HOME=${shellQuote(accountHome)} codex --no-daemon resume 'old'`);
+  expect(command).toContain("-u OPENAI_API_KEY ");
+  expect(warning).toHaveBeenCalledTimes(1);
+  expect(warning.mock.calls[0]![0]).toContain(`(${ENV_BASH_REASON})`);
+  expect(warning.mock.calls[0]![0]).not.toContain("the launch environment couldn't be prepared");
+  expect(JSON.stringify(warning.mock.calls)).not.toContain("synthetic-body-secret");
+  expect(f.warn).toHaveBeenCalledExactlyOnceWith(`[seat launch] Environment correction unavailable; legacy Codex resume started with a warning. ${ENV_BASH_REASON}`);
+});
+
+it("an unbranded error with a reason property keeps the exact generic refusal and diagnostic", async () => {
+  const f = fixture();
+  f.tmux.getSessionEnv.mockRejectedValue(Object.assign(new Error(ENV_BASH_REASON), { reason: "synthetic-transport-secret" }));
+  expect(await f.launch.command("seat@rig", "codex --no-daemon", { codexCwd: f.cwd, runtime: "codex", launchWrapper: ["valid-wrapper"] })).toBe(REFUSAL_CMD);
+  expect(f.warn).toHaveBeenCalledExactlyOnceWith("[seat launch] launch_wrapper unavailable; no agent started.");
+});
 
 it("launch_wrapper prefixes before pinned Node interpreter + Codex entry and after public env envelope", async () => {
   const f = fixture(), nodeBin = path.join(f.root, "node interpreter");
@@ -247,4 +390,15 @@ it("resolveLaunchWrapperArgv rejects empty PATH or empty array and resolves wrap
   ]);
   expect(() => resolveLaunchWrapperArgv(["valid-wrapper"], "", f.root)).toThrow(/daemon launch PATH/);
   expect(() => resolveLaunchWrapperArgv([], f.env.PATH, f.root)).toThrow(/empty/);
+});
+
+it("version probe keeps the literal-executable fallback for an env-bash codex without a wrapper, and refuses with one", async () => {
+  const f = fixture();
+  f.exe(path.join(f.shared, "codex"), "#!/usr/bin/env bash\necho 'codex-cli 0.177.4'\n");
+  f.exe(path.join(f.shared, "plain-wrapper"), "#!/bin/sh\nexec \"$@\"\n");
+  const launchPath = `${f.shared}:/usr/bin:/bin`;
+  expect(await probeCodexVersion({ cwd: f.cwd, launchPath })).toEqual({ value: "0.177.4" });
+  const wrapped = await probeCodexVersion({ cwd: f.cwd, launchPath, launchWrapper: ["plain-wrapper"] });
+  expect(wrapped.value).toBeUndefined();
+  expect(wrapped.error).toContain("Codex env shebang for bash is unsupported");
 });

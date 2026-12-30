@@ -6,13 +6,13 @@ topics: [knowledge-and-context, frontmatter]
 domains: [engineering-advisor, operating-advisor]
 applies-when: |
   Writing or refreshing a source-grounded document under docs/as-built/.
-last-verified-against-source: e8f0ab340db773392ec8be75b072d1c0f3068a50
-last-updated: 2026-10-08
+last-verified-against-source: e3172a4d1bce3599dba6d0d054204818b94a617a
+last-updated: 2026-12-25
 ---
 
 # As-Built Frontmatter
 
-Source snapshot: `e8f0ab340db773392ec8be75b072d1c0f3068a50`. This describes the source at that commit;
+Source snapshot: `e3172a4d1bce3599dba6d0d054204818b94a617a`. This describes the source at that commit;
 it does not establish the version or behavior of a running daemon.
 
 Frontmatter makes an as-built page discoverable and records the source it

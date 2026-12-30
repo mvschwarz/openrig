@@ -14,10 +14,14 @@ export type FeedPerspective = NonNullable<AttentionRead["perspective"]>;
 export function feedPerspective(queue: Pick<QueueRepository, "humanRegistry"> | undefined, view: string | undefined): {
   perspective?: FeedPerspective;
   inView: (recipient: string | null | undefined) => boolean;
+  /** Whether something for whoever owns this OpenRig, not for one registered person, is in this view: a team's question in
+   *  the person's own conversation. It's in every person's view (behind a sign-in door, a collaborator sees it and answers
+   *  as themselves), never by mapping it to the default person; a view naming no registered person shows nothing. */
+  inAnyPersonView: boolean;
 } {
   const registry = queue?.humanRegistry();
   const entities = registry?.ok ? registry.entities : [];
-  if (!entities.length) return { inView: () => true };
+  if (!entities.length) return { inView: () => true, inAnyPersonView: true };
   const person = (session: string | null | undefined) => resolveRegisteredHumanAddress(session, entities);
   const requested = view?.trim() || undefined;
   // The primary user is the default person: the participants file's `default`, else the only registered person.
@@ -38,5 +42,5 @@ export function feedPerspective(queue: Pick<QueueRepository, "humanRegistry"> | 
       const owner = person(recipient);
       return owner ? owner === viewing : viewing === primary;
     };
-  return { perspective, inView };
+  return { perspective, inView, inAnyPersonView: basis !== "unknown" };
 }

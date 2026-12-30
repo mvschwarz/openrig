@@ -1,0 +1,26 @@
+{
+  "_about": "Decisions API, recorded shapes for building against before live records exist. Routes: GET /api/places/decisions/ (list), GET /api/places/decisions/<id> (detail), GET /api/places/decisions/agent/<agentId> (an agent's).",
+  "list": { "ok": true, "decisions": [
+    { "id": "decision-20261123-0441-importer-database", "title": "Importer database: SQLite", "decision": "SQLite for the importer.", "reason": "People trying it locally need no setup. Production keeps Postgres.", "kind": "standing", "status": "active",
+      "decidedBy": { "name": "Maya", "entityId": "maya" }, "at": "2026-11-23T04:41:07.000Z", "askedBy": "dev-review@greystone", "path": ["dev-review@greystone", "dev-build@greystone"],
+      "source": { "qitemId": "qitem-20261123044100-aaaaaaaa" }, "scope": { "project": "importer", "rig": "greystone" }, "words": "", "cited": 2 },
+    { "id": "decision-20261123-0440-v0-4-release-notes", "title": "v0.4 release notes: publish", "decision": "Publish them.", "reason": "", "kind": "one-time", "status": "active",
+      "decidedBy": { "name": "Maya", "entityId": "maya" }, "at": "2026-11-23T04:40:00.000Z", "askedBy": "dev-review@greystone", "path": [],
+      "source": { "qitemId": "qitem-20261123040000-dddddddd" }, "scope": { "project": "importer", "rig": "greystone" }, "words": "", "cited": 1 },
+    { "id": "decision-20261123-0439-laptop-review-notes", "title": "Laptop review notes: ship", "decision": "Ship them.", "reason": "", "kind": "one-time", "status": "retired",
+      "decidedBy": { "name": "Maya", "entityId": "maya" }, "at": "2026-11-23T04:39:00.000Z", "askedBy": null, "path": [], "source": { "qitemId": "qitem-20261123043900-eeeeeeee" }, "scope": {}, "words": "", "retiredAt": "2026-11-23 05:10:00", "cited": 0 }
+  ] },
+  "detail": { "ok": true, "decision": {
+    "id": "decision-20261123-0441-importer-database", "title": "Importer database: SQLite", "decision": "SQLite for the importer.", "reason": "People trying it locally need no setup. Production keeps Postgres.", "kind": "standing", "status": "active",
+    "decidedBy": { "name": "Maya", "entityId": "maya" }, "at": "2026-11-23T04:41:07.000Z", "askedBy": "dev-review@greystone", "path": ["dev-review@greystone", "dev-build@greystone"],
+    "source": { "qitemId": "qitem-20261123044100-aaaaaaaa" }, "scope": { "project": "importer", "rig": "greystone" }, "words": "", "cited": 2,
+    "history": [ { "id": "decision-20261123-0441-importer-database", "title": "Importer database: SQLite", "decision": "SQLite for the importer.", "status": "active" } ],
+    "citedIn": [
+      { "agent": "dev-build@greystone", "at": "2026-11-23T04:50:00.000Z", "qitemId": "qitem-20261123045000-bbbbbbbb", "sentence": "Switched the importer tests to SQLite, per Importer database: SQLite." },
+      { "agent": "dev-review@greystone", "at": "2026-11-23T04:55:00.000Z", "qitemId": "qitem-20261123045500-cccccccc", "sentence": "README now says no database setup is needed, per Importer database: SQLite." } ] } },
+  "agent": { "ok": true, "agent": "dev-build@greystone", "decisions": [
+    { "id": "decision-20261123-0441-importer-database", "title": "Importer database: SQLite", "decision": "SQLite for the importer.", "reason": "People trying it locally need no setup. Production keeps Postgres.", "kind": "standing", "status": "active",
+      "decidedBy": { "name": "Maya", "entityId": "maya" }, "at": "2026-11-23T04:41:07.000Z", "askedBy": "dev-review@greystone", "path": [], "source": { "qitemId": "qitem-20261123044100-aaaaaaaa" },
+      "scope": { "project": "importer", "rig": "greystone" }, "words": "", "uses": ["scope", "cited"], "lastCitedAt": "2026-11-23T04:50:00.000Z", "cited": 2 } ] },
+  "agentUnreadable": { "ok": false, "agent": "dev-build@greystone", "decisions": [], "why": "Decisions couldn't be read from OpenRig just now." }
+}

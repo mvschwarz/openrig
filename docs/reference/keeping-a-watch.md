@@ -257,6 +257,32 @@ Only actually reported window percentages and resets are measurements. A rejecte
 is separate from subscription rejection. Readings and their times survive daemon restart, marked historical until refreshed. Files with
 different references/labels stay separate; equal resets or matching labels on another host never establish one allowance or extra room.
 
+A Codex row also carries `items[].observations[].row.codexCredits`: the credit and spend-control facts Codex's
+`account/rateLimits/read` reported for that bucket, kept as reported (the `credits.` names below are under it):
+- `credits.hasCredits` and `credits.unlimited`;
+- `credits.balance`, the provider's string, with no currency or precision read into it;
+- `items[].observations[].row.codexCredits.spendControlReached`.
+
+A value Codex didn't report (missing, null, or not of the schema's type) is `null`, never `false`.
+
+The facts belong to that row's account and bucket, and carry their own `observedAt` and `freshness`, aged like the
+windows. A reading from before a restart, superseded by a later read, older than a failed refresh, or more than
+15 minutes old is never current.
+
+`items[].observations[].row.codexCredits.creditAvailability` is `available` or `unavailable` only from a reported
+`credits.hasCredits` on a fresh reading; otherwise it is `unknown`, with
+`items[].observations[].row.codexCredits.availabilityReason` saying why.
+
+These facts say nothing about whether a request used credits or whether a seat can run, and nothing acts on them. The
+plain view prints them on one `credits:` line under the row. An older daemon's rows don't carry the field.
+
+A Claude row read by the token probe carries `items[].observations[].row.claudeCredits`, printed on its own `credits:`
+line. Its `creditAvailability` and `availabilityReason` come only from the overage status a fresh probe reported:
+`allowed` or `allowed_warning` is `available`, `rejected` is `unavailable`, anything else is `unknown`. It says what the
+provider reported, not that credits remain or that any were used. `--all-hosts` shows it only for the machine you run
+the check on. It doesn't accept token-probe rows from other machines yet: a machine that serves one reads as
+`unavailable` there with none of its rows, and its `hosts[].usageReason` says the shape isn't recognized.
+
 **Never put `--refresh` in the timer's check.** `rig provider status --all-hosts --refresh` starts a native read of the
 accounts on every machine. Run it only when the person asks for a fresh reading now.
 
@@ -273,8 +299,8 @@ accounts on every machine. Run it only when the person asks for a fresh reading 
 - **The window:** `items[].observations[].row.windows[].window`. Claude's are `five_hour` and `weekly`; Codex's are
   `primary` and `secondary`, with `items[].observations[].row.windows[].durationMins` saying which is which.
 - **The threshold:** on `items[].observations[].row.windows[].remainingPercent`. It's a percentage, and no absolute
-  amount is served. Remaining is 100 minus `items[].observations[].row.windows[].usedPercent`, never below 0. Both are
-  null when the machine reported no usage for the window.
+  amount is served. Remaining is 100 minus `items[].observations[].row.windows[].usedPercent`. Both are null when the
+  machine reported no usage for the window. Remaining alone is null when the reported percentage isn't from 0 to 100.
 
 **What each part of the answer means:**
 
@@ -294,7 +320,7 @@ accounts on every machine. Run it only when the person asks for a fresh reading 
 | `seatAccounts[].seats[].observed` | What the seat itself was seen reporting: whether its status line has sent windows and when (`seatAccounts[].seats[].observed.lastSampledAt`), and `seatAccounts[].seats[].observed.differsFrom`, the seats whose readings disagree with it. Observed facts, still not a link to an allowance |
 
 **The decision on each fire,** using the table in "Every time the timer fires". A usable reading is a `fresh`
-observation of the chosen window whose `level` isn't `unknown`.
+observation of the chosen window whose `level` isn't `unknown` and whose `remainingPercent` is a number.
 - **Met:** a usable reading is below the threshold. Tell them the lowest one, with its machine, `observedAt` and
   `resetsAt`. If the linkage is `conflict`, also tell them the machines disagree, from `items[].notes`, rather than
   presenting the lowest as the reading.
@@ -303,10 +329,11 @@ observation of the chosen window whose `level` isn't `unknown`.
   saying the account is also observed under another login email (or with none), its linkage reads `unknown` on one
   machine, or `same` on several. Use its own usable readings as above. When you tell the person, say that login's
   observations are unlinked: not added, and not merged.
-- **Can't tell:** no usable reading: none `fresh`, or the fresh ones' `level` is `unknown`, which includes a null
-  `remainingPercent`. Also when the allowance is missing from the answer or its key is null, or (Codex) no login email
-  was recorded, or no item, or more than one, carries both the key and the recorded email. Use the once-then-quiet
-  unknown rule, and give the reason (`freshnessReason`, `levelReason`, or the machine's `usageReason`).
+- **Can't tell:** no usable reading: none `fresh`, or the fresh ones have `level` `unknown` or a null
+  `remainingPercent` (an `exhausted` window can have one). Also when the allowance is missing from the answer or its key
+  is null, or (Codex) no login email was recorded, or no item, or more than one, carries both the key and the recorded
+  email. Use the once-then-quiet unknown rule, and give the reason (`freshnessReason`, `levelReason`, or the
+  machine's `usageReason`).
 
 The task body, for the person's own allowance, window and threshold:
 
@@ -315,15 +342,15 @@ Person's words: "Warn me when my Claude allowance drops below 20% of its 5-hour 
 Check: `rig provider status --all-hosts --json` (served readings only; never --refresh).
 Allowance: key <allowance key>, provider claude, window five_hour. Chosen with the person.
 (For Codex, also: login email <email shown in the label>.)
-Usable: a fresh observation of that window whose level isn't unknown.
+Usable: a fresh observation of that window whose level isn't unknown and whose remainingPercent is a number.
 Met: a usable reading with remainingPercent below 20. Report the lowest, with its machine, observedAt and resetsAt.
 Never add machines' numbers. If the linkage is conflict, say the machines disagree (items[].notes).
 Claude: say the windows come from seats' status lines and aren't proven to be the identity's login (identityNote).
 Codex: the one item with the recorded key and email is theirs even if its linkage is unknown; say the other login's
 observations are unlinked (items[].notes).
-Can't tell: no usable reading (none fresh, or level unknown: give its levelReason), the allowance missing or its key
-null, or (Codex) no email recorded, or no item, or more than one, carries both the key and the recorded email. Give the
-reason.
+Can't tell: no usable reading (none fresh, level unknown or remainingPercent null: give its levelReason), the allowance
+missing or its key null, or (Codex) no email recorded, or no item, or more than one, carries both the key and the
+recorded email. Give the reason.
 Interval: 30m.
 Tell them: <entityId>@external (human channel), once, when met.
 Stop: after telling them once, or when they say stop.
@@ -350,7 +377,9 @@ Unknown: not said yet.
   allowance: its transcript bytes, or the tokens or percent of its context window in its usage samples
   (`--threshold-tokens`, `--threshold-percent`); it can also fire on the occupant's observed compaction count or on the floor in tokens after its latest compaction (`--threshold-compactions`, `--threshold-floor-tokens`), which read the observed compactions, not the current usage sample, and which need a recorded OpenRig launch of the seat (a seat adopted or attached without a recorded OpenRig launch has none: its watch says so once per occupant and doesn't act). On Claude Code 2.1.336 and later the percent is a share of the
   model's full window, so where Claude's auto-compact window is smaller it reads lower, and fires later, than Claude's
-  own compaction figure. For an allowance, see "A usage warning" above.
+  own compaction figure. The watchdog reads a current runner- or harness-reported context observation for the current
+  generation; a stale observation is reported as stale, not silently discarded, and a count without a known window
+  stays a token count. For an allowance, see "A usage warning" above.
 
 ## Recurring reminders for agents
 

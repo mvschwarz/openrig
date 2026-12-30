@@ -5,6 +5,8 @@ import path from "node:path";
 const daemonUrl = process.env.OPENRIG_URL ?? process.env.RIGGED_URL ?? "http://localhost:7433";
 
 export default defineConfig({
+  // Studio is OpenRig's main UI; the classic UI is served under /classic/, from this computer only.
+  base: "/classic/",
   plugins: [react()],
   resolve: {
     alias: {

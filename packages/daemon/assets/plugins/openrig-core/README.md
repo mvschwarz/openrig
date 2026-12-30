@@ -4,12 +4,13 @@ Canonical OpenRig skills and hooks for cross-runtime agent topology coordination
 
 ## What this plugin ships
 
-**Skills (20):** canonical OpenRig operating knowledge, including the public `refocusing` skill and
+**Skills (22):** canonical OpenRig operating knowledge, including the public `refocusing` skill and
 its path-only topology/work trace.
 
 **Hooks:** activity tracking, compaction continuity, the default-on refocus channel, and on Claude the permission
 answer. Refocus is post-compaction on all three runtimes, threshold-triggered on Claude, on-demand on all three, configurable
-off, and never runs at fresh session start.
+off, and never runs at fresh session start. After a compaction it opens with a short summary of the seat's selected project
+install and current workflow packet (see `docs/reference/refocus-channel.md`).
 
 **The permission answer (Claude Code):** when a seat's Claude asks permission for a tool call, `permission-answer.cjs`
 (its own synchronous `PermissionRequest` hook, beside the passive relay) asks the seat's person through OpenRig, with the

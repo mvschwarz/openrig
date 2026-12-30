@@ -1,0 +1,20 @@
+/* Live (Work › Live), on the kit's tokens. If it moves, something happened: nothing here loops, pulses or idles. Colours: a request going is neutral, late is the kit's
+   wait (amber), waiting on you its signal (orange), done its ok (green). */
+.lv{--lv-p:54px;--lv-mv:.75s;--lv-ease:cubic-bezier(.45,.05,.25,1);--lv-go:var(--or-muted);--lv-late:var(--or-wait);--lv-you:var(--or-signal);--lv-ok:var(--or-ok);--lv-track:color-mix(in oklab,var(--or-line) 70%,var(--or-base));display:flex;flex-direction:column;gap:12px}
+.lv .q{color:var(--or-muted);font-size:13px;line-height:20px}
+.lv-top{display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;gap:8px 24px}
+.lv-top h1{font-size:var(--or-title-size,24px);line-height:32px;font-weight:500;margin:0}
+.lv-btn{min-height:40px;padding:0 14px;border-radius:var(--or-radius-control,4px);box-shadow:inset 0 0 0 1px var(--or-line);font-weight:500;font-size:14px;background:none;color:inherit;cursor:pointer}
+.lv-btn:hover{background:var(--or-raised)}
+/* Worth a look: three lines at most, gone when there's nothing */
+.lv-look{list-style:none;margin:0;padding:3px 14px;border-radius:var(--or-radius-card,8px);box-shadow:inset 0 0 0 1px var(--or-line);background:var(--or-panel)}
+.lv-look li{display:flex;flex-wrap:wrap;align-items:center;gap:0 12px;min-height:42px}.lv-look li+li{border-top:1px solid var(--or-line)}
+.lv-look li::before{content:"";flex:none;width:9px;height:9px;border-radius:50%;background:var(--lv-late)}.lv-look li.you::before{background:var(--lv-you)}
+.lv-look p{flex:1 1 60%;margin:0;padding-block:9px}.lv-look .you b{color:var(--lv-you)}
+/* feed: the space between sentences is the time between events */
+.lv-feed{max-height:min(62vh,640px);overflow-y:auto;overscroll-behavior:contain}
+.lv-feed a{display:grid;grid-template-columns:44px minmax(0,1fr);gap:8px;padding:4px 0;font-size:14px;line-height:20px;max-width:76ch;color:inherit;text-decoration:none}
+.lv-feed time{color:var(--or-muted);font-size:12px;font-variant-numeric:tabular-nums}.lv-feed .r{color:var(--or-muted)}.lv-feed .r b{color:var(--or-text)}
+.lv-feed .done b.t{color:var(--lv-ok)}.lv-feed .back b.t{color:var(--lv-late)}.lv-feed :is(.need,.answer) b.t{color:var(--lv-you)}
+.lv-feed hr{border:0;border-top:1px solid var(--or-line);margin:10px 0}
+@media (prefers-reduced-motion:reduce){.lv *{transition:none!important}}

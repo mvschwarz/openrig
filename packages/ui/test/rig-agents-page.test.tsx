@@ -281,7 +281,7 @@ describe("entry points zoom to the AGENTS altitude", () => {
       "src/components/review/MissionReviewTab.tsx",
       "utf8",
     );
-    expect(src).toContain('href="/agents"');
+    expect(src).toContain('href={appPath("/agents")}');
     expect(src).toContain("board-agents-zoom-");
     expect(src).toContain("sibling control");
     expect(src).not.toContain("stopPropagation");

@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Front page</title>
+<!-- 1. The header from your draft (draft front-page prints it): fill its title and summary. -->
+<!--header-->
+<!--
+  OpenRig's starter front page. Fill it, or write your own page: any page must work in light and dark, keep its band (data-band) and
+  mark its stories for Cards (or its quiet line). Keep this <style> as it is; change only the words. Fill each part marked data-fill
+  and remove its data-fill, or delete the part: write front-page refuses a page that still has one, or any of this sample's words.
+  No scripts, outside fonts or outside images: inline SVG is fine.
+-->
+<style>
+  :root {
+    color-scheme: light dark;
+    --paper: #f7f4ec; --ink: #1c1a17; --dim: #5f5a52; --rule: #d8d2c4; --heavy: #1c1a17; --tint: #efeadd;
+    --accent: #b4531c; --risk: #b3261e; --link: #8a3d12;
+    --serif: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", Georgia, ui-serif, serif;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --paper: #15140f; --ink: #ece6da; --dim: #a39c8f; --rule: #37332b; --heavy: #ece6da; --tint: #1f1d17;
+      --accent: #ef9a5c; --risk: #ff8a80; --link: #f2b07e; }
+  }
+  html, body { margin: 0; background: var(--paper); color: var(--ink); }
+  body { font: 17px/1.6 var(--serif); -webkit-font-smoothing: antialiased; }
+  a { color: var(--link); text-decoration-thickness: 1px; text-underline-offset: 2px; }
+  main { max-width: 920px; margin: 0 auto; padding: 32px 32px 64px; }
+
+  /* The masthead: the paper's name between rules, then the band (the night it covers) and the day's figures. */
+  .mast { text-align: center; border-bottom: 3px double var(--heavy); padding-bottom: 12px; }
+  .mast .plate { font: 700 44px/1.05 var(--serif); letter-spacing: -0.01em; margin: 0; }
+  .mast .dateline { font: 500 13px/1.4 var(--sans); color: var(--dim); margin: 8px 0 0; }
+  .band { border-bottom: 1px solid var(--rule); padding: 10px 0 12px; }
+  .band .night { font: 500 11px/1.4 var(--mono); letter-spacing: 0.12em; text-transform: uppercase; color: var(--dim); margin: 0; text-align: center; }
+  .figures { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 0; margin: 12px 0 0; padding: 0; list-style: none; }
+  .figures li { padding: 4px 16px; border-left: 1px solid var(--rule); font: 13px/1.4 var(--sans); color: var(--dim); }
+  .figures li:first-child { border-left: 0; }
+  .figures b { display: block; font: 600 26px/1.15 var(--serif); color: var(--ink); }
+
+  /* At risk: one line, worst first, each linked to its journal. */
+  .risk { margin: 0; padding: 12px 0; border-bottom: 1px solid var(--rule); font-size: 16px; }
+  .kicker { font: 600 11px/1.4 var(--mono); letter-spacing: 0.12em; text-transform: uppercase; color: var(--accent); margin: 0 0 6px; }
+  .risk .kicker { display: inline; color: var(--risk); margin-right: 8px; }
+
+  /* The lead story beside In brief, then the other stories under a heavy rule. */
+  .top { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 32px; padding-top: 24px; }
+  article h2 { font: 700 24px/1.2 var(--serif); margin: 0 0 8px; letter-spacing: -0.005em; }
+  article[data-lead] h2 { font-size: 38px; line-height: 1.08; letter-spacing: -0.015em; }
+  article h2 a { color: inherit; text-decoration: none; } article h2 a:hover { text-decoration: underline; }
+  .figures-from { margin: 6px 0 0; font: 12px/1.4 var(--sans); color: var(--dim); }
+  article .standfirst { font-size: 19px; line-height: 1.5; color: var(--dim); margin: 0 0 12px; }
+  article p { margin: 0 0 12px; }
+  article .more { font: 500 14px/1.4 var(--sans); }
+  article svg { display: block; width: 100%; height: auto; margin: 8px 0 16px; }
+  aside { border-left: 1px solid var(--rule); padding-left: 24px; }
+  aside h3 { font: 600 11px/1.4 var(--mono); letter-spacing: 0.12em; text-transform: uppercase; color: var(--dim); margin: 0 0 8px;
+    padding-bottom: 8px; border-bottom: 1px solid var(--rule); }
+  aside p { font-size: 15px; line-height: 1.5; margin: 0 0 12px; }
+  aside p b { font-family: var(--sans); font-size: 13px; font-weight: 600; margin-right: 4px; }
+  .rest { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 32px; margin-top: 32px; padding-top: 16px; border-top: 3px solid var(--heavy); }
+  .foot { margin-top: 40px; padding-top: 12px; border-top: 1px solid var(--rule); font: 13px/1.5 var(--sans); color: var(--dim); }
+
+  .quiet { padding: 40px 0 8px; max-width: 34em; margin: 0 auto; text-align: center; }
+  .quiet h2 { font: 700 30px/1.2 var(--serif); margin: 0 0 20px; }
+  .quiet p { margin: 0 0 8px; color: var(--dim); }
+  .quiet ul { list-style: none; margin: 0 0 20px; padding: 0; }
+  .quiet li { padding: 4px 0; }
+
+  @media (max-width: 680px) {
+    main { padding: 20px 16px 48px; }
+    .mast .plate { font-size: 34px; }
+    .top { grid-template-columns: 1fr; gap: 24px; }
+    aside { border-left: 0; padding-left: 0; border-top: 1px solid var(--rule); padding-top: 16px; }
+    article[data-lead] h2 { font-size: 30px; }
+    .figures li { border-left: 0; padding: 4px 0; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <!-- 2. The masthead: your location's paper name (the day and the writer are filled in). -->
+  <header class="mast">
+    <p class="plate" data-fill>The Harbor Morning</p>
+    <p class="dateline"><!--dateline--></p>
+  </header>
+
+  <!-- 3. The band (filled in from the draft, as it is): the 24 hours, and the day's figures counted from the team's own records. Keep them as
+       they are. Add "pull requests merged" or "a release shipped" only once you've checked them (the draft's figures list the links). -->
+  <section class="band" data-band aria-label="Since yesterday morning">
+    <p class="night"><!--band--></p>
+    <!--figures-->
+  </section>
+
+  <!-- 4. At risk: only when something really is, worst first, each linked to its journal. Delete the line on a day with none. -->
+  <p class="risk" data-at-risk data-fill><span class="kicker">At risk</span><a href="/home/2026-12-03/journals/menu">Menu</a> can't go to print until the last photo is in.</p>
+
+  <div class="top">
+    <!-- 5. The lead story: the most important thing, plainly. One <article data-story data-lead>; data-title and data-summary are required. -->
+    <article data-story data-lead data-fill data-workstream="booking" data-title="New booking is live in all 12 cafés" data-summary="Booking moved to two screens overnight, and nothing was rolled back.">
+      <p class="kicker">Booking</p>
+      <h2><a href="/home/2026-12-03/journals/booking">New booking is live in all 12 cafés</a></h2>
+      <p class="standfirst">Four cafés on Monday, all twelve by Wednesday afternoon. Booking is two screens instead of four.</p>
+      <p>The new flow asks for a table and a time on one screen, then confirms it on the next. 78 in 100 people who start now finish.</p>
+      <p>booking-lead needs your answer on <a href="/needs?ref=ND-0001">15-minute slots</a> before the weekend.</p>
+      <p class="more"><a href="/home/2026-12-03/journals/booking">Continued in the Booking journal →</a></p>
+    </article>
+
+    <!-- 6. In brief: one line for each other workstream, each <p data-brief data-workstream="…">. -->
+    <aside aria-label="In brief">
+      <h3>In brief</h3>
+      <p data-brief data-fill data-workstream="support"><b>Support</b>Opening-hours questions halved once the hours led the FAQ.</p>
+      <p data-brief data-fill data-workstream="site"><b>Site</b>The menu page loads in half the time.</p>
+      <p data-brief data-fill data-workstream="ops"><b>Ops</b>Nightly backups ran clean.</p>
+    </aside>
+  </div>
+
+  <!-- 7. Up to two more stories. Delete this block on a day with one story. -->
+  <div class="rest">
+    <article data-story data-fill data-workstream="menu" data-title="The spring menu is ready, bar one photo" data-summary="Every dish is priced and described; the printer is waiting on the last photo.">
+      <p class="kicker">Menu</p>
+      <h2><a href="/home/2026-12-03/journals/menu">The spring menu is ready, bar one photo</a></h2>
+      <p>Tastings ran in all twelve cafés. menu-lead needs your call on <a href="/needs?ref=ND-0002">the soup of the day</a>.</p>
+      <p class="more"><a href="/home/2026-12-03/journals/menu">The Menu journal →</a></p>
+    </article>
+    <article data-story data-fill data-workstream="support" data-title="Opening-hours questions halved" data-summary="Putting the opening hours first in the FAQ halved the questions in a day.">
+      <p class="kicker">Support</p>
+      <h2><a href="/home/2026-12-03/journals/support">Opening-hours questions halved</a></h2>
+      <p>Putting the opening hours at the top of the FAQ halved those questions in a day. Nobody waited more than four minutes.</p>
+      <p class="more"><a href="/home/2026-12-03/journals/support">The Support journal →</a></p>
+    </article>
+  </div>
+
+  <!-- 8. Optional: one quiet line about anything else filed. -->
+  <p class="foot" data-fill>Also filed overnight: two posts in Other posts.</p>
+</main>
+</body>
+</html>

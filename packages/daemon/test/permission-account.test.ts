@@ -5,7 +5,7 @@ import { NativePermissionStore } from "../src/domain/native-permission-store.js"
 import { planPermissionAccount, planRestorePermission } from "../src/domain/permission-account.js";
 import { claudePostureFlag } from "../src/adapters/yolo-mode.js";
 import { SeatStatusService } from "../src/domain/seat-status-service.js";
-import { KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ALLOW, TEAM_CLAUDE_ASK } from "../src/adapters/kernel-authority.js";
+import { KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ASK, teamClaudeAllow } from "../src/adapters/kernel-authority.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { readReceivingAgentSetting } from "../src/domain/queue-owner.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
@@ -56,9 +56,10 @@ describe("the planned permission account", () => {
     const { db, node } = seat("claude-code");
     const account = planPermissionAccount(db, node.id, "dev-builder@workshop", "claude-code", env);
     expect(account).toMatchObject({ basis: "planned", source: "team_default", nativeArgument: "--permission-mode acceptEdits", overrides: [] });
-    // The team default's lists, then its one write outside the project, the team's roster file under workspace.root.
-    expect(account.openRigAdds.claudeAllow.slice(0, TEAM_CLAUDE_ALLOW.length)).toEqual(TEAM_CLAUDE_ALLOW);
-    const roster = account.openRigAdds.claudeAllow.slice(TEAM_CLAUDE_ALLOW.length);
+    // The team default's list (TEAM_CLAUDE_ALLOW, plus this line's Press rules when the digests script is vendored), then its one
+    // write outside the project, the team's roster file under workspace.root.
+    expect(account.openRigAdds.claudeAllow.slice(0, teamClaudeAllow().length)).toEqual(teamClaudeAllow());
+    const roster = account.openRigAdds.claudeAllow.slice(teamClaudeAllow().length);
     for (const rule of roster) expect(rule).toMatch(/^Edit\(\/\/.+\/rosters\/\*\.json\)$/);
     expect(account.openRigAdds.claudeAsk).toEqual(TEAM_CLAUDE_ASK);
     expect(account.summary).toContain("OpenRig's team default");

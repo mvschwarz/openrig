@@ -8,7 +8,7 @@
 // value tracking is not locally decidable:
 //     const s = cond ? "done" : "blocked";   updateWithinTransaction({ state: s })
 // defeats it, as do assignment, loop and initializer forms. That is the exact
-// property review50-r2 falsified the W2b rev-1 guard on, with four ordinary
+// property a review falsified the W2b rev-1 guard on, with four ordinary
 // TypeScript shapes returning violations=[].
 //
 // So this guard asks only a SYNTACTIC question: does this file call
@@ -32,7 +32,7 @@ import { describe, it, expect } from "vitest";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
-// ── REV 2 (review-r2 HIGH-1) — THE GRANULARITY FIX ───────────────────────────
+// ── REV 2 (a review finding) — THE GRANULARITY FIX ───────────────────────────
 // Rev 1 sanctioned FILENAMES and counted FILES. That is coarser than the thing it
 // constrains: an added unguarded call INSIDE an already-sanctioned file left the
 // file count unchanged and stayed GREEN — the guard could not fail for the very
@@ -90,6 +90,10 @@ const SANCTIONED: Record<string, { sites: number; why: string }> = {
   "domain/stream-intake.ts": {
     sites: 1,
     why: "stream intake note batching: transition note and priority update committed in the same transaction as advancing the durable cursor; notifications after commit",
+  },
+  "domain/watchdog-missed-duty.ts": {
+    sites: 1,
+    why: "missed scheduled reminder notice: a non-terminal transition note, or closing only that notice with no-follow-on when the duty's newest reminder reaches the seat, in the same transaction as the occurrence's tag on it and the delivery receipt's record of the report; notifications after commit",
   },
 };
 
@@ -191,7 +195,7 @@ function realCorpus(): Corpus[] {
 const TOTAL_SITES = Object.values(SANCTIONED).reduce((n, e) => n + e.sites, 0);
 
 /** Rev 1's semantics, kept ONLY as a negative control: sanction filenames, count
- *  FILES. review-r2's HIGH-1 is that this cannot fail for a call added inside an
+ *  FILES. The review's finding is that this cannot fail for a call added inside an
  *  already-sanctioned file. The test below proves that by running it. */
 function checkFileGranular(corpus: Corpus[]): { violations: string[]; examined: number } {
   const violations: string[] = [];
@@ -226,9 +230,9 @@ describe("P34 RED 3 — the enumeration guard (rev 2: call-site granularity)", (
   it("the LIVE corpus matches the sanctioned set exactly, by CALL SITE", () => {
     const result = checkCallSites(realCorpus(), SANCTIONED);
     expect(result.violations).toEqual([]);
-    // Counts SITES, not files. 23 sites across 9 files.
+    // Counts SITES, not files. 24 sites across 10 files.
     expect(result.examined).toBe(TOTAL_SITES);
-    expect(result.examined).toBe(23);
+    expect(result.examined).toBe(24);
     expect(result.vacuous).toBe(false);
   });
 
@@ -332,6 +336,6 @@ describe("P34 RED 5 — KNOWN-NEGATIVE: a guard that examines nothing must FAIL"
   it("the LIVE run is NOT vacuous and examined the expected number of SITES", () => {
     const live = checkCallSites(realCorpus(), SANCTIONED);
     expect(live.vacuous).toBe(false);
-    expect(live.examined).toBe(23);
+    expect(live.examined).toBe(24);
   });
 });

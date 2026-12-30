@@ -1,11 +1,13 @@
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import Database from "better-sqlite3";
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { parse as parseToml } from "smol-toml";
 import { shellWords } from "../src/domain/seat-restart-in-place.js";
 import { codexEnvelopeArgs, parseCodexPermissionEnvelope, observeCodexRebuildPermissions } from "../src/domain/codex-rebuild-permissions.js";
 import { provenCodexResume } from "./helpers/codex-resume-proof.js";
+import { ContextUsageStore } from "../src/domain/context-usage-store.js";
 
 const payload = { cwd: "/project", approval_policy: "on-request", sandbox_policy: { type: "workspace-write",
   network_access: false, exclude_tmpdir_env_var: false, exclude_slash_tmp: true, writable_roots: ["/kept dir", "/kept'quote"] } };
@@ -77,6 +79,48 @@ describe("the live predecessor record", () => {
     const result = await observeCodexRebuildPermissions(fixture());
     expect(result).toMatchObject({ state: "observed", observedAt: "2026-10-20T05:01:00.000Z",
       envelope: { approvalPolicy: "on-request", sandboxPolicy: payload.sandbox_policy } });
+  });
+  it("does not carry a copied daemon-home policy when the running home is unproven", async () => {
+    const input = fixture();
+    const daemonHome = dirname(input.path), ownHome = join(daemonHome, "running-home");
+    mkdirSync(ownHome);
+    const ownPath = join(ownHome, "record.jsonl");
+    writeFileSync(ownPath, [
+      { type: "session_meta", payload: { id: "fixture-thread" } },
+      { type: "turn_context", timestamp: "2026-10-20T05:01:00Z", payload: {
+        cwd: "/project", approval_policy: "untrusted", sandbox_policy: { type: "read-only" },
+      } },
+    ].map(row => JSON.stringify(row)).join("\n") + "\n");
+    for (const [home, path] of [[daemonHome, input.path], [ownHome, ownPath]] as const) {
+      const state = new Database(join(home, "state_5.sqlite"));
+      try {
+        state.exec("CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT)");
+        state.prepare("INSERT INTO threads VALUES (?, ?)").run("fixture-thread", path);
+      } finally { state.close(); }
+    }
+    const db = new Database(":memory:");
+    let provenHome: string | undefined;
+    const store = new ContextUsageStore(db, { stateDir: daemonHome, codexHome: daemonHome,
+      resolveCodexObservationHome: async () => provenHome ? { kind: "home", home: provenHome } : { kind: "unknown" } });
+    try {
+      // Base wiring could prove process, thread, cwd and time yet take a policy from the wrong home.
+      expect(await observeCodexRebuildPermissions({ ...input, rollout: thread => store.readCodexTranscriptPath(thread) }))
+        .toMatchObject({ state: "observed", envelope: { sandboxPolicy: { type: "workspace-write" } } });
+      const rollout = (thread: string) => store.readObservedCodexTranscriptPathForSession(thread, input.sessionName);
+      expect(await observeCodexRebuildPermissions({ ...input, rollout })).toMatchObject({ state: "unverified" });
+      provenHome = ownHome;
+      expect(await observeCodexRebuildPermissions({ ...input, rollout }))
+        .toMatchObject({ state: "observed", envelope: { approvalPolicy: "untrusted", sandboxPolicy: { type: "read-only" } } });
+    } finally {
+      // Claim and release both test readers through the public session API.
+      for (const home of [daemonHome, ownHome]) {
+        provenHome = home;
+        await store.readObservedCodexTranscriptPathForSession("fixture-thread", input.sessionName);
+        provenHome = undefined;
+        await store.readObservedCodexTranscriptPathForSession("fixture-thread", input.sessionName);
+      }
+      db.close();
+    }
   });
   it("reports a managed profile containing spaces from the selected process's exact argv", async () => {
     const argv = ["codex", "-p", "openrig desktop work", "resume", "fixture-thread"];

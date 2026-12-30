@@ -3,12 +3,14 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { addHumanFragment } from "@openrig/daemon/gateway-human-registry";
-import { startDaemon } from "../src/daemon-lifecycle.js";
+import { startDaemon, waitForStudioReady } from "../src/daemon-lifecycle.js";
 import { daemonCommand } from "../src/commands/daemon.js";
 
 vi.mock("../src/daemon-lifecycle.js", async (original) => {
   const actual = await original<typeof import("../src/daemon-lifecycle.js")>();
-  return { ...actual, getDaemonStatus: vi.fn(async () => ({ state: "stopped" })), startDaemon: vi.fn(async () => ({ port: 7433, pid: 4242, host: "127.0.0.1", bearerChecks: { operator: "absent", terminal: "absent" } })) };
+  return { ...actual, getDaemonStatus: vi.fn(async () => ({ state: "stopped" })), startDaemon: vi.fn(async () => ({ port: 7433, pid: 4242, host: "127.0.0.1", bearerChecks: { operator: "absent", terminal: "absent" } })),
+    // Studio's wait is stubbed; the real one polls whatever daemon answers 127.0.0.1:7433.
+    waitForStudioReady: vi.fn(async () => ({ state: "not-configured" as const })) };
 });
 vi.mock("../src/system-preflight.js", () => ({ SystemPreflight: class { run = async () => ({ ready: true, checks: [] }); }, quietPreflightExec: async () => "" }));
 
@@ -73,4 +75,33 @@ it("says a workspace.root holding a project of its own was left as it is, as the
   expect(logs).toEqual([...STARTED,
     `workspace.root holds a project of its own (${join(root, "project.yaml")}); OpenRig left it as it is and reads that project's own id.`]);
   expect(process.exitCode).toBeUndefined();
+});
+
+it("says why Studio could not start and the command that fixes it; without a reason, points to the daemon log as before", async () => {
+  vi.mocked(waitForStudioReady).mockResolvedValueOnce({ state: "failed", reason: "Studio 0.2 was installed here before and kept.", command: 'mv "/s/r/0.2-a" "/s/r/0.2-a.kept-20260102T0304Z" && rig daemon stop && rig daemon start' });
+  await start();
+  expect(vi.mocked(console.error).mock.calls.at(-1)).toEqual(["Core is running, but Studio could not start. Studio 0.2 was installed here before and kept.\n"
+    + 'Run: mv "/s/r/0.2-a" "/s/r/0.2-a.kept-20260102T0304Z" && rig daemon stop && rig daemon start\nCore remains available.']);
+  expect(process.exitCode).toBe(1);
+  vi.mocked(waitForStudioReady).mockResolvedValueOnce({ state: "failed" });
+  await start();
+  expect(vi.mocked(console.error).mock.calls.at(-1)).toEqual(["Core is running, but Studio could not start. See the daemon log for its result; Core remains available."]);
+});
+
+it("says what Core changed to get Studio ready", async () => {
+  vi.mocked(waitForStudioReady).mockResolvedValueOnce({ state: "ready", url: "http://127.0.0.1:9440/", notice: "Rolled Studio back from 0.3 to 0.2, the kept release this Core ships." });
+  await start();
+  expect(logs).toContain("Studio ready at http://127.0.0.1:9440/\nRolled Studio back from 0.3 to 0.2, the kept release this Core ships.");
+  expect(process.exitCode).toBeUndefined();
+});
+
+it("after a rollback, says what Core changed first, then why Studio still could not start and the command that fixes it", async () => {
+  vi.mocked(waitForStudioReady).mockResolvedValueOnce({ state: "failed", notice: "Rolled Studio back from 0.3 to 0.2, the kept release this Core ships.",
+    reason: "A Studio code folder for 0.2 already exists here, so the Studio SDK refused to create it again. Move that folder aside and restart Core.",
+    command: 'mv "/s/r/0.2-a" "/s/r/0.2-a.kept-20260102T0304Z" && rig daemon stop && rig daemon start' });
+  await start();
+  expect(vi.mocked(console.error).mock.calls.at(-1)).toEqual(["Rolled Studio back from 0.3 to 0.2, the kept release this Core ships.\n"
+    + "Core is running, but Studio could not start. A Studio code folder for 0.2 already exists here, so the Studio SDK refused to create it again. Move that folder aside and restart Core.\n"
+    + 'Run: mv "/s/r/0.2-a" "/s/r/0.2-a.kept-20260102T0304Z" && rig daemon stop && rig daemon start\nCore remains available.']);
+  expect(process.exitCode).toBe(1);
 });

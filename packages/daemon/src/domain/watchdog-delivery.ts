@@ -46,6 +46,9 @@ export function watchdogQueueWriters(queue: QueueRepository) {
 /** The most ids one occurrence tries past a closed row of its own before giving up with no input. */
 const QUEUE_ONLY_ROW_ID_TRIES = 100;
 const OPEN_ROW_STATES = new Set(["pending", "in-progress", "blocked"]);
+// These guard refusals cannot name this attempt's managed recipient. Other pre-input failures
+// (transport unavailable, a draft, a paused guard) still name their recipient and retain their own outcome.
+const UNRESOLVED_GUARD_TARGET = new Set(["guard_target_changed", "guard_target_unknown"]);
 
 /** The input adapter; scheduled occurrence custody is reconciled outside the actual transport call. */
 export function makeWatchdogDeliver(deps: {
@@ -135,7 +138,8 @@ export function makeWatchdogDeliver(deps: {
     const recipientMoved = (): DeliveryOutcome => ({ status: "failed", sent: false, inputPhase: "not_reached", recipientChanged: true,
       error: "The reminder recipient changed before input; nothing was written, and the next pass delivers it to the current recipient.",
       targetSession, continuityActionCompleted });
-    // An unresolved recipient (a draining seat) before any input is not a spent attempt: the receipt gives its claim back.
+    // An unresolved recipient (the job gone or changed, or its seat draining) before any input is not a spent attempt:
+    // the receipt gives its claim back.
     let recipientUnresolved = false;
     const unresolved = (): DeliveryOutcome => ({ status: "failed", sent: false, inputPhase: "not_reached", recipientUnresolved: true,
       error: "The current recipient could not be resolved.", targetSession });
@@ -149,7 +153,9 @@ export function makeWatchdogDeliver(deps: {
     try {
       const initialTarget = refreshTarget?.();
       if (initialTarget === null) return unresolved();
-      if (initialTarget) targetSession = initialTarget;
+      // A caller that passes its own refresh (the receipts) chose this attempt's recipient: a different one now is a
+      // move, checked below. Otherwise the attempt starts at the current recipient.
+      if (initialTarget && !request.refreshTarget) targetSession = initialTarget;
       const sharedReminder = source.members ? null : deps.resolveSharedParkReminder?.(source.jobId) ?? null;
       // The queue-only writer names the row from main's occurrence id where the policy keeps one (#4420).
       const queueSource = source.queueRowOccurrenceId ? { ...source, occurrenceId: source.queueRowOccurrenceId } : source;
@@ -225,6 +231,10 @@ export function makeWatchdogDeliver(deps: {
           ...(beforeWrite ? { beforeWrite } : {}), ...(refreshTarget ? { onInputEffect: (effect: "pasted" | "submitted") => { if (effect === "pasted") inputPasted = true; } } : {}) });
       if ((recipientChanged || recipientUnresolved) && result.sent === false && result.inputPhase !== "attempted" && result.inputPhase !== "written") {
         return recipientChanged ? recipientMoved() : unresolved();
+      }
+      if (source.policy === PARKED_OWNER_POLICY_NAME && UNRESOLVED_GUARD_TARGET.has(result.reason ?? "")
+        && result.sent === false && result.inputPhase !== "attempted" && result.inputPhase !== "written") {
+        return unresolved();
       }
       const fact = readSendOutcome(result, writtenFact(result));
       // A held reminder keeps the transport's own reason (what held it), as a failure does, so its history can name it.

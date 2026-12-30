@@ -130,6 +130,18 @@ it("forwards a paired host's scoped commit-transition read unchanged", async () 
   expect(localHits).toEqual([]);
 });
 
+it("forwards a paired host's medians (/usual) unchanged, and this machine's own stay local", async () => {
+  const usual = { since: "2026-12-15T00:00:00.000Z", days: 7, minSamples: 5, agents: [{ agent: "dev-impl@team", pickupMs: 60000, pickupN: 6, finishMs: null, finishN: 2 }], teams: [] };
+  const { app, calls, localHits } = makeApp(() => Response.json(usual));
+  const response = await app.request("/api/queue/usual?host=paired-1");
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual(usual);
+  expect(calls).toEqual([{ url: "http://paired-1:7433/api/queue/usual", method: "GET", session: null }]);
+  expect(localHits).toEqual([]);
+  await app.request("/api/queue/usual");
+  expect(calls).toHaveLength(1);
+});
+
 describe("an action on a listed row keeps its host", () => {
   it("the row listed from the paired host is acted on there, and nothing is written here", async () => {
     const { app, calls, localActs } = makeApp((url) => url.pathname === "/api/queue/list"

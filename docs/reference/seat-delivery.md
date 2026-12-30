@@ -22,6 +22,11 @@ level only changes how OpenRig's notices reach the seat, so managed compaction a
 seat still compacts when its context runs out. Each write they make is checked as at `draft-aware`, so it never types
 over a person's draft or an input it can't read (it waits for a later attempt), but an active seat isn't refused the
 way `draft-aware` refuses lifecycle work. Binding reconciliation stays refused, as at every level but `off`.
+`rig down` asks each seat's agent to exit before it closes the seat's terminal. Once the agent is seen to exit, or was
+already gone, the close goes ahead past the shell prompt the agent leaves, which doesn't read as an input box; text in
+the input box still stops it. When OpenRig couldn't ask the agent (its input box held text or couldn't be read), or
+didn't see it exit (it was still running, or its process couldn't be checked), the close is checked as before: it
+leaves copy mode to read the input box, and text there or an input box it can't read stops it.
 
 At `queue-only` a watchdog reminder never types. One about the seat's parked rows (a park timer, a wait, a
 `--wake-watchdog` attachment) is noted on each row of the seat whose current park that job wakes, with the reminder's
@@ -440,7 +445,7 @@ The bridge is used only for an occupant launched with it, once its waiter has ar
 
 **Handed over is not read or acted on.**
 - The waiter's acknowledgement marks the row `delivered`, with `guard_delivery.state` `handed-to-hook`. It wrote the message to its hook's output and is exiting 2. Claude Code reports nothing back, so that Claude read it isn't observed.
-- A queue wake records `bridged:queued`, then how it ended at the bridge: `bridged:handed-to-hook`, the typed fallback's own result (so a refusal at a prompt is retried when the prompt clears, as for a typed wake), `failed:hook_bridge_not_delivered`, or `indeterminate:hook_bridge_claimed_unacked`.
+- A queue wake records `bridged:queued`, then how it ended at the bridge: `bridged:handed-to-hook`, the typed fallback's own result (so a refusal at a prompt before any text was typed is retried when the prompt clears, as for a typed wake), `failed:hook_bridge_not_delivered`, or `indeterminate:hook_bridge_claimed_unacked`. A wake whose text was pasted but whose Enter was withheld, because a prompt opened while it was being typed, is recorded as `indeterminate` instead and isn't retried when the prompt clears, since its text may still be in the input box; the queue's rule for an uncertain wake follows it up.
 - The row's claim and result stay with what the agent actually does.
 - A batch whose answer was lost is handed to the same waiter, for the same seat and occupant, again at its next poll, unless the typing guard holds it by then: then it's left `indeterminate` (`claimed-unacked`), never handed out or requeued.
 - The waiter acknowledges a batch only once it has written all of it to the hook's output; a write that fails isn't acknowledged, and the batch becomes uncertain as below.

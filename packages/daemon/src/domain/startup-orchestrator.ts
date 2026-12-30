@@ -1,3 +1,4 @@
+import { TYPED_FIRST_INPUT_FOLD_BUDGET_BYTES, IDENTITY_ONLY_STARTUP_ASK } from "./startup-first-input.js";
 import fs from "node:fs";
 import { ActivityGrantStore } from "./activity-grants.js";
 import { CLAUDE_ACTIVITY_HOOKS_RESOURCE_TYPE } from "./claude-activity-hooks.js";
@@ -28,13 +29,13 @@ import { RigRepository } from "./rig-repository.js";
 import { refreshRigClaudeManagedBlockFile } from "./claude-managed-block-source.js";
 import { SessionTransport, inspectStartupStagedText } from "./session-transport.js";
 import { watchPromptSubmit, type PromptSubmitWatch } from "./prompt-submit-watch.js";
-import { settleOwnStartupPaste, startupSubmissionEvidence, STARTUP_SUBMIT_CAPTURE_LINES, STARTUP_SUBMIT_EVIDENCE_WAIT_MS, STARTUP_SUBMIT_RETRIES, STARTUP_UNCONFIRMED_REASON, waitForClaudeInputBox, type StartupSubmissionDiagnostic } from "./startup-submission-evidence.js";
+import { settleOwnStartupPaste, startupLonePasteLabel, startupSubmissionEvidence, STARTUP_SUBMIT_CAPTURE_LINES, STARTUP_SUBMIT_EVIDENCE_WAIT_MS, STARTUP_SUBMIT_RETRIES, STARTUP_UNCONFIRMED_REASON, waitForClaudeInputBox, type StartupSubmissionDiagnostic } from "./startup-submission-evidence.js";
 import type { AppliedLaunchObservation } from "./permission-drift.js";
 import { resolveReadinessTimeoutMs } from "./readiness-timeout.js";
 import { describeUnrunLaunch, withUnrunLaunch } from "./unrun-launch.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { shellQuote } from "../adapters/shell-quote.js";
-import { claudeCommandSessionToken, observeClaudePaneRuntime, observeClaudeResumeLaunch, processArgv, verifyClaudePaneRuntime, verifyPaneEmptyShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "./native-process-lineage.js";
+import { claudeCommandSessionToken, observeClaudePaneRuntime, observeClaudeResumeLaunch, processArgv, verifyAgentExitedToShell, verifyClaudePaneRuntime, verifyPaneEmptyShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "./native-process-lineage.js";
 import { readNativeProcessLaunch, type NativeProcessLaunch } from "./native-process-arguments.js";
 import { claudeVersion } from "./hook-bridge.js";
 import { isCustomLauncherScript, isVersionFile, launcherTarget, resolveClaudeLauncher, runningClaudeFile, versionOfRunningFile } from "./claude-launch-record.js";
@@ -47,7 +48,7 @@ import { SEAT_SKILLS_BOOTSTRAP_BLOCK_ID, describeSkillRouterFootprint, seatSkill
 import { recordConversationPromptForNode, recordForkConversationPromptForNode, seatLaunchAdditionsForLaunch, systemPromptPendingNoteForNode } from "./seat-launch-additions.js";
 import { heldMessagesNotice } from "./outbox-handler.js";
 import { claudeContextGuidanceFile, keptGuidanceSeatLine, seatGuidanceFile } from "./restore-guidance.js";
-import { seatNativeRecord, type SessionRecap } from "./native-session-history.js";
+import { claudeConversationNeverSaved, seatNativeRecord, type SessionRecap } from "./native-session-history.js";
 import { claudeForkForResume, forkReopenResult, forkUnavailableMessage, recordForkReopen } from "./claude-fork-reopen.js";
 import { buildFreshRecapPacket, recapFromRecord } from "./predecessor-recap-resolver.js";
 
@@ -64,6 +65,11 @@ const UNCONFIRMED_NOT_REPORTED = STARTUP_UNCONFIRMED_REASON.notReported;
  *  this leaves room for text a launcher adds around it. A startup file that would take it past this is left out whole,
  *  with every file after it, and warned about as not delivered, as before. */
 export const COMMUNITY_FIRST_INPUT_BUDGET_BYTES = 100 * 1024;
+/** The most a typed first input (Claude, Codex and other terminal seats) folds beyond its first file (UTF-8 bytes). On a live
+ *  kernel boot, Claude Code left a pasted first input of about 70 KB unsubmitted in its input box while one of about 62 KB
+ *  went through, so a later file is folded only while the whole input stays well under that; a first file is taken
+ *  whatever its size, as before. */
+export { TYPED_FIRST_INPUT_FOLD_BUDGET_BYTES, IDENTITY_ONLY_STARTUP_ASK } from "./startup-first-input.js";
 
 /**
  * The proof line is held back on purpose when the startup prompt isn't confirmed submitted. Say that
@@ -306,6 +312,8 @@ type StartupDeliveryInput = StartupInput & {
   oneShotSent?: boolean;
   /** OMP left input unconfirmed: later startup actions must not paste over it or press Enter. */
   inputDeliveryFailure?: string;
+  /** Input was held because the agent had exited to its shell; `emptyShell`: nothing else runs under that shell. */
+  agentExited?: { emptyShell: boolean };
 };
 
 export type StartupResult = {
@@ -1294,7 +1302,17 @@ export class StartupOrchestrator {
           const failure = await this.sendInteractiveText(deliveryInput, content, "post_launch_file");
           if (failure) throw new Error(failure.error);
         } : undefined;
-        const deliveryResult = await input.adapter.deliverStartup(postLaunchFiles, input.binding, checkedSend);
+        // An adapter that types its own files (Codex, Pi) runs the same check before each one, so an agent that exits
+        // between two files gets neither the later file nor any after it. Its file writes still happen.
+        const beforeTyping = checkedSend || input.adapter.environment ? undefined : async () => {
+          if (deliveryInput.inputDeliveryFailure) {
+            deliveryInput.heldInputs = (deliveryInput.heldInputs ?? 0) + 1;
+            throw new Error(`Later startup input was held: ${deliveryInput.inputDeliveryFailure}`);
+          }
+          const exited = await this.holdForExitedAgent(deliveryInput);
+          if (exited) throw new Error(exited.error);
+        };
+        const deliveryResult = await input.adapter.deliverStartup(postLaunchFiles, input.binding, checkedSend, beforeTyping);
         warnings.push(...(deliveryResult.warnings ?? []));
         if (deliveryInput.inputDeliveryFailure) {
           return this.fail(deliveryInput, "attention_required", [deliveryInput.inputDeliveryFailure], undefined, false, undefined, false, "post_launch_files", true);
@@ -1412,10 +1430,12 @@ export class StartupOrchestrator {
     // Finish awaited startup effects before observing the runtime this result certifies (#3578).
     // Held messages are never replayed, so a seat that starts with some is told once, as the launch is (#2431).
     const heldNotice = input.binding.tmuxSession ? heldMessagesNotice(this.db, input.nodeId, input.sessionName ?? input.binding.tmuxSession) : null;
+    let noticeTyped = false;
     if (heldNotice) {
       warnings.push(heldNotice);
       // For a fork reopen, report in the result without starting a native turn.
       if (!fork) {
+        noticeTyped = true;
         if (input.adapter.runtime === "omp-tui") {
           const failure = await this.sendInteractiveText(deliveryInput, heldNotice, "after_ready");
           if (failure) warnings.push(`Held-message notice submission unconfirmed: ${failure.error}`);
@@ -1479,7 +1499,10 @@ export class StartupOrchestrator {
           ...(deliveryInput.submissionDiagnostics.length ? { diagnostics: deliveryInput.submissionDiagnostics } : {}),
           ...(deliveryInput.stagedSubmissionWarning ? { warning: deliveryInput.stagedSubmissionWarning } : {}) }
       : undefined;
-    this.eventBus.emit({ type: "node.startup_ready", rigId: input.rigId, nodeId: input.nodeId, ...(submission ? { submission } : {}) });
+    // Whether this startup typed anything (each typed input counts in sendOrder) or passed it at launch: a seat that got no
+    // input begins no turn, so the hook bridge needn't wait for one.
+    const inputSent = deliveryInput.sendOrder > 0 || !!input.firstInputPassed || !!deliveryInput.firstInputPassed || noticeTyped;
+    this.eventBus.emit({ type: "node.startup_ready", rigId: input.rigId, nodeId: input.nodeId, inputSent, ...(submission ? { submission } : {}) });
 
     return { ok: true, startupStatus: "ready", continuityOutcome, ...(submission ? { submission } : {}), ...(routerLine ? { routerLine } : {}), ...(resumedProcess ? { resumedProcess } : {}) };
   }
@@ -1511,7 +1534,7 @@ export class StartupOrchestrator {
     input: StartupInput,
     timeoutMs: number,
   ): Promise<import("./runtime-adapter.js").ReadinessResult> {
-    const startTime = Date.now();
+    const startTime = performance.now();
     let delay = 1000; // Start at 1s
     const maxDelay = 16_000;
 
@@ -1522,7 +1545,7 @@ export class StartupOrchestrator {
         return result;
       }
 
-      const remaining = timeoutMs - (Date.now() - startTime);
+      const remaining = timeoutMs - (performance.now() - startTime);
       if (remaining <= 0) {
         // The last check's code says what the pane was doing when time ran out (a harness that returned to a shell).
         return { ready: false, reason: result.reason ?? "readiness timeout", ...(result.code ? { code: result.code } : {}) };
@@ -1538,7 +1561,7 @@ export class StartupOrchestrator {
   }
 
   private fail(
-    input: StartupInput & { sendOrder?: number; continuationDeferred?: string; submissionDiagnostics?: StartupSubmissionDiagnostic[]; inputDeliveryFailure?: string; heldRecap?: HeldPredecessorRecap; notContinuable?: string },
+    input: StartupInput & { sendOrder?: number; continuationDeferred?: string; submissionDiagnostics?: StartupSubmissionDiagnostic[]; inputDeliveryFailure?: string; heldRecap?: HeldPredecessorRecap; notContinuable?: string; agentExited?: { emptyShell: boolean } },
     status: "attention_required" | "failed",
     errors: string[],
     evidence?: string,
@@ -1580,6 +1603,9 @@ export class StartupOrchestrator {
       // inspection, and never make the whole startup replayable after an uncertain delivery.
       status = "attention_required";
       pendingContext = false;
+      // Held because the agent exited to its shell: the harness is gone and the pane is a shell, as when readiness sees it
+      // return there. With nothing else under that shell, a fresh launch replaces it without --stop.
+      if (input.agentExited?.emptyShell) readinessCode ??= "returned_to_shell";
     }
     if (input.firstInputPassed) {
       pendingContext = false;
@@ -1599,7 +1625,8 @@ export class StartupOrchestrator {
     if (cancellationReadError) errors.push(cancellationReadError);
     // Why continuing isn't offered, when it's known, for readers that show the choice (node inventory's startupContinuableReason).
     const notContinuable = status === "attention_required" && !pendingContext
-      ? input.inputDeliveryFailure ? "a startup input may already be in the input box, so the startup isn't sent again"
+      ? input.agentExited ? "the seat's agent exited to its shell, so its startup can't be continued; launch the seat to start it again"
+        : input.inputDeliveryFailure ? "a startup input may already be in the input box, so the startup isn't sent again"
         : input.firstInputPassed ? "the first startup input was passed at launch and its submission is unconfirmed"
         : input.notContinuable
       : undefined;
@@ -1716,33 +1743,41 @@ export class StartupOrchestrator {
     let overBudget: ResolvedStartupFile[] | undefined;
 
     if (firstSendTextIndex !== -1) {
-      // A community harness that takes its first turn at launch has no later path for startup files, so every
-      // send_text file goes into that one input, in order, within COMMUNITY_FIRST_INPUT_BUDGET_BYTES. Other routes still
-      // fold only the first and deliver the rest.
-      const candidates = foldAllSendText ? postLaunchFiles : [postLaunchFiles[firstSendTextIndex]!];
+      // Every send_text file goes into this one input, in order, so the seat has read all of its startup before it answers:
+      // one start gives one reply, and a reply to the first file can't run ahead of a later file's instructions.
+      // A community harness that takes its first turn at launch has no later path for startup files, so a file that
+      // doesn't fit COMMUNITY_FIRST_INPUT_BUDGET_BYTES goes to the not-delivered path (overBudget). Other routes always take
+      // the first file, as before, and stop at a later one that doesn't fit TYPED_FIRST_INPUT_FOLD_BUDGET_BYTES, is empty or
+      // can't be read: it and the files after it are typed after this input, in order, as every file after the first used to be.
+      // postLaunchFiles holds only files that resolved to send_text, an `auto` one included.
+      const candidates = foldAllSendText ? postLaunchFiles : postLaunchFiles.slice(firstSendTextIndex);
       const folded = new Map<ResolvedStartupFile, string>();
       // The whole input as written: the identity block, each file after its blank line, and what follows them.
       let used = [obligations, challengeBlock].reduce((sum, part) => sum + (part ? 2 + Buffer.byteLength(part, "utf8") : 0),
         Buffer.byteLength(identityContext, "utf8"));
       for (const [at, file] of candidates.entries()) {
+        let content: string;
         try {
-          const content = this.readFile(file.absolutePath);
-          if (content.length > 0) {
-            const bytes = 2 + Buffer.byteLength(content, "utf8");
-            // A file that doesn't fit is left out whole, with every file after it, so the input keeps declared order.
-            if (foldAllSendText && used + bytes > COMMUNITY_FIRST_INPUT_BUDGET_BYTES) {
-              overBudget = candidates.slice(at);
-              break;
-            }
-            used += bytes;
-            folded.set(file, content);
-          }
+          content = this.readFile(file.absolutePath);
         } catch {
           // Leave it out of the prompt and let the adapter handle the original
           // startup file using its normal failure semantics.
+          if (foldAllSendText) continue;
+          break;
         }
-        // The first-file route stops at the first file whether or not it could be read.
-        if (!foldAllSendText) break;
+        if (content.length === 0) {
+          if (foldAllSendText) continue;
+          break;
+        }
+        const bytes = 2 + Buffer.byteLength(content, "utf8");
+        // A file that doesn't fit is left out whole, with every file after it, so the input keeps declared order. The
+        // first file of a typed start is taken whatever its size, as before.
+        if ((foldAllSendText || at > 0) && used + bytes > (foldAllSendText ? COMMUNITY_FIRST_INPUT_BUDGET_BYTES : TYPED_FIRST_INPUT_FOLD_BUDGET_BYTES)) {
+          if (foldAllSendText) overBudget = candidates.slice(at);
+          break;
+        }
+        used += bytes;
+        folded.set(file, content);
       }
       if (folded.size > 0) {
         prompt = [identityContext, ...folded.values()].join("\n\n");
@@ -1751,7 +1786,7 @@ export class StartupOrchestrator {
     }
 
     if (firstSendTextIndex === -1 && !input.isRestore && !includeDurableObligations && !challengeBlock) {
-      prompt += "\n\nFor this identity-only startup, run rig whoami --json and reply with your identity and readiness for an assignment. Repository history, tool descriptions and your own replies are not assignments.";
+      prompt += `\n\n${IDENTITY_ONLY_STARTUP_ASK}`;
     }
 
     if (obligations) prompt += `\n\n${obligations}`;
@@ -1892,6 +1927,40 @@ export class StartupOrchestrator {
 
   /** Whether the runtime refused the last startup turn: an attention readiness code now (Claude's "Login expired ·
    *  Please run /login" as its latest response reads login_required). An unavailable observation holds nothing back. */
+  /** Whether nobody has typed in the seat's terminal since startup's paste: tmux's last client activity before it (whole seconds,
+   *  so activity in the paste's own second counts as after it), the rule ordinary sends use for a collapsed label. Unknown: no. */
+  private async nothingTypedSince(tmuxSession: string, pastedAt: number): Promise<boolean> {
+    if (typeof this.tmuxAdapter.lastClientActivity !== "function") return false;
+    try {
+      const last = await this.tmuxAdapter.lastClientActivity(tmuxSession);
+      return last === null || last + 1000 < pastedAt;
+    } catch { return false; }
+  }
+
+  /** Whether a fresh Claude took its first prompt, by its own records, within STARTUP_SUBMIT_EVIDENCE_WAIT_MS: its UserPromptSubmit
+   *  hook, or the conversation Claude saves under the seat's id once it takes a prompt. true: taken; false: both readable and
+   *  neither shows it; null: neither can be read (no hook and no conversation id, or records OpenRig can't find), so nothing is
+   *  concluded. */
+  private async claudeTookPrompt(input: StartupDeliveryInput, promptSubmit: PromptSubmitWatch | null): Promise<boolean | null> {
+    const row = this.db.prepare("SELECT resume_type, resume_token FROM sessions WHERE id = ?").get(input.sessionId) as
+      { resume_type: string | null; resume_token: string | null } | undefined;
+    const id = row?.resume_type === "claude_id" ? row.resume_token?.trim() || null : null;
+    const saved = () => {
+      if (!id) return null;
+      const record = seatNativeRecord(this.db, input.nodeId, "claude-code", id);
+      if (record !== "absent" && record !== "unknown") return true;
+      return claudeConversationNeverSaved(this.db, input.nodeId, id) ? false : null;
+    };
+    if (promptSubmit?.submitted || saved() === true) return true;
+    const readable = promptSubmit?.hooked || saved() !== null;
+    if (!readable) return null;
+    for (let waited = 0; waited < STARTUP_SUBMIT_EVIDENCE_WAIT_MS; waited += 500) {
+      await this.sleep(500);
+      if (promptSubmit?.submitted || saved() === true) return true;
+    }
+    return false;
+  }
+
   private async refusedTurn(input: StartupDeliveryInput): Promise<ReadinessResult | undefined> {
     try {
       const readiness = await this.checkStartupReady(input);
@@ -1941,6 +2010,21 @@ export class StartupOrchestrator {
     return "accepted";
   }
 
+  /** An agent that has exited to its shell would get startup input as shell commands (#142). When that's seen, this input
+   *  and every later one are held with the reason, as after a failed input, and nothing is typed. A terminal seat's shell
+   *  is its runtime, and a pane that can't be read is typed into as before. The failure also records whether nothing else
+   *  runs under that shell (`verifyPaneEmptyShell`, as at the end of a start), which lets a fresh launch replace it without --stop. */
+  private async holdForExitedAgent(input: StartupDeliveryInput): Promise<StartupSendFailure | null> {
+    const session = input.binding.tmuxSession;
+    const target = input.binding.tmuxPane ?? session;
+    if (!session || !target || input.adapter.runtime === "terminal" || !await verifyAgentExitedToShell({ target,
+      tmux: this.tmuxAdapter, ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}) })) return null;
+    input.heldInputs = (input.heldInputs ?? 0) + 1;
+    input.inputDeliveryFailure = `The ${input.adapter.runtime} agent in ${session} has exited to its shell, so this startup input wasn't typed: the shell would run it as commands. Check the pane with rig capture ${session}.`;
+    input.agentExited = { emptyShell: await verifyPaneEmptyShell({ target, tmux: this.tmuxAdapter, listProcesses: this.listProcesses }).catch(() => false) };
+    return { error: input.inputDeliveryFailure };
+  }
+
   private async sendInteractiveText(
     input: StartupDeliveryInput,
     text: string,
@@ -1971,10 +2055,13 @@ export class StartupOrchestrator {
       await waitForClaudeInputBox(() => this.tmuxAdapter.capturePaneScreen(firstPane), this.sleep);
     }
     if (skipPaste?.()) return null;
+    const exited = await this.holdForExitedAgent(input);
+    if (exited) return exited;
     input.sendOrder = sendOrder;
     input.lastSubmissionConfirmed = false;
     input.lastSubmissionUnconfirmedReason = undefined;
     let received: PreparedInput | undefined;
+    let pastedAt = Date.now();
     if (input.adapter.runtime === "omp-tui") {
       try {
         if (!input.adapter.prepareInput) throw new Error("OMP input acknowledgement unavailable; no text was sent.");
@@ -1994,6 +2081,7 @@ export class StartupOrchestrator {
             throw error; // The adapter has not pasted; its buffer cleanup still runs.
           }
       } : undefined;
+      pastedAt = Date.now();
       const textResult = beforePaste
         ? await this.tmuxAdapter.sendText(tmuxSession, text, undefined, { beforePaste })
         : await this.tmuxAdapter.sendText(tmuxSession, text);
@@ -2066,8 +2154,13 @@ export class StartupOrchestrator {
       await this.sleep(200);
       const first = await this.tmuxAdapter.capturePaneContent(tmuxSession, STARTUP_SUBMIT_CAPTURE_LINES);
       if (!first?.trim()) { record(first); return unverified("Startup submission capture is unavailable after Enter.", UNCONFIRMED_UNOBSERVABLE); }
+      // OpenRig's own paste, still shown as Claude's lone collapsed label whatever count it shows, while nobody has typed in the
+      // terminal since the paste: Enter is pressed again for it below, as for a paste staged in full (startupLonePasteLabel).
+      const ownsLoneLabel = await this.nothingTypedSince(tmuxSession, pastedAt);
+      const loneLabel = (pane: string | null) => ownsLoneLabel && startupLonePasteLabel(pane, input.adapter.runtime);
       const settled = await settleOwnStartupPaste(
-        () => this.tmuxAdapter.capturePaneContent(tmuxSession, STARTUP_SUBMIT_CAPTURE_LINES), first, text, input.adapter.runtime, this.sleep);
+        () => this.tmuxAdapter.capturePaneContent(tmuxSession, STARTUP_SUBMIT_CAPTURE_LINES), first, text, input.adapter.runtime, this.sleep,
+        ownsLoneLabel);
       let { pane, state: before } = settled;
       const { looks } = settled;
       // An empty input box can be our paste not drawn yet, with its Enter lost. Without Claude's report, look again: a
@@ -2084,9 +2177,24 @@ export class StartupOrchestrator {
         }
       }
       if (before === "clear") { input.lastSubmissionConfirmed = true; return null; }
-      if (before === "unverified") {
+      if (before === "unverified" && loneLabel(pane)) record(pane, phase === "initial" ? looks || undefined : undefined);
+      else if (before === "unverified") {
         if (looks && phase === "initial") record(first, 0);
         const evidence = record(pane, phase === "initial" ? looks || undefined : undefined);
+        // A fresh Claude whose screen startup can't read (the composer's closing rule not found) after its own paste, with nobody
+        // having typed since: Claude's own records say whether it took the prompt (its UserPromptSubmit hook, or the conversation
+        // it saves when it does). When they show it didn't, one more Enter is pressed and they are read again (seen with a daemon
+        // started from a person's Claude Code inside tmux). Records that can't be read press nothing.
+        if (evidence?.reason === "unrecognized_composer_boundary" && ownsLoneLabel && sendOrder === 1 && !input.isRestore) {
+          const taken = await this.claudeTookPrompt(input, promptSubmit);
+          if (taken === true) { input.lastSubmissionConfirmed = true; return null; }
+          if (taken === false) {
+            phase = "guarded_retry";
+            const sent = await this.tmuxAdapter.sendKeys(tmuxSession, ["Enter"]);
+            diagnostic.retry = sent.ok ? "ok" : "refused_or_failed";
+            if (sent.ok && await this.claudeTookPrompt(input, promptSubmit) === true) { input.lastSubmissionConfirmed = true; return null; }
+          }
+        }
         return unverified(evidence?.reason === "unrecognized_composer_boundary"
           ? "Startup submission is unverified: the current composer boundary was not recognized."
           : "Startup submission is unverified: the current composer does not positively match the complete prompt.",
@@ -2105,6 +2213,7 @@ export class StartupOrchestrator {
           expectedStagedText: text,
           submitOnlyCaptureLines: STARTUP_SUBMIT_CAPTURE_LINES,
           requireFullStagedText: true,
+          ...(ownsLoneLabel ? { acceptLonePasteLabel: true } : {}),
           onStartupMismatch: (evidence) => { diagnostic.observations.push({ ...evidence, phase: "guarded_retry" }); },
         });
         diagnostic.retry = retry.ok ? "ok" : "refused_or_failed";
@@ -2112,10 +2221,17 @@ export class StartupOrchestrator {
         await this.sleep(200);
         after = await this.tmuxAdapter.capturePaneContent(tmuxSession, STARTUP_SUBMIT_CAPTURE_LINES);
         if (!after?.trim()) { record(after); return unverified("Startup submission capture is unavailable after the guarded retry.", UNCONFIRMED_UNOBSERVABLE); }
-        observed = inspectStartupStagedText(after, text, input.adapter.runtime);
+        // Startup's own lone label, which Claude may still be turning into the submitted prompt, gets the same settle as after the
+        // first Enter. Otherwise there is one look after the retry, as before.
+        if (ownsLoneLabel) {
+          const resettled = await settleOwnStartupPaste(
+            () => this.tmuxAdapter.capturePaneContent(tmuxSession, STARTUP_SUBMIT_CAPTURE_LINES), after, text, input.adapter.runtime, this.sleep, true);
+          after = resettled.pane;
+          observed = resettled.state;
+        } else observed = inspectStartupStagedText(after, text, input.adapter.runtime);
         // A refused retry is not repeated; only a retry whose Enter went in and was lost again is.
-      } while (observed === "staged" && retry.ok && ++retries < STARTUP_SUBMIT_RETRIES);
-      if (observed === "staged") {
+      } while ((observed === "staged" || (observed === "unverified" && loneLabel(after))) && retry.ok && ++retries < STARTUP_SUBMIT_RETRIES);
+      if (observed === "staged" || (observed === "unverified" && loneLabel(after))) {
         const warning = `Startup prompt still staged in ${tmuxSession}; press Enter in that pane.`;
         input.stagedSubmissionWarning = warning;
         input.lastSubmissionUnconfirmedReason = UNCONFIRMED_STAGED;

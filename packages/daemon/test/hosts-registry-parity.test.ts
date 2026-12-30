@@ -103,7 +103,7 @@ const SHARED_FIXTURES: Array<{ label: string; parsed: unknown; ok: boolean }> = 
   { label: "invalid: pull receiver with a url", parsed: { hosts: [{ id: "laptop", queue_delivery: "pull", url: "http://laptop" }] }, ok: false },
   { label: "invalid: pull receiver with bearer_file", parsed: { hosts: [{ id: "laptop", queue_delivery: "pull", bearer_file: "/t" }] }, ok: false },
   { label: "invalid: pull receiver with queue_pull", parsed: { hosts: [{ id: "laptop", queue_delivery: "pull", queue_pull: true }] }, ok: false },
-  { label: "invalid: queue_pull on an http entry", parsed: { hosts: [{ id: "h", transport: "http", url: "http://h", queue_pull: true }] }, ok: false },
+  { label: "valid: queue_pull and queue_pull_as on an http entry", parsed: { hosts: [{ id: "h", transport: "http", url: "http://h", queue_pull: true, queue_pull_as: "me" }] }, ok: true },
   { label: "invalid: queue_pull_as without queue_pull", parsed: { hosts: [{ id: "s", transport: "ssh", target: "s", queue_pull_as: "me" }] }, ok: false },
   { label: "invalid: non-boolean queue_pull", parsed: { hosts: [{ id: "s", transport: "ssh", target: "s", queue_pull: "yes" }] }, ok: false },
   { label: "invalid: reserved queue_pull_as", parsed: { hosts: [{ id: "s", transport: "ssh", target: "s", queue_pull: true, queue_pull_as: "local" }] }, ok: false },
@@ -296,9 +296,9 @@ describe("hosts-registry writer twins — update/remove byte parity (issue #2128
       ["unknown field", () => cliUpdateHostEntry("vm-a", { targets: "x" }, pathA), () => daemonUpdateHostEntry("vm-a", { targets: "x" }, pathB)],
       ["no changes", () => cliUpdateHostEntry("vm-a", {}, pathA), () => daemonUpdateHostEntry("vm-a", {}, pathB)],
       ["remove unknown", () => cliRemoveHostEntry("nope", pathA), () => daemonRemoveHostEntry("nope", pathB)],
-      // #3269: queue_pull stays on ssh entries.
+      // #3269: queue_pull is for ssh and http entries, and queue_pull_as needs it.
       ["add pull receiver", () => cliAddHostEntry({ id: "vm-a", queue_delivery: "pull" }, pathA), () => daemonAddHostEntry({ id: "vm-a", queue_delivery: "pull" }, pathB)],
-      ["queue_pull on http", () => cliUpdateHostEntry("h1", { queue_pull: true }, pathA), () => daemonUpdateHostEntry("h1", { queue_pull: true }, pathB)],
+      ["queue_pull_as alone on http", () => cliUpdateHostEntry("h1", { queue_pull_as: "me" }, pathA), () => daemonUpdateHostEntry("h1", { queue_pull_as: "me" }, pathB)],
       ["queue_pull_as alone", () => cliUpdateHostEntry("vm-a", { queue_pull_as: "me" }, pathA), () => daemonUpdateHostEntry("vm-a", { queue_pull_as: "me" }, pathB)],
     ];
     for (const [label, cli, daemon] of PAIRS) {
@@ -310,6 +310,10 @@ describe("hosts-registry writer twins — update/remove byte parity (issue #2128
         .toBe((a as { error: string }).error.replaceAll(pathA, "<path>"));
     }
     // nothing was written by any refusal
+    expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
+    // #3269: an http entry may pull too (over its url, with its bearer), and both write the same.
+    expect(cliUpdateHostEntry("h1", { queue_pull: true }, pathA).ok).toBe(true);
+    expect(daemonUpdateHostEntry("h1", { queue_pull: true }, pathB).ok).toBe(true);
     expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
 
     // #3269: the same refusals on a pull receiver.

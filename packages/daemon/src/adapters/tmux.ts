@@ -1,6 +1,8 @@
 import type { InputReadDiagnostic } from "../domain/input-read-diagnostic.js";
-import { isSessionAbsenceError, tmuxDiagnosticStart, tmuxReportedError } from "./tmux-diagnostics.js";
-import { DeliveryGuardError, type SeatDeliveryGuard } from "../domain/seat-delivery-guard.js";
+import { SEAT_SCOPE_STOP_TIMEOUT_MS } from "../seat-scope-stop.js";
+import { EARLY_END_COMMANDS, FENCED_WRITE_COMMANDS, isSessionAbsenceError, isTmuxDeadlineError, TMUX_DEADLINE_MARK,
+  TMUX_NOT_ANSWERING_MARK, tmuxAnswerCheckMs, tmuxDiagnosticStart, tmuxNotAnswering, tmuxReportedError } from "./tmux-diagnostics.js";
+import { DeliveryGuardError, type LeftoverTry, type SeatDeliveryGuard } from "../domain/seat-delivery-guard.js";
 import { writeFile as fsWriteFile, unlink as fsUnlink, readFile as fsReadFile, mkdir as fsMkdir } from "node:fs/promises";
 import { accessSync, statSync, constants as fsConstants } from "node:fs";
 import { basename as pathBaseName, join as pathJoin, isAbsolute as pathIsAbsolute, dirname as pathDirname, resolve as pathResolve } from "node:path";
@@ -40,7 +42,20 @@ export interface StandbySignalWitness {
   readonly observations?: StandbyProcesses[];
 }
 
-export type ExecFn = (cmd: string) => Promise<string>;
+/** A non-tmux control operation may select a deadline of its own (systemd stop waits for scope termination). */
+export type ExecFn = (cmd: string, options?: { timeoutMs: number }) => Promise<string>;
+
+function seatScopeUnitStem(name: string): string {
+  return `openrig-seat-${name.replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 120)}`;
+}
+
+function isSeatScopeUnit(unit: string, sessionName: string, nodeId: string): boolean {
+  // Fresh launches use the session name; bare in-place respawns use the node id.
+  return [sessionName, nodeId].some(name => {
+    const prefix = `${seatScopeUnitStem(name)}-`;
+    return unit.startsWith(prefix) && /^[a-f0-9]{8}\.scope$/.test(unit.slice(prefix.length));
+  });
+}
 
 /** tmux 3.4 escapes these dollar forms in command output even for show-options -v.
  * Remove only its added escape; preserve an intentionally preceding backslash. */
@@ -75,6 +90,8 @@ export type ArgvExecFn = ((argv: string[], options?: {
   env?: Readonly<Record<string,string|undefined>>;
   /** A shorter deadline for this one call; the command is ended at it, as at the usual one. */
   timeoutMs?: number;
+  /** Ends the call's client before its deadline (with the deadline's signal) when aborted. */
+  signal?: AbortSignal;
 }) => Promise<string>) & {
   supportsEnvironment?: true;
 };
@@ -122,13 +139,27 @@ export function defaultTmuxFileOps(): TmuxFileOps {
   };
 }
 
+/** What a quick check of the tmux server found (TmuxAdapter.answersWithin). */
+export type ServerAnswer = "answers" | "not_answering" | "unknown";
+/** How long a settled quick check's result stands for the callers after it. */
+const ANSWER_CHECK_REUSE_MS = 1_000;
+
 export type TmuxResult =
   | { ok: true; warnings?: string[]; stopPhase?: StopPhase;
     /** #3253: a recovery that went ahead without the seat's requested limit. */
     processLimits?: SeatProcessLimitsNotice }
   | { ok: false; code: string; message: string; stopPhase?: StopPhase; inputReadFailure?: InputReadDiagnostic; inputIssued?: boolean;
+    /** A text write that ended while its buffer was being prepared, before any check or input, because the server
+     *  doesn't answer: the not-answering record (sendText). */
+    notAnswering?: { since: string; cause: string };
     /** #3253: a fresh launch whose limit can't be applied (`process_limits_*`); retryable when unverified. */
     retryable?: boolean; processLimits?: SeatProcessLimitsProblem };
+
+/** killSession's target refusals never authorize scope cleanup. Only its ordinary command failures or positive
+ *  absence may retain a previously verified capture; an unfamiliar code leaves that capture alone too. */
+export function sessionStopTargetUnconfirmed(result: TmuxResult): boolean {
+  return !result.ok && result.code !== "unknown" && result.code !== "session_not_found" && result.code !== "duplicate_session";
+}
 
 /** How a launch treats a seat's limit it can't apply (#3253): a fresh launch is not started; a recovery (a handover, a
  *  provider switch, a restart in place) goes ahead without it, with a structured warning. */
@@ -149,6 +180,8 @@ interface ScopeNotices { processLimits?: SeatProcessLimitsNotice; capped?: boole
   replacement?: { command: string; shell: string };
   /** #80: the rig slice this launch's scope goes beneath (a seat with or without a limit). */
   groupedSlice?: string;
+  /** The built-in default is best-effort and silent, unlike a person's explicit seat_slice. */
+  builtinGrouping?: boolean;
   /** #80: why the grouped start failed, for the retry on the ungrouped path. */
   groupingFailed?: string }
 
@@ -522,6 +555,13 @@ function usableEnvLine(lines: readonly string[], name: string): boolean {
  *  (at least one). */
 export interface SeatProcessLimits { tasksMax?: number; memoryMax?: number }
 
+export type SeatScopeStopReport = { state: "stopped" | "already_stopped" | "not_scoped" | "unsupported" | "unverified" | "failed"; message: string; unit?: string };
+/** A stop-local observation, never a lookup by seat name or a saved launch setting. */
+export interface CapturedSeatScope {
+  state: "captured"; unit: string; pane: string; panePid: number; pid: number; start: string;
+  terminal: PaneTerminal; nodeId: string; runtimeDir: string;
+}
+
 /** Where a seat's limits stand, read back from the kernel, never from config alone (#3253):
  *  - `applied`: the pane's process is in a seat scope whose pids.max and memory.max are the requested values (each one
  *    that was requested);
@@ -642,6 +682,7 @@ const INHERIT_TMUX_ENVIRONMENT_REASON = "terminal.inherit_tmux_environment is on
   "launch environment (set terminal.inherit_tmux_environment to false)";
 /** #80: why a grouped launch started again on its ungrouped path. */
 const GROUPED_START_FAILED = "the seat's scope beneath the rig's slice did not start: its pane's command exited before entering it";
+const NOT_USER_SERVICE_REASON = "the daemon is not a systemd user service: MANAGERPID is unset";
 /** How long a launch skips asking again after a failed check (it reads as `unverified`, with the observation's age). */
 const SEAT_SCOPE_RETRY_MS = 60_000;
 
@@ -716,6 +757,7 @@ type CreatedIdentity = { pane: string; session: string; server: { pid: string; s
 /** #3901: the terminal a pane is in: its session (name and immutable id) and the tmux server holding it (pid and start
  *  time). Names and ids repeat on a replaced server; the server's pid and start time don't. */
 export type PaneTerminal = { sessionName: string; sessionId: string; server: { pid: string; start: string } };
+export type ClosingPane = { panePid: number; paneStartedAt: string; targetStartedAt: string };
 /** The identity a capped new-session printed, or null when it printed something else (or nothing). */
 function createdIdentity(printed: string): CreatedIdentity | null {
   const m = /^(%\d+) (\$\d+) (\d+) (\d+)$/.exec(printed);
@@ -821,6 +863,9 @@ export class TmuxAdapter {
   /** #80: the name of the rig whose slice a seat's new scopes go beneath (rig spec `seat_slice: rig`), read at each
    *  launch; undefined for a seat whose rig doesn't group its seats, which then launches exactly as before. */
   seatSliceRig?: (nodeId: string) => string | undefined;
+
+  /** New built-in kernels only: conditional grouping, checked against user-manager lifetime at every launch. */
+  builtinKernelSeatSliceRig?: (nodeId: string) => string | undefined;
 
   /** Whether a seat runs in an environment guest (its harness is a local viewer of a guest's agent): a scope on this
    *  host would hold only the viewer, so a limit can't be applied (#3253). `session` is the seat's session name, for a
@@ -974,31 +1019,41 @@ export class TmuxAdapter {
 
   /** #80: the rig slice a seat's new scope goes beneath, or why its rig's grouping can't be used; undefined when the
    *  seat's rig doesn't group its seats (it then launches exactly as before). */
-  private seatGrouping(nodeId: string | undefined): { slice: string } | { notApplied: string } | undefined {
-    if (!nodeId || !this.seatSliceRig) return undefined;
+  private seatGrouping(nodeId: string | undefined): ({ slice: string } | { notApplied: string }) & { builtin: boolean } | undefined {
+    if (!nodeId) return undefined;
     let rig: string | undefined;
-    try { rig = this.seatSliceRig(nodeId); }
-    catch (error) { return { notApplied: `the rig's seat_slice could not be read (${(error as Error).message})` }; }
+    try { rig = this.seatSliceRig?.(nodeId); }
+    catch (error) { return { notApplied: `the rig's seat_slice could not be read (${(error as Error).message})`, builtin: false }; }
+    const builtin = rig === undefined;
+    if (builtin) {
+      try { rig = this.builtinKernelSeatSliceRig?.(nodeId); }
+      catch { return undefined; }
+    }
     if (rig === undefined) return undefined;
     const slice = rigSeatSlice(rig);
-    return slice.kind === "slice" ? { slice: slice.name } : { notApplied: slice.reason };
+    return slice.kind === "slice" ? { slice: slice.name, builtin } : { notApplied: slice.reason, builtin };
   }
 
   /** #80: one launch's grouping: the rig slice its scope tries first (undefined when the seat's rig doesn't group, or once
    *  grouping is not applied), and how that launch reports grouping not applied (a warning, and the slice is dropped). A
    *  retry after a grouped start failed (`notices.groupingFailed`) reports it and takes the ungrouped path. */
-  private launchGrouping(nodeId: string | undefined, notices: ScopeNotices | undefined, warnings: string[]):
-    { slice: string | undefined; notApplied: (reason: string) => void } {
+  private async launchGrouping(nodeId: string | undefined, notices: ScopeNotices | undefined, warnings: string[]):
+    Promise<{ slice: string | undefined; notApplied: (reason: string) => void }> {
+    const setting = this.seatGrouping(nodeId);
+    if (notices) notices.builtinGrouping = setting?.builtin;
     const grouping: { slice: string | undefined; notApplied: (reason: string) => void } = {
       slice: undefined,
       notApplied: (reason) => {
-        const line = groupingNotAppliedLine(reason);
-        warnings.push(line);
-        console.warn(`[seat launch] ${line}`);
+        if (!setting?.builtin) {
+          const line = groupingNotAppliedLine(reason);
+          warnings.push(line);
+          console.warn(`[seat launch] ${line}`);
+        }
         grouping.slice = undefined;
       },
     };
-    const found = notices?.groupingFailed ? { notApplied: notices.groupingFailed } : this.seatGrouping(nodeId);
+    const found = notices?.groupingFailed ? { notApplied: notices.groupingFailed } : setting;
+    if (!notices?.groupingFailed && setting?.builtin && !await this.builtinKernelScopeAvailable()) return grouping;
     if (found && "slice" in found) grouping.slice = found.slice;
     else if (found) grouping.notApplied(found.notApplied);
     return grouping;
@@ -1089,7 +1144,7 @@ export class TmuxAdapter {
     this.seatScopeLastPositive = undefined;
     const name = seatEnv.OPENRIG_SESSION_NAME || seatEnv.OPENRIG_NODE_ID || "seat";
     // Unit names take ASCII letters, digits and ":-_.\\"; an "@" would read as a template instance.
-    const unit = `openrig-seat-${name.replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 120)}-${randomUUID().slice(0, 8)}`;
+    const unit = `${seatScopeUnitStem(name)}-${randomUUID().slice(0, 8)}`;
     return { ok: true, prefix: [...seatScopeBusEnv(runtimeDir),
       ...seatScopeArgv(opts, unit, `OpenRig seat ${name}`, limits, tools.systemdRun, slice), "--"] };
   }
@@ -1273,6 +1328,86 @@ export class TmuxAdapter {
     }
   }
 
+  /** #5068: read only the selected process's own scope before any shutdown effect. */
+  async captureSeatScope(pane: string, nodeId: string, processPid?: number): Promise<CapturedSeatScope | SeatScopeStopReport> {
+    if (process.platform !== "linux") return { state: "unsupported", message: "Scope cleanup requires Linux with a systemd user manager; no fallback was attempted." };
+    try {
+      const runtimeDir = this.scopeRuntimeDir();
+      if (!runtimeDir) return { state: "unsupported", message: "No systemd user runtime directory; scope cleanup was not attempted." };
+      const terminal = await this.paneTerminal(pane);
+      if (!terminal || await this.getSessionEnv(terminal.sessionId, "OPENRIG_NODE_ID") !== nodeId) {
+        return { state: "unverified", message: "The selected pane's terminal or seat ownership is unverified; scope left alone." };
+      }
+      const panePid = await this.getPanePid(pane);
+      if (!panePid) return { state: "not_scoped", message: "No running pane process; its old scope cannot be rediscovered by this stop." };
+      const pid = processPid ?? panePid;
+      const start = await this.scopeProcessStart(pid);
+      const path = cgroupV2Path(await this.procRead(`/proc/${pid}/cgroup`));
+      const unit = path?.split("/").pop() ?? "";
+      if (!isSeatScopeUnit(unit, terminal.sessionName, nodeId) || !await this.scopeExcludesHosts(unit, terminal)) {
+        return { state: "not_scoped", message: "The stopped process has no scope of its own; other processes were left alone." };
+      }
+      const captured: CapturedSeatScope = { state: "captured", unit, pane, panePid, pid, start, terminal, nodeId, runtimeDir };
+      return await this.checkSeatScope(captured) ? captured
+        : { state: "unverified", unit, message: `Scope ${unit} left alone: its process or terminal changed during observation.` };
+    } catch {
+      return { state: "unverified", message: "The running process's scope could not be verified; other processes were left alone." };
+    }
+  }
+
+  /** An unscoped inner seat inherits its server's cgroup, possibly an outer OpenRig seat's scope. Neither the
+   *  terminal server nor this daemon may belong to a unit selected for cleanup. Unreadable ownership fails closed. */
+  private async scopeExcludesHosts(unit: string, terminal: PaneTerminal): Promise<boolean> {
+    for (const pid of [terminal.server.pid, String(process.pid)]) {
+      const path = cgroupV2Path(await this.procRead(`/proc/${pid}/cgroup`));
+      if (!path) throw new Error("Host process cgroup unreadable");
+      if (path.split("/").includes(unit)) return false;
+    }
+    return true;
+  }
+
+  private async scopeProcessStart(pid: number): Promise<string> {
+    const stat = await this.procRead(`/proc/${pid}/stat`);
+    const close = stat.lastIndexOf(")");
+    const fields = stat.slice(close + 1).trim().split(/\s+/);
+    const start = fields[19];
+    if (close < 0 || !start || !/^\d+$/.test(start) || fields[0] === "Z" || fields[0] === "X") throw new Error("Live process start time unreadable");
+    return start;
+  }
+
+  async checkSeatScope(scope: CapturedSeatScope): Promise<boolean> {
+    try {
+      const now = await this.paneTerminal(scope.pane);
+      return !!now && now.sessionId === scope.terminal.sessionId && now.server.pid === scope.terminal.server.pid
+        && now.server.start === scope.terminal.server.start
+        && isSeatScopeUnit(scope.unit, now.sessionName, scope.nodeId)
+        && await this.scopeExcludesHosts(scope.unit, now)
+        && await this.getSessionEnv(now.sessionId, "OPENRIG_NODE_ID") === scope.nodeId
+        && await this.getPanePid(scope.pane) === scope.panePid
+        && await this.scopeProcessStart(scope.pid) === scope.start
+        && cgroupV2Path(await this.procRead(`/proc/${scope.pid}/cgroup`))?.split("/").pop() === scope.unit;
+    } catch { return false; }
+  }
+
+  async stopSeatScope(scope: CapturedSeatScope): Promise<SeatScopeStopReport> {
+    const { unit } = scope;
+    const systemctl = this.resolveExecutable("systemctl");
+    if (process.platform !== "linux" || !systemctl || !isSeatScopeUnit(unit, scope.terminal.sessionName, scope.nodeId)) {
+      return { state: "failed", unit, message: `Scope ${unit} was not stopped: systemd scope cleanup is unavailable.` };
+    }
+    try {
+      // Scoped launches have random unit names: this captured unit cannot name a newer launch of the seat.
+      await this.exec(posixJoinArgv([...seatScopeBusEnv(scope.runtimeDir), "LC_ALL=C", systemctl, "--user", "stop", "--", unit]),
+        { timeoutMs: SEAT_SCOPE_STOP_TIMEOUT_MS });
+      return { state: "stopped", unit, message: `Scope ${unit} stopped.` };
+    } catch (error) {
+      if (execStderrText(error).trim() === `Failed to stop ${unit}: Unit ${unit} not loaded.`) {
+        return { state: "already_stopped", unit, message: `Scope ${unit} was already unloaded; counted as stopped.` };
+      }
+      return { state: "failed", unit, message: `Scope ${unit} stop was not confirmed: ${execStderrText(error).trim() || "systemctl failed or timed out"}. It may still be stopping; check this exact unit before retrying.` };
+    }
+  }
+
   /** Where a seat's limits stand, read back from its pane's process (#3253): its cgroup must be a seat scope whose
    *  pids.max and memory.max are the requested values (each one requested). pids.events `max` counts the forks the
    *  limit refused; memory.events `max` the times usage was about to go over the memory limit, and `oom_kill` the processes in the scope any OOM killer killed.
@@ -1342,7 +1477,7 @@ export class TmuxAdapter {
     // #80: a seat whose rig groups its seats tries a scope beneath the rig's slice first. Where that can't be made, it
     // takes today's path (the ungrouped scope of a seat with a limit, the plain launch of one without), with a warning:
     // grouping never refuses a launch, skips a limit check or drops a limit.
-    const grouping = this.launchGrouping(seatEnv.OPENRIG_NODE_ID, notices, warnings);
+    const grouping = await this.launchGrouping(seatEnv.OPENRIG_NODE_ID, notices, warnings);
     const groupingNotApplied = grouping.notApplied;
     const recoverWithoutScope = (problem: SeatProcessLimitsProblem) => {
       notApplied(problem);
@@ -1453,7 +1588,7 @@ export class TmuxAdapter {
   private async keptScopeCommand(nodeId: string, pane: string, command: string | undefined, warnings: string[],
     notices: ScopeNotices, keepLimit = true): Promise<string[] | null> {
     const lookup = keepLimit ? this.seatLimitsLookup(nodeId) : undefined;
-    const grouping = this.launchGrouping(nodeId, notices, warnings);
+    const grouping = await this.launchGrouping(nodeId, notices, warnings);
     if (!lookup && !grouping.slice) return null;
     const notApplied = (problem: SeatProcessLimitsProblem): null => {
       const notice = notAppliedNotice(problem);
@@ -1570,6 +1705,7 @@ export class TmuxAdapter {
     if (!pane && notices.marker) await this.fileOps.unlink(notices.marker).catch(() => {});
     if (start === "started" || start === "ran_and_ended") return null;
     if (start === "failed_before_command") return GROUPED_START_FAILED;
+    if (notices.builtinGrouping) return null;
     const line = "seat_slice requested; whether the seat runs beneath the rig's slice is unknown (" +
       (start === "ran_unconfirmed" ? "its command started, but its process was not seen in the scope in time"
         : "the scope's start was not confirmed in time") + "); the seat was not started again";
@@ -1585,6 +1721,71 @@ export class TmuxAdapter {
   /** #3315: the epoch of this adapter's server record, read when a classified probe starts and handed back with its
    *  observation, so a probe that finishes after a newer loss or return can't overwrite it. */
   serverEpoch?: () => number;
+  /** The reachability record's reading of this adapter's server when it is not answering (or otherwise unreachable),
+   *  with when that began and why; null or absent while it answers. Wired with serverObserver. */
+  serverNotAnswering?: () => { since: string; cause?: string } | null;
+  /** The quick check in progress or just made (answersWithin): shared by every caller meanwhile. */
+  private answerCheck: { result: Promise<ServerAnswer>; settledAt: number | null; answer?: ServerAnswer } | null = null;
+  /** When a tmux call (run) last got an answer, as performance.now(): a quick check that got none while calls were
+   *  answering found a slow server, not a silent one. */
+  private lastAnswerAt = Number.NEGATIVE_INFINITY;
+
+  /**
+   * A quick check that this adapter's tmux server answers: `display-message -p` with a short deadline
+   * (tmuxAnswerCheckMs, 5 s). `answers`; `not_answering` when it got no answer in time; `unknown` for any other
+   * failure (no server, a spawn error) or where the call can't be bounded (no argv exec, Windows). The reachability
+   * record is told what the check showed, as it is told a classified probe's answer. A check that gets no answer while
+   * another call does answer found a slow server, not a silent one: it reads `answers`, and no loss is recorded.
+   * Callers at the same time share one check, and its result stands for a second after it settles.
+   */
+  answersWithin(): Promise<ServerAnswer> {
+    const recent = this.answerCheck;
+    if (recent && (recent.settledAt === null || performance.now() - recent.settledAt < ANSWER_CHECK_REUSE_MS)) return recent.result;
+    const check: { result: Promise<ServerAnswer>; settledAt: number | null; answer?: ServerAnswer } = { result: Promise.resolve("unknown"), settledAt: null };
+    check.result = this.checkServerAnswers().then((answer) => { check.answer = answer; return answer; })
+      .finally(() => { check.settledAt = performance.now(); });
+    this.answerCheck = check;
+    return check.result;
+  }
+
+  /** The last quick check's answer while it still stands (settled within the last second), or null. */
+  private standingAnswer(): ServerAnswer | null {
+    const recent = this.answerCheck;
+    return recent?.settledAt != null && performance.now() - recent.settledAt < ANSWER_CHECK_REUSE_MS ? recent.answer ?? null : null;
+  }
+
+  private async checkServerAnswers(): Promise<ServerAnswer> {
+    if (!this.argvExec || this.isNativeWindows) return "unknown";
+    const startedIn = this.readServerEpoch();
+    const timeoutMs = tmuxAnswerCheckMs();
+    const checkStarted = performance.now();
+    try {
+      await this.argvExec(["tmux", ...this.serverArgs, "display-message", "-p", "#{pid}"], { timeoutMs });
+    } catch (error) {
+      if (!isTmuxDeadlineError(error)) return "unknown";
+      // Another call answered while this check waited: the server is slow, not silent. Nothing is recorded.
+      if (this.lastAnswerAt >= checkStarted) return "answers";
+      this.noteServer({ reachable: false, cause: `tmux did not answer within ${timeoutMs / 1000} s` }, startedIn);
+      return "not_answering";
+    }
+    this.lastAnswerAt = performance.now();
+    this.noteServer({ reachable: true }, startedIn);
+    return "answers";
+  }
+
+  /** The server's not-answering record, after a quick check confirms it still doesn't answer; null when it answers,
+   *  the check can't tell, or the record holds nothing. A send asks this before it types anything. */
+  async stillNotAnswering(): Promise<{ since: string; cause: string } | null> {
+    if (!this.serverNotAnswering?.()) return null;
+    if (await this.answersWithin() !== "not_answering") return null;
+    return this.notAnsweringRecord();
+  }
+
+  private notAnsweringRecord(): { since: string; cause: string } {
+    const held = this.serverNotAnswering?.();
+    return { since: held?.since ?? new Date().toISOString(), cause: held?.cause ?? "tmux did not answer" };
+  }
+
   private readServerEpoch(): number | undefined {
     try { return this.serverEpoch?.(); } catch { return undefined; }
   }
@@ -1694,9 +1895,12 @@ export class TmuxAdapter {
     }
   }
 
-  protected async guardedInput(target: string, write: (pane: string, beforeWrite: () => void, nodeId?: string) => Promise<TmuxResult>, allowAbsent = false, inputKind: "control" | "text" | "keys" | "respawn" = "control"): Promise<TmuxResult> {
+  protected async guardedInput(target: string, rawWrite: (pane: string, beforeWrite: () => void, nodeId?: string) => Promise<TmuxResult>, allowAbsent = false, inputKind: "control" | "close" | "text" | "keys" | "respawn" = "control"): Promise<TmuxResult> {
     const guard = this.deliveryGuard;
-    if (!guard) return write(target, () => {});
+    if (!guard) return rawWrite(target, () => {});
+    // Set once the write itself starts: an error thrown before then came from this guard's own checks, with nothing typed.
+    let writing = false;
+    const write = (pane: string, beforeWrite: () => void, nodeId?: string) => { writing = true; return rawWrite(pane, beforeWrite, nodeId); };
     try {
       const probePane = this.freshProbes.get(target);
       if (probePane && !guard.maybeTarget(target)) {
@@ -1736,7 +1940,9 @@ export class TmuxAdapter {
         if (!pane || (delivery ? !panes.some(candidate => candidate.id === pane) : panes.length !== 1 || panes[0]!.id !== pane)) {
           throw new Error("Managed pane identity unavailable or changed; no input written. If the seat's pane was never recorded, rig reconcile-session <seat> --repair-missing-pane --no-launch fills it (with typing protection off).");
         }
-        if (inputKind === "control" && guard.needsInputCheck(identity)) await guard.beforeInput(identity);
+        if ((inputKind === "control" || inputKind === "close") && guard.needsInputCheck(identity)) {
+          await guard.beforeInput(identity, false, undefined, undefined, inputKind === "close");
+        }
         if (inputKind === "respawn" && guard.needsInputCheck(identity)) {
           if (!guard.ownsLifecycle(bound.nodeId) || !await this.isPaneDead(pane)) {
             throw new DeliveryGuardError("draft_aware_lifecycle", "Only a dead pane in its lifecycle operation may be respawned under draft-aware protection.");
@@ -1747,8 +1953,12 @@ export class TmuxAdapter {
         return guard.input(identity, () => write(pane, () => guard.checkInput(identity), bound.nodeId));
       });
     } catch (error) {
+      // The server stopped answering during the checks before any write (the pane listing, say): nothing was typed, and the
+      // caller is told so, with the not-answering record, as for a refused buffer step.
+      const silent = !writing ? tmuxNotAnswering(error) : null;
       return { ok: false, code: (error as { code?: string }).code ?? "guard_target_unknown", message: String((error as Error).message),
-        ...(error instanceof DeliveryGuardError && error.inputReadFailure ? { inputReadFailure: error.inputReadFailure } : {}) };
+        ...(error instanceof DeliveryGuardError && error.inputReadFailure ? { inputReadFailure: error.inputReadFailure } : {}),
+        ...(silent ? { inputIssued: false, notAnswering: silent } : {}) };
     }
   }
 
@@ -1815,8 +2025,58 @@ export class TmuxAdapter {
    */
   protected async run(argv: string[], legacy?: string, _scope?: string): Promise<string> {
     const targeted = this.serverArgs.length ? [argv[0]!, ...this.serverArgs, ...argv.slice(1)] : argv;
-    if (this.argvExec) return this.argvExec(targeted);
-    return this.exec(legacy ? this.onServer(legacy) : posixJoinArgv(targeted));
+    if (!this.argvExec) return this.exec(legacy ? this.onServer(legacy) : posixJoinArgv(targeted));
+    // While the server reads not answering and a quick check got no answer in the last second, a call is refused here,
+    // unsent, instead of waiting too. Any other call runs, watched as below, and its answer ends the reading, so a server
+    // that is only slow keeps working.
+    if (this.serverNotAnswering?.() && this.standingAnswer() === "not_answering") {
+      const record = this.notAnsweringRecord();
+      throw Object.assign(new Error(`tmux is not answering (no answer since ${record.since}: ${record.cause}); nothing was sent to it.`),
+        { [TMUX_NOT_ANSWERING_MARK]: record });
+    }
+    // A read, or a fenced paste or key write, still waiting once a quick check would have answered starts one: if the
+    // server answers neither that check nor any other call meanwhile, the call's client is ended then (about 10 s in),
+    // not at its 30 s deadline, so a send that meets a freeze says "not delivered" while its caller still waits. A
+    // client ended so is ended as at its deadline. A paste or key write from a spawned tmux 3.1+ client is fenced
+    // (execArgvCommand), so it shouldn't run later, but it may already have reached the input box: for a typed Claude
+    // Code or Codex message the next send reads the box before it types, and the error tells everyone else to check it.
+    // Any other command keeps its full deadline: ended early, it could still run whenever tmux answers again.
+    const command = argv[1] ?? "";
+    const startedIn = this.readServerEpoch();
+    const started = performance.now();
+    const controller = new AbortController();
+    const ended: { silent: { since: string; cause: string } | null } = { silent: null };
+    const watch = EARLY_END_COMMANDS.has(command) ? setTimeout(() => {
+      void this.answersWithin().then((answer) => {
+        if (answer !== "not_answering") return;
+        ended.silent = this.notAnsweringRecord();
+        controller.abort();
+      }, () => {});
+    }, tmuxAnswerCheckMs()) : undefined;
+    watch?.unref?.();
+    try {
+      const output = await this.argvExec(targeted, { signal: controller.signal });
+      this.lastAnswerAt = performance.now();
+      // An answer from the server ends a not-answering reading, as a quick check's answer does.
+      if (this.serverNotAnswering?.()) this.noteServer({ reachable: true }, startedIn);
+      return output;
+    } catch (error) {
+      if (ended.silent) {
+        const seconds = Math.round((performance.now() - started) / 100) / 10;
+        throw Object.assign(new Error(`tmux did not answer this call, nor a quick check, so its client was ended after ${seconds} s. `
+          + (FENCED_WRITE_COMMANDS.has(command)
+            ? "A paste or key write from a spawned tmux 3.1+ client is fenced, so it shouldn't run later, but it may already have reached the input box: check it (rig capture) before sending again."
+            : "The command may still run when tmux answers again."), { cause: error }),
+        { [TMUX_DEADLINE_MARK]: Math.round(performance.now() - started), [TMUX_NOT_ANSWERING_MARK]: ended.silent });
+      }
+      // A call ended at its deadline: the quick check says whether the server answers at all, and tells the record.
+      if (isTmuxDeadlineError(error) && !tmuxNotAnswering(error) && await this.answersWithin() === "not_answering") {
+        Object.assign(error as object, { [TMUX_NOT_ANSWERING_MARK]: this.notAnsweringRecord() });
+      }
+      throw error;
+    } finally {
+      clearTimeout(watch);
+    }
   }
 
   /** Environment-bearing commands travel in a private config, never a client's argv.
@@ -1995,8 +2255,23 @@ export class TmuxAdapter {
     if (process.platform !== "linux") return "not Linux";
     // systemd-run --user reaches the user manager through $XDG_RUNTIME_DIR; without it there is none to ask.
     if (seatRuntimeDir(process.env) === undefined) return "no systemd user manager: XDG_RUNTIME_DIR is not an absolute path";
-    if (!process.env.MANAGERPID) return "the daemon is not a systemd user service: MANAGERPID is unset";
+    if (!process.env.MANAGERPID) return NOT_USER_SERVICE_REASON;
     return null;
+  }
+
+  /** Only the built-in kernel default considers linger. Reuse the terminal-server check for the service case and
+   *  read linger only when the missing service marker is its sole objection. A later launch rechecks this choice. */
+  private async builtinKernelScopeAvailable(): Promise<boolean> {
+    const unavailable = this.userScopeUnavailable();
+    if (unavailable === null) return true;
+    if (unavailable !== NOT_USER_SERVICE_REASON) return false;
+    const uid = process.getuid?.();
+    if (uid !== undefined) {
+      try {
+        return (await this.exec(`loginctl show-user ${uid} --property=Linger --value`, { timeoutMs: 5000 })).trim() === "yes";
+      } catch { /* Missing loginctl, no manager or an unreadable property cannot establish a safe lifetime. */ }
+    }
+    return false;
   }
 
   async listSessions(): Promise<TmuxSession[]> {
@@ -2496,6 +2771,24 @@ export class TmuxAdapter {
     }, false, "text");
   }
 
+  /** The draft-aware guard's bounded follow-up, with no text of its own: Enter on the paste the guard left unsubmitted in
+   *  the seat's input, only while the guard reads exactly that paste as OpenRig's, under the seat's lease, with the same
+   *  checks and key a delivery's submit-first step uses (sendText). Nothing is typed or cleared. `leftover` says what the
+   *  guard found; a refusal (the seat changed, its lease, a person's input through OpenRig) comes back as a result. */
+  async pressWithheldPaste(target: string, beforeInput?: () => void): Promise<TmuxResult & { leftover?: LeftoverTry }> {
+    let leftover: LeftoverTry | undefined;
+    const result = await this.guardedInput(target, async (pane, beforeWrite) => {
+      const guard = this.deliveryGuard;
+      if (!guard) return { ok: false, code: "guard_unavailable", message: "No delivery guard; nothing was pressed." };
+      const identity = this.freshManaged.get(target)?.nodeId ?? target;
+      const checks = async () => { beforeWrite(); beforeInput?.(); };
+      const enter = async () => { beforeWrite(); beforeInput?.(); return (await this.sendKeysUnchecked(pane, ["Enter"])).ok; };
+      leftover = await guard.submitLeftover(identity, { checks, enter });
+      return { ok: true };
+    }, false, "keys");
+    return leftover ? { ...result, leftover } : result;
+  }
+
   /** Launch-only repair of a recognised terminal reply before seat work (PsmuxAdapter on Windows). */
   prepareWindowsCodexComposer?(target: string): Promise<TmuxResult>;
 
@@ -2511,6 +2804,7 @@ export class TmuxAdapter {
     const buffer = this.fileOps.bufferName();
     let bufferLoaded = false;
     let inputIssued = false;
+    let pasteReturned = false;
     let created = false;
     try {
       await this.fileOps.writeFile(path, text, { mode: 0o600, flag: "wx" });
@@ -2528,9 +2822,13 @@ export class TmuxAdapter {
       inputIssued = true;
       await this.run(["tmux", "paste-buffer", "-t", target, "-b", buffer, "-d", "-r", ...(bracketed ? ["-p"] : [])],
         `tmux paste-buffer -t ${shellQuote(target)} -b ${shellQuote(buffer)} -d -r${bracketed ? " -p" : ""}`);
+      pasteReturned = true;
       if (policy) await policy.afterPaste();
       return { ok: true };
     } catch (err) {
+      // The paste itself refused while the server reads not answering never reached tmux (no client was started): not
+      // typed. A refusal after the paste returned leaves it issued.
+      if (inputIssued && !pasteReturned && tmuxNotAnswering(err) && !isTmuxDeadlineError(err)) inputIssued = false;
       if (bufferLoaded) {
         // paste failed after load - `-d` never ran, so the buffer is still
         // resident. Best-effort delete to avoid leaking it.
@@ -2540,7 +2838,10 @@ export class TmuxAdapter {
         } catch { /* best-effort cleanup */ }
       }
       const failure = classifyWriteError(err);
-      return failure.ok ? failure : { ...failure, inputIssued };
+      // Ended at the buffer step (no check or paste of this send had started), or with the paste refused unsent, because the
+      // server doesn't answer: nothing was typed, so the caller is told that, not only that the write failed.
+      const silent = bufferLoaded && inputIssued ? null : tmuxNotAnswering(err);
+      return failure.ok ? failure : { ...failure, inputIssued, ...(silent ? { notAnswering: silent } : {}) };
     } finally {
       if (created) {
         try {
@@ -2832,6 +3133,7 @@ export class TmuxAdapter {
   }
 
   /** With a delivery guard, terminate by immutable tmux session ID; checked callers validate before detach and kill.
+   *  Callers carrying a scope capture classify this return with sessionStopTargetUnconfirmed before cleaning it up.
    *  A seat's session is stopped only when it carries that seat's OpenRig marker, and each effect runs only while that
    *  id still names a session on the server it was read from: a replaced server reuses ids for other terminals.
    *  A checked caller's validation may be asynchronous (a fresh process observation); it's awaited right before each
@@ -2863,7 +3165,7 @@ export class TmuxAdapter {
         };
         if (this.freshProbes.get(name) === pane && !this.deliveryGuard!.maybeTarget(name) && !this.deliveryGuard!.maybeTarget(pane)) return kill();
         return this.deliveryGuard!.input(this.freshManaged.get(name)?.nodeId ?? name, kill);
-      }, true);
+      }, true, "close");
       // #2940: a failure always says how far the stop got, so "no effect" can be proven without a checked stop.
       return beforeEffect || !result.ok ? { ...result, stopPhase } : result;
     }
@@ -2895,9 +3197,13 @@ export class TmuxAdapter {
 
   /** #3901: the terminal `pane` is in now (killSession's own identity read), or null when it can't be read. A caller holds
    *  later effects on that pane to it: a replaced tmux server reuses session names and pane ids for other terminals, but
-   *  not its pid and start time. */
+   *  not its pid and start time. Its session is named as the seat names it, not by psmux's encoded name. */
   async paneTerminal(pane: string): Promise<PaneTerminal | null> {
-    try { return await this.readPaneTerminal(exactTarget(pane)); } catch { return null; }
+    try {
+      const terminal = await this.readPaneTerminal(exactTarget(pane));
+      // A failed lookup keeps the encoded name, as a missing marker does: it matches no seat.
+      return terminal && { ...terminal, sessionName: await this.observedSessionName(terminal.sessionName).catch(() => terminal.sessionName) };
+    } catch { return null; }
   }
 
   /** The session a seat's stop would end is the seat's own: every session OpenRig creates for a seat carries its node's
@@ -2949,7 +3255,7 @@ export class TmuxAdapter {
   protected nativePaneId(pane: string): string { return pane; }
 
   /** The address of a session id read from one of its panes (ids are unique on one server). */
-  protected sessionIdAddress(_pane: string, sessionId: string): string { return sessionId; }
+  sessionIdAddress(_pane: string, sessionId: string): string { return sessionId; }
 
   /** Keep effect checks outside command catches so a selection refusal retains its code and phase. */
   protected async killSessionUnchecked(name: string, beforeEffect?: () => void | Promise<void>, phase?: (value: StopPhase) => void,
@@ -3223,7 +3529,7 @@ export class TmuxAdapter {
 
   /** Signal one process by pid. signalPaneProcess signals the pane's root, which in a shell-backed pane is
    *  the shell, not the runtime running under it; signalPaneRuntime reaches the runtime. Unix `kill`, like signalPaneProcess. */
-  async signalPid(pid: number, signal: "TERM" | "HUP" | "KILL"): Promise<TmuxResult> {
+  async signalPid(pid: number, signal: "TERM" | "HUP" | "KILL", _closing?: ClosingPane): Promise<TmuxResult> {
     if (!Number.isInteger(pid) || pid <= 1) return { ok: false, code: "invalid_pid", message: `Refusing to signal pid ${pid}.` };
     try {
       await this.exec(`kill -${signal} ${pid}`);
@@ -3265,9 +3571,9 @@ export class TmuxAdapter {
   /** #3901: signal one process in a seat's pane (its agent, which in a shell-backed pane runs under the shell), through
    *  the same guard as signalPaneProcess. The target resolves to the seat's own pane; `stillThatProcess` then re-reads,
    *  for that pane, that the pid is still the process the caller observed (a reused pid, or another occupant, is refused);
-   *  the guard's synchronous check runs last, right before the `kill`. */
+   *  the guard's synchronous check runs last, right before the `kill` or the Windows helper. */
   async signalPaneRuntime(paneTarget: string, pid: number, signal: "TERM" | "KILL",
-    stillThatProcess: (pane: string) => Promise<boolean>, onAttempt?: () => void): Promise<TmuxResult> {
+    stillThatProcess: (pane: string) => Promise<boolean>, onAttempt?: () => void, closing?: ClosingPane): Promise<TmuxResult> {
     return this.guardedInput(paneTarget, async (pane, beforeWrite) => {
       if (!await stillThatProcess(pane)) {
         return { ok: false, code: "process_changed", message: `pid ${pid} is no longer the agent observed in pane ${pane}; nothing was signalled.` };
@@ -3275,7 +3581,7 @@ export class TmuxAdapter {
       beforeWrite();
       // Past every check: the signal itself is attempted now, so a failure from here may still have reached the process.
       onAttempt?.();
-      return this.signalPid(pid, signal);
+      return this.signalPid(pid, signal, closing);
     });
   }
 
@@ -3475,7 +3781,10 @@ export class TmuxAdapter {
   async unsetSessionEnv(session: string, key: string, opts?: { beforeWrite?: () => void }): Promise<void> {
     if (!/^[A-Z_][A-Z0-9_]*$/.test(key)) throw new Error("Invalid session environment key.");
     const target = exactTarget(session);
-    const mustNotInherit = isTmuxCredentialEnvKey(key) || parentSessionEnvKeys(await this.globalEnvironment()).includes(key);
+    // A member's permission-policy override is identity, not ordinary configuration - it must never fall back to
+    // a value seeded on the server globally (daemon startup, or a stray `set-environment -g`).
+    const mustNotInherit = isTmuxCredentialEnvKey(key) || key === "OPENRIG_PERMISSION_POLICY"
+      || parentSessionEnvKeys(await this.globalEnvironment()).includes(key);
     const flag = mustNotInherit ? "-r" : "-u";
     opts?.beforeWrite?.();
     await this.run(["tmux", "set-environment", "-t", target, flag, key],

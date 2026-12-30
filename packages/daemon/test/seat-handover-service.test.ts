@@ -50,6 +50,9 @@ import { CheckpointStore } from "../src/domain/checkpoint-store.js";
 import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
 import { ResumeMetadataRefresher } from "../src/domain/resume-metadata-refresher.js";
+import { ContextUsageStore } from "../src/domain/context-usage-store.js";
+import { codexObservationHomeForSession } from "../src/domain/seat-runtime-home.js";
+import NativeDatabase from "better-sqlite3";
 
 describe("SeatHandoverService", () => {
   let db: Database.Database;
@@ -213,6 +216,23 @@ describe("SeatHandoverService", () => {
     // #3409: it records the folder it was launched in (the seat's saved folder), so rig down doesn't name it as unrecorded.
     expect(db.prepare("SELECT origin, launched_cwd FROM sessions WHERE node_id = ? AND status = 'running'").get(node.id))
       .toEqual({ origin: "launched", launched_cwd: "/project" });
+  });
+
+  it("carries a dynamically added member's logical ID through handover, not just one declared in the original spec", async () => {
+    // "worker.dynamic" is added via addNode directly in this test, the same way a rig adds a member at
+    // runtime that was never in the RigSpec the rig booted from - the handover must still read this
+    // node's own logical_id (not a spec-time default) and pass it to the successor's launch.
+    const rig = rigRepo.createRig("dynamic-rig");
+    const node = rigRepo.addNode(rig.id, "worker.dynamic", { runtime: "codex", cwd: "/project" });
+    const session = sessionRegistry.registerSession(node.id, `worker-dynamic@${rig.name}`);
+    sessionRegistry.updateStatus(session.id, "running");
+    sessionRegistry.updateStartupStatus(session.id, "ready", "2026-04-20T12:00:00Z");
+    sessionRegistry.updateBinding(node.id, { tmuxSession: `worker-dynamic@${rig.name}`, tmuxPane: "%0" });
+
+    const result = await service.handover({ seatRef: `worker-dynamic@${rig.name}`, reason: "replace occupant", source: "fresh" });
+
+    expect(result).toMatchObject({ ok: true });
+    expect(respawnPane.mock.calls[0]![2]!.env).toMatchObject({ OPENRIG_AGENT_LOGICAL_ID: "worker.dynamic" });
   });
 
   describe("#4265 expected occupant", () => {
@@ -1332,6 +1352,44 @@ describe("SeatHandoverService", () => {
     expect(packet).toContain("user: finish the atom");
     expect(packet).toContain("/home/.claude/projects/x/abc.jsonl");
     expect(packet.toLowerCase()).toContain("honest-degraded");
+  });
+
+  it.each(["copied", "missing", "unverified"])("fresh route selects the departing Codex record independently of a %s next-launch home", async next => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "handover-observed-home-"));
+    try {
+      const { node, sessionId } = seedSeat({ runtime: "codex" });
+      const running = path.join(root, "running"), selected = path.join(root, "next");
+      const seed = (home: string, content: string) => {
+        fs.mkdirSync(home);
+        const rollout = path.join(home, "rollout.jsonl");
+        fs.writeFileSync(rollout, JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant",
+          content: [{ type: "output_text", text: content }] } }) + "\n" + JSON.stringify({ type: "event_msg", payload: {
+          type: "token_count", info: { last_token_usage: { input_tokens: 10 }, model_context_window: 100 } } }) + "\n");
+        const state = new NativeDatabase(path.join(home, "state_5.sqlite"));
+        state.exec("CREATE TABLE threads(id TEXT, rollout_path TEXT)");
+        state.prepare("INSERT INTO threads VALUES ('departing-thread', ?)").run(rollout); state.close();
+      };
+      seed(running, "live predecessor A");
+      if (next !== "missing") seed(selected, "stale copy B");
+      db.prepare("UPDATE nodes SET env_json = ? WHERE id = ?").run(JSON.stringify({ CODEX_HOME: selected }), node.id);
+      db.prepare("UPDATE sessions SET resume_token = 'departing-thread' WHERE id = ?").run(sessionId);
+      const store = new ContextUsageStore(db, { stateDir: root, codexHome: running,
+        resolveCodexObservationHome: sessionName => codexObservationHomeForSession(db, sessionName, {
+          observe: async target => { expect(target).toBe("%0"); return { pid: 42, fingerprint: "departing:42:start" }; },
+          readHome: async () => next === "unverified" ? undefined : running,
+        }) });
+      const setup = createTestApp(db, { tmux: tmux(), adapters: { codex: codexAdapter() }, appDeps: { contextUsageStore: store } });
+      const response = await setup.app.request("/api/seat/handover/dev-impl%40seat-rig", { method: "POST",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reason: "review regression", source: "fresh" }) });
+      expect(await response.json()).toMatchObject({ ok: true });
+      const packet = sendText.mock.calls.map(call => String(call[1])).join("\n");
+      expect(packet).not.toContain("stale copy B");
+      if (next === "unverified") expect(packet).toContain("Predecessor recap unavailable");
+      else {
+        expect(packet).toContain("live predecessor A");
+        expect(packet).toContain(path.join(running, "rollout.jsonl"));
+      }
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
 
   it("recap leg (B16): an unresolved recap rides the packet as a NAMED unavailable line, never a silent omission", async () => {

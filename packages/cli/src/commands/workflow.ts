@@ -8,6 +8,7 @@ import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
 import { followInstance } from "./workflow-follow.js";
 import {
+  type AttentionRollup,
   composeAttentionRollup,
   renderInstanceList,
   renderInstanceShow,
@@ -56,6 +57,8 @@ function printResult(json: boolean, body: unknown, status: number): void {
     } else {
       console.log(JSON.stringify(body, null, 2));
     }
+    // A refused operation on a known instance also says what the instance is now, whether its owner was told, and what to do.
+    printRefusalAnswer(json, status, body);
   } else {
     console.log(JSON.stringify(body, null, 2));
   }
@@ -100,6 +103,23 @@ export function printOutcomeSummary(json: boolean, status: number, summary: Outc
   console.log(`  what:  ${summary.what}`);
   console.log(`  state: ${summary.state}`);
   console.log(`  next:  ${summary.next}`);
+}
+
+/** A refused operation on a known instance: the instance as committed, whether its owner was told, and the supported
+ *  next action. Human mode, on stderr beside the refusal; --json keeps the daemon body (which carries the same fields). */
+export function printRefusalAnswer(json: boolean, status: number, body: unknown): void {
+  if (json || status < 400 || typeof body !== "object" || body === null) return;
+  const answer = body as {
+    committedState?: { status?: string; version?: number } | null;
+    nextAction?: { command?: string } | null;
+    ownerNotice?: { message?: string } | null;
+  };
+  if (!answer.ownerNotice?.message) return;
+  if (answer.committedState?.status) {
+    process.stderr.write(`Instance as committed: ${answer.committedState.status} (version ${answer.committedState.version ?? "?"}); the refused request did not change it.\n`);
+  }
+  process.stderr.write(`Owner notice: ${answer.ownerNotice.message}\n`);
+  if (answer.nextAction?.command) process.stderr.write(`Next: ${answer.nextAction.command}\n`);
 }
 
 /** After a route or resume, the packet's close may need --evidence-ref or acceptance flags; workflow show prints its exact command. */
@@ -1142,14 +1162,16 @@ Examples:
     .action(async (opts: { json?: boolean }) => {
       const deps = getDeps();
       await withClient(deps, async (client) => {
-        const res = await client.get<unknown>("/api/workflow/list");
+        // #5295: finished instances only as counts, so the daemon doesn't inspect every one it ever ran. A daemon from
+        // before this ignores the parameter and returns every row, which the rollup counts itself.
+        const res = await client.get<unknown>("/api/workflow/list?finished=counts");
         if (res.status >= 400) {
           printResult(opts.json ?? false, res.data, res.status);
           return;
         }
-        const body = res.data as { instances?: unknown[] } | unknown[];
+        const body = res.data as { instances?: unknown[]; counts?: AttentionRollup["counts"] } | unknown[];
         const rows = (Array.isArray(body) ? body : body?.instances ?? []) as Parameters<typeof composeAttentionRollup>[0];
-        const rollup = composeAttentionRollup(rows);
+        const rollup = composeAttentionRollup(rows, Array.isArray(body) ? undefined : body?.counts);
         if (opts.json) {
           console.log(JSON.stringify(rollup));
           return;

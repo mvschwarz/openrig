@@ -9,5 +9,9 @@ A short or empty transcript can miss activity.
 - `rig capture <session>` reads the peer's screen.
 - `rig context get help` opens the help guide. If the CLI is down, see [OpenRig help](https://www.openrig.dev/help/agents) or `daemon/docs/reference/help.md` inside the installed `@openrig/cli` package.
 
+## Continuing work
+
+When you carry continuing work, record it as a mission and slices with `rig scope` and follow the packaged `mission-slice-sop` skill. The light default is one mission and one slice, then the work. Studio's Work shows them as intent, plan and delivered.
+
 Use your rig's onboarding to learn its purpose and your role.
 Ask for orientation if your rig hasn't provided it.

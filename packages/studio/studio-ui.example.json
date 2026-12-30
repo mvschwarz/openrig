@@ -1,0 +1,27 @@
+{
+  "_note": "Example host config (invented values). Copy to studio-ui.json on the machine that runs Studio. A local host acts as the primary user (no sign-in); requests must name an allowed Host, and writes must come from Studio's own page.",
+  "port": 9440,
+  "frontDoor": "desk",
+  "daemon": "http://127.0.0.1:7433",
+  "bearerEnv": "OPENRIG_BEARER",
+  "workspace": "Example",
+  "lead": "lead@example",
+  "customer": "owner@example",
+  "owner": {
+    "name": "Example owner"
+  },
+  "writes": false,
+  "appsRoot": "~/openrig-studio-apps",
+  "roots": {
+    "work": "~/example-workspace"
+  },
+  "studioDir": "~/example-studio",
+  "dataDir": "~/example-studio/data/studio-ui",
+  "daemonId": "example-daemon-0001",
+  "home": {
+    "editions": {
+      "root": "work",
+      "path": "project/briefings/"
+    }
+  }
+}

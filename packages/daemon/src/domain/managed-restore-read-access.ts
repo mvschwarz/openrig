@@ -188,6 +188,11 @@ export function managedRestoreReadRules(context: RestoreReadContext): string[] {
     ...contextPackReads(context),
     ...spellings(context.openrigHome).flatMap(home => [
       `${home}/compaction/restore-pending/${seat}.json`,
+      // The complete text this seat's Claude hooks saved when their context was too long for the hook field
+      // (hooks/scripts/context-output.cjs): the restore bridge's beside its marker, the refocus's beside its state file.
+      // Each notice asks the seat to read it, so without these an ordinary-mode seat stops at a native Read prompt.
+      `${home}/compaction/restore-pending/${seat}.json.*.context.txt`,
+      `${home}/refocus/${seat}__*.context.txt`,
       `${home}/plugins/openrig-core/skills/refocusing/SKILL.md`,
       `${home}/plugins/openrig-core/skills/claude-compaction-restore/SKILL.md`,
       `${home}/compaction/post-compact-extra/${seat}.md`,

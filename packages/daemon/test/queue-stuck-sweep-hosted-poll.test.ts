@@ -11,6 +11,9 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import type { RosterMember, RosterWake } from "../src/domain/rosters.js";
 import { createStuckSweepStatus, runStuckSweep, STUCK_SWEEP_FINDING_TAG, unclaimedBacklogTag } from "../src/domain/queue-stuck-sweep.js";
+import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
+import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
+import { watchdogHistorySchema } from "../src/db/migrations/032_watchdog_history.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const MEMBER = "helper-a@hub";
@@ -569,5 +572,183 @@ describe("stuck sweep: a hosted member that polls for its work", () => {
     expect(repo.getById(toLead!.qitemId)!.state).toBe("pending");
     expect(notices().every((n) => n.destinationSession !== "lead@hub" || !n.body.includes(other.qitemId))).toBe(true);
     expect(perRow()).toEqual([]);
+  });
+
+  // An owner that parks its notice with a timed wake ("remind me at 12:24 to decide this") trusts that wake to bring it
+  // back. When a row from another creator moves every row on to the next recipient, that notice stays parked with its
+  // wake: it lets go of its rows and of the member's notice key instead of closing, so the new notice alone stands for
+  // them. A park with no live wake, and rows that are all resolved, close it as before.
+  describe("a creator's notice its owner parked with a live wake", () => {
+    const noPerson = { resolveOperatorSeat: () => null, resolveRecoveryAgentSeat: () => "operator@hub" };
+    const prefix = "Every row this notice stands for: ";
+    const isOpen = (item: QueueItem) => ["pending", "in-progress", "blocked"].includes(item.state);
+    /** The rows a notice's own list says it stands for. */
+    const listedBy = (item: QueueItem): string[] => {
+      const line = item.body.split("\n").reverse().find((l) => l.startsWith(prefix));
+      return line ? JSON.parse(line.slice(prefix.length)) as string[] : [];
+    };
+    /** Every open sweep notice whose list names the row, read whole. */
+    const standingFor = (rowId: string): string[] => findings().map((f) => repo.getById(f.qitemId)!)
+      .filter((f) => isOpen(f) && listedBy(f).includes(rowId)).map((f) => f.qitemId);
+    const jobState = (jobId: string) => (db.prepare("SELECT state FROM watchdog_jobs WHERE job_id = ?").get(jobId) as { state: string }).state;
+    /** lead@hub parks the notice on its own decision, with a timed wake unless `wakeAfterSeconds` is null; the wake's job. */
+    function park(qitemId: string, wakeAfterSeconds: number | null = 3600): string | undefined {
+      repo.update({ qitemId, actorSession: "lead@hub", state: "blocked", blockedOn: "external:decision",
+        transitionNote: "deciding this at 12:24", ...(wakeAfterSeconds === null ? {} : { wakeAfterSeconds }) });
+      return repo.getParkWakeStatus(qitemId)?.ref;
+    }
+    /** One row from lead@hub, its notice to lead@hub (no person is reachable), and lead@hub's park of that notice. */
+    async function parkedNotice(wakeAfterSeconds: number | null = 3600) {
+      seedSeat("orch@hub");
+      seedSeat("operator@hub");
+      const first = await work(MEMBER, { ageMinutes: 61 });
+      await sweep(noPerson);
+      const [toLead] = notices();
+      expect(toLead!.destinationSession).toBe("lead@hub");
+      const jobId = park(toLead!.qitemId, wakeAfterSeconds);
+      return { first, notice: repo.getById(toLead!.qitemId)!, jobId };
+    }
+    /** The notice is still parked on its blocker, with this timer as its current wake, armed, and its job running. */
+    function expectStillParked(qitemId: string, jobId: string) {
+      expect(repo.getById(qitemId)).toMatchObject({ state: "blocked", blockedOn: "external:decision", destinationSession: "lead@hub" });
+      expect(repo.getParkWakeStatus(qitemId)).toMatchObject({ kind: "timer", ref: jobId, phase: "armed", live: true });
+      expect(jobState(jobId)).toBe("active");
+    }
+
+    it("stays parked with its wake while every row moves on in one notice to the operator agent, and no row is in two", async () => {
+      const { first, notice, jobId } = await parkedNotice();
+      expectStillParked(notice.qitemId, jobId!);
+      const other = await work(MEMBER, { from: "orch@hub", ageMinutes: 70 });
+      await sweep(noPerson);
+
+      expectStillParked(notice.qitemId, jobId!);
+      // It's no longer the member's standing notice, stands for no row, and says where the rows went.
+      const kept = repo.getById(notice.qitemId)!;
+      expect(kept.tags).not.toContain(unclaimedBacklogTag(MEMBER));
+      expect(listedBy(kept)).toEqual([]);
+      const open = notices().filter(isOpen);
+      expect(open.map((n) => n.destinationSession)).toEqual(["operator@hub"]);
+      expect(kept.body).toContain(`went to operator@hub (${open[0]!.qitemId})`);
+      expect(repo.listTransitions(notice.qitemId).at(-1)).toMatchObject({ state: "blocked", actorSession: "daemon@system",
+        transitionNote: expect.stringContaining("stays parked with that wake") });
+      // The operator agent's one notice stands for every row, and no row is stood for by two open notices.
+      for (const row of [first, other]) expect(standingFor(row.qitemId)).toEqual([open[0]!.qitemId]);
+      // The kept notice is the only finding outside the member's key: no finding per row.
+      expect(perRow().map((f) => f.qitemId)).toEqual([notice.qitemId]);
+    });
+
+    it("later passes leave it as it is: no second re-file and no duplicate, even after its wake fires and it's parked again", async () => {
+      const { notice, jobId } = await parkedNotice();
+      await work(MEMBER, { from: "orch@hub", ageMinutes: 70 });
+      await sweep(noPerson);
+      const [toOperator] = notices().filter(isOpen);
+      const kept = repo.getById(notice.qitemId)!;
+      for (let i = 0; i < 2; i++) {
+        const pass = await sweep(noPerson);
+        expect(pass.findings.map((f) => [f.action, f.findingQitemId])).toEqual([["refreshed", toOperator!.qitemId]]);
+      }
+      expectStillParked(notice.qitemId, jobId!);
+      expect(repo.getById(notice.qitemId)).toMatchObject({ body: kept.body, tags: kept.tags, tsUpdated: kept.tsUpdated });
+
+      // A further creator's row joins the operator agent's notice in place; the kept notice doesn't change.
+      seedSeat("third@hub");
+      const third = await work(MEMBER, { from: "third@hub", ageMinutes: 71 });
+      await sweep(noPerson);
+      expect(standingFor(third.qitemId)).toEqual([toOperator!.qitemId]);
+      expect(repo.getById(notice.qitemId)).toMatchObject({ state: "blocked", body: kept.body });
+
+      // Its wake fires, and its owner parks it again with a new one: the sweep leaves it to its owner.
+      repo.recordWatchdogWakeAttempt(jobId!, "verified");
+      const nextJob = park(notice.qitemId, 600)!;
+      expect(nextJob).not.toBe(jobId);
+      await sweep(noPerson);
+      await sweep(noPerson);
+      expectStillParked(notice.qitemId, nextJob);
+      expect(notices().filter(isOpen).map((n) => n.qitemId)).toEqual([toOperator!.qitemId]);
+      expect(findings().filter((f) => f.destinationSession === "lead@hub").map((f) => f.qitemId)).toEqual([notice.qitemId]);
+    });
+
+    it("a notice handed back to its creator and parked there with a wake keeps that park and wake too", async () => {
+      seedSeat("orch@hub");
+      seedSeat("operator@hub");
+      seedSeat("helper@hub");
+      const first = await work(MEMBER, { ageMinutes: 61 });
+      await sweep(noPerson);
+      const [toLead] = notices();
+      const { created: toHelper } = await repo.handoff({ qitemId: toLead!.qitemId, fromSession: "lead@hub", toSession: "helper@hub", nudge: false });
+      const { created: back } = await repo.handoff({ qitemId: toHelper.qitemId, fromSession: "helper@hub", toSession: "lead@hub", nudge: false });
+      expect(back.tags).toContain(unclaimedBacklogTag(MEMBER));
+      const jobId = park(back.qitemId)!;
+      const other = await work(MEMBER, { from: "orch@hub", ageMinutes: 70 });
+      await sweep(noPerson);
+      await sweep(noPerson);
+      expectStillParked(back.qitemId, jobId);
+      const open = notices().filter(isOpen);
+      expect(open.map((n) => n.destinationSession)).toEqual(["operator@hub"]);
+      for (const row of [first, other]) expect(standingFor(row.qitemId)).toEqual([open[0]!.qitemId]);
+    });
+
+    // After its first delivered fire, a recurring reminder the owner attached with --wake-watchdog reads spent in the row's
+    // wake status, though it keeps waking the owner on its interval. That reminder still serving the park counts too.
+    it("a park on the owner's own recurring reminder, already fired and delivered to it, is kept as well", async () => {
+      db.exec(watchdogHistorySchema.sql); // the engine's audit table, which the migrated test DB doesn't include
+      const reminder = new WatchdogJobsRepository(db).register({ policy: "periodic-reminder", targetSession: "lead@hub",
+        intervalSeconds: 3600, registeredBySession: "lead@hub",
+        specYaml: ["policy: periodic-reminder", "target:", '  session: "lead@hub"', 'message: "decide the helper backlog"', ""].join("\n") }).jobId;
+      const { notice } = await parkedNotice(null);
+      repo.update({ qitemId: notice.qitemId, actorSession: "lead@hub", state: "blocked", blockedOn: "external:decision",
+        transitionNote: "deciding this on my reminder", wakeWatchdogId: reminder });
+      new WatchdogHistoryLog(db).record({ jobId: reminder, evaluatedAt: new Date().toISOString(), outcome: "sent",
+        deliveryStatus: "ok", deliveryTargetSession: "lead@hub" });
+      repo.recordWatchdogWakeAttempt(reminder, "ok");
+      expect(repo.getParkWakeStatus(notice.qitemId)).toMatchObject({ kind: "watchdog", ref: reminder, live: false });
+      expect(repo.parkWakeServedByOwnReminder(notice.qitemId)).toBe(true);
+
+      await work(MEMBER, { from: "orch@hub", ageMinutes: 70 });
+      await sweep(noPerson);
+      expect(repo.getById(notice.qitemId)).toMatchObject({ state: "blocked", blockedOn: "external:decision" });
+      expect(repo.parkWakeServedByOwnReminder(notice.qitemId)).toBe(true);
+      expect(jobState(reminder)).toBe("active");
+      expect(repo.getById(notice.qitemId)!.tags).not.toContain(unclaimedBacklogTag(MEMBER));
+      expect(notices().filter(isOpen).map((n) => n.destinationSession)).toEqual(["operator@hub"]);
+    });
+
+    it("a re-file whose new notice can't be created leaves the parked notice as it was, and the next pass keeps its park and wake", async () => {
+      let refuseOperator = false;
+      repo = makeRepo({ validateRig: (d) => !(refuseOperator && d === "operator@hub") });
+      const { first, notice, jobId } = await parkedNotice();
+      const other = await work(MEMBER, { from: "orch@hub", ageMinutes: 70 });
+      refuseOperator = true;
+      expect((await sweep(noPerson)).outcome).toBe("failed");
+      expect(repo.getById(notice.qitemId)).toMatchObject({ body: notice.body, tags: notice.tags });
+      expectStillParked(notice.qitemId, jobId!);
+      expect(notices().filter(isOpen).map((n) => n.qitemId)).toEqual([notice.qitemId]);
+
+      refuseOperator = false;
+      await sweep(noPerson);
+      expectStillParked(notice.qitemId, jobId!);
+      const open = notices().filter(isOpen);
+      expect(open.map((n) => n.destinationSession)).toEqual(["operator@hub"]);
+      for (const row of [first, other]) expect(standingFor(row.qitemId)).toEqual([open[0]!.qitemId]);
+    });
+
+    it.each(["fired", "cleared", "none"] as const)("a notice parked with no live wake (%s) closes on a re-file, as before", async (how) => {
+      const { notice, jobId } = await parkedNotice(how === "none" ? null : 3600);
+      if (how === "fired") repo.recordWatchdogWakeAttempt(jobId!, "verified");
+      if (how === "cleared") expect(repo.clearParkTimer({ qitemId: notice.qitemId, actorSession: "lead@hub" }).cleared).toBe(true);
+      expect(repo.getParkWakeStatus(notice.qitemId)?.live ?? false).toBe(false);
+      await work(MEMBER, { from: "orch@hub", ageMinutes: 70 });
+      await sweep(noPerson);
+      expect(repo.getById(notice.qitemId)).toMatchObject({ state: "done", closureReason: "no-follow-on" });
+      expect(notices().filter(isOpen).map((n) => n.destinationSession)).toEqual(["operator@hub"]);
+    });
+
+    it("still closes once every row it stands for is claimed, and its timer stops with it", async () => {
+      const { first, notice, jobId } = await parkedNotice();
+      repo.claim({ qitemId: first.qitemId, destinationSession: MEMBER });
+      await sweep(noPerson);
+      expect(repo.getById(notice.qitemId)).toMatchObject({ state: "done", closureReason: "no-follow-on" });
+      expect(jobState(jobId!)).toBe("terminal");
+    });
   });
 });

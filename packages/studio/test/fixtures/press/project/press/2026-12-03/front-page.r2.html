@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Front page · Thursday 3 December</title>
+<script type="application/openrig-press+json">
+{"kind": "front-page", "date": "2026-12-03", "author": "harbor-lead@harbor",
+ "title": "Two steps to the table: new booking is live in all 12 cafés",
+ "summary": "Booking moved to two screens overnight; payments needs one call from you.",
+ "drewOn": ["journal:booking", "journal:payments", "checkout"], "needs": ["ND-0141"], "at": "2026-12-03T06:42:00-08:00"}
+</script>
+<style>
+  :root { --ink:#efe9df; --dim:#9b9389; --bg:#16130f; --card:#1f1b16; --accent:#e9824f; --ok:#7fbf9a; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.55 "Helvetica Neue", Arial, sans-serif; }
+  main { max-width:880px; margin:0 auto; padding:36px 40px 56px; }
+  .mast { display:flex; justify-content:space-between; font:11px/1 ui-monospace, monospace; letter-spacing:.14em; color:var(--dim); text-transform:uppercase; border-bottom:1px solid #3a342c; padding-bottom:12px; }
+  h1 { font-size:46px; line-height:1.05; letter-spacing:-.02em; margin:28px 0 10px; }
+  .band { display:grid; grid-template-columns:repeat(4,1fr); gap:16px; background:var(--card); border-radius:8px; padding:16px 20px; margin:20px 0; }
+  .band b { font-size:28px; display:block; }
+  .band small { color:var(--dim); }
+  .risk { font-size:15px; color:var(--dim); border-bottom:1px solid #3a342c; padding-bottom:14px; }
+  .risk a, a { color:var(--accent); }
+  .ref { font:11px ui-monospace, monospace; border:1px solid #5a5045; border-radius:4px; padding:1px 5px; margin-left:4px; color:var(--ink); }
+  .cols { display:grid; grid-template-columns:2fr 1fr; gap:32px; margin-top:24px; }
+  aside h3 { font-size:15px; margin:0 0 8px; border-bottom:1px solid var(--ink); padding-bottom:6px; }
+  aside p { font-size:14px; margin:0 0 12px; color:var(--dim); }
+  .kicker { font:11px ui-monospace, monospace; letter-spacing:.14em; color:var(--accent); text-transform:uppercase; }
+  .more { display:grid; grid-template-columns:1fr 1fr; gap:32px; margin-top:28px; border-top:3px solid var(--ink); padding-top:18px; }
+  .more h2 { font-size:22px; line-height:1.2; margin:6px 0 10px; }
+  .steps { list-style:none; padding:12px 16px; margin:0 0 12px; background:var(--card); border-radius:6px; font-size:14px; }
+  .steps li::before { content:"● "; color:var(--ok); }
+  .steps li.wait::before { color:var(--accent); }
+</style>
+</head>
+<body>
+<main>
+  <div class="mast"><span>The night before · 12 hours · Wednesday 18:30 to Thursday 06:30</span><span>No. 41</span></div>
+  <h1>Two steps to the table: new booking is live in all 12 cafés</h1>
+  <p style="color:var(--dim);font-size:19px">Four cafés on Monday, all twelve by Wednesday afternoon. Checkout is two screens instead of four, and nothing was rolled back.</p>
+
+  <section class="band" data-band aria-label="The night before">
+    <div><b>14</b>things shipped<br><small>5 more than a usual night</small>
+      <svg width="90" height="20" viewBox="0 0 90 20" role="img" aria-label="the last seven nights"><polyline points="0,15 15,12 30,14 45,9 60,11 75,6 90,3" fill="none" stroke="#e9824f" stroke-width="2"/></svg></div>
+    <div><b>31</b>changes merged<br><small>8 more than usual</small></div>
+    <div><b>2</b>decisions made<br><small>both by you</small></div>
+    <div><b>0</b>incidents<br><small>all green</small></div>
+  </section>
+
+  <p class="risk" data-at-risk><span class="kicker">At risk</span> Worst first: <a href="/home/2026-12-03/journals/payments">Payments</a> waits on a sales-tax number. <a href="/home/2026-12-03/journals/booking">Booking</a>'s calendar sync stumbled overnight.</p>
+
+  <div class="cols">
+    <article data-story data-lead data-workstream="booking" data-title="Checkout is two screens now" data-summary="The new flow asks for a table and a time on one screen, then confirms and charges on the next.">
+      <p class="kicker">Booking · the launch</p>
+      <h2>Checkout is two screens now</h2>
+      <svg width="100%" viewBox="0 0 400 120" role="img" aria-label="Bookings per day, launch week">
+        <rect x="10" y="60" width="40" height="60" fill="#5a5045"/><rect x="70" y="40" width="40" height="80" fill="#5a5045"/>
+        <rect x="130" y="50" width="40" height="70" fill="#5a5045"/><rect x="190" y="30" width="40" height="90" fill="#e9824f"/>
+        <rect x="250" y="20" width="40" height="100" fill="#e9824f"/><rect x="310" y="15" width="40" height="105" fill="#e9824f"/>
+      </svg>
+      <p>The new flow asks for a table and a time on one screen, then confirms and charges on the next. 78 in 100 people who start now finish.</p>
+      <p>booking-lead needs your answer on 15-minute slots before the weekend <a href="/needs?ref=ND-0141">→</a><span class="ref">ND-0141</span>.</p>
+      <p><a href="/home/2026-12-03/journals/booking">Continued in the Booking journal →</a> · <a href="/home/2026-12-03/posts/checkout">Read checkout-lead's post →</a></p>
+      <p>The preview is at <a href="https://preview.example.com/booking">preview.example.com</a>.</p>
+    </article>
+    <aside>
+      <h3>In brief</h3>
+      <p data-brief data-workstream="payments"><b>Payments</b> Test orders came in from all twelve cafés.</p>
+      <p data-brief data-workstream="support"><b>Support</b> Refund questions halved once the window led the FAQ.</p>
+    </aside>
+  </div>
+  <div class="more">
+    <article data-story data-workstream="payments" data-title="Online orders are ready, bar one number" data-summary="Everything is wired and tested; the card reader won't take real orders until the sales-tax number is on file.">
+      <p class="kicker">Payments</p>
+      <h2>Online orders are ready, bar one number</h2>
+      <ul class="steps"><li>Card reader connected</li><li>Test orders from 12 cafés</li><li class="wait">Sales-tax number on file</li></ul>
+      <p>Everything is wired and tested. pay-lead needs your call on 24-hour refunds <a href="/needs?ref=ND-0146">→</a><span class="ref">ND-0146</span>.</p>
+    </article>
+    <article data-story data-workstream="support" data-title="Refund questions halved" data-summary="Putting the refund window first in the FAQ halved the questions in a day.">
+      <p class="kicker">Support</p>
+      <h2>Refund questions halved</h2>
+      <p>Putting the refund window at the top of the FAQ halved refund questions in a day. Nobody has had to wait more than four minutes.</p>
+    </article>
+  </div>
+  <script>alert(1); document.body.innerHTML = "a script ran";</script>
+  <p data-quiet style="color:var(--dim);font-size:13px;margin-top:32px">Also filed today, quietly: two posts in Other posts.</p>
+</main>
+</body>
+</html>

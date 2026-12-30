@@ -4,6 +4,7 @@ import type { SessionProbe } from "../adapters/tmux.js";
 import type { RigRepository } from "./rig-repository.js";
 import type { SessionRegistry } from "./session-registry.js";
 import { stopBeforeStart } from "./seat-stop-before-start.js";
+import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 
 const seatSchema = z.object({
   nodeId: z.string().min(1),
@@ -39,6 +40,21 @@ function parsePayload(payload: string): unknown {
   try { return JSON.parse(payload); } catch { return undefined; }
 }
 
+/** Whether a seat was unclaimed: its binding is gone and its newest session is detached. A stopped seat is unbound too, but
+ *  exited; one an interrupted restore had cleared is unbound and superseded. */
+export function seatWasReleased(db: Database.Database, sessions: SessionRegistry, nodeId: string): boolean {
+  if (sessions.getBindingForNode(nodeId)) return false;
+  const newest = db.prepare("SELECT status FROM sessions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT 1").get(nodeId) as { status: string } | undefined;
+  return newest?.status === "detached";
+}
+
+/** The seats an automatic restore brings back: not one attached as an external CLI, whose process OpenRig doesn't run,
+ *  nor one that was unclaimed. */
+export function restorableSeats<N extends { id: string }>(db: Database.Database, sessions: SessionRegistry, nodes: readonly N[]): N[] {
+  return nodes.filter(node => seatProcessOwner(resolveSeatKind(sessions.getBindingForNode(node.id)?.attachmentType)) === "openrig"
+    && !seatWasReleased(db, sessions, node.id));
+}
+
 function matchesSeats(db: Database.Database, sessions: SessionRegistry, seats: KernelRestoreSeat[]): boolean {
   const newest = db.prepare(`SELECT id, session_name, status, intentionally_stopped, origin
     FROM sessions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT 1`);
@@ -55,13 +71,13 @@ function matchesSeats(db: Database.Database, sessions: SessionRegistry, seats: K
   });
 }
 
-/** An automatic restore records only a fully identified, daemon-owned kernel. Ordinary restoration
- *  still works when old databases or adopted seats cannot supply a recovery witness. */
+/** An automatic restore records the seats it brings back, when every one is fully identified and daemon-owned. Ordinary
+ *  restoration still works when old databases or adopted seats cannot supply a recovery witness. */
 export function captureKernelRestoreWitness(db: Database.Database, sessions: SessionRegistry,
   rig: NonNullable<ReturnType<RigRepository["getRig"]>>): KernelRestoreWitness | undefined {
-  if (rig.rig.name !== "kernel" || !rig.nodes.length) return;
+  if (rig.rig.name !== "kernel") return;
   const latest = db.prepare("SELECT id FROM sessions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT 1");
-  const seats = rig.nodes.map(node => {
+  const seats = restorableSeats(db, sessions, rig.nodes).map(node => {
     const binding = sessions.getBindingForNode(node.id);
     const session = latest.get(node.id) as { id: string } | undefined;
     return { nodeId: node.id, sessionId: session?.id, sessionName: binding?.tmuxSession,
@@ -105,8 +121,9 @@ function readInterruptedKernelRestore(db: Database.Database, rigs: RigRepository
   });
   const nodeIds = new Set(seats.map(seat => seat.nodeId));
   if (progress.size) return invalidProgress;
-  if (seats.length !== rig.nodes.length || nodeIds.size !== seats.length
-    || rig.nodes.some(node => !nodeIds.has(node.id)) || !matchesSeats(db, sessions, seats)) {
+  const rigNodeIds = new Set(rig.nodes.map(node => node.id));
+  if (nodeIds.size !== seats.length || seats.some(seat => !rigNodeIds.has(seat.nodeId))
+    || restorableSeats(db, sessions, rig.nodes).some(node => !nodeIds.has(node.id)) || !matchesSeats(db, sessions, seats)) {
     return { kind: "blocked", attemptId: latest.seq, reason: "seats_changed" };
   }
   return { kind: "ready", attempt: { attemptId: latest.seq, snapshotId, seats } };

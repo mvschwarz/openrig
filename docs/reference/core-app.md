@@ -76,15 +76,17 @@ All paths below are relative to `/api/apps/v1`; all responses use
 
 | Request | Meaning |
 | --- | --- |
-| `GET /needs-me?actor=<canonical person>` | Current executable structured asks in that person's existing Feed perspective; capped at 1000 with explicit source coverage. |
+| `GET /needs-me?actor=<canonical person>[&view=all]` | Current executable structured asks in that person's existing Feed perspective, which is the routing default: what needs them. With `view=all`, every person's asks, which any colleague may answer as themselves. The answer's `view` says which (`actor` or `all`); any other `view` is 400 `unsupported_view`. Capped at 1000 with explicit source coverage. |
 | `GET /requests/:requestId?actor=...` | Durable request read, including body/detail, actual question/option IDs, human answers, opaque `decisionRevision`, episode and actor-scoped links. |
 | `POST /answers/:answerId` | Submit an exact stable binding through the existing Mission Control answer owner. |
-| `GET /answers/:answerId?actor=...` | Read the immutable receipt or current recovery status; never repairs or writes. |
+| `GET /answers/:answerId?actor=...` | Read the immutable receipt or current recovery status of this app's submission, whichever of its people made it; never repairs or writes. The ID is this app's: another app's submission returns 404 here and shows in result reads. |
 | `GET /requests/:requestId/result?actor=...` | Read current actual return, permission and linked-work facts, separately from the submission receipt. |
 | `GET /work/:qitemId?requestId=...&actor=...` | Read only an item in that request's bounded recorded relation graph; unrelated IDs return 404. |
 | `GET /events` | App-authenticated SSE invalidations; no actor query is required. |
 
-Every actor-scoped hypermedia link includes the encoded canonical actor. The key
+Every actor-scoped hypermedia link includes the encoded canonical actor. A read of a
+submission another of the app's people made returns links for the reader's actor, so the
+reader can follow them with its own credential; the submission keeps its recorded actor. The key
 is singular `result`. Missing actors return 400; actors outside the credential's
 scope return 403. Needs-me excludes FYIs, resolve-only blockers, unstructured asks,
 pairing, positively stale permission requests and nonpending items. A direct unsupported
@@ -175,8 +177,11 @@ whatever its payload, returns the same `source_unavailable` without reexecuting.
 
 ## Follow recorded facts
 
-Result reads contain `request`, this app/actor's `submissions`, `answerReturn`,
+Result reads contain `request`, `submissions`, `answerReturn`,
 `permissionDecision`, `work`, `links`, `sources`, `readAt` and an opaque event cursor.
+`submissions` lists every app's and every person's submissions for the request, each
+attributed to its `appId` and `actor`, so a second app sees an answer is already in;
+another app's entry has no `links`. Work any app's submission captured is followed too.
 They follow actual `replyTo`, `handedOffFrom`, `blockedOn` and captured dependency
 edges only, with at most 100 nodes and 20 handoff hops. A handed-to **session** is
 not a queue ID: a successor must actually name the predecessor. Missing, remote,

@@ -125,6 +125,19 @@ describe("TmuxOptionDefaultsApplier", () => {
     expect(warnings.some((w) => w.includes("mouse") && w.includes("boom"))).toBe(true);
     expect(warnings.some((w) => w.includes("set-clipboard") && w.includes("no server"))).toBe(true);
   });
+
+  it("#4372: on win32 the psmux set-clipboard warning is session scope (set per launch, no memo)", async () => {
+    const { adapter, setServerOption } = mockAdapter();
+    const setNativeServerOption = vi.fn(async () => ({ ok: false, code: "unknown", message: "no psmux" }) as TmuxResult);
+    (adapter as unknown as { setNativeServerOption: typeof setNativeServerOption }).setNativeServerOption = setNativeServerOption;
+    const applier = new TmuxOptionDefaultsApplier({ tmuxAdapter: adapter, platform: "win32" });
+    const { session, server } = await applier.applyToFreshSessionByScope("sess-w");
+    expect(session.some((w) => w.includes("set-clipboard") && w.includes("no psmux"))).toBe(true);
+    expect(server).toEqual([]);
+    expect(setServerOption).not.toHaveBeenCalled();
+    await applier.applyToFreshSessionByScope("sess-w2");
+    expect(setNativeServerOption).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("resolveCopyCommand (pure per-platform table)", async () => {

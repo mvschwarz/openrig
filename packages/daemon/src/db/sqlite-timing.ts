@@ -28,7 +28,9 @@ import { recordSlowSyncSite } from "../domain/sync-site-wrap.js";
  * Fast calls cost three clock reads (performance.now() twice, Date.now() once) and one wrapper call. With no recorder
  * configured nothing is recorded.
  */
-export function withSqliteTiming(db: Database.Database): Database.Database {
+/** `transactionDefault`: the mode a plain call of a transaction function begins in (see createDb in
+ *  connection.ts); the driver's own default, deferred, when absent. */
+export function withSqliteTiming(db: Database.Database, opts: { transactionDefault?: "deferred" | "immediate" } = {}): Database.Database {
   const file = db.memory ? null : db.name;
   // `site` may be a function, so a name that costs work (a statement tag) is built only for a call that was slow.
   const timed = <T>(site: string | (() => string), fn: () => T): T => {
@@ -91,11 +93,12 @@ export function withSqliteTiming(db: Database.Database): Database.Database {
   // The driver returns four functions (default, deferred, immediate, exclusive) that each carry all four plus
   // `database`. Each is wrapped by an ordinary function, so the caller's `this` reaches the callback, and the wrappers
   // get the same properties, so the shape is the driver's.
+  // With transactionDefault "immediate", the default is the driver's immediate variant; the shape is unchanged.
   db.transaction = ((fn: (...args: unknown[]) => unknown) => {
     const modes = native.transaction().call(db, fn) as unknown as Record<"default" | "deferred" | "immediate" | "exclusive", (...args: unknown[]) => unknown>;
     const wrap = (variant: (...args: unknown[]) => unknown) =>
       function (this: unknown, ...args: unknown[]) { return timed("sqlite.transaction", () => variant.apply(this, args)); };
-    const wrapped = { default: wrap(modes.default), deferred: wrap(modes.deferred), immediate: wrap(modes.immediate), exclusive: wrap(modes.exclusive) };
+    const wrapped = { default: wrap(opts.transactionDefault === "immediate" ? modes.immediate : modes.default), deferred: wrap(modes.deferred), immediate: wrap(modes.immediate), exclusive: wrap(modes.exclusive) };
     const properties = {
       default: { value: wrapped.default }, deferred: { value: wrapped.deferred },
       immediate: { value: wrapped.immediate }, exclusive: { value: wrapped.exclusive },

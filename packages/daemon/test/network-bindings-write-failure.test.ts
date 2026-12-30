@@ -42,10 +42,10 @@ it("removes the partly written credential and its folder, and records no binding
   const id = "netb-00000000000000000003";
   const store = new NetworkBindingStore(db, home, () => new Date(), () => id);
   failWrite.on = true;
-  expect(() => store.create({ session: "a@lab", hubUrl: "https://hub.example/mcp", hubSeat: "alex@team", token: "tok" })).toThrow(/ENOSPC/);
+  expect(() => store.create({ session: "a@lab", hubUrl: "https://hub.example/mcp", hubSeat: "dev-a@lab@host-1a2b3c4d", token: "tok" })).toThrow(/ENOSPC/);
   expect(existsSync(networkCredentialFile(home, id))).toBe(false);
   expect(existsSync(join(networkCredentialFile(home, id), ".."))).toBe(false);
   expect(store.list()).toHaveLength(0);
   failWrite.on = false;
-  expect(store.create({ session: "a@lab", hubUrl: "https://hub.example/mcp", hubSeat: "alex@team", token: "tok" }).state).toBe("active");
+  expect(store.create({ session: "a@lab", hubUrl: "https://hub.example/mcp", hubSeat: "dev-a@lab@host-1a2b3c4d", token: "tok" }).state).toBe("active");
 });

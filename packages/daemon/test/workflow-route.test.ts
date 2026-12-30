@@ -638,9 +638,10 @@ describe("workflow route (WF3 FR-4 — close+recreate+rebind)", () => {
         reason: "adopt the handoff", oldPacketId: reviewPacket, newPacketId: successor });
     });
 
-    it("refuses another target by name, with nothing written", async () => {
+    it("refuses another target by name, with nothing written but the owner's notice of the refusal", async () => {
       const { instanceId, reviewPacket } = await handedOffReview();
       const before = runtime.instanceStore.getByIdOrThrow(instanceId);
+      const isNotice = (row: unknown) => String((row as { qitem_id: string }).qitem_id).startsWith("qitem-workflow-refusal-");
       const queueBefore = queueSnapshot();
       const res = await app.request(`/api/workflow/${instanceId}/route`, {
         method: "POST",
@@ -648,9 +649,15 @@ describe("workflow route (WF3 FR-4 — close+recreate+rebind)", () => {
         body: JSON.stringify({ packetId: reviewPacket, toSession: "reviewer3@rig", actorSession: "orch@rig" }),
       });
       expect(res.status).toBe(409);
-      expect(await res.json()).toMatchObject({ error: "packet_already_closed", state: "handed-off", closureTarget: "reviewer2@rig" });
+      const body = await res.json() as { ownerNotice?: { state: string; qitemId?: string } };
+      expect(body).toMatchObject({ error: "packet_already_closed", state: "handed-off", closureTarget: "reviewer2@rig" });
       expect(runtime.instanceStore.getByIdOrThrow(instanceId)).toEqual(before);
-      expect(queueSnapshot()).toEqual(queueBefore);
+      // The instance looks live with a frontier packet the queue already closed, so its owner is told (see
+      // workflow-refusal-notice.test.ts); the instance's own packets, and their history, are untouched.
+      const after = queueSnapshot();
+      expect(after.rows.filter((row) => !isNotice(row))).toEqual(queueBefore.rows);
+      expect(after.rows.filter(isNotice).map((row) => (row as { qitem_id: string }).qitem_id))
+        .toEqual(body.ownerNotice?.state === "created" ? [body.ownerNotice.qitemId] : []);
     });
 
     // `rig workflow abort` cancels the frontier packets; one an ordinary queue handoff already closed has nothing left to

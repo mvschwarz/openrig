@@ -5,10 +5,12 @@ import fs from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProcessTableRow } from "../src/domain/process-table.js";
 
-const osTable = vi.hoisted(() => ({ read: vi.fn<() => Promise<unknown[]>>() }));
+const osTable = vi.hoisted(() => ({ read: vi.fn<() => Promise<ProcessTableRow[]>>() }));
 vi.mock("../src/domain/process-table.js", async (importActual) => ({
   ...(await importActual<typeof import("../src/domain/process-table.js")>()),
+  // Both shared and fresh observations replace only the OS-read boundary.
   readProcessTable: () => osTable.read(),
+  readProcessTableCensusNow: async () => ({ rows: await osTable.read(), permissionHiddenPids: [] }),
 }));
 
 import { CodexRuntimeAdapter, type CodexAdapterFsOps } from "../src/adapters/codex-runtime-adapter.js";
@@ -54,9 +56,11 @@ describe("the shared pass at the production process listing (#161)", () => {
   it("the strict listing rejects on a failed enumeration; the lenient one keeps reading it as an empty table", async () => {
     osTable.read.mockRejectedValue(new Error("ps ENOMEM"));
     await expect(listNativeProcessesOrThrow()).rejects.toThrow("ps ENOMEM");
+    await expect(listNativeProcessesOrThrow({ fresh: true })).rejects.toThrow("ps ENOMEM");
     expect(await listNativeProcesses()).toEqual([]);
     osTable.read.mockResolvedValue([]);
     expect(await listNativeProcessesOrThrow()).toEqual([]);
+    expect(await listNativeProcessesOrThrow({ fresh: true })).toEqual([]);
   });
 
   it("a legitimately empty table is a success: it is shared, not retried", async () => {
