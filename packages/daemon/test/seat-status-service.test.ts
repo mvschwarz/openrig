@@ -108,6 +108,9 @@ describe("SeatStatusService", () => {
     expect(read({ ...base, observe: true })).toMatchObject({ status: { on_demand_sleep: "observe_only" } });
     expect(read({ ...base, protectedRigs: ["on-demand-status"] })).toMatchObject({ status: { on_demand_sleep: "rig_protected" } });
     expect(read(null)).toMatchObject({ status: { on_demand_sleep: "unknown" } });
+    // After the reaper's recorded end, nothing sleeps until it's cleared: the line says so, and why.
+    db.prepare("UPDATE seat_reaper_control SET terminal_reason = 'reap-cap' WHERE singleton = 1").run();
+    expect(read(base)).toMatchObject({ status: { on_demand_sleep: "reaper_stopped", reaper_end: "reap-cap" } });
   });
 
   it("reads only the selected node input route and observes route changes", () => {

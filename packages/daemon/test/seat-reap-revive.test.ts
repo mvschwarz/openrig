@@ -112,11 +112,11 @@ it("a reaper stop is recorded generation-exactly and classifies as revivable", a
 
 it("an on_demand seat's sleep goes through the same real checked stop, as a standby stop with reason work_done", async () => {
   // Given a real reaper over the real checked-stop path, an on_demand seat in a rig not opted in to idle reaping, and an
-  // input box the guard reads as empty.
+  // input box the guard's composer reading shows empty (the pane itself present: the pane-gone probe says no).
   const f = fixture();
   f.settings.optInRigs = [];
   const { guard, lifecycle, paneExited } = wiring(f);
-  guard.attachInputInspection(async () => null, async () => true);
+  guard.attachInputInspection(async () => ({ state: "empty" }) as never, async () => false);
   let at = 0;
   const service = new SeatReaperService({ ...f.deps, guard, lifecycle, now: () => at, onDemand: () => true });
   // When its quiet window passes (minutes, not the hour-long idle threshold).
@@ -127,6 +127,18 @@ it("an on_demand seat's sleep goes through the same real checked stop, as a stan
     type: "session.stopped", sessionId: "s", operator: "daemon:seat-reaper", reason: "work_done", standbyPane: expect.stringMatching(/\|%1$/) }));
   expect(readStandbyStop(f.db, "a")).toMatchObject({ sessionId: "s", pane: "%1" });
   expect(classifyColdStartStop(f.db, "a")).toMatchObject({ kind: "daemon_reclaim", reason: "work_done" });
+});
+
+it("an on_demand seat with text in its input box isn't stopped, through the real guard reading", async () => {
+  const f = fixture();
+  f.settings.optInRigs = [];
+  const { guard, lifecycle, paneExited } = wiring(f);
+  guard.attachInputInspection(async () => ({ state: "text" }) as never, async () => false);
+  let at = 0;
+  const service = new SeatReaperService({ ...f.deps, guard, lifecycle, now: () => at, onDemand: () => true });
+  for (let i = 0; i < 6; i++) { at += 60_000; await service.tick(); }
+  expect(paneExited()).toBe(false);
+  expect(f.bus.replayAll(0)).not.toContainEqual(expect.objectContaining({ type: "session.stopped" }));
 });
 
 it.each(["unknown", "survives", "regrouped", "exit unknown"] as const)("does not record standby when runner observation is %s", async state => {

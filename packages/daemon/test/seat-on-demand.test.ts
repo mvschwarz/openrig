@@ -100,6 +100,8 @@ describe("an on_demand seat sleeps once its work is done", () => {
     for (let i = 0; i < 4; i++) await f.tick();
     expect(f.stops).toEqual([]);
     expect(f.events().some(e => e.decision === "input-not-empty")).toBe(true);
+    // Read before the capture: a draft costs no conversation capture.
+    expect(f.events().some(e => e.phase === "capture")).toBe(false);
     f.input.empty = true;
     for (let i = 0; i < 4; i++) await f.tick();
     expect(f.stops).toHaveLength(1);
@@ -108,6 +110,24 @@ describe("an on_demand seat sleeps once its work is done", () => {
   it("an input box that can't be read keeps it awake: unknown isn't empty", async () => {
     const f = onDemandFixture({ inputReader: false }); f.result(stopped);
     for (let i = 0; i < 6; i++) await f.tick();
+    expect(f.stops).toEqual([]);
+  });
+
+  it("the workspace check isn't applied to on_demand seats: an unreadable workspace neither keeps one awake nor ends the reaper", async () => {
+    const f = onDemandFixture({ optedIn: true }); f.result(stopped);
+    f.workspace("defer-probe-failed");
+    // Ten passes: well past the three failed passes that would end the reaper. The stand-in stop leaves the seat running,
+    // so it sleeps once a quiet window.
+    for (let i = 0; i < 10; i++) await f.tick();
+    expect(f.stops.length).toBeGreaterThan(0);
+    expect(f.stops.every(stop => (stop as { reason: string }).reason === "work_done")).toBe(true);
+    expect(f.events().some(e => e.phase === "terminal")).toBe(false);
+  });
+
+  it("guard: idle reaping still defers to the workspace check", async () => {
+    const f = onDemandFixture({ onDemand: false, optedIn: true }); f.result(stopped);
+    f.workspace("dirty-workspace");
+    for (let i = 0; i < 70; i++) await f.tick();
     expect(f.stops).toEqual([]);
   });
 
