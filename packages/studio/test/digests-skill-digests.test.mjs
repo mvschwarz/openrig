@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { podSeatsWithRetries, draftTeam, studioLink, draftEdition, writeNext, finish, reminder, podSeats, podLabel, findStudio, coreStudioConfig, STUDIO_NOT_RUNNING, loadStudio, foldersOf, urlLink, changeLink, previousOf, registryOf } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs";
+import { podSeatsWithRetries, seatRetryDelaysFrom, draftTeam, studioLink, draftEdition, writeNext, finish, reminder, podSeats, podLabel, findStudio, coreStudioConfig, STUDIO_NOT_RUNNING, loadStudio, foldersOf, urlLink, changeLink, previousOf, registryOf } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs";
 
 const STUDIO_DIR = process.env.OPENRIG_STUDIO_UI_DIR || fileURLToPath(new URL("..", import.meta.url));
 const studio = await loadStudio(STUDIO_DIR);
@@ -489,4 +489,13 @@ test("the team's seat read is tried again after a jittered wait, and the last fa
   const one = [];
   await podSeatsWithRetries((() => { let n = 0; return () => { if (n++ === 0) throw new Error("x"); return 1; }; })(), { delaysMs: [1000], sleep: async (ms) => { one.push(ms); }, random: () => 0.999 });
   assert.ok(one[0] >= 750 && one[0] <= 1250, String(one[0]));
+});
+
+// The retry waits from the environment: a blank value (or only spaces and commas) is the default backoff, never a single
+// zero wait; real values are kept, and anything else dropped.
+test("a blank DIGESTS_SEAT_RETRY_DELAYS_MS is the default backoff, not one zero wait", () => {
+  for (const blank of [undefined, "", "   ", ",", " , "]) assert.equal(seatRetryDelaysFrom(blank), undefined, JSON.stringify(blank));
+  assert.deepEqual(seatRetryDelaysFrom("0,0"), [0, 0]);
+  assert.deepEqual(seatRetryDelaysFrom(" 100 , 250 "), [100, 250]);
+  assert.deepEqual(seatRetryDelaysFrom("100,soon,-5"), [100]);
 });

@@ -216,6 +216,13 @@ export async function podSeatsWithRetries(read, { delaysMs = [20_000, 45_000], s
   }
 }
 
+/** DIGESTS_SEAT_RETRY_DELAYS_MS as waits: comma-separated whole milliseconds, blanks and anything else dropped. Nothing left
+ *  (unset, empty, only spaces or commas) is the default backoff (undefined). */
+export function seatRetryDelaysFrom(value) {
+  const delays = String(value ?? "").split(",").map((t) => t.trim()).filter(Boolean).map(Number).filter((n) => Number.isFinite(n) && n >= 0);
+  return delays.length ? delays : undefined;
+}
+
 /** Every pod of a rig with its seats (in `rig ps` order) and its rig id: Map pod -> { seats, rigId }. The rig: `rig` by name (another rig
  *  on this machine, or one on another machine when run carries --host), else the writer's own. */
 export function podsOf(run, rig = null) {
@@ -1031,8 +1038,8 @@ async function main(argv) {
       // The team's seats out of reach (its machine, or Core, slow to answer): said plainly, and a temporary failure, so its reminder's
       // writer runs it again shortly, never a stack trace.
       // DIGESTS_SEAT_RETRY_DELAYS_MS (comma-separated waits) replaces the default backoff: 0,0 in tests, longer on a slow machine.
-      const delaysMs = process.env.DIGESTS_SEAT_RETRY_DELAYS_MS?.split(",").map(Number).filter((n) => Number.isFinite(n) && n >= 0);
-      let p; try { p = await podSeatsWithRetries(() => podSeats(run, flags.pod, rig), delaysMs?.length ? { delaysMs } : {}); }
+      const delaysMs = seatRetryDelaysFrom(process.env.DIGESTS_SEAT_RETRY_DELAYS_MS);
+      let p; try { p = await podSeatsWithRetries(() => podSeats(run, flags.pod, rig), delaysMs ? { delaysMs } : {}); }
       catch { console.error(`digests: couldn't read the seats of ${flags.pod ?? "this team"}${rig ? ` in ${rig}` : ""}${host ? ` on ${host}` : ""} just now. Run it again in a minute.`); process.exit(75); }
       if (!p.seats.length) { console.error(`digests: no seats found in pod ${p.pod}${rig ? ` of rig ${rig}` : ""}${host ? ` on ${host}` : ""}`); process.exit(1); }
       // Another rig's team; --rig naming the writer's own rig on this machine is its own team, with its one id and window.
