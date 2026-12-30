@@ -270,9 +270,10 @@ export class SeatReaperService {
         if (!finalProof.eligible || finalProof.activitySeq !== proof.activitySeq) { this.store.reset(seat.nodeId); return; }
         // An on_demand seat sleeps minutes after its turn, when a person may be writing to it: its input box must read
         // positively empty, whatever its typing protection. Text, or a box that can't be read, keeps it awake (unknown
-        // isn't empty), and the window starts again.
+        // isn't empty). As at the check before the capture, the quiet window isn't started again: the box is read on the
+        // next pass, and the seat sleeps then if it's empty.
         if (onDemand && inputBoxMustReadEmpty(current.runtime) && await guard.inputPositivelyEmpty?.(current.canonicalSessionName) !== true) {
-          this.store.reset(seat.nodeId); this.emitDecisionOnce(seat.nodeId, "input-not-empty", common); return;
+          this.emitDecisionOnce(seat.nodeId, "input-not-empty", common); return;
         }
         attempted = true;
         const result = await this.deps.lifecycle.stopSeat({ seatRef: current.canonicalSessionName, expected: precondition.expected,
@@ -280,7 +281,10 @@ export class SeatReaperService {
         const budgetConsumed = result.ok || !!result.partialEffect;
         const attentionRequired = !result.ok && (result.code === "stop_uncertain" || !!result.partialEffect);
         this.store.reset(seat.nodeId);
-        if (result.ok) { this.currentDecision.delete(seat.nodeId); stopped.session = current.canonicalSessionName; }
+        if (result.ok) this.currentDecision.delete(seat.nodeId);
+        // A stop that completed, or one that's uncertain or left a partial effect: work filed during it is woken again
+        // (to a seat still running, the nudge delivers normally; to a stopped one, it resumes it).
+        if (result.ok || attentionRequired) stopped.session = current.canonicalSessionName;
         if (attentionRequired) this.store.attention(seat.nodeId);
         this.emit({ ...common, phase: "effect", result, budgetConsumed, attentionRequired,
           stopPhase: result.ok ? "completed" : result.stopPhase ?? "none" }, reason);
@@ -288,20 +292,26 @@ export class SeatReaperService {
         if (attentionRequired) { this.terminate("stop_uncertain"); return; }
         if (this.store.recentEffects(this.now()) >= liveSettings.maxReapsPer24h) this.terminate("reap-cap");
       });
-      // Outside the seat's lease, now released: work that arrived while it stopped is woken again, which resumes it.
-      if (stopped.session && this.deps.rewakeAfterStop) {
-        await this.deps.rewakeAfterStop(stopped.session).catch(error => console.warn("[seat-reaper] wake after stop failed", error instanceof Error ? error.name : typeof error));
-      }
     } catch (error) {
       this.store.reset(seat.nodeId); this.failed = true;
-      if (attempted) { this.store.attention(seat.nodeId); this.terminate("stop_uncertain"); }
+      // A stop that threw after it began is uncertain too: the work filed during it is woken again, below.
+      if (attempted) { this.store.attention(seat.nodeId); this.terminate("stop_uncertain"); stopped.session ??= seat.canonicalSessionName ?? null; }
       this.emitDecisionOnce(seat.nodeId, "defer-probe-failed", { rigId: seat.rigId });
       if (!(error instanceof Error)) throw error;
+    } finally {
+      // Outside the seat's lease, now released: work that arrived while it stopped is woken again, which resumes it. Not
+      // while the daemon shuts down: after the restart, the startup drain and the wake ladder cover those rows.
+      if (stopped.session && this.deps.rewakeAfterStop && !this.shuttingDown) {
+        await this.deps.rewakeAfterStop(stopped.session).catch(error => console.warn("[seat-reaper] wake after stop failed", error instanceof Error ? error.name : typeof error));
+      }
     }
   }
 
   private terminate(reason: string): void {
-    this.store.terminate(reason); this.ended = true; this.stop();
+    // The reaper's durable end: no new pass starts (ended), and its timer stops. It isn't the daemon shutting down, so
+    // work that a stop in this pass may have caught is still woken again after it (consider's finally).
+    this.store.terminate(reason); this.ended = true;
+    if (this.timer) clearInterval(this.timer); this.timer = null;
     this.emit({ phase: "terminal", decision: reason });
   }
   private emit(event: Omit<SeatReapedEvent, "type" | "passId" | "timestampMs" | "operator" | "reason">, reason: SeatReapedEvent["reason"] = "idle_reap"): void {

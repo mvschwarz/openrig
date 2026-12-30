@@ -410,7 +410,7 @@ function printHuman(status: SeatStatusResponse): void {
       "input-not-empty": "its input box has text in it, or couldn't be read",
       "quiet-window": "it's waiting out its quiet window after its last turn",
       "pending-work": "it has work to do",
-      "ineligible": "it isn't idle at its prompt (working, or waiting on a question)",
+      "ineligible": "it isn't idle at its prompt, or it's a kind of seat that doesn't sleep (one OpenRig didn't start, a fresh-start restore policy, a pool seat)",
       "defer-probe-failed": "its activity or conversation couldn't be read",
       "post-compact-stage-owed": "it owes a post-compaction restore step",
     };
