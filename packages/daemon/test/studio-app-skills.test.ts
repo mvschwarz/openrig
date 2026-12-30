@@ -15,7 +15,7 @@ import { seatSkillLocation, seatSkillPaths } from "../src/domain/seat-skill-stor
 import { reconcileSkillLoadout, resolveSkillLoadout } from "../src/domain/skill-catalog.js";
 import { reconcileAppOwnersAtLaunch } from "../src/domain/seat-skill-apply.js";
 import { appFolder, appSkillsOf, AppAgentStore } from "../src/domain/studio-app-skills.js";
-import { refreshAppAgents, setAppAgent, type AppAgentDeps } from "../src/domain/studio-app-agent.js";
+import { appAgentDepsOf, refreshAppAgents, setAppAgent, type AppAgentDeps } from "../src/domain/studio-app-agent.js";
 
 const roots: string[] = [];
 const scratch = (name: string) => { const dir = mkdtempSync(join(tmpdir(), name)); roots.push(dir); return dir; };
@@ -157,6 +157,53 @@ describe("picking an app's agent moves its skill, and nothing else of the seat's
     } finally { w.db.close(); }
   });
 
+  it("the reload is typed only into an empty input box: held for a person's draft (or a box it can't read), it reads as next start", async () => {
+    const w = world();
+    try {
+      const calls: Array<{ text: string; opts: Record<string, unknown> }> = [];
+      let answer: Record<string, unknown> = { ok: true, outcome: "delivered" };
+      const deps = appAgentDepsOf({ db: w.db, appSkills: () => null, sessionRegistry: { currentOccupantTenure: () => null },
+        sessionTransport: { send: async (_s, text, opts) => { calls.push({ text, opts }); return answer; } } });
+      expect(await deps.reloadClaudePlugins!("dev-claude@studio")).toBe(true);
+      expect(calls[0]).toMatchObject({ text: "/reload-plugins", opts: { deliverNowOrNotAtAll: true, preserveInput: true } });
+      answer = { ok: false, outcome: "failed", reason: "draft_input_busy" };
+      expect(await deps.reloadClaudePlugins!("dev-claude@studio")).toBe(false);
+      answer = { ok: true, outcome: "rendered-unconfirmed" };
+      expect(await deps.reloadClaudePlugins!("dev-claude@studio")).toBe(true);
+      answer = { ok: true, outcome: "retained" };
+      expect(await deps.reloadClaudePlugins!("dev-claude@studio")).toBe(false);
+    } finally { w.db.close(); }
+  });
+
+  it("a Codex seat whose list went in with its echo unconfirmed has it now; one held for a draft gets it later", async () => {
+    const w = world();
+    try {
+      let outcome: "rendered-unconfirmed" | "retained" = "rendered-unconfirmed";
+      const sender = { send: async () => ({ ok: outcome !== "retained", outcome }) };
+      const running = { ...w.deps, occupantOf: () => "gen-1", sender };
+      expect(await setAppAgent(running, "sketch", "dev-codex@studio", "Rosa")).toMatchObject({ givenTo: { live: true } });
+      outcome = "retained";
+      expect(await setAppAgent(running, "sketch", null, "Rosa")).toMatchObject({ removedFrom: { live: false } });
+    } finally { w.db.close(); }
+  });
+
+  it("a list sent in place of an earlier one says first what changed; the first list and the seat's catalog file don't", async () => {
+    const w = world();
+    try {
+      const sent: string[] = [];
+      const sender = { send: async (_s: string, text: string) => { sent.push(text); return { ok: true, outcome: "delivered" as const }; } };
+      const running = { ...w.deps, occupantOf: () => "gen-1", sender };
+      await setAppAgent(running, "sketch", "dev-codex@studio", "Rosa");
+      await setAppAgent(running, "sketch", null, "Rosa");
+      await setAppAgent(running, "sketch", "dev-codex@studio", "Rosa");
+      expect(sent[0]).not.toContain("Changed since the last list");
+      expect(sent[1]!.split("\n")[1]).toBe("Changed since the last list: removed drawing-in-sketch.");
+      expect(sent[2]!.split("\n")[1]).toBe("Changed since the last list: added drawing-in-sketch.");
+      const catalog = readFileSync(seatSkillPaths({ rigId: w.rig.id, logicalId: "dev.codex", runtime: "codex" }).catalogPath, "utf8");
+      expect(catalog).not.toContain("Changed since the last list");
+    } finally { w.db.close(); }
+  });
+
   it("a Codex seat is sent its list again when it goes back to one it had before (with, without, with the app's skill)", async () => {
     const w = world();
     try {
@@ -166,7 +213,7 @@ describe("picking an app's agent moves its skill, and nothing else of the seat's
       expect(await setAppAgent(running, "sketch", "dev-codex@studio", "Rosa")).toMatchObject({ givenTo: { live: true } });
       expect(await setAppAgent(running, "sketch", null, "Rosa")).toMatchObject({ removedFrom: { live: true } });
       expect(await setAppAgent(running, "sketch", "dev-codex@studio", "Rosa")).toMatchObject({ givenTo: { live: true } });
-      expect(sent.map((t) => t.includes("drawing-in-sketch"))).toEqual([true, false, true]);
+      expect(sent.map((t) => t.includes("- **drawing-in-sketch**:"))).toEqual([true, false, true]);
     } finally { w.db.close(); }
   });
 

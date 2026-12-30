@@ -28,6 +28,9 @@ export const PWORDS = {
   failed: "The app's agent couldn't be changed just now.", unread: "The agents here couldn't be read just now.",
   close: "Close", noAgent: "No agent",
   removes: (/** @type {string} */ app, /** @type {string} */ old) => `Removes ${poss(app)} skill from ${old}.`,
+  // While Core moves the skill (it can take a while: the agent is told to read its skills again), said under the list.
+  giving: (/** @type {string} */ agent, /** @type {string} */ app) => `Giving ${agent} ${poss(app)} skill…`,
+  removing: (/** @type {string} */ app) => `Removing ${poss(app)} skill…`,
 };
 
 /** The agents a person may pick: Claude Code and Codex agents from Studio's roster, as { id, name, kind }. null when the roster isn't read. */
@@ -69,7 +72,12 @@ export async function openPick(slot, a, ctx, signal, opts) {
   if (signal.aborted) return;
   const list = pickable(roster);
   const pick = async (/** @type {string | null} */ seat) => {
-    slot.querySelectorAll("button[data-app-pick-seat]").forEach((b) => { /** @type {HTMLButtonElement} */ (b).disabled = true; });
+    slot.querySelectorAll("button[data-app-pick-seat], button[data-app-pick-none]").forEach((b) => { /** @type {HTMLButtonElement} */ (b).disabled = true; });
+    const busy = slot.querySelector("[data-app-pick-busy]");
+    if (busy && a.skills === true) {
+      busy.textContent = seat ? PWORDS.giving(list?.find((x) => x.id === seat)?.name ?? short(seat), a.name) : PWORDS.removing(a.name);
+      slot.querySelector(".ap-pick-list")?.setAttribute("aria-busy", "true");
+    }
     const r = await ctx.api(`/api/studio/apps/${encodeURIComponent(a.id)}/agent`, { method: "POST", body: { seat } }).catch(() => null);
     if (signal.aborted) return;
     if (!r?.ok) {
@@ -91,7 +99,7 @@ export async function openPick(slot, a, ctx, signal, opts) {
     : !list.length ? html`<p class="ap-pick-sub" data-app-pick-none>${PWORDS.noAgents} <a class="or-link" href=${ctx.href({ agent: ADD_ROUTE })}>${PWORDS.addMachine}</a></p>`
     : html`<ul class="ap-pick-list" role="list">${list.map((x) => html`<li><button class="ap-pick-row" type="button" data-app-pick-seat=${x.id} aria-current=${x.id === a.by ? "true" : nothing}><span class="ap-pick-name">${x.name}</span><span class="ap-pick-kind">${x.kind}</span>${x.id === a.by ? html`<span class="ap-pick-now">${PWORDS.current(a.name)}</span>` : nothing}</button></li>`)}${
       a.by ? html`<li><button class="ap-pick-row" type="button" data-app-pick-none><span class="ap-pick-name">${PWORDS.noAgent}</span>${a.skills === true
-        ? html`<span class="ap-pick-kind">${PWORDS.removes(a.name, list.find((x) => x.id === a.by)?.name ?? short(a.by))}</span>` : nothing}</button></li>` : nothing}</ul>`);
+        ? html`<span class="ap-pick-kind">${PWORDS.removes(a.name, list.find((x) => x.id === a.by)?.name ?? short(a.by))}</span>` : nothing}</button></li>` : nothing}</ul><p class="ap-pick-sub" role="status" data-app-pick-busy></p>`);
   slot.querySelector("[data-app-pick-none]")?.addEventListener("click", () => pick(null));
   slot.querySelector("[data-app-pick-close]")?.addEventListener("click", close);
   slot.querySelectorAll("button[data-app-pick-seat]").forEach((b) => b.addEventListener("click", () => {

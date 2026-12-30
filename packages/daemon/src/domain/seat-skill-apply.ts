@@ -218,8 +218,23 @@ export async function applySeatSkills(input: {
   if (!occupant) return result({ state: "not-sent", reason: "the seat has no running occupant to send to" });
   if (!input.sender) return result({ state: "not-sent", reason: "no transport is available on this daemon" });
 
-  const text = fs.readFileSync(catalog.path, "utf8");
+  const listed = fs.readFileSync(catalog.path, "utf8");
   const outbox = new OutboxHandler(db);
+  // A list sent in place of an earlier one says first what changed: a model told the whole list again (an app's skill given, taken,
+  // given back) can miss a one-line difference in it. Only the sent words gain the line; the seat's catalog file stays the list.
+  const text = (() => {
+    const before = occupant ? attemptsFor(db, seat, occupant).at(-1) : undefined;
+    if (!before || before.digest === catalog.digest) return listed;
+    const prior = outbox.getById(before.deliveryId)?.body;
+    if (typeof prior !== "string") return listed;
+    const ids = (t: string) => new Set([...t.matchAll(/^- \*\*([^*\n]+)\*\*: /gm)].map((m) => m[1]!));
+    const was = ids(prior), now = ids(listed);
+    const added = [...now].filter((x) => !was.has(x)), removed = [...was].filter((x) => !now.has(x));
+    const said = [added.length ? `added ${added.join(", ")}` : "", removed.length ? `removed ${removed.join(", ")}` : ""].filter(Boolean).join("; ");
+    if (!said) return listed;
+    const [head, ...rest] = listed.split("\n");
+    return [head, `Changed since the last list: ${said}.`, ...rest].join("\n");
+  })();
   // Reserve and claim this attempt in one transaction, after reading the earlier ones: two overlapping calls can't
   // both get here, and the row exists before anything is sent.
   const reserved = db.transaction((): { send: string } | { state: SeatSkillApplyResult["delivery"] } => {
