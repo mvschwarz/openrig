@@ -20,8 +20,8 @@ import { MissionControlWriteContract } from "../src/domain/mission-control/missi
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
 import { eraseQueue } from "../src/domain/queue-erasure.js";
 import { HELD_QUOTA_COUNT, OutboxHandler } from "../src/domain/outbox-handler.js";
-import { NetworkBindingStore, networkCredentialFile, readNetworkCredential } from "../src/domain/network/network-bindings.js";
-import { NetworkInstallationStore, type AccountFetch } from "../src/domain/network/network-installations.js";
+import { NetworkBindingStore, networkCredentialFile, readNetworkCredential, type NetworkBindingError } from "../src/domain/network/network-bindings.js";
+import { goneSeatWords, NetworkInstallationStore, type AccountFetch } from "../src/domain/network/network-installations.js";
 import { Hono } from "hono";
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { connectMcpHub, HubError, hubAttachments, hubFailure, parseHubToolResult, readHubPolicy, type HubAttachment, type HubCloseResult, type HubConnect, type HubItem, type HubSession } from "../src/domain/network/hub-client.js";
@@ -5732,6 +5732,12 @@ describe("network connector", () => {
               if (key) this.revoked.add(key);
               return { held: "name_rule", connection: entry.connection };
             }
+            // A seat connecting for the first time (no connection yet): the account makes its connection and gives it a key.
+            if (!entry.connection) {
+              const connection = `con_new_${++this.minted}`, bearer = `tok-new-${this.minted}`;
+              this.keys.set(connection, bearer);
+              return { local: entry.local, hubSeat: `${entry.local}@${body.host}`, connection, state: "connected", bearer };
+            }
             const listed = { local: entry.local, hubSeat: `${entry.local}@${body.host}`, connection: entry.connection, state: "connected" };
             // rekey: a fresh key for a connection Core holds without its current key; never for one held there.
             if (entry.rekey && !this.held.has(entry.connection)) {
@@ -5982,6 +5988,56 @@ describe("network connector", () => {
         // Carried to the renamed seat: nothing more to say.
         expect((await carry(NEW, held.id)).status).toBe(200);
         expect(await retired(held.id)).toBeNull();
+      });
+
+      // Red before: connect under a seat's old name made a network
+      // agent in the archived rig that took requests nobody worked; a removed seat's leftover session did the same.
+      it("connect refuses only a seat confirmed removed or archived: the old name, a same-name relaunch, stopped, removed, archived and unknown", async () => {
+        await store.enroll(bindings, { code: "code-1", site: "https://account.example" });
+        const rigs = new RigRepository(db);
+        const lab = rigs.listRigs().find((r) => r.name === "lab")!;
+        const attempt = async (session: string) => {
+          try { const b = await store.connect(bindings, { session }); return { ok: true, session: b.localSession }; }
+          catch (e) { const err = e as NetworkBindingError; return { ok: false, code: err.code, status: err.status, message: err.message }; }
+        };
+        const refused = (session: string, gone: "removed" | "archived") => ({ ok: false, code: "seat_not_current", status: 409, message: goneSeatWords(session, gone) });
+        // 1. The old name after a rename (rig down, rig up the renamed spec): its node is in the archived rig.
+        const old = seatIn(lab.id, "writer");
+        relaunchRenamed(lab, old.nodeId);
+        expect(await attempt(old.session)).toEqual(refused(old.session, "archived"));
+        // 2. The same name launched again (rig down and up, nothing renamed): the name is the new rig's seat, which connects.
+        const crew = rigs.createRig("crew");
+        seatIn(crew.id, "alex", "crew");
+        rigs.archiveRig(crew.id);
+        db.prepare("UPDATE sessions SET status = 'exited' WHERE node_id IN (SELECT id FROM nodes WHERE rig_id = ?)").run(crew.id);
+        const again = seatIn(rigs.createRig("crew").id, "alex", "crew");
+        expect(await attempt(again.session)).toEqual({ ok: true, session: again.session });
+        // 3. Stopped (rig down, not launched again): its rig isn't archived, so it connects as before.
+        const ops = rigs.createRig("ops");
+        const stopped = seatIn(ops.id, "sam", "ops");
+        db.prepare("UPDATE sessions SET status = 'exited' WHERE node_id = ?").run(stopped.nodeId);
+        expect(await attempt(stopped.session)).toEqual({ ok: true, session: stopped.session });
+        // 4. Removed: its node is gone and only a session row is left.
+        const shrink = rigs.createRig("shrink");
+        const removed = seatIn(shrink.id, "kim", "shrink");
+        db.pragma("foreign_keys = OFF");
+        db.prepare("DELETE FROM nodes WHERE id = ?").run(removed.nodeId);
+        db.pragma("foreign_keys = ON");
+        expect(await attempt(removed.session)).toEqual(refused(removed.session, "removed"));
+        // 5. Archived without a relaunch.
+        const arch = rigs.createRig("arch");
+        const archived = seatIn(arch.id, "lee", "arch");
+        rigs.archiveRig(arch.id);
+        expect(await attempt(archived.session)).toEqual(refused(archived.session, "archived"));
+        // 6. Unknown: the read of whether its rig is archived fails, so it isn't refused for it.
+        const unknown = seatIn(rigs.createRig("lost").id, "ray", "lost");
+        const prepare = db.prepare.bind(db);
+        const failing = (sql: string) => { if (sql.includes("SELECT archived_at AS archivedAt FROM rigs")) throw new Error("disk I/O error"); return prepare(sql); };
+        (db as unknown as { prepare: typeof failing }).prepare = failing;
+        try { expect(await attempt(unknown.session)).toEqual({ ok: true, session: unknown.session }); }
+        finally { (db as unknown as { prepare: typeof prepare }).prepare = prepare; }
+        // A refusal changes nothing: no binding for the refused seats.
+        for (const s2 of [old.session, removed.session, archived.session]) expect(bindings.list().some((b) => b.localSession === s2)).toBe(false);
       });
 
       it("refuses, changing nothing, a binding that isn't held, a seat whose name breaks the rule, the held seat itself, and a seat already connected", async () => {

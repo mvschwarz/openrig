@@ -245,6 +245,20 @@ const projectRemoval = (r: RemovalRow): NetworkProviderRemoval => ({ bindingId: 
   removalRevision: r.removal_revision, provider: JSON.parse(r.provider_json) as NetworkBindingProvider, hubUrl: r.hub_url, hubSeat: r.hub_seat,
   hasCapability: r.has_capability === 1, status: r.status, reason: r.reason, attempts: r.attempts, nextAttemptAt: r.next_attempt_at });
 
+/** Whether a seat is positively gone here: its node removed ("removed"), or its rig archived ("archived", as rig down and rig up
+ *  a renamed spec leaves the old one). Anything this can't read for sure, a rig row missing or a read that fails, is null: an
+ *  unknown seat is never refused for it: only a confirmed removal or archive refuses. */
+export function seatGone(db: Database.Database, nodeId: string): "removed" | "archived" | null {
+  try {
+    const node = db.prepare("SELECT rig_id AS rigId FROM nodes WHERE id = ?").get(nodeId) as { rigId: string } | undefined;
+    if (!node) return "removed";
+    const rig = db.prepare("SELECT archived_at AS archivedAt FROM rigs WHERE id = ?").get(node.rigId) as { archivedAt: string | null } | undefined;
+    return rig && rig.archivedAt !== null ? "archived" : null;
+  } catch {
+    return null;
+  }
+}
+
 export class NetworkBindingStore {
   constructor(
     private readonly db: Database.Database,
@@ -301,7 +315,11 @@ export class NetworkBindingStore {
   freeSeat(rawSession: unknown): { session: string; nodeId: string } {
     const session = typeof rawSession === "string" ? rawSession.trim() : "";
     if (!session) throw new NetworkBindingError("invalid_seat", "Name the local seat to connect.");
-    const nodeId = resolveSessionNodeId(this.db, session);
+    // The seat holding the name now: a current one (its rig not archived) before any other, newest first, so a name launched again
+    // after rig down and up connects the seat running it, never the archived one it replaced, whatever order their rows were made in.
+    const current = this.db.prepare(`SELECT s.node_id AS nodeId FROM sessions s JOIN nodes n ON n.id = s.node_id JOIN rigs r ON r.id = n.rig_id
+      WHERE s.session_name = ? AND r.archived_at IS NULL ORDER BY s.created_at DESC, s.rowid DESC LIMIT 1`).get(session) as { nodeId: string } | undefined;
+    const nodeId = current?.nodeId ?? resolveSessionNodeId(this.db, session);
     if (!nodeId) throw new NetworkBindingError("seat_not_found", `No local seat is named '${session}'.`, 404);
     const bound = this.db.prepare("SELECT id FROM network_bindings WHERE node_id = ? AND state = 'active'").get(nodeId) as { id: string } | undefined;
     if (bound) throw new NetworkBindingError("seat_already_connected", `${session} is already connected (${bound.id}). Disconnect it first.`, 409);

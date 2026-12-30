@@ -14,7 +14,7 @@ import { existsSync, renameSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { displayLine, displayText } from "../text-cut.js";
 import { resolveRigRepresentativeNodeId } from "../queue-owner.js";
-import { NetworkBindingError, readPrivateToken, writePrivateToken, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
+import { NetworkBindingError, readPrivateToken, seatGone, writePrivateToken, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
 
 /** The account's network an enrollment belongs to: its id (the key), its handle (the network's address) and its label
  *  (the person's renamable name for it). Null until an answer from the account names it. */
@@ -191,6 +191,12 @@ export function noKeyRemedy(local: string): string {
 
 /** The words for a binding whose key the network refused, though nobody may have acted: its owner disconnected it, another
  *  copy of this OpenRig home took its connection, or a new key was lost before it was stored (a stop during a carry). */
+/** Why a removed or archived seat isn't connected, and what to do instead. */
+export function goneSeatWords(session: string, gone: "removed" | "archived"): string {
+  const why = gone === "removed" ? `${session} was removed here` : `${session} is in an archived rig here`;
+  return `${why}, so connecting it would make a network agent that takes requests nobody works. If you renamed it, connect the seat the rename made: rig network connect <new seat>. A binding it had moves with rig network connect <new seat> --binding <id> (rig network status lists it).`;
+}
+
 export function keyRefusedWords(local: string, why: string): string {
   return `${why} Its owner may have disconnected it on the account page, another copy of this OpenRig home may have taken its connection, or a new key was lost before it was stored (a stop during a carry). It takes no network work here, and its key isn't used. OpenRig keeps it listed with the account, so the connection keeps its work and history. ${noKeyRemedy(local)}`;
 }
@@ -718,7 +724,13 @@ export class NetworkInstallationStore {
     let deadline: number | undefined;
     for (;;) {
       const installation = this.choose(bindings, input.session, input.network);
-      this.joinable(bindings.freeSeat(input.session).nodeId);
+      const seat = bindings.freeSeat(input.session);
+      // A seat removed here, or in an archived rig (the name it had before a rename), would be a network agent that takes requests
+      // nobody works: refused, naming the way to its replacement. Only a confirmed removal or archive refuses; a stopped seat, or one
+      // whose state can't be read, connects as before.
+      const gone = seatGone(this.db, seat.nodeId);
+      if (gone) throw new NetworkBindingError("seat_not_current", goneSeatWords(seat.session, gone), 409);
+      this.joinable(seat.nodeId);
       this.location();
       const until = (deadline ??= this.deadline());
       const made = await inListTurn(installation.id, async () => {
