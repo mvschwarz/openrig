@@ -103,6 +103,7 @@ import { readStandbyStop } from "./seat-standby.js";
 import { classifyColdStartStop } from "./seat-cold-start.js";
 import { stopBeforeStart } from "./seat-stop-before-start.js";
 import { resolveSessionNodeId } from "./queue-owner.js";
+import { nodeExecutorStoppedReason } from "./node-inventory.js";
 import { DRAFT_HELD_REOFFER_MS } from "./draft-held-reoffer.js";
 /** A queue wake the draft-aware guard held for a draft in the input (#48). */
 import { physicalSessionName, resolveCurrentSessionAddress, SessionRegistry } from "./session-registry.js";
@@ -3202,12 +3203,22 @@ export class QueueRepository {
   /** Positive evidence only that a wake can't land now: no transport can hold the address, the address is a bound
    * terminal seat (a shell or a TUI: performWakeSend types nothing there, so a retry can only fail the same way and
    * move the row's last nudge time, which the stuck sweep reads as new evidence; #2939), or the newest session under
-   * the name the transport sends to has stopped (exited, or detached because its tmux session is gone). A canonical
+   * the name the transport sends to has stopped (exited, or detached because its tmux session is gone, or still recorded
+   * running while the transport's current verdict says its session or pane is gone: a crash the daemon never recorded). A canonical
    * address resolves to its current physical session first. Anything unknown may have a receiver. */
   private wakeHasNoReceiver(destinationSession: string, drainPass?: object): boolean {
     const missing = this.wakeReceiverMissing(destinationSession);
     if (missing === null) return false;
     return missing === "terminal-seat" ? true : this.noteWakeWithoutReceiver(destinationSession, drainPass);
+  }
+
+  /** The queue wake's own receiver check for another sender of wakes (a watchdog reminder): why nothing can hear `destination`
+   *  now (unroutable, a terminal seat, or stopped, crashed included), asking the cold starter as a queue wake does, where the
+   *  seat allows one; null when something may hear it. One receiver rule for both. */
+  wakeReceiverFor(destinationSession: string): "unroutable" | "terminal-seat" | "stopped" | null {
+    const missing = this.wakeReceiverMissing(destinationSession);
+    if (missing !== null && missing !== "terminal-seat") this.noteWakeWithoutReceiver(destinationSession);
+    return missing;
   }
 
   /** The same positive evidence as `wakeHasNoReceiver`, without its cold-start notice: for reporting whether anything can
@@ -3225,7 +3236,12 @@ export class QueueRepository {
       if (isBoundTerminalSeat(this.db, destinationSession) || isBoundTerminalSeat(this.db, physical)) return "terminal-seat";
       const newest = this.db.prepare("SELECT status FROM sessions WHERE session_name = ? ORDER BY id DESC LIMIT 1")
         .get(physical) as { status: string } | undefined;
-      return newest?.status === "exited" || newest?.status === "detached" ? "stopped" : null;
+      if (newest?.status === "exited" || newest?.status === "detached") return "stopped";
+      // A crash the daemon never recorded leaves the row running, bound to a pane that's gone. The transport's own verdict
+      // that the session or its pane is gone (gated to this session, binding and occupant) is the same evidence, so the
+      // seat reaches the cold starter without a `rig seat clean` first.
+      const nodeId = resolveSessionNodeId(this.db, physical);
+      return nodeId && nodeExecutorStoppedReason(this.db, nodeId) !== null ? "stopped" : null;
     } catch {
       return null;
     }
@@ -7702,6 +7718,14 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
 
   /** The parked rows of `owner` whose current park this job wakes (QueueWakeRepository.findCurrentParkRowsByWatchdog):
    *  at a queue-only seat the reminder is noted on them, never another row (#3076). */
+  /** Whether the watchdog job is a timer a park generated (`findQitemsByGeneratedTimer`), owed only while its rows are parked.
+   *  An operator's own periodic reminder isn't one, even when rows were attached to it (`--wake-watchdog`): while an
+   *  attachment is current its rows are found as parked, and once it ends the reminder is its own recurring duty again
+   *  (`isScheduledDuty`). */
+  isParkWakeJob(jobId: string): boolean {
+    return this.wakeRepo.findQitemsByGeneratedTimer(jobId).length > 0;
+  }
+
   parkedRowsOwnedBy(jobId: string, owner: string): string[] {
     return this.wakeRepo.findCurrentParkRowsByWatchdog(jobId, owner).filter(id => !this.transferFence(id));
   }
