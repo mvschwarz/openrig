@@ -516,15 +516,17 @@ window.harness.run = async () => {
   const LEAVE = "F6 leaves the terminal.", footer = () => main().querySelector(".bigterm .in").innerText;
   const press = (key, keyCode, more = {}) => main().querySelector(".xterm-helper-textarea").dispatchEvent(new KeyboardEvent("keydown", { key, keyCode, bubbles: true, cancelable: true, ...more }));
   const inTerminal = () => !!document.activeElement?.closest(".xterm");
+  // What reaches the agent: its keys, never the screen's fit (a key in Type also asks for one fit, which is the size, not input).
+  const keysSent = () => H.sent.filter((x) => { try { return JSON.parse(x).type !== "fit"; } catch { return true; } });
   await open(); check("Watch: the footer doesn't offer F6", !footer().includes(LEAVE), footer());
   store.set("termMode", "type"); await open();
   check("Type: the footer says F6 leaves the terminal", footer().includes(LEAVE), footer());
   await until(inTerminal, 2000); H.sent = [];
   press("Tab", 9); press("Tab", 9, { shiftKey: true }); press("Escape", 27); press("]", 221, { ctrlKey: true });
   check("Type: Tab, Shift+Tab, Esc and Ctrl+] go to the agent, and the focus stays", inTerminal() &&
-    H.sent.join() === ["\t", "\x1b[Z", "\x1b", "\x1d"].map((d) => JSON.stringify(frameFor(d))).join(), H.sent.join());
+    keysSent().join() === ["\t", "\x1b[Z", "\x1b", "\x1d"].map((d) => JSON.stringify(frameFor(d))).join(), H.sent.join());
   H.sent = []; press("F6", 117);
-  check("Type: F6 moves the focus to the Type button, and nothing goes to the agent", document.activeElement === main().querySelector('[data-wm="type"]') && H.sent.length === 0,
+  check("Type: F6 moves the focus to the Type button, and nothing goes to the agent", document.activeElement === main().querySelector('[data-wm="type"]') && keysSent().length === 0,
     `${document.activeElement?.outerHTML.slice(0, 80)} sent ${H.sent.join()}`);
   store.delete("termMode");
   ctrl?.abort(); main().replaceChildren();
