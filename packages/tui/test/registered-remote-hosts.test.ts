@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { filterSshRead } from "../../daemon/src/domain/hosts/ssh-read-fields.js";
 import { DaemonClient } from "../src/daemon-client.js";
 import { hydrateSnapshot } from "../src/hydrate.js";
 import { createViewState, emptySnapshot } from "../src/state.js";
@@ -29,7 +30,7 @@ const REMOTE_NODES = [
 
 interface Fake { calls: string[]; ownName?: unknown; hosts?: unknown[]; hostsStatus?: number; remoteStatus?: number; aggregateHosts?: unknown[]; laptopEmpty?: boolean;
   /** ui.topology_remote_seats as the daemon's config browser resolves it; absent = no entry. */
-  remoteSeatToggle?: boolean; remoteNodesStatus?: number; localNodesStatus?: number }
+  remoteSeatToggle?: boolean; remoteNodesStatus?: number; localNodesStatus?: number; remoteNodes?: unknown }
 
 function daemon(fake: Fake): DaemonClient {
   return new DaemonClient({ baseUrl: "http://fixture", fetchImpl: (async (input) => {
@@ -59,7 +60,7 @@ function daemon(fake: Fake): DaemonClient {
     if (u.pathname.startsWith("/api/rigs/") && u.pathname.endsWith("/nodes")) {
       if (u.searchParams.get("host")) {
         if (fake.remoteNodesStatus) return Response.json({ error: "remote_read_failed" }, { status: fake.remoteNodesStatus });
-        return Response.json(REMOTE_NODES);
+        return Response.json(fake.remoteNodes ?? REMOTE_NODES);
       }
       if (fake.localNodesStatus) return Response.json({ error: "read_failed" }, { status: fake.localNodesStatus });
       return Response.json([]);
@@ -224,6 +225,24 @@ describe("a registered remote host in the topology tree (#2049)", () => {
     expect(text).toContain("reviewer");
     expect(text).toContain("2 seats");
     expect(text).not.toContain("Its seats aren't read in this view");
+  });
+
+  it("draws the same seat table and seat state from only the fields an ssh read keeps", async () => {
+    const full = REMOTE_NODES.map((node) => ({ ...node, model: "opus", effort: "high", effortSource: "authored", startupStatus: "ready",
+      assignedWorkCount: 2, pendingWorkCount: 1, inProgressWorkCount: 1, blockedWorkCount: 0, hasAssignedWork: true,
+      activityState: { activity: "working", display: "working", needsInput: { count: 0, reason: null }, decidedBy: "hook" },
+      cwd: "/work/secret", resumeCommand: "codex resume secret", tmuxAttachCommand: "tmux attach -t secret" }));
+    const kept = filterSshRead("/api/rigs/r-web/nodes", JSON.stringify(full))!;
+    const table = async (remoteNodes: unknown) => (await page({ calls: [], remoteSeatToggle: true, remoteNodes }, "host vps",
+      { type: "drill", resource: "rig", name: "web", target: { host: "vps" } })).text;
+    const seat = async (remoteNodes: unknown) => (await page({ calls: [], remoteSeatToggle: true, remoteNodes }, "host vps",
+      { type: "drill", resource: "rig", name: "web", target: { host: "vps" } },
+      { type: "drill", resource: "agent", name: "runner", target: { host: "vps", rig: "web", pod: "ops" } })).text;
+
+    expect(await table(kept)).toBe(await table(full));
+    const keptPage = await seat(kept);
+    expect(keptPage).toContain("2 assigned · 1 pending · 1 in progress · 0 blocked");
+    expect(keptPage).not.toContain("secret");
   });
 
   it("keeps the rig ps pointer and reads no seats while the toggle is off", async () => {

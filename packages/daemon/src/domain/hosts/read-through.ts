@@ -21,7 +21,8 @@
 // the person (`x-openrig-by`, unchanged) and this daemon's relay stamp, as the mission-control forward does for an
 // actor; the origin records both as claims, never as verified.
 //
-// An ssh-registered host gets two of these reads, over ssh (SSH_READ_THROUGH_ALLOWLIST).
+// An ssh-registered host gets two of these reads, over ssh (SSH_READ_THROUGH_ALLOWLIST), and only their named fields
+// come back (ssh-read-fields.ts): these are the exception to "verbatim".
 //
 // local / absent host param short-circuits to the existing handler before
 // any of this logic runs — the local path is unchanged by construction
@@ -33,6 +34,7 @@ import { getSelfHostId, resolvesToLocalHost } from "./fanout-contract.js";
 import { loadHostRegistry, resolveHost } from "./hosts-registry-reader.js";
 import { remoteRawRequest, requestNeverConnected, type RemoteRawBytesResult, type RemoteRawResult } from "./remote-daemon-http.js";
 import { SSH_REMOTE_DAEMON_URL, sshDaemonFetch, type SshSpawn } from "./ssh-daemon-fetch.js";
+import { filterSshRead } from "./ssh-read-fields.js";
 import { authBearerTokenMiddleware } from "../../middleware/auth-bearer-token.js";
 import { BY_HEADER, resolveActorWithDeferral, transportSenderSession } from "../../routes/require-sender-identity.js";
 
@@ -141,8 +143,8 @@ export const READ_THROUGH_ALLOWLIST = [
 ] as const;
 
 /** The reads that also cross to an ssh-registered host: its rigs and a rig's seats, what the topology view lists. They go
- *  over ssh to that machine's loopback daemon (ssh-daemon-fetch.ts), for loopback callers only. Everything else still needs
- *  an http entry. */
+ *  over ssh to that machine's loopback daemon (ssh-daemon-fetch.ts), for loopback callers only, and are cut to the fields
+ *  that view draws (ssh-read-fields.ts). Everything else still needs an http entry. */
 export const SSH_READ_THROUGH_ALLOWLIST: readonly string[] = ["/api/rigs/summary", "/api/rigs/:rigId/nodes"];
 
 /** Allowlisted reads that serve raw native records: terminal-class at their route, so forwarding them needs the same
@@ -298,6 +300,14 @@ export function hostReadThrough() {
       : asset
         ? await remoteRawRequest(host, forwardPath, { ...common, as: "bytes", ...(range ? { headers: { Range: range } } : {}) })
         : await remoteRawRequest(host, forwardPath, common);
+    if (res.ok && sshFetch && !NULL_BODY_STATUSES.has(res.status)) {
+      // Nothing of an ssh host's own body crosses: the named fields of a 200, and otherwise only the status.
+      if (res.status !== 200) {
+        return c.json({ error: "remote_read_failed", hostId, failureClass: "remote-error", remoteStatus: res.status }, res.status as never);
+      }
+      const rows = "bodyText" in res ? filterSshRead(path, res.bodyText) : null;
+      return rows ? c.json(rows) : fail("the remote daemon's answer wasn't a list this view reads", "bad-answer", res.status);
+    }
     if (res.ok) {
       // Arch P3: the origin ANSWERED — its status/content-type/body ARE the
       // answer, passed through untouched (its own 404/409/500 included), with the

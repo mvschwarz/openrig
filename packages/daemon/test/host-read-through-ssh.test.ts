@@ -17,11 +17,13 @@ const REGISTRY: HostRegistry = {
 let server: Server | null = null;
 afterEach(() => { server?.close(); server = null; });
 
-async function remoteDaemon(seen: IncomingMessage[], status?: number): Promise<number> {
+const DEFAULT_BODY = JSON.stringify([{ name: "build", nodeKind: "agent" }]);
+
+async function remoteDaemon(seen: IncomingMessage[], status?: number, body = DEFAULT_BODY): Promise<number> {
   server = createServer((req, res) => {
     seen.push(req);
     res.writeHead(status ?? (req.url?.startsWith("/api/rigs/r1/") ? 404 : 200), { "content-type": "application/json" });
-    res.end(JSON.stringify([{ name: "build", note: "é" }]));
+    res.end(body);
   });
   await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
   return (server!.address() as { port: number }).port;
@@ -66,7 +68,7 @@ describe("hostReadThrough — ssh-registered host", () => {
     const res = await makeApp(ssh.spawn).request("/api/rigs/summary?host=laptop");
 
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual([{ name: "build", note: "é" }]);
+    expect(await res.json()).toEqual([{ name: "build" }]);
     expect(seen.map((r) => [r.method, r.url, r.headers.host, r.headers.authorization])).toEqual([["GET", "/api/rigs/summary", "127.0.0.1:7433", undefined]]);
     expect(ssh.calls).toEqual([{ command: "ssh", args: ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-l", "me", "-W", "127.0.0.1:7433", "--", "laptop.example"] }]);
     expect(ssh.kills()).toBe(1);
@@ -77,6 +79,76 @@ describe("hostReadThrough — ssh-registered host", () => {
     const res = await makeApp(ssh.spawn).request("/api/rigs/r1/nodes?host=laptop");
     expect(res.status).toBe(404);
   });
+
+  // A seat as the remote daemon serves it, with a marker in every place a path, resume ID, command or credential can sit.
+  const SECRET = "SECRET";
+  const SEAT = {
+    nodeId: "n1", logicalId: "dev.impl", podNamespace: "dev", nodeKind: "agent", canonicalSessionName: "dev-impl@build",
+    runtime: "codex", model: "gpt-é", effort: "high", effortSource: "authored", sessionStatus: "running", startupStatus: "ready",
+    lifecycleState: "running", terminalActive: true, attachmentType: "tmux", needsAttention: false, arbitratedNeedsInput: null,
+    hasAssignedWork: true, assignedWorkCount: 2, pendingWorkCount: 1, inProgressWorkCount: 1, blockedWorkCount: 0,
+    cwd: SECRET, workspaceRoot: SECRET, resumeToken: SECRET, resumeType: SECRET, resumeCommand: SECRET, resumeCommandLabel: SECRET,
+    tmuxAttachCommand: SECRET, tmuxCommand: SECRET, tmuxServerArgs: [SECRET], launchWrapper: SECRET, latestError: SECRET,
+    recoveryGuidance: { commands: [SECRET] }, currentQitems: [{ bodyExcerpt: SECRET }], conversationUnverified: { detail: SECRET },
+    aFieldAddedLater: SECRET,
+    contextUsage: { availability: "known", usedPercentage: 40, sessionId: SECRET, transcriptPath: SECRET, sessionName: SECRET },
+    activityState: { activity: "idle", display: "idle", decidedBy: "hook", needsInput: { count: 1, reason: SECRET },
+      usageLimit: { rung: "hook", observedAt: "2026-01-01T00:00:00Z", resetsAt: null }, lastSwap: { generation: SECRET } },
+    agentActivity: { state: "idle", reason: SECRET, evidence: SECRET, hookSessionId: SECRET },
+    identityVerdict: { verdict: "mismatch", reason: "process_identity_mismatch", evidence: { observedCommand: SECRET }, sessionName: SECRET },
+    communityHarness: { harness: "x", community: true, limits: [SECRET] },
+    // An allowed name with an unexpected shape is dropped, not passed through.
+    effortNote: SECRET, configuredAccount: SECRET, resolvedSpecName: SECRET,
+  };
+
+  it("returns only the named seat fields, never a working directory, resume ID, command or token", async () => {
+    const ssh = fakeSsh(await remoteDaemon([], 200, JSON.stringify([SEAT, { ...SEAT, model: { cwd: SECRET }, contextUsage: SECRET }])));
+    const res = await makeApp(ssh.spawn).request("/api/rigs/r2/nodes?host=laptop&full=true");
+    const text = await res.text();
+
+    expect(res.status).toBe(200);
+    expect(text).not.toContain(SECRET);
+    const [seat, odd] = JSON.parse(text) as Record<string, unknown>[];
+    expect(seat).toEqual({
+      nodeId: "n1", logicalId: "dev.impl", podNamespace: "dev", nodeKind: "agent", canonicalSessionName: "dev-impl@build",
+      runtime: "codex", model: "gpt-é", effort: "high", effortSource: "authored", sessionStatus: "running", startupStatus: "ready",
+      lifecycleState: "running", terminalActive: true, attachmentType: "tmux", needsAttention: false, arbitratedNeedsInput: null,
+      hasAssignedWork: true, assignedWorkCount: 2, pendingWorkCount: 1, inProgressWorkCount: 1, blockedWorkCount: 0,
+      contextUsage: { availability: "known", usedPercentage: 40 },
+      activityState: { activity: "idle", display: "idle", decidedBy: "hook", needsInput: { count: 1 }, usageLimit: { rung: "hook" } },
+      agentActivity: { state: "idle" },
+      identityVerdict: { verdict: "mismatch", reason: "process_identity_mismatch" },
+      communityHarness: { community: true },
+    });
+    expect(odd).not.toHaveProperty("model");
+    expect(odd).not.toHaveProperty("contextUsage");
+  });
+
+  it("returns only a rig's id, name, lifecycle and live-agent presence from the summary", async () => {
+    const rig = { id: "r1", name: "build", lifecycleState: "running", hasLiveAgents: true, cwd: SECRET, nodeCount: 3 };
+    const ssh = fakeSsh(await remoteDaemon([], 200, JSON.stringify([rig])));
+    const res = await makeApp(ssh.spawn).request("/api/rigs/summary?host=laptop");
+    expect(await res.json()).toEqual([{ id: "r1", name: "build", lifecycleState: "running", hasLiveAgents: true }]);
+  });
+
+  it.each([404, 500])("keeps a remote %d status but none of its body", async (status) => {
+    const ssh = fakeSsh(await remoteDaemon([], status, JSON.stringify({ error: SECRET })));
+    const res = await makeApp(ssh.spawn).request("/api/rigs/summary?host=laptop");
+    expect(res.status).toBe(status);
+    const text = await res.text();
+    expect(text).not.toContain(SECRET);
+    expect(JSON.parse(text)).toMatchObject({ error: "remote_read_failed", hostId: "laptop", remoteStatus: status });
+  });
+
+  it.each([`not json ${SECRET}`, JSON.stringify({ cwd: SECRET }), JSON.stringify([SECRET])])(
+    "a 200 answer that isn't a list of records is a failed read and nothing of it crosses: %s", async (body) => {
+      const ssh = fakeSsh(await remoteDaemon([], 200, body));
+      const res = await makeApp(ssh.spawn).request("/api/rigs/summary?host=laptop");
+      expect(res.status).toBe(502);
+      const text = await res.text();
+      expect(text).not.toContain(SECRET);
+      expect(JSON.parse(text)).toMatchObject({ error: "remote_read_failed", failureClass: "bad-answer" });
+    });
 
   // These statuses carry no body; `Response` refuses even an empty one.
   it.each([204, 205, 304])("passes a %d through without a body", async (status) => {
