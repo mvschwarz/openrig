@@ -171,6 +171,30 @@ describe("KeepAliveSupervisor (#2940)", () => {
       keepAliveIncident: { attempts: 2, exhausted: true, lastError: "no harness" } });
   });
 
+  it("tells its hooks: an exhausted incident on that tick and on every later tick while it waits, and the incident's end", async () => {
+    const onExhausted = vi.fn();
+    const onIncidentEnded = vi.fn();
+    const launch = launchReturns({ ok: true, launched: [{ nodeId, logicalId: "dev.driver", status: "failed", error: "no harness" } as never] });
+    const keep = supervisor(launch, { onExhausted, onIncidentEnded });
+    await keep.runTickNow();
+    nowMs += BACKOFF;
+    await keep.runTickNow();
+    const incidentId = budget()!.incident_id;
+    expect(onExhausted).toHaveBeenCalledWith({ nodeId, rigId, logicalId: "dev.driver", incidentId, attempts: 2, lastError: "no harness" });
+    nowMs += BACKOFF;
+    await keep.runTickNow();
+    expect(onExhausted).toHaveBeenCalledTimes(2);
+    expect(onIncidentEnded).not.toHaveBeenCalled();
+    // A person starts the seat: a session that is neither the fallen one nor the incident's launch ends the incident.
+    const started = sessionRegistry.registerSession(nodeId, "dev-driver@r01");
+    sessionRegistry.updateStatus(started.id, "running");
+    sessionRegistry.updateStartupStatus(started.id, "ready");
+    probes.set("dev-driver@r01", "present");
+    await keep.runTickNow();
+    expect(onIncidentEnded).toHaveBeenCalledWith({ nodeId, incidentId });
+    expect(budget()).toBeUndefined();
+  });
+
   it("spaces attempts by a growing wait", async () => {
     const launch = launchReturns({ ok: true, launched: [{ nodeId, logicalId: "dev.driver", status: "failed" } as never] });
     const keep = supervisor(launch, { attempts: 3 });

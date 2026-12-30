@@ -2171,6 +2171,87 @@ edges: []
     });
   });
 
+  it("seatDeclaredKeepAlive reads the keep_alive the seat's spec declares now; null when it can't be resolved", async () => {
+    const agentPath = `${RIG_ROOT}/agents/impl/agent.yaml`;
+    const files: Record<string, string> = { [agentPath]: agentYaml("impl") };
+    const { db, rigRepo, inst } = setup(files);
+    const yaml = (member: string) => `
+version: "0.2"
+name: test-rig
+pods:
+  - id: dev
+    label: Dev
+    members:
+      - id: impl
+        agent_ref: local:agents/impl
+        profile: default
+        runtime: codex
+        cwd: .
+${member}
+    edges: []
+edges: []
+`;
+    const result = await inst.instantiate(yaml(""), RIG_ROOT);
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    if (!result.ok) return;
+    const rigId = result.result.rigId;
+    const nodeId = rigRepo.getRig(rigId)!.nodes[0]!.id;
+    expect(await inst.seatDeclaredKeepAlive(rigId, nodeId)).toBe(false);
+    // The agent spec declares it after the seat was made (an upgraded kit): the seat's current spec says so.
+    files[agentPath] = `${agentYaml("impl")}\ndefaults:\n  lifecycle:\n    keep_alive: true\n`;
+    expect(await inst.seatDeclaredKeepAlive(rigId, nodeId)).toBe(true);
+    // Its stored value is the one a launch from the recipe carries; the spec's declaration is read only here.
+    expect(rigRepo.getNode(nodeId)!.keepAlive ?? false).toBe(false);
+    // Only for a rig created from the given folder of the running install's specs (OpenRig's shipped kernel).
+    expect(await inst.seatDeclaredKeepAlive(rigId, nodeId, { shipped: { specsRoot: "/project", folder: "rigs/my-rig" } })).toBe(true);
+    expect(await inst.seatDeclaredKeepAlive(rigId, nodeId, { shipped: { specsRoot: "/elsewhere/specs", folder: "rigs/launch/kernel" } })).toBeNull();
+    // A member that declares keep_alive: false keeps it off, whatever its agent spec says.
+    rigRepo.setNodeAuthoredKeepAlive(nodeId, "dev.impl", false);
+    expect(await inst.seatDeclaredKeepAlive(rigId, nodeId)).toBe(false);
+    delete files[agentPath];
+    expect(await inst.seatDeclaredKeepAlive(rigId, nodeId)).toBeNull();
+    db.close();
+  });
+
+  it("seatDeclaredKeepAlive reads a kernel created under an earlier packaged install from the running install's kernel, and leaves other shipped teams alone", async () => {
+    const OLD = "/old/lib/node_modules/@openrig/cli/daemon/specs", NEW = "/new/lib/node_modules/@openrig/cli/daemon/specs";
+    const files: Record<string, string> = {
+      // The earlier install is still on disk (an nvm-style upgrade keeps it) and declares nothing; the running one declares keep_alive.
+      [`${OLD}/rigs/launch/kernel/agents/impl/agent.yaml`]: agentYaml("impl"),
+      [`${NEW}/rigs/launch/kernel/agents/impl/agent.yaml`]: `${agentYaml("impl")}\ndefaults:\n  lifecycle:\n    keep_alive: true\n`,
+      [`${OLD}/library/starter/agents/impl/agent.yaml`]: agentYaml("impl"),
+      [`${NEW}/library/starter/agents/impl/agent.yaml`]: `${agentYaml("impl")}\ndefaults:\n  lifecycle:\n    keep_alive: true\n`,
+    };
+    const { db, rigRepo, inst } = setup(files);
+    const yaml = (name: string) => `
+version: "0.2"
+name: ${name}
+pods:
+  - id: dev
+    label: Dev
+    members:
+      - id: impl
+        agent_ref: local:agents/impl
+        profile: default
+        runtime: codex
+        cwd: .
+    edges: []
+edges: []
+`;
+    const kernel = await inst.instantiate(yaml("kernel"), `${OLD}/rigs/launch/kernel`);
+    const starter = await inst.instantiate(yaml("starter"), `${OLD}/library/starter`);
+    expect(kernel.ok && starter.ok, JSON.stringify([kernel, starter])).toBe(true);
+    if (!kernel.ok || !starter.ok) return;
+    const seat = (rigId: string) => rigRepo.getRig(rigId)!.nodes[0]!.id;
+    const shipped = { specsRoot: NEW, folder: "rigs/launch/kernel" };
+    // The kernel's recipe names the earlier install's folder: it's read from the running install's kernel.
+    expect(rigRepo.getNodeLaunchRecipe(seat(kernel.result.rigId))!.rigRoot).toBe(`${OLD}/rigs/launch/kernel`);
+    expect(await inst.seatDeclaredKeepAlive(kernel.result.rigId, seat(kernel.result.rigId), { shipped })).toBe(true);
+    // A team launched from another shipped folder (the built-in library) isn't the kernel: it's left as it is.
+    expect(await inst.seatDeclaredKeepAlive(starter.result.rigId, seat(starter.result.rigId), { shipped })).toBeNull();
+    db.close();
+  });
+
   it("#3579 R2: a seat that is not Claude is not resolved against its spec: no warning for a notice it never had", async () => {
     const agentPath = `${RIG_ROOT}/agents/impl/agent.yaml`;
     const files: Record<string, string> = { [agentPath]: agentYaml("impl") };

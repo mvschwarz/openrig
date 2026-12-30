@@ -126,6 +126,17 @@ function mapUnderShippedSpecs(root: string, file: string, specsRoot: string, exi
   return shouldReanchor(stored.layout, file, mapped.file, exists) ? mapped : null;
 }
 
+/** A rig root under some OpenRig install's daemon/specs, as the running install's folder, by the same rules as a shipped
+ *  startup file (an installed package's is always re-anchored; a dev checkout's or an unnamed layout's only when the stored
+ *  one is gone). A root already under the running specs is itself. Null for a root under no daemon/specs, and for one the
+ *  rules keep where it is. */
+export function shippedSpecRootOnRunningInstall(rigRoot: string, specsRoot: string = runningShippedSpecsRoot(),
+  exists: Exists = existsSync): string | null {
+  const root = nodePath.resolve(rigRoot), running = nodePath.resolve(specsRoot);
+  if (root === running || root.startsWith(running + nodePath.sep)) return root;
+  return mapUnderShippedSpecs(root, root, running, exists)?.root ?? null;
+}
+
 /**
  * Re-anchor one stored startup file to the running install when it ships with OpenRig:
  * - a built-in: its logical name is one of the four built-ins, its stored absolutePath is

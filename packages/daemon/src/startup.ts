@@ -184,7 +184,7 @@ import {
 import { WatchdogScheduler } from "./domain/watchdog-scheduler.js";
 import { SeatReaperService } from "./domain/seat-reaper-service.js";
 import { deriveResumeToken } from "./domain/resume-token-capture.js";
-import { KeepAliveSupervisor } from "./domain/keep-alive-supervisor.js";
+import { KeepAliveSupervisor, refreshDeclaredKeepAlive } from "./domain/keep-alive-supervisor.js";
 import {
   ContinuityPolicyMaterializer,
   createContinuityCutoverBaton,
@@ -215,7 +215,7 @@ import { PluginDiscoveryService } from "./domain/plugin-discovery-service.js";
 import { SkillLibraryDiscoveryService } from "./domain/skill-library-discovery.js";
 import { ContextPackLibraryService } from "./domain/context-packs/context-pack-library-service.js";
 import { openRigContextLibraryRoots } from "./domain/instance-initialization.js";
-import { runningShippedContextPacksRoot } from "./domain/builtin-startup-files.js";
+import { runningShippedContextPacksRoot, runningShippedSpecsRoot } from "./domain/builtin-startup-files.js";
 import { resolveSystemWorld } from "./domain/system-world.js";
 import { AgentImageLibraryService } from "./domain/agent-images/agent-image-library-service.js";
 import { SnapshotCapturer } from "./domain/agent-images/snapshot-capturer.js";
@@ -1881,10 +1881,22 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // reconcile and the kernel boot, which keeps boot-time recovery (a kernel's restore registered here makes the
   // supervisor leave that rig alone); it acts only on its own ticks, from when index.ts starts it after the listener
   // binds, and it stops first at shutdown. Its launch is the one-seat launch `rig seat start` uses, with the same adapters.
+  // When a seat's recovery runs out, the registered person gets one Needs-you item, closed when the incident ends.
+  const { reportKeepAliveExhausted, settleKeepAliveExhausted } = await import("./domain/keep-alive-exhausted-notice.js");
   const keepAliveSupervisor = new KeepAliveSupervisor({
     db, eventBus, reconciler, restoreOrchestrator, adapters: runtimeAdaptersMap,
     fsOps: { exists: (p: string) => fs.existsSync(p) },
+    onExhausted: async (incident) => { await reportKeepAliveExhausted(db, queueRepoInstance, incident); },
+    onIncidentEnded: ({ nodeId, incidentId }) => settleKeepAliveExhausted(queueRepoInstance, nodeId, incidentId),
   });
+  // A seat of the kernel created from OpenRig's shipped kernel spec, by this install or an earlier one, follows what the
+  // running install's kernel spec declares now, so the Operator's keep_alive reaches an existing kernel after an upgrade: a
+  // launch from its recipe carries its stored value. Every other rig, including teams launched from the built-in library,
+  // is left as it is. In the background; never affects the start.
+  const shipped = { specsRoot: runningShippedSpecsRoot(), folder: nodePath.join("rigs", "launch", "kernel") };
+  void refreshDeclaredKeepAlive({ db, rigRepo, declared: (rigId, nodeId) => podInstantiator.seatDeclaredKeepAlive(rigId, nodeId, { shipped }) })
+    .then((changed) => { if (changed.length) console.log(`keep-alive: ${changed.length} seat(s) now follow their spec's keep_alive`); })
+    .catch(() => { /* never affects the start */ });
 
   // Discovery services
   const tmuxScanner = new TmuxDiscoveryScanner({ tmuxAdapter });

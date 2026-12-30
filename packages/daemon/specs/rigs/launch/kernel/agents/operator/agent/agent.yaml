@@ -4,6 +4,11 @@ description: Operator agent — runs OpenRig itself; brings rigs up/down/back-on
 
 defaults:
   runtime: codex
+  lifecycle:
+    # The Operator is the kit's continuing service: when its agent is positively recorded as exited, or its session is
+    # proven gone, OpenRig brings it back on its own conversation, with bounded attempts (keep_alive, #2940). When they run
+    # out, the person gets one Needs-you item. A rig member's own keep_alive: false still turns it off.
+    keep_alive: true
 
 imports:
   - ref: local:../../../../../../agents/shared
