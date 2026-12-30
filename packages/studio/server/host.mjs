@@ -3271,7 +3271,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       // step that takes an app out of studio.json yet.
       if (p === "/api/studio/apps/shipped" && req.method === "GET") {
         const r = await daemon("/api/studio/apps/shipped");
-        if (r.status === 200 && Array.isArray(r.body?.apps)) return json(res, 200, { apps: r.body.apps.filter((a) => typeof a?.id === "string" && APP_ID.test(a.id))
+        // 'herdr' is never offered: the multi-pane view @openrig/studio-apps 0.3.0-pre.4 bundles under that id isn't Herdr (herdr.dev's app,
+        // which people install themselves); a later Apps release folds it into Terminal. One already turned on stays in the Apps list.
+        if (r.status === 200 && Array.isArray(r.body?.apps)) return json(res, 200, { apps: r.body.apps.filter((a) => typeof a?.id === "string" && APP_ID.test(a.id) && a.id !== "herdr")
           .map((a) => ({ id: a.id, name: typeof a.name === "string" && a.name ? a.name : a.id, on: a.on === true })) });
         return json(res, 200, { apps: [], why: typeof r.body?.message === "string" && r.body.message ? r.body.message : "The apps this Studio ships couldn't be read just now." });
       }
