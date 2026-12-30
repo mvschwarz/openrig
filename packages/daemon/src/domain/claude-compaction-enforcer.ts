@@ -3121,7 +3121,9 @@ export class ClaudeCompactionEnforcer {
     // The post-restore cooldown runs from the audit, as in memory: a restart must not let restore work compact again.
     if (typeof record.doneAt === "number" && Number.isFinite(record.doneAt)) {
       const deadline = record.doneAt + this.postCompactRestoreCooldownMs;
-      if (this.now() < deadline) this.postCompactRestoreCooldownUntil.set(session, deadline);
+      // A newer restore's cooldown (one that completed while this record waited) is never shortened by an older one.
+      const current = this.postCompactRestoreCooldownUntil.get(session);
+      if (this.now() < deadline) this.postCompactRestoreCooldownUntil.set(session, Math.max(current ?? deadline, deadline));
     }
   }
 
@@ -3446,9 +3448,12 @@ export class ClaudeCompactionEnforcer {
         ?? this.sessionTransport.deliveryGuard?.maybeTarget(session)?.occupant ?? null;
       // An adoption relation that couldn't be read isn't a replacement: the attempt is kept, and every other check below still
       // applies to it (the operator's off switch, a stale map, its deadline).
-      const unread = generation !== null && attempt.occupantGeneration !== null
-        && this.occupantRelation(session, attempt.occupantGeneration, generation) === "unknown";
-      if (!unread && generation !== attempt.occupantGeneration && !this.sameOccupant(session, attempt.occupantGeneration, generation)) {
+      // One read of the relation decides it: with both generations known, only a positively read replacement ends the
+      // attempt (unknown keeps it); a generation that can't be read at all still differs, as before.
+      const replaced = generation !== null && attempt.occupantGeneration !== null
+        ? this.occupantRelation(session, attempt.occupantGeneration, generation) === "replaced"
+        : generation !== attempt.occupantGeneration;
+      if (replaced) {
         this.stopPreparation(session, "stale_generation");
         // #3688: only a known, different occupant replaced this attempt's. An unreadable generation closes nothing; the
         // preparing occupant's notice says the state is now unknown.

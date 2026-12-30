@@ -928,6 +928,22 @@ it('a done record deferred for an unread relation recovers its uptake check and 
   expect(cooldown).toBe(doneAt + (restarted as any).postCompactRestoreCooldownMs);
 });
 
+// A newer restore that completed while the older done record waited has the later cooldown: the older record, once its
+// relation reads, never shortens it.
+it('a deferred done record that reads late keeps a newer restore\'s later cooldown', async () => {
+  const f = fixture(); const first = await doneAfterLateReport(f);
+  const doneAt = recordOf(first).doneAt as number;
+  f.generation('generation-two');
+  let readable = false;
+  const restarted = f.daemon({sameOccupantByAdoption: () => (readable ? true : null)});
+  for (let i = 0; i < 3; i++) await tick(restarted);
+  const newer = doneAt + (restarted as any).postCompactRestoreCooldownMs + 61_000;
+  (restarted as any).postCompactRestoreCooldownUntil.set(seat, newer);
+  readable = true;
+  await tick(restarted);
+  expect((restarted as any).postCompactRestoreCooldownUntil.get(seat)).toBe(newer);
+});
+
 // A newer attempt supersedes a deferred done record's uptake check: once the relation reads, the record's late watch and cooldown
 // are recovered, but its uptake check isn't put back over the newer attempt's.
 it('a deferred done record superseded by a newer attempt doesn\'t bring its uptake check back once its relation reads', async () => {

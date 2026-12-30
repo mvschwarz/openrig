@@ -629,6 +629,25 @@ describe("ClaudeCompactionEnforcer", () => {
       } finally { f.db.close(); }
     });
 
+    // One read of the relation decides a poll's reconciliation: a reader whose answers differ between two reads (here "the same
+    // occupant", then "can't tell") can't make the attempt stop as replaced, since neither read showed a replacement.
+    it("a poll reads the occupant relation once: two reads that disagree can't end the attempt as replaced", async () => {
+      let swapped = false;
+      let reads = 0;
+      const f = await withQueue({ sameOccupantByAdoption: () => (!swapped ? true : reads++ % 2 === 0 ? true : null) });
+      try {
+        await f.enforcer.maybeAutoCompact({ sessionName: seat, runtime: "claude-code", usedPercentage: 90 });
+        const before = f.enforcer.getPreparationState(seat)!;
+        f.swap("gen-2");
+        swapped = true;
+        f.enforcer.reconcilePreparations();
+        await settled();
+        expect(f.enforcer.getPreparationState(seat)).toMatchObject({ attemptId: before.attemptId });
+        expect(f.enforcer.getPreparationState(seat)?.status).not.toBe("stopped");
+        expect(f.reasons()).not.toContain("occupant_replaced");
+      } finally { f.db.close(); }
+    });
+
     it("a preparing attempt whose occupant can't be read closes nothing, and its occupant's preparation notice says once that the state is unknown", async () => {
       const f = await withQueue();
       try {
