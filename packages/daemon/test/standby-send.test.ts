@@ -1,0 +1,188 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type Database from "better-sqlite3";
+import { Hono } from "hono";
+import { EventBus } from "../src/domain/event-bus.js";
+import { HELD_QUOTA_COUNT, OutboxHandler, WAKE_INTENT_PREFIX } from "../src/domain/outbox-handler.js";
+import { getNodeInventory } from "../src/domain/node-inventory.js";
+import { nativeSessionsForNode } from "../src/domain/native-session-history.js";
+import { readStandbyStop } from "../src/domain/seat-standby.js";
+import { STANDBY_WAKE_HELD_TAG, StandbySends, readSeatWake } from "../src/domain/standby-send.js";
+import { transportRoutes } from "../src/routes/transport.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+
+// Wake on a send: a message to a seat the idle reaper stopped wakes it, is kept meanwhile, and is typed once it's awake.
+const SENDER = "lead@team";
+const SEAT = "worker@team";
+const PANE = "%1";
+
+describe("a send to a standby seat wakes it and keeps the message", () => {
+  let db: Database.Database;
+  let bus: EventBus;
+  let outbox: OutboxHandler;
+  let typed: Array<{ session: string; text: string; opts: Record<string, unknown> }>;
+  let wake: ReturnType<typeof vi.fn>;
+  let keeper: StandbySends;
+  let transportSend: ReturnType<typeof vi.fn>;
+
+  function recordReap(sessionId = "session-worker") {
+    return db.transaction(() => bus.persistWithinTransaction({ type: "session.stopped", rigId: "rig", nodeId: "worker", sessionName: SEAT,
+      sessionId, reason: "idle_reap", operator: "daemon:seat-reaper", standbyPane: `$7|4242|1700000000|${PANE}` } as never))().seq;
+  }
+  /** The woken seat: a new running session row on the same node, the reaper's stop no longer the latest. */
+  function wakeUp(token = "conv-1") {
+    db.prepare("INSERT INTO sessions (id,node_id,session_name,status,origin,startup_status,resume_token,resume_type,created_at) VALUES ('session-woken','worker',?,'running','launched','ready',?,'claude_id','2026-11-29T01:00:00Z')")
+      .run(SEAT, token);
+  }
+
+  beforeEach(() => {
+    db = cloneAllMigrationsTestDb();
+    bus = new EventBus(db);
+    outbox = new OutboxHandler(db);
+    db.prepare("INSERT INTO rigs (id, name) VALUES ('rig', 'team')").run();
+    for (const [node, session, status, stopped] of [["lead", SENDER, "running", 0], ["worker", SEAT, "exited", 1]] as const) {
+      db.prepare("INSERT INTO nodes (id,rig_id,logical_id,runtime,cwd) VALUES (?, 'rig', ?, 'claude-code', '/tmp')").run(node, node);
+      db.prepare("INSERT INTO sessions (id,node_id,session_name,status,intentionally_stopped,origin,resume_token,resume_type,created_at) VALUES (?,?,?,?,?,'launched','conv-1','claude_id','2026-11-29T00:00:00Z')")
+        .run(`session-${node}`, node, session, status, stopped);
+      db.prepare("INSERT INTO bindings (id,node_id,attachment_type,tmux_session,tmux_pane) VALUES (?,?,'tmux',?,?)").run(`binding-${node}`, node, session, PANE);
+    }
+    recordReap();
+    typed = [];
+    wake = vi.fn(() => new Promise<boolean>(() => {}));   // a wake that hasn't finished: the sender must not wait on it
+    keeper = new StandbySends({ db, wakeStandby: (d, owed) => wake(d, owed),
+      send: async (session, text, opts) => {
+        typed.push({ session, text, opts });
+        outbox.finalizeDelivery(opts.committedOutboxIds[0]!, "delivered");
+        return { ok: true, sessionName: session, sent: true, verified: true, outcome: "delivered" };
+      }, log: () => {} });
+    transportSend = vi.fn(async () => ({ ok: true, sessionName: SEAT, sent: true, verified: true }));
+  });
+  afterEach(() => db.close());
+
+  function app() {
+    const a = new Hono();
+    a.use("*", async (c, next) => {
+      c.set("db" as never, db as never);
+      c.set("sessionTransport" as never, { resolveSessions: async () => ({ ok: true, sessions: [{ sessionName: SEAT, rigName: "team", nodeLogicalId: "worker" }] }),
+        send: transportSend } as never);
+      c.set("outboxHandler" as never, outbox as never);
+      c.set("standbySends" as never, keeper as never);
+      await next();
+    });
+    a.route("/api/transport", transportRoutes());
+    return a;
+  }
+  const send = (text: string, extra: Record<string, unknown> = {}, sender = SENDER) => app().request("/api/transport/send", { method: "POST",
+    headers: { "Content-Type": "application/json", "X-OpenRig-Session": sender }, body: JSON.stringify({ session: SEAT, text, ...extra }) });
+  const kept = () => db.prepare(`SELECT outbox_id, sender_session, body, delivery_state, identity_provenance FROM outbox_entries
+    WHERE EXISTS (SELECT 1 FROM json_each(COALESCE(tags,'[]')) WHERE value = ?) ORDER BY ts_dispatched, rowid`).all(STANDBY_WAKE_HELD_TAG) as Array<Record<string, string>>;
+
+  it("answers at once that it's kept and the seat is waking, starts the seat's wake, and types nothing yet", async () => {
+    const response = await send("Please review the draft.");
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body).toMatchObject({ ok: true, outcome: "retained", sent: false, reason: "seat_waking", wakeState: "waking", standbyStopped: true });
+    expect(body.warning).toContain("is asleep; OpenRig is waking it. Your message is kept");
+    expect(wake).toHaveBeenCalledTimes(1);
+    expect(wake.mock.calls[0]![0]).toBe(SEAT);
+    expect((wake.mock.calls[0]![1] as () => boolean)()).toBe(true);   // the kept message is what the wake is owed for
+    expect(transportSend).not.toHaveBeenCalled();
+    expect(kept()).toEqual([expect.objectContaining({ body: "Please review the draft.", delivery_state: "retained" })]);
+  });
+
+  it("types each kept message once, oldest first, when the wake brings the seat back", async () => {
+    let finish!: (woke: boolean) => void;
+    wake.mockImplementation(() => new Promise<boolean>(resolve => { finish = resolve; }));
+    await send("first");
+    await send("second");   // the same sender's two messages: both kept, neither folded into the other
+    expect(kept().map(r => r.delivery_state)).toEqual(["retained", "retained"]);
+    wakeUp();
+    finish(true);
+    await vi.waitFor(() => expect(typed.map(t => t.text)).toEqual(["first", "second"]));
+    await keeper.deliverHeld(SEAT);   // any later activity: nothing is typed twice
+    expect(typed).toHaveLength(2);
+    expect(kept().map(r => r.delivery_state)).toEqual(["delivered", "delivered"]);
+  });
+
+  it("edge 1: past the seat's held-message quota the send is refused, says so, and nothing is kept or typed", async () => {
+    for (let i = 0; i < HELD_QUOTA_COUNT; i++) {
+      outbox.retain({ outboxId: `held-${i}`, senderSession: `other-${i}@team`, destinationSession: SEAT, body: "x" },
+        { nodeId: "worker", session: SEAT, occupant: null, pane: PANE }, false, { coalesce: false });
+    }
+    const response = await send("one too many");
+    expect(response.status).toBe(409);
+    const body = await response.json();
+    expect(body).toMatchObject({ ok: false, sent: false, reason: "retained_quota_full" });
+    expect(body.error).toContain("held-message quota is full, so this message wasn't kept or sent");
+    expect(kept()).toHaveLength(0);
+    expect(wake).not.toHaveBeenCalled();
+  });
+
+  it("edge 2: the verified sender is kept on the message and types it, not the body's claim", async () => {
+    let finish!: (woke: boolean) => void;
+    wake.mockImplementation(() => new Promise<boolean>(resolve => { finish = resolve; }));
+    await send("from the lead", { sender: "someone-else@team" });
+    expect(kept()[0]).toMatchObject({ sender_session: SENDER, identity_provenance: "transport:v1" });
+    wakeUp();
+    finish(true);
+    await vi.waitFor(() => expect(typed).toHaveLength(1));
+    expect(typed[0]!.opts.actorSession).toBe(SENDER);
+  });
+
+  it("edge 3: a queue notification already owed to the seat goes first; the kept message waits behind it", async () => {
+    outbox.record({ outboxId: `${WAKE_INTENT_PREFIX}earlier`, senderSession: "openrig@system", destinationSession: SEAT, body: "queue notice" });
+    await new Promise(r => setTimeout(r, 5));
+    await send("after the row");
+    wakeUp();
+    expect(await keeper.deliverHeld(SEAT)).toBe("behind_queue");
+    expect(typed).toHaveLength(0);
+    outbox.claimForDelivery(`${WAKE_INTENT_PREFIX}earlier`);
+    outbox.finalizeDelivery(`${WAKE_INTENT_PREFIX}earlier`, "delivered");
+    expect(await keeper.deliverHeld(SEAT)).toBe("done");
+    expect(typed.map(t => t.text)).toEqual(["after the row"]);
+  });
+
+  it("edge 4: the sleeping seat's record reads asleep and waking, and reading it changes nothing", async () => {
+    await send("hello");
+    const stop = readStandbyStop(db, "worker")!;
+    db.prepare("INSERT INTO seat_cold_starts (node_id,last_attempt_at,last_outcome,consecutive_failures,standby_stop_seq) VALUES ('worker','2026-11-29T00:30:00.000Z','launching',0,?)")
+      .run(stop.stopSeq);
+    const before = db.prepare("SELECT count(*) AS n FROM seat_cold_starts").get();
+    const entry = getNodeInventory(db, "rig").find(n => n.logicalId === "worker")!;
+    expect(entry).toMatchObject({ standbyStopped: true, wakeState: "waking", wakeStartedAt: "2026-11-29T00:30:00.000Z" });
+    expect(db.prepare("SELECT count(*) AS n FROM seat_cold_starts").get()).toEqual(before);
+    expect(wake).toHaveBeenCalledTimes(1);   // the send's own wake; reading the record started none
+    expect(kept()).toHaveLength(1);
+  });
+
+  it("edge 5: a wake that failed for this stop is said, with its reason; the message is still kept", async () => {
+    const stop = readStandbyStop(db, "worker")!;
+    db.prepare("INSERT INTO seat_cold_starts (node_id,last_attempt_at,last_outcome,consecutive_failures,standby_stop_seq) VALUES ('worker','2026-11-29T00:30:00.000Z','awaiting_decision:the conversation file is gone',1,?)")
+      .run(stop.stopSeq);
+    const body = await (await send("still there?")).json();
+    expect(body).toMatchObject({ ok: true, outcome: "retained", reason: "seat_wake_failed", wakeState: "wake_failed",
+      wakeReason: "the conversation file is gone" });
+    expect(body.warning).toContain("couldn't be woken: the conversation file is gone. Your message is kept");
+    expect(kept()).toHaveLength(1);
+    expect(readSeatWake(db, "worker")).toMatchObject({ wakeState: "wake_failed" });
+    // An older stop's failed wake says nothing about a newer stop: that one is just asleep.
+    db.prepare("UPDATE seat_cold_starts SET standby_stop_seq = ? WHERE node_id = 'worker'").run(stop.stopSeq - 1);
+    expect(readSeatWake(db, "worker").wakeState).toBeUndefined();
+  });
+
+  it("a seat a person stopped isn't asleep: the send keeps today's path and wakes nothing", async () => {
+    db.prepare("DELETE FROM events WHERE type = 'session.stopped'").run();
+    db.transaction(() => bus.persistWithinTransaction({ type: "session.stopped", rigId: "rig", nodeId: "worker", sessionName: SEAT,
+      sessionId: "session-worker", reason: "manual_stop", operator: "rig seat stop", standbyPane: `$7|4242|1700000000|${PANE}` } as never))();
+    await send("hello");
+    expect(wake).not.toHaveBeenCalled();
+    expect(transportSend).toHaveBeenCalledTimes(1);
+    expect(kept()).toHaveLength(0);
+  });
+
+  it("edge 6: the resumed conversation is the same session in the seat's history, not a new one", async () => {
+    await send("hello");
+    wakeUp("conv-1");
+    const page = nativeSessionsForNode(db, "worker")!;
+    expect(page.sessions).toHaveLength(1);
+  });
+});
