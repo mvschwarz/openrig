@@ -10600,19 +10600,23 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
    *  gets the wake a created pending row gets, through the same delivery checks. A row's own wake can't be staged twice (its
    *  intent id is the row's), so the notice carries the wake for them. Rows whose wake reached the seat get nothing, and a
    *  seat with none gets no row. Returns the notice's id, or null. */
-  noticeMissedWakes(sessionName: string): string | null {
+  noticeMissedWakes(sessionName: string, startedAt?: string | null): string | null {
     const now = new Date();
     // Each row is listed once: a notice records the rows it covers in its tags (`missed-wake-of:<id>`), and a row any notice
     // covered (open or closed) isn't listed again, at a repeated running status or a later start.
     const candidates = this.db.prepare(`SELECT q.qitem_id FROM queue_items q WHERE q.destination_session = ?
       AND q.state IN ('pending', 'in-progress') AND q.last_nudge_result LIKE 'failed:%'
+      AND (? IS NULL OR q.last_nudge_attempt IS NULL OR julianday(q.last_nudge_attempt) < julianday(?))
       AND (q.tags IS NULL OR q.tags NOT LIKE '%"${MISSED_WAKE_NOTICE_TAG}"%')
       AND NOT EXISTS (SELECT 1 FROM queue_items n, json_each(n.tags) t WHERE n.destination_session = q.destination_session
         AND n.tags LIKE '%"${MISSED_WAKE_NOTICE_TAG}"%' AND t.value = '${MISSED_WAKE_COVERS_PREFIX}' || q.qitem_id)
-      ORDER BY q.ts_created, q.rowid`).all(sessionName) as Array<{ qitem_id: string }>;
-    // A row the reachable-seat retry owns (retryUnroutableWakesOnReachable: its own failed intent re-sent once the seat runs)
-    // is left to it, so each missed wake has one recovery.
-    const missed = candidates.map(({ qitem_id }) => this.getById(qitem_id)).filter((row): row is QueueItem => !!row && !this.reachableRetryOwns(row, now));
+      ORDER BY q.ts_created, q.rowid`).all(sessionName, startedAt ?? null, startedAt ?? null) as Array<{ qitem_id: string }>;
+    // Only a wake that failed before this session started (`startedAt`): one refused since is the running seat's own, and its
+    // own recovery has it. A row the reachable-seat retry owns (retryUnroutableWakesOnReachable: its own failed intent re-sent
+    // once the seat runs) or the prompt-clear retry owns (a wake refused at the seat's prompt) is left to it, so each missed
+    // wake has one recovery.
+    const missed = candidates.map(({ qitem_id }) => this.getById(qitem_id)).filter((row): row is QueueItem => !!row
+      && !this.reachableRetryOwns(row, now) && !isPromptOwnedWakeRefusal(row.lastNudgeResult));
     if (missed.length === 0) return null;
     let created: ReturnType<QueueRepository["createWithinTransaction"]> | null = null;
     let staged = false;

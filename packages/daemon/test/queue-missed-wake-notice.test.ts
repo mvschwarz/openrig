@@ -144,6 +144,21 @@ describe("the retry's other current wakes", () => {
   });
 });
 
+// Only a wake that failed before this session started is the notice's: one refused since (the running seat at a prompt, say)
+// has its own recovery. A wake refused at the seat's prompt is the prompt-clear retry's, whenever it was refused.
+it("lists only wakes that failed before the session started, and never one refused at the seat's prompt", async () => {
+  const before = await row("Failed before the start", "failed:Session gone");
+  const after = await row("Failed after the start", "failed:Session gone");
+  const prompt = await row("Refused at the prompt", "failed:Refused: 'team-lead@teama' is at an interactive prompt (permission_prompt). No text was sent.");
+  db.prepare("UPDATE queue_items SET last_nudge_attempt = ? WHERE qitem_id IN (?, ?)").run("2026-12-30T00:00:00.000Z", before, prompt);
+  db.prepare("UPDATE queue_items SET last_nudge_attempt = ? WHERE qitem_id = ?").run("2026-12-30T00:10:00.500Z", after);
+  const id = queue.noticeMissedWakes(SEAT, "2026-12-30 00:05:00")!;
+  const body = (db.prepare("SELECT body FROM queue_items WHERE qitem_id = ?").get(id) as { body: string }).body;
+  expect(body).toContain(before);
+  expect(body).not.toContain(after);
+  expect(body).not.toContain(prompt);
+});
+
 // Only the seat's own notices say a row was covered.
 it("lists a row another seat's notice names", async () => {
   const missed = await row("Answer", "failed:Session gone");

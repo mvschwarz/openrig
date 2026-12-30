@@ -3468,9 +3468,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         // (a launch can register inside one), so the notice is never written or announced for a start that rolls back.
         setImmediate(() => {
           try {
-            const seat = db.prepare("SELECT session_name FROM sessions WHERE node_id = ? AND status = 'running' ORDER BY rowid DESC LIMIT 1")
-              .get(nodeId) as { session_name: string } | undefined;
-            if (seat) queueRepoInstance.noticeMissedWakes(seat.session_name);
+            const seat = db.prepare("SELECT session_name, created_at FROM sessions WHERE node_id = ? AND status = 'running' ORDER BY rowid DESC LIMIT 1")
+              .get(nodeId) as { session_name: string; created_at: string } | undefined;
+            // Only the wakes that failed before this session started.
+            if (seat) queueRepoInstance.noticeMissedWakes(seat.session_name, seat.created_at);
           } catch (error) {
             warn(`[queue] could not notice the missed wakes of a seat that started running: ${error instanceof Error ? error.message : String(error)}`);
           }
