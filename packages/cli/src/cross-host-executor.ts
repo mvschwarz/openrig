@@ -38,6 +38,10 @@ export type SpawnFn = (
  *  send came from another host, so the receipt printed back here offers no queue create made from here (routes/transport.ts). */
 export const SEND_FROM_ANOTHER_HOST_ENV = "OPENRIG_SEND_FROM_ANOTHER_HOST";
 
+/** Set on a `rig ps` the SSH relay runs on another host for `rig ps --host <id>` here: `<id>`, this caller's id for that host.
+ *  A restart step the `rig ps --nodes` there prints then ends in `--host <id>`, so run here it reaches that host's daemon. */
+export const VIA_HOST_ENV = "OPENRIG_VIA_HOST";
+
 export interface RunCrossHostCommandOpts {
   /** Optional stdin to write to the spawned ssh process (forwarded to remote stdin). */
   stdin?: string;
@@ -62,6 +66,9 @@ export interface RunCrossHostCommandOpts {
    *  `sh -lc` line, after any origin, so the remote CLI tells its daemon (see SEND_FROM_ANOTHER_HOST_ENV). Absent ⇒ no
    *  prefix. An older remote CLI ignores the variable. */
   fromAnotherHost?: boolean;
+  /** `rig ps --host <id>`: the caller's id for this host, prefixed as `OPENRIG_VIA_HOST=<id>` inside the remote `sh -lc` line,
+   *  after any other prefix (see VIA_HOST_ENV). Absent ⇒ no prefix. An older remote CLI ignores the variable. */
+  viaHost?: string;
   /** #3628: each piece of the remote command's stdout as it arrives, for a command that waits (a sign-in shows its link
    *  and code while it waits). The whole stdout is still returned at the end. Absent ⇒ stdout is only returned. */
   onStdout?: (text: string) => void;
@@ -121,6 +128,7 @@ export async function runCrossHostCommand(
   const innerCommand = [
     ...(opts.originTriple ? [`OPENRIG_SESSION_NAME=${shellQuote(opts.originTriple)}`] : []),
     ...(opts.fromAnotherHost ? [`${SEND_FROM_ANOTHER_HOST_ENV}=1`] : []),
+    ...(opts.viaHost ? [`${VIA_HOST_ENV}=${shellQuote(opts.viaHost)}`] : []),
     quotedArgv,
   ].join(" ");
   const remoteCommandLine = `sh -lc ${shellQuote(innerCommand)}`;

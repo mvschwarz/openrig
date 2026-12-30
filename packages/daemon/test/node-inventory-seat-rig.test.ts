@@ -212,6 +212,26 @@ describe.skipIf(process.platform === "win32")("rig doctor's report of each runni
     expect(sessions.claudeLaunch(managed.session.id)).toMatchObject({ rigCli: OLD, rigVia: "path", rigPath: oldBinRig });
   });
 
+  it("reads a seat live when the record rig ps reports it from found its rig on its PATH, though an earlier session's record is timed later", async () => {
+    const { OLD, NEW, link, oldBinRig, newBin } = installs();
+    link(OLD);
+    const { rig, sessions, addSeat } = rigWithSeats({ OLD, oldBinRig });
+    // The seat's earlier session: its launch recorded its seat link at 12:00.
+    const seat = addSeat("dev.clock", "dev-clock@team", "exited", launchRecord(5001, { rigCli: OLD, rigVia: "seat-link", recordedAt: "2100-01-01T12:00:00.000Z" }));
+    // Its newer session, launched after the clock was set back: a managed launch that found the older install first on its PATH.
+    const newer = sessions.registerSession(seat.node.id, "dev-clock@team");
+    sessions.updateStatus(newer.id, "running");
+    sessions.recordClaudeLaunch(newer.id, launchRecord(5002, { rigCli: OLD, rigVia: "path", rigPath: oldBinRig, recordedAt: "2100-01-01T11:59:00.000Z" }));
+    const { bySeat } = await liveReport(sessions, {
+      panes: { "dev-clock@team": 700 },
+      rows: [proc(700, 1, "zsh", "-zsh"), proc(5002, 700, "claude", "claude")],
+      environments: { 5002: { PATH: [newBin, path.dirname(oldBinRig)].join(path.delimiter) } },
+    });
+    // rig ps reports the seat from its newest session's record, a PATH lookup, so doctor reads the seat's PATH again today.
+    expect(entryOf(rig.id, "dev.clock").seatRig).toMatchObject({ state: "stale", seatCli: OLD });
+    expect(bySeat.get("dev-clock@team")).toEqual({ seat: "dev-clock@team", runtime: "claude-code", read: "live", state: "current", cli: NEW, version: "0.8.4" });
+  });
+
   it("reads the seat's own bound pane, not the pane its session has active", async () => {
     const { OLD, NEW, link, oldBinRig } = installs();
     const oldLink = link(OLD);

@@ -1169,6 +1169,16 @@ export class SessionRegistry {
       .run(JSON.stringify({ ...stored, rigCli: rig.rigCli, rigVia: rig.rigVia, ...(rig.rigPath ? { rigPath: rig.rigPath } : {}) }), row.id, row.claude_launch).changes > 0;
   }
 
+  /** The Claude launch record of the node's newest session row (by id), or null: the row `rig ps --nodes` reports the seat
+   *  from (node-inventory.ts), whose record is the one its `seatRig` was read from. latestClaudeLaunch picks by the record's
+   *  own time instead, which can be another row's when the clock was set back between them. */
+  newestSessionClaudeLaunch(nodeId: string): ClaudeLaunchRecord | null {
+    if (!this.hasClaudeLaunchColumn()) return null;
+    const row = this.db.prepare("SELECT claude_launch FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1")
+      .get(nodeId) as { claude_launch: string | null } | undefined;
+    return parseClaudeLaunchRecord(row?.claude_launch);
+  }
+
   /** #4488: the node's most recent Claude launch record, on any of its rows: the start path its next launch reuses. */
   latestClaudeLaunch(nodeId: string): ClaudeLaunchRecord | null {
     if (!this.hasClaudeLaunchColumn()) return null;

@@ -12,7 +12,7 @@ import { getDaemonStatus, getDaemonUrl, resolveOriginSelfHostId, type LifecycleD
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
 import { loadHostRegistry, resolveHost, selectableHostEntries, reverseViaLocalDaemon, hostDisplayTarget, hostRequestHeaders, classifyHttpFailedStep, classifyHttpError, type HttpHostEntry } from "../host-registry.js";
-import { runCrossHostCommand, shellQuote, type RunCrossHostCommandOpts } from "../cross-host-executor.js";
+import { runCrossHostCommand, shellQuote, VIA_HOST_ENV, type RunCrossHostCommandOpts } from "../cross-host-executor.js";
 import { emitCrossHostError, emitCrossHostFailure } from "../cross-host-cli-helpers.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
 import { formatSeatActivity as formatActivity } from "../lib/seat-activity.js";
@@ -1306,7 +1306,8 @@ Exit codes:
         return;
       }
       if (opts.nodes) {
-        await handleNodes(client, opts, parsedFilter, limit, fields, useEnvelope, undefined, scopedToSessionRig, status.backgroundWork);
+        // Run over SSH for `rig ps --nodes --host <id>` on another machine, it names that caller's id for this one.
+        await handleNodes(client, opts, parsedFilter, limit, fields, useEnvelope, undefined, scopedToSessionRig, status.backgroundWork, readOpenRigEnv(VIA_HOST_ENV));
         return;
       }
 
@@ -1554,7 +1555,8 @@ async function handleNodes(
   requestOptions?: Parameters<DaemonClient["get"]>[1],
   scopedToSessionRig?: boolean,
   backgroundWork?: DaemonStatus["backgroundWork"],
-  /** The registered host these nodes come from, when it isn't this machine's daemon. */
+  /** The registered host these nodes come from, when it isn't this machine's daemon; run over SSH for `rig ps --nodes --host
+   *  <id>` on another machine, that caller's id for this one (VIA_HOST_ENV). */
   remoteHost?: string,
 ): Promise<void> {
   const rigRes = await client.get<PsEntry[]>(psApiPath(opts), requestOptions);
@@ -1980,7 +1982,9 @@ async function runCrossHostPs(
   if (opts.includeArchived) argv.push("--include-archived");
   if (opts.json) argv.push("--json");
 
-  const result = await runner(host, argv);
+  // The remote rig ps prints the listing there: it's told this caller's id for that host, so a restart step it prints ends
+  // in --host <id>, as the HTTP path's does.
+  const result = await runner(host, argv, { viaHost: host.id });
   // A remote `rig ps --nodes` that exits 3 read only some rigs and printed them (with --json, skippedRigs names the
   // rest): forward that partial result and keep exit 3, as a local partial read does. Keyed on the exit code, since its
   // stderr warnings can look like an unreachable daemon. Every other failure keeps the cross-host error.

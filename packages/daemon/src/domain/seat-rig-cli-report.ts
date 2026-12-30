@@ -37,7 +37,7 @@ export interface SeatRigCliReport {
 
 export interface SeatRigCliReportDeps {
   db: Database.Database;
-  sessionRegistry: Pick<SessionRegistry, "recordClaudeLaunchRigCli" | "getBindingForNode" | "latestClaudeLaunch">;
+  sessionRegistry: Pick<SessionRegistry, "recordClaudeLaunchRigCli" | "getBindingForNode" | "newestSessionClaudeLaunch">;
   /** Without seatInEnvironmentGuest (daemon startup wires it on the tmux adapter), every seat read live reads unknown. */
   tmux?: Pick<TmuxAdapter, "getPanePid"> & Partial<Pick<TmuxAdapter, "getSessionPanePid" | "seatInEnvironmentGuest">>;
   /** Default: the shared process table. */
@@ -108,8 +108,9 @@ export async function readSeatRigCliReport(deps: SeatRigCliReportDeps): Promise<
     const rig = entry.seatRig!;
     // A recorded rig that reads known is the answer, unless its launch found it as the first rig on its PATH: that is read
     // again live, so doctor reports the lookup the seat's PATH makes today. Without the daemon's own CLI there's nothing a
-    // live read could be compared with.
-    const recorded = rig.state !== "unknown" && deps.sessionRegistry.latestClaudeLaunch(entry.nodeId)?.rigVia !== "path";
+    // live read could be compared with. How it was found comes from the record the inventory read it from: its newest
+    // session's, read in the same synchronous pass.
+    const recorded = rig.state !== "unknown" && deps.sessionRegistry.newestSessionClaudeLaunch(entry.nodeId)?.rigVia !== "path";
     if (recorded || !daemon.cli || !entry.canonicalSessionName) {
       return { seat: entry.canonicalSessionName ?? `${entry.logicalId}@${entry.rigName}`, runtime: entry.runtime, read: rig.state === "unknown" ? "none" : "launch_record", ...rig };
     }
