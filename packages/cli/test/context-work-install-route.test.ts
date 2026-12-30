@@ -119,7 +119,7 @@ skills: []
     } finally { process.exitCode = savedExit; out.mockRestore(); err.mockRestore(); }
   };
   return {
-    requests, profileCalls, wireReplies, home, workspace, project, mission, slice, run,
+    app, requests, profileCalls, wireReplies, home, workspace, project, mission, slice, run,
     work: (explicit = false) => run(["work-install", "--mission", "release", "--slice", "01-work", "--deliver", "--json", ...(explicit ? ["--project", projectId] : [])]),
   };
 }
@@ -145,6 +145,24 @@ function bindRigElsewhere(f: ReturnType<typeof fixture>, projectId: string, matc
 }
 
 describe("work-install through the real profile route", () => {
+  it.each(["workSource=unknown", "workSource=workspace&project=selected"])("rejects ambiguous or unknown work sources: %s", async query => {
+    const f = fixture({ inside: true, complete: true });
+    const response = await f.app.request(`/api/context-packs/library/by-ref/profile?ref=packs/world&situation=fresh&runtime=codex&profile=work&mission=release&slice=01-work&${query}`);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: "invalid_work_source" });
+  });
+
+  it("keeps the selected workspace error instead of delivering the rig's matching work", async () => {
+    const f = fixture({ inside: true, projectId: "2048", manifestId: "2048", realClient: true });
+    bindRigElsewhere(f, "2048", true);
+    const result = await f.work(true);
+    expect(result.exitCode).toBe(1);
+    expect(worldOf(result).pieces).toEqual([]);
+    expect(worldOf(result).error).toContain("mission.yaml");
+    expect(worldOf(result).note).toContain("project.yaml identity");
+    expect(f.wireReplies.at(-1)?.status).toBe(422);
+  });
+
   describe.each([
     { path: "legacy retry", projectId: "2048", manifestId: "2048", explicit: true },
     { path: "initial workspace request", projectId: "My Project", manifestId: '"My Project"', explicit: false },

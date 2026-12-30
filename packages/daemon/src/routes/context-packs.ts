@@ -398,11 +398,15 @@ export function contextPacksRoutes(): Hono {
       }];
       workMeta.set("profile-seat-learned", { altitude: "seat", source: "default" });
     }
-    // Only an explicit project or a unique rig binding selects the catalog.
-    // Other callers keep workspace.slices_root; naming a mission grants that subtree.
+    // Work-install can pin the workspace independently of its seat's rig binding.
+    // Otherwise an explicit project or unique rig binding selects the catalog.
     const mission = c.req.query("mission");
     const slice = c.req.query("slice");
     const project = c.req.query("project");
+    const workSource = c.req.query("workSource");
+    if (workSource !== undefined && (workSource !== "workspace" || project !== undefined)) {
+      return c.json({ error: "invalid_work_source", message: "workSource must be workspace and cannot be combined with project" }, 400);
+    }
     if (project !== undefined && !SEGMENT.test(project)) {
       return c.json({ error: "invalid_project_param", message: "project must be a single bounded segment ([A-Za-z0-9][A-Za-z0-9._-]{0,63})" }, 400);
     }
@@ -437,7 +441,7 @@ export function contextPacksRoutes(): Hono {
         install?: { intent?: unknown; context?: unknown } } | null;
       let projectRoot: string;
       try {
-        const rigProjects = project === undefined && rig
+        const rigProjects = workSource !== "workspace" && project === undefined && rig
           ? [...catalogRigClaims(catalogPath, warnings).claims].filter(([, rigs]) => rigs.includes(rig))
           : [];
         let projectId = project ?? (rigProjects.length === 1 ? rigProjects[0]![0] : undefined);

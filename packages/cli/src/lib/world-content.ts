@@ -74,6 +74,8 @@ export async function composeWorlds(input: {
       }
       if (profile && profileWork) {
         if (profileWork.project !== undefined) params.set("project", profileWork.project);
+        // Planning already selected this workspace; rig/seat only supply seat context.
+        else params.set("workSource", "workspace");
         params.set("mission", profileWork.mission);
         params.set("slice", profileWork.slice);
       }
