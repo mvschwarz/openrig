@@ -327,6 +327,19 @@ describe("#5725 review round 2: a folder copy's partials", () => {
     expect(hint).not.toContain("for a file at the top");
   });
 
+  // rsync makes a destination that isn't there yet into a folder for a folder source, and receives into it: without a
+  // trailing slash on the source the folder nests under its name there, with one its contents arrive directly.
+  it.each([[false], [true]] as const)("a local folder copied to a destination without a trailing slash (source slash %s): rsync receives into it as a folder", async (slash) => {
+    const src = mkdtempSync(path.join(os.tmpdir(), "pace-src-"));
+    writeFileSync(path.join(src, "top.txt"), "data");
+    const child = fakeChild();
+    const running = runFileCopy(plan(slash ? `${src}/` : src, "slow-box:/srv/newdest"), { spawn: (() => child) as never, signals: new EventEmitter() });
+    child.stderr.emit("data", "rsync: connection unexpectedly closed\n");
+    child.emit("close", 12);
+    const expected = slash ? "slow-box:/srv/newdest/.rig-partial" : `slow-box:/srv/newdest/${path.basename(src)}/.rig-partial`;
+    expect((await running).hint).toContain(`(for a file at the top, ${expected})`);
+  });
+
   it("a download into a link to a folder keeps its partial inside the linked folder", () => {
     const base = mkdtempSync(path.join(os.tmpdir(), "pace-link-"));
     mkdirSync(path.join(base, "real"));

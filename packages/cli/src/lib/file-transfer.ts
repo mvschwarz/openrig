@@ -476,8 +476,11 @@ export function partialFolders(plan: CopyPlan): string[] | null {
   const dst = plan.dst;
   const trimmed = dst.path.replace(/\/+$/, "") || "/";
   const inside = path.posix.join(trimmed, PARTIAL_DIR), beside = path.posix.join(path.posix.dirname(trimmed), PARTIAL_DIR);
+  // A local folder source makes rsync receive into the destination as a folder, there already or not (it creates it).
+  let srcFolder = false;
+  if (plan.src.kind === "local") { try { srcFolder = lstatSync(plan.src.path).isDirectory(); } catch { /* unknown: by the destination */ } }
   let folders: string[];
-  if (dst.path.endsWith("/")) folders = [inside];
+  if (dst.path.endsWith("/") || srcFolder) folders = [inside];
   else if (dst.kind === "local") {
     let isFolder = false;
     // Followed: a link to a folder is received into, as rsync does, so its partial folder is inside the linked folder.
