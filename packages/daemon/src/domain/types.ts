@@ -1011,6 +1011,14 @@ export interface NodeInventoryEntry {
   /** The stop was recorded before the seat's first start (`intentionallyStopped` is true too). */
   stoppedBeforeFirstStart?: { reason: string; operator: string | null; recordedAt: string };
   standbyStopped?: true;
+  /** Wake on a send, for a standby seat's current stop: `waking` while its wake runs, `wake_failed` when this stop's wake
+   *  didn't bring it back (`wakeReason` says why; only this one is a problem to report). `waiting_for_capacity` is reserved:
+   *  nothing reports it yet, as no limit on awake seats exists. Absent: no wake for this stop (asleep is `standbyStopped`). */
+  wakeState?: "waking" | "waiting_for_capacity" | "wake_failed";
+  wakeReason?: string;
+  wakeStartedAt?: string;
+  /** When a wake or cold start last brought the seat up. */
+  lastWokeAt?: string;
   /** #2940: a supported stop was requested and is not confirmed yet; the seat is not reported as exited. */
   stopRequested?: boolean;
   /** #2940: the seat declares keep_alive, so the daemon relaunches it when it falls; absent = off. */

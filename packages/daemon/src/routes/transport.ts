@@ -1,3 +1,4 @@
+import type { StandbySends } from "../domain/standby-send.js";
 import { expectedActivity, expectedConversation, EXPECTED_ACTIVITY_SUPERSEDED, type ExpectedActivity, type ExpectedConversation } from "../domain/expected-conversation.js";
 import { Hono, type Context } from "hono";
 import { CAPTURE_INPUT_BOX_DEADLINE_MS, CAPTURE_READABLE_BUDGET_MS, type SessionTransport, type TargetSpec } from "../domain/session-transport.js";
@@ -298,6 +299,19 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       loadBindings: (c.get("hostBindingsLoader" as never) as (() => LearnedHostBindingsFile) | undefined) ?? loadLearnedHostBindings,
       loadDialHome: (c.get("dialHomeLoader" as never) as (() => DialHomeConfig | null) | undefined) ?? (() => loadDialHomeConfig()),
     });
+
+    // Wake on a send: a seat the idle reaper stopped (asleep, `standbyStopped`) can't take input yet. The message is kept for
+    // it, its wake starts, and the answer comes now: kept, and waking (or why it can't be woken). Keys for a prompt, a bare
+    // Enter, a conversation-conditioned send and a fan-out keep today's handling.
+    const standbySends = c.get("standbySends" as never) as StandbySends | undefined;
+    const asleep = target && standbySends && !expectedIdentity && !activity && !body.submitOnly && !body.dangerouslyInteract
+      && !body.typeWithoutChecking ? standbySends.standbyFor(target) : null;
+    if (asleep && standbySends && target) {
+      const kept = standbySends.keep({ sessionName: target, text, sender: derivedActor, deliveryId: body.deliveryId,
+        ...(sendIdentity.identityProvenance ? { identityProvenance: sendIdentity.identityProvenance } : {}),
+        ...("identityPrincipal" in sendIdentity && sendIdentity.identityPrincipal ? { identityPrincipal: sendIdentity.identityPrincipal } : {}) }, asleep);
+      return c.json(kept, kept.ok ? 200 : 409);
+    }
 
     const result = await transport.send(body.session, text, {
       deliveryId: body.deliveryId,

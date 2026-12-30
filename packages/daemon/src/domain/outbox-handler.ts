@@ -31,6 +31,9 @@ export const COALESCED_INTO = "coalesced into ";
  *  DRAFT_HELD_PER_SENDER from one sender at a seat. Written only when the message is first held under this behaviour, so
  *  messages held before it, hold-mode messages and other held reasons stay as they were. */
 export const DRAFT_HELD_ELIGIBLE_TAG = "delivery:draft-eligible";
+/** A message kept for a standby seat's wake (standby-send.ts): typed once the seat runs, so it keeps its own outcome and is never
+ *  coalesced with the sender's other held messages. */
+export const STANDBY_WAKE_HELD_TAG = "standby-wake-held";
 /** A plain message held, with the input clear, because an earlier one from the same sender is still held for a draft at
  *  this seat: it's typed after that one, in order (DraftAwareDelivery). */
 export const DRAFT_HELD_BEHIND_EARLIER = "draft_held_behind_earlier";
@@ -720,14 +723,14 @@ export class OutboxHandler {
 
   /** The sender's held messages at this seat, oldest first. */
   private heldFrom(senderSession: string, nodeId: string): string[] {
-    // A draft-held message keeps its own outcome: it never takes another's place, and none takes its place. A handoff's notice that a scrub
+    // A draft-held message, and one kept for a standby seat's wake, keeps its own outcome: it never takes another's place, and none takes its place. A handoff's notice that a scrub
     // blanked is the same: the queue writes it again from its record, so no send folds it or is folded into it (#4419).
     return (this.db.prepare(`SELECT outbox_id FROM outbox_entries
       WHERE delivery_state='retained' AND sender_session=? AND json_extract(guard_binding,'$.nodeId')=?
-        AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value=?)
+        AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value IN (?,?))
         AND NOT (outbox_id LIKE 'wake-intent-claim-overridden-%' AND body='')
       ORDER BY ts_dispatched,rowid`)
-      .all(senderSession, nodeId, DRAFT_HELD_ELIGIBLE_TAG) as Array<{ outbox_id: string }>).map(row => row.outbox_id);
+      .all(senderSession, nodeId, DRAFT_HELD_ELIGIBLE_TAG, STANDBY_WAKE_HELD_TAG) as Array<{ outbox_id: string }>).map(row => row.outbox_id);
   }
 
   /** #2430: the held messages coalesced into this one, oldest first. */
