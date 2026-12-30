@@ -57,8 +57,9 @@ export function appAgentDepsOf(d: {
     ...(transport ? { reloadClaudePlugins: async (session: string) => {
       // Typed only into an input box read as empty (preserveInput): a person's unsent words, or anything else there, are left as they
       // are and the reload waits for the agent's next start. Typed onto them, it went out with them as one message and never ran.
-      const r = await transport.send(session, "/reload-plugins", { deliverNowOrNotAtAll: true, preserveInput: true, reason: "app skills" }) as { ok?: boolean; outcome?: string };
-      return r?.ok === true && (r.outcome === "delivered" || r.outcome === "rendered-unconfirmed");
+      const r = await transport.send(session, "/reload-plugins", { deliverNowOrNotAtAll: true, preserveInput: true, reason: "app skills" }) as { ok?: boolean; sent?: boolean; outcome?: string };
+      // Taken unless refused (a draft, a box it can't read) or held without a key: a typed command often comes back with no outcome.
+      return r?.ok === true && r.sent !== false && r.outcome !== "retained" && r.outcome !== "failed";
     } } : {}),
   };
 }
