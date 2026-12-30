@@ -1587,12 +1587,15 @@ resume it: queued work (a queue row) and a watchdog reminder. A plain `rig send`
 What still applies, as for idle reaping:
 - `policies.seat_scale.enabled` and `observe`, as above (observe only records that it would sleep);
 - `protected_rigs` (`coordination` is always protected);
-- the workspace check: if any of the rig's repositories or seat folders has uncommitted git changes, none of its seats
-  sleeps, on-demand ones included;
 - a person's stop stays a stop.
 
 Sleeping after work doesn't count toward `max_reaps_per_24h`, idle reaping's daily breaker, so it can happen many
 times a day.
+
+Idle reaping's workspace check (uncommitted changes in the rig's repositories) doesn't apply. A sleep after work deletes
+nothing, and the workspace survives it, so on-demand seats are never held awake by it or probed for it. If the seat
+reaper has stopped for good (its recorded end, see [seat-scaling.md](seat-scaling.md)), nothing sleeps until that's
+cleared, and `rig seat status` says so.
 
 Its rig doesn't need to be in `opt_in_rigs`, which governs idle reaping only.
 The flag comes from the seat's launch recipe, so set it before the seat is created, as with `cold_start`.
