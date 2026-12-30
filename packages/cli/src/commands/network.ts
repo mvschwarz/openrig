@@ -577,7 +577,12 @@ and a closed one is never reopened.
 A wake can mean an answer, failure or local cancellation. Local cancellation does
 not cancel the hub task. A disconnected or unreadable hub stays unknown and open.
 The continuation keeps the seat address recorded when you asked; a later rename
-does not move it. Existing delivery holds and seat activation rules still apply.
+does not move it. Carrying the binding to the seat a rename made (rig network
+connect <seat> --binding <id>) takes the task there. One still blocked while
+its request is unsettled keeps its id (continuationQitemId); any other is handed
+on, and a retry names the new task as continuationSuccessorQitemId. localState
+in JSON is the request's own state now. Existing delivery holds and seat
+activation rules still apply.
 
 Older requests have no automatic continuation. To wait deliberately on one:
   rig queue create --id <request-id>-wait --destination <your seat> --summary "Resume <request-id>" --body "Read its actual disposition, then resume the original purpose."
