@@ -18,6 +18,19 @@ describe("Compose replica readiness", () => {
   });
 
   it.each([
+    { Name: "owned-db-run-0123456789ab", Labels: "com.docker.compose.oneoff=True,com.docker.compose.service=db" },
+    { Name: "my-shell", Labels: "com.docker.compose.service=db,com.docker.compose.oneoff=True" },
+    { Name: "owned-db-run-0123456789ab" }, // a release without labels
+  ])("leaves out a one-off container of docker compose run: %o", async (oneOff) => {
+    const replica = { Service: "db", State: "running", Health: "healthy", Status: "Up", Name: "owned-db-1", Labels: "com.docker.compose.oneoff=False" };
+    const read = (rows: unknown[]) => new ComposeServicesAdapter(async () => rows.map((row) => JSON.stringify(row)).join("\n"))
+      .status({ composeFile: "/owned/compose.yaml", projectName: "owned" });
+    const run = { Service: "db", State: "running", Health: "unhealthy", Status: "Up", ...oneOff };
+    expect((await read([run, replica])).services).toEqual([{ name: "db", state: "running", health: "healthy", status: "Up" }]);
+    expect(await read([run])).toEqual({ ok: true, services: [] });
+  });
+
+  it.each([
     [["healthy", "healthy"], "healthy"],
     [["healthy", "unhealthy"], "unhealthy"],
     [["unhealthy", "healthy"], "unhealthy"],

@@ -21,6 +21,13 @@ export interface ComposeServiceStatus {
   health: string | null;
 }
 
+/** Whether a `docker compose ps` row is a container of `docker compose run`. Older Compose releases leave the labels out;
+ *  the name Compose gives such a container tells it there. */
+function isOneOff(row: Record<string, unknown>): boolean {
+  if (typeof row["Labels"] === "string") return row["Labels"].split(",").includes("com.docker.compose.oneoff=True");
+  return /[-_]run[-_][0-9a-f]{12}$/.test(String(row["Name"] ?? ""));
+}
+
 export interface ComposeStatusResult {
   ok: boolean;
   services: ComposeServiceStatus[];
@@ -169,7 +176,8 @@ export class ComposeServicesAdapter {
     }
   }
 
-  /** Include containers that exited before the first status check. */
+  /** Include containers that exited before the first status check. `--all` also lists the one-off containers of
+   *  `docker compose run`, which are no replicas of the service: those are left out. */
   async status(opts: {
     composeFile: string;
     projectName: string;
@@ -180,12 +188,12 @@ export class ComposeServicesAdapter {
     try {
       const output = await this.exec(cmd);
       const parseInput = this.extractComposePsPayload(output);
-      const services = this.parseComposePs(parseInput);
+      const rows = this.parseComposePs(parseInput);
       // `[]` is how array-format Compose releases report a project with no containers.
-      if (parseInput !== "" && services.length === 0 && !/^\[\s*\]$/.test(parseInput)) {
+      if (parseInput !== "" && rows.length === 0 && !/^\[\s*\]$/.test(parseInput)) {
         return { ok: false, services: [], error: "docker compose ps returned unparseable JSON output" };
       }
-      return { ok: true, services };
+      return { ok: true, services: rows.filter((row) => !isOneOff(row)).map((row) => this.mapServiceStatus(row)) };
     } catch (err) {
       return { ok: false, services: [], error: formatExecError(err) };
     }
@@ -362,26 +370,24 @@ export class ComposeServicesAdapter {
   }
 
   /** Parse docker compose ps --format json. Handles both one-object-per-line and JSON array formats. */
-  private parseComposePs(output: string): ComposeServiceStatus[] {
+  private parseComposePs(output: string): Array<Record<string, unknown>> {
     const trimmed = output.trim();
     if (!trimmed) return [];
 
     // Try JSON array first
     if (trimmed.startsWith("[")) {
       try {
-        const arr = JSON.parse(trimmed) as Array<Record<string, unknown>>;
-        return arr.map((obj) => this.mapServiceStatus(obj));
+        return JSON.parse(trimmed) as Array<Record<string, unknown>>;
       } catch { /* fall through to line-by-line */ }
     }
 
     // One JSON object per line
-    const results: ComposeServiceStatus[] = [];
+    const results: Array<Record<string, unknown>> = [];
     for (const line of trimmed.split("\n")) {
       const l = line.trim();
       if (!l || !l.startsWith("{")) continue;
       try {
-        const obj = JSON.parse(l) as Record<string, unknown>;
-        results.push(this.mapServiceStatus(obj));
+        results.push(JSON.parse(l) as Record<string, unknown>);
       } catch { /* skip malformed lines */ }
     }
     return results;
