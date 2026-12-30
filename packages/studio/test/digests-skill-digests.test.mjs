@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { draftTeam, studioLink, draftEdition, writeNext, finish, reminder, podSeats, podLabel, findStudio, coreStudioConfig, STUDIO_NOT_RUNNING, loadStudio, foldersOf, urlLink, changeLink, previousOf, registryOf } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs";
+import { podSeatsWithRetries, draftTeam, studioLink, draftEdition, writeNext, finish, reminder, podSeats, podLabel, findStudio, coreStudioConfig, STUDIO_NOT_RUNNING, loadStudio, foldersOf, urlLink, changeLink, previousOf, registryOf } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs";
 
 const STUDIO_DIR = process.env.OPENRIG_STUDIO_UI_DIR || fileURLToPath(new URL("..", import.meta.url));
 const studio = await loadStudio(STUDIO_DIR);
@@ -471,4 +471,22 @@ test("Needs you is read on the Studio's own local socket when its config names o
     const src = fs.readFileSync(new URL("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs", import.meta.url), "utf8");
     assert.match(src, /readNeeds\(press, \{ port: cfg\.port, \.\.\.\(cfg\.localSocket \? \{ socket: cfg\.localSocket \} : \{\}\) \}\)/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+// At the 05:00 reminder every team drafts at once, and a seat read that times out works a minute or two later: the read is tried
+// again after short, jittered waits, and only the last failure is given up on.
+test("the team's seat read is tried again after a jittered wait, and the last failure still comes through", async () => {
+  const waits = [];
+  let calls = 0;
+  const flaky = () => { calls++; if (calls < 3) throw new Error("rig ps timed out"); return { pod: "crew", seats: ["crew-lead@x"] }; };
+  assert.deepEqual(await podSeatsWithRetries(flaky, { delaysMs: [100, 200], sleep: async (ms) => { waits.push(ms); }, random: () => 0.5 }), { pod: "crew", seats: ["crew-lead@x"] });
+  assert.deepEqual(waits, [100, 200]);
+  const always = () => { throw new Error("rig ps timed out"); };
+  calls = 0;
+  await assert.rejects(podSeatsWithRetries(() => { calls++; return always(); }, { delaysMs: [1, 1], sleep: async () => {}, random: () => 0 }), /timed out/);
+  assert.equal(calls, 3);
+  // The jitter keeps each wait within 75-125% of its delay.
+  const one = [];
+  await podSeatsWithRetries((() => { let n = 0; return () => { if (n++ === 0) throw new Error("x"); return 1; }; })(), { delaysMs: [1000], sleep: async (ms) => { one.push(ms); }, random: () => 0.999 });
+  assert.ok(one[0] >= 750 && one[0] <= 1250, String(one[0]));
 });

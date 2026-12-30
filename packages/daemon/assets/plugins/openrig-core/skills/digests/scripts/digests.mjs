@@ -200,6 +200,22 @@ export function podSeats(run, pod, rig = null) {
   return { pod: want, seats: got.seats, me: me?.identity?.sessionName ?? null, rigId: got.rigId, ...(me?.identity?.rigName ? { myRig: me.identity.rigName } : {}) };
 }
 
+/** The team's seats, read again after a short, jittered wait when a read fails: at the 05:00 reminder every team drafts at once, and a
+ *  seat read that times out then works a minute or two later. The last failure is thrown as before, so the caller still says it
+ *  couldn't read. `delaysMs` is the wait before each retry (3 tries in all by default, about 90 s at most); `sleep` and `random` are
+ *  the test's. */
+export async function podSeatsWithRetries(read, { delaysMs = [20_000, 45_000], sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+  random = Math.random } = {}) {
+  for (let attempt = 0; ; attempt++) {
+    try { return read(); }
+    catch (e) {
+      if (attempt >= delaysMs.length) throw e;
+      // Jitter: each team waits its own share of the delay (75-125%), so a busy morning's retries don't all land together.
+      await sleep(Math.round(delaysMs[attempt] * (0.75 + random() * 0.5)));
+    }
+  }
+}
+
 /** Every pod of a rig with its seats (in `rig ps` order) and its rig id: Map pod -> { seats, rigId }. The rig: `rig` by name (another rig
  *  on this machine, or one on another machine when run carries --host), else the writer's own. */
 export function podsOf(run, rig = null) {
@@ -1014,7 +1030,9 @@ async function main(argv) {
       const run = runOn(rigRun, host);
       // The team's seats out of reach (its machine, or Core, slow to answer): said plainly, and a temporary failure, so its reminder's
       // writer runs it again shortly, never a stack trace.
-      let p; try { p = podSeats(run, flags.pod, rig); }
+      // DIGESTS_SEAT_RETRY_DELAYS_MS (comma-separated waits) replaces the default backoff: 0,0 in tests, longer on a slow machine.
+      const delaysMs = process.env.DIGESTS_SEAT_RETRY_DELAYS_MS?.split(",").map(Number).filter((n) => Number.isFinite(n) && n >= 0);
+      let p; try { p = await podSeatsWithRetries(() => podSeats(run, flags.pod, rig), delaysMs?.length ? { delaysMs } : {}); }
       catch { console.error(`digests: couldn't read the seats of ${flags.pod ?? "this team"}${rig ? ` in ${rig}` : ""}${host ? ` on ${host}` : ""} just now. Run it again in a minute.`); process.exit(75); }
       if (!p.seats.length) { console.error(`digests: no seats found in pod ${p.pod}${rig ? ` of rig ${rig}` : ""}${host ? ` on ${host}` : ""}`); process.exit(1); }
       // Another rig's team; --rig naming the writer's own rig on this machine is its own team, with its one id and window.

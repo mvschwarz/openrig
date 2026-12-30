@@ -540,11 +540,13 @@ test("a team whose seats can't be read just now is said plainly, as a try-again 
   const dir = tmp(t), fx = { whoami: { identity: { rigName: "press", sessionName: "writer@press" } }, nodes: NODES, jobs: [] };
   const rig = rigOnDisk(dir, fx), cfg = path.join(dir, "studio.json");
   fs.writeFileSync(cfg, JSON.stringify({ roots: { work: dir }, dataDir: path.join(dir, "data") }));
-  // The fake rig refuses ps with --host: as the relay running out of time would.
-  const env = { ...rig.env, TEST_RIG_FAIL_PS: "1" };
+  // The fake rig refuses ps with --host: as the relay running out of time would. The read is tried three times (no wait here)
+  // before the try-again exit.
+  const env = { ...rig.env, TEST_RIG_FAIL_PS: "1", DIGESTS_SEAT_RETRY_DELAYS_MS: "0,0" };
   fs.writeFileSync(rig.env.RIG_BIN, fs.readFileSync(rig.env.RIG_BIN, "utf8").replace('else if (a[0] === "ps") out', 'else if (a[0] === "ps" && process.env.TEST_RIG_FAIL_PS) { process.stderr.write("timed out"); process.exit(1); }\nelse if (a[0] === "ps") out'));
   await assert.rejects(run$(process.execPath, [script, "draft", "post", "--host", "vm1", "--rig", "far", "--pod", "crew", "--studio", STUDIO_DIR, "--config", cfg, "--press-folder", path.join(dir, "press"), "--out", path.join(dir, "d.json")], { env }),
     (e) => e.code === 75 && /couldn't read the seats of crew in far on vm1 just now\. Run it again in a minute\./.test(String(e.stderr)) && !/\n\s+at /.test(String(e.stderr)));
+  assert.equal(rig.calls().filter((c) => c.startsWith("ps ")).length, 3, "the seat read was tried three times");
 });
 
 // The front page runs as the kernel's Advisor; a team in another rig (starter's dev), set up by its own lead with a plain
