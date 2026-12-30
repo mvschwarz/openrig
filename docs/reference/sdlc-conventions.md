@@ -120,19 +120,20 @@ Each slice directory carries:
 - **`SPEC.md`** — the one authored node file. Its frontmatter carries
   `intent:` and may carry `depends_on:` as a list of sibling work-node IDs;
   `depends_on` orders siblings and is never followed by the path-only context
-  trace. The body opens with the three convention sections, in this order and
-  with these exact headings:
+  trace. The body opens with `## Intent`, then the three sections Studio's
+  Work reads (the plan and proof shape, below):
   - **`## Intent`** — the recorded intent, verbatim. The UI projects this
     text as the INTENT section.
-  - **`## Mini-requirements`** — the concise, one-glance requirement tier
-    (numbered list). This is the human operator's first structured catchpoint;
-    approval starts here.
-  - **`## Proof contract`** — a checkbox list of promised deliverables (see
-    B1). The UI's DELIVERED section pairs each item with its proof.
-  - Since 2026-11-15 the scope audit also accepts, in place of those two lists,
-    a single `## Requirements` list of bullets that start `R<n>.` and carry
-    their proof after `Observable:`; the scaffold and `rig proof` still use the
-    two lists.
+  - **`## Requirements`** — one bullet per promise, numbered and carrying its
+    check: `- R1. <the promise>. Observable: <what someone could see or run>.`
+    This is the human operator's first structured catchpoint; approval starts
+    here, and each R pairs with its `## R<n>` section in PROOF.md.
+  - **`## Out of scope`** — what the slice deliberately doesn't do.
+  - **`## Plan basis`** — `- Record: <where the plan comes from>` and
+    `- Applies to: <what of it this slice covers>`.
+  - An older slice's `## Mini-requirements` (a numbered list) and
+    `## Proof contract` (a checkbox list, B1) still read in the scope audit,
+    `rig proof` and the review composer; new slices use the R list.
 - **`PROGRESS.md`** — the slice's current delivery state and retained outcome
   log. Record material changes with links to proof; historical checkboxes are
   testimony, not current acceptance authority. For a selected proof policy,
@@ -212,6 +213,80 @@ status checklists. An artifact can identify non-code work without a fabricated
 commit. Evidence capture (`proof add`), policy acceptance, higher outcome
 judgment and publication are distinct. This optional component does not select
 Part B or add a mandatory review gate.
+
+For an artifact subject, `rig proof judge --subject artifact:artifacts/page.html`
+captures a SHA-256 of that whole file under the selected project root. Absolute
+paths inside that root also work. The receipt's optional `subjectHash` records
+the project-relative file and digest; callers do not supply it. Every
+new capture leaves an explicit or inherited subject pathname with a literal `..`
+segment unhashed. Evidence keeps its normal relative-path resolution; a stored
+subject ref inferred from evidence uses that evidence's canonical pathname.
+When a correction supplies no subject and the preceding receipt has no subject
+hash, it also records no hash; an explicit subject can establish a new baseline.
+Every proof read recomputes `subjectCoverage` for the item's and each judge's latest
+receipt: `covered`, `changed`, `missing`, `unknown` (unreadable or recorded for a different scope), or `not-recorded`
+(no baseline, including older receipts and non-file subjects). A subject outside
+the project is not read. Failure to hash a subject never prevents recording a
+verdict. Coverage is advisory and preserves the original verdict and readiness
+rules. Whole-file evidence and subject hashes use bounded chunks; addressed
+Markdown evidence still binds only its selected section, while its subject hash
+describes the whole file.
+A receipt recorded for a different scope reports unknown for both item and judge
+coverage before its subject is read, including when no hash was recorded. Same-scope
+item or policy changes retain their existing file coverage.
+The same whole-file coverage applies when that subject was inferred from a
+section reference: edits elsewhere in the file keep the section's acceptance
+but change coverage and its readiness revision. Without a recorded subject
+hash on a same-scope receipt, the earlier readiness revision basis stays unchanged.
+
+A workflow step can opt into this advisory read beside its acceptance fields:
+
+```yaml
+acceptance:
+  candidate: page-v1
+  verdicts: [CLEAR]
+  evidence_ref: proof/review.md
+  proof_subject:
+    ref: ../artifacts/page.html
+    scope: ../missions/release/slices/01-build
+```
+
+Both paths are relative to the file that authors the step: the standalone
+workflow file, `project.yaml` for a project profile, `mission.yaml` for mission
+steps (extend, override or legacy), or `slice.yaml` for slice execution steps.
+Compilation resolves each step's paths at that boundary; inherited profile
+steps retain their project base when a mission extends them.
+All authored acceptance contracts share the required candidate, verdicts and
+evidence_ref check. The same check validates `proof_subject` when declared.
+Slice contracts without `proof_subject` keep extra keys allowed; standalone,
+project-profile, mission workflow and opted-in slice contracts reject them.
+
+The instance's `scope.stepSlices` selects the slice under its recorded mission
+source first; `proof_subject.scope` is only a fallback for steps without that
+binding, including ordinary workflows. The subject must resolve within that
+slice's owning project. A non-slice directory, missing readable proof contract,
+unresolved ref, missing scope binding, unreadable ledger or invalid slice read
+reports `unknown`, never a positive result or an assertion that no judgments exist.
+A bound member's real directory and `slice.yaml` must still match their recorded
+paths; a missing or linked manifest, or a changed location, reports unknown even
+when it remains within the mission.
+A bound member whose parent is not `slices` can be read with judgments it already
+holds, but `rig proof judge` cannot record a new one there (`slice_required`).
+
+The existing workflow projection response and frontier inspection add
+`proofSubject` only for an opted-in step. The read reuses that slice's readiness:
+it shows the newest current item judgment naming the file, its original verdict,
+item readiness and current file coverage separately. It does not use a superseded
+item receipt or scan other slice ledgers. A readable file without a current
+matching judgment is `not-recorded`; an older matching receipt without a hash
+also reports `not-recorded`. A previously hashed file that is deleted reports
+`missing`. Inspection and replay refresh the view without recording a decision.
+This is the selected latest judgment's coverage, not an aggregate of all judges'
+coverage when `everyJudge` is enabled.
+Coverage never holds advancement or changes a verdict. Existing acceptance
+candidate/verdict/evidence checks remain in force, and steps without the opt-in
+keep their existing behavior. No maker exclusion or reviewer-independence rule
+is enforced by this read.
 
 A judgment binds the slice's path, the item's text and the policy. A policy edit
 that keeps the judging actor listed and `everyJudge` unchanged, such as adding a
@@ -440,7 +515,60 @@ intent → mini-requirements + proof contract → (UI slices: mockups)
       → proof-lock (rig scope slice approve --scope delivery)
 ```
 
-## B1. The proof contract format
+## B0. Requirements and PROOF.md (the shape Studio reads)
+
+SPEC.md's `## Requirements` is the plan's list of promises; PROOF.md answers
+each one under its own heading. Studio's Work counts "N of M proven" from
+these. It doesn't count the older lists: an older numbered list shows as
+written, under "Requirements aren't numbered yet".
+
+```markdown
+## Requirements
+
+- R1. A new visitor can book a class. Observable: booking the 9:00 class shows it under My bookings.
+- R2. A booking can be cancelled up to an hour before. Observable: cancelling frees the place for the next visitor.
+```
+
+```markdown
+## R1
+Verdict: Proven
+Evidence:
+- proof/booking-confirmed.png
+How: A new visitor booked the 9:00 class and saw it under My bookings; checked on a phone-width window only.
+
+## R2
+Verdict: Changed
+Change:
+  kind: what
+  was: A booking can be cancelled up to an hour before.
+  to: A booking can be cancelled up to two hours before.
+  why: The studio needs the time to offer the place.
+  agreed: decision-20270115-1000-cancel-window
+Now: Not yet
+Evidence:
+How: Not tested yet.
+
+## Result
+
+Visitors can book classes; cancelling is next.
+```
+
+- Headings are exactly `## R<n>`, nothing after the number. `Verdict:` is
+  `Proven`, `Not yet`, `Changed` or `Dropped`.
+- An R keeps its number when its wording changes: `Verdict: Changed` with a
+  `Change:` block (`kind: what` needs `agreed:`; `kind: how`, an
+  implementation choice, needs only `why:`) and `Now: Proven | Not yet`. The
+  new wording goes into SPEC.md's R as well.
+- A dropped R is `Verdict: Dropped` with a `Change:` block holding `why:` and
+  `agreed:`; outside the block they aren't read, and Work shows the R as Not
+  known.
+- `Evidence:` lines are relative paths under `proof/`, URLs or work items.
+  `rig proof add <slice> … --evidences R1` records an artifact against an R.
+- A new slice's scaffold writes these sections with their guidance and an
+  example R1 inside comments, which neither the audit nor Studio reads: Work
+  shows a plan not yet written, with no sample words.
+
+## B1. The older proof contract format
 
 `## Proof contract` is a markdown checkbox list; each item is one promised
 deliverable, written as an observable outcome:

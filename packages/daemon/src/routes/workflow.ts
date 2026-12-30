@@ -28,6 +28,7 @@ import { requireSenderIdentity } from "./require-sender-identity.js";
  *   POST /api/workflow/instantiate      create instance + entry qitem
  *   POST /api/workflow/project          close packet + project next (transactional-scribe)
  *   GET  /api/workflow/list             list instances by status
+ *                                       (?finished=counts: { counts, instances }, finished ones only counted)
  *   GET  /api/workflow/sse              SSE stream of workflow.* events
  *   GET  /api/workflow/watch            alias of /sse
  *   GET  /api/workflow/:instance_id     show one instance
@@ -351,6 +352,8 @@ export function workflowRoutes(): Hono {
     if (tags?.some((tag) => !tag.trim())) return c.json({ error: "filter_invalid", message: "tag must not be empty" }, 400);
     if (tags?.length) filters.tags = tags;
     if (rawLimit !== undefined) filters.limit = Number(rawLimit);
+    // #5295: opt-in, for a reader that needs only how many instances finished. Without it the full array is unchanged.
+    if (c.req.query("finished") === "counts") return c.json(getRuntime(c).listUnfinishedWithCounts({ ...filters, status: parsedStatus }));
     return c.json(getRuntime(c).listInstancesWithDeadline(parsedStatus, Object.keys(filters).length ? filters : undefined));
   });
 

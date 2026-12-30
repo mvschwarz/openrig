@@ -301,6 +301,24 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
     expect((request?.body as { specYaml: string }).specYaml).toContain("Prepare continuity now");
   });
 
+  it.each([
+    ["4.1", 4_100_000],
+    ["8.2", 8_200_000],
+    ["16.4", 16_400_000],
+    ["2.05", 2_050_000],
+    ["0.000001", 1],
+    ["4.100000000", 4_100_000],
+    ["9007199253.740999", 9_007_199_253_740_999],
+  ])("registers --threshold-mb %s as exactly %i bytes", async (mb, bytes) => {
+    const { deps, calls } = makeDeps();
+    const program = createProgram({ watchdogDeps: deps });
+    program.exitOverride();
+    await program.parseAsync(["node", "rig", "watchdog", "register", "--policy", "context-usage-threshold", "--target-session", "alice@rig",
+      "--threshold-mb", mb, "--interval-seconds", "60", "--registered-by", "ops@kernel", "--json"]);
+    const request = calls.find((call) => call.path === "/api/watchdog/register");
+    expect(request?.body).toMatchObject({ policy: "context-usage-threshold", thresholdBytes: bytes });
+  });
+
   it("registers token and percent context thresholds without a spec or transcript", async () => {
     const { deps, calls } = makeDeps();
     const program = createProgram({ watchdogDeps: deps });
@@ -426,6 +444,10 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
     [["--threshold-compactions", "abc"]],
     [["--threshold-floor-tokens", "-5"]],
     [["--threshold-floor-tokens", String(2 ** 60)]],
+    [["--threshold-mb", "4.1000001"]],
+    [["--threshold-mb", "0.0000001"]],
+    [["--threshold-mb", "4.10000000000000001"]],
+    [["--threshold-mb", "abc"]],
   ])("rejects %j before calling the daemon", async (flags) => {
     const { deps, calls } = makeDeps();
     const program = createProgram({ watchdogDeps: deps });
@@ -490,18 +512,20 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
   it("list filters an older daemon's complete array the same way", async () => {
     const base = { policy: "periodic-reminder", specYaml: "policy: periodic-reminder\nmessage: m", intervalSeconds: 60 };
     const jobs = [
+      { ...base, jobId: "other-policy", policy: "artifact-pool-ready", targetSession: "worker@rig", state: "stopped" },
       { ...base, jobId: "a", targetSession: "worker@rig", state: "stopped" },
       { ...base, jobId: "b", targetSession: "other@rig", state: "stopped" },
       { ...base, jobId: "c", targetSession: "worker@rig", state: "active" },
     ];
     const { deps } = makeDeps({
       // A daemon from before filtering ignores the query and sends the complete array.
-      routes: { "GET /api/watchdog/list?state=stopped&target=worker%40rig": { status: 200, data: jobs } },
+      routes: { "GET /api/watchdog/list?state=stopped&target=worker%40rig&policy=periodic-reminder": { status: 200, data: jobs } },
     });
     const program = createProgram({ watchdogDeps: deps });
     program.exitOverride();
-    await program.parseAsync(["node", "rig", "watchdog", "list", "--state", "stopped", "--target", "worker@rig", "--full", "--json"]);
-    expect(JSON.parse(logs.at(-1)!)).toEqual([jobs[0]]);
+    await program.parseAsync(["node", "rig", "watchdog", "list", "--state", "stopped", "--target", "worker@rig",
+      "--policy", "periodic-reminder", "--full", "--json"]);
+    expect(JSON.parse(logs.at(-1)!)).toEqual([jobs[1]]);
   });
 
   it("list --state with a misspelt state gives the daemon's own answer without asking, so an older daemon can't show an empty list", async () => {
@@ -579,6 +603,38 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
     expect(result[0]).not.toHaveProperty("specYaml");
     expect(result.some((job) => job.jobId === "stopped-job")).toBe(false);
     expect(errors.at(-1)).toMatch(/Showing 100 of 101.*--all --full/);
+  });
+
+  it.each([
+    { flags: [], count: 101 },
+    { flags: ["--full", "--limit", "1"], count: 1 },
+  ])("list --policy returns $count matches from a daemon page with flags $flags", async ({ flags, count }) => {
+    const jobs = Array.from({ length: 101 }, (_, index) => ({
+      jobId: `job-${index}`,
+      policy: "periodic-reminder",
+      state: "active",
+      specYaml: "policy: periodic-reminder\nmessage: ping",
+      actionable: index === 100,
+    }));
+    const path = "/api/watchdog/list?state=active&policy=periodic-reminder";
+    const { deps, calls } = makeDeps({
+      routes: { [`GET ${path}`]: { status: 200, data: { jobs, nextAfter: null } } },
+    });
+    const program = createProgram({ watchdogDeps: deps });
+    program.exitOverride();
+    await program.parseAsync(["node", "rig", "watchdog", "list", "--policy", "periodic-reminder", "--json", ...flags]);
+
+    expect(calls.map((c) => c.path)).toEqual([path]);
+    const result = JSON.parse(logs.at(-1)!);
+    expect(result).toHaveLength(count);
+    if (flags.includes("--full")) {
+      expect(result).toEqual([jobs[100]]);
+      expect(errors.at(-1)).toMatch(/Showing 1 of 101/);
+    } else {
+      expect(result.map((job: { jobId: string }) => job.jobId)).toEqual(jobs.map((job) => job.jobId));
+      expect(result[0]).not.toHaveProperty("specYaml");
+      expect(errors).toEqual([]);
+    }
   });
 
   it("list keeps a job's invalid spec in the compact output, and adds nothing to the others", async () => {

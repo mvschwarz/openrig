@@ -18,6 +18,8 @@ test("the words", () => {
   assert.equal(LWORDS.talkTo("workshop-lead", "General team"), "Talk to workshop-lead, your General team's lead →");
   assert.equal(LWORDS.talkTo("dev-build", "starter", true), "Talk to dev-build, the starter rig's lead →", "a local rig by the product's word");
   assert.equal(LWORDS.talkTo("lead", "Marketing"), "Talk to lead, your Marketing team's lead →", "a Hosted team named without 'team'");
+  assert.equal(LWORDS.talkTo("lead", "Your Design team"), "Talk to lead, your Design team's lead →", "a team named with its own Your: one 'your'");
+  assert.equal(LWORDS.talkTo("lead", "Your Marketing"), "Talk to lead, your Marketing team's lead →");
   assert.equal(LWORDS.addFirstTeam, "Add a team to get started →");
   assert.equal(LWORDS.talkTo("Advisor", "kernel", true), "Talk to Advisor →");
 });
@@ -57,19 +59,29 @@ test("Pinned shows what the person pinned, kernel or not; a kernel agent that ne
   assert.match(h, /data-kernel-team="2"/, "the rest of the kernel keeps its group");
 });
 
-test("the first action: this machine's lead, or the most recently active team's lead; with no lead, add a team", () => {
+test("the first action: this machine's lead; with no lead, add a team", () => {
   const m = buildModel({ hereName: "VPS (Preview)", agents: ROSTER });
-  assert.deepEqual(firstAction(m, "dev-build@starter"), { kind: "talk", id: "dev-build@starter", name: "dev-build", team: "starter", rig: true });
+  assert.deepEqual(firstAction(m, "dev-build@starter"), { kind: "talk", id: "dev-build@starter", name: "dev-build", team: "Starter team", rig: true });
   assert.deepEqual(firstAction(m, null), { kind: "add" });
+  // The kernel's lead by its identity (its seat's rig), whatever its location is called and whether or not the row carries its rig.
+  for (const where of ["Your Advisor and Operator", "Kernel (Manager)"]) for (const [seat, shown] of [["advisor-lead@kernel", "Advisor"], ["operator-agent@kernel", "Operator"]]) {
+    const fa = firstAction({ locations: [{ key: "here", name: where, team: where, rows: [{ id: seat, name: shown, rig: "", last: ago(1) }] }] }, seat);
+    assert.equal(LWORDS.talkTo(fa.name, fa.team, fa.rig), `Talk to ${shown} →`, `${where}: ${seat}`);
+  }
+  // A lead that isn't the kernel's, on a row with no rig: its team's name as before, never "the <rig> rig's lead" from its id.
+  const team = firstAction({ locations: [{ key: "h:w1", name: "General team", team: "General team", rows: [{ id: "lead@workshop", name: "lead", rig: "", last: ago(1) }] }] }, "lead@workshop");
+  assert.deepEqual(team, { kind: "talk", id: "lead@workshop", name: "lead", team: "General team", rig: false });
+  assert.equal(LWORDS.talkTo(team.name, team.team, team.rig), "Talk to lead, your General team's lead →");
+  const yours = firstAction({ locations: [{ key: "h:w2", name: "Your Design team", rows: [{ id: "lead@design", name: "lead", last: ago(1) }] }] }, "lead@design");
+  assert.equal(LWORDS.talkTo(yours.name, yours.team, yours.rig), "Talk to lead, your Design team's lead →", "one 'your'");
   assert.deepEqual(firstAction(m, "advisor-lead@kernel").kind, "talk", "the lead Core names, whatever its rig");
-  // A Hosted machine's lead (its hub seat is ws-<id>-lead) beside this machine's: the one with the newer activity wins.
+  // A network agent is never the first action, even a more recently active one: its address (pod-seat@rig@location) doesn't say whether
+  // it's a team's lead. (A Hosted machine's lead was known by its old network seat, ws-<id>-lead, which the network no longer has.)
   const model = { locations: [
     { key: "here", name: "VPS (Preview)", rows: [{ id: "dev-build@starter", name: "dev-build", rig: "starter", last: ago(120) }] },
     { key: "h:w1", name: "General team", rows: [{ id: "net:a1", name: "workshop-lead", net: true, hostedLead: true, last: ago(5) }] }] };
-  assert.deepEqual(firstAction(model, "dev-build@starter"), { kind: "talk", id: "net:a1", name: "workshop-lead", team: "General team", rig: false });
-  model.locations[0].rows[0].last = ago(1);
-  assert.equal(firstAction(model, "dev-build@starter").id, "dev-build@starter");
-  // A network agent that isn't a Hosted lead is never named, even with this machine's lead id.
+  assert.deepEqual(firstAction(model, "dev-build@starter"), { kind: "talk", id: "dev-build@starter", name: "dev-build", team: "Starter team", rig: true });
+  // A network agent is never named, even with this machine's lead id.
   assert.deepEqual(firstAction({ locations: [{ key: "internet", name: "Other agents", rows: [{ id: "net:x", name: "ana-chatgpt", net: true, last: ago(1) }] }] }, "net:x"), { kind: "add" });
 });
 

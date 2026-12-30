@@ -11,14 +11,17 @@ import { fakeEl } from './browser/tpl-string.mjs';
 
 const dirs = []; test.afterEach(() => { _closeStores(); _resetAgents(); _resetNeedsCache(); for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true }); });
 
+// The fixtures' times, relative to the clock: History only lists answers from the last days, so a fixed date ages out of the window
+// (12-08's fixtures did on 12-22). `at` keeps each fixture's order and spacing, with 2026-12-08T03:15Z read as two hours ago.
+const AGO = Date.now() - 2 * 3_600_000, at = (/** @type {string} */ s) => new Date(AGO + Date.parse(s) - Date.parse('2026-12-08T03:15:00.000Z')).toISOString();
 const CONV = 'conversation-0123456789ab@kernel', SEAT = 'dev-build@starter', REVIEW = 'dev-review@starter';
-const Q = 'qitem-20261208031500-c0a1b2c3', P = 'qitem-20261208031600-d4e5f6a7', AT = '2026-12-08T03:15:00.000Z';
+const Q = 'qitem-20261208031500-c0a1b2c3', P = 'qitem-20261208031600-d4e5f6a7', AT = at('2026-12-08T03:15:00.000Z');
 const OPTIONS = [{ id: 'q1', question: 'Push to main now?', options: [{ id: 'yes', label: 'Yes, push it' }, { id: 'no', label: 'Not yet' }] }];
 // The rows as GET /api/queue/<id> gives them: a question from the seat to the person's conversation, and a seat's permission prompt there.
 const question = (over = {}) => ({ qitemId: Q, sourceSession: SEAT, destinationSession: CONV, humanIntent: 'decision', state: 'pending', summary: 'May the team push to main?',
   body: 'The tests pass on the branch. May the team push to main?', tags: [], tsCreated: AT, tsUpdated: AT, decisionRevision: 'rev-q1', priority: 'routine', ...over });
 const prompt = (over = {}) => ({ qitemId: P, sourceSession: REVIEW, destinationSession: CONV, humanIntent: 'decision', state: 'pending', summary: `Permission: ${REVIEW} asks to Bash: npm test`,
-  body: 'npm test', tags: ['runner-permission', 'permission-asked-by:return-route'], tsCreated: '2026-12-08T03:16:00.000Z', tsUpdated: '2026-12-08T03:16:00.000Z', decisionRevision: 'rev-p1',
+  body: 'npm test', tags: ['runner-permission', 'permission-asked-by:return-route'], tsCreated: at('2026-12-08T03:16:00.000Z'), tsUpdated: at('2026-12-08T03:16:00.000Z'), decisionRevision: 'rev-p1',
   humanQuestions: [{ id: 'permission', question: `Allow ${REVIEW} to Bash: npm test?`, options: [{ id: 'allow', label: 'Allow once' }, { id: 'deny', label: 'Deny' }] }], humanAnswers: {}, ...over });
 // Core's attention item for each (routes/attention.ts): recipient null, askedIn, asker, and answer only on a question.
 // nativeAnswer: a Core that answers a seat's permission prompt from the card: its item carries answer like a question's.
@@ -44,7 +47,7 @@ function daemon(rows, { post = async () => ({ status: 200, body: { verb: 'answer
       const detailRow = wanted ? rows.find((r) => `queue:${r.qitemId}` === wanted) : null;
       const answered = coreHistory && u.searchParams.get('answered') === 'conversation'
         ? rows.filter((r) => !open(r) && r.answered).sort((a, b) => b.answered.at.localeCompare(a.answered.at)).slice(0, 200) : [];
-      return { status: 200, body: { scope: 'instance', readAt: '2026-12-08T03:20:00Z', perspective: { basis: u.searchParams.get('view') ? 'chosen-here' : 'all', viewing, actingAs: { person: 'maya@external' } }, items: [...rows.filter(open), ...answered].map((r) => itemOf(r, viewing, actorAs, nativeAnswer)),
+      return { status: 200, body: { scope: 'instance', readAt: at('2026-12-08T03:20:00Z'), perspective: { basis: u.searchParams.get('view') ? 'chosen-here' : 'all', viewing, actingAs: { person: 'maya@external' } }, items: [...rows.filter(open), ...answered].map((r) => itemOf(r, viewing, actorAs, nativeAnswer)),
         sources: [{ source: 'queue', state: 'available' }], detail: detailRow ? { item: itemOf(detailRow, viewing, actorAs, nativeAnswer), lines: [`To: ${CONV}`], files: [] } : null, detailError: null } };
     }
     if (u.pathname === '/api/queue/list') { const dd = u.searchParams.get('destinationSession'), st = u.searchParams.get('state'), src = u.searchParams.get('sourceSession');
@@ -143,7 +146,7 @@ test('a question in parts: one call per part in order, "recorded" then settled; 
       return { status: 200, body: { verb: 'answer', answer: { outcome: 'recorded', unanswered: two.filter((q) => !answers[q.id]).map((q) => q.question) } } };
     }
     const words = two.map((q) => `${q.question}: ${q.options.find((o) => o.id === answers[q.id]).label}`).join('\n');
-    rows[0] = { ...r, humanAnswers: answers, state: 'done', resolution: words, answered: { place: 'studio', by: b.actorSession, at: '2026-12-08T03:19:00.000Z', words } };
+    rows[0] = { ...r, humanAnswers: answers, state: 'done', resolution: words, answered: { place: 'studio', by: b.actorSession, at: at('2026-12-08T03:19:00.000Z'), words } };
     return { status: 200, body: { verb: 'answer', answer: { outcome: 'answered', message: 'Answer sent to dev-build@starter.' }, createdQitemId: null, closedQitem: { resolution: words } } };
   };
   const rows = [question({ humanQuestions: two, humanAnswers: {} })];
@@ -172,7 +175,7 @@ test('a permission prompt sent to the conversation: its question, Answer in its 
   const d = daemon([prompt()]), cfg = cfgOf();
   // The prompt condition for the same agent at the same prompt (recovery.mjs's card): the conversation's item is its one card.
   const cond = { id: `recovery:prompt:here:${REVIEW}`, recovery: true, layer: 'current', kind: 'prompt', where: 'Bench', agents: ['dev-review'], agent: REVIEW, askKey: REVIEW,
-    last: '2026-12-08T03:15:59.000Z', at: '2026-12-08T03:16:00.000Z', title: 'dev-review is waiting at a prompt in its terminal', action: { label: 'Answer in its terminal →', href: `/agents/${encodeURIComponent(REVIEW)}?tab=term`, external: false }, note: '' };
+    last: at('2026-12-08T03:15:59.000Z'), at: at('2026-12-08T03:16:00.000Z'), title: 'dev-review is waiting at a prompt in its terminal', action: { label: 'Answer in its terminal →', href: `/agents/${encodeURIComponent(REVIEW)}?tab=term`, external: false }, note: '' };
   const recovery = async () => ({ current: [cond], cleared: [] });
   const r = await call('items', d, cfg, { recovery });
   assert.deepEqual(r.body.items.map((i) => (i.recovery ? 'condition' : 'ask')), ['ask'], 'one card, never doubled');
@@ -200,17 +203,17 @@ test('a permission prompt sent to the conversation: its question, Answer in its 
 
 test('a second answer (Core 409 qitem_already_terminal, answered in the conversation meanwhile): "Already answered in …", with the words, nothing sent', async () => {
   const there = 'Not yet: wait for the security review';
-  const conflict = { status: 409, body: { error: 'qitem_already_terminal', message: `Already answered in your conversation with ${SEAT} · 2026-12-08T03:18:00.000Z: "${there}". Nothing was recorded or sent.`,
-    qitemId: Q, answeredIn: 'conversation', answeredBy: CONV, answeredAt: '2026-12-08T03:18:00.000Z', words: there } };
+  const conflict = { status: 409, body: { error: 'qitem_already_terminal', message: `Already answered in your conversation with ${SEAT} · ${at('2026-12-08T03:18:00.000Z')}: "${there}". Nothing was recorded or sent.`,
+    qitemId: Q, answeredIn: 'conversation', answeredBy: CONV, answeredAt: at('2026-12-08T03:18:00.000Z'), words: there } };
   const rows = [question()];
-  const d = daemon(rows, { post: async () => { rows[0] = question({ state: 'done', resolution: there, tsUpdated: '2026-12-08T03:18:00.000Z' }); return conflict; } }), cfg = cfgOf();
+  const d = daemon(rows, { post: async () => { rows[0] = question({ state: 'done', resolution: there, tsUpdated: at('2026-12-08T03:18:00.000Z') }); return conflict; } }), cfg = cfgOf();
   const r = await answer(d, cfg, { text: 'Yes' });
   assert.equal(r.code, 409); assert.equal(r.body.ok, false); assert.equal(r.body.outcome, 'changed');
-  assert.deepEqual(r.body.already, { place: 'conversation', at: '2026-12-08T03:18:00.000Z', words: there, by: null });
+  assert.deepEqual(r.body.already, { place: 'conversation', at: at('2026-12-08T03:18:00.000Z'), words: there, by: null });
   assert.doesNotMatch(JSON.stringify(r.body), /conversation-0123456789ab/, "never the conversation's address, even as who answered");
   // Answered there before this send: Studio finds it closed and says the same from Core's own item, without posting.
-  const rows2 = [question({ state: 'done', resolution: there, tsUpdated: '2026-12-08T03:18:00.000Z', answers: [{ by: CONV, text: there, at: '2026-12-08T03:18:00.000Z' }],
-    answered: { place: 'conversation', by: CONV, at: '2026-12-08T03:18:00.000Z', words: there } })];
+  const rows2 = [question({ state: 'done', resolution: there, tsUpdated: at('2026-12-08T03:18:00.000Z'), answers: [{ by: CONV, text: there, at: at('2026-12-08T03:18:00.000Z') }],
+    answered: { place: 'conversation', by: CONV, at: at('2026-12-08T03:18:00.000Z'), words: there } })];
   const d2 = daemon(rows2), r2 = await answer(d2, cfgOf(), { text: 'Yes' });
   assert.equal(r2.code, 409); assert.deepEqual(r2.body.already, r.body.already); assert.equal(d2.calls.posts.length, 0);
   // Core records the answer given there as by the conversation: the recorded answer stays (its words), never its id.
@@ -248,15 +251,15 @@ test('History: "You answered in your conversation with dev-build", "You answered
   const d = daemon(rows), cfg = cfgOf();
   await call('items', d, cfg);   // Needs you met the conversation
   const there = 'Not yet: wait for the security review';
-  rows[0] = question({ state: 'done', resolution: there, tsUpdated: '2026-12-08T03:18:00.000Z', answered: { place: 'conversation', by: CONV, at: '2026-12-08T03:18:00.000Z', words: there } });
-  rows[1] = prompt({ state: 'done', resolution: 'Allow once', tsUpdated: '2026-12-08T03:19:00.000Z', answered: { place: 'studio', by: 'maya@external', at: '2026-12-08T03:19:00.000Z', words: 'Allow once' } });
+  rows[0] = question({ state: 'done', resolution: there, tsUpdated: at('2026-12-08T03:18:00.000Z'), answered: { place: 'conversation', by: CONV, at: at('2026-12-08T03:18:00.000Z'), words: there } });
+  rows[1] = prompt({ state: 'done', resolution: 'Allow once', tsUpdated: at('2026-12-08T03:19:00.000Z'), answered: { place: 'studio', by: 'maya@external', at: at('2026-12-08T03:19:00.000Z'), words: 'Allow once' } });
   // A result the team sent the conversation (not a question): never History's.
   rows.push({ qitemId: 'qitem-20261208031700-e8f9a0b1', sourceSession: SEAT, destinationSession: CONV, state: 'done', summary: 'Done: word counts are in.', body: 'Done.', tags: [], tsCreated: AT, tsUpdated: AT });
   const h = await call('items', d, cfg, { url: 'http://x/api/places/needs/items?layer=decided' });
   assert.equal(h.code, 200);
   const conv = h.body.items.filter((i) => i.askedIn === 'conversation');
   assert.deepEqual(conv.map((i) => i.id).sort(), [Q, P].sort());
-  assert.deepEqual(conv.find((i) => i.id === Q).answeredIn, { place: 'conversation', at: '2026-12-08T03:18:00.000Z', words: there, by: null });
+  assert.deepEqual(conv.find((i) => i.id === Q).answeredIn, { place: 'conversation', at: at('2026-12-08T03:18:00.000Z'), words: there, by: null });
   assert.equal(conv.find((i) => i.id === P).answeredIn.by.kind, 'you');
   assert.doesNotMatch(JSON.stringify(h.body), /conversation-0123456789ab/);
   const opened = (id) => d.calls.reads.filter((p) => p.includes(`item=queue%3A${id}`)).length;
@@ -277,7 +280,7 @@ test('History: "You answered in your conversation with dev-build", "You answered
 test("an answer from the unattributed terminal person is 'You' on a local Studio and 'Answered at the terminal' behind a door", async () => {
   const { answeredOf } = await import('../server/places/needs.mjs');
   const { conversationAnsweredLine } = await import('../web/places/needs/filters.mjs');
-  const x = { place: 'studio', by: 'human@host', at: '2026-12-08T03:20:00.000Z', words: 'Use the blue one' };
+  const x = { place: 'studio', by: 'human@host', at: at('2026-12-08T03:20:00.000Z'), words: 'Use the blue one' };
   const local = answeredOf(x, { door: false }), door = answeredOf(x, { door: true });
   assert.equal(local.by.kind, 'you'); assert.equal(door.by.kind, 'terminal');
   assert.equal(conversationAnsweredLine({ answeredIn: local }), 'You answered: Use the blue one');
@@ -307,7 +310,7 @@ test('Decline on a permission prompt sent to the conversation is refused before 
 
 test("the person's own retried answer that landed reads as theirs (already), compared with the actor actually sent", async () => {
   // Core names its own actor for the answer (here the unattributed terminal person), not the viewed person: Studio sends that one.
-  const landed = { status: 409, body: { error: 'qitem_already_terminal', message: 'Already answered in Studio.', qitemId: Q, answeredIn: 'studio', answeredBy: 'human@host', answeredAt: '2026-12-08T03:18:00.000Z', words: 'Yes' } };
+  const landed = { status: 409, body: { error: 'qitem_already_terminal', message: 'Already answered in Studio.', qitemId: Q, answeredIn: 'studio', answeredBy: 'human@host', answeredAt: at('2026-12-08T03:18:00.000Z'), words: 'Yes' } };
   const d = daemon([question()], { post: async () => landed, actorAs: 'human@host' });
   const r = await answer(d, cfgOf(), { text: 'Yes' });
   assert.equal(d.calls.posts[0].body.actorSession, 'human@host');
@@ -322,9 +325,9 @@ test("the person's own retried answer that landed reads as theirs (already), com
 const LOCAL = { ...MAYA, viewEntityId: 'maya', actorEntityId: null, actorSession: 'owner@box', actorLocal: true };
 const DOOR = { ...MAYA, viewEntityId: 'maya', actorEntityId: 'sam', actorSession: null, actorLocal: false };
 const answeredRows = () => [
-  question({ state: 'done', resolution: 'Not yet', tsUpdated: '2026-12-08T03:18:00.000Z', answers: [{ by: CONV, text: 'Not yet', at: '2026-12-08T03:18:00.000Z' }],
-    answered: { place: 'conversation', by: CONV, at: '2026-12-08T03:18:00.000Z', words: 'Not yet' } }),
-  prompt({ state: 'done', resolution: 'Allow once', tsUpdated: '2026-12-08T03:19:00.000Z', answered: { place: 'studio', by: 'human@host', at: '2026-12-08T03:19:00.000Z', words: 'Allow once' } }),
+  question({ state: 'done', resolution: 'Not yet', tsUpdated: at('2026-12-08T03:18:00.000Z'), answers: [{ by: CONV, text: 'Not yet', at: at('2026-12-08T03:18:00.000Z') }],
+    answered: { place: 'conversation', by: CONV, at: at('2026-12-08T03:18:00.000Z'), words: 'Not yet' } }),
+  prompt({ state: 'done', resolution: 'Allow once', tsUpdated: at('2026-12-08T03:19:00.000Z'), answered: { place: 'studio', by: 'human@host', at: at('2026-12-08T03:19:00.000Z'), words: 'Allow once' } }),
 ];
 const decided = (d, cfg, viewer) => call('items', d, cfg, { viewer, url: 'http://x/api/places/needs/items?layer=decided' });
 
@@ -358,7 +361,7 @@ test("History is Core's answered=conversation list (one read), each row read onc
   assert.deepEqual(reads(), { list: 2, rows: 2, convLists: 0, opened: 0 }, 'a closed row is read once');
   // More than 20 answered: the newest 20, and History says some older ones aren't shown.
   const many = Array.from({ length: 22 }, (_, n) => question({ qitemId: `qitem-20261208031${String(n).padStart(3, '0')}-aa${String(n).padStart(6, '0')}`, state: 'done',
-    answered: { place: 'conversation', by: CONV, at: `2026-12-08T04:${String(n).padStart(2, '0')}:00.000Z`, words: `w${n}` } }));
+    answered: { place: 'conversation', by: CONV, at: at(`2026-12-08T04:${String(n).padStart(2, '0')}:00.000Z`), words: `w${n}` } }));
   const dm = daemon(many, { coreHistory: true }), hm = await decided(dm, cfgOf(), MAYA);
   assert.equal(hm.body.items.filter((i) => i.askedIn === 'conversation').length, 20); assert.equal(hm.body.conversationBounded, true);
   assert.equal(dm.calls.reads.filter((p) => /^\/api\/queue\/qitem-/.test(p)).length, 20);
@@ -418,8 +421,94 @@ test("a pick after the prompt ended (Core 409 prompt_ended): 'Couldn't answer fr
   d = daemon([prompt()], { nativeAnswer: true, post: async () => judging });
   r = await answer(d, cfgOf(), { id: P, revision: 'rev-p1', text: 'Only if it skips the slow tests' });
   assert.equal(r.code, 400); assert.equal(r.body.outcome, 'refused');
-  assert.equal(r.body.why, "Only one of its options, or a plain yes or no, answers dev-review's prompt from here. For anything else, tell your conversation with the team: its agent judges whether your words cover this exact action. Nothing was sent.");
+  assert.equal(r.body.why, "Your words weren't sent. dev-review runs an older OpenRig that takes only one of the listed options, or a plain yes or no, from here. Pick one, or tell dev-review in its own chat.");
   assert.doesNotMatch(r.body.why, /@starter/, 'the agent by name, never its address');
+});
+
+// Words on a seat's permission prompt that aren't one of its options or a plain yes or no: Core records them as the person's answer and
+// sends them to the agent they were talking to (answer.judging), which decides. The card shows the words as sent, never a yes, and no
+// decision record is saved for them: the agent hasn't decided yet.
+test("words on a permission prompt are sent, not refused: the card shows them as sent, and no decision is saved before the agent decides", async () => {
+  const words = 'Only if it skips the slow tests';
+  const rows = [prompt()];
+  const answered = { by: 'maya@external', at: at('2026-12-08T03:17:00.000Z'), place: 'studio', words, answeredAs: 'words', said: words };
+  const d = daemon(rows, { nativeAnswer: true, post: async (p) => {
+    if (p !== '/api/mission-control/action') return { status: 201, body: {} };
+    rows[0] = { ...rows[0], state: 'done', resolution: words, humanAnswers: { permission: { kind: 'typed-reply', text: words } }, answered };
+    return { status: 200, body: { verb: 'answer', createdQitemId: 'qitem-runner-permission-words-d4e5f6a7', answer: { outcome: 'answered', unanswered: [], judging: true } } };
+  } });
+  const r = await answer(d, cfgOf(), { id: P, revision: 'rev-p1', text: words });
+  assert.equal(r.code, 200); assert.equal(r.body.ok, true);
+  assert.equal(d.calls.posts.length, 1, 'the answer only: no decision record');
+  assert.equal(d.calls.posts[0].body.decision, words); assert.equal(d.calls.posts[0].body.optionId, undefined, 'never an option for them');
+  assert.equal(r.body.decision, undefined); assert.equal(r.body.decisionWhy, undefined);
+  const { conversationAnsweredLine } = await import('../web/places/needs/filters.mjs');
+  const { answeredOf } = await import('../server/places/needs.mjs');
+  const card = { permission: { lead: 'dev-review asks to run:', command: 'npm test' }, asker: { kind: 'agent', name: 'dev-review', address: REVIEW },
+    ask: { questions: prompt().humanQuestions, answers: { permission: { kind: 'typed-reply', text: words } } }, answeredIn: answeredOf(answered, { door: false, person: { entityId: 'maya' } }) };
+  assert.equal(card.answeredIn.decider, undefined, 'nobody decided yet');
+  assert.equal(conversationAnsweredLine(card, '1 min ago'),
+    "You answered: “Only if it skips the slow tests” · 1 min ago. The agent you were talking to has your words. It acts on them, or asks you if it isn't sure.");
+  assert.doesNotMatch(conversationAnsweredLine(card), /Allow once|yes/i);
+  assert.doesNotMatch(JSON.stringify(r.body), /conversation-0123456789ab/);
+});
+
+// A retry of the same words that Core reconciled from its record (two copies in flight, or a resend after an uncertain reply) may come back
+// without Core's judging. Core's own card for the prompt still says the words went to the agent (answeredAs "words"), so no Decisions
+// record is saved: retried words never become a decision.
+test("words answered twice at once, or retried and reconciled without judging, never save a Decisions record", async () => {
+  const words = 'Only if it skips the slow tests';
+  const answered = { by: 'maya@external', at: at('2026-12-08T03:17:00.000Z'), place: 'studio', words, answeredAs: 'words', said: words };
+  const close = (/** @type {any[]} */ rows) => { rows[0] = { ...rows[0], state: 'done', resolution: words, humanAnswers: { permission: { kind: 'typed-reply', text: words } }, answered }; };
+  // Two copies in flight: both read the open card; the first is Core's judging reply, the second its reconciled one.
+  let rows = [prompt()], emitted = [], entered = 0, release = () => {};
+  const both = new Promise((resolve) => { release = resolve; });
+  let d = daemon(rows, { nativeAnswer: true, post: async (p, b) => {
+    if (p === '/api/stream/emit') { emitted.push(b); return { status: 201, body: { body: b.body } }; }
+    if (p !== '/api/mission-control/action') return { status: 201, body: {} };
+    const n = ++entered; if (n === 2) release(); await both;
+    close(rows);
+    return { status: 200, body: n === 1 ? { verb: 'answer', answer: { outcome: 'answered', unanswered: [], judging: true } } : { verb: 'answer', reconciled: true, createdQitemId: null } };
+  } });
+  const cfg = cfgOf();
+  const results = await Promise.all([answer(d, cfg, { id: P, revision: 'rev-p1', text: words }), answer(d, cfg, { id: P, revision: 'rev-p1', text: words })]);
+  assert.equal(entered, 2);
+  assert.deepEqual(results.map((r) => r.body.ok), [true, true]);
+  assert.equal(emitted.length, 0, 'neither copy saves the words as a decision');
+  assert.deepEqual(results.map((r) => r.body.decision ?? null), [null, null]);
+  // One reconciled reply alone.
+  rows = [prompt()]; emitted = [];
+  d = daemon(rows, { nativeAnswer: true, post: async (p, b) => {
+    if (p === '/api/stream/emit') { emitted.push(b); return { status: 201, body: { body: b.body } }; }
+    if (p !== '/api/mission-control/action') return { status: 201, body: {} };
+    close(rows);
+    return { status: 200, body: { verb: 'answer', createdQitemId: null, reconciled: true } };
+  } });
+  const r = await answer(d, cfgOf(), { id: P, revision: 'rev-p1', text: words });
+  assert.equal(r.code, 200); assert.equal(r.body.ok, true);
+  assert.equal(d.calls.posts.length, 1, 'the answer only: no decision record');
+  assert.equal(r.body.decision, undefined); assert.equal(r.body.decisionWhy, undefined);
+});
+
+// The same words, then the prompt answered in its terminal before the agent decided (Core's ended on the card): the card says so, and
+// never that the agent still has them to act on.
+test("words whose prompt was then answered in its terminal: the card says the terminal answered it, before anyone acted on them", async () => {
+  const words = 'Only if it skips the slow tests';
+  const { conversationAnsweredLine } = await import('../web/places/needs/filters.mjs');
+  const { answeredOf } = await import('../server/places/needs.mjs');
+  const who = { door: false, person: { entityId: 'maya' } };
+  const cardOf = (/** @type {any} */ answered) => ({ permission: { lead: 'dev-review asks to run:', command: 'npm test' }, asker: { kind: 'agent', name: 'dev-review', address: REVIEW },
+    ask: { questions: prompt().humanQuestions, answers: { permission: { kind: 'typed-reply', text: words } } }, answeredIn: answeredOf(answered, who) });
+  const base = { by: 'maya@external', at: at('2026-12-08T03:17:00.000Z'), place: 'studio', words, answeredAs: 'words', said: words };
+  const inTerminal = cardOf({ ...base, ended: 'answered_in_terminal' });
+  assert.equal(inTerminal.answeredIn.ended, 'answered_in_terminal');
+  assert.equal(conversationAnsweredLine(inTerminal, '1 min ago'),
+    "You answered: “Only if it skips the slow tests” · 1 min ago. The prompt was then answered in its terminal, before anyone acted on your words.");
+  assert.equal(conversationAnsweredLine(cardOf({ ...base, ended: 'answer_window_ended' })),
+    "You answered: “Only if it skips the slow tests”. The prompt ended before anyone acted on your words.");
+  // Only on words, and only a plain reason word.
+  assert.equal(answeredOf({ ...base, answeredAs: 'person', ended: 'answered_in_terminal' }, who).ended, undefined);
+  assert.equal(answeredOf({ ...base, ended: '<b>x</b>' }, who).ended, undefined);
 });
 
 // Core's answered on a native prompt's card, as Core's routes write them: whose answer it was
@@ -473,4 +562,271 @@ test("a permission prompt in the conversation answers when Allow once or Deny is
     assert.equal(answers.length, 1, 'pressing the option sent the answer');
     assert.deepEqual(answers[0][1].choices, { permission: 'allow' });
   } finally { for (const [k, v] of Object.entries(prev)) if (v === undefined) delete globalThis[k]; else globalThis[k] = v; }
+});
+
+// The person's own words on a seat's prompt go to the agent they were talking to (Core's judging), not to the seat that asked: the
+// answer said "Sent to dev-review." Its reply now says where they went, without the conversation's id, and the card says it in words.
+test("words on a permission prompt: the reply names the conversation's agent as where they went, never the seat that asked", async () => {
+  const words = 'Only if it skips the slow tests';
+  const rows = [prompt()];
+  const answered = { by: 'maya@external', at: at('2026-12-08T03:17:00.000Z'), place: 'studio', words, answeredAs: 'words', said: words };
+  const d = daemon(rows, { nativeAnswer: true, post: async (p) => {
+    if (p !== '/api/mission-control/action') return { status: 201, body: {} };
+    rows[0] = { ...rows[0], state: 'done', resolution: words, humanAnswers: { permission: { kind: 'typed-reply', text: words } }, answered };
+    return { status: 200, body: { verb: 'answer', createdQitemId: 'qitem-runner-permission-words-d4e5f6a7', answer: { outcome: 'answered', unanswered: [], judging: true } } };
+  } });
+  const r = await answer(d, cfgOf(), { id: P, revision: 'rev-p1', text: words });
+  assert.equal(r.code, 200); assert.equal(r.body.ok, true);
+  assert.notEqual(r.body.sentTo, REVIEW, 'the seat that asked never got the words');
+  assert.equal(r.body.toConversation, true, 'they went to the agent the person was talking to');
+  assert.doesNotMatch(JSON.stringify(r.body), /conversation-0123456789ab/, "the conversation's id never reaches the page");
+  const { sentToLine } = await import('../web/places/needs/index.mjs');
+  assert.equal(sentToLine({ sentTo: r.body.sentTo, toConversation: r.body.toConversation }), ' Sent to the agent you were talking to.');
+  assert.equal(sentToLine({ sentTo: REVIEW, sentWho: { kind: 'agent', address: REVIEW } }), ' Sent to dev-review.', 'any other answer: as before');
+});
+
+// Core says when the conversation's agent wasn't notified (its held messages are full): the words are queued, not yet seen. Studio carried
+// only "Sent to the agent you were talking to.", so the person could wait out the window. The served answer and the receipt keep it.
+test("words on a permission prompt whose agent wasn't notified: the answer and its receipt say so, and nothing else changes", async () => {
+  const words = 'Only if it skips the slow tests';
+  const rows = [prompt()];
+  const answered = { by: 'maya@external', at: at('2026-12-08T03:17:00.000Z'), place: 'studio', words, answeredAs: 'words', said: words };
+  const d = daemon(rows, { nativeAnswer: true, post: async (p) => {
+    if (p !== '/api/mission-control/action') return { status: 201, body: {} };
+    rows[0] = { ...rows[0], state: 'done', resolution: words, humanAnswers: { permission: { kind: 'typed-reply', text: words } }, answered };
+    return { status: 200, body: { verb: 'answer', createdQitemId: 'qitem-runner-permission-words-d4e5f6a7', answer: { outcome: 'answered', unanswered: [], judging: true, notNotified: true,
+      message: "Your words were recorded and queued for your conversation with the team as qitem-runner-permission-words-d4e5f6a7, but its agent wasn't notified: too many messages are already waiting for it. Your words alone allowed or denied nothing." } } };
+  } });
+  const r = await answer(d, cfgOf(), { id: P, revision: 'rev-p1', text: words });
+  assert.equal(r.code, 200); assert.equal(r.body.ok, true); assert.equal(r.body.outcome, 'recorded', 'still a recorded answer, never a failure');
+  assert.equal(r.body.toConversation, true); assert.equal(r.body.notNotified, true, 'the served answer keeps the warning');
+  assert.equal(r.body.decision, undefined, 'and no decision record');
+  assert.doesNotMatch(JSON.stringify(r.body), /qitem-runner-permission-words/, "the queued row's id never reaches the page");
+  const { sentToLine } = await import('../web/places/needs/index.mjs');
+  assert.equal(sentToLine({ sentTo: r.body.sentTo, toConversation: r.body.toConversation, notNotified: r.body.notNotified }),
+    " Queued for the agent you were talking to, but it wasn't notified: too many messages are already waiting for it.");
+});
+
+// Studio takes up to 4000 characters of the person's own words; History's line cut them at 1000 with no "…". Core keeps them whole.
+test("History's line for words on a permission prompt shows all of the person's words, however long", async () => {
+  const words = `Only if it skips the slow tests. ${'And keep the logs. '.repeat(120)}End.`;
+  assert.ok(words.length > 1000 && words.length <= 4000);
+  const { conversationAnsweredLine } = await import('../web/places/needs/filters.mjs');
+  const { answeredOf } = await import('../server/places/needs.mjs');
+  const card = { permission: { lead: 'dev-review asks to run:', command: 'npm test' }, asker: { kind: 'agent', name: 'dev-review', address: REVIEW },
+    ask: { questions: prompt().humanQuestions, answers: { permission: { kind: 'typed-reply', text: words } } },
+    answeredIn: answeredOf({ by: 'maya@external', at: at('2026-12-08T03:17:00.000Z'), place: 'studio', words, answeredAs: 'words', said: words }, { door: false, person: { entityId: 'maya' } }) };
+  assert.ok(conversationAnsweredLine(card).includes(`“${words.trim()}”`), 'the whole of their words');
+  const ended = { ...card, answeredIn: { ...card.answeredIn, ended: 'answered_in_terminal' } };
+  assert.ok(conversationAnsweredLine(ended).includes(words.trim()), 'and when the prompt then ended');
+});
+
+// A seat's prompt asked of the person (its chosen answer owner), answered in their own words: Core hands the request to the receiving
+// agent to judge (the asked row is handed off to it). The card said "Sent to dev-build." though the words went to that agent.
+const OPERATOR = 'operator-agent@kernel';
+/** The same invented daemon, with the attention item Core gives a person's own ask (not asked in a conversation). */
+function personDaemon(rows, opts) {
+  const d0 = daemon(rows, opts);
+  const d = async (p) => {
+    const r = await d0(p);
+    if (r?.body?.items) for (const it of [...r.body.items, ...(r.body.detail?.item ? [r.body.detail.item] : [])]) {
+      const row = rows.find((x) => `queue:${x.qitemId}` === it.id);
+      if (row?.destinationSession === 'maya@external') { delete it.askedIn; if (['pending', 'in-progress'].includes(row.state)) it.answer = { verb: 'answer', actorSession: 'maya@external' }; }
+    }
+    return r;
+  };
+  d.post = d0.post; d.get = d; d.calls = d0.calls; return d;
+}
+const personPrompt = (over = {}) => prompt({ destinationSession: 'maya@external', tags: ['runner-permission', 'runner-permission-native:claude-code', 'permission-asked-by:chosen-person'], ...over });
+
+test("words on a prompt asked of the person: the reply names the receiving agent the request went to, never the seat that asked", async () => {
+  const words = 'Yes, but only inside docs/';
+  const rows = [personPrompt()];
+  const d = personDaemon(rows, { post: async (p) => {
+    if (p !== '/api/mission-control/action') return { status: 201, body: {} };
+    rows[0] = { ...rows[0], state: 'handed-off', handedOffTo: OPERATOR, humanAnswers: { permission: { kind: 'typed-reply', text: words } } };
+    return { status: 200, body: { verb: 'answer', answer: { outcome: 'answered', unanswered: [],
+      message: `Your words on ${P} went to ${OPERATOR}, the receiving agent, which judges whether this exact action meets them.` } } };
+  } });
+  const r = await answer(d, cfgOf(), { id: P, revision: 'rev-p1', text: words });
+  assert.equal(r.code, 200); assert.equal(r.body.ok, true);
+  assert.equal(r.body.sentTo, OPERATOR, 'the receiving agent has the words');
+  assert.equal(r.body.passedOn, true);
+  const { sentToLine } = await import('../web/places/needs/index.mjs');
+  assert.equal(sentToLine({ sentTo: r.body.sentTo, passedOn: true, judge: true }), ' Sent to operator-agent to judge.');
+  assert.equal(sentToLine({ sentTo: OPERATOR, passedOn: true }), ' Sent to operator-agent to decide.', 'a pick passed on to decide');
+});
+
+// A team's ordinary question (not a permission prompt) answered in the person's own words: the card showed only "Answered in your words."
+// and Your replies didn't count it. The card says their words, and Your replies lists them; a permission prompt's words stay its own path.
+test("an ordinary question answered in the person's words: the card shows them, and Your replies counts them once", async () => {
+  const words = 'Push after the demo, not before';
+  const rows = [question()];
+  const d = daemon(rows, { post: async (p) => {
+    if (p !== '/api/mission-control/action') return { status: 201, body: {} };
+    rows[0] = { ...rows[0], state: 'done', resolution: words, answered: { by: 'maya@external', at: at('2026-12-08T03:17:00.000Z'), place: 'studio', words } };
+    return { status: 200, body: { verb: 'answer', createdQitemId: 'qitem-reply-0001', answer: { outcome: 'answered', unanswered: [] } } };
+  } });
+  const cfg = cfgOf();
+  const r = await answer(d, cfg, { text: words });
+  assert.equal(r.code, 200); assert.equal(r.body.ok, true);
+  const again = await answer(d, cfg, { text: words });   // the same operation sent again
+  assert.equal(again.body.ok, true);
+  const sent = await call('sent', d, cfg);
+  assert.equal(sent.body.known, true);
+  assert.deepEqual(sent.body.items.map((x) => [x.id, x.kind, x.preview]), [[Q, 'answer', words]], 'once, with their words');
+  const { answerWords } = await import('../web/places/needs/index.mjs');
+  assert.equal(answerWords({ ask: {} }, { text: `  ${words}  ` }), `Your answer: “${words}”.`);
+  assert.equal(answerWords({ permission: { command: 'npm test' }, ask: {} }, { text: words }), 'Answered in your words.', "a permission prompt's card keeps its own line");
+  // A permission prompt's words aren't listed as a reply.
+  const prows = [personPrompt()];
+  const pd = personDaemon(prows, { post: async (p) => {
+    if (p !== '/api/mission-control/action') return { status: 201, body: {} };
+    prows[0] = { ...prows[0], state: 'handed-off', handedOffTo: OPERATOR, humanAnswers: { permission: { kind: 'typed-reply', text: words } } };
+    return { status: 200, body: { verb: 'answer', answer: { outcome: 'answered', unanswered: [] } } };
+  } });
+  const pcfg = cfgOf();
+  assert.equal((await answer(pd, pcfg, { id: P, revision: 'rev-p1', text: words, operationId: 'op-perm-0001' })).body.ok, true);
+  assert.deepEqual((await call('sent', pd, pcfg)).body.items, []);
+});
+
+// A retried or checked answer (its first send unconfirmed: Core recorded it, but the reply never came back) was confirmed with a receipt
+// of its own: own words on a seat's prompt read "Sent to dev-review." though they went to the conversation's agent, "wasn't notified" and
+// "passed on" were lost, and a reply only the retry confirmed never reached Your replies. The first send and the retry now share one
+// receipt rule, and the retry confirms without sending the words again.
+const actions = (d) => d.calls.posts.filter((x) => x.path === '/api/mission-control/action');
+/** A daemon whose first answer is recorded (close() runs) but whose reply never arrives (a 503): the page's retry then finds it closed. */
+const lostReply = (rows, close, opts = {}) => daemon(rows, { ...opts, post: async (p) => {
+  if (p !== '/api/mission-control/action') return { status: 201, body: {} };
+  close(); return { status: 503, body: null };
+} });
+
+test("control: retried words on a seat's prompt keep the first send's receipt: to the conversation's agent, not notified, and nothing sent twice", async () => {
+  const words = 'Only if it skips the slow tests';
+  const rows = [prompt()];
+  const d = lostReply(rows, () => { rows[0] = { ...rows[0], state: 'done', resolution: words, humanAnswers: { permission: { kind: 'typed-reply', text: words } },
+    answered: { by: 'maya@external', at: at('2026-12-08T03:17:00.000Z'), place: 'studio', words, answeredAs: 'words', said: words, notNotified: true } }; }, { nativeAnswer: true });
+  const cfg = cfgOf();
+  const first = await answer(d, cfg, { id: P, revision: 'rev-p1', text: words });
+  assert.equal(first.body.outcome, 'unknown', 'the first reply was lost');
+  const retry = await answer(d, cfg, { id: P, revision: 'rev-p1', text: words });
+  assert.equal(retry.code, 200); assert.equal(retry.body.ok, true); assert.equal(retry.body.outcome, 'already');
+  assert.equal(retry.body.sentTo, null, 'never "Sent to dev-review"');
+  assert.equal(retry.body.toConversation, true, 'to the agent the person was talking to');
+  assert.equal(retry.body.notNotified, true, "and that agent wasn't notified, from Core's record");
+  assert.equal(actions(d).length, 1, 'the words were sent once');
+  const { sentToLine } = await import('../web/places/needs/index.mjs');
+  assert.equal(sentToLine({ sentTo: retry.body.sentTo, toConversation: retry.body.toConversation, notNotified: retry.body.notNotified }),
+    " Queued for the agent you were talking to, but it wasn't notified: too many messages are already waiting for it.");
+  assert.deepEqual((await call('sent', d, cfg)).body.items, [], "a permission prompt's words aren't one of Your replies");
+});
+
+test("control: retried words on a prompt asked of the person, handed to its receiving agent, keep 'passed on'; nothing sent twice", async () => {
+  const words = 'Yes, but only inside docs/';
+  const rows = [personPrompt()];
+  const d0 = personDaemon(rows, {});
+  const d = async (p) => d0(p);
+  d.get = d; d.calls = d0.calls;
+  d.post = async (p, b) => { d0.calls.posts.push({ path: p, body: b }); if (p !== '/api/mission-control/action') return { status: 201, body: {} };
+    rows[0] = { ...rows[0], state: 'handed-off', handedOffTo: OPERATOR, humanAnswers: { permission: { kind: 'typed-reply', text: words } }, resolution: words,
+      answers: [{ qitemId: 'qitem-20261208031700-a1b2c3d4', by: 'maya@external', at: at('2026-12-08T03:17:00.000Z'), text: words }] };
+    return { status: 503, body: null }; };
+  const cfg = cfgOf();
+  assert.equal((await answer(d, cfg, { id: P, revision: 'rev-p1', text: words })).body.outcome, 'unknown');
+  const retry = await answer(d, cfg, { id: P, revision: 'rev-p1', text: words });
+  const { holdsAnswer } = await import('../web/places/needs/index.mjs');
+  assert.ok(retry.body.ok === true || (retry.body.outcome === 'changed' && retry.body.item?.open === false && holdsAnswer(retry.body.item, { text: words })), 'the page reads it as landed');
+  assert.equal(retry.body.sentTo, OPERATOR, 'the receiving agent has the words');
+  assert.equal(retry.body.passedOn, true);
+  assert.equal(actions(d).length, 1, 'sent once');
+});
+
+test("control: an ordinary question's words that only the retry confirms are one of Your replies, once, and aren't sent again", async () => {
+  const words = 'Push after the demo, not before';
+  // In the person's conversation.
+  const rows = [question()];
+  const d = lostReply(rows, () => { rows[0] = { ...rows[0], state: 'done', resolution: words, answered: { by: 'maya@external', at: at('2026-12-08T03:17:00.000Z'), place: 'studio', words } }; });
+  const cfg = cfgOf();
+  assert.equal((await answer(d, cfg, { text: words })).body.outcome, 'unknown');
+  const retry = await answer(d, cfg, { text: words });
+  assert.equal(retry.body.ok, true); assert.equal(retry.body.outcome, 'already');
+  assert.equal(retry.body.sentTo, SEAT, 'to the seat that asked');
+  await answer(d, cfg, { text: words });   // checked again
+  assert.deepEqual((await call('sent', d, cfg)).body.items.map((x) => [x.id, x.kind, x.preview]), [[Q, 'answer', words]], 'once, with their words');
+  assert.equal(actions(d).length, 1, 'sent once');
+  // Asked of the person directly (not in a conversation).
+  const prow = [question({ destinationSession: 'maya@external', humanQuestions: OPTIONS, humanAnswers: {} })];
+  const pd = personDaemon(prow, { post: async (p) => {
+    if (p !== '/api/mission-control/action') return { status: 201, body: {} };
+    prow[0] = { ...prow[0], state: 'done', resolution: words, humanAnswers: { q1: { kind: 'typed-reply', text: words } },
+      answers: [{ qitemId: 'qitem-20261208031700-a1b2c3d4', by: 'maya@external', at: at('2026-12-08T03:17:00.000Z'), text: words }] };
+    return { status: 503, body: null };
+  } });
+  const pcfg = cfgOf();
+  assert.equal((await answer(pd, pcfg, { text: words })).body.outcome, 'unknown');
+  const pr = await answer(pd, pcfg, { text: words });
+  const { holdsAnswer } = await import('../web/places/needs/index.mjs');
+  assert.ok(pr.body.outcome === 'changed' && pr.body.item?.open === false && holdsAnswer(pr.body.item, { text: words }), 'the page reads it as landed');
+  assert.equal(pr.body.sentTo, SEAT, "the first send's receipt");
+  assert.deepEqual((await call('sent', pd, pcfg)).body.items.map((x) => [x.id, x.kind, x.preview]), [[Q, 'answer', words]], 'one of Your replies');
+  assert.equal(actions(pd).length, 1, 'sent once');
+});
+
+// The sidebar reads Your replies' count only while it has none (repliesCount null). An answer in the person's own words cleared only the
+// pending read, so the count it had stayed, one short, until a reload. It now reads the count again on the next sidebar draw, for an answer
+// the page confirms on its first send or finds landed on a retry.
+test("control: after an answer in the person's own words, the sidebar reads Your replies' count again and shows the new one", async () => {
+  const words = 'Push after the demo, not before';
+  const d = daemon([question()]), cfg = cfgOf();
+  const items = (await call('items', d, cfg)).body.items;
+  let replies = [], sentReads = 0;
+  const prev = { document: globalThis.document, location: globalThis.location, CSS: globalThis.CSS };
+  globalThis.document = { querySelector: () => ({}) }; globalThis.location = { pathname: '/needs', search: '' }; globalThis.CSS = { escape: (s) => s };
+  try {
+    const base = ctxOf(items, 'current');
+    const ctx = { ...base, refreshSidebar: async () => {}, api: async (u, o) => {
+      if (String(u).startsWith('/api/places/needs/sent')) { sentReads++; return { known: true, items: replies }; }
+      if (o?.method === 'POST') { replies = [{ id: Q, kind: 'answer', preview: words }]; return { ok: true, outcome: 'recorded', sentTo: SEAT, item: { ...items[0], open: false, state: 'done' } }; }
+      const r = await base.api(u, o); return { ...r, counts: { current: items.length, later: 1, withdrawn: 0 } };
+    } };
+    const side = async () => { const s = el(); await needsPlace.sidebar(s, { stream: 'all', layer: 'current', open: '' }, ctx, new AbortController().signal);
+      for (let n = 0; n < 20; n++) await new Promise((r) => setImmediate(r)); return s.innerHTML; };
+    const repliesRow = (h) => /data-key="replies"[\s\S]*?<\/a>/.exec(h)?.[0] ?? '';
+    assert.match(repliesRow(await side()), /or-tree-count">0</, 'none yet');
+    const e = fakeEl({ innerHTML: '', listeners: {}, contains: () => true, querySelector: (q) => (String(q).startsWith('textarea[data-own=') ? { value: words } : null), addEventListener(t, fn) { this.listeners[t] = fn; } });
+    await needsPlace.main(e, { stream: 'all', layer: 'current', open: Q }, ctx, new AbortController().signal);
+    await e.listeners.click({ target: { closest: (q) => (String(q).includes('data-decide') || q === '[data-decide]' || String(q).includes('button') ? { disabled: false, dataset: { decide: Q } } : null) } });
+    const reads = sentReads;
+    assert.match(repliesRow(await side()), /or-tree-count">1</, 'the new count');
+    assert.equal(sentReads, reads + 1, 'read again once');
+  } finally { for (const [k, v] of Object.entries(prev)) if (v === undefined) delete globalThis[k]; else globalThis[k] = v; }
+});
+
+// The retry's 409 carries the first send's receipt; ctx.api (web/shell/api.mjs) kept only a fixed list of a refused answer's fields and
+// dropped it, so the card said "Answered" with no "Sent to … to judge." line. Through the real api(), as the page meets it.
+test("control: through the page's own api(), a retried answer's 409 receipt reaches the card: 'Sent to operator-agent to judge.'", async () => {
+  const words = 'Yes, but only inside docs/';
+  const d = personDaemon([personPrompt()], {}), cfg = cfgOf();
+  const items = (await call('items', d, cfg)).body.items;
+  const realFetch = globalThis.fetch;
+  const prev = { document: globalThis.document, location: globalThis.location, CSS: globalThis.CSS };
+  globalThis.document = { querySelector: () => ({}), cookie: '' }; globalThis.location = { pathname: '/needs', search: '' }; globalThis.CSS = { escape: (s) => s };
+  try {
+    const { api } = await import('../web/shell/api.mjs');
+    const landed = { ...items[0], open: false, state: 'done', ask: { ...items[0].ask, recorded: { text: words } } };
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, outcome: 'changed', why: 'This is answered now.', item: landed, sentTo: OPERATOR, passedOn: true }),
+      { status: 409, headers: { 'content-type': 'application/json' } });
+    const r = await api('/api/places/needs/answer', { method: 'POST', body: {} });
+    assert.equal(r.sentTo, OPERATOR, "api() keeps the 409's receipt"); assert.equal(r.passedOn, true);
+    const base = ctxOf(items, 'current');
+    const ctx = { ...base, refreshSidebar: async () => {}, api: async (u, o) => (o?.method === 'POST' ? api(u, o) : base.api(u, o)) };
+    const e = fakeEl({ innerHTML: '', listeners: {}, contains: () => true, querySelector: (q) => (String(q).startsWith('textarea[data-own=') ? { value: words } : null), addEventListener(t, fn) { this.listeners[t] = fn; } });
+    await needsPlace.main(e, { stream: 'all', layer: 'current', open: P }, ctx, new AbortController().signal);
+    await e.listeners.click({ target: { closest: (q) => (String(q).includes('data-decide') || q === '[data-decide]' || String(q).includes('button') ? { disabled: false, dataset: { decide: P } } : null) } });
+    for (let n = 0; n < 20; n++) await new Promise((res) => setImmediate(res));
+    assert.match(e.innerHTML, /Sent to operator-agent to judge\./, 'the card says where the words went');
+  } finally {
+    globalThis.fetch = realFetch;
+    for (const [k, v] of Object.entries(prev)) if (v === undefined) delete globalThis[k]; else globalThis[k] = v;
+  }
 });

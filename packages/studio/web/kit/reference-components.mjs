@@ -66,7 +66,7 @@ its mark is ink, never orange.</p>
 <tr><td>claude</td><td><span class="or-status"><span class="or-dot ok"></span>Connected</span></td><td class="muted">Claude</td><td class="muted">2 hours ago</td><td class="num">1</td><td class="actions"></td></tr>
 <tr class="group"><td colspan="6">Dara</td></tr>
 <tr><td>dara-chatgpt</td><td><span class="or-status"><span class="or-dot off"></span>Disconnected</span></td><td class="muted">ChatGPT</td><td class="muted">3 days ago</td><td class="num">0</td><td class="actions"></td></tr>
-<tr><td>dara-gemini</td><td><span class="or-status"><span class="or-dot off"></span>Disconnected</span></td><td class="mono">cus-example…-gemini@n-cus-example…</td><td class="muted">Not yet</td><td class="num">0</td><td class="actions"></td></tr>
+<tr><td>dara-gemini</td><td><span class="or-status"><span class="or-dot off"></span>Disconnected</span></td><td class="mono">dara-gemini@chats@gemini</td><td class="muted">Not yet</td><td class="num">0</td><td class="actions"></td></tr>
 </tbody></table></div>
 
 <h3>On a phone: <code>.or-table.stack</code></h3>

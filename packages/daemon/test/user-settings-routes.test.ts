@@ -15,6 +15,7 @@ import { mkdtempSync, rmSync, existsSync, mkdirSync, readFileSync, writeFileSync
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
+import { ConfigStore } from "../../cli/src/config-store.js";
 import { configRoutes } from "../src/routes/config.js";
 
 function clearEnv(): () => void {
@@ -23,9 +24,10 @@ function clearEnv(): () => void {
     "OPENRIG_WORKSPACE_ROOT", "OPENRIG_DOGFOOD_EVIDENCE_ROOT",
     "OPENRIG_WORKSPACE_PROJECTS_ROOT", "OPENRIG_WORKSPACE_CATALOG_PATH",
     "OPENRIG_CONTEXT_ROOT", "OPENRIG_CONTEXT_PACKS_ROOT",
-    "OPENRIG_LAUNCH_NON_INTERRUPTIVE", "OPENRIG_TMUX_SERVER", "OPENRIG_RETENTION_RECAPS_KEEP",
+    "OPENRIG_LAUNCH_NON_INTERRUPTIVE", "OPENRIG_TMUX_SERVER", "OPENRIG_TERMINAL_MACOS_APP", "OPENRIG_RETENTION_RECAPS_KEEP",
+    "OPENRIG_RETENTION_SEND_LOG_TEXT_DAYS",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_PREPARATION_ROOT",
-    "OPENRIG_BUNDLE_SERVICES_ENABLED",
+    "OPENRIG_BUNDLE_SERVICES_ENABLED", "OPENRIG_UI_TERMINAL_MAX_LIVE_TERMINALS",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_ENABLED",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_THRESHOLD_PERCENT",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_PRE_COMPACT_INSTRUCTION",
@@ -121,6 +123,8 @@ describe("config routes (User Settings v0)", () => {
     expect(body.settings["terminal.fixed_geometry"]).toMatchObject({ value: false, source: "default" });
     // + 1 terminal.tmux_server (per-instance server selection; default inherit).
     expect(body.settings["terminal.tmux_server"]).toMatchObject({ value: "inherit", source: "default" });
+    // + 1 terminal.macos_app (macOS --window launcher app; default unset / automatic).
+    expect(body.settings["terminal.macos_app"]).toMatchObject({ value: "", source: "default", defaultValue: "" });
     // + 1 transport.verify_input_box (input-box evidence for verified Claude Code and Codex sends; default off).
     expect(body.settings["policies.claude_compaction.preparation_root"]).toMatchObject({ value: "", source: "default" });
     // + 1 bundle.services_enabled (service archive packing, preview and target installs; default off).
@@ -151,7 +155,7 @@ describe("config routes (User Settings v0)", () => {
     // + 1 output.rebuild_recaps (optional rebuild briefing preview; default 3).
     // + 1 daemon.identity_poll_interval_ms (#3146 the identity reconciler's cadence; applied live, default 5000).
     // + 1 daemon.start_readiness_wait_seconds (#3637 how long a start waits for its child's readiness; default 180).
-    // + 1 studio.environment_file (a sign-in door's settings file; set, Studio stays off; default unset).
+    // + 1 studio.environment_file (the managed Studio's environment file: its door and settings; default unset).
     // + 2 daemon.allowed_hosts, daemon.allowed_origins (the browser boundary's saved allowlists; default empty).
     // + 1 queue.stuck_sweep_max_rows_per_pass (#3635 max candidates per stuck-sweep pass; default 200, 0 = unlimited).
     // + 1 daemon.queue_wait_max_seconds (#4456 queue reads; default 50).
@@ -159,7 +163,9 @@ describe("config routes (User Settings v0)", () => {
     // + 1 retention.recaps_keep (#4690).
     // + 1 policies.claude_compaction.live_conversation_max_delay_minutes (#4839 opt-in live-conversation delay; default 0, off).
     // + 1 files.studio_socket (the local Studio Files service's socket; default empty, none).
-    expect(Object.keys(body.settings).length).toBe(127); // + studio.environment_file + skills.core_leave_out + retention.recaps_keep + main's #4839 delay + files.studio_socket
+    // + 1 press.enabled (the Press's scheduled reminders; default true).
+    // + 1 retention.send_log_text_days (a completed send-log message's text; default 90, 0 = keep).
+    expect(Object.keys(body.settings).length).toBe(130); // + press.enabled + studio.environment_file + skills.core_leave_out + retention.recaps_keep + main's #4839 delay + files.studio_socket + retention.send_log_text_days + terminal.macos_app
     expect(body.settings["retention.recaps_keep"]).toMatchObject({ value: 0, source: "default", defaultValue: 0 });
     expect(body.settings["queue.stuck_sweep_max_rows_per_pass"]).toMatchObject({ value: 200, source: "default", defaultValue: 200 });
     expect(body.settings["daemon.queue_wait_max_seconds"]).toMatchObject({ value: 50, source: "default", defaultValue: 50 });
@@ -171,6 +177,7 @@ describe("config routes (User Settings v0)", () => {
     expect(body.settings["retention.events_days"]).toMatchObject({ value: 0, source: "default", defaultValue: 0 });
     expect(body.settings["retention.closed_content_days"]).toMatchObject({ value: 0, source: "default", defaultValue: 0 });
     expect(body.settings["retention.closed_metadata_days"]).toMatchObject({ value: 0, source: "default", defaultValue: 0 });
+    expect(body.settings["retention.send_log_text_days"]).toMatchObject({ value: 90, source: "default", defaultValue: 90 });
     expect(body.settings["retention.erasure_ledger"]).toMatchObject({ value: "", source: "default", defaultValue: "" });
     expect(body.settings["specs.builtins_visible"]).toMatchObject({ value: true, source: "default", defaultValue: true });
     expect(body.settings["stream.intake"]).toMatchObject({ value: "queue.worker", source: "default", defaultValue: "queue.worker" });
@@ -325,6 +332,25 @@ describe("config routes (User Settings v0)", () => {
     // Disk persisted
     expect(JSON.parse(readFileSync(configPath, "utf-8")).workspace.slicesRoot).toBe("/custom/slices");
   });
+
+  it.each([["3", 3], [" 007 ", 7]] as const)(
+    "round-trips a live terminal limit of %j through the API and CLI",
+    async (value, limit) => {
+      const app = buildApp();
+      const key = "ui.terminal.max_live_terminals";
+      const res = await app.request(`/api/config/${key}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ value }),
+      });
+      expect(res.status).toBe(200);
+      const saved = { value: limit, source: "file" };
+      expect(new ConfigStore(configPath).resolveWithSource(key)).toMatchObject(saved);
+      const read = await app.request(`/api/config/${key}`);
+      expect(await read.json()).toMatchObject(saved);
+      expect(JSON.parse(readFileSync(configPath, "utf-8")).ui.terminal.maxLiveTerminals).toBe(limit);
+    },
+  );
 
   it("POST /api/config/:key 400s without value field", async () => {
     const app = buildApp();

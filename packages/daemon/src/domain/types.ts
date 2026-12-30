@@ -166,6 +166,9 @@ export interface RunnerObservation {
   observations: RunnerObservations;
 }
 
+/** Live: where a request was filed before a later filing (rig queue tag), on queue.updated; all three null when it was unfiled. */
+export interface FiledFrom { project: string | null; mission: string | null; slice: string | null }
+
 export type RigEvent =
   | { type: "scope.sources_changed"; scope: string }
   | { type: "proof.judged" | "proof.sources_changed"; scope: string; revision: string }
@@ -217,7 +220,7 @@ export type RigEvent =
   | { type: "node.codex_permissions_changed"; rigId: string; nodeId: string; from: unknown; to: unknown; replaced?: unknown; actor: string; reason: string; effect: "future_launches_only" }
   | { type: "node.codex_profile_changed"; rigId: string; nodeId: string; from: string | null; to: string | null; observation?: unknown; actor: string; reason: string; effect: "future_launches_only" }
   | { type: "node.policy_changed"; rigId: string; nodeId: string; logicalId: string; from: string | null; to: string; launchPosture: "floor" | "full_bypass" | "auto"; reason: string; operator: string }
-  | { type: "session.stopped"; rigId: string; nodeId: string; sessionName: string; sessionId?: string; reason: string; operator: string | null; standbyPane?: string }
+  | { type: "session.stopped"; rigId: string; nodeId: string; sessionName: string; sessionId?: string; reason: string; operator: string | null; standbyPane?: string; nameHeldElsewhere?: true }
   | import("./seat-reaper-events.js").SeatReapedEvent
   // #2940: the keep_alive supervisor's recovery of a fallen seat. `attempted` is persisted with the attempt's count before
   // its launch starts; `exhausted` once per incident, when the attempts ran out or a launch outcome needs a person.
@@ -288,7 +291,8 @@ export type RigEvent =
   // OPR.0.4.1.10 — audit record for a --dangerously-interact send that drove a target's interactive
   // prompt / permission block. overrideReason = caller's --reason; detectedReason/evidenceSource =
   // what the classifier saw (kept distinct so permission_prompt vs selection_prompt vs unknown stays visible).
-  | { type: "transport.prompt_override"; rigId: string; nodeId: string; sessionName: string; actorSession: string | null; detectedState: string; detectedReason: string; evidenceSource: string; overrideReason: string | null; input?: { classification: string; visibleRows: number; suggestionRows: number; choice: "inspect" | "type_without_checking"; outcome: "stopped" | "proceed"; clearAttempted: false } }
+  // noReasonGiven: the override went ahead without a reason (away from a recognized prompt).
+  | { type: "transport.prompt_override"; rigId: string; nodeId: string; sessionName: string; actorSession: string | null; detectedState: string; detectedReason: string; evidenceSource: string; overrideReason: string | null; noReasonGiven?: true; input?: { classification: string; visibleRows: number; suggestionRows: number; choice: "inspect" | "type_without_checking"; outcome: "stopped" | "proceed"; clearAttempted: false } }
   // OPR.0.4.6.PI1 FR-5 — "rpc" provenance is ADDITIVE: Pi session identity comes
   // from the pi-runner's RPC get_state / typed events, never pane scraping.
   | { type: "agent.runner_turn"; nodeId: string; runId: string; sequence: number; nativeTurnId: string;
@@ -379,7 +383,10 @@ export type RigEvent =
   | { type: "node.startup_pending"; rigId: string; nodeId: string; startupProof?: StartupProofSelection }
   | { type: "node.startup_first_input_passed"; rigId: string; nodeId: string; sessionId: string; path: string; submission: "unconfirmed" }
   | { type: "node.startup_model_passed"; rigId: string; nodeId: string; sessionId: string; model: string; resume: boolean }
-  | { type: "node.startup_ready"; rigId: string; nodeId: string; previousStatus?: "failed" | "attention_required"; submission?: { status: "unverified" | "staged"; reasons: string[]; warning?: string; diagnostics?: StartupSubmissionDiagnostic[] } }
+  | { type: "node.startup_ready"; rigId: string; nodeId: string; previousStatus?: "failed" | "attention_required";
+    /** Whether this startup typed anything into the seat (its first input, a contract file, a proof instruction, a held-message
+     *  notice) or passed it at launch. False only when it positively typed nothing (an exact resume); absent when not known. */
+    inputSent?: boolean; submission?: { status: "unverified" | "staged"; reasons: string[]; warning?: string; diagnostics?: StartupSubmissionDiagnostic[] } }
   | { type: "node.startup_failed"; rigId: string; nodeId: string; error: string; sessionId?: string; freshContextPending?: boolean; guidanceLaunchInstructions?: boolean; forkContextPending?: { parentToken: string; isRestore: boolean }; submissionDiagnostics?: StartupSubmissionDiagnostic[]; stage?: StartupFailureStage; hasPendingWork?: boolean; notContinuable?: string; requestedResumeToken?: string | null; requestedResumeType?: string | null; probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence;
       /** A readiness failure's last readiness code; `returned_to_shell` means the harness left the pane as a proven idle shell. */
       readinessCode?: string;
@@ -414,7 +421,7 @@ export type RigEvent =
   // OPR.0.4.4.19 FR-1: every queue.* payload carries the qitem's summary
   // (null for legacy/omitted — always present, never absent, so consumers
   // can title feed cards without a second fetch).
-  | { type: "queue.created"; qitemId: string; sourceSession: string; destinationSession: string; priority: string; tier: string | null; summary: string | null }
+  | { type: "queue.created"; qitemId: string; sourceSession: string; destinationSession: string; priority: string; tier: string | null; summary: string | null; project: string | null; mission: string | null; slice: string | null; missions: string[]; gates: string[] }
   // #3728: a queue write or send the daemon refused or could not settle, so it stays diagnosable when the caller loses
   // stderr. Three outcomes stay apart: these refusals (nothing stored), a send kept as a failed message in the sender's
   // outbox (queue outbox list, not an event), and a forwarded write whose result is unknown. Never carries the body.
@@ -433,11 +440,15 @@ export type RigEvent =
   // closure transitions, etc.). Lets the view-event-bridge wake SSE
   // consumers on /api/views/:name/sse when ANY queue state mutation
   // changes a view result-set, not just create/handoff/claim/unclaim.
-  | { type: "queue.updated"; qitemId: string; fromState: string; toState: string; closureReason: string | null; closureTarget: string | null; actorSession: string; summary: string | null }
+  | { type: "queue.updated"; qitemId: string; fromState: string; toState: string; closureReason: string | null; closureTarget: string | null; actorSession: string; summary: string | null; project?: string | null; mission?: string | null; slice?: string | null; missions?: string[]; filedFrom?: FiledFrom; gates?: string[] }
   // A person's clicked answer recorded on an ask with questions: `answered` of `questions` now have an answer, and
   // `complete` says whether that's all of them. A partial set is a change to the ask, not its answer: the ask stays open
   // until the set is complete and returned.
   | { type: "queue.answer_recorded"; qitemId: string; actorSession: string; questionId: string; answered: number; questions: number; complete: boolean; summary: string | null }
+  // Historical persisted stop rows remain readable internally, but are excluded from the global event stream.
+  | { type: "queue.answer_conversation_stopped"; conversationKey: string; summary: null }
+  // Receipt, stop and erasure wakeups: publishTransient only, after the owning transaction commits.
+  | { type: "queue.answer_conversation_changed"; conversationKey: string; summary: null }
   // Coordination primitive (PL-004 Phase B) — project (classifier) / view.
   // project.classified: emitted when a stream item is successfully projected.
   // classifier.lease_*: lifecycle of the daemon-enforced single-writer lease.
@@ -653,7 +664,9 @@ export interface RestoreResult {
 export interface RestoreKeptDownNode {
   nodeId: string;
   logicalId: string;
-  reason: "drained pool agent, not started" | "stopped before its first start, not started";
+  reason: "drained pool agent, not started" | "stopped before its first start, not started" | "unclaimed, not started" | "deliberately stopped, not started";
+  /** Explicit per-seat start for a current occupant a person deliberately stopped. */
+  restoreCommand?: string;
 }
 
 export type RestoreRigResult = "fully_restored" | "partially_restored" | "failed" | "not_attempted";
@@ -758,7 +771,7 @@ export type RestoreOutcome =
   | { ok: false; code: "rig_not_stopped"; message: string }
   | { ok: false; code: "restore_error"; message: string }
   | { ok: false; code: "restore_in_progress"; message: string }
-  | { ok: false; code: "service_boot_failed"; message: string }
+  | { ok: false; code: "service_boot_failed"; message: string; result: RestoreResult }
   | { ok: false; code: "pre_restore_validation_failed"; message: string; result: RestoreResult };
 
 // -- Node inventory projection (NS-T02) --
@@ -854,8 +867,10 @@ export interface NodeRecoveryGuidance {
 // L2 cold-start truth model: distinguishes a recoverable detached node from a node that would
 // fresh-launch, and surfaces "attention required" for the post-L3 Claude resume-prompt proxy.
 /** `unknown`: a seat joined with `rig attach` as an external CLI runs in someone else's program, so OpenRig can't see
- *  whether it's running (see `NodeInventoryEntry.externalAttachment`). */
-export type NodeLifecycleState = "running" | "detached" | "recoverable" | "attention_required" | "unknown";
+ *  whether it's running (see `NodeInventoryEntry.externalAttachment`). `not_answering`: the seat is recorded running,
+ *  but its tmux server doesn't answer (a tmux call got no answer, and a 5 s check got none either), so nothing can be
+ *  typed into it or read from it until it does; it isn't known to be stopped. */
+export type NodeLifecycleState = "running" | "detached" | "recoverable" | "attention_required" | "unknown" | "not_answering";
 
 /**
  * OPR.0.4.3.19 — the liveness identity verdict for a managed seat.
@@ -880,6 +895,9 @@ export interface SeatIdentityVerdict {
   /** The specific reason for a non-verified verdict. Null for `verified`. */
   reason:
     | "process_identity_mismatch"
+    /** A mismatch whose foreground is a shell that also passed the two-sample idle-shell proof a launch uses
+     *  (verifyPaneIdleShell): the agent exited into its shell, a crash say. */
+    | "agent_exited_to_shell"
     | "process_identity_ambiguous"
     | "process_identity_unconfirmed"
     | "pane_ambiguous"
@@ -889,6 +907,7 @@ export interface SeatIdentityVerdict {
     | "session_missing_tmux_unavailable"
     | "pane_exited"
     | "tmux_unavailable"
+    | typeof TMUX_NOT_ANSWERING_REASON
     | null;
   evidence: {
     registeredPane: string | null;
@@ -920,10 +939,22 @@ export function identityVerdictConfirmsExecutorStopped(verdict: SeatIdentityVerd
   return identityVerdictConfirmsSessionMissing(verdict) || verdict?.reason === "pane_exited";
 }
 
+/** The `tmux_unavailable` reason the reconciler records when the seat's tmux server doesn't answer at all: its listing
+ *  got no answer, and a 5 s check got none either. The seat then reads `not_answering`, not running. */
+export const TMUX_NOT_ANSWERING_REASON = "tmux_not_answering";
+
+/** The seat's tmux server didn't answer the reconciler (see TMUX_NOT_ANSWERING_REASON). Not evidence it stopped. */
+export function identityVerdictNotAnswering(verdict: { reason?: string | null } | null | undefined): boolean {
+  return verdict?.reason === TMUX_NOT_ANSWERING_REASON;
+}
+
 /**
  * OPR.0.4.3.19 — the two verdict kinds that down-rank a `running`/`active`
  * projection to a non-green state. `verified`, `tmux_unavailable`, and an
  * ABSENT verdict all leave the projection unchanged (fail-open on unknown).
+ * A `tmux_unavailable` verdict whose reason is TMUX_NOT_ANSWERING_REASON reads
+ * `not_answering` instead (deriveNodeLifecycleState): positive evidence that the
+ * terminal doesn't answer, still not evidence that the seat stopped.
  */
 export function identityVerdictDownranksRunning(
   verdict: SeatIdentityVerdictKind | null | undefined,
@@ -937,7 +968,8 @@ export function identityVerdictDownranksRunning(
 //   stopped           — every node is non-running and no node has a usable snapshot token.
 //   degraded          — mixed running + non-running on the same rig.
 //   attention_required — any node is attention_required (priority over above).
-export type RigLifecycleState = "running" | "recoverable" | "stopped" | "degraded" | "attention_required";
+//   not_answering     — any other node's tmux server doesn't answer (priority over running/degraded/stopped).
+export type RigLifecycleState = "running" | "recoverable" | "stopped" | "degraded" | "attention_required" | "not_answering";
 
 export interface NodeInventoryEntry {
   /** Stable daemon node identity. Health scopes and other canonical records
@@ -1020,6 +1052,9 @@ export interface NodeInventoryEntry {
   latestError: string | null;
   /** The stage of this session's own startup failure, read only while startup needs attention (`harness_not_started`: no harness). */
   latestErrorStage?: string | null;
+  /** This session's own startup failure's error, when that failure is the node's newest startup event and the start failed or
+   *  needs attention; null otherwise. Unlike latestError, never an earlier session's. */
+  startupError?: string | null;
   /** When the current session began (its session row, ISO UTC): a startup error from before it belongs to an earlier session. */
   sessionStartedAt?: string | null;
   /** Whether this session's owed startup can be continued (`rig seat continue`; POST /api/seat/continue/<seat>): the route's first
@@ -1063,6 +1098,10 @@ export interface NodeInventoryEntry {
   arbitratedNeedsInput?: boolean | null;
   needsInputEvidence?: import("./activity-taxonomy.js").ArbitratedSeatState["needsInputEvidence"];
   agentActivity?: AgentActivity;
+  /** A Claude seat's live occupant's newest finished turn (a Stop hook) that no later sign-in or billing failure followed:
+   *  evidence its sign-in works, kept while the seat idles. Null when there's none or it can't be read; absent for other
+   *  runtimes and on inventory that wasn't enriched. */
+  finishedTurnAt?: string | null;
   contextUsage?: ContextUsage;
   statusLineDecision?: StatusLineDecision;
   /** Health of the daemon-owned transcript capture for this seat. */
@@ -1142,7 +1181,11 @@ export interface NodeInventoryEntry {
    *  is no longer pending. It shows a stored shell observation; delivery checks the target again and applies its runtime's
    *  own policy. It isn't proof the agent stopped: it can run behind a wrapper. Absent otherwise, which claims nothing. Read
    *  from the stored verdict; nothing new is probed. */
-  agentLiveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string };
+  /** not_verified: a shell in the foreground, one sample. exited: that shell also passed the two-sample idle-shell proof
+   *  (agent_exited_to_shell), so the agent exited into it; adopted when the seat's session was adopted (origin=claimed),
+   *  which rig seat stop refuses. */
+  agentLiveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string }
+    | { state: "exited"; reason: "agent_exited_to_shell"; command: string; observedAt: string; adopted?: true };
   /** #4443: a running Codex seat whose startup reads ready from its pane while the conversation it was asked to resume
    *  isn't proven. The current session's harness launch recorded that it couldn't prove the requested conversation
    *  (a later ready event without proof doesn't end that), and no proof of that conversation ordered after it followed:
@@ -1158,6 +1201,9 @@ export interface NodeInventoryEntry {
   /** #2456: the required startup files this occupant started without, from the latest `seat.handover_completed` event while
    *  its successor session is the seat's current one. A later launch or handover starts a new session, which clears it. */
   startedWithoutRequired?: string[];
+  /** What the seat's input holds while OpenRig's own paste there stands unsubmitted with its Enter withheld
+   *  ("input holds OpenRig's unsubmitted message <id> since <T>"), from its delivery's receipt. Display only. */
+  inputHolds?: string;
   /** PL-007: per-node workspace block when the rig declares a workspace.
    *  workspaceRoot mirrors RigSpec.workspace.workspaceRoot. activeRepo is
    *  the repo whose path contains the node's cwd, or RigSpec.workspace.
@@ -1980,6 +2026,7 @@ export type ContextUnknownReason =
   | "session_mismatch"
   | "stale_generation"
   | "ownership_unknown"
+  | "credential_unavailable"
   | "no_data";
 
 /** Display-only configured budget. This is not an observed native compaction trigger. */
@@ -2011,6 +2058,8 @@ export interface ContextUsage {
   // threshold's reader treats runner_reported rows as non-samples, and `rig ps`
   // renders the two labels differently.
   source: "claude_statusline_json" | "codex_token_count_jsonl" | "pi_usage_entries" | "runner_reported" | "omp_extension_json" | null;
+  /** Set when a non-runner harness filed the reading through a context-report credential. */
+  reporter?: "harness";
   /** Claude: of the model's full context window, on every Claude Code version; null when a 2.1.336+ sample lacks the
    *  token fields to derive it. */
   usedPercentage: number | null;

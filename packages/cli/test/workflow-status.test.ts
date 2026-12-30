@@ -188,7 +188,7 @@ describe("status verb wire behavior", () => {
   it("status --json emits the rollup structurally (counts + attention)", async () => {
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
     const program = createProgram({
-      workflowDeps: makeDeps({ "GET /api/workflow/list": { status: 200, data: [FAILED, HEALTHY] } }),
+      workflowDeps: makeDeps({ "GET /api/workflow/list?finished=counts": { status: 200, data: [FAILED, HEALTHY] } }),
     });
     program.exitOverride();
     await program.parseAsync(["node", "rig", "workflow", "status", "--json"]);
@@ -196,6 +196,26 @@ describe("status verb wire behavior", () => {
     expect(out.counts.failed).toBe(1);
     expect(out.attention).toHaveLength(1);
     expect(out.attention[0].instanceId).toBe("WF-F");
+  });
+
+  // #5295: the daemon counts finished instances instead of returning them; one from before that returns every row.
+  it("status prints the same rollup from the daemon's counts as from every row", async () => {
+    const done = (id: string, status: string) => ({ ...HEALTHY, instanceId: id, status });
+    const rows = [HEALTHY, STUCK, FAILED, WAITING, done("WF-C1", "completed"), done("WF-C2", "completed"), done("WF-A", "aborted")];
+    const counted = { counts: { total: 7, active: 2, waiting: 1, completed: 2, failed: 1, aborted: 1 }, instances: rows.slice(0, 4) };
+    const outputs: string[] = [];
+    for (const data of [rows, counted]) {
+      for (const flags of [[], ["--json"]]) {
+        const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+        const program = createProgram({ workflowDeps: makeDeps({ "GET /api/workflow/list?finished=counts": { status: 200, data } }) });
+        program.exitOverride();
+        await program.parseAsync(["node", "rig", "workflow", "status", ...flags]);
+        outputs.push(logSpy.mock.calls.map((call) => String(call[0])).join("\n"));
+        logSpy.mockRestore();
+      }
+    }
+    expect(outputs[0]).toContain("7 instances: 2 active · 1 waiting · 2 completed · 1 failed · 1 aborted");
+    expect(outputs.slice(2)).toEqual(outputs.slice(0, 2));
   });
 
   it("status reads ONLY the shipped list surface (no new daemon route)", async () => {
@@ -216,7 +236,7 @@ describe("status verb wire behavior", () => {
     program.exitOverride();
     await program.parseAsync(["node", "rig", "workflow", "status"]);
     logSpy.mockRestore();
-    expect(calls).toEqual(["/api/workflow/list"]);
+    expect(calls).toEqual(["/api/workflow/list?finished=counts"]);
   });
 });
 

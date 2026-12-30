@@ -21,15 +21,15 @@ import { RUNTIME_HOME_VAR, seatAccountHome } from "./seat-runtime-home.js";
 import { storedPoolAdvisories } from "./seat-pool-spec.js";
 import type { SessionRegistry } from "./session-registry.js";
 import type { EventBus } from "./event-bus.js";
-import { probeShowsNoServer, problemText, type TmuxAdapter, type SessionProbe, type StopPhase, type SeatProcessLimitsNotice,
-  type SeatProcessLimitsProblem } from "../adapters/tmux.js";
+import { probeShowsNoServer, problemText, sessionStopTargetUnconfirmed, type TmuxAdapter, type TmuxResult, type SessionProbe, type StopPhase, type SeatProcessLimitsNotice,
+  type SeatProcessLimitsProblem, type SeatScopeStopReport } from "../adapters/tmux.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 import { EFFORT_SHAPE, piThinkingValue } from "../adapters/pi-runner-protocol.js";
 import type { NodeInventoryEntry, PersistedEvent } from "./types.js";
 import { deriveCanonicalFromEntry, getNodeInventory } from "./node-inventory.js";
 import { deriveSessionName, parseSessionName } from "./session-name.js";
 import type { NodeLauncher } from "./node-launcher.js";
-import { getLatestStartupFailedEvent, type PendingStartupContext, type StartupOrchestrator } from "./startup-orchestrator.js";
+import { getLatestStartupFailedEvent, isSeatSkillsBootstrapLine, type PendingStartupContext, type StartupOrchestrator } from "./startup-orchestrator.js";
 import type { RuntimeAdapter, ResolvedStartupFile } from "./runtime-adapter.js";
 import type { ProjectionEntry, ProjectionPlan } from "./projection-planner.js";
 import type { StartupAction } from "./types.js";
@@ -40,7 +40,7 @@ import { rebindAndVerifyPaneIdentity } from "./seat-attention-reconciler.js";
 import { observeSolePane } from "./pane-binding-observation.js";
 import { createHash, randomUUID } from "node:crypto";
 import { CLAUDE_DEFAULT_MODE, isNewTeamAutoDefault, NativePermissionStore } from "./native-permission-store.js";
-import { preferenceHoldsLifecycle } from "./seat-delivery-guard.js";
+import { DeliveryGuardError, preferenceHoldsLifecycle, resolveGuardTarget } from "./seat-delivery-guard.js";
 import { validateNativePermissionSelection, unresolvedClaudePermissionModes } from "./native-permission-selection.js";
 import fs from "node:fs";
 import path from "node:path";
@@ -165,7 +165,7 @@ export interface SeatLifecycleDeps {
   hookBridge?: { retireArm(nodeId: string): void } | null;
   inPlaceRestartDaemonStartedAt?: Date;
   /** Where a session's native transcript is (the context-usage store); without it native effort is NOT VERIFIED. */
-  transcripts?: { readSidecar(sessionName: string): { ok: true; data: { transcript_path?: string | null; session_id?: string | null } } | { ok: false }; readCodexTranscriptPath(threadId: string): string | null };
+  transcripts?: { readSidecar(sessionName: string): { ok: true; data: { transcript_path?: string | null; session_id?: string | null } } | { ok: false }; readCodexTranscriptPathForSession(threadId: string, sessionName: string): string | null | Promise<string | null> };
   /** The identity-verified current Pi runner and its own session file; without it a Pi seat's launch and native effort are unknown. */
   piRecords?: Pick<CurrentModelReader, "currentPiRecord">;
   /** The registered people, read when a seat's permission answer owner is chosen; without it no owner can be chosen. */
@@ -216,6 +216,7 @@ export interface SeatRefusal {
     | "startup_context_missing"
     | "startup_context_malformed"
     | "startup_context_runtime_mismatch"
+    | "startup_file_missing"
     | "runtime_adapter_missing"
     | "launch_unavailable"
     | "launch_failed"
@@ -235,6 +236,7 @@ export interface SeatRefusal {
     | "guard_target_changed"
     | "selection_changed"
     | "stop_uncertain"
+    | "scope_stop_failed"
     | "missing_permissions_to"
     | "invalid_statusline_throttle"
     | "statusline_throttle_unsupported_runtime"
@@ -242,6 +244,7 @@ export interface SeatRefusal {
     | "missing_env"
     | "invalid_env"
     | "env_unavailable"
+    | "env_expectation_conflict"
     /** #3253: an explicit fresh launch whose process limit can't be applied, refused before anything is stopped. */
     | ProcessLimitsCode
     | "runtime_home_unsupported"
@@ -249,6 +252,8 @@ export interface SeatRefusal {
     | "permissions_to_unavailable";
   message: string;
   guidance?: string;
+  /** #5036: keys whose current stored value failed a compare-and-set expectation; names only, never values. */
+  conflictingKeys?: string[];
   matches?: Array<{ rig_name: string; logical_id: string; current_occupant: string | null }>;
   /** #3253: with a `process_limits_*` code, whether a retry may succeed, and the limit's problem. */
   retryable?: boolean;
@@ -376,11 +381,11 @@ export type SetEffortResult =
 export type StopSeatResult =
   | { ok: true; seat: SeatDescriptor; sessionName: string; sessionId: string; paneOnly?: boolean;
     /** #2940: a keep_alive seat whose session was already gone; the stop is recorded so it stays down. */
-    alreadyDown?: true; message?: string }
+    alreadyDown?: true; message?: string; scopeStop?: import("../adapters/tmux.js").SeatScopeStopReport }
   /** A seat that has never started: the stop is recorded and nothing is killed. */
   | { ok: true; seat: SeatDescriptor; sessionName: null; sessionId: null; beforeFirstStart: true; alreadyRecorded?: true; message: string;
-    paneOnly?: undefined; alreadyDown?: undefined }
-  | (SeatRefusal & { partialEffect?: boolean; stopPhase?: StopPhase });
+    paneOnly?: undefined; alreadyDown?: undefined; scopeStop?: import("../adapters/tmux.js").SeatScopeStopReport }
+  | (SeatRefusal & { partialEffect?: boolean; stopPhase?: StopPhase; scopeStop?: import("../adapters/tmux.js").SeatScopeStopReport });
 
 /** The narrow identity reviewed before an optional checked stop. */
 export interface StopPrecondition { nodeId: string; sessionId: string | null }
@@ -464,6 +469,8 @@ export interface ParsedStartupContext {
   runtime: string;
   hash: string;
 }
+
+type FreshStartupFileCheck = { path: string; status: "readable" | "missing" | "unknown" };
 
 export class SeatLifecycleService {
   private readonly db: Database.Database;
@@ -1043,7 +1050,12 @@ export class SeatLifecycleService {
   /** #4273: save values in (and remove names from) one seat's own launch environment, its member `env:`, for its next
    *  managed launch, restore or handover. The edit merges into what's stored, so other names keep their values, and it
    *  is written with an audited event in one transaction. It never restarts the seat or touches its peers. */
-  async setEnv(input: SeatSettingTarget & { assignments: readonly string[]; unset: readonly string[]; reason: string; operator?: string | null }): Promise<SetEnvResult> {
+  async setEnv(input: SeatSettingTarget & {
+    assignments: readonly string[]; unset: readonly string[]; reason: string; operator?: string | null;
+    /** #5036 compare-and-set preconditions, checked against the stored env inside the write transaction.
+     *  `expect` entries are KEY=VALUE that must currently match; `expectAbsent` names must currently be unset. */
+    expect?: readonly string[]; expectAbsent?: readonly string[];
+  }): Promise<SetEnvResult> {
     const required = this.requireReason(input.reason);
     if (required) return required;
     if (input.assignments.length === 0 && input.unset.length === 0) {
@@ -1061,6 +1073,23 @@ export class SeatLifecycleService {
       const nameError = validateSeatEnvName(name);
       if (nameError) return { ok: false, code: "invalid_env", message: `--unset ${nameError}; nothing was saved.` };
       if (name in set) return { ok: false, code: "invalid_env", message: `${name} is both set and unset; nothing was saved.` };
+    }
+    const expectValues: SeatEnv = {};
+    for (const assignment of input.expect ?? []) {
+      const parsed = parseSeatEnvAssignment(assignment);
+      if (!parsed.ok) {
+        // why: a token without '=' is echoed verbatim by the shared parser and may carry a secret-looking value; report only the shape problem
+        const detail = assignment.indexOf("=") <= 0 ? "expected KEY=VALUE with a valid non-empty KEY" : parsed.error;
+        return { ok: false, code: "invalid_expectation", message: `Invalid --expect: ${detail}; nothing was saved.` };
+      }
+      if (parsed.name in expectValues) return { ok: false, code: "invalid_expectation", message: `${parsed.name} is given more than once as an expectation; nothing was saved.` };
+      expectValues[parsed.name] = parsed.value;
+    }
+    const expectAbsent = [...new Set(input.expectAbsent ?? [])];
+    for (const name of expectAbsent) {
+      const nameError = validateSeatEnvName(name);
+      if (nameError) return { ok: false, code: "invalid_expectation", message: `--expect-absent ${nameError}; nothing was saved.` };
+      if (name in expectValues) return { ok: false, code: "invalid_expectation", message: `${name} is both expected with a value and expected absent; nothing was saved.` };
     }
     const resolved = this.resolveSettingTarget(input);
     if ("code" in resolved) return resolved;
@@ -1084,6 +1113,20 @@ export class SeatLifecycleService {
         return { ok: false, code: "env_unavailable", message: stored === undefined
           ? "This daemon's database has no saved launch environment for this seat (checked: nodes.env_json); nothing was saved."
           : `The saved launch environment of seat "${this.settingTargetLabel(input)}" can't be read as NAME -> value; nothing was saved.` };
+      }
+      // #5036: compare-and-set inside the same write transaction as the merge, so a concurrent change cannot be lost.
+      const conflictingKeys: string[] = [];
+      for (const [name, expected] of Object.entries(expectValues)) {
+        if (stored[name] !== expected) conflictingKeys.push(name);
+      }
+      for (const name of expectAbsent) {
+        if (name in stored) conflictingKeys.push(name);
+      }
+      if (conflictingKeys.length > 0) {
+        const keys = [...new Set(conflictingKeys)].sort();
+        const noun = keys.length === 1 ? "key" : "keys";
+        return { ok: false, code: "env_expectation_conflict", conflictingKeys: keys,
+          message: `Compare-and-set refused: the saved launch environment changed for ${keys.length} ${noun} (${keys.join(", ")}) since the expectation was read. Nothing was saved; re-read the current value and retry with an updated expectation.` };
       }
       const next: SeatEnv = { ...stored, ...set };
       for (const name of unset) delete next[name];
@@ -1150,6 +1193,10 @@ export class SeatLifecycleService {
     } else if (runtime === "pi") {
       ({ emitted, observed } = await this.piEffort(seat.nodeId, session.session_name, saved));
     } else {
+      const originalBinding = JSON.stringify(binding);
+      const originalToken = this.sessionResumeToken(session.id);
+      const originalGeneration = this.sessionRegistry.currentOccupantTenure(seat.nodeId)?.generationUuid;
+      const originalNameGeneration = this.sessionRegistry.currentOccupantGenerationForSession(session.session_name);
       const launch = await readLaunchedEffort({ runtime, target, tmux: this.tmuxAdapter, listProcesses: this.listProcesses });
       if (!launch) {
         emitted = { state: "unknown", detail: `No single ${runtime === "claude-code" ? "Claude" : "Codex"} process could be read in the seat's pane.` };
@@ -1167,6 +1214,19 @@ export class SeatLifecycleService {
           const native = "detail" in joined ? { state: "not_verified" as const, detail: joined.detail }
             : readNativeEffort(runtime, joined.path, process.startedAt ?? null);
           observed = native.state === "observed" ? { ...native, matchesEmitted: native.value === value } : native;
+          // The async transcript lookup selects by name. A replacement can have the same thread
+          // in another home, so recheck the original launch and registration before joining them.
+          const after = await readLaunchedEffort({ runtime, target, tmux: this.tmuxAdapter, listProcesses: this.listProcesses });
+          const current = this.latestSession(seat.nodeId);
+          if (after?.fingerprint !== launch.fingerprint || current?.id !== session.id
+            || current.session_name !== session.session_name || TERMINAL_SESSION_STATUSES.has(current.status)
+            || this.sessionResumeToken(session.id) !== originalToken
+            || JSON.stringify(this.sessionRegistry.getBindingForNode(seat.nodeId)) !== originalBinding
+            || this.sessionRegistry.currentOccupantTenure(seat.nodeId)?.generationUuid !== originalGeneration
+            || this.sessionRegistry.currentOccupantGenerationForSession(session.session_name) !== originalNameGeneration) {
+            emitted = { state: "unknown", detail: "The seat or its native process changed while effort was read." };
+            observed = { state: "not_verified", detail: "The launch and native turn could not be tied to the same current occupant." };
+          }
         }
       }
     }
@@ -1252,7 +1312,7 @@ export class SeatLifecycleService {
           own = home ? await io.readThreadId(process.pid, process.startedAt, home) : undefined;
         }
         if (own !== recorded) return { detail: mismatch };
-        return { path: this.transcripts.readCodexTranscriptPath(recorded) };
+        return { path: await this.transcripts.readCodexTranscriptPathForSession(recorded, session.session_name) };
       }
       const sidecar = this.transcripts.readSidecar(session.session_name);
       if (!sidecar.ok) return { detail: "Claude's status sidecar for this session isn't available, so its transcript isn't known." };
@@ -1587,7 +1647,7 @@ export class SeatLifecycleService {
    *  pool's `drained` phase is its own hold and that record would hold the agent down after the pool brings it back. */
   async stopSeat(input: {
     seatRef: string; reason: string; operator?: string | null; expected?: unknown; recheck?: () => SeatRefusal | null; retryable?: boolean;
-    recordBeforeFirstStart?: boolean;
+    recordBeforeFirstStart?: boolean; stopScopes?: boolean;
   }): Promise<StopSeatResult> {
     const required = this.requireReason(input.reason);
     if (required) return required;
@@ -1608,7 +1668,7 @@ export class SeatLifecycleService {
       if (input.recordBeforeFirstStart === false) {
         return { ok: false, code: "no_session", message: `Seat "${input.seatRef}" has no session to stop (checked: latest sessions row for node ${seat.logicalId}).` };
       }
-      return this.recordStopBeforeFirstStart(seat, input.reason, input.operator);
+      return this.recordStopBeforeFirstStart(seat, input.reason, input.operator, input.stopScopes);
     }
     if (session.origin === "claimed") {
       return this.earlierHandoverRefusal(resolved.nodeId, session, "stop refuses to kill it") ?? {
@@ -1626,12 +1686,14 @@ export class SeatLifecycleService {
     if ("code" in probed) return probed;
     if (probed.state === "absent") {
       if (this.holdsKeepAliveSeatDown(resolved.nodeId, session)) {
-        return this.recordKeepAliveSeatDown(resolved, session, input.reason, input.operator);
+        return { ...this.recordKeepAliveSeatDown(resolved, session, input.reason, input.operator),
+          ...(input.stopScopes ? { scopeStop: this.absentSeatScopeReport() } : {}) };
       }
       // No session of this seat ever reached ready, and none is current: the seat has never started.
       if (input.recordBeforeFirstStart !== false && neverStarted(this.db, resolved.nodeId)) {
-        return this.recordStopBeforeFirstStart(seat, input.reason, input.operator);
+        return this.recordStopBeforeFirstStart(seat, input.reason, input.operator, input.stopScopes);
       }
+      if (input.stopScopes) return this.alreadyAbsentSeat(seat, session);
       return {
         ok: false,
         code: "session_not_live",
@@ -1640,13 +1702,46 @@ export class SeatLifecycleService {
       };
     }
 
-    return this.stopManagedTmuxSeat(resolved, session, input.reason, input.operator, true);
+    return this.stopOfPassedName(resolved, session, input.reason, input.operator, undefined, input.stopScopes)
+      ?? this.stopManagedTmuxSeat(resolved, session, input.reason, input.operator, true, undefined, input.stopScopes);
+  }
+
+  /** The seat's last session name can have passed to another seat. The terminal under it is then that seat's: a kill by
+   *  name would end it, and its OpenRig marker would pass, being read for whichever seat holds the name. So nothing is
+   *  killed; a keep_alive seat still records its stop, its own session being gone. Null when the name hasn't passed.
+   *  The owner is the one the kill would resolve, whatever its session's status: a detached or exited seat keeps its
+   *  binding and can still have its terminal. */
+  private stopOfPassedName(
+    resolved: ResolvedSeat,
+    session: LatestSessionRow,
+    reason: string,
+    operator: string | null | undefined,
+    selection?: () => SeatRefusal | null,
+    stopScopes?: boolean,
+  ): StopSeatResult | null {
+    const owner = resolveGuardTarget(this.db, session.session_name);
+    if (!owner || owner.nodeId === resolved.nodeId) return null;
+    // A node or pane id that reads as the name counts too, the kill reaching that seat all the same. An owner matched
+    // by its derived address alone doesn't: that is the seat's own spelling, as a replacement generation shares it.
+    const holder = this.db.prepare(`SELECT replace(n.logical_id, '.', '-') || '@' || r.name AS address
+      FROM nodes n JOIN rigs r ON r.id = n.rig_id LEFT JOIN bindings b ON b.node_id = n.id
+      WHERE n.id = ? AND ? IN (n.id, n.logical_id, b.tmux_session, b.tmux_pane)`)
+      .get(owner.nodeId, session.session_name) as { address: string } | undefined;
+    if (!holder) return null;
+    const taken = `"${session.session_name}", the name this seat last ran under, is now held by ${holder.address}, so that terminal isn't this seat's.`;
+    if (this.holdsKeepAliveSeatDown(resolved.nodeId, session)) {
+      const recorded = this.recordKeepAliveSeatDown(resolved, session, reason, operator, selection,
+        { message: `${taken} It was left running. The seat declares keep_alive, so the stop is recorded and the seat is now held down until it is started again.` });
+      return recorded.ok && stopScopes ? { ...recorded, scopeStop: { state: "not_scoped",
+        message: "This seat's last session name belongs to another seat; no scope was stopped." } } : recorded;
+    }
+    return { ok: false, code: "session_not_live", message: `${taken} There is nothing of this seat's to stop.` };
   }
 
   /** Hold the existing lifecycle lease from selection validation through terminal and DB effects. */
   private async stopSeatChecked(
     input: { seatRef: string; reason: string; operator?: string | null; recheck?: () => SeatRefusal | null; retryable?: boolean;
-      recordBeforeFirstStart?: boolean }, expected: StopPrecondition,
+      recordBeforeFirstStart?: boolean; stopScopes?: boolean }, expected: StopPrecondition,
   ): Promise<StopSeatResult> {
     const guard = this.tmuxAdapter.deliveryGuard;
     if (!guard) return { ok: false, code: "guard_unavailable", message: "Checked stop requires the delivery guard." };
@@ -1664,7 +1759,7 @@ export class SeatLifecycleService {
     }
     // The caller's own refusal, read after the lease and the probe, like the live stop's: a stop it withdrew isn't recorded.
     const recordIfStillWanted = (seat: SeatDescriptor): StopSeatResult =>
-      input.recheck?.() ?? this.recordStopBeforeFirstStart(seat, input.reason, input.operator);
+      input.recheck?.() ?? this.recordStopBeforeFirstStart(seat, input.reason, input.operator, input.stopScopes);
     try {
       return await guard.lifecycle([expected.nodeId], async () => {
         const stale = selection();
@@ -1688,14 +1783,18 @@ export class SeatLifecycleService {
         guard.checkInput(resolved.nodeId);
         if (probed.state === "absent") {
           if (this.holdsKeepAliveSeatDown(resolved.nodeId, session)) {
-            return this.recordKeepAliveSeatDown(resolved, session, input.reason, input.operator, selection);
+            return { ...this.recordKeepAliveSeatDown(resolved, session, input.reason, input.operator, selection),
+              ...(input.stopScopes ? { scopeStop: this.absentSeatScopeReport() } : {}) };
           }
           if (input.recordBeforeFirstStart !== false && neverStarted(this.db, resolved.nodeId)) return recordIfStillWanted(seat);
+          if (input.stopScopes) return input.recheck?.() ?? this.alreadyAbsentSeat(seat, session);
           return { ok: false, code: "session_not_live", message: `Session "${session.session_name}" is absent in tmux; there is nothing to stop.`, guidance: "A dead seat with stale records is returned to launchable with: rig seat clean" };
         }
+        const passed = this.stopOfPassedName(resolved, session, input.reason, input.operator, selection, input.stopScopes);
+        if (passed) return passed;
         const recheck = input.recheck;
         return this.stopManagedTmuxSeat(resolved, session, input.reason, input.operator, true,
-          { selection, guard, ...(recheck ? { prove: async () => recheck() } : {}), ...(input.retryable ? { retryable: true } : {}) });
+          { selection, guard, ...(recheck ? { prove: async () => recheck() } : {}), ...(input.retryable ? { retryable: true } : {}) }, input.stopScopes);
       });
     } catch (error) {
       const code = (error as { code?: string }).code;
@@ -1705,13 +1804,23 @@ export class SeatLifecycleService {
     }
   }
 
+  private absentSeatScopeReport(): SeatScopeStopReport {
+    return { state: "not_scoped", message: "No running process; an old or previously failed scope cannot be rediscovered." };
+  }
+
+  private alreadyAbsentSeat(seat: SeatDescriptor, session: LatestSessionRow): StopSeatResult {
+    return { ok: true, seat, sessionName: session.session_name, sessionId: session.id, alreadyDown: true,
+      scopeStop: this.absentSeatScopeReport(), message: `Session "${session.session_name}" is already absent; no stop was recorded.` };
+  }
+
   /** A seat that has never started has no occupant for a stop to end. The stop is recorded, so
    *  restore, `rig start` and queued work leave the seat down until it's started explicitly. Nothing is killed, and a
    *  missing session row says nothing about processes OpenRig didn't record. A repeated stop keeps the first record. */
-  private recordStopBeforeFirstStart(seat: SeatDescriptor, reason: string, operator?: string | null): StopSeatResult {
+  private recordStopBeforeFirstStart(seat: SeatDescriptor, reason: string, operator?: string | null, stopScopes?: boolean): StopSeatResult {
     const recorded = recordStopBeforeStart(this.db, seat.nodeId, reason.trim(), operator ?? null);
     if (!recorded) return { ok: false, code: "no_session", message: `Seat "${seat.logicalId}" has no session to stop, and this database has no record for a stop before a seat's first start.` };
     return { ok: true, seat, sessionName: null, sessionId: null, beforeFirstStart: true, ...(recorded.alreadyRecorded ? { alreadyRecorded: true as const } : {}),
+      ...(stopScopes ? { scopeStop: { state: "not_scoped" as const, message: "No managed process has started; no scope was stopped." } } : {}),
       message: `${recorded.alreadyRecorded ? `Stop already recorded at ${recorded.stop.recordedAt}` : "Stop recorded"}: `
         + "no managed session of this seat has started, so no process was stopped. Restore, rig start and queued work leave it down. "
         + `Start it with: rig launch ${seat.rigName} ${seat.logicalId}` };
@@ -2104,7 +2213,8 @@ export class SeatLifecycleService {
    * Snapshot one seat's proposed fresh launch; `fresh` is mandatory and `stop` is intent.
    * No lifecycle lock, repair, material projection, native launch or persistent write
    * is entered. Siblings are listed as unchanged; no seat is reserved by the result.
-   * Known blockers set launchable=false; otherwise incomplete observations yield null.
+   * Known blockers set launchable=false; unknown tmux yields null; an unverifiable file
+   * only warns (complete=false), as launch does.
    * Unreadable tmux remains incomplete, never readiness. No launch command is built.
    * Errors are reduced to safe codes;
    * startup text, credentials and process output are not included in the response.
@@ -2124,6 +2234,61 @@ export class SeatLifecycleService {
     return { nativeId: row.resume_token, runtime, record };
   }
 
+  /** Read only the required inputs this fresh delivery consumes. Saved files already include inherited layers and
+   * culture, reanchored to the running install. This neither repairs the recipe nor projects a runtime environment. */
+  private freshStartupFileChecks(startup: ParsedStartupContext, adapter: RuntimeAdapter): FreshStartupFileCheck[] {
+    if (adapter.runtime === "terminal") return [];
+    if (adapter instanceof CommunityHarnessRuntimeAdapter && !adapter.environment && !adapter.firstInput()) return [];
+    const takesFilesystem = !(adapter instanceof CommunityHarnessRuntimeAdapter) || !!adapter.environment;
+    const checks: FreshStartupFileCheck[] = [];
+    for (const file of startup.resolvedStartupFiles) {
+      if (!file.required || !file.appliesOn.includes("fresh_start") || isSeatSkillsBootstrapLine(file)) continue;
+      // Ordinary community harnesses ignore filesystem delivery; send_text can still enter their initial prompt.
+      if (!takesFilesystem && file.deliveryHint !== "auto" && file.deliveryHint !== "send_text") continue;
+      let fd: number | undefined;
+      try {
+        // Leave directories and special sources unopened: opening a FIFO can release its one-shot writer, and an
+        // unreadable directory fails open with EACCES instead of EISDIR.
+        const type = fs.statSync(file.absolutePath);
+        if (type.isDirectory()) throw Object.assign(new Error("Startup input is a directory"), { code: "EISDIR" });
+        if (!type.isFile()) throw new Error("Startup input is not a regular file");
+        // Still use non-blocking open and inspect that target in case it changed after stat.
+        fd = fs.openSync(file.absolutePath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+        const stat = fs.fstatSync(fd);
+        if (stat.isDirectory()) throw Object.assign(new Error("Startup input is a directory"), { code: "EISDIR" });
+        if (!stat.isFile()) throw new Error("Startup input is not a regular file");
+        // Bound the probe read so large startup files never stall the event loop, while still proving readability
+        // after open and supplying the prefix resolveConcreteHint inspects (`# SKILL`).
+        const probe = Buffer.allocUnsafe(64);
+        let bytesRead = 0;
+        while (bytesRead < probe.length) {
+          const n = fs.readSync(fd, probe, bytesRead, probe.length - bytesRead, bytesRead);
+          if (n === 0) break;
+          bytesRead += n;
+        }
+        const prefix = probe.subarray(0, bytesRead).toString("utf8");
+        if (!takesFilesystem && file.deliveryHint === "auto" && resolveConcreteHint(file.path, prefix, file.orientation) !== "send_text") continue;
+        checks.push({ path: file.path, status: "readable" });
+      } catch (error) {
+        // Partition legacy auto files as delivery does when its safe read fails.
+        if (!takesFilesystem && file.deliveryHint === "auto" && resolveConcreteHint(file.path, "", file.orientation) !== "send_text") continue;
+        const missing = error !== null && typeof error === "object" && "code" in error
+          && (error.code === "ENOENT" || error.code === "ENOTDIR" || error.code === "EISDIR");
+        checks.push({ path: file.path, status: missing ? "missing" : "unknown" });
+      } finally {
+        // A close failure must not replace the availability result.
+        try { if (fd !== undefined) fs.closeSync(fd); } catch { /* Keep the file's result. */ }
+      }
+    }
+    return checks;
+  }
+
+  private freshStartupFileRefusal(checks: FreshStartupFileCheck[]): SeatRefusal | null {
+    const file = checks.find(file => file.status === "missing");
+    return file ? { ok: false, code: "startup_file_missing",
+      message: `Required startup file "${file.path}" is missing or is a directory. Restore the file, or start the team from its current spec.` } : null;
+  }
+
   async planFresh(input: { seatRef: string; fresh: boolean; stop?: boolean }) {
     const refusal = (error: SeatRefusal) => ({
       ...error, planOnly: true as const, complete: error.code !== "tmux_probe_failed", launchable: false as const,
@@ -2135,16 +2300,24 @@ export class SeatLifecycleService {
     if ("code" in resolved) return refusal(resolved);
     const prepared = this.resolveFreshLaunch(resolved, input.seatRef);
     if ("code" in prepared) return refusal(prepared);
-    const { seat, rig, node, startup, canonicalSessionName } = prepared;
+    const { seat, rig, node, adapter, startup, canonicalSessionName } = prepared;
     const blockers: Array<{ code: string; message: string; guidance?: string }> = [];
     const warnings = ["Snapshot only; execution resolves and validates again. Native readiness is not checked."];
     let complete = true;
-    let tmuxUnknown = false;
+    let unknownTmux = false;
+    const fileChecks = this.freshStartupFileChecks(startup, adapter);
+    for (const file of fileChecks) {
+      if (file.status === "missing") blockers.push({ code: "startup_file_missing", message: `Required startup file "${file.path}" is missing or is a directory. Restore the file, or start the team from its current spec.` });
+      if (file.status === "unknown") {
+        complete = false;
+        warnings.push(`Required startup file "${file.path}" could not be verified; its availability is unknown.`);
+      }
+    }
     if (preferenceHoldsLifecycle(this.tmuxAdapter.deliveryGuard?.preference(node.id))) blockers.push({ code: "typing_guard_enabled", message: "Typing protection blocks lifecycle operations for this seat." });
     const record = (error: SeatRefusal) => {
       if (error.code === "tmux_probe_failed") {
         complete = false;
-        tmuxUnknown = true;
+        unknownTmux = true;
         warnings.push("tmux state is unknown; no server was started and no occupant was changed.");
       } else if (error.code === "claimed_session" || error.code === "session_live") {
         blockers.push({ code: error.code, message: error.message, guidance: error.guidance });
@@ -2171,19 +2344,19 @@ export class SeatLifecycleService {
         else if (!input.stop) blockers.push({ code: "session_live", message: "A live managed occupant requires --stop." });
       }
     }
-    const launchable = blockers.length > 0 ? false : complete ? true : null;
+    const launchable = blockers.length > 0 ? false : unknownTmux ? null : true;
     const siblings = rig.nodes.filter(n => n.id !== node.id).map(n => ({
       logicalId: n.logicalId, sessionName: n.binding?.tmuxSession ?? null, effect: "unchanged" as const,
     }));
     return {
       ok: true as const, planOnly: true as const, complete, launchable, seat,
       sessionName: canonicalSessionName, currentOccupant,
-      stopRequired, wouldStop: blockers.length > 0 ? false : tmuxUnknown ? null : owned && (input.stop === true || unstartedShell),
+      stopRequired, wouldStop: blockers.length > 0 ? false : unknownTmux ? null : owned && (input.stop === true || unstartedShell),
       blockers, warnings, siblings,
       // OPR.0.7.0.9: what this seat's launch passes of its own additions (null when none).
       launchAdditions: node.runtime === "claude-code"
         ? seatLaunchAdditionsReport(seatSkillPaths({ rigId: seat.rigId, logicalId: node.logicalId, runtime: "claude-code" })) : null,
-      startup: { projectionCount: startup.plan.entries.length,
+      startup: { fileChecks, projectionCount: startup.plan.entries.length,
         fileCount: startup.resolvedStartupFiles.filter(f => f.appliesOn.includes("fresh_start")).length,
         actionCount: startup.startupActions.filter(a => a.appliesOn.includes("fresh_start")).length },
       // What `recap: true` would give this launch: the earlier session's recap, read from its record. Its presence says
@@ -2227,6 +2400,18 @@ export class SeatLifecycleService {
     const prepared = this.resolveFreshLaunch(resolved, input.seatRef);
     if ("code" in prepared) return prepared;
     const { seat, node, adapter, startup, canonicalSessionName, nodeLauncher, startupOrchestrator } = prepared;
+    const viewWarnings: string[] = [];
+    const checkStartupFiles = () => {
+      const checks = this.freshStartupFileChecks(startup, adapter);
+      for (const file of checks) {
+        if (file.status !== "unknown") continue;
+        const warning = `Required startup file "${file.path}" could not be verified; proceeding with startup delivery.`;
+        if (!viewWarnings.includes(warning)) viewWarnings.push(warning);
+      }
+      return this.freshStartupFileRefusal(checks);
+    };
+    const startupFileRefusal = checkStartupFiles();
+    if (startupFileRefusal) return startupFileRefusal;
     // Chosen before the new session's row exists, so it's always an earlier session.
     const recapSource = input.recap === true ? this.freshRecapSource(node.id) : null;
     const recapWarnings = recapSource && "unavailable" in recapSource ? [`No earlier-session recap: ${recapSource.unavailable}.`] : [];
@@ -2252,7 +2437,7 @@ export class SeatLifecycleService {
 
     // #3395: a fresh launch of an existing seat starts from its stored settings: a stored pool block that can't be used
     // is reported once, from the node.
-    const viewWarnings: string[] = [...storedPoolAdvisories(node.logicalId, this.rigRepo.getNodePool(node.id))];
+    viewWarnings.push(...storedPoolAdvisories(node.logicalId, this.rigRepo.getNodePool(node.id)));
     const canonicalSeen: { probe?: SessionProbe } = {};
     let canonicalProbe = await this.probeLiveness(
       canonicalSessionName,
@@ -2392,6 +2577,8 @@ export class SeatLifecycleService {
         input.operator,
         false,
         shellOnly,
+        undefined,
+        checkStartupFiles,
       );
       if (!stopped.ok) return stopped;
       // Older open views still attach once. Keep recovery guidance for those
@@ -2612,7 +2799,7 @@ export class SeatLifecycleService {
     // Read that attempt now, so the snapshot below carries it, as a runtime switch's commit does. Best-effort.
     try {
       const harness = communityHarnessOf(seatRecordedCommunityHarness(this.db, node.id), node.runtime);
-      if (harness) this.sessionRegistry.fillLateLaunchRecord(launch.session.id, harness);
+      if (harness) await this.sessionRegistry.fillLateLaunchRecord(launch.session.id, harness);
     } catch { /* the periodic refresh reads it later */ }
     // The newest default restore describes the new occupant, as a runtime switch's does: an older automatic snapshot would
     // resume the conversation this launch replaced.
@@ -2778,7 +2965,7 @@ export class SeatLifecycleService {
 
   private claudeRestarter(): ClaudeInPlaceRestart | SeatRefusal {
     const adapter = this.runtimeAdapters["claude-code"] as (RuntimeAdapter & Partial<InPlaceClaudeLauncher>) | undefined;
-    if (!adapter?.buildRestartCommand || !adapter.sendRestartCommand || !adapter.verifyRestartInPane || !adapter.restartSelections) {
+    if (!adapter?.buildRestartCommand || !adapter.sendRestartCommand || !adapter.verifyRestartInPane || !adapter.restartSelections || !adapter.restartRoleMcp) {
       return { ok: false, code: "runtime_adapter_missing", message: "The Claude runtime adapter with in-place restart is unavailable in this daemon." };
     }
     const activity = this.activityOracle?.getSeatState ? this.activityOracle as { getSeatState(nodeId: string): ArbitratedSeatState | null } : null;
@@ -2814,6 +3001,7 @@ export class SeatLifecycleService {
     let applied: NodeBinding;
     try {
       applied = new NativePermissionStore(this.db).apply({ ...binding, cwd: node.cwd ?? ".",
+        claudeMcp: node.claudeMcp ?? undefined,
         ...(node.launchWrapper?.length ? { launchWrapper: node.launchWrapper } : {}) }, "claude-code");
     } catch (error) {
       return { ok: false, code: "permission_selection_refused", message: `Permission selection: ${(error as Error).message}` };
@@ -2925,16 +3113,80 @@ export class SeatLifecycleService {
       prove?: () => Promise<SeatRefusal | null>;
       /** A seat pool's own stop: a request with no effect goes back whatever the row's status, while it carries this attempt. */
       retryable?: boolean },
+    stopScopes?: boolean,
+    beforeStop?: () => SeatRefusal | null,
+  ): Promise<StopSeatResult> {
+    if (!stopScopes) return this.stopManagedTmuxSeatSession(resolved, session, reason, operator, recordStopIntent, checked,
+      undefined, undefined, beforeStop);
+    const pane = this.sessionRegistry.getBindingForNode(resolved.nodeId)?.tmuxPane;
+    let scope = pane ? await this.tmuxAdapter.captureSeatScope(pane, resolved.nodeId)
+      : { state: "not_scoped" as const, message: "No bound running pane; its old scope cannot be rediscovered." };
+    // A failed direct session kill may still be followed by a successful scope stop. Report both parts separately.
+    let rechecked = false;
+    let sessionStopped = false;
+    let targetUnconfirmed = false;
+    let result: StopSeatResult;
+    try {
+      result = await this.stopManagedTmuxSeatSession(resolved, session, reason, operator, recordStopIntent, checked,
+        scope.state === "captured" ? async () => {
+          rechecked = true;
+          if (scope.state === "captured" && !await this.tmuxAdapter.checkSeatScope(scope)) {
+            scope = { state: "unverified", unit: scope.unit, message: `Scope ${scope.unit} left alone: the process or terminal changed before the session stop.` };
+          }
+        } : undefined, kill => {
+          sessionStopped ||= kill.ok;
+          targetUnconfirmed ||= sessionStopTargetUnconfirmed(kill);
+        }, beforeStop);
+    } catch (error) {
+      // Only this opt-in wrapper changes a thrown failure into a result: its cleanup report must reach JSON callers.
+      if (!sessionStopped || error instanceof DeliveryGuardError) targetUnconfirmed = true;
+      result = { ok: false, code: "stop_uncertain", message: `Session stop could not complete: ${(error as Error).message}`,
+        ...(sessionStopped ? { partialEffect: true, stopPhase: "kill_attempted" } : {}) };
+    }
+    if (scope.state === "captured" && (!rechecked || targetUnconfirmed)) {
+      scope = { state: "unverified", unit: scope.unit,
+        message: `Scope ${scope.unit} left alone: the session stop did not confirm its final target check.` };
+    }
+    if (scope.state === "captured" && !result.ok && recordStopIntent && !sessionStopped) {
+      // A no-effect session failure puts its request back. Scope cleanup is a new stop effect: record its intent first,
+      // leaving it pending until the terminal's absence is confirmed rather than allowing keep-alive to undo the stop.
+      try {
+        if (!this.sessionRegistry.requestStop(session.id, randomUUID())) throw new Error("session record missing");
+      } catch {
+        scope = { state: "failed", unit: scope.unit, message: `Scope ${scope.unit} left alone: its stop request could not be recorded.` };
+      }
+    }
+    const selectedScope = scope;
+    const scopeStop = selectedScope.state === "captured" ? await this.tmuxAdapter.stopSeatScope(selectedScope).catch(error => ({
+      state: "failed" as const, unit: selectedScope.unit, message: `Scope ${selectedScope.unit} stop failed: ${(error as Error).message}`,
+    })) : selectedScope;
+    if (result.ok && (scopeStop.state === "failed" || scopeStop.state === "unverified")) {
+      return { ok: false, code: "scope_stop_failed", partialEffect: true, scopeStop, message: `Session stopped; ${scopeStop.message}` };
+    }
+    return { ...result, scopeStop, ...(!result.ok ? { message: `Session stop failed: ${result.message} ${scopeStop.message}`,
+      ...(scopeStop.state === "stopped" ? { partialEffect: true } : {}) } : {}) };
+  }
+
+  private async stopManagedTmuxSeatSession(
+    resolved: ResolvedSeat, session: LatestSessionRow, reason: string, operator: string | null | undefined, recordStopIntent: boolean,
+    checked?: { selection: () => SeatRefusal | null; guard: NonNullable<TmuxAdapter["deliveryGuard"]>;
+      prove?: () => Promise<SeatRefusal | null>; retryable?: boolean },
+    beforeScopeEffect?: () => Promise<void>,
+    onSessionStop?: (result: TmuxResult) => void,
+    beforeStop?: () => SeatRefusal | null,
   ): Promise<StopSeatResult> {
     const seat = this.describe(resolved);
     const refuse = (refusal: SeatRefusal): never => { throw Object.assign(new Error(refusal.message), { code: refusal.code }); };
-    const beforeEffect = checked && (async () => {
-      const unproven = await checked.prove?.();
+    const beforeEffect = (checked || beforeScopeEffect || (beforeStop && this.tmuxAdapter.deliveryGuard)) ? (async () => {
+      const unproven = await checked?.prove?.();
       if (unproven) refuse(unproven);
-      const changed = checked.selection();
+      const changed = checked?.selection();
       if (changed) refuse(changed);
-      checked.guard.checkInput(resolved.nodeId);
-    });
+      checked?.guard.checkInput(resolved.nodeId);
+      await beforeScopeEffect?.();
+      const unavailable = beforeStop?.();
+      if (unavailable) refuse(unavailable);
+    }) : undefined;
     // Only the checked daemon reaper requests standby. Ordinary operator stops still close the pane.
     const standby = checked && operator === "daemon:seat-reaper" && reason === "idle_reap";
     const binding = standby ? this.sessionRegistry.getBindingForNode(resolved.nodeId) : null;
@@ -2967,11 +3219,23 @@ export class SeatLifecycleService {
     const undoRequest = () => !request || this.sessionRegistry.revertStopRequest(session.id, request.attemptId, request.prev,
       checked?.retryable ? { retryable: true } : undefined);
     const keptNote = " The stop request stays recorded: the row changed meanwhile, so this attempt's request couldn't be put back.";
+    // Check immediately before dispatch too: an unguarded adapter has no before-effect callback support.
+    const unavailable = beforeStop?.();
+    if (unavailable) {
+      const kept = !undoRequest();
+      return { ...unavailable, message: `${unavailable.message}${kept ? keptNote : ""}`, partialEffect: false, stopPhase: "none" };
+    }
     const kill = target && standbyPane
       ? await this.stopStandbyPane(target, standbyPane, beforeEffect)
-      : checked
+      : beforeEffect
       ? await this.tmuxAdapter.killSession(session.session_name, beforeEffect)
       : await this.tmuxAdapter.killSession(session.session_name);
+    onSessionStop?.(kill);
+    if (!kill.ok && beforeStop && kill.code === "startup_file_missing") {
+      const partialEffect = kill.stopPhase !== undefined && kill.stopPhase !== "none";
+      const kept = !partialEffect && !undoRequest();
+      return { ok: false, code: kill.code, message: `${kill.message}${kept ? keptNote : ""}`, partialEffect, stopPhase: kill.stopPhase };
+    }
     // #2940: a keep_alive seat whose session ended before the kill reached it is gone either way. Its stop is confirmed,
     // not undone, so keep-alive leaves it down as the person asked.
     const goneBeforeKill = !kill.ok && kill.code === "session_not_found" && recordStopIntent && request !== null
@@ -3038,10 +3302,17 @@ export class SeatLifecycleService {
     });
     try {
       const changed = tx();
-      if (changed) return { ...changed, partialEffect: true, stopPhase: "kill_attempted" };
+      if (changed) {
+        onSessionStop?.(changed);
+        return { ...changed, partialEffect: true, stopPhase: "kill_attempted" };
+      }
     } catch (error) {
       if (!checked) throw error;
-      if ((error as { code?: string }).code === "guard_target_changed") return { ok: false, code: "selection_changed", message: (error as Error).message, partialEffect: true, stopPhase: "kill_attempted" };
+      if (error instanceof DeliveryGuardError) onSessionStop?.({ ok: false, code: "guard_target_unknown", message: error.message });
+      if ((error as { code?: string }).code === "guard_target_changed") {
+        onSessionStop?.({ ok: false, code: "guard_target_changed", message: (error as Error).message });
+        return { ok: false, code: "selection_changed", message: (error as Error).message, partialEffect: true, stopPhase: "kill_attempted" };
+      }
       return { ok: false, code: "stop_uncertain", message: `Session kill completed, but stop state could not be persisted: ${(error as Error).message}`, partialEffect: true, stopPhase: "kill_attempted" };
     }
     try {
@@ -3049,6 +3320,7 @@ export class SeatLifecycleService {
       if (persisted) this.eventBus.notifySubscribers(persisted);
     } catch (error) {
       if (!checked) throw error;
+      if (error instanceof DeliveryGuardError) onSessionStop?.({ ok: false, code: "guard_target_unknown", message: error.message });
       return { ok: false, code: "stop_uncertain", message: `Session kill completed, but stop finalization failed: ${(error as Error).message}`, partialEffect: true, stopPhase: "kill_attempted" };
     }
     return { ok: true, seat, sessionName: session.session_name, sessionId: session.id,
@@ -3118,6 +3390,8 @@ export class SeatLifecycleService {
     reason: string,
     operator: string | null | undefined,
     selection?: () => SeatRefusal | null,
+    /** Set when the session's name is another seat's now: the event says so, and that name's capture goes on. */
+    passed?: { message: string },
   ): StopSeatResult {
     const seat = this.describe(resolved);
     let persisted: PersistedEvent | null = null;
@@ -3134,15 +3408,15 @@ export class SeatLifecycleService {
         sessionName: session.session_name,
         reason: reason.trim(),
         operator: operator ?? null,
+        ...(passed ? { nameHeldElsewhere: true as const } : {}),
       });
       return null;
     })();
     if (changed) return changed;
     this.tmuxAdapter.deliveryGuard?.rebindLifecycle(resolved.nodeId);
     if (persisted) this.eventBus.notifySubscribers(persisted);
-    return {
-      ok: true, seat, sessionName: session.session_name, sessionId: session.id, alreadyDown: true,
-      message: `Session "${session.session_name}" was already gone (checked: tmux has-session, POSITIVE absence evidence). `
+    return { ok: true, seat, sessionName: session.session_name, sessionId: session.id, alreadyDown: true,
+      message: passed?.message ?? `Session "${session.session_name}" was already gone (checked: tmux has-session, POSITIVE absence evidence). `
         + "The seat declares keep_alive, so the stop is recorded and the seat is now held down until it is started again.",
     };
   }

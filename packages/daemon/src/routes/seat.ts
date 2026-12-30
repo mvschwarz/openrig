@@ -1,14 +1,16 @@
 import { RunnerChannel } from "../domain/runner-channel.js";
 import { parseSessionName } from "../domain/session-name.js";
 import type { ClaudeCompactionEnforcer } from "../domain/claude-compaction-enforcer.js";
-import { OutboxHandler, heldMessagesNotice } from "../domain/outbox-handler.js";
+import { OutboxHandler, heldMessagesNotice, standingWithheldPaste } from "../domain/outbox-handler.js";
 import { Hono, type Context } from "hono";
 import type { RigRepository } from "../domain/rig-repository.js";
 import type { SessionRegistry } from "../domain/session-registry.js";
 import type { DiscoveryRepository } from "../domain/discovery-repository.js";
 import type { EventBus } from "../domain/event-bus.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
-import { observeClaudePaneStartedAt } from "../domain/native-process-lineage.js";
+import { codexProcessArgv, observeClaudePaneStartedAt, observeCodexPaneProcess } from "../domain/native-process-lineage.js";
+import { lstartToMinTs } from "../domain/codex-thread-id.js";
+import { codexHookRanAt, declaresCodexToolHooks, readCodexToolHookStatus, type CodexToolHookStatusInput, type RunningCodexEvidence } from "../domain/codex-tool-hook-status.js";
 import { SeatStatusService, seatCommandRef } from "../domain/seat-status-service.js";
 import { SeatHandoverService } from "../domain/seat-handover-service.js";
 import { SeatRuntimeSwitchService, askedPlace, runtimeSwitchSummary, type RuntimeSwitchWaiting } from "../domain/seat-runtime-switch-service.js";
@@ -26,7 +28,7 @@ import { resolveAuthoredRecapPointer, resolveSeatRecapDirectory, retireRebuildRe
 import { buildRebuildPrimingChain } from "../domain/rebuild-priming-chain.js";
 import { OPENRIG_HOME } from "../openrig-compat.js";
 import { SettingsStore } from "../domain/user-settings/settings-store.js";
-import { transportSenderSession } from "./require-sender-identity.js";
+import { localSeatAddress, transportSenderSession } from "./require-sender-identity.js";
 import type { SessionTransport } from "../domain/session-transport.js";
 import { DeliveryGuardError, UNATTRIBUTED_GUARD_ACTOR } from "../domain/seat-delivery-guard.js";
 import { WakeWindowError, readWakeWindow, setWakeWindow } from "../domain/seat-wake-window.js";
@@ -198,10 +200,12 @@ seatRoutes.get("/held-messages/:seatRef", c => {
       return c.json({ entry, ...(delivery ? { delivery } : {}), ...(coalesced.length > 0 ? { coalesced: { count: coalesced.length, outboxIds: coalesced } } : {}) });
     }
     const page = outbox.heldForNode(target.nodeId, Number(c.req.query("limit") ?? 100), Number(c.req.query("offset") ?? 0));
+    // Not a held message, but what holds them: OpenRig's own paste still in the seat's input with its Enter withheld.
+    const withheld = standingWithheldPaste(guard.db, target.nodeId, [target.session, c.req.param("seatRef")], target);
     return c.json({ ...page, items: page.items.map(entry => {
       const delivery = guarded?.lookup(entry.outboxId);
       return delivery ? { ...entry, delivery } : entry;
-    }) });
+    }), ...(withheld ? { inputHolds: withheld.notice } : {}) });
   } catch (error) { return c.json({ error: (error as Error).message }, 400); }
 });
 
@@ -226,12 +230,21 @@ seatRoutes.get("/status/:seatRef", async (c) => {
   const service = new SeatStatusService({ rigRepo, activityStore: c.get("agentActivityStore" as never) as import("../domain/agent-activity-store.js").AgentActivityStore | undefined,
     seatActivity: c.get("seatActivityService" as never) as import("../domain/seat-activity-service.js").SeatActivityService | undefined,
     compactionEnforcer: c.get("compactionEnforcer" as never) as ClaudeCompactionEnforcer | undefined });
-  const result = service.getStatus(c.req.param("seatRef")!);
+  // A seat at this machine's own location is this machine's, as send, capture and transcript read it. Another machine's relay
+  // asks here which seat a name reaches (typing-off.ts seatOn), so its typing_off choice follows the seat in that form too.
+  const seatRef = localSeatAddress(c.req.param("seatRef")!, rigRepo.db);
+  const result = service.getStatus(seatRef);
 
   if (result.ok) {
     const guard = (c.get("tmuxAdapter" as never) as TmuxAdapter | undefined)?.deliveryGuard;
-    const target = guard?.maybeTarget(seatCommandRef(guard, c.req.param("seatRef")!));
-    const node = rigRepo.getRig(result.status.rig_id)?.nodes.find((candidate) => candidate.logicalId === result.status.logical_id);
+    const target = guard?.maybeTarget(seatCommandRef(guard, seatRef));
+    const node = rigRepo.db.prepare(`
+      SELECT n.id, b.tmux_pane
+      FROM nodes n JOIN rigs r ON r.id = n.rig_id
+      LEFT JOIN bindings b ON b.node_id = n.id
+      WHERE n.rig_id = ? AND n.logical_id = ?
+      ORDER BY n.created_at LIMIT 1
+    `).get(result.status.rig_id, result.status.logical_id) as { id: string; tmux_pane: string | null } | undefined;
     const nodeId = node?.id;
     const runtimeSwitch = nodeId ? runtimeSwitchSummary(rigRepo.db, { nodeId }) : null;
     // #3253: a seat with process limits says where they stand, read back from its process, never from the spec alone. A
@@ -244,7 +257,7 @@ seatRoutes.get("/status/:seatRef", async (c) => {
     catch (error) { limitsError = (error as Error).message; }
     const tmux = c.get("tmuxAdapter" as never) as TmuxAdapter | undefined;
     const running = result.status.session_status === "running";
-    const pane = node?.binding?.tmuxPane ?? null;
+    const pane = node?.tmux_pane ?? null;
     const readTarget = pane ?? result.status.current_occupant;
     const readFrom = pane ? "the seat's pane" : "the session's active pane (no pane is recorded for the seat)";
     const processLimits: import("../adapters/tmux.js").SeatProcessLimitsReport | null = limitsError
@@ -258,9 +271,11 @@ seatRoutes.get("/status/:seatRef", async (c) => {
           : { state: "not_applied", requested: { ...limits }, reason: "the seat is not running; the limit applies at its next fresh launch" }
         // No limit stored: nothing is read, so a seat without process_limits is unchanged.
         : null;
+    // #5208: only that the seat declares tool hooks. Where each stands asks Codex, so it has its own route.
+    const codexToolHooks = nodeId && result.status.runtime === "codex" && declaresCodexToolHooks(rigRepo.db, nodeId);
     const channel = c.get("runnerChannel" as never) as RunnerChannel | undefined;
     const nativeTurn = channel && nodeId ? channel.currentTurn(nodeId) : null;
-    return c.json({ ...result.status, ...(channel && nodeId ? { nativeInput: { input: channel.capable(nodeId, "input"), wake: channel.capable(nodeId, "wake"), cancel: channel.capable(nodeId, "cancel"), unresolved: channel.unresolved(nodeId), recovery: "The person operating this seat or its responsible agent can inspect these request IDs and destinations. Evidence from earlier runs does not mean current input is held. A submitted Pi cancellation holds person prompts until its named run emits agent_settled; normal input/wake readiness still applies. Continue retained native words with a new plain prompt in that pane, without resending them. This is distinct from /abort or stopping the seat, is not cancellation proof, and never restores withdrawn approvals. Responsible-agent work uses its ordinary queue route; if no independent agent can act, the person operating this seat can take that step. Explicit manual choice: rig seat stop <seat> --reason <text>. No automatic restart or replay.", target: nativeTurn ? { runId: nativeTurn.runId, nativeTurnId: nativeTurn.nativeTurnId } : null } } : {}), ...(runtimeSwitch ? { runtimeSwitch } : {}), ...(processLimits ? { processLimits } : {}), ...(guard && target ? { typingGuard: {
+    return c.json({ ...result.status, ...(channel && nodeId ? { nativeInput: { input: channel.capable(nodeId, "input"), wake: channel.capable(nodeId, "wake"), cancel: channel.capable(nodeId, "cancel"), unresolved: channel.unresolved(nodeId), recovery: "The person operating this seat or its responsible agent can inspect these request IDs and destinations. Evidence from earlier runs does not mean current input is held. A submitted Pi cancellation holds person prompts until its named run emits agent_settled; normal input/wake readiness still applies. Continue retained native words with a new plain prompt in that pane, without resending them. This is distinct from /abort or stopping the seat, is not cancellation proof, and never restores withdrawn approvals. Responsible-agent work uses its ordinary queue route; if no independent agent can act, the person operating this seat can take that step. Explicit manual choice: rig seat stop <seat> --reason <text>. No automatic restart or replay.", target: nativeTurn ? { runId: nativeTurn.runId, nativeTurnId: nativeTurn.nativeTurnId } : null } } : {}), ...(runtimeSwitch ? { runtimeSwitch } : {}), ...(processLimits ? { processLimits } : {}), ...(codexToolHooks ? { declaresCodexToolHooks: true } : {}), ...(guard && target ? { typingGuard: {
       ...guard.preference(target.nodeId), heldCount: new OutboxHandler(guard.db).heldCount(target.nodeId),
     } } : {}) });
   }
@@ -272,6 +287,37 @@ seatRoutes.get("/status/:seatRef", async (c) => {
     return c.json(result, 400);
   }
   return c.json(result, 404);
+});
+
+/** #5208: where each tool hook a Codex seat declares stands. It starts one short-lived Codex to ask, when a hook is written. */
+seatRoutes.get("/codex-tool-hooks/:seatRef", async (c) => {
+  const rigRepo = c.get("rigRepo" as never) as RigRepository;
+  const result = new SeatStatusService({ rigRepo }).getStatus(localSeatAddress(c.req.param("seatRef")!, rigRepo.db));
+  if (!result.ok) return c.json(result, result.code === "seat_ambiguous" ? 409 : result.code === "seat_ref_required" ? 400 : 404);
+  const { status } = result;
+  const node = rigRepo.db.prepare(`
+    SELECT n.id, n.codex_config_profile, b.tmux_pane FROM nodes n LEFT JOIN bindings b ON b.node_id = n.id
+    WHERE n.rig_id = ? AND n.logical_id = ? ORDER BY n.created_at LIMIT 1
+  `).get(status.rig_id, status.logical_id) as { id: string; codex_config_profile: string | null; tmux_pane: string | null } | undefined;
+  if (!node || status.runtime !== "codex") return c.json({ hooks: [] });
+  const tmux = c.get("tmuxAdapter" as never) as TmuxAdapter | undefined;
+  const readHomes = c.get("codexRunningHomes" as never) as ((pids: number[]) => Promise<ReadonlyMap<number, string>>) | undefined;
+  const target = node.tmux_pane ?? status.current_occupant;
+  // Only the process says which home and options it runs with: the seat's saved ones are for its next launch.
+  const observeCodex = async (): Promise<RunningCodexEvidence | undefined> => {
+    const row = tmux && target ? (await observeCodexPaneProcess({ target, tmux, requireArgv: true }))?.process : undefined;
+    const startedAt = lstartToMinTs(row?.startedAt), argv = row && codexProcessArgv(row), home = row && (await readHomes?.([row.pid]))?.get(row.pid);
+    const activity = (c.get("agentActivityStore" as never) as import("../domain/agent-activity-store.js").AgentActivityStore | undefined)
+      ?.latestRecorded({ nodeId: node.id, sessionName: status.current_occupant }, (record) => codexHookRanAt(record) !== undefined);
+    return startedAt !== undefined && argv && home ? { startedAt, argv, home, hookRanAt: codexHookRanAt(activity) } : undefined;
+  };
+  return c.json({ hooks: await readCodexToolHookStatus({
+    db: rigRepo.db, nodeId: node.id, cwd: status.launch_cwd, home: status.runtime_home?.home ?? null,
+    running: status.session_status === "running" ? true : status.session_status === "attached" ? "unknown" : false,
+    ...(node.codex_config_profile ? { otherSettings: `the seat's Codex config profile '${node.codex_config_profile}' holds its own trust choices, which OpenRig doesn't read` }
+      : status.runtime_home?.launchWrapper ? { otherSettings: "the seat's launch wrapper may choose another Codex home" } : {}),
+    listHooks: c.get("codexHookList" as never) as CodexToolHookStatusInput["listHooks"], observeCodex,
+  }) ?? [] });
 });
 
 seatRoutes.get("/status/node/:nodeId", (c) => {
@@ -315,7 +361,7 @@ function handoverDeps(c: Context): ConstructorParameters<typeof SeatHandoverServ
     claudeProcessStartedAt: (sessionName: string) => observeClaudePaneStartedAt({ target: sessionName, tmux: c.get("tmuxAdapter" as never) as TmuxAdapter }),
     // Wire the predecessor-recap resolver so the successor boot packet fires
     // with a bounded from-record recap. Reuses the full ContextUsageStore from context (readAndNormalize
-    // = claude transcript_path; readCodexAndNormalize = codex rollout_path) + a resume-token lookup for
+    // = claude transcript_path; the observed Codex record path) + a resume-token lookup for
     // the codex thread id; parseJsonlExchanges is the resolver's default. Absent store → resolver omitted
     // (recap sections omitted honestly). Firing proven live in the money-proof e2e.
     predecessorRecapResolver: (() => {
@@ -329,10 +375,10 @@ function handoverDeps(c: Context): ConstructorParameters<typeof SeatHandoverServ
           const usage = store.readAndNormalize(sessionName);
           return { transcriptPath: usage.transcriptPath, sessionId: usage.sessionId ?? null };
         },
-        readCodexTranscriptPath: (args) => store.readCodexAndNormalize(args).transcriptPath,
+        readCodexTranscriptPath: ({ threadId, sessionName }) => store.readObservedCodexTranscriptPathForSession(threadId, sessionName),
         lookupResumeToken: (nodeId, sessionName) => {
           const row = db
-            .prepare("SELECT resume_token FROM sessions WHERE node_id = ? AND session_name = ? ORDER BY id DESC LIMIT 1")
+            .prepare("SELECT resume_token FROM sessions WHERE node_id = ? AND session_name = ? ORDER BY rowid DESC LIMIT 1")
             .get(nodeId, sessionName) as { resume_token: string | null } | undefined;
           return row?.resume_token ?? null;
         },
@@ -594,7 +640,11 @@ export function seatLifecycleService(c: { get(key: never): unknown }): SeatLifec
     runtimeAdapters: (c.get("runtimeAdapters" as never) as Record<string, import("../domain/runtime-adapter.js").RuntimeAdapter> | undefined) ?? undefined,
     occupantInvalidator: (c.get("occupantInvalidator" as never) as import("../domain/occupant-invalidator.js").OccupantInvalidator | undefined) ?? undefined,
     activityOracle: (c.get("seatActivityService" as never) as import("../domain/seat-activity-service.js").SeatActivityService | undefined) ?? undefined,
-    transcripts: (c.get("contextUsageStore" as never) as ContextUsageStore | undefined) ?? undefined,
+    transcripts: (() => {
+      const store = c.get("contextUsageStore" as never) as ContextUsageStore | undefined;
+      return store ? { readSidecar: store.readSidecar.bind(store),
+        readCodexTranscriptPathForSession: store.readObservedCodexTranscriptPathForSession.bind(store) } : undefined;
+    })(),
     piRecords: (c.get("currentModelReader" as never) as import("../domain/model-divergence/current-model-reader.js").CurrentModelReader | undefined) ?? undefined,
     humanRegistry: queueRepo ? () => queueRepo.humanRegistry() : undefined,
     hookBridge: (c.get("hookBridge" as never) as import("../domain/hook-bridge.js").HookBridge | undefined) ?? undefined,
@@ -609,7 +659,7 @@ function seatLifecycleStatus(code: string): 400 | 404 | 409 | 422 | 500 | 502 {
     || code === "missing_home" || code === "invalid_home" || code === "missing_expectation" || code === "invalid_operation_id"
     || code === "plan_required" || code === "missing_env" || code === "invalid_env") return 400;
   if (code === "seat_not_found") return 404;
-  if (code === "tmux_probe_failed") return 502;
+  if (code === "tmux_probe_failed" || code === "scope_stop_failed") return 502;
   // #3253: a seat whose process limit can't be applied; only an unverified check may pass on retry (409).
   if (code === "process_limits_unsupported" || code === "process_limits_setup" || code === "process_limits_invalid") return 422;
   if (code === "launch_unavailable" || code === "runtime_adapter_missing" || code === "launch_failed" || code === "startup_failed"
@@ -617,7 +667,7 @@ function seatLifecycleStatus(code: string): 400 | 404 | 409 | 422 | 500 | 502 {
     || code === "permissions_to_unavailable" || code === "runtime_home_unavailable" || code === "launch_wrapper_persistence_failed"
     || code === "env_unavailable") return 500;
   // seat_ambiguous / session_live / session_not_live / no_session / claimed_session /
-  // nothing_to_clean — state conflicts, not client syntax errors.
+  // nothing_to_clean / env_expectation_conflict — state conflicts, not client syntax errors.
   return 409;
 }
 
@@ -838,7 +888,9 @@ seatRoutes.post("/set-statusline-throttle/node/:nodeId", setStatuslineThrottleHa
 
 // #4273: save KEY=VALUE assignments in (and remove names from) one seat's launch environment for its next launch.
 // A distinct route fails closed against daemons without it.
-const setEnvHandler = async (c: Context) => {
+// #5036: the compare-and-set expectations live on their own /set-env-cas route, so a daemon older than the feature
+// answers 404 instead of silently applying a conditional write unconditionally.
+const setEnvHandler = async (c: Context, mode: { cas: boolean }) => {
   const parsed: unknown = await c.req.json().catch(() => ({}));
   const body: Record<string, unknown> = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
     ? parsed as Record<string, unknown> : {};
@@ -846,19 +898,28 @@ const setEnvHandler = async (c: Context) => {
     value === undefined ? [] : Array.isArray(value) && value.every(entry => typeof entry === "string") ? value : null;
   const assignments = list(body["set"]);
   const unset = list(body["unset"]);
-  if (!assignments || !unset) return c.json({ ok: false, code: "invalid_env", message: "set and unset must be lists of strings." }, 400);
+  const expect = list(body["expect"]);
+  const expectAbsent = list(body["expectAbsent"]);
+  if (!assignments || !unset || !expect || !expectAbsent) return c.json({ ok: false, code: "invalid_env", message: "set, unset, expect and expectAbsent must be lists of strings." }, 400);
+  if (!mode.cas && (body["expect"] !== undefined || body["expectAbsent"] !== undefined)) {
+    // why: never let a conditional payload fall through the unconditional endpoint on a daemon that knows nothing of CAS
+    return c.json({ ok: false, code: "invalid_expectation", message: "Compare-and-set expectations require the /set-env-cas endpoint; this /set-env endpoint applies writes unconditionally." }, 400);
+  }
   const result = await seatLifecycleService(c).setEnv({
     ...settingTarget(c),
     assignments,
     unset,
+    ...(mode.cas ? { expect, expectAbsent } : {}),
     reason: typeof body["reason"] === "string" ? body["reason"] : "",
     operator: transportSenderSession(c) ?? (typeof body["operator"] === "string" ? body["operator"] : null),
   });
   if (result.ok) return c.json(result);
   return c.json(result, seatLifecycleStatus(result.code));
 };
-seatRoutes.post("/set-env/:seatRef", setEnvHandler);
-seatRoutes.post("/set-env/node/:nodeId", setEnvHandler);
+seatRoutes.post("/set-env/:seatRef", c => setEnvHandler(c, { cas: false }));
+seatRoutes.post("/set-env/node/:nodeId", c => setEnvHandler(c, { cas: false }));
+seatRoutes.post("/set-env-cas/:seatRef", c => setEnvHandler(c, { cas: true }));
+seatRoutes.post("/set-env-cas/node/:nodeId", c => setEnvHandler(c, { cas: true }));
 
 // Choose (or, with clear: true, remove) the registered person who answers this seat's runner permission requests.
 // Audited; like set-permissions, the actor is required.
@@ -956,13 +1017,14 @@ export function fleetDeps(c: { get(key: never): unknown }): FleetDeps {
       const readPane = () => transport.waitUntilIdle(sessionName, 5_000, opts.signal,
         { singleObservation: true, ...(opts.paneOnly ? { readinessFromPaneOnly: true as const } : {}) });
       const read = await readPane();
-      if (!read.ok) return { state: read.activity.state, detail: read.error };
+      if (!read.ok) return { state: read.activity.state, detail: read.error,
+        ...(read.activity.reason === "no_observation_in_time" ? { timedOut: true as const } : {}) };
       // Under the lease, idle also needs the input box itself to read empty: the pane can read idle from its mode footer
       // with a draft in the box above it. Then the pane once more: a prompt submitted between the two readings leaves an
       // empty box while its turn runs, and that turn shows in the pane's frame or in its fresh runtime hook.
       if (opts.paneOnly) {
         const box = await transport.claudeComposerEmpty(sessionName);
-        if (!box.empty) return { state: "draft", detail: box.detail };
+        if (!box.empty) return { state: "draft", detail: box.detail, ...(box.unrecordedVersion ? { unrecordedVersion: box.unrecordedVersion } : {}) };
         const again = await readPane();
         if (!again.ok) return { state: again.activity.state, detail: again.error };
       }
@@ -1057,6 +1119,7 @@ seatRoutes.post("/stop/:seatRef", async (c) => {
     seatRef: c.req.param("seatRef")!,
     reason: typeof body["reason"] === "string" ? body["reason"] : "",
     operator,
+    ...(body["stopScopes"] === true ? { stopScopes: true } : {}),
     ...(Object.prototype.hasOwnProperty.call(body, "expected") ? { expected: body["expected"] } : {}),
   });
   if (result.ok) return c.json(result);

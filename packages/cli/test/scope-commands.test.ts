@@ -311,9 +311,10 @@ describe("rig scope slice create", () => {
     const proof = fs.readFileSync(proofPath, "utf8");
     expect(proof).toContain("# PROOF — OPR.0.3.2.2 Proof Contract");
     expect(proof).toContain("Closed by:");
-    expect(proof).toContain("## What this proves");
-    expect(proof).toContain("## Artifacts (media in proof/)");
+    expect(proof).toContain("## Result");
     expect(proof).toContain("## Residue / caveats (if any)");
+    // Each R gets its `## R<n>` section as it's proven: a fresh PROOF.md has none, so Studio reads it as nothing proven yet.
+    expect(proof).not.toMatch(/^## R\d+\s*$/m);
   });
 
   it("adds a new slice to explicit mission composition in stable order", async () => {
@@ -761,7 +762,7 @@ describe("rig scope mission create (HG-14 + HG-15)", () => {
       const r = await run(["mission", "create", name, "--json"], env.missionsRoot);
       expect(r.exitCode).toBe(0);
       const missionPath = JSON.parse(r.stdout).mission.path as string;
-      expect(YAML.parse(fs.readFileSync(path.join(missionPath, "mission.yaml"), "utf8")).metadata).toEqual({ name, status: "planned" });
+      expect(YAML.parse(fs.readFileSync(path.join(missionPath, "mission.yaml"), "utf8")).metadata).toEqual({ name, id: JSON.parse(r.stdout).mission.id, status: "planned" });
       expect(compileProjectLifecycle({ missionPath, operationKey: "first-compile" }).identity.mission).toBe(name);
     }
   });
@@ -1020,6 +1021,17 @@ describe("rig scope mission create (HG-14 + HG-15)", () => {
     ) as { metadata?: { status?: string }; composition: { slices: unknown[] } };
     expect(manifest.metadata?.status).toBe("planned");
     expect(manifest.composition.slices).toEqual([]);
+  });
+
+  it("records the mission's dot-ID as metadata.id, the id it reports and its SPEC.md carries, minted or given", async () => {
+    for (const args of [["mission", "create", "experiments-bar"], ["mission", "create", "given-id", "--id", "OPR.99.0.42"], ["mission", "create", "release-0.6.0"]]) {
+      const r = await run([...args, "--json"], env.missionsRoot);
+      expect(r.exitCode).toBe(0);
+      const { id, path: missionPath } = JSON.parse(r.stdout).mission as { id: string; path: string };
+      const manifest = YAML.parse(fs.readFileSync(path.join(missionPath, "mission.yaml"), "utf8")) as { metadata?: { id?: string } };
+      expect(manifest.metadata?.id).toBe(id);
+      expect(fs.readFileSync(path.join(missionPath, "SPEC.md"), "utf8")).toContain(`id: ${id}`);
+    }
   });
 
   it("seeds planned for the release template too", async () => {
@@ -1790,6 +1802,28 @@ describe("rig scope repair frontmatter conformance (OPR.0.4.1.6 FR-4)", () => {
     expect(fs.statSync(path.join(slice, "proof")).isDirectory()).toBe(true);
   });
 
+  it("backfills the whole Intent section on one line, and the title when the section is empty", async () => {
+    const mission = path.join(substrate.missionsRoot, "wrapped-intent");
+    writeFile(path.join(mission, "README.md"),
+      "# CSV import\n\n## Intent\n\nLet a person upload a CSV file and see which rows\nwere rejected.\n\nNever delete data.\n\n## Scope\n\n- parser\n");
+    const slices = {
+      "01-crlf": ["# Parse\r\n\r\n## Intent\r\n\r\nRead the file row\r\nby row.\r\n\r\n## Mini-requirements\r\n", "Read the file row by row."],
+      "02-last-section": ["# Report\n\n## Intent\nShow the\nreport.\n", "Show the report."],
+      "03-empty": ["# Export the errors\n\n## Intent\n\n## Mini-requirements\n\n1. Export as CSV\n", "Export the errors"],
+      "04-placeholder": ["# Import the rest\n\n## Intent\n\n[What this is for]\n\n## Mini-requirements\n", "Import the rest"],
+      "05-brackets": ["# Sign in\n\n## Intent\n\n[ABC-12] Let people sign in.\nSee also [the plan]\n", "[ABC-12] Let people sign in. See also [the plan]"],
+    } as const;
+    for (const [name, [readme]] of Object.entries(slices)) writeFile(path.join(mission, "slices", name, "README.md"), readme);
+
+    const result = await run(["mission", "repair", "wrapped-intent", "--json"], substrate.missionsRoot);
+    expect(result.exitCode).toBe(0);
+    expect(readFrontmatter(path.join(mission, "SPEC.md")).intent)
+      .toBe("Let a person upload a CSV file and see which rows were rejected. Never delete data.");
+    for (const [name, [, intent]] of Object.entries(slices)) {
+      expect(readFrontmatter(path.join(mission, "slices", name, "SPEC.md")).intent).toBe(intent);
+    }
+  });
+
   it("keeps current NOTES.md authoritative when both names exist", async () => {
     const mission = path.join(substrate.missionsRoot, "both-notes");
     writeFile(path.join(mission, "README.md"), "---\nid: OPR.8.7.6\n---\n# Both notes\n");
@@ -2233,7 +2267,7 @@ describe("a nested project's mission ids", () => {
     expect(r.exitCode).toBe(0);
     const mission = JSON.parse(r.stdout).mission;
     expect(mission.id).toBe("OPR.99.0.1");
-    expect(mission.advisories).toEqual([`Mission ID OPR.99.0.1 is already used by ${path.join(root, "missions", "backlog")} in the enclosing project's missions (${path.join(root, "missions")}). Edit this mission's id: before creating its slices, since their ids inherit it. For later missions, set scope.idPrefix (2-3 uppercase letters, such as OPS) in this project's project.yaml, or pass --id.`]);
+    expect(mission.advisories).toEqual([`Mission ID OPR.99.0.1 is already used by ${path.join(root, "missions", "backlog")} in the enclosing project's missions (${path.join(root, "missions")}). Edit this mission's id in both its SPEC.md (id:) and its mission.yaml (metadata.id) before creating its slices, since their ids inherit it. For later missions, set scope.idPrefix (2-3 uppercase letters, such as OPS) in this project's project.yaml, or pass --id.`]);
     expect(fs.existsSync(path.join(nested(), "missions", "work"))).toBe(true);
   });
 

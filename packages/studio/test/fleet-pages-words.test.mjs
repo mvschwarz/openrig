@@ -183,9 +183,9 @@ test("Files with no folders here and paired machines: this machine's name and wh
   for (const roots of [{ roots: [] }, { ok: false, why: "No folders are shared on this machine.", none: true }]) {
     const el = fakeEl({});
     await filesPlace.main(el, { root: "", path: "" }, filesCtx(roots, MACHINES), signal);
-    assert.match(el.innerHTML, /<p class="v2-sub">harbor-box shares no folders\. Your other machines' shared folders are listed under Locations\.<\/p>/, el.innerHTML);
+    assert.match(el.innerHTML, /<p class="v2-sub">harbor-box shares no folders\. Your other machines' shared folders are listed under Machines\.<\/p>/, el.innerHTML);
   }
-  assert.equal(FWORDS.noFoldersFleet("harbor-box"), "harbor-box shares no folders. Your other machines' shared folders are listed under Locations.");
+  assert.equal(FWORDS.noFoldersFleet("harbor-box"), "harbor-box shares no folders. Your other machines' shared folders are listed under Machines.");
 });
 
 test("Files on a paired machine: its folders through home's Core, read only; its own line when it shares none or can't be read; text only", async () => {
@@ -283,7 +283,7 @@ test("the host answers /api/signin* with kind signin_unset only when it has no s
 
 // ---- The header's network chooser ----
 test("the chooser: never joined is 'No network'; a network connection that ended is 'Not connected' (Core's binding says which)", async () => {
-  const HUB = "hub@n-harbor";
+  const HUB = "lead@ship@host-1a2b3c4d";
   const coreOf = (bindings) => createCoreNetwork({}, { get: async (p) => (p === "/api/network/bindings" ? { status: 200, body: bindings } : { status: 404, body: null }), lead: "lead@ship", log() {} });
   // No binding at all: the module says notSetUp, so the host's info carries no network and the chooser says "No network".
   const never = await coreOf([]).presence();
@@ -291,7 +291,7 @@ test("the chooser: never joined is 'No network'; a network connection that ended
   assert.deepEqual(chooserOf({ list: null, hasNetwork: false, read: true }), { name: "", none: true, state: "" });
   // A binding Core still records, disconnected: it was on a network and that ended. The host's info says network: true, and the chooser
   // says "Not connected" (something broke), never "No network".
-  const ended = await coreOf([{ id: "b1", hubSeat: HUB, localSession: "lead@ship", state: "disconnected", updatedAt: "2026-12-03T18:28:21Z" }]).presence();
+  const ended = await coreOf([{ id: "b1", hubSeat: HUB, networkId: "netharbor", localSession: "lead@ship", state: "disconnected", updatedAt: "2026-12-03T18:28:21Z" }]).presence();
   assert.equal(ended.ended?.state, "disconnected"); assert.equal(ended.notSetUp, undefined);
   assert.deepEqual(chooserOf({ list: null, hasNetwork: true, read: true }), { name: "Not connected", none: false, state: "off" });
 });
