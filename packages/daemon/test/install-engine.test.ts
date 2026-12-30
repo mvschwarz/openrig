@@ -336,6 +336,31 @@ describe("InstallEngine", () => {
     expect(installRepo.getInstall(install.installId)?.status).toBe("rolled_back");
   });
 
+  it("names every missing backup and every edited file at once", () => {
+    const pkg = seedPackage();
+    const sourcePath = writeSource("input.md", "Package notes");
+    const paths = ["a.md", "b.md", "c.md"].map((name) => path.join(repoRoot, name));
+    for (const file of paths) fs.writeFileSync(file, "Original");
+    const entries = paths.map((targetPath) => makeEntry({ targetPath, sourcePath }));
+    const engine = new InstallEngine(installRepo, realFs(tmpDir));
+    const install = engine.apply(makePolicy(entries), makePlan(entries), pkg.id, repoRoot);
+    const backups = install.applied.slice(0, 2).map((entry) => entry.backupPath!);
+    for (const backup of backups) fs.unlinkSync(backup);
+    fs.appendFileSync(paths[2]!, "\nMy notes");
+
+    const missing = `missing backup: ${paths[0]} (${backups[0]}), ${paths[1]} (${backups[1]}).`;
+    const conflict = (opts?: { discardEdits: boolean }) => {
+      try { engine.rollback(install.installId, opts); } catch (error) { return error as { message: string; editedFiles: string[] }; }
+      throw new Error("the rollback went on");
+    };
+    expect(conflict().message).toContain(missing);
+    expect(conflict().message).toMatch(new RegExp(`Also changed since install: ${paths[2]}$`));
+    expect(conflict().editedFiles).toEqual([]);
+    expect(conflict({ discardEdits: true }).message).toContain(missing);
+    expect(conflict({ discardEdits: true }).message).not.toContain(paths[2]);
+    expect(fs.readFileSync(paths[2]!, "utf-8")).toContain("My notes");
+  });
+
   it.each(["Original", null])("rolls back an install that wrote one file twice (before: %s)", (original) => {
     const pkg = seedPackage();
     const targetPath = path.join(repoRoot, "AGENTS.md");

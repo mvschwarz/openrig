@@ -152,18 +152,17 @@ export class InstallEngine {
     const applyEntries = entries.filter((e) => e.action !== "rollback");
     // Check the entire install before undoing any of it. The journal records
     // whole files, so even edits outside a managed block need to be kept.
-    for (const entry of applyEntries) {
-      if (entry.backupPath && !this.fs.exists(entry.backupPath)) {
-        throw new RollbackConflictError(`Cannot roll back ${entry.targetPath}: missing backup ${entry.backupPath}. The original can't be restored without it, even when edits are discarded.`);
-      }
-    }
+    const missingBackups = applyEntries.filter((entry) => entry.backupPath && !this.fs.exists(entry.backupPath));
     // Two entries can write the same file: only the last one says what the install left there.
     const lastEntries = [...new Map(applyEntries.map((entry) => [entry.targetPath, entry])).values()];
     const editedFiles = lastEntries.filter((entry) => entry.afterHash && this.fs.exists(entry.targetPath)
       && hashContent(this.fs.readFile(entry.targetPath)) !== entry.afterHash).map((entry) => entry.targetPath);
-    if (editedFiles.length > 0 && !opts.discardEdits) {
-      throw new RollbackConflictError(`Cannot roll back: changed since install: ${editedFiles.join(", ")}`, editedFiles);
+    const changed = editedFiles.length > 0 && !opts.discardEdits ? `changed since install: ${editedFiles.join(", ")}` : null;
+    if (missingBackups.length > 0) {
+      const missing = missingBackups.map((entry) => `${entry.targetPath} (${entry.backupPath})`).join(", ");
+      throw new RollbackConflictError(`Cannot roll back: missing backup: ${missing}. The original can't be restored without it, even when edits are discarded.${changed ? ` Also ${changed}` : ""}`);
     }
+    if (changed) throw new RollbackConflictError(`Cannot roll back: ${changed}`, editedFiles);
     const { restored, deleted } = this.rollbackEntries(installId, applyEntries);
     this.installRepo.updateInstallStatus(installId, "rolled_back");
     return { installId, restored, deleted, discardedEdits: editedFiles.filter((file) => restored.includes(file) || deleted.includes(file)) };

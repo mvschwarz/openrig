@@ -487,6 +487,33 @@ roles:
     expect(fs.existsSync(skillPath)).toBe(false);
   });
 
+  it("doesn't run a rollback whose body arrives after another one finished", async () => {
+    writePkg(pkgDir, VALID_MANIFEST_YAML, { "skills/helper/SKILL.md": SKILL_CONTENT });
+    const install = await app.request("/api/packages/install", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sourceRef: pkgDir, targetRoot: targetDir, runtime: "claude-code" }),
+    });
+    const { installId } = await install.json();
+    const skillPath = path.join(targetDir, ".claude", "skills", "helper", "SKILL.md");
+
+    let finishBody = () => {};
+    const slowBody = new ReadableStream({ start(controller) {
+      finishBody = () => { controller.enqueue(new TextEncoder().encode('{"discardEdits":true}')); controller.close(); };
+    } });
+    const slow = app.request(`/api/packages/${installId}/rollback`, { method: "POST", body: slowBody, duplex: "half" } as RequestInit);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect((await app.request(`/api/packages/${installId}/rollback`, { method: "POST" })).status).toBe(200);
+    fs.mkdirSync(path.dirname(skillPath), { recursive: true });
+    fs.writeFileSync(skillPath, "My new notes");
+    finishBody();
+
+    const late = await slow;
+    expect(late.status).toBe(409);
+    expect(await late.json()).toMatchObject({ code: "not_applied" });
+    expect(fs.readFileSync(skillPath, "utf-8")).toBe("My new notes");
+  });
+
   // --- Test 11: POST /rollback not found → 404 ---
   it("POST /api/packages/:installId/rollback not found → 404", async () => {
     const res = await app.request("/api/packages/nonexistent-id/rollback", {

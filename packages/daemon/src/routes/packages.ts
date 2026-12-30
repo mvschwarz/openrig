@@ -313,6 +313,8 @@ packagesRoutes.post("/install", async (c) => {
 packagesRoutes.post("/:installId/rollback", async (c) => {
   const { installEngine, installRepo } = getDeps(c);
   const installId = c.req.param("installId")!;
+  // Read before the status check: nothing else can roll this install back between the check and the rollback.
+  const body = await c.req.json<{ discardEdits?: unknown } | null>().catch(() => null);
 
   const install = installRepo.getInstall(installId);
   if (!install) {
@@ -323,7 +325,6 @@ packagesRoutes.post("/:installId/rollback", async (c) => {
     return c.json({ error: "Install is not in applied state", code: "not_applied", status: install.status }, 409);
   }
 
-  const body = await c.req.json<{ discardEdits?: unknown } | null>().catch(() => null);
   try {
     const result = installEngine.rollback(installId, { discardEdits: body?.discardEdits === true });
     const { eventBus } = getDeps(c);
