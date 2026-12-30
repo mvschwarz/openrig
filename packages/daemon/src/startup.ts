@@ -103,7 +103,7 @@ import { RigSpecExporter } from "./domain/rigspec-exporter.js";
 import { PodRepository } from "./domain/pod-repository.js";
 import { RigSpecPreflight } from "./domain/rigspec-preflight.js";
 import { RigInstantiator } from "./domain/rigspec-instantiator.js";
-import { otherHomeSessionNotice, Reconciler } from "./domain/reconciler.js";
+import { otherHomeSessionNotice, Reconciler, startupServerMismatchNote, type ReconcileResult } from "./domain/reconciler.js";
 import { PackageRepository } from "./domain/package-repository.js";
 import { InstallRepository } from "./domain/install-repository.js";
 import { InstallEngine } from "./domain/install-engine.js";
@@ -1276,10 +1276,15 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   let reconcileErrors = 0;
   // Kernel boot restores a kernel only when this reconcile is what found it down.
   const detachedAtStart = new Set<string>();
+  // This home's seats the reconcile found aren't on the daemon's tmux server, and another home's sessions under their
+  // names: `rig status` says so (startupServerMismatchNote), and transcripts leave those namesakes out.
+  const startupMismatch = { unseen: [] as ReconcileResult["unseen"], otherHome: [] as NonNullable<ReconcileResult["otherHome"]> };
   for (const rig of rigs) {
     try {
       const result = await reconciler.reconcile(rig.id, { home: OPENRIG_HOME });
       reconcileChecked += result.checked;
+      startupMismatch.unseen.push(...result.unseen);
+      startupMismatch.otherHome.push(...(result.otherHome ?? []));
       for (const other of result.otherHome ?? []) {
         try {
           // eslint-disable-next-line no-console
@@ -1326,7 +1331,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // restarts while genuinely detached sessions stay excluded.
   wireTranscriptCaptureStops(db, eventBus);
   try {
-    await resumeRunningTranscriptCaptures(db, tmuxAdapter, transcriptStore);
+    await resumeRunningTranscriptCaptures(db, tmuxAdapter, transcriptStore,
+      new Set(startupMismatch.otherHome.map((other) => other.sessionName)));
   } catch (err) {
     try {
       // eslint-disable-next-line no-console
@@ -1818,6 +1824,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     ...(standby ? { standby } : {}),
   });
   let kernelBootTracker: import("./domain/kernel-boot-tracker.js").KernelBootTracker | undefined;
+  // What `rig status` shows under its Kernel line about the tmux server: the selection's note (a server this home isolated
+  // itself onto, or one it kept while its seats still run there), then any seats this start found aren't on it.
+  const tmuxServerNote = [tmuxSelection?.note, startupServerMismatchNote(startupMismatch, tmuxSelection?.socketPath)]
+    .filter(Boolean).join(" ") || undefined;
   let retryKernelBoot: import("./domain/kernel-boot.js").KernelBootRetry | undefined;
   // Whether a kernel was here before this start: one left running or restored keeps its first-launch guidance.
   let kernelExisted = false;
@@ -1832,9 +1842,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     // One tracker for the daemon's life: a boot that stopped at auth_blocked runs again on it (retryKernelBoot, with these
     // same deps), so every status reader sees it move.
     const kernelBootDeps: import("./domain/kernel-boot.js").KernelBootDeps & { tracker: import("./domain/kernel-boot-tracker.js").KernelBootTracker } = {
-      // The daemon's one tracker carries why this home's seats run on a tmux server of its own (the boot no longer makes it).
+      // The daemon's one tracker carries what's to say about this home's tmux server (the boot no longer makes it).
       tracker: new KernelBootTracker({ eventBus, sessionRegistry, rigRepo, degradedTimeoutMs,
-        ...(tmuxSelection?.automatic && tmuxSelection.note ? { tmuxServerNote: tmuxSelection.note } : {}) }),
+        ...(tmuxServerNote ? { tmuxServerNote } : {}) }),
       rigRepo,
       sessionRegistry,
       eventBus,
@@ -1854,7 +1864,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         restoreExistingRigUnattended({ rigRepo, snapshotRepo, snapshotCapture, restoreOrchestrator, runtimeAdapters: runtimeAdaptersMap, tmuxAdapter }, rigId, (p) => fs.existsSync(p), interrupted),
       probeKernelSession: (name) => tmuxAdapter.probeSession(name),
       detachedAtStart,
-      ...(tmuxSelection?.automatic && tmuxSelection.note ? { tmuxServerNote: tmuxSelection.note } : {}),
+      ...(tmuxServerNote ? { tmuxServerNote } : {}),
     };
     kernelBootTracker = await bootKernelIfNeeded(kernelBootDeps);
     retryKernelBoot = kernelBootRetry(kernelBootDeps);
