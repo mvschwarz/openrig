@@ -1572,19 +1572,27 @@ the same conversation. It's put to sleep when all of these hold, for the quiet w
 - no row addressed to it is pending or in progress. A row **blocked** on a dependency doesn't keep it awake: the
   answer, like any new work, wakes it;
 - it's idle at its prompt, with nothing to answer and no background work;
+- its input box reads empty: a draft someone is writing, or a box that can't be read, keeps it awake;
 - its activity hasn't moved during the window (a new turn starts the window again).
+
+**It sleeps only where seat scaling is on.** On a default install nothing sleeps: `policies.seat_scale.enabled` is
+`false` and `observe` is `true`. Set `enabled` to `true` and `observe` to `false` first. `rig seat status` says when an
+on-demand seat doesn't sleep, and why.
 
 It sleeps through the idle reaper's own checked stop: its conversation is captured first, and the stop is recorded as
 operator `daemon:seat-reaper` with reason `work_done`, a standby stop like the reaper's `idle_reap`. So the same wakes
-resume it: a queue row, a watchdog reminder. `rig ps --nodes` shows `onDemand: true`, and a seat the daemon put to
-sleep reads `asleep`.
+resume it: queued work (a queue row) and a watchdog reminder. A plain `rig send` to a sleeping seat doesn't wake it yet.
+`rig ps --nodes` shows `onDemand: true`, and a seat the daemon put to sleep reads `asleep`.
 
 What still applies, as for idle reaping:
-- `policies.seat_scale.enabled` and `observe` (observe only records that it would sleep);
+- `policies.seat_scale.enabled` and `observe`, as above (observe only records that it would sleep);
 - `protected_rigs` (`coordination` is always protected);
-- `max_reaps_per_24h`;
-- the rig's workspace check;
+- the workspace check: if any of the rig's repositories or seat folders has uncommitted git changes, none of its seats
+  sleeps, on-demand ones included;
 - a person's stop stays a stop.
+
+Sleeping after work doesn't count toward `max_reaps_per_24h`, idle reaping's daily breaker, so it can happen many
+times a day.
 
 Its rig doesn't need to be in `opt_in_rigs`, which governs idle reaping only.
 The flag comes from the seat's launch recipe, so set it before the seat is created, as with `cold_start`.
