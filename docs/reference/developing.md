@@ -3,7 +3,7 @@
 This is the contributor-facing statement of which checks BLOCK a change and which are
 advisory. Every pull request to `main` runs `.github/workflows/tests.yml` on a clean GitHub
 runner: build and packaging, typecheck, the repository scripts (`npm run test:repo`), each
-workspace's test suite except work-rules (daemon and cli on macOS, in `macos-package-tests.yml`, once a
+workspace's test suite except work-rules (cli on macOS, in `macos-package-tests.yml`, once a
 maintainer approves the pull request's current head; tui, ui and studio on Ubuntu, plus the daemon suite in six
 Ubuntu shards) without ambient credentials or external network, and an
 installed-package scenario (`scripts/run-pr-scenarios.sh`). The root
@@ -37,6 +37,7 @@ suite. Both sets are readable in the root `package.json` scripts.
 
 | Lane | Command | Meaning |
 |---|---|---|
+| macOS daemon suite on main | CI only: `.github/workflows/macos-daemon-main.yml` | the full daemon suite on macOS after merges to `main`, in batches. It runs after a change merges, so it can't block one; a failing run means `main` is affected, and maintainers fix or revert the change. A pull request runs the daemon suite on Ubuntu. |
 | Portability report | `node scripts/portability-report.mjs` | lists added lines with machine-specific values; findings don't fail it by default, and `--strict` exits 1 when it finds any. The workflow (`.github/workflows/portability-report.yml`) runs it without `--strict`. |
 
 ## The norm (web-UI freeze at 0.5.0)

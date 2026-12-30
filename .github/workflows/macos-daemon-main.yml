@@ -1,0 +1,90 @@
+name: macOS daemon suite on main
+
+# Runs the full daemon suite on macOS after merges to main, in batches, instead of for every approved pull request head.
+# A pull request still gets the macOS CLI suite (macos-package-tests.yml, a required check) and the full daemon suite on
+# Ubuntu (tests.yml's daemon-ubuntu). This workflow is a post-merge check, not a required one: when it fails, the
+# change is already on main.
+#
+# Which commits a run covers: main's history is linear (squash merges only, no force pushes), so a run that passes on a
+# main commit has tested every change up to that commit. Its job summary names the commit it tested and the merges since
+# the last passing run.
+#
+# How merges are batched: one run at a time, with at most one waiting (GitHub's concurrency group, `queue: single`). A
+# merge that lands while a run is in progress replaces the waiting run, so GitHub cancels the older waiting run, which
+# then covers nothing. The run in progress is never canceled (`cancel-in-progress: false`), so new merges can't keep a
+# full run from finishing. When it finishes, the waiting run starts on the newest merge, which includes every merge
+# since the run before. A manual dispatch on main joins the same group.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-daemon-${{ github.ref }}
+  queue: single
+  cancel-in-progress: false
+
+jobs:
+  daemon:
+    name: macOS daemon suite
+    runs-on: macos-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read # the summary reads the last passing run of this workflow
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: brew install tmux
+      - run: npm ci
+      - name: Build the packages the tests import
+        run: npm run build
+      - name: Run the suite without ambient credentials or external network
+        run: |
+          suite_root=$(mktemp -d "$RUNNER_TEMP/opr-test.XXXXXX")
+          suite_root=$(cd "$suite_root" && pwd -P)
+          mkdir -p "$suite_root/home" "$suite_root/bin"
+          # Same system bytes, nonprivileged mode; no system file is changed.
+          /usr/bin/install -m 0755 /bin/ps "$suite_root/bin/ps"
+          # Only this job's temporary sockets (including tmux) are reachable. Three Vitest workers, as the pull
+          # request workflow's manual daemon run uses (Vitest reads VITEST_MAX_WORKERS over its config).
+          env -i HOME="$suite_root/home" PATH="$PATH" TMPDIR="$suite_root" TMUX_TMPDIR="$suite_root" \
+            CI=true TERM=xterm-256color VITEST_MAX_WORKERS=3 \
+            sandbox-exec -D IPC_ROOT="$suite_root" -p '(version 1)(allow default)(deny network-outbound)(allow network-outbound (remote ip "localhost:*"))(allow network-outbound (subpath (param "IPC_ROOT")))' \
+            /bin/bash -s "daemon" <<'SUITE'
+          set -euo pipefail
+          node scripts/ci-macos-process-probe.mjs
+          # The production readers use bare ps. Select real system bytes only after
+          # self/owned-child observation and network/IPC confinement are proved.
+          export PATH="$TMPDIR/bin:$PATH"
+          test "$(command -v ps)" = "$TMPDIR/bin/ps"
+          exec npm run test -w "packages/$1"
+          SUITE
+      - name: Say which main commits this run covers
+        # Pass or fail, so a failing run names the merges to look at. It reports only; it never changes the result.
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TESTED: ${{ github.sha }}
+        run: |
+          last=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow macos-daemon-main.yml --branch main --status success \
+            --limit 1 --json headSha --jq '.[0].headSha // ""' 2>/dev/null) || last=""
+          {
+            echo "Tested \`$TESTED\`. Main's history is linear, so a pass covers every main commit up to it."
+            if [ -n "$last" ] && git merge-base --is-ancestor "$last" "$TESTED" 2>/dev/null; then
+              echo "The last passing run tested \`$last\`. Merged since then:"
+              git log --format='- %h %s' "$last..$TESTED" || echo "(The merges couldn't be listed.)"
+            else
+              echo "No earlier passing run on main was found to compare with."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
